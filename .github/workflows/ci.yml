@@ -108,6 +108,7 @@ jobs:
               )
               try:
                   url = ""
+                  collected = []
                   deadline = time.monotonic() + 20.0
                   while time.monotonic() < deadline:
                       ln = proc.stdout.readline()
@@ -116,11 +117,12 @@ jobs:
                               break
                           time.sleep(0.05)
                           continue
+                      collected.append(ln.strip())
                       m = re.search(r"Local URL:\s+(http://\S+)", ln)
                       if m:
                           url = m.group(1)
                           break
-                  assert url and "/?token=" in url, f"GUI failed to start: {url!r}"
+                  assert url and "/?token=" in url, f"GUI failed to start: url={url!r}, output={collected}"
                   base, tok = url.split("/?token=", 1)
                   req = urllib.request.Request(f"{base}/api/overview", headers={"X-LTS-Token": tok})
                   with urllib.request.urlopen(req, timeout=10) as resp:

@@ -15,6 +15,7 @@ import os
 import secrets
 import shutil
 import signal
+import socketserver
 import subprocess
 import sys
 import threading
@@ -127,6 +128,13 @@ class FleetGuiServer(ThreadingHTTPServer):
         self.verbose = verbose
         self.web_dir = _WEB_DIR
         super().__init__(server_address, _FleetGuiHandler)
+
+    def server_bind(self) -> None:
+        """Bind loopback socket directly without HTTPServer's slow `socket.getfqdn()` reverse-DNS lookup."""
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
     @property
     def bound_host(self) -> str:

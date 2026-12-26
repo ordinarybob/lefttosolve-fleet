@@ -46,7 +46,7 @@ jobs:
         include:
           - os: windows-latest
             target: windows-x64
-          - os: macos-14
+          - os: macos-latest
             target: macos-arm64
           - os: macos-15-intel
             target: macos-x64
@@ -58,6 +58,8 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
       - name: Download built wheel
         uses: actions/download-artifact@v4
         with:
