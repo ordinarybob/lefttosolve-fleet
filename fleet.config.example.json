@@ -1,0 +1,48 @@
+{
+  "github_handle": "YOUR_GITHUB_HANDLE",
+  "workspace_dir": ".",
+  "worker_count": 4,
+  "worker_names": ["a", "b", "c", "d"],
+  "submitter_count": 1,
+  "aggressiveness": "balanced",
+  "resources": {
+    "max_concurrent_compiles": "auto",
+    "lean_threads": "auto",
+    "lean_memory_mb": "auto",
+    "ram_reserve_gb": "auto",
+    "compile_timeout_sec": 600,
+    "slot_wait_timeout_sec": 900,
+    "poll_interval_sec": 2.0
+  },
+  "submission": {
+    "mode": "site",
+    "batch_max": 5,
+    "flush_min_files": 5,
+    "flush_idle_sec": 90,
+    "send_watchdog_sec": 120,
+    "ssh_key_path": ""
+  },
+  "discovery": {
+    "refresh_interval_sec": 480,
+    "max_depth": 2,
+    "block_depth_gte": 4
+  },
+  "overseer": {
+    "claim_warn_minutes": 20,
+    "claim_stale_minutes": 60,
+    "idle_warn_minutes": 25,
+    "max_proof_bytes": 524288,
+    "nudge_command_template": ""
+  },
+  "backend": {
+    "provider": "local",
+    "options": {}
+  },
+  "tools": {
+    "elan_home": "",
+    "git_bin": "git",
+    "gh_bin": "gh",
+    "curl_bin": "curl",
+    "bash_bin": ""
+  }
+}

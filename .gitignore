@@ -1,0 +1,24 @@
+# Local runtime configuration & secrets
+fleet.config.json
+submit.env
+*.pem
+*_ed25519
+*_ed25519.pub
+.env
+
+# Runtime workspace, clones, worktrees, and live state
+open-math-agents/
+formal-conjectures/
+workers/
+claims/
+logs/
+scratch/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.venv/

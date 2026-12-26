@@ -1,0 +1,70 @@
+# Single-System Resource Tuning & Aggressiveness Model
+
+Lean 4 Mathlib proof compilation is **memory-bursty** and **burst-parallel**, whereas LLM coding agents spend **~65–80% of wall time waiting on model API calls and reasoning**. Running `N` solver agents on one machine without coordination either leaves the box underutilized (if you cap at 1 agent) or OOM-thrashes into swap (if 6 agents invoke `lake env lean` simultaneously).
+
+`lts-fleet` solves this with an **empirical aggressiveness profile (`quiet` | `balanced` | `max`)** paired with a **real-time closed-loop RAM/CPU admission gate (`CompileSlotGate`)**.
+
+---
+
+## Empirical Baseline (637 Verified Runs, 12h Multi-Agent Telemetry)
+
+Observed across an 8-solver + 2-submitter fleet compiling real `lefttosolve.com` Mathlib proofs:
+
+| Metric | Observed Value | Design Implication |
+| :--- | :--- | :--- |
+| Typical Lean 4 Mathlib compile RSS | `3.5 – 5.5 GiB` (+ `~0.8 GiB` `lake`) | Budget `4.5 – 5.8 GiB` per concurrent compile slot |
+| Heavy kernel-computation spike RSS | `9.2 – 10.0 GiB` | Live RAM admission check MUST pause slots `2..K` during a spike |
+| 8-solver compile cadence | `~40 – 58` compiles / 20 min (`2–3/min`) | Agents spend ~70% of wall time NOT compiling |
+| 8-solver sustained vs. burst CPU | `1.1 – 2.3` avg cores, `6.4 – 7.9` peak threads | `N_solvers ≈ 2× compile_slots` saturates without thrashing |
+| Full `oma.sh submit` verification time | `p50 = 79.7s`, `p90 = 254.7s` | Decoupled background submitter saves ~15%+ solver wall time |
+| `oma.sh send` batch flush time | `p50 = 53.5s` (network-bound) | Negligible local CPU/RAM; serialize via `claims/send.lock` |
+
+---
+
+## Aggressiveness Presets
+
+| Setting | `quiet` (Background) | `balanced` (Default) | `max` (Dedicated Box) |
+| :--- | :--- | :--- | :--- |
+| OS RAM Reserve | `max(6.0 GiB, 35%)` | `max(4.0 GiB, 20%)` | `max(2.5 GiB, 10%)` |
+| Budgeted GiB / Compile Slot | `5.8 GiB` | `5.0 GiB` | `4.5 GiB` |
+| Live Admission Headroom Floor | `4.2 GiB` | `3.5 GiB` | `2.8 GiB` |
+| Target CPU Fraction | `35%` | `70%` | `100%` |
+| `lean -j` (threads/compile) | `1` | `1` (`<8` CPUs) or `2` (`>=8`) | `1` / `2` / `3` (`>=16` CPUs) |
+| `lean -M` (heap cap / process) | `6144 MiB` | `8192 MiB` | `10240 MiB` |
+| OS Process Priority | `nice +10` / Below Normal | `nice +5` / Below Normal | Normal |
+| Hard Slot Cap | `2` | `6` | `10` |
+| Recommended Solvers (`<= 10` lease cap) | `round(1.5 × slots)` | `round(2.0 × slots)` | `round(2.5 × slots)` |
+
+---
+
+## How the Closed-Loop Gate Works
+
+Whenever `lts-fleet compile`, `lts-fleet stage`, or `lts-fleet submitter` needs to run Lean:
+
+1. **FIFO Ticket:** The caller writes an atomic timestamped ticket in `claims/compile_slots/wait_*.ticket` so no worker starves.
+2. **Dead-Slot Reaping:** Any slot whose owning PID has exited or crashed is automatically reaped via live OS PID verification (`os.kill(pid, 0)` on POSIX, `OpenProcess` + `GetExitCodeProcess` on Windows).
+3. **Real-Time RAM Admission:** Before granting slot `2..K`, `CompileSlotGate` probes live OS available RAM (`/proc/meminfo` + cgroup v2 `memory.max` on Linux, `vm_stat` on macOS, `GlobalMemoryStatusEx` on Windows).
+   - If `avail_ram_gb >= ram_reserve_gb + admit_floor_gb`, the slot is granted immediately.
+   - If a heavy proof has spiked to `9 GiB` RSS and dropped free memory below the floor, queued compiles wait cleanly until RAM frees up — preventing swap thrashing and Linux OOM kills.
+   - **Deadlock-Free Guarantee:** When `active_slots == 0`, slot `1` is *always* admitted regardless of momentary OS cache pressure.
+
+---
+
+## Overriding Defaults
+
+All resource knobs can be overridden explicitly in `fleet.config.json`:
+
+```json
+{
+  "aggressiveness": "balanced",
+  "resources": {
+    "max_concurrent_compiles": "auto",
+    "lean_threads": "auto",
+    "lean_memory_mb": "auto",
+    "ram_reserve_gb": "auto",
+    "compile_timeout_sec": 600
+  }
+}
+```
+
+Replace `"auto"` with an explicit integer/float on any field you want pinned manually, or test profiles live with `lts-fleet resources --compare`.
