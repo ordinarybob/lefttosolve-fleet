@@ -1,0 +1,114 @@
+name: Release Artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and smoke-test all release artifacts without publishing a GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-python-dist:
+    name: Build Wheel & Sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run full offline test suite (-W default)
+        run: python -W default -m unittest discover -s tests -v
+      - name: Build wheel and source distribution
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir release-dist
+      - name: Upload wheel & sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: release-dist/*
+          if-no-files-found: error
+
+  build-portable-bundles:
+    name: Portable Bundle (${{ matrix.target }})
+    needs: build-python-dist
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+          - os: macos-14
+            target: macos-arm64
+          - os: macos-15-intel
+            target: macos-x64
+          - os: ubuntu-latest
+            target: linux-x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: release-dist
+      - name: Build & smoke-test portable bundle (${{ matrix.target }})
+        run: python scripts/build_release_bundle.py --target "${{ matrix.target }}" --use-uv-python --out-dir release-dist --smoke-test
+      - name: Upload portable bundle (${{ matrix.target }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.target }}
+          path: |
+            release-dist/lefttosolve-fleet-*.zip
+            release-dist/lefttosolve-fleet-*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Checksums & GitHub Release
+    needs: [build-python-dist, build-portable-bundles]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download all built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: staging
+          merge-multiple: true
+      - name: Verify expected artifacts & generate SHA256SUMS.txt
+        run: |
+          ls -lh staging/
+          python scripts/build_release_bundle.py --out-dir staging --checksums-only
+          cat staging/SHA256SUMS.txt
+          (cd staging && sha256sum -c SHA256SUMS.txt)
+      - name: Upload combined release bundle + checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-all-artifacts
+          path: staging/*
+      - name: Publish GitHub Release (tag push only)
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" staging/* --clobber
+          else
+            gh release create "$TAG" staging/* \
+              --title "LeftToSolve Fleet $TAG" \
+              --generate-notes
+          fi

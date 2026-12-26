@@ -1,3 +1,3 @@
-"""LeftToSolve Fleet — Single-system multi-agent Lean 4 orchestration toolkit."""
+"""LeftToSolve Fleet — Self-improving, self-tuning Lean 4 solver-fleet orchestration engine."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"

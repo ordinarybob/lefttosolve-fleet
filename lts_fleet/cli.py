@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from . import __version__
@@ -22,6 +23,7 @@ from .config import FleetConfig, atomic_write_text, normalize_worker_id
 from .daemon_ctl import daemon_status, down_fleet, up_fleet
 from .discover import next_targets
 from .events import ack_inbox, post_inbox_message, read_inbox, surface_unread_notices, utc_now_iso
+from .gui_server import run_gui_server
 from .lean_ops import compile_lean_file, stage_target
 from .overseer import (
     pause_fleet,
@@ -493,7 +495,7 @@ def _cmd_down(cfg: FleetConfig, args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="lts-fleet",
-        description="Single-system multi-agent Lean 4 orchestration & oversight toolkit for lefttosolve.com",
+        description="Self-improving, self-tuning Lean 4 solver-fleet orchestration engine for lefttosolve.com",
     )
     p.add_argument("--config", default=None, help="Path to fleet.config.json (auto-discovered by default)")
     p.add_argument("--version", action="version", version=f"lefttosolve-fleet {__version__}")
@@ -643,15 +645,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--window-minutes", type=int, default=20)
     p_stat.add_argument("--json", action="store_true")
 
+    # ui (local web GUI & graphical setup wizard)
+    p_ui = sub.add_parser("ui", help="Launch the local desktop GUI, setup wizard, and fleet monitor (127.0.0.1)")
+    p_ui.add_argument("--workspace", default="", help="Workspace directory containing (or to receive) fleet.config.json")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Loopback host to bind (default: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=0, help="Loopback port (default: 0 = auto-select free port)")
+    p_ui.add_argument("--no-browser", action="store_true", help="Do not auto-open browser/app window")
+    p_ui.add_argument("--browser", action="store_true", help="Open in a normal browser tab instead of app window mode")
+    p_ui.add_argument("--verbose", action="store_true", help="Log HTTP requests to stderr")
+
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    allow_corrupt = args.command in ("init", "doctor")
+    allow_corrupt = args.command in ("init", "doctor", "ui")
+    cfg_arg = args.config
+    if args.command == "ui" and not cfg_arg and getattr(args, "workspace", ""):
+        ws_p = Path(args.workspace).expanduser().resolve()
+        cfg_arg = str(ws_p if ws_p.name == "fleet.config.json" else (ws_p / "fleet.config.json"))
     try:
-        cfg = FleetConfig.load(explicit_path=args.config, allow_corrupt=allow_corrupt)
+        cfg = FleetConfig.load(explicit_path=cfg_arg, allow_corrupt=allow_corrupt)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -737,7 +752,22 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             args.action = "audit"
             return _cmd_overseer(cfg, args)
+        if args.command == "ui":
+            return run_gui_server(
+                config_path=cfg.config_path,
+                host=args.host,
+                port=args.port,
+                open_browser=not args.no_browser,
+                prefer_app_window=not args.browser,
+                verbose=args.verbose,
+            )
         return 2
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+
+
+def gui_main(argv: list[str] | None = None) -> int:
+    """Direct entrypoint for `lts-fleet-gui` console script / desktop app launchers."""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    return main(["ui", *raw])

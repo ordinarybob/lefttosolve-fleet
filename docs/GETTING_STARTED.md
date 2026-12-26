@@ -74,30 +74,38 @@ gh auth login
 
 ---
 
-## 2. Install `lts-fleet` and Run Setup
+## 2. Install `lts-fleet` and Run Setup (GUI Wizard or CLI)
 
-Create a short workspace folder (for example `C:\lefttosolve-fleet` on Windows or `~/lefttosolve-fleet` on macOS/Linux) and install `lts-fleet` from the **`v0.2.1` GitHub Release wheel** (or from a git clone).
+Choose either the **Portable Desktop Bundle** (includes a bundled non-MSIX Python 3.12 runtime — no separate Python install needed!) or the **Python Release Wheel**.
 
-**Option A — Release Wheel (`uv`, `pipx`, or `venv`):**
+**Option A — Portable Desktop Bundle (Recommended):**
 
-Download `lefttosolve_fleet-0.2.1-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
+1. Download the archive for your OS from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (`windows-x64.zip`, `macos-arm64.tar.gz`, `macos-x64.tar.gz`, or `linux-x64.tar.gz`) and extract it.
+2. Launch the graphical **Setup Wizard & Fleet Monitor**:
+   - **Windows:** Double-click `LeftToSolve Fleet.cmd` *(if Windows SmartScreen prompts once for an unsigned open-source download, click **More info -> Run anyway**)*. Add the bundle's `bin\` folder to your User `PATH` so AI agents can call `lts-fleet`.
+   - **macOS:** Open `LeftToSolve Fleet.app` *(or `LeftToSolve Fleet.command`; on first open for an unsigned download, Right-click -> Open or run `xattr -dr com.apple.quarantine .`)*. Add the bundle's `bin/` folder to your `PATH`.
+   - **Linux:** Run `./lefttosolve-fleet-gui` *(optionally run `./install-desktop-entry.sh` to link `~/.local/bin/lts-fleet` and add an application launcher)*.
+
+**Option B — Release Wheel (`uv`, `pipx`, or `venv`):**
+
+Download `lefttosolve_fleet-0.3.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
 
 ```bash
 # Globally with uv (recommended):
-uv tool install lefttosolve_fleet-0.2.1-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.3.0-py3-none-any.whl
 
 # Or globally with pipx:
-pipx install lefttosolve_fleet-0.2.1-py3-none-any.whl
+pipx install lefttosolve_fleet-0.3.0-py3-none-any.whl
 
 # Or inside a workspace virtual environment:
 mkdir -p ~/lefttosolve-fleet && cd ~/lefttosolve-fleet
 python3 -m venv .venv
 # Linux / macOS / WSL2:  source .venv/bin/activate
 # Windows PowerShell:    .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.2.1-py3-none-any.whl
+pip install lefttosolve_fleet-0.3.0-py3-none-any.whl
 ```
 
-**Option B — Editable Install from Git Clone:**
+**Option C — Editable Install from Git Clone:**
 
 ```bash
 git clone https://github.com/ordinarybob/lefttosolve-fleet.git
@@ -108,10 +116,12 @@ python3 -m venv .venv
 pip install -e .
 ```
 
-Now run the guided setup wizard inside your workspace folder:
+Now launch the graphical **Setup Wizard** (or run `lts-fleet init` in the terminal):
 
 ```bash
-lts-fleet init
+lts-fleet ui
+# Or terminal-only setup:
+# lts-fleet init
 ```
 
 ### What `lts-fleet init` Asks You
@@ -169,9 +179,10 @@ Open your AI agent app (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**,
 1. **Solver Sessions (`1–64` agents):** Open **N** chats and paste `prompts/ready/solver-a.md`, `solver-b.md`, ... (one file per session — your worker ID is already filled in).
 2. **Active Overseer Session (Core Pillar):** Open one dedicated chat with `prompts/ready/overseer.md` and run it on a **15–20 minute schedule**. The Overseer runs `lts-fleet overseer audit`, `spot-check`, and `race-check --auto-nudge`, inspecting actual `.lean` files on disk so stuck loops, oversized files, and external PR races get stopped before burning tokens or compute.
 
-### Step 4 — Everyday Control Commands
+### Step 4 — Everyday Control Commands (GUI or CLI)
 
-- **Check live dashboard anytime:** `lts-fleet status`
+- **Open local desktop GUI anytime:** `lts-fleet ui` *(Overview monitor, Setup Wizard, one-click Prompts, and validated `fleet.config.json` Settings)*
+- **Check live dashboard in terminal:** `lts-fleet status`
 - **Start / inspect / stop background daemons:** `lts-fleet up --detach`, `lts-fleet up --status`, `lts-fleet down`
 - **Regenerate ready prompts:** `lts-fleet prompts`
 - **Pause gracefully** (workers finish their current proof and stop claiming new work): `lts-fleet pause` *(or `lts-fleet pause --project` for a project-wide freeze)*

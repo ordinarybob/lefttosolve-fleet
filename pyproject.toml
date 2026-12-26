@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lefttosolve-fleet"
-version = "0.2.1"
+version = "0.3.0"
 description = "Self-improving, self-tuning Lean 4 solver-fleet orchestration engine for lefttosolve.com"
 readme = "README.md"
 license = "MIT"
@@ -14,9 +14,13 @@ dependencies = []
 
 [project.scripts]
 lts-fleet = "lts_fleet.cli:main"
+lts-fleet-gui = "lts_fleet.cli:gui_main"
 
 [tool.setuptools.packages.find]
 include = ["lts_fleet*"]
+
+[tool.setuptools.package-data]
+lts_fleet = ["web/*"]
 
 [tool.setuptools.data-files]
 "share/lefttosolve-fleet" = ["fleet.config.example.json"]

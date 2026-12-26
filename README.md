@@ -86,28 +86,41 @@ Before running `lts-fleet init`, make sure you have these free tools installed:
 
 ## Quick Start
 
-### 1. Install `lts-fleet`
+### 1. Download & Launch (Desktop App + CLI)
 
-**Option A — Install from the `v0.2.1` Release Wheel (Recommended, Zero Dependencies):**
+**Option A — Portable Desktop Bundle (Recommended, Zero Python Install Needed):**
 
-Download `lefttosolve_fleet-0.2.1-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (or install directly from Git), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
+Download the archive for your OS from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (verified against `SHA256SUMS.txt`):
+
+| Platform | Release Artifact | How to Launch GUI | CLI for AI Agents |
+| :--- | :--- | :--- | :--- |
+| **Windows (x64)** | `lefttosolve-fleet-v0.3.0-windows-x64.zip` | Double-click `LeftToSolve Fleet.cmd` | Add `bin\` to User `PATH` (`lts-fleet`) |
+| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.3.0-macos-arm64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
+| **macOS (Intel)** | `lefttosolve-fleet-v0.3.0-macos-x64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
+| **Linux (x64)** | `lefttosolve-fleet-v0.3.0-linux-x64.tar.gz` | Run `./lefttosolve-fleet-gui` *(or `./install-desktop-entry.sh`)* | `bin/lts-fleet` *(or `~/.local/bin/lts-fleet`)* |
+
+Each portable bundle embeds an isolated, non-MSIX CPython 3.12 runtime and launches the **local desktop GUI (`127.0.0.1`)** directly with a guided 5-step **Setup Wizard**, live **Overview** monitor, one-click **Prompts** tab, and validated **`fleet.config.json` Settings** editor. *(Note: unsigned open-source downloads prompt Windows SmartScreen / macOS Gatekeeper once on first open.)*
+
+**Option B — Install from the `v0.3.0` Release Wheel (Zero Dependencies):**
+
+Download `lefttosolve_fleet-0.3.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
 
 ```bash
 # With uv:
-uv tool install lefttosolve_fleet-0.2.1-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.3.0-py3-none-any.whl
 
 # Or with pipx:
-pipx install lefttosolve_fleet-0.2.1-py3-none-any.whl
+pipx install lefttosolve_fleet-0.3.0-py3-none-any.whl
 
 # Or in a standard Python virtual environment:
 python3 -m venv .venv
 # Linux / macOS / WSL2:  source .venv/bin/activate
 # Windows PowerShell:    .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.2.1-py3-none-any.whl
+pip install lefttosolve_fleet-0.3.0-py3-none-any.whl
 ```
 
 <details>
-<summary><b>Option B — Editable Install from a Git Clone (Developers)</b></summary>
+<summary><b>Option C — Editable Install from a Git Clone (Developers)</b></summary>
 
 ```bash
 git clone https://github.com/ordinarybob/lefttosolve-fleet.git
@@ -122,16 +135,24 @@ pip install -e .
 
 </details>
 
-### 2. Guided Setup & Health Check (One Time)
+### 2. Graphical Setup Wizard & Local Fleet GUI (or CLI `init`)
+
+Launch the local desktop GUI (binds strictly to `127.0.0.1` with a per-session token, opens in a chromeless app window or your browser, and works 100% offline):
+
+```bash
+lts-fleet ui               # opens Setup Wizard automatically on a fresh workspace
+```
+
+Or run the equivalent guided CLI setup directly in your terminal:
 
 ```bash
 lts-fleet init
 lts-fleet doctor
 ```
 
-`lts-fleet init` measures your computer's RAM and CPU cores, shows exact `quiet` / `balanced` / `max` compile budgets for your hardware, writes `fleet.config.json`, clones `open-math-agents` (blobless partial clone pointing `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to `data/catalog.json`'s exact `upstreamCommit`, warms the Mathlib `.olean` cache once, creates isolated worker worktrees sharing one `.lake/packages` cache, writes `submit.env`, generates ready-to-paste prompts in `prompts/ready/`, and optionally generates your SSH upload key.
+Both the **Setup Wizard** and `lts-fleet init` verify real host prerequisites (`git`, `gh auth login`, Lean 4 `elan`/`lake`, `bash`, `ssh-keygen`, and macOS `coreutils`), measure your RAM and CPU cores, show calibrated `quiet` / `balanced` / `max` budgets, write `fleet.config.json`, clone `open-math-agents` (pointing `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to `data/catalog.json`'s exact `upstreamCommit`, warm the Mathlib `.olean` cache once, create isolated worker worktrees sharing one `.lake/packages` cache, generate ready-to-paste Solver + **Built-In Active Overseer** prompts in `prompts/ready/`, and generate your SSH Authentication Key for default `site` mode.
 
-Upload your SSH public key at [github.com/settings/ssh/new](https://github.com/settings/ssh/new) as an **Authentication Key**, then confirm `lts-fleet doctor` reports `0 error(s)`.
+Upload your SSH public key at [github.com/settings/ssh/new](https://github.com/settings/ssh/new) as an **Authentication Key**, then confirm `doctor` reports `0 error(s)`.
 
 <details>
 <summary><b>Headless / Automated Setup Flags</b></summary>
@@ -142,9 +163,17 @@ lts-fleet init --non-interactive --handle <YOUR_GITHUB_HANDLE> --aggressiveness 
 
 </details>
 
-### 3. Start the Background Daemons (One Command)
+### 3. Monitor & Control the Fleet (GUI or One-Command CLI)
 
-Start the queue refresher and all configured background submitter daemon(s) in detached mode with a single command:
+From the **Overview** tab in `lts-fleet ui` (or directly via CLI), you have full key-surface observability and control:
+
+- **Daemon & Fleet Lifecycle:** One-click Start/Stop managed background daemons and Pause/Resume fleet draining (closing the GUI window keeps background daemons running).
+- **Self-Tuning Compile-Slot Gate (Pillar #2):** Live host RAM gauge with reserve floor marker, CPU cores/load, active compile slots & FIFO wait queue, and live `quiet` / `balanced` / `max` hot-switching.
+- **Proof Throughput & Submitter Receipts:** Live handoff counts (`done`, `pending`, `verifying`, `raced`, `failed`), site receipts, PRs sent, and per-daemon log tails.
+- **Built-In Active Overseer (Pillar #1 — Required):** Fleet flags, recent Overseer & submitter feed, one-click **Run Spot-Check**, **Run Race-Check**, **Send Nudge**, and copy-ready Overseer + Solver prompts.
+- **Settings (`fleet.config.json`):** Validated editor for speed mode, worker count (`1–64`), submitters (`1–4`), submission mode (`site`/`pr`), resource budgets/timeouts, Overseer thresholds, and tool paths — with atomic `.json.bak` backups and clear live-reload vs. restart/provision prompts.
+
+CLI daemon lifecycle commands remain 100% identical:
 
 ```bash
 lts-fleet up --detach      # starts refresher + configured submitter(s); logs go to logs/daemons/
@@ -187,6 +216,7 @@ Switch profiles dynamically anytime by editing `"aggressiveness"` in `fleet.conf
 
 | Command | What It Does |
 | :--- | :--- |
+| `lts-fleet ui` | Launch the local desktop GUI (`127.0.0.1`): Setup Wizard, Overview monitor, Prompts, and Settings |
 | `lts-fleet init` / `doctor` | Provision workspace, pinned repos, worktrees, ready prompts, and preflight-check host |
 | `lts-fleet up --detach` / `down` | Start or safely stop background refresher & submitter daemon(s) in one command (`up --status` to inspect) |
 | `lts-fleet prompts` | Regenerate ready-to-paste `prompts/ready/solver-<id>.md` and `overseer.md` |
@@ -224,10 +254,11 @@ Read only the layer you need:
 </details>
 
 <details>
-<summary><b>Full CLI Reference (All 19 Subcommands, Including Agent & Daemon Plumbing)</b></summary>
+<summary><b>Full CLI Reference (All 20 Subcommands, Including GUI, Agent & Daemon Plumbing)</b></summary>
 
 | Command | Purpose |
 | :--- | :--- |
+| `lts-fleet ui [--workspace <dir>] [--port 0] [--no-browser] [--browser]` | Launch local `127.0.0.1` desktop GUI, Setup Wizard, Prompts drawer, and `fleet.config.json` Settings editor |
 | `lts-fleet init` | Provision workspace, pinned repos, worktrees, `submit.env`, ready prompts, and optional SSH key |
 | `lts-fleet doctor` | Preflight check for OS, toolchain, `gh` auth, repos, worktrees, backend plugin, and SSH signing |
 | `lts-fleet prompts [--out-dir <dir>]` | Generate ready-to-paste per-worker `solver-<id>.md` files and required `overseer.md` |

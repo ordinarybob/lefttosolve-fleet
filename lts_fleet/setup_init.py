@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .backend import load_backend
 from .config import (
@@ -21,6 +21,7 @@ from .config import (
     is_valid_github_handle,
     worker_dir_name,
 )
+from .events import utc_now_iso
 from .resources import AGGRESSIVENESS_PROFILES, compute_budget, probe_host
 
 OMA_UPSTREAM_URL = "https://github.com/lefttosolve2/open-math-agents.git"
@@ -318,13 +319,59 @@ def generate_ready_prompts(cfg: FleetConfig, *, out_dir: str | Path | None = Non
     }
 
 
-def _sync_fc_to_pinned_commit(git_bin: str, fc_root: Path, want_commit: str) -> bool:
+def _run_maybe_streamed(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+    log_cb: Callable[[str], None] | None = None,
+) -> int:
+    """Run a command, streaming merged stdout/stderr to `log_cb` when provided."""
+    if log_cb is None:
+        res = _run(cmd, cwd=cwd, env=env, check=check, capture=False)
+        return res.returncode
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdout is not None
+    tail: list[str] = []
+    for raw_line in proc.stdout:
+        line = raw_line.rstrip()
+        if line:
+            log_cb(line)
+            tail.append(line)
+            if len(tail) > 20:
+                tail.pop(0)
+    rc = proc.wait()
+    if check and rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd, output="\n".join(tail))
+    return rc
+
+
+def _sync_fc_to_pinned_commit(
+    git_bin: str,
+    fc_root: Path,
+    want_commit: str,
+    *,
+    log_cb: Callable[[str], None] | None = None,
+) -> bool:
+    emit = log_cb or print
     if not want_commit:
         return True
     have = _git_rev_parse(git_bin, fc_root, "HEAD")
     if have == want_commit:
         return True
-    print(f"[pin] Aligning formal-conjectures to catalog upstreamCommit {want_commit[:12]}...")
+    emit(f"[pin] Aligning formal-conjectures to catalog upstreamCommit {want_commit[:12]}...")
     r_fetch = _run(
         [git_bin, *_git_win_flags(), "-C", str(fc_root), "fetch", "--depth", "1", "origin", want_commit],
         check=False,
@@ -336,8 +383,16 @@ def _sync_fc_to_pinned_commit(git_bin: str, fc_root: Path, want_commit: str) -> 
     return r_co.returncode == 0 and _git_rev_parse(git_bin, fc_root, "HEAD") == want_commit
 
 
-def _ensure_oma_remotes_and_upstream(git_bin: str, oma_root: Path, github_handle: str, gh_bin: str | None) -> None:
+def _ensure_oma_remotes_and_upstream(
+    git_bin: str,
+    oma_root: Path,
+    github_handle: str,
+    gh_bin: str | None,
+    *,
+    log_cb: Callable[[str], None] | None = None,
+) -> None:
     """Configure `origin` -> user's writable fork (when handle valid) and `upstream` -> official repo."""
+    emit = log_cb or print
     # Ensure `upstream` points to official repo
     r_up = _run([git_bin, "-C", str(oma_root), "remote", "get-url", "upstream"], check=False, capture=True)
     if r_up.returncode != 0:
@@ -354,7 +409,7 @@ def _ensure_oma_remotes_and_upstream(git_bin: str, oma_root: Path, github_handle
                 # Create fork lazily if it doesn't exist yet
                 chk = _run([gh_bin, "repo", "view", f"{github_handle}/open-math-agents"], check=False, capture=True)
                 if chk.returncode != 0:
-                    print(f"[fork] Creating fork {github_handle}/open-math-agents via gh...")
+                    emit(f"[fork] Creating fork {github_handle}/open-math-agents via gh...")
                     _run(
                         [gh_bin, "repo", "fork", "lefttosolve2/open-math-agents", "--clone=false", "--remote=false"],
                         check=False,
@@ -379,75 +434,82 @@ def _ensure_oma_remotes_and_upstream(git_bin: str, oma_root: Path, github_handle
         capture=True,
     )
     if r_fetch.returncode != 0:
-        print(f"[warn] Could not fetch upstream/main: {(r_fetch.stderr or r_fetch.stdout).strip()[:200]}", file=sys.stderr)
+        warn_msg = f"[warn] Could not fetch upstream/main: {(r_fetch.stderr or r_fetch.stdout).strip()[:200]}"
+        if log_cb is not None:
+            log_cb(warn_msg)
+        else:
+            print(warn_msg, file=sys.stderr)
 
 
-def run_doctor(cfg: FleetConfig) -> int:
-    """Preflight diagnostic verifying OS resources, toolchain, backend plugin, clones, worktrees, and submission config."""
+def collect_doctor_report(cfg: FleetConfig) -> dict[str, Any]:
+    """Run structured preflight diagnostics reused by both `lts-fleet doctor` and the GUI/wizard."""
     snap = probe_host()
     budget = compute_budget(cfg.aggressiveness, host=snap, overrides=cfg.data.get("resources"))
+    checks: list[dict[str, str]] = []
     errors = 0
     warns = 0
 
-    def ok(msg: str) -> None:
-        print(f"  [OK]   {msg}")
-
-    def warn(msg: str) -> None:
-        nonlocal warns
-        warns += 1
-        print(f"  [WARN] {msg}")
-
-    def err(msg: str) -> None:
-        nonlocal errors
-        errors += 1
-        print(f"  [ERR]  {msg}")
-
-    print("=== LeftToSolve Fleet Doctor ===")
-    print(
-        f"Host: {snap.platform} | {snap.logical_cpus} logical CPUs | "
-        f"RAM {snap.avail_ram_gb:.1f} / {snap.total_ram_gb:.1f} GiB free ({snap.ram_used_pct}% used)"
-    )
-    print(
-        f"Aggressiveness: '{budget.aggressiveness}' -> max_concurrent_compiles={budget.max_concurrent_compiles}, "
-        f"lean -j {budget.lean_threads} -M {budget.lean_memory_mb}, ram_reserve={budget.ram_reserve_gb} GiB, "
-        f"recommended_workers={budget.recommended_workers}, submitters={cfg.submitter_count}"
-    )
+    def add(status: str, check_id: str, category: str, msg: str, hint: str = "") -> None:
+        nonlocal errors, warns
+        if status == "err":
+            errors += 1
+        elif status == "warn":
+            warns += 1
+        checks.append(
+            {
+                "id": check_id,
+                "category": category,
+                "status": status,
+                "message": msg,
+                "hint": hint,
+            }
+        )
 
     if cfg.load_error:
-        err(cfg.load_error)
+        add("err", "config_parse", "config", cfg.load_error, "Fix fleet.config.json or run Setup Wizard.")
 
     # 0. Backend plugin validation
     is_local_backend = True
     try:
         be = load_backend(cfg)
         is_local_backend = be.name == "local"
-        ok(f"Compute backend: {be.name}")
+        add("ok", "backend", "backend", f"Compute backend: {be.name}")
     except Exception as exc:
-        err(f"Configured backend.provider failed to load: {exc}")
+        add("err", "backend", "backend", f"Configured backend.provider failed to load: {exc}")
 
     # 1. Python
     if sys.version_info >= (3, 10):
-        ok(f"Python {sys.version.split()[0]} ({sys.executable})")
+        add("ok", "python", "toolchain", f"Python {sys.version.split()[0]} ({sys.executable})")
         if sys.platform == "win32" and "windowsapps" in sys.executable.lower():
-            warn(
+            add(
+                "warn",
+                "python_msix",
+                "toolchain",
                 "Python executable is inside WindowsApps (MSIX alias) — cancelled subprocesses can orphan. "
-                "Prefer a non-MSIX Python (e.g., `uv python install 3.12`) and run `extras/windows/local_orphan_guard.ps1`."
+                "Prefer a non-MSIX Python (e.g., `uv python install 3.12`) and run `extras/windows/local_orphan_guard.ps1`.",
+                "Use the packaged portable bundle or install standard Python 3.12 / uv Python.",
             )
     else:
-        err(f"Python >= 3.10 required (found {sys.version.split()[0]})")
+        add("err", "python", "toolchain", f"Python >= 3.10 required (found {sys.version.split()[0]})")
 
     # 2. Core binaries
     git_bin = cfg.tool_bin("git_bin", ("git",))
     if git_bin:
-        ok(f"git: {git_bin}")
+        add("ok", "git", "toolchain", f"git: {git_bin}")
         u_name = _run([git_bin, "config", "user.name"], check=False, capture=True).stdout.strip()
         u_email = _run([git_bin, "config", "user.email"], check=False, capture=True).stdout.strip()
         if u_name and u_email:
-            ok(f"git identity configured: {u_name} <{u_email}>")
+            add("ok", "git_identity", "toolchain", f"git identity configured: {u_name} <{u_email}>")
         else:
-            warn("git user.name or user.email is unset (needed by upstream oma.sh PR fallback commits)")
+            add(
+                "warn",
+                "git_identity",
+                "toolchain",
+                "git user.name or user.email is unset (needed by upstream oma.sh PR fallback commits)",
+                'Run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`.',
+            )
     else:
-        err("git not found in PATH")
+        add("err", "git", "toolchain", "git not found in PATH", "Install Git (on Windows: Git for Windows).")
 
     gh_bin = cfg.tool_bin("gh_bin", ("gh", "gh.exe"))
     if gh_bin:
@@ -460,21 +522,33 @@ def run_doctor(cfg: FleetConfig) -> int:
             check=False,
         )
         if res.returncode == 0:
-            ok(f"gh authenticated: {gh_bin}")
+            add("ok", "gh", "toolchain", f"gh authenticated: {gh_bin}")
         else:
-            err(f"gh found ({gh_bin}) but not logged in — run `gh auth login` (required by tools/oma.sh in both site and pr modes)")
+            add(
+                "err",
+                "gh",
+                "toolchain",
+                f"gh found ({gh_bin}) but not logged in — run `gh auth login` (required by tools/oma.sh in both site and pr modes)",
+                "Run `gh auth login` in your terminal and refresh.",
+            )
     else:
-        err("gh CLI not found — install GitHub CLI and run `gh auth login` (required by tools/oma.sh in both site and pr modes)")
+        add(
+            "err",
+            "gh",
+            "toolchain",
+            "gh CLI not found — install GitHub CLI and run `gh auth login` (required by tools/oma.sh in both site and pr modes)",
+            "Install GitHub CLI (https://cli.github.com) and run `gh auth login`.",
+        )
 
     curl_bin = cfg.tool_bin("curl_bin", ("curl.exe", "curl"))
     if curl_bin:
-        ok(f"curl: {curl_bin}")
+        add("ok", "curl", "toolchain", f"curl: {curl_bin}")
     else:
-        warn("curl not found; falling back to Python urllib (may hit Cloudflare challenges on lefttosolve.com)")
+        add("warn", "curl", "toolchain", "curl not found; falling back to Python urllib (may hit Cloudflare challenges on lefttosolve.com)")
 
     bash_bin = cfg.resolve_bash()
     if bash_bin:
-        ok(f"bash: {bash_bin}")
+        add("ok", "bash", "toolchain", f"bash: {bash_bin}")
         # Verify python3 >= 3.10 and GNU timeout inside bash using the exact runtime oma.sh env
         oma_env = cfg.resolve_oma_env(cfg.paths.fc_root, bash_bin=bash_bin)
         probe_cmd = "python3 -c 'import sys; assert sys.version_info >= (3, 10)' && command -v timeout >/dev/null"
@@ -489,48 +563,62 @@ def run_doctor(cfg: FleetConfig) -> int:
             check=False,
         )
         if p_res.returncode == 0:
-            ok("bash runtime has python3 >= 3.10 and timeout (required by oma.sh/check.sh)")
+            add("ok", "bash_runtime", "toolchain", "bash runtime has python3 >= 3.10 and timeout (required by oma.sh/check.sh)")
         else:
             hint = (
                 "Install Homebrew coreutils (`brew install coreutils` for gtimeout)"
                 if sys.platform == "darwin"
                 else "Ensure python3 >= 3.10 and GNU timeout are available in bash PATH"
             )
-            err(f"bash runtime missing working python3 >= 3.10 or timeout ({hint})")
+            add("err", "bash_runtime", "toolchain", f"bash runtime missing working python3 >= 3.10 or timeout ({hint})", hint)
     else:
-        err("bash not found (required by upstream tools/oma.sh). On Windows, install Git for Windows.")
+        add(
+            "err",
+            "bash",
+            "toolchain",
+            "bash not found (required by upstream tools/oma.sh). On Windows, install Git for Windows.",
+            "Install Git for Windows or ensure bash is on PATH.",
+        )
 
     env = cfg.resolve_elan_env()
     lake_bin = cfg.resolve_lake(env)
     if lake_bin:
-        ok(f"lake/elan: {lake_bin}")
+        add("ok", "lake", "toolchain", f"lake/elan: {lake_bin}")
     elif is_local_backend:
-        err("lake not found — install Lean 4 via elan (https://elan.lean-lang.org)")
+        add(
+            "err",
+            "lake",
+            "toolchain",
+            "lake not found — install Lean 4 via elan (https://elan.lean-lang.org)",
+            "Install Lean 4 via https://elan.lean-lang.org, restart terminal, and refresh.",
+        )
     else:
-        warn("local lake not found (okay if remote compile backend handles all compilation)")
+        add("warn", "lake", "toolchain", "local lake not found (okay if remote compile backend handles all compilation)")
 
     # 3. Config & workspace
-    if cfg.config_path.is_file():
-        ok(f"Config loaded: {cfg.config_path}")
+    has_config = cfg.config_path.is_file()
+    if has_config:
+        add("ok", "config_file", "config", f"Config loaded: {cfg.config_path}")
     else:
-        warn(f"Config not created yet ({cfg.config_path}) — run `lts-fleet init`")
+        add("warn", "config_file", "config", f"Config not created yet ({cfg.config_path}) — run `lts-fleet init`")
 
     if is_valid_github_handle(cfg.github_handle):
-        ok(f"GitHub handle: @{cfg.github_handle}")
+        add("ok", "github_handle", "config", f"GitHub handle: @{cfg.github_handle}")
     else:
-        warn("github_handle is unset or invalid in fleet.config.json")
+        add("warn", "github_handle", "config", "github_handle is unset or invalid in fleet.config.json")
 
     sub_mode = str(cfg.data.get("submission", {}).get("mode", "site")).strip().lower()
     want_fc = ""
-    if (cfg.paths.oma_root / ".git").exists() and (cfg.paths.oma_root / "tools" / "oma.sh").is_file():
-        ok(f"open-math-agents clone present: {cfg.paths.oma_root}")
+    oma_present = (cfg.paths.oma_root / ".git").exists() and (cfg.paths.oma_root / "tools" / "oma.sh").is_file()
+    if oma_present:
+        add("ok", "oma_repo", "repos", f"open-math-agents clone present: {cfg.paths.oma_root}")
         want_fc = _read_pinned_fc_commit(cfg.paths.oma_root)
         if git_bin:
             up_sha = _git_rev_parse(git_bin, cfg.paths.oma_root, "refs/remotes/upstream/main")
             if up_sha:
-                ok(f"upstream/main ref present ({up_sha[:12]})")
+                add("ok", "oma_upstream", "repos", f"upstream/main ref present ({up_sha[:12]})")
             else:
-                err("open-math-agents missing refs/remotes/upstream/main — re-run `lts-fleet init`")
+                add("err", "oma_upstream", "repos", "open-math-agents missing refs/remotes/upstream/main — re-run `lts-fleet init`")
 
             orig_url = _run([git_bin, "-C", str(cfg.paths.oma_root), "remote", "get-url", "origin"], check=False, capture=True).stdout.strip()
             if "lefttosolve2/open-math-agents" in orig_url.lower():
@@ -539,41 +627,45 @@ def run_doctor(cfg: FleetConfig) -> int:
                     "Point origin to your writable fork https://github.com/<handle>/open-math-agents.git"
                 )
                 if sub_mode == "pr":
-                    err(msg)
+                    add("err", "oma_origin", "repos", msg)
                 else:
-                    warn(msg + " (required for PR fallback and --allow-shorter)")
+                    add("warn", "oma_origin", "repos", msg + " (required for PR fallback and --allow-shorter)")
             elif orig_url:
-                ok(f"open-math-agents origin fork: {orig_url}")
+                add("ok", "oma_origin", "repos", f"open-math-agents origin fork: {orig_url}")
 
             shallow = _run([git_bin, "-C", str(cfg.paths.oma_root), "rev-parse", "--is-shallow-repository"], check=False, capture=True).stdout.strip()
             if shallow == "true":
-                warn("open-math-agents is a shallow clone (`--depth 1`); unshallow with `git fetch --unshallow` for merge-base support")
+                add("warn", "oma_shallow", "repos", "open-math-agents is a shallow clone (`--depth 1`); unshallow with `git fetch --unshallow` for merge-base support")
 
             # Check for stale git ref locks
             git_dir = cfg.paths.oma_root / ".git"
             if git_dir.is_dir():
                 stale_locks = list(git_dir.glob("refs/remotes/upstream/*.lock")) + list(git_dir.glob("refs/oma/**/*.lock"))
                 if stale_locks:
-                    warn(f"Stale git ref lockfile(s) detected: {[p.name for p in stale_locks[:5]]}")
+                    add("warn", "git_ref_locks", "repos", f"Stale git ref lockfile(s) detected: {[p.name for p in stale_locks[:5]]}")
     else:
-        warn(f"open-math-agents not cloned/complete at {cfg.paths.oma_root} (run `lts-fleet init`)")
+        add("warn", "oma_repo", "repos", f"open-math-agents not cloned/complete at {cfg.paths.oma_root} (run `lts-fleet init`)")
 
-    if (cfg.paths.fc_root / ".git").exists():
-        ok(f"formal-conjectures clone present: {cfg.paths.fc_root}")
+    fc_present = (cfg.paths.fc_root / ".git").exists()
+    if fc_present:
+        add("ok", "fc_repo", "repos", f"formal-conjectures clone present: {cfg.paths.fc_root}")
         if git_bin and want_fc:
             have_fc = _git_rev_parse(git_bin, cfg.paths.fc_root, "HEAD")
             if have_fc == want_fc:
-                ok(f"formal-conjectures pinned to catalog upstreamCommit ({want_fc[:12]})")
+                add("ok", "fc_pin", "repos", f"formal-conjectures pinned to catalog upstreamCommit ({want_fc[:12]})")
             else:
-                err(
-                    f"formal-conjectures HEAD is {have_fc[:12] or 'unknown'}, expected catalog upstreamCommit {want_fc[:12]} — re-run `lts-fleet init`"
+                add(
+                    "err",
+                    "fc_pin",
+                    "repos",
+                    f"formal-conjectures HEAD is {have_fc[:12] or 'unknown'}, expected catalog upstreamCommit {want_fc[:12]} — re-run `lts-fleet init`",
                 )
         if (cfg.paths.fc_root / ".lake" / "packages" / "mathlib").is_dir():
-            ok("Shared Mathlib .lake/packages cache present")
+            add("ok", "mathlib_cache", "repos", "Shared Mathlib .lake/packages cache present")
         elif is_local_backend:
-            err("Shared Mathlib cache missing at formal-conjectures/.lake/packages/mathlib — run `lake exe cache get` or `lts-fleet init`")
+            add("err", "mathlib_cache", "repos", "Shared Mathlib cache missing at formal-conjectures/.lake/packages/mathlib — run `lake exe cache get` or `lts-fleet init`")
     else:
-        warn(f"formal-conjectures not cloned yet at {cfg.paths.fc_root} (run `lts-fleet init`)")
+        add("warn", "fc_repo", "repos", f"formal-conjectures not cloned yet at {cfg.paths.fc_root} (run `lts-fleet init`)")
 
     # Worker worktree checks
     good_workers: list[str] = []
@@ -588,62 +680,123 @@ def run_doctor(cfg: FleetConfig) -> int:
             if git_bin and want_fc and (w_fc / ".git").exists():
                 wh = _git_rev_parse(git_bin, w_fc, "HEAD")
                 if wh and wh != want_fc:
-                    err(f"worker-{w} formal-conjectures at {wh[:12]}, expected {want_fc[:12]}")
+                    add("err", f"worker_{w}_fc_pin", "worktrees", f"worker-{w} formal-conjectures at {wh[:12]}, expected {want_fc[:12]}")
         else:
             bad_workers.append(w)
     if good_workers and not bad_workers:
-        ok(f"All {len(good_workers)}/{len(cfg.worker_names)} worker worktrees ready: {', '.join(good_workers)}")
+        add("ok", "workers", "worktrees", f"All {len(good_workers)}/{len(cfg.worker_names)} worker worktrees ready: {', '.join(good_workers)}")
     elif good_workers:
-        warn(f"Partial worker provisioning ({len(good_workers)}/{len(cfg.worker_names)} ready; missing/incomplete: {', '.join(bad_workers)})")
+        add("warn", "workers", "worktrees", f"Partial worker provisioning ({len(good_workers)}/{len(cfg.worker_names)} ready; missing/incomplete: {', '.join(bad_workers)})")
     else:
-        warn("No worker worktrees provisioned yet (run `lts-fleet init`)")
+        add("warn", "workers", "worktrees", "No worker worktrees provisioned yet (run `lts-fleet init`)")
 
     # Submitter checkout checks (all 1..submitter_count)
     bwrap_needed = _needs_self_contained_bwrap_checkout(cfg)
+    good_submitters: list[str] = []
+    missing_submitters: list[str] = []
     for sname in cfg.submitter_names:
         s_oma = cfg.paths.submitter_oma(sname)
         s_fc = cfg.paths.submitter_fc(sname)
         if (s_oma / ".git").exists() and (s_oma / "tools" / "oma.sh").is_file() and (s_fc / ".git").exists():
-            ok(f"Submitter '{sname}' checkout ready: {s_oma}")
+            good_submitters.append(sname)
+            add("ok", f"submitter_{sname}", "worktrees", f"Submitter '{sname}' checkout ready: {s_oma}")
             if git_bin and want_fc:
                 sh = _git_rev_parse(git_bin, s_fc, "HEAD")
                 if sh and sh != want_fc:
-                    err(f"submitter '{sname}' formal-conjectures at {sh[:12]}, expected {want_fc[:12]}")
+                    add("err", f"submitter_{sname}_fc_pin", "worktrees", f"submitter '{sname}' formal-conjectures at {sh[:12]}, expected {want_fc[:12]}")
             if not (s_fc / ".lake" / "packages" / "mathlib").is_dir():
-                err(f"submitter '{sname}' missing .lake/packages/mathlib — re-run `lts-fleet init`")
+                add("err", f"submitter_{sname}_mathlib", "worktrees", f"submitter '{sname}' missing .lake/packages/mathlib — re-run `lts-fleet init`")
             if bwrap_needed:
                 # Verify self-contained layout for bwrap --tmpfs "$HOME"
                 if (s_oma / ".git").is_file() or (s_fc / ".git").is_file() or (s_fc / ".lake" / "packages").is_symlink():
-                    err(
+                    add(
+                        "err",
+                        f"submitter_{sname}_bwrap",
+                        "worktrees",
                         f"Linux bwrap is enabled, but submitter '{sname}' uses worktree/symlink indirection "
-                        "that bwrap --tmpfs $HOME hides. Re-run `lts-fleet init` to convert to a self-contained hardlinked checkout."
+                        "that bwrap --tmpfs $HOME hides. Re-run `lts-fleet init` to convert to a self-contained hardlinked checkout.",
                     )
                 else:
-                    ok(f"Submitter '{sname}' is self-contained for Linux bwrap sandbox")
+                    add("ok", f"submitter_{sname}_bwrap", "worktrees", f"Submitter '{sname}' is self-contained for Linux bwrap sandbox")
         else:
-            warn(f"Submitter '{sname}' checkout not provisioned yet (run `lts-fleet init`)")
+            missing_submitters.append(sname)
+            add("warn", f"submitter_{sname}", "worktrees", f"Submitter '{sname}' checkout not provisioned yet (run `lts-fleet init`)")
 
     if len(cfg.worker_names) > SERVER_LEASE_CAP:
-        ok(
+        add(
+            "ok",
+            "lease_cap_info",
+            "config",
             f"Configured {len(cfg.worker_names)} workers (>{SERVER_LEASE_CAP}): extra workers beyond "
-            f"LeftToSolve's {SERVER_LEASE_CAP}-lease cap operate cleanly lease-free via local claims and live race checks"
+            f"LeftToSolve's {SERVER_LEASE_CAP}-lease cap operate cleanly lease-free via local claims and live race checks",
         )
 
     # SSH key & ssh-keygen checks for site/shadow modes
     if sub_mode in ("site", "shadow"):
         ssh_key = cfg.resolve_ssh_key_path()
         if ssh_key and ssh_key.is_file():
-            ok(f"OMA_SUBMIT={sub_mode} SSH key present: {ssh_key}")
+            add("ok", "ssh_key", "submission", f"OMA_SUBMIT={sub_mode} SSH key present: {ssh_key}")
         else:
-            warn(f"submission.mode='{sub_mode}' enabled, but submission.ssh_key_path is unset or missing")
+            add(
+                "warn",
+                "ssh_key",
+                "submission",
+                f"submission.mode='{sub_mode}' enabled, but submission.ssh_key_path is unset or missing",
+                "Generate an SSH Authentication Key in the Setup Wizard and add it at https://github.com/settings/ssh/new.",
+            )
         skg = cfg.resolve_ssh_keygen()
         if skg:
-            ok(f"ssh-keygen: {skg}")
+            add("ok", "ssh_keygen", "submission", f"ssh-keygen: {skg}")
         else:
-            err(f"ssh-keygen not found (required by oma.sh for OMA_SUBMIT={sub_mode} signing)")
+            add("err", "ssh_keygen", "submission", f"ssh-keygen not found (required by oma.sh for OMA_SUBMIT={sub_mode} signing)")
 
-    print(f"\nDoctor summary: {errors} error(s), {warns} warning(s).")
-    return 1 if errors > 0 else 0
+    toolchain_errors = sum(1 for c in checks if c["category"] == "toolchain" and c["status"] == "err")
+    return {
+        "ts": utc_now_iso(),
+        "host": {
+            "platform": snap.platform,
+            "logical_cpus": snap.logical_cpus,
+            "total_ram_gb": snap.total_ram_gb,
+            "avail_ram_gb": snap.avail_ram_gb,
+            "used_ram_gb": snap.used_ram_gb,
+            "ram_used_pct": snap.ram_used_pct,
+            "load_1m": snap.load_1m,
+        },
+        "budget": budget.to_dict(),
+        "submitter_count": cfg.submitter_count,
+        "has_config": has_config,
+        "initialized": bool(has_config and oma_present and fc_present and good_workers and good_submitters),
+        "prerequisites_ok": toolchain_errors == 0,
+        "missing_workers": bad_workers,
+        "missing_submitters": missing_submitters,
+        "errors": errors,
+        "warnings": warns,
+        "ok": errors == 0,
+        "checks": checks,
+    }
+
+
+def run_doctor(cfg: FleetConfig) -> int:
+    """Preflight diagnostic verifying OS resources, toolchain, backend plugin, clones, worktrees, and submission config."""
+    rep = collect_doctor_report(cfg)
+    h = rep["host"]
+    b = rep["budget"]
+    print("=== LeftToSolve Fleet Doctor ===")
+    print(
+        f"Host: {h['platform']} | {h['logical_cpus']} logical CPUs | "
+        f"RAM {h['avail_ram_gb']:.1f} / {h['total_ram_gb']:.1f} GiB free ({h['ram_used_pct']}% used)"
+    )
+    print(
+        f"Aggressiveness: '{b['aggressiveness']}' -> max_concurrent_compiles={b['max_concurrent_compiles']}, "
+        f"lean -j {b['lean_threads']} -M {b['lean_memory_mb']}, ram_reserve={b['ram_reserve_gb']} GiB, "
+        f"recommended_workers={b['recommended_workers']}, submitters={rep['submitter_count']}"
+    )
+    tag_map = {"ok": "OK", "warn": "WARN", "err": "ERR"}
+    for chk in rep["checks"]:
+        tag = tag_map.get(chk["status"], "INFO")
+        print(f"  [{tag:4s}] {chk['message']}")
+    print(f"\nDoctor summary: {rep['errors']} error(s), {rep['warnings']} warning(s).")
+    return 1 if rep["errors"] > 0 else 0
 
 
 def _configure_sparse_oma(git_bin: str, repo: Path, *, include_content_dirs: bool) -> None:
@@ -661,7 +814,9 @@ def _provision_worktree(
     *,
     is_submitter: bool = False,
     want_fc_commit: str = "",
+    log_cb: Callable[[str], None] | None = None,
 ) -> None:
+    emit = log_cb or print
     base = cfg.paths.workers_dir / name
     w_oma = base / "open-math-agents"
     w_fc = base / "formal-conjectures"
@@ -682,8 +837,8 @@ def _provision_worktree(
             shutil.rmtree(w_oma, ignore_errors=True)
         _run([git_bin, "-C", str(cfg.paths.oma_root), "worktree", "prune"], check=False, capture=True)
         if self_contained:
-            print(f"  [clone-bwrap] Creating self-contained {w_oma}...")
-            _run(
+            emit(f"  [clone-bwrap] Creating self-contained {w_oma}...")
+            _run_maybe_streamed(
                 [
                     git_bin,
                     *_git_win_flags(),
@@ -692,7 +847,8 @@ def _provision_worktree(
                     "--sparse",
                     str(cfg.paths.oma_root),
                     str(w_oma),
-                ]
+                ],
+                log_cb=log_cb,
             )
             # Copy configured origin and upstream URLs from root clone
             orig_u = _run([git_bin, "-C", str(cfg.paths.oma_root), "remote", "get-url", "origin"], check=False, capture=True).stdout.strip()
@@ -702,8 +858,11 @@ def _provision_worktree(
             _run([git_bin, "-C", str(w_oma), "remote", "set-url", "upstream", OMA_UPSTREAM_URL], check=False, capture=True)
             _configure_sparse_oma(git_bin, w_oma, include_content_dirs=False)
         else:
-            print(f"  [worktree] Creating {w_oma}...")
-            _run([git_bin, *_git_win_flags(), "-C", str(cfg.paths.oma_root), "worktree", "add", "--detach", str(w_oma), "HEAD"])
+            emit(f"  [worktree] Creating {w_oma}...")
+            _run_maybe_streamed(
+                [git_bin, *_git_win_flags(), "-C", str(cfg.paths.oma_root), "worktree", "add", "--detach", str(w_oma), "HEAD"],
+                log_cb=log_cb,
+            )
             _configure_sparse_oma(git_bin, w_oma, include_content_dirs=False)
         _configure_git_repo_win(git_bin, w_oma)
 
@@ -719,13 +878,19 @@ def _provision_worktree(
             _run([git_bin, "-C", str(cfg.paths.fc_root), "worktree", "prune"], check=False, capture=True)
             target_ref = want_fc_commit or "HEAD"
             if self_contained:
-                print(f"  [clone-bwrap] Creating self-contained {w_fc}...")
-                _run([git_bin, *_git_win_flags(), "clone", "--local", str(cfg.paths.fc_root), str(w_fc)])
+                emit(f"  [clone-bwrap] Creating self-contained {w_fc}...")
+                _run_maybe_streamed(
+                    [git_bin, *_git_win_flags(), "clone", "--local", str(cfg.paths.fc_root), str(w_fc)],
+                    log_cb=log_cb,
+                )
                 if want_fc_commit:
                     _run([git_bin, *_git_win_flags(), "-C", str(w_fc), "checkout", "--detach", want_fc_commit], check=False, capture=True)
             else:
-                print(f"  [worktree] Creating {w_fc}...")
-                _run([git_bin, *_git_win_flags(), "-C", str(cfg.paths.fc_root), "worktree", "add", "--detach", str(w_fc), target_ref])
+                emit(f"  [worktree] Creating {w_fc}...")
+                _run_maybe_streamed(
+                    [git_bin, *_git_win_flags(), "-C", str(cfg.paths.fc_root), "worktree", "add", "--detach", str(w_fc), target_ref],
+                    log_cb=log_cb,
+                )
             _configure_git_repo_win(git_bin, w_fc)
         elif want_fc_commit:
             cur_h = _git_rev_parse(git_bin, w_fc, "HEAD")
@@ -759,12 +924,18 @@ def _write_submit_env(cfg: FleetConfig) -> None:
     atomic_write_text(cfg.paths.submit_env, "\n".join(lines) + "\n")
 
 
-def _atomic_clone(git_bin: str, args: list[str], dst: Path) -> None:
+def _atomic_clone(
+    git_bin: str,
+    args: list[str],
+    dst: Path,
+    *,
+    log_cb: Callable[[str], None] | None = None,
+) -> None:
     """Clone into a sibling .tmp directory and atomically move into place so interrupted clones never poison init."""
     tmp = dst.parent / f".{dst.name}.clone.{os.getpid()}.tmp"
     shutil.rmtree(tmp, ignore_errors=True)
     try:
-        _run([git_bin, *_git_win_flags(), "clone", *args, str(tmp)])
+        _run_maybe_streamed([git_bin, *_git_win_flags(), "clone", *args, str(tmp)], log_cb=log_cb)
         _configure_git_repo_win(git_bin, tmp)
         if dst.exists():
             shutil.rmtree(dst, ignore_errors=True)
@@ -772,6 +943,246 @@ def _atomic_clone(git_bin: str, args: list[str], dst: Path) -> None:
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+
+
+def detect_gh_handle(cfg: FleetConfig) -> str:
+    """Detect the authenticated GitHub login via `gh api user -q .login` if available."""
+    gh_bin = cfg.tool_bin("gh_bin", ("gh", "gh.exe"))
+    if not gh_bin:
+        return ""
+    try:
+        out = subprocess.check_output(
+            [gh_bin, "api", "user", "-q", ".login"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        ).strip()
+        if is_valid_github_handle(out):
+            return out
+    except Exception:
+        pass
+    return ""
+
+
+def ensure_ssh_key(
+    cfg: FleetConfig,
+    gh_handle: str,
+    key_path: str | Path | None = None,
+    *,
+    create: bool = True,
+) -> dict[str, Any]:
+    """Inspect or create the Ed25519 SSH Authentication Key used by `OMA_SUBMIT=site`."""
+    if key_path:
+        target = Path(key_path).expanduser()
+        if not target.is_absolute():
+            target = (cfg.paths.root / target).resolve()
+        else:
+            target = target.resolve()
+    else:
+        existing_cfg = cfg.resolve_ssh_key_path()
+        target = existing_cfg if existing_cfg is not None else (Path.home() / ".ssh" / "oma_lefttosolve_ed25519")
+
+    pub = target.with_suffix(target.suffix + ".pub") if target.suffix else Path(str(target) + ".pub")
+
+    if target.is_file():
+        pub_txt = pub.read_text(encoding="utf-8", errors="replace").strip() if pub.is_file() else ""
+        return {
+            "ok": True,
+            "created": False,
+            "path": str(target),
+            "pub_path": str(pub),
+            "public_key": pub_txt,
+            "error": "",
+        }
+
+    if not create:
+        return {
+            "ok": False,
+            "created": False,
+            "path": str(target),
+            "pub_path": str(pub),
+            "public_key": "",
+            "error": f"SSH key not found at {target}",
+        }
+
+    skg = cfg.resolve_ssh_keygen()
+    if not skg:
+        return {
+            "ok": False,
+            "created": False,
+            "path": str(target),
+            "pub_path": str(pub),
+            "public_key": "",
+            "error": "ssh-keygen not found. Install OpenSSH or Git for Windows first.",
+        }
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    comment = f"{gh_handle or 'fleet'}-lefttosolve-submit"
+    kres = _run(
+        [skg, "-t", "ed25519", "-N", "", "-C", comment, "-f", str(target)],
+        check=False,
+        capture=True,
+    )
+    if kres.returncode == 0 and target.is_file():
+        pub_txt = pub.read_text(encoding="utf-8", errors="replace").strip() if pub.is_file() else ""
+        return {
+            "ok": True,
+            "created": True,
+            "path": str(target),
+            "pub_path": str(pub),
+            "public_key": pub_txt,
+            "error": "",
+        }
+    return {
+        "ok": False,
+        "created": False,
+        "path": str(target),
+        "pub_path": str(pub),
+        "public_key": "",
+        "error": f"ssh-keygen failed (rc={kres.returncode}): {(kres.stderr or kres.stdout).strip()[:200]}",
+    }
+
+
+def provision_workspace(
+    cfg: FleetConfig,
+    *,
+    skip_clone: bool = False,
+    skip_cache: bool = False,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Save config, materialize assets & prompts, clone/pin repos, warm cache, and provision worktrees."""
+    emit = log_cb or print
+
+    def emit_err(msg: str) -> None:
+        if log_cb is not None:
+            log_cb(msg)
+        else:
+            print(msg, file=sys.stderr)
+
+    cfg.save()
+    cfg.paths.ensure_runtime_dirs()
+    _write_submit_env(cfg)
+    _materialize_workspace_assets(cfg)
+
+    prompts_res: dict[str, Any] | None = None
+    try:
+        prompts_res = generate_ready_prompts(cfg)
+        emit(
+            f"[ok] Generated {len(prompts_res['solver_files'])} solver prompt(s) + overseer.md in {prompts_res['out_dir']}"
+        )
+    except FileNotFoundError as exc:
+        emit_err(f"[warn] Could not generate ready prompts: {exc}")
+
+    if not cfg.paths.skip_file.exists():
+        atomic_write_text(cfg.paths.skip_file, "")
+
+    emit(f"[ok] Saved configuration to {cfg.config_path}")
+
+    if skip_clone:
+        emit("[skip] Skipped cloning repositories (--skip-clone).")
+        return {
+            "ok": True,
+            "returncode": 0,
+            "error": "",
+            "config_path": str(cfg.config_path),
+            "prompts": prompts_res,
+        }
+
+    git_bin = cfg.tool_bin("git_bin", ("git",))
+    if not git_bin:
+        err = "ERROR: git is required to clone repositories."
+        emit_err(err)
+        return {
+            "ok": False,
+            "returncode": 1,
+            "error": err,
+            "config_path": str(cfg.config_path),
+            "prompts": prompts_res,
+        }
+
+    gh_bin = cfg.tool_bin("gh_bin", ("gh", "gh.exe"))
+    gh_handle = cfg.github_handle
+
+    # 3. Clone open-math-agents (non-shallow blobless sparse clone — preserves full history for merge-base!)
+    if not ((cfg.paths.oma_root / ".git").exists() and (cfg.paths.oma_root / "tools" / "oma.sh").is_file()):
+        emit(f"[clone] Cloning {OMA_UPSTREAM_URL} (blobless sparse clone)...")
+        _atomic_clone(git_bin, ["--filter=blob:none", "--sparse", OMA_UPSTREAM_URL], cfg.paths.oma_root, log_cb=log_cb)
+    _configure_sparse_oma(git_bin, cfg.paths.oma_root, include_content_dirs=True)
+    _ensure_oma_remotes_and_upstream(git_bin, cfg.paths.oma_root, gh_handle, gh_bin, log_cb=log_cb)
+
+    # 4. Clone formal-conjectures once, pin strictly to catalog.json["meta"]["upstreamCommit"], & warm Mathlib cache
+    want_fc = _read_pinned_fc_commit(cfg.paths.oma_root)
+    if not (cfg.paths.fc_root / ".git").exists():
+        emit(f"[clone] Cloning {FC_UPSTREAM_URL} (blobless)...")
+        _atomic_clone(git_bin, ["--filter=blob:none", FC_UPSTREAM_URL], cfg.paths.fc_root, log_cb=log_cb)
+    if want_fc:
+        if not _sync_fc_to_pinned_commit(git_bin, cfg.paths.fc_root, want_fc, log_cb=log_cb):
+            err = f"ERROR: Failed to align formal-conjectures to pinned upstreamCommit {want_fc}."
+            emit_err(err)
+            return {
+                "ok": False,
+                "returncode": 1,
+                "error": err,
+                "config_path": str(cfg.config_path),
+                "prompts": prompts_res,
+            }
+
+    env = cfg.resolve_elan_env()
+    lake_bin = cfg.resolve_lake(env)
+    if not skip_cache:
+        if lake_bin:
+            emit("[cache] Warming shared Mathlib olean cache via `lake exe cache get` (one-time)...")
+            rc_cache = _run_maybe_streamed(
+                [lake_bin, "exe", "cache", "get"],
+                cwd=cfg.paths.fc_root,
+                env=env,
+                check=False,
+                log_cb=log_cb,
+            )
+            if rc_cache != 0:
+                emit_err(
+                    f"[warn] `lake exe cache get` exited {rc_cache}. "
+                    "Verify elan/Lean setup and re-run `lts-fleet init` before starting workers."
+                )
+        else:
+            emit_err(
+                "[warn] `lake` not found — Mathlib cache was not warmed yet. "
+                "Install Lean 4 via elan and re-run `lts-fleet init`."
+            )
+
+    # 5. Provision isolated worker & submitter checkouts
+    fc_pkgs = cfg.paths.fc_root / ".lake" / "packages"
+    fc_pkgs_arg = fc_pkgs if fc_pkgs.is_dir() else None
+    for w in cfg.worker_names:
+        _provision_worktree(
+            cfg,
+            worker_dir_name(w),
+            git_bin,
+            fc_pkgs_arg,
+            is_submitter=False,
+            want_fc_commit=want_fc,
+            log_cb=log_cb,
+        )
+    for sub_name in cfg.submitter_names:
+        _provision_worktree(
+            cfg,
+            sub_name,
+            git_bin,
+            fc_pkgs_arg,
+            is_submitter=True,
+            want_fc_commit=want_fc,
+            log_cb=log_cb,
+        )
+
+    emit("[ok] Workspace provisioning complete.")
+    return {
+        "ok": True,
+        "returncode": 0,
+        "error": "",
+        "config_path": str(cfg.config_path),
+        "prompts": prompts_res,
+    }
 
 
 def run_init(
@@ -813,19 +1224,10 @@ def run_init(
 
     # 1. Gather choices
     gh_default = handle.strip() if is_valid_github_handle(handle) else cfg.github_handle
-    if not is_valid_github_handle(gh_default) and gh_bin:
-        try:
-            out = subprocess.check_output(
-                [gh_bin, "api", "user", "-q", ".login"],
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-            ).strip()
-            if is_valid_github_handle(out):
-                gh_default = out
-        except Exception:
-            pass
+    if not is_valid_github_handle(gh_default):
+        detected = detect_gh_handle(cfg)
+        if detected:
+            gh_default = detected
 
     if non_interactive and not is_valid_github_handle(gh_default):
         print(
@@ -886,110 +1288,26 @@ def run_init(
             and ask(f"Generate/use SSH key for fast OMA_SUBMIT=site at {default_key}? (y/n)", "y").lower().startswith("y")
         )
         if want_key:
-            if default_key.is_file():
-                ssh_key_path = str(default_key)
-                pub = default_key.with_suffix(".pub")
-                if pub.is_file():
-                    pub_key_reminder = pub.read_text(encoding="utf-8", errors="replace").strip()
+            key_res = ensure_ssh_key(cfg, gh_handle, default_key, create=True)
+            if key_res["ok"]:
+                ssh_key_path = key_res["path"]
+                pub_key_reminder = key_res["public_key"]
             else:
-                skg = cfg.resolve_ssh_keygen()
-                if not skg:
-                    print(
-                        "[warn] ssh-keygen not found — skipping SSH key generation. "
-                        "Install OpenSSH or Git for Windows and re-run `lts-fleet init --generate-ssh-key`.",
-                        file=sys.stderr,
-                    )
-                else:
-                    default_key.parent.mkdir(parents=True, exist_ok=True)
-                    kres = _run(
-                        [skg, "-t", "ed25519", "-N", "", "-C", f"{gh_handle}-lefttosolve-submit", "-f", str(default_key)],
-                        check=False,
-                        capture=True,
-                    )
-                    if kres.returncode == 0 and default_key.is_file():
-                        ssh_key_path = str(default_key)
-                        pub = default_key.with_suffix(".pub")
-                        if pub.is_file():
-                            pub_key_reminder = pub.read_text(encoding="utf-8", errors="replace").strip()
-                    else:
-                        print(f"[warn] ssh-keygen failed (rc={kres.returncode}): {(kres.stderr or kres.stdout).strip()[:200]}", file=sys.stderr)
+                print(f"[warn] {key_res['error']}", file=sys.stderr)
 
-    # 2. Save fleet.config.json & create runtime directories
+    # 2. Save fleet.config.json, materialize assets & prompts, clone/pin repos, warm cache, provision worktrees
     cfg.data["github_handle"] = gh_handle
     cfg.data["aggressiveness"] = agg
     cfg.data["worker_count"] = w_count
     cfg.data["worker_names"] = default_worker_names(w_count)
     cfg.data["submitter_count"] = s_count
     cfg.data["submission"]["ssh_key_path"] = ssh_key_path
-    cfg.save()
-    cfg.paths.ensure_runtime_dirs()
-    _write_submit_env(cfg)
-    _materialize_workspace_assets(cfg)
-    try:
-        pr = generate_ready_prompts(cfg)
-        print(
-            f"[ok] Generated {len(pr['solver_files'])} solver prompt(s) + overseer.md in {pr['out_dir']}"
-        )
-    except FileNotFoundError as exc:
-        print(f"[warn] Could not generate ready prompts: {exc}", file=sys.stderr)
 
-    if not cfg.paths.skip_file.exists():
-        atomic_write_text(cfg.paths.skip_file, "")
-
-    print(f"[ok] Saved configuration to {cfg.config_path}")
-
+    prov = provision_workspace(cfg, skip_clone=skip_clone, skip_cache=skip_cache)
+    if not prov["ok"]:
+        return int(prov["returncode"] or 1)
     if skip_clone:
-        print("[skip] Skipped cloning repositories (--skip-clone).")
         return 0
-
-    git_bin = cfg.tool_bin("git_bin", ("git",))
-    if not git_bin:
-        print("ERROR: git is required to clone repositories.", file=sys.stderr)
-        return 1
-
-    # 3. Clone open-math-agents (non-shallow blobless sparse clone — preserves full history for merge-base!)
-    if not ((cfg.paths.oma_root / ".git").exists() and (cfg.paths.oma_root / "tools" / "oma.sh").is_file()):
-        print(f"[clone] Cloning {OMA_UPSTREAM_URL} (blobless sparse clone)...")
-        _atomic_clone(git_bin, ["--filter=blob:none", "--sparse", OMA_UPSTREAM_URL], cfg.paths.oma_root)
-    _configure_sparse_oma(git_bin, cfg.paths.oma_root, include_content_dirs=True)
-    _ensure_oma_remotes_and_upstream(git_bin, cfg.paths.oma_root, gh_handle, gh_bin)
-
-    # 4. Clone formal-conjectures once, pin strictly to catalog.json["meta"]["upstreamCommit"], & warm Mathlib cache
-    want_fc = _read_pinned_fc_commit(cfg.paths.oma_root)
-    if not (cfg.paths.fc_root / ".git").exists():
-        print(f"[clone] Cloning {FC_UPSTREAM_URL} (blobless)...")
-        _atomic_clone(git_bin, ["--filter=blob:none", FC_UPSTREAM_URL], cfg.paths.fc_root)
-    if want_fc:
-        if not _sync_fc_to_pinned_commit(git_bin, cfg.paths.fc_root, want_fc):
-            print(f"ERROR: Failed to align formal-conjectures to pinned upstreamCommit {want_fc}.", file=sys.stderr)
-            return 1
-
-    env = cfg.resolve_elan_env()
-    lake_bin = cfg.resolve_lake(env)
-    if not skip_cache:
-        if lake_bin:
-            print("[cache] Warming shared Mathlib olean cache via `lake exe cache get` (one-time)...")
-            cres = _run([lake_bin, "exe", "cache", "get"], cwd=cfg.paths.fc_root, env=env, check=False)
-            if cres.returncode != 0:
-                print(
-                    f"[warn] `lake exe cache get` exited {cres.returncode}. "
-                    "Verify elan/Lean setup and re-run `lts-fleet init` before starting workers.",
-                    file=sys.stderr,
-                )
-        else:
-            print(
-                "[warn] `lake` not found — Mathlib cache was not warmed yet. "
-                "Install Lean 4 via elan and re-run `lts-fleet init`.",
-                file=sys.stderr,
-            )
-
-    # 5. Provision isolated worker & submitter checkouts
-    fc_pkgs = cfg.paths.fc_root / ".lake" / "packages"
-    fc_pkgs_arg = fc_pkgs if fc_pkgs.is_dir() else None
-    for w in cfg.worker_names:
-        _provision_worktree(cfg, worker_dir_name(w), git_bin, fc_pkgs_arg, is_submitter=False, want_fc_commit=want_fc)
-    for sub_name in cfg.submitter_names:
-        _provision_worktree(cfg, sub_name, git_bin, fc_pkgs_arg, is_submitter=True, want_fc_commit=want_fc)
 
     print("\n=== Initialization Complete ===")
     if pub_key_reminder:
