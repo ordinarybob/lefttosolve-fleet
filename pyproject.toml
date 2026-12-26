@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lefttosolve-fleet"
-version = "0.2.0"
-description = "Single-system multi-agent orchestration, resource control, and active oversight toolkit for lefttosolve.com (Lean 4)"
+version = "0.2.1"
+description = "Self-improving, self-tuning Lean 4 solver-fleet orchestration engine for lefttosolve.com"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

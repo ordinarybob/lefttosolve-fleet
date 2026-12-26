@@ -88,22 +88,22 @@ Before running `lts-fleet init`, make sure you have these free tools installed:
 
 ### 1. Install `lts-fleet`
 
-**Option A — Install from the `v0.2.0` Release Wheel (Recommended, Zero Dependencies):**
+**Option A — Install from the `v0.2.1` Release Wheel (Recommended, Zero Dependencies):**
 
-Download `lefttosolve_fleet-0.2.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (or install directly from Git), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
+Download `lefttosolve_fleet-0.2.1-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (or install directly from Git), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
 
 ```bash
 # With uv:
-uv tool install lefttosolve_fleet-0.2.0-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.2.1-py3-none-any.whl
 
 # Or with pipx:
-pipx install lefttosolve_fleet-0.2.0-py3-none-any.whl
+pipx install lefttosolve_fleet-0.2.1-py3-none-any.whl
 
 # Or in a standard Python virtual environment:
 python3 -m venv .venv
 # Linux / macOS / WSL2:  source .venv/bin/activate
 # Windows PowerShell:    .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.2.0-py3-none-any.whl
+pip install lefttosolve_fleet-0.2.1-py3-none-any.whl
 ```
 
 <details>

@@ -76,25 +76,25 @@ gh auth login
 
 ## 2. Install `lts-fleet` and Run Setup
 
-Create a short workspace folder (for example `C:\lefttosolve-fleet` on Windows or `~/lefttosolve-fleet` on macOS/Linux) and install `lts-fleet` from the **`v0.2.0` GitHub Release wheel** (or from a git clone).
+Create a short workspace folder (for example `C:\lefttosolve-fleet` on Windows or `~/lefttosolve-fleet` on macOS/Linux) and install `lts-fleet` from the **`v0.2.1` GitHub Release wheel** (or from a git clone).
 
 **Option A — Release Wheel (`uv`, `pipx`, or `venv`):**
 
-Download `lefttosolve_fleet-0.2.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
+Download `lefttosolve_fleet-0.2.1-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
 
 ```bash
 # Globally with uv (recommended):
-uv tool install lefttosolve_fleet-0.2.0-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.2.1-py3-none-any.whl
 
 # Or globally with pipx:
-pipx install lefttosolve_fleet-0.2.0-py3-none-any.whl
+pipx install lefttosolve_fleet-0.2.1-py3-none-any.whl
 
 # Or inside a workspace virtual environment:
 mkdir -p ~/lefttosolve-fleet && cd ~/lefttosolve-fleet
 python3 -m venv .venv
 # Linux / macOS / WSL2:  source .venv/bin/activate
 # Windows PowerShell:    .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.2.0-py3-none-any.whl
+pip install lefttosolve_fleet-0.2.1-py3-none-any.whl
 ```
 
 **Option B — Editable Install from Git Clone:**
