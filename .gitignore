@@ -23,8 +23,14 @@ open-math-agents/
 formal-conjectures/
 workers/
 claims/
+claims/daemons/
 logs/
 scratch/
+prompts/ready/
+
+# Local quickstart wrappers
+lts-fleet
+lts-fleet.cmd
 
 # Local harness instruction drop-ins
 CLAUDE.md

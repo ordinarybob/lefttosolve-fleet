@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lefttosolve-fleet"
-version = "0.1.0"
-description = "Single-system multi-agent orchestration, resource control, and active oversight toolkit for lefttosolve.com (Lean 4)"
+version = "0.2.0"
+description = "Run a coordinated team of AI coding agents on one computer to solve Lean 4 math problems on lefttosolve.com"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -26,6 +26,7 @@ include = ["lts_fleet*"]
   "prompts/AGENT_INSTRUCTIONS.md",
 ]
 "share/lefttosolve-fleet/docs" = [
+  "docs/GETTING_STARTED.md",
   "docs/FLEET_SOP.md",
   "docs/LEAN4_PATTERNS.md",
   "docs/RESOURCE_TUNING.md",

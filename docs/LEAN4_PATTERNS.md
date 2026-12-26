@@ -1,5 +1,7 @@
 # Lean 4 Kernel Speedup & Certificate Patterns
 
+> **Who this guide is for:** You do **not** need to read this to run a fleet! This is a technical recipe book that your AI solver agents (and advanced Lean 4 proof authors) consult when a proof is mathematically right but runs too slowly or hits memory/heartbeat limits inside Lean 4's strict kernel checker.
+
 A collection of **14 battle-tested Lean 4 proof engineering patterns** proven live on `lefttosolve.com` under strict kernel verification (**zero `native_decide`, zero custom axioms, `<= 512 KiB` file cap**).
 
 ---

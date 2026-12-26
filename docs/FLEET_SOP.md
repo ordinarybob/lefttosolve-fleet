@@ -1,6 +1,8 @@
 # LeftToSolve Fleet — Standard Operating Process (`FLEET_SOP`)
 
-> Unified single-system operating process for parallel Lean 4 solver agents. Designed to maximize **realized points per hour** (closed trees and direct roots) while preventing partial-clone Git hangs, duplicate work, held-point traps, and host OOM thrashing.
+> **In plain English:** This is the rulebook that keeps your AI solver agents fast, polite to your computer, and focused on problems that actually pay off. The big ideas are simple: **(1)** work on standalone problems or small problem trees you can finish completely so points unlock right away, **(2)** claim a problem before starting so teammates don't duplicate work, **(3)** cut losses after 20 minutes on stuck problems instead of spinning, and **(4)** drop finished proofs into the background uploader and move straight to the next one.
+>
+> *Audience: AI solver agents read this directly before starting, and operators can skim it to understand how agents make decisions.*
 
 ---
 

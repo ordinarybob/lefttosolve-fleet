@@ -1,5 +1,7 @@
 # Compute Backend Plugin Seam (v1 Compile-Offload Contract)
 
+> **Who this guide is for:** Almost everyone can skip this file — by default, `lefttosolve-fleet` runs everything locally on one computer (`"provider": "local"`) with zero extra setup. This page is an extension contract for advanced developers who want to offload heavy Lean 4 compilation to a separate Linux build server while keeping credentials and submissions safely on their own machine.
+
 `lefttosolve-fleet` v1 ships with a purely local single-system backend (`LocalBackend`) while cleanly isolating **Lean 4 compilation** (both `lts-fleet compile` and prerequisite `.olean` builds from `lts-fleet stage`) behind a `ComputeBackend` protocol in [`lts_fleet/backend.py`](../lts_fleet/backend.py).
 
 ## v1 Ownership Boundary (Important)
