@@ -74,25 +74,25 @@ gh auth login
 
 ## 2. Install `lts-fleet` and Run Setup
 
-Create a short workspace folder (for example `C:\lefttosolve-fleet` on Windows or `~/lefttosolve-fleet` on macOS/Linux) and install `lts-fleet` from the **`v0.1.0` GitHub Release wheel** (or from a git clone).
+Create a short workspace folder (for example `C:\lefttosolve-fleet` on Windows or `~/lefttosolve-fleet` on macOS/Linux) and install `lts-fleet` from the **`v0.2.0` GitHub Release wheel** (or from a git clone).
 
 **Option A — Release Wheel (`uv`, `pipx`, or `venv`):**
 
-Download `lefttosolve_fleet-0.1.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
+Download `lefttosolve_fleet-0.2.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
 
 ```bash
 # Globally with uv (recommended):
-uv tool install lefttosolve_fleet-0.1.0-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.2.0-py3-none-any.whl
 
 # Or globally with pipx:
-pipx install lefttosolve_fleet-0.1.0-py3-none-any.whl
+pipx install lefttosolve_fleet-0.2.0-py3-none-any.whl
 
 # Or inside a workspace virtual environment:
 mkdir -p ~/lefttosolve-fleet && cd ~/lefttosolve-fleet
 python3 -m venv .venv
 # Linux / macOS / WSL2:  source .venv/bin/activate
 # Windows PowerShell:    .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.1.0-py3-none-any.whl
+pip install lefttosolve_fleet-0.2.0-py3-none-any.whl
 ```
 
 **Option B — Editable Install from Git Clone:**
@@ -121,10 +121,10 @@ The wizard probes your RAM and CPU cores, shows recommended budgets for your har
    - Pick **`quiet`** if this is your daily computer and you want minimal impact.
    - Pick **`balanced`** for a fast everyday default.
    - Pick **`max`** for a dedicated machine or overnight runs.
-3. **Number of solver workspaces (1–10) & background submitters (1–2):** Press Enter to accept the recommendation for your RAM (`2` submitters is recommended on 32–64 GB hosts).
+3. **Number of solver workspaces (`1–64`) & background submitters (`1–4`):** Press Enter to accept the recommendation for your RAM (`2` submitters is recommended on 32–64 GB hosts; on large workstations `>10` workers work cleanly lease-free beyond LeftToSolve's 10-lease server cap).
 4. **Generate an SSH key for `OMA_SUBMIT=site`? (`y/n`):** Choose **`y`** (required for the default `site` upload mode).
 
-The wizard downloads `open-math-agents` (connecting `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to the exact commit in `data/catalog.json`, warms the pre-compiled Mathlib cache once (takes a few minutes the first time; proofs compile in seconds afterward), and creates isolated per-worker worktrees sharing one Mathlib cache.
+The wizard downloads `open-math-agents` (connecting `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to the exact commit in `data/catalog.json`, warms the pre-compiled Mathlib cache once (takes a few minutes the first time; proofs compile in seconds afterward), creates isolated per-worker worktrees sharing one Mathlib cache, and generates ready-to-paste agent prompts under `prompts/ready/`.
 
 ---
 
@@ -150,34 +150,28 @@ lts-fleet doctor
 
 Confirm the summary reads `0 error(s)`. If anything reports `[ERR]`, follow the exact fix printed next to it.
 
-### Step 2 — Start the Background Daemons
+### Step 2 — Start the Background Daemons (One Command)
 
-Open two lightweight terminals (or `tmux` / `screen` panes) in your workspace folder:
-
-```bash
-# Terminal 1 — verifies and uploads proofs handed off by your solvers:
-lts-fleet submitter
-
-# Terminal 2 — keeps the problem queues synced with upstream every 8 minutes:
-lts-fleet refresher
-```
-
-If you configured `submitter_count: 2` in `fleet.config.json`, open a third terminal for the second submitter:
+Run one command inside your workspace folder to launch the queue refresher and all configured background submitter(s) cleanly in detached mode:
 
 ```bash
-lts-fleet submitter --name submitter-2
+lts-fleet up --detach
 ```
+
+Check their live status anytime with `lts-fleet up --status` (logs are written under `logs/daemons/`), and stop all managed daemons safely anytime with `lts-fleet down`. *(You can still run `lts-fleet submitter` and `lts-fleet refresher` in separate foreground terminals if you prefer.)*
 
 ### Step 3 — Launch Your Solver Chats & Active Overseer
 
-Open your coding agent app (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, etc.) pointed at your workspace folder:
+Open your coding agent app (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, etc.) pointed at your workspace folder. `lts-fleet init` already generated ready-to-paste prompts in `prompts/ready/` (run `lts-fleet prompts` anytime if you later edit `worker_names` in `fleet.config.json`):
 
-1. **Solver Sessions (`1–10` agents):** Open **N** chats (for example 4 chats for workers `a`, `b`, `c`, `d`). Give each chat [`prompts/SOLVER_PROMPT.md`](../prompts/SOLVER_PROMPT.md), replacing `<WORKER_ID>` with that session's assigned letter (`a`, `b`, `c`, ...).
-2. **Active Overseer Session (Core Pillar):** Open one dedicated chat with [`prompts/OVERSEER_PROMPT.md`](../prompts/OVERSEER_PROMPT.md) and run it on a **15–20 minute schedule**. The Overseer runs `lts-fleet overseer audit`, `spot-check`, and `race-check --auto-nudge`, inspecting actual `.lean` files on disk so stuck loops, oversized files, and external PR races get stopped before burning tokens or compute.
+1. **Solver Sessions (`1–64` agents):** Open **N** chats and paste `prompts/ready/solver-a.md`, `solver-b.md`, ... (one file per session — your worker ID is already filled in).
+2. **Active Overseer Session (Core Pillar):** Open one dedicated chat with `prompts/ready/overseer.md` and run it on a **15–20 minute schedule**. The Overseer runs `lts-fleet overseer audit`, `spot-check`, and `race-check --auto-nudge`, inspecting actual `.lean` files on disk so stuck loops, oversized files, and external PR races get stopped before burning tokens or compute.
 
 ### Step 4 — Everyday Control Commands
 
 - **Check live dashboard anytime:** `lts-fleet status`
+- **Start / inspect / stop background daemons:** `lts-fleet up --detach`, `lts-fleet up --status`, `lts-fleet down`
+- **Regenerate ready prompts:** `lts-fleet prompts`
 - **Pause gracefully** (workers finish their current proof and stop claiming new work): `lts-fleet pause` *(or `lts-fleet pause --project` for a project-wide freeze)*
 - **Resume work:** `lts-fleet resume` *(or `lts-fleet resume --project` to clear a project-wide freeze)*
 - **Check hardware speed modes:** `lts-fleet resources --compare`
@@ -192,7 +186,7 @@ Open your coding agent app (**Claude Code, Codex, Antigravity, Gemini CLI, Curso
 | `lake not found` | Install Lean 4 from [elan.lean-lang.org](https://elan.lean-lang.org), open a new terminal, and re-run `lts-fleet init`. |
 | macOS `[ERR] bash runtime missing working python3 >= 3.10 or timeout` | Run `brew install coreutils`, reopen your terminal, and re-run `lts-fleet doctor`. |
 | Computer feels sluggish while agents run | Edit `"aggressiveness"` in `fleet.config.json` from `"balanced"` to `"quiet"` and save (running daemons pick it up automatically), or pass `LTS_AGGRESSIVENESS=quiet` for a single command. |
-| Rebooted computer while fleet was running | Restart `lts-fleet submitter` (and `submitter-2` if configured) and `lts-fleet refresher`. Stale locks and compile slots from the previous boot are reaped automatically. |
+| Rebooted computer while fleet was running | Run `lts-fleet up --detach`. Stale locks, daemon records, and compile slots from the previous boot are reaped automatically. |
 | Windows warning about `WindowsApps\python.exe` | Install standard Python (`winget install Python.Python.3.12`) or `uv`, and optionally run [`extras/windows/local_orphan_guard.ps1`](../extras/windows/local_orphan_guard.ps1). |
 
 ---

@@ -19,6 +19,7 @@ from .claims import (
     renew_problem,
 )
 from .config import FleetConfig, atomic_write_text, normalize_worker_id
+from .daemon_ctl import daemon_status, down_fleet, up_fleet
 from .discover import next_targets
 from .events import ack_inbox, post_inbox_message, read_inbox, surface_unread_notices, utc_now_iso
 from .lean_ops import compile_lean_file, stage_target
@@ -32,7 +33,7 @@ from .overseer import (
     run_spot_check,
 )
 from .resources import AGGRESSIVENESS_PROFILES, CompileSlotGate, compute_budget, probe_host
-from .setup_init import run_doctor, run_init
+from .setup_init import generate_ready_prompts, run_doctor, run_init
 from .submitter import handoff_proof, run_atomic_submit, run_submitter_daemon
 
 
@@ -287,6 +288,13 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
             f"Refresher: hb_age={_fmt_sec(ref.get('heartbeat_age_sec'))} | "
             f"tree_age={_fmt_sec(ref.get('tree_age_sec'))} | root_age={_fmt_sec(ref.get('root_age_sec'))}"
         )
+        daemons_info = rep.get("daemons", {}).get("daemons", [])
+        if daemons_info:
+            d_parts = [
+                f"{d['name']}={'up(pid=' + str(d['pid']) + ')' if d['running'] else ('stale' if d['stale'] else 'down')}"
+                for d in daemons_info
+            ]
+            print(f"Daemons: {', '.join(d_parts)}")
         for w in rep["workers"]:
             claims_str = ", ".join(f"{c['problem']}({c['age_min']}m)" for c in w["active_claims"]) or "none"
             st = w["window_stats"]
@@ -419,6 +427,69 @@ def _cmd_inbox(cfg: FleetConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_prompts(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    try:
+        res = generate_ready_prompts(cfg, out_dir=args.out_dir or None)
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        _print_json(res)
+        return 0
+    print(
+        f"Generated {len(res['solver_files'])} ready solver prompt(s) + overseer.md in {res['out_dir']} "
+        f"(workers: {', '.join(res['workers'])})."
+    )
+    if res["pruned_stale"]:
+        print(f"  Pruned stale prompt file(s): {', '.join(res['pruned_stale'])}")
+    print("  Solver prompts:  solver-<id>.md  (paste one per solver chat)")
+    print("  Overseer prompt: overseer.md     (required core pillar — run on a 15-20m schedule)")
+    return 0
+
+
+def _cmd_up(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    if args.status:
+        rep = daemon_status(cfg, only=args.only)
+        if args.json:
+            _print_json(rep)
+            return 0 if rep["all_running"] else 1
+        print(f"Managed daemons ({rep['running_count']}/{rep['expected_count']} running):")
+        for d in rep["daemons"]:
+            st = f"UP (pid={d['pid']})" if d["running"] else ("STALE" if d["stale"] else "DOWN")
+            print(f"  {d['name']:14s} | {st:18s} | log={d['log_path']}")
+        return 0 if rep["all_running"] else 1
+
+    rep = up_fleet(cfg, only=args.only)
+    if args.json:
+        _print_json(rep)
+        return 0 if rep["ok"] else 1
+    for d in rep["daemons"]:
+        if d["ok"]:
+            tag = "ALREADY_RUNNING" if d["status"] == "already_running" else "STARTED"
+            print(f"  [{tag:15s}] {d['name']:12s} pid={d['pid']} log={d['log_path']}")
+        else:
+            print(f"  [FAILED         ] {d['name']:12s} {d.get('error', '')} (log={d['log_path']})", file=sys.stderr)
+            for ln in d.get("log_tail", [])[-5:]:
+                print(f"    | {ln}", file=sys.stderr)
+    return 0 if rep["ok"] else 1
+
+
+def _cmd_down(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    rep = down_fleet(cfg, only=args.only, timeout_sec=args.timeout)
+    if args.json:
+        _print_json(rep)
+        return 0 if rep["ok"] else 1
+    for d in rep["daemons"]:
+        if d["ok"]:
+            tag = "STOPPED" if d["status"] == "stopped" else "ALREADY_STOPPED"
+            stale_note = " (reaped stale record)" if d.get("reaped_stale") else ""
+            pid_note = f" pid={d['pid']}" if d.get("pid") else ""
+            print(f"  [{tag:15s}] {d['name']:12s}{pid_note}{stale_note}")
+        else:
+            print(f"  [STOP_FAILED    ] {d['name']:12s} {d.get('error', '')}", file=sys.stderr)
+    return 0 if rep["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="lts-fleet",
@@ -441,6 +512,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     # doctor
     sub.add_parser("doctor", help="Preflight health check for OS, toolchain, repos, and config")
+
+    # prompts
+    p_pr = sub.add_parser("prompts", help="Generate ready-to-paste per-worker solver prompts and overseer.md")
+    p_pr.add_argument("--out-dir", default="", help="Override output directory (default: prompts/ready/)")
+    p_pr.add_argument("--json", action="store_true")
+
+    # up / down (detached daemon lifecycle)
+    p_up = sub.add_parser("up", help="Start background refresher & submitter daemon(s) in detached mode")
+    p_up.add_argument("--detach", action="store_true", help="Run detached in background (default behavior)")
+    p_up.add_argument("--only", choices=("all", "refresher", "submitter"), default="all")
+    p_up.add_argument("--status", action="store_true", help="Inspect managed daemon status without starting")
+    p_up.add_argument("--json", action="store_true")
+
+    p_dn = sub.add_parser("down", help="Stop managed background daemon(s) using strict PID-identity verification")
+    p_dn.add_argument("--only", choices=("all", "refresher", "submitter"), default="all")
+    p_dn.add_argument("--timeout", type=float, default=5.0, help="Graceful shutdown wait seconds before kill")
+    p_dn.add_argument("--json", action="store_true")
 
     # resources
     p_res = sub.add_parser("resources", help="Inspect host RAM/CPU and aggressiveness compile budgets")
@@ -583,6 +671,12 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.command == "doctor":
             return run_doctor(cfg)
+        if args.command == "prompts":
+            return _cmd_prompts(cfg, args)
+        if args.command == "up":
+            return _cmd_up(cfg, args)
+        if args.command == "down":
+            return _cmd_down(cfg, args)
         if args.command == "resources":
             return _cmd_resources(cfg, args)
         if args.command == "discover":

@@ -28,7 +28,19 @@ from lts_fleet.backend import (
 )
 from lts_fleet.claims import claim_problem, find_fleet_skip, find_raced_cache, list_active_locks
 from lts_fleet.cli import main as cli_main
-from lts_fleet.config import FleetConfig, is_valid_github_handle, normalize_worker_id
+from lts_fleet.config import (
+    MAX_WORKERS,
+    FleetConfig,
+    default_worker_names,
+    is_valid_github_handle,
+    normalize_worker_id,
+)
+from lts_fleet.daemon_ctl import (
+    _rotate_log_if_needed,
+    daemon_status,
+    down_fleet,
+    up_fleet,
+)
 from lts_fleet.discover import (
     _count_hypotheses_in_file,
     _load_settled_known_ids,
@@ -45,9 +57,9 @@ from lts_fleet.http_util import (
     release_desk_lease,
 )
 from lts_fleet.lean_ops import compile_lean_file, prerequisite_chain, stage_target
-from lts_fleet.overseer import pause_fleet, resume_fleet, run_race_check
-from lts_fleet.resources import HostSnapshot
-from lts_fleet.setup_init import run_doctor, run_init
+from lts_fleet.overseer import pause_fleet, resume_fleet, run_audit, run_race_check
+from lts_fleet.resources import HostSnapshot, compute_budget
+from lts_fleet.setup_init import generate_ready_prompts, run_doctor, run_init
 from lts_fleet.submitter import handoff_proof, run_atomic_submit, run_submitter_daemon
 
 _ENV_KEYS = (
@@ -749,6 +761,194 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.assertIn(rc, (0, 1))  # may report missing git clone in bare temp ws, must not crash
             rc, _, _ = _run_cli(["init", "--handle", "testuser", "--workers", "2", "--submitters", "1", "--non-interactive", "--skip-clone"])
             self.assertEqual(rc, 0)
+
+            # 17. prompts --json & 18. up --status --json & 19. down --json
+            rc, out, _ = _run_cli(["prompts", "--json"])
+            self.assertEqual(rc, 0)
+            pr_obj = json.loads(out)
+            self.assertEqual(pr_obj["workers"], ["a", "b"])
+            self.assertTrue(Path(pr_obj["overseer_file"]).is_file())
+            rc, out, _ = _run_cli(["up", "--status", "--json"])
+            self.assertEqual(rc, 1)  # no daemons running yet
+            self.assertFalse(json.loads(out)["all_running"])
+            rc, out, _ = _run_cli(["down", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(out)["ok"])
+
+    # ---------- v0.2.0: >10 worker scaling, ready prompt generator, & cross-OS daemon_ctl ----------
+
+    def test_worker_cap_scaling_above_ten_and_base26_labels(self) -> None:
+        self.assertEqual(default_worker_names(10), list("abcdefghij"))
+        self.assertEqual(default_worker_names(26), list("abcdefghijklmnopqrstuvwxyz"))
+        names_28 = default_worker_names(28)
+        self.assertEqual(len(names_28), 28)
+        self.assertEqual(names_28[25:], ["z", "aa", "ab"])
+        names_max = default_worker_names(999)
+        self.assertEqual(len(names_max), MAX_WORKERS)
+        for lbl in names_max:
+            self.assertEqual(normalize_worker_id(lbl), lbl)
+
+        # >64 GiB workstations auto-scale past 10 workers cleanly
+        host_128 = HostSnapshot("linux", 32, 128.0, 110.0, 18.0, 14.1)
+        b128 = compute_budget("max", host=host_128)
+        self.assertEqual(b128.max_concurrent_compiles, 10)
+        self.assertGreater(b128.recommended_workers, 10)
+        self.assertEqual(b128.recommended_submitters, 3)
+
+        host_256 = HostSnapshot("linux", 64, 256.0, 220.0, 36.0, 14.1)
+        b256 = compute_budget("max", host=host_256)
+        self.assertEqual(b256.max_concurrent_compiles, 16)
+        self.assertGreaterEqual(b256.recommended_workers, 32)
+
+        # init --workers 14 --submitters 3 provisions 14 names, prints lease-free info, and generates ready prompts
+        ws14 = self.ws / "ws14"
+        ws14.mkdir()
+        cfg14 = FleetConfig({"workspace_dir": str(ws14), "github_handle": ""}, ws14 / "fleet.config.json")
+        buf = io.StringIO()
+        with mock.patch("lts_fleet.setup_init.probe_host", return_value=host_128), \
+             contextlib.redirect_stdout(buf):
+            rc = run_init(
+                cfg14,
+                handle="bigbox",
+                aggressiveness="max",
+                workers=14,
+                submitters=3,
+                non_interactive=True,
+                skip_clone=True,
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("lease-free", buf.getvalue().lower())
+        reloaded = FleetConfig.load(explicit_path=str(ws14 / "fleet.config.json"))
+        self.assertEqual(len(reloaded.worker_names), 14)
+        self.assertEqual(reloaded.worker_names[-1], "n")
+        self.assertEqual(reloaded.submitter_names, ["submitter", "submitter-2", "submitter-3"])
+        self.assertTrue((ws14 / "prompts" / "ready" / "solver-n.md").is_file())
+        self.assertTrue((ws14 / "prompts" / "ready" / "overseer.md").is_file())
+        solver_n_txt = (ws14 / "prompts" / "ready" / "solver-n.md").read_text(encoding="utf-8")
+        self.assertNotIn("<WORKER_ID>", solver_n_txt)
+        self.assertIn("Solver `n`", solver_n_txt)
+        self.assertIn("lease-free", solver_n_txt)
+
+    def test_prompts_generator_idempotency_and_stale_pruning(self) -> None:
+        cfg4 = FleetConfig(
+            {
+                "github_handle": "alice",
+                "workspace_dir": str(self.ws),
+                "worker_count": 4,
+                "submitter_count": 1,
+            },
+            self.cfg_path,
+        )
+        res4 = generate_ready_prompts(cfg4)
+        out_dir = Path(res4["out_dir"])
+        self.assertEqual(len(res4["solver_files"]), 4)
+        for w in ("a", "b", "c", "d"):
+            txt = (out_dir / f"solver-{w}.md").read_text(encoding="utf-8")
+            self.assertNotIn("<WORKER_ID>", txt)
+            self.assertIn(f"Solver `{w}`", txt)
+            self.assertNotIn("lease-cap contention", txt)  # <=10 workers omits >10 lease note
+        ov_txt = (out_dir / "overseer.md").read_text(encoding="utf-8")
+        self.assertIn("Core Pillar", ov_txt)
+        self.assertNotIn("Optional Overseer", ov_txt)
+
+        # Plant unrelated user note + shrink fleet to 2 workers -> stale solver-c/d pruned, user note preserved
+        user_note = out_dir / "notes.txt"
+        user_note.write_text("keep me\n", encoding="utf-8")
+        cfg2 = FleetConfig(
+            {
+                "github_handle": "alice",
+                "workspace_dir": str(self.ws),
+                "worker_count": 2,
+                "submitter_count": 1,
+            },
+            self.cfg_path,
+        )
+        res2 = generate_ready_prompts(cfg2)
+        self.assertEqual(sorted(res2["pruned_stale"]), ["solver-c.md", "solver-d.md"])
+        self.assertFalse((out_dir / "solver-c.md").exists())
+        self.assertFalse((out_dir / "solver-d.md").exists())
+        self.assertTrue((out_dir / "solver-a.md").is_file())
+        self.assertTrue((out_dir / "overseer.md").is_file())
+        self.assertTrue(user_note.is_file())
+
+    def test_daemon_ctl_lifecycle_idempotency_stale_reap_and_pid_identity(self) -> None:
+        # Guarantee cleanup of any detached helper children even if an assertion fails
+        self.addCleanup(lambda: down_fleet(self.cfg, timeout_sec=2.0))
+
+        sleeper_cmd = [sys.executable, "-c", "import time; print('daemon_ready', flush=True); time.sleep(60)"]
+
+        # 1. Start refresher + submitter + submitter-2 in detached mode
+        up1 = up_fleet(self.cfg, startup_wait_sec=0.25, cmd_builder=lambda _spec: list(sleeper_cmd))
+        self.assertTrue(up1["ok"], up1)
+        self.assertEqual({d["name"] for d in up1["daemons"]}, {"refresher", "submitter", "submitter-2"})
+        self.assertTrue(all(d["status"] == "started" and d["pid"] > 0 for d in up1["daemons"]))
+        pids1 = {d["name"]: d["pid"] for d in up1["daemons"]}
+
+        # Verify atomic identity records & audit visibility
+        for name, pid in pids1.items():
+            rec = json.loads((self.cfg.paths.daemons_dir / f"{name}.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["pid"], pid)
+            self.assertIn("boot_id", rec)
+            self.assertIn("proc_start", rec)
+            self.assertTrue((self.cfg.paths.daemon_logs_dir / f"{name}.log").is_file())
+
+        st = daemon_status(self.cfg)
+        self.assertTrue(st["all_running"])
+        self.assertEqual(st["running_count"], 3)
+        audit_rep = run_audit(self.cfg)
+        self.assertEqual(audit_rep["daemons"]["running_count"], 3)
+
+        # 2. Idempotent second `up_fleet`: ZERO duplicate spawns, identical PIDs
+        up2 = up_fleet(self.cfg, startup_wait_sec=0.1, cmd_builder=lambda _spec: list(sleeper_cmd))
+        self.assertTrue(up2["ok"])
+        self.assertTrue(all(d["status"] == "already_running" for d in up2["daemons"]))
+        self.assertEqual({d["name"]: d["pid"] for d in up2["daemons"]}, pids1)
+
+        # 3. Reduce submitter_count to 1 while submitter-2 is alive -> down_fleet still stops stray submitter-2!
+        self.cfg.data["submitter_count"] = 1
+        self.cfg.save()
+        dn = down_fleet(self.cfg, timeout_sec=3.0)
+        self.assertTrue(dn["ok"], dn)
+        self.assertEqual({d["name"] for d in dn["daemons"]}, {"refresher", "submitter", "submitter-2"})
+        self.assertTrue(all(d["status"] == "stopped" for d in dn["daemons"]))
+        self.assertEqual(list(self.cfg.paths.daemons_dir.glob("*.json")), [])
+
+        # 4. PID-reuse / wrong-boot protection: fake record pointing to our OWN PID with mismatched boot_id
+        # MUST reap record safely without sending any signal to os.getpid()!
+        fake_rec = self.cfg.paths.daemons_dir / "refresher.json"
+        fake_rec.write_text(
+            json.dumps(
+                {
+                    "name": "refresher",
+                    "kind": "refresher",
+                    "pid": os.getpid(),
+                    "boot_id": "different-boot-id-never-match",
+                    "proc_start": "wrong-start",
+                }
+            ),
+            encoding="utf-8",
+        )
+        dn_stale = down_fleet(self.cfg, only="refresher", timeout_sec=1.0)
+        self.assertTrue(dn_stale["ok"])
+        self.assertEqual(dn_stale["daemons"][0]["status"], "already_stopped")
+        self.assertTrue(dn_stale["daemons"][0]["reaped_stale"])
+        self.assertFalse(fake_rec.exists())
+
+        # 5. Immediate launch crash detection surfaces returncode + log tail and leaves no stale PID file
+        crash_cmd = [sys.executable, "-c", "import sys; print('boom_stderr', file=sys.stderr, flush=True); sys.exit(7)"]
+        up_fail = up_fleet(self.cfg, only="refresher", startup_wait_sec=0.5, cmd_builder=lambda _spec: list(crash_cmd))
+        self.assertFalse(up_fail["ok"])
+        self.assertEqual(up_fail["daemons"][0]["status"], "failed")
+        self.assertEqual(up_fail["daemons"][0]["returncode"], 7)
+        self.assertTrue(any("boom_stderr" in ln for ln in up_fail["daemons"][0]["log_tail"]))
+        self.assertFalse((self.cfg.paths.daemons_dir / "refresher.json").exists())
+
+        # 6. Bounded log rotation
+        rot_log = self.cfg.paths.daemon_logs_dir / "rot_test.log"
+        rot_log.write_bytes(b"x" * 256)
+        _rotate_log_if_needed(rot_log, max_bytes=128)
+        self.assertFalse(rot_log.exists())
+        self.assertTrue((self.cfg.paths.daemon_logs_dir / "rot_test.log.1").is_file())
 
 
 if __name__ == "__main__":

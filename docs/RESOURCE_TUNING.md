@@ -38,8 +38,8 @@ Observed across an 8-solver + 2-submitter fleet compiling real `lefttosolve.com`
 | `lean -j` (threads/compile) | `1` | `1` (`<8` CPUs) or `2` (`>=8`) | `1` (`<6`) / `2` (`6..15`) / `3` (`>=16`) |
 | `lean -M` (heap cap / `compile` & `stage`) | `6144 MiB` | `8192 MiB` | `10240 MiB` |
 | OS Process Priority | `nice +10` / Below Normal | `nice +5` / Below Normal | Inherit parent priority |
-| Hard Slot Cap | `2` | `6` | `10` |
-| Recommended Solvers (`<= 10` lease cap) | `round(1.5 × slots)` | `round(2.0 × slots)` | `round(2.5 × slots)` |
+| Hard Slot Cap | `2` | `6` | `16` |
+| Recommended Solvers (`<= 64 GB` capped at 10; `> 64 GB` up to 64 lease-free) | `round(1.5 × slots)` | `round(2.0 × slots)` | `round(2.5 × slots)` |
 
 > **Note on `submitter` (`tools/check.sh`) memory limits:** `lean -j` and `lean -M` flags apply directly to `lts-fleet compile` and `lts-fleet stage` (`lake env lean`). Upstream `open-math-agents/tools/check.sh` does not expose a per-process `-M` or `LEAN_NUM_THREADS` hook; therefore `lts-fleet submitter` verifications are governed by `CompileSlotGate`'s live RAM admission headroom, cold-start ramp-up accounting, and OS process priority (`nice` / Below Normal).
 

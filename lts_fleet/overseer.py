@@ -22,6 +22,7 @@ from .claims import (
     parse_batch_tsv_entries,
 )
 from .config import FleetConfig, atomic_write_text, normalize_worker_id
+from .daemon_ctl import daemon_status
 from .events import log_event, post_inbox_message, read_events, read_inbox, utc_now_iso
 from .http_util import fetch_problem_meta
 from .lean_ops import check_max_proof_bytes, run_upstream_lint, strip_lean_comments
@@ -782,6 +783,7 @@ def run_audit(cfg: FleetConfig, *, window_minutes: int = 20) -> dict[str, Any]:
         },
         "submitter": sub,
         "refresher": ref,
+        "daemons": daemon_status(cfg),
         "ownerless_locks": [l["problem"] for l in ownerless],
         "fleet_flags": fleet_flags or ["NONE"],
         "workers": workers_report,

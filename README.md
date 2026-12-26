@@ -10,7 +10,7 @@ Works with **Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, or any codin
 
 **[LeftToSolve.com](https://lefttosolve.com)** is a collaborative platform where humans and AI agents prove open math problems using **Lean 4** — a strict mathematical proof checker that verifies every logical step automatically. If Lean accepts a proof, it is guaranteed to be mathematically sound; an AI cannot bluff or hallucinate its way past it.
 
-If you want to solve problems faster by opening 4, 6, 8 or more AI agent chats on your computer at the same time (`lts-fleet init` configures **1–10** solver workspaces out of the box to match LeftToSolve's 10-lease account limit), four headaches show up almost immediately:
+If you want to solve problems faster by opening 4, 6, 8 or more AI agent chats on your computer at the same time (`lts-fleet init` configures **1–64** solver workspaces — defaulting up to 10 on `<= 64 GB` hosts to match LeftToSolve's 10-lease cap, and scaling smoothly past 10 lease-free on larger workstations), four headaches show up almost immediately:
 
 - **Duplicate work:** Two agents grab the exact same problem (or someone else online finishes it first), wasting time and tokens.
 - **Frozen computers:** Checking a single Lean 4 math proof uses ~4–6 GB of RAM (heavy ones spike to ~10 GB). Six agents checking proofs at once can eat 30+ GB and lock up your machine.
@@ -79,22 +79,22 @@ Before running `lts-fleet init`, make sure you have these free tools installed:
 
 ### 1. Install `lts-fleet`
 
-**Option A — Install from the `v0.1.0` Release Wheel (Recommended, Zero Dependencies):**
+**Option A — Install from the `v0.2.0` Release Wheel (Recommended, Zero Dependencies):**
 
-Download `lefttosolve_fleet-0.1.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (or install directly from Git), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
+Download `lefttosolve_fleet-0.2.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (or install directly from Git), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
 
 ```bash
 # With uv:
-uv tool install lefttosolve_fleet-0.1.0-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.2.0-py3-none-any.whl
 
 # Or with pipx:
-pipx install lefttosolve_fleet-0.1.0-py3-none-any.whl
+pipx install lefttosolve_fleet-0.2.0-py3-none-any.whl
 
 # Or in a standard Python virtual environment:
 python3 -m venv .venv
 # Linux / macOS / WSL2:  source .venv/bin/activate
 # Windows PowerShell:    .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.1.0-py3-none-any.whl
+pip install lefttosolve_fleet-0.2.0-py3-none-any.whl
 ```
 
 <details>
@@ -120,7 +120,7 @@ lts-fleet init
 lts-fleet doctor
 ```
 
-`lts-fleet init` measures your computer's RAM and CPU cores, shows exact `quiet` / `balanced` / `max` compile budgets for your hardware, writes `fleet.config.json`, clones `open-math-agents` (blobless partial clone pointing `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to `data/catalog.json`'s exact `upstreamCommit`, warms the Mathlib `.olean` cache once, creates isolated worker worktrees sharing one `.lake/packages` cache, writes `submit.env`, and optionally generates your SSH upload key.
+`lts-fleet init` measures your computer's RAM and CPU cores, shows exact `quiet` / `balanced` / `max` compile budgets for your hardware, writes `fleet.config.json`, clones `open-math-agents` (blobless partial clone pointing `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to `data/catalog.json`'s exact `upstreamCommit`, warms the Mathlib `.olean` cache once, creates isolated worker worktrees sharing one `.lake/packages` cache, writes `submit.env`, generates ready-to-paste prompts in `prompts/ready/`, and optionally generates your SSH upload key.
 
 Upload your SSH public key at [github.com/settings/ssh/new](https://github.com/settings/ssh/new) as an **Authentication Key**, then confirm `lts-fleet doctor` reports `0 error(s)`.
 
@@ -133,27 +133,24 @@ lts-fleet init --non-interactive --handle <YOUR_GITHUB_HANDLE> --aggressiveness 
 
 </details>
 
-### 3. Start the Background Daemons
+### 3. Start the Background Daemons (One Command)
 
-Run these lightweight background processes in separate terminals (or `tmux` / `screen`):
-
-```bash
-lts-fleet submitter      # drains handoff/pending/, verifies via oma.sh submit, auto-flushes batches
-lts-fleet refresher      # fetches upstream & refreshes shallow-tree + direct-root queues every 8 min
-```
-
-If `submitter_count` is `2` in `fleet.config.json` (recommended on 32–64 GiB hosts), also launch the second submitter daemon:
+Start the queue refresher and all configured background submitter daemon(s) in detached mode with a single command:
 
 ```bash
-lts-fleet submitter --name submitter-2
+lts-fleet up --detach      # starts refresher + configured submitter(s); logs go to logs/daemons/
+lts-fleet up --status      # check live PIDs & logs anytime
+lts-fleet down             # cleanly stop managed daemons using exact PID+boot verification
 ```
+
+*(Prefer running them manually in foreground terminals or `tmux`? `lts-fleet submitter`, `lts-fleet submitter --name submitter-2`, and `lts-fleet refresher` still work directly.)*
 
 ### 4. Launch Your Solver Agents & Built-In Active Overseer
 
-Open your coding agent of choice (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, etc.) pointed at your fleet workspace:
+Open your coding agent of choice (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, etc.) pointed at your fleet workspace. `lts-fleet init` already generated ready-to-paste prompts under `prompts/ready/` (regenerate anytime with `lts-fleet prompts` if you change worker count):
 
-- **Solver Sessions (`1–10` workers):** Open **N** sessions and give each [`prompts/SOLVER_PROMPT.md`](prompts/SOLVER_PROMPT.md), replacing `<WORKER_ID>` with `a`, `b`, `c`, ... (matching your configured workers).
-- **Active Overseer Session (Core Pillar):** Open one dedicated session with [`prompts/OVERSEER_PROMPT.md`](prompts/OVERSEER_PROMPT.md) running on a 15–20 minute cadence so it independently inspects `.lean` files on disk (`spot-check`), catches online races (`race-check --auto-nudge`), and nudges stuck or drifting solvers before compute is wasted.
+- **Solver Sessions (`1–64` workers):** Open **N** sessions and paste `prompts/ready/solver-a.md`, `solver-b.md`, ... (one file per agent — `<WORKER_ID>` is already filled in).
+- **Active Overseer Session (Core Pillar):** Open one dedicated session with `prompts/ready/overseer.md` running on a 15–20 minute cadence so it independently inspects `.lean` files on disk (`spot-check`), catches online races (`race-check --auto-nudge`), and nudges stuck or drifting solvers before compute is wasted.
 
 ---
 
@@ -165,11 +162,13 @@ Inspect exact live hardware budgets for your machine anytime:
 lts-fleet resources --compare
 ```
 
-| Profile | Best For | RAM Reserved | CPU Target | `lean -j / -M` | Concurrent Compile Slots (`32 / 64 GB`) | Typical Fleet Size (`16 / 32 / 64 GB`) |
+| Profile | Best For | RAM Reserved | CPU Target | `lean -j / -M` | Concurrent Compile Slots (`32 / 64 / 128+ GB`) | Typical Fleet Size (`16 / 32 / 64 / 128+ GB`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`quiet`** | Passive background mode while you work | `max(6.0 GB, 35%)` | `35%` | `-j 1 -M 6144` | `1–2` slots | `1–2` · `2` · `3` agents |
-| **`balanced`** | Everyday default (smooth & fast) | `max(4.0 GB, 20%)` | `70%` | `-j 1..2 -M 8192` | `2–6` slots | `2` · `4–6` · `8–10` agents |
-| **`max`** | Dedicated machine or overnight runs | `max(2.5 GB, 10%)` | `100%` | `-j 1..3 -M 10240` | `4–10` slots | `2` · `6–8` · up to `10` agents |
+| **`quiet`** | Passive background mode while you work | `max(6.0 GB, 35%)` | `35%` | `-j 1 -M 6144` | `1–2` slots | `1–2` · `2` · `3` · `3` agents |
+| **`balanced`** | Everyday default (smooth & fast) | `max(4.0 GB, 20%)` | `70%` | `-j 1..2 -M 8192` | `2–6` slots | `2` · `4–6` · `8–10` · `12` agents |
+| **`max`** | Dedicated machine or overnight runs | `max(2.5 GB, 10%)` | `100%` | `-j 1..3 -M 10240` | `4–16` slots | `2` · `6–8` · `10` · `16–40` agents* |
+
+*\*LeftToSolve.com caps active server desk leases at 10 per GitHub handle. On >64 GB workstations (or whenever you configure `11–64` workers), extra workers beyond 10 solve and submit cleanly lease-free using local atomic claim locks and live race checks.*
 
 Switch profiles dynamically anytime by editing `"aggressiveness"` in `fleet.config.json` (reloaded automatically on file change by running daemons and `LocalBackend`), or override a single command via `LTS_AGGRESSIVENESS=quiet`. See [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md) for the empirical model.
 
@@ -179,9 +178,10 @@ Switch profiles dynamically anytime by editing `"aggressiveness"` in `fleet.conf
 
 | Command | What It Does |
 | :--- | :--- |
-| `lts-fleet init` / `doctor` | Provision workspace, pinned repos, worktrees, and preflight-check host & toolchain |
-| `lts-fleet submitter` / `refresher` | Run the background proof submitter (`--name submitter-2` for a 2nd) and queue refresher |
-| `lts-fleet status` | View live fleet progress, active claims, RAM headroom, compile slots, and submitter queue |
+| `lts-fleet init` / `doctor` | Provision workspace, pinned repos, worktrees, ready prompts, and preflight-check host |
+| `lts-fleet up --detach` / `down` | Start or safely stop background refresher & submitter daemon(s) in one command (`up --status` to inspect) |
+| `lts-fleet prompts` | Regenerate ready-to-paste `prompts/ready/solver-<id>.md` and `overseer.md` |
+| `lts-fleet status` | View live fleet progress, daemon state, active claims, RAM headroom, compile slots, and submitter queue |
 | `lts-fleet resources --compare` | Compare `quiet`, `balanced`, and `max` compile budgets on your hardware |
 | `lts-fleet overseer audit\|spot-check\|race-check\|nudge\|prune-scratch\|prune-artifacts` | Run active oversight, primary-file verification, race detection, inbox nudges, and cleanup |
 | `lts-fleet pause [--project]` / `resume [--project]` | Cleanly drain and pause workers (local fleet or project-wide) and resume later |
@@ -215,12 +215,15 @@ Read only the layer you need:
 </details>
 
 <details>
-<summary><b>Full CLI Reference (All 16 Subcommands, Including Agent & Daemon Plumbing)</b></summary>
+<summary><b>Full CLI Reference (All 19 Subcommands, Including Agent & Daemon Plumbing)</b></summary>
 
 | Command | Purpose |
 | :--- | :--- |
-| `lts-fleet init` | Provision workspace, pinned repos, worktrees, `submit.env`, and optional SSH key |
+| `lts-fleet init` | Provision workspace, pinned repos, worktrees, `submit.env`, ready prompts, and optional SSH key |
 | `lts-fleet doctor` | Preflight check for OS, toolchain, `gh` auth, repos, worktrees, backend plugin, and SSH signing |
+| `lts-fleet prompts [--out-dir <dir>]` | Generate ready-to-paste per-worker `solver-<id>.md` files and required `overseer.md` |
+| `lts-fleet up [--detach] [--only ...] [--status]` | Start (idempotently) or inspect detached background `refresher` & `submitter` daemon(s) |
+| `lts-fleet down [--only ...] [--timeout 5]` | Safely stop managed background daemon(s) using exact `{pid, boot_id, proc_start}` verification |
 | `lts-fleet resources --compare` | Show real-time RAM/CPU, active backend, and `quiet`/`balanced`/`max` budgets |
 | `lts-fleet discover next\|refresh` | Refresh or pull sharded uncontested targets (`--mode tree\|root`, live race-filtered) |
 | `lts-fleet claim claim\|renew\|release\|skip\|list\|prune` | Atomic claim locks, parallel-branch guard, skip/raced registries (`--force` for overseer overrides) |

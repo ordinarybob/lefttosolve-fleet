@@ -1,0 +1,601 @@
+"""Cross-platform detached daemon lifecycle manager (`lts-fleet up` / `lts-fleet down`).
+
+Manages the workspace background daemons (`refresher` + configured `submitter` instance(s))
+using atomic PID-identity records (`{pid, boot_id, proc_start}`) under `claims/daemons/`,
+bounded log rotation under `logs/daemons/`, strict process-identity verification prior to
+termination (defeating PID reuse across reboots), and serialized control locking so
+concurrent `up`/`down` calls remain idempotent and never spawn duplicate daemons.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from .config import FleetConfig, atomic_write_text
+from .events import log_event, utc_now_iso
+from .resources import (
+    host_boot_id,
+    lock_owner_is_alive,
+    process_start_id,
+    terminate_process_tree,
+)
+
+_MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MiB per daemon log before single-generation rotation
+_CTL_LOCK_NAME = ".ctl.lock"
+_VALID_ONLY = ("all", "refresher", "submitter")
+_DETACHED_PROCS: dict[int, subprocess.Popen[bytes]] = {}
+
+
+def _prune_detached_procs() -> None:
+    for pid in list(_DETACHED_PROCS):
+        proc = _DETACHED_PROCS.get(pid)
+        if proc is None or proc.poll() is not None:
+            _DETACHED_PROCS.pop(pid, None)
+
+
+@dataclass(frozen=True)
+class DaemonSpec:
+    name: str
+    kind: str  # "refresher" | "submitter"
+    cmd: list[str]
+    record_path: Path
+    log_path: Path
+
+
+def _daemon_kind(name: str) -> str:
+    return "refresher" if name == "refresher" else "submitter"
+
+
+def expected_daemons(cfg: FleetConfig, *, only: str = "all") -> list[DaemonSpec]:
+    """Return the configured background daemon specs filtered by `only`."""
+    scope = (only or "all").strip().lower()
+    if scope not in _VALID_ONLY:
+        raise ValueError(f"Invalid --only value {only!r}: expected one of {', '.join(_VALID_ONLY)}")
+
+    specs: list[DaemonSpec] = []
+    cfg_arg = str(cfg.config_path)
+
+    if scope in ("all", "refresher"):
+        specs.append(
+            DaemonSpec(
+                name="refresher",
+                kind="refresher",
+                cmd=[sys.executable, "-m", "lts_fleet", "--config", cfg_arg, "refresher"],
+                record_path=cfg.paths.daemons_dir / "refresher.json",
+                log_path=cfg.paths.daemon_logs_dir / "refresher.log",
+            )
+        )
+
+    if scope in ("all", "submitter"):
+        for sname in cfg.submitter_names:
+            specs.append(
+                DaemonSpec(
+                    name=sname,
+                    kind="submitter",
+                    cmd=[
+                        sys.executable,
+                        "-m",
+                        "lts_fleet",
+                        "--config",
+                        cfg_arg,
+                        "submitter",
+                        "--name",
+                        sname,
+                    ],
+                    record_path=cfg.paths.daemons_dir / f"{sname}.json",
+                    log_path=cfg.paths.daemon_logs_dir / f"{sname}.log",
+                )
+            )
+
+    return specs
+
+
+def _read_record(path: Path) -> dict[str, Any] | None:
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int = _MAX_LOG_BYTES) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if log_path.is_symlink() or not log_path.is_file():
+            return
+        if log_path.stat().st_size > max_bytes:
+            backup = log_path.with_name(log_path.name + ".1")
+            if not backup.is_symlink():
+                os.replace(log_path, backup)
+    except OSError:
+        pass
+
+
+def _tail_log_lines(log_path: Path, max_lines: int = 10) -> list[str]:
+    if not log_path.is_file() or log_path.is_symlink():
+        return []
+    try:
+        raw = log_path.read_bytes()
+        # Read at most the last 8 KiB to stay fast even on large logs
+        snippet = raw[-8192:].decode("utf-8", errors="replace")
+        lines = [ln.rstrip() for ln in snippet.splitlines() if ln.strip()]
+        return lines[-max_lines:]
+    except OSError:
+        return []
+
+
+@contextlib.contextmanager
+def _daemon_ctl_lock(cfg: FleetConfig, timeout_sec: float = 10.0) -> Iterator[None]:
+    """Serialize `up`/`down` operations with an atomic `O_CREAT|O_EXCL` lock and stale reaping."""
+    cfg.paths.daemons_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cfg.paths.daemons_dir / _CTL_LOCK_NAME
+    deadline = time.monotonic() + max(0.5, timeout_sec)
+    acquired = False
+
+    meta = json.dumps(
+        {
+            "pid": os.getpid(),
+            "boot_id": host_boot_id(),
+            "proc_start": process_start_id(os.getpid()),
+            "ts": utc_now_iso(),
+        }
+    ).encode("utf-8")
+
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, meta)
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            # Reap only if holder is demonstrably dead/previous-boot and file is settled
+            try:
+                st = lock_path.stat()
+                age = time.time() - st.st_mtime
+                holder = _read_record(lock_path)
+                if age > 1.0 and (holder is None or not lock_owner_is_alive(holder)):
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for daemon control lock {lock_path}")
+            time.sleep(0.05)
+
+    try:
+        yield
+    finally:
+        if acquired:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _spawn_detached(cmd: list[str], *, cwd: Path, log_path: Path) -> subprocess.Popen[bytes]:
+    """Spawn a detached background process surviving terminal exit across Windows, Linux, and macOS."""
+    _rotate_log_if_needed(log_path)
+    if log_path.is_symlink():
+        raise OSError(f"Refusing to write daemon log through symlink: {log_path}")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW detaches Ctrl-C without spawning a console window.
+        # (Never combine DETACHED_PROCESS with CREATE_NO_WINDOW; Win32 treats them as mutually exclusive.)
+        cflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(
+            subprocess, "CREATE_NO_WINDOW", 0x08000000
+        )
+        kwargs["creationflags"] = cflags
+    else:
+        kwargs["start_new_session"] = True
+
+    with log_path.open("ab") as log_fh:
+        banner = f"\n=== lts-fleet up @ {utc_now_iso()} | cmd={' '.join(cmd)} ===\n".encode("utf-8")
+        log_fh.write(banner)
+        log_fh.flush()
+        kwargs["stdout"] = log_fh
+        kwargs["stderr"] = subprocess.STDOUT
+        proc = subprocess.Popen(cmd, **kwargs)
+    return proc
+
+
+def daemon_status(cfg: FleetConfig, *, only: str = "all") -> dict[str, Any]:
+    """Read-only status snapshot for configured and any extra recorded daemons."""
+    specs = expected_daemons(cfg, only=only)
+    spec_by_name = {s.name: s for s in specs}
+
+    # Include any stray recorded daemons (e.g., submitter-2 after submitter_count decreased to 1)
+    names: list[str] = [s.name for s in specs]
+    scope = (only or "all").strip().lower()
+    if cfg.paths.daemons_dir.is_dir():
+        for rec_p in sorted(cfg.paths.daemons_dir.glob("*.json")):
+            if rec_p.is_symlink():
+                continue
+            rname = rec_p.stem
+            if rname in spec_by_name:
+                continue
+            rkind = _daemon_kind(rname)
+            if scope != "all" and rkind != scope:
+                continue
+            names.append(rname)
+
+    entries: list[dict[str, Any]] = []
+    running_configured = 0
+    for name in names:
+        spec = spec_by_name.get(name)
+        rec_path = spec.record_path if spec else (cfg.paths.daemons_dir / f"{name}.json")
+        default_log = spec.log_path if spec else (cfg.paths.daemon_logs_dir / f"{name}.log")
+        meta = _read_record(rec_path)
+        if meta is None:
+            has_corrupt = rec_path.is_file() and not rec_path.is_symlink()
+            entries.append(
+                {
+                    "name": name,
+                    "kind": spec.kind if spec else _daemon_kind(name),
+                    "configured": spec is not None,
+                    "running": False,
+                    "stale": has_corrupt,
+                    "pid": None,
+                    "started_at": "",
+                    "log_path": str(default_log),
+                }
+            )
+            continue
+
+        alive = lock_owner_is_alive(meta)
+        if alive and spec is not None:
+            running_configured += 1
+        entries.append(
+            {
+                "name": name,
+                "kind": str(meta.get("kind") or (spec.kind if spec else _daemon_kind(name))),
+                "configured": spec is not None,
+                "running": alive,
+                "stale": not alive,
+                "pid": int(meta.get("pid") or 0) or None,
+                "started_at": str(meta.get("started_at") or ""),
+                "log_path": str(meta.get("log_path") or default_log),
+            }
+        )
+
+    return {
+        "ts": utc_now_iso(),
+        "expected_count": len(specs),
+        "running_count": running_configured,
+        "all_running": running_configured == len(specs) and len(specs) > 0,
+        "daemons": entries,
+    }
+
+
+def up_fleet(
+    cfg: FleetConfig,
+    *,
+    only: str = "all",
+    startup_wait_sec: float = 0.3,
+    cmd_builder: Callable[[DaemonSpec], list[str]] | None = None,
+) -> dict[str, Any]:
+    """Start configured fleet background daemons idempotently in detached mode."""
+    _prune_detached_procs()
+    cfg.paths.ensure_runtime_dirs()
+    specs = expected_daemons(cfg, only=only)
+    results: list[dict[str, Any]] = []
+    all_ok = True
+
+    with _daemon_ctl_lock(cfg):
+        for spec in specs:
+            existing = _read_record(spec.record_path)
+            if existing is not None and lock_owner_is_alive(existing):
+                results.append(
+                    {
+                        "name": spec.name,
+                        "kind": spec.kind,
+                        "status": "already_running",
+                        "ok": True,
+                        "pid": int(existing.get("pid") or 0),
+                        "log_path": str(existing.get("log_path") or spec.log_path),
+                    }
+                )
+                continue
+
+            # Reap dead/previous-boot/corrupt PID record cleanly before spawning
+            reaped_stale = False
+            if spec.record_path.exists() and not spec.record_path.is_symlink():
+                spec.record_path.unlink(missing_ok=True)
+                reaped_stale = True
+
+            cmd = cmd_builder(spec) if cmd_builder is not None else list(spec.cmd)
+            try:
+                proc = _spawn_detached(cmd, cwd=cfg.paths.root, log_path=spec.log_path)
+            except OSError as exc:
+                all_ok = False
+                results.append(
+                    {
+                        "name": spec.name,
+                        "kind": spec.kind,
+                        "status": "failed",
+                        "ok": False,
+                        "pid": None,
+                        "log_path": str(spec.log_path),
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            # Brief startup stability check so immediate launch crashes surface clearly
+            deadline = time.monotonic() + max(0.0, startup_wait_sec)
+            exited_rc: int | None = None
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    exited_rc = rc
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
+
+            if exited_rc is not None:
+                all_ok = False
+                tail = _tail_log_lines(spec.log_path, max_lines=10)
+                log_event(
+                    cfg,
+                    "daemon_ctl",
+                    "daemon_start_failed",
+                    daemon=spec.name,
+                    returncode=exited_rc,
+                )
+                results.append(
+                    {
+                        "name": spec.name,
+                        "kind": spec.kind,
+                        "status": "failed",
+                        "ok": False,
+                        "pid": proc.pid,
+                        "returncode": exited_rc,
+                        "log_path": str(spec.log_path),
+                        "error": f"Exited immediately with code {exited_rc}",
+                        "log_tail": tail,
+                    }
+                )
+                continue
+
+            _DETACHED_PROCS[proc.pid] = proc
+            record = {
+                "name": spec.name,
+                "kind": spec.kind,
+                "pid": proc.pid,
+                "boot_id": host_boot_id(),
+                "proc_start": process_start_id(proc.pid),
+                "started_at": utc_now_iso(),
+                "log_path": str(spec.log_path),
+                "cmd": cmd,
+            }
+            atomic_write_text(spec.record_path, json.dumps(record, indent=2) + "\n")
+            log_event(
+                cfg,
+                "daemon_ctl",
+                "daemon_start",
+                daemon=spec.name,
+                pid=proc.pid,
+                reaped_stale=reaped_stale,
+            )
+            results.append(
+                {
+                    "name": spec.name,
+                    "kind": spec.kind,
+                    "status": "started",
+                    "ok": True,
+                    "pid": proc.pid,
+                    "reaped_stale": reaped_stale,
+                    "log_path": str(spec.log_path),
+                }
+            )
+
+    return {
+        "ts": utc_now_iso(),
+        "ok": all_ok,
+        "only": only,
+        "daemons": results,
+    }
+
+
+def _reap_if_direct_child(pid: int) -> None:
+    if pid <= 0:
+        return
+    tracked = _DETACHED_PROCS.get(pid)
+    if tracked is not None and tracked.poll() is not None:
+        _DETACHED_PROCS.pop(pid, None)
+        return
+    if sys.platform == "win32":
+        return
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except OSError:
+        pass
+
+
+def _stop_verified_daemon(meta: dict[str, Any], *, timeout_sec: float = 5.0) -> bool:
+    """Terminate a verified daemon process tree safely; returns True when confirmed dead."""
+    pid = int(meta.get("pid") or 0)
+    if pid <= 0 or pid == os.getpid():
+        return False
+    _reap_if_direct_child(pid)
+    if not lock_owner_is_alive(meta):
+        return True
+
+    if sys.platform == "win32":
+        # Re-verify identity immediately before tree termination
+        if not lock_owner_is_alive(meta):
+            _reap_if_direct_child(pid)
+            return True
+        terminate_process_tree(pid)
+        deadline = time.monotonic() + max(0.5, timeout_sec)
+        while time.monotonic() < deadline:
+            _reap_if_direct_child(pid)
+            if not lock_owner_is_alive(meta):
+                _reap_if_direct_child(pid)
+                return True
+            time.sleep(0.05)
+        _reap_if_direct_child(pid)
+        return not lock_owner_is_alive(meta)
+
+    # POSIX: graceful SIGTERM to process group first, then escalate to SIGKILL only if still same owner
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + max(0.2, timeout_sec)
+    while time.monotonic() < deadline:
+        _reap_if_direct_child(pid)
+        if not lock_owner_is_alive(meta):
+            return True
+        time.sleep(0.05)
+
+    _reap_if_direct_child(pid)
+    if lock_owner_is_alive(meta):
+        terminate_process_tree(pid)
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline:
+            _reap_if_direct_child(pid)
+            if not lock_owner_is_alive(meta):
+                return True
+            time.sleep(0.05)
+
+    _reap_if_direct_child(pid)
+    return not lock_owner_is_alive(meta)
+
+
+def down_fleet(
+    cfg: FleetConfig,
+    *,
+    only: str = "all",
+    timeout_sec: float = 5.0,
+) -> dict[str, Any]:
+    """Stop managed background daemons safely using strict PID+boot_id+proc_start verification."""
+    specs = expected_daemons(cfg, only=only)
+    scope = (only or "all").strip().lower()
+    targets: list[tuple[str, str, Path]] = [(s.name, s.kind, s.record_path) for s in specs]
+    seen = {s.name for s in specs}
+
+    if cfg.paths.daemons_dir.is_dir():
+        for rec_p in sorted(cfg.paths.daemons_dir.glob("*.json")):
+            if rec_p.is_symlink():
+                continue
+            rname = rec_p.stem
+            if rname in seen:
+                continue
+            rkind = _daemon_kind(rname)
+            if scope != "all" and rkind != scope:
+                continue
+            targets.append((rname, rkind, rec_p))
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+
+    with _daemon_ctl_lock(cfg):
+        for name, kind, rec_path in targets:
+            if not rec_path.exists() or rec_path.is_symlink():
+                results.append(
+                    {
+                        "name": name,
+                        "kind": kind,
+                        "status": "already_stopped",
+                        "ok": True,
+                        "pid": None,
+                        "reaped_stale": False,
+                    }
+                )
+                continue
+
+            meta = _read_record(rec_path)
+            if meta is None:
+                rec_path.unlink(missing_ok=True)
+                results.append(
+                    {
+                        "name": name,
+                        "kind": kind,
+                        "status": "already_stopped",
+                        "ok": True,
+                        "pid": None,
+                        "reaped_stale": True,
+                    }
+                )
+                continue
+
+            pid = int(meta.get("pid") or 0) or None
+            if not lock_owner_is_alive(meta):
+                rec_path.unlink(missing_ok=True)
+                results.append(
+                    {
+                        "name": name,
+                        "kind": kind,
+                        "status": "already_stopped",
+                        "ok": True,
+                        "pid": pid,
+                        "reaped_stale": True,
+                    }
+                )
+                continue
+
+            stopped = _stop_verified_daemon(meta, timeout_sec=timeout_sec)
+            if stopped:
+                rec_path.unlink(missing_ok=True)
+                log_event(cfg, "daemon_ctl", "daemon_stop", daemon=name, pid=pid)
+                results.append(
+                    {
+                        "name": name,
+                        "kind": kind,
+                        "status": "stopped",
+                        "ok": True,
+                        "pid": pid,
+                        "reaped_stale": False,
+                    }
+                )
+            else:
+                all_ok = False
+                results.append(
+                    {
+                        "name": name,
+                        "kind": kind,
+                        "status": "stop_failed",
+                        "ok": False,
+                        "pid": pid,
+                        "error": f"Process {pid} did not terminate within {timeout_sec}s",
+                    }
+                )
+
+    return {
+        "ts": utc_now_iso(),
+        "ok": all_ok,
+        "only": only,
+        "daemons": results,
+    }

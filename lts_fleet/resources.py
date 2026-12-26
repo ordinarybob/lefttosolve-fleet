@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import FleetConfig, atomic_write_text
+from .config import FleetConfig, MAX_WORKERS, SERVER_LEASE_CAP, atomic_write_text
 
 # Aggressiveness presets; thread rules are declarative `(min_cpus, threads)` pairs checked highest-first.
 AGGRESSIVENESS_PROFILES: dict[str, dict[str, Any]] = {
@@ -62,7 +62,7 @@ AGGRESSIVENESS_PROFILES: dict[str, dict[str, Any]] = {
         "gb_per_slot": 4.5,
         "admit_floor_gb": 2.8,
         "cpu_frac": 1.00,
-        "max_slots_cap": 10,
+        "max_slots_cap": 16,
         "lean_threads_rules": [(16, 3), (6, 2), (1, 1)],
         "lean_memory_mb": 10240,
         "nice_delta": 0,
@@ -418,10 +418,17 @@ def compute_budget(
         safe_single_mb = int(max(4096, min(prof["lean_memory_mb"], (snap.total_ram_gb - min(reserve_gb, 3.0)) * 1024 * 0.70)))
         lean_mem = (safe_single_mb // 512) * 512
 
-    rec_workers = max(1, min(10, int(round(max_slots * prof["solvers_per_slot"]))))
+    # Hosts <= 64 GiB default to LeftToSolve's 10-lease cap; larger workstations scale cleanly past 10 lease-free.
+    auto_worker_cap = SERVER_LEASE_CAP if snap.total_ram_gb <= 64.0 else MAX_WORKERS
+    rec_workers = max(1, min(auto_worker_cap, int(round(max_slots * prof["solvers_per_slot"]))))
     if snap.total_ram_gb < 14:
         rec_workers = min(rec_workers, 2)
-    rec_submitters = 2 if (max_slots >= 4 and rec_workers >= 6) else 1
+    if max_slots >= 10 and rec_workers >= 16:
+        rec_submitters = 3
+    elif max_slots >= 4 and rec_workers >= 6:
+        rec_submitters = 2
+    else:
+        rec_submitters = 1
 
     return ResourceBudget(
         aggressiveness=mode,
@@ -517,6 +524,18 @@ def process_start_id(pid: int) -> str:
                     return fields[19]  # starttime in clock ticks
         except OSError:
             return ""
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["ps", "-o", "lstart=", "-p", str(int(pid))],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).strip()
+            if out:
+                return " ".join(out.split())
+        except Exception:
+            return ""
     return ""
 
 
@@ -550,7 +569,7 @@ def pid_is_alive(pid: int, *, treat_permission_error_alive: bool = True) -> bool
         finally:
             k32.CloseHandle(handle)
 
-    # POSIX: reject Linux zombies (state 'Z') as dead
+    # POSIX: reject Linux & macOS zombies (state 'Z') as dead
     if sys.platform.startswith("linux"):
         try:
             stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
@@ -562,6 +581,20 @@ def pid_is_alive(pid: int, *, treat_permission_error_alive: bool = True) -> bool
         except FileNotFoundError:
             return False
         except OSError:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            st_out = subprocess.check_output(
+                ["ps", "-o", "stat=", "-p", str(int(pid))],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).strip()
+            if not st_out or st_out.startswith("Z"):
+                return False
+        except subprocess.CalledProcessError:
+            return False
+        except Exception:
             pass
 
     try:

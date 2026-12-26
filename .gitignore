@@ -25,6 +25,7 @@ workers/
 claims/
 logs/
 scratch/
+prompts/ready/
 
 # Local harness instruction drop-ins
 CLAUDE.md

@@ -16,6 +16,8 @@ from typing import Any
 _VALID_WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _VALID_GH_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 _PLACEHOLDER_HANDLES = {"", "your_github_handle", "your-github-handle", "changeme"}
+MAX_WORKERS = 64
+SERVER_LEASE_CAP = 10
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "github_handle": "",
@@ -109,10 +111,22 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return out
 
 
+def _index_to_worker_label(index: int) -> str:
+    """Convert 0-based index into Excel-style lowercase worker label: a..z, aa..az, ba..."""
+    chars: list[str] = []
+    n = index
+    while True:
+        n, rem = divmod(n, 26)
+        chars.append(chr(ord("a") + rem))
+        if n == 0:
+            break
+        n -= 1
+    return "".join(reversed(chars))
+
+
 def default_worker_names(count: int) -> list[str]:
-    count = max(1, min(10, int(count)))
-    letters = "abcdefghij"
-    return [letters[i] for i in range(count)]
+    count = max(1, min(MAX_WORKERS, int(count)))
+    return [_index_to_worker_label(i) for i in range(count)]
 
 
 def is_valid_github_handle(handle: str) -> bool:
@@ -174,6 +188,7 @@ class FleetPaths:
         self.claims_dir = self.root / "claims"
         self.bin_dir = self.claims_dir / ".bin"
         self.slots_dir = self.claims_dir / "compile_slots"
+        self.daemons_dir = self.claims_dir / "daemons"
         self.inbox_dir = self.claims_dir / "inbox"
         self.heartbeats_dir = self.claims_dir / "heartbeats"
         self.events_file = self.claims_dir / "events.jsonl"
@@ -195,12 +210,15 @@ class FleetPaths:
         self.tree_queue = self.workers_dir / ".tree_queue.json"
         self.root_queue = self.workers_dir / ".root_queue.json"
         self.logs_dir = self.root / "logs"
+        self.daemon_logs_dir = self.logs_dir / "daemons"
+        self.ready_prompts_dir = self.root / "prompts" / "ready"
 
     def ensure_runtime_dirs(self) -> None:
         for d in (
             self.workers_dir,
             self.claims_dir,
             self.slots_dir,
+            self.daemons_dir,
             self.inbox_dir,
             self.heartbeats_dir,
             self.handoff_pending,
@@ -209,6 +227,7 @@ class FleetPaths:
             self.handoff_raced,
             self.handoff_failed,
             self.logs_dir,
+            self.daemon_logs_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
 
