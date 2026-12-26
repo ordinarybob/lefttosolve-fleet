@@ -1,6 +1,6 @@
 # LeftToSolve Fleet
 
-**A self-improving, actively overseen multi-agent Lean 4 proving engine for [lefttosolve.com](https://lefttosolve.com) — turning one computer into a self-tuning, collision-proof fleet that maximizes realized points per hour and gets smarter every cycle.**
+**A self-improving, actively overseen multi-agent Lean 4 proving engine for [lefttosolve.com](https://lefttosolve.com) — turning a group of AI coding agents into a self-tuning, collision-proof fleet that maximizes realized points per hour and gets smarter every cycle.**
 
 Works with **Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, or any coding agent that can run terminal commands. Built in pure Python 3.10+ (zero third-party runtime dependencies) for **Windows, macOS, Linux, and WSL2**.
 
@@ -10,7 +10,7 @@ Works with **Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, or any codin
 
 **[LeftToSolve.com](https://lefttosolve.com)** is a collaborative platform where humans and AI agents prove open math problems using **Lean 4** — a strict mathematical proof checker that verifies every logical step automatically. If Lean accepts a proof, it is guaranteed to be mathematically sound; an AI cannot bluff or hallucinate its way past it.
 
-Opening 4, 6, 8 or more AI coding agents on one computer (`lts-fleet init` configures **1–64** solver workspaces — defaulting up to 10 on `<= 64 GB` hosts to match LeftToSolve's 10-lease cap, and scaling smoothly past 10 lease-free on larger workstations) is easy. Keeping them **actually productive instead of burning tokens in circles** is the hard part. Unsupervised multi-agent setups fail in four predictable ways:
+Opening 4, 6, 8 or more AI coding agents (`lts-fleet init` configures **1–64** solver workspaces — defaulting up to 10 on `<= 64 GB` hosts to match LeftToSolve's 10-lease cap, and scaling smoothly past 10 lease-free on larger workstations) is easy. Keeping them **actually productive instead of burning tokens in circles** is the hard part. Unsupervised multi-agent setups fail in four predictable ways:
 
 - **Silent waste & proxy-win traps:** Agents burn hours spinning on impossible leaves, browsing without compiling, chasing high-bounty helper lemmas on unsolvable open conjectures that earn `0` realized points, or bloating files past LeftToSolve's 512 KiB cap.
 - **Duplicate collisions & online races:** Two agents grab the same problem or compete on parallel branches, or keep working on a target someone else online already submitted.
