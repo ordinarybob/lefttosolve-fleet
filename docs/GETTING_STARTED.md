@@ -164,7 +164,7 @@ Check their live status anytime with `lts-fleet up --status` (logs are written u
 
 ### Step 3 — Launch Your Solver Chats & Active Overseer
 
-Open your coding agent app (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, etc.) pointed at your workspace folder. `lts-fleet init` already generated ready-to-paste prompts in `prompts/ready/` (run `lts-fleet prompts` anytime if you later edit `worker_names` in `fleet.config.json`):
+Open your AI agent app (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, etc.) pointed at your workspace folder. `lts-fleet init` already generated ready-to-paste prompts in `prompts/ready/` (run `lts-fleet prompts` anytime if you later edit `worker_names` in `fleet.config.json`):
 
 1. **Solver Sessions (`1–64` agents):** Open **N** chats and paste `prompts/ready/solver-a.md`, `solver-b.md`, ... (one file per session — your worker ID is already filled in).
 2. **Active Overseer Session (Core Pillar):** Open one dedicated chat with `prompts/ready/overseer.md` and run it on a **15–20 minute schedule**. The Overseer runs `lts-fleet overseer audit`, `spot-check`, and `race-check --auto-nudge`, inspecting actual `.lean` files on disk so stuck loops, oversized files, and external PR races get stopped before burning tokens or compute.

@@ -1,12 +1,12 @@
 # Single-System Resource Tuning & Aggressiveness Model
 
-> **In plain English:** AI coding agents spend roughly **70% of their time thinking and talking to the LLM**, and only ~30% actually running Lean 4. Lean checks are short, memory-hungry bursts (~4–6 GB each, occasionally spiking to ~10 GB). Because of that rhythm, you can smoothly run roughly **twice as many AI agents as simultaneous Lean compile slots** — as long as a traffic controller queues overlapping checks whenever free RAM dips. That is what the `quiet` / `balanced` / `max` setting does automatically.
+> **In plain English:** AI agents spend roughly **70% of their time thinking and talking to the LLM**, and only ~30% actually running Lean 4. Lean checks are short, memory-hungry bursts (~4–6 GB each, occasionally spiking to ~10 GB). Because of that rhythm, you can smoothly run roughly **twice as many AI agents as simultaneous Lean compile slots** — as long as a traffic controller queues overlapping checks whenever free RAM dips. That is what the `quiet` / `balanced` / `max` setting does automatically.
 >
 > *Most users never need to tune individual numbers — pick `quiet`, `balanced`, or `max` in `fleet.config.json`. The measurements and mechanics below are for engineers who want to inspect or override the model.*
 
 ---
 
-Lean 4 Mathlib proof compilation is **memory-bursty** and **burst-parallel**, whereas LLM coding agents spend **~65–80% of wall time waiting on model API calls and reasoning**. Running `N` solver agents on one machine without coordination either leaves the box underutilized (if you cap at 1 agent) or OOM-thrashes into swap (if 6 agents invoke `lake env lean` simultaneously).
+Lean 4 Mathlib proof compilation is **memory-bursty** and **burst-parallel**, whereas AI agents spend **~65–80% of wall time waiting on model API calls and reasoning**. Running `N` solver agents on one machine without coordination either leaves the box underutilized (if you cap at 1 agent) or OOM-thrashes into swap (if 6 agents invoke `lake env lean` simultaneously).
 
 `lts-fleet` solves this with an **empirical aggressiveness profile (`quiet` | `balanced` | `max`)** paired with a **real-time closed-loop RAM/CPU admission gate (`CompileSlotGate`)**.
 
