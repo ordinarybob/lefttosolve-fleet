@@ -176,7 +176,6 @@ class FleetPaths:
         self.slots_dir = self.claims_dir / "compile_slots"
         self.inbox_dir = self.claims_dir / "inbox"
         self.heartbeats_dir = self.claims_dir / "heartbeats"
-        self.daemons_dir = self.claims_dir / "daemons"
         self.events_file = self.claims_dir / "events.jsonl"
         self.skip_file = self.claims_dir / "skip_targets.jsonl"
         self.raced_cache_file = self.claims_dir / "raced_cache.jsonl"
@@ -204,7 +203,6 @@ class FleetPaths:
             self.slots_dir,
             self.inbox_dir,
             self.heartbeats_dir,
-            self.daemons_dir,
             self.handoff_pending,
             self.handoff_processing,
             self.handoff_done,

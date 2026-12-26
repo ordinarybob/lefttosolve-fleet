@@ -1,3 +1,3 @@
-"""LeftToSolve Fleet — Run a coordinated team of AI coding agents on one computer for lefttosolve.com."""
+"""LeftToSolve Fleet — Single-system multi-agent Lean 4 orchestration toolkit."""
 
-__version__ = "0.2.0"
+__version__ = "0.1.0"

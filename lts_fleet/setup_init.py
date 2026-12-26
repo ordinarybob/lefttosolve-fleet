@@ -203,70 +203,6 @@ def _materialize_workspace_assets(cfg: FleetConfig) -> None:
                 pass
 
 
-def render_ready_prompts(cfg: FleetConfig) -> dict[str, Any]:
-    """Generate ready-to-paste per-worker prompts in `prompts/ready/` with `<WORKER_ID>` filled in."""
-    src_prompts = cfg.paths.root / "prompts"
-    if not (src_prompts / "SOLVER_PROMPT.md").is_file():
-        bundled = _resolve_bundled_asset_root()
-        if bundled is not None and (bundled / "prompts" / "SOLVER_PROMPT.md").is_file():
-            src_prompts = bundled / "prompts"
-
-    ready_dir = cfg.paths.root / "prompts" / "ready"
-    ready_dir.mkdir(parents=True, exist_ok=True)
-
-    solver_files: list[str] = []
-    solver_tpl_path = src_prompts / "SOLVER_PROMPT.md"
-    if solver_tpl_path.is_file():
-        solver_tpl = solver_tpl_path.read_text(encoding="utf-8", errors="replace")
-        # Remove stale solver-*.md files if worker_names shrank
-        wanted = {f"solver-{w}.md" for w in cfg.worker_names}
-        for old in ready_dir.glob("solver-*.md"):
-            if old.name not in wanted:
-                old.unlink(missing_ok=True)
-        for w in cfg.worker_names:
-            out_path = ready_dir / f"solver-{w}.md"
-            rendered = solver_tpl.replace("<WORKER_ID>", w)
-            atomic_write_text(out_path, rendered)
-            solver_files.append(str(out_path))
-
-    overseer_out = ""
-    overseer_tpl = src_prompts / "OVERSEER_PROMPT.md"
-    if overseer_tpl.is_file():
-        dst = ready_dir / "overseer.md"
-        atomic_write_text(dst, overseer_tpl.read_text(encoding="utf-8", errors="replace"))
-        overseer_out = str(dst)
-
-    agent_out = ""
-    agent_tpl = src_prompts / "AGENT_INSTRUCTIONS.md"
-    if agent_tpl.is_file():
-        dst = ready_dir / "AGENT_INSTRUCTIONS.md"
-        atomic_write_text(dst, agent_tpl.read_text(encoding="utf-8", errors="replace"))
-        agent_out = str(dst)
-
-    guide_lines = [
-        "LeftToSolve Fleet — Ready-to-Paste Agent Prompts",
-        "================================================",
-        "",
-        "Each file below already has its worker letter filled in — no find-and-replace needed.",
-        "",
-        "Solver chats (paste ONE file per AI chat window):",
-        *[f"  - prompts/ready/solver-{w}.md   -> AI Solver {w.upper()}" for w in cfg.worker_names],
-        "",
-        "Optional Overseer chat (run on a 15-20 minute schedule to audit & coach the fleet):",
-        "  - prompts/ready/overseer.md",
-        "",
-        "Tip: If you change `worker_count` or `worker_names` in `fleet.config.json`, run `lts-fleet prompts` to refresh these files.",
-        "",
-    ]
-    atomic_write_text(ready_dir / "HOW_TO_USE.txt", "\n".join(guide_lines))
-    return {
-        "ready_dir": str(ready_dir),
-        "solvers": solver_files,
-        "overseer": overseer_out,
-        "agent_instructions": agent_out,
-    }
-
-
 def _sync_fc_to_pinned_commit(git_bin: str, fc_root: Path, want_commit: str) -> bool:
     if not want_commit:
         return True
@@ -849,14 +785,11 @@ def run_init(
     cfg.paths.ensure_runtime_dirs()
     _write_submit_env(cfg)
     _materialize_workspace_assets(cfg)
-    ready_info = render_ready_prompts(cfg)
 
     if not cfg.paths.skip_file.exists():
         atomic_write_text(cfg.paths.skip_file, "")
 
     print(f"[ok] Saved configuration to {cfg.config_path}")
-    if ready_info.get("solvers"):
-        print(f"[ok] Generated {len(ready_info['solvers'])} ready-to-paste prompt(s) in prompts/ready/")
 
     if skip_clone:
         print("[skip] Skipped cloning repositories (--skip-clone).")
@@ -916,10 +849,9 @@ def run_init(
         print("\nIMPORTANT — Add this SSH Authentication Key at https://github.com/settings/ssh/new for OMA_SUBMIT=site:")
         print(f"  {pub_key_reminder}\n")
     print("Next steps:")
-    print("  1. Check that everything is green:  lts-fleet doctor")
-    print("  2. Start background helpers:        lts-fleet up --detach")
-    print("  3. Open your AI coding tool (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)")
-    print("     and paste one ready-made prompt per chat from prompts/ready/:")
-    print("     " + ", ".join(f"solver-{w}.md" for w in cfg.worker_names))
-    print("  4. Optional: paste prompts/ready/overseer.md into one supervisor chat (or run `lts-fleet status`)")
+    print("  1. Verify everything with:   lts-fleet doctor")
+    sub_cmds = "  (and `lts-fleet submitter --name submitter-2`)" if s_count > 1 else ""
+    print(f"  2. Start background daemons: lts-fleet submitter{sub_cmds}  +  lts-fleet refresher")
+    print("  3. Launch solver agents using prompts/SOLVER_PROMPT.md (replace <WORKER_ID> with: " + ", ".join(cfg.worker_names) + ")")
+    print("  4. Launch an overseer agent using prompts/OVERSEER_PROMPT.md (or run `lts-fleet overseer audit`)")
     return 0

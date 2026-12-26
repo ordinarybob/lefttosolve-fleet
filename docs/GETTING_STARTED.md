@@ -4,9 +4,9 @@ This step-by-step guide walks you from a fresh computer to a running multi-agent
 
 ---
 
-## 1. Install the 4 Free Prerequisites
+## 1. Install the Prerequisites
 
-LeftToSolve Fleet coordinates AI agents on your machine using four standard tools: **Python 3.10+**, **Git**, the **GitHub CLI (`gh`)**, and **Lean 4 (`elan`)**.
+LeftToSolve Fleet coordinates AI agents on your machine using standard free tools: **Python 3.10+**, **Git**, the **GitHub CLI (`gh`)**, and **Lean 4 (`elan`)** (plus `coreutils` on macOS).
 
 ### Windows
 
@@ -19,7 +19,7 @@ winget install --id Git.Git -e
 # 2. GitHub CLI
 winget install --id GitHub.cli -e
 
-# 3. Python 3.12 (standard install — preferred over the Microsoft Store stub)
+# 3. Python 3.12 (standard install — avoid the Microsoft Store WindowsApps stub)
 winget install --id Python.Python.3.12 -e
 ```
 
@@ -44,7 +44,7 @@ brew install git gh python@3.12 coreutils
 curl https://elan.lean-lang.org/elan-init.sh -sSf | sh
 ```
 
-*(Homebrew `coreutils` gives macOS the `gtimeout` utility that Lean verification scripts expect; `lts-fleet` wires it up automatically.)*
+*(Homebrew `coreutils` provides `gtimeout`, which Lean verification scripts require; `lts-fleet` wires it up as `timeout` automatically.)*
 
 Restart your terminal (or run `source "$HOME/.elan/env"`), then sign in to GitHub:
 
@@ -62,7 +62,7 @@ sudo apt install -y git gh python3 python3-venv curl openssh-client
 curl https://elan.lean-lang.org/elan-init.sh -sSf | sh
 ```
 
-*(Optional on Linux: `sudo apt install -y bubblewrap` enables sandboxed proof checks automatically.)*
+*(Optional on Linux: `sudo apt install -y bubblewrap` enables sandboxed proof checks; `lts-fleet init` provisions self-contained submitter checkouts automatically so sandboxing works cleanly under `$HOME`.)*
 
 Restart your terminal (or run `source "$HOME/.elan/env"`), then sign in to GitHub:
 
@@ -72,80 +72,115 @@ gh auth login
 
 ---
 
-## 2. Download and Set Up LeftToSolve Fleet
+## 2. Install `lts-fleet` and Run Setup
 
-1. Go to [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) and download the **Quickstart** file for your OS:
-   - **Windows:** `lefttosolve-fleet-v0.2.0-quickstart.zip`
-   - **macOS / Linux / WSL2:** `lefttosolve-fleet-v0.2.0-quickstart.tar.gz`
-2. Extract it to a short folder path (for example `C:\lefttosolve-fleet` on Windows or `~/lefttosolve-fleet` on macOS/Linux).
-3. Run the quickstart script:
-   - **Windows:** Double-click **`quickstart.bat`** (or run `.\quickstart.ps1` in PowerShell).
-   - **macOS / Linux / WSL2:** Open a terminal in that folder and run `./quickstart.sh`.
+Create a short workspace folder (for example `C:\lefttosolve-fleet` on Windows or `~/lefttosolve-fleet` on macOS/Linux) and install `lts-fleet` from the **`v0.1.0` GitHub Release wheel** (or from a git clone).
 
-### What the Setup Wizard Asks You
+**Option A — Release Wheel (`uv`, `pipx`, or `venv`):**
 
-The wizard (`lts-fleet init`) measures your RAM and CPU cores, shows you recommendations, and asks four simple questions:
+Download `lefttosolve_fleet-0.1.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
+
+```bash
+# Globally with uv (recommended):
+uv tool install lefttosolve_fleet-0.1.0-py3-none-any.whl
+
+# Or globally with pipx:
+pipx install lefttosolve_fleet-0.1.0-py3-none-any.whl
+
+# Or inside a workspace virtual environment:
+mkdir -p ~/lefttosolve-fleet && cd ~/lefttosolve-fleet
+python3 -m venv .venv
+# Linux / macOS / WSL2:  source .venv/bin/activate
+# Windows PowerShell:    .\.venv\Scripts\Activate.ps1
+pip install lefttosolve_fleet-0.1.0-py3-none-any.whl
+```
+
+**Option B — Editable Install from Git Clone:**
+
+```bash
+git clone https://github.com/ordinarybob/lefttosolve-fleet.git
+cd lefttosolve-fleet
+python3 -m venv .venv
+# Linux / macOS / WSL2:  source .venv/bin/activate
+# Windows PowerShell:    .\.venv\Scripts\Activate.ps1
+pip install -e .
+```
+
+Now run the guided setup wizard inside your workspace folder:
+
+```bash
+lts-fleet init
+```
+
+### What `lts-fleet init` Asks You
+
+The wizard probes your RAM and CPU cores, shows recommended budgets for your hardware, and asks four simple questions:
 
 1. **GitHub handle:** Your GitHub username (auto-detected if you already ran `gh auth login`).
 2. **Speed mode (`quiet` / `balanced` / `max`):**
-   - Pick **`quiet`** if this is your daily computer and you want zero lag.
-   - Pick **`balanced`** for a fast default that still keeps your machine responsive.
+   - Pick **`quiet`** if this is your daily computer and you want minimal impact.
+   - Pick **`balanced`** for a fast everyday default.
    - Pick **`max`** for a dedicated machine or overnight runs.
-3. **Number of solver workspaces (1–10):** Press Enter to accept the recommendation for your RAM.
-4. **Generate an SSH key for fast uploads? (`y/n`):** Choose **`y`**.
+3. **Number of solver workspaces (1–10) & background submitters (1–2):** Press Enter to accept the recommendation for your RAM (`2` submitters is recommended on 32–64 GB hosts).
+4. **Generate an SSH key for `OMA_SUBMIT=site`? (`y/n`):** Choose **`y`** (required for the default `site` upload mode).
 
-The wizard then downloads the LeftToSolve problem catalog and pre-compiled Lean math library cache once (this first download takes a few minutes; after that, proofs compile in seconds) and creates personalized prompt files inside `prompts/ready/`.
+The wizard downloads `open-math-agents` (connecting `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to the exact commit in `data/catalog.json`, warms the pre-compiled Mathlib cache once (takes a few minutes the first time; proofs compile in seconds afterward), and creates isolated per-worker worktrees sharing one Mathlib cache.
 
 ---
 
-## 3. Add Your SSH Key to GitHub (2 Minutes, Big Speedup)
+## 3. Upload Your SSH Authentication Key to GitHub (Required for Default `site` Mode)
 
 At the end of setup, `lts-fleet init` prints a single line starting with `ssh-ed25519 ...`.
 
-1. Copy that line (you can also view it anytime in `~/.ssh/oma_lefttosolve_ed25519.pub` or `%USERPROFILE%\.ssh\oma_lefttosolve_ed25519.pub`).
+1. Copy that line (stored at `~/.ssh/oma_lefttosolve_ed25519.pub` on Linux/macOS or `%USERPROFILE%\.ssh\oma_lefttosolve_ed25519.pub` on Windows).
 2. Open **[https://github.com/settings/ssh/new](https://github.com/settings/ssh/new)**.
 3. Give it a title like `LeftToSolve Upload Key`, keep Key Type as **Authentication Key**, paste the line, and click **Add SSH key**.
 
-**Why?** LeftToSolve verifies your identity via your public GitHub SSH key so your background uploader can send finished proofs directly to the website in seconds instead of opening slower fallback Pull Requests.
+**Why?** Default `submission.mode` is `"site"`, where LeftToSolve verifies signed direct uploads against your public key at `https://github.com/<your-handle>.keys`. *(If you do not want to use `site` mode, change `"mode": "pr"` under `"submission"` in `fleet.config.json` to submit via Pull Requests instead.)*
 
 ---
 
 ## 4. Launch Your Fleet
 
-*(If you installed via Quickstart, use `.\lts-fleet` on Windows or `./lts-fleet` on macOS/Linux. If you installed globally with `uv tool install` or `pipx`, just type `lts-fleet`.)*
-
-### Step 1 — Verify Health
+### Step 1 — Run the Preflight Health Check
 
 ```bash
 lts-fleet doctor
 ```
 
-Look for `0 error(s)` at the bottom. If anything shows `[ERR]`, the message tells you the exact fix.
+Confirm the summary reads `0 error(s)`. If anything reports `[ERR]`, follow the exact fix printed next to it.
 
-### Step 2 — Start the Background Helpers
+### Step 2 — Start the Background Daemons
+
+Open two lightweight terminals (or `tmux` / `screen` panes) in your workspace folder:
 
 ```bash
-lts-fleet up --detach
+# Terminal 1 — verifies and uploads proofs handed off by your solvers:
+lts-fleet submitter
+
+# Terminal 2 — keeps the problem queues synced with upstream every 8 minutes:
+lts-fleet refresher
 ```
 
-This starts the problem-list refresher and proof uploader in the background so your AI agents never wait around for uploads.
+If you configured `submitter_count: 2` in `fleet.config.json`, open a third terminal for the second submitter:
 
-### Step 3 — Start Your AI Solver Chats
+```bash
+lts-fleet submitter --name submitter-2
+```
 
-Open your preferred AI coding app (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, etc.) in your fleet folder and open as many chats as you configured (for example, 4 chats for workers `a`, `b`, `c`, `d`):
+### Step 3 — Launch Your Solver Chats & Active Overseer
 
-- In Chat 1, paste the contents of **`prompts/ready/solver-a.md`**.
-- In Chat 2, paste the contents of **`prompts/ready/solver-b.md`**.
-- In Chat 3, paste **`prompts/ready/solver-c.md`**, and so on.
+Open your coding agent app (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, etc.) pointed at your workspace folder:
 
-Each prompt already has its worker letter filled in — no editing required.
+1. **Solver Sessions (`1–10` agents):** Open **N** chats (for example 4 chats for workers `a`, `b`, `c`, `d`). Give each chat [`prompts/SOLVER_PROMPT.md`](../prompts/SOLVER_PROMPT.md), replacing `<WORKER_ID>` with that session's assigned letter (`a`, `b`, `c`, ...).
+2. **Active Overseer Session (Core Pillar):** Open one dedicated chat with [`prompts/OVERSEER_PROMPT.md`](../prompts/OVERSEER_PROMPT.md) and run it on a **15–20 minute schedule**. The Overseer runs `lts-fleet overseer audit`, `spot-check`, and `race-check --auto-nudge`, inspecting actual `.lean` files on disk so stuck loops, oversized files, and external PR races get stopped before burning tokens or compute.
 
-### Step 4 — Check Progress, Pause, or Stop
+### Step 4 — Everyday Control Commands
 
-- **See live progress:** `lts-fleet status`
-- **Pause gracefully** (agents finish their current proof and stop taking new ones): `lts-fleet pause`
-- **Resume work:** `lts-fleet resume`
-- **Stop background helpers:** `lts-fleet down`
+- **Check live dashboard anytime:** `lts-fleet status`
+- **Pause gracefully** (workers finish their current proof and stop claiming new work): `lts-fleet pause` *(or `lts-fleet pause --project` for a project-wide freeze)*
+- **Resume work:** `lts-fleet resume` *(or `lts-fleet resume --project` to clear a project-wide freeze)*
+- **Check hardware speed modes:** `lts-fleet resources --compare`
 
 ---
 
@@ -155,20 +190,20 @@ Each prompt already has its worker letter filled in — no editing required.
 | :--- | :--- |
 | `gh found ... but not logged in` | Run `gh auth login`, finish signing in via browser, and re-run `lts-fleet doctor`. |
 | `lake not found` | Install Lean 4 from [elan.lean-lang.org](https://elan.lean-lang.org), open a new terminal, and re-run `lts-fleet init`. |
-| Computer feels sluggish while agents run | Open `fleet.config.json`, change `"aggressiveness": "balanced"` to `"quiet"`, and save. Running helpers adapt automatically — no restart needed. |
-| Rebooted computer while fleet was running | Simply run `lts-fleet up --detach` again. Stale locks and compile slots from the previous boot are cleaned up automatically. |
-| Changed `worker_count` in `fleet.config.json` | Run `lts-fleet init` (to add any new worker folders) or `lts-fleet prompts` (to refresh `prompts/ready/`). |
-| Windows warning about `WindowsApps\python.exe` | Install standard Python (`winget install Python.Python.3.12`) or `uv`, so cancelled solver scripts never linger as background orphans. |
+| macOS `[ERR] bash runtime missing working python3 >= 3.10 or timeout` | Run `brew install coreutils`, reopen your terminal, and re-run `lts-fleet doctor`. |
+| Computer feels sluggish while agents run | Edit `"aggressiveness"` in `fleet.config.json` from `"balanced"` to `"quiet"` and save (running daemons pick it up automatically), or pass `LTS_AGGRESSIVENESS=quiet` for a single command. |
+| Rebooted computer while fleet was running | Restart `lts-fleet submitter` (and `submitter-2` if configured) and `lts-fleet refresher`. Stale locks and compile slots from the previous boot are reaped automatically. |
+| Windows warning about `WindowsApps\python.exe` | Install standard Python (`winget install Python.Python.3.12`) or `uv`, and optionally run [`extras/windows/local_orphan_guard.ps1`](../extras/windows/local_orphan_guard.ps1). |
 
 ---
 
 ## 6. Plain-English Glossary
 
-- **Lean 4 & Mathlib:** Lean 4 is a programming language and strict proof checker; Mathlib is its massive community library of already-proved mathematics. Every proof submitted to LeftToSolve must pass Lean 4's kernel checker with zero shortcuts (`sorry`, `axiom`, or `native_decide`).
-- **Root Problem vs. Reduction Tree & Sibling Leaves:** A *root problem* is a standalone math question. Sometimes a hard problem is broken down into smaller helper questions (a *reduction tree*), whose individual sub-goals are called *sibling leaves* (`H1`, `H2`, ...).
-- **Realized Points vs. Held Points:** On LeftToSolve, solving a direct root problem awards points right away. Solving one leaf of a reduction tree holds those points until **every** sibling leaf in that tree is proved all the way back to the root. That is why `lts-fleet` prioritizes direct roots and small trees you can finish completely.
-- **Worktree (Isolated Desk):** A lightweight separate folder copy of the problem repository for each AI agent (`workers/solver-a`, `solver-b`, ...) that shares one Mathlib download so you do not waste tens of gigabytes of disk space.
-- **Compile Slot:** A ticket in `lts-fleet`'s memory traffic controller. Even if 6 AI agents are running, only as many Lean proof checks run at the exact same second as your free RAM safely allows — the rest wait a few seconds in line instead of freezing your computer.
-- **Raced Target:** A problem that someone else on LeftToSolve submitted or merged while your agent was working on it. `lts-fleet` detects this automatically so your agent drops it and moves on.
-- **Refresher & Submitter:** The two lightweight background helpers started by `lts-fleet up`. The *refresher* updates the list of open problems every 8 minutes; the *submitter* takes finished proofs from your agents, runs the official checks, and uploads batches to LeftToSolve.
-- **Overseer:** An optional supervisor agent (using `prompts/ready/overseer.md`) that checks the fleet every 15–20 minutes, verifies actual proof files on disk, catches races or stuck loops, and drops short correction notes into an agent's inbox.
+- **Lean 4 & Mathlib:** Lean 4 is a programming language and strict mathematical proof checker; Mathlib is its large community library of already-proved theorems. Every proof accepted by LeftToSolve passes Lean 4's kernel with zero shortcuts (`sorry`, custom `axiom`, `admit`, or `native_decide`).
+- **Root Problem vs. Reduction Tree & Sibling Leaves:** A *root problem* is a standalone theorem. Sometimes a hard problem is decomposed into smaller helper goals (a *reduction tree*), whose individual sub-goals are called *sibling leaves* (`H1`, `H2`, ...).
+- **Realized Points vs. Held Points:** Solving a direct root problem awards points immediately. Solving one leaf of a reduction tree holds those points until **every** sibling leaf in that tree is proved all the way back to the root. That is why `lts-fleet` prioritizes direct roots and shallow trees you can finish completely.
+- **Worktree (Isolated Desk):** A lightweight separate folder copy of the problem repository for each AI agent (`workers/solver-a`, `solver-b`, ...) sharing one Mathlib `.lake/packages` cache so you avoid duplicating tens of gigabytes on disk.
+- **Compile Slot (`CompileSlotGate`):** A slot in `lts-fleet`'s real-time RAM traffic controller. Even with 6–10 agents active, only as many Lean compiles run simultaneously as your free RAM safely supports — the rest wait in FIFO order instead of freezing your machine.
+- **Raced Target:** A problem that someone else on LeftToSolve submitted or merged while your agent was working on it. `lts-fleet` checks `/api/pending` and `/api/desk/taken` automatically so your agent stops and pivots cleanly.
+- **Refresher & Submitter Daemons:** Two lightweight background processes (`lts-fleet refresher` and `lts-fleet submitter`). The *refresher* updates open problem queues every 8 minutes; the *submitter* takes proofs handed off in `<1s`, runs full official verification (`tools/check.sh`), and uploads batches to LeftToSolve.
+- **Built-In Active Overseer:** A core pillar of LeftToSolve Fleet (using `prompts/OVERSEER_PROMPT.md` and `lts-fleet overseer`). Every 15–20 minutes, it checks live telemetry, independently inspects actual `.lean` files on disk for size/soundness traps, catches online races, and sends targeted nudges to workers' inboxes so an unattended fleet stays productive and clean.

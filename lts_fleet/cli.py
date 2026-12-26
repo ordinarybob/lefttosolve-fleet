@@ -19,7 +19,6 @@ from .claims import (
     renew_problem,
 )
 from .config import FleetConfig, atomic_write_text, normalize_worker_id
-from .daemon_ctl import down_daemons, up_daemons
 from .discover import next_targets
 from .events import ack_inbox, post_inbox_message, read_inbox, surface_unread_notices, utc_now_iso
 from .lean_ops import compile_lean_file, stage_target
@@ -33,7 +32,7 @@ from .overseer import (
     run_spot_check,
 )
 from .resources import AGGRESSIVENESS_PROFILES, CompileSlotGate, compute_budget, probe_host
-from .setup_init import render_ready_prompts, run_doctor, run_init
+from .setup_init import run_doctor, run_init
 from .submitter import handoff_proof, run_atomic_submit, run_submitter_daemon
 
 
@@ -423,14 +422,14 @@ def _cmd_inbox(cfg: FleetConfig, args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="lts-fleet",
-        description="Run a coordinated team of AI coding agents on one computer for lefttosolve.com (Lean 4)",
+        description="Single-system multi-agent Lean 4 orchestration & oversight toolkit for lefttosolve.com",
     )
     p.add_argument("--config", default=None, help="Path to fleet.config.json (auto-discovered by default)")
     p.add_argument("--version", action="version", version=f"lefttosolve-fleet {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     # init
-    p_init = sub.add_parser("init", help="Guided first-time setup wizard and workspace builder")
+    p_init = sub.add_parser("init", help="Interactive setup wizard & workspace provisioner")
     p_init.add_argument("--handle", default="", help="GitHub handle")
     p_init.add_argument("--aggressiveness", choices=("quiet", "balanced", "max"), default="")
     p_init.add_argument("--workers", type=int, default=0)
@@ -441,18 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--generate-ssh-key", action="store_true")
 
     # doctor
-    sub.add_parser("doctor", help="Check that tools, repos, and settings are ready to run")
-
-    # up / down / prompts
-    p_up = sub.add_parser("up", help="Start background queue refresher and submitter helper(s) in one command")
-    p_up.add_argument("--detach", action="store_true", help="Run in the background and return to your shell")
-    p_up.add_argument("--json", action="store_true")
-
-    p_down = sub.add_parser("down", help="Stop background helpers started with `lts-fleet up`")
-    p_down.add_argument("--json", action="store_true")
-
-    p_pr = sub.add_parser("prompts", help="Generate ready-to-paste per-worker agent prompts in prompts/ready/")
-    p_pr.add_argument("--json", action="store_true")
+    sub.add_parser("doctor", help="Preflight health check for OS, toolchain, repos, and config")
 
     # resources
     p_res = sub.add_parser("resources", help="Inspect host RAM/CPU and aggressiveness compile budgets")
@@ -595,33 +583,6 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.command == "doctor":
             return run_doctor(cfg)
-        if args.command == "up":
-            return up_daemons(cfg, detach=args.detach, json_out=args.json)
-        if args.command == "down":
-            res = down_daemons(cfg)
-            if args.json:
-                _print_json(res)
-            else:
-                if res["stopped"]:
-                    for item in res["stopped"]:
-                        print(f"  [stopped] {item['role']} (pid={item['pid']})")
-                else:
-                    print("No running managed fleet helpers found.")
-                if res["failed"]:
-                    for item in res["failed"]:
-                        print(f"  [failed]  could not stop {item['role']} (pid={item['pid']})", file=sys.stderr)
-            return 1 if res["failed"] else 0
-        if args.command == "prompts":
-            info = render_ready_prompts(cfg)
-            if args.json:
-                _print_json(info)
-            else:
-                print(f"Generated {len(info['solvers'])} ready-to-paste solver prompt(s) in {info['ready_dir']}:")
-                for w in cfg.worker_names:
-                    print(f"  - prompts/ready/solver-{w}.md")
-                if info.get("overseer"):
-                    print("  - prompts/ready/overseer.md")
-            return 0
         if args.command == "resources":
             return _cmd_resources(cfg, args)
         if args.command == "discover":
