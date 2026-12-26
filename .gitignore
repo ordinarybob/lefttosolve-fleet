@@ -1,12 +1,24 @@
-# Local runtime configuration & secrets
+# Local workspace config & runtime state (never commit personal handles, keys, or clones)
 fleet.config.json
+fleet.config.*.json
+!fleet.config.example.json
+fleet.config.json.bak
 submit.env
+*.env
+.env
+.env.*
 *.pem
+*.key
+*.ppk
 *_ed25519
 *_ed25519.pub
-.env
+*_rsa
+*_rsa.pub
+*_ecdsa
+*_ecdsa.pub
+.ssh/
 
-# Runtime workspace, clones, worktrees, and live state
+# Cloned upstream repos & per-worker runtimes
 open-math-agents/
 formal-conjectures/
 workers/
@@ -14,11 +26,19 @@ claims/
 logs/
 scratch/
 
-# Python artifacts
+# Local harness instruction drop-ins
+CLAUDE.md
+AGENTS.md
+
+# Python packaging / caches / OS clutter
 __pycache__/
 *.py[cod]
 *.egg-info/
-.pytest_cache/
 dist/
 build/
 .venv/
+venv/
+.pytest_cache/
+*.log
+.DS_Store
+Thumbs.db

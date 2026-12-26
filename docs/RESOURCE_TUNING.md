@@ -29,11 +29,13 @@ Observed across an 8-solver + 2-submitter fleet compiling real `lefttosolve.com`
 | Budgeted GiB / Compile Slot | `5.8 GiB` | `5.0 GiB` | `4.5 GiB` |
 | Live Admission Headroom Floor | `4.2 GiB` | `3.5 GiB` | `2.8 GiB` |
 | Target CPU Fraction | `35%` | `70%` | `100%` |
-| `lean -j` (threads/compile) | `1` | `1` (`<8` CPUs) or `2` (`>=8`) | `1` / `2` / `3` (`>=16` CPUs) |
-| `lean -M` (heap cap / process) | `6144 MiB` | `8192 MiB` | `10240 MiB` |
-| OS Process Priority | `nice +10` / Below Normal | `nice +5` / Below Normal | Normal |
+| `lean -j` (threads/compile) | `1` | `1` (`<8` CPUs) or `2` (`>=8`) | `1` (`<6`) / `2` (`6..15`) / `3` (`>=16`) |
+| `lean -M` (heap cap / `compile` & `stage`) | `6144 MiB` | `8192 MiB` | `10240 MiB` |
+| OS Process Priority | `nice +10` / Below Normal | `nice +5` / Below Normal | Inherit parent priority |
 | Hard Slot Cap | `2` | `6` | `10` |
 | Recommended Solvers (`<= 10` lease cap) | `round(1.5 × slots)` | `round(2.0 × slots)` | `round(2.5 × slots)` |
+
+> **Note on `submitter` (`tools/check.sh`) memory limits:** `lean -j` and `lean -M` flags apply directly to `lts-fleet compile` and `lts-fleet stage` (`lake env lean`). Upstream `open-math-agents/tools/check.sh` does not expose a per-process `-M` or `LEAN_NUM_THREADS` hook; therefore `lts-fleet submitter` verifications are governed by `CompileSlotGate`'s live RAM admission headroom, cold-start ramp-up accounting, and OS process priority (`nice` / Below Normal).
 
 ---
 
@@ -41,18 +43,19 @@ Observed across an 8-solver + 2-submitter fleet compiling real `lefttosolve.com`
 
 Whenever `lts-fleet compile`, `lts-fleet stage`, or `lts-fleet submitter` needs to run Lean:
 
-1. **FIFO Ticket:** The caller writes an atomic timestamped ticket in `claims/compile_slots/wait_*.ticket` so no worker starves.
-2. **Dead-Slot Reaping:** Any slot whose owning PID has exited or crashed is automatically reaped via live OS PID verification (`os.kill(pid, 0)` on POSIX, `OpenProcess` + `GetExitCodeProcess` on Windows).
-3. **Real-Time RAM Admission:** Before granting slot `2..K`, `CompileSlotGate` probes live OS available RAM (`/proc/meminfo` + cgroup v2 `memory.max` on Linux, `vm_stat` on macOS, `GlobalMemoryStatusEx` on Windows).
-   - If `avail_ram_gb >= ram_reserve_gb + admit_floor_gb`, the slot is granted immediately.
+1. **Atomic Heartbeated FIFO Ticket:** The caller writes an atomic timestamped ticket in `claims/compile_slots/wait_*.ticket` (recording `pid`, `boot_id`, `proc_start`, and budget criteria) and refreshes its `mtime` on each poll so no worker starves and a stricter `quiet` head waiter never head-of-line blocks an eligible `balanced`/`max` waiter.
+2. **Dead-Slot & Post-Reboot Reaping:** Any slot or ticket whose owning PID has exited, turned zombie, exceeded its heartbeat TTL, or came from a prior host boot / recycled PID (`boot_id` + process creation time check) is automatically reaped.
+3. **Real-Time RAM Admission + Cold-Start Ramp Deduction:** Before granting slot `2..K`, `CompileSlotGate` probes live OS available RAM (`/proc/meminfo` + nested cgroup v2/v1 limits on Linux, non-overlapping `vm_stat` pages on macOS, `min(ullAvailPhys, ullAvailPageFile)` commit-safe headroom on Windows) and deducts a conservative ramp allowance for any sibling slot acquired within the last 20 seconds whose Lean RSS has not peaked yet.
+   - If `effective_avail_ram_gb >= ram_reserve_gb + admit_floor_gb`, the slot is granted immediately.
    - If a heavy proof has spiked to `9 GiB` RSS and dropped free memory below the floor, queued compiles wait cleanly until RAM frees up — preventing swap thrashing and Linux OOM kills.
-   - **Deadlock-Free Guarantee:** When `active_slots == 0`, slot `1` is *always* admitted regardless of momentary OS cache pressure.
+   - **Deadlock-Free Guarantee:** When `active_slots == 0`, `slot_00.lock` (exclusively) is *always* admitted regardless of momentary OS cache pressure.
+4. **Full Process-Tree Cleanup on Timeout:** Timed-out Lean compiles kill the entire process tree (POSIX process groups via `start_new_session` + `killpg`, Windows Win32 Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `taskkill /F /T`) so child `lean` processes never linger after a timeout.
 
 ---
 
 ## Overriding Defaults
 
-All resource knobs can be overridden explicitly in `fleet.config.json`:
+All resource knobs can be overridden explicitly in `fleet.config.json` (and running daemons reload `fleet.config.json` automatically when its mtime changes):
 
 ```json
 {

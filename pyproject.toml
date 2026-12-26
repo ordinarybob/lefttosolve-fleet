@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "lefttosolve-fleet"
 version = "0.1.0"
 description = "Single-system multi-agent orchestration, resource control, and active oversight toolkit for lefttosolve.com (Lean 4)"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = []
 
@@ -16,3 +17,20 @@ lts-fleet = "lts_fleet.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["lts_fleet*"]
+
+[tool.setuptools.data-files]
+"share/lefttosolve-fleet" = ["fleet.config.example.json"]
+"share/lefttosolve-fleet/prompts" = [
+  "prompts/SOLVER_PROMPT.md",
+  "prompts/OVERSEER_PROMPT.md",
+  "prompts/AGENT_INSTRUCTIONS.md",
+]
+"share/lefttosolve-fleet/docs" = [
+  "docs/FLEET_SOP.md",
+  "docs/LEAN4_PATTERNS.md",
+  "docs/RESOURCE_TUNING.md",
+  "docs/BACKEND_PLUGINS.md",
+]
+"share/lefttosolve-fleet/extras/windows" = [
+  "extras/windows/local_orphan_guard.ps1",
+]

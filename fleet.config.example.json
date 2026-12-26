@@ -1,5 +1,5 @@
 {
-  "github_handle": "YOUR_GITHUB_HANDLE",
+  "github_handle": "",
   "workspace_dir": ".",
   "worker_count": 4,
   "worker_names": ["a", "b", "c", "d"],
@@ -16,11 +16,11 @@
   },
   "submission": {
     "mode": "site",
-    "batch_max": 5,
     "flush_min_files": 5,
     "flush_idle_sec": 90,
-    "send_watchdog_sec": 120,
-    "ssh_key_path": ""
+    "send_watchdog_sec": 300,
+    "ssh_key_path": "",
+    "oma_sandbox": "auto"
   },
   "discovery": {
     "refresh_interval_sec": 480,
@@ -32,7 +32,7 @@
     "claim_stale_minutes": 60,
     "idle_warn_minutes": 25,
     "max_proof_bytes": 524288,
-    "nudge_command_template": ""
+    "nudge_command_argv": []
   },
   "backend": {
     "provider": "local",

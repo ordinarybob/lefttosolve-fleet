@@ -10,19 +10,20 @@
    - **NEVER** run `git log ... -- <path>` on `open-math-agents`.
    - **NEVER** run `git show upstream/main:<path>` in loops or one-offs.
    - **NEVER** run `git ls-tree -l` (forces lazy promisor fetch of 20,000+ blobs over HTTPS — always use `git ls-tree --name-only`).
-   - **NEVER** run `git fetch upstream` or `oma.sh sync` from a solver worktree while the background submitter is running (all worktrees share `refs/remotes/upstream/main` and concurrent fetches collide on ref locks).
+   - **NEVER** run `git fetch upstream`, `oma.sh sync`, or `oma.sh send` from a solver worktree while the background submitter is running (all worktrees share `refs/remotes/upstream/main` and concurrent fetches collide on ref locks).
    - **Instead:** Use `lts-fleet discover next` (reads the pre-refreshed queue in `<0.5s`) and `lts-fleet stage` (fetches exact files via raw HTTPS).
-2. **Always Claim Before Spending >60s Analyzing or Drafting:**
+2. **Check Pre-Crash Claims & Always Claim Before Spending >60s Analyzing or Drafting:**
+   - On startup or restart, run `lts-fleet claim list` first to see whether your worker ID already holds an active pre-crash claim lock (resume it or cleanly release it before claiming a new target).
    - Run `lts-fleet claim claim --worker <x> --problem <id>` before deep research or drafting.
-   - `claim` atomically enforces max-1 claim per worker, blocks parallel-reduction self-competition (`P.Rm.Hj` vs `P.Rn.Hi`), checks `claims/skip_targets.jsonl`, `claims/raced_cache.jsonl`, sibling batches + submitter handoffs, local `git ls-tree upstream/main` + `data/twins.json`, and live `/api/pending?view=earliest` + `/api/problems/<id>`.
-   - **Desk lease note (`reported_solved_elsewhere`):** If `oma.sh next` returns `reported_solved_elsewhere`, that only blocks acquiring an advisory desk lease — it does **NOT** block `/api/submit` or realized points. If `/api/problems/<id>` reports `solved=false`, `blocked=false`, and `points > 0`, proceed lease-free while holding your local `lts-fleet claim` lock.
+   - `claim` atomically enforces max-1 claim per worker, blocks parallel-reduction self-competition (`P.Rm.Hj` vs `P.Rn.Hi`) across all nesting depths, checks `claims/skip_targets.jsonl`, `claims/raced_cache.jsonl`, sibling batches + submitter handoffs, local upstream ref + `data/twins.json`, and live `/api/pending?view=earliest` + `/api/desk/taken` + `/api/problems/<id>`.
+   - **Desk lease note (`reported_solved_elsewhere`):** If `oma.sh next` (or `lts-fleet stage --lease`) returns `reported_solved_elsewhere`, that only blocks acquiring an advisory desk lease — it does **NOT** block `/api/submit` or realized points. If `/api/problems/<id>` reports `solved=false`, `blocked=false`, and `points > 0`, proceed lease-free while holding your local `lts-fleet claim` lock.
 3. **Single-System Resource Safety:**
    - Always compile via `lts-fleet compile` (never spawn uncapped parallel `lake env lean` processes). `lts-fleet compile` acquires a FIFO slot through `CompileSlotGate`, checks live OS available RAM against the configured aggressiveness profile (`quiet` | `balanced` | `max`), and enforces `-j` / `-M` / OS priority caps automatically.
    - Cap container sizes in local Python search probes (e.g., `if len(state) > 50000: raise MemoryError(...)`) so a runaway combinatorial search cannot OOM sibling Lean compiles.
    - **Windows note:** Never rely on the Microsoft Store MSIX `WindowsApps\python.exe` alias for cancellable search scripts — killed parent shells can leave MSIX Python children running as orphans. Use a standard/uv Python install and optionally run `extras/windows/local_orphan_guard.ps1`.
 4. **Cloudflare & `/api/pending` API Hygiene:**
    - Prefer `curl` over bare Python `urllib` when querying `lefttosolve.com` directly.
-   - When calling `/api/pending?view=earliest&paths=...`, preserve literal commas (encoding `,` to `%2C` returns HTTP 400). `lts-fleet` handles this automatically.
+   - When calling `/api/pending?view=earliest&paths=...`, preserve literal commas (encoding `,` to `%2C` returns HTTP 400). `lts-fleet` handles this automatically (plus shared `Retry-After` backoff and short-TTL caching).
 5. **Process Safety & Clean Pauses:**
    - Never kill processes by generic name (`lean`, `lake`, `python`, `git`, `bash`).
    - Never claim new work when `claims/PAUSED.flag` or `claims/PROJECT_PAUSED.flag` is active (`lts-fleet claim` enforces exit code `9`).
@@ -35,9 +36,9 @@
 
 ### Priority Tiers
 - **Tier 1 (Always Pick First — Highest Realized Points/Hour):**
-  1. **Direct Root Solves (`depth = 0`)** (`lts-fleet discover next --mode root`): 100% instant realized points on merge with zero sibling dependency.
+  1. **Direct Root Solves (`depth = 0`)** (`lts-fleet discover next --mode root`): 100% instant realized points on merge with zero sibling dependency (includes `known`, `warmup`, `erdosState`-promoted solved problems, and `settled_known`).
   2. **Own Partial Trees (`P0_own_partial`):** Remaining open leaves on reductions where your fleet already proved a sibling — sweeping the remaining leaves immediately unlocks realized points.
-  3. **Shallow Whole-Tree Sweeps (`depth <= 2`, 1–3 open leaves):** Provable trees on `catalog_known`, `settled_known`, or clean community statements where all siblings are tractable.
+  3. **Shallow Whole-Tree Sweeps (`depth <= 2`, 1–3 open leaves):** Provable trees on `catalog_known`, `warmup`, `settled_known`, or clean community statements where all siblings are tractable.
 - **Tier 2 (Solid Value):**
   - Clean self-contained leaves on active `depth <= 3` reductions whose sibling hypotheses are all genuinely provable.
 - **Tier 3 (Avoid — Blocked by Default in `lts-fleet claim`):**
@@ -45,23 +46,24 @@
   - Side-lemmas of famous unsolved conjectures (Collatz, Riemann, Goldbach, Beal, BSD, P vs NP, etc., exit code `5`).
 
 ### Internal Decomposition vs. Naked Reductions
-When proving a larger `depth = 0` root problem via 2–4 clean helper lemmas, **keep the lemmas internal and inline them into ONE single `proofs/<root>.lean`** instead of submitting a naked reduction PR (avoids `filed-early` races and leaf sniping). Only split into an atomic reduction + leaves batch (`lts-fleet atomic-submit`) when the combined file would exceed `480 KiB` (hard lint cap: `512 KiB`).
+When proving a larger `depth = 0` root problem via 2–4 clean helper lemmas, **keep the lemmas internal and inline them into ONE single `proofs/<root>.lean`** instead of submitting a naked reduction PR (avoids `filed-early` races and leaf sniping). Only split into an atomic reduction + leaves bundle (`lts-fleet atomic-submit`) when the combined file would exceed `480 KiB` (hard lint cap: `512 KiB`, unless allowlisted in `tools/large_proofs.txt`).
 
 ---
 
 ## 2. Feasibility & Math Gate (Hard Cap: 5 Minutes)
 
 Before writing production Lean code:
-1. **30-Second Whole-Tree Ancestor & Sibling Check:** Read all siblings `H1..Hk` of your reduction (checking edge cases like `0`, `∅`, disconnected objects) and confirm parent siblings are solved or genuinely provable. If any sibling is false or an open conjecture, immediately release with `--reason` so no sibling repeats the dead end.
-2. **10-Second Python Reality Check:** Test the theorem on small finite cases to catch mis-stated hypotheses, counterexamples, or hidden edge cases before investing Lean effort.
-3. **3-Case Lean Micro-Benchmark (Computational Proofs):** Never generate a large certificate table (`>10` cases or `>50 KiB`) without timing a 3-case standalone micro-benchmark first. Projected full runtime should stay `< 120s` and file size `< 450 KiB`.
-4. **Shared Skip Discipline:** Whenever abandoning an infeasible, false, or open-core target, always pass `--reason "..."` to `lts-fleet claim release` (or `lts-fleet claim skip`) so it lands in `claims/skip_targets.jsonl` fleet-wide.
+1. **Stage Brief & Skeleton Immediately:** Run `lts-fleet stage --worker <x> --target <id> --lease`. This downloads missing statements/reductions, saves `$SITE/p/<id>/agent.txt` into your scratch folder so you never miss prior notes/dead ends, generates a `proofs/<id>.lean` skeleton if missing, builds prerequisite `.olean`s, and optionally requests a desk lease.
+2. **30-Second Whole-Tree Ancestor & Sibling Check:** Read all siblings `H1..Hk` of your reduction (checking edge cases like `0`, `∅`, disconnected objects) and confirm parent siblings are solved or genuinely provable. If any sibling is false or an open conjecture, immediately release with `--reason` so no sibling repeats the dead end.
+3. **10-Second Python Reality Check:** Test the theorem on small finite cases to catch mis-stated hypotheses, counterexamples, or hidden edge cases before investing Lean effort.
+4. **3-Case Lean Micro-Benchmark (Computational Proofs):** Never generate a large certificate table (`>10` cases or `>50 KiB`) without timing a 3-case standalone micro-benchmark first. Projected full runtime should stay `< 120s` and file size `< 450 KiB`.
+5. **Shared Skip Discipline:** Whenever abandoning an infeasible, false, or open-core target, always pass `--reason "..."` to `lts-fleet claim release` (or `lts-fleet claim skip`) so it lands in `claims/skip_targets.jsonl` fleet-wide.
 
 ---
 
 ## 3. Fast Lean Authoring & Compilation Loop (Hard Cap: 20 Minutes; 35m for `>= 30 pt` Tree Closers)
 
-1. **Check Mathlib Signatures Before Guessing:** Search local Mathlib or run a 3-second `#check` probe rather than burning full compiles on guessed lemma names.
+1. **Check Mathlib Signatures Before Guessing:** Put `#check` probes in `workers/solver-<x>/scratch/probe.lean` and run `lts-fleet compile --worker <x> --file workers/solver-<x>/scratch/probe.lean` (`compile` auto-skips submission lint on `scratch/` files and prints `#check`/`info:` output cleanly on exit `0`).
 2. **Modular Authoring for Large Proofs (`>350` lines):** Split large proofs into clean scratch parts (`<= 300` lines each), compile incrementally, and assemble into `proofs/<id>.lean` with a small Python script (avoids giant edit/output failures).
 3. **Fast Stage & Compile:**
    ```bash
@@ -81,9 +83,11 @@ Before writing production Lean code:
    ```bash
    lts-fleet handoff --worker <x> --problem <id>
    ```
-   The background `lts-fleet submitter` daemon verifies via full `oma.sh submit` (`tools/check.sh`) in its isolated worktree, normalizes CRLF->LF on batch TSVs, pre-syncs `upstream/main` shallowly, and auto-flushes batches via `OMA_SUBMIT=site` (with `30s -> 180s` adaptive outage backoff).
+   The background `lts-fleet submitter` daemon verifies via full `oma.sh submit` (`tools/check.sh`) in its isolated worktree (with `OMA_BATCH_MAX` disabled during queuing so batch flushes stay explicitly controlled), normalizes CRLF->LF on batch TSVs, pre-syncs `upstream/main` bloblessly, and auto-flushes batches via `OMA_SUBMIT=site` (with adaptive outage & `site.later` stagnation backoff).
 2. **Immediate Sibling Sweep:** Right after `handoff` exits `0`, claim and prove the next open sibling leaf of the same reduction tree to close the tree completely and realize all held points.
-3. **Atomic Multi-File Splits (`>512 KiB`):** When submitting a reduction + all its leaves together, verify first and then send atomically:
+3. **Atomic Multi-File Splits (`>512 KiB`):** When submitting a reduction + all its leaves together:
+   - First pre-verify side-effect-free with `--verify-only` (runs `oma.sh check` with a 45-minute per-worker SHA-256 cache without mutating `.oma/batch/queue.tsv`).
+   - Then queue the atomic bundle non-blockingly into `handoff/pending/` for the background submitter daemon (solvers never run `git fetch` or `oma.sh send`):
    ```bash
    lts-fleet atomic-submit --worker <x> --items <root>.R1 <root>.R1.H1 <root>.R1.H2 --verify-only
    lts-fleet atomic-submit --worker <x> --items <root>.R1 <root>.R1.H1 <root>.R1.H2

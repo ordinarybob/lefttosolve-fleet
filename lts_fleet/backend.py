@@ -1,24 +1,27 @@
-"""Clean 3-hook Backend Provider interface for single-system local execution & future offload add-ons.
+"""Backend Provider interface for single-system local execution & v1 compile-only remote offload add-ons.
 
-A future remote SSH or cloud add-on implements `ComputeBackend` (compile, verify, refresh_queues)
-and registers itself in `fleet.config.json`:
+In v1, a custom `ComputeBackend` plugin offloads Lean 4 compilation (`compile`, including prerequisite
+`.olean` builds from `stage`) via `fleet.config.json`:
     "backend": { "provider": "my_addon.ssh_backend:SSHBackend", "options": { ... } }
-with zero changes to claims, submitter ledger, prompts, or overseer.
+while proof verification (`oma.sh submit`), `.oma/batch/` queues, and submission credentials remain local.
 """
 from __future__ import annotations
 
 import importlib
 import os
 import re
-import subprocess
-import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from .config import FleetConfig, normalize_worker_id
-from .resources import CompileSlotGate, ResourceBudget, compute_budget, subprocess_priority_kwargs
+from .config import FleetConfig, atomic_write_bytes, normalize_worker_id
+from .resources import (
+    CompileSlotGate,
+    ResourceBudget,
+    compute_budget,
+    run_managed_subprocess,
+)
 
 
 @dataclass
@@ -29,6 +32,9 @@ class CompileRequest:
     oma_dir: Path
     max_heartbeats: int = 0
     timeout_sec: int = 600
+    olean_out: Path | None = None
+    extra_args: tuple[str, ...] = ()
+    prerequisites: tuple[Path, ...] = ()
 
 
 @dataclass
@@ -49,6 +55,7 @@ class VerifyRequest:
     oma_dir: Path
     fc_dir: Path
     timeout_sec: int = 1800
+    check_only: bool = False
 
 
 @dataclass
@@ -64,6 +71,7 @@ class VerifyResult:
 class QueueRefreshRequest:
     kinds: tuple[str, ...] = ("tree", "root")
     max_depth: int = 2
+    ours_done: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass
@@ -76,16 +84,16 @@ class QueueRefreshResult:
 
 @runtime_checkable
 class ComputeBackend(Protocol):
-    """3-hook extension seam separating compute execution from fleet orchestration."""
+    """Extension seam for local execution and v1 compile-only remote offload plugins."""
 
     name: str
 
     def compile(self, req: CompileRequest) -> CompileResult:
-        """Compile a Lean 4 file and return exit code + grouped diagnostics."""
+        """Compile a Lean 4 proof or prerequisite `.olean` and return exit code + diagnostics."""
         ...
 
     def verify(self, req: VerifyRequest) -> VerifyResult:
-        """Run full upstream `oma.sh submit <problem>` verification for a handed-off proof."""
+        """Run upstream `oma.sh check` (when check_only=True) or `oma.sh submit` locally."""
         ...
 
     def refresh_queues(self, req: QueueRefreshRequest) -> QueueRefreshResult:
@@ -101,27 +109,79 @@ def _extract_diagnostics(output: str) -> list[str]:
 
 
 class LocalBackend:
-    """Default single-system ComputeBackend with closed-loop RAM/CPU admission control."""
+    """Default single-system ComputeBackend with closed-loop RAM/CPU admission & process-tree cleanup."""
 
     name = "local"
 
     def __init__(self, cfg: FleetConfig, options: dict[str, Any] | None = None):
         self.cfg = cfg
         self.options = options or {}
+        self._cfg_mtime: float = self._read_cfg_mtime()
+
+    def _read_cfg_mtime(self) -> float:
+        try:
+            return self.cfg.config_path.stat().st_mtime if self.cfg.config_path.is_file() else 0.0
+        except OSError:
+            return 0.0
+
+    def _maybe_reload_config(self) -> None:
+        """Reload fleet.config.json dynamically when modified on disk (e.g., live aggressiveness tuning)."""
+        mt = self._read_cfg_mtime()
+        if mt and mt != self._cfg_mtime:
+            try:
+                reloaded = FleetConfig.load(explicit_path=self.cfg.config_path)
+                self.cfg.data = reloaded.data
+                self._cfg_mtime = mt
+            except Exception:
+                pass
 
     def _budget(self) -> ResourceBudget:
+        self._maybe_reload_config()
         return compute_budget(self.cfg.aggressiveness, overrides=self.cfg.data.get("resources"))
 
     def compile(self, req: CompileRequest) -> CompileResult:
+        if not req.fc_dir.is_dir():
+            return CompileResult(
+                exit_code=2,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output=f"ERROR: formal-conjectures checkout not found at {req.fc_dir}. Run `lts-fleet init`.",
+                diagnostics=[],
+                backend_name=self.name,
+            )
+
         budget = self._budget()
         gate = CompileSlotGate(self.cfg, budget=budget, label=f"compile:{normalize_worker_id(req.worker)}")
-        wait_sec = gate.acquire()
+        try:
+            wait_sec = gate.acquire()
+        except TimeoutError as exc:
+            return CompileResult(
+                exit_code=124,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output=f"SLOT_WAIT_TIMEOUT: {exc}",
+                diagnostics=[],
+                backend_name=self.name,
+            )
+
         t0 = time.monotonic()
+        tmp_ol: Path | None = None
         try:
             env = self.cfg.resolve_elan_env()
             env["LEAN_NUM_THREADS"] = str(budget.lean_threads)
+            lake_bin = self.cfg.resolve_lake(env)
+            if not lake_bin:
+                return CompileResult(
+                    exit_code=127,
+                    elapsed_sec=0.0,
+                    wait_sec=wait_sec,
+                    output="ERROR: `lake` binary not found in PATH or configured elan_home. Run `lts-fleet doctor`.",
+                    diagnostics=[],
+                    backend_name=self.name,
+                )
+
             cmd = [
-                "lake",
+                lake_bin,
                 "env",
                 "lean",
                 "-j",
@@ -131,30 +191,39 @@ class LocalBackend:
             ]
             if req.max_heartbeats > 0:
                 cmd.append(f"-DmaxHeartbeats={req.max_heartbeats}")
+            if req.extra_args:
+                cmd.extend(req.extra_args)
+            if req.olean_out is not None:
+                req.olean_out.parent.mkdir(parents=True, exist_ok=True)
+                tmp_ol = req.olean_out.parent / f".{req.olean_out.name}.{os.getpid()}.{time.time_ns()}.tmp"
+                cmd.extend(["-o", str(tmp_ol)])
             cmd.append(str(req.file_path))
 
-            prio = subprocess_priority_kwargs(budget)
             try:
-                proc = subprocess.run(
+                proc = run_managed_subprocess(
                     cmd,
-                    cwd=str(req.fc_dir),
+                    cwd=req.fc_dir,
                     env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     timeout=req.timeout_sec,
-                    **prio,
+                    budget=budget,
                 )
-                out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                out = (proc.stdout + "\n" + proc.stderr).strip()
                 rc = proc.returncode
-            except subprocess.TimeoutExpired as exc:
-                out = f"COMPILE_TIMEOUT: exceeded {req.timeout_sec}s\n{(exc.stdout or '')}\n{(exc.stderr or '')}".strip()
-                rc = 124
+                if proc.timed_out:
+                    out = f"COMPILE_TIMEOUT: exceeded {req.timeout_sec}s\n{out}".strip()
+                elif rc == 0 and tmp_ol is not None and req.olean_out is not None:
+                    if tmp_ol.is_file() and tmp_ol.stat().st_size > 0:
+                        tmp_ol.replace(req.olean_out)
+                        tmp_ol = None
+                    else:
+                        rc = 1
+                        out = f"ERROR: Lean exited 0 but produced empty .olean for {req.olean_out.name}\n{out}".strip()
             except FileNotFoundError:
-                out = "ERROR: `lake` binary not found in PATH or configured elan_home. Run `lts-fleet doctor`."
+                out = f"ERROR: `{lake_bin}` binary could not be executed. Run `lts-fleet doctor`."
                 rc = 127
         finally:
+            if tmp_ol is not None:
+                tmp_ol.unlink(missing_ok=True)
             gate.release()
 
         elapsed = round(time.monotonic() - t0, 2)
@@ -168,9 +237,21 @@ class LocalBackend:
         )
 
     def verify(self, req: VerifyRequest) -> VerifyResult:
+        from .submitter import normalize_batch_tsv_crlf
+
         budget = self._budget()
         gate = CompileSlotGate(self.cfg, budget=budget, label=f"verify:{req.submitter_name}")
-        wait_sec = gate.acquire()
+        try:
+            wait_sec = gate.acquire()
+        except TimeoutError as exc:
+            return VerifyResult(
+                exit_code=124,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output=f"SLOT_WAIT_TIMEOUT: {exc}",
+                backend_name=self.name,
+            )
+
         t0 = time.monotonic()
         try:
             bash = self.cfg.resolve_bash()
@@ -182,16 +263,6 @@ class LocalBackend:
                     output="ERROR: `bash` not found (required by upstream tools/oma.sh). Run `lts-fleet doctor`.",
                     backend_name=self.name,
                 )
-            env = self.cfg.resolve_elan_env()
-            env["OMA_FC"] = str(req.fc_dir)
-            env["LEAN_NUM_THREADS"] = str(budget.lean_threads)
-            env["OMA_SUBMIT"] = str(self.cfg.data.get("submission", {}).get("mode", "site"))
-            env["OMA_BATCH_MAX"] = str(self.cfg.data.get("submission", {}).get("batch_max", 5))
-            ssh_key = str(self.cfg.data.get("submission", {}).get("ssh_key_path") or "").strip()
-            if ssh_key:
-                env["OMA_SSH_KEY"] = ssh_key
-                env["OMA_SUBMIT_KEY"] = ssh_key
-
             oma_sh = req.oma_dir / "tools" / "oma.sh"
             if not oma_sh.is_file():
                 return VerifyResult(
@@ -202,24 +273,31 @@ class LocalBackend:
                     backend_name=self.name,
                 )
 
-            prio = subprocess_priority_kwargs(budget)
+            batch_dir = req.oma_dir / ".oma" / "batch"
+            if not req.check_only:
+                normalize_batch_tsv_crlf(batch_dir)
+
+            env = self.cfg.resolve_oma_env(
+                req.fc_dir,
+                bash_bin=bash,
+                disable_auto_send=True,
+            )
+            action = "check" if req.check_only else "submit"
             try:
-                proc = subprocess.run(
-                    [bash, str(oma_sh), "submit", req.problem_id],
-                    cwd=str(req.oma_dir),
+                proc = run_managed_subprocess(
+                    [bash, str(oma_sh), action, req.problem_id],
+                    cwd=req.oma_dir,
                     env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     timeout=req.timeout_sec,
-                    **prio,
+                    budget=budget,
                 )
-                out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                out = (proc.stdout + "\n" + proc.stderr).strip()
                 rc = proc.returncode
-            except subprocess.TimeoutExpired as exc:
-                out = f"VERIFY_TIMEOUT: oma.sh submit exceeded {req.timeout_sec}s\n{(exc.stdout or '')}\n{(exc.stderr or '')}".strip()
-                rc = 124
+                if proc.timed_out:
+                    out = f"VERIFY_TIMEOUT: oma.sh {action} exceeded {req.timeout_sec}s\n{out}".strip()
+            finally:
+                if not req.check_only:
+                    normalize_batch_tsv_crlf(batch_dir)
         finally:
             gate.release()
 
@@ -232,15 +310,15 @@ class LocalBackend:
         )
 
     def refresh_queues(self, req: QueueRefreshRequest) -> QueueRefreshResult:
-        from .discover import refresh_root_queue, refresh_tree_queue
+        from .discover import refresh_queues_coordinated
 
         t0 = time.monotonic()
-        tree_counts: dict[str, int] = {}
-        root_counts: dict[str, int] = {}
-        if "tree" in req.kinds:
-            tree_counts = refresh_tree_queue(self.cfg, max_depth=req.max_depth)
-        if "root" in req.kinds:
-            root_counts = refresh_root_queue(self.cfg)
+        tree_counts, root_counts = refresh_queues_coordinated(
+            self.cfg,
+            kinds=req.kinds,
+            max_depth=req.max_depth,
+            ours_done_override=req.ours_done or None,
+        )
         return QueueRefreshResult(
             tree_counts=tree_counts,
             root_counts=root_counts,
@@ -267,5 +345,5 @@ def load_backend(cfg: FleetConfig) -> ComputeBackend:
     cls = getattr(mod, cls_name)
     instance = cls(cfg, options=options)
     if not isinstance(instance, ComputeBackend):
-        raise TypeError(f"Backend '{provider}' does not implement the 3-hook ComputeBackend protocol.")
+        raise TypeError(f"Backend '{provider}' does not implement the ComputeBackend protocol.")
     return instance

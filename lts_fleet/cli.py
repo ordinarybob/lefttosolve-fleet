@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
-from pathlib import Path
 from typing import Any
 
 from . import __version__
@@ -18,11 +18,19 @@ from .claims import (
     release_problem,
     renew_problem,
 )
-from .config import FleetConfig, normalize_worker_id
+from .config import FleetConfig, atomic_write_text, normalize_worker_id
 from .discover import next_targets
-from .events import ack_inbox, post_inbox_message, read_inbox
+from .events import ack_inbox, post_inbox_message, read_inbox, surface_unread_notices, utc_now_iso
 from .lean_ops import compile_lean_file, stage_target
-from .overseer import pause_fleet, prune_scratch, resume_fleet, run_audit, run_race_check, run_spot_check
+from .overseer import (
+    pause_fleet,
+    prune_merged_artifacts,
+    prune_scratch,
+    resume_fleet,
+    run_audit,
+    run_race_check,
+    run_spot_check,
+)
 from .resources import AGGRESSIVENESS_PROFILES, CompileSlotGate, compute_budget, probe_host
 from .setup_init import run_doctor, run_init
 from .submitter import handoff_proof, run_atomic_submit, run_submitter_daemon
@@ -32,15 +40,41 @@ def _print_json(obj: Any) -> None:
     print(json.dumps(obj, indent=2))
 
 
+def _validate_known_worker(cfg: FleetConfig, raw_worker: str) -> str | None:
+    """Normalize and verify `raw_worker` is in `cfg.worker_names`, printing a clear error if not."""
+    try:
+        w = normalize_worker_id(raw_worker)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return None
+    if w not in cfg.worker_names:
+        print(
+            f"ERROR: unknown worker '{w}' (configured workers: {', '.join(cfg.worker_names)}).",
+            file=sys.stderr,
+        )
+        return None
+    return w
+
+
 def _cmd_resources(cfg: FleetConfig, args: argparse.Namespace) -> int:
     snap = probe_host()
     mode = args.aggressiveness or cfg.aggressiveness
     budget = compute_budget(mode, host=snap, overrides=cfg.data.get("resources"))
     slots = CompileSlotGate(cfg, budget=budget).active_slots()
+    backend_name = "local"
+    try:
+        backend = load_backend(cfg)
+        backend_name = getattr(backend, "name", "unknown")
+    except Exception as exc:
+        backend_name = f"error ({exc})"
+
     if args.json:
-        _print_json({"budget": budget.to_dict(), "active_compile_slots": slots})
+        _print_json({"backend": backend_name, "budget": budget.to_dict(), "active_compile_slots": slots})
         return 0
-    print(f"Host: {snap.platform} | {snap.logical_cpus} CPUs | RAM {snap.avail_ram_gb:.1f}/{snap.total_ram_gb:.1f} GiB free ({snap.ram_used_pct}% used)")
+    print(
+        f"Host: {snap.platform} | {snap.logical_cpus} CPUs | "
+        f"RAM {snap.avail_ram_gb:.1f}/{snap.total_ram_gb:.1f} GiB free ({snap.ram_used_pct}% used) | backend={backend_name}"
+    )
     print(
         f"Active profile: {budget.aggressiveness} -> slots={len(slots)}/{budget.max_concurrent_compiles}, "
         f"lean -j {budget.lean_threads} -M {budget.lean_memory_mb}, ram_reserve={budget.ram_reserve_gb} GiB, "
@@ -68,6 +102,16 @@ def _cmd_discover(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 max_depth=int(args.max_depth or cfg.data.get("discovery", {}).get("max_depth", 2)),
             )
         )
+        if args.json:
+            _print_json(
+                {
+                    "backend": res.backend_name,
+                    "elapsed_sec": round(res.elapsed_sec, 2),
+                    "tree_counts": res.tree_counts,
+                    "root_counts": res.root_counts,
+                }
+            )
+            return 0
         print(f"Refreshed queues in {res.elapsed_sec:.2f}s [{res.backend_name}]: tree={res.tree_counts} root={res.root_counts}")
         return 0
 
@@ -105,11 +149,15 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
             print("Active claims: 0")
             return 0
         for l in locks:
-            print(f"  {l['problem']} | worker={l['solver']} | age={l['age_min']}m | claimed={l['claimed_utc']}")
+            hb_part = f" (hb={l['heartbeat_age_min']}m)" if "heartbeat_age_min" in l else ""
+            print(f"  {l['problem']} | worker={l['solver']} | age={l['age_min']}m{hb_part} | claimed={l['claimed_utc']}")
         return 0
 
     if args.action == "prune":
         pl, ple = prune_stale(cfg, stale_minutes=args.stale_minutes)
+        if args.json:
+            _print_json({"pruned_locks": pl, "pruned_leases": ple})
+            return 0
         print(f"Pruned {pl} stale claim lock(s) and {ple} expired desk lease file(s).")
         return 0
 
@@ -118,7 +166,12 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 2
 
     if args.action == "skip":
+        if args.worker:
+            surface_unread_notices(cfg, args.worker)
         added = add_fleet_skip(cfg, args.problem, args.worker or "fleet", args.reason or "marked skip")
+        if args.json:
+            _print_json({"problem": args.problem, "added": added})
+            return 0
         print(f"{'SKIPPED' if added else 'SKIP_UNCHANGED'}: {args.problem}")
         return 0
 
@@ -137,17 +190,43 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
             force_skip=args.force_skip,
             skip_remote_check=args.skip_remote_check,
         )
+    elif args.action == "renew":
+        res = renew_problem(cfg, args.worker, args.problem, force=args.force)
+    elif args.action == "release":
+        res = release_problem(cfg, args.worker, args.problem, reason=args.reason, force=args.force)
+    else:
+        return 2
+
+    if args.json:
+        _print_json({"ok": res.ok, "exit_code": res.exit_code, "message": res.message})
+    else:
         print(res.message)
-        return res.exit_code
-    if args.action == "renew":
-        res = renew_problem(cfg, args.worker, args.problem)
-        print(res.message)
-        return res.exit_code
-    if args.action == "release":
-        res = release_problem(cfg, args.worker, args.problem, reason=args.reason)
-        print(res.message)
-        return res.exit_code
-    return 2
+    return res.exit_code
+
+
+def _write_refresher_heartbeat(
+    cfg: FleetConfig,
+    *,
+    backend_name: str,
+    tree_counts: dict[str, int] | None = None,
+    root_counts: dict[str, int] | None = None,
+    last_error: str = "",
+) -> None:
+    try:
+        cfg.paths.heartbeats_dir.mkdir(parents=True, exist_ok=True)
+        hb_path = cfg.paths.heartbeats_dir / "refresher.json"
+        payload = {
+            "pid": os.getpid(),
+            "ts": utc_now_iso(),
+            "ts_epoch": round(time.time(), 3),
+            "backend": backend_name,
+            "tree_counts": tree_counts or {},
+            "root_counts": root_counts or {},
+            "last_error": last_error,
+        }
+        atomic_write_text(hb_path, json.dumps(payload) + "\n")
+    except OSError:
+        pass
 
 
 def _cmd_refresher(cfg: FleetConfig, args: argparse.Namespace) -> int:
@@ -158,10 +237,17 @@ def _cmd_refresher(cfg: FleetConfig, args: argparse.Namespace) -> int:
     while True:
         try:
             res = backend.refresh_queues(QueueRefreshRequest(kinds=("tree", "root"), max_depth=max_depth))
+            _write_refresher_heartbeat(
+                cfg,
+                backend_name=res.backend_name,
+                tree_counts=res.tree_counts,
+                root_counts=res.root_counts,
+            )
             print(f"[refresh] {res.elapsed_sec:.1f}s | tree={res.tree_counts} | root={res.root_counts}", flush=True)
         except KeyboardInterrupt:
             return 0
         except Exception as exc:
+            _write_refresher_heartbeat(cfg, backend_name=backend.name, last_error=str(exc))
             print(f"[refresh] ERROR: {exc}", file=sys.stderr, flush=True)
         if args.once:
             return 0
@@ -176,33 +262,54 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
             return 0
         h = rep["host"]
         s = rep["submitter"]
-        print(f"=== OVERSEER AUDIT @ {rep['ts']} | paused={rep['paused'] or 'NO'} | fleet_flags={rep['fleet_flags']} ===")
+        ref = rep.get("refresher", {})
+        load_str = "n/a" if h.get("load_1m") is None else f"{h['load_1m']}"
+        print(
+            f"=== OVERSEER AUDIT @ {rep['ts']} | paused={rep['paused'] or 'NO'} | "
+            f"backend={rep.get('backend', 'local')} | fleet_flags={rep['fleet_flags']} ==="
+        )
         print(
             f"Host: {h['platform']} {h['cpus']} CPUs | RAM {h['ram_used_gb']}/{h['ram_total_gb']} GiB "
-            f"({h['ram_used_pct']}%) | mode={h['aggressiveness']} | slots={h['compile_slots_active']}/{h['compile_slots_max']}"
+            f"(avail={h['ram_avail_gb']} GiB, {h['ram_used_pct']}%) | load1m={load_str} | "
+            f"mode={h['aggressiveness']} | slots={h['compile_slots_active']}/{h['compile_slots_max']}"
         )
         print(
             f"Submitter: done={s['handoff']['done']} pending={s['handoff']['pending']} "
-            f"processing={s['handoff']['processing']} failed={s['handoff']['failed']} | "
-            f"site_receipts={s['batch']['site_receipts']} queue={s['batch']['queue']} sending={s['batch']['sending']} | "
+            f"processing={s['handoff']['processing']} raced={s['handoff']['raced']} failed={s['handoff']['failed']} | "
+            f"site_receipts={s['batch']['site_receipts']} (rej={s['batch']['site_rejected']}) "
+            f"sent_prs={s['batch']['sent_prs']} queue={s['batch']['queue']} sending={s['batch']['sending']} | "
             f"hb_age={s['heartbeats_age_sec']}"
+        )
+        def _fmt_sec(val: Any) -> str:
+            return "n/a" if val is None else f"{val}s"
+
+        print(
+            f"Refresher: hb_age={_fmt_sec(ref.get('heartbeat_age_sec'))} | "
+            f"tree_age={_fmt_sec(ref.get('tree_age_sec'))} | root_age={_fmt_sec(ref.get('root_age_sec'))}"
         )
         for w in rep["workers"]:
             claims_str = ", ".join(f"{c['problem']}({c['age_min']}m)" for c in w["active_claims"]) or "none"
             st = w["window_stats"]
             idle_str = "n/a" if w["idle_min"] is None else f"{w['idle_min']}m"
+            unread_tag = f" unread={w['unread_inbox']}" if w.get("unread_inbox") else ""
             print(
-                f"  worker-{w['worker']}: idle={idle_str} | claims=[{claims_str}] | "
+                f"  worker-{w['worker']}: idle={idle_str}{unread_tag} | claims=[{claims_str}] | "
                 f"disc={st['discover']} claim={st['claim']} comp={st['compile']}(fail={st['compile_fail']}) "
                 f"handoff={st['handoff']} | FLAGS={w['flags']}"
             )
         return 0
 
     if args.action == "spot-check":
-        rep = run_spot_check(cfg, recent_minutes=args.recent_minutes, worker=args.worker)
+        target_worker = ""
+        if args.worker:
+            validated = _validate_known_worker(cfg, args.worker)
+            if validated is None:
+                return 2
+            target_worker = validated
+        rep = run_spot_check(cfg, recent_minutes=args.recent_minutes, worker=target_worker)
         if args.json:
             _print_json(rep)
-            return 0
+            return 1 if rep["flagged_files"] > 0 and args.strict else 0
         print(
             f"=== PRIMARY-ARTIFACT SPOT-CHECK @ {rep['ts']} "
             f"(last {rep['recent_minutes']}m: checked={rep['checked_files']}, flagged={rep['flagged_files']}) ==="
@@ -224,26 +331,66 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
         if args.json:
             _print_json(rep)
             return 0
-        print(f"=== RACE CHECK @ {rep['ts']} (active={rep['active_locks']}, raced={len(rep['raced'])}, clean={len(rep['clean'])}) ===")
+        api_tag = "OK" if rep.get("api_ok", True) else f"API_ERROR({rep.get('api_error', '')})"
+        print(
+            f"=== RACE CHECK @ {rep['ts']} | api={api_tag} "
+            f"(active={rep['active_locks']}, raced={len(rep['raced'])}, "
+            f"unverified={len(rep.get('unverified', []))}, clean={len(rep['clean'])}) ==="
+        )
         for r in rep["raced"]:
-            print(f"  [RACED] worker-{r['solver']} {r['problem']}: {r['reason']}")
+            print(f"  [RACED] worker-{r['solver'] or '?'} {r['problem']}: {r['reason']}")
+        for u in rep.get("unverified", []):
+            print(f"  [UNVERIFIED] worker-{u['solver'] or '?'} {u['problem']} (age={u['age_min']}m): {u['reason']}")
         for c in rep["clean"]:
             t_tag = " [touched]" if c["touched"] else ""
-            print(f"  [CLEAN] worker-{c['solver']} {c['problem']} (age={c['age_min']}m){t_tag}")
+            print(f"  [CLEAN] worker-{c['solver'] or '?'} {c['problem']} (age={c['age_min']}m){t_tag}")
         return 0
 
     if args.action == "nudge":
         if not args.worker or not args.message:
             print("ERROR: --worker and --message are required for `overseer nudge`.", file=sys.stderr)
             return 2
-        rec = post_inbox_message(cfg, args.worker, args.message, severity=args.severity)
+        validated = _validate_known_worker(cfg, args.worker)
+        if validated is None:
+            return 2
+        rec = post_inbox_message(cfg, validated, args.message, severity=args.severity)
+        if args.json:
+            _print_json(rec)
+            return 0
         print(f"NUDGE_QUEUED: id={rec['id']} -> worker-{rec['worker']} [{rec['severity']}]")
         return 0
 
     if args.action == "prune-scratch":
-        res = prune_scratch(cfg, older_than_hours=args.hours, dry_run=args.dry_run)
+        if args.hours <= 0:
+            print("ERROR: --hours must be strictly greater than 0.", file=sys.stderr)
+            return 2
+        target_worker = ""
+        if args.worker:
+            validated = _validate_known_worker(cfg, args.worker)
+            if validated is None:
+                return 2
+            target_worker = validated
+        res = prune_scratch(cfg, older_than_hours=args.hours, dry_run=args.dry_run, worker=target_worker)
+        if args.json:
+            _print_json(res)
+            return 0
         tag = "DRY-RUN would remove" if res["dry_run"] else "Removed"
-        print(f"{tag} {res['files']} scratch file(s) older than {res['older_than_hours']}h ({res['reclaimed_mb']} MiB).")
+        print(
+            f"{tag} {res['files']} scratch file(s) [worker={res['worker']}] "
+            f"older than {res['older_than_hours']}h ({res['reclaimed_mb']} MiB)."
+        )
+        return 0
+
+    if args.action == "prune-artifacts":
+        if args.hours <= 0:
+            print("ERROR: --hours must be strictly greater than 0.", file=sys.stderr)
+            return 2
+        res = prune_merged_artifacts(cfg, older_than_hours=args.hours, dry_run=args.dry_run)
+        if args.json:
+            _print_json(res)
+            return 0
+        tag = "DRY-RUN would remove" if res["dry_run"] else "Removed"
+        print(f"{tag} {res['files']} aged staged artifact(s) older than {res['older_than_hours']}h ({res['reclaimed_mb']} MiB).")
         return 0
 
     return 2
@@ -252,7 +399,11 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
 def _cmd_inbox(cfg: FleetConfig, args: argparse.Namespace) -> int:
     w = normalize_worker_id(args.worker)
     if args.action == "ack":
-        n = ack_inbox(cfg, w)
+        msg_ids = args.ids if getattr(args, "ids", None) else None
+        n = ack_inbox(cfg, w, msg_ids=msg_ids)
+        if args.json:
+            _print_json({"worker": w, "acked": n, "ids": msg_ids})
+            return 0
         print(f"Acknowledged {n} inbox message(s) for worker '{w}'.")
         return 0
     msgs = read_inbox(cfg, w, unread_only=not args.all)
@@ -321,13 +472,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--allow-deep", action="store_true")
     p_cl.add_argument("--force-skip", action="store_true")
     p_cl.add_argument("--skip-remote-check", action="store_true")
+    p_cl.add_argument("--force", action="store_true", help="Force renew/release even if another worker holds the lock")
     p_cl.add_argument("--json", action="store_true")
 
     # stage
-    p_st = sub.add_parser("stage", help="Fast upstream prerequisite fetcher and incremental .olean builder")
+    p_st = sub.add_parser("stage", help="Fast upstream prerequisite fetcher, brief/skeleton generator, and .olean builder")
     p_st.add_argument("--worker", required=True)
     p_st.add_argument("--target", required=True)
     p_st.add_argument("--no-compile", action="store_true")
+    p_st.add_argument("--no-brief", action="store_true", help="Skip downloading agent.txt brief")
+    p_st.add_argument("--lease", action="store_true", help="Also attempt to acquire an advisory server desk lease")
 
     # compile
     p_co = sub.add_parser("compile", help="Fast lint + mid-flight race check + resource-gated Lean 4 compile")
@@ -344,7 +498,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--allow-shorter", action="store_true")
 
     # atomic-submit
-    p_at = sub.add_parser("atomic-submit", help="SHA256-cached atomic multi-file reduction + leaves batch submit")
+    p_at = sub.add_parser("atomic-submit", help="SHA256-cached atomic multi-file reduction + leaves verification/handoff")
     p_at.add_argument("--worker", required=True)
     p_at.add_argument("--items", nargs="+", required=True, help="Ordered problem IDs (parents before children)")
     p_at.add_argument("--verify-only", action="store_true")
@@ -365,7 +519,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     # overseer
     p_ov = sub.add_parser("overseer", help="Built-in active fleet overseer (audit, spot-check, race-check, nudge)")
-    p_ov.add_argument("action", choices=("audit", "spot-check", "race-check", "nudge", "prune-scratch"))
+    p_ov.add_argument(
+        "action",
+        choices=("audit", "spot-check", "race-check", "nudge", "prune-scratch", "prune-artifacts"),
+    )
     p_ov.add_argument("--window-minutes", type=int, default=20)
     p_ov.add_argument("--recent-minutes", type=int, default=45)
     p_ov.add_argument("--worker", default="")
@@ -382,6 +539,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_in = sub.add_parser("inbox", help="Read or acknowledge Overseer inbox messages for a worker")
     p_in.add_argument("action", choices=("read", "ack"))
     p_in.add_argument("--worker", required=True)
+    p_in.add_argument("--id", action="append", dest="ids", default=None, help="Acknowledge specific message ID(s)")
     p_in.add_argument("--all", action="store_true")
     p_in.add_argument("--json", action="store_true")
 
@@ -390,7 +548,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pa.add_argument("--reason", default="owner_pause")
     p_pa.add_argument("--project", action="store_true", help="Write PROJECT_PAUSED.flag")
 
-    sub.add_parser("resume", help="Remove pause flags so workers can claim new work")
+    p_resm = sub.add_parser("resume", help="Remove pause flag so workers can claim new work")
+    p_resm.add_argument("--project", action="store_true", help="Also remove PROJECT_PAUSED.flag")
 
     p_stat = sub.add_parser("status", help="Compact live fleet status (alias for `overseer audit`)")
     p_stat.add_argument("--window-minutes", type=int, default=20)
@@ -402,67 +561,89 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    cfg = FleetConfig.load(explicit_path=args.config)
+    allow_corrupt = args.command in ("init", "doctor")
+    try:
+        cfg = FleetConfig.load(explicit_path=args.config, allow_corrupt=allow_corrupt)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
-    if args.command == "init":
-        return run_init(
-            cfg,
-            handle=args.handle,
-            aggressiveness=args.aggressiveness,
-            workers=args.workers,
-            submitters=args.submitters,
-            non_interactive=args.non_interactive,
-            skip_clone=args.skip_clone,
-            skip_cache=args.skip_cache,
-            generate_ssh_key=args.generate_ssh_key,
-        )
-    if args.command == "doctor":
-        return run_doctor(cfg)
-    if args.command == "resources":
-        return _cmd_resources(cfg, args)
-    if args.command == "discover":
-        return _cmd_discover(cfg, args)
-    if args.command == "claim":
-        return _cmd_claim(cfg, args)
-    if args.command == "stage":
-        return stage_target(cfg, args.worker, args.target, compile_oleans=not args.no_compile)
-    if args.command == "compile":
-        return compile_lean_file(
-            cfg,
-            args.worker,
-            args.file,
-            max_heartbeats=args.max_heartbeats,
-            skip_lint=args.skip_lint,
-            ignore_race=args.ignore_race,
-        )
-    if args.command == "handoff":
-        return handoff_proof(cfg, args.worker, args.problem, allow_shorter=args.allow_shorter)
-    if args.command == "atomic-submit":
-        return run_atomic_submit(cfg, args.worker, args.items, verify_only=args.verify_only)
-    if args.command == "submitter":
-        return run_submitter_daemon(
-            cfg,
-            sub_name=args.name,
-            poll_sec=args.poll_sec,
-            flush_min=args.flush_min,
-            flush_idle=args.flush_idle,
-            once=args.once,
-        )
-    if args.command == "refresher":
-        return _cmd_refresher(cfg, args)
-    if args.command == "overseer":
-        return _cmd_overseer(cfg, args)
-    if args.command == "inbox":
-        return _cmd_inbox(cfg, args)
-    if args.command == "pause":
-        flag = pause_fleet(cfg, reason=args.reason, project_wide=args.project)
-        print(f"PAUSED: wrote {flag}")
-        return 0
-    if args.command == "resume":
-        rem = resume_fleet(cfg)
-        print(f"RESUMED: removed {rem or ['(none)']}")
-        return 0
-    if args.command == "status":
-        args.action = "audit"
-        return _cmd_overseer(cfg, args)
-    return 2
+    try:
+        if args.command == "init":
+            return run_init(
+                cfg,
+                handle=args.handle,
+                aggressiveness=args.aggressiveness,
+                workers=args.workers,
+                submitters=args.submitters,
+                non_interactive=args.non_interactive,
+                skip_clone=args.skip_clone,
+                skip_cache=args.skip_cache,
+                generate_ssh_key=args.generate_ssh_key,
+            )
+        if args.command == "doctor":
+            return run_doctor(cfg)
+        if args.command == "resources":
+            return _cmd_resources(cfg, args)
+        if args.command == "discover":
+            return _cmd_discover(cfg, args)
+        if args.command == "claim":
+            return _cmd_claim(cfg, args)
+        if args.command == "stage":
+            return stage_target(
+                cfg,
+                args.worker,
+                args.target,
+                compile_oleans=not args.no_compile,
+                fetch_brief=not args.no_brief,
+                acquire_lease=args.lease,
+            )
+        if args.command == "compile":
+            return compile_lean_file(
+                cfg,
+                args.worker,
+                args.file,
+                max_heartbeats=args.max_heartbeats,
+                skip_lint=args.skip_lint,
+                ignore_race=args.ignore_race,
+            )
+        if args.command == "handoff":
+            return handoff_proof(cfg, args.worker, args.problem, allow_shorter=args.allow_shorter)
+        if args.command == "atomic-submit":
+            return run_atomic_submit(cfg, args.worker, args.items, verify_only=args.verify_only)
+        if args.command == "submitter":
+            return run_submitter_daemon(
+                cfg,
+                sub_name=args.name,
+                poll_sec=args.poll_sec,
+                flush_min=args.flush_min,
+                flush_idle=args.flush_idle,
+                once=args.once,
+            )
+        if args.command == "refresher":
+            return _cmd_refresher(cfg, args)
+        if args.command == "overseer":
+            return _cmd_overseer(cfg, args)
+        if args.command == "inbox":
+            return _cmd_inbox(cfg, args)
+        if args.command == "pause":
+            flag = pause_fleet(cfg, reason=args.reason, project_wide=args.project)
+            print(f"PAUSED: wrote {flag}")
+            return 0
+        if args.command == "resume":
+            rem = resume_fleet(cfg, project_wide=args.project)
+            if not args.project and cfg.paths.project_paused_flag.is_file():
+                print(
+                    f"RESUMED_LOCAL: removed {rem or ['(none)']}, "
+                    "but PROJECT_PAUSED.flag is still active (use `lts-fleet resume --project` to clear)."
+                )
+            else:
+                print(f"RESUMED: removed {rem or ['(none)']}")
+            return 0
+        if args.command == "status":
+            args.action = "audit"
+            return _cmd_overseer(cfg, args)
+        return 2
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2

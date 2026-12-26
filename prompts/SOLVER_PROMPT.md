@@ -13,10 +13,12 @@ Before starting, read:
 - **NEVER** modify root `open-math-agents/`, root `formal-conjectures/`, or another worker's folder.
 
 ## Hard Non-Negotiable Rules
-1. **Check Overseer Inbox & Pause Flags Automatically:** Every `lts-fleet` CLI command surfaces unread Overseer messages. If an `URGENT` message tells you to stop a raced or infeasible target, obey immediately and acknowledge with `lts-fleet inbox ack --worker <WORKER_ID>`. Never claim new work if `PAUSED` is returned.
-2. **Never run `git log -- <path>`, `git show upstream/main:...`, or `git ls-tree -l`** on partial clones (causes multi-hour hangs). Never run `git fetch upstream` from a solver worktree while the submitter is running.
-3. **Always claim BEFORE spending >60s analyzing or drafting:**
+1. **Check Overseer Inbox & Pause Flags Automatically:** Every worker-scoped `lts-fleet` CLI command surfaces unread Overseer messages on `stderr` (with message IDs). If an `URGENT` message tells you to stop a raced or infeasible target, obey immediately and acknowledge with `lts-fleet inbox ack --worker <WORKER_ID> --id <MSG_ID>` (or omit `--id` after reading all messages). Never claim new work if `PAUSED` is returned.
+2. **Never run `git log -- <path>`, `git show upstream/main:...`, or `git ls-tree -l`** on partial clones (causes multi-hour hangs). Never run `git fetch upstream` or `oma.sh send` from a solver worktree while the background submitter is running.
+3. **Check Pre-Crash Claims First, Then Always Claim BEFORE >60s of Work:**
+   - On startup or restart, run `lts-fleet claim list` first: if your worker ID already holds a pre-crash lock, either resume that target or release it cleanly (without `--reason` if you simply want to pivot) before claiming anything new.
    ```bash
+   lts-fleet claim list
    lts-fleet discover next --worker <WORKER_ID> --mode tree --top 10
    lts-fleet discover next --worker <WORKER_ID> --mode root --top 10
    lts-fleet claim claim --worker <WORKER_ID> --problem <ID>
@@ -25,10 +27,11 @@ Before starting, read:
 4. **30-Second Whole-Tree Closure Check:** Before writing Lean on any `depth >= 1` leaf, verify that NO sibling hypothesis is false or an unsolved famous conjecture — peeling an easy leaf off a dead tree earns 0 realized points.
 5. **Fast Stage & Resource-Gated Compile Loop:**
    ```bash
-   lts-fleet stage --worker <WORKER_ID> --target <ID>
+   lts-fleet stage --worker <WORKER_ID> --target <ID> --lease
    lts-fleet compile --worker <WORKER_ID> --file workers/solver-<WORKER_ID>/open-math-agents/proofs/<ID>.lean
    ```
-   - `compile` enforces 0.3s `tools/lint.py` (catches `>512 KiB`, double quotes, forbidden tokens), checks `/api/pending` for mid-flight external races, acquires a RAM-safe compile slot automatically, and heartbeats your active claim lock.
+   - `stage` downloads missing upstream statements/reductions, fetches the problem brief (`agent.txt`) into your scratch folder, scaffolds `proofs/<ID>.lean` if absent, builds prerequisite `.olean`s, and (with `--lease`) attempts to acquire an advisory server desk lease (falling back cleanly if `reported_solved_elsewhere`).
+   - `compile` enforces 0.3s `tools/lint.py` on production files (`proofs/`, `reductions/`, `statements/`), auto-skips submission lint on `scratch/` probes (printing `#check`/`info:` output on exit `0`), checks `/api/pending` + `/api/desk/taken` for mid-flight external races, acquires a RAM-safe compile slot automatically, and heartbeats your active claim lock.
    - Fix **all** diagnostics in one pass before recompiling.
    - Keep every production file `<= 512 KiB`, `0 sorry`, `0 axiom`, `0 native_decide`.
 6. **Hard Kill-Switch (Zero Sunk-Cost Spirals):**
@@ -42,9 +45,10 @@ Before starting, read:
      ```bash
      lts-fleet handoff --worker <WORKER_ID> --problem <ID>
      ```
-   - For multi-file atomic reduction + leaves batches (`>512 KiB` splits), use:
+   - For multi-file atomic reduction + leaves bundles (`>512 KiB` splits), pre-verify side-effect-free with `--verify-only` and then hand off atomically to the background submitter daemon (without `--verify-only`):
      ```bash
      lts-fleet atomic-submit --worker <WORKER_ID> --items <ROOT>.R1 <ROOT>.R1.H1 <ROOT>.R1.H2 --verify-only
+     lts-fleet atomic-submit --worker <WORKER_ID> --items <ROOT>.R1 <ROOT>.R1.H1 <ROOT>.R1.H2
      ```
 
-Begin now: check `lts-fleet inbox read --worker <WORKER_ID>`, pull your first uncontested target, lock it, and get your first clean compile running within 3 minutes.
+Begin now: check `lts-fleet inbox read --worker <WORKER_ID>` and `lts-fleet claim list`, pull your first uncontested target, lock it, and get your first clean compile running within 3 minutes.

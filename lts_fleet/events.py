@@ -1,23 +1,68 @@
-"""Harness-agnostic event ledger, worker heartbeats, and file-inbox messaging."""
+"""Harness-agnostic event ledger (rotated & tail-read), heartbeats, and Maildir-atomic file inbox."""
 from __future__ import annotations
 
 import json
 import os
 import subprocess
+import sys
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import FleetConfig, normalize_worker_id
+from .config import FleetConfig, atomic_write_text, normalize_worker_id
+
+_EVENTS_ROTATE_BYTES = 10 * 1024 * 1024  # 10 MiB
+_EVENTS_KEEP_ARCHIVES = 3
+_INBOX_ACKED_RETENTION_SEC = 7 * 86400
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def log_event(cfg: FleetConfig, worker: str, kind: str, **fields: Any) -> None:
-    """Append a structured telemetry event and refresh the worker's heartbeat."""
+def append_jsonl(path: Path, obj: dict[str, Any]) -> None:
+    """Append one UTF-8 JSON line safely, repairing any torn trailing line lacking `\\n`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+    with path.open("a+b") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        prefix = b""
+        if size > 0:
+            f.seek(size - 1, os.SEEK_SET)
+            if f.read(1) != b"\n":
+                prefix = b"\n"
+            f.seek(0, os.SEEK_END)
+        f.write(prefix + payload)
+        f.flush()
+
+
+def _maybe_rotate_events(path: Path) -> None:
+    try:
+        if not path.is_file() or path.stat().st_size < _EVENTS_ROTATE_BYTES:
+            return
+        for idx in range(_EVENTS_KEEP_ARCHIVES, 0, -1):
+            src = path.with_name(f"{path.name}.{idx}")
+            if idx == _EVENTS_KEEP_ARCHIVES:
+                src.unlink(missing_ok=True)
+            elif src.is_file():
+                src.replace(path.with_name(f"{path.name}.{idx + 1}"))
+        path.replace(path.with_name(f"{path.name}.1"))
+    except OSError:
+        pass
+
+
+def log_event(
+    cfg: FleetConfig,
+    worker: str,
+    kind: str,
+    *,
+    touch_hb: bool = True,
+    **fields: Any,
+) -> None:
+    """Append a structured telemetry event and optionally refresh the worker's heartbeat."""
     cfg.paths.ensure_runtime_dirs()
     w = normalize_worker_id(worker) if worker else "fleet"
     rec: dict[str, Any] = {
@@ -27,50 +72,89 @@ def log_event(cfg: FleetConfig, worker: str, kind: str, **fields: Any) -> None:
         "kind": kind,
     }
     rec.update(fields)
-    line = json.dumps(rec, separators=(",", ":")) + "\n"
     try:
-        with cfg.paths.events_file.open("a", encoding="utf-8", newline="\n") as f:
-            f.write(line)
+        _maybe_rotate_events(cfg.paths.events_file)
+        append_jsonl(cfg.paths.events_file, rec)
     except OSError:
         pass
 
-    if w and w not in ("fleet", "overseer"):
+    if touch_hb and w and w not in ("fleet", "overseer"):
         touch_heartbeat(cfg, w, kind=kind, **fields)
 
 
 def touch_heartbeat(cfg: FleetConfig, worker: str, **meta: Any) -> None:
     cfg.paths.heartbeats_dir.mkdir(parents=True, exist_ok=True)
-    w = normalize_worker_id(worker)
+    w = normalize_worker_id(worker, allow_empty=False)
     hb = cfg.paths.heartbeats_dir / f"{w}.json"
     payload = {"worker": w, "ts": utc_now_iso(), "ts_epoch": round(time.time(), 2)}
     payload.update({k: v for k, v in meta.items() if k not in ("worker", "ts", "ts_epoch")})
-    tmp = cfg.paths.heartbeats_dir / f".{w}.{os.getpid()}.tmp"
     try:
-        tmp.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8", newline="\n")
-        tmp.replace(hb)
+        atomic_write_text(hb, json.dumps(payload, separators=(",", ":")) + "\n")
     except OSError:
-        tmp.unlink(missing_ok=True)
+        pass
+
+
+def _tail_lines_from_eof(path: Path, *, since_epoch: float = 0.0, max_lines: int = 5000) -> list[dict[str, Any]]:
+    """Read JSONL entries backward from EOF in 64 KiB chunks to bound RAM on multi-week logs."""
+    if not path.is_file():
+        return []
+    chunk_size = 65536
+    collected: list[dict[str, Any]] = []
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            carry = b""
+            stop = False
+            while pos > 0 and not stop and len(collected) < max_lines:
+                read_sz = min(chunk_size, pos)
+                pos -= read_sz
+                f.seek(pos, os.SEEK_SET)
+                buf = f.read(read_sz) + carry
+                lines = buf.split(b"\n")
+                carry = lines[0]
+                tail_lines = lines[1:]
+                for raw_b in reversed(tail_lines):
+                    raw = raw_b.decode("utf-8", errors="replace").strip()
+                    if not raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except Exception:
+                        continue
+                    ts_e = float(obj.get("ts_epoch", 0))
+                    if since_epoch > 0 and ts_e < since_epoch:
+                        stop = True
+                        break
+                    collected.append(obj)
+                    if len(collected) >= max_lines:
+                        stop = True
+                        break
+            if not stop and carry.strip() and len(collected) < max_lines:
+                try:
+                    obj = json.loads(carry.decode("utf-8", errors="replace").strip())
+                    if float(obj.get("ts_epoch", 0)) >= since_epoch:
+                        collected.append(obj)
+                except Exception:
+                    pass
+    except OSError:
+        return []
+    collected.reverse()
+    return collected
 
 
 def read_events(cfg: FleetConfig, since_epoch: float = 0.0, max_lines: int = 5000) -> list[dict[str, Any]]:
-    p = cfg.paths.events_file
-    if not p.is_file():
-        return []
-    out: list[dict[str, Any]] = []
-    try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        for raw in lines[-max_lines:]:
-            if not raw.strip():
-                continue
-            try:
-                obj = json.loads(raw)
-                if float(obj.get("ts_epoch", 0)) >= since_epoch:
-                    out.append(obj)
-            except Exception:
-                continue
-    except OSError:
-        return []
-    return out
+    """Read recent telemetry events bounded in memory via backward EOF chunk scanning."""
+    return _tail_lines_from_eof(cfg.paths.events_file, since_epoch=since_epoch, max_lines=max_lines)
+
+
+def _worker_inbox_dirs(cfg: FleetConfig, w: str) -> tuple[Path, Path]:
+    base = cfg.paths.inbox_dir / w
+    return base / "new", base / "acked"
+
+
+def _is_paused_flag_active(cfg: FleetConfig) -> bool:
+    return cfg.paths.project_paused_flag.is_file() or cfg.paths.paused_flag.is_file()
 
 
 def post_inbox_message(
@@ -80,98 +164,198 @@ def post_inbox_message(
     sender: str = "overseer",
     severity: str = "info",
 ) -> dict[str, Any]:
-    """Deliver a harness-agnostic nudge to a worker's file inbox (and optional command hook)."""
-    cfg.paths.inbox_dir.mkdir(parents=True, exist_ok=True)
-    w = normalize_worker_id(worker)
-    msg_id = f"{int(time.time() * 1000)}_{os.getpid()}"
+    """Deliver a harness-agnostic nudge atomically to a worker's Maildir inbox (and optional safe argv hook)."""
+    w = normalize_worker_id(worker, allow_empty=False)
+    new_dir, _ = _worker_inbox_dirs(cfg, w)
+    new_dir.mkdir(parents=True, exist_ok=True)
+    msg_id = f"{int(time.time() * 1000)}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
     rec = {
         "id": msg_id,
         "ts": utc_now_iso(),
+        "ts_epoch": round(time.time(), 2),
         "sender": sender,
         "worker": w,
         "severity": severity,
         "message": message.strip(),
         "acked": False,
     }
-    inbox_path = cfg.paths.inbox_dir / f"{w}.jsonl"
-    with inbox_path.open("a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    atomic_write_text(new_dir / f"{msg_id}.json", json.dumps(rec, separators=(",", ":")) + "\n")
+    log_event(cfg, "overseer", "nudge_sent", touch_hb=False, target_worker=w, severity=severity, msg_id=msg_id)
 
-    log_event(cfg, "overseer", "nudge_sent", target_worker=w, severity=severity, msg_id=msg_id)
+    # Optional external wake hook — strictly argv list, shell=False, env vars only (never shell interpolation)
+    ov = cfg.data.get("overseer", {}) or {}
+    legacy_tmpl = str(ov.get("nudge_command_template") or "").strip()
+    argv_raw = ov.get("nudge_command_argv")
+    if legacy_tmpl and not argv_raw:
+        print(
+            "[warn] overseer.nudge_command_template is disabled for security (shell=True removed). "
+            "Migrate to overseer.nudge_command_argv (JSON string list reading LTS_WORKER/LTS_SEVERITY/LTS_MESSAGE).",
+            file=sys.stderr,
+        )
+        log_event(cfg, "overseer", "nudge_hook_fail", touch_hb=False, reason="deprecated_nudge_command_template")
+        return rec
 
-    # Optional external messaging adapter hook (e.g., tmux send-keys, webhook, custom CLI)
-    tmpl = str(cfg.data.get("overseer", {}).get("nudge_command_template") or "").strip()
-    if tmpl:
+    if isinstance(argv_raw, list) and argv_raw:
+        if _is_paused_flag_active(cfg):
+            return rec
+        argv = [str(a) for a in argv_raw]
         env = os.environ.copy()
         env["LTS_WORKER"] = w
         env["LTS_SEVERITY"] = severity
         env["LTS_MESSAGE"] = message.strip()
-        cmd = tmpl.format(worker=w, severity=severity, message=message.strip())
         try:
-            subprocess.run(cmd, shell=True, timeout=15, env=env, check=False)
-        except Exception:
-            pass
+            proc = subprocess.run(
+                argv,
+                shell=False,
+                timeout=15,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.returncode != 0:
+                err_tail = ((proc.stderr or "") + " " + (proc.stdout or "")).strip()[:200]
+                print(f"[warn] overseer.nudge_command_argv exited {proc.returncode}: {err_tail}", file=sys.stderr)
+                log_event(
+                    cfg,
+                    "overseer",
+                    "nudge_hook_fail",
+                    touch_hb=False,
+                    rc=proc.returncode,
+                    target_worker=w,
+                    error=err_tail,
+                )
+        except Exception as exc:
+            print(f"[warn] overseer.nudge_command_argv failed: {exc}", file=sys.stderr)
+            log_event(cfg, "overseer", "nudge_hook_fail", touch_hb=False, target_worker=w, error=str(exc)[:200])
     return rec
 
 
-def read_inbox(cfg: FleetConfig, worker: str, unread_only: bool = True) -> list[dict[str, Any]]:
-    w = normalize_worker_id(worker)
-    inbox_path = cfg.paths.inbox_dir / f"{w}.jsonl"
-    if not inbox_path.is_file():
+def _read_legacy_jsonl_inbox(cfg: FleetConfig, w: str, unread_only: bool) -> list[dict[str, Any]]:
+    legacy = cfg.paths.inbox_dir / f"{w}.jsonl"
+    if not legacy.is_file():
         return []
+    out: list[dict[str, Any]] = []
+    try:
+        for line in legacy.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if unread_only and obj.get("acked"):
+                continue
+            out.append(obj)
+    except OSError:
+        return []
+    return out
+
+
+def read_inbox(cfg: FleetConfig, worker: str, unread_only: bool = True) -> list[dict[str, Any]]:
+    w = normalize_worker_id(worker, allow_empty=False)
+    new_dir, acked_dir = _worker_inbox_dirs(cfg, w)
     items: list[dict[str, Any]] = []
-    for line in inbox_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line.strip():
+    dirs = [new_dir] if unread_only else [new_dir, acked_dir]
+    for d in dirs:
+        if not d.is_dir():
             continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        if unread_only and obj.get("acked"):
-            continue
-        items.append(obj)
+        for fp in sorted(d.glob("*.json")):
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                if unread_only and obj.get("acked"):
+                    continue
+                items.append(obj)
+            except Exception:
+                continue
+    # Seamless backward-compatible read for any legacy `<w>.jsonl` messages
+    items.extend(_read_legacy_jsonl_inbox(cfg, w, unread_only=unread_only))
+    items.sort(key=lambda m: (str(m.get("ts", "")), str(m.get("id", ""))))
     return items
 
 
 def ack_inbox(cfg: FleetConfig, worker: str, msg_ids: list[str] | None = None) -> int:
-    w = normalize_worker_id(worker)
-    inbox_path = cfg.paths.inbox_dir / f"{w}.jsonl"
-    if not inbox_path.is_file():
-        return 0
-    rows: list[dict[str, Any]] = []
-    acked = 0
+    """Atomically acknowledge unread Maildir messages (optionally filtered by msg_ids) without lost updates."""
+    w = normalize_worker_id(worker, allow_empty=False)
+    new_dir, acked_dir = _worker_inbox_dirs(cfg, w)
     id_set = set(msg_ids or [])
-    for line in inbox_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        if not obj.get("acked") and (not id_set or obj.get("id") in id_set):
+    acked = 0
+
+    if new_dir.is_dir():
+        acked_dir.mkdir(parents=True, exist_ok=True)
+        for fp in sorted(new_dir.glob("*.json")):
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            mid = str(obj.get("id") or fp.stem)
+            if id_set and mid not in id_set:
+                continue
             obj["acked"] = True
             obj["acked_ts"] = utc_now_iso()
-            acked += 1
-        rows.append(obj)
-    tmp = cfg.paths.inbox_dir / f".{w}.{os.getpid()}.tmp"
-    tmp.write_text(
-        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows),
-        encoding="utf-8",
-        newline="\n",
-    )
-    tmp.replace(inbox_path)
+            dst = acked_dir / fp.name
+            try:
+                atomic_write_text(dst, json.dumps(obj, separators=(",", ":")) + "\n")
+                fp.unlink(missing_ok=True)
+                acked += 1
+            except OSError:
+                continue
+
+        # Prune acked messages older than retention window to bound directory size
+        cutoff = time.time() - _INBOX_ACKED_RETENTION_SEC
+        for old_fp in acked_dir.glob("*.json"):
+            try:
+                if old_fp.stat().st_mtime < cutoff:
+                    old_fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    # Migrate any legacy `<w>.jsonl` rows cleanly if present
+    legacy = cfg.paths.inbox_dir / f"{w}.jsonl"
+    if legacy.is_file():
+        rows: list[dict[str, Any]] = []
+        changed = False
+        try:
+            for line in legacy.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not obj.get("acked") and (not id_set or obj.get("id") in id_set):
+                    obj["acked"] = True
+                    obj["acked_ts"] = utc_now_iso()
+                    acked += 1
+                    changed = True
+                rows.append(obj)
+            if changed:
+                atomic_write_text(legacy, "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+        except OSError:
+            pass
+
     return acked
 
 
-def surface_unread_notices(cfg: FleetConfig, worker: str) -> None:
-    """Print any unread Overseer inbox notices so any agent harness sees them on its next CLI call."""
-    msgs = read_inbox(cfg, worker, unread_only=True)
+def surface_unread_notices(cfg: FleetConfig, worker: str) -> int:
+    """Print unread Overseer inbox notices to stderr (preserving clean stdout for --json)."""
+    if not (worker or "").strip():
+        return 0
+    try:
+        w = normalize_worker_id(worker, allow_empty=False)
+    except ValueError:
+        return 0
+    msgs = read_inbox(cfg, w, unread_only=True)
     if not msgs:
-        return
-    print("=" * 72)
-    print(f"[OVERSEER INBOX for worker '{normalize_worker_id(worker)}' — {len(msgs)} unread message(s)]")
+        return 0
+    print("=" * 72, file=sys.stderr)
+    print(f"[OVERSEER INBOX for worker '{w}' — {len(msgs)} unread message(s)]", file=sys.stderr)
     for m in msgs:
         sev = str(m.get("severity", "info")).upper()
-        print(f"  [{sev} @ {m.get('ts', '')}] {m.get('message', '')}")
-    print("  Acknowledge with: lts-fleet inbox ack --worker " + normalize_worker_id(worker))
-    print("=" * 72)
+        mid = m.get("id", "")
+        print(f"  [{sev} @ {m.get('ts', '')}] ({mid}) {m.get('message', '')}", file=sys.stderr)
+    print(f"  Acknowledge with: lts-fleet inbox ack --worker {w} [--id <MSG_ID>]", file=sys.stderr)
+    print("=" * 72, file=sys.stderr)
+    return len(msgs)
