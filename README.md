@@ -1,6 +1,6 @@
 # LeftToSolve Fleet
 
-**A self-improving, self-tuning multi-agent Lean 4 proving engine for [lefttosolve.com](https://lefttosolve.com) — turning a group of AI coding agents into a collision-proof fleet that maximizes realized points per hour and gets smarter every cycle.**
+**A self-improving, self-tuning Lean 4 solver-fleet orchestration engine for [lefttosolve.com](https://lefttosolve.com) — turning a group of AI coding agents into a collision-proof fleet that maximizes realized points per hour and gets smarter every cycle.**
 
 Works with **Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, or any coding agent that can run terminal commands. Built in pure Python 3.10+ (zero third-party runtime dependencies) for **Windows, macOS, Linux, and WSL2**.
 
@@ -17,7 +17,7 @@ Opening 4, 6, 8 or more AI coding agents (`lts-fleet init` configures **1–64**
 - **Memory lockups & erratic hardware utilization:** Checking a single Lean 4 Mathlib proof consumes ~4–6 GB of RAM (heavy proofs spike to ~10 GB). Unpaced agents either underutilize your CPU or collide and lock up the host.
 - **Dead-time verification loops:** Full verification and uploading take 1–3 minutes per proof, stalling every agent between solves.
 
-**LeftToSolve Fleet (`lts-fleet`)** is not a passive script wrapper — it is a **closed-loop, self-tuning proving engine** built around four pillars that continuously maximize realized points per hour:
+**LeftToSolve Fleet (`lts-fleet`)** is not a passive script wrapper — it is a **closed-loop, self-tuning solver-fleet orchestration engine** built around four pillars that continuously maximize realized points per hour:
 
 1. **Built-In Active Overseer (Self-Improving Optimality Maximizer):** The brain of the fleet (`prompts/OVERSEER_PROMPT.md` + `lts-fleet overseer`). Every 15–20 minutes, it skeptically audits actual `.lean` proof files on disk (never trusting agent self-reports), catches external online races mid-flight, kills sunk-cost loops and zero-realized-point proxy traps, sends surgical inbox corrections, and **compounds every lesson across the whole fleet**: dead ends logged by one solver immediately inoculate every sibling via `claims/skip_targets.jsonl`, recurring friction (`>= 2` times) gets converted into durable guardrail/config/SOP fixes instead of repeated reminders, and winning proof or kernel-speedup patterns get harvested into `docs/FLEET_SOP.md` and `docs/LEAN4_PATTERNS.md` so the fleet gets faster and sharper over time.
 2. **Closed-Loop Self-Tuning Resource Controller (`CompileSlotGate` + `quiet` | `balanced` | `max`):** Calibrated from 637 verified Mathlib runs. Rather than using brittle static caps, it continuously probes live OS/cgroup/commit-safe RAM, accounts for the 20-second cold-start memory ramp of sibling Lean runs, dynamically paces concurrent compiles through a FIFO slot gate so 9–10 GiB spikes never freeze your machine, auto-reaps dead/post-reboot locks, and hot-reloads profile changes from `fleet.config.json` with zero restarts.
