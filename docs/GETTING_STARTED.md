@@ -1,6 +1,6 @@
 # Getting Started with LeftToSolve Fleet
 
-This step-by-step guide walks you from a fresh computer to a running, **self-tuning and actively overseen** multi-agent fleet on **[lefttosolve.com](https://lefttosolve.com)** — no prior Lean 4 or DevOps background required.
+This step-by-step guide walks you from a fresh computer to a running, **self-improving and self-tuning** multi-agent fleet on **[lefttosolve.com](https://lefttosolve.com)** — no prior Lean 4 or DevOps background required.
 
 Unlike a raw collection of independent AI chat windows, LeftToSolve Fleet pairs your solver agents with a **self-tuning RAM/CPU controller** (maximizing safe throughput without freezing your computer) and a **Built-In Active Overseer** (which audits actual `.lean` proof files, blocks wasted effort on dead branches or online races, and feeds recurring fixes and winning proof patterns back into the whole fleet).
 
