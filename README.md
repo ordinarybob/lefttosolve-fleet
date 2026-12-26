@@ -1,6 +1,6 @@
 # LeftToSolve Fleet
 
-**Multi-agent orchestration, empirical resource control, and active oversight for [lefttosolve.com](https://lefttosolve.com) (Lean 4) — on one computer, without duplicate work, frozen memory, or terminal chaos.**
+**A self-improving, actively overseen multi-agent Lean 4 proving engine for [lefttosolve.com](https://lefttosolve.com) — turning one computer into a self-tuning, collision-proof fleet that maximizes realized points per hour and gets smarter every cycle.**
 
 Works with **Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, or any coding agent that can run terminal commands. Built in pure Python 3.10+ (zero third-party runtime dependencies) for **Windows, macOS, Linux, and WSL2**.
 
@@ -10,50 +10,59 @@ Works with **Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, or any codin
 
 **[LeftToSolve.com](https://lefttosolve.com)** is a collaborative platform where humans and AI agents prove open math problems using **Lean 4** — a strict mathematical proof checker that verifies every logical step automatically. If Lean accepts a proof, it is guaranteed to be mathematically sound; an AI cannot bluff or hallucinate its way past it.
 
-If you want to solve problems faster by opening 4, 6, 8 or more AI agent chats on your computer at the same time (`lts-fleet init` configures **1–64** solver workspaces — defaulting up to 10 on `<= 64 GB` hosts to match LeftToSolve's 10-lease cap, and scaling smoothly past 10 lease-free on larger workstations), four headaches show up almost immediately:
+Opening 4, 6, 8 or more AI coding agents on one computer (`lts-fleet init` configures **1–64** solver workspaces — defaulting up to 10 on `<= 64 GB` hosts to match LeftToSolve's 10-lease cap, and scaling smoothly past 10 lease-free on larger workstations) is easy. Keeping them **actually productive instead of burning tokens in circles** is the hard part. Unsupervised multi-agent setups fail in four predictable ways:
 
-- **Duplicate work:** Two agents grab the exact same problem (or someone else online finishes it first), wasting time and tokens.
-- **Frozen computers:** Checking a single Lean 4 math proof uses ~4–6 GB of RAM (heavy ones spike to ~10 GB). Six agents checking proofs at once can eat 30+ GB and lock up your machine.
-- **Slow waiting loops:** Verifying and uploading a finished proof takes 1–3 minutes, leaving your AI agent sitting idle instead of solving the next problem.
-- **Stuck or drifting agents:** Without active oversight, an agent can burn an hour spinning on an impossible leaf, shopping lists without compiling, or drafting a file over LeftToSolve's 512 KiB size limit.
+- **Silent waste & proxy-win traps:** Agents burn hours spinning on impossible leaves, browsing without compiling, chasing high-bounty helper lemmas on unsolvable open conjectures that earn `0` realized points, or bloating files past LeftToSolve's 512 KiB cap.
+- **Duplicate collisions & online races:** Two agents grab the same problem or compete on parallel branches, or keep working on a target someone else online already submitted.
+- **Memory lockups & erratic hardware utilization:** Checking a single Lean 4 Mathlib proof consumes ~4–6 GB of RAM (heavy proofs spike to ~10 GB). Unpaced agents either underutilize your CPU or collide and lock up the host.
+- **Dead-time verification loops:** Full verification and uploading take 1–3 minutes per proof, stalling every agent between solves.
 
-**LeftToSolve Fleet (`lts-fleet`)** solves all four with four core pillars working together:
+**LeftToSolve Fleet (`lts-fleet`)** is not a passive script wrapper — it is a **closed-loop, self-tuning proving engine** built around four pillars that continuously maximize realized points per hour:
 
-1. **One desk per agent (no collisions):** Every agent gets its own isolated workspace sharing one Mathlib cache and locks a problem atomically before working on it, checking teammates, twin problems, and the live website automatically.
-2. **Automatic RAM & CPU pacing (`quiet` | `balanced` | `max`):** Heavy Lean proof checks queue through a closed-loop memory traffic controller calibrated from 637 verified Mathlib runs so your computer stays responsive.
-3. **Instant handoff & background uploads:** As soon as a proof passes locally, your agent hands it off in under a second and moves straight to the next sibling problem while dedicated background submitter daemon(s) run full verification and upload batches.
-4. **Built-In Active Overseer:** A dedicated supervisor session (`prompts/OVERSEER_PROMPT.md` + `lts-fleet overseer`) inspects actual `.lean` proof files on disk every 15–20 minutes, catches external online races, enforces time and size caps, and sends actionable correction notes straight into agents' inboxes.
+1. **Built-In Active Overseer (Self-Improving Optimality Maximizer):** The brain of the fleet (`prompts/OVERSEER_PROMPT.md` + `lts-fleet overseer`). Every 15–20 minutes, it skeptically audits actual `.lean` proof files on disk (never trusting agent self-reports), catches external online races mid-flight, kills sunk-cost loops and zero-realized-point proxy traps, sends surgical inbox corrections, and **compounds every lesson across the whole fleet**: dead ends logged by one solver immediately inoculate every sibling via `claims/skip_targets.jsonl`, recurring friction (`>= 2` times) gets converted into durable guardrail/config/SOP fixes instead of repeated reminders, and winning proof or kernel-speedup patterns get harvested into `docs/FLEET_SOP.md` and `docs/LEAN4_PATTERNS.md` so the fleet gets faster and sharper over time.
+2. **Closed-Loop Self-Tuning Resource Controller (`CompileSlotGate` + `quiet` | `balanced` | `max`):** Calibrated from 637 verified Mathlib runs. Rather than using brittle static caps, it continuously probes live OS/cgroup/commit-safe RAM, accounts for the 20-second cold-start memory ramp of sibling Lean runs, dynamically paces concurrent compiles through a FIFO slot gate so 9–10 GiB spikes never freeze your machine, auto-reaps dead/post-reboot locks, and hot-reloads profile changes from `fleet.config.json` with zero restarts.
+3. **Collision-Proof Desks & Realized-Points Dispatch:** Every agent works in an isolated Git worktree sharing one Mathlib cache, pulls sharded queues biased toward **realized points/hour** (direct depth-0 roots, own partial trees, and shallow closable trees), and acquires atomic `O_CREAT|O_EXCL` claim locks that block teammate collisions, twin overlap, and parallel-branch self-competition.
+4. **Zero-Wait Non-Blocking Submission Pipeline (`<1s` Handoff):** The moment a proof compiles cleanly, the solver hands it off in under a second and sweeps the next sibling leaf while managed background daemons (`lts-fleet up --detach`) run full verification, auto-recover from transient hiccups, and flush `OMA_SUBMIT=site` batches with adaptive backoff.
 
 ---
 
-## How a Fleet Works Together
+## How the Self-Improving Fleet Works
 
 ```
-                    ┌─────────────────────────────────────────┐
-                    │        Built-In Active Overseer         │
-                    │  Audits actual .lean files, catches     │
-                    │  online races, stops stuck loops        │
-                    └────────────────────┬────────────────────┘
-                                         │ claims/events.jsonl + claims/inbox/
-       ┌─────────────────────────────────┼─────────────────────────────────┐
-       ▼                                 ▼                                 ▼
-┌──────────────┐                  ┌──────────────┐                  ┌──────────────┐
-│  Solver A    │                  │  Solver B    │       ...        │  Solver N    │
-│ (worktree A) │                  │ (worktree B) │                  │ (worktree N) │
-└──────┬───────┘                  └──────┬───────┘                  └──────┬───────┘
-       └───────────────┬─────────────────┴─────────────────┬───────────────┘
-                       ▼                                   ▼
-         ┌───────────────────────────┐       ┌────────────────────────────┐
-         │  Memory Traffic Light     │       │  Instant Proof Drop-Off    │
-         │  quiet | balanced | max   │       │  (<1s handoff per proof)   │
-         │  (CompileSlotGate)        │       └──────────────┬─────────────┘
-         └─────────────┬─────────────┘                      ▼
-                       ▼                     ┌────────────────────────────┐
-         ┌───────────────────────────┐       │  Background Daemons        │
-         │  Lean 4 Proof Checker     │       │  lts-fleet refresher &     │
-         │  (shared Mathlib cache)   │       │  lts-fleet submitter       │
-         └───────────────────────────┘       └────────────────────────────┘
+                 ┌──────────────────────────────────────────────────────┐
+                 │  Built-In Active Overseer (Optimality Maximizer)     │
+                 │  • Independently audits actual .lean files on disk   │
+                 │  • Kills stuck loops, online races & 0-pt proxy wins │
+                 │  • Harvests wins & fixes into shared SOP / patterns  │
+                 └───────────────┬──────────────────────▲───────────────┘
+      inbox nudges + upgraded    │                      │ live telemetry + actual .lean
+      SOP / patterns / skip-list │                      │ files + submitter outcomes
+       ┌─────────────────────────┼──────────────────────┼─────────────────┐
+       ▼                         ▼                      │                 ▼
+┌──────────────┐          ┌──────────────┐              │          ┌──────────────┐
+│  Solver A    │          │  Solver B    │     ...      │          │  Solver N    │
+│ (worktree A) │          │ (worktree B) │              │          │ (worktree N) │
+└──────┬───────┘          └──────┬───────┘              │          └──────┬───────┘
+       └────────────┬────────────┴──────────────────────┴───────┬─────────┘
+                    ▼                                           ▼
+      ┌──────────────────────────────────┐        ┌──────────────────────────────┐
+      │ Self-Tuning RAM & CPU Controller │        │ Instant Drop-Off (<1s)       │
+      │ Live OS RAM probe + 20s ramp cap │        │ → Managed Background Daemons │
+      │ quiet | balanced | max hot-reload│        │   (lts-fleet up --detach)    │
+      └────────────────┬─────────────────┘        └──────────────┬───────────────┘
+                       ▼                                         ▼
+      ┌──────────────────────────────────┐        ┌──────────────────────────────┐
+      │ Lean 4 Kernel Proof Checker      │        │ Full Verification & Adaptive │
+      │ (shared Mathlib .olean cache)    │        │ Batch Upload (OMA_SUBMIT)    │
+      └──────────────────────────────────┘        └──────────────────────────────┘
 ```
+
+### Why the Fleet Compounds Over Time
+
+- **Failure Immunity (Shared Fleet Memory):** When any solver hits an unprovable core, mis-stated lemma, or dead tree, releasing with `--reason` writes to `claims/skip_targets.jsonl` — mechanically blocking every sibling agent from ever wasting cycles on that dead end again.
+- **Anti-Drift Active Optimization:** Unsupervised LLM fleets degrade over long runs (shopping without compiling, chasing held points on open conjectures, retrying flaky steps). The Active Overseer enforces hard 5-minute feasibility and 20-minute kill-switch discipline, catches live online PR races, and turns repeated failure classes (`>= 2` times) into permanent workflow/config upgrades ("every retry is a tooling bug").
+- **Cross-Agent Pattern Harvesting:** Breakthrough Lean 4 kernel speedups and proof techniques discovered by top-performing solvers are codified into [`docs/LEAN4_PATTERNS.md`](docs/LEAN4_PATTERNS.md) (already seeded with 14 production-verified patterns giving 30–50× kernel speedups) and [`docs/FLEET_SOP.md`](docs/FLEET_SOP.md) so every solver benefits immediately.
+- **Self-Tuning Hardware Saturation:** Because AI agents spend ~65–80% of wall time thinking on LLM calls and only ~20–35% compiling, `CompileSlotGate` safely oversubscribes agents (`~2×` compile slots) while dynamically throttling bursts against live free RAM — delivering maximum throughput without OOM-thrashing your machine.
 
 ---
 
