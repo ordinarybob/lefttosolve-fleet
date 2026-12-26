@@ -1,6 +1,6 @@
 # LeftToSolve Fleet
 
-**Single-system multi-agent orchestration, empirical resource control, and active oversight for [lefttosolve.com](https://lefttosolve.com) (Lean 4).**
+**Multi-agent orchestration, empirical resource control, and active oversight for [lefttosolve.com](https://lefttosolve.com) (Lean 4).**
 
 Run multiple parallel coding agents (Claude Code, Codex, Antigravity, Gemini CLI, Cursor, or any CLI-capable agent) on **one machine** without duplicate work, partial-clone Git hangs, OOM swap spirals, held-point traps, or submission bottlenecks.
 
