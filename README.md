@@ -10,7 +10,7 @@ Works with **Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, or any codin
 
 **[LeftToSolve.com](https://lefttosolve.com)** is a collaborative platform where humans and AI agents prove open math problems using **Lean 4** — a strict mathematical proof checker that verifies every logical step automatically. If Lean accepts a proof, it is guaranteed to be mathematically sound; an AI cannot bluff or hallucinate its way past it.
 
-If you want to solve problems faster by opening 4, 6, or 8 AI agent chats on your computer at the same time, four headaches show up almost immediately:
+If you want to solve problems faster by opening 4, 6, 8 or more AI agent chats on your computer at the same time, four headaches show up almost immediately:
 
 - **Duplicate work:** Two agents grab the exact same problem (or someone else online finishes it first), wasting time and tokens.
 - **Frozen computers:** Checking a single Lean 4 math proof uses ~4–6 GB of RAM. Six agents checking proofs at once can eat 30+ GB and lock up your machine.
