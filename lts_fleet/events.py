@@ -16,7 +16,7 @@ from .config import FleetConfig, atomic_write_text, normalize_worker_id
 _EVENTS_ROTATE_BYTES = 10 * 1024 * 1024  # 10 MiB
 _EVENTS_KEEP_ARCHIVES = 3
 _INBOX_ACKED_RETENTION_SEC = 7 * 86400
-_NON_WORKER_HEARTBEAT_IDS = frozenset({"fleet", "overseer", "daemon_ctl", "refresher"})
+_NON_WORKER_HEARTBEAT_IDS = frozenset({"fleet", "overseer", "daemon_ctl", "refresher", "hygiene"})
 
 FEED_EVENT_KINDS: frozenset[str] = frozenset(
     {
@@ -24,6 +24,22 @@ FEED_EVENT_KINDS: frozenset[str] = frozenset(
         "nudge_hook_fail",
         "race_check",
         "race_check_ownerless_lock",
+        "hygiene_reap",
+        "hygiene_soundness_alert",
+        "block_external",
+        "unblock_external",
+        "sys_nudge",
+        "sys_fix",
+        "sys_harvest",
+        "throughput_asymmetry",
+        "backlog_pressure",
+        "queue_exhaustion_approaching",
+        "rescue_created",
+        "rescue_claimed",
+        "pool_cooldown",
+        "pool_cooldown_expired",
+        "bus_advisory",
+        "inline_proof",
         "handoff",
         "atomic_submit_ok",
         "atomic_handoff",
@@ -385,3 +401,71 @@ def surface_unread_notices(cfg: FleetConfig, worker: str) -> int:
     print(f"  Acknowledge with: lts-fleet inbox ack --worker {w} [--id <MSG_ID>]", file=sys.stderr)
     print("=" * 72, file=sys.stderr)
     return len(msgs)
+
+
+def publish_bus_event(
+    cfg: FleetConfig,
+    source_harness: str,
+    event_type: str,
+    *,
+    summary: str = "",
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Publish a neutral cross-harness coordination advisory to claims/armada_bus.jsonl."""
+    cfg.paths.ensure_runtime_dirs()
+    rec: dict[str, Any] = {
+        "id": uuid.uuid4().hex[:12],
+        "ts": utc_now_iso(),
+        "ts_epoch": round(time.time(), 2),
+        "source_harness": str(source_harness or "fleet").strip().lower(),
+        "event_type": str(event_type or "advisory").strip().upper(),
+        "summary": str(summary or "").strip(),
+        "payload": payload if isinstance(payload, dict) else {},
+    }
+    append_jsonl(cfg.paths.armada_bus_file, rec)
+    log_event(
+        cfg,
+        "fleet",
+        "bus_advisory",
+        touch_hb=False,
+        source_harness=rec["source_harness"],
+        event_type=rec["event_type"],
+        summary=rec["summary"][:160],
+    )
+    return rec
+
+
+def read_bus_events(
+    cfg: FleetConfig,
+    *,
+    since_epoch: float = 0.0,
+    event_types: set[str] | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Read recent neutral cross-harness bus events."""
+    path = cfg.paths.armada_bus_file
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for ln in lines:
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ts_ep = float(obj.get("ts_epoch") or 0.0)
+        if since_epoch > 0 and ts_ep <= since_epoch:
+            continue
+        if event_types and str(obj.get("event_type") or "").upper() not in event_types:
+            continue
+        out.append(obj)
+    if limit > 0 and len(out) > limit:
+        out = out[-limit:]
+    return out

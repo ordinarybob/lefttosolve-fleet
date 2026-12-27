@@ -23,6 +23,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from lts_fleet.auditor import (
+    FAMILY_BLOCK_THRESHOLDS,
+    audit_statement_file,
+    audit_statement_text,
+    detect_problem_family,
+)
 from lts_fleet.backend import (
     CompileRequest,
     CompileResult,
@@ -48,25 +54,38 @@ from lts_fleet.claims import (
     add_raced_cache,
     all_parent_branches,
     ancestor_ids,
+    block_external,
     claim_problem,
+    clear_worker_cooldown,
     compact_raced_cache,
     expand_with_twins,
     find_fleet_skip,
     find_raced_cache,
+    find_skipped_siblings,
+    get_active_cooldowns,
+    halt_state,
     heartbeat_worker_locks,
+    is_paused,
+    is_worker_cooling_down,
     lease_target_id,
     lineage_ids,
     list_active_locks,
+    match_transient_skip_reason,
     parse_batch_tsv_entries,
     prune_stale,
+    read_external_blocker,
     release_problem,
     renew_problem,
+    set_worker_cooldown,
+    unblock_external,
 )
 from lts_fleet.cli import main as cli_main
 from lts_fleet.config import (
+    MAX_WORKERS,
     FleetConfig,
     is_link_or_junction,
     is_reserved_worker_id,
+    normalize_pools,
     normalize_worker_id,
 )
 from lts_fleet.daemon_ctl import _spawn_detached, expected_daemons
@@ -79,6 +98,7 @@ from lts_fleet.events import (
     read_inbox,
     surface_unread_notices,
 )
+from lts_fleet.inliner import inline_root_proof
 from lts_fleet.overseer import (
     inspect_lean_artifact,
     pause_fleet,
@@ -87,6 +107,15 @@ from lts_fleet.overseer import (
     resume_fleet,
     run_audit,
     run_spot_check,
+)
+from lts_fleet.rescue import (
+    analyze_partial_lean,
+    claim_rescue_bundle,
+    create_rescue_bundle,
+    get_rescue_bundle,
+    list_rescue_bundles,
+    prune_stale_rescues,
+    resolve_rescue_bundle,
 )
 from lts_fleet.resources import (
     AGGRESSIVENESS_PROFILES,
@@ -101,6 +130,13 @@ from lts_fleet.resources import (
 )
 from lts_fleet.setup_init import _create_dir_link, _hardlink_or_copy_tree, _rmtree_safe
 from lts_fleet.submitter import handoff_proof, normalize_batch_tsv_crlf
+from lts_fleet.systematize import (
+    log_sys_fix,
+    log_sys_harvest,
+    log_sys_nudge,
+    read_ledger,
+    summarize_ledger,
+)
 
 _ENV_KEYS_TO_ISOLATE = (
     "OMA_GITHUB_HANDLE",
@@ -158,10 +194,17 @@ class FleetCoreTests(unittest.TestCase):
         self.cfg_path = self.ws / "fleet.config.json"
         self.cfg = FleetConfig(
             {
+                "schema_version": 2,
                 "github_handle": "testuser",
                 "workspace_dir": str(self.ws),
-                "worker_count": 3,
-                "worker_names": ["a", "b", "c"],
+                "pools": [
+                    {
+                        "name": "default",
+                        "workers": 3,
+                        "worker_names": ["a", "b", "c"],
+                    }
+                ],
+                "submission": {"submitters": 1},
                 "aggressiveness": "balanced",
             },
             self.cfg_path,
@@ -609,6 +652,16 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(spot["flagged_files"], 2)
 
     def test_overseer_audit_flags_and_heartbeats(self) -> None:
+        # Clean fleet and clean workers with zero flags emit NO_AUTO_FLAGS
+        with mock.patch(
+            "lts_fleet.overseer.probe_host",
+            return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5, 1.2),
+        ):
+            clean_rep = run_audit(self.cfg, window_minutes=20)
+        self.assertEqual(clean_rep["fleet_flags"], ["NO_AUTO_FLAGS"])
+        for w_entry in clean_rep["workers"]:
+            self.assertEqual(w_entry["flags"], ["NO_AUTO_FLAGS"])
+
         # Wall-clock claimed_utc >= 30m triggers CLAIM_OVER_20M even after heartbeat_worker_locks
         claim_problem(self.cfg, "a", "mo-old.R1.H1", skip_remote_check=True)
         lp = self.cfg.paths.claims_dir / "mo-old.R1.H1.lock"
@@ -617,7 +670,7 @@ class FleetCoreTests(unittest.TestCase):
         lp.write_text(json.dumps(meta), encoding="utf-8")
         heartbeat_worker_locks(self.cfg, "a")
 
-        # submit_ok (touch_hb=False) preserves 30m-old worker heartbeat -> IDLE_OR_STALLED fires
+        # submit_ok (touch_hb=False) preserves 30m-old worker heartbeat, while fresh active lock hb keeps worker alive
         hb_a = self.cfg.paths.heartbeats_dir / "a.json"
         hb_a.write_text(json.dumps({"worker": "a", "kind": "handoff", "ts_epoch": time.time() - 30 * 60}), encoding="utf-8")
         log_event(self.cfg, "solver-a", "submit_ok", touch_hb=False, problem="mo-prev")
@@ -663,7 +716,9 @@ class FleetCoreTests(unittest.TestCase):
             rep = run_audit(self.cfg, window_minutes=20)
         by_w = {w["worker"]: w for w in rep["workers"]}
         self.assertTrue(any("CLAIM_OVER_20M" in f for f in by_w["a"]["flags"]))
-        self.assertTrue(any("IDLE_OR_STALLED" in f for f in by_w["a"]["flags"]))
+        self.assertGreaterEqual(by_w["a"]["hb_age_min"], 25.0)
+        self.assertLess(by_w["a"]["idle_min"], 1.0)
+        self.assertFalse(any("IDLE_OR_STALLED" in f for f in by_w["a"]["flags"]))
         self.assertTrue(any("HIGH_COMPILE_RETRY_BURN" in f for f in by_w["b"]["flags"]))
         self.assertNotIn("ZERO_COMPILE_SHOPPING", by_w["b"]["flags"])
         self.assertEqual(by_w["b"]["unread_inbox"], 1)
@@ -677,6 +732,11 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(rep["submitter"]["consecutive_send_failures"], 3)
         self.assertIn("QUEUE_STALE", ff)
         self.assertIn("LOCK_COLLISION", ff)
+
+        # Once active lock is gone, stale heartbeat (preserved across touch_hb=False) trips IDLE_OR_STALLED
+        release_problem(self.cfg, "a", "mo-old.R1.H1")
+        hb_a.write_text(json.dumps({"worker": "a", "kind": "handoff", "ts_epoch": time.time() - 30 * 60}), encoding="utf-8")
+        log_event(self.cfg, "solver-a", "submit_ok", touch_hb=False, problem="mo-prev-2")
 
         # Verify legacy `"kind": "send"` schema still triggers REPEATED_SEND_FAILURES (after a reset row)
         self.cfg.paths.handoff_results.unlink(missing_ok=True)
@@ -700,6 +760,8 @@ class FleetCoreTests(unittest.TestCase):
         )
         with mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)):
             rep2 = run_audit(self.cfg, window_minutes=20)
+        by_w2 = {w["worker"]: w for w in rep2["workers"]}
+        self.assertTrue(any("IDLE_OR_STALLED" in f for f in by_w2["a"]["flags"]))
         ff2 = " ".join(rep2["fleet_flags"])
         self.assertIn("SUBMITTER_OFFLINE_WITH_PENDING", ff2)
         self.assertIn("STALE_PROCESSING", ff2)
@@ -891,8 +953,8 @@ class FleetCoreTests(unittest.TestCase):
         for bad_disk in (
             b"{corrupt truncated json",
             b'["not", "a", "dict"]',
-            b'{"worker_names": 123}',
-            b'{"worker_count": NaN}',
+            b'{"schema_version": 2, "pools": 123}',
+            b'{"schema_version": 2, "resources": {"ram_reserve_gb": NaN}}',
         ):
             self.cfg_path.write_bytes(bad_disk)
             self.cfg.save()
@@ -901,14 +963,14 @@ class FleetCoreTests(unittest.TestCase):
             self.assertEqual(reloaded["aggressiveness"], "quiet")
 
         # 3. load() catches schema-invalid JSON dicts inside try and recovers from valid .json.bak
-        self.cfg_path.write_text(json.dumps({"worker_names": "not-a-list"}), encoding="utf-8")
+        self.cfg_path.write_text(json.dumps({"schema_version": 2, "pools": "not-a-list"}), encoding="utf-8")
         recovered = FleetConfig.load(explicit_path=self.cfg_path)
         self.assertIn("recovered from", recovered.load_error)
         self.assertEqual(recovered.worker_names, ["a", "b", "c"])
 
         # 4. load() ignores non-dict .json.bak (raises ValueError when allow_corrupt=False, falls back when True)
         bak_path.write_text('["not", "a", "dict"]\n', encoding="utf-8")
-        self.cfg_path.write_text(json.dumps({"worker_names": 42}), encoding="utf-8")
+        self.cfg_path.write_text(json.dumps({"schema_version": 2, "pools": 42}), encoding="utf-8")
         with self.assertRaises(ValueError):
             FleetConfig.load(explicit_path=self.cfg_path, allow_corrupt=False)
         fallback = FleetConfig.load(explicit_path=self.cfg_path, allow_corrupt=True)
@@ -924,7 +986,7 @@ class FleetCoreTests(unittest.TestCase):
 
         edited = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         edited["aggressiveness"] = "max"
-        edited["worker_names"] = ["x", "y"]
+        edited["pools"] = [{"name": "default", "workers": 2, "worker_names": ["x", "y"]}]
         self.cfg_path.write_text(json.dumps(edited, indent=2) + "\n", encoding="utf-8")
         bump = time.time() + 5.0
         os.utime(self.cfg_path, (bump, bump))
@@ -933,7 +995,12 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(self.cfg.worker_names, ["x", "y"])
 
         for idx, corrupt in enumerate(
-            (b"{broken", b"[1, 2, 3]", b'{"worker_names": 99}', b'{"worker_count": NaN}'),
+            (
+                b"{broken",
+                b"[1, 2, 3]",
+                b'{"schema_version": 2, "pools": 99}',
+                b'{"schema_version": 2, "resources": {"ram_reserve_gb": NaN}}',
+            ),
             start=1,
         ):
             self.cfg_path.write_bytes(corrupt)
@@ -957,11 +1024,14 @@ class FleetCoreTests(unittest.TestCase):
             "overseer",
             "refresher",
             "daemon_ctl",
+            "hygiene",
             "submitter",
             "submitter-2",
             "worker-overseer",
+            "worker-hygiene",
             "solver-submitter",
             "FLEET",
+            "HYGIENE",
             "SUBMITTER-3",
         ):
             self.assertTrue(is_reserved_worker_id(reserved), f"expected reserved: {reserved!r}")
@@ -1230,21 +1300,37 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual((dst2 / "mathlib" / "Demo.olean").read_bytes(), b"OLEAN")
 
     def test_daemon_ctl_expected_flags_and_spawn_detached_env(self) -> None:
-        """expected_daemons forwards -X utf8 & isolation flags; _spawn_detached sanitizes env."""
+        """expected_daemons forwards -X utf8 & isolation flags, includes hygiene, and _spawn_detached sanitizes env."""
         with mock.patch(
             "lts_fleet.daemon_ctl.sys.flags",
             types.SimpleNamespace(isolated=0, no_user_site=1, safe_path=1),
         ):
             specs = expected_daemons(self.cfg)
-        self.assertGreaterEqual(len(specs), 2)
+        self.assertEqual([sp.name for sp in specs], ["refresher", "submitter", "hygiene"])
         for sp in specs:
             self.assertEqual(sp.cmd[:7], [sys.executable, "-s", "-P", "-X", "utf8", "-m", "lts_fleet"])
+
+        hyg_only = expected_daemons(self.cfg, only="hygiene")
+        self.assertEqual(len(hyg_only), 1)
+        self.assertEqual(hyg_only[0].name, "hygiene")
+        self.assertEqual(hyg_only[0].kind, "hygiene")
+        self.assertEqual(hyg_only[0].cmd[-3:], ["--config", str(self.cfg.config_path), "hygiene"])
+        self.assertEqual(hyg_only[0].record_path, self.cfg.paths.daemons_dir / "hygiene.json")
+        self.assertEqual(hyg_only[0].log_path, self.cfg.paths.daemon_logs_dir / "hygiene.log")
+
+        self.cfg.data["hygiene"]["enabled"] = False
+        try:
+            self.assertEqual([sp.name for sp in expected_daemons(self.cfg)], ["refresher", "submitter"])
+            self.assertEqual(expected_daemons(self.cfg, only="hygiene"), [])
+        finally:
+            self.cfg.data["hygiene"]["enabled"] = True
 
         with mock.patch(
             "lts_fleet.daemon_ctl.sys.flags",
             types.SimpleNamespace(isolated=1, no_user_site=1, safe_path=1),
         ):
             specs_iso = expected_daemons(self.cfg)
+        self.assertEqual([sp.name for sp in specs_iso], ["refresher", "submitter", "hygiene"])
         for sp in specs_iso:
             self.assertEqual(sp.cmd[:6], [sys.executable, "-I", "-X", "utf8", "-m", "lts_fleet"])
             self.assertNotIn("-s", sp.cmd[:6])
@@ -1255,6 +1341,7 @@ class FleetCoreTests(unittest.TestCase):
             types.SimpleNamespace(isolated=0, no_user_site=0, safe_path=0),
         ):
             specs_plain = expected_daemons(self.cfg)
+        self.assertEqual([sp.name for sp in specs_plain], ["refresher", "submitter", "hygiene"])
         for sp in specs_plain:
             self.assertEqual(sp.cmd[:5], [sys.executable, "-X", "utf8", "-m", "lts_fleet"])
 
@@ -1352,6 +1439,635 @@ class FleetCoreTests(unittest.TestCase):
         ev_kinds = [e.get("kind") for e in read_events(self.cfg)]
         self.assertNotIn("nudge_hook_fail", ev_kinds)
 
+    # ---------- v0.4.0 core module unit tests ----------
+
+    def test_schema_v2_pools_normalization_and_legacy_rejection(self) -> None:
+        """Schema v2 multi-pool auto-labeling, uniqueness, reserved IDs, validation, >64 cap, and legacy v1 rejection."""
+        multi_cfg = FleetConfig(
+            {
+                "schema_version": 2,
+                "github_handle": "testuser",
+                "workspace_dir": str(self.ws),
+                "pools": [
+                    {
+                        "name": "fast",
+                        "harness": "antigravity",
+                        "workers": 2,
+                        "tier": "roots_and_leaves",
+                    },
+                    {
+                        "name": "deep",
+                        "harness": "claude-code",
+                        "workers": 2,
+                        "worker_names": ["b", "solver-custom1"],
+                        "tier": "deep_and_rescue",
+                        "on_quota_hit": "pause_pool",
+                    },
+                    {
+                        "name": "rescue",
+                        "harness": "codex",
+                        "workers": 2,
+                        "tier": "rescue_only",
+                        "on_quota_hit": "cooldown_and_shift",
+                    },
+                ],
+                "submission": {"submitters": 2},
+            },
+            self.ws / "multi.config.json",
+        )
+        # Auto-assigned labels skip explicitly claimed 'b' across pools
+        self.assertEqual(multi_cfg.pools[0]["worker_names"], ["a", "c"])
+        self.assertEqual(multi_cfg.pools[1]["worker_names"], ["b", "custom1"])
+        self.assertEqual(multi_cfg.pools[2]["worker_names"], ["d", "e"])
+        self.assertEqual(multi_cfg.worker_names, ["a", "c", "b", "custom1", "d", "e"])
+        self.assertEqual(multi_cfg.worker_count, 6)
+        self.assertEqual(multi_cfg.worker_pool("custom1")["name"], "deep")
+        self.assertEqual(multi_cfg.worker_tier("custom1"), "deep_and_rescue")
+        self.assertEqual(multi_cfg.worker_harness("d"), "codex")
+        self.assertEqual(multi_cfg.active_harnesses(), ["antigravity", "claude-code", "codex"])
+        self.assertEqual(multi_cfg.submitter_count, 2)
+        self.assertEqual(multi_cfg.submitter_names, ["submitter", "submitter-2"])
+
+        # set_single_pool_workers cleanly replaces/resizes single pool
+        multi_cfg.set_single_pool_workers(2, names=["w1", "w2"], harness="gemini-cli", tier="roots_and_leaves")
+        self.assertEqual(len(multi_cfg.pools), 1)
+        self.assertEqual(multi_cfg.worker_names, ["w1", "w2"])
+        self.assertEqual(multi_cfg.worker_harness("w1"), "gemini-cli")
+        self.assertEqual(multi_cfg.worker_tier("w2"), "roots_and_leaves")
+
+        # Unique worker enforcement across pools (including normalized solver- prefix collisions) & duplicate pool names
+        with self.assertRaises(ValueError):
+            normalize_pools(
+                [
+                    {"name": "p1", "workers": 1, "worker_names": ["alpha"]},
+                    {"name": "p2", "workers": 1, "worker_names": ["solver-alpha"]},
+                ]
+            )
+        with self.assertRaises(ValueError):
+            normalize_pools(
+                [
+                    {"name": "dup", "workers": 1},
+                    {"name": "dup", "workers": 1},
+                ]
+            )
+        with self.assertRaises(ValueError):
+            normalize_pools([{"name": "mismatch", "workers": 3, "worker_names": ["a", "b"]}])
+
+        # Reserved worker IDs rejected in pools
+        for bad_id in ("hygiene", "fleet", "submitter", "worker-hygiene", "submitter-2"):
+            with self.assertRaises(ValueError, msg=f"expected reserved rejection for {bad_id!r}"):
+                normalize_pools([{"name": "p1", "workers": 1, "worker_names": [bad_id]}])
+
+        # Invalid harness, tier, quota policy, submitter count, and schema_version rejected
+        with self.assertRaises(ValueError):
+            normalize_pools([{"name": "p1", "harness": "unknown-harness", "workers": 1}])
+        with self.assertRaises(ValueError):
+            normalize_pools([{"name": "p1", "tier": "invalid_tier", "workers": 1}])
+        with self.assertRaises(ValueError):
+            normalize_pools([{"name": "p1", "on_quota_hit": "ignore_quota", "workers": 1}])
+        with self.assertRaises(ValueError):
+            FleetConfig({"schema_version": 2, "submission": {"submitters": 5}}, self.ws / "bad_sub.json")
+        with self.assertRaises(ValueError):
+            FleetConfig({"schema_version": 1, "pools": [{"name": "default", "workers": 1}]}, self.ws / "bad_sv.json")
+
+        # >64 total workers rejected across single or multiple pools; exactly 64 accepted
+        max_pools = normalize_pools([{"name": "p1", "workers": 32}, {"name": "p2", "workers": 32}])
+        all_64 = [w for p in max_pools for w in p["worker_names"]]
+        self.assertEqual(len(all_64), MAX_WORKERS)
+        self.assertEqual(len(set(all_64)), MAX_WORKERS)
+        self.assertEqual(all_64[25], "z")
+        self.assertEqual(all_64[26], "aa")
+
+        with self.assertRaises(ValueError):
+            normalize_pools([{"name": "too_big", "workers": MAX_WORKERS + 1}])
+        with self.assertRaises(ValueError):
+            normalize_pools([{"name": "p1", "workers": 33}, {"name": "p2", "workers": 32}])
+
+        # Legacy v1 top-level keys rejected explicitly
+        for legacy_payload in (
+            {"worker_count": 3},
+            {"worker_names": ["a", "b"]},
+            {"submitter_count": 1},
+            {"worker_count": 2, "worker_names": ["a", "b"], "submitter_count": 1},
+        ):
+            with self.assertRaises(ValueError, msg=f"expected legacy rejection for {legacy_payload!r}") as ctx:
+                FleetConfig(legacy_payload, self.ws / "legacy.config.json")
+            self.assertIn("Legacy v1", str(ctx.exception))
+
+    def test_claims_v2_transient_skip_dead_tree_blocked_external_and_cooldowns(self) -> None:
+        """Transient skip guard, dead-tree propagation, SIBLING_SKIPPED warning, BLOCKED_EXTERNAL, and cooldowns."""
+        # 1. Transient skip rejection (HTTP 429, rc=0, custom pattern) vs math-backed erdos-502 & allow_transient=True
+        self.cfg.data["overseer"]["transient_skip_reason_patterns"] = [r"\bcustom_infra_blip\b"]
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(add_fleet_skip(self.cfg, "mo-t429", "a", "HTTP 429 rate limited"))
+            self.assertFalse(add_fleet_skip(self.cfg, "mo-trc0", "a", "launcher exited with rc=0"))
+            self.assertFalse(add_fleet_skip(self.cfg, "mo-tcust", "a", "hit custom_infra_blip on remote"))
+            self.assertFalse(add_fleet_skip(self.cfg, "mo-t502", "a", "upstream gateway 502 error"))
+        for pid in ("mo-t429", "mo-trc0", "mo-tcust", "mo-t502"):
+            self.assertIsNone(find_fleet_skip(self.cfg, pid))
+
+        # erdos-502 does not trip the 502 pattern and succeeds with a concrete mathematical reason
+        self.assertIsNone(match_transient_skip_reason(self.cfg, "erdos-502 requires open conjecture"))
+        self.assertTrue(add_fleet_skip(self.cfg, "erdos-502", "a", "erdos-502 open conjecture; infeasible"))
+        self.assertIsNotNone(find_fleet_skip(self.cfg, "erdos-502"))
+
+        # Explicit allow_transient=True permits recording a transient reason when operator insists
+        self.assertTrue(
+            add_fleet_skip(self.cfg, "mo-override-429", "a", "HTTP 429 manual bypass", allow_transient=True)
+        )
+        self.assertIsNotNone(find_fleet_skip(self.cfg, "mo-override-429"))
+
+        # 2. Dead-tree sibling & descendant propagation (Foo.R1.H1 -> Foo.R1.H2 and Foo.R1.H2.R1.H1)
+        self.assertTrue(add_fleet_skip(self.cfg, "Foo.R1.H1", "a", "dead tree: H1 reduces to open conjecture"))
+        self.assertIsNotNone(find_fleet_skip(self.cfg, "Foo.R1.H2"))
+        self.assertIsNotNone(find_fleet_skip(self.cfg, "Foo.R1.H2.R1.H1"))
+        self.assertIsNotNone(find_fleet_skip(self.cfg, "Foo.R1"))
+        self.assertIsNone(find_fleet_skip(self.cfg, "Foo.R2.H1"))
+        self.assertIsNone(find_fleet_skip(self.cfg, "Foo"))
+
+        r_sib = claim_problem(self.cfg, "b", "Foo.R1.H2", skip_remote_check=True)
+        self.assertFalse(r_sib.ok)
+        self.assertEqual(r_sib.exit_code, RC_SKIP_LISTED)
+        self.assertIn("Foo.R1.H1", r_sib.message)
+
+        r_desc = claim_problem(self.cfg, "b", "Foo.R1.H2.R1.H1", skip_remote_check=True)
+        self.assertFalse(r_desc.ok)
+        self.assertEqual(r_desc.exit_code, RC_SKIP_LISTED)
+
+        # 3. Non-dead-tree sibling skip emits non-blocking WARN (SIBLING_SKIPPED) on claim_problem
+        self.assertTrue(add_fleet_skip(self.cfg, "Bar.R1.H1", "a", "too hard for current approach"))
+        self.assertIsNone(find_fleet_skip(self.cfg, "Bar.R1.H2"))
+        self.assertEqual([s["problem"] for s in find_skipped_siblings(self.cfg, "Bar.R1.H2")], ["Bar.R1.H1"])
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            r_warn = claim_problem(self.cfg, "b", "Bar.R1.H2", skip_remote_check=True)
+        self.assertTrue(r_warn.ok)
+        self.assertEqual(r_warn.exit_code, RC_OK)
+        self.assertIn("WARN (SIBLING_SKIPPED)", err_buf.getvalue())
+        self.assertIn("Bar.R1.H1", err_buf.getvalue())
+        release_problem(self.cfg, "b", "Bar.R1.H2")
+
+        # 4. block_external / unblock_external / halt_state blocking claims with RC_PAUSED
+        self.assertEqual(
+            halt_state(self.cfg),
+            {
+                "paused": False,
+                "pause_reason": "",
+                "blocked_external": False,
+                "blocked_reason": "",
+                "project_paused": False,
+            },
+        )
+        blk_flag = block_external(self.cfg, "upstream outage\ndetails line", worker="overseer")
+        self.assertTrue(blk_flag.is_file())
+        self.assertEqual(read_external_blocker(self.cfg), "upstream outage details line")
+        hs = halt_state(self.cfg)
+        self.assertFalse(hs["paused"])
+        self.assertTrue(hs["blocked_external"])
+        self.assertEqual(hs["blocked_reason"], "upstream outage details line")
+        self.assertIn("BLOCKED_EXTERNAL.flag", is_paused(self.cfg) or "")
+
+        r_blk = claim_problem(self.cfg, "a", "mo-ext-1", skip_remote_check=True)
+        self.assertFalse(r_blk.ok)
+        self.assertEqual(r_blk.exit_code, RC_PAUSED)
+        self.assertIn("BLOCKED_EXTERNAL", r_blk.message)
+
+        self.assertTrue(unblock_external(self.cfg, worker="overseer"))
+        self.assertFalse(unblock_external(self.cfg, worker="overseer"))
+        self.assertFalse(halt_state(self.cfg)["blocked_external"])
+        self.assertTrue(claim_problem(self.cfg, "a", "mo-ext-1", skip_remote_check=True).ok)
+
+        # 5. set_worker_cooldown / get_active_cooldowns / clear_worker_cooldown release locks while preserving .lean drafts
+        draft_proof = self.cfg.paths.worker_oma("a") / "proofs" / "mo-ext-1.lean"
+        draft_scratch = self.cfg.paths.worker_scratch("a") / "partial_attempt.lean"
+        draft_proof.write_text("theorem OMA.solution : True := by sorry\n", encoding="utf-8")
+        draft_scratch.write_text("-- keep partial draft\n", encoding="utf-8")
+
+        cd = set_worker_cooldown(self.cfg, worker="a", seconds=1800, reason="quota_exhausted", release_locks=True)
+        self.assertEqual(cd["released_locks"], ["mo-ext-1"])
+        self.assertFalse((self.cfg.paths.claims_dir / "mo-ext-1.lock").exists())
+        self.assertTrue(draft_proof.is_file())
+        self.assertEqual(draft_proof.read_text(encoding="utf-8"), "theorem OMA.solution : True := by sorry\n")
+        self.assertTrue(draft_scratch.is_file())
+        self.assertEqual(draft_scratch.read_text(encoding="utf-8"), "-- keep partial draft\n")
+
+        self.assertIsNotNone(is_worker_cooling_down(self.cfg, "a"))
+        self.assertIsNone(is_worker_cooling_down(self.cfg, "b"))
+        active_cd = get_active_cooldowns(self.cfg)
+        self.assertIn("a", active_cd["workers"])
+        self.assertEqual(active_cd["cooling_worker_ids"], ["a"])
+
+        # Expired cooldown is pruned cleanly on demand
+        set_worker_cooldown(self.cfg, worker="c", seconds=-10, reason="already_done", release_locks=False)
+        pruned_cd = get_active_cooldowns(self.cfg, prune_expired=True)
+        self.assertEqual(pruned_cd["expired_cleared"], 1)
+        self.assertNotIn("c", pruned_cd["workers"])
+
+        self.assertEqual(clear_worker_cooldown(self.cfg, worker="a"), 1)
+        self.assertEqual(clear_worker_cooldown(self.cfg, worker="a"), 0)
+        self.assertIsNone(is_worker_cooling_down(self.cfg, "a"))
+        self.assertEqual(get_active_cooldowns(self.cfg)["cooling_worker_ids"], [])
+
+    def test_rescue_partial_work_lifecycle_and_progress_gate(self) -> None:
+        """Partial Lean analysis, rescue bundle progress/size gates, priority sorting, claim, resolve, and prune."""
+        # 1. analyze_partial_lean strips line/nested comments and strings accurately
+        rich_lean = (
+            "-- sorry admit theorem fake_line : True := by sorry\n"
+            "/- outer /- sorry admit lemma fake_nested : True := trivial -/ end outer -/\n"
+            'def note := "sorry theorem fake_str"\n'
+            "lemma h_one : 1 + 1 = 2 := rfl\n"
+            "theorem h_two : True := trivial\n"
+            "theorem OMA.solution : 2 + 2 = 4 := by\n"
+            "  sorry\n"
+        )
+        an_rich = analyze_partial_lean(rich_lean)
+        self.assertEqual(an_rich["total_theorems_lemmas"], 3)
+        self.assertEqual(an_rich["proven_helper_count"], 2)
+        self.assertEqual(an_rich["sorry_count"], 1)
+        self.assertTrue(an_rich["has_meaningful_progress"])
+
+        thin_lean = "theorem OMA.solution : True := by\n  sorry\n"
+        an_thin = analyze_partial_lean(thin_lean)
+        self.assertEqual(an_thin["total_theorems_lemmas"], 1)
+        self.assertEqual(an_thin["proven_helper_count"], 0)
+        self.assertEqual(an_thin["sorry_count"], 1)
+        self.assertFalse(an_thin["has_meaningful_progress"])
+
+        # 2. create_rescue_bundle rejects insufficient progress and >max_proof_bytes
+        thin_p = self.cfg.paths.worker_oma("a") / "proofs" / "mo-thin.lean"
+        thin_p.write_text(thin_lean, encoding="utf-8")
+        r_thin = create_rescue_bundle(self.cfg, "a", "mo-thin", thin_p, "timeout")
+        self.assertFalse(r_thin["ok"])
+        self.assertEqual(r_thin["reason"], "insufficient_progress")
+        self.assertIsNone(get_rescue_bundle(self.cfg, "mo-thin"))
+
+        big_p = self.cfg.paths.worker_oma("a") / "proofs" / "mo-big.lean"
+        big_p.write_text(rich_lean + ("-- pad\n" * 200), encoding="utf-8")
+        orig_max = self.cfg.data["overseer"]["max_proof_bytes"]
+        self.cfg.data["overseer"]["max_proof_bytes"] = 512
+        try:
+            r_big = create_rescue_bundle(self.cfg, "a", "mo-big", big_p)
+        finally:
+            self.cfg.data["overseer"]["max_proof_bytes"] = orig_max
+        self.assertFalse(r_big["ok"])
+        self.assertEqual(r_big["reason"], "exceeds_max_proof_bytes")
+
+        # 3. Accept real progress for 3 bundles & verify list_rescue_bundles priority sorting
+        p_low = self.cfg.paths.worker_oma("a") / "proofs" / "mo-r-low.lean"
+        p_low.write_text(
+            "lemma h1 : True := trivial\n"
+            "theorem s1 : True := by sorry\n"
+            "theorem s2 : True := by sorry\n"
+            "theorem OMA.solution : True := by sorry\n",
+            encoding="utf-8",
+        )
+        p_mid = self.cfg.paths.worker_oma("a") / "proofs" / "mo-r-mid.lean"
+        p_mid.write_text(
+            "lemma h1 : True := trivial\n"
+            "lemma h2 : True := trivial\n"
+            "theorem s1 : True := by sorry\n"
+            "theorem OMA.solution : True := by sorry\n",
+            encoding="utf-8",
+        )
+        p_top = self.cfg.paths.worker_oma("a") / "proofs" / "mo-r-top.lean"
+        p_top.write_text(rich_lean, encoding="utf-8")
+
+        r_low = create_rescue_bundle(self.cfg, "a", "mo-r-low", p_low, ["err1"])
+        r_mid = create_rescue_bundle(self.cfg, "a", "mo-r-mid", p_mid, ["err2"])
+        r_top = create_rescue_bundle(self.cfg, "a", "mo-r-top", p_top, [f"line-{i}" for i in range(60)])
+        self.assertTrue(r_low["ok"] and r_mid["ok"] and r_top["ok"])
+        self.assertEqual(len(r_top["bundle"]["diagnostics"].splitlines()), 40)
+
+        # Re-creating increments attempts count
+        r_top2 = create_rescue_bundle(self.cfg, "a", "mo-r-top", p_top, "retry timeout")
+        self.assertTrue(r_top2["ok"])
+        self.assertEqual(r_top2["bundle"]["attempts"], 2)
+
+        ordered = list_rescue_bundles(self.cfg)
+        self.assertEqual([b["problem_id"] for b in ordered], ["mo-r-top", "mo-r-mid", "mo-r-low"])
+
+        # 4. claim_rescue_bundle
+        claimed = claim_rescue_bundle(self.cfg, "b", "mo-r-top")
+        self.assertIsNotNone(claimed)
+        assert claimed is not None
+        self.assertEqual(claimed["status"], "claimed")
+        self.assertEqual(claimed["claimed_by"], "b")
+        self.assertTrue(Path(claimed["lean_path"]).is_file())
+        self.assertEqual([b["problem_id"] for b in list_rescue_bundles(self.cfg)], ["mo-r-mid", "mo-r-low"])
+        self.assertIn("mo-r-top", [b["problem_id"] for b in list_rescue_bundles(self.cfg, include_claimed=True)])
+
+        # 5. resolve_rescue_bundle marks solved and unlinks .lean artifact
+        self.assertTrue(resolve_rescue_bundle(self.cfg, "mo-r-top", status="solved", worker="b"))
+        self.assertFalse(Path(claimed["lean_path"]).exists())
+        self.assertIsNone(get_rescue_bundle(self.cfg, "mo-r-top"))
+        self.assertIsNone(claim_rescue_bundle(self.cfg, "c", "mo-r-top"))
+        closed_list = list_rescue_bundles(self.cfg, include_closed=True)
+        resolved_meta = next(b for b in closed_list if b["problem_id"] == "mo-r-top")
+        self.assertEqual(resolved_meta["status"], "solved")
+        with self.assertRaises(ValueError):
+            resolve_rescue_bundle(self.cfg, "mo-r-mid", status="invalid")
+
+        # 6. prune_stale_rescues removes aged .json/.lean pairs while preserving fresh ones
+        low_json = self.cfg.paths.rescue_dir / "mo-r-low.json"
+        low_lean = self.cfg.paths.rescue_dir / "mo-r-low.lean"
+        old_ts = time.time() - 100.0 * 3600.0
+        low_meta = json.loads(low_json.read_text(encoding="utf-8"))
+        low_meta["created_epoch"] = old_ts
+        low_json.write_text(json.dumps(low_meta, indent=2) + "\n", encoding="utf-8")
+        os.utime(low_json, (old_ts, old_ts))
+        os.utime(low_lean, (old_ts, old_ts))
+
+        pruned = prune_stale_rescues(self.cfg, max_age_hours=72.0)
+        self.assertEqual(pruned, 1)
+        self.assertFalse(low_json.exists())
+        self.assertFalse(low_lean.exists())
+        self.assertIsNotNone(get_rescue_bundle(self.cfg, "mo-r-mid"))
+        with self.assertRaises(ValueError):
+            prune_stale_rescues(self.cfg, max_age_hours=0)
+
+    def test_systematize_four_rung_ladder_and_rule_of_two(self) -> None:
+        """Rule-of-Two repeat tracking, Rung 3/4 smoke_test enforcement, debt clearing, incomplete_fixes, and harvest."""
+        # 1st nudge does NOT trigger unsystematized_repeats; 2nd nudge DOES (>= 2)
+        rec1 = log_sys_nudge(self.cfg, "Transient Skip", "a", "do not skip on HTTP 429")
+        self.assertEqual(rec1["category"], "transient_skip")
+        self.assertEqual(rec1["rung"], 1)
+        s1 = summarize_ledger(self.cfg)
+        self.assertEqual(s1["total_nudges"], 1)
+        self.assertEqual(s1["unsystematized_repeats"], [])
+
+        log_sys_nudge(self.cfg, "transient_skip", "b", "skipped on 429 again")
+        s2 = summarize_ledger(self.cfg)
+        self.assertEqual(s2["total_nudges"], 2)
+        self.assertEqual(len(s2["unsystematized_repeats"]), 1)
+        self.assertEqual(s2["unsystematized_repeats"][0]["category"], "transient_skip")
+        self.assertEqual(s2["unsystematized_repeats"][0]["open_nudges"], 2)
+
+        # Rung 2 SOP fix is allowed without smoke_test, and does NOT clear Rung 3/4 repeat debt
+        log_sys_fix(self.cfg, "transient_skip", 2, ["docs/FLEET_SOP.md"], "")
+        s_r2 = summarize_ledger(self.cfg)
+        self.assertEqual(s_r2["fixes_by_rung"]["2"], 1)
+        self.assertEqual(len(s_r2["unsystematized_repeats"]), 1)
+        self.assertEqual(s_r2["unsystematized_repeats"][0]["highest_rung_fix"], 2)
+
+        # Rung 3/4 fix requires non-empty smoke_test
+        with self.assertRaises(ValueError):
+            log_sys_fix(self.cfg, "transient_skip", 3, ["lts_fleet/claims.py"], "")
+        with self.assertRaises(ValueError):
+            log_sys_fix(self.cfg, "transient_skip", 4, ["lts_fleet/claims.py"], "   ")
+        with self.assertRaises(ValueError):
+            log_sys_fix(self.cfg, "transient_skip", 1, ["lts_fleet/claims.py"], "ok")
+
+        # Complete Rung 4 fix clears open repeat debt cleanly
+        log_sys_fix(
+            self.cfg,
+            "transient_skip",
+            4,
+            ["lts_fleet/claims.py"],
+            "unittest tests.test_fleet pass",
+            kind="skip_fix",
+            purged_poisoned_state=True,
+            propagated=True,
+        )
+        s3 = summarize_ledger(self.cfg)
+        self.assertEqual(s3["unsystematized_repeats"], [])
+        self.assertEqual(s3["fixes_by_rung"]["4"], 1)
+        self.assertEqual(s3["incomplete_fixes"], [])
+
+        # incomplete_fixes catches poison-sensitive skip_fix without purged_poisoned_state=True
+        log_sys_fix(
+            self.cfg,
+            "stale_skip_poison",
+            3,
+            ["lts_fleet/claims.py"],
+            "smoke test ok",
+            kind="skip_fix",
+            purged_poisoned_state=False,
+        )
+        s4 = summarize_ledger(self.cfg)
+        self.assertEqual(len(s4["incomplete_fixes"]), 1)
+        self.assertEqual(s4["incomplete_fixes"][0]["category"], "stale_skip_poison")
+        self.assertIn("missing_purged_poisoned_state", s4["incomplete_fixes"][0]["incomplete_reasons"])
+
+        # log_sys_harvest enforces Rung 3/4 smoke_test and surfaces in recent_harvests
+        with self.assertRaises(ValueError):
+            log_sys_harvest(self.cfg, "a", "omega_prepass", 3, ["lts_fleet/lean_ops.py"], "")
+        hrec = log_sys_harvest(
+            self.cfg,
+            "solver-a",
+            "omega_prepass",
+            3,
+            ["lts_fleet/lean_ops.py"],
+            "unittest ok",
+            propagated=True,
+            impact_solves_per_hr="+1.5/hr",
+        )
+        self.assertEqual(hrec["type"], "harvest")
+        self.assertEqual(hrec["source_worker"], "a")
+
+        s5 = summarize_ledger(self.cfg)
+        self.assertEqual(s5["total_harvests"], 1)
+        self.assertEqual(len(s5["recent_harvests"]), 1)
+        self.assertEqual(s5["recent_harvests"][0]["pattern"], "omega_prepass")
+        self.assertEqual(s5["recent_harvests"][0]["impact_solves_per_hr"], "+1.5/hr")
+        self.assertEqual(len(read_ledger(self.cfg)), s5["entries_count"])
+
+    def test_atomic_root_inliner_and_statement_auditor(self) -> None:
+        """Deterministic root inliner (imports, guards, atomic_bundle fallback) & pre-flight statement auditor."""
+        # --- Part A: inline_root_proof ---
+        inl_dir = self.ws / "inliner"
+        inl_dir.mkdir(parents=True, exist_ok=True)
+        h1_p = inl_dir / "mo-42.R1.H1.lean"
+        h2_p = inl_dir / "mo-42.R1.H2.lean"
+        root_p = inl_dir / "mo-42.R1.lean"
+        out_p = inl_dir / "mo-42.lean"
+
+        h1_p.write_text(
+            "import Mathlib.Data.Nat.Basic\n"
+            "import OMAReductions.mo-42.R1\n"
+            "-- sorry axiom native_decide inside comment\n"
+            "/- nested /- sorry -/ comment -/\n"
+            "set_option maxHeartbeats 400000 in\n"
+            "lemma h1 : 1 + 1 = 2 := rfl\n",
+            encoding="utf-8",
+        )
+        h2_p.write_text(
+            "import Mathlib.Data.Nat.Basic\n"
+            "import Mathlib.Algebra.Ring.Basic\n"
+            "import OMAReductions.R_mo_42_R1\n"
+            "lemma h2 : 2 + 2 = 4 := rfl\n",
+            encoding="utf-8",
+        )
+        root_p.write_text(
+            "import Mathlib.Data.Nat.Basic\n"
+            "import OMAReductions.mo_42.R1\n"
+            "theorem OMA.solution : 1 + 1 = 2 ∧ 2 + 2 = 4 := ⟨h1, h2⟩\n",
+            encoding="utf-8",
+        )
+
+        res1 = inline_root_proof(
+            "mo-42",
+            root_p,
+            [h1_p, h2_p],
+            out_path=out_p,
+            required_import="OMAStatements.mo_42",
+        )
+        res2 = inline_root_proof(
+            "mo-42",
+            root_p,
+            [h1_p, h2_p],
+            required_import="import OMAStatements.mo_42",
+        )
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["helper_count"], 2)
+        self.assertEqual(res1["content"], res2["content"])
+        self.assertTrue(out_p.is_file())
+        self.assertEqual(out_p.read_text(encoding="utf-8"), res1["content"])
+        self.assertEqual(res1["content"].splitlines()[0], "import OMAStatements.mo_42")
+        self.assertEqual(
+            res1["imports"],
+            [
+                "import OMAStatements.mo_42",
+                "import Mathlib.Data.Nat.Basic",
+                "import Mathlib.Algebra.Ring.Basic",
+            ],
+        )
+        self.assertNotIn("OMAReductions", res1["content"])
+        self.assertIn("namespace Internal_mo_42_R1_H1", res1["content"])
+        self.assertIn("open Internal_mo_42_R1_H1 Internal_mo_42_R1_H2", res1["content"])
+
+        # Hard soundness & structural rejections
+        bad_cases = (
+            ("sorry", "theorem h : True := by sorry\n", "sorry"),
+            ("axiom", "axiom fake : False\n", "axiom"),
+            ("set_option", "set_option maxHeartbeats 400000\ntheorem h : True := trivial\n", "set_option"),
+            ("namespace", "namespace UnclosedNs\ntheorem h : True := trivial\n", "unclosed"),
+        )
+        for label, body, expected_tok in bad_cases:
+            bad_h = inl_dir / f"bad_{label}.lean"
+            bad_out = inl_dir / f"out_{label}.lean"
+            bad_h.write_text(body, encoding="utf-8")
+            bad_res = inline_root_proof("mo-42", root_p, [bad_h], out_path=bad_out)
+            self.assertFalse(bad_res["ok"], label)
+            self.assertEqual(bad_res["fallback"], "none", label)
+            self.assertTrue(any(expected_tok in e.lower() for e in bad_res["errors"]), bad_res["errors"])
+            self.assertFalse(bad_out.exists(), label)
+
+        # >max_bytes returns structured atomic_bundle fallback
+        cap_out = inl_dir / "capped_out.lean"
+        res_cap = inline_root_proof(
+            "mo-42",
+            root_p,
+            [h1_p, h2_p],
+            out_path=cap_out,
+            max_bytes=64,
+            required_import="OMAStatements.mo_42",
+        )
+        self.assertFalse(res_cap["ok"])
+        self.assertEqual(res_cap["fallback"], "atomic_bundle")
+        self.assertGreater(res_cap["bytes"], 64)
+        self.assertIn("atomic-submit", res_cap["reason"])
+        self.assertFalse(cap_out.exists())
+
+        # --- Part B: audit_statement_text / audit_statement_file ---
+        clean_mo_stmt = "import Mathlib\ntheorem OMA.statement : ∀ n : Nat, n + 0 = n := by sorry\n"
+        clean_erdos_stmt = "import FormalConjectures.Util.ProblemImports\ntheorem OMA.statement : ∃ n : Nat, n > 0 := by sorry\n"
+
+        # Hard blocks: placeholder_true, zfc_independent, mo_closed, oeis_kw_dead_uned
+        r_ph = audit_statement_text("mo-10", "import Mathlib\ntheorem OMA.statement : True := by sorry\n")
+        self.assertFalse(r_ph["ok"])
+        self.assertEqual(r_ph["severity"], "block")
+        self.assertIn("placeholder_true", r_ph["flags"])
+
+        r_zfc = audit_statement_text(
+            "mo-11",
+            "/-- Known to be independent of ZFC. -/\n" + clean_mo_stmt,
+        )
+        self.assertFalse(r_zfc["ok"])
+        self.assertEqual(r_zfc["severity"], "block")
+        self.assertIn("zfc_independent", r_zfc["flags"])
+
+        r_closed = audit_statement_text("mo-12", clean_mo_stmt, metadata={"closed": True, "closed_reason": "duplicate"})
+        self.assertFalse(r_closed["ok"])
+        self.assertEqual(r_closed["severity"], "block")
+        self.assertIn("mo_closed", r_closed["flags"])
+
+        r_oeis_dead = audit_statement_text("oeis-A000001", clean_mo_stmt, metadata={"keywords": ["nonn", "uned"]})
+        self.assertFalse(r_oeis_dead["ok"])
+        self.assertEqual(r_oeis_dead["severity"], "block")
+        self.assertIn("oeis_kw_dead_uned", r_oeis_dead["flags"])
+
+        # Clean mo and erdos statements pass with calibrated family thresholds
+        r_mo_ok = audit_statement_text("mo-12345", clean_mo_stmt)
+        self.assertTrue(r_mo_ok["ok"])
+        self.assertEqual(r_mo_ok["family"], "mo")
+        self.assertEqual(r_mo_ok["severity"], "pass")
+        self.assertEqual(r_mo_ok["threshold"], FAMILY_BLOCK_THRESHOLDS["mo"])
+        self.assertEqual(r_mo_ok["flags"], [])
+
+        r_erdos_ok = audit_statement_text("erdos-101", clean_erdos_stmt)
+        self.assertTrue(r_erdos_ok["ok"])
+        self.assertEqual(r_erdos_ok["family"], "erdos")
+        self.assertEqual(r_erdos_ok["severity"], "pass")
+        self.assertEqual(r_erdos_ok["threshold"], FAMILY_BLOCK_THRESHOLDS["erdos"])
+        self.assertEqual(r_erdos_ok["flags"], [])
+
+        # Family-calibrated soft threshold contrast (score=0.70 blocks oeis@0.65, warns/passes mo@0.80 & erdos@0.85)
+        soft_stmt = "theorem OMA.statement : False := by sorry\n"
+        r_soft_oeis = audit_statement_text("oeis-A123456", soft_stmt)
+        r_soft_mo = audit_statement_text("mo-123456", soft_stmt)
+        r_soft_erdos = audit_statement_text("erdos-123", soft_stmt)
+        self.assertEqual(detect_problem_family("oeis-A123456"), "oeis")
+        self.assertAlmostEqual(r_soft_oeis["score"], 0.70, places=2)
+        self.assertFalse(r_soft_oeis["ok"])
+        self.assertEqual(r_soft_oeis["severity"], "block")
+        self.assertTrue(r_soft_mo["ok"])
+        self.assertEqual(r_soft_mo["severity"], "warn")
+        self.assertTrue(r_soft_erdos["ok"])
+        self.assertEqual(r_soft_erdos["severity"], "warn")
+
+        # File wrapper passes on valid statement file and blocks missing file
+        stmt_fp = self.ws / "mo-900.lean"
+        stmt_fp.write_text(clean_mo_stmt, encoding="utf-8")
+        self.assertTrue(audit_statement_file("mo-900", stmt_fp)["ok"])
+        r_missing = audit_statement_file("mo-901", self.ws / "nonexistent.lean")
+        self.assertFalse(r_missing["ok"])
+        self.assertIn("empty_statement", r_missing["flags"])
+
+    def test_lean_scanners_and_inliner_hardening(self) -> None:
+        """Two-state block comment scanner, char literals, raw strings, and guillemeted namespaces."""
+        from lts_fleet.inliner import inline_root_proof, strip_lean_comments as inliner_strip
+        from lts_fleet.lean_ops import strip_lean_comments as lean_ops_strip
+
+        # Block comment containing `--` before `-/` must NOT swallow following code
+        src_nested = "import Mathlib\n/- outer -- -/\ntheorem OMA.solution : True := trivial\n"
+        for stripped in (inliner_strip(src_nested), lean_ops_strip(src_nested)):
+            self.assertIn("theorem OMA.solution", stripped)
+            self.assertNotIn("-/", stripped)
+
+        # Char literal `'"'` and raw string `r#"\"#` must not desynchronize string scanning
+        red_p = self.ws / "red_hard.lean"
+        hlp_p = self.ws / "hlp_hard.lean"
+        out_p = self.ws / "out_hard.lean"
+        hlp_p.write_text(
+            'import Mathlib\n'
+            'namespace «123»\n'
+            'def quoteChar : Char := \'"\'\n'
+            'def rawStr : String := r#"\\"#\n'
+            'lemma helper_ok : True := trivial\n'
+            'end «123»\n',
+            encoding="utf-8",
+        )
+        red_p.write_text(
+            'import Mathlib\n'
+            'theorem OMA.solution : True := «123».helper_ok\n',
+            encoding="utf-8",
+        )
+        res = inline_root_proof("hard-demo", red_p, [hlp_p], out_path=out_p)
+        self.assertTrue(res["ok"], res)
+        merged = out_p.read_text(encoding="utf-8")
+        self.assertIn("namespace «123»", merged)
+        self.assertIn("end «123»", merged)
+
     def test_no_private_secrets_or_personal_paths_in_repo(self) -> None:
         """Scan tracked repo files only (never gitignored clones/configs) for secrets, personal paths, or internal dev labels."""
         # Build regex parts via concatenation so this file itself can be scanned without self-matching
@@ -1404,7 +2120,10 @@ class FleetCoreTests(unittest.TestCase):
                 files.append(fp)
 
         leaks: list[str] = []
+        binary_exts = {".gif", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".zip", ".gz", ".whl", ".pyc"}
         for fp in files:
+            if fp.suffix.lower() in binary_exts:
+                continue
             txt = fp.read_text(encoding="utf-8", errors="replace")
             m = forbidden.search(txt)
             if m:

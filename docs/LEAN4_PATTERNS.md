@@ -2,7 +2,7 @@
 
 > **Who this guide is for:** You do **not** need to read this to run a fleet! This is a technical recipe book that your AI solver agents (and advanced Lean 4 proof authors) consult when a proof is mathematically right but runs too slowly or hits memory/heartbeat limits inside Lean 4's strict kernel checker.
 
-A collection of **14 battle-tested Lean 4 proof engineering patterns** proven live on `lefttosolve.com` under strict kernel verification (**zero `native_decide`, zero custom axioms, `<= 512 KiB` file cap**).
+A collection of **21 battle-tested Lean 4 proof engineering patterns** proven live on `lefttosolve.com` under strict kernel verification (**zero `native_decide`, zero custom axioms, `<= 512 KiB` file cap**).
 
 ---
 
@@ -24,8 +24,10 @@ Standard `max a b` (`if a ≤ b then b else a`) duplicates the recursive call on
 
 ## Native C/GMP Kernel Acceleration (Patterns 5–9)
 
-### 5. `Nat.div` / `Nat.mod` by $2^k$ Instead of Bitwise Shifts/Masks (`30–50×` Speedup)
-**Never** use `>>>` (`Nat.shiftRight`), `<<<` (`Nat.shiftLeft`), or `&&&` (`Nat.land`) inside kernel-evaluated `Nat` checkers. In Lean 4's kernel, `Nat.div` (`/`) and `Nat.mod` (`%`) dispatch directly to native C/GMP `mpz_fdiv_q` / `mpz_fdiv_r`, whereas bitwise operations reduce structurally in Lean. Replacing bitwise masks/shifts with `/ (2 ^ k)` and `% (2 ^ k)` regularly cuts 80+ second table checks down to ~2 seconds.
+### 5. `Nat.div` / `Nat.mod` by $2^k$ for Scalar Unpacking vs. Wide-Word Bit-Vector Propagation
+Distinguish two distinct bit-manipulation regimes inside kernel-evaluated `Nat` checkers:
+- **Scalar table/nibble unpacking & radix stream decoding (`30–50×` speedup):** **Never** use `>>>` (`Nat.shiftRight`), `<<<` (`Nat.shiftLeft`), or `&&&` (`Nat.land`) to unpack scalar nibbles/lanes (e.g., `(w >>> (4 * k)) &&& 15`). In Lean 4's kernel, `Nat.div` (`/`) and `Nat.mod` (`%`) dispatch directly to native C/GMP `mpz_fdiv_q` / `mpz_fdiv_r`, whereas bitwise operations reduce structurally. Replacing scalar bitwise masks/shifts with `/ (2 ^ k)` and `% (2 ^ k)` regularly cuts 80+ second table checks down to ~2 seconds.
+- **Wide-word parallel bit-vector propagation:** Over 256–4096 bit state masks, `Nat.lor`, `Nat.land`, `Nat.xor`, `Nat.shiftLeft`, and `Nat.shiftRight` are clean and fast when paired with `Nat.testBit` soundness bridges and bounded lane counts (see Pattern 19).
 
 ### 6. Precomputed GMP Modular-Inverse Coprimality Witnesses
 Instead of calling recursive Euclidean `Nat.gcd a p == 1` thousands of times inside the kernel, pass a precomputed inverse witness `inv` and check `a * inv % p == 1` (bridged to Mathlib via `Nat.coprime_of_mul_modEq_one`). Each check reduces in $O(1)$ native GMP multiply + modulo.
@@ -75,6 +77,53 @@ For binary polynomial arithmetic and irreducibility proofs in $\mathbb{F}_2[x]$:
 When a `10^6+`-cell 2D cellular automaton, iterated absolute-difference triangle, or grid simulation OOMs Lean's kernel under `List Nat` representation:
 - Pack an entire row into a single `Nat` with fixed bit-lanes (e.g., 15-bit lanes with guard bit to prevent borrow propagation), and
 - Execute each entire row transition in $O(1)$ native GMP `Nat` operations — collapsing millions of list allocations into a few thousand C/GMP calls (`< 25s`, zero `set_option`).
+
+---
+
+## High-Throughput Kernel Engines, Memory Budgeting & Proof Factories (Patterns 15–21)
+
+### 15. Structural-Fuel `fastGcd` + Small-Prime Pre-Filter + Structural Tail Checkers (`8×–20×` Speedup)
+Mathlib's `Nat.gcd` and well-founded recursive checkers (`WellFounded.fix`) construct large accessibility proofs (`Acc.rec`) inside Lean's kernel reducer, causing severe slowdowns and heap OOMs under `decide +kernel`:
+- Replace `Nat.gcd p sieveProduct` with a 3-line structurally recursive Euclidean `fastGcd` and reduce large primorials modulo `p` **once** first via native C/GMP `%`:
+  ```lean
+  def fastGcd : Nat -> Nat -> Nat -> Nat
+    | 0, _, _ => 1
+    | fuel + 1, a, b => if b = 0 then a else fastGcd fuel b (a % b)
+  ```
+- Pair with a small-prime trial pre-filter before calling `fastGcd fuel p (sieveProduct % p) != 1`, and rewrite recursive tail checkers from well-founded recursion to explicit structural-fuel recursion — eliminating `WellFounded.fix` heap OOMs and cutting kernel runtime `8×–20×`.
+
+### 16. 8-ary Persistent `OTree` + Bitmask `filterMask` + Radix-Packed Resolution Streams
+For SAT/RUP refutations that hit the `512 KiB` cap or `O(N)` list-indexing blowups:
+- Store clauses in an **8-ary persistent tree (`OTree α`, depth $d \Rightarrow 8^d$ slots)** indexed via native C/GMP `Nat.div k 8` and `Nat.mod k 8` (Pattern 5) with compact tree-invariant lemmas.
+- Filter the input CNF with a bitmask (`filterMask`) before loading so unused clauses never inflate tree depth.
+- Encode clauses as `(posMask, negMask) : Nat × Nat` bitsets, check single-pivot resolution in $O(1)$ via `d &&& (d - 1) = 0` (`exists_pow_two_of_land_pred_zero`), and pack resolution streams into radix-encoded `List Nat` chunks unpacked via `Nat.mod`/`Nat.div` while overwriting dead clause slots in place (`t.set dst resolved`).
+- Shrinks large SAT refutations by `40–55%` while keeping kernel verification around ~50–70s.
+
+### 17. In-File Multi-Stage Sequential Certificate Chaining (Fixes Kernel OOM with Zero Extra Reductions)
+Single monolithic `decide +kernel` DAG checkers (`~20k+` steps / `240–480 KiB`) can trigger `(kernel) excessive memory consumption detected` at `10–16 GiB` even when well under the `512 KiB` file cap:
+- Split the certificate stream inside the **same `.lean` file** into bounded stages (`STAGE_MAX_STEPS` ≈ `6500`, `CHUNK_STEPS` ≈ `160`), proving sequential stage theorems `h_k : check S_k cs_k ML_k = true` and chaining invariant preservation via `S_{k+1} := S_k ++ ML_k` and `List.forall_mem_append.mpr ⟨hS_k, check_sound ... h_k⟩`.
+- Each completed theorem releases its kernel reduction heap before the next stage begins — eliminating `10–16 GiB` kernel OOMs without splitting into extra reduction files.
+
+### 18. Grouped `decide +kernel` Lemmas + Scoped `maxRecDepth` + Exact Backward-Liveness GC + Binary-Search `lg`
+For large reduction combiners (`350–460 KiB`) with hundreds of case checks or deep witness tables:
+- Partition case verifications into **grouped `decide +kernel` helper lemmas**, annotating individual groups with scoped `set_option maxRecDepth 100000 in` instead of a global file-wide option.
+- Run an **exact backward-liveness GC pass** offline on DAG/resolution witness streams so dead intermediate slots are immediately freed and reused.
+- Replace linear-scan bit-length/log functions with **binary-search `lg`** to prevent $O(2^{20})$ reductions on large powers of 2.
+
+### 19. Multi-Round Lookahead Propagation & Symmetry-Reduced Wide-Bitmask Engines
+When finite combinatorial case-split trees explode to megabytes:
+- Tile fixed-width state lanes into a single `Nat` with guard margins so multi-round constraint propagation runs bit-parallel across $2^g$ simultaneous branches via `Nat.lor`/`Nat.land`/`Nat.shiftRight`/`Nat.shiftLeft` (bridged to semantics via `Nat.testBit`).
+- Combine with offline symmetry-orbit quotienting, shared-prefix factoring, and multi-round lookahead schedules — compressing proof trees by `~25×` and roughly halving kernel check time.
+
+### 20. CI Runner Peak-RSS Budgeting (`< 12 GB`) & Generator UB Hygiene
+A `250–350 KiB` file that passes on a 32 GB workstation can spike past `16 GB` RSS and OOM standard 16 GB CI runners:
+- Budget peak verification RSS strictly **`< 12 GB`** (ideally `< 10 GB`) per file by splitting multi-theorem certificate bundles into leaner single-theorem files or Pattern 17 in-file stages.
+- Audit C/C++ offline certificate generators rigorously for undefined behavior (such as shift overflows like `__uint128_t >> 131`): enforce explicit bounds assertions, fixed edge arrays, and bit-exact Python cross-checks before emitting Lean.
+
+### 21. Parameterized Universal Proof Factories Over One-Off Scripts
+Authoring bespoke Lean scripts per leaf caps throughput on structured families:
+- Once 2–3 leaves of a problem family share structure, factor out a **parameterized emitter script** supporting discrete structural modes (e.g. direct check, fixed split, bounded tail, gap table) with explicit complexity caps (e.g. `MAX_CALLS <= 6000`).
+- Share verified generators **read-only fleet-wide** so sibling workers can immediately process disjoint claimed leaves in parallel without reinventing the engine.
 
 ---
 

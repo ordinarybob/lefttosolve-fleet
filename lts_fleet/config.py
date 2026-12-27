@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import secrets
@@ -15,19 +16,51 @@ from pathlib import Path
 from typing import Any
 
 _VALID_WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_VALID_POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _VALID_GH_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 _PLACEHOLDER_HANDLES = {"", "your_github_handle", "your-github-handle", "changeme"}
-RESERVED_WORKER_IDS: frozenset[str] = frozenset({"fleet", "overseer", "refresher", "daemon_ctl"})
+RESERVED_WORKER_IDS: frozenset[str] = frozenset({"fleet", "overseer", "refresher", "daemon_ctl", "hygiene"})
 MAX_WORKERS = 64
 SERVER_LEASE_CAP = 10
+CONFIG_SCHEMA_VERSION = 2
+
+VALID_HARNESSES: tuple[str, ...] = (
+    "antigravity",
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "grok-build",
+    "generic-mcp",
+)
+VALID_POOL_TIERS: tuple[str, ...] = (
+    "any",
+    "roots_and_leaves",
+    "deep_and_rescue",
+    "rescue_only",
+)
+VALID_QUOTA_POLICIES: tuple[str, ...] = (
+    "cooldown_and_shift",
+    "pause_pool",
+)
+
+DEFAULT_POOL: dict[str, Any] = {
+    "name": "default",
+    "harness": "antigravity",
+    "model": "default",
+    "workers": 4,
+    "tier": "any",
+    "max_attempt_minutes": 20,
+    "daily_budget_usd": 0.0,
+    "on_quota_hit": "cooldown_and_shift",
+    "node_affinity": "any",
+}
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "schema_version": CONFIG_SCHEMA_VERSION,
     "github_handle": "",
     "workspace_dir": ".",
-    "worker_count": 4,
-    "worker_names": ["a", "b", "c", "d"],
-    "submitter_count": 1,
     "aggressiveness": "balanced",  # quiet | balanced | max
+    "pools": [copy.deepcopy(DEFAULT_POOL)],
     "resources": {
         "max_concurrent_compiles": "auto",
         "lean_threads": "auto",
@@ -39,26 +72,67 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "submission": {
         "mode": "site",  # site | pr
+        "submitters": 1,
         "flush_min_files": 5,
         "flush_idle_sec": 90,
         "send_watchdog_sec": 300,
         "ssh_key_path": "",
         "oma_sandbox": "auto",  # auto | on | off (Linux/WSL2 bwrap)
+        "fork_sync_enabled": True,
     },
     "discovery": {
         "refresh_interval_sec": 480,
         "max_depth": 2,
         "block_depth_gte": 4,
+        "statement_auditor": True,
+    },
+    "hygiene": {
+        "enabled": True,
+        "interval_sec": 60,
+        "race_check_interval_sec": 90,
+        "spot_check_interval_sec": 120,
+        "auto_nudge_races": True,
+        "auto_nudge_soundness": True,
+        "orphan_guard_enabled": True,
+        "orphan_guard_enforce": False,
+        "max_worker_rss_mb": 14336,
+        "scratch_prune_hours": 24,
+        "artifact_prune_hours": 48,
     },
     "overseer": {
+        "per_harness": True,
+        "review_interval_minutes": 15,
+        "north_star_metric": "verified_solves_per_hour",
         "claim_warn_minutes": 20,
         "claim_stale_minutes": 60,
         "idle_warn_minutes": 25,
         "max_proof_bytes": 524288,
+        "ci_memory_ceiling_mb": 16384,
+        "backlog_warn_count": 15,
+        "backlog_warn_oldest_min": 20,
+        "asymmetry_harvest_ratio": 2.0,
+        "repeat_nudge_threshold": 2,
+        "step_back_every_n_solves": 20,
+        "max_meta_write_ratio": 0.70,
+        "max_rerun_series": 4,
+        "transient_skip_reason_patterns": [],
+        "external_blocker": {
+            "probe_cmd": "",
+            "watch_files": [],
+            "max_blocked_hours_before_recheck": 4.0,
+        },
         "nudge_command_argv": [],
     },
     "backend": {
-        "provider": "local",
+        "provider": "local",  # local | ssh | http | hybrid | package.module:ClassName
+        "fallback_local": True,
+        "nodes": [
+            {
+                "id": "local",
+                "transport": "local",
+                "tags": ["default"],
+            }
+        ],
         "options": {},
     },
     "tools": {
@@ -246,6 +320,18 @@ class FleetPaths:
         self.pending_cache_file = self.claims_dir / "pending_cache.json"
         self.paused_flag = self.claims_dir / "PAUSED.flag"
         self.project_paused_flag = self.claims_dir / "PROJECT_PAUSED.flag"
+        self.blocked_external_flag = self.claims_dir / "BLOCKED_EXTERNAL.flag"
+        self.hygiene_snapshot_file = self.claims_dir / "hygiene_snapshot.json"
+        self.overseer_state_file = self.claims_dir / "overseer_state.json"
+        self.systematization_ledger_file = self.claims_dir / "systematization_ledger.jsonl"
+        self.pool_state_file = self.claims_dir / "pool_state.json"
+        self.armada_bus_file = self.claims_dir / "armada_bus.jsonl"
+        self.rescue_dir = self.claims_dir / "rescue"
+        self.staged_batches_dir = self.claims_dir / "staged_batches"
+        self.verify_cache_dir = self.claims_dir / "verify_cache"
+        self.atomic_tickets_dir = self.claims_dir / "atomic_tickets"
+        self.cooldowns_dir = self.claims_dir / "cooldowns"
+        self.lake_build_lock = self.claims_dir / "oma_lake_build.lock"
         self.send_lock = self.claims_dir / "send.lock"
         self.handoff_dir = self.workers_dir / "submitter" / "handoff"
         self.handoff_pending = self.handoff_dir / "pending"
@@ -269,6 +355,11 @@ class FleetPaths:
             self.daemons_dir,
             self.inbox_dir,
             self.heartbeats_dir,
+            self.rescue_dir,
+            self.staged_batches_dir,
+            self.verify_cache_dir,
+            self.atomic_tickets_dir,
+            self.cooldowns_dir,
             self.handoff_pending,
             self.handoff_processing,
             self.handoff_done,
@@ -313,33 +404,160 @@ class FleetPaths:
         return repos
 
 
+def normalize_pools(raw_pools: Any) -> list[dict[str, Any]]:
+    """Validate and normalize schema_version 2 worker pools with unique worker names across pools."""
+    if raw_pools is None:
+        raw_pools = [copy.deepcopy(DEFAULT_POOL)]
+    if not isinstance(raw_pools, list) or not raw_pools:
+        raise ValueError("pools must be a non-empty list of pool objects.")
+
+    seen_pool_names: set[str] = set()
+    used_workers: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    explicit_all: set[str] = set()
+
+    # First pass: collect explicit worker names so auto-assigned labels never collide
+    for idx, item in enumerate(raw_pools):
+        if not isinstance(item, dict):
+            raise TypeError(f"pools[{idx}] must be an object.")
+        ew = item.get("worker_names")
+        if ew is not None:
+            if not isinstance(ew, list):
+                raise TypeError(f"pools[{idx}].worker_names must be a list of strings.")
+            for w in ew:
+                if not isinstance(w, str):
+                    raise TypeError(f"pools[{idx}].worker_names entries must be strings.")
+                nw = normalize_worker_id(w, allow_empty=False)
+                if is_reserved_worker_id(nw):
+                    raise ValueError(f"pools[{idx}] contains reserved worker ID {nw!r}.")
+                explicit_all.add(nw)
+
+    auto_cursor = 0
+
+    def _next_auto_label() -> str:
+        nonlocal auto_cursor
+        while True:
+            lbl = _index_to_worker_label(auto_cursor)
+            auto_cursor += 1
+            if lbl not in used_workers and lbl not in explicit_all and not is_reserved_worker_id(lbl):
+                return lbl
+
+    total_workers = 0
+    for idx, item in enumerate(raw_pools):
+        p = _deep_merge(DEFAULT_POOL, item)
+        name = str(p.get("name") or "").strip().lower()
+        if not name or not _VALID_POOL_NAME_RE.fullmatch(name):
+            raise ValueError(f"pools[{idx}].name {name!r} must match ^[a-z0-9][a-z0-9_-]{{0,63}}$.")
+        if name in seen_pool_names:
+            raise ValueError(f"Duplicate pool name {name!r}.")
+        seen_pool_names.add(name)
+
+        harness = str(p.get("harness") or "antigravity").strip().lower()
+        if harness not in VALID_HARNESSES:
+            raise ValueError(f"pools[{idx}].harness must be one of {', '.join(VALID_HARNESSES)}, got {harness!r}.")
+
+        model = str(p.get("model") or "default").strip() or "default"
+
+        tier = str(p.get("tier") or "any").strip().lower()
+        if tier not in VALID_POOL_TIERS:
+            raise ValueError(f"pools[{idx}].tier must be one of {', '.join(VALID_POOL_TIERS)}, got {tier!r}.")
+
+        quota_pol = str(p.get("on_quota_hit") or "cooldown_and_shift").strip().lower()
+        if quota_pol not in VALID_QUOTA_POLICIES:
+            raise ValueError(
+                f"pools[{idx}].on_quota_hit must be one of {', '.join(VALID_QUOTA_POLICIES)}, got {quota_pol!r}."
+            )
+
+        raw_max_min = p.get("max_attempt_minutes", 20)
+        if isinstance(raw_max_min, bool) or not isinstance(raw_max_min, (int, float)) or not math.isfinite(float(raw_max_min)) or float(raw_max_min) < 1:
+            raise ValueError(f"pools[{idx}].max_attempt_minutes must be a finite number >= 1.")
+
+        raw_budget = p.get("daily_budget_usd", 0.0)
+        if isinstance(raw_budget, bool) or not isinstance(raw_budget, (int, float)) or not math.isfinite(float(raw_budget)) or float(raw_budget) < 0:
+            raise ValueError(f"pools[{idx}].daily_budget_usd must be a finite number >= 0.")
+
+        node_aff = str(p.get("node_affinity") or "any").strip() or "any"
+
+        explicit_wn = item.get("worker_names")
+        if explicit_wn is not None:
+            norm_names: list[str] = []
+            for w in explicit_wn:
+                nw = normalize_worker_id(str(w), allow_empty=False)
+                if nw in used_workers:
+                    raise ValueError(f"Duplicate worker ID {nw!r} across pools.")
+                used_workers.add(nw)
+                norm_names.append(nw)
+            if not norm_names:
+                raise ValueError(f"pools[{idx}].worker_names cannot be empty.")
+            if "workers" in item:
+                raw_w = item["workers"]
+                if isinstance(raw_w, bool) or not isinstance(raw_w, int) or raw_w != len(norm_names):
+                    raise ValueError(
+                        f"pools[{idx}].workers ({raw_w!r}) must match len(worker_names) ({len(norm_names)})."
+                    )
+            w_count = len(norm_names)
+        else:
+            raw_w = p.get("workers", 4)
+            if isinstance(raw_w, bool) or not isinstance(raw_w, int) or raw_w < 1 or raw_w > MAX_WORKERS:
+                raise ValueError(f"pools[{idx}].workers must be an integer between 1 and {MAX_WORKERS}.")
+            w_count = raw_w
+            norm_names = []
+            for _ in range(w_count):
+                lbl = _next_auto_label()
+                used_workers.add(lbl)
+                norm_names.append(lbl)
+
+        total_workers += w_count
+        if total_workers > MAX_WORKERS:
+            raise ValueError(f"Total workers across all pools ({total_workers}) exceeds maximum ({MAX_WORKERS}).")
+
+        pool_out: dict[str, Any] = {
+            "name": name,
+            "harness": harness,
+            "model": model,
+            "workers": w_count,
+            "tier": tier,
+            "max_attempt_minutes": int(raw_max_min) if float(raw_max_min).is_integer() else round(float(raw_max_min), 2),
+            "daily_budget_usd": round(float(raw_budget), 2),
+            "on_quota_hit": quota_pol,
+            "node_affinity": node_aff,
+        }
+        if explicit_wn is not None:
+            pool_out["worker_names"] = norm_names
+        else:
+            pool_out["worker_names"] = norm_names
+        normalized.append(pool_out)
+    return normalized
+
+
 class FleetConfig:
-    """Loaded fleet configuration paired with resolved workspace paths."""
+    """Loaded fleet configuration (schema_version 2) paired with resolved workspace paths."""
 
     @staticmethod
     def _normalize_data(raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise TypeError("fleet.config.json root must be a JSON object")
-        explicit_names = raw.get("worker_names")
-        if explicit_names is not None and not isinstance(explicit_names, list):
-            raise TypeError("worker_names must be a list of strings")
-        merged = _deep_merge(DEFAULT_CONFIG, raw)
+        legacy_keys = [k for k in ("worker_count", "worker_names", "submitter_count") if k in raw]
+        if legacy_keys:
+            raise ValueError(
+                f"Legacy v1 config key(s) {legacy_keys} are not supported in schema_version {CONFIG_SCHEMA_VERSION}. "
+                "Use `pools` and `submission.submitters` (run `lts-fleet init` to generate a v2 config)."
+            )
+        sv = raw.get("schema_version")
+        if sv is not None and (isinstance(sv, bool) or sv != CONFIG_SCHEMA_VERSION):
+            raise ValueError(f"Unsupported schema_version {sv!r}; expected {CONFIG_SCHEMA_VERSION}.")
 
-        # Honor worker_count whenever worker_names was omitted or empty in raw input
-        if not explicit_names:
-            raw_wc = merged.get("worker_count", 4)
-            if isinstance(raw_wc, bool):
-                raise TypeError("worker_count must be an integer")
-            merged["worker_names"] = default_worker_names(int(raw_wc))
-        else:
-            normed: list[str] = []
-            for w in explicit_names:
-                if not isinstance(w, str):
-                    raise TypeError(f"worker_names entries must be strings, got {type(w).__name__}")
-                normed.append(normalize_worker_id(w, allow_empty=False))
-            merged["worker_names"] = normed
-            if "worker_count" not in raw:
-                merged["worker_count"] = len(merged["worker_names"])
+        merged = _deep_merge(DEFAULT_CONFIG, raw)
+        merged["schema_version"] = CONFIG_SCHEMA_VERSION
+        merged["pools"] = normalize_pools(raw.get("pools"))
+
+        sub = merged.get("submission")
+        if not isinstance(sub, dict):
+            raise TypeError("submission must be an object")
+        raw_sub = sub.get("submitters", 1)
+        if isinstance(raw_sub, bool) or not isinstance(raw_sub, int) or raw_sub < 1 or raw_sub > 4:
+            raise ValueError("submission.submitters must be an integer between 1 and 4.")
+        sub["submitters"] = raw_sub
         return merged
 
     def __init__(self, data: dict[str, Any], config_path: Path, *, load_error: str = ""):
@@ -456,13 +674,80 @@ class FleetConfig:
         return val if val in ("quiet", "balanced", "max") else "balanced"
 
     @property
+    def pools(self) -> list[dict[str, Any]]:
+        raw = self.data.get("pools")
+        if not isinstance(raw, list) or not raw:
+            return normalize_pools(None)
+        return raw
+
+    @property
     def worker_names(self) -> list[str]:
-        return [normalize_worker_id(str(w), allow_empty=False) for w in self.data.get("worker_names", ["a", "b", "c", "d"])]
+        out: list[str] = []
+        for pool in self.pools:
+            for w in pool.get("worker_names", []):
+                out.append(normalize_worker_id(str(w), allow_empty=False))
+        return out
+
+    @property
+    def worker_count(self) -> int:
+        return len(self.worker_names)
+
+    def worker_pool(self, worker: str) -> dict[str, Any] | None:
+        try:
+            w = normalize_worker_id(worker, allow_empty=False)
+        except ValueError:
+            return None
+        for pool in self.pools:
+            if w in pool.get("worker_names", []):
+                return pool
+        return None
+
+    def worker_tier(self, worker: str) -> str:
+        pool = self.worker_pool(worker)
+        return str((pool or {}).get("tier") or "any")
+
+    def worker_harness(self, worker: str) -> str:
+        pool = self.worker_pool(worker)
+        return str((pool or {}).get("harness") or "generic-mcp")
+
+    def active_harnesses(self) -> list[str]:
+        seen: list[str] = []
+        for pool in self.pools:
+            h = str(pool.get("harness") or "generic-mcp").strip().lower()
+            if h and h not in seen:
+                seen.append(h)
+        return seen
+
+    def set_single_pool_workers(
+        self,
+        count: int,
+        *,
+        names: list[str] | None = None,
+        harness: str | None = None,
+        model: str | None = None,
+        tier: str | None = None,
+    ) -> None:
+        """Replace/resize the single default pool cleanly."""
+        base = copy.deepcopy(self.pools[0]) if self.pools else copy.deepcopy(DEFAULT_POOL)
+        base["workers"] = int(count)
+        if names is not None:
+            base["worker_names"] = list(names)
+        else:
+            base.pop("worker_names", None)
+        if harness is not None:
+            base["harness"] = harness
+        if model is not None:
+            base["model"] = model
+        if tier is not None:
+            base["tier"] = tier
+        self.data["pools"] = normalize_pools([base])
 
     @property
     def submitter_count(self) -> int:
+        sub = self.data.get("submission")
+        raw = sub.get("submitters", 1) if isinstance(sub, dict) else 1
         try:
-            n = int(self.data.get("submitter_count", 1))
+            n = int(raw)
         except (TypeError, ValueError):
             n = 1
         return max(1, min(4, n))

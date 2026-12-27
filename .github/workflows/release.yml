@@ -50,6 +50,10 @@ jobs:
           if ref.startswith("refs/tags/v"):
               tag_ver = ref[len("refs/tags/v"):]
               assert pkg_ver == tag_ver, f"Tag version {tag_ver!r} != lts_fleet.__version__ {pkg_ver!r}"
+              notes_file = pathlib.Path(f"docs/releases/v{tag_ver}.md")
+              if not notes_file.is_file() or not notes_file.read_text(encoding="utf-8").strip():
+                  raise SystemExit(f"ERROR: Missing curated release notes at {notes_file.as_posix()}")
+              print("Verified curated release notes:", notes_file.as_posix())
 
           dist = pathlib.Path("release-dist")
           wheels = list(dist.glob("*.whl"))
@@ -200,6 +204,11 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF#refs/tags/}"
           VER="${TAG#v}"
+          NOTES_FILE="docs/releases/${TAG}.md"
+          if [[ ! -s "$NOTES_FILE" ]] || ! grep -q '[^[:space:]]' "$NOTES_FILE"; then
+            echo "ERROR: Missing curated release notes at docs/releases/${TAG}.md" >&2
+            exit 1
+          fi
           ARCHIVES=(
             "staging/lefttosolve_fleet-${VER}-py3-none-any.whl"
             "staging/lefttosolve_fleet-${VER}.tar.gz"
@@ -217,15 +226,15 @@ jobs:
             gh release upload "$TAG" "staging/SHA256SUMS.txt" --clobber
             IS_DRAFT="$(gh release view "$TAG" --json isDraft -q .isDraft)"
             if [[ "$IS_DRAFT" == "true" ]]; then
-              gh release edit "$TAG" --draft=false "${PRERELEASE_FLAG[@]}"
-            elif [[ "${#PRERELEASE_FLAG[@]}" -gt 0 ]]; then
-              gh release edit "$TAG" --prerelease
+              gh release edit "$TAG" --draft=false --notes-file "$NOTES_FILE" "${PRERELEASE_FLAG[@]}"
+            else
+              gh release edit "$TAG" --notes-file "$NOTES_FILE" "${PRERELEASE_FLAG[@]}"
             fi
           else
             gh release create "$TAG" \
               --draft \
               --title "LeftToSolve Fleet $TAG" \
-              --generate-notes \
+              --notes-file "$NOTES_FILE" \
               "${PRERELEASE_FLAG[@]}"
             gh release upload "$TAG" "${ARCHIVES[@]}" --clobber
             gh release upload "$TAG" "staging/SHA256SUMS.txt" --clobber

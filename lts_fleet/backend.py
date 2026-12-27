@@ -46,6 +46,7 @@ class CompileResult:
     output: str
     diagnostics: list[str] = field(default_factory=list)
     backend_name: str = "local"
+    node_id: str = "local"
 
 
 @dataclass
@@ -66,6 +67,30 @@ class VerifyResult:
     wait_sec: float
     output: str
     backend_name: str = "local"
+    node_id: str = "local"
+    transfer_batch: dict[str, Any] | None = None
+
+
+@dataclass
+class BackendHealth:
+    ok: bool
+    backend_name: str
+    message: str
+    latency_ms: float = 0.0
+    total_slots: int = 0
+    free_slots: int = 0
+    nodes: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "backend_name": self.backend_name,
+            "message": self.message,
+            "latency_ms": round(self.latency_ms, 1),
+            "total_slots": self.total_slots,
+            "free_slots": self.free_slots,
+            "nodes": list(self.nodes),
+        }
 
 
 @dataclass
@@ -369,9 +394,51 @@ class LocalBackend:
             backend_name=self.name,
         )
 
+    def health_check(self) -> BackendHealth:
+        t0 = time.monotonic()
+        budget = self._budget()
+        gate = CompileSlotGate(self.cfg, budget=budget, label="health")
+        snap = gate.snapshot(reap=False)
+        lake_bin = self.cfg.resolve_lake()
+        ok = bool(lake_bin)
+        active = int(snap.get("active_count", 0))
+        total = int(snap.get("max_slots", budget.max_concurrent_compiles))
+        free = max(0, total - active)
+        msg = f"local ready ({free}/{total} slots free)" if ok else "local lake binary not found"
+        return BackendHealth(
+            ok=ok,
+            backend_name=self.name,
+            message=msg,
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            total_slots=total,
+            free_slots=free,
+            nodes=[
+                {
+                    "id": "local",
+                    "transport": "local",
+                    "ok": ok,
+                    "active_slots": active,
+                    "max_slots": total,
+                    "free_slots": free,
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    "message": msg,
+                }
+            ],
+        )
+
+    def status(self) -> dict[str, Any]:
+        return self.health_check().to_dict()
+
+
+_BUILTIN_BACKENDS: dict[str, str] = {
+    "ssh": "lts_fleet.backends.ssh_offload:SSHCompileBackend",
+    "http": "lts_fleet.backends.http_worker:HTTPCompileBackend",
+    "hybrid": "lts_fleet.backends.hybrid:HybridBackend",
+}
+
 
 def load_backend(cfg: FleetConfig) -> ComputeBackend:
-    """Instantiate the configured backend provider (`local` or dynamic `module:ClassName`)."""
+    """Instantiate the configured backend provider (`local`, `ssh`, `http`, `hybrid`, or `module:ClassName`)."""
     bcfg = cfg.data.get("backend", {}) or {}
     provider = str(bcfg.get("provider") or "local").strip()
     options = bcfg.get("options") if isinstance(bcfg.get("options"), dict) else {}
@@ -379,11 +446,12 @@ def load_backend(cfg: FleetConfig) -> ComputeBackend:
     if provider in ("", "local"):
         return LocalBackend(cfg, options=options)
 
-    if ":" not in provider:
+    resolved_provider = _BUILTIN_BACKENDS.get(provider.lower(), provider)
+    if ":" not in resolved_provider:
         raise ValueError(
-            f"Invalid backend provider '{provider}'. Expected 'local' or 'package.module:ClassName'."
+            f"Invalid backend provider '{provider}'. Expected 'local', 'ssh', 'http', 'hybrid', or 'package.module:ClassName'."
         )
-    mod_name, cls_name = provider.split(":", 1)
+    mod_name, cls_name = resolved_provider.split(":", 1)
     mod = importlib.import_module(mod_name)
     cls = getattr(mod, cls_name)
     instance = cls(cfg, options=options)

@@ -1,10 +1,21 @@
 {
+  "schema_version": 2,
   "github_handle": "",
   "workspace_dir": ".",
-  "worker_count": 4,
-  "worker_names": ["a", "b", "c", "d"],
-  "submitter_count": 1,
   "aggressiveness": "balanced",
+  "pools": [
+    {
+      "name": "default",
+      "harness": "antigravity",
+      "model": "default",
+      "workers": 4,
+      "tier": "any",
+      "max_attempt_minutes": 20,
+      "daily_budget_usd": 0,
+      "on_quota_hit": "cooldown_and_shift",
+      "node_affinity": "any"
+    }
+  ],
   "resources": {
     "max_concurrent_compiles": "auto",
     "lean_threads": "auto",
@@ -16,26 +27,67 @@
   },
   "submission": {
     "mode": "site",
+    "submitters": 1,
     "flush_min_files": 5,
     "flush_idle_sec": 90,
     "send_watchdog_sec": 300,
     "ssh_key_path": "",
-    "oma_sandbox": "auto"
+    "oma_sandbox": "auto",
+    "fork_sync_enabled": true
   },
   "discovery": {
     "refresh_interval_sec": 480,
     "max_depth": 2,
-    "block_depth_gte": 4
+    "block_depth_gte": 4,
+    "statement_auditor": true
+  },
+  "hygiene": {
+    "enabled": true,
+    "interval_sec": 60,
+    "race_check_interval_sec": 90,
+    "spot_check_interval_sec": 120,
+    "auto_nudge_races": true,
+    "auto_nudge_soundness": true,
+    "orphan_guard_enabled": true,
+    "orphan_guard_enforce": false,
+    "max_worker_rss_mb": 14336,
+    "scratch_prune_hours": 24,
+    "artifact_prune_hours": 48
   },
   "overseer": {
+    "per_harness": true,
+    "review_interval_minutes": 15,
+    "north_star_metric": "verified_solves_per_hour",
     "claim_warn_minutes": 20,
     "claim_stale_minutes": 60,
     "idle_warn_minutes": 25,
     "max_proof_bytes": 524288,
+    "ci_memory_ceiling_mb": 16384,
+    "backlog_warn_count": 15,
+    "backlog_warn_oldest_min": 20,
+    "asymmetry_harvest_ratio": 2.0,
+    "repeat_nudge_threshold": 2,
+    "step_back_every_n_solves": 20,
+    "max_meta_write_ratio": 0.7,
+    "max_rerun_series": 4,
+    "transient_skip_reason_patterns": [],
+    "external_blocker": {
+      "probe_cmd": "",
+      "watch_files": [],
+      "max_blocked_hours_before_recheck": 4.0
+    },
     "nudge_command_argv": []
   },
   "backend": {
     "provider": "local",
+    "fallback_local": true,
+    "nodes": [
+      {
+        "id": "local",
+        "transport": "local",
+        "tags": ["default"]
+      }
+    ],
     "options": {}
   },
   "tools": {

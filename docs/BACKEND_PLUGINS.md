@@ -1,26 +1,98 @@
-# Compute Backend Plugin Seam (v1 Compile-Offload Contract)
+# Compute Backend & Remote Compile-Offload (`v0.4.0`)
 
-> **Who this guide is for:** Almost everyone can skip this file — by default, `lefttosolve-fleet` runs everything locally on one computer (`"provider": "local"`) with zero extra setup. This page is an extension contract for advanced developers who want to offload heavy Lean 4 compilation to a separate Linux build server while keeping credentials and submissions safely on their own machine.
+> **Who this guide is for:** By default, `lefttosolve-fleet` runs everything locally on one computer (`"provider": "local"`) with zero extra setup. Use this guide when you want to offload heavy Lean 4 compilation to remote Linux build hosts (over SSH, HTTP, or a hybrid pool) or plug in a custom `ComputeBackend` while keeping credentials and submissions safely on your local coordinator machine.
 
-`lefttosolve-fleet` v1 ships with a purely local single-system backend (`LocalBackend`) while cleanly isolating **Lean 4 compilation** (both `lts-fleet compile` and prerequisite `.olean` builds from `lts-fleet stage`) behind a `ComputeBackend` protocol in [`lts_fleet/backend.py`](../lts_fleet/backend.py).
-
-## v1 Ownership Boundary (Important)
-
-In v1, remote/custom `ComputeBackend` plugins are **compile-offload backends** (plus optional queue-refresh hooks):
-
-- **Offloadable via `ComputeBackend`:**
-  - `compile(req: CompileRequest) -> CompileResult`: compiles both solver `.lean` files (`lts-fleet compile`) and prerequisite upstream `.olean`s (`lts-fleet stage`, when `req.olean_out` is set), receiving ordered `req.prerequisites` paths.
-  - `refresh_queues(req: QueueRefreshRequest) -> QueueRefreshResult`: refreshes `workers/.tree_queue.json` and `workers/.root_queue.json` (called by `lts-fleet refresher`, `lts-fleet discover refresh`, and `discover next` on cache miss).
-- **Local-only in v1 (by design):**
-  - `verify(req: VerifyRequest) -> VerifyResult`: executes `tools/oma.sh check` (`check_only=True`) or `tools/oma.sh submit` against local submitter worktrees (`workers/submitter*/open-math-agents/.oma/batch/`).
-  - Batch flushing (`oma.sh send`), SSH submission keys, GitHub credentials, desk leases, and `handoff/` state remain strictly local on the coordinating machine until a dedicated remote-submitter add-on protocol is introduced in a future version.
+`lefttosolve-fleet` `v0.4.0` isolates **Lean 4 compilation** (`lts-fleet compile` and prerequisite `.olean` builds from `lts-fleet stage`), queue refreshes, and optional verification behind the `ComputeBackend` protocol in [`lts_fleet/backend.py`](../lts_fleet/backend.py).
 
 ---
 
-## The Protocol Interface
+## Built-In `v0.4.0` Backend Providers
+
+Configure `"backend.provider"` in `fleet.config.json`:
+
+| Provider Value | Implementation Class | Transport & Use Case |
+| :--- | :--- | :--- |
+| **`"local"`** *(default)* | `LocalBackend` (`lts_fleet.backend`) | Single-system execution gated by `CompileSlotGate` (closed-loop RAM/CPU admission). |
+| **`"ssh"`** | `SSHCompileBackend` (`lts_fleet.backends.ssh_offload`) | Agentless stdin-bundle compile offload to a Linux build host over SSH with automatic fallback. |
+| **`"http"`** | `HTTPCompileBackend` (`lts_fleet.backends.http_worker`) | Persistent HTTP/JSON compile worker client paired with `lts-fleet compile-worker` running on a Linux build server (directly or over an SSH tunnel). |
+| **`"hybrid"`** | `HybridBackend` (`lts_fleet.backends.hybrid`) | Multi-node capability/affinity router across `backend.nodes[]` (mixing `"local"`, `"ssh"`, and `"http"` nodes) with optional `fallback_local`. |
+| **`"package.module:ClassName"`** | Custom plugin class | Dynamically imported user class implementing `ComputeBackend`. |
+
+### Example: `hybrid` Config with `backend.nodes[]` and `fallback_local`
+
+```json
+{
+  "backend": {
+    "provider": "hybrid",
+    "fallback_local": true,
+    "nodes": [
+      {
+        "id": "linux-build-01",
+        "transport": "ssh",
+        "host": "builder.example.net",
+        "remote_root": "/opt/lefttosolve",
+        "tags": ["compile", "verify", "search"]
+      },
+      {
+        "id": "http-pool-02",
+        "transport": "http",
+        "url": "http://127.0.0.1:8787",
+        "tags": ["compile"]
+      },
+      {
+        "id": "local",
+        "transport": "local",
+        "tags": ["default"]
+      }
+    ],
+    "options": {
+      "timeout_sec": 600
+    }
+  }
+}
+```
+
+On a remote Linux host, start the persistent HTTP compile worker via:
+
+```bash
+lts-fleet compile-worker --host 127.0.0.1 --port 8787
+```
+
+*(Bind to `127.0.0.1` and expose over an SSH port-forward or private authenticated tunnel — never expose an unauthenticated compile worker to the public internet.)*
+
+---
+
+## Ownership & Credential Boundary (Strict Local Isolation)
+
+- **Remote/offloadable operations:**
+  - `compile(req: CompileRequest) -> CompileResult`: compiles solver `.lean` files (`lts-fleet compile`) and prerequisite upstream `.olean`s (`lts-fleet stage`), receiving ordered `req.prerequisites` paths.
+  - `refresh_queues(req: QueueRefreshRequest) -> QueueRefreshResult`: refreshes shared discovery queues.
+  - Optional remote verification returning a serialized `transfer_batch` (`__TRANSFER_BATCH__`) payload (`rows` + blobs) so the coordinator can inject objects locally with `git hash-object -w`.
+- **Strictly local on the coordinator host:**
+  - SSH submission keys, GitHub (`gh`) tokens, `submit.env`, desk leases, and `handoff/` state **never** leave the coordinating machine.
+  - `.oma/batch/` queues (`queue.tsv` / `sending.tsv`) and final `oma.sh send` batch flushes remain strictly local on the coordinator.
+
+---
+
+## Caching, Lock Parity & Mixed-OS Safety
+
+1. **Automatic Per-Host `.olean` Caching (Mixed-OS Offload):**
+   - When Windows or macOS coordinators offload compiles to Linux build hosts, `.olean` binary layouts and paths differ across hosts/OSes. Built-in remote backends isolate `.olean` caches automatically per remote host/OS target so remote Linux builds never overwrite or corrupt local `.olean` artifacts (and vice versa).
+2. **Unified `oma_lake_build.lock` + `.olean`/`.trace` Parity:**
+   - Fast `compile`, `stage`, single-proof verification, and atomic batch verification share **one** global `oma_lake_build.lock` and build upstream `OMAStatements.*` / `OMAReductions.*` prerequisites via `lake build` rather than raw `lake env lean -o` (preventing mid-build `.olean` deletion and duplicate rebuild storms).
+   - Fast freshness checks verify **both** non-empty `.olean` and non-empty `.trace` files, strip Lean guillemets (`«`/`»`) when resolving module paths (e.g., `«1182»` -> `1182.olean`), and use mtime-preserving atomic writes (`write_if_changed`) so unchanged prerequisite files never invalidate warm `.olean` caches.
+3. **Explicit `-j` / `-M` & Disconnect Cleanup:**
+   - Always pass explicit `-j <threads>` and `-M <mb>` on `lean` invocations and terminate remote process groups promptly if the caller disconnects.
+
+---
+
+## `ComputeBackend` Protocol & Health Checks
+
+Custom plugins implement `ComputeBackend` (checked at runtime via `load_backend(cfg)`) plus the optional health/telemetry methods inspected by `lts-fleet doctor`, `lts-fleet resources`, `lts-fleet overseer audit`, and `lts-fleet ui`:
 
 ```python
 from lts_fleet.backend import (
+    BackendHealth,
     CompileRequest, CompileResult,
     VerifyRequest, VerifyResult,
     QueueRefreshRequest, QueueRefreshResult,
@@ -40,7 +112,7 @@ class MyCompileOffloadBackend:
         ...
 
     def verify(self, req: VerifyRequest) -> VerifyResult:
-        """Delegate to LocalBackend(self.cfg).verify(req) in v1 so .oma/batch/ and credentials stay local."""
+        """Delegate to LocalBackend(self.cfg).verify(req) to keep .oma/batch/ and credentials local."""
         from lts_fleet.backend import LocalBackend
         return LocalBackend(self.cfg).verify(req)
 
@@ -49,37 +121,17 @@ class MyCompileOffloadBackend:
         from lts_fleet.backend import LocalBackend
         return LocalBackend(self.cfg).refresh_queues(req)
 
-    # Optional hooks inspected by `lts-fleet doctor` and `lts-fleet overseer audit`:
-    def health_check(self) -> tuple[bool, str]:
-        return True, "remote compile builder reachable"
+    def health_check(self) -> BackendHealth:
+        return BackendHealth(
+            ok=True,
+            backend_name=self.name,
+            message="remote compile builder reachable",
+            total_slots=4,
+            free_slots=4,
+        )
 
-    def resource_status(self) -> dict[str, int]:
-        return {"compile_slots_active": 0, "compile_slots_max": 4}
+    def status(self) -> dict:
+        return self.health_check().to_dict()
 ```
 
----
-
-## Activating a Backend Plugin in `fleet.config.json`
-
-```json
-{
-  "backend": {
-    "provider": "my_addon.ssh_backend:MyCompileOffloadBackend",
-    "options": {
-      "host": "linux-builder.example.net",
-      "remote_root": "/opt/lefttosolve",
-      "fallback_to_local": true
-    }
-  }
-}
-```
-
-When `"provider"` is `"local"` (the default), `lts_fleet.backend.load_backend(cfg)` instantiates `LocalBackend`. When given `"package.module:ClassName"`, it imports the module dynamically, instantiates the class with `(cfg, options=...)`, and validates compliance against `ComputeBackend`. `lts-fleet doctor` verifies plugin import/instantiation (and calls `health_check()` if defined), and `lts-fleet resources` / `overseer audit` surface the active `backend.name`.
-
----
-
-## Recommended Add-On Best Practices
-1. **Graceful Local Fallback:** If the remote compile host is temporarily unreachable, fall back transparently to `LocalBackend(self.cfg)` so solver agents never stall.
-2. **Shared Remote `.olean` Cache:** Sync only tiny prerequisite `.lean` source files (`req.prerequisites`: `OMAStatements/` and `OMAReductions/`) alongside `req.file_path`, compiling each upstream `.olean` once on the remote builder and sharing it across all solver workers.
-3. **Hard Per-Process Caps:** Enforce `-M <mb>`, `-j <threads>`, and wall-clock timeouts (`timeout --kill-after=10 ...`) on remote Lean processes so one runaway proof cannot OOM sibling remote compiles.
-4. **Never Ship Credentials:** Keep `submit.env`, SSH keys, and `gh` tokens on the local host; delegate `verify()` to `LocalBackend` so submission batches stay atomic and local.
+Activate a custom plugin in `fleet.config.json` with `"provider": "package.module:ClassName"`, then run `lts-fleet doctor` to verify import, protocol conformance, and `health_check()` / `status()` reporting.

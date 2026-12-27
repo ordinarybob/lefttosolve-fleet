@@ -1,6 +1,6 @@
 """Cross-platform detached daemon lifecycle manager (`lts-fleet up` / `lts-fleet down`).
 
-Manages the workspace background daemons (`refresher` + configured `submitter` instance(s))
+Manages the workspace background daemons (`refresher`, `hygiene`, and configured `submitter` instance(s))
 using atomic PID-identity records (`{pid, boot_id, proc_start}`) under `claims/daemons/`,
 bounded log rotation under `logs/daemons/`, strict process-identity verification prior to
 termination (defeating PID reuse across reboots), and serialized control locking so
@@ -32,7 +32,7 @@ from .resources import (
 
 _MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MiB per daemon log before single-generation rotation
 _CTL_LOCK_NAME = ".ctl.lock"
-_VALID_ONLY = ("all", "refresher", "submitter")
+_VALID_ONLY = ("all", "refresher", "submitter", "hygiene")
 _DETACHED_PROCS: dict[int, subprocess.Popen[bytes]] = {}
 _DETACHED_PROCS_LOCK = threading.Lock()
 
@@ -48,14 +48,18 @@ def _prune_detached_procs() -> None:
 @dataclass(frozen=True)
 class DaemonSpec:
     name: str
-    kind: str  # "refresher" | "submitter"
+    kind: str  # "refresher" | "submitter" | "hygiene"
     cmd: list[str]
     record_path: Path
     log_path: Path
 
 
 def _daemon_kind(name: str) -> str:
-    return "refresher" if name == "refresher" else "submitter"
+    if name == "refresher":
+        return "refresher"
+    if name == "hygiene":
+        return "hygiene"
+    return "submitter"
 
 
 def _python_daemon_prefix() -> list[str]:
@@ -112,6 +116,19 @@ def expected_daemons(cfg: FleetConfig, *, only: str = "all") -> list[DaemonSpec]
                 )
             )
 
+    hyg_cfg = cfg.data.get("hygiene")
+    hygiene_enabled = bool(hyg_cfg.get("enabled", True)) if isinstance(hyg_cfg, dict) else True
+    if scope in ("all", "hygiene") and hygiene_enabled:
+        specs.append(
+            DaemonSpec(
+                name="hygiene",
+                kind="hygiene",
+                cmd=[*py_prefix, "--config", cfg_arg, "hygiene"],
+                record_path=cfg.paths.daemons_dir / "hygiene.json",
+                log_path=cfg.paths.daemon_logs_dir / "hygiene.log",
+            )
+        )
+
     return specs
 
 
@@ -129,6 +146,8 @@ def _read_external_daemon_lock(cfg: FleetConfig, name: str, kind: str) -> dict[s
     """Inspect a foreground CLI daemon singleton lock and return its metadata only if alive."""
     if kind == "refresher":
         lock_path = cfg.paths.heartbeats_dir / "refresher.lock"
+    elif kind == "hygiene":
+        lock_path = cfg.paths.heartbeats_dir / "hygiene.lock"
     else:
         lock_path = cfg.paths.handoff_dir / f"daemon_{name}.lock"
     meta = _read_record(lock_path)
@@ -284,7 +303,7 @@ def daemon_status(cfg: FleetConfig, *, only: str = "all") -> dict[str, Any]:
             if rec_p.is_symlink():
                 continue
             rname = rec_p.stem
-            if rname in seen_names:
+            if rname.startswith("pool_") or rname in seen_names:
                 continue
             rkind = _daemon_kind(rname)
             if scope != "all" and rkind != scope:
@@ -303,6 +322,12 @@ def daemon_status(cfg: FleetConfig, *, only: str = "all") -> dict[str, Any]:
             if _read_external_daemon_lock(cfg, rname, "submitter") is not None:
                 names.append(rname)
                 seen_names.add(rname)
+
+    # Surface a live foreground hygiene daemon even when hygiene.enabled is False in config
+    if scope in ("all", "hygiene") and "hygiene" not in seen_names:
+        if _read_external_daemon_lock(cfg, "hygiene", "hygiene") is not None:
+            names.append("hygiene")
+            seen_names.add("hygiene")
 
     entries: list[dict[str, Any]] = []
     running_configured = 0
@@ -663,7 +688,7 @@ def _down_fleet_unlocked(
             if rec_p.is_symlink():
                 continue
             rname = rec_p.stem
-            if rname in seen:
+            if rname.startswith("pool_") or rname in seen:
                 continue
             rkind = _daemon_kind(rname)
             if scope != "all" and rkind != scope:

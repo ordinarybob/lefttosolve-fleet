@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -62,6 +64,42 @@ RC_DEEP_SPAM_BLOCKED = 7
 RC_PARALLEL_SIBLING = 8
 RC_PAUSED = 9
 RC_MAX_CLAIMS = 10
+RC_SKIP_TRANSIENT = 11
+
+DEFAULT_TRANSIENT_SKIP_PATTERNS: tuple[str, ...] = (
+    r"\brc\s*=\s*0\b",
+    r"\bexit(?:[_\s]?code)?\s*=\s*0\b",
+    r"\bhttp(?:/\d+(?:\.\d+)?)?\s*429\b",
+    r"\brate[\s_-]*limit(?:ed|ing)?\b",
+    r"\bdesk[\s_-]*lease[\s_-]*failed\b",
+    r"\bdesk[\s_-]+refusal\b",
+    r"\bdesk[\s_-]+rejected\b",
+    r"\btoo[\s_-]+many[\s_-]+leases\b",
+    r"\btimeout\b",
+    r"\btimed[\s_-]+out\b",
+    r"\bconnection[\s_-]+reset\b",
+    r"\bconnection[\s_-]+refused\b",
+    r"(?<![A-Za-z0-9_.-])502(?![A-Za-z0-9_.-])",
+    r"(?<![A-Za-z0-9_.-])503(?![A-Za-z0-9_.-])",
+    r"(?<![A-Za-z0-9_.-])504(?![A-Za-z0-9_.-])",
+    r"\bin[\s_-]+maintenance\b",
+    r"\bssh[\s_-]+tunnel\b",
+    r"\breported_solved_elsewhere\b",
+    r"\balready[\s_-]+leased\b",
+)
+
+_CONCRETE_MATH_SKIP_RE = re.compile(
+    r"\b(?:"
+    r"open|false|cex|counterexample|infeasible|too[\s_-]*hard|unprovable|"
+    r"sorryax\w*|oom|zfc|independent|"
+    r"dead\s+tree|open\s+core|open_research_core|unsolved\s+open|"
+    r"mis-?stated|unfaithful"
+    r")\b",
+    re.I,
+)
+_DEAD_TREE_REASON_RE = re.compile(r"dead\s+tree|open\s+core|open_research_core|unsolved\s+open", re.I)
+_REDUCTION_ID_RE = re.compile(r"\.R\d+$")
+_VALID_POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 _HANDOFF_NAME_RE = re.compile(r"^(?:.+?__)?\d+(?:_\d+_[0-9a-f]+)?_solver-[^_]+_(.+)\.json$")
 _RACED_COMPACT_BYTES = 256 * 1024
@@ -81,6 +119,18 @@ def clean_problem_id(problem_id: str) -> str:
 
 def reduction_depth(problem_id: str) -> int:
     return len(re.findall(r"\.R\d+", problem_id))
+
+
+def is_reduction_id(pid: str) -> bool:
+    """Return True if `pid` names a reduction file `P.Rm` (including nested reductions)."""
+    return bool(_REDUCTION_ID_RE.search(clean_problem_id(pid)))
+
+
+def reduction_prefix_of(pid: str) -> str | None:
+    """Return reduction prefix `P.Rm` for `P.Rm` or `P.Rm.Hk` (including nested reductions), else None."""
+    clean = clean_problem_id(pid)
+    m = re.match(r"^(.+\.R\d+)(?:\.H\d+)?$", clean)
+    return m.group(1) if m else None
 
 
 def is_filtered_target_name(pid: str) -> bool:
@@ -151,12 +201,73 @@ def all_parent_branches(problem_id: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def is_paused(cfg: FleetConfig) -> str | None:
+def read_external_blocker(cfg: FleetConfig) -> str | None:
+    """Read trimmed 1-line summary from `claims/BLOCKED_EXTERNAL.flag` if present, else None."""
+    flag = cfg.paths.blocked_external_flag
+    if not flag.is_file():
+        return None
+    try:
+        raw = flag.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        s = line.strip()
+        if s:
+            return s
+    return flag.name
+
+
+def block_external(cfg: FleetConfig, reason: str, *, worker: str = "fleet") -> Path:
+    """Atomically write a 1-line external blocker flag and log `block_external`."""
+    summary = " ".join((reason or "").splitlines()).strip() or "external_blocker"
+    flag = cfg.paths.blocked_external_flag
+    cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(flag, f"{summary}\n")
+    log_event(cfg, worker or "fleet", "block_external", touch_hb=False, flag=flag.name, reason=summary)
+    return flag
+
+
+def unblock_external(cfg: FleetConfig, *, worker: str = "fleet") -> bool:
+    """Remove `claims/BLOCKED_EXTERNAL.flag` if present and log `unblock_external`."""
+    flag = cfg.paths.blocked_external_flag
+    if not flag.is_file():
+        return False
+    flag.unlink(missing_ok=True)
+    log_event(cfg, worker or "fleet", "unblock_external", touch_hb=False, flag=flag.name)
+    return True
+
+
+def pause_reason(cfg: FleetConfig) -> str | None:
+    """Return active pause flag reason (`PROJECT_PAUSED.flag` or `PAUSED.flag`), or None."""
     for flag in (cfg.paths.project_paused_flag, cfg.paths.paused_flag):
         if flag.is_file():
             reason = flag.read_text(encoding="utf-8", errors="replace").strip() or flag.name
             return f"{flag.name}: {reason}"
     return None
+
+
+def is_paused(cfg: FleetConfig) -> str | None:
+    """Return active halt reason if `PROJECT_PAUSED.flag`, `PAUSED.flag`, or `BLOCKED_EXTERNAL.flag` is active."""
+    pr = pause_reason(cfg)
+    if pr:
+        return pr
+    ext = read_external_blocker(cfg)
+    if ext:
+        return f"{cfg.paths.blocked_external_flag.name}: {ext}"
+    return None
+
+
+def halt_state(cfg: FleetConfig) -> dict[str, Any]:
+    """Return structured fleet halt state distinguishing pause flags from external blockers."""
+    p_reason = pause_reason(cfg) or ""
+    ext_reason = read_external_blocker(cfg) or ""
+    return {
+        "paused": bool(p_reason),
+        "pause_reason": p_reason,
+        "blocked_external": bool(ext_reason),
+        "blocked_reason": ext_reason,
+        "project_paused": cfg.paths.project_paused_flag.is_file(),
+    }
 
 
 def load_twins_map(oma_root: Path) -> dict[str, set[str]]:
@@ -189,6 +300,26 @@ def expand_with_twins(ids: list[str], oma_root: Path, *, twins_map: dict[str, se
 def lineage_ids(cfg: FleetConfig, problem_id: str, *, twins_map: dict[str, set[str]] | None = None) -> list[str]:
     """Return `[problem_id, ancestors..., twins...]` consistently across every module."""
     return expand_with_twins(ancestor_ids(problem_id), cfg.paths.oma_root, twins_map=twins_map)
+
+
+def is_solved_by_ancestors(
+    cfg: FleetConfig,
+    problem_id: str,
+    solved_ids: set[str],
+    *,
+    twins_map: dict[str, set[str]] | None = None,
+) -> bool:
+    """Return True if `problem_id` or a proof ancestor/twin is in `solved_ids`.
+
+    A reduction `P.Rm` in `solved_ids` never marks `P`, `P.Rm`, or its open children `P.Rm.H*` solved.
+    """
+    pid = clean_problem_id(problem_id)
+    if not pid or not solved_ids:
+        return False
+    for cid in lineage_ids(cfg, pid, twins_map=twins_map):
+        if cid in solved_ids and not is_reduction_id(cid):
+            return True
+    return False
 
 
 def resolve_newest_upstream_ref(oma_root: Path, git_bin: str = "git") -> str:
@@ -250,12 +381,18 @@ def resolve_upstream_sha(oma_root: Path, git_bin: str = "git") -> str:
 
 
 def load_skip_index(cfg: FleetConfig) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Return `(exact_skip_map, sorry_tainted_prefix_map)` in one single file read."""
+    """Return `(exact_skip_map, propagated_prefix_map)` in one single file read.
+
+    Propagated prefixes include:
+      - `sorryAx_tainted` roots/nodes (propagating to `.R<n>` descendants)
+      - dead-tree / open-core skips on `P.Rm` or `P.Rm.Hk` (propagating to reduction prefix `P.Rm`
+        so all sibling leaves `P.Rm.H*` and descendants `P.Rm.*` are skipped).
+    """
     exact: dict[str, dict[str, Any]] = {}
-    tainted: dict[str, dict[str, Any]] = {}
+    propagated: dict[str, dict[str, Any]] = {}
     p = cfg.paths.skip_file
     if not p.is_file():
-        return exact, tainted
+        return exact, propagated
     try:
         for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.strip():
@@ -270,10 +407,14 @@ def load_skip_index(cfg: FleetConfig) -> tuple[dict[str, dict[str, Any]], dict[s
             exact[prob] = obj
             reason = str(obj.get("reason", ""))
             if re.search(r"sorryAx_tainted|carries sorryAx|pulls sorryAx", reason):
-                tainted[prob] = obj
+                propagated[prob] = obj
+            if _DEAD_TREE_REASON_RE.search(reason):
+                red_prefix = reduction_prefix_of(prob)
+                if red_prefix:
+                    propagated[red_prefix] = obj
     except OSError:
         pass
-    return exact, tainted
+    return exact, propagated
 
 
 def find_fleet_skip(
@@ -284,39 +425,137 @@ def find_fleet_skip(
     twins_map: dict[str, set[str]] | None = None,
 ) -> dict[str, Any] | None:
     pid = clean_problem_id(problem_id)
-    exact, tainted = skip_index if skip_index is not None else load_skip_index(cfg)
-    if not exact and not tainted:
+    exact, propagated = skip_index if skip_index is not None else load_skip_index(cfg)
+    if not exact and not propagated:
         return None
     for cid in expand_with_twins([pid], cfg.paths.oma_root, twins_map=twins_map):
         if cid in exact:
             return exact[cid]
-    for root_prob, obj in tainted.items():
-        if pid.startswith(f"{root_prob}.R"):
+    for prefix, obj in propagated.items():
+        if _REDUCTION_ID_RE.search(prefix):
+            if pid == prefix or pid.startswith(f"{prefix}."):
+                return obj
+        elif re.match(rf"^{re.escape(prefix)}\.R\d+(?:\.|$)", pid):
             return obj
     return None
 
 
-def add_fleet_skip(cfg: FleetConfig, problem_id: str, worker: str, reason: str) -> bool:
-    """Append problem_id to claims/skip_targets.jsonl (blocking bare reported_solved_elsewhere skips)."""
+def is_problem_skipped(
+    cfg: FleetConfig,
+    problem_id: str,
+    *,
+    skip_index: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
+    twins_map: dict[str, set[str]] | None = None,
+) -> dict[str, Any] | None:
+    """Return matching fleet skip entry (exact, twin, sorryAx-propagated, or dead-tree-propagated), else None."""
+    return find_fleet_skip(cfg, problem_id, skip_index=skip_index, twins_map=twins_map)
+
+
+def find_skipped_siblings(
+    cfg: FleetConfig,
+    problem_id: str,
+    *,
+    skip_index: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Return non-dead-tree skipped sibling leaves `P.Rm.Hk` (k != j) for leaf `P.Rm.Hj`."""
+    pid = clean_problem_id(problem_id)
+    m = re.match(r"^(.+\.R\d+)\.(H\d+)$", pid)
+    if not m:
+        return []
+    prefix = m.group(1)
+    exact, _ = skip_index if skip_index is not None else load_skip_index(cfg)
+    hits: list[dict[str, Any]] = []
+    for s_pid, s_obj in sorted(exact.items()):
+        if s_pid == pid:
+            continue
+        sm = re.match(r"^(.+\.R\d+)\.(H\d+)$", s_pid)
+        if not sm or sm.group(1) != prefix:
+            continue
+        if _DEAD_TREE_REASON_RE.search(str(s_obj.get("reason", ""))):
+            continue
+        hits.append(s_obj)
+    return hits
+
+
+def _warn_skipped_siblings(
+    cfg: FleetConfig,
+    problem_id: str,
+    *,
+    skip_index: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
+) -> None:
+    sibs = find_skipped_siblings(cfg, problem_id, skip_index=skip_index)
+    if not sibs:
+        return
+    sib_names = ", ".join(clean_problem_id(str(s.get("problem", ""))) for s in sibs)
+    sib_reasons = "; ".join(
+        f"{clean_problem_id(str(s.get('problem', '')))}: {str(s.get('reason', 'skipped')).strip()}"
+        for s in sibs
+    )
+    print(
+        f"WARN (SIBLING_SKIPPED): sibling(s) {sib_names} already skipped ({sib_reasons}) "
+        "— root closure may require solving or replacing those siblings.",
+        file=sys.stderr,
+    )
+
+
+def _transient_skip_patterns(cfg: FleetConfig) -> list[str]:
+    patterns: list[str] = list(DEFAULT_TRANSIENT_SKIP_PATTERNS)
+    ov = cfg.data.get("overseer")
+    if isinstance(ov, dict):
+        extra = ov.get("transient_skip_reason_patterns")
+        if isinstance(extra, list):
+            for item in extra:
+                if isinstance(item, str) and item.strip():
+                    patterns.append(item.strip())
+    return patterns
+
+
+def match_transient_skip_reason(cfg: FleetConfig, reason: str) -> str | None:
+    """Return the matched transient pattern if `reason` is a transient infra/quota failure without a math blocker."""
+    text = (reason or "").strip()
+    if not text:
+        return None
+    if _CONCRETE_MATH_SKIP_RE.search(text):
+        return None
+    for pat in _transient_skip_patterns(cfg):
+        try:
+            if re.search(pat, text, re.I):
+                return pat
+        except re.error:
+            continue
+    return None
+
+
+def add_fleet_skip(
+    cfg: FleetConfig,
+    problem_id: str,
+    worker: str,
+    reason: str,
+    *,
+    allow_transient: bool = False,
+) -> bool:
+    """Append problem_id to claims/skip_targets.jsonl, rejecting transient infra/quota/lease failures by default."""
     pid = clean_problem_id(problem_id)
     reason = (reason or "").strip()
-    if (
-        re.search(r"reported_solved_elsewhere", reason, re.I)
-        and not re.search(
-            r"\b(open|false|cex|infeasible|too_hard|unprovable|oom|budget|pr|already_solved|already merged|requires|paper|zfc|independent)\b",
-            reason,
-            re.I,
-        )
-    ):
-        print(
-            f"[guard] NOT adding {pid} to skip_targets.jsonl: desk 'reported_solved_elsewhere' "
-            "only blocks desk leases, NOT /api/submit or realized points. Proceed lease-free if "
-            "solved=false & blocked=false, or pass a concrete mathematical reason."
-        )
-        return False
+    if not allow_transient:
+        matched_pat = match_transient_skip_reason(cfg, reason)
+        if matched_pat is not None:
+            print(
+                f"[guard] NOT adding {pid} to skip_targets.jsonl: reason matched transient error pattern "
+                f"{matched_pat!r} without a concrete mathematical blocker. Retry after recovery, pass "
+                "allow_transient=True, or supply a concrete mathematical reason.",
+                file=sys.stderr,
+            )
+            return False
 
-    if find_fleet_skip(cfg, pid):
-        return False
+    existing = find_fleet_skip(cfg, pid)
+    if existing:
+        upgrade_to_dead_tree = bool(
+            _DEAD_TREE_REASON_RE.search(reason)
+            and not _DEAD_TREE_REASON_RE.search(str(existing.get("reason", "")))
+        )
+        if not upgrade_to_dead_tree:
+            return False
 
     cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
     rec = {
@@ -477,22 +716,45 @@ def parse_batch_tsv_entries(path: Path, *, is_site_tsv: bool = False) -> tuple[l
     return accepted, rejected
 
 
-def extract_handoff_problem_ids(json_path: Path) -> list[str]:
+def extract_handoff_problem_ids(json_path: Path, *, include_reductions: bool = True) -> list[str]:
     """Read exact problem ID(s) from a handoff bundle JSON (supporting single and atomic_multi bundles)."""
     try:
         meta = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
         if isinstance(meta, dict):
             if meta.get("bundle_type") == "atomic_multi" and isinstance(meta.get("items"), list):
-                out = [clean_problem_id(str(it.get("problem", ""))) for it in meta["items"] if isinstance(it, dict) and it.get("problem")]
-                if out:
+                out: list[str] = []
+                saw_item = False
+                for it in meta["items"]:
+                    if not isinstance(it, dict) or not it.get("problem"):
+                        continue
+                    saw_item = True
+                    pid = clean_problem_id(str(it.get("problem", "")))
+                    if not pid:
+                        continue
+                    if not include_reductions and (
+                        str(it.get("kind", "")).strip().lower() == "reduction" or is_reduction_id(pid)
+                    ):
+                        continue
+                    out.append(pid)
+                if saw_item:
                     return out
             if meta.get("problem"):
-                return [clean_problem_id(str(meta["problem"]))]
+                pid = clean_problem_id(str(meta["problem"]))
+                if not include_reductions and (
+                    str(meta.get("kind", "")).strip().lower() == "reduction" or is_reduction_id(pid)
+                ):
+                    return []
+                return [pid] if pid else []
     except Exception:
         pass
     # Fallback structured filename parse (never suffix glob)
     m = _HANDOFF_NAME_RE.match(json_path.name)
-    return [m.group(1)] if m else []
+    if not m:
+        return []
+    pid = m.group(1)
+    if not include_reductions and is_reduction_id(pid):
+        return []
+    return [pid]
 
 
 @dataclass
@@ -550,9 +812,15 @@ def load_sibling_batch_index(cfg: FleetConfig, *, active_only: bool = False) -> 
         if not hdir.is_dir():
             continue
         for jf in hdir.glob("*.json"):
+            src_desc = f"submitter (handoff/{sub_name}: {jf.name})"
             for pid in extract_handoff_problem_ids(jf):
-                if pid:
-                    handoff_hits.setdefault(pid, f"submitter (handoff/{sub_name}: {jf.name})")
+                if not pid:
+                    continue
+                handoff_hits.setdefault(pid, src_desc)
+                if sub_name in ("pending", "processing") and is_reduction_id(pid):
+                    pb = parent_and_branch(pid)
+                    if pb:
+                        inflight_reds.setdefault(pid, (pb[0], src_desc))
 
     return SiblingBatchIndex(proof_hits=proof_hits, inflight_reds=inflight_reds, handoff_hits=handoff_hits)
 
@@ -581,7 +849,8 @@ def find_sibling_batch_hit(
         if cid in idx.handoff_hits:
             if cid == pid:
                 return idx.handoff_hits[cid]
-            return f"{idx.handoff_hits[cid]} (ancestor/twin {cid})"
+            if not is_reduction_id(cid):
+                return f"{idx.handoff_hits[cid]} (ancestor/twin {cid})"
 
     # In-flight reduction collision: block exact reduction duplicate, direct root `P`, or competing branch `P.Rm` (m != my_branch)
     for rid, (r_parent, src_desc) in idx.inflight_reds.items():
@@ -1020,22 +1289,32 @@ def claim_problem(
     pid = clean_problem_id(problem_id)
     surface_unread_notices(cfg, w)
 
-    # 1. Pause flag check
-    pause_msg = is_paused(cfg)
-    if pause_msg:
-        return ClaimResult(False, RC_PAUSED, f"PAUSED: {pause_msg}. Do not claim new work while paused.")
+    # 1. Pause & external blocker flag checks
+    p_reason = pause_reason(cfg)
+    if p_reason:
+        return ClaimResult(False, RC_PAUSED, f"PAUSED: {p_reason}. Do not claim new work while paused.")
+    ext_blocker = read_external_blocker(cfg)
+    if ext_blocker:
+        return ClaimResult(
+            False,
+            RC_PAUSED,
+            f"BLOCKED_EXTERNAL: {ext_blocker}. Do not claim new work while external blocker is active.",
+        )
 
     prune_stale(cfg)
     twins = load_twins_map(cfg.paths.oma_root)
+    skip_index = load_skip_index(cfg)
 
     # 2. Fleet skip list
     if not force_skip:
-        skip_hit = find_fleet_skip(cfg, pid, twins_map=twins)
+        skip_hit = find_fleet_skip(cfg, pid, skip_index=skip_index, twins_map=twins)
         if skip_hit:
+            src_prob = clean_problem_id(str(skip_hit.get("problem", "")))
+            via = f" (propagated from {src_prob})" if src_prob and src_prob != pid else ""
             return ClaimResult(
                 False,
                 RC_SKIP_LISTED,
-                f"SKIP_LISTED: {pid} was marked infeasible/skipped by {skip_hit.get('solver')}: {skip_hit.get('reason')} "
+                f"SKIP_LISTED: {pid}{via} was marked infeasible/skipped by {skip_hit.get('solver')}: {skip_hit.get('reason')} "
                 "(pass --force-skip only with a concrete new approach).",
             )
 
@@ -1113,6 +1392,7 @@ def claim_problem(
         if owner == w:
             os.utime(lock_path, None)
             log_event(cfg, w, "claim_renew", problem=pid)
+            _warn_skipped_siblings(cfg, pid, skip_index=skip_index)
             return ClaimResult(True, RC_OK, f"RENEWED: {pid} (already held by worker '{w}')", lock_path)
         return ClaimResult(
             False,
@@ -1144,6 +1424,7 @@ def claim_problem(
         return ClaimResult(False, RC_SIBLING_DUPLICATE, f"SIBLING_DUPLICATE (TOCTOU guard): {pid} in {sib_after}.")
 
     log_event(cfg, w, "claim", problem=pid, depth=depth)
+    _warn_skipped_siblings(cfg, pid, skip_index=skip_index)
     return ClaimResult(True, RC_OK, f"CLAIMED: {pid} by worker '{w}' (depth={depth})", lock_path)
 
 
@@ -1206,8 +1487,11 @@ def release_problem(
             )
 
     # Persist skip reason BEFORE unlinking lock or running network lease release (crash-safe!)
+    skip_added = False
+    skip_transient_pat: str | None = None
     if reason:
-        add_fleet_skip(cfg, pid, w, reason)
+        skip_transient_pat = match_transient_skip_reason(cfg, reason)
+        skip_added = add_fleet_skip(cfg, pid, w, reason)
 
     removed = False
     if lock_path.is_file():
@@ -1218,5 +1502,312 @@ def release_problem(
     log_event(cfg, w, "claim_release", problem=pid, reason=reason)
     msg = f"RELEASED: {pid} (worker '{w}')" if removed else f"RELEASED (no lock existed): {pid}"
     if reason:
-        msg += f" [logged skip: {reason}]"
+        if skip_added:
+            msg += f" [logged skip: {reason}]"
+        elif skip_transient_pat is not None:
+            msg += f" [transient reason not added to skip list: {reason}]"
     return ClaimResult(True, RC_OK, msg)
+
+
+# ---------- Worker & pool quota cooldown helpers ----------
+
+
+def _normalize_pool_name(pool: str) -> str:
+    p = (pool or "").strip().lower()
+    if not p or ".." in p or "/" in p or "\\" in p or not _VALID_POOL_NAME_RE.fullmatch(p):
+        raise ValueError(f"Invalid pool name {pool!r}: must match ^[a-z0-9][a-z0-9_-]{{0,63}}$.")
+    return p
+
+
+def _read_cooldown_record(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    until_raw = obj.get("until_epoch")
+    until_epoch: float | None = None
+    if isinstance(until_raw, (int, float)) and not isinstance(until_raw, bool) and math.isfinite(float(until_raw)):
+        until_epoch = float(until_raw)
+    if until_epoch is None:
+        until_epoch = _parse_iso_epoch(str(obj.get("until_utc", "")))
+    if until_epoch is None or not math.isfinite(until_epoch):
+        return None
+    obj["until_epoch"] = until_epoch
+    return obj
+
+
+def set_worker_cooldown(
+    cfg: FleetConfig,
+    *,
+    worker: str = "",
+    pool: str = "",
+    seconds: int = 3600,
+    until_utc: str = "",
+    reason: str = "quota",
+    release_locks: bool = True,
+) -> dict[str, Any]:
+    """Write a neutral worker or pool quota cooldown record and optionally release active claim locks."""
+    has_w = bool((worker or "").strip())
+    has_p = bool((pool or "").strip())
+    if has_w == has_p:
+        raise ValueError("Specify exactly one of `worker` or `pool` for set_worker_cooldown.")
+
+    w = normalize_worker_id(worker, allow_empty=False) if has_w else ""
+    p = _normalize_pool_name(pool) if has_p else ""
+    now = time.time()
+
+    if (until_utc or "").strip():
+        parsed = _parse_iso_epoch(until_utc)
+        if parsed is None or not math.isfinite(parsed):
+            raise ValueError(f"Invalid until_utc ISO-8601 timestamp: {until_utc!r}")
+        until_epoch = round(parsed, 2)
+    else:
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(float(seconds)):
+            raise ValueError(f"Invalid cooldown seconds: {seconds!r}")
+        until_epoch = round(now + float(seconds), 2)
+
+    until_iso = datetime.fromtimestamp(until_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    set_iso = utc_now_iso()
+    clean_reason = (reason or "quota").strip() or "quota"
+
+    cfg.paths.cooldowns_dir.mkdir(parents=True, exist_ok=True)
+    scope = "worker" if w else "pool"
+    target = w or p
+    cd_path = cfg.paths.cooldowns_dir / (f"worker_{w}.json" if w else f"pool_{p}.json")
+
+    rec: dict[str, Any] = {
+        "scope": scope,
+        "target": target,
+        "worker": w,
+        "pool": p,
+        "until_epoch": until_epoch,
+        "until_utc": until_iso,
+        "reason": clean_reason,
+        "set_utc": set_iso,
+    }
+    atomic_write_text(cd_path, json.dumps(rec, indent=2, allow_nan=False) + "\n")
+
+    affected_workers: list[str] = []
+    if w:
+        affected_workers = [w]
+    else:
+        for pool_cfg in cfg.pools:
+            if str(pool_cfg.get("name", "")).strip().lower() == p:
+                for wn in pool_cfg.get("worker_names", []):
+                    affected_workers.append(normalize_worker_id(str(wn), allow_empty=False))
+                break
+
+    released_locks: list[str] = []
+    if release_locks and affected_workers:
+        affected_set = set(affected_workers)
+        for item in list_active_locks(cfg):
+            lock_solver = item.get("solver", "")
+            if lock_solver not in affected_set:
+                continue
+            lock_pid = str(item.get("problem", ""))
+            lock_path = item.get("lock_path")
+            if isinstance(lock_path, Path):
+                lock_path.unlink(missing_ok=True)
+            try:
+                _release_worker_desk_lease(cfg, lock_solver, lock_pid, reason="too_hard")
+            except Exception:
+                pass
+            log_event(
+                cfg,
+                lock_solver,
+                "claim_release",
+                touch_hb=False,
+                problem=lock_pid,
+                reason=f"cooldown:{clean_reason}",
+            )
+            released_locks.append(lock_pid)
+
+    owning_pool = p or (str((cfg.worker_pool(w) or {}).get("name", "")) if w else "")
+    log_event(
+        cfg,
+        w or "fleet",
+        "pool_cooldown",
+        touch_hb=False,
+        scope=scope,
+        target=target,
+        target_worker=w,
+        pool=owning_pool,
+        until_epoch=until_epoch,
+        until_utc=until_iso,
+        reason=clean_reason,
+        released_locks=released_locks,
+    )
+    return {
+        **rec,
+        "affected_workers": affected_workers,
+        "released_locks": released_locks,
+        "path": str(cd_path),
+    }
+
+
+def clear_worker_cooldown(cfg: FleetConfig, *, worker: str = "", pool: str = "") -> int:
+    """Unlink matching worker/pool cooldown record(s) and log `pool_cooldown_expired`."""
+    cdir = cfg.paths.cooldowns_dir
+    if not cdir.is_dir():
+        return 0
+
+    targets: list[tuple[Path, str, str, str]] = []  # (path, scope, target, log_worker)
+    has_w = bool((worker or "").strip())
+    has_p = bool((pool or "").strip())
+
+    if has_w:
+        w = normalize_worker_id(worker, allow_empty=False)
+        targets.append((cdir / f"worker_{w}.json", "worker", w, w))
+    if has_p:
+        p = _normalize_pool_name(pool)
+        targets.append((cdir / f"pool_{p}.json", "pool", p, "fleet"))
+    if not has_w and not has_p:
+        for fp in sorted(cdir.glob("worker_*.json")):
+            raw_w = fp.stem[len("worker_") :]
+            try:
+                log_w = normalize_worker_id(raw_w, allow_empty=False)
+            except ValueError:
+                log_w = "fleet"
+            targets.append((fp, "worker", raw_w, log_w))
+        for fp in sorted(cdir.glob("pool_*.json")):
+            p = fp.stem[len("pool_") :]
+            targets.append((fp, "pool", p, "fleet"))
+
+    cleared = 0
+    for fp, scope, target, log_w in targets:
+        if not fp.is_file():
+            continue
+        fp.unlink(missing_ok=True)
+        cleared += 1
+        log_event(
+            cfg,
+            log_w,
+            "pool_cooldown_expired",
+            touch_hb=False,
+            scope=scope,
+            target=target,
+            cleared_manually=True,
+        )
+    return cleared
+
+
+def get_active_cooldowns(cfg: FleetConfig, *, prune_expired: bool = False) -> dict[str, Any]:
+    """Return active worker and pool cooldowns, sorted cooling worker IDs, and optional expired prune count."""
+    workers: dict[str, dict[str, Any]] = {}
+    pools: dict[str, dict[str, Any]] = {}
+    cooling_set: set[str] = set()
+    expired_cleared = 0
+
+    cdir = cfg.paths.cooldowns_dir
+    if not cdir.is_dir():
+        return {
+            "workers": workers,
+            "pools": pools,
+            "cooling_worker_ids": [],
+            "expired_cleared": 0,
+        }
+
+    now = time.time()
+    for fp in sorted(cdir.glob("*.json")):
+        name = fp.stem
+        if name.startswith("worker_"):
+            scope = "worker"
+            raw_target = name[len("worker_") :]
+        elif name.startswith("pool_"):
+            scope = "pool"
+            raw_target = name[len("pool_") :]
+        else:
+            continue
+
+        rec = _read_cooldown_record(fp)
+        if rec is None:
+            continue
+        until_epoch = float(rec["until_epoch"])
+
+        if until_epoch <= now:
+            if prune_expired:
+                fp.unlink(missing_ok=True)
+                expired_cleared += 1
+                target = str(rec.get("target") or raw_target)
+                try:
+                    log_w = normalize_worker_id(target, allow_empty=False) if scope == "worker" else "fleet"
+                except ValueError:
+                    log_w = "fleet"
+                log_event(
+                    cfg,
+                    log_w,
+                    "pool_cooldown_expired",
+                    touch_hb=False,
+                    scope=scope,
+                    target=target,
+                    reason=str(rec.get("reason", "")),
+                )
+            continue
+
+        entry = dict(rec)
+        entry["remaining_sec"] = round(max(0.0, until_epoch - now), 1)
+        if scope == "worker":
+            try:
+                w_id = normalize_worker_id(str(rec.get("worker") or raw_target), allow_empty=False)
+            except ValueError:
+                continue
+            workers[w_id] = entry
+            cooling_set.add(w_id)
+        else:
+            p_name = str(rec.get("pool") or raw_target).strip().lower()
+            pools[p_name] = entry
+            for pool_cfg in cfg.pools:
+                if str(pool_cfg.get("name", "")).strip().lower() == p_name:
+                    for wn in pool_cfg.get("worker_names", []):
+                        try:
+                            cooling_set.add(normalize_worker_id(str(wn), allow_empty=False))
+                        except ValueError:
+                            continue
+                    break
+
+    return {
+        "workers": workers,
+        "pools": pools,
+        "cooling_worker_ids": sorted(cooling_set),
+        "expired_cleared": expired_cleared,
+    }
+
+
+def is_worker_cooling_down(cfg: FleetConfig, worker: str) -> dict[str, Any] | None:
+    """Return active cooldown record for `worker` (direct worker cooldown or owning pool cooldown), else None."""
+    if not (worker or "").strip():
+        return None
+    try:
+        w = normalize_worker_id(worker, allow_empty=False)
+    except ValueError:
+        return None
+    cdir = cfg.paths.cooldowns_dir
+    if not cdir.is_dir():
+        return None
+
+    now = time.time()
+    best: dict[str, Any] | None = None
+
+    candidates: list[Path] = [cdir / f"worker_{w}.json"]
+    pool_cfg = cfg.worker_pool(w)
+    if pool_cfg:
+        p_name = str(pool_cfg.get("name", "")).strip().lower()
+        if p_name:
+            candidates.append(cdir / f"pool_{p_name}.json")
+
+    for fp in candidates:
+        rec = _read_cooldown_record(fp)
+        if rec is None:
+            continue
+        until_epoch = float(rec["until_epoch"])
+        if until_epoch <= now:
+            continue
+        entry = dict(rec)
+        entry["remaining_sec"] = round(max(0.0, until_epoch - now), 1)
+        if best is None or float(entry["until_epoch"]) > float(best["until_epoch"]):
+            best = entry
+    return best

@@ -1,3 +1,3 @@
-"""LeftToSolve Fleet — Self-improving, self-tuning Lean 4 solver-fleet orchestration engine."""
+"""LeftToSolve Fleet — self-improving, self-tuning Lean 4 solver-fleet orchestration engine."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

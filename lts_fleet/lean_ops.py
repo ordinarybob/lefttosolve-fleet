@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+from typing import Any
+
 from .backend import CompileRequest, load_backend
 from .claims import (
     add_raced_cache,
@@ -15,6 +17,7 @@ from .claims import (
     clean_problem_id,
     find_raced_cache,
     heartbeat_worker_locks,
+    list_active_locks,
     resolve_upstream_sha,
 )
 from .config import FleetConfig, atomic_write_bytes, atomic_write_text, normalize_worker_id
@@ -22,48 +25,166 @@ from .events import log_event, surface_unread_notices
 from .http_util import RAW_BASE, SITE_BASE, download_file, http_get_text
 from .resources import CompileSlotGate, compute_budget, run_managed_subprocess
 
-_FC_IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+(FormalConjectures\.[A-Za-z0-9_.]+)", re.M)
+_FC_IMPORT_RE = re.compile(
+    r"^[ \t]*import[ \t]+(FormalConjectures(?:\.(?:«[^«»\r\n.]+»|[A-Za-z0-9_']+))+)",
+    re.M,
+)
 _LARGE_PROOF_MAX_BYTES = 4096 * 1024
-_LEAN_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|--[^\n]*|/\-|\-/')
+_LEAN_CHAR_LIT_RE = re.compile(
+    r"'(?:\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|u\{[0-9A-Fa-f]{1,6}\}|[^\r\n])|[^'\\\r\n])'"
+)
+_LEAN_GUILLEMET_RE = re.compile(r"«[^«»\r\n]+»")
+_STARTER_PROOF_RE = re.compile(
+    r"^theorem\s+OMA\.(?:solution|disproof)\b[\s\S]{0,240}:=\s*(?:by\s+)?sorry$",
+    re.S,
+)
 
 
 def lean_mod_name(prefix: str, item_id: str) -> str:
     return prefix + re.sub(r"[^A-Za-z0-9]", "_", item_id)
 
 
+def _strip_lean_guillemets(segment: str) -> str:
+    """Strip Lean 4 guillemet delimiters (`«` and `»`) from a module segment."""
+    return segment.replace("«", "").replace("»", "")
+
+
+def _module_to_rel_path(module_name: str, suffix: str = ".lean") -> Path:
+    """Map a Lean module name to a relative filesystem path, stripping `«»` from path segments.
+
+    For example, `FormalConjectures.ErdosProblems.«1182»` resolves to
+    `FormalConjectures/ErdosProblems/1182.lean` (or `.olean` when `suffix=".olean"`).
+    """
+    parts = [
+        cleaned
+        for seg in (module_name or "").strip().split(".")
+        if (cleaned := _strip_lean_guillemets(seg).strip())
+    ]
+    if not parts:
+        return Path()
+    ext = ""
+    if suffix:
+        ext = suffix if suffix.startswith(".") else f".{suffix}"
+    parts[-1] = f"{parts[-1]}{ext}"
+    return Path(*parts)
+
+
+def _is_lean_ident_prefix_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "'", "»")
+
+
+def _match_lean_raw_string(text: str, pos: int) -> int:
+    """Return end index (> pos) if a Lean 4 raw string `r#*"..."#*` starts at `pos`, else -1."""
+    n = len(text)
+    if pos >= n or text[pos] != "r":
+        return -1
+    if pos > 0 and _is_lean_ident_prefix_char(text[pos - 1]):
+        return -1
+    j = pos + 1
+    while j < n and text[j] == "#":
+        j += 1
+    if j >= n or text[j] != '"':
+        return -1
+    hashes = j - (pos + 1)
+    closing = '"' + ("#" * hashes)
+    close_idx = text.find(closing, j + 1)
+    return n if close_idx == -1 else close_idx + len(closing)
+
+
+def _match_lean_char_literal(text: str, pos: int) -> int:
+    """Return end index (> pos) if a Lean 4 character literal starts at `pos`, else -1."""
+    if pos >= len(text) or text[pos] != "'":
+        return -1
+    if pos > 0 and _is_lean_ident_prefix_char(text[pos - 1]):
+        return -1
+    m = _LEAN_CHAR_LIT_RE.match(text, pos)
+    return m.end() if m is not None else -1
+
+
 def strip_lean_comments(txt: str) -> str:
-    """Strip Lean `--` line comments and nested `/- ... -/` block comments while preserving string literals."""
+    """Strip Lean `--` line comments and nested `/- ... -/` block comments while preserving literals.
+
+    Uses a strict two-state scanner:
+      - Outside block comments (`depth == 0`): preserves double-quoted strings (`"..."`),
+        Lean 4 raw strings (`r#*"..."#*`), single-character literals (`'"'`, `'\\''`, `'\\x22'`,
+        `'\\u0022'`), and guillemeted identifiers (`«...»`), while stripping `-- ...` and entering `/-`.
+      - Inside block comments (`depth > 0`): scans strictly for nested `/-`, `-/`, and newlines
+        (preserving line numbers) so `--` or `"` inside a block comment can never swallow `-/`.
+    """
+    n = len(txt)
     out: list[str] = []
-    pos = 0
+    i = 0
     depth = 0
-    for m in _LEAN_TOKEN_RE.finditer(txt):
-        tok = m.group(0)
-        start, end = m.span()
+    block_had_newline = False
+
+    while i < n:
+        ch = txt[i]
         if depth == 0:
-            if start > pos:
-                out.append(txt[pos:start])
-            if tok.startswith('"'):
-                out.append(tok)
-            elif tok.startswith("--"):
-                pass
-            elif tok == "/-":
+            if ch == "r":
+                raw_end = _match_lean_raw_string(txt, i)
+                if raw_end > i:
+                    out.append(txt[i:raw_end])
+                    i = raw_end
+                    continue
+
+            if ch == '"':
+                start = i
+                i += 1
+                while i < n:
+                    c = txt[i]
+                    if c == "\\":
+                        i = min(n, i + 2)
+                        continue
+                    i += 1
+                    if c == '"':
+                        break
+                out.append(txt[start:i])
+                continue
+
+            if ch == "'":
+                char_end = _match_lean_char_literal(txt, i)
+                if char_end > i:
+                    out.append(txt[i:char_end])
+                    i = char_end
+                    continue
+
+            if ch == "«":
+                gm = _LEAN_GUILLEMET_RE.match(txt, i)
+                if gm is not None:
+                    out.append(txt[i : gm.end()])
+                    i = gm.end()
+                    continue
+
+            if ch == "-" and i + 1 < n and txt[i + 1] == "-":
+                i += 2
+                while i < n and txt[i] not in ("\n", "\r"):
+                    i += 1
+                continue
+
+            if ch == "/" and i + 1 < n and txt[i + 1] == "-":
                 depth = 1
-            else:
-                out.append(tok)
+                block_had_newline = False
+                i += 2
+                continue
+
+            out.append(ch)
+            i += 1
         else:
-            # Inside nested block comment: preserve newlines only
-            seg = txt[pos:start]
-            if "\n" in seg:
-                out.append("\n" * seg.count("\n"))
-            if tok == "/-":
+            if ch == "/" and i + 1 < n and txt[i + 1] == "-":
                 depth += 1
-            elif tok == "-/":
+                i += 2
+            elif ch == "-" and i + 1 < n and txt[i + 1] == "/":
                 depth -= 1
-                if depth == 0:
+                i += 2
+                if depth == 0 and not block_had_newline:
                     out.append(" ")
-        pos = end
-    if depth == 0 and pos < len(txt):
-        out.append(txt[pos:])
+            elif ch == "\n":
+                block_had_newline = True
+                out.append("\n")
+                i += 1
+            else:
+                i += 1
+
     return "".join(out)
 
 
@@ -174,8 +295,20 @@ def prerequisite_chain(target_id: str) -> tuple[str, list[str]]:
 
 def _extract_fc_modules(files: list[Path], extra_module: str = "") -> list[str]:
     mods: list[str] = []
-    if extra_module and extra_module.startswith("FormalConjectures."):
-        mods.append(extra_module)
+    seen_rel: set[Path] = set()
+
+    def _add(mod_name: str) -> None:
+        m = (mod_name or "").strip()
+        if not m.startswith("FormalConjectures."):
+            return
+        rel = _module_to_rel_path(m, "")
+        if not rel.parts or rel in seen_rel:
+            return
+        seen_rel.add(rel)
+        mods.append(m)
+
+    if extra_module:
+        _add(extra_module)
     for fp in files:
         if not fp.is_file():
             continue
@@ -184,9 +317,7 @@ def _extract_fc_modules(files: list[Path], extra_module: str = "") -> list[str]:
         except OSError:
             continue
         for m in _FC_IMPORT_RE.finditer(txt):
-            mod = m.group(1).strip()
-            if mod not in mods:
-                mods.append(mod)
+            _add(m.group(1))
     return mods
 
 
@@ -202,7 +333,10 @@ def ensure_fc_imports_built(
     mods = _extract_fc_modules(lean_files, extra_module=catalog_module)
     missing: list[str] = []
     for mod in mods:
-        ol = fc_dir / ".lake" / "build" / "lib" / "lean" / Path(*mod.split(".")).with_suffix(".olean")
+        rel_ol = _module_to_rel_path(mod, ".olean")
+        if not rel_ol.parts:
+            continue
+        ol = fc_dir / ".lake" / "build" / "lib" / "lean" / rel_ol
         if not ol.is_file() or ol.stat().st_size == 0:
             missing.append(mod)
     if not missing:
@@ -282,9 +416,9 @@ def _generate_proof_skeleton(
         rmod = lean_mod_name("R_", rid)
         imp = f"OMAReductions.{rmod}"
         target_sym = f"OMA.{rmod}.{hyp}"
-    elif cat_entry and cat_entry.get("module") and cat_entry.get("theorem"):
+    elif cat_entry and cat_entry.get("module") and (cat_entry.get("theorem") or cat_entry.get("decl")):
         imp = str(cat_entry["module"])
-        target_sym = str(cat_entry["theorem"])
+        target_sym = str(cat_entry.get("theorem") or cat_entry.get("decl"))
     elif (oma_dir / "statements" / f"{root_id}.lean").is_file():
         smod = lean_mod_name("S_", root_id)
         imp = f"OMAStatements.{smod}"
@@ -299,6 +433,158 @@ def _generate_proof_skeleton(
         f"  sorry\n"
     )
     atomic_write_text(dst, skeleton)
+    return dst
+
+
+def _is_starter_proof_draft(path: Path) -> bool:
+    """Return True if `path` is absent, empty, or only contains a starter `sorry` proof skeleton."""
+    if not path.is_file():
+        return True
+    try:
+        if path.stat().st_size == 0:
+            return True
+        txt = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    stripped = strip_lean_comments(txt)
+    non_import_lines = [
+        ln.strip()
+        for ln in stripped.splitlines()
+        if ln.strip() and not re.match(r"^import\s+", ln.strip())
+    ]
+    if not non_import_lines:
+        return True
+    body = "\n".join(non_import_lines).strip()
+    return bool(_STARTER_PROOF_RE.fullmatch(body))
+
+
+def _resolve_rescue_lean_path(cfg: FleetConfig, raw_path: Any) -> Path | None:
+    s = str(raw_path or "").strip()
+    if not s:
+        return None
+    cand = Path(s).expanduser()
+    candidates = [cand] if cand.is_absolute() else [cand, cfg.paths.root / cand, cfg.paths.rescue_dir / cand]
+    for p in candidates:
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                return p.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _count_bundle_metric(bundle: dict[str, Any], keys: tuple[str, ...]) -> int:
+    sources = [bundle]
+    analysis = bundle.get("analysis")
+    if isinstance(analysis, dict):
+        sources.append(analysis)
+    for src in sources:
+        for key in keys:
+            if key not in src or src[key] is None:
+                continue
+            val = src[key]
+            if isinstance(val, list):
+                return len(val)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return max(0, int(val))
+    return 0
+
+
+def _try_hydrate_rescue_bundle(cfg: FleetConfig, worker: str, oma: Path, target_id: str) -> Path | None:
+    """Lazily check `rescue.py` for an open partial-work rescue bundle and hydrate `proofs/<pid>.lean`."""
+    try:
+        from . import rescue as rescue_mod
+    except ImportError:
+        return None
+
+    pid = clean_problem_id(target_id)
+    if not pid:
+        return None
+
+    try:
+        bundle = rescue_mod.get_rescue_bundle(cfg, pid)
+    except Exception as exc:
+        print(f"[warn] Could not read rescue bundle for {pid}: {exc}", file=sys.stderr)
+        return None
+
+    if not isinstance(bundle, dict):
+        return None
+    if str(bundle.get("status") or "").strip().lower() != "open":
+        return None
+
+    rescue_lean = _resolve_rescue_lean_path(cfg, bundle.get("lean_path"))
+    if rescue_lean is None:
+        return None
+
+    area = "reductions" if re.search(r"\.R\d+$", pid) else "proofs"
+    dst = oma / area / f"{pid}.lean"
+    if not _is_starter_proof_draft(dst):
+        print(f"[rescue] Open rescue bundle exists for {pid}, preserving existing non-starter draft at {dst}")
+        return None
+
+    atomic_write_bytes(dst, rescue_lean.read_bytes())
+    claimed_bundle: dict[str, Any] | None = None
+    try:
+        res = rescue_mod.claim_rescue_bundle(cfg, worker, pid)
+        if isinstance(res, dict):
+            claimed_bundle = res
+    except Exception as exc:
+        print(f"[warn] Rescue draft copied to {dst}, but claim_rescue_bundle failed: {exc}", file=sys.stderr)
+
+    meta = claimed_bundle or bundle
+    src_worker = str(
+        meta.get("source_worker")
+        or meta.get("worker")
+        or meta.get("from_worker")
+        or bundle.get("source_worker")
+        or bundle.get("worker")
+        or "unknown"
+    )
+    proven_count = _count_bundle_metric(meta, ("proven_helper_count", "proven_helpers", "proven_count", "proven_lemmas"))
+    if proven_count == 0 and meta is not bundle:
+        proven_count = _count_bundle_metric(bundle, ("proven_helper_count", "proven_helpers", "proven_count", "proven_lemmas"))
+    sorry_count = _count_bundle_metric(meta, ("sorry_count", "sorries_remaining", "sorries"))
+    if sorry_count == 0 and meta is not bundle:
+        sorry_count = _count_bundle_metric(bundle, ("sorry_count", "sorries_remaining", "sorries"))
+
+    print(
+        f"RESCUE_HYDRATED: loaded partial proof from worker '{src_worker}' "
+        f"({proven_count} proven helpers, {sorry_count} sorry remaining)"
+    )
+
+    notes = (
+        meta.get("attempted_notes")
+        or bundle.get("attempted_notes")
+        or meta.get("notes")
+        or bundle.get("notes")
+        or meta.get("reason")
+        or bundle.get("reason")
+        or meta.get("blocker")
+        or bundle.get("blocker")
+        or ""
+    )
+    if isinstance(notes, list):
+        notes = "; ".join(str(x).strip() for x in notes if str(x).strip())
+    if str(notes).strip():
+        print(f"  [rescue notes] {str(notes).strip()}")
+
+    diags = meta.get("diagnostics") or bundle.get("diagnostics") or meta.get("last_diagnostics") or bundle.get("last_diagnostics") or []
+    if isinstance(diags, str):
+        diags = [ln for ln in diags.splitlines() if ln.strip()]
+    if isinstance(diags, list) and diags:
+        print("  [rescue diagnostics]")
+        for d in diags[:15]:
+            print(f"    {d}")
+
+    log_event(
+        cfg,
+        worker,
+        "rescue_hydrate",
+        problem=pid,
+        source_worker=src_worker,
+        proven=proven_count,
+        sorries=sorry_count,
+    )
     return dst
 
 
@@ -415,13 +701,16 @@ def stage_target(
         staged_sources.append(dst_src)
         to_compile.append((f"OMAReductions.{rmod}", dst_src, dst_olean, changed))
 
+    # 2b. Hydrate open partial-work rescue bundle if available (before starter skeleton generation)
+    hydrated_draft = _try_hydrate_rescue_bundle(cfg, w, oma, target_id)
+
     # 3. Fetch agent brief, create starter proofs/<id>.lean skeleton, and optionally acquire desk lease
     if fetch_brief:
         brief_p = _fetch_agent_brief(cfg, w, target_id)
         if brief_p is not None:
             print(f"[brief] Saved agent brief to {brief_p}")
         skel = _generate_proof_skeleton(oma, target_id, root_id, reds, cat_entry)
-        if skel is not None:
+        if skel is not None and hydrated_draft is None:
             print(f"[skeleton] Ready at {skel}")
     if acquire_lease:
         _acquire_target_lease(cfg, oma, fc, target_id)
@@ -429,7 +718,10 @@ def stage_target(
     # 4. Build any missing FormalConjectures.* prerequisites on local backend
     cat_mod = str(cat_entry.get("module") or "") if cat_entry else ""
     if compile_oleans and backend.name == "local":
-        fc_rc = ensure_fc_imports_built(cfg, w, fc, staged_sources, catalog_module=cat_mod)
+        fc_scan_files = list(staged_sources)
+        if hydrated_draft is not None:
+            fc_scan_files.append(hydrated_draft)
+        fc_rc = ensure_fc_imports_built(cfg, w, fc, fc_scan_files, catalog_module=cat_mod)
         if fc_rc != 0:
             return fc_rc
 
@@ -528,6 +820,22 @@ def _production_area(oma_dir: Path, abs_file: Path) -> str:
     return ""
 
 
+def _is_scratch_file(cfg: FleetConfig, worker: str, abs_file: Path) -> bool:
+    """Return True if `abs_file` resides inside the worker's or workspace's `scratch/` directory."""
+    resolved = abs_file.resolve()
+    for base in (
+        cfg.paths.worker_scratch(worker),
+        cfg.paths.worker_oma(worker) / "scratch",
+        cfg.paths.root / "scratch",
+    ):
+        try:
+            resolved.relative_to(base.resolve())
+            return True
+        except ValueError:
+            continue
+    return False
+
+
 def compile_lean_file(
     cfg: FleetConfig,
     worker: str,
@@ -587,26 +895,48 @@ def compile_lean_file(
         # Automatically skip submission-path lint on scratch/probe files so `#check` & modular builds work!
         print(f"[lint] Non-submission file ({abs_file.name}); skipping submission-mode tools/lint.py.")
 
-    # Fast mid-flight race guard on production proofs/ and reductions/ (with twins, ancestors, and raced_cache)
-    if prod_area in ("proofs", "reductions") and not ignore_race:
-        prob_id = abs_file.stem
-        cached = find_raced_cache(cfg, prob_id)
-        if cached:
-            log_event(cfg, w, "raced_mid_flight", problem=prob_id, reason=cached)
-            print("=" * 72)
-            print(f"RACED_MID_FLIGHT (cached): {prob_id} — {cached}!")
-            print("STOP & PIVOT NOW (release claim & pick next target).")
-            print("=" * 72)
-            return 4
-        raced, _, _ = check_live_race_status(cfg, [prob_id], timeout=4, include_desk_taken=True, update_cache=True)
-        if prob_id in raced:
-            reason = raced[prob_id]
-            log_event(cfg, w, "raced_mid_flight", problem=prob_id, reason=reason)
-            print("=" * 72)
-            print(f"RACED_MID_FLIGHT: {reason}!")
-            print("STOP & PIVOT NOW (release claim & pick next target).")
-            print("=" * 72)
-            return 4
+    # Fast mid-flight race guard on production proofs/ and reductions/, plus active claims during scratch/ compiles
+    if not ignore_race:
+        race_targets: list[str] = []
+        if prod_area in ("proofs", "reductions"):
+            race_targets = [clean_problem_id(abs_file.stem)]
+        elif not prod_area and _is_scratch_file(cfg, w, abs_file):
+            race_targets = list(
+                dict.fromkeys(
+                    clean_problem_id(str(lk.get("problem") or ""))
+                    for lk in list_active_locks(cfg)
+                    if lk.get("solver") == w and lk.get("problem")
+                )
+            )
+            race_targets = [pid for pid in race_targets if pid]
+
+        if race_targets:
+            for prob_id in race_targets:
+                cached = find_raced_cache(cfg, prob_id)
+                if cached:
+                    log_event(cfg, w, "raced_mid_flight", problem=prob_id, reason=cached)
+                    print("=" * 72)
+                    print(f"RACED_MID_FLIGHT (cached): {prob_id} — {cached}!")
+                    print("STOP & PIVOT NOW (release claim & pick next target).")
+                    print("=" * 72)
+                    return 4
+            raced, _, _ = check_live_race_status(
+                cfg,
+                race_targets,
+                timeout=4,
+                include_desk_taken=True,
+                update_cache=True,
+            )
+            for prob_id in race_targets:
+                if prob_id in raced:
+                    reason = raced[prob_id]
+                    log_event(cfg, w, "raced_mid_flight", problem=prob_id, reason=reason)
+                    src_note = f" (active claim {prob_id} while compiling {abs_file.name})" if not prod_area else ""
+                    print("=" * 72)
+                    print(f"RACED_MID_FLIGHT: {reason}!{src_note}")
+                    print("STOP & PIVOT NOW (release claim & pick next target).")
+                    print("=" * 72)
+                    return 4
 
     # Auto-build missing FormalConjectures.* imports if `stage` was skipped on a catalog target
     if backend.name == "local":

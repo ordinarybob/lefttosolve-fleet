@@ -1,6 +1,7 @@
-"""Offline unit & integration tests for the v0.3.0 local GUI, Setup Wizard, Settings, and portable packager."""
+"""Offline unit & integration tests for the v0.4.0 local GUI, Setup Wizard, Settings, remote backends, release hygiene, and portable packager."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import http.client
@@ -8,6 +9,8 @@ import io
 import json
 import os
 import plistlib
+import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -31,13 +34,35 @@ if str(SCRIPTS_DIR) not in sys.path:
 import build_release_bundle as brb
 from lts_fleet import __version__
 from lts_fleet import cli
-from lts_fleet.backend import CompileRequest, CompileResult, QueueRefreshRequest, QueueRefreshResult, VerifyRequest, VerifyResult
+from lts_fleet.backend import (
+    BackendHealth,
+    CompileRequest,
+    CompileResult,
+    QueueRefreshRequest,
+    QueueRefreshResult,
+    VerifyRequest,
+    VerifyResult,
+)
+from lts_fleet.backends import (
+    CompileWorkerServer,
+    HTTPCompileBackend,
+    HybridBackend,
+    SSHCompileBackend,
+    compute_remote_slots,
+    has_functional_local_lake,
+    inject_transfer_batch_blobs,
+    is_oma_tree_fresh,
+    strip_lean_guillemets,
+    write_if_changed,
+)
 from lts_fleet.config import FleetConfig
-from lts_fleet.events import read_inbox
+from lts_fleet.events import log_event, read_inbox
 from lts_fleet.gui_server import _API_ROUTE_METHODS, _FleetGuiHandler, create_gui_server
+from lts_fleet.rescue import create_rescue_bundle
 from lts_fleet.resources import HostSnapshot, host_boot_id, process_start_id
 from lts_fleet.service import FleetService, validate_settings_payload
 from lts_fleet.setup_init import collect_doctor_report, ensure_ssh_key
+from lts_fleet.systematize import log_sys_nudge
 
 _ENV_KEYS = (
     "OMA_GITHUB_HANDLE",
@@ -46,6 +71,7 @@ _ENV_KEYS = (
     "OMA_SUBMIT",
     "OMA_SUBMIT_KEY",
     "ELAN_HOME",
+    "LTS_WORKER_TOKEN",
 )
 
 
@@ -64,16 +90,26 @@ class _NoRedirectClient:
         headers: dict[str, str] | None = None,
         body: bytes | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
-        try:
-            hdrs = dict(headers or {})
-            conn.request(method, path, body=body, headers=hdrs)
-            resp = conn.getresponse()
-            data = resp.read()
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-            return resp.status, resp_headers, data
-        finally:
-            conn.close()
+        # On Windows loopback, an early server rejection (401/403/405/503) that closes the
+        # socket before draining a non-empty POST body can emit TCP RST before getresponse()
+        # reads the buffered status line; retry transiently on that specific loopback race.
+        max_attempts = 3 if (sys.platform == "win32" and body) else 1
+        for attempt in range(max_attempts):
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+            try:
+                hdrs = dict(headers or {})
+                conn.request(method, path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                data = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                return resp.status, resp_headers, data
+            except (ConnectionAbortedError, ConnectionResetError):
+                if attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(0.01)
+            finally:
+                conn.close()
+        raise AssertionError("unreachable")
 
     def raw_request(self, raw_bytes: bytes) -> tuple[int, dict[str, str], bytes]:
         """Send exact HTTP/1.1 bytes over TCP and parse status, lowercase headers, and body."""
@@ -153,11 +189,20 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.cfg_path = self.ws / "fleet.config.json"
         self.cfg = FleetConfig(
             {
+                "schema_version": 2,
                 "github_handle": "testuser",
                 "workspace_dir": str(self.ws),
-                "worker_count": 3,
-                "worker_names": ["a", "b", "c"],
-                "submitter_count": 1,
+                "pools": [
+                    {
+                        "name": "default",
+                        "harness": "antigravity",
+                        "model": "default",
+                        "workers": 3,
+                        "worker_names": ["a", "b", "c"],
+                        "tier": "any",
+                    }
+                ],
+                "submission": {"mode": "site", "submitters": 1},
                 "aggressiveness": "balanced",
             },
             self.cfg_path,
@@ -213,24 +258,32 @@ class GuiAndPackagingTests(unittest.TestCase):
 
     def test_settings_validation_and_reload_impact(self) -> None:
         base = self.cfg.data
-        # Reject invalid fields cleanly
+        # Reject invalid fields and legacy v1 keys cleanly
         _, errs = validate_settings_payload(
             {
                 "github_handle": "bad handle!",
                 "aggressiveness": "turbo",
                 "worker_count": 99,
+                "worker_names": ["a", "b"],
                 "submitter_count": True,
+                "pools": [{"name": "bad pool!", "harness": "unknown", "workers": 99}],
                 "resources": {
                     "max_concurrent_compiles": 0,
                     "lean_memory_mb": 512,
                     "poll_interval_sec": 0.01,
                 },
-                "submission": {"mode": "ftp", "ssh_key_path": "bad\x00path"},
+                "submission": {"mode": "ftp", "submitters": True, "ssh_key_path": "bad\x00path"},
                 "discovery": {"max_depth": 4, "block_depth_gte": 4},
+                "hygiene": {"enabled": "yes", "interval_sec": 1},
                 "overseer": {
                     "claim_warn_minutes": 40,
                     "claim_stale_minutes": 20,
                     "nudge_command_argv": "echo hi",
+                },
+                "backend": {
+                    "provider": "bad provider!",
+                    "fallback_local": "yes",
+                    "nodes": [{"id": "", "transport": "carrier_pigeon"}],
                 },
             },
             base,
@@ -239,68 +292,115 @@ class GuiAndPackagingTests(unittest.TestCase):
             "github_handle",
             "aggressiveness",
             "worker_count",
+            "worker_names",
             "submitter_count",
+            "pools",
             "resources.max_concurrent_compiles",
             "resources.lean_memory_mb",
             "resources.poll_interval_sec",
             "submission.mode",
+            "submission.submitters",
             "submission.ssh_key_path",
             "discovery.block_depth_gte",
+            "hygiene.enabled",
+            "hygiene.interval_sec",
             "overseer.claim_stale_minutes",
             "overseer.nudge_command_argv",
+            "backend.provider",
+            "backend.fallback_local",
+            "backend.nodes",
         ):
             self.assertIn(key, errs, f"Expected validation error for {key}, got {errs}")
 
-        # Valid update on default `local` backend: hot_reloaded includes aggressiveness & resources
+        # Valid schema_version 2 update on default `local` backend: hot_reloaded includes aggressiveness, resources, overseer & hygiene
         svc = FleetService(self.cfg_path)
         res_local = svc.save_settings(
             {
                 "aggressiveness": "quiet",
-                "worker_count": 5,
-                "worker_names": ["a", "b", "c"],  # unchanged from old defaults -> auto-expands to 5
-                "submitter_count": 2,
+                "pools": [
+                    {
+                        "name": "default",
+                        "harness": "antigravity",
+                        "model": "default",
+                        "workers": 5,
+                        "tier": "any",
+                    }
+                ],
                 "resources": {
                     "max_concurrent_compiles": "auto",
                     "lean_threads": 2,
                     "lean_memory_mb": 6144,
                     "ram_reserve_gb": 5.5,
                 },
-                "submission": {"mode": "pr"},
+                "submission": {"mode": "pr", "submitters": 2},
+                "hygiene": {"interval_sec": 45},
                 "overseer": {"nudge_command_argv": ["python3", "notify.py"]},
             }
         )
         self.assertTrue(res_local["ok"], res_local)
-        self.assertEqual(res_local["config"]["worker_names"], ["a", "b", "c", "d", "e"])
-        self.assertEqual(res_local["config"]["worker_count"], 5)
+        self.assertEqual(res_local["config"]["schema_version"], 2)
+        self.assertEqual(res_local["config"]["pools"][0]["worker_names"], ["a", "b", "c", "d", "e"])
+        self.assertEqual(res_local["config"]["pools"][0]["workers"], 5)
+        self.assertEqual(res_local["config"]["submission"]["submitters"], 2)
         self.assertEqual(res_local["config"]["aggressiveness"], "quiet")
         self.assertEqual(res_local["config"]["resources"]["lean_threads"], 2)
+        self.assertEqual(res_local["config"]["hygiene"]["interval_sec"], 45)
         self.assertEqual(res_local["config"]["backend"]["provider"], "local")
         self.assertIn("aggressiveness", res_local["reload_impact"]["hot_reloaded"])
         self.assertIn("resources", res_local["reload_impact"]["hot_reloaded"])
         self.assertIn("overseer", res_local["reload_impact"]["hot_reloaded"])
+        self.assertIn("hygiene", res_local["reload_impact"]["hot_reloaded"])
         self.assertTrue((self.ws / "fleet.config.json.bak").is_file())
         self.assertTrue((self.ws / "submit.env").is_file())
         self.assertIn("OMA_SUBMIT=pr", (self.ws / "submit.env").read_text(encoding="utf-8"))
 
-        # Custom non-local backend: backend stays read-only AND hot_reloaded omits aggressiveness & resources
-        cfg_custom = FleetConfig.load(explicit_path=self.cfg_path)
-        cfg_custom.data["backend"] = {"provider": "custom.mod:Backend", "options": {"k": 1}}
-        cfg_custom.save()
+        # Editable & validated `backend` (`provider`, `fallback_local`, `nodes`)
+        res_backend = svc.save_settings(
+            {
+                "backend": {
+                    "provider": "hybrid",
+                    "fallback_local": False,
+                    "nodes": [
+                        {"id": "local", "transport": "local", "tags": ["default"]},
+                        {"id": "worker-1", "transport": "http", "url": "http://127.0.0.1:8742", "tags": ["fast"]},
+                    ],
+                }
+            }
+        )
+        self.assertTrue(res_backend["ok"], res_backend)
+        self.assertEqual(res_backend["config"]["backend"]["provider"], "hybrid")
+        self.assertFalse(res_backend["config"]["backend"]["fallback_local"])
+        self.assertEqual([n["id"] for n in res_backend["config"]["backend"]["nodes"]], ["local", "worker-1"])
+        self.assertTrue(res_backend["reload_impact"]["restart_required"])
 
+        # Non-local backend: aggressiveness & resources require restart (not hot_reloaded), overseer still hot-reloads
         res_remote = svc.save_settings(
             {
                 "aggressiveness": "max",
                 "resources": {"lean_threads": 3},
                 "overseer": {"idle_warn_minutes": 30},
-                "backend": {"provider": "injected.evil:Backend", "options": {"k": 999}},
             }
         )
         self.assertTrue(res_remote["ok"], res_remote)
         self.assertEqual(res_remote["config"]["aggressiveness"], "max")
-        self.assertEqual(res_remote["config"]["backend"], {"provider": "custom.mod:Backend", "options": {"k": 1}})
         self.assertNotIn("aggressiveness", res_remote["reload_impact"]["hot_reloaded"])
         self.assertNotIn("resources", res_remote["reload_impact"]["hot_reloaded"])
         self.assertIn("overseer", res_remote["reload_impact"]["hot_reloaded"])
+        self.assertTrue(res_remote["reload_impact"]["restart_required"])
+
+        # HTTP POST /api/settings rejects legacy v1 keys and invalid backend specs with 400
+        srv, client, tok = self._start_server()
+        auth_h = {"X-LTS-Token": tok, "Origin": srv.base_url, "Content-Type": "application/json"}
+        for bad_payload, expected_err_key in (
+            ({"worker_count": 4}, "worker_count"),
+            ({"submitter_count": 2}, "submitter_count"),
+            ({"worker_names": ["a", "b"]}, "worker_names"),
+            ({"backend": {"provider": "invalid!!", "nodes": [{"id": "n1", "transport": "ftp"}]}}, "backend.provider"),
+            ({"backend": {"nodes": [{"id": "dup", "transport": "local"}, {"id": "dup", "transport": "http"}]}}, "backend.nodes"),
+        ):
+            st, _, raw = client.request("POST", "/api/settings", headers=auth_h, body=json.dumps(bad_payload).encode())
+            self.assertEqual(st, 400, f"Expected 400 for {bad_payload!r}, got {st} ({raw!r})")
+            self.assertIn(expected_err_key, json.loads(raw).get("errors", {}))
 
     # ---------- 2. Local GUI HTTP security (Host, Origin, Token, Static Allowlist) ----------
 
@@ -364,7 +464,27 @@ class GuiAndPackagingTests(unittest.TestCase):
                     body=body,
                 )
                 self.assertEqual(st, 401, f"Expected 401 with bootstrap nonce on {method} {route}")
-        self.assertGreaterEqual(len(checked_routes), 20)
+        self.assertGreaterEqual(len(checked_routes), 28)
+
+        # Utilitarian GUI contract: manual micromanagement controls & stale Cursor strings must be absent from index.html & app.js
+        _, _, html_raw = client.request("GET", "/")
+        _, _, js_raw = client.request("GET", "/static/app.js")
+        html_txt = html_raw.decode("utf-8")
+        js_txt = js_raw.decode("utf-8")
+        removed_controls = (
+            "btn-run-spot-check",
+            "btn-run-race-check",
+            "chk-race-auto-nudge",
+            "modal-nudge",
+            "btn-open-nudge",
+        )
+        for ctrl_id in removed_controls:
+            self.assertNotIn(ctrl_id, html_txt, f"Removed control {ctrl_id!r} must be absent from index.html")
+            self.assertNotIn(ctrl_id, js_txt, f"Removed control {ctrl_id!r} must be absent from app.js")
+        self.assertNotIn("Cursor", html_txt)
+        self.assertNotIn("Cursor", js_txt)
+        self.assertNotIn("cursor", html_txt.lower())
+        self.assertNotIn("cursor", js_txt.lower())
 
         # POST /api/auth/exchange rejects bad nonce, redeems valid single-use bootstrap_token once, rejects replay
         st, _, _ = client.request(
@@ -467,6 +587,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         old_ts = time.time() - 72 * 3600
         os.utime(old_scr, (old_ts, old_ts))
         (self.cfg.paths.daemon_logs_dir / "refresher.log").write_text("line1\nline2\n", encoding="utf-8")
+        (self.cfg.paths.daemon_logs_dir / "hygiene.log").write_text("hygiene-tick-1\n", encoding="utf-8")
 
         fake_snap = HostSnapshot("linux", 16, 64.0, 42.0, 22.0, 34.4, load_1m=1.25)
         with mock.patch("lts_fleet.service.probe_host", return_value=fake_snap), \
@@ -474,7 +595,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             srv, client, tok = self._start_server()
             auth_h = {"X-LTS-Token": tok, "Content-Type": "application/json", "Origin": srv.base_url}
 
-            # Overview
+            # Overview (includes refresher, submitter, and hygiene daemons)
             st, _, raw = client.request("GET", "/api/overview", headers={"X-LTS-Token": tok})
             self.assertEqual(st, 200)
             ov = json.loads(raw)
@@ -483,6 +604,10 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(ov["compile_gate"]["waiting_count"], 1)
             self.assertEqual(ov["compile_gate"]["active_slots"][0]["label"], "compile:a")
             self.assertEqual(len(ov["profiles"]), 3)
+            daemon_names = {d["name"] for d in ov["daemons"]["daemons"]}
+            self.assertEqual(daemon_names, {"refresher", "submitter", "hygiene"})
+            self.assertEqual(len(ov["daemons"]["daemons"]), 3)
+            self.assertIn("hygiene", ov)
 
             # Speed mode switch
             st, _, raw = client.request("POST", "/api/fleet/speed", headers=auth_h, body=json.dumps({"aggressiveness": "quiet"}).encode())
@@ -556,10 +681,13 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(len(pr["solvers"]), 3)
             self.assertNotIn("<WORKER_ID>", pr["solvers"][0]["content"])
 
-            # Daemon log tail & traversal block
+            # Daemon log tail (refresher + hygiene) & traversal block
             st, _, raw = client.request("GET", "/api/daemons/log?name=refresher", headers={"X-LTS-Token": tok})
             self.assertEqual(st, 200)
             self.assertEqual(json.loads(raw)["lines"], ["line1", "line2"])
+            st, _, raw = client.request("GET", "/api/daemons/log?name=hygiene", headers={"X-LTS-Token": tok})
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["lines"], ["hygiene-tick-1"])
             st, _, _ = client.request("GET", "/api/daemons/log?name=../secret", headers={"X-LTS-Token": tok})
             self.assertEqual(st, 400)
 
@@ -588,7 +716,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertIn("prerequisites_ok", rep)
             self.assertFalse(rep["has_config"])
 
-            # Background wizard provision with skip_clone=True
+            # Background wizard provision with skip_clone=True (schema_version: 2)
             st, _, _ = client.request(
                 "POST",
                 "/api/wizard/provision",
@@ -598,8 +726,11 @@ class GuiAndPackagingTests(unittest.TestCase):
                         "workspace_dir": str(fresh_ws),
                         "github_handle": "wizarduser",
                         "aggressiveness": "balanced",
-                        "worker_count": 4,
-                        "submitter_count": 1,
+                        "workers": 4,
+                        "submitters": 1,
+                        "harness": "antigravity",
+                        "model": "default",
+                        "tier": "any",
                         "submission_mode": "site",
                         "skip_clone": True,
                     }
@@ -609,7 +740,12 @@ class GuiAndPackagingTests(unittest.TestCase):
             final_job = self._wait_for_provision(client, tok)
             self.assertEqual(final_job.get("status"), "done", final_job)
             self.assertTrue((fresh_ws / "fleet.config.json").is_file())
+            prov_cfg = json.loads((fresh_ws / "fleet.config.json").read_text(encoding="utf-8"))
+            self.assertEqual(prov_cfg["schema_version"], 2)
+            self.assertEqual(prov_cfg["pools"][0]["workers"], 4)
+            self.assertEqual(prov_cfg["submission"]["submitters"], 1)
             self.assertTrue((fresh_ws / "prompts" / "ready" / "overseer.md").is_file())
+            self.assertTrue((fresh_ws / "prompts" / "ready" / "overseer-antigravity.md").is_file())
             self.assertTrue((fresh_ws / "prompts" / "ready" / "solver-d.md").is_file())
 
         # ensure_ssh_key creates & reloads cleanly using mocked ssh-keygen
@@ -1023,7 +1159,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         default_ws = Path(self._tmp.name) / "default_ws_fallback"
         env_cfg = Path(self._tmp.name) / "env_ws" / "fleet.config.json"
         env_cfg.parent.mkdir()
-        FleetConfig({"github_handle": "envuser"}, env_cfg).save()
+        FleetConfig({"schema_version": 2, "github_handle": "envuser"}, env_cfg).save()
 
         orig_cwd = Path.cwd()
         self.addCleanup(os.chdir, orig_cwd)
@@ -1186,7 +1322,15 @@ class GuiAndPackagingTests(unittest.TestCase):
             auth_h = {"X-LTS-Token": tok, "Origin": srv.base_url, "Content-Type": "application/json"}
 
             # Full cold-start read chain must create ZERO files or directories inside cold_ws
-            for path in ("/api/bootstrap", "/api/overview", "/api/doctor", "/api/overview"):
+            for path in (
+                "/api/bootstrap",
+                "/api/overview",
+                "/api/doctor",
+                "/api/harnesses",
+                "/api/pools/status",
+                "/api/backend/health",
+                "/api/overview",
+            ):
                 st, _, raw = client.request("GET", path, headers={"X-LTS-Token": tok})
                 self.assertEqual(st, 200, f"Cold-start GET {path} failed: {raw!r}")
                 self.assertFalse((cold_ws / "claims").exists(), f"GET {path} created claims/")
@@ -1218,7 +1362,11 @@ class GuiAndPackagingTests(unittest.TestCase):
             corrupt_ws.mkdir()
             corrupt_cfg = corrupt_ws / "fleet.config.json"
             corrupt_bak = corrupt_ws / "fleet.config.json.bak"
-            bak_sentinel = '{"github_handle": "backup_owner", "worker_count": 2}\n'
+            bak_sentinel = (
+                '{"schema_version": 2, "github_handle": "backup_owner", '
+                '"pools": [{"name": "default", "harness": "antigravity", "model": "default", "workers": 2, "tier": "any"}], '
+                '"submission": {"mode": "site", "submitters": 1}}\n'
+            )
             corrupt_bak.write_text(bak_sentinel, encoding="utf-8")
             corrupt_cfg.write_text("{corrupt json!!!", encoding="utf-8")
 
@@ -1234,18 +1382,30 @@ class GuiAndPackagingTests(unittest.TestCase):
                 self.assertEqual(corrupt_bak.read_text(encoding="utf-8"), bak_sentinel)
 
             # 2) Reserved worker IDs rejected in validate_settings_payload, POST /api/settings, and POST /api/wizard/provision
-            for reserved in ("fleet", "overseer", "refresher", "daemon_ctl", "submitter", "submitter-2"):
-                _, errs = validate_settings_payload({"worker_names": ["a", reserved], "worker_count": 2}, self.cfg.data)
-                self.assertIn("worker_names", errs, f"Reserved ID {reserved!r} must be rejected")
+            for reserved in ("fleet", "overseer", "refresher", "daemon_ctl", "hygiene", "submitter", "submitter-2"):
+                bad_pool_payload = {
+                    "pools": [
+                        {
+                            "name": "default",
+                            "harness": "antigravity",
+                            "model": "default",
+                            "workers": 2,
+                            "worker_names": ["a", reserved],
+                            "tier": "any",
+                        }
+                    ]
+                }
+                _, errs = validate_settings_payload(bad_pool_payload, self.cfg.data)
+                self.assertIn("pools", errs, f"Reserved ID {reserved!r} must be rejected")
 
                 st, _, raw = client.request(
                     "POST",
                     "/api/settings",
                     headers=auth_h,
-                    body=json.dumps({"worker_names": ["a", reserved], "worker_count": 2}).encode(),
+                    body=json.dumps(bad_pool_payload).encode(),
                 )
                 self.assertEqual(st, 400, f"POST /api/settings must reject reserved worker ID {reserved!r}")
-                self.assertIn("worker_names", json.loads(raw).get("errors", {}))
+                self.assertIn("pools", json.loads(raw).get("errors", {}))
 
                 st, _, _ = client.request(
                     "POST",
@@ -1254,44 +1414,84 @@ class GuiAndPackagingTests(unittest.TestCase):
                     body=json.dumps(
                         {
                             "github_handle": "testuser",
-                            "worker_count": 2,
-                            "worker_names": ["a", reserved],
+                            "pools": bad_pool_payload["pools"],
                             "skip_clone": True,
                         }
                     ).encode(),
                 )
                 self.assertEqual(st, 400, f"POST /api/wizard/provision must reject reserved worker ID {reserved!r}")
 
-            # 3) Custom worker_names preserved across Settings resize & POST /api/wizard/provision
+            # 3) Custom worker_names preserved across Settings pool resize & POST /api/wizard/provision
             st, _, raw = client.request(
                 "POST",
                 "/api/settings",
                 headers=auth_h,
-                body=json.dumps({"worker_count": 3, "worker_names": ["alpha", "beta", "gamma"]}).encode(),
+                body=json.dumps(
+                    {
+                        "pools": [
+                            {
+                                "name": "default",
+                                "harness": "antigravity",
+                                "model": "default",
+                                "workers": 3,
+                                "worker_names": ["alpha", "beta", "gamma"],
+                                "tier": "any",
+                            }
+                        ]
+                    }
+                ).encode(),
             )
             self.assertEqual(st, 200, raw)
-            self.assertEqual(json.loads(raw)["config"]["worker_names"], ["alpha", "beta", "gamma"])
+            self.assertEqual(json.loads(raw)["config"]["pools"][0]["worker_names"], ["alpha", "beta", "gamma"])
 
-            # Changing worker_count without updating custom worker_names MUST fail (never clobber custom names)
+            # Changing pool workers without matching custom worker_names MUST fail (never clobber custom names)
             st, _, raw = client.request(
                 "POST",
                 "/api/settings",
                 headers=auth_h,
-                body=json.dumps({"worker_count": 4}).encode(),
+                body=json.dumps(
+                    {
+                        "pools": [
+                            {
+                                "name": "default",
+                                "harness": "antigravity",
+                                "model": "default",
+                                "workers": 4,
+                                "worker_names": ["alpha", "beta", "gamma"],
+                                "tier": "any",
+                            }
+                        ]
+                    }
+                ).encode(),
             )
             self.assertEqual(st, 400)
-            self.assertIn("worker_names", json.loads(raw).get("errors", {}))
+            self.assertIn("pools", json.loads(raw).get("errors", {}))
             self.assertEqual(FleetConfig.load(explicit_path=self.cfg_path).worker_names, ["alpha", "beta", "gamma"])
 
-            # Updating both worker_count & custom worker_names succeeds
+            # Updating both workers & custom worker_names succeeds
             st, _, raw = client.request(
                 "POST",
                 "/api/settings",
                 headers=auth_h,
-                body=json.dumps({"worker_count": 4, "worker_names": ["alpha", "beta", "gamma", "delta"]}).encode(),
+                body=json.dumps(
+                    {
+                        "pools": [
+                            {
+                                "name": "default",
+                                "harness": "antigravity",
+                                "model": "default",
+                                "workers": 4,
+                                "worker_names": ["alpha", "beta", "gamma", "delta"],
+                                "tier": "any",
+                            }
+                        ]
+                    }
+                ).encode(),
             )
             self.assertEqual(st, 200)
-            self.assertEqual(json.loads(raw)["config"]["worker_names"], ["alpha", "beta", "gamma", "delta"])
+            self.assertEqual(
+                json.loads(raw)["config"]["pools"][0]["worker_names"], ["alpha", "beta", "gamma", "delta"]
+            )
 
             # POST /api/wizard/provision omitting worker_names preserves matching-length custom worker_names
             st, _, _ = client.request(
@@ -1301,8 +1501,8 @@ class GuiAndPackagingTests(unittest.TestCase):
                 body=json.dumps(
                     {
                         "github_handle": "testuser",
-                        "worker_count": 4,
-                        "submitter_count": 1,
+                        "workers": 4,
+                        "submitters": 1,
                         "submission_mode": "site",
                         "skip_clone": True,
                     }
@@ -1587,8 +1787,11 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(st, 200)
             boot = json.loads(raw)
             self.assertEqual(boot["version"], __version__)
+            self.assertEqual(boot["schema_version"], 2)
             self.assertTrue(boot["has_config"])
             self.assertEqual(boot["github_handle"], "testuser")
+            self.assertIn("pools", boot)
+            self.assertIn("blocked_external", boot)
 
             # GET /api/doctor
             st, _, raw = client.request("GET", "/api/doctor", headers={"X-LTS-Token": tok})
@@ -1630,7 +1833,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             st, _, _ = client.request("GET", "/api/overseer/inbox?worker=../bad", headers={"X-LTS-Token": tok})
             self.assertEqual(st, 400)
 
-            # POST /api/daemons/{up,down,restart} (mocked cleanly; success 200 and failure 500)
+            # POST /api/daemons/{up,down,restart} (including hygiene target; mocked cleanly; success 200 and failure 500)
             ok_daemon = {"ok": True, "daemons": [{"name": "refresher", "ok": True, "status": "started", "pid": 1234}]}
             fail_daemon = {"ok": False, "error": "refresher crashed", "daemons": []}
             with mock.patch("lts_fleet.service.up_fleet", return_value=ok_daemon) as m_up, \
@@ -1641,7 +1844,14 @@ class GuiAndPackagingTests(unittest.TestCase):
                 )
                 self.assertEqual(st, 200)
                 self.assertTrue(json.loads(raw)["ok"])
-                m_up.assert_called_once()
+
+                st, _, raw = client.request(
+                    "POST", "/api/daemons/up", headers=auth_h, body=json.dumps({"only": "hygiene"}).encode()
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(raw)["ok"])
+                self.assertEqual(m_up.call_count, 2)
+                self.assertEqual(m_up.call_args.kwargs["only"], "hygiene")
 
                 st, _, raw = client.request(
                     "POST",
@@ -1781,7 +1991,7 @@ class GuiAndPackagingTests(unittest.TestCase):
                 brb.install_pure_wheel_into_runtime(bad_whl, rt_dir, "linux-x64")
 
         # _archive_bundle() rejects escaping symlinks (real symlink if OS permits, else mocked lstat/readlink)
-        bundle_dir = Path(self._tmp.name) / "lefttosolve-fleet-v0.3.0-linux-x64"
+        bundle_dir = Path(self._tmp.name) / f"lefttosolve-fleet-v{__version__}-linux-x64"
         (bundle_dir / "bin").mkdir(parents=True)
         (bundle_dir / "bin" / "ok").write_text("ok\n", encoding="utf-8")
         out_dir = Path(self._tmp.name) / "escape_out"
@@ -1843,6 +2053,843 @@ class GuiAndPackagingTests(unittest.TestCase):
         (sp_rt / "lib" / "python3.0-marker").write_text("marker\n", encoding="utf-8")
         detected_sp = brb._detect_site_packages(sp_rt, "linux-x64")
         self.assertEqual(detected_sp.resolve(), (sp_rt / "lib" / "python3.12" / "site-packages").resolve())
+
+    # ---------- 16. v0.4.0 GUI routes: harnesses, pools, backend health & external blocker ----------
+
+    def test_v040_gui_routes_harnesses_pools_backend_health_and_external_blocker(self) -> None:
+        # Configure a multi-pool schema_version 2 workspace with IDE + CLI harnesses
+        self.cfg = FleetConfig(
+            {
+                "schema_version": 2,
+                "github_handle": "testuser",
+                "workspace_dir": str(self.ws),
+                "pools": [
+                    {
+                        "name": "ag-main",
+                        "harness": "antigravity",
+                        "model": "default",
+                        "workers": 2,
+                        "worker_names": ["a", "b"],
+                        "tier": "roots_and_leaves",
+                    },
+                    {
+                        "name": "cli-rescue",
+                        "harness": "claude-code",
+                        "model": "sonnet",
+                        "workers": 1,
+                        "worker_names": ["c"],
+                        "tier": "rescue_only",
+                    },
+                ],
+                "submission": {"mode": "site", "submitters": 1},
+                "aggressiveness": "balanced",
+            },
+            self.cfg_path,
+        )
+        self.cfg.save()
+        self.cfg.paths.ensure_runtime_dirs()
+
+        # Populate a verified rescue bundle + systematization nudge + solve event so Overview exposes rich v0.4.0 telemetry
+        partial_lean = self.cfg.paths.worker_scratch("a") / "demo-rescue.lean"
+        partial_lean.parent.mkdir(parents=True, exist_ok=True)
+        partial_lean.write_text(
+            "lemma helper_ok : 1 + 1 = 2 := rfl\ntheorem OMA.solution : True := by sorry\n",
+            encoding="utf-8",
+        )
+        r_res = create_rescue_bundle(self.cfg, "a", "demo-rescue", partial_lean, ["goal failed"])
+        self.assertTrue(r_res["ok"], r_res)
+        log_sys_nudge(self.cfg, "stale_claim", "a", "First nudge")
+        log_sys_nudge(self.cfg, "stale_claim", "b", "Second nudge triggering Rule-of-Two")
+        log_event(self.cfg, "a", "submit_ok", problem="demo-solved-1")
+
+        fake_home = Path(self._tmp.name) / "fake_home"
+        fake_home.mkdir()
+        other_ws = Path(self._tmp.name) / "other_ws_mismatch"
+        other_ws.mkdir()
+        fake_snap = HostSnapshot("linux", 16, 64.0, 48.0, 16.0, 25.0)
+
+        with mock.patch("lts_fleet.service.probe_host", return_value=fake_snap), \
+             mock.patch("lts_fleet.overseer.probe_host", return_value=fake_snap), \
+             mock.patch("lts_fleet.harnesses.registry.Path.home", return_value=fake_home), \
+             mock.patch("lts_fleet.harnesses.registry.shutil.which", return_value=None), \
+             mock.patch("lts_fleet.harnesses.dispatch.shutil.which", return_value=None):
+            srv, client, tok = self._start_server()
+            auth_h = {"X-LTS-Token": tok, "Origin": srv.base_url, "Content-Type": "application/json"}
+
+            new_get_routes = ("/api/harnesses", "/api/backend/health", "/api/pools/status")
+            new_post_routes = (
+                "/api/harnesses/register",
+                "/api/pools/start",
+                "/api/pools/stop",
+                "/api/fleet/block",
+                "/api/fleet/unblock",
+            )
+
+            # Security matrix across all 8 new routes: 401 unauth, 403 bad origin, 405 Allow, 409 workspace_mismatch
+            for route in new_get_routes:
+                st, _, _ = client.request("GET", route)
+                self.assertEqual(st, 401, f"Expected 401 without token on GET {route}")
+                st, hdrs, _ = client.request("POST", route, headers=auth_h, body=b"{}")
+                self.assertEqual(st, 405, f"Expected 405 on POST {route}")
+                self.assertEqual(hdrs.get("allow"), "GET")
+                st, hdrs, _ = client.request("HEAD", route, headers={"X-LTS-Token": tok})
+                self.assertEqual(st, 405, f"Expected 405 on HEAD {route}")
+                self.assertEqual(hdrs.get("allow"), "GET")
+
+            for route in new_post_routes:
+                st, _, _ = client.request("POST", route, headers={"Content-Type": "application/json"}, body=b"{}")
+                self.assertEqual(st, 401, f"Expected 401 without token on POST {route}")
+                st, _, _ = client.request(
+                    "POST",
+                    route,
+                    headers={"X-LTS-Token": tok, "Origin": "http://evil.example", "Content-Type": "application/json"},
+                    body=b"{}",
+                )
+                self.assertEqual(st, 403, f"Expected 403 bad Origin on POST {route}")
+                st, hdrs, _ = client.request("GET", route, headers={"X-LTS-Token": tok})
+                self.assertEqual(st, 405, f"Expected 405 on GET {route}")
+                self.assertEqual(hdrs.get("allow"), "POST")
+                st, _, raw = client.request(
+                    "POST",
+                    route,
+                    headers={**auth_h, "X-LTS-Workspace": str(other_ws)},
+                    body=b"{}",
+                )
+                self.assertEqual(st, 409, f"Expected 409 workspace_mismatch on POST {route}")
+                self.assertEqual(json.loads(raw)["code"], "workspace_mismatch")
+
+            # 1) GET /api/harnesses
+            st, _, raw = client.request("GET", "/api/harnesses", headers={"X-LTS-Token": tok})
+            self.assertEqual(st, 200, raw)
+            h_res = json.loads(raw)
+            self.assertEqual(h_res["active_harnesses"], ["antigravity", "claude-code"])
+            h_ids = {h["id"] for h in h_res["harnesses"]}
+            self.assertEqual(h_ids, {"antigravity", "claude-code", "codex", "gemini-cli", "grok-build"})
+
+            # 2) POST /api/harnesses/register (dry-run vs workspace write)
+            st, _, _ = client.request(
+                "POST", "/api/harnesses/register", headers=auth_h, body=json.dumps({"harness": "not-real"}).encode()
+            )
+            self.assertEqual(st, 400)
+
+            st, _, raw = client.request(
+                "POST",
+                "/api/harnesses/register",
+                headers=auth_h,
+                body=json.dumps({"harness": "claude-code", "scope": "workspace", "dry_run": True}).encode(),
+            )
+            self.assertEqual(st, 200, raw)
+            reg_dry = json.loads(raw)
+            self.assertTrue(reg_dry["ok"])
+            self.assertTrue(reg_dry["dry_run"])
+            self.assertFalse(reg_dry["written"])
+            self.assertIn("lefttosolve-fleet", reg_dry["preview"])
+            self.assertFalse((self.ws / ".mcp.json").exists())
+
+            st, _, raw = client.request(
+                "POST",
+                "/api/harnesses/register",
+                headers=auth_h,
+                body=json.dumps({"harness": "claude-code", "scope": "workspace", "dry_run": False}).encode(),
+            )
+            self.assertEqual(st, 200, raw)
+            reg_wr = json.loads(raw)
+            self.assertTrue(reg_wr["ok"])
+            self.assertTrue(reg_wr["written"])
+            self.assertTrue((self.ws / ".mcp.json").is_file())
+            mcp_doc = json.loads((self.ws / ".mcp.json").read_text(encoding="utf-8"))
+            self.assertIn("lefttosolve-fleet", mcp_doc["mcpServers"])
+
+            st, _, raw = client.request("GET", "/api/harnesses", headers={"X-LTS-Token": tok})
+            self.assertEqual(st, 200)
+            claude_entry = next(h for h in json.loads(raw)["harnesses"] if h["id"] == "claude-code")
+            self.assertTrue(claude_entry["mcp_registered"])
+            self.assertEqual(claude_entry["registered_scope"], "workspace")
+
+            # 3) GET /api/backend/health
+            st, _, raw = client.request("GET", "/api/backend/health?force=1", headers={"X-LTS-Token": tok})
+            self.assertEqual(st, 200, raw)
+            bh = json.loads(raw)
+            self.assertEqual(bh["backend_name"], "local")
+            self.assertIn("ok", bh)
+            self.assertIn("total_slots", bh)
+            self.assertIn("free_slots", bh)
+            self.assertTrue(isinstance(bh["nodes"], list) and len(bh["nodes"]) >= 1)
+
+            # 4) GET /api/pools/status
+            st, _, raw = client.request("GET", "/api/pools/status", headers={"X-LTS-Token": tok})
+            self.assertEqual(st, 200, raw)
+            ps = json.loads(raw)
+            self.assertEqual(ps["total_pools"], 2)
+            self.assertEqual(ps["total_workers"], 3)
+            by_name = {p["name"]: p for p in ps["pools"]}
+            self.assertEqual(by_name["ag-main"]["mode"], "mcp_attached")
+            self.assertEqual(by_name["cli-rescue"]["mode"], "cli_dispatch")
+
+            st, _, raw = client.request("GET", "/api/pools/status?pool=ag-main", headers={"X-LTS-Token": tok})
+            self.assertEqual(st, 200, raw)
+            self.assertEqual(json.loads(raw)["total_pools"], 1)
+            st, _, _ = client.request("GET", "/api/pools/status?pool=missing", headers={"X-LTS-Token": tok})
+            self.assertEqual(st, 400)
+
+            # 5) POST /api/pools/start & POST /api/pools/stop
+            st, _, raw = client.request(
+                "POST", "/api/pools/start", headers=auth_h, body=json.dumps({"pool": "ag-main"}).encode()
+            )
+            self.assertEqual(st, 200, raw)
+            sp_ide = json.loads(raw)
+            self.assertTrue(sp_ide["ok"])
+            self.assertEqual(sp_ide["mode"], "mcp_attached")
+            self.assertEqual([b["mcp_prompt_name"] for b in sp_ide["bundles"]], ["solver-a", "solver-b"])
+
+            st, _, raw = client.request(
+                "POST",
+                "/api/pools/start",
+                headers=auth_h,
+                body=json.dumps({"pool": "cli-rescue", "dry_run": True}).encode(),
+            )
+            self.assertEqual(st, 200, raw)
+            sp_cli = json.loads(raw)
+            self.assertTrue(sp_cli["ok"])
+            self.assertEqual(sp_cli["mode"], "cli_dispatch")
+            self.assertTrue(sp_cli["dry_run"])
+            self.assertEqual(sp_cli["workers"][0]["status"], "planned")
+
+            st, _, _ = client.request(
+                "POST", "/api/pools/start", headers=auth_h, body=json.dumps({"pool": "unknown"}).encode()
+            )
+            self.assertEqual(st, 400)
+
+            # Write a stale PID record and confirm POST /api/pools/stop reaps it safely
+            stale_rec = self.cfg.paths.daemons_dir / "pool_cli-rescue_c.json"
+            stale_rec.write_text(
+                json.dumps({"pool": "cli-rescue", "worker": "c", "pid": 999999999, "boot_id": "stale-boot"}),
+                encoding="utf-8",
+            )
+            st, _, raw = client.request(
+                "POST",
+                "/api/pools/stop",
+                headers=auth_h,
+                body=json.dumps({"pool": "cli-rescue", "timeout_sec": 2.0}).encode(),
+            )
+            self.assertEqual(st, 200, raw)
+            stop_res = json.loads(raw)
+            self.assertTrue(stop_res["ok"])
+            self.assertEqual(stop_res["already_stopped_count"], 1)
+            self.assertFalse(stale_rec.exists())
+
+            # 6) POST /api/fleet/block & POST /api/fleet/unblock + GET /api/overview v0.4.0 fields
+            st, _, _ = client.request(
+                "POST", "/api/fleet/block", headers=auth_h, body=json.dumps({"reason": "   "}).encode()
+            )
+            self.assertEqual(st, 400)
+
+            st, _, raw = client.request(
+                "POST",
+                "/api/fleet/block",
+                headers=auth_h,
+                body=json.dumps({"reason": "upstream_api_503_outage"}).encode(),
+            )
+            self.assertEqual(st, 200, raw)
+            blk = json.loads(raw)
+            self.assertTrue(blk["ok"])
+            self.assertEqual(blk["flag"], "BLOCKED_EXTERNAL.flag")
+            self.assertIn("upstream_api_503_outage", blk["blocked_external"])
+            self.assertTrue(self.cfg.paths.blocked_external_flag.is_file())
+
+            st, _, raw = client.request("GET", "/api/overview", headers={"X-LTS-Token": tok})
+            self.assertEqual(st, 200, raw)
+            ov = json.loads(raw)
+            for field in (
+                "verified_solves_per_hour",
+                "pools",
+                "backend_health",
+                "hygiene",
+                "rescue_count",
+                "systematization",
+                "blocked_external",
+            ):
+                self.assertIn(field, ov, f"GET /api/overview missing v0.4.0 field {field!r}")
+            self.assertIsInstance(ov["verified_solves_per_hour"], dict)
+            self.assertEqual(ov["verified_solves_per_hour"].get("metric"), "verified_solves_per_hour")
+            self.assertGreaterEqual(ov["verified_solves_per_hour"]["fleet"]["total_verified"], 1)
+            self.assertEqual(len(ov["pools"]), 2)
+            self.assertEqual(ov["backend_health"]["backend_name"], "local")
+            self.assertIn("status", ov["hygiene"])
+            self.assertGreaterEqual(ov["rescue_count"], 1)
+            self.assertGreaterEqual(ov["systematization"].get("total_nudges", 0), 2)
+            self.assertIn("upstream_api_503_outage", ov["blocked_external"])
+
+            st, _, raw = client.request("POST", "/api/fleet/unblock", headers=auth_h, body=b"{}")
+            self.assertEqual(st, 200, raw)
+            unblk = json.loads(raw)
+            self.assertTrue(unblk["ok"])
+            self.assertTrue(unblk["removed"])
+            self.assertIsNone(unblk["blocked_external"])
+            self.assertFalse(self.cfg.paths.blocked_external_flag.exists())
+
+            st, _, raw = client.request("GET", "/api/overview", headers={"X-LTS-Token": tok})
+            self.assertEqual(st, 200)
+            self.assertIsNone(json.loads(raw)["blocked_external"])
+
+    # ---------- 17. Remote compile backends: HTTP worker, SSH, Hybrid routing & shared utilities ----------
+
+    def test_remote_compile_backends_http_worker_ssh_and_hybrid_routing(self) -> None:
+        # 1) Shared backend utility helpers
+        self.assertEqual(
+            strip_lean_guillemets("FormalConjectures.ErdosProblems.«123».Solution"),
+            "FormalConjectures.ErdosProblems.123.Solution",
+        )
+        self.assertEqual(strip_lean_guillemets("Plain.Module"), "Plain.Module")
+
+        self.assertEqual(compute_remote_slots(6.0), 1)
+        self.assertEqual(compute_remote_slots(14.5), 1)
+        self.assertEqual(compute_remote_slots(23.0), 2)
+        self.assertEqual(compute_remote_slots(64.0), 6)
+        self.assertEqual(compute_remote_slots(float("nan")), 1)
+        self.assertEqual(compute_remote_slots(16.0, max_slots_override=5), 5)
+        self.assertEqual(compute_remote_slots(23.0, max_slots_override=True), 2)  # type: ignore[arg-type]
+
+        # write_if_changed preserves mtime on unchanged bytes and updates on content change
+        wic_file = Path(self._tmp.name) / "wic_test.lean"
+        self.assertTrue(write_if_changed(wic_file, b"theorem t : True := trivial\n"))
+        old_ts = time.time() - 120.0
+        os.utime(wic_file, (old_ts, old_ts))
+        saved_mtime_ns = wic_file.stat().st_mtime_ns
+        self.assertFalse(write_if_changed(wic_file, b"theorem t : True := trivial\n"))
+        self.assertEqual(wic_file.stat().st_mtime_ns, saved_mtime_ns)
+        self.assertTrue(write_if_changed(wic_file, b"theorem t : 1 = 1 := rfl\n"))
+        self.assertEqual(wic_file.read_bytes(), b"theorem t : 1 = 1 := rfl\n")
+
+        # is_oma_tree_fresh checks non-empty .olean + .trace mtime >= .lean source (with guillemets)
+        fresh_fc = Path(self._tmp.name) / "fresh_fc"
+        src_rel = Path("OMAStatements/S_42.lean")
+        src_abs = fresh_fc / src_rel
+        src_abs.parent.mkdir(parents=True, exist_ok=True)
+        src_abs.write_text("-- statement\n", encoding="utf-8")
+        src_old = time.time() - 60.0
+        os.utime(src_abs, (src_old, src_old))
+        self.assertFalse(is_oma_tree_fresh(fresh_fc, src_rel))
+
+        build_lib = fresh_fc / ".lake" / "build" / "lib" / "lean" / "OMAStatements"
+        build_lib.mkdir(parents=True, exist_ok=True)
+        ol_p = build_lib / "S_42.olean"
+        tr_p = build_lib / "S_42.trace"
+        ol_p.write_bytes(b"")  # empty -> stale
+        tr_p.write_bytes(b'{"src_sha256":"abc"}\n')
+        self.assertFalse(is_oma_tree_fresh(fresh_fc, src_rel))
+        ol_p.write_bytes(b"OLEAN_BYTES")
+        self.assertTrue(is_oma_tree_fresh(fresh_fc, src_rel))
+        self.assertTrue(is_oma_tree_fresh(fresh_fc, Path("OMAStatements/«S_42».lean")))
+        # Newer source invalidates cache
+        future_ts = time.time() + 60.0
+        os.utime(src_abs, (future_ts, future_ts))
+        self.assertFalse(is_oma_tree_fresh(fresh_fc, src_rel))
+        self.assertFalse(is_oma_tree_fresh(fresh_fc, Path("../escape.lean")))
+
+        # has_functional_local_lake
+        empty_fc = Path(self._tmp.name) / "empty_fc"
+        empty_fc.mkdir()
+        self.assertFalse(has_functional_local_lake(empty_fc))
+        (empty_fc / "lakefile.toml").write_text('name = "fc"\n', encoding="utf-8")
+        self.assertTrue(has_functional_local_lake(empty_fc))
+
+        # inject_transfer_batch_blobs writes git object, mirrors .oma/batch/files/<sha>, merges queue.tsv & validates SHA
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin, "git binary required for inject_transfer_batch_blobs test")
+        assert git_bin is not None
+        oma_git = Path(self._tmp.name) / "oma_git_repo"
+        oma_git.mkdir()
+        subprocess.run([git_bin, "init", "-q"], cwd=str(oma_git), check=True)
+        blob_bytes = b"theorem OMA.solution : True := trivial\n"
+        expected_sha = hashlib.sha1(f"blob {len(blob_bytes)}\x00".encode("ascii") + blob_bytes).hexdigest()
+        q_row = f"1700000000\tproofs/demo-42.lean\t{expected_sha}\tdemo-42\tnone"
+        batch_payload = {
+            "problem_id": "demo-42",
+            "blobs": {expected_sha: base64.b64encode(blob_bytes).decode("ascii")},
+            "queue_rows": [q_row],
+        }
+        injected = inject_transfer_batch_blobs(oma_git, batch_payload, git_bin=git_bin)
+        self.assertEqual(injected, 1)
+        cat_proc = subprocess.run(
+            [git_bin, "-C", str(oma_git), "cat-file", "blob", expected_sha],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        self.assertEqual(cat_proc.stdout, blob_bytes)
+        self.assertTrue((oma_git / ".oma" / "batch" / "files" / expected_sha).is_file())
+        q_lines = (oma_git / ".oma" / "batch" / "queue.tsv").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(q_lines, [q_row])
+        # Re-injecting identical row deduplicates cleanly
+        inject_transfer_batch_blobs(oma_git, batch_payload, git_bin=git_bin)
+        self.assertEqual(len((oma_git / ".oma" / "batch" / "queue.tsv").read_text(encoding="utf-8").splitlines()), 1)
+        # Mismatched SHA raises ValueError
+        with self.assertRaises(ValueError):
+            inject_transfer_batch_blobs(
+                oma_git,
+                {"blobs": {"0" * 40: base64.b64encode(blob_bytes).decode("ascii")}},
+                git_bin=git_bin,
+            )
+
+        # 2) Live loopback CompileWorkerServer (`127.0.0.1:0`) & HTTPCompileBackend.health_check()
+        worker_fc = Path(self._tmp.name) / "worker_fc"
+        worker_oma = Path(self._tmp.name) / "worker_oma"
+        worker_fc.mkdir()
+        worker_oma.mkdir()
+        (worker_fc / "lakefile.toml").write_text('name = "fc"\n', encoding="utf-8")
+        (worker_fc / "lean-toolchain").write_text("leanprover/lean4:v4.16.0\n", encoding="utf-8")
+        self.cfg.paths.fc_root.mkdir(parents=True, exist_ok=True)
+        (self.cfg.paths.fc_root / "lean-toolchain").write_text("leanprover/lean4:v4.16.0\n", encoding="utf-8")
+
+        worker_tok = "worker-secret-token-xyz"
+        w_srv = CompileWorkerServer(
+            ("127.0.0.1", 0),
+            self.cfg,
+            token=worker_tok,
+            node_id="http-worker-1",
+            fc_dir=worker_fc,
+            oma_dir=worker_oma,
+            max_slots=4,
+        )
+        w_thread = threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        w_thread.start()
+
+        def _stop_worker() -> None:
+            w_srv.shutdown()
+            w_srv.server_close()
+            w_thread.join(timeout=3)
+
+        self.addCleanup(_stop_worker)
+        w_client = _NoRedirectClient(w_srv.bound_host, w_srv.bound_port)
+        w_auth = {"X-LTS-Worker-Token": worker_tok, "Content-Type": "application/json"}
+
+        # Bearer/token auth 401
+        st, _, _ = w_client.request("GET", "/v1/health")
+        self.assertEqual(st, 401)
+        st, _, _ = w_client.request("GET", "/v1/health", headers={"X-LTS-Worker-Token": "wrong-token"})
+        self.assertEqual(st, 401)
+        st, _, _ = w_client.request("POST", "/v1/stage", headers={"Content-Type": "application/json"}, body=b"{}")
+        self.assertEqual(st, 401)
+
+        # GET /v1/health -> 200
+        st, _, raw = w_client.request("GET", "/v1/health", headers={"X-LTS-Worker-Token": worker_tok})
+        self.assertEqual(st, 200, raw)
+        h_json = json.loads(raw)
+        self.assertTrue(h_json["ok"])
+        self.assertEqual(h_json["node_id"], "http-worker-1")
+        self.assertEqual(h_json["max_slots"], 4)
+        self.assertEqual(h_json["free_slots"], 4)
+        self.assertFalse(h_json["maintenance"])
+
+        # POST /v1/stage writes file first time and reports unchanged second time
+        stage_body = json.dumps(
+            {
+                "prereqs": [
+                    {
+                        "rel": "OMAStatements/S_stage.lean",
+                        "b64": base64.b64encode(b"-- staged prereq\n").decode("ascii"),
+                    }
+                ],
+                "build_missing": False,
+            }
+        ).encode("utf-8")
+        st, _, raw = w_client.request("POST", "/v1/stage", headers=w_auth, body=stage_body)
+        self.assertEqual(st, 200, raw)
+        st1 = json.loads(raw)
+        self.assertTrue(st1["ok"])
+        self.assertIn("OMAStatements/S_stage.lean", st1["written"])
+        self.assertTrue((worker_fc / "OMAStatements" / "S_stage.lean").is_file())
+
+        st, _, raw = w_client.request("POST", "/v1/stage", headers=w_auth, body=stage_body)
+        self.assertEqual(st, 200, raw)
+        self.assertIn("OMAStatements/S_stage.lean", json.loads(raw)["unchanged"])
+
+        # NaN / Infinity rejected with 400
+        for bad_json in (b'{"prereqs": [], "timeout_sec": NaN}', b'{"prereqs": [], "timeout_sec": Infinity}'):
+            st, _, _ = w_client.request("POST", "/v1/stage", headers=w_auth, body=bad_json)
+            self.assertEqual(st, 400, f"Expected 400 for {bad_json!r}")
+
+        # > 16 MiB body rejected immediately with 413
+        oversized_worker_req = (
+            f"POST /v1/stage HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{w_srv.bound_port}\r\n"
+            f"X-LTS-Worker-Token: {worker_tok}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {16 * 1024 * 1024 + 1}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        st, _, _ = w_client.raw_request(oversized_worker_req)
+        self.assertEqual(st, 413)
+
+        # HTTPCompileBackend.health_check() against live worker (healthy + toolchain mismatch + maintenance 503)
+        http_be = HTTPCompileBackend(
+            self.cfg,
+            node_cfg={
+                "id": "http-worker-1",
+                "transport": "http",
+                "url": w_srv.base_url,
+                "token": worker_tok,
+                "tags": ["fast"],
+            },
+        )
+        hc = http_be.health_check()
+        self.assertTrue(hc.ok, hc.message)
+        self.assertEqual(hc.backend_name, "http")
+        self.assertEqual(hc.total_slots, 4)
+        self.assertEqual(hc.free_slots, 4)
+        self.assertTrue(hc.nodes[0]["toolchain_match"])
+
+        # Toolchain mismatch causes HTTPCompileBackend.health_check() to report ok=False
+        (worker_fc / "lean-toolchain").write_text("leanprover/lean4:v4.99.0\n", encoding="utf-8")
+        hc_mismatch = http_be.health_check()
+        self.assertFalse(hc_mismatch.ok)
+        self.assertIn("mismatch", hc_mismatch.message.lower())
+        (worker_fc / "lean-toolchain").write_text("leanprover/lean4:v4.16.0\n", encoding="utf-8")
+
+        # Maintenance mode -> 503 on health and stage, and HTTPCompileBackend.health_check() reports ok=False
+        w_srv.set_maintenance(True)
+        st, _, raw = w_client.request("GET", "/v1/health", headers={"X-LTS-Worker-Token": worker_tok})
+        self.assertEqual(st, 503)
+        self.assertTrue(json.loads(raw)["maintenance"])
+        st, _, _ = w_client.request("POST", "/v1/stage", headers=w_auth, body=stage_body)
+        self.assertEqual(st, 503)
+        hc_maint = http_be.health_check()
+        self.assertFalse(hc_maint.ok)
+        self.assertIn("maintenance", hc_maint.message.lower())
+        w_srv.set_maintenance(False)
+        self.assertTrue(http_be.health_check().ok)
+
+        # 3) SSHCompileBackend REMOTE_UNAVAILABLE (75) & local fallback gating (has_functional_local_lake)
+        ssh_fc = Path(self._tmp.name) / "ssh_fc"
+        ssh_oma = Path(self._tmp.name) / "ssh_oma"
+        ssh_fc.mkdir()
+        ssh_oma.mkdir()
+        target_lean = ssh_fc / "Demo.lean"
+        target_lean.write_text("theorem demo : True := trivial\n", encoding="utf-8")
+        creq = CompileRequest(worker="a", file_path=target_lean, fc_dir=ssh_fc, oma_dir=ssh_oma, timeout_sec=30)
+
+        ssh_fail = subprocess.CompletedProcess(args=["ssh"], returncode=255, stdout=b"", stderr=b"Connection refused")
+
+        # 3a) fallback_local=True but NO lakefile -> gated by has_functional_local_lake, returns 75 REMOTE_UNAVAILABLE
+        ssh_be = SSHCompileBackend(
+            self.cfg,
+            node_cfg={
+                "id": "ssh-node-1",
+                "transport": "ssh",
+                "host": "127.0.0.1",
+                "remote_fc_dir": "/remote/fc",
+                "retries": 0,
+                "fallback_local": True,
+            },
+        )
+        with mock.patch("lts_fleet.backends.ssh_offload.subprocess.run", return_value=ssh_fail), \
+             mock.patch("lts_fleet.backends.ssh_offload.LocalBackend.compile") as m_local_compile:
+            res_no_lake = ssh_be.compile(creq)
+        self.assertEqual(res_no_lake.exit_code, 75)
+        self.assertIn("REMOTE_UNAVAILABLE", res_no_lake.output)
+        self.assertEqual(res_no_lake.node_id, "ssh-node-1")
+        m_local_compile.assert_not_called()
+
+        # 3b) Functional lakefile present, but fallback_local=False -> still returns 75 REMOTE_UNAVAILABLE
+        (ssh_fc / "lakefile.toml").write_text('name = "fc"\n', encoding="utf-8")
+        self.assertTrue(has_functional_local_lake(ssh_fc))
+        ssh_no_fb = SSHCompileBackend(
+            self.cfg,
+            node_cfg={
+                "id": "ssh-node-1",
+                "transport": "ssh",
+                "host": "127.0.0.1",
+                "remote_fc_dir": "/remote/fc",
+                "retries": 0,
+                "fallback_local": False,
+            },
+        )
+        with mock.patch("lts_fleet.backends.ssh_offload.subprocess.run", return_value=ssh_fail), \
+             mock.patch("lts_fleet.backends.ssh_offload.LocalBackend.compile") as m_local_compile:
+            res_no_fb = ssh_no_fb.compile(creq)
+        self.assertEqual(res_no_fb.exit_code, 75)
+        self.assertIn("REMOTE_UNAVAILABLE", res_no_fb.output)
+        m_local_compile.assert_not_called()
+
+        # 3c) Functional lakefile present AND fallback_local=True -> falls back to LocalBackend.compile
+        local_ok = CompileResult(0, 0.05, 0.0, "local fallback ok", [], backend_name="local", node_id="local")
+        with mock.patch("lts_fleet.backends.ssh_offload.subprocess.run", return_value=ssh_fail), \
+             mock.patch("lts_fleet.backends.ssh_offload.LocalBackend.compile", return_value=local_ok) as m_local_compile:
+            res_fb = ssh_be.compile(creq)
+        self.assertEqual(res_fb.exit_code, 0)
+        self.assertEqual(res_fb.backend_name, "local")
+        m_local_compile.assert_called_once()
+
+        # 4) HybridBackend affinity, warm-root, lowest-latency & cooldown failover routing
+        hyb_cfg = FleetConfig(
+            {
+                "schema_version": 2,
+                "github_handle": "testuser",
+                "workspace_dir": str(self.ws),
+                "pools": [
+                    {
+                        "name": "gpu-pool",
+                        "harness": "antigravity",
+                        "model": "default",
+                        "workers": 1,
+                        "worker_names": ["a"],
+                        "tier": "any",
+                        "node_affinity": "gpu",
+                    },
+                    {
+                        "name": "any-pool",
+                        "harness": "antigravity",
+                        "model": "default",
+                        "workers": 1,
+                        "worker_names": ["b"],
+                        "tier": "any",
+                        "node_affinity": "any",
+                    },
+                ],
+                "submission": {"mode": "site", "submitters": 1},
+                "backend": {
+                    "provider": "hybrid",
+                    "fallback_local": False,
+                    "nodes": [
+                        {"id": "node-gpu", "transport": "http", "url": "http://127.0.0.1:19991", "tags": ["gpu"], "max_slots": 4},
+                        {"id": "node-cpu", "transport": "ssh", "host": "127.0.0.1", "tags": ["cpu"], "max_slots": 4},
+                        {"id": "local", "transport": "local", "tags": ["default"], "max_slots": 2},
+                    ],
+                },
+            },
+            self.cfg_path,
+        )
+        hyb = HybridBackend(hyb_cfg, options={"dead_node_cooldown_sec": 60.0})
+
+        class _NodeStub:
+            def __init__(self, nid: str, *, fail_unavail: bool = False):
+                self.nid = nid
+                self.fail_unavail = fail_unavail
+                self.calls: list[str] = []
+
+            def compile(self, req: CompileRequest) -> CompileResult:
+                self.calls.append(req.file_path.name)
+                if self.fail_unavail:
+                    return CompileResult(75, 0.01, 0.0, f"REMOTE_UNAVAILABLE ({self.nid}): down", [], "stub", self.nid)
+                return CompileResult(0, 0.01, 0.0, "ok", [], "stub", self.nid)
+
+            def health_check(self) -> BackendHealth:
+                ok = not self.fail_unavail
+                return BackendHealth(
+                    ok=ok,
+                    backend_name="stub",
+                    message="ok" if ok else "down",
+                    latency_ms=10.0,
+                    total_slots=4 if ok else 0,
+                    free_slots=4 if ok else 0,
+                    nodes=[{"id": self.nid, "ok": ok, "max_slots": 4, "free_slots": 4 if ok else 0}],
+                )
+
+        stubs: dict[str, _NodeStub] = {}
+        for entry in hyb._nodes:
+            st_obj = _NodeStub(entry.node_id)
+            stubs[entry.node_id] = st_obj
+            entry.backend = st_obj
+            entry.latency_ms = {"node-gpu": 25.0, "node-cpu": 10.0, "local": 50.0}[entry.node_id]
+
+        hyb_fc = ssh_fc  # already has lakefile.toml
+        f_p100_h1 = hyb_fc / "P100.R1.H1.lean"
+        f_p100_h2 = hyb_fc / "P100.R1.H2.lean"
+        f_p200 = hyb_fc / "P200.lean"
+        for fp in (f_p100_h1, f_p100_h2, f_p200):
+            fp.write_text("theorem t : True := trivial\n", encoding="utf-8")
+
+        # 4a) Worker 'a' has node_affinity="gpu" -> routes to node-gpu despite node-cpu having lower latency
+        r1 = hyb.compile(CompileRequest(worker="a", file_path=f_p100_h1, fc_dir=hyb_fc, oma_dir=ssh_oma))
+        self.assertEqual(r1.exit_code, 0)
+        self.assertEqual(r1.node_id, "node-gpu")
+
+        # 4b) Worker 'b' (affinity="any") compiles sibling P100.R1.H2 -> warm-root affinity routes to node-gpu
+        r2 = hyb.compile(CompileRequest(worker="b", file_path=f_p100_h2, fc_dir=hyb_fc, oma_dir=ssh_oma))
+        self.assertEqual(r2.exit_code, 0)
+        self.assertEqual(r2.node_id, "node-gpu")
+
+        # 4c) Cold root P200 for worker 'b' -> lowest-latency healthy node (node-cpu)
+        r3 = hyb.compile(CompileRequest(worker="b", file_path=f_p200, fc_dir=hyb_fc, oma_dir=ssh_oma))
+        self.assertEqual(r3.exit_code, 0)
+        self.assertEqual(r3.node_id, "node-cpu")
+
+        # 4d) Cooldown failover: node-gpu fails with 75 REMOTE_UNAVAILABLE -> fails over to node-cpu and skips node-gpu during cooldown
+        stubs["node-gpu"].fail_unavail = True
+        gpu_calls_before = len(stubs["node-gpu"].calls)
+        r4 = hyb.compile(CompileRequest(worker="a", file_path=f_p100_h1, fc_dir=hyb_fc, oma_dir=ssh_oma))
+        self.assertEqual(r4.exit_code, 0)
+        self.assertEqual(r4.node_id, "node-cpu")
+        self.assertEqual(len(stubs["node-gpu"].calls), gpu_calls_before + 1)
+
+        # Next call for worker 'a' must bypass cooled-down node-gpu without calling it again
+        r5 = hyb.compile(CompileRequest(worker="a", file_path=f_p100_h2, fc_dir=hyb_fc, oma_dir=ssh_oma))
+        self.assertEqual(r5.exit_code, 0)
+        self.assertEqual(r5.node_id, "node-cpu")
+        self.assertEqual(len(stubs["node-gpu"].calls), gpu_calls_before + 1)
+
+        # Aggregated health_check reports degraded (2/3 healthy)
+        hyb_health = hyb.health_check()
+        self.assertTrue(hyb_health.ok)
+        self.assertEqual(hyb_health.backend_name, "hybrid")
+        self.assertEqual(len(hyb_health.nodes), 3)
+        gpu_h = next(n for n in hyb_health.nodes if n["id"] == "node-gpu")
+        self.assertFalse(gpu_h["ok"])
+        self.assertGreater(gpu_h["cooldown_remaining_sec"], 0.0)
+
+    # ---------- 18. Release notes v0.4.0 & release workflow enforcement ----------
+
+    def test_release_notes_v040_and_workflow_enforcement(self) -> None:
+        notes_path = REPO_ROOT / "docs" / "releases" / "v0.4.0.md"
+        self.assertTrue(notes_path.is_file(), f"Missing curated release notes: {notes_path}")
+        self.assertEqual(notes_path.name, f"v{__version__}.md")
+        notes_text = notes_path.read_text(encoding="utf-8")
+        self.assertTrue(notes_text.strip(), "Release notes file must be non-empty")
+
+        # Expected public sections are present
+        for required_phrase in ("LeftToSolve Fleet v0.4.0", "What's New", "Quick Install", "SHA256SUMS.txt"):
+            self.assertIn(required_phrase, notes_text)
+
+        # Zero internal audit / test-count / lane / local-path leaks
+        forbidden_patterns = (
+            r"\b\d+\s+(?:unit\s+|offline\s+)?tests?\b",
+            r"\bunittest\b",
+            r"\bLane\s+\d",
+            r"\bWave\s+\d",
+            r"\bmassive[- ]audit\b",
+            r"\baudit-v0\d+\b",
+            r"\b(?:TODO|FIXME)\b",
+            r"[A-Za-z]:\\Users\\",
+            r"/Users/[A-Za-z0-9._-]+/",
+            r"/home/[A-Za-z0-9._-]+/",
+        )
+        for pat in forbidden_patterns:
+            self.assertIsNone(
+                re.search(pat, notes_text, re.IGNORECASE),
+                f"Release notes leaked forbidden pattern {pat!r}",
+            )
+
+        # Release workflow enforces curated --notes-file and never uses --generate-notes
+        wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+        self.assertTrue(wf_path.is_file(), f"Missing release workflow: {wf_path}")
+        wf_text = wf_path.read_text(encoding="utf-8")
+        self.assertIn("--notes-file", wf_text)
+        self.assertIn("docs/releases/", wf_text)
+        self.assertNotIn("--generate-notes", wf_text)
+
+    # ---------- 19. Remote backend security & validation hardening ----------
+
+    def test_remote_backends_security_and_validation_hardening(self) -> None:
+        # 1) SSHCompileBackend host/user validation, "--" delimiter, and stdin probe
+        for bad_node in (
+            {"id": "s1", "host": ""},
+            {"id": "s2", "host": "-oProxyCommand=calc"},
+            {"id": "s3", "host": "good.host", "user": "-bad"},
+            {"id": "s4", "host": "bad host"},
+        ):
+            with self.assertRaises(ValueError):
+                SSHCompileBackend(self.cfg, node_cfg=bad_node)
+
+        ssh_be = SSHCompileBackend(
+            self.cfg,
+            node_cfg={"id": "s-ok", "host": "build.example.invalid", "user": "builder", "remote_fc_dir": "/opt/fc"},
+        )
+        cmd = ssh_be._build_ssh_cmd(["python3", "-", "/opt/fc"])
+        self.assertIn("--", cmd)
+        sep_idx = cmd.index("--")
+        self.assertEqual(cmd[sep_idx + 1], "builder@build.example.invalid")
+
+        # 2) CompileWorkerServer refuses explicit empty token on non-loopback binds & auto-generates on loopback
+        worker_fc = Path(self._tmp.name) / "sec_fc"
+        worker_oma = Path(self._tmp.name) / "sec_oma"
+        worker_fc.mkdir()
+        worker_oma.mkdir()
+        with self.assertRaises(ValueError):
+            CompileWorkerServer(
+                ("0.0.0.0", 0),
+                self.cfg,
+                token="",
+                node_id="bad-empty",
+                fc_dir=worker_fc,
+                oma_dir=worker_oma,
+            )
+
+        w_srv = CompileWorkerServer(
+            ("127.0.0.1", 0),
+            self.cfg,
+            token="",
+            node_id="auto-tok",
+            fc_dir=worker_fc,
+            oma_dir=worker_oma,
+        )
+        self.assertTrue(bool(w_srv.auth_token))
+        w_thread = threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        w_thread.start()
+        self.addCleanup(lambda: (w_srv.shutdown(), w_srv.server_close(), w_thread.join(timeout=3)))
+
+        client = _NoRedirectClient(w_srv.bound_host, w_srv.bound_port)
+        auth = {"X-LTS-Worker-Token": w_srv.auth_token, "Content-Type": "application/json"}
+
+        # Reject path traversal in /v1/stage and disallowed extra_args in /v1/compile
+        bad_stage = json.dumps({"prereqs": [{"rel": "../../evil.lean", "b64": base64.b64encode(b"x").decode()}]}).encode()
+        st, _, _ = client.request("POST", "/v1/stage", headers=auth, body=bad_stage)
+        self.assertEqual(st, 400)
+
+        bad_compile = json.dumps(
+            {
+                "target_rel": "OMAStatements/S_ok.lean",
+                "target_b64": base64.b64encode(b"theorem t : True := trivial\n").decode(),
+                "extra_args": ["--plugin=/tmp/evil.so"],
+            }
+        ).encode()
+        st, _, _ = client.request("POST", "/v1/compile", headers=auth, body=bad_compile)
+        self.assertEqual(st, 400)
+
+        # Reject duplicate Content-Length and Transfer-Encoding
+        dup_cl = (
+            f"POST /v1/stage HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{w_srv.bound_port}\r\n"
+            f"X-LTS-Worker-Token: {w_srv.auth_token}\r\n"
+            f"Content-Length: 2\r\n"
+            f"Content-Length: 2\r\n"
+            f"Connection: close\r\n\r\n{{}}"
+        ).encode("ascii")
+        st, _, _ = client.raw_request(dup_cl)
+        self.assertEqual(st, 400)
+
+        # 3) inject_transfer_batch_blobs rejects malformed SHA keys & non-5-col or traversal queue_rows
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin)
+        assert git_bin is not None
+        oma_git = Path(self._tmp.name) / "sec_oma_git"
+        oma_git.mkdir()
+        subprocess.run([git_bin, "init", "-q"], cwd=str(oma_git), check=True)
+        blob_bytes = b"theorem OMA.solution : True := trivial\n"
+        good_sha = hashlib.sha1(f"blob {len(blob_bytes)}\x00".encode("ascii") + blob_bytes).hexdigest()
+        b64_blob = base64.b64encode(blob_bytes).decode("ascii")
+        with self.assertRaises(ValueError):
+            inject_transfer_batch_blobs(oma_git, {"blobs": {"not-a-sha": b64_blob}}, git_bin=git_bin)
+        with self.assertRaises(ValueError):
+            inject_transfer_batch_blobs(
+                oma_git,
+                {"blobs": {good_sha: b64_blob}, "queue_rows": [f"demo\tproofs/demo.lean\t{good_sha}"]},
+                git_bin=git_bin,
+            )
+        with self.assertRaises(ValueError):
+            inject_transfer_batch_blobs(
+                oma_git,
+                {"blobs": {good_sha: b64_blob}, "queue_rows": [f"1700000000\t../evil.lean\t{good_sha}\tdemo\tnone"]},
+                git_bin=git_bin,
+            )
+
+        # 4) HybridBackend respects explicit empty nodes + fallback_local=False
+        import copy as _copy
+        cfg_empty = _copy.deepcopy(self.cfg.data)
+        cfg_empty["backend"] = {"provider": "hybrid", "nodes": [], "fallback_local": False}
+        hyb_empty = HybridBackend(FleetConfig(cfg_empty, self.cfg.config_path))
+        self.assertEqual(hyb_empty._nodes, [])
+        self.assertFalse(hyb_empty.health_check().ok)
 
 
 if __name__ == "__main__":

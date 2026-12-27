@@ -40,6 +40,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from .daemon_ctl import _VALID_ONLY
 from .resources import host_boot_id, lock_owner_is_alive, process_start_id
 from .service import ConflictError, FleetService
 
@@ -71,6 +72,12 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/auth/relaunch": ("POST",),
     "/api/bootstrap": ("GET",),
     "/api/overview": ("GET",),
+    "/api/harnesses": ("GET",),
+    "/api/harnesses/register": ("POST",),
+    "/api/backend/health": ("GET",),
+    "/api/pools/status": ("GET",),
+    "/api/pools/start": ("POST",),
+    "/api/pools/stop": ("POST",),
     "/api/doctor": ("GET",),
     "/api/prompts": ("GET",),
     "/api/prompts/regenerate": ("POST",),
@@ -84,6 +91,8 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/workspace/switch": ("POST",),
     "/api/fleet/pause": ("POST",),
     "/api/fleet/resume": ("POST",),
+    "/api/fleet/block": ("POST",),
+    "/api/fleet/unblock": ("POST",),
     "/api/fleet/speed": ("POST",),
     "/api/overseer/inbox": ("GET",),
     "/api/overseer/spot-check": ("POST",),
@@ -123,13 +132,24 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Invalid non-standard JSON constant: {token!r}")
 
 
-def _req_str(body: dict[str, Any], key: str, *, default: str = "") -> str:
+def _req_str(body: dict[str, Any], key: str, *, default: str = "", required: bool = False) -> str:
     if key not in body or body[key] is None:
+        if required:
+            raise ValueError(f"Field '{key}' is required.")
         return default
     val = body[key]
     if not isinstance(val, str):
         raise ValueError(f"Field '{key}' must be a string.")
+    if required and not val.strip():
+        raise ValueError(f"Field '{key}' is required.")
     return val
+
+
+def _req_str_list(body: dict[str, Any], key: str) -> list[str]:
+    val = body.get(key)
+    if not isinstance(val, list) or any(not isinstance(item, str) for item in val):
+        raise ValueError(f"Field '{key}' must be a list of strings.")
+    return list(val)
 
 
 def _req_bool(body: dict[str, Any], key: str, *, default: bool = False) -> bool:
@@ -199,6 +219,17 @@ def _qs_int(qs: dict[str, list[str]], key: str, *, default: int) -> int:
         return int(raw)
     except ValueError as exc:
         raise ValueError(f"Query parameter '{key}' must be an integer.") from exc
+
+
+def _qs_bool(qs: dict[str, list[str]], key: str, *, default: bool = False) -> bool:
+    raw = (qs.get(key) or [""])[0].strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Query parameter '{key}' must be a boolean.")
 
 
 def _normalize_loopback_host(host: str | None) -> str:
@@ -1203,6 +1234,18 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 win = _qs_int(qs, "window_minutes", default=20)
                 self._send_json(HTTPStatus.OK, svc.get_overview(window_minutes=win))
                 return
+            if path == "/api/harnesses":
+                self._send_json(HTTPStatus.OK, svc.get_harnesses())
+                return
+            if path == "/api/backend/health":
+                force = _qs_bool(qs, "force", default=False)
+                self._send_json(HTTPStatus.OK, svc.get_backend_health(force=force))
+                return
+            if path == "/api/pools/status":
+                pool_q = (qs.get("pool") or [""])[0].strip()
+                res = svc.get_pools_status(pool_name=pool_q) if pool_q else svc.get_pools_status()
+                self._send_json(HTTPStatus.OK, res)
+                return
             if path == "/api/doctor":
                 self._send_json(HTTPStatus.OK, svc.get_doctor())
                 return
@@ -1344,19 +1387,52 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
             if path == "/api/daemons/up":
-                res = svc.start_daemons(only=_req_str(body, "only", default="all") or "all")
+                only = (_req_str(body, "only", default="all") or "all").strip().lower()
+                if only not in _VALID_ONLY:
+                    raise ValueError(f"Field 'only' must be one of: {', '.join(_VALID_ONLY)}.")
+                res = svc.start_daemons(only=only)
                 self._send_daemon_result(res)
                 return
             if path == "/api/daemons/down":
+                only = (_req_str(body, "only", default="all") or "all").strip().lower()
+                if only not in _VALID_ONLY:
+                    raise ValueError(f"Field 'only' must be one of: {', '.join(_VALID_ONLY)}.")
                 res = svc.stop_daemons(
-                    only=_req_str(body, "only", default="all") or "all",
+                    only=only,
                     timeout_sec=_req_float(body, "timeout_sec", default=5.0, min_val=0.5, max_val=120.0),
                 )
                 self._send_daemon_result(res)
                 return
             if path == "/api/daemons/restart":
-                res = svc.restart_daemons(only=_req_str(body, "only", default="all") or "all")
+                only = (_req_str(body, "only", default="all") or "all").strip().lower()
+                if only not in _VALID_ONLY:
+                    raise ValueError(f"Field 'only' must be one of: {', '.join(_VALID_ONLY)}.")
+                res = svc.restart_daemons(only=only)
                 self._send_daemon_result(res)
+                return
+            if path == "/api/harnesses/register":
+                res = svc.register_harness(
+                    _req_str(body, "harness", required=True),
+                    scope=_req_str(body, "scope", default="workspace") or "workspace",
+                    dry_run=_req_bool(body, "dry_run", default=False),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path == "/api/pools/start":
+                res = svc.start_pool(
+                    _req_str(body, "pool", required=True),
+                    dry_run=_req_bool(body, "dry_run", default=False),
+                )
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(status, res)
+                return
+            if path == "/api/pools/stop":
+                res = svc.stop_pool(
+                    _req_str(body, "pool", default=""),
+                    timeout_sec=_req_float(body, "timeout_sec", default=10.0, min_val=0.5, max_val=120.0),
+                )
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR
+                self._send_json(status, res)
                 return
             if path == "/api/fleet/pause":
                 res = svc.pause(
@@ -1367,6 +1443,14 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/fleet/resume":
                 res = svc.resume(project_wide=_req_bool(body, "project_wide", default=False))
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path == "/api/fleet/block":
+                res = svc.block_external_state(_req_str(body, "reason", required=True))
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path == "/api/fleet/unblock":
+                res = svc.unblock_external_state()
                 self._send_json(HTTPStatus.OK, res)
                 return
             if path == "/api/fleet/speed":
@@ -1428,6 +1512,17 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     _req_bool(body, "skip_clone")
                 if "skip_cache" in body and body["skip_cache"] is not None:
                     _req_bool(body, "skip_cache")
+                if "pools" in body and body["pools"] is not None and not isinstance(body["pools"], list):
+                    raise ValueError("Field 'pools' must be a list of pool objects.")
+                for skey in ("handle", "github_handle", "mode", "submission_mode", "harness", "model", "tier"):
+                    if skey in body and body[skey] is not None:
+                        _req_str(body, skey)
+                if "workers" in body and body["workers"] is not None:
+                    _req_int(body, "workers", default=4, min_val=1, max_val=64)
+                if "submitters" in body and body["submitters"] is not None:
+                    _req_int(body, "submitters", default=1, min_val=1, max_val=4)
+                if "register_harnesses" in body and body["register_harnesses"] is not None:
+                    _req_str_list(body, "register_harnesses")
                 res = svc.start_provision_job(body)
                 self._send_json(HTTPStatus.ACCEPTED, {"ok": True, **res})
                 return

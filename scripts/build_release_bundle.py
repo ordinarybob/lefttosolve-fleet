@@ -1195,8 +1195,19 @@ def smoke_test_bundle(archive_path: Path, target: str, expected_version: str) ->
             check=True,
             timeout=30,
         )
+        cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
+        if (
+            cfg_data.get("schema_version") != 2
+            or not isinstance(cfg_data.get("pools"), list)
+            or not cfg_data["pools"]
+            or not isinstance(cfg_data.get("submission"), dict)
+            or cfg_data["submission"].get("submitters") != 1
+        ):
+            raise AssertionError(f"Unexpected v0.4.0 config schema from init: {cfg_data!r}")
+
         for req_p in (
             ws / "prompts" / "ready" / "overseer.md",
+            ws / "prompts" / "ready" / "overseer-antigravity.md",
             ws / "prompts" / "ready" / "solver-a.md",
             ws / "prompts" / "ready" / "solver-d.md",
             ws / "prompts" / "AGENT_INSTRUCTIONS.md",
@@ -1273,7 +1284,7 @@ def smoke_test_bundle(archive_path: Path, target: str, expected_version: str) ->
                     f"bash python3 under resolve_oma_env did not resolve inside bundle: {bash_probe!r}"
                 )
 
-        # 3c. Verify daemon status/down CLI plumbing (non-spawning)
+        # 3c. Verify daemon status/down CLI plumbing (non-spawning; v0.4.0 includes refresher + 1 submitter + hygiene = 3)
         up_st = subprocess.run(
             [str(cli), "--config", str(cfg_p), "up", "--status", "--json"],
             cwd=str(ws),
@@ -1285,7 +1296,13 @@ def smoke_test_bundle(archive_path: Path, target: str, expected_version: str) ->
             timeout=30,
             check=False,
         )
-        if up_st.returncode not in (0, 1) or "daemons" not in json.loads(up_st.stdout or "{}"):
+        up_data = json.loads(up_st.stdout or "{}")
+        if (
+            up_st.returncode != 1
+            or up_data.get("expected_count") != 3
+            or up_data.get("running_count") != 0
+            or "daemons" not in up_data
+        ):
             raise AssertionError(f"Unexpected `up --status --json` result: rc={up_st.returncode} out={up_st.stdout!r}")
         subprocess.run(
             [str(cli), "--config", str(cfg_p), "down"],
@@ -1294,6 +1311,68 @@ def smoke_test_bundle(archive_path: Path, target: str, expected_version: str) ->
             check=True,
             timeout=30,
         )
+
+        # 3d. Verify `overseer check-config --json` and MCP stdio JSON-RPC (initialize + tools/list) probes
+        chk_res = subprocess.run(
+            [str(cli), "--config", str(cfg_p), "overseer", "check-config", "--json"],
+            cwd=str(ws),
+            env=poison_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=True,
+        )
+        chk_data = json.loads(chk_res.stdout or "{}")
+        if not chk_data.get("ok") or chk_data.get("schema_version") != 2 or chk_data.get("errors"):
+            raise AssertionError(f"Unexpected `overseer check-config --json` result: {chk_data!r}")
+
+        mcp_input = (
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "bundle-smoke", "version": "1.0"},
+                    },
+                }
+            )
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            + "\n"
+        )
+        mcp_res = subprocess.run(
+            [str(cli), "--config", str(cfg_p), "mcp"],
+            cwd=str(ws),
+            env=poison_env,
+            input=mcp_input,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=True,
+        )
+        mcp_lines = [json.loads(ln) for ln in (mcp_res.stdout or "").splitlines() if ln.strip()]
+        if len(mcp_lines) != 2:
+            raise AssertionError(
+                f"Expected 2 JSON-RPC responses from `mcp` stdio probe, got {len(mcp_lines)}: {mcp_res.stdout!r}"
+            )
+        init_resp, tools_resp = mcp_lines[0], mcp_lines[1]
+        if (
+            init_resp.get("id") != 1
+            or init_resp.get("result", {}).get("serverInfo", {}).get("name") != "lefttosolve-fleet"
+        ):
+            raise AssertionError(f"Unexpected MCP initialize response: {init_resp!r}")
+        mcp_tools = tools_resp.get("result", {}).get("tools", [])
+        if tools_resp.get("id") != 2 or not isinstance(mcp_tools, list) or len(mcp_tools) != 23:
+            raise AssertionError(
+                f"Expected 23 MCP tools from tools/list, got {len(mcp_tools) if isinstance(mcp_tools, list) else tools_resp!r}"
+            )
 
         # 4. Launch real GUI server from the extracted portable bundle & probe bootstrap exchange + HTTP endpoints
         proc = subprocess.Popen(

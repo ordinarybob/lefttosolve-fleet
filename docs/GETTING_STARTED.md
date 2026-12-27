@@ -92,14 +92,14 @@ Choose either the **Portable Desktop Bundle** (includes a bundled non-MSIX Pytho
 
 **Option B — Release Wheel (`uv`, `pipx`, or `venv`):**
 
-Download `lefttosolve_fleet-0.3.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
+Download `lefttosolve_fleet-0.4.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
 
 ```bash
 # Globally with uv (recommended):
-uv tool install lefttosolve_fleet-0.3.0-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.4.0-py3-none-any.whl
 
 # Or globally with pipx:
-pipx install lefttosolve_fleet-0.3.0-py3-none-any.whl
+pipx install lefttosolve_fleet-0.4.0-py3-none-any.whl
 
 # Or inside a workspace virtual environment:
 # Linux / macOS / WSL2:
@@ -110,7 +110,7 @@ source .venv/bin/activate
 # mkdir lefttosolve-fleet; cd lefttosolve-fleet
 # python -m venv .venv   # (or: py -3 -m venv .venv)
 # .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.3.0-py3-none-any.whl
+pip install lefttosolve_fleet-0.4.0-py3-none-any.whl
 ```
 
 **Option C — Editable Install from Git Clone:**
@@ -147,7 +147,9 @@ The wizard probes your RAM and CPU cores, shows recommended budgets for your har
 3. **Number of solver workspaces (`1–64`) & background submitters (`1–4`):** Press Enter to accept the recommendation for your RAM (`2` submitters is recommended on 32–64 GB hosts; on large workstations `>10` workers work cleanly lease-free beyond LeftToSolve's 10-lease server cap).
 4. **Generate an SSH key for `OMA_SUBMIT=site`? (`y/n`):** Choose **`y`** (required for the default `site` upload mode).
 
-The wizard downloads `open-math-agents` (connecting `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to the exact commit in `data/catalog.json`, warms the pre-compiled Mathlib cache once (takes a few minutes the first time; proofs compile in seconds afterward), creates isolated per-worker worktrees sharing one Mathlib cache, and generates ready-to-paste agent prompts under `prompts/ready/`.
+The wizard writes a unified `schema_version: 2` `fleet.config.json` with `pools` (supporting mixed harnesses, models, and problem tiers such as `roots_and_leaves`, `deep_and_rescue`, and `rescue_only`), downloads `open-math-agents` (connecting `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to the exact commit in `data/catalog.json`, warms the pre-compiled Mathlib cache once (takes a few minutes the first time; proofs compile in seconds afterward), creates isolated per-worker worktrees sharing one Mathlib cache, and generates ready-to-paste agent prompts under `prompts/ready/`.
+
+In `v0.4.0`, you can also register the shared **`lts-fleet mcp`** tool server across your harnesses with one click in `lts-fleet ui` (or via CLI), or enable built-in **SSH / HTTP / Hybrid remote compile offload** in `fleet.config.json` (see [`docs/BACKEND_PLUGINS.md`](BACKEND_PLUGINS.md)).
 
 ---
 
@@ -175,7 +177,7 @@ Confirm the summary reads `0 error(s)`. If anything reports `[ERR]`, follow the 
 
 ### Step 2 — Start the Background Daemons (One Command)
 
-Run one command inside your workspace folder to launch the queue refresher and all configured background submitter(s) cleanly in detached mode:
+Run one command inside your workspace folder to launch the queue refresher, deterministic **Hygiene Daemon**, and all configured background submitter(s) cleanly in detached mode:
 
 ```bash
 lts-fleet up --detach
@@ -183,16 +185,16 @@ lts-fleet up --detach
 
 Check their live status anytime with `lts-fleet up --status` (logs are written under `logs/daemons/`), and stop all managed daemons safely anytime with `lts-fleet down`. *(You can still run `lts-fleet submitter` and `lts-fleet refresher` in separate foreground terminals if you prefer.)*
 
-### Step 3 — Launch Your Solver Chats & Active Overseer
+### Step 3 — Launch Your Solver Chats & Harness-Local Active Overseers
 
-Open your AI agent app (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, etc.) pointed at your workspace folder. `lts-fleet init` already generated ready-to-paste prompts in `prompts/ready/` (run `lts-fleet prompts` anytime if you later edit `worker_names` in `fleet.config.json`):
+Open your AI agent app (**Antigravity, Claude Code, Codex, Gemini CLI, Grok Build**, or any MCP-capable harness) pointed at your workspace folder. Use the one-click MCP registration in `lts-fleet ui` (or `lts-fleet mcp`) so agents invoke shared fleet tools cleanly, and paste the ready-to-paste prompts in `prompts/ready/` (run `lts-fleet prompts` anytime if you later edit `pools` in `fleet.config.json`):
 
-1. **Solver Sessions (`1–64` agents):** Open **N** chats and paste `prompts/ready/solver-a.md`, `solver-b.md`, ... (one file per session — your worker ID is already filled in).
-2. **Active Overseer Session (Core Pillar):** Open one dedicated chat with `prompts/ready/overseer.md` and run it on a **15–20 minute schedule**. The Overseer runs `lts-fleet overseer audit`, `spot-check`, and `race-check --auto-nudge`, inspecting actual `.lean` files on disk so stuck loops, oversized files, and external PR races get stopped before burning tokens or compute.
+1. **Solver Sessions (`1–64` agents across `pools`):** Open **N** chats and paste `prompts/ready/solver-a.md`, `solver-b.md`, ... (one file per session — your worker ID is already filled in).
+2. **Harness-Local Active Overseers (`overseer.per_harness: true`):** Run a dedicated Overseer session per harness on a **15–20 minute schedule** (`prompts/ready/overseer.md`). While the deterministic Hygiene Daemon automatically runs continuous race-checks, soundness spot-checks, orphan guards, and scratch pruning, each harness-local Overseer audits `.lean` files, enforces kill-switches (`lts-fleet release --rescue` when timed out with real proven sub-lemmas, `lts-fleet inline` for internal root decompositions), and shares cross-harness breakthroughs through the neutral `lts-fleet` bus (`claims/armada_bus.jsonl`, `claims/skip_targets.jsonl`, `docs/LEAN4_PATTERNS.md`).
 
 ### Step 4 — Everyday Control Commands (GUI or CLI)
 
-- **Open local desktop GUI anytime:** `lts-fleet ui` *(Overview monitor, Setup Wizard, one-click Prompts, and validated `fleet.config.json` Settings)*
+- **Open local desktop GUI anytime:** `lts-fleet ui` *(human intent controls — speed mode, start/stop daemons, pause/resume, one-click MCP harness registration, Setup Wizard, Prompts, and validated `fleet.config.json` Settings — plus clear live visibility into verified solves/hour, compile slots, hygiene status, and submitter throughput)*
 - **Check live dashboard in terminal:** `lts-fleet status`
 - **Start / inspect / stop background daemons:** `lts-fleet up --detach`, `lts-fleet up --status`, `lts-fleet down`
 - **Regenerate ready prompts:** `lts-fleet prompts`
@@ -220,9 +222,9 @@ Open your AI agent app (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**,
 
 - **Lean 4 & Mathlib:** Lean 4 is a programming language and strict mathematical proof checker; Mathlib is its large community library of already-proved theorems. Every proof accepted by LeftToSolve passes Lean 4's kernel with zero shortcuts (`sorry`, custom `axiom`, `admit`, or `native_decide`).
 - **Root Problem vs. Reduction Tree & Sibling Leaves:** A *root problem* is a standalone theorem. Sometimes a hard problem is decomposed into smaller helper goals (a *reduction tree*), whose individual sub-goals are called *sibling leaves* (`H1`, `H2`, ...).
-- **Realized Points vs. Held Points:** Solving a direct root problem awards points immediately. Solving one leaf of a reduction tree holds those points until **every** sibling leaf in that tree is proved all the way back to the root. That is why `lts-fleet` prioritizes direct roots and shallow trees you can finish completely.
+- **Verified Solves/Hour vs. Held Points:** `lts-fleet` optimizes primarily for **verified solves/hour** (with realized points tracked as secondary platform telemetry). Solving a direct root problem verifies and counts immediately; solving one leaf of a reduction tree holds its platform points until **every** sibling leaf in that tree is proved all the way back to the root. That is why `lts-fleet` prioritizes direct roots, shallow closable trees, atomic root inlining (`lts-fleet inline`), and structured partial-work rescue (`lts-fleet release --rescue`).
 - **Worktree (Isolated Desk):** A lightweight separate folder copy of the problem repository for each AI agent (`workers/solver-a`, `solver-b`, ...) sharing one Mathlib `.lake/packages` cache so you avoid duplicating tens of gigabytes on disk.
 - **Self-Tuning Compile Gate (`CompileSlotGate`):** `lts-fleet`'s closed-loop RAM & CPU controller. It continuously measures live free OS/cgroup/commit-safe memory, accounts for the 20-second startup ramp of sibling Lean runs, and dynamically admits or queues overlapping compiles in FIFO order — letting 6–10+ agents safely saturate available compute at peak speed without swap thrashing, and hot-reloading `quiet` / `balanced` / `max` changes live.
 - **Raced Target:** A problem that someone else on LeftToSolve submitted or merged while your agent was working on it. `lts-fleet` checks `/api/pending` and `/api/desk/taken` automatically so your agent stops and pivots cleanly.
-- **Refresher & Submitter Daemons:** Two lightweight background processes (`lts-fleet refresher` and `lts-fleet submitter`, managed in one command via `lts-fleet up --detach` / `down`). The *refresher* updates open problem queues every 8 minutes; the *submitter* takes proofs handed off in `<1s`, runs full official verification (`tools/check.sh`), auto-recovers from transient errors, and uploads batches with adaptive backoff.
-- **Built-In Active Overseer (Self-Improving Optimality Maximizer):** A core pillar of LeftToSolve Fleet (`prompts/OVERSEER_PROMPT.md` + `lts-fleet overseer`). Every 15–20 minutes, it checks live telemetry, independently inspects actual `.lean` files on disk for size/soundness traps, catches online races and zero-realized-point dead-tree traps, sends targeted inbox nudges, and continuously compounds fleet performance by converting recurring friction (`>= 2` times) into durable SOP/config/skip-list upgrades and harvesting top solvers' fastest proof patterns into `docs/LEAN4_PATTERNS.md` and `docs/FLEET_SOP.md`.
+- **Refresher, Hygiene & Submitter Daemons:** Lightweight background processes managed in one command via `lts-fleet up --detach` / `down`. The *refresher* updates open problem queues every 8 minutes; the *hygiene daemon* runs deterministic race-checks, soundness spot-checks, orphan guards, and scratch/artifact pruning; the *submitter* takes proofs handed off in `<1s`, runs full official verification (`tools/check.sh`) with a 2-hour live exact-SHA256 cache, auto-recovers from transient errors, and uploads batches with adaptive backoff.
+- **Harness-Local Active Overseers & Neutral Bus:** Each supported harness runs its own local Active Overseer (`overseer.per_harness: true`), inspecting actual `.lean` files on disk, triggering partial-work rescues (`--rescue`) or root inlining (`inline`), and exchanging cross-harness wins and dead-end blocks exclusively through the neutral `lts-fleet` bus (`claims/armada_bus.jsonl`, `claims/skip_targets.jsonl`, `docs/LEAN4_PATTERNS.md`).

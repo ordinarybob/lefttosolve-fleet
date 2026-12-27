@@ -1,0 +1,1122 @@
+"""Tier-1 agent harness detection and atomic MCP registration for lts-fleet.
+
+Maintains a strict provider-boundary invariant: only inspects standard CLI
+binaries and standard MCP registration files, and never reads private session
+transcripts or automates another harness's UI.
+"""
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import json
+import math
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
+
+from ..config import (
+    FleetConfig,
+    VALID_HARNESSES,
+    atomic_write_bytes,
+    atomic_write_text,
+    is_link_or_junction,
+)
+
+TIER1_HARNESSES: tuple[str, ...] = (
+    "antigravity",
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "grok-build",
+)
+MCP_SERVER_NAME = "lefttosolve-fleet"
+
+_VALID_SCOPES: tuple[str, ...] = ("workspace", "user")
+
+_HARNESS_SPECS: dict[str, dict[str, Any]] = {
+    "antigravity": {
+        "display_name": "Antigravity",
+        "mode": "ide",
+        "binaries": ("antigravity",),
+        "format": "json",
+        "workspace_rel": Path(".antigravity") / "mcp.json",
+        "user_rel": Path(".gemini") / "antigravity" / "mcp_config.json",
+        "user_writable": False,
+    },
+    "claude-code": {
+        "display_name": "Claude Code",
+        "mode": "cli",
+        "binaries": ("claude",),
+        "format": "json",
+        "workspace_rel": Path(".mcp.json"),
+        "user_rel": Path(".claude.json"),
+        "user_writable": True,
+    },
+    "codex": {
+        "display_name": "Codex CLI",
+        "mode": "cli",
+        "binaries": ("codex",),
+        "format": "toml",
+        "workspace_rel": Path(".codex") / "config.toml",
+        "user_rel": Path(".codex") / "config.toml",
+        "user_writable": True,
+    },
+    "gemini-cli": {
+        "display_name": "Gemini CLI",
+        "mode": "cli",
+        "binaries": ("gemini",),
+        "format": "json",
+        "workspace_rel": Path(".gemini") / "settings.json",
+        "user_rel": Path(".gemini") / "settings.json",
+        "user_writable": True,
+    },
+    "grok-build": {
+        "display_name": "Grok Build",
+        "mode": "cli+ide",
+        "binaries": ("grok-build", "grok"),
+        "format": "json",
+        "workspace_rel": Path(".grok") / "mcp.json",
+        "user_rel": Path(".grok") / "mcp.json",
+        "user_writable": True,
+    },
+}
+
+
+def _resolve_first_binary(candidates: tuple[str, ...]) -> str | None:
+    for name in candidates:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _resolve_lts_fleet_command(cfg: FleetConfig) -> tuple[str, list[str]]:
+    """Resolve portable `(command, args)` for invoking `lts-fleet --config <cfg> mcp`."""
+    cfg_arg = str(cfg.config_path)
+
+    # Prefer a console script co-located with the active Python interpreter first.
+    if sys.executable:
+        bin_dir = Path(sys.executable).resolve().parent
+        script_names = ("lts-fleet.exe", "lts-fleet") if sys.platform == "win32" else ("lts-fleet",)
+        for sname in script_names:
+            cand = bin_dir / sname
+            try:
+                if cand.is_file() and (sys.platform == "win32" or os.access(cand, os.X_OK)):
+                    return str(cand), ["--config", cfg_arg, "mcp"]
+            except OSError:
+                continue
+
+    found = shutil.which("lts-fleet")
+    if found:
+        return found, ["--config", cfg_arg, "mcp"]
+
+    py_exec = str(Path(sys.executable).resolve()) if sys.executable else "python"
+    return py_exec, ["-X", "utf8", "-m", "lts_fleet", "--config", cfg_arg, "mcp"]
+
+
+def build_mcp_server_entry(cfg: FleetConfig) -> dict[str, Any]:
+    """Build the portable MCP server descriptor for `lefttosolve-fleet`."""
+    command, args = _resolve_lts_fleet_command(cfg)
+    return {
+        "command": command,
+        "args": args,
+        "env": {
+            "LTS_FLEET_CONFIG": str(cfg.config_path),
+            "PYTHONUTF8": "1",
+        },
+    }
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid non-standard JSON constant: {token!r}")
+
+
+def _json_has_mcp_server(path: Path, server_name: str = MCP_SERVER_NAME) -> bool:
+    if not path.is_file() or is_link_or_junction(path):
+        return False
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            return False
+        data = json.loads(raw, parse_constant=_reject_json_constant)
+        if not isinstance(data, dict):
+            return False
+        servers = data.get("mcpServers")
+        return isinstance(servers, dict) and server_name in servers
+    except Exception:
+        return False
+
+
+# ---------- Lossless TOML section parser & merger (Python 3.10+ stdlib only) ----------
+
+
+def _toml_quote(value: str) -> str:
+    """Encode a Python string as a valid TOML 1.0 basic string literal."""
+    out: list[str] = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _format_toml_key(key: str) -> str:
+    if key and all(c.isascii() and (c.isalnum() or c in ("_", "-")) for c in key):
+        return key
+    return _toml_quote(key)
+
+
+def _toml_format_value(value: Any) -> str:
+    """Serialize a Python TOML value to valid TOML 1.0 syntax."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+        return repr(value)
+    if isinstance(value, str):
+        return _toml_quote(value)
+    if isinstance(value, (_dt.datetime, _dt.date, _dt.time)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_format_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        if not value:
+            return "{}"
+        pairs = ", ".join(
+            f"{_format_toml_key(str(k))} = {_toml_format_value(v)}"
+            for k, v in value.items()
+        )
+        return f"{{ {pairs} }}"
+    return _toml_quote(str(value))
+
+
+def _render_expanded_mcp_servers_blocks(
+    servers: dict[str, Any],
+    *,
+    exclude_server: str,
+) -> list[list[str]]:
+    """Expand a root `mcp_servers` mapping into standard `[mcp_servers.<name>]` table blocks."""
+    scalar_lines: list[str] = []
+    section_blocks: list[list[str]] = []
+    for raw_k, raw_v in servers.items():
+        k = str(raw_k)
+        if k == exclude_server:
+            continue
+        if isinstance(raw_v, dict):
+            blk = [f"[mcp_servers.{_format_toml_key(k)}]"]
+            for sub_k, sub_v in raw_v.items():
+                blk.append(f"{_format_toml_key(str(sub_k))} = {_toml_format_value(sub_v)}")
+            section_blocks.append(blk)
+        else:
+            scalar_lines.append(f"{_format_toml_key(k)} = {_toml_format_value(raw_v)}")
+
+    blocks: list[list[str]] = []
+    if scalar_lines:
+        blocks.append(["[mcp_servers]", *scalar_lines])
+    blocks.extend(section_blocks)
+    return blocks
+
+
+def _split_toml_inline_table_items(body: str) -> list[tuple[list[str], str]] | None:
+    """Split a TOML inline-table `{ ... }` into top-level `(key_path, raw_rhs)` entries (Python 3.10 fallback)."""
+    s = body.strip()
+    if not s.startswith("{"):
+        return None
+    # Strip trailing comment outside braces if present and locate matching closing `}`.
+    n = len(s)
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    end_brace = -1
+    for idx, ch in enumerate(s):
+        if in_quote is not None:
+            if in_quote == '"' and escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            continue
+        if ch in ("{", "["):
+            depth += 1
+        elif ch in ("}", "]"):
+            depth -= 1
+            if depth == 0 and ch == "}":
+                end_brace = idx
+                break
+    if end_brace < 0:
+        return None
+    inner = s[1:end_brace].strip()
+    if not inner:
+        return []
+
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    in_quote = None
+    escaped = False
+    for idx, ch in enumerate(inner):
+        if in_quote is not None:
+            if in_quote == '"' and escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            continue
+        if ch in ("{", "["):
+            depth += 1
+        elif ch in ("}", "]"):
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(inner[start:idx].strip())
+            start = idx + 1
+    tail = inner[start:].strip()
+    if tail:
+        parts.append(tail)
+
+    entries: list[tuple[list[str], str]] = []
+    for item in parts:
+        parsed = _parse_toml_assignment_key(item)
+        if parsed is None:
+            return None
+        segs, rhs = parsed
+        entries.append((segs, rhs.strip()))
+    return entries
+
+
+def _render_codex_toml_section(entry: dict[str, Any], server_name: str = MCP_SERVER_NAME) -> str:
+    """Render a clean `[mcp_servers."lefttosolve-fleet"]` TOML section."""
+    cmd_lit = _toml_quote(str(entry.get("command") or ""))
+    args_list = [str(a) for a in (entry.get("args") or [])]
+    args_lit = "[" + ", ".join(_toml_quote(a) for a in args_list) + "]"
+    env_raw = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+    env_pairs = ", ".join(
+        f"{_format_toml_key(str(k))} = {_toml_quote(str(v))}"
+        for k, v in env_raw.items()
+    )
+    return (
+        f"[mcp_servers.{_toml_quote(server_name)}]\n"
+        f"command = {cmd_lit}\n"
+        f"args = {args_lit}\n"
+        f"env = {{ {env_pairs} }}\n"
+    )
+
+
+def _parse_toml_quoted_segment(text: str, pos: int) -> tuple[str, int] | None:
+    """Parse a TOML basic (`\"...\"`) or literal (`'...'`) key segment starting at `pos`."""
+    n = len(text)
+    if pos >= n or text[pos] not in ('"', "'"):
+        return None
+    quote = text[pos]
+    pos += 1
+    chars: list[str] = []
+    if quote == "'":
+        while pos < n:
+            ch = text[pos]
+            if ch == "'":
+                return "".join(chars), pos + 1
+            chars.append(ch)
+            pos += 1
+        return None
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\":
+            if pos + 1 >= n:
+                return None
+            nxt = text[pos + 1]
+            esc_map = {
+                "b": "\b",
+                "t": "\t",
+                "n": "\n",
+                "f": "\f",
+                "r": "\r",
+                '"': '"',
+                "\\": "\\",
+            }
+            if nxt in esc_map:
+                chars.append(esc_map[nxt])
+                pos += 2
+            elif nxt == "u" and pos + 6 <= n:
+                try:
+                    chars.append(chr(int(text[pos + 2 : pos + 6], 16)))
+                except ValueError:
+                    return None
+                pos += 6
+            elif nxt == "U" and pos + 10 <= n:
+                try:
+                    chars.append(chr(int(text[pos + 2 : pos + 10], 16)))
+                except ValueError:
+                    return None
+                pos += 10
+            else:
+                return None
+        elif ch == '"':
+            return "".join(chars), pos + 1
+        else:
+            chars.append(ch)
+            pos += 1
+    return None
+
+
+def _parse_toml_key_path(inner: str) -> list[str] | None:
+    """Parse a dotted TOML key path (e.g. `mcp_servers.\"lefttosolve-fleet\".env`)."""
+    segments: list[str] = []
+    pos = 0
+    n = len(inner)
+    while True:
+        while pos < n and inner[pos] in (" ", "\t"):
+            pos += 1
+        if pos >= n:
+            return None
+        if inner[pos] in ('"', "'"):
+            parsed = _parse_toml_quoted_segment(inner, pos)
+            if parsed is None:
+                return None
+            seg, pos = parsed
+            segments.append(seg)
+        else:
+            start = pos
+            while pos < n and (inner[pos].isalnum() or inner[pos] in ("_", "-")):
+                pos += 1
+            if pos == start:
+                return None
+            segments.append(inner[start:pos])
+        while pos < n and inner[pos] in (" ", "\t"):
+            pos += 1
+        if pos == n:
+            return segments
+        if inner[pos] != ".":
+            return None
+        pos += 1
+
+
+def _parse_toml_table_header(line: str) -> tuple[bool, list[str]] | None:
+    """Parse a TOML `[table]` or `[[array]]` header line; returns `(is_array, segments)` or None."""
+    s = line.strip()
+    if not s.startswith("["):
+        return None
+    is_array = s.startswith("[[")
+    pos = 2 if is_array else 1
+    n = len(s)
+    in_quote: str | None = None
+    escaped = False
+    end_idx = -1
+    while pos < n:
+        ch = s[pos]
+        if in_quote:
+            if in_quote == '"' and escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            pos += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            pos += 1
+            continue
+        if ch == "]":
+            if is_array:
+                if pos + 1 < n and s[pos + 1] == "]":
+                    end_idx = pos
+                    break
+                return None
+            end_idx = pos
+            break
+        pos += 1
+    if end_idx < 0:
+        return None
+    after_pos = end_idx + (2 if is_array else 1)
+    rest = s[after_pos:].lstrip(" \t")
+    if rest and not rest.startswith("#"):
+        return None
+    inner = s[2 if is_array else 1 : end_idx]
+    segments = _parse_toml_key_path(inner)
+    if not segments:
+        return None
+    return is_array, segments
+
+
+def _parse_toml_assignment_key(line: str) -> tuple[list[str], str] | None:
+    """Parse `key = rhs` at top of a TOML statement line; returns `(key_segments, rhs)` or None."""
+    s = line.lstrip(" \t")
+    if not s or s.startswith("#") or s.startswith("["):
+        return None
+    n = len(s)
+    pos = 0
+    in_quote: str | None = None
+    escaped = False
+    eq_idx = -1
+    while pos < n:
+        ch = s[pos]
+        if in_quote:
+            if in_quote == '"' and escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            pos += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            pos += 1
+            continue
+        if ch == "#":
+            return None
+        if ch == "=":
+            eq_idx = pos
+            break
+        pos += 1
+    if eq_idx <= 0:
+        return None
+    lhs = s[:eq_idx].strip()
+    segments = _parse_toml_key_path(lhs)
+    if not segments:
+        return None
+    return segments, s[eq_idx + 1 :]
+
+
+def _scan_toml_value_state(text: str, ml_quote: str | None, depth: int) -> tuple[str | None, int]:
+    """Advance TOML multiline-string and bracket/brace nesting state across one line."""
+    i = 0
+    n = len(text)
+    in_single_line: str | None = None
+    escaped = False
+    while i < n:
+        ch = text[i]
+        if ml_quote is not None:
+            if ml_quote == '"""' and escaped:
+                escaped = False
+                i += 1
+                continue
+            if ml_quote == '"""' and ch == "\\":
+                escaped = True
+                i += 1
+                continue
+            if text.startswith(ml_quote, i):
+                # TOML 1.0 permits 1 or 2 unescaped quotes right before the 3 closing quotes
+                # (4-quote and 5-quote endings such as `"""hello""""` or `'''hello'''''`).
+                qch = ml_quote[0]
+                run = 3
+                while run < 5 and i + run < n and text[i + run] == qch:
+                    run += 1
+                ml_quote = None
+                i += run
+                continue
+            i += 1
+            continue
+        if in_single_line is not None:
+            if in_single_line == '"' and escaped:
+                escaped = False
+                i += 1
+                continue
+            if in_single_line == '"' and ch == "\\":
+                escaped = True
+                i += 1
+                continue
+            if ch == in_single_line:
+                in_single_line = None
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if text.startswith('"""', i):
+            ml_quote = '"""'
+            i += 3
+            continue
+        if text.startswith("'''", i):
+            ml_quote = "'''"
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            in_single_line = ch
+            i += 1
+            continue
+        if ch in ("[", "{"):
+            depth += 1
+        elif ch in ("]", "}"):
+            depth = max(0, depth - 1)
+        i += 1
+    return ml_quote, depth
+
+
+def _is_target_mcp_table(is_array: bool, segments: list[str], server_name: str) -> bool:
+    return (
+        not is_array
+        and len(segments) >= 2
+        and segments[0] == "mcp_servers"
+        and segments[1] == server_name
+    )
+
+
+def _toml_has_mcp_server(path: Path, server_name: str = MCP_SERVER_NAME) -> bool:
+    if not path.is_file() or is_link_or_junction(path):
+        return False
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if not raw.strip():
+        return False
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(raw)
+            servers = parsed.get("mcp_servers")
+            return isinstance(servers, dict) and server_name in servers
+        except Exception:
+            return False
+
+    # Pure-Python fallback for Python 3.10
+    ml_quote: str | None = None
+    depth = 0
+    current_table: list[str] = []
+    for line in raw.replace("\r\n", "\n").splitlines():
+        if ml_quote is None and depth == 0:
+            hdr = _parse_toml_table_header(line)
+            if hdr is not None:
+                is_arr, segs = hdr
+                if _is_target_mcp_table(is_arr, segs, server_name):
+                    return True
+                current_table = segs if not is_arr else []
+                continue
+            asgn = _parse_toml_assignment_key(line)
+            if asgn is not None:
+                segs, rhs = asgn
+                full = current_table + segs
+                if len(full) >= 2 and full[0] == "mcp_servers" and full[1] == server_name:
+                    return True
+                if full == ["mcp_servers"]:
+                    inline_entries = _split_toml_inline_table_items(rhs)
+                    if inline_entries is not None and any(
+                        e_segs and e_segs[0] == server_name for e_segs, _ in inline_entries
+                    ):
+                        return True
+                ml_quote, depth = _scan_toml_value_state(rhs, ml_quote, depth)
+                continue
+        ml_quote, depth = _scan_toml_value_state(line, ml_quote, depth)
+    return False
+
+
+def _merge_codex_toml(existing_text: str, entry: dict[str, Any], server_name: str = MCP_SERVER_NAME) -> str:
+    """Losslessly replace or append `[mcp_servers."lefttosolve-fleet"]` in a Codex TOML config.
+
+    Preserves all comments, blank lines, formatting, and unrelated sections/keys.
+    Validates existing and merged TOML with `tomllib` when running on Python 3.11+.
+    """
+    norm_existing = existing_text.replace("\r\n", "\n")
+    parsed_existing: dict[str, Any] | None = None
+    if norm_existing.strip() and tomllib is not None:
+        try:
+            loaded_existing = tomllib.loads(norm_existing)
+        except Exception as exc:
+            raise ValueError(f"Existing Codex TOML config is not valid TOML: {exc}") from exc
+        if not isinstance(loaded_existing, dict):
+            raise ValueError("Existing Codex TOML config root must be a table.")
+        parsed_existing = loaded_existing
+
+    new_section_lines = _render_codex_toml_section(entry, server_name).rstrip("\n").split("\n")
+    if not norm_existing.strip():
+        merged = "\n".join(new_section_lines) + "\n"
+        if tomllib is not None:
+            tomllib.loads(merged)
+        return merged
+
+    lines = norm_existing.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+
+    # Classify lines into table blocks while tracking multiline strings & nested inline structures.
+    blocks: list[dict[str, Any]] = []
+    cur_block: dict[str, Any] = {"is_array": False, "segments": [], "lines": []}
+    ml_quote: str | None = None
+    depth = 0
+
+    for line in lines:
+        if ml_quote is None and depth == 0:
+            hdr = _parse_toml_table_header(line)
+            if hdr is not None:
+                if cur_block["lines"] or cur_block["segments"]:
+                    blocks.append(cur_block)
+                cur_block = {"is_array": hdr[0], "segments": hdr[1], "lines": [line]}
+                continue
+        cur_block["lines"].append(line)
+        ml_quote, depth = _scan_toml_value_state(line, ml_quote, depth)
+    if cur_block["lines"] or cur_block["segments"]:
+        blocks.append(cur_block)
+
+    def _split_trailing_comments(block_lines: list[str]) -> tuple[list[str], list[str]]:
+        """Detach trailing `# comment` lines belonging to the following table header."""
+        # Keep index 0 (the table header itself) in the body.
+        idx = len(block_lines) - 1
+        while idx > 0 and not block_lines[idx].strip():
+            idx -= 1
+        comment_end = idx
+        while idx > 0 and block_lines[idx].lstrip(" \t").startswith("#"):
+            idx -= 1
+        # Only detach trailing comments if they are separated from body content by a blank line
+        # (so comments right under the removed header aren't detached unintentionally).
+        if comment_end > idx and idx > 0 and not block_lines[idx].strip():
+            return block_lines[: idx + 1], block_lines[idx + 1 :]
+        return block_lines, []
+
+    expanded_inline_blocks: list[list[str]] = []
+    inline_fallback_inserted = False
+
+    def _strip_inline_mcp_assignment(block_lines: list[str], table_segs: list[str]) -> list[str]:
+        """Remove target server inline/dotted overrides and expand root `mcp_servers = { ... }`."""
+        nonlocal inline_fallback_inserted
+        out_lines: list[str] = []
+        b_ml: str | None = None
+        b_depth = 0
+        skipping = False
+        for i_ln, ln in enumerate(block_lines):
+            if i_ln == 0 and table_segs:
+                out_lines.append(ln)
+                continue
+            if skipping:
+                b_ml, b_depth = _scan_toml_value_state(ln, b_ml, b_depth)
+                if b_ml is None and b_depth == 0:
+                    skipping = False
+                continue
+            if b_ml is None and b_depth == 0:
+                asgn = _parse_toml_assignment_key(ln)
+                if asgn is not None:
+                    segs, rhs = asgn
+                    full = table_segs + segs
+                    if full == ["mcp_servers"]:
+                        # Root inline table `mcp_servers = { ... }`: expand cleanly into standard
+                        # `[mcp_servers.<name>]` sections so `[mcp_servers."lefttosolve-fleet"]`
+                        # never conflicts with an immutable inline table declaration.
+                        b_ml, b_depth = _scan_toml_value_state(rhs, b_ml, b_depth)
+                        if parsed_existing is not None:
+                            raw_servers = parsed_existing.get("mcp_servers")
+                            if not isinstance(raw_servers, dict):
+                                raise ValueError(
+                                    "Existing Codex TOML config defines non-table `mcp_servers`."
+                                )
+                            expanded_inline_blocks.extend(
+                                _render_expanded_mcp_servers_blocks(
+                                    raw_servers, exclude_server=server_name
+                                )
+                            )
+                            if b_ml is not None or b_depth > 0:
+                                skipping = True
+                            continue
+                        # Pure-Python 3.10 fallback (no tomllib): merge directly inside inline table.
+                        inline_entries = _split_toml_inline_table_items(rhs)
+                        if inline_entries is not None and b_ml is None and b_depth == 0:
+                            kept_pairs = [
+                                f"{'.'.join(_format_toml_key(k) for k in e_segs)} = {e_rhs}"
+                                for e_segs, e_rhs in inline_entries
+                                if not (e_segs and e_segs[0] == server_name)
+                            ]
+                            kept_pairs.append(
+                                f"{_toml_quote(server_name)} = {_toml_format_value(entry)}"
+                            )
+                            out_lines.append(f"mcp_servers = {{ {', '.join(kept_pairs)} }}")
+                            inline_fallback_inserted = True
+                            continue
+                        raise ValueError(
+                            "Cannot merge inline `mcp_servers` table without Python 3.11+ tomllib."
+                        )
+                    if len(full) >= 2 and full[0] == "mcp_servers" and full[1] == server_name:
+                        b_ml, b_depth = _scan_toml_value_state(rhs, b_ml, b_depth)
+                        if b_ml is not None or b_depth > 0:
+                            skipping = True
+                        continue
+                    b_ml, b_depth = _scan_toml_value_state(rhs, b_ml, b_depth)
+                    out_lines.append(ln)
+                    continue
+            b_ml, b_depth = _scan_toml_value_state(ln, b_ml, b_depth)
+            out_lines.append(ln)
+        return out_lines
+
+    rebuilt_blocks: list[list[str]] = []
+    pending_comments: list[str] = []
+    inserted = False
+    for b_idx, blk in enumerate(blocks):
+        is_arr = bool(blk["is_array"])
+        segs = list(blk["segments"])
+        b_lines = list(blk["lines"])
+        has_next = b_idx + 1 < len(blocks)
+
+        if _is_target_mcp_table(is_arr, segs, server_name):
+            _, trailing_comments = _split_trailing_comments(b_lines) if has_next else (b_lines, [])
+            if not inserted:
+                emitted = list(new_section_lines)
+                if pending_comments:
+                    emitted = pending_comments + emitted
+                    pending_comments = []
+                rebuilt_blocks.append(emitted)
+                inserted = True
+            detached = [ln for ln in trailing_comments if ln.strip()]
+            if detached:
+                pending_comments.extend(detached)
+            continue
+
+        # Strip dotted or inline key overrides for our server inside root or `[mcp_servers]`.
+        if not is_arr and (segs == [] or segs == ["mcp_servers"]):
+            b_lines = _strip_inline_mcp_assignment(b_lines, segs)
+
+        # Preserve non-empty blocks cleanly, keeping any detached leading comments attached.
+        if any(ln.strip() for ln in b_lines):
+            if pending_comments:
+                trimmed_b = list(b_lines)
+                while trimmed_b and not trimmed_b[0].strip():
+                    trimmed_b.pop(0)
+                b_lines = pending_comments + trimmed_b
+                pending_comments = []
+            rebuilt_blocks.append(b_lines)
+
+    if pending_comments:
+        rebuilt_blocks.append(pending_comments)
+
+    if expanded_inline_blocks:
+        rebuilt_blocks.extend(expanded_inline_blocks)
+
+    if not inserted and not inline_fallback_inserted:
+        rebuilt_blocks.append(list(new_section_lines))
+
+    # Join blocks with clean single blank-line separation while keeping intra-block formatting intact.
+    final_lines: list[str] = []
+    for idx, b_lines in enumerate(rebuilt_blocks):
+        trimmed = list(b_lines)
+        while trimmed and not trimmed[0].strip():
+            trimmed.pop(0)
+        while trimmed and not trimmed[-1].strip():
+            trimmed.pop()
+        if not trimmed:
+            continue
+        if final_lines:
+            final_lines.append("")
+        final_lines.extend(trimmed)
+
+    merged = "\n".join(final_lines) + "\n"
+    if tomllib is not None:
+        try:
+            verified = tomllib.loads(merged)
+        except Exception as exc:
+            raise ValueError(f"Merged Codex TOML failed validation: {exc}") from exc
+        servers = verified.get("mcp_servers")
+        if not isinstance(servers, dict) or server_name not in servers:
+            raise ValueError(f"Merged Codex TOML missing mcp_servers.{server_name!r} after merge.")
+    return merged
+
+
+# ---------- Public detection & registration API ----------
+
+
+def _config_paths_for_harness(cfg: FleetConfig, harness: str) -> tuple[Path, Path]:
+    spec = _HARNESS_SPECS[harness]
+    ws_path = cfg.paths.root / spec["workspace_rel"]
+    user_path = Path.home() / spec["user_rel"]
+    return ws_path, user_path
+
+
+def _is_mcp_registered_at(path: Path, fmt: str) -> bool:
+    if fmt == "toml":
+        return _toml_has_mcp_server(path, MCP_SERVER_NAME)
+    return _json_has_mcp_server(path, MCP_SERVER_NAME)
+
+
+def detect_installed_harnesses(cfg: FleetConfig) -> list[dict[str, Any]]:
+    """Read-only detection of installed Tier-1 harnesses and MCP registration status."""
+    configured = set(cfg.active_harnesses())
+    results: list[dict[str, Any]] = []
+
+    for hid in TIER1_HARNESSES:
+        spec = _HARNESS_SPECS[hid]
+        cli_bin = _resolve_first_binary(spec["binaries"])
+        if hid == "antigravity":
+            ag_dir = Path.home() / ".gemini" / "antigravity"
+            installed = bool(cli_bin) or ag_dir.is_dir()
+        else:
+            installed = bool(cli_bin)
+
+        ws_path, user_path = _config_paths_for_harness(cfg, hid)
+        fmt = str(spec["format"])
+        ws_reg = _is_mcp_registered_at(ws_path, fmt)
+        user_reg = _is_mcp_registered_at(user_path, fmt)
+        mcp_registered = ws_reg or user_reg
+
+        if ws_reg:
+            effective_cfg = ws_path
+            reg_scope = "workspace"
+        elif user_reg:
+            effective_cfg = user_path
+            reg_scope = "user"
+        else:
+            effective_cfg = ws_path
+            reg_scope = "none"
+
+        results.append(
+            {
+                "id": hid,
+                "display_name": str(spec["display_name"]),
+                "mode": str(spec["mode"]),
+                "cli_binary": cli_bin,
+                "installed": installed,
+                "config_path": str(effective_cfg),
+                "workspace_config_path": str(ws_path),
+                "user_config_path": str(user_path),
+                "mcp_registered": mcp_registered,
+                "registered_scope": reg_scope,
+                "configured_in_fleet": hid in configured,
+            }
+        )
+
+    return results
+
+
+def _merge_json_mcp_file(
+    target_path: Path,
+    entry: dict[str, Any],
+    *,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Atomically merge `MCP_SERVER_NAME` into a JSON `mcpServers` config file with `.bak` safety."""
+    if is_link_or_junction(target_path):
+        raise OSError(f"Refusing to modify symlink or junction: {target_path}")
+
+    existed = target_path.is_file()
+    raw_bytes = b""
+    existing_obj: dict[str, Any] = {}
+    existing_norm = ""
+
+    if existed:
+        raw_bytes = target_path.read_bytes()
+        existing_text = raw_bytes.decode("utf-8")
+        existing_norm = existing_text.replace("\r\n", "\n")
+        if existing_norm.strip():
+            try:
+                parsed = json.loads(existing_norm, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise ValueError(f"Refusing to overwrite invalid JSON config {target_path}: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Expected JSON object root in {target_path}, got {type(parsed).__name__}.")
+            existing_obj = parsed
+
+    merged_obj = copy.deepcopy(existing_obj)
+    raw_servers = merged_obj.get("mcpServers")
+    if raw_servers is None:
+        servers: dict[str, Any] = {}
+        merged_obj["mcpServers"] = servers
+    elif isinstance(raw_servers, dict):
+        servers = raw_servers
+    else:
+        raise ValueError(f"Expected `mcpServers` to be a JSON object in {target_path}.")
+
+    already_matching = existed and servers.get(MCP_SERVER_NAME) == entry
+    servers[MCP_SERVER_NAME] = copy.deepcopy(entry)
+    rendered = json.dumps(merged_obj, indent=2, allow_nan=False) + "\n"
+    changed = (not existed) or (not already_matching and existing_norm != rendered)
+
+    backup_path: str | None = None
+    written = False
+    if not dry_run and changed:
+        if existed:
+            bak = target_path.with_name(target_path.name + ".bak")
+            if is_link_or_junction(bak):
+                raise OSError(f"Refusing to write backup through symlink or junction: {bak}")
+            atomic_write_bytes(bak, raw_bytes)
+            backup_path = str(bak)
+        atomic_write_text(target_path, rendered)
+        written = True
+
+    return {
+        "config_path": str(target_path),
+        "written": written,
+        "changed": changed,
+        "already_registered": already_matching,
+        "backup_path": backup_path,
+        "preview": existing_norm if (already_matching and not changed) else rendered,
+    }
+
+
+def _merge_toml_mcp_file(
+    target_path: Path,
+    entry: dict[str, Any],
+    *,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Atomically merge `[mcp_servers."lefttosolve-fleet"]` into a Codex TOML config with `.bak` safety."""
+    if is_link_or_junction(target_path):
+        raise OSError(f"Refusing to modify symlink or junction: {target_path}")
+
+    existed = target_path.is_file()
+    raw_bytes = b""
+    existing_norm = ""
+
+    if existed:
+        raw_bytes = target_path.read_bytes()
+        existing_norm = raw_bytes.decode("utf-8").replace("\r\n", "\n")
+
+    rendered = _merge_codex_toml(existing_norm, entry, MCP_SERVER_NAME)
+    changed = (not existed) or (existing_norm != rendered)
+    already_matching = existed and not changed
+
+    backup_path: str | None = None
+    written = False
+    if not dry_run and changed:
+        if existed:
+            bak = target_path.with_name(target_path.name + ".bak")
+            if is_link_or_junction(bak):
+                raise OSError(f"Refusing to write backup through symlink or junction: {bak}")
+            atomic_write_bytes(bak, raw_bytes)
+            backup_path = str(bak)
+        atomic_write_text(target_path, rendered)
+        written = True
+
+    return {
+        "config_path": str(target_path),
+        "written": written,
+        "changed": changed,
+        "already_registered": already_matching,
+        "backup_path": backup_path,
+        "preview": rendered,
+    }
+
+
+def register_harness_mcp(
+    cfg: FleetConfig,
+    harness: str,
+    *,
+    scope: str = "workspace",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Register the `lefttosolve-fleet` MCP server for a single validated harness."""
+    h = (harness or "").strip().lower()
+    if h not in VALID_HARNESSES:
+        raise ValueError(f"Invalid harness {harness!r}; expected one of {', '.join(VALID_HARNESSES)}.")
+    sc = (scope or "workspace").strip().lower()
+    if sc not in _VALID_SCOPES:
+        raise ValueError(f"Invalid scope {scope!r}; expected one of {', '.join(_VALID_SCOPES)}.")
+
+    entry = build_mcp_server_entry(cfg)
+    json_snippet = {"mcpServers": {MCP_SERVER_NAME: copy.deepcopy(entry)}}
+
+    if h == "generic-mcp":
+        return {
+            "ok": True,
+            "harness": h,
+            "scope": sc,
+            "format": "json",
+            "server_name": MCP_SERVER_NAME,
+            "config_path": "",
+            "written": False,
+            "changed": False,
+            "already_registered": False,
+            "dry_run": bool(dry_run),
+            "backup_path": None,
+            "preview": json.dumps(json_snippet, indent=2, allow_nan=False) + "\n",
+            "entry": entry,
+            "snippet": json_snippet,
+            "message": "Add `snippet` to your MCP-compatible harness configuration.",
+        }
+
+    spec = _HARNESS_SPECS[h]
+    ws_path, user_path = _config_paths_for_harness(cfg, h)
+    fmt = str(spec["format"])
+
+    if h == "antigravity" and sc == "user":
+        user_already = _json_has_mcp_server(user_path, MCP_SERVER_NAME)
+        return {
+            "ok": True,
+            "harness": h,
+            "scope": sc,
+            "format": "json",
+            "server_name": MCP_SERVER_NAME,
+            "config_path": str(ws_path),
+            "written": False,
+            "changed": False,
+            "already_registered": user_already,
+            "dry_run": bool(dry_run),
+            "backup_path": None,
+            "preview": json.dumps(json_snippet, indent=2, allow_nan=False) + "\n",
+            "entry": entry,
+            "snippet": json_snippet,
+            "message": (
+                "Paste `snippet` into your Antigravity user MCP settings "
+                "(or run with scope='workspace' to write `.antigravity/mcp.json`)."
+            ),
+        }
+
+    target_path = ws_path if sc == "workspace" else user_path
+    if fmt == "toml":
+        merge_res = _merge_toml_mcp_file(target_path, entry, dry_run=bool(dry_run))
+        snippet: Any = _render_codex_toml_section(entry, MCP_SERVER_NAME)
+    else:
+        merge_res = _merge_json_mcp_file(target_path, entry, dry_run=bool(dry_run))
+        snippet = json_snippet
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "harness": h,
+        "scope": sc,
+        "format": fmt,
+        "server_name": MCP_SERVER_NAME,
+        **merge_res,
+        "dry_run": bool(dry_run),
+        "entry": entry,
+        "snippet": snippet,
+    }
+    if h == "antigravity":
+        result["message"] = (
+            "Wrote workspace manifest `.antigravity/mcp.json`; also paste `snippet` into "
+            "Antigravity user MCP settings if needed."
+            if merge_res["written"]
+            else "Workspace manifest `.antigravity/mcp.json` ready; paste `snippet` into "
+            "Antigravity user MCP settings if needed."
+        )
+    return result
+
+
+def register_all_configured_harnesses(
+    cfg: FleetConfig,
+    *,
+    scope: str = "workspace",
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Register the `lefttosolve-fleet` MCP server for every harness configured in `cfg.pools`."""
+    results: list[dict[str, Any]] = []
+    for harness in cfg.active_harnesses():
+        results.append(register_harness_mcp(cfg, harness, scope=scope, dry_run=dry_run))
+    return results
