@@ -1,17 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 43 43" width="43" height="43">
-<title>LeftToSolve Fleet</title>
-<g transform="translate(0 0) scale(1)">
-<rect x="0" y="0" width="43" height="43" rx="9" fill="#0C0E32"/>
-<g shape-rendering="crispEdges">
-<g transform="translate(2.6875 2.6875) scale(2.6875)">
-<path d="M6 0h2v1H6ZM6 1h2v1H6ZM6 2h2v1H6ZM2 3h1v1H2ZM5 3h4v1H5ZM11 3h1v1H11ZM2 4h1v1H2ZM4 4h1v1H4ZM9 4h1v1H9ZM11 4h1v1H11ZM4 5h1v1H4ZM9 5h1v1H9ZM2 6h3v1H2ZM9 6h3v1H9ZM2 7h1v1H2ZM5 7h1v1H5ZM8 7h1v1H8ZM11 7h1v1H11ZM1 8h1v1H1ZM4 8h2v1H4ZM8 8h2v1H8ZM12 8h1v1H12ZM1 9h1v1H1ZM6 9h2v1H6ZM12 9h1v1H12Z" fill="#F3FDFF"/>
-<path d="M5 2h1v1H5ZM8 2h1v1H8ZM6 7h2v1H6ZM0 9h1v1H0ZM13 9h1v1H13ZM6 12h2v1H6Z" fill="#FFDF59"/>
-<path d="M5 4h1v1H5ZM8 4h1v1H8ZM5 5h1v1H5ZM8 5h1v1H8ZM6 6h2v1H6Z" fill="#151355"/>
-<path d="M6 4h2v1H6ZM6 5h2v1H6ZM4 12h1v1H4ZM9 12h1v1H9Z" fill="#44F6FF"/>
-<path d="M2 5h1v1H2ZM11 5h1v1H11ZM6 8h2v1H6ZM0 10h1v1H0ZM5 10h4v1H5ZM13 10h1v1H13ZM6 13h2v1H6Z" fill="#FF5035"/>
-<path d="M5 6h1v1H5ZM8 6h1v1H8ZM4 7h1v1H4ZM9 7h1v1H9ZM3 8h1v1H3ZM10 8h1v1H10ZM3 9h2v1H3ZM9 9h2v1H9ZM2 10h1v1H2ZM4 10h1v1H4ZM9 10h1v1H9ZM11 10h1v1H11ZM0 11h1v1H0ZM5 11h4v1H5ZM13 11h1v1H13Z" fill="#386EFF"/>
-<path d="M1 7h1v1H1ZM3 7h1v1H3ZM10 7h1v1H10ZM12 7h1v1H12ZM2 8h1v1H2ZM11 8h1v1H11ZM2 9h1v1H2ZM5 9h1v1H5ZM8 9h1v1H8ZM11 9h1v1H11ZM1 10h1v1H1ZM12 10h1v1H12ZM4 11h1v1H4ZM9 11h1v1H9Z" fill="#87C9FF"/>
-</g>
-</g>
-</g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#1e293b"/>
+  <path d="M18 44V20h6v18h14v6H18z" fill="#38bdf8"/>
+  <circle cx="44" cy="22" r="6" fill="#34d399"/>
+  <path d="M38 35h12" stroke="#94a3b8" stroke-width="4" stroke-linecap="round"/>
 </svg>

@@ -1,17 +1,6 @@
-<h1 align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lefttosolve-fleet.png">
-    <img src="docs/assets/lefttosolve-fleet.gif" width="100%" alt="LeftToSolve Fleet — Lemmas locked and loaded. Three solver ships turn equations into green checkmarks.">
-  </picture>
-</h1>
+# LeftToSolve Fleet
 
-<p align="center">
-  <a href="https://github.com/ordinarybob/lefttosolve-fleet/releases/latest"><strong>Latest release</strong></a> &nbsp;·&nbsp;
-  <a href="docs/GETTING_STARTED.md">Getting started</a> &nbsp;·&nbsp;
-  <a href="#go-deeper-guides--technical-docs">Documentation</a>
-</p>
-
-**LeftToSolve Fleet** coordinates AI agents working on [open math problems](https://lefttosolve.com) in Lean 4. Each solver gets its own workspace. Fleet keeps agents from duplicating work, adjusts proof checks to fit your machine, and shares winning techniques across the team.
+**A self-improving, self-tuning Lean 4 solver-fleet orchestration engine for [lefttosolve.com](https://lefttosolve.com) — turning a group of AI agents into a collision-proof fleet that maximizes realized points per hour and gets smarter every cycle.**
 
 Works with **Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, or any AI agent that can run terminal commands. Built in pure Python 3.10+ (zero third-party runtime dependencies) for **Windows, macOS, Linux, and WSL2**.
 
@@ -69,15 +58,6 @@ Opening 4, 6, 8 or more AI agents (`lts-fleet init` configures **1–64** solver
 ```
 
 ### Why the Fleet Compounds Over Time
-
-A **lemma** is a result you prove once and use in other proofs. In the banner, the lead ship fires a gold ∴ (“therefore”). When it turns green, both wingmen get a copy. The fleet works on the same principle. When one solver finds a faster proof technique, the overseer adds it to the [shared playbook](docs/LEAN4_PATTERNS.md).
-
-<p align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lemma-shot.png">
-    <img src="docs/assets/lemma-shot.gif" width="384" alt="A gold three-dot shot hits b² and turns green. Two ships reuse it to clear the rest of a² + b² = c².">
-  </picture>
-</p>
 
 - **Failure Immunity (Shared Fleet Memory):** When any solver hits an unprovable core, mis-stated lemma, or dead tree, releasing with `--reason` writes to `claims/skip_targets.jsonl` — mechanically blocking every sibling agent from ever wasting cycles on that dead end again.
 - **Anti-Drift Active Optimization:** Unsupervised LLM fleets degrade over long runs (shopping without compiling, chasing held points on open conjectures, retrying flaky steps). The Active Overseer enforces hard 5-minute feasibility and 20-minute kill-switch discipline, catches live online PR races, and turns repeated failure classes (`>= 2` times) into permanent workflow/config upgrades ("every retry is a tooling bug").
