@@ -2,7 +2,7 @@
 
 # LeftToSolve Fleet
 
-**A self-improving, self-tuning Lean 4 solver-fleet orchestration engine for [lefttosolve.com](https://lefttosolve.com) — turning a group of AI agents into a collision-proof fleet that maximizes realized points per hour and gets smarter every cycle.**
+**A self-improving, self-tuning Lean 4 solver-fleet orchestration engine for [lefttosolve.com](https://lefttosolve.com) — turning a group of AI agents into a collision-proof fleet that maximizes realized solves per hour and gets smarter every cycle.**
 
 Works with **Claude Code, Codex, Antigravity, Gemini CLI, Cursor**, or any AI agent that can run terminal commands. Built in pure Python 3.10+ (zero third-party runtime dependencies) for **Windows, macOS, Linux, and WSL2**.
 
