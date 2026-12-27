@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -1195,12 +1196,29 @@ def _item_and_ancestor_lock_ids(item_ids: list[str]) -> list[tuple[str, list[str
     return out
 
 
+def _compute_top_level_parents(item_ids: list[str]) -> list[str]:
+    """Return top-most reduction parent targets across `item_ids` (excluding nested sub-reductions)."""
+    parents: set[str] = set()
+    for raw in item_ids:
+        pid = clean_problem_id(raw)
+        if not pid:
+            continue
+        m = re.match(r"^(.+)\.R\d+$", pid)
+        if m:
+            parents.add(m.group(1))
+    top: list[str] = []
+    for p in sorted(parents):
+        if not any(other != p and p.startswith(f"{other}.") for other in parents):
+            top.append(p)
+    return top
+
+
 def _find_foreign_claim_conflicts(
     cfg: FleetConfig,
     worker: str,
     item_ids: list[str],
 ) -> list[tuple[str, str, str]]:
-    """Return `[(item_id, locked_id, foreign_solver), ...]` if any item or ancestor is locked by another worker."""
+    """Return `[(item_id, locked_id, foreign_solver), ...]` if any item/ancestor/descendant is locked by another worker."""
     try:
         w = normalize_worker_id(worker, allow_empty=True)
     except ValueError:
@@ -1217,6 +1235,7 @@ def _find_foreign_claim_conflicts(
 
     conflicts: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
+    top_parents = _compute_top_level_parents(item_ids)
     for pid, chain in _item_and_ancestor_lock_ids(item_ids):
         for anc in chain:
             owner = foreign_by_prob.get(anc)
@@ -1225,7 +1244,85 @@ def _find_foreign_claim_conflicts(
                 if rec not in seen:
                     seen.add(rec)
                     conflicts.append(rec)
+        # Descendant conflict: another solver holds a child inside an item we are submitting
+        pref = f"{pid}."
+        for f_prob, f_owner in foreign_by_prob.items():
+            if f_prob.startswith(pref):
+                rec = (pid, f_prob, f_owner)
+                if rec not in seen:
+                    seen.add(rec)
+                    conflicts.append(rec)
+    for tp in top_parents:
+        tp_owner = foreign_by_prob.get(tp)
+        if tp_owner:
+            rec = (tp, tp, tp_owner)
+            if rec not in seen:
+                seen.add(rec)
+                conflicts.append(rec)
+        tp_pref = f"{tp}."
+        for f_prob, f_owner in foreign_by_prob.items():
+            if f_prob.startswith(tp_pref):
+                rec = (tp, f_prob, f_owner)
+                if rec not in seen:
+                    seen.add(rec)
+                    conflicts.append(rec)
     return conflicts
+
+
+def _ensure_atomic_parent_locks(
+    cfg: FleetConfig,
+    worker: str,
+    item_ids: list[str],
+) -> tuple[bool, list[str], str]:
+    """Atomically ensure `claims/<top_parent>.lock` exists for `worker` so in-flight atomic batches are visible to siblings."""
+    w = normalize_worker_id(worker, allow_empty=False)
+    top_parents = _compute_top_level_parents(item_ids)
+    if not top_parents:
+        return True, [], ""
+    cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+    auto_created: list[str] = []
+    for tp in top_parents:
+        lp = cfg.paths.claims_dir / f"{tp}.lock"
+        payload = (
+            json.dumps(
+                {
+                    "problem": tp,
+                    "solver": w,
+                    "claimed_utc": utc_now_iso(),
+                    "pid": os.getpid(),
+                    "source": "atomic_submit",
+                },
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+        try:
+            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, payload.encode("utf-8"))
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+            auto_created.append(tp)
+        except FileExistsError:
+            try:
+                meta = json.loads(lp.read_text(encoding="utf-8", errors="replace"))
+                owner = normalize_worker_id(str(meta.get("solver", ""))) if isinstance(meta, dict) and meta.get("solver") else ""
+            except Exception:
+                owner = ""
+            if owner == w:
+                try:
+                    os.utime(lp, None)
+                except OSError:
+                    pass
+                continue
+            for created_tp in auto_created:
+                (cfg.paths.claims_dir / f"{created_tp}.lock").unlink(missing_ok=True)
+            return False, [], f"FOREIGN_CLAIM_ABORT: top-level parent {tp} is already claimed by worker '{owner or 'unknown'}'"
+    return True, auto_created, ""
 
 
 def _heartbeat_atomic_batch_locks(cfg: FleetConfig, worker: str, item_ids: list[str]) -> int:
@@ -1499,7 +1596,18 @@ def _run_oma_send(
         return 2, f"ERROR: tools/oma.sh not found at {oma_sh}"
 
     try:
-        for attempt in range(2):
+        backoff_unit = float(sub_cfg.get("send_retry_backoff_sec", 15.0))
+        if not math.isfinite(backoff_unit) or backoff_unit < 0.0:
+            backoff_unit = 15.0
+    except (TypeError, ValueError):
+        backoff_unit = 15.0
+    transient_send_re = re.compile(
+        r"http\s*429|too many requests|rate limit|temporarily unavailable|connection reset|50[234]\b",
+        re.I,
+    )
+
+    try:
+        for attempt in range(3):
             normalize_batch_tsv_crlf(batch_dir)
             proc = run_managed_subprocess(
                 [bash, str(oma_sh), "send"],
@@ -1518,15 +1626,24 @@ def _run_oma_send(
                 _try_sync_fork_upstream(cfg, reason="site_cap_or_pr_fallback")
                 fork_synced = True
                 if attempt == 0 and proc.returncode != 0 and _FORK_STALE_RETRY_RE.search(out):
-                    time.sleep(2)
+                    time.sleep(min(2.0, backoff_unit))
                     continue
 
             if proc.returncode == 0:
                 return 0, out
-            # Retry ONCE only for local ref/index lock contention (never stack 3x retries into 429 storms!)
+            # Retry ONCE for local ref/index lock contention
             if attempt == 0 and re.search(r"cannot lock ref|index\.lock|Another git process", out, re.I):
                 _cleanup_stale_git_and_batch_locks(cfg, sub_oma)
-                time.sleep(3)
+                time.sleep(min(3.0, backoff_unit))
+                continue
+            # Bounded LF-normalized retry (up to 3 total attempts) on transient HTTP 429 / network errors
+            # while sending.tsv / queue.tsv still holds unsent rows
+            has_pending = (_count_tsv_rows(batch_dir / "sending.tsv") > 0) or (_count_tsv_rows(batch_dir / "queue.tsv") > 0)
+            if attempt < 2 and has_pending and transient_send_re.search(out):
+                normalize_batch_tsv_crlf(batch_dir)
+                delay = backoff_unit * (attempt + 1)
+                if delay > 0:
+                    time.sleep(delay)
                 continue
             return proc.returncode, out
     finally:
@@ -2922,6 +3039,12 @@ def run_atomic_submit(
                 add_raced_cache(cfg, c_stem, detail, permanent=True)
         return 4
 
+    # 2b. Auto-ensure top-level reduction parent claim locks so in-flight atomic verification is visible to siblings
+    ok_pl, auto_created_parents, pl_err = _ensure_atomic_parent_locks(cfg, w, item_ids)
+    if not ok_pl:
+        print(pl_err, file=sys.stderr)
+        return 3
+
     # 3. If `--verify-only`, run check_only=True under FIFO ticket queue with the 2h exact-SHA256 cache (no queue.tsv writes)
     if verify_only:
         backend = load_backend(cfg)
@@ -2980,6 +3103,8 @@ def run_atomic_submit(
                 print(f"[ok] {pid} checked in {vres.elapsed_sec:.1f}s")
         finally:
             _release_atomic_fifo_ticket(ticket_path)
+            for tp in auto_created_parents:
+                release_problem(cfg, w, tp)
 
         print(f"ATOMIC_VERIFY_ONLY_PASS: all {len(resolved)} item(s) clean (queue.tsv untouched).")
         return 0

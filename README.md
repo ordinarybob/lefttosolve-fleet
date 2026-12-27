@@ -22,7 +22,7 @@ Opening 4, 6, 8 or more AI agents (`lts-fleet init` configures **1–64** solver
 **LeftToSolve Fleet (`lts-fleet`)** is not a passive script wrapper — it is a **closed-loop, self-tuning solver-fleet orchestration engine** built around four pillars that continuously maximize **verified solves per hour** (with realized points tracked as secondary telemetry):
 
 1. **Deterministic Hygiene Daemon & Harness-Local Active Overseers:** A deterministic background Hygiene Daemon handles continuous race-checks, soundness spot-checks, orphan guards, and scratch/artifact pruning automatically. Each supported harness runs its own harness-local Active Overseer (`overseer.per_harness: true`), skeptically inspecting actual `.lean` files on disk, killing sunk-cost loops, salvaging timed-out progress via **Structured Partial-Work Rescue (`lts-fleet release --rescue`)**, and exchanging cross-harness wins and dead-end blocks exclusively through the neutral `lts-fleet` bus (`claims/armada_bus.jsonl`, `claims/skip_targets.jsonl`, and `docs/LEAN4_PATTERNS.md`).
-2. **Closed-Loop Self-Tuning Resource Controller & Remote Compile Offload:** Locally, `CompileSlotGate` (`quiet` | `balanced` | `max`) continuously probes live OS/cgroup/commit-safe RAM, accounts for the 20-second cold-start memory ramp of sibling Lean runs, dynamically paces concurrent compiles through a FIFO slot gate, and hot-reloads config edits with zero restarts. For heavy builds, `v0.4.0` adds built-in **SSH (`"ssh"`), HTTP (`"http"` + `lts-fleet compile-worker`), and Hybrid (`"hybrid"`) remote compile offload** with per-host `.olean` caching, unified `oma_lake_build.lock` + `.olean`/`.trace` parity, and strictly local credentials.
+2. **Closed-Loop Self-Tuning Resource Controller & Remote Compile Offload:** Locally, `CompileSlotGate` (`quiet` | `balanced` | `max`) continuously probes live OS/cgroup/commit-safe RAM, accounts for the 20-second cold-start memory ramp of sibling Lean runs, dynamically paces concurrent compiles with shipping-lane priority and per-worker interactive serialization, and hot-reloads config edits with zero restarts. For heavy builds, built-in **SSH (`"ssh"`), HTTP (`"http"` + `lts-fleet compile-worker`), and Hybrid (`"hybrid"`) remote compile offload** provide per-host `.olean` caching, per-problem-root `oma_lake_build_<root>.lock` + `.olean`/`.trace` parity, zero hold-and-wait slot scheduling, and strictly local credentials.
 3. **Unified `pools` Dispatch, MCP Server & Atomic Root Inlining:** `schema_version: 2` `pools` configuration lets you mix harnesses, models, and target tiers (`any`, `roots_and_leaves`, `deep_and_rescue`, `rescue_only`), expose shared fleet tools over **`lts-fleet mcp`** (with one-click harness registration), acquire collision-proof atomic `O_CREAT|O_EXCL` claim locks, and merge internal `H1..Hk` helper proofs into one standalone `<= 480 KiB` `proofs/<root>.lean` via **`lts-fleet inline`**.
 4. **Zero-Wait Non-Blocking Submission Pipeline (`<1s` Handoff):** The moment a proof compiles cleanly, the solver hands it off in under a second and sweeps the next sibling leaf while managed background daemons (`lts-fleet up --detach`) run full verification (accelerated by a 2-hour live exact-SHA256 verification cache), auto-recover from transient hiccups, and flush `OMA_SUBMIT=site` batches with adaptive backoff.
 
@@ -63,7 +63,7 @@ Opening 4, 6, 8 or more AI agents (`lts-fleet init` configures **1–64** solver
 
 - **Failure Immunity (Shared Fleet Memory):** When any solver hits an unprovable core, mis-stated lemma, or dead tree, releasing with `--reason` writes to `claims/skip_targets.jsonl` — mechanically blocking every sibling agent from ever wasting cycles on that dead end again.
 - **Anti-Drift Active Optimization:** Unsupervised LLM fleets degrade over long runs (shopping without compiling, chasing held points on open conjectures, retrying flaky steps). The Active Overseer enforces hard 5-minute feasibility and 20-minute kill-switch discipline, catches live online PR races, and turns repeated failure classes (`>= 2` times) into permanent workflow/config upgrades ("every retry is a tooling bug").
-- **Cross-Agent Pattern Harvesting:** Breakthrough Lean 4 kernel speedups and proof techniques discovered by top-performing solvers are codified into [`docs/LEAN4_PATTERNS.md`](docs/LEAN4_PATTERNS.md) (already seeded with **21 production-verified patterns** giving up to 30–50× kernel speedups) and [`docs/FLEET_SOP.md`](docs/FLEET_SOP.md) and shared through the neutral fleet bus so every pool benefits immediately.
+- **Cross-Agent Pattern Harvesting:** Breakthrough Lean 4 kernel speedups and proof techniques discovered by top-performing solvers are codified into [`docs/LEAN4_PATTERNS.md`](docs/LEAN4_PATTERNS.md) (already seeded with **24 production-verified patterns** giving up to 30–50× kernel speedups) and [`docs/FLEET_SOP.md`](docs/FLEET_SOP.md) and shared through the neutral fleet bus so every pool benefits immediately.
 - **Self-Tuning Hardware Saturation:** Because AI agents spend ~65–80% of wall time thinking on LLM calls and only ~20–35% compiling, `CompileSlotGate` safely oversubscribes agents (`~2×` compile slots) while dynamically throttling bursts against live free RAM — delivering maximum throughput without OOM-thrashing your machine.
 
 ---
@@ -96,25 +96,25 @@ Download the archive for your OS from [**GitHub Releases**](https://github.com/o
 
 | Platform | Release Artifact | How to Launch GUI | CLI for AI Agents |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | `lefttosolve-fleet-v0.4.0-windows-x64.zip` | Double-click `LeftToSolve Fleet.cmd` | Add `bin\` to User `PATH` (`lts-fleet`) |
-| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.4.0-macos-arm64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
-| **macOS (Intel)** | `lefttosolve-fleet-v0.4.0-macos-x64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
-| **Linux (x64)** | `lefttosolve-fleet-v0.4.0-linux-x64.tar.gz` | Run `./lefttosolve-fleet-gui` *(or `./install-desktop-entry.sh`)* | `bin/lts-fleet` *(or `~/.local/bin/lts-fleet`)* |
+| **Windows (x64)** | `lefttosolve-fleet-v0.4.1-windows-x64.zip` | Double-click `LeftToSolve Fleet.cmd` | Add `bin\` to User `PATH` (`lts-fleet`) |
+| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.4.1-macos-arm64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
+| **macOS (Intel)** | `lefttosolve-fleet-v0.4.1-macos-x64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
+| **Linux (x64)** | `lefttosolve-fleet-v0.4.1-linux-x64.tar.gz` | Run `./lefttosolve-fleet-gui` *(or `./install-desktop-entry.sh`)* | `bin/lts-fleet` *(or `~/.local/bin/lts-fleet`)* |
 
 Each portable bundle embeds an isolated, non-MSIX CPython 3.12 runtime and launches the **local desktop GUI (`127.0.0.1`)** directly with a guided 5-step **Setup Wizard**, live **Overview** monitor, one-click **Prompts & MCP Registration**, and validated **`fleet.config.json` Settings** editor.
 - **macOS Gatekeeper (unsigned download):** Run `xattr -dr com.apple.quarantine .` inside the extracted folder before first launch. `LeftToSolve Fleet.app` is self-contained and can be dragged to `/Applications` after clearing quarantine.
 - **Windows SmartScreen & `CreateProcess`:** Click **More info -> Run anyway** on first launch if SmartScreen prompts. Programmatic tools calling via Win32 `CreateProcess` with spaced final arguments can invoke `runtime\python.exe -I -X utf8 -m lts_fleet ...` directly.
 
-**Option B — Install from the `v0.4.0` Release Wheel (Zero Dependencies):**
+**Option B — Install from the `v0.4.1` Release Wheel (Zero Dependencies):**
 
-Download `lefttosolve_fleet-0.4.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
+Download `lefttosolve_fleet-0.4.1-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
 
 ```bash
 # With uv:
-uv tool install lefttosolve_fleet-0.4.0-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.4.1-py3-none-any.whl
 
 # Or with pipx:
-pipx install lefttosolve_fleet-0.4.0-py3-none-any.whl
+pipx install lefttosolve_fleet-0.4.1-py3-none-any.whl
 
 # Or in a standard Python virtual environment:
 # Linux / macOS / WSL2:
@@ -123,7 +123,7 @@ source .venv/bin/activate
 # Windows PowerShell (use python or py -3, not python3, to avoid the WindowsApps stub):
 # python -m venv .venv   # (or: py -3 -m venv .venv)
 # .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.4.0-py3-none-any.whl
+pip install lefttosolve_fleet-0.4.1-py3-none-any.whl
 ```
 
 <details>

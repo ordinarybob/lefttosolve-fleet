@@ -3004,6 +3004,108 @@ class FleetOrchestrationTests(unittest.TestCase):
         with mock.patch.object(Path, "read_text", side_effect=PermissionError("locked")):
             self.assertTrue(_atomic_ticket_owner_is_alive(ticket))
 
+    def test_error_first_compile_auto_claim_parents_and_send_429_retry(self) -> None:
+        """Error-first/tail-120 compile output, bidirectional atomic conflicts, auto parent locks, and LF-normalized 429 send retry."""
+        from lts_fleet.lean_ops import compile_lean_file
+        from lts_fleet.resources import ManagedProcResult
+        from lts_fleet.submitter import (
+            _compute_top_level_parents,
+            _ensure_atomic_parent_locks,
+            _find_foreign_claim_conflicts,
+            _run_oma_send,
+        )
+
+        # 1) compile_lean_file surfaces hard errors FIRST and prints OUTPUT TAIL (last 120) instead of top 120
+        w_oma = self.cfg.paths.worker_oma("a")
+        w_fc = self.cfg.paths.worker_fc("a")
+        w_scr = self.cfg.paths.worker_scratch("a")
+        for d in (w_oma, w_fc, w_scr):
+            d.mkdir(parents=True, exist_ok=True)
+        scr_f = w_scr / "warn_heavy.lean"
+        scr_f.write_text("theorem t : True := trivial\n", encoding="utf-8")
+
+        warns = [f"warn_heavy.lean:{i}:1: warning: unused x{i}" for i in range(1, 151)]
+        errs = ["warn_heavy.lean:180:2: error: unknown identifier 'missing_lemma'", "(kernel) failed"]
+        fake_out = "\n".join(warns + errs)
+        fake_res = CompileResult(
+            exit_code=1,
+            elapsed_sec=0.4,
+            wait_sec=0.0,
+            output=fake_out,
+            diagnostics=warns + [errs[0]],
+            backend_name="local",
+        )
+        fake_be = mock.Mock()
+        fake_be.name = "local"
+        fake_be.compile.return_value = fake_res
+
+        buf = io.StringIO()
+        with mock.patch("lts_fleet.lean_ops.load_backend", return_value=fake_be), \
+             mock.patch("lts_fleet.lean_ops.ensure_fc_imports_built", return_value=0), \
+             contextlib.redirect_stdout(buf):
+            rc = compile_lean_file(self.cfg, "a", str(scr_f), ignore_race=True)
+        self.assertEqual(rc, 1)
+        out_txt = buf.getvalue()
+        self.assertIn("ERRORS=2", out_txt)
+        self.assertIn("--- ERROR SUMMARY (first 40 errors) ---", out_txt)
+        self.assertIn("unknown identifier 'missing_lemma'", out_txt)
+        self.assertIn("--- OUTPUT TAIL (last 120 of 152 lines) ---", out_txt)
+
+        # 2) Top-level parent calculation & bidirectional descendant foreign-claim detection
+        items = ["mo-50.R1", "mo-50.R1.H1", "mo-50.R1.H1.R1", "mo-50.R1.H1.R1.H1"]
+        self.assertEqual(_compute_top_level_parents(items), ["mo-50"])
+
+        # Foreign solver 'b' holds descendant mo-50.R1.H2 -> blocks 'a' submitting mo-50.R1, NOT mo-50.R1.H1.R1
+        res_cl = claim_problem(self.cfg, "b", "mo-50.R1.H2", skip_remote_check=True)
+        self.assertTrue(res_cl.ok)
+        self.assertTrue(_find_foreign_claim_conflicts(self.cfg, "a", ["mo-50.R1", "mo-50.R1.H1"]))
+        self.assertEqual(
+            _find_foreign_claim_conflicts(self.cfg, "a", ["mo-50.R1.H1.R1", "mo-50.R1.H1.R1.H1"]),
+            [],
+        )
+
+        # Auto-creating parent lock works for disjoint mo-51 and blocks if owned by another solver
+        ok_p, created_p, err_p = _ensure_atomic_parent_locks(self.cfg, "a", ["mo-51.R1", "mo-51.R1.H1"])
+        self.assertTrue(ok_p, err_p)
+        self.assertEqual(created_p, ["mo-51"])
+        self.assertTrue((self.cfg.paths.claims_dir / "mo-51.lock").is_file())
+        ok_p2, _, err_p2 = _ensure_atomic_parent_locks(self.cfg, "b", ["mo-51.R1", "mo-51.R1.H1"])
+        self.assertFalse(ok_p2)
+        self.assertIn("FOREIGN_CLAIM_ABORT", err_p2)
+
+        # 3) _run_oma_send retries transient HTTP 429 up to 3x while normalizing CRLF on sending.tsv
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        sub_fc = self.cfg.paths.submitter_fc("submitter")
+        (sub_oma / "tools").mkdir(parents=True, exist_ok=True)
+        (sub_oma / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        bdir = sub_oma / ".oma" / "batch"
+        bdir.mkdir(parents=True, exist_ok=True)
+        sending_tsv = bdir / "sending.tsv"
+        sending_tsv.write_bytes(b"1700000000\tproofs/mo-51.lean\t" + b"a" * 40 + b"\tmo-51\tnone\r\n")
+
+        self.cfg.data["submission"]["send_retry_backoff_sec"] = 0.0
+        calls = {"n": 0, "saw_cr": []}
+
+        def _fake_send_proc(cmd, **kwargs):
+            if "fetch" in cmd:
+                return ManagedProcResult(0, "", "")
+            calls["n"] += 1
+            raw_b = sending_tsv.read_bytes() if sending_tsv.is_file() else b""
+            calls["saw_cr"].append(b"\r" in raw_b)
+            if calls["n"] < 3:
+                # Re-introduce CRLF to verify every retry strips it before invoking oma.sh send
+                sending_tsv.write_bytes(raw_b.replace(b"\n", b"\r\n"))
+                return ManagedProcResult(1, "", "HTTP 429 Too Many Requests")
+            sending_tsv.unlink(missing_ok=True)
+            return ManagedProcResult(0, "submitted ok", "")
+
+        with mock.patch.object(FleetConfig, "resolve_bash", return_value="bash"), \
+             mock.patch("lts_fleet.submitter.run_managed_subprocess", side_effect=_fake_send_proc):
+            src_rc, src_out = _run_oma_send(self.cfg, sub_oma, sub_fc, watchdog_sec=30)
+        self.assertEqual(src_rc, 0, src_out)
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(calls["saw_cr"], [False, False, False])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

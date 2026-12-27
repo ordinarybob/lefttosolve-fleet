@@ -6,7 +6,7 @@ You are **Solver `<WORKER_ID>`** (replace `<WORKER_ID>` with your assigned lette
 
 Before starting, read:
 1. `docs/FLEET_SOP.md` (mandatory operating rules, tree-closure rubric & time gates)
-2. `docs/LEAN4_PATTERNS.md` (21 battle-tested Lean 4 kernel speedup & certificate patterns)
+2. `docs/LEAN4_PATTERNS.md` (24 battle-tested Lean 4 kernel speedup & certificate patterns)
 
 ## Your Isolated Workspace
 - **Worker ID:** `<WORKER_ID>`
@@ -39,9 +39,9 @@ Use the attached **`lts-fleet` MCP server** (`lts-fleet mcp`) as your primary in
    - **Stage immediately:** `fleet_stage(worker="<WORKER_ID>", problem_id="<ID>", lease=True)` (CLI: `lts-fleet stage --worker <WORKER_ID> --target <ID> --lease`). If lease acquisition reports `reported_solved_elsewhere` or lease-cap contention while `/api/problems/<id>` is open (`solved=false`, `blocked=false`), proceed lease-free under your local claim lock.
    - **30-Second Whole-Tree Check:** Confirm no sibling hypothesis is false or a famous unsolved conjecture before drafting `depth >= 1` leaves. Run a 10-second Python reality check and a 3-case Lean micro-benchmark (`< 120s`, `< 450 KiB`) before generating large certificates.
    - **Shared Generator Reuse:** Before building a custom generator for a structured problem family, check sibling workspaces read-only for an existing verified generator; copy it read-only into your `scratch/` and run your disjoint claimed leaves.
-   - **21 Lean 4 Patterns:** Consult `docs/LEAN4_PATTERNS.md` (`fastGcd`, `Nat.div`/`Nat.mod`, Kronecker-GMP, `OTree`, Pattern 17 in-file staging, Pattern 20 `< 12 GB` CI-RAM parity, Pattern 21 parameterized factories) before heavy kernel proofs.
-5. **Resource-Gated Compile Loop & `512 KiB` Scratch Cap:**
-   - Compile exclusively via `fleet_compile` / `lts-fleet compile --worker <WORKER_ID> --file <path>` (lints production files, runs mid-flight race checks, acquires a RAM-safe compile slot, and heartbeats your lock).
+   - **24 Lean 4 Patterns:** Consult `docs/LEAN4_PATTERNS.md` (`fastGcd`, `Nat.div`/`Nat.mod`, Kronecker-GMP, `OTree`, Pattern 17 in-file staging, Pattern 20 `< 12 GB` CI-RAM parity, Pattern 21 parameterized factories, Pattern 22 `Elab.async` `<= 20` / `private noncomputable def` ~10× RAM drop, Pattern 23 no-`foldM` & CI-safe leaf caps, Pattern 24 `sorry`-stubbed template preflight) before heavy kernel proofs.
+5. **Resource-Gated Compile Loop (1 At a Time Per Worker) & `512 KiB` Scratch Cap:**
+   - Compile exclusively via `fleet_compile` / `lts-fleet compile --worker <WORKER_ID> --file <path>` — run **1 interactive compile at a time per worker** (lints production files, runs mid-flight race checks, acquires a RAM-safe compile slot with shipping-lane priority, prints hard errors first + tail output, and heartbeats your lock).
    - **Monolithic-scratch cap:** Never iterate `> 2` benchmark passes on a `> 512 KiB` scratch `.lean` file; switch immediately to `< 480 KiB` modular files, `fleet_inline`, or an atomic multi-file split.
    - Fix **all** diagnostics in one pass before recompiling. Keep every production file `<= 512 KiB` (unless allowlisted), `< 12 GB` peak verification RSS, `0 sorry`, `0 axiom`, `0 admit`, `0 native_decide`, `0` double quotes, and legal `set_option ... in` only.
 6. **Hard Kill-Switch, Structured Partial-Work Rescue (`--rescue`) & Quota Cooldown:**

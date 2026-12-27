@@ -2743,14 +2743,14 @@ class GuiAndPackagingTests(unittest.TestCase):
     # ---------- 18. Release notes v0.4.0 & release workflow enforcement ----------
 
     def test_release_notes_v040_and_workflow_enforcement(self) -> None:
-        notes_path = REPO_ROOT / "docs" / "releases" / "v0.4.0.md"
+        notes_path = REPO_ROOT / "docs" / "releases" / f"v{__version__}.md"
         self.assertTrue(notes_path.is_file(), f"Missing curated release notes: {notes_path}")
         self.assertEqual(notes_path.name, f"v{__version__}.md")
         notes_text = notes_path.read_text(encoding="utf-8")
         self.assertTrue(notes_text.strip(), "Release notes file must be non-empty")
 
         # Expected public sections are present
-        for required_phrase in ("LeftToSolve Fleet v0.4.0", "What's New", "Quick Install", "SHA256SUMS.txt"):
+        for required_phrase in (f"LeftToSolve Fleet v{__version__}", "What's New", "Quick Install", "SHA256SUMS.txt"):
             self.assertIn(required_phrase, notes_text)
 
         # Zero internal audit / test-count / lane / local-path leaks
@@ -2892,6 +2892,86 @@ class GuiAndPackagingTests(unittest.TestCase):
         hyb_empty = HybridBackend(FleetConfig(cfg_empty, self.cfg.config_path))
         self.assertEqual(hyb_empty._nodes, [])
         self.assertFalse(hyb_empty.health_check().ok)
+
+    # ---------- 20. Per-root locks, shipping-lane slot reservation, and error-first diagnostics ----------
+
+    def test_per_root_locks_shipping_priority_and_diagnostics(self) -> None:
+        from lts_fleet.backends import format_lean_diagnostics, oma_root_lock_name
+        from lts_fleet.backends.ssh_offload import _REMOTE_SSH_DRIVER
+
+        # 1) Per-root Lake lock parity across statement & reduction forms, and isolation across roots
+        s_lock = oma_root_lock_name("OMAStatements.S_Erdos1182_erdos_1182")
+        r_lock = oma_root_lock_name("OMAReductions/R_Erdos1182_erdos_1182_R2_H2.lean")
+        self.assertEqual(s_lock, r_lock)
+        self.assertEqual(s_lock, "oma_lake_build_Erdos1182_erdos_1182.lock")
+        other_lock = oma_root_lock_name("OMAReductions.R_Green14_W_3_16_R3_H1")
+        self.assertNotEqual(s_lock, other_lock)
+        self.assertEqual(other_lock, "oma_lake_build_Green14_W_3_16.lock")
+        self.assertEqual(oma_root_lock_name("FormalConjectures.ErdosProblems.«1182»"), "oma_lake_build_fc.lock")
+
+        # 2) Error-first + tail-120 diagnostics never bury tail errors under 150 warnings
+        warn_lines = [f"proofs/demo.lean:{i}:1: warning: unused variable x{i}" for i in range(1, 151)]
+        err_lines = [
+            "proofs/demo.lean:200:4: error: type mismatch",
+            "(kernel) excessive memory consumption detected",
+        ]
+        raw_out = "\n".join(warn_lines + err_lines)
+        dv = format_lean_diagnostics(raw_out, 1)
+        self.assertEqual(dv["error_count"], 2)
+        self.assertEqual(dv["hard_errors"], err_lines)
+        self.assertEqual(len(dv["tail_lines"]), 120)
+        self.assertEqual(dv["tail_lines"][-2:], err_lines)
+        self.assertEqual(dv["total_lines"], 152)
+
+        # 3) CompileWorkerServer shipping-lane reservation & disjoint per-root locks
+        worker_fc = Path(self._tmp.name) / "prio_fc"
+        worker_oma = Path(self._tmp.name) / "prio_oma"
+        worker_fc.mkdir()
+        worker_oma.mkdir()
+        w_srv = CompileWorkerServer(
+            ("127.0.0.1", 0),
+            self.cfg,
+            token="prio-tok",
+            node_id="prio-worker",
+            fc_dir=worker_fc,
+            oma_dir=worker_oma,
+            max_slots=3,
+        )
+        self.addCleanup(w_srv.server_close)
+
+        # Distinct roots get distinct in-process locks
+        self.assertIsNot(
+            w_srv._get_root_lock(oma_root_lock_name("OMAStatements.S_RootA")),
+            w_srv._get_root_lock(oma_root_lock_name("OMAStatements.S_RootB")),
+        )
+        self.assertIs(
+            w_srv._get_root_lock(oma_root_lock_name("OMAStatements.S_RootA")),
+            w_srv._get_root_lock(oma_root_lock_name("OMAReductions.R_RootA_R1_H1")),
+        )
+
+        # While a shipping verify is active, interactive compiles cap at 1/3 while shipping can claim slots 2 & 3
+        with w_srv._slot_cond:
+            w_srv._active_verifies = 1
+        self.assertTrue(w_srv._try_acquire_slot(priority="interactive"))
+        self.assertFalse(w_srv._try_acquire_slot(priority="interactive"))
+        self.assertTrue(w_srv._try_acquire_slot(priority="shipping"))
+        self.assertTrue(w_srv._try_acquire_slot(priority="shipping"))
+        self.assertFalse(w_srv._try_acquire_slot(priority="shipping"))
+        w_srv._release_slot(priority="shipping")
+        w_srv._release_slot(priority="shipping")
+        w_srv._release_slot(priority="interactive")
+        with w_srv._slot_cond:
+            w_srv._active_verifies = 0
+
+        # When idle (no shipping active), all 3 interactive slots are open
+        for _ in range(3):
+            self.assertTrue(w_srv._try_acquire_slot(priority="interactive"))
+        self.assertFalse(w_srv._try_acquire_slot(priority="interactive"))
+        for _ in range(3):
+            w_srv._release_slot(priority="interactive")
+
+        # 4) Embedded SSH driver script parses & compiles cleanly with zero syntax issues
+        compile(_REMOTE_SSH_DRIVER, "<ssh_driver>", "exec")
 
 
 if __name__ == "__main__":

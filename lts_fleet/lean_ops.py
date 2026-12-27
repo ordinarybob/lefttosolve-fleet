@@ -955,17 +955,30 @@ def compile_lean_file(
             timeout_sec=int(cfg.data.get("resources", {}).get("compile_timeout_sec", 600)),
         )
     )
+    from .backends import format_lean_diagnostics
+
+    diag_view = format_lean_diagnostics(
+        res.output,
+        res.exit_code,
+        diagnostics=res.diagnostics,
+        max_errors=40,
+        tail_lines=120,
+    )
     print(
         f"EXIT={res.exit_code} ELAPSED={res.elapsed_sec:.2f}s WAIT={res.wait_sec:.2f}s "
-        f"DIAGNOSTICS={len(res.diagnostics)} (backend={res.backend_name})"
+        f"DIAGNOSTICS={len(res.diagnostics)} ERRORS={diag_view['error_count']} (backend={res.backend_name})"
     )
-    if res.diagnostics:
-        print("--- DIAGNOSTIC SUMMARY (first 40) ---")
-        for d in res.diagnostics[:40]:
+    if diag_view["hard_errors"]:
+        print("--- ERROR SUMMARY (first 40 errors) ---")
+        for d in diag_view["hard_errors"]:
             print(d)
-    if res.exit_code != 0 and res.output:
-        print("--- FULL OUTPUT (first 120 lines) ---")
-        for line in res.output.splitlines()[:120]:
+    elif diag_view["diagnostics"]:
+        print("--- DIAGNOSTIC SUMMARY (first 40) ---")
+        for d in diag_view["diagnostics"]:
+            print(d)
+    if res.exit_code != 0 and diag_view["tail_lines"]:
+        print(f"--- OUTPUT TAIL (last {len(diag_view['tail_lines'])} of {diag_view['total_lines']} lines) ---")
+        for line in diag_view["tail_lines"]:
             print(line)
     elif res.exit_code == 0 and res.output:
         # Surface #check / #print / info: output cleanly on exit 0

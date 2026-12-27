@@ -354,6 +354,26 @@ def run_watched(cmd, cwd, env, timeout_sec, orig_ppid):
     return rc, out
 
 
+def oma_root_lock_name(mod_or_rel):
+    raw = strip_guillemets(str(mod_or_rel or "").strip()).replace("\\", "/")
+    if not raw:
+        return "oma_lake_build_global.lock"
+    if raw.startswith("FormalConjectures.") or raw.startswith("FormalConjectures/"):
+        return "oma_lake_build_fc.lock"
+    if raw.endswith(".lean"):
+        raw = raw[:-5]
+    if "/" in raw:
+        raw = raw.rsplit("/", 1)[-1]
+    elif raw.startswith("OMAStatements."):
+        raw = raw[len("OMAStatements.") :]
+    elif raw.startswith("OMAReductions."):
+        raw = raw[len("OMAReductions.") :]
+    root = re.sub(r"^[RS]_", "", raw)
+    root = re.sub(r"_R\d+.*$", "", root)
+    root = re.sub(r"[^A-Za-z0-9_]", "_", root).strip("_")[:80]
+    return f"oma_lake_build_{root or 'global'}.lock"
+
+
 class GlobalLakeLock:
     def __init__(self, lock_path):
         self.lock_path = Path(lock_path)
@@ -373,7 +393,7 @@ class GlobalLakeLock:
                     break
                 except FileExistsError:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError("Timed out waiting for oma_lake_build.lock")
+                        raise TimeoutError(f"Timed out waiting for {self.lock_path.name}")
                     time.sleep(0.25)
         return self
 
@@ -395,7 +415,124 @@ class GlobalLakeLock:
                 pass
 
 
-def ensure_fc_prereqs(fc_dir, lean_texts, lake_bin, env, timeout_sec, orig_ppid, explicit_modules=None):
+class RemoteSlotPool:
+    """POSIX flock-based slot pool with shipping-lane reservation and zero hold-and-wait helpers."""
+    def __init__(self, locks_dir, max_slots=3):
+        self.locks_dir = Path(locks_dir)
+        self.max_slots = max(1, min(64, int(max_slots or 3)))
+
+    def any_shipping_active(self):
+        if fcntl is None or not self.locks_dir.is_dir():
+            return False
+        for lp in self.locks_dir.glob("shipping_active_*.lock"):
+            try:
+                fp = lp.open("a+b")
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                except BlockingIOError:
+                    return True
+                finally:
+                    fp.close()
+            except OSError:
+                continue
+        return False
+
+    def acquire_shipping_marker(self):
+        if fcntl is None:
+            return None
+        self.locks_dir.mkdir(parents=True, exist_ok=True)
+        lp = self.locks_dir / f"shipping_active_{os.getpid()}.lock"
+        fp = lp.open("a+b")
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        return (fp, lp)
+
+    def release_shipping_marker(self, handle):
+        if not handle:
+            return
+        fp, lp = handle
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            fp.close()
+        except OSError:
+            pass
+        try:
+            lp.unlink()
+        except OSError:
+            pass
+
+    def try_acquire_slot(self, priority="interactive"):
+        if fcntl is None:
+            return True
+        self.locks_dir.mkdir(parents=True, exist_ok=True)
+        if priority != "shipping" and self.max_slots >= 2 and self.any_shipping_active():
+            cap = 1 if self.max_slots <= 3 else self.max_slots - 1
+            indices = range(cap)
+        elif priority == "shipping":
+            indices = range(self.max_slots - 1, -1, -1)
+        else:
+            indices = range(self.max_slots)
+        for idx in indices:
+            lp = self.locks_dir / f"lean_slot_{idx}.lock"
+            fp = lp.open("a+b")
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fp
+            except BlockingIOError:
+                fp.close()
+        return None
+
+    def acquire_slot_blocking(self, priority, timeout_sec, orig_ppid):
+        deadline = time.monotonic() + max(5.0, float(timeout_sec))
+        while True:
+            if os.getppid() != orig_ppid:
+                return None, "SSH_DISCONNECTED"
+            h = self.try_acquire_slot(priority=priority)
+            if h is not None:
+                return h, ""
+            if time.monotonic() >= deadline:
+                return None, "SLOT_WAIT_TIMEOUT"
+            time.sleep(0.25)
+
+    def release_slot(self, handle):
+        if handle is None or handle is True:
+            return
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+def run_root_locked_build(fc_dir, lock_name, slot_pool, priority, is_fresh_fn, build_fn, timeout_sec, orig_ppid):
+    lock_file = fc_dir / ".lake" / lock_name
+    deadline = time.monotonic() + max(5.0, float(timeout_sec))
+    while True:
+        if os.getppid() != orig_ppid:
+            return 129, "SSH_DISCONNECTED: caller vanished"
+        if is_fresh_fn():
+            return 0, ""
+        with GlobalLakeLock(lock_file):
+            if is_fresh_fn():
+                return 0, ""
+            slot_h = slot_pool.try_acquire_slot(priority=priority)
+            if slot_h is not None:
+                try:
+                    return build_fn()
+                finally:
+                    slot_pool.release_slot(slot_h)
+        if time.monotonic() >= deadline:
+            return 124, f"SLOT_WAIT_TIMEOUT: timed out building {lock_name}"
+        time.sleep(0.25)
+
+
+def ensure_fc_prereqs(fc_dir, lean_texts, lake_bin, env, timeout_sec, orig_ppid, slot_pool, priority="interactive", explicit_modules=None):
     mods = []
     for mod in (explicit_modules or []):
         mval = validate_fc_module(mod)
@@ -415,35 +552,37 @@ def ensure_fc_prereqs(fc_dir, lean_texts, lake_bin, env, timeout_sec, orig_ppid,
     missing = [m for m in mods if not is_tree_fresh(fc_dir, Path(*strip_guillemets(m).split(".")).with_suffix(".lean"))]
     if not missing:
         return 0, ""
-    lock_file = fc_dir / ".lake" / "oma_lake_build.lock"
-    with GlobalLakeLock(lock_file):
-        for mod in missing:
-            validate_fc_module(mod)
-            rel = Path(*strip_guillemets(mod).split(".")).with_suffix(".lean")
-            if is_tree_fresh(fc_dir, rel):
-                continue
-            rc, out = run_watched([lake_bin, "build", mod], fc_dir, env, timeout_sec, orig_ppid)
-            if rc != 0:
-                return rc, out
+    for mod in missing:
+        validate_fc_module(mod)
+        rel = Path(*strip_guillemets(mod).split(".")).with_suffix(".lean")
+        rc, out = run_root_locked_build(
+            fc_dir,
+            oma_root_lock_name(mod),
+            slot_pool,
+            priority,
+            lambda r=rel: is_tree_fresh(fc_dir, r),
+            lambda m_name=mod: run_watched([lake_bin, "build", m_name], fc_dir, env, timeout_sec, orig_ppid),
+            timeout_sec,
+            orig_ppid,
+        )
+        if rc != 0:
+            return rc, out
     return 0, ""
 
 
-def ensure_oma_prereqs(fc_dir, prereq_paths, lake_bin, env, threads, mem_mb, timeout_sec, orig_ppid):
+def ensure_oma_prereqs(fc_dir, prereq_paths, lake_bin, env, threads, mem_mb, timeout_sec, orig_ppid, slot_pool, priority="interactive"):
     oma_files = [p for p in prereq_paths if p.parts and p.parts[0] in ("OMAStatements", "OMAReductions")]
     if not oma_files:
         return 0, ""
     stale = [p for p in oma_files if not is_tree_fresh(fc_dir, p)]
     if not stale:
         return 0, ""
-    lock_file = fc_dir / ".lake" / "oma_lake_build.lock"
-    with GlobalLakeLock(lock_file):
-        for rel in stale:
-            if is_tree_fresh(fc_dir, rel):
-                continue
-            src = fc_dir / rel
+    for rel in stale:
+        def _build_one(rp=rel):
+            src = fc_dir / rp
             lib_dir = fc_dir / ".lake" / "build" / "lib" / "lean"
-            ol_dst = lib_dir / rel.with_suffix(".olean")
-            tr_dst = lib_dir / rel.with_suffix(".trace")
+            ol_dst = lib_dir / rp.with_suffix(".olean")
+            tr_dst = lib_dir / rp.with_suffix(".trace")
             ol_dst.parent.mkdir(parents=True, exist_ok=True)
             tmp_ol = ol_dst.parent / f".{ol_dst.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
             cmd = [
@@ -458,16 +597,30 @@ def ensure_oma_prereqs(fc_dir, prereq_paths, lake_bin, env, threads, mem_mb, tim
                 if rc != 0:
                     return rc, out
                 if not tmp_ol.is_file() or tmp_ol.stat().st_size == 0:
-                    return 1, f"ERROR: empty .olean produced for {rel}"
+                    return 1, f"ERROR: empty .olean produced for {rp}"
                 os.replace(tmp_ol, ol_dst)
                 trace_hash = hashlib.sha256(src.read_bytes()).hexdigest()
                 write_if_changed(tr_dst, (json.dumps({"src_sha256": trace_hash}) + "\n").encode("utf-8"))
+                return 0, ""
             finally:
                 if tmp_ol.is_file():
                     try:
                         tmp_ol.unlink()
                     except OSError:
                         pass
+
+        rc, out = run_root_locked_build(
+            fc_dir,
+            oma_root_lock_name(rel.as_posix()),
+            slot_pool,
+            priority,
+            lambda r=rel: is_tree_fresh(fc_dir, r),
+            _build_one,
+            timeout_sec,
+            orig_ppid,
+        )
+        if rc != 0:
+            return rc, out
     return 0, ""
 
 
@@ -499,6 +652,9 @@ def _run_main(t0, orig_ppid):
     timeout_sec = clamp_int(bundle.get("timeout_sec"), 600, 5, 3600, "timeout_sec")
     threads = clamp_int(bundle.get("lean_threads"), 4, 1, 64, "lean_threads")
     mem_mb = clamp_int(bundle.get("lean_memory_mb"), 10240, 512, 65536, "lean_memory_mb")
+    max_slots = clamp_int(bundle.get("max_slots"), 3, 1, 64, "max_slots")
+    worker_tag = re.sub(r"[^a-zA-Z0-9_-]", "", str(bundle.get("worker") or "").strip().lower())[:48]
+    slot_pool = RemoteSlotPool(fc_dir / ".lake" / "locks", max_slots=max_slots)
     env = build_env()
 
     if action == "compile":
@@ -557,85 +713,115 @@ def _run_main(t0, orig_ppid):
             print(SENTINEL + json.dumps(res, allow_nan=False), flush=True)
             return
 
-        synced_rels = []
-        lean_texts = []
-        for dst, rel_p, raw in prepared_prereqs:
-            write_if_changed(dst, raw)
-            synced_rels.append(rel_p)
-            lean_texts.append(raw.decode("utf-8", errors="replace"))
-
-        write_if_changed(target_dst, target_raw)
-        lean_texts.append(target_raw.decode("utf-8", errors="replace"))
-
-        fc_rc, fc_out = ensure_fc_prereqs(
-            fc_dir,
-            lean_texts,
-            lake_bin,
-            env,
-            timeout_sec,
-            orig_ppid,
-            explicit_modules=explicit_modules,
-        )
-        if fc_rc != 0:
-            diags = [ln for ln in fc_out.splitlines() if DIAG_RE.search(ln)]
-            res = {"exit_code": fc_rc, "elapsed_sec": round(time.monotonic() - t0, 2), "wait_sec": 0.0, "output": fc_out, "diagnostics": diags}
-            print(SENTINEL + json.dumps(res, allow_nan=False), flush=True)
-            return
-
-        oma_rc, oma_out = ensure_oma_prereqs(fc_dir, synced_rels, lake_bin, env, threads, mem_mb, timeout_sec, orig_ppid)
-        if oma_rc != 0:
-            diags = [ln for ln in oma_out.splitlines() if DIAG_RE.search(ln)]
-            res = {"exit_code": oma_rc, "elapsed_sec": round(time.monotonic() - t0, 2), "wait_sec": 0.0, "output": oma_out, "diagnostics": diags}
-            print(SENTINEL + json.dumps(res, allow_nan=False), flush=True)
-            return
-
-        cmd = [lake_bin, "env", "lean", "-j", str(threads), "-M", str(mem_mb)]
-        if max_hb > 0:
-            cmd.append(f"-DmaxHeartbeats={max_hb}")
-        cmd.extend(extra_args)
-
-        tmp_ol = None
-        if ol_dst is not None:
-            ol_dst.parent.mkdir(parents=True, exist_ok=True)
-            tmp_ol = ol_dst.parent / f".{ol_dst.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-            cmd.extend(["-o", str(tmp_ol)])
-        cmd.append(str(target_dst))
-
-        olean_b64 = None
+        worker_lock_ctx = GlobalLakeLock(fc_dir / ".lake" / "locks" / f"lean_fast_worker_{worker_tag}.lock") if worker_tag else None
+        if worker_lock_ctx is not None:
+            worker_lock_ctx.__enter__()
         try:
-            rc, out = run_watched(cmd, fc_dir, env, timeout_sec, orig_ppid)
-            if rc == 0 and tmp_ol is not None and ol_dst is not None:
-                if tmp_ol.is_file() and tmp_ol.stat().st_size > 0:
-                    os.replace(tmp_ol, ol_dst)
-                    tmp_ol = None
-                    tr_dst = ol_dst.with_suffix(".trace")
-                    tr_hash = hashlib.sha256(target_raw).hexdigest()
-                    write_if_changed(tr_dst, (json.dumps({"src_sha256": tr_hash}) + "\n").encode("utf-8"))
-                    ol_bytes = ol_dst.read_bytes()
-                    if len(ol_bytes) <= 16 * 1024 * 1024:
-                        olean_b64 = base64.b64encode(ol_bytes).decode("ascii")
-                else:
-                    rc = 1
-                    out = f"ERROR: Lean exited 0 but produced empty .olean for {ol_dst.name}\n{out}".strip()
-        finally:
-            if tmp_ol is not None and tmp_ol.is_file():
-                try:
-                    tmp_ol.unlink()
-                except OSError:
-                    pass
+            synced_rels = []
+            lean_texts = []
+            for dst, rel_p, raw in prepared_prereqs:
+                write_if_changed(dst, raw)
+                synced_rels.append(rel_p)
+                lean_texts.append(raw.decode("utf-8", errors="replace"))
 
-        diags = [ln for ln in out.splitlines() if DIAG_RE.search(ln)]
-        res = {
-            "exit_code": rc,
-            "elapsed_sec": round(time.monotonic() - t0, 2),
-            "wait_sec": 0.0,
-            "output": out,
-            "diagnostics": diags,
-        }
-        if olean_b64 is not None:
-            res["olean_b64"] = olean_b64
-        print(SENTINEL + json.dumps(res, allow_nan=False), flush=True)
-        return
+            write_if_changed(target_dst, target_raw)
+            lean_texts.append(target_raw.decode("utf-8", errors="replace"))
+
+            fc_rc, fc_out = ensure_fc_prereqs(
+                fc_dir,
+                lean_texts,
+                lake_bin,
+                env,
+                timeout_sec,
+                orig_ppid,
+                slot_pool,
+                priority="interactive",
+                explicit_modules=explicit_modules,
+            )
+            if fc_rc != 0:
+                diags = [ln for ln in fc_out.splitlines() if DIAG_RE.search(ln)]
+                res = {"exit_code": fc_rc, "elapsed_sec": round(time.monotonic() - t0, 2), "wait_sec": 0.0, "output": fc_out, "diagnostics": diags}
+                print(SENTINEL + json.dumps(res, allow_nan=False), flush=True)
+                return
+
+            oma_rc, oma_out = ensure_oma_prereqs(
+                fc_dir,
+                synced_rels,
+                lake_bin,
+                env,
+                threads,
+                mem_mb,
+                timeout_sec,
+                orig_ppid,
+                slot_pool,
+                priority="interactive",
+            )
+            if oma_rc != 0:
+                diags = [ln for ln in oma_out.splitlines() if DIAG_RE.search(ln)]
+                res = {"exit_code": oma_rc, "elapsed_sec": round(time.monotonic() - t0, 2), "wait_sec": 0.0, "output": oma_out, "diagnostics": diags}
+                print(SENTINEL + json.dumps(res, allow_nan=False), flush=True)
+                return
+
+            wait_t0 = time.monotonic()
+            slot_h, slot_err = slot_pool.acquire_slot_blocking("interactive", timeout_sec, orig_ppid)
+            wait_sec = round(time.monotonic() - wait_t0, 2)
+            if slot_err:
+                err_rc = 129 if slot_err == "SSH_DISCONNECTED" else 124
+                res = {"exit_code": err_rc, "elapsed_sec": round(time.monotonic() - t0, 2), "wait_sec": wait_sec, "output": f"{slot_err}: could not acquire remote compile slot", "diagnostics": []}
+                print(SENTINEL + json.dumps(res, allow_nan=False), flush=True)
+                return
+
+            cmd = [lake_bin, "env", "lean", "-j", str(threads), "-M", str(mem_mb)]
+            if max_hb > 0:
+                cmd.append(f"-DmaxHeartbeats={max_hb}")
+            cmd.extend(extra_args)
+
+            tmp_ol = None
+            if ol_dst is not None:
+                ol_dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp_ol = ol_dst.parent / f".{ol_dst.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+                cmd.extend(["-o", str(tmp_ol)])
+            cmd.append(str(target_dst))
+
+            olean_b64 = None
+            try:
+                rc, out = run_watched(cmd, fc_dir, env, timeout_sec, orig_ppid)
+                if rc == 0 and tmp_ol is not None and ol_dst is not None:
+                    if tmp_ol.is_file() and tmp_ol.stat().st_size > 0:
+                        os.replace(tmp_ol, ol_dst)
+                        tmp_ol = None
+                        tr_dst = ol_dst.with_suffix(".trace")
+                        tr_hash = hashlib.sha256(target_raw).hexdigest()
+                        write_if_changed(tr_dst, (json.dumps({"src_sha256": tr_hash}) + "\n").encode("utf-8"))
+                        ol_bytes = ol_dst.read_bytes()
+                        if len(ol_bytes) <= 16 * 1024 * 1024:
+                            olean_b64 = base64.b64encode(ol_bytes).decode("ascii")
+                    else:
+                        rc = 1
+                        out = f"ERROR: Lean exited 0 but produced empty .olean for {ol_dst.name}\n{out}".strip()
+            finally:
+                slot_pool.release_slot(slot_h)
+                if tmp_ol is not None and tmp_ol.is_file():
+                    try:
+                        tmp_ol.unlink()
+                    except OSError:
+                        pass
+
+            diags = [ln for ln in out.splitlines() if DIAG_RE.search(ln)]
+            res = {
+                "exit_code": rc,
+                "elapsed_sec": round(time.monotonic() - t0, 2),
+                "wait_sec": wait_sec,
+                "output": out,
+                "diagnostics": diags,
+            }
+            if olean_b64 is not None:
+                res["olean_b64"] = olean_b64
+            print(SENTINEL + json.dumps(res, allow_nan=False), flush=True)
+            return
+        finally:
+            if worker_lock_ctx is not None:
+                worker_lock_ctx.__exit__(None, None, None)
 
     if action == "verify":
         raw_prereqs = bundle.get("prereqs")
@@ -698,7 +884,22 @@ def _run_main(t0, orig_ppid):
             "OMA_BATCH_MAX": "999999",
             "OMA_BATCH_MINUTES": "999999",
         })
-        rc, out = run_watched([bash_bin, str(oma_sh), oma_action, problem_id], oma_dir, verify_env, timeout_sec, orig_ppid)
+        ship_marker = slot_pool.acquire_shipping_marker()
+        slot_h = None
+        wait_sec = 0.0
+        try:
+            wait_t0 = time.monotonic()
+            slot_h, slot_err = slot_pool.acquire_slot_blocking("shipping", timeout_sec, orig_ppid)
+            wait_sec = round(time.monotonic() - wait_t0, 2)
+            if slot_err:
+                err_rc = 129 if slot_err == "SSH_DISCONNECTED" else 124
+                res = {"exit_code": err_rc, "elapsed_sec": round(time.monotonic() - t0, 2), "wait_sec": wait_sec, "output": f"{slot_err}: could not acquire remote shipping slot", "transfer_batch": None}
+                print(SENTINEL + json.dumps(res, allow_nan=False), flush=True)
+                return
+            rc, out = run_watched([bash_bin, str(oma_sh), oma_action, problem_id], oma_dir, verify_env, timeout_sec, orig_ppid)
+        finally:
+            slot_pool.release_slot(slot_h)
+            slot_pool.release_shipping_marker(ship_marker)
 
         transfer_batch = None
         if rc == 0 and not check_only:
@@ -736,7 +937,7 @@ def _run_main(t0, orig_ppid):
         res = {
             "exit_code": rc,
             "elapsed_sec": round(time.monotonic() - t0, 2),
-            "wait_sec": 0.0,
+            "wait_sec": wait_sec,
             "output": out,
             "transfer_batch": transfer_batch,
         }
@@ -907,6 +1108,7 @@ class SSHCompileBackend:
                     self.max_slots_override = int(raw_max_slots)
             except (TypeError, ValueError):
                 pass
+        self.max_slots: int = compute_remote_slots(self.ram_gb, max_slots_override=self.max_slots_override)
         self.lean_threads = max(1, int(self.node_cfg.get("lean_threads") or self.options.get("lean_threads") or 4))
         self.lean_memory_mb = max(
             1024, int(self.node_cfg.get("lean_memory_mb") or self.options.get("lean_memory_mb") or 10240)
@@ -1062,6 +1264,8 @@ class SSHCompileBackend:
             remote_fc_dir=self.remote_fc_dir,
             remote_oma_dir=self.remote_oma_dir,
         )
+        bundle["worker"] = str(req.worker or "")
+        bundle["max_slots"] = int(self.max_slots)
         res, transport_err = self._invoke_remote_bundle(bundle, timeout_sec=float(req.timeout_sec or 600))
         if res is None:
             if self.fallback_local and has_functional_local_lake(req.fc_dir):
@@ -1128,6 +1332,7 @@ class SSHCompileBackend:
             "timeout_sec": int(req.timeout_sec or 1800),
             "lean_threads": self.lean_threads,
             "lean_memory_mb": self.lean_memory_mb,
+            "max_slots": int(self.max_slots),
             "olean_out_rel": None,
             "check_only": bool(req.check_only),
             "problem_id": str(req.problem_id),

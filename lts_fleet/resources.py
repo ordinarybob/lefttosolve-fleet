@@ -965,6 +965,8 @@ class CompileSlotGate:
         label: str = "worker",
         *,
         probe_fn: Callable[[], HostSnapshot] | None = None,
+        priority: str = "interactive",
+        worker: str = "",
     ):
         self.cfg = cfg
         self.probe_fn = probe_fn or probe_host
@@ -973,7 +975,10 @@ class CompileSlotGate:
         )
         self.slots_dir = cfg.paths.slots_dir
         self.label = label
+        self.priority = "shipping" if str(priority).strip().lower() == "shipping" else "interactive"
+        self.worker = re.sub(r"[^a-zA-Z0-9_-]", "", str(worker or "").strip().lower())[:48]
         self._slot_path: Path | None = None
+        self._worker_lock_path: Path | None = None
         self._ticket_path: Path | None = None
         self._token: str = uuid.uuid4().hex
 
@@ -1095,6 +1100,48 @@ class CompileSlotGate:
         )
         return alive
 
+    def _try_acquire_worker_lock(self, slot_max_age_sec: float) -> Path | None:
+        """Per-worker serialization lock for interactive compiles so one worker cannot flood global slots."""
+        if not self.worker or self.priority != "interactive":
+            return None
+        p = self.slots_dir / f"worker_interactive_{self.worker}.lock"
+        if p.is_file():
+            try:
+                meta = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                started = _finite_float(meta.get("ts"), 0.0) if isinstance(meta, dict) else 0.0
+                if not isinstance(meta, dict) or not lock_owner_is_alive(meta) or (time.time() - started) >= slot_max_age_sec:
+                    p.unlink(missing_ok=True)
+            except Exception:
+                try:
+                    if (time.time() - p.stat().st_mtime) > 30:
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        try:
+            fd = os.open(str(p), flags)
+        except FileExistsError:
+            return None
+        try:
+            payload = (
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "boot_id": host_boot_id(),
+                        "proc_start": process_start_id(os.getpid()),
+                        "token": self._token,
+                        "worker": self.worker,
+                        "label": self.label,
+                        "ts": time.time(),
+                    }
+                )
+                + "\n"
+            )
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+        return p
+
     def _try_acquire_slot(self, idx: int) -> Path | None:
         p = self.slots_dir / f"slot_{idx:02d}.lock"
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
@@ -1111,6 +1158,8 @@ class CompileSlotGate:
                         "proc_start": process_start_id(os.getpid()),
                         "token": self._token,
                         "label": self.label,
+                        "priority": self.priority,
+                        "worker": self.worker,
                         "ts": time.time(),
                     }
                 )
@@ -1120,6 +1169,33 @@ class CompileSlotGate:
         finally:
             os.close(fd)
         return p
+
+    def _interactive_slot_cap(
+        self,
+        alive: list[tuple[Path, dict[str, Any]]],
+        tickets: list[Path],
+    ) -> int:
+        """Reserve shipping slots when any shipping/verify compile is active or queued."""
+        max_slots = int(self.budget.max_concurrent_compiles)
+        if self.priority == "shipping" or max_slots < 2:
+            return max_slots
+        shipping_active = any(
+            str(meta.get("priority", "")).lower() == "shipping" for _, meta in alive
+        )
+        if not shipping_active:
+            for tp in tickets:
+                if self._ticket_path is not None and tp.name == self._ticket_path.name:
+                    continue
+                try:
+                    meta = json.loads(tp.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(meta, dict) and str(meta.get("priority", "")).lower() == "shipping":
+                        shipping_active = True
+                        break
+                except Exception:
+                    continue
+        if not shipping_active:
+            return max_slots
+        return 1 if max_slots <= 3 else max_slots - 1
 
     def _effective_avail_ram_gb(self, snap: HostSnapshot, alive: list[tuple[Path, dict[str, Any]]]) -> float:
         """Subtract decaying cold-start RAM reservation for Lean processes admitted <20s ago."""
@@ -1142,6 +1218,10 @@ class CompileSlotGate:
             # Only let a waiter ahead block us if it is eligible to run right now (prevents quiet HOL blocking)
             try:
                 meta = json.loads(tp.read_text(encoding="utf-8"))
+                t_prio = str(meta.get("priority", "interactive")).lower()
+                # Verified-proof shipping lanes never block behind lower-priority interactive compiles
+                if self.priority == "shipping" and t_prio != "shipping":
+                    continue
                 t_max = int(meta.get("max_slots", self.budget.max_concurrent_compiles))
                 t_need = float(meta.get("ram_needed", self.budget.ram_reserve_gb + self.budget.admit_floor_gb))
                 if active_count == 0 or (active_count < t_max and eff_avail >= t_need):
@@ -1168,6 +1248,27 @@ class CompileSlotGate:
         ticket_max_age_sec = max(default_ticket_max_age, timeout + 60.0)
         t0 = time.monotonic()
 
+        # Per-worker serialization for interactive compiles (prevents 1 worker flooding global slots)
+        if self.worker and self.priority == "interactive":
+            logged_w = False
+            while True:
+                wlock = self._try_acquire_worker_lock(default_slot_max_age)
+                if wlock is not None:
+                    self._worker_lock_path = wlock
+                    break
+                if not logged_w and not quiet:
+                    print(
+                        f"[resource-gate] Serializing interactive compile for worker '{self.worker}'...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    logged_w = True
+                if (time.monotonic() - t0) >= timeout:
+                    raise TimeoutError(
+                        f"Timed out after {timeout:.0f}s waiting for per-worker interactive lock (worker={self.worker})"
+                    )
+                time.sleep(min(poll, 0.5))
+
         ram_needed = self.budget.ram_reserve_gb + self.budget.admit_floor_gb
         ticket_name = f"wait_{int(time.time() * 1000)}_{os.getpid()}_{self._token[:6]}.ticket"
         ticket_path = self.slots_dir / ticket_name
@@ -1179,6 +1280,8 @@ class CompileSlotGate:
                     "proc_start": process_start_id(os.getpid()),
                     "token": self._token,
                     "label": self.label,
+                    "priority": self.priority,
+                    "worker": self.worker,
                     "ts": time.time(),
                     "max_slots": self.budget.max_concurrent_compiles,
                     "ram_needed": round(ram_needed, 2),
@@ -1190,6 +1293,7 @@ class CompileSlotGate:
         self._ticket_path = ticket_path
 
         logged_wait = False
+        acquired_ok = False
         try:
             while True:
                 # Refresh ticket heartbeat on every poll so live waiters are never reaped
@@ -1207,17 +1311,33 @@ class CompileSlotGate:
                 snap = self.probe_fn()
                 eff_avail = self._effective_avail_ram_gb(snap, alive)
                 my_turn = self._is_my_turn(tickets, len(alive), eff_avail)
+                allowed_cap = self._interactive_slot_cap(alive, tickets)
+                interactive_active = sum(
+                    1 for _, m in alive if str(m.get("priority", "interactive")).lower() != "shipping"
+                )
+                cap_ok = (
+                    len(alive) < self.budget.max_concurrent_compiles
+                    if self.priority == "shipping"
+                    else (len(alive) < self.budget.max_concurrent_compiles and interactive_active < allowed_cap)
+                )
 
-                if my_turn and len(alive) < self.budget.max_concurrent_compiles:
+                if my_turn and cap_ok:
                     has_ram = eff_avail >= ram_needed
                     bypass_slot0 = len(alive) == 0 and not has_ram
                     if has_ram or bypass_slot0:
-                        # Pin deadlock-free RAM-floor bypass strictly to slot_00.lock so only 1 process bypasses
-                        slot_indices = [0] if bypass_slot0 else list(range(self.budget.max_concurrent_compiles))
+                        # Pin deadlock-free RAM-floor bypass strictly to slot_00.lock so only 1 process bypasses;
+                        # shipping callers scan high-to-low so interactive slot_00 stays open when possible.
+                        if bypass_slot0:
+                            slot_indices = [0]
+                        elif self.priority == "shipping":
+                            slot_indices = list(reversed(range(self.budget.max_concurrent_compiles)))
+                        else:
+                            slot_indices = list(range(self.budget.max_concurrent_compiles))
                         for idx in slot_indices:
                             acquired = self._try_acquire_slot(idx)
                             if acquired is not None:
                                 self._slot_path = acquired
+                                acquired_ok = True
                                 return round(time.monotonic() - t0, 2)
                     elif not logged_wait and not quiet:
                         print(
@@ -1233,7 +1353,7 @@ class CompileSlotGate:
                     print(
                         f"[resource-gate] Waiting for compile slot "
                         f"(active={len(alive)}/{self.budget.max_concurrent_compiles}, "
-                        f"queue={len(tickets)}, mode={self.budget.aggressiveness})...",
+                        f"queue={len(tickets)}, priority={self.priority}, mode={self.budget.aggressiveness})...",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -1249,6 +1369,19 @@ class CompileSlotGate:
             if self._ticket_path is not None:
                 self._ticket_path.unlink(missing_ok=True)
                 self._ticket_path = None
+            if not acquired_ok:
+                self._release_worker_lock()
+
+    def _release_worker_lock(self) -> None:
+        if self._worker_lock_path is not None:
+            try:
+                if self._worker_lock_path.is_file():
+                    meta = json.loads(self._worker_lock_path.read_text(encoding="utf-8"))
+                    if meta.get("token") == self._token:
+                        self._worker_lock_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            self._worker_lock_path = None
 
     def release(self) -> None:
         if self._slot_path is not None:
@@ -1260,6 +1393,7 @@ class CompileSlotGate:
             except Exception:
                 pass
             self._slot_path = None
+        self._release_worker_lock()
 
     def __enter__(self) -> float:
         return self.acquire()

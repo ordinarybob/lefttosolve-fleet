@@ -2068,6 +2068,45 @@ class FleetCoreTests(unittest.TestCase):
         self.assertIn("namespace «123»", merged)
         self.assertIn("end «123»", merged)
 
+    def test_compile_slot_gate_shipping_priority_and_worker_serialization(self) -> None:
+        """Shipping-lane slot reservation and per-worker interactive compile serialization in CompileSlotGate."""
+        host = HostSnapshot("linux", 16, 64.0, 48.0, 16.0, 10.0)
+        budget = compute_budget("max", host=host, overrides={"max_concurrent_compiles": 3, "ram_reserve_gb": 4.0})
+        probe = lambda: host
+
+        # 1) Per-worker serialization: worker 'a' cannot hold 2 interactive slots concurrently, while 'b' can
+        g_a1 = CompileSlotGate(self.cfg, budget=budget, label="compile:a", probe_fn=probe, priority="interactive", worker="a")
+        g_a2 = CompileSlotGate(self.cfg, budget=budget, label="compile:a", probe_fn=probe, priority="interactive", worker="a")
+        g_b1 = CompileSlotGate(self.cfg, budget=budget, label="compile:b", probe_fn=probe, priority="interactive", worker="b")
+        g_a1.acquire(timeout_sec=1.0, poll_sec=0.02, quiet=True)
+        try:
+            with self.assertRaises(TimeoutError):
+                g_a2.acquire(timeout_sec=0.08, poll_sec=0.02, quiet=True)
+            g_b1.acquire(timeout_sec=1.0, poll_sec=0.02, quiet=True)
+            g_b1.release()
+        finally:
+            g_a1.release()
+
+        # 2) Shipping-lane slot reservation: while a shipping verify holds a slot, interactive caps at 1/3
+        g_ship1 = CompileSlotGate(self.cfg, budget=budget, label="verify:sub1", probe_fn=probe, priority="shipping")
+        g_ship2 = CompileSlotGate(self.cfg, budget=budget, label="verify:sub2", probe_fn=probe, priority="shipping")
+        g_int1 = CompileSlotGate(self.cfg, budget=budget, label="compile:a", probe_fn=probe, priority="interactive", worker="a")
+        g_int2 = CompileSlotGate(self.cfg, budget=budget, label="compile:b", probe_fn=probe, priority="interactive", worker="b")
+        g_ship1.acquire(timeout_sec=1.0, poll_sec=0.02, quiet=True)
+        try:
+            g_int1.acquire(timeout_sec=1.0, poll_sec=0.02, quiet=True)
+            try:
+                # 2nd interactive compile must be blocked while shipping is active (reserving slot for shipping)
+                with self.assertRaises(TimeoutError):
+                    g_int2.acquire(timeout_sec=0.08, poll_sec=0.02, quiet=True)
+                # 2nd shipping verify MUST still be admitted into the reserved slot!
+                g_ship2.acquire(timeout_sec=1.0, poll_sec=0.02, quiet=True)
+                g_ship2.release()
+            finally:
+                g_int1.release()
+        finally:
+            g_ship1.release()
+
     def test_no_private_secrets_or_personal_paths_in_repo(self) -> None:
         """Scan tracked repo files only (never gitignored clones/configs) for secrets, personal paths, or internal dev labels."""
         # Build regex parts via concatenation so this file itself can be scanned without self-matching

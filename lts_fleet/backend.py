@@ -219,7 +219,14 @@ class LocalBackend:
             )
 
         budget = self._budget()
-        gate = CompileSlotGate(self.cfg, budget=budget, label=f"compile:{normalize_worker_id(req.worker)}")
+        norm_w = normalize_worker_id(req.worker)
+        gate = CompileSlotGate(
+            self.cfg,
+            budget=budget,
+            label=f"compile:{norm_w}",
+            priority="interactive",
+            worker=norm_w,
+        )
         try:
             wait_sec = gate.acquire()
         except TimeoutError as exc:
@@ -308,7 +315,12 @@ class LocalBackend:
         from .submitter import normalize_batch_tsv_crlf
 
         budget = self._budget()
-        gate = CompileSlotGate(self.cfg, budget=budget, label=f"verify:{req.submitter_name}")
+        gate = CompileSlotGate(
+            self.cfg,
+            budget=budget,
+            label=f"verify:{req.submitter_name}",
+            priority="shipping",
+        )
         try:
             wait_sec = gate.acquire()
         except TimeoutError as exc:

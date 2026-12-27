@@ -29,11 +29,79 @@ _FC_IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+(FormalConjectures\.[A-Za-z0-9_.
 _OMA_IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+((?:OMAStatements|OMAReductions)\.[A-Za-z0-9_.«»]+)", re.M)
 _LEAN_OUTSIDE_RE = re.compile(r'"(?:\\.|[^"\\])*"|--[^\n]*|/-')
 _LEAN_INSIDE_RE = re.compile(r'/-|-/')
+_HARD_LEAN_ERROR_RE = re.compile(r"(?::\d+:\d+:\s*error:|^\s*error:|\(kernel\)\s)")
+_DIAG_LINE_RE = re.compile(r":\d+:\d+:\s*(?:error|warning):")
 
 
 def strip_lean_guillemets(module_name: str) -> str:
     """Strip Lean guillemet escapes (« and ») when mapping module names to filesystem paths."""
     return str(module_name).replace("«", "").replace("»", "")
+
+
+def oma_root_lock_name(module_or_rel: str) -> str:
+    """Map an OMAStatements/OMAReductions/FormalConjectures module or path to a per-problem-root lock filename.
+
+    Unifies `OMAStatements.S_<X>` and `OMAReductions.R_<X>_R*` under `oma_lake_build_<X>.lock`
+    while isolating disjoint problem roots (and `FormalConjectures.*` under `oma_lake_build_fc.lock`)
+    so independent problem families build `.olean` prerequisites in parallel without cross-blocking.
+    """
+    raw = strip_lean_guillemets(str(module_or_rel or "").strip()).replace("\\", "/")
+    if not raw:
+        return "oma_lake_build_global.lock"
+    if raw.startswith("FormalConjectures.") or raw.startswith("FormalConjectures/"):
+        return "oma_lake_build_fc.lock"
+    if raw.endswith(".lean"):
+        raw = raw[:-5]
+    if "/" in raw:
+        raw = raw.rsplit("/", 1)[-1]
+    elif raw.startswith("OMAStatements."):
+        raw = raw[len("OMAStatements.") :]
+    elif raw.startswith("OMAReductions."):
+        raw = raw[len("OMAReductions.") :]
+    root = re.sub(r"^[RS]_", "", raw)
+    root = re.sub(r"_R\d+.*$", "", root)
+    root = re.sub(r"[^A-Za-z0-9_]", "_", root).strip("_")[:80]
+    if not root:
+        root = "global"
+    return f"oma_lake_build_{root}.lock"
+
+
+def extract_hard_lean_errors(output: str) -> list[str]:
+    """Return hard Lean/kernel error lines (excluding warnings) in source order."""
+    if not output:
+        return []
+    return [ln for ln in output.splitlines() if _HARD_LEAN_ERROR_RE.search(ln)]
+
+
+def format_lean_diagnostics(
+    output: str,
+    exit_code: int,
+    *,
+    diagnostics: list[str] | None = None,
+    max_errors: int = 40,
+    tail_lines: int = 120,
+) -> dict[str, Any]:
+    """Structure Lean compiler output with error-first summaries and tail-window fallback.
+
+    Separates hard Lean/kernel `error:` lines so long warning preambles never bury the root cause,
+    and returns the trailing `tail_lines` lines on failure instead of truncating at the top.
+    """
+    lines = output.splitlines() if output else []
+    diag_list = list(diagnostics) if diagnostics is not None else [ln for ln in lines if _DIAG_LINE_RE.search(ln)]
+    hard_errors = extract_hard_lean_errors(output)
+    if not hard_errors and diag_list:
+        hard_errors = [ln for ln in diag_list if _HARD_LEAN_ERROR_RE.search(ln)]
+    max_e = max(1, int(max_errors))
+    max_t = max(1, int(tail_lines))
+    return {
+        "exit_code": int(exit_code),
+        "hard_errors": hard_errors[:max_e],
+        "error_count": len(hard_errors),
+        "diagnostics": diag_list[:max_e],
+        "diagnostic_count": len(diag_list),
+        "tail_lines": lines[-max_t:] if lines else [],
+        "total_lines": len(lines),
+    }
 
 
 def compute_remote_slots(ram_gb: float, *, max_slots_override: int | None = None) -> int:
@@ -911,9 +979,12 @@ __all__ = [
     "HybridBackend",
     "SSHCompileBackend",
     "compute_remote_slots",
+    "extract_hard_lean_errors",
+    "format_lean_diagnostics",
     "has_functional_local_lake",
     "inject_transfer_batch_blobs",
     "is_oma_tree_fresh",
+    "oma_root_lock_name",
     "run_compile_worker_server",
     "strip_lean_guillemets",
     "write_if_changed",

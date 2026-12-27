@@ -80,7 +80,7 @@ When a `10^6+`-cell 2D cellular automaton, iterated absolute-difference triangle
 
 ---
 
-## High-Throughput Kernel Engines, Memory Budgeting & Proof Factories (Patterns 15–21)
+## High-Throughput Kernel Engines, Memory Budgeting & Proof Factories (Patterns 15–24)
 
 ### 15. Structural-Fuel `fastGcd` + Small-Prime Pre-Filter + Structural Tail Checkers (`8×–20×` Speedup)
 Mathlib's `Nat.gcd` and well-founded recursive checkers (`WellFounded.fix`) construct large accessibility proofs (`Acc.rec`) inside Lean's kernel reducer, causing severe slowdowns and heap OOMs under `decide +kernel`:
@@ -124,6 +124,21 @@ A `250–350 KiB` file that passes on a 32 GB workstation can spike past `16 GB`
 Authoring bespoke Lean scripts per leaf caps throughput on structured families:
 - Once 2–3 leaves of a problem family share structure, factor out a **parameterized emitter script** supporting discrete structural modes (e.g. direct check, fixed split, bounded tail, gap table) with explicit complexity caps (e.g. `MAX_CALLS <= 6000`).
 - Share verified generators **read-only fleet-wide** so sibling workers can immediately process disjoint claimed leaves in parallel without reinventing the engine.
+
+### 22. `Elab.async` Top-Level `decide +kernel` Cap (`<= 20`) & `private noncomputable def` Sequential RAM Reduction (~10× Lower Peak RSS)
+Lean 4's `Elab.async` elaborates top-level `theorem` bodies concurrently, so a file with dozens of heavy top-level `decide +kernel` theorems multiplies peak memory linearly (`10+ GiB` RSS spikes even on `< 450 KiB` files):
+- Inline helper `decide +kernel` sub-proofs or keep **`<= 20` top-level `decide +kernel` declarations** per file.
+- When emitting large multi-lemma proof spines, bind sequential proof helpers as **`private noncomputable def`** (which Lean elaborates sequentially rather than concurrently under `Elab.async`) — cutting peak `lake build` memory by **~10×** (`~10 GiB -> ~1 GiB`) and roughly halving compile time.
+
+### 23. No-`foldM` Direct Structural Evaluators (~35% Faster) & CI-Safe Leaf Complexity Caps
+Monadic loop abstractions (`foldM` / `StateM`) inside kernel-evaluated combinatorial verifiers add significant reduction overhead, while oversized leaf certificates (`~40k+` tree leaves) can stall CI runners for 8–10 minutes per file:
+- Rewrite inner combinatorial verifiers as **direct structurally recursive evaluators** (zero `foldM` / monad transformers) — cutting Lean kernel check time by **~35%** across identical certificate trees.
+- Cap individual leaf complexity budgets before emission (e.g. `<= 15,000` tree leaves / `<= 120 KiB` per leaf) so every leaf verifies cleanly in **`~90–150s`** within CI runner time and memory envelopes.
+
+### 24. Zero-Cost `sorry`-Stubbed Template Typecheck Preflight Before Bulk Emission
+Never emit 50–200 generated `.lean` files or enter an atomic verification queue without validating every generated binder, `let`-intro, and helper interface first:
+- Emit a single tiny `scratch/` template file containing the exact generated imports, helper signatures, and theorem headers with `by sorry` bodies, and run `lts-fleet compile` (under `-DautoImplicit=false` if applicable) in a few seconds.
+- Catching binder, implicit-argument, or type mismatches in one 5-second template pass prevents failing halfway through a multi-file atomic batch.
 
 ---
 

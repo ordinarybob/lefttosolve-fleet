@@ -19,8 +19,8 @@
    - Run `lts-fleet claim claim --worker <x> --problem <id>` before deep research or drafting.
    - `claim` atomically enforces max-1 claim per worker, blocks parallel-reduction self-competition (`P.Rm.Hj` vs `P.Rn.Hi`) across all nesting depths, checks `claims/skip_targets.jsonl`, `claims/raced_cache.jsonl`, sibling batches + submitter handoffs, local upstream ref + `data/twins.json`, and live `/api/pending?view=earliest` + `/api/desk/taken` + `/api/problems/<id>`.
    - **Desk lease note (`reported_solved_elsewhere`):** If `oma.sh next` (or `lts-fleet stage --lease`) returns `reported_solved_elsewhere`, that only blocks acquiring an advisory desk lease — it does **NOT** block `/api/submit` or realized points. If `/api/problems/<id>` reports `solved=false`, `blocked=false`, and `points > 0`, proceed lease-free while holding your local `lts-fleet claim` lock.
-3. **Single-System Resource Safety & Search Offload Caps:**
-   - Always compile via `lts-fleet compile` (never spawn uncapped parallel `lake env lean` processes). `lts-fleet compile` acquires a FIFO slot through `CompileSlotGate`, checks live OS available RAM against the configured aggressiveness profile (`quiet` | `balanced` | `max`), and enforces `-j` / `-M` / OS priority caps automatically.
+3. **Single-System Resource Safety, 1 Compile Per Worker & Search Offload Caps:**
+   - Always compile via `lts-fleet compile` (never spawn uncapped parallel `lake env lean` processes). Run **at most 1 interactive `lts-fleet compile` at a time per worker** (mechanically serialized per worker across local, SSH, and HTTP compile workers, with shipping-lane slot reservation so verified-proof submissions are never starved by exploratory compiles). `CompileSlotGate` checks live OS available RAM against the configured aggressiveness profile (`quiet` | `balanced` | `max`), and enforces `-j` / `-M` / OS priority caps automatically.
    - **Local heavy-search CPU/RAM offload cap:** Never run uncapped multi-threaded C++/Rust/Python combinatorial searches on the coordinator host alongside Lean workers. Cap local search threads (`<= 4` threads) and container sizes (`if len(state) > 50000: raise MemoryError(...)`), or offload heavy searches to a remote compute node under explicit RAM and timeout limits.
    - **Windows note:** Never rely on the Microsoft Store MSIX `WindowsApps\python.exe` alias for cancellable search scripts — killed parent shells can leave MSIX Python children running as orphans. Use a standard/uv Python install and optionally run `extras/windows/local_orphan_guard.ps1`.
 4. **Cloudflare & `/api/pending` API Hygiene:**
@@ -76,9 +76,10 @@ Before writing production Lean code:
    lts-fleet stage --worker <x> --target <id>
    lts-fleet compile --worker <x> --file workers/solver-<x>/open-math-agents/proofs/<id>.lean
    ```
-   - Read **all** diagnostics from a single pass and fix every error together before recompiling.
+   - Read **all** diagnostics from a single pass (`lts-fleet compile` prints hard Lean/kernel `error:` lines first plus the trailing 120 lines on failure) and fix every error together before recompiling.
+   - Before emitting a large generated batch (20+ files), run a 5-second `sorry`-stubbed template typecheck in `scratch/` (Pattern 24) to catch binder/type typos before entering the verification queue, and cap individual leaf complexity for `~90–150s` CI-safe verification (Pattern 23).
    - Profile slow tactics immediately with `--max-heartbeats 60000`.
-   - Consult [`docs/LEAN4_PATTERNS.md`](LEAN4_PATTERNS.md) (Patterns 1–21) before writing heavy `decide +kernel` or algebraic/computational certificates.
+   - Consult [`docs/LEAN4_PATTERNS.md`](LEAN4_PATTERNS.md) (Patterns 1–24) before writing heavy `decide +kernel` or algebraic/computational certificates.
 4. **Hard Kill-Switch & Structured Partial-Work Rescue (`--rescue`):**
    - If errors are not monotonically decreasing across **3 compile passes**, or wall time hits **20 minutes** (35m for `>= 30 pt` Tier-1 tree closers) without clear convergence, stop immediately and pivot.
    - **Structured partial-work rescue:** If you hit the timeout with real, compiled partial progress (proven helper sub-lemmas on disk), run `lts-fleet release --rescue` (passing your worker/target and proven sub-lemma artifacts) instead of discarding the work — `deep_and_rescue` / `rescue_only` pools can then pick up the saved partial checkpoint and finish the proof cleanly. Otherwise release with `--reason "..."` so no sibling repeats a dead end.

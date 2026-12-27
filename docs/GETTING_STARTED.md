@@ -92,14 +92,14 @@ Choose either the **Portable Desktop Bundle** (includes a bundled non-MSIX Pytho
 
 **Option B — Release Wheel (`uv`, `pipx`, or `venv`):**
 
-Download `lefttosolve_fleet-0.4.0-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
+Download `lefttosolve_fleet-0.4.1-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
 
 ```bash
 # Globally with uv (recommended):
-uv tool install lefttosolve_fleet-0.4.0-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.4.1-py3-none-any.whl
 
 # Or globally with pipx:
-pipx install lefttosolve_fleet-0.4.0-py3-none-any.whl
+pipx install lefttosolve_fleet-0.4.1-py3-none-any.whl
 
 # Or inside a workspace virtual environment:
 # Linux / macOS / WSL2:
@@ -110,7 +110,7 @@ source .venv/bin/activate
 # mkdir lefttosolve-fleet; cd lefttosolve-fleet
 # python -m venv .venv   # (or: py -3 -m venv .venv)
 # .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.4.0-py3-none-any.whl
+pip install lefttosolve_fleet-0.4.1-py3-none-any.whl
 ```
 
 **Option C — Editable Install from Git Clone:**

@@ -78,9 +78,9 @@ lts-fleet compile-worker --host 127.0.0.1 --port 8787
 
 1. **Automatic Per-Host `.olean` Caching (Mixed-OS Offload):**
    - When Windows or macOS coordinators offload compiles to Linux build hosts, `.olean` binary layouts and paths differ across hosts/OSes. Built-in remote backends isolate `.olean` caches automatically per remote host/OS target so remote Linux builds never overwrite or corrupt local `.olean` artifacts (and vice versa).
-2. **Unified `oma_lake_build.lock` + `.olean`/`.trace` Parity:**
-   - Fast `compile`, `stage`, single-proof verification, and atomic batch verification share **one** global `oma_lake_build.lock` and build upstream `OMAStatements.*` / `OMAReductions.*` prerequisites via `lake build` rather than raw `lake env lean -o` (preventing mid-build `.olean` deletion and duplicate rebuild storms).
-   - Fast freshness checks verify **both** non-empty `.olean` and non-empty `.trace` files, strip Lean guillemets (`«`/`»`) when resolving module paths (e.g., `«1182»` -> `1182.olean`), and use mtime-preserving atomic writes (`write_if_changed`) so unchanged prerequisite files never invalidate warm `.olean` caches.
+2. **Per-Problem-Root `oma_lake_build_<root>.lock` + Zero Hold-and-Wait + `.olean`/`.trace` Parity:**
+   - Fast `compile`, `stage`, single-proof verification, and atomic batch verification lock per problem root (`oma_lake_build_<root>.lock`, unifying `OMAStatements.S_<X>` and `OMAReductions.R_<X>_R*`, plus `oma_lake_build_fc.lock` for `FormalConjectures.*`) so disjoint problem families build prerequisites in parallel via `lake build` without colliding or triggering duplicate rebuild storms.
+   - All prerequisite builds use zero hold-and-wait scheduling (acquire the per-root lock first, attempt a non-blocking compile slot, and release the root lock before sleeping if busy), pair with per-worker interactive compile serialization and shipping-lane slot priority so exploratory compiles never starve proof verification, and check **both** non-empty `.olean` and non-empty `.trace` files with guillemet (`«`/`»`) stripping and mtime-preserving atomic writes (`write_if_changed`).
 3. **Explicit `-j` / `-M` & Disconnect Cleanup:**
    - Always pass explicit `-j <threads>` and `-M <mb>` on `lean` invocations and terminate remote process groups promptly if the caller disconnects.
 
