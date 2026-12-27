@@ -239,7 +239,7 @@ def _spawn_detached(cmd: list[str], *, cwd: Path, log_path: Path) -> subprocess.
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8:replace"
-    # Managed background daemons follow fleet.config.json rather than inherited shell overrides (X1.9)
+    # Managed background daemons follow fleet.config.json rather than inherited shell overrides
     env.pop("LTS_AGGRESSIVENESS", None)
     env.pop("OMA_GITHUB_HANDLE", None)
 

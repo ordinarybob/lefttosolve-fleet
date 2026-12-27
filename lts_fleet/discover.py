@@ -548,13 +548,13 @@ def next_targets(
     if w:
         surface_unread_notices(cfg, w)
 
-    # Respect pause flags cleanly (D1.18)
+    # Respect pause flags cleanly
     pause_msg = is_paused(cfg)
     if pause_msg:
         print(f"PAUSED: {pause_msg}. Not dispensing new targets while paused.", file=sys.stderr)
         return []
 
-    # Surface worker's own pre-crash active claim lock so restarted solvers resume/release cleanly (X1.13)
+    # Surface worker's own pre-crash active claim lock so restarted solvers resume/release cleanly
     active_list = list_active_locks(cfg)
     if w:
         own_locks = [a for a in active_list if a["solver"] == w]
@@ -574,7 +574,7 @@ def next_targets(
                 return json.loads(q_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 pass
-        # Route cache-miss/corruption refresh through ComputeBackend (B1.28, X1.10)
+        # Route cache-miss/corruption refresh through ComputeBackend
         backend = load_backend(cfg)
         backend.refresh_queues(
             QueueRefreshRequest(
@@ -595,7 +595,7 @@ def next_targets(
         return []
     raw_items = data.get("items", [])
 
-    # Single O(1) bulk snapshot read before iterating candidates (C1.25)
+    # Single O(1) bulk snapshot read before iterating candidates
     active_locks = {a["problem"] for a in active_list}
     twins_map = load_twins_map(cfg.paths.oma_root)
     skip_idx = load_skip_index(cfg)
@@ -658,7 +658,7 @@ def next_targets(
         if len(candidates) >= max_scan:
             break
 
-    # Advance through candidate chunks on live pending checks, caching hits so contested heads don't starve discovery (C1.26)
+    # Advance through candidate chunks on live pending checks, caching hits so contested heads don't starve discovery
     if live_pending_check and candidates:
         filtered: list[dict[str, Any]] = []
         chunk_sz = max(top * 2, 15)

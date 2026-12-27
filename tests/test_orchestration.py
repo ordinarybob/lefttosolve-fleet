@@ -1,4 +1,4 @@
-"""Comprehensive offline orchestration & 16-CLI-subcommand test suite (D1.15)."""
+"""Comprehensive offline orchestration & 16-CLI-subcommand test suite."""
 from __future__ import annotations
 
 import contextlib
@@ -227,7 +227,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(env_dis["OMA_BATCH_MAX"], "999999")
         self.assertEqual(env_dis["OMA_BATCH_MINUTES"], "999999")
 
-        # X1.10: corrupt fleet.config.json handled gracefully without traceback
+        # Corrupt fleet.config.json handled gracefully without traceback
         bad_cfg = self.ws / "corrupt.json"
         bad_cfg.write_text("{truncated", encoding="utf-8")
         with self.assertRaises(ValueError):
@@ -263,7 +263,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue((ws2 / "submit.env").is_file())
         self.assertNotIn("OMA_SUBMIT_KEY", (ws2 / "submit.env").read_text(encoding="utf-8"))
 
-        # B1.29: doctor fails on invalid backend.provider and reports stale locks
+        # Doctor fails on invalid backend.provider and reports stale locks
         self.cfg.data["backend"] = {"provider": "bad.mod:Missing"}
         doc_out = io.StringIO()
         with mock.patch("lts_fleet.setup_init.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)), \
@@ -275,7 +275,7 @@ class FleetOrchestrationTests(unittest.TestCase):
     # ---------- HTTP util & overseer race-check ----------
 
     def test_http_util_utf8_chunking_backoff_taken_and_lease_release(self) -> None:
-        # C1.3: strict UTF-8 decoding (preserves ℝ without cp1252 crash)
+        # Strict UTF-8 decoding (preserves ℝ without cp1252 crash)
         fake_cp = mock.Mock(
             returncode=0,
             stdout="HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\ntheorem x : ℝ := sorry\n200\n".encode("utf-8"),
@@ -287,7 +287,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("ℝ", body)
 
-        # X1.12: download_file rejects empty body and writes atomically on non-empty body
+        # download_file rejects empty body and writes atomically on non-empty body
         dst = self.ws / "dl.lean"
         with mock.patch("lts_fleet.http_util.http_get_text", return_value=(200, "   ")):
             self.assertFalse(download_file("https://example.invalid/empty", dst, cfg=self.cfg))
@@ -296,7 +296,7 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.assertTrue(download_file("https://example.invalid/ok", dst, cfg=self.cfg))
             self.assertTrue(dst.is_file())
 
-        # C1.21: literal commas, 5800-char URL budget chunking, omits invalid YOUR_GITHUB_HANDLE
+        # Literal commas, 5800-char URL budget chunking, omits invalid YOUR_GITHUB_HANDLE
         seen_urls: list[str] = []
 
         def _fake_http(url: str, **kwargs):
@@ -314,7 +314,7 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.assertNotIn("%2C", u)
             self.assertNotIn("YOUR_GITHUB_HANDLE", u)
 
-        # C1.33: HTTP 429 Retry-After aborts remaining chunks and sets shared backoff
+        # HTTP 429 Retry-After aborts remaining chunks and sets shared backoff
         call_count = 0
 
         def _fake_429(cmd, **kwargs):
@@ -340,7 +340,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(call_count, 1)
         (self.cfg.paths.claims_dir / "api_backoff.json").unlink(missing_ok=True)
 
-        # C1.21: query_desk_taken parses taken states & ignores own handle
+        # query_desk_taken parses taken states & ignores own handle
         taken_resp = json.dumps(
             {
                 "taken": {
@@ -356,7 +356,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertIn("p1", tmap)
         self.assertIn("p3", tmap)
 
-        # C1.18: release_desk_lease strict response validation
+        # release_desk_lease strict response validation
         for code, body, expect in (
             (200, '{"ok": true, "stored": true}', True),
             (200, '{"ok": true, "degraded": true}', False),
@@ -369,10 +369,10 @@ class FleetOrchestrationTests(unittest.TestCase):
 
     def test_overseer_race_check_fail_closed_no_skip_poison_and_dedup(self) -> None:
         claim_problem(self.cfg, "a", "mo-live.R1.H1", skip_remote_check=True)
-        # Plant an ownerless lock too (X1.13)
+        # Plant an ownerless lock too
         (self.cfg.paths.claims_dir / "mo-ghost.lock").write_text(json.dumps({"problem": "mo-ghost"}), encoding="utf-8")
 
-        # 1. API failure -> unverified (NEVER clean), refuses --touch-unraced (D1.10)
+        # 1. API failure -> unverified (NEVER clean), refuses --touch-unraced
         lp = self.cfg.paths.claims_dir / "mo-live.R1.H1.lock"
         old_t = time.time() - 600
         os.utime(lp, (old_t, old_t))
@@ -383,7 +383,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(len(rep_err["unverified"]), 2)
         self.assertAlmostEqual(lp.stat().st_mtime, old_t, delta=2.0)
 
-        # 2. Transient pending-PR race -> populates raced_cache, does NOT write skip_targets.jsonl, deduplicates nudges (D1.17)
+        # 2. Transient pending-PR race -> populates raced_cache, does NOT write skip_targets.jsonl, deduplicates nudges
         with mock.patch(
             "lts_fleet.overseer.check_live_race_status",
             return_value=({"mo-live.R1.H1": "@rival filed PR #12", "mo-ghost": "@rival filed PR #13"}, True, ""),
@@ -402,7 +402,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(prerequisite_chain("P.R1.H2.R3.H1"), ("P", ["P.R1", "P.R1.H2.R3"]))
         stub = _StubBackend(self.cfg)
 
-        # Plant 0-byte broken statement and 0-byte newer .olean -> must self-heal & delegate to backend.compile() (X1.12 / B1.21)
+        # Plant 0-byte broken statement and 0-byte newer .olean -> must self-heal & delegate to backend.compile()
         w_oma = self.cfg.paths.worker_oma("a")
         w_fc = self.cfg.paths.worker_fc("a")
         (w_oma / "statements" / "p1.lean").write_bytes(b"")
@@ -435,8 +435,8 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue(skel.is_file())
         self.assertIn("OMA.solution", skel.read_text(encoding="utf-8"))
 
-        # D1.21: compile resolves workspace-root-relative path when CWD is inside workers/solver-a/open-math-agents/
-        # B1.9: scratch/ skips lint and surfaces #check output on exit 0
+        # compile resolves workspace-root-relative path when CWD is inside workers/solver-a/open-math-agents/
+        # scratch/ skips lint and surfaces #check output on exit 0
         scratch_probe = self.cfg.paths.worker_scratch("a") / "probe.lean"
         scratch_probe.write_text("#check Nat\n", encoding="utf-8")
         stub.compile_handler = lambda req: CompileResult(0, 0.02, 0.0, "probe.lean:1:0: info: Nat : Type\n", [], "stub-remote")
@@ -450,7 +450,7 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.assertEqual(rc_sc, 0)
             self.assertIn("Nat : Type", out_s.getvalue())
 
-            # Production file exceeding overseer.max_proof_bytes rejected cleanly (X2.22)
+            # Production file exceeding overseer.max_proof_bytes rejected cleanly
             self.cfg.data["overseer"]["max_proof_bytes"] = 20
             big_p = w_oma / "proofs" / "p1.R1.H1.lean"
             big_p.write_text("theorem OMA.solution : True := trivial -- padded over 20 bytes\n", encoding="utf-8")
@@ -466,7 +466,7 @@ class FleetOrchestrationTests(unittest.TestCase):
     def test_submitter_daemon_recovery_classification_and_atomic_multi(self) -> None:
         stub = _StubBackend(self.cfg)
 
-        # 1. Verify handoff_proof recognizes submitter-2 heartbeat as ONLINE (D1.11 / X2.11)
+        # 1. Verify handoff_proof recognizes submitter-2 heartbeat as ONLINE
         (self.cfg.paths.handoff_dir / "daemon_submitter-2.heartbeat").write_text(
             json.dumps({"pid": os.getpid(), "ts_epoch": time.time(), "state": "idle"}), encoding="utf-8"
         )
@@ -478,7 +478,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertIn("ONLINE", out_ho.getvalue())
         (self.cfg.paths.handoff_dir / "daemon_submitter-2.heartbeat").unlink()
 
-        # 2. Plant corrupt JSON & dead submitter-2 processing item already in submitter-2 queue.tsv (X1.5)
+        # 2. Plant corrupt JSON & dead submitter-2 processing item already in submitter-2 queue.tsv
         (self.cfg.paths.handoff_pending / "001_solver-a_corrupt.json").write_text("{bad json", encoding="utf-8")
         (self.cfg.paths.handoff_processing / "submitter-2__002_solver-a_already_q.json").write_text(
             json.dumps({"problem": "already_q", "worker": "a", "proof_stage": "missing.lean", "sha256": ""}),
@@ -488,7 +488,7 @@ class FleetOrchestrationTests(unittest.TestCase):
             "proofs/already_q.lean\tdeadbeef\n", encoding="utf-8"
         )
 
-        # 3. Plant a raced proof (HTTP 410 settled) with lease -> moves to raced/, records raced_cache, releases lease (C1.14 / C1.18)
+        # 3. Plant a raced proof (HTTP 410 settled) with lease -> moves to raced/, records raced_cache, releases lease
         p_raced = self.cfg.paths.worker_oma("b") / "proofs" / "mo-410.lean"
         p_raced.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
         ldir_b = self.cfg.paths.worker_oma("b") / ".oma" / "leases"
@@ -529,7 +529,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertIn("lease-410", released_leases)
         self.assertIsNotNone(find_raced_cache(self.cfg, "mo-410"))
 
-        # 4. atomic-submit: --verify-only uses check_only=True (zero queue.tsv mutation) + caches SHA256; live queues atomic_multi (D1.3)
+        # 4. atomic-submit: --verify-only uses check_only=True (zero queue.tsv mutation) + caches SHA256; live queues atomic_multi
         w_oma = self.cfg.paths.worker_oma("a")
         (w_oma / "reductions" / "atom.R1.lean").write_text("def H1 : Prop := True\n", encoding="utf-8")
         (w_oma / "proofs" / "atom.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
@@ -567,7 +567,7 @@ class FleetOrchestrationTests(unittest.TestCase):
     # ---------- discover.py ----------
 
     def test_discover_settled_hypotheses_tiering_recovery_and_concurrency(self) -> None:
-        # C1.22: settled_elsewhere reads raw["entries"] and excludes not_handed_out/
+        # settled_elsewhere reads raw["entries"] and excludes not_handed_out/
         se_dir = self.cfg.paths.oma_root / "data" / "settled_elsewhere"
         (se_dir / "not_handed_out").mkdir(parents=True, exist_ok=True)
         (se_dir / "batch1.json").write_text(
@@ -583,7 +583,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertNotIn("entries", settled)
         self.assertNotIn("secret-prob", settled)
 
-        # C1.23: strict def H1..H4 : Prop := after comment stripping
+        # Strict def H1..H4 : Prop := after comment stripping
         rf = self.ws / "red_test.lean"
         rf.write_text(
             "-- def H3 : Prop := True\n"
@@ -596,7 +596,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         )
         self.assertEqual(_count_hypotheses_in_file(rf), ["H1", "H2"])
 
-        # C1.27 + C1.26: warmup & erdosState-promoted solved in root_queue; research-open excluded from P1
+        # Warmup & erdosState-promoted solved in root_queue; research-open excluded from P1
         (self.cfg.paths.oma_root / "data" / "catalog.json").write_text(
             json.dumps(
                 {
@@ -624,7 +624,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(t_cnt.get("P1_curated_catalog", 0), 0)  # erdos-open NOT placed in P1!
         self.assertEqual(t_cnt.get("P3_untouched_gems", 0), 1)
 
-        # X1.10 + B1.28: corrupt .tree_queue.json auto-rebuilds via backend.refresh_queues()
+        # Corrupt .tree_queue.json auto-rebuilds via backend.refresh_queues()
         self.cfg.paths.tree_queue.write_text("{corrupt", encoding="utf-8")
         stub = _StubBackend(self.cfg)
         with mock.patch("lts_fleet.backend.load_backend", return_value=stub):
@@ -632,20 +632,20 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(len(stub.refresh_reqs), 1)
         self.assertEqual(items[0]["target"], "stub-prob.R1.H1")
 
-        # X1.13: pre-crash active claim surfaced in next_targets()
+        # Pre-crash active claim surfaced in next_targets()
         claim_problem(self.cfg, "a", "precrash-prob.R1.H1", skip_remote_check=True)
         err_s = io.StringIO()
         with contextlib.redirect_stderr(err_s):
             next_targets(self.cfg, worker="a", mode="tree", live_pending_check=False, unsharded=True)
         self.assertIn("precrash-prob.R1.H1", err_s.getvalue())
 
-        # D1.18: discover next returns empty while paused
+        # discover next returns empty while paused
         pause_fleet(self.cfg, reason="test")
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(next_targets(self.cfg, worker="a", mode="tree", live_pending_check=False), [])
         resume_fleet(self.cfg)
 
-        # X1.10: 6 concurrent refresh_tree_queue threads produce valid JSON with zero errors
+        # 6 concurrent refresh_tree_queue threads produce valid JSON with zero errors
         errs: list[Exception] = []
 
         def _ref_worker() -> None:
@@ -690,7 +690,7 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((self.cfg.paths.heartbeats_dir / "refresher.json").is_file())
 
-            # 3. discover refresh & discover next --json with unread nudge (D1.16: stdout clean JSON, stderr has banner!)
+            # 3. discover refresh & discover next --json with unread nudge (stdout clean JSON, stderr has banner!)
             post_inbox_message(self.cfg, "a", "Notice for JSON test", severity="warn")
             rc, out, err = _run_cli(["discover", "next", "--worker", "a", "--no-live-check", "--unsharded", "--json"])
             self.assertEqual(rc, 0)
@@ -698,7 +698,7 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.assertEqual(parsed[0]["target"], "stub-prob.R1.H1")
             self.assertIn("OVERSEER INBOX", err)
 
-            # 4. inbox read & selective ack --id (D1.8)
+            # 4. inbox read & selective ack --id
             rc, out, _ = _run_cli(["inbox", "read", "--worker", "a", "--json"])
             self.assertEqual(rc, 0)
             msg_id = json.loads(out)[0]["id"]
@@ -753,14 +753,14 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["backend"], "stub-remote")
             rc, _, _ = _run_cli(["overseer", "spot-check", "--worker", "unknown-worker"])
-            self.assertEqual(rc, 2)  # D1.9
+            self.assertEqual(rc, 2)  # invalid numeric flag
             rc, _, _ = _run_cli(["overseer", "nudge", "--worker", "unknown-worker", "--message", "hi"])
-            self.assertEqual(rc, 2)  # D1.9
+            self.assertEqual(rc, 2)  # invalid numeric flag
             rc, out, _ = _run_cli(["overseer", "nudge", "--worker", "worker-b", "--message", "check file", "--json"])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["worker"], "b")
             rc, _, _ = _run_cli(["overseer", "prune-scratch", "--hours", "0"])
-            self.assertEqual(rc, 2)  # D1.7
+            self.assertEqual(rc, 2)  # unknown subcommand/option
             rc, out, _ = _run_cli(["overseer", "prune-scratch", "--worker", "a", "--hours", "24", "--dry-run", "--json"])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["worker"], "a")
@@ -973,9 +973,9 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertFalse(rot_log.exists())
         self.assertTrue((self.cfg.paths.daemon_logs_dir / "rot_test.log.1").is_file())
 
-    # ---------- Wave 1/2 targeted regression coverage ----------
+    # ---------- Targeted orchestration & lifecycle regressions ----------
 
-    def test_x1_2_managed_subprocess_interrupt_reap_restart_abort_and_submitter_unwind(self) -> None:
+    def test_managed_subprocess_interrupt_reap_restart_abort_and_submitter_unwind(self) -> None:
         # 1. run_managed_subprocess terminates & reaps child cleanly on KeyboardInterrupt & BaseException without ResourceWarning
         real_popen = subprocess.Popen
         spawned_pids: list[int] = []
@@ -1087,7 +1087,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(list(self.cfg.paths.handoff_processing.glob("*.json")), [])
         self.assertEqual(len(list(self.cfg.paths.handoff_pending.glob("*x12-sigterm*.json"))), 1)
 
-    def test_b1_11_daemon_ctl_no_heartbeat_and_audit_excludes_daemon_ctl(self) -> None:
+    def test_daemon_ctl_no_heartbeat_and_audit_excludes_daemon_ctl(self) -> None:
         self.addCleanup(lambda: down_fleet(self.cfg, timeout_sec=2.0))
         sleeper_cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
         crash_cmd = [sys.executable, "-c", "import sys; sys.exit(3)"]
@@ -1115,7 +1115,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertNotIn("daemon_ctl", worker_ids)
         self.assertEqual(worker_ids, ["a", "b", "c"])
 
-    def test_a2_3_bwrap_submitter_conversion_guard_and_state_preservation(self) -> None:
+    def test_bwrap_submitter_conversion_guard_and_state_preservation(self) -> None:
         # Verify platform/bwrap detection helper directly
         with mock.patch("lts_fleet.setup_init.sys.platform", "linux"), \
              mock.patch("lts_fleet.setup_init.shutil.which", return_value="/usr/bin/bwrap"):
@@ -1210,7 +1210,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual((sub_oma / ".oma" / "batch" / "queue.tsv").read_text(encoding="utf-8"), q_content)
         self.assertEqual((sub_oma / ".oma" / "leases" / "a23-demo").read_text(encoding="utf-8"), lease_content)
 
-    def test_c1_23_compile_lean_file_checks_live_race_with_desk_taken(self) -> None:
+    def test_compile_lean_file_checks_live_race_with_desk_taken(self) -> None:
         stub = _StubBackend(self.cfg)
         w_oma = self.cfg.paths.worker_oma("a")
         proof = w_oma / "proofs" / "c123-target.lean"
@@ -1240,7 +1240,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertIs(m_race2.call_args.kwargs.get("include_desk_taken"), True)
         self.assertEqual(len(stub.compile_reqs), 1)
 
-    def test_l1_14_a2_24_c1_29_doctor_tags_hints_and_init_validation(self) -> None:
+    def test_doctor_tags_hints_and_init_validation(self) -> None:
         host = HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)
         ok_probe = (mock.Mock(returncode=0, stdout="Test User\n", stderr=""), "")
 
@@ -1297,7 +1297,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue((ws_init / "fleet.config.json").is_file())
         self.assertTrue((ws_init / "submit.env").is_file())
 
-    def test_a1_18_cli_refresher_error_exit_interval_validation_and_zero_max_depth(self) -> None:
+    def test_cli_refresher_error_exit_interval_validation_and_zero_max_depth(self) -> None:
         # 1. refresher --once exits 1 when refresh_queues raises an error (and records last_error in heartbeat)
         failing_stub = _StubBackend(self.cfg)
         failing_stub.refresh_queues = mock.Mock(side_effect=RuntimeError("offline refresh boom"))  # type: ignore[method-assign]
@@ -1328,7 +1328,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(len(stub.refresh_reqs), 1)
         self.assertEqual(stub.refresh_reqs[0].max_depth, 0)
 
-    def test_x1_11_l1_22_external_foreground_locks_running_total_prune_and_no_dup_spawn(self) -> None:
+    def test_external_foreground_locks_running_total_prune_and_no_dup_spawn(self) -> None:
         # Configure 1 submitter so submitter-2 acts as a live unconfigured foreground daemon
         self.cfg.data["submitter_count"] = 1
         self.cfg.save()
@@ -1430,7 +1430,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(cli_st["running_total"], 3)
         self.assertTrue(all(d["external"] and d["running"] for d in cli_st["daemons"]))
 
-    def test_c1_20_materialize_workspace_assets_copies_extras_repairs_empty_preserves_custom(self) -> None:
+    def test_materialize_workspace_assets_copies_extras_repairs_empty_preserves_custom(self) -> None:
         ws_ext = self.ws / "external_assets_ws"
         ws_ext.mkdir()
         cfg_ext = FleetConfig({"workspace_dir": str(ws_ext), "github_handle": "testuser"}, ws_ext / "fleet.config.json")

@@ -762,7 +762,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             actual = hashlib.sha256((out_dir / fname).read_bytes()).hexdigest()
             self.assertEqual(digest, actual)
 
-    # ---------- 6. A1.4: Windows SO_EXCLUSIVEADDRUSE duplicate port bind rejection ----------
+    # ---------- 6. Windows SO_EXCLUSIVEADDRUSE duplicate port bind rejection ----------
 
     def test_windows_exclusive_bind_rejects_duplicate_port(self) -> None:
         srv1 = create_gui_server(self.cfg_path, host="127.0.0.1", port=0)
@@ -773,7 +773,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             srv2 = create_gui_server(self.cfg_path, host="127.0.0.1", port=srv1.bound_port)
             srv2.server_close()
 
-    # ---------- 7. A1.7 / A1.8 / A1.13 / A1.15 / B1.26: HTTP hardening, framing, methods, IPv6, CSP ----------
+    # ---------- 7. HTTP hardening, framing, methods, IPv6, CSP ----------
 
     def test_gui_http_hardening_framing_methods_ipv6_and_csp(self) -> None:
         # Default auth_token=None generates distinct cryptographic random secrets
@@ -889,7 +889,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(hbody, b"")
 
-        # B1.26: 401 unauthorized HTML template must have zero inline style= attribute (CSP style-src 'self')
+        # 401 unauthorized HTML template must have zero inline style= attribute (CSP style-src 'self')
         captured: dict[str, object] = {}
 
         class _FakeHandler:
@@ -915,7 +915,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(st6, 200)
             self.assertTrue(json.loads(body6)["ok"])
 
-    # ---------- 8. A1.9: POST /api/shutdown and POST /api/auth/relaunch ----------
+    # ---------- 8. POST /api/shutdown and POST /api/auth/relaunch ----------
 
     def test_gui_shutdown_and_auth_relaunch_routes(self) -> None:
         srv, client, tok = self._start_server()
@@ -980,7 +980,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertTrue(json.loads(raw)["stopping"])
         self.assertTrue(srv.stop_event.is_set())
 
-    # ---------- 9. A1.14: gui_main CLI flags & workspace/config precedence ----------
+    # ---------- 9. gui_main CLI flags & workspace/config precedence ----------
 
     def test_gui_cli_flags_and_config_precedence(self) -> None:
         # gui_main(["--version"]) prints version and exits 0
@@ -1056,7 +1056,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             (default_ws / "fleet.config.json").resolve(),
         )
 
-    # ---------- 10. A2.6 / B1.24: High-timeout CompileSlotGate survival & remote resource_status ----------
+    # ---------- 10. High-timeout CompileSlotGate survival & remote resource_status ----------
 
     def test_high_timeout_compile_gate_and_remote_backend_resource_status(self) -> None:
         self.cfg.data["resources"]["slot_wait_timeout_sec"] = 3600
@@ -1120,7 +1120,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(ov_rem["compile_gate"]["active_count"], 3)
             self.assertEqual(ov_rem["compile_gate"]["max_slots"], 9)
 
-    # ---------- 11. A2.7: NaN / Inf rejection in Settings and Prune endpoints ----------
+    # ---------- 11. NaN / Inf rejection in Settings and Prune endpoints ----------
 
     def test_nan_and_inf_rejected_in_settings_and_prune_routes(self) -> None:
         base = self.cfg.data
@@ -1169,7 +1169,7 @@ class GuiAndPackagingTests(unittest.TestCase):
                 st, _, _ = client.request("POST", endpoint, headers=auth_h, body=raw_payload)
                 self.assertEqual(st, 400, f"Expected 400 for {endpoint} payload {raw_payload!r}")
 
-    # ---------- 12. A2.8: Cold-start read-only chain & uninitialized speed rejection ----------
+    # ---------- 12. Cold-start read-only chain & uninitialized speed rejection ----------
 
     def test_cold_start_readonly_sequence_and_uninitialized_speed_rejection(self) -> None:
         cold_ws = Path(self._tmp.name) / "cold_empty_ws"
@@ -1204,7 +1204,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertFalse((cold_ws / "fleet.config.json").exists())
             self.assertFalse((cold_ws / "claims").exists())
 
-    # ---------- 13. A1.3 / A2.11 / A2.14 / A2.20 / B1.5: Config safety, custom workers, conflicts & concurrency ----------
+    # ---------- 13. Config safety, custom workers, conflicts & concurrency ----------
 
     def test_config_safety_conflicts_custom_workers_concurrency_and_provision_guards(self) -> None:
         fake_snap = HostSnapshot("linux", 16, 64.0, 48.0, 16.0, 25.0)
@@ -1466,7 +1466,7 @@ class GuiAndPackagingTests(unittest.TestCase):
                 done_job = self._wait_for_provision(client, tok)
                 self.assertEqual(done_job.get("status"), "done")
 
-    # ---------- 14. B1.10 / B1.14 / C1.7 / X1.21: PROJECT_PAUSED, 2500-line streaming, pr ssh clear, all routes ----------
+    # ---------- 14. PROJECT_PAUSED, 2500-line streaming, pr ssh clear, all routes ----------
 
     def test_project_paused_streaming_pr_mode_and_all_remaining_http_routes(self) -> None:
         fake_snap = HostSnapshot("linux", 16, 64.0, 48.0, 16.0, 25.0)
@@ -1480,7 +1480,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             srv, client, tok = self._start_server()
             auth_h = {"X-LTS-Token": tok, "Origin": srv.base_url, "Content-Type": "application/json"}
 
-            # 1) B1.10: PROJECT_PAUSED.flag detection & selective vs project_wide resume
+            # 1) PROJECT_PAUSED.flag detection & selective vs project_wide resume
             st, _, raw = client.request(
                 "POST",
                 "/api/fleet/pause",
@@ -1521,7 +1521,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertFalse(json.loads(raw)["audit"]["paused"])
             self.assertEqual(json.loads(raw)["audit"]["paused_flag"], "")
 
-            # 2) B1.14: 2,500-line monotonic get_provision_job(since=...) streaming
+            # 2) 2,500-line monotonic get_provision_job(since=...) streaming
             def _emit_2500(cfg, *, log_cb=None, **_kwargs):
                 for i in range(2500):
                     if log_cb is not None:
@@ -1555,7 +1555,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(json.loads(raw)["logs"], [])
             self.assertEqual(json.loads(raw)["dropped_lines"], 0)
 
-            # 3) C1.7: `pr` mode clears ssh_key_path in wizard provision
+            # 3) `pr` mode clears ssh_key_path in wizard provision
             cfg_cur = FleetConfig.load(explicit_path=self.cfg_path)
             cfg_cur.data["submission"]["mode"] = "site"
             cfg_cur.data["submission"]["ssh_key_path"] = str(self.cfg_path.parent / "nonexistent_old_key")
@@ -1581,7 +1581,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(reloaded_pr.data["submission"]["mode"], "pr")
             self.assertEqual(reloaded_pr.data["submission"]["ssh_key_path"], "")
 
-            # 4) X1.21: HTTP round-trips for EVERY remaining GUI route
+            # 4) HTTP round-trips for EVERY remaining GUI route
             # GET /api/bootstrap
             st, _, raw = client.request("GET", "/api/bootstrap", headers={"X-LTS-Token": tok})
             self.assertEqual(st, 200)
@@ -1764,13 +1764,13 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertEqual(Path(json.loads(raw)["workspace_root"]).resolve(), self.ws.resolve())
 
-    # ---------- 15. C1.14 / C1.15 / C1.24: Packager security, version, checksums, targets, site-packages ----------
+    # ---------- 15. Packager security, version, checksums, targets, site-packages ----------
 
     def test_packager_security_edge_cases_and_helpers(self) -> None:
-        # C1.24: read_package_version() matches lts_fleet.__version__
+        # read_package_version() matches lts_fleet.__version__
         self.assertEqual(brb.read_package_version(), __version__)
 
-        # C1.14: install_pure_wheel_into_runtime() rejects escaping/anchored wheel members
+        # install_pure_wheel_into_runtime() rejects escaping/anchored wheel members
         rt_dir = Path(self._tmp.name) / "rt_sec"
         (rt_dir / "lib" / "python3.12" / "site-packages").mkdir(parents=True)
         for idx, bad_member in enumerate(("/tmp/escape", "C:/escape", "pkg.data/data/C:/escape", "../escape")):
@@ -1780,7 +1780,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Wheel member {bad_member!r} must be rejected"):
                 brb.install_pure_wheel_into_runtime(bad_whl, rt_dir, "linux-x64")
 
-        # C1.14: _archive_bundle() rejects escaping symlinks (real symlink if OS permits, else mocked lstat/readlink)
+        # _archive_bundle() rejects escaping symlinks (real symlink if OS permits, else mocked lstat/readlink)
         bundle_dir = Path(self._tmp.name) / "lefttosolve-fleet-v0.3.0-linux-x64"
         (bundle_dir / "bin").mkdir(parents=True)
         (bundle_dir / "bin" / "ok").write_text("ok\n", encoding="utf-8")
@@ -1813,14 +1813,14 @@ class GuiAndPackagingTests(unittest.TestCase):
                     with self.assertRaises(ValueError, msg=f"_archive_bundle({tgt}) must reject escaping symlink"):
                         brb._archive_bundle(bundle_dir, out_dir, tgt, [])
 
-        # C1.15: write_sha256sums() fails on an empty directory without writing SHA256SUMS.txt
+        # write_sha256sums() fails on an empty directory without writing SHA256SUMS.txt
         empty_dist = Path(self._tmp.name) / "empty_dist"
         empty_dist.mkdir()
         with self.assertRaises(RuntimeError):
             brb.write_sha256sums(empty_dist)
         self.assertFalse((empty_dist / "SHA256SUMS.txt").exists())
 
-        # C1.15: detect_host_target() rejects ARM64 Linux and ARM64 Windows while accepting supported targets
+        # detect_host_target() rejects ARM64 Linux and ARM64 Windows while accepting supported targets
         for plat, mach in (("linux", "aarch64"), ("linux", "arm64"), ("win32", "ARM64")):
             with mock.patch.object(brb.sys, "platform", plat), \
                  mock.patch.object(brb.platform, "machine", return_value=mach):
@@ -1837,7 +1837,7 @@ class GuiAndPackagingTests(unittest.TestCase):
                  mock.patch.object(brb.platform, "machine", return_value=mach):
                 self.assertEqual(brb.detect_host_target(), expected)
 
-        # C1.24: _detect_site_packages() ignores non-dir lib/python3.0-marker file
+        # _detect_site_packages() ignores non-dir lib/python3.0-marker file
         sp_rt = Path(self._tmp.name) / "rt_marker"
         (sp_rt / "lib" / "python3.12" / "site-packages").mkdir(parents=True)
         (sp_rt / "lib" / "python3.0-marker").write_text("marker\n", encoding="utf-8")

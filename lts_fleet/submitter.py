@@ -259,7 +259,7 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
         print(f"ERROR: Proof file not found: {src_proof}", file=sys.stderr)
         return 2
 
-    # 0. Configured max_proof_bytes cap (X2.22)
+    # 0. Configured max_proof_bytes cap
     ok_sz, sz_msg = check_max_proof_bytes(cfg, w_oma, src_proof)
     if not ok_sz:
         print(f"HANDOFF_REFUSED: {pid} — {sz_msg}.", file=sys.stderr)
@@ -422,7 +422,7 @@ def _release_send_lock(cfg: FleetConfig, token: str | None) -> None:
 
 
 def _cleanup_stale_git_and_batch_locks(cfg: FleetConfig, sub_oma: Path) -> list[str]:
-    """Remove leftover Git ref locks and dead-PID `.oma/batch/{lock,send.lock}` dirs on recovery (X1.9)."""
+    """Remove leftover Git ref locks and dead-PID `.oma/batch/{lock,send.lock}` dirs on recovery."""
     cleaned: list[str] = []
     # Only clean batch locks whose PID is confirmed dead
     bdir = sub_oma / ".oma" / "batch"
@@ -945,7 +945,7 @@ def run_submitter_daemon(
 
                             print(f"[{utc_now_iso()}] [{safe_sub}] SUBMITTING {prob} (from {worker_tag})...", flush=True)
 
-                            # Refresh live config before race check & verification (X1.9)
+                            # Refresh live config before race check & verification
                             f_min, f_idle, watchdog_sec = _reload_submit_cfg()
 
                             # Pre-check live race with lineage + twins (skipped when allow_shorter=True!)
@@ -1041,7 +1041,7 @@ def run_submitter_daemon(
                                     )
                                 elif vres.exit_code == 0:
                                     print(f"[{utc_now_iso()}] [{safe_sub}] ACCEPTED {prob} in {vres.elapsed_sec:.1f}s [{vres.backend_name}]", flush=True)
-                                    # Drop redundant staged .lean copy once sub_oma/proofs/ and .oma/batch/ hold it (C1.32)
+                                    # Drop redundant staged .lean copy once sub_oma/proofs/ and .oma/batch/ hold it
                                     stage_lean.unlink(missing_ok=True)
                                     claimed_json.replace(cfg.paths.handoff_done / orig_name)
                                     _record_done_index(cfg, prob)
@@ -1133,7 +1133,7 @@ def run_submitter_daemon(
 
                             if src_rc == 0:
                                 send_consec_fails = 0
-                                # Detect site.later / held rows with zero forward progress -> avoid 14-day 30-90s busy loop! (X2.9)
+                                # Detect site.later / held rows with zero forward progress -> avoid 14-day 30-90s busy loop!
                                 if post_unsent > 0 and (
                                     post_digest == pre_digest
                                     or re.search(r"waits until|wait for another author|identical_to_a_queued_receipt", send_out, re.I)
@@ -1206,7 +1206,7 @@ def run_atomic_submit(
 ) -> int:
     """Verify (`--verify-only`, pure `oma.sh check`) or queue an atomic multi-file bundle to the submitter daemon.
 
-    Per Owner Decision D1.3:
+    Behavior:
       - `--verify-only` runs side-effect-free `oma.sh check` with a per-worker 45m SHA-256 cache (never mutates queue.tsv).
       - Live mode stages an atomic multi-file bundle into `handoff/pending/` so solvers stay non-blocking and
         NEVER run `git fetch upstream` or `oma.sh send` from solver worktrees.
@@ -1333,7 +1333,7 @@ def run_atomic_submit(
     for lf in leases_to_unlink:
         lf.unlink(missing_ok=True)
 
-    # Release item locks AND any shared ancestor/root lock owned by worker `w` (C1.28)
+    # Release item locks AND any shared ancestor/root lock owned by worker `w`
     to_release = list(dict.fromkeys([pid for pid, _, _ in resolved] + ancestor_ids(resolved[0][0])))
     for pid in to_release:
         lp = cfg.paths.claims_dir / f"{pid}.lock"

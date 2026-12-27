@@ -268,7 +268,7 @@ def _generate_proof_skeleton(
     reds: list[str],
     cat_entry: dict | None,
 ) -> Path | None:
-    """Materialize a starter `proofs/<target_id>.lean` skeleton if absent (Owner Decision X2.21)."""
+    """Materialize a starter `proofs/<target_id>.lean` skeleton if absent."""
     pid = clean_problem_id(target_id)
     if re.search(r"\.R\d+$", pid):
         return None  # Reductions are authored into reductions/, not proofs/
@@ -415,7 +415,7 @@ def stage_target(
         staged_sources.append(dst_src)
         to_compile.append((f"OMAReductions.{rmod}", dst_src, dst_olean, changed))
 
-    # 3. Fetch agent brief, create starter proofs/<id>.lean skeleton, and optionally acquire desk lease (X2.21)
+    # 3. Fetch agent brief, create starter proofs/<id>.lean skeleton, and optionally acquire desk lease
     if fetch_brief:
         brief_p = _fetch_agent_brief(cfg, w, target_id)
         if brief_p is not None:
@@ -426,7 +426,7 @@ def stage_target(
     if acquire_lease:
         _acquire_target_lease(cfg, oma, fc, target_id)
 
-    # 4. Build any missing FormalConjectures.* prerequisites on local backend (A1.2)
+    # 4. Build any missing FormalConjectures.* prerequisites on local backend
     cat_mod = str(cat_entry.get("module") or "") if cat_entry else ""
     if compile_oleans and backend.name == "local":
         fc_rc = ensure_fc_imports_built(cfg, w, fc, staged_sources, catalog_module=cat_mod)
@@ -453,7 +453,7 @@ def stage_target(
         print(f"[cached] All {len(to_compile)} prerequisite .olean(s) up to date for {target_id}.")
         return 0
 
-    # 6. Lint merged modules before unsandboxed compilation (B1.17) and compile via ComputeBackend (B1.21)
+    # 6. Lint merged modules before unsandboxed compilation and compile via ComputeBackend
     timeout_sec = int(cfg.data.get("resources", {}).get("compile_timeout_sec", 600))
     for lbl, src, ol in stale:
         mrc, mout = _run_merged_lint(oma, fc, lbl)
@@ -608,7 +608,7 @@ def compile_lean_file(
             print("=" * 72)
             return 4
 
-    # Auto-build missing FormalConjectures.* imports if `stage` was skipped on a catalog target (A1.2)
+    # Auto-build missing FormalConjectures.* imports if `stage` was skipped on a catalog target
     if backend.name == "local":
         fc_rc = ensure_fc_imports_built(cfg, w, fc, [abs_file])
         if fc_rc != 0:
@@ -638,7 +638,7 @@ def compile_lean_file(
         for line in res.output.splitlines()[:120]:
             print(line)
     elif res.exit_code == 0 and res.output:
-        # Surface #check / #print / info: output cleanly on exit 0 (B1.9)
+        # Surface #check / #print / info: output cleanly on exit 0
         lines = res.output.splitlines()
         print("--- INFO OUTPUT (first 60 lines) ---")
         for line in lines[:60]:

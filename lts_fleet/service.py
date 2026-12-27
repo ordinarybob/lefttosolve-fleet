@@ -765,7 +765,7 @@ class FleetService:
                         raise ValueError(f"Workspace folder does not exist: {target}")
                 cfg_p = target / "fleet.config.json"
 
-            # Validate target config load BEFORE mutating self.config_path (A2.16)
+            # Validate target config load BEFORE mutating self.config_path
             cfg = FleetConfig.load(explicit_path=cfg_p, allow_corrupt=True)
 
             with self._prov_lock:
@@ -1209,7 +1209,7 @@ class FleetService:
                 raise ValueError("; ".join(f"{k}: {v}" for k, v in val_errs.items()))
             assert w_count is not None and s_count is not None
 
-            # Preserve existing custom worker_names when omitted and length matches w_count (A2.11)
+            # Preserve existing custom worker_names when omitted and length matches w_count
             if explicit_wnames is not None:
                 if explicit_wnames:
                     if len(explicit_wnames) != w_count:
@@ -1235,7 +1235,7 @@ class FleetService:
             if sub_mode not in ("site", "pr"):
                 raise ValueError("Submission mode must be 'site' or 'pr'.")
 
-            # In 'pr' mode clear ssh_key_path so a nonexistent default path never leaks (C1.7)
+            # In 'pr' mode clear ssh_key_path so a nonexistent default path never leaks
             if sub_mode == "pr":
                 ssh_key_path = ""
             elif raw_ssh_supplied:
@@ -1303,7 +1303,7 @@ class FleetService:
 
             def _runner() -> None:
                 try:
-                    # C1.7: In 'site' mode, auto-generate SSH key if missing on disk and not skip_clone
+                    # In 'site' mode, auto-generate SSH key if missing on disk and not skip_clone
                     key_res: dict[str, Any] | None = None
                     if sub_mode == "site" and not skip_clone and not cancel_ev.is_set():
                         resolved_ssh = cfg.resolve_ssh_key_path()

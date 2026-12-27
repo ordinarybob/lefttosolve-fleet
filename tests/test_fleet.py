@@ -146,7 +146,7 @@ class _DummyRemoteBackend:
 
 class FleetCoreTests(unittest.TestCase):
     def setUp(self) -> None:
-        # D1.23: isolate host env vars cleanly so active fleet shells never contaminate tests
+        # Isolate host env vars cleanly so active fleet shells never contaminate tests
         clean_env = {k: v for k, v in os.environ.items() if k not in _ENV_KEYS_TO_ISOLATE}
         env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
         env_patch.start()
@@ -181,7 +181,7 @@ class FleetCoreTests(unittest.TestCase):
     # ---------- Resources, sizing, probes, process trees, slot gate ----------
 
     def test_aggressiveness_monotonic_sizing_and_overrides(self) -> None:
-        # B1.23: no dead scalar lean_threads key; declarative lean_threads_rules present
+        # No dead scalar lean_threads key; declarative lean_threads_rules present
         for prof in AGGRESSIVENESS_PROFILES.values():
             self.assertNotIn("lean_threads", prof)
             self.assertIn("lean_threads_rules", prof)
@@ -228,7 +228,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(ov.ram_reserve_gb, 9.5)
 
     def test_memory_probes_priority_and_process_tree_timeout(self) -> None:
-        # B1.24 macOS: non-overlapping pages (purgeable NOT added on top of inactive) + 16 KiB page size
+        # macOS: non-overlapping pages (purgeable NOT added on top of inactive) + 16 KiB page size
         fake_vm = (
             "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
             "Pages free:                             10000.\n"
@@ -244,7 +244,7 @@ class FleetCoreTests(unittest.TestCase):
         expected_avail = (10000 + 30000 + 5000) * 16384 / (1024**3)
         self.assertAlmostEqual(avail_gb, expected_avail, places=2)
 
-        # B1.16 nested cgroup v2 with inactive_file subtraction & host clamp
+        # Nested cgroup v2 with inactive_file subtraction & host clamp
         cg_root = self.ws / "fake_cg"
         cg_leaf = cg_root / "slice"
         cg_leaf.mkdir(parents=True)
@@ -256,7 +256,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(t_kb, 8 * 1024 * 1024)
         self.assertEqual(a_kb, 5 * 1024 * 1024)  # 8 - (5 - 2) = 5 GiB
 
-        # B1.27: POSIX never emits preexec_fn; Windows max inherits priority (0)
+        # POSIX never emits preexec_fn; Windows max inherits priority (0)
         b_bal = compute_budget("balanced", host=HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0))
         b_max = compute_budget("max", host=HostSnapshot("win32", 8, 32.0, 24.0, 8.0, 25.0))
         with mock.patch("lts_fleet.resources.sys.platform", "linux"):
@@ -264,7 +264,7 @@ class FleetCoreTests(unittest.TestCase):
         with mock.patch("lts_fleet.resources.sys.platform", "win32"):
             self.assertEqual(subprocess_priority_kwargs(b_max), {})
 
-        # B1.2: run_managed_subprocess kills grandchild tree promptly on timeout without hanging
+        # run_managed_subprocess kills grandchild tree promptly on timeout without hanging
         script = (
             "import subprocess, sys, time; "
             "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); "
@@ -278,13 +278,13 @@ class FleetCoreTests(unittest.TestCase):
         self.assertLess(elapsed, 4.0)
 
     def test_compile_slot_gate_dead_reap_ram_admission_and_tickets(self) -> None:
-        # Separate fresh-timestamp dead-PID reap from 3600s age reap (D1.14)
+        # Separate fresh-timestamp dead-PID reap from 3600s age reap
         dead_fresh = self.cfg.paths.slots_dir / "slot_00.lock"
         dead_fresh.write_text(
             json.dumps({"pid": 99999999, "label": "fresh-dead", "ts": time.time(), "token": "t0"}),
             encoding="utf-8",
         )
-        # Also plant a stale boot-id / old wait ticket (X1.1)
+        # Also plant a stale boot-id / old wait ticket
         stale_ticket = self.cfg.paths.slots_dir / "wait_1000000000000_1_dead.ticket"
         stale_ticket.write_text(
             json.dumps({"pid": os.getpid(), "boot_id": "different-boot-id", "ts": time.time() - 5000}),
@@ -303,7 +303,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertFalse(stale_ticket.exists())
         self.assertEqual(len(g1.active_slots()), 1)
 
-        # Cold-start ramp & low RAM must block slot 2 (B1.10 / B1.11)
+        # Cold-start ramp & low RAM must block slot 2
         g2_low = CompileSlotGate(self.cfg, budget=budget, label="w2-low", probe_fn=lambda: low_ram)
         with self.assertRaises(TimeoutError):
             g2_low.acquire(timeout_sec=0.25, poll_sec=0.05, quiet=True)
@@ -322,7 +322,7 @@ class FleetCoreTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             g3.acquire(timeout_sec=0.25, poll_sec=0.05, quiet=True)
 
-        # Token ownership guard: overwriting slot_00 token prevents stale g1.release() from deleting it (B1.11)
+        # Token ownership guard: overwriting slot_00 token prevents stale g1.release() from deleting it
         meta0_stolen = json.loads(slot0_path.read_text(encoding="utf-8"))
         meta0_stolen["token"] = "different-owner-token"
         slot0_path.write_text(json.dumps(meta0_stolen), encoding="utf-8")
@@ -341,7 +341,7 @@ class FleetCoreTests(unittest.TestCase):
     # ---------- Claims, lineage, twins, pause/resume ----------
 
     def test_atomic_claims_guardrails_lineage_and_pause(self) -> None:
-        # C1.19 depth >= 2 reduction ancestors & lease_target_id
+        # Depth >= 2 reduction ancestors & lease_target_id
         self.assertEqual(ancestor_ids("P.R1.H2.R1"), ["P.R1.H2.R1", "P.R1.H2", "P"])
         self.assertEqual(ancestor_ids("P.R1.H2.R3.H1.R2"), ["P.R1.H2.R3.H1.R2", "P.R1.H2.R3.H1", "P.R1.H2", "P"])
         self.assertEqual(lease_target_id("P.R1"), "P")
@@ -360,7 +360,7 @@ class FleetCoreTests(unittest.TestCase):
         release_problem(self.cfg, "b", "mo-12345.R1.H2")
         self.assertFalse((self.cfg.paths.claims_dir / "mo-12345.R1.H2.lock").exists())
 
-        # 3. Ownership check on renew & release (C1.11 / D1.19)
+        # 3. Ownership check on renew & release
         self.assertFalse(renew_problem(self.cfg, "b", "mo-12345.R1.H1").ok)
         self.assertFalse(release_problem(self.cfg, "b", "mo-12345.R1.H1").ok)
         self.assertTrue((self.cfg.paths.claims_dir / "mo-12345.R1.H1.lock").exists())
@@ -373,7 +373,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(claim_problem(self.cfg, "b", "foo.R1.H1.R1.H1.R1.H1.R1.H1", skip_remote_check=True).exit_code, RC_DEEP_SPAM_BLOCKED)
         self.assertEqual(claim_problem(self.cfg, "b", "Collatz.conjecture.R1.H1", skip_remote_check=True).exit_code, RC_TIER3_BLOCKED)
 
-        # 5. Release with reason persists skip BEFORE unlink (X1.13) and deletes lock
+        # 5. Release with reason persists skip BEFORE unlink and deletes lock
         with mock.patch("lts_fleet.claims._release_worker_desk_lease", side_effect=RuntimeError("net err")):
             try:
                 release_problem(self.cfg, "a", "mo-12345.R1.H1", reason="open conjecture core")
@@ -388,7 +388,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertIsNone(find_fleet_skip(self.cfg, "mo-77777"))
         self.assertTrue(add_fleet_skip(self.cfg, "mo-77778", "b", "reported_solved_elsewhere; false statement counterexample n=3"))
 
-        # 7. Pause & PROJECT_PAUSED.flag scope + >60m pre-pause lock preservation (D1.18)
+        # 7. Pause & PROJECT_PAUSED.flag scope + >60m pre-pause lock preservation
         r_pre = claim_problem(self.cfg, "c", "mo-88888.R1.H1", skip_remote_check=True)
         self.assertTrue(r_pre.ok)
         lk_pre = self.cfg.paths.claims_dir / "mo-88888.R1.H1.lock"
@@ -414,7 +414,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertTrue(lk_pre.exists())
         release_problem(self.cfg, "c", "mo-88888.R1.H1")
 
-        # 8. 0-byte orphan lock >15s reaped by prune_stale (X1.13), and raced_cache dedup/compaction (C1.30)
+        # 8. 0-byte orphan lock >15s reaped by prune_stale, and raced_cache dedup/compaction
         zlock = self.cfg.paths.claims_dir / "orphan-zero.lock"
         zlock.write_bytes(b"")
         os.utime(zlock, (time.time() - 30, time.time() - 30))
@@ -481,7 +481,7 @@ class FleetCoreTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(handoff_proof(self.cfg, "a", "mo-55555.R1.H1"), 1)
 
-        # Valid proof with lease preserved if atomic replace fails (X1.12)
+        # Valid proof with lease preserved if atomic replace fails
         bad_proof.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
         ldir = self.cfg.paths.worker_oma("a") / ".oma" / "leases"
         ldir.mkdir(parents=True, exist_ok=True)
@@ -527,7 +527,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(sending.read_bytes(), b"proofs/a.lean\tabc\nproofs/b.lean\tdef\n")
         self.assertEqual(queue.read_bytes(), b"proofs/c.lean\tghi\n")
 
-        # site.tsv explicit tab-column parsing (rejected rows excluded!) (C1.9)
+        # site.tsv explicit tab-column parsing (rejected rows excluded!)
         site_tsv = bdir / "site.tsv"
         site_tsv.write_text(
             "2026-12-26T00:00:00Z\tsub\tproofs/ok.lean\treceipt 42\n"
@@ -609,7 +609,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(spot["flagged_files"], 2)
 
     def test_overseer_audit_flags_and_heartbeats(self) -> None:
-        # D1.4: wall-clock claimed_utc >= 30m triggers CLAIM_OVER_20M even after heartbeat_worker_locks
+        # Wall-clock claimed_utc >= 30m triggers CLAIM_OVER_20M even after heartbeat_worker_locks
         claim_problem(self.cfg, "a", "mo-old.R1.H1", skip_remote_check=True)
         lp = self.cfg.paths.claims_dir / "mo-old.R1.H1.lock"
         meta = json.loads(lp.read_text(encoding="utf-8"))
@@ -617,7 +617,7 @@ class FleetCoreTests(unittest.TestCase):
         lp.write_text(json.dumps(meta), encoding="utf-8")
         heartbeat_worker_locks(self.cfg, "a")
 
-        # D1.12: submit_ok (touch_hb=False) preserves 30m-old worker heartbeat -> IDLE_OR_STALLED fires
+        # submit_ok (touch_hb=False) preserves 30m-old worker heartbeat -> IDLE_OR_STALLED fires
         hb_a = self.cfg.paths.heartbeats_dir / "a.json"
         hb_a.write_text(json.dumps({"worker": "a", "kind": "handoff", "ts_epoch": time.time() - 30 * 60}), encoding="utf-8")
         log_event(self.cfg, "solver-a", "submit_ok", touch_hb=False, problem="mo-prev")
@@ -629,7 +629,7 @@ class FleetCoreTests(unittest.TestCase):
         for _ in range(4):
             log_event(self.cfg, "c", "discover")
 
-        # D1.11: live verifying submitter heartbeat >150s old must NOT trigger SUBMITTER_OFFLINE_WITH_PENDING
+        # Live verifying submitter heartbeat >150s old must NOT trigger SUBMITTER_OFFLINE_WITH_PENDING
         (self.cfg.paths.handoff_pending / "1_solver-a_mo-x.json").write_text(json.dumps({"problem": "mo-x"}), encoding="utf-8")
         (self.cfg.paths.handoff_dir / "daemon_submitter.heartbeat").write_text(
             json.dumps({"pid": os.getpid(), "ts_epoch": time.time() - 165.0, "state": "verifying"}),
@@ -708,7 +708,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(rep2["submitter"]["consecutive_send_failures"], 3)
 
     def test_inbox_maildir_concurrency_nudge_argv_and_jsonl_durability(self) -> None:
-        # D1.1: nudge_command_argv runs with shell=False, survives shell metachars & JSON braces, logs hook fail
+        # nudge_command_argv runs with shell=False, survives shell metachars & JSON braces, logs hook fail
         marker = self.ws / "pwned_marker"
         hook_out = self.ws / "hook_env.json"
         hook_script = self.ws / "hook.py"
@@ -742,7 +742,7 @@ class FleetCoreTests(unittest.TestCase):
         ev_kinds = [e.get("kind") for e in read_events(self.cfg)]
         self.assertIn("nudge_hook_fail", ev_kinds)
 
-        # External hook suppressed while paused (D1.18)
+        # External hook suppressed while paused
         hook_out.unlink()
         self.cfg.data["overseer"]["nudge_command_argv"] = [sys.executable, str(hook_script), str(hook_out), "{}"]
         pause_fleet(self.cfg, reason="test")
@@ -750,7 +750,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertFalse(hook_out.exists())
         resume_fleet(self.cfg)
 
-        # Selective --id ack preserves newer unread messages (D1.8)
+        # Selective --id ack preserves newer unread messages
         self.assertEqual(ack_inbox(self.cfg, "a", msg_ids=[rec1["id"]]), 1)
         unread_ids = {m["id"] for m in read_inbox(self.cfg, "a", unread_only=True)}
         self.assertNotIn(rec1["id"], unread_ids)
@@ -758,7 +758,7 @@ class FleetCoreTests(unittest.TestCase):
         all_msgs = read_inbox(self.cfg, "a", unread_only=False)
         self.assertTrue(any(m["id"] == rec1["id"] and m["acked"] for m in all_msgs))
 
-        # surface_unread_notices writes strictly to stderr (never stdout) and includes IDs (D1.16)
+        # surface_unread_notices writes strictly to stderr (never stdout) and includes IDs
         out_buf, err_buf = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             n_surf = surface_unread_notices(self.cfg, "a")
@@ -766,7 +766,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(out_buf.getvalue(), "")
         self.assertIn(rec2["id"], err_buf.getvalue())
 
-        # Multi-threaded concurrent post + ack loses ZERO newly posted messages (D1.8 / X1.14)
+        # Multi-threaded concurrent post + ack loses ZERO newly posted messages
         errors: list[Exception] = []
         posted_ids: list[str] = []
 
@@ -796,7 +796,7 @@ class FleetCoreTests(unittest.TestCase):
         all_c = {m["id"] for m in read_inbox(self.cfg, "c", unread_only=False)}
         self.assertTrue(set(posted_ids).issubset(all_c))
 
-        # X1.14: torn final JSONL line does not swallow the next appended valid record
+        # Torn final JSONL line does not swallow the next appended valid record
         torn = self.cfg.paths.events_file
         torn.write_bytes(b'{"partial_corrupt": 1')
         log_event(self.cfg, "a", "after_torn_line", ok=True)
@@ -834,7 +834,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertIsInstance(b_local, LocalBackend)
         self.assertIsInstance(b_local, ComputeBackend)
 
-        # A1.17: editing aggressiveness in fleet.config.json is reloaded live by LocalBackend._budget()
+        # Editing aggressiveness in fleet.config.json is reloaded live by LocalBackend._budget()
         self.assertEqual(b_local._budget().aggressiveness, "balanced")
         cfg_data = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         cfg_data["aggressiveness"] = "quiet"
@@ -842,7 +842,7 @@ class FleetCoreTests(unittest.TestCase):
         os.utime(self.cfg_path, (time.time() + 2, time.time() + 2))
         self.assertEqual(b_local._budget().aggressiveness, "quiet")
 
-        # D1.23: load via __name__ to avoid double-importing tests.test_fleet
+        # Load via __name__ to avoid double-importing tests.test_fleet
         self.cfg.data["backend"] = {"provider": f"{__name__}:_DummyRemoteBackend", "options": {"x": 1}}
         b_custom = load_backend(self.cfg)
         self.assertEqual(b_custom.name, "dummy-remote")
@@ -865,10 +865,10 @@ class FleetCoreTests(unittest.TestCase):
         self.assertIn("OVERSEER AUDIT", out)
         self.assertIn("PRIMARY-ARTIFACT SPOT-CHECK", out)
 
-    # ---------- Wave 1/2 hardening regressions ----------
+    # ---------- Core engine & CLI regression tests ----------
 
     def test_config_save_load_nan_bak_and_reload_resilience(self) -> None:
-        """A1.3 / A2.16 / A2.7: NaN rejection, .json.bak preservation, schema-invalid load, and reload_if_changed."""
+        """NaN rejection, .json.bak preservation, schema-invalid load, and reload_if_changed."""
         bak_path = self.cfg_path.with_suffix(".json.bak")
 
         # Establish a valid .json.bak by saving twice
@@ -951,7 +951,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(self.cfg.aggressiveness, "quiet")
 
     def test_is_reserved_worker_id(self) -> None:
-        """A2.20: reserved internal & submitter IDs are rejected while normal worker IDs are accepted."""
+        """Reserved internal & submitter IDs are rejected while normal worker IDs are accepted."""
         for reserved in (
             "fleet",
             "overseer",
@@ -970,7 +970,7 @@ class FleetCoreTests(unittest.TestCase):
             self.assertFalse(is_reserved_worker_id(allowed), f"expected allowed: {allowed!r}")
 
     def test_ensure_tool_shims_quoting_cross_platform_and_no_create(self) -> None:
-        """C1.2 / C1.25: shlex.quote on $ + spaces, mocked darwin/linux/win32, create=False & custom shim_dir."""
+        """shlex.quote on $ + spaces, mocked darwin/linux/win32, create=False & custom shim_dir."""
         # 1. create=False never creates claims/.bin/
         self.assertFalse(self.cfg.paths.bin_dir.exists())
         self.assertIsNone(self.cfg.ensure_tool_shims(create=False))
@@ -1082,7 +1082,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(self.cfg.ensure_tool_shims(create=False), self.cfg.paths.bin_dir)
 
     def test_create_dir_link_metachars_and_rmtree_safe_junction_readonly(self) -> None:
-        """A2.2 / A2.5: metacharacter dir links without cmd.exe injection, stale replacement, and safe rmtree."""
+        """Metacharacter dir links without cmd.exe injection, stale replacement, and safe rmtree."""
         meta_root = self.ws / "a&b^c%1"
         target1 = meta_root / "target1&^%1"
         target2 = meta_root / "target2&^%1"
@@ -1131,7 +1131,7 @@ class FleetCoreTests(unittest.TestCase):
                 self.assertIn("a&b^c%1", str(env_passed.get("LTS_LINK", "")))
                 self.assertIn("a&b^c%1", str(env_passed.get("LTS_TARGET", "")))
 
-        # A2.5: _rmtree_safe removes read-only .git packfiles and unlinks nested junction WITHOUT touching target
+        # _rmtree_safe removes read-only .git packfiles and unlinks nested junction WITHOUT touching target
         outside_target = self.ws / "precious_target"
         (outside_target / "sub").mkdir(parents=True, exist_ok=True)
         keep_file = outside_target / "keep_me.txt"
@@ -1180,7 +1180,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(keep_file.read_text(encoding="utf-8"), "DO_NOT_DELETE")
 
     def test_hardlink_or_copy_tree_reflink_always_before_hardlink(self) -> None:
-        """A2.13: _hardlink_or_copy_tree tries `cp -a --reflink=always` (never --reflink=auto) before `cp -al`."""
+        """_hardlink_or_copy_tree tries `cp -a --reflink=always` (never --reflink=auto) before `cp -al`."""
         src = self.ws / "src_packages"
         (src / "mathlib").mkdir(parents=True, exist_ok=True)
         (src / "mathlib" / "Demo.olean").write_bytes(b"OLEAN")
@@ -1230,7 +1230,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual((dst2 / "mathlib" / "Demo.olean").read_bytes(), b"OLEAN")
 
     def test_daemon_ctl_expected_flags_and_spawn_detached_env(self) -> None:
-        """C1.12 / X1.9: expected_daemons forwards -X utf8 & isolation flags; _spawn_detached sanitizes env."""
+        """expected_daemons forwards -X utf8 & isolation flags; _spawn_detached sanitizes env."""
         with mock.patch(
             "lts_fleet.daemon_ctl.sys.flags",
             types.SimpleNamespace(isolated=0, no_user_site=1, safe_path=1),
@@ -1290,7 +1290,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertIsNone(captured["OMA_GITHUB_HANDLE"])
 
     def test_cli_overseer_prune_validation(self) -> None:
-        """C1.22: prune-artifacts rejects --worker with exit 2; prune-scratch/artifacts reject non-finite --hours."""
+        """prune-artifacts rejects --worker with exit 2; prune-scratch/artifacts reject non-finite --hours."""
         out1, err1 = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out1), contextlib.redirect_stderr(err1):
             rc1 = cli_main(
@@ -1319,7 +1319,7 @@ class FleetCoreTests(unittest.TestCase):
             prune_merged_artifacts(self.cfg, older_than_hours=float("inf"))
 
     def test_post_inbox_nudge_argv_runs_with_workspace_cwd(self) -> None:
-        """X1.17: post_inbox_message executes overseer.nudge_command_argv with cwd=cfg.paths.root."""
+        """post_inbox_message executes overseer.nudge_command_argv with cwd=cfg.paths.root."""
         hooks_dir = self.ws / "hooks"
         hooks_dir.mkdir(parents=True, exist_ok=True)
         rel_script = hooks_dir / "rel_nudge.py"
@@ -1353,7 +1353,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertNotIn("nudge_hook_fail", ev_kinds)
 
     def test_no_private_secrets_or_personal_paths_in_repo(self) -> None:
-        """D1.13: Scan tracked repo files only (never gitignored clones/configs) including this test file."""
+        """Scan tracked repo files only (never gitignored clones/configs) for secrets, personal paths, or internal dev labels."""
         # Build regex parts via concatenation so this file itself can be scanned without self-matching
         p_priv = "BEGIN (?:OPENSSH|RSA|EC|DSA|ENCRYPTED )?PRIVATE " + "KEY"
         p_ghp = "gh[oprsu]_" + "[A-Za-z0-9_]{20,}"
@@ -1363,7 +1363,16 @@ class FleetCoreTests(unittest.TestCase):
         p_wsl = "/mnt/[a-z]/Users" + "/[A-Za-z0-9._-]+"
         p_mac = "/Users" + "/[A-Za-z0-9._-]+"
         p_lin = "/home" + "/[A-Za-z0-9._-]+"
-        forbidden = re.compile("|".join([p_priv, p_ghp, p_pat, p_aws, p_win, p_wsl, p_mac, p_lin]), re.I)
+        p_audit_id = r"\b[ABCDLX]" + r"[12]\.\d+\b"
+        p_test_id = r"\btest_[abcdlx]" + r"[12]_\d+"
+        p_owner_dec = r"\bOwner\s+" + r"Decision\b"
+        p_wave = r"\bWave\s+" + r"[123](?:/[123])?\b"
+        forbidden = re.compile(
+            "|".join(
+                [p_priv, p_ghp, p_pat, p_aws, p_win, p_wsl, p_mac, p_lin, p_audit_id, p_test_id, p_owner_dec, p_wave]
+            ),
+            re.I,
+        )
 
         files: list[Path] = []
         if (REPO_ROOT / ".git").exists():
