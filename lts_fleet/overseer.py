@@ -2203,7 +2203,7 @@ def run_audit(
             "last_verified_total": w_cur_verified,
             "retry_burn_count": retry_count,
             "windows_with_failures": win_fails,
-            "last_failure_epoch": round(fail_wm, 3),
+            "last_failure_epoch": round(fail_wm, 6),
             "last_code_hash": cur_code_hash,
             "last_code_mtime": round(latest_code_mtime, 3),
             "cooldown_intervals": [

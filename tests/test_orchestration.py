@@ -2241,6 +2241,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         run_audit(self.cfg, host=host, read_only=False)  # seed baseline code hash
 
         # Window 1: 2 compile failures
+        time.sleep(0.02)
         log_event(self.cfg, "b", "compile", touch_hb=False, rc=1, file="burn.lean")
         log_event(self.cfg, "b", "compile", touch_hb=False, rc=1, file="burn.lean")
         r_w1 = run_audit(self.cfg, host=host, read_only=False)

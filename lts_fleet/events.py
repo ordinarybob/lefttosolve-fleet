@@ -108,7 +108,7 @@ def log_event(
     w = normalize_worker_id(worker) if worker else "fleet"
     rec: dict[str, Any] = {
         "ts": utc_now_iso(),
-        "ts_epoch": round(time.time(), 2),
+        "ts_epoch": round(time.time(), 6),
         "worker": w,
         "kind": kind,
     }
