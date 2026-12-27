@@ -70,7 +70,7 @@ Opening 4, 6, 8 or more AI agents (`lts-fleet init` configures **1–64** solver
 
 Before running `lts-fleet init`, make sure you have these free tools installed:
 
-1. **Python 3.10+** — standard installer or `uv` *(on Windows, avoid the Microsoft Store MSIX `WindowsApps\python.exe` stub so cancelled scripts cannot linger as orphans)*.
+1. **Python 3.10+ *(Option B/C wheel or source installs only — NOT required for Option A Portable Desktop Bundles, which embed CPython 3.12)*** — standard installer or `uv` *(on Windows, avoid the Microsoft Store MSIX `WindowsApps\python.exe` stub so cancelled scripts cannot linger as orphans)*.
 2. **Git** — on Windows, **Git for Windows** provides Git Bash automatically *(WSL `System32\bash.exe` is rejected automatically)*.
 3. **GitHub CLI (`gh`)** — signed in via `gh auth login`, with a fork of `lefttosolve2/open-math-agents` *(`lts-fleet init` can create/connect your fork automatically)*.
 4. **Lean 4 (`elan` / `lake`)** — installed on `PATH` or `~/.elan/bin` ([elan.lean-lang.org](https://elan.lean-lang.org)).
@@ -99,7 +99,9 @@ Download the archive for your OS from [**GitHub Releases**](https://github.com/o
 | **macOS (Intel)** | `lefttosolve-fleet-v0.3.0-macos-x64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
 | **Linux (x64)** | `lefttosolve-fleet-v0.3.0-linux-x64.tar.gz` | Run `./lefttosolve-fleet-gui` *(or `./install-desktop-entry.sh`)* | `bin/lts-fleet` *(or `~/.local/bin/lts-fleet`)* |
 
-Each portable bundle embeds an isolated, non-MSIX CPython 3.12 runtime and launches the **local desktop GUI (`127.0.0.1`)** directly with a guided 5-step **Setup Wizard**, live **Overview** monitor, one-click **Prompts** tab, and validated **`fleet.config.json` Settings** editor. *(Note: unsigned open-source downloads prompt Windows SmartScreen / macOS Gatekeeper once on first open.)*
+Each portable bundle embeds an isolated, non-MSIX CPython 3.12 runtime and launches the **local desktop GUI (`127.0.0.1`)** directly with a guided 5-step **Setup Wizard**, live **Overview** monitor, one-click **Prompts** tab, and validated **`fleet.config.json` Settings** editor.
+- **macOS Gatekeeper (unsigned download):** Run `xattr -dr com.apple.quarantine .` inside the extracted folder before first launch. `LeftToSolve Fleet.app` is self-contained and can be dragged to `/Applications` after clearing quarantine.
+- **Windows SmartScreen & `CreateProcess`:** Click **More info -> Run anyway** on first launch if SmartScreen prompts. Programmatic tools calling via Win32 `CreateProcess` with spaced final arguments can invoke `runtime\python.exe -I -X utf8 -m lts_fleet ...` directly.
 
 **Option B — Install from the `v0.3.0` Release Wheel (Zero Dependencies):**
 
@@ -113,9 +115,12 @@ uv tool install lefttosolve_fleet-0.3.0-py3-none-any.whl
 pipx install lefttosolve_fleet-0.3.0-py3-none-any.whl
 
 # Or in a standard Python virtual environment:
+# Linux / macOS / WSL2:
 python3 -m venv .venv
-# Linux / macOS / WSL2:  source .venv/bin/activate
-# Windows PowerShell:    .\.venv\Scripts\Activate.ps1
+source .venv/bin/activate
+# Windows PowerShell (use python or py -3, not python3, to avoid the WindowsApps stub):
+# python -m venv .venv   # (or: py -3 -m venv .venv)
+# .\.venv\Scripts\Activate.ps1
 pip install lefttosolve_fleet-0.3.0-py3-none-any.whl
 ```
 
@@ -125,9 +130,12 @@ pip install lefttosolve_fleet-0.3.0-py3-none-any.whl
 ```bash
 git clone https://github.com/ordinarybob/lefttosolve-fleet.git
 cd lefttosolve-fleet
+# Linux / macOS / WSL2:
 python3 -m venv .venv
-# Linux / macOS / WSL2:  source .venv/bin/activate
-# Windows PowerShell:    .\.venv\Scripts\Activate.ps1
+source .venv/bin/activate
+# Windows PowerShell (use python or py -3, not python3, to avoid the WindowsApps stub):
+# python -m venv .venv   # (or: py -3 -m venv .venv)
+# .\.venv\Scripts\Activate.ps1
 pip install -e .
 ```
 
@@ -150,9 +158,9 @@ lts-fleet init
 lts-fleet doctor
 ```
 
-Both the **Setup Wizard** and `lts-fleet init` verify real host prerequisites (`git`, `gh auth login`, Lean 4 `elan`/`lake`, `bash`, `ssh-keygen`, and macOS `coreutils`), measure your RAM and CPU cores, show calibrated `quiet` / `balanced` / `max` budgets, write `fleet.config.json`, clone `open-math-agents` (pointing `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to `data/catalog.json`'s exact `upstreamCommit`, warm the Mathlib `.olean` cache once, create isolated worker worktrees sharing one `.lake/packages` cache, generate ready-to-paste Solver + **Built-In Active Overseer** prompts in `prompts/ready/`, and generate your SSH Authentication Key for default `site` mode.
+**Setup Wizard Step 1** and `lts-fleet doctor` run full host prerequisite checks (`git`, `gh auth login`, Lean 4 `elan`/`lake`, `bash`, `ssh-keygen`, and macOS `coreutils`), while `lts-fleet init` prints non-fatal toolchain warnings before provisioning. Both measure your RAM and CPU cores, show calibrated `quiet` / `balanced` / `max` budgets, write `fleet.config.json`, clone `open-math-agents` (pointing `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to `data/catalog.json`'s exact `upstreamCommit`, warm the Mathlib `.olean` cache once, create isolated worker worktrees sharing one `.lake/packages` cache, generate ready-to-paste Solver + **Built-In Active Overseer** prompts in `prompts/ready/`, and generate your SSH Authentication Key for default `site` mode.
 
-Upload your SSH public key at [github.com/settings/ssh/new](https://github.com/settings/ssh/new) as an **Authentication Key**, then confirm `doctor` reports `0 error(s)`.
+Upload your SSH public key at [github.com/settings/ssh/new](https://github.com/settings/ssh/new) as an **Authentication Key**, then run `lts-fleet doctor` and confirm `0 error(s)`. *(To stay fast and offline-safe, `lts-fleet doctor` verifies your local SSH private key exists on disk for `site` mode — emitting `[ERR]` if missing — while confirming the public key is uploaded as an Authentication Key at `github.com/settings/ssh/new` is done manually before first upload.)*
 
 <details>
 <summary><b>Headless / Automated Setup Flags</b></summary>
@@ -202,11 +210,11 @@ lts-fleet resources --compare
 
 | Profile | Best For | RAM Reserved | CPU Target | `lean -j / -M` | Concurrent Compile Slots (`32 / 64 / 128+ GB`) | Typical Fleet Size (`16 / 32 / 64 / 128+ GB`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`quiet`** | Passive background mode while you work | `max(6.0 GB, 35%)` | `35%` | `-j 1 -M 6144` | `1–2` slots | `1–2` · `2` · `3` · `3` agents |
-| **`balanced`** | Everyday default (smooth & fast) | `max(4.0 GB, 20%)` | `70%` | `-j 1..2 -M 8192` | `2–6` slots | `2` · `4–6` · `8–10` · `12` agents |
-| **`max`** | Dedicated machine or overnight runs | `max(2.5 GB, 10%)` | `100%` | `-j 1..3 -M 10240` | `4–16` slots | `2` · `6–8` · `10` · `16–40` agents* |
+| **`quiet`** | Passive background mode while you work | `max(6.0 GB, 35%)` | `35%` | `-j 1 -M 6144` | `1–2` slots | `2` · `2–3` · `3` · `3` agents |
+| **`balanced`** | Everyday default (smooth & fast) | `max(4.0 GB, 20%)` | `70%` | `-j 1..2 -M 8192` | `2–6` slots | `4` · `4–10` · `10` · `12` agents |
+| **`max`** | Dedicated machine or overnight runs | `max(2.5 GB, 10%)` | `100%` | `-j 1..3 -M 10240` | `4–16` slots | `8` · `10` · `10` · `25–40` agents* |
 
-*\*LeftToSolve.com caps active server desk leases at 10 per GitHub handle. On >64 GB workstations (or whenever you configure `11–64` workers), extra workers beyond 10 solve and submit cleanly lease-free using local atomic claim locks and live race checks.*
+*\*The `<= 2` worker cap applies only below `14 GiB` RAM (and exact counts scale with logical CPU cores, e.g., `2–4` / `5–8` on 2-CPU 16 GB hosts). LeftToSolve.com caps active server desk leases at 10 per GitHub handle; on `> 64 GB` workstations (or whenever you configure `11–64` workers), extra workers beyond 10 solve and submit cleanly lease-free using local atomic claim locks and live race checks.*
 
 Switch profiles dynamically anytime by editing `"aggressiveness"` in `fleet.config.json` (reloaded automatically on file change by running daemons and `LocalBackend`), or override a single command via `LTS_AGGRESSIVENESS=quiet`. See [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md) for the empirical model.
 

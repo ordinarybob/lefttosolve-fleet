@@ -629,7 +629,8 @@ def _parse_iso_epoch(ts_str: str) -> float | None:
 
 
 def list_active_locks(cfg: FleetConfig) -> list[dict[str, Any]]:
-    cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+    if not cfg.paths.claims_dir.is_dir():
+        return []
     now = time.time()
     out: list[dict[str, Any]] = []
     for lp in sorted(cfg.paths.claims_dir.glob("*.lock")):
@@ -693,10 +694,10 @@ def prune_stale(cfg: FleetConfig, stale_minutes: int | None = None) -> tuple[int
     now = time.time()
     cutoff = now - mins * 60.0
     pruned_locks = 0
-    prune_lock = cfg.paths.claims_dir / ".prune.lock"
-    have_lock = _acquire_short_lock(prune_lock)
-    try:
-        if cfg.paths.claims_dir.is_dir():
+    if cfg.paths.claims_dir.is_dir():
+        prune_lock = cfg.paths.claims_dir / ".prune.lock"
+        have_lock = _acquire_short_lock(prune_lock)
+        try:
             batch_idx = load_sibling_batch_index(cfg)
             twins = load_twins_map(cfg.paths.oma_root)
             for lp in list(cfg.paths.claims_dir.glob("*.lock")):
@@ -718,9 +719,9 @@ def prune_stale(cfg: FleetConfig, stale_minutes: int | None = None) -> tuple[int
                             pruned_locks += 1
                 except OSError:
                     pass
-    finally:
-        if have_lock:
-            prune_lock.unlink(missing_ok=True)
+        finally:
+            if have_lock:
+                prune_lock.unlink(missing_ok=True)
 
     lease_cutoff = now - 3600.0
     pruned_leases = 0

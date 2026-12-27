@@ -13,6 +13,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +30,7 @@ jobs:
   package-smoke:
     name: Build & Wheel + GUI Smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -38,22 +40,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Syntax-check GUI JavaScript
+        run: node --check lts_fleet/web/app.js
       - name: Build wheel and sdist
         run: |
           python -m pip install --upgrade pip build
           python -m build --outdir dist
-      - name: Smoke-test wheel install, CLI, prompts, and local GUI API in isolated venv
+      - name: Smoke-test wheel, sdist, CLI, prompts, and local GUI API in isolated venvs
         shell: python
         run: |
-          import json, pathlib, re, subprocess, sys, tempfile, time, urllib.request
+          import json, pathlib, queue, re, subprocess, sys, tempfile, threading, time, urllib.request
 
           dist = pathlib.Path("dist")
           wheels = list(dist.glob("*.whl"))
           assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          sdists = list(dist.glob("*.tar.gz"))
+          assert len(sdists) == 1, f"Expected 1 sdist, found {sdists}"
 
           with tempfile.TemporaryDirectory() as td:
               root = pathlib.Path(td)
               venv = root / "venv"
+              venv_sdist = root / "venv-sdist"
               ws = root / "ws"
               ws.mkdir()
 
@@ -64,8 +71,17 @@ jobs:
 
               subprocess.run([str(vpy), "-m", "pip", "install", str(wheels[0])], check=True)
               ver = subprocess.check_output([str(cli), "--version"], text=True).strip()
-              print("CLI version:", ver)
+              print("CLI version (wheel):", ver)
               assert ver.startswith("lefttosolve-fleet "), ver
+
+              subprocess.run([sys.executable, "-m", "venv", str(venv_sdist)], check=True)
+              sdist_scripts = venv_sdist / ("Scripts" if sys.platform == "win32" else "bin")
+              sdist_py = sdist_scripts / ("python.exe" if sys.platform == "win32" else "python")
+              sdist_cli = sdist_scripts / ("lts-fleet.exe" if sys.platform == "win32" else "lts-fleet")
+              subprocess.run([str(sdist_py), "-m", "pip", "install", str(sdists[0])], check=True)
+              sdist_ver = subprocess.check_output([str(sdist_cli), "--version"], text=True).strip()
+              print("CLI version (sdist):", sdist_ver)
+              assert sdist_ver == ver, f"sdist version {sdist_ver!r} != wheel version {ver!r}"
 
               subprocess.run([str(cli), "resources", "--compare"], check=True)
               subprocess.run(
@@ -87,8 +103,18 @@ jobs:
                   check=True,
               )
 
-              assert (ws / "docs" / "GETTING_STARTED.md").is_file()
-              assert (ws / "prompts" / "ready" / "overseer.md").is_file()
+              for rel in (
+                  "docs/GETTING_STARTED.md",
+                  "docs/FLEET_SOP.md",
+                  "docs/LEAN4_PATTERNS.md",
+                  "prompts/AGENT_INSTRUCTIONS.md",
+                  "prompts/ready/overseer.md",
+                  "prompts/ready/solver-a.md",
+                  "prompts/ready/solver-l.md",
+                  "extras/windows/local_orphan_guard.ps1",
+              ):
+                  assert (ws / rel).is_file(), f"Missing materialized workspace asset: {rel}"
+
               solver_a = (ws / "prompts" / "ready" / "solver-a.md").read_text(encoding="utf-8")
               solver_l = (ws / "prompts" / "ready" / "solver-l.md").read_text(encoding="utf-8")
               assert "<WORKER_ID>" not in solver_a
@@ -106,30 +132,78 @@ jobs:
                   encoding="utf-8",
                   errors="replace",
               )
+              out_q: queue.Queue[str | None] = queue.Queue()
+
+              def _reader() -> None:
+                  assert proc.stdout is not None
+                  try:
+                      for line in proc.stdout:
+                          out_q.put(line)
+                  finally:
+                      out_q.put(None)
+
+              reader_thread = threading.Thread(target=_reader, daemon=True)
+              reader_thread.start()
               try:
                   url = ""
                   collected = []
                   deadline = time.monotonic() + 20.0
                   while time.monotonic() < deadline:
-                      ln = proc.stdout.readline()
-                      if not ln:
+                      remaining = max(0.05, deadline - time.monotonic())
+                      try:
+                          ln = out_q.get(timeout=min(0.25, remaining))
+                      except queue.Empty:
                           if proc.poll() is not None:
                               break
-                          time.sleep(0.05)
                           continue
+                      if ln is None:
+                          break
                       collected.append(ln.strip())
                       m = re.search(r"Local URL:\s+(http://\S+)", ln)
                       if m:
                           url = m.group(1)
                           break
-                  assert url and "/?token=" in url, f"GUI failed to start: url={url!r}, output={collected}"
-                  base, tok = url.split("/?token=", 1)
+                  assert url and "/#bootstrap=" in url, f"GUI failed to start: url={url!r}, output={collected}"
+                  base, nonce = url.split("/#bootstrap=", 1)
+
+                  ex_req = urllib.request.Request(
+                      f"{base}/api/auth/exchange",
+                      data=json.dumps({"bootstrap_token": nonce}).encode("utf-8"),
+                      headers={"Content-Type": "application/json", "Origin": base},
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(ex_req, timeout=10) as resp:
+                      assert resp.status == 200
+                      ex_data = json.loads(resp.read().decode("utf-8"))
+                  tok = ex_data["token"]
+                  assert tok and tok != nonce
+
+                  with urllib.request.urlopen(f"{base}/", timeout=10) as resp:
+                      html = resp.read().decode("utf-8")
+                      assert resp.status == 200 and "<html" in html.lower()
+                  for asset, min_len in (("/static/app.css", 200), ("/static/app.js", 1000), ("/static/favicon.svg", 50)):
+                      with urllib.request.urlopen(f"{base}{asset}", timeout=10) as resp:
+                          assert resp.status == 200 and len(resp.read()) > min_len
+
                   req = urllib.request.Request(f"{base}/api/overview", headers={"X-LTS-Token": tok})
                   with urllib.request.urlopen(req, timeout=10) as resp:
                       data = json.loads(resp.read().decode("utf-8"))
                       assert "audit" in data and "compile_gate" in data
-                  with urllib.request.urlopen(f"{base}/static/app.js", timeout=10) as resp:
-                      assert resp.status == 200 and len(resp.read()) > 1000
+
+                  spd_req = urllib.request.Request(
+                      f"{base}/api/fleet/speed",
+                      data=json.dumps({"aggressiveness": "quiet"}).encode("utf-8"),
+                      headers={
+                          "Content-Type": "application/json",
+                          "X-LTS-Token": tok,
+                          "Origin": base,
+                      },
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(spd_req, timeout=10) as resp:
+                      assert resp.status == 200
+                      spd_data = json.loads(resp.read().decode("utf-8"))
+                      assert spd_data.get("ok") and spd_data.get("config", {}).get("aggressiveness") == "quiet"
               finally:
                   if sys.platform == "win32":
                       subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
@@ -141,4 +215,35 @@ jobs:
                           proc.kill()
                   if proc.stdout is not None:
                       proc.stdout.close()
-              print("Wheel + GUI smoke test PASSED (12 workers + ready prompts + docs + live UI API).")
+                  reader_thread.join(timeout=2)
+
+              subprocess.run(
+                  [str(cli), "--config", str(ws / "fleet.config.json"), "up", "--status"],
+                  cwd=str(ws),
+                  check=True,
+              )
+              subprocess.run(
+                  [str(cli), "--config", str(ws / "fleet.config.json"), "down"],
+                  cwd=str(ws),
+                  check=True,
+              )
+              print("Wheel + sdist + GUI smoke test PASSED (12 workers + ready prompts + docs/extras + live UI API).")
+
+  portable-bundle-smoke:
+    name: Portable Bundle Smoke (linux-x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+      - name: Build wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist
+      - name: Build & smoke-test portable bundle (linux-x64)
+        run: python scripts/build_release_bundle.py --target linux-x64 --use-uv-python --out-dir dist --smoke-test

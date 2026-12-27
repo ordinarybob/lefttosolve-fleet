@@ -25,9 +25,9 @@ lts-fleet overseer race-check --auto-nudge
 2. **Materiality & Tree Closure:** Are workers closing high-ROI shallow trees (`depth <= 2`) and direct roots (`depth = 0`), or peeling low-value deep leaves / shopping stale open conjectures?
 3. **Collision & Race Hygiene:** Did `race-check` catch any external PR, live site receipt, or merged proof on an active lock (or report `API_ERROR` / `[UNVERIFIED]`)? Did `audit` report any `LOCK_COLLISION` or `OWNERLESS_CLAIM_LOCKS`?
 4. **Resource, Submitter & Refresher Health:** Is the host RAM/CPU headroom healthy for the configured `aggressiveness` (`quiet` | `balanced` | `max`)? Are all configured submitters online (`failed == 0`, no `STALE_PROCESSING` / `REPEATED_SEND_FAILURES` / `STALE_GIT_OR_BATCH_LOCKS`) and refresher queues fresh?
-5. **Subtraction Hygiene:** If worker `scratch/` or aged staged handoff copies accumulate, prune them safely (optionally scoped with `--worker <x>`):
+5. **Subtraction Hygiene:** If worker `scratch/` or aged staged handoff copies accumulate, prune them safely (`--worker <x>` scopes `prune-scratch` only; `prune-artifacts` prunes fleet-wide completed staged copies and rejects `--worker`):
    ```bash
-   lts-fleet overseer prune-scratch --hours 24
+   lts-fleet overseer prune-scratch --hours 24 [--worker <x>]
    lts-fleet overseer prune-artifacts --hours 48
    ```
 

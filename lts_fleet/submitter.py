@@ -7,6 +7,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -53,6 +54,10 @@ from .resources import (
 _RESULTS_ROTATE_BYTES = 10 * 1024 * 1024
 _ORPHAN_STAGE_GRACE_SEC = 600.0
 _MAX_TRANSIENT_RETRIES = 4
+
+
+class _ShutdownSignal(BaseException):
+    """Raised on SIGTERM so subprocess trees, locks, and in-flight items unwind cleanly."""
 
 
 def _sha256_file(path: Path) -> str:
@@ -362,8 +367,18 @@ def _acquire_send_lock(cfg: FleetConfig, sub_name: str, stale_sec: int = 720) ->
         try:
             st = sl.stat()
             raw = sl.read_text(encoding="utf-8", errors="replace").strip()
-            meta = json.loads(raw) if raw.startswith("{") else {}
-            dead = (bool(meta.get("pid")) and not lock_owner_is_alive(meta)) or ((time.time() - st.st_mtime) > stale_sec)
+            try:
+                meta = json.loads(raw) if raw.startswith("{") else {}
+                if not isinstance(meta, dict):
+                    meta = {}
+            except (json.JSONDecodeError, ValueError, TypeError):
+                meta = None
+            age = time.time() - st.st_mtime
+            dead = (
+                (meta is None and age > 1.0)
+                or (isinstance(meta, dict) and bool(meta.get("pid")) and not lock_owner_is_alive(meta))
+                or (age > stale_sec)
+            )
             if dead:
                 sl.unlink(missing_ok=True)
         except OSError:
@@ -442,6 +457,12 @@ def _cleanup_stale_git_and_batch_locks(cfg: FleetConfig, sub_oma: Path) -> list[
 
 def _run_oma_send(cfg: FleetConfig, sub_oma: Path, sub_fc: Path, watchdog_sec: int) -> tuple[int, str]:
     """Run upstream `oma.sh send` with process-tree timeout cleanup, CRLF fix, and zero retry storms."""
+    reload_fn = getattr(cfg, "reload_if_changed", None)
+    if callable(reload_fn):
+        try:
+            reload_fn()
+        except Exception:
+            pass
     bash = cfg.resolve_bash()
     if not bash:
         return 127, "ERROR: bash not found for oma.sh send"
@@ -672,7 +693,7 @@ def _process_atomic_multi_bundle(
         )
         log_event(cfg, worker_tag, "atomic_submit_ok", touch_hb=False, count=len(copied_targets), items=[p for p, _, _, _ in copied_targets])
         return True, True
-    except Exception:
+    except BaseException:
         _rollback_queue_rows(batch_dir, pre_queue)
         raise
 
@@ -701,10 +722,32 @@ def run_submitter_daemon(
         print(f"[{utc_now_iso()}] [{safe_sub}] {daemon_token} Exiting cleanly.", flush=True)
         return 0
 
-    sub_cfg = cfg.data.get("submission", {})
-    f_min = int(flush_min if flush_min is not None else sub_cfg.get("flush_min_files", 5))
-    f_idle = int(flush_idle if flush_idle is not None else sub_cfg.get("flush_idle_sec", 90))
-    watchdog_sec = int(sub_cfg.get("send_watchdog_sec", 300))
+    def _reload_submit_cfg() -> tuple[int, int, int]:
+        reload_fn = getattr(cfg, "reload_if_changed", None)
+        if callable(reload_fn):
+            try:
+                reload_fn()
+            except Exception:
+                pass
+        sc = cfg.data.get("submission", {})
+        if not isinstance(sc, dict):
+            sc = {}
+        try:
+            cur_f_min = int(flush_min if flush_min is not None else sc.get("flush_min_files", 5))
+        except (TypeError, ValueError):
+            cur_f_min = 5
+        try:
+            cur_f_idle = int(flush_idle if flush_idle is not None else sc.get("flush_idle_sec", 90))
+        except (TypeError, ValueError):
+            cur_f_idle = 90
+        try:
+            cur_watchdog = int(sc.get("send_watchdog_sec", 300))
+        except (TypeError, ValueError):
+            cur_watchdog = 300
+        return cur_f_min, cur_f_idle, cur_watchdog
+
+    f_min, f_idle, watchdog_sec = _reload_submit_cfg()
+    sub_cfg = cfg.data.get("submission", {}) or {}
 
     # Shared state for 30s background heartbeat thread
     hb_file = cfg.paths.handoff_dir / f"daemon_{safe_sub}.heartbeat"
@@ -733,6 +776,23 @@ def run_submitter_daemon(
     _write_hb()
     hb_thread = threading.Thread(target=_hb_loop, daemon=True)
     hb_thread.start()
+
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    shutting_down = False
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(signum: int, _frame: Any) -> None:
+            nonlocal shutting_down
+            if shutting_down:
+                return
+            shutting_down = True
+            raise _ShutdownSignal(f"Received SIGTERM ({signum})")
+
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        except (OSError, ValueError):
+            installed_sigterm = False
 
     try:
         # 2. Startup recovery: CRLF fix, stale lock cleanup, dead-submitter adoption & batch dedup
@@ -810,6 +870,7 @@ def run_submitter_daemon(
             claimed_json: Path | None = None
             orig_name = ""
             try:
+                f_min, f_idle, watchdog_sec = _reload_submit_cfg()
                 hb_state["state"] = "idle"
                 _write_hb()
 
@@ -883,6 +944,9 @@ def run_submitter_daemon(
                                 continue
 
                             print(f"[{utc_now_iso()}] [{safe_sub}] SUBMITTING {prob} (from {worker_tag})...", flush=True)
+
+                            # Refresh live config before race check & verification (X1.9)
+                            f_min, f_idle, watchdog_sec = _reload_submit_cfg()
 
                             # Pre-check live race with lineage + twins (skipped when allow_shorter=True!)
                             pre_raced_msg = ""
@@ -1028,6 +1092,7 @@ def run_submitter_daemon(
                         print(f"[{utc_now_iso()}] [{safe_sub}] QUARANTINED {orig_name}: {exc}", file=sys.stderr, flush=True)
 
                 # 3. Batch flush decision (with site.later/held stagnation backoff & jittered failure backoff)
+                f_min, f_idle, watchdog_sec = _reload_submit_cfg()
                 q_cnt = _count_tsv_rows(batch_dir / "queue.tsv")
                 s_cnt = _count_tsv_rows(batch_dir / "sending.tsv")
                 unsent = q_cnt + s_cnt
@@ -1053,6 +1118,7 @@ def run_submitter_daemon(
                     lock_tok = _acquire_send_lock(cfg, safe_sub, stale_sec=max(600, watchdog_sec * 2 + 120))
                     if lock_tok:
                         try:
+                            f_min, f_idle, watchdog_sec = _reload_submit_cfg()
                             hb_state["state"] = "sending"
                             _write_hb()
                             force_flush_next = False
@@ -1094,9 +1160,14 @@ def run_submitter_daemon(
                     return 0
                 if claimed_json is None:
                     time.sleep(poll_sec)
-            except KeyboardInterrupt:
-                print(f"\n[{utc_now_iso()}] Submitter '{safe_sub}' stopped cleanly.")
-                return 0
+            except (KeyboardInterrupt, _ShutdownSignal):
+                if claimed_json is not None and claimed_json.is_file():
+                    try:
+                        claimed_json.replace(cfg.paths.handoff_pending / orig_name)
+                        claimed_json = None
+                    except OSError:
+                        pass
+                raise
             except Exception as exc:
                 if claimed_json is not None and claimed_json.is_file():
                     try:
@@ -1107,6 +1178,9 @@ def run_submitter_daemon(
                 if once:
                     return 1
                 time.sleep(5)
+    except (KeyboardInterrupt, _ShutdownSignal):
+        print(f"\n[{utc_now_iso()}] Submitter '{safe_sub}' stopped cleanly.", flush=True)
+        return 0
     finally:
         hb_stop.set()
         if daemon_lock_path.is_file():
@@ -1115,6 +1189,11 @@ def run_submitter_daemon(
                 if m.get("token") == daemon_token:
                     daemon_lock_path.unlink(missing_ok=True)
             except Exception:
+                pass
+        if installed_sigterm and hasattr(signal, "SIGTERM"):
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (OSError, ValueError):
                 pass
 
 

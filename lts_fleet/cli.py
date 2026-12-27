@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import math
 import os
+import signal
 import sys
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +24,7 @@ from .claims import (
     release_problem,
     renew_problem,
 )
-from .config import FleetConfig, atomic_write_text, normalize_worker_id
+from .config import FleetConfig, atomic_write_text, find_config_path, normalize_worker_id
 from .daemon_ctl import daemon_status, down_fleet, up_fleet
 from .discover import next_targets
 from .events import ack_inbox, post_inbox_message, read_inbox, surface_unread_notices, utc_now_iso
@@ -34,9 +39,21 @@ from .overseer import (
     run_race_check,
     run_spot_check,
 )
-from .resources import AGGRESSIVENESS_PROFILES, CompileSlotGate, compute_budget, probe_host
+from .resources import (
+    AGGRESSIVENESS_PROFILES,
+    CompileSlotGate,
+    compute_budget,
+    host_boot_id,
+    lock_owner_is_alive,
+    probe_host,
+    process_start_id,
+)
 from .setup_init import generate_ready_prompts, run_doctor, run_init
 from .submitter import handoff_proof, run_atomic_submit, run_submitter_daemon
+
+
+class _RefresherStop(BaseException):
+    """Raised on SIGTERM so active refresh subprocesses and singleton locks unwind cleanly."""
 
 
 def _print_json(obj: Any) -> None:
@@ -97,12 +114,23 @@ def _cmd_resources(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
 def _cmd_discover(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if args.action == "refresh":
+        disc_cfg = cfg.data.get("discovery", {})
+        if not isinstance(disc_cfg, dict):
+            disc_cfg = {}
+        max_depth = (
+            int(args.max_depth)
+            if args.max_depth is not None
+            else int(disc_cfg.get("max_depth", 2))
+        )
+        if max_depth < 0:
+            print(f"ERROR: --max-depth must be >= 0 (got {max_depth}).", file=sys.stderr)
+            return 2
         backend = load_backend(cfg)
         kinds = ("tree", "root") if args.mode == "all" else (args.mode,)
         res = backend.refresh_queues(
             QueueRefreshRequest(
                 kinds=kinds,
-                max_depth=int(args.max_depth or cfg.data.get("discovery", {}).get("max_depth", 2)),
+                max_depth=max_depth,
             )
         )
         if args.json:
@@ -232,29 +260,171 @@ def _write_refresher_heartbeat(
         pass
 
 
-def _cmd_refresher(cfg: FleetConfig, args: argparse.Namespace) -> int:
-    interval = int(args.interval or cfg.data.get("discovery", {}).get("refresh_interval_sec", 480))
-    max_depth = int(args.max_depth or cfg.data.get("discovery", {}).get("max_depth", 2))
-    backend = load_backend(cfg)
-    print(f"Queue refresher started (interval={interval}s, max_depth={max_depth}, backend={backend.name})", flush=True)
-    while True:
+def _acquire_refresher_singleton_lock(cfg: FleetConfig) -> tuple[Path | None, str]:
+    """Acquire atomic PID-verified singleton lock `claims/heartbeats/refresher.lock`."""
+    lock_p = cfg.paths.heartbeats_dir / "refresher.lock"
+    lock_p.parent.mkdir(parents=True, exist_ok=True)
+    if lock_p.is_file():
         try:
-            res = backend.refresh_queues(QueueRefreshRequest(kinds=("tree", "root"), max_depth=max_depth))
-            _write_refresher_heartbeat(
+            meta = json.loads(lock_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(meta, dict) and lock_owner_is_alive(meta):
+                return None, f"Refresher is already running (pid={meta.get('pid')})."
+            lock_p.unlink(missing_ok=True)
+        except Exception:
+            try:
+                if (time.time() - lock_p.stat().st_mtime) > 15.0:
+                    lock_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    token = uuid.uuid4().hex
+    payload = (
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "boot_id": host_boot_id(),
+                "proc_start": process_start_id(os.getpid()),
+                "started_at": utc_now_iso(),
+                "token": token,
+                "ts": time.time(),
+            }
+        )
+        + "\n"
+    )
+    try:
+        fd = os.open(str(lock_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+        return lock_p, token
+    except FileExistsError:
+        return None, "Refresher lock held concurrently."
+
+
+def _release_refresher_singleton_lock(lock_p: Path | None, token: str) -> None:
+    if lock_p is None or not lock_p.is_file():
+        return
+    try:
+        meta = json.loads(lock_p.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(meta, dict) and meta.get("token") == token:
+            lock_p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _resolve_refresher_params(
+    cfg: FleetConfig,
+    args: argparse.Namespace,
+    *,
+    fallback_interval: int | None = None,
+    fallback_max_depth: int | None = None,
+) -> tuple[int, int]:
+    disc_cfg = cfg.data.get("discovery", {})
+    if not isinstance(disc_cfg, dict):
+        disc_cfg = {}
+    if args.interval is not None:
+        cur_interval = int(args.interval)
+    else:
+        try:
+            cur_interval = int(disc_cfg.get("refresh_interval_sec", 480))
+        except (TypeError, ValueError):
+            cur_interval = fallback_interval if fallback_interval is not None else 480
+    if args.max_depth is not None:
+        cur_max_depth = int(args.max_depth)
+    else:
+        try:
+            cur_max_depth = int(disc_cfg.get("max_depth", 2))
+        except (TypeError, ValueError):
+            cur_max_depth = fallback_max_depth if fallback_max_depth is not None else 2
+    return cur_interval, cur_max_depth
+
+
+def _cmd_refresher(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    interval, max_depth = _resolve_refresher_params(cfg, args)
+    if interval <= 0:
+        print(f"ERROR: --interval must be strictly greater than 0 (got {interval}).", file=sys.stderr)
+        return 2
+    if max_depth < 0:
+        print(f"ERROR: --max-depth must be >= 0 (got {max_depth}).", file=sys.stderr)
+        return 2
+
+    lock_path: Path | None = None
+    lock_token = ""
+    if not args.once:
+        lock_path, lock_token = _acquire_refresher_singleton_lock(cfg)
+        if lock_path is None:
+            print(f"[{utc_now_iso()}] [refresher] {lock_token} Exiting cleanly.", flush=True)
+            return 0
+
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    shutting_down = False
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(signum: int, _frame: Any) -> None:
+            nonlocal shutting_down
+            if shutting_down:
+                return
+            shutting_down = True
+            raise _RefresherStop(f"Received SIGTERM ({signum})")
+
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        except (OSError, ValueError):
+            installed_sigterm = False
+
+    try:
+        backend = load_backend(cfg)
+        print(f"Queue refresher started (interval={interval}s, max_depth={max_depth}, backend={backend.name})", flush=True)
+        while True:
+            reload_fn = getattr(cfg, "reload_if_changed", None)
+            if callable(reload_fn):
+                try:
+                    reload_fn()
+                except Exception:
+                    pass
+            new_interval, new_max_depth = _resolve_refresher_params(
                 cfg,
-                backend_name=res.backend_name,
-                tree_counts=res.tree_counts,
-                root_counts=res.root_counts,
+                args,
+                fallback_interval=interval,
+                fallback_max_depth=max_depth,
             )
-            print(f"[refresh] {res.elapsed_sec:.1f}s | tree={res.tree_counts} | root={res.root_counts}", flush=True)
-        except KeyboardInterrupt:
-            return 0
-        except Exception as exc:
-            _write_refresher_heartbeat(cfg, backend_name=backend.name, last_error=str(exc))
-            print(f"[refresh] ERROR: {exc}", file=sys.stderr, flush=True)
-        if args.once:
-            return 0
-        time.sleep(interval)
+            if new_interval > 0:
+                interval = new_interval
+            if new_max_depth >= 0:
+                max_depth = new_max_depth
+
+            had_error = False
+            try:
+                res = backend.refresh_queues(QueueRefreshRequest(kinds=("tree", "root"), max_depth=max_depth))
+                _write_refresher_heartbeat(
+                    cfg,
+                    backend_name=res.backend_name,
+                    tree_counts=res.tree_counts,
+                    root_counts=res.root_counts,
+                )
+                print(f"[refresh] {res.elapsed_sec:.1f}s | tree={res.tree_counts} | root={res.root_counts}", flush=True)
+            except (KeyboardInterrupt, _RefresherStop):
+                return 0
+            except Exception as exc:
+                had_error = True
+                _write_refresher_heartbeat(cfg, backend_name=backend.name, last_error=str(exc))
+                print(f"[refresh] ERROR: {exc}", file=sys.stderr, flush=True)
+            if args.once:
+                return 1 if had_error else 0
+            try:
+                time.sleep(interval)
+            except (KeyboardInterrupt, _RefresherStop):
+                return 0
+    except (KeyboardInterrupt, _RefresherStop):
+        return 0
+    finally:
+        _release_refresher_singleton_lock(lock_path, lock_token)
+        if installed_sigterm and hasattr(signal, "SIGTERM"):
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (OSError, ValueError):
+                pass
 
 
 def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
@@ -371,8 +541,8 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "prune-scratch":
-        if args.hours <= 0:
-            print("ERROR: --hours must be strictly greater than 0.", file=sys.stderr)
+        if not math.isfinite(args.hours) or args.hours <= 0:
+            print("ERROR: --hours must be a finite number strictly greater than 0.", file=sys.stderr)
             return 2
         target_worker = ""
         if args.worker:
@@ -392,8 +562,15 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "prune-artifacts":
-        if args.hours <= 0:
-            print("ERROR: --hours must be strictly greater than 0.", file=sys.stderr)
+        if not math.isfinite(args.hours) or args.hours <= 0:
+            print("ERROR: --hours must be a finite number strictly greater than 0.", file=sys.stderr)
+            return 2
+        if args.worker:
+            print(
+                "ERROR: --worker is supported for prune-scratch only; "
+                "prune-artifacts operates on fleet-wide completed staged artifacts.",
+                file=sys.stderr,
+            )
             return 2
         res = prune_merged_artifacts(cfg, older_than_hours=args.hours, dry_run=args.dry_run)
         if args.json:
@@ -477,6 +654,9 @@ def _cmd_up(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
 
 def _cmd_down(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print("ERROR: --timeout must be a finite number strictly greater than 0.", file=sys.stderr)
+        return 2
     rep = down_fleet(cfg, only=args.only, timeout_sec=args.timeout)
     if args.json:
         _print_json(rep)
@@ -545,7 +725,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_disc.add_argument("--worker", default="")
     p_disc.add_argument("--tier", default="all")
     p_disc.add_argument("--top", type=int, default=10)
-    p_disc.add_argument("--max-depth", type=int, default=0)
+    p_disc.add_argument("--max-depth", type=int, default=None)
     p_disc.add_argument("--no-live-check", action="store_true")
     p_disc.add_argument("--unsharded", action="store_true")
     p_disc.add_argument("--json", action="store_true")
@@ -603,8 +783,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # refresher daemon
     p_ref = sub.add_parser("refresher", help="Run periodic background queue refresher daemon")
-    p_ref.add_argument("--interval", type=int, default=0)
-    p_ref.add_argument("--max-depth", type=int, default=0)
+    p_ref.add_argument("--interval", type=int, default=None)
+    p_ref.add_argument("--max-depth", type=int, default=None)
     p_ref.add_argument("--once", action="store_true")
 
     # overseer
@@ -647,7 +827,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ui (local web GUI & graphical setup wizard)
     p_ui = sub.add_parser("ui", help="Launch the local desktop GUI, setup wizard, and fleet monitor (127.0.0.1)")
+    p_ui.add_argument("--config", dest="ui_config", default=None, help="Path to fleet.config.json (auto-discovered by default)")
+    p_ui.add_argument("--version", action="version", version=f"lefttosolve-fleet {__version__}")
     p_ui.add_argument("--workspace", default="", help="Workspace directory containing (or to receive) fleet.config.json")
+    p_ui.add_argument(
+        "--default-workspace",
+        default="",
+        help="Fallback workspace directory used only when --config, --workspace, LTS_FLEET_CONFIG, and ancestor discovery are absent",
+    )
     p_ui.add_argument("--host", default="127.0.0.1", help="Loopback host to bind (default: 127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=0, help="Loopback port (default: 0 = auto-select free port)")
     p_ui.add_argument("--no-browser", action="store_true", help="Do not auto-open browser/app window")
@@ -657,19 +844,69 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _resolve_ui_config_path(args: argparse.Namespace) -> Path:
+    """Resolve `fleet.config.json` for `ui` with explicit flags > env > ancestor discovery > --default-workspace > CWD."""
+    explicit_cfg = str(args.config or getattr(args, "ui_config", None) or "").strip()
+    workspace_arg = str(getattr(args, "workspace", "") or "").strip()
+
+    if explicit_cfg and workspace_arg:
+        raise ValueError("Cannot specify both --config and --workspace.")
+
+    if workspace_arg:
+        if "\x00" in workspace_arg:
+            raise ValueError("Invalid --workspace path containing NUL byte.")
+        ws_p = Path(workspace_arg).expanduser().resolve()
+        if ws_p.is_file():
+            if ws_p.name != "fleet.config.json":
+                raise ValueError(
+                    f"--workspace must be a directory or a fleet.config.json file, got file: {ws_p}"
+                )
+            return ws_p
+        if ws_p.exists() and not ws_p.is_dir():
+            raise ValueError(f"--workspace must be a directory or a fleet.config.json file: {ws_p}")
+        return ws_p / "fleet.config.json"
+
+    if explicit_cfg:
+        if "\x00" in explicit_cfg:
+            raise ValueError("Invalid --config path containing NUL byte.")
+        return Path(explicit_cfg).expanduser().resolve()
+
+    if os.environ.get("LTS_FLEET_CONFIG", "").strip():
+        return find_config_path()
+
+    cwd = Path.cwd().resolve()
+    for candidate in (cwd, *cwd.parents):
+        cand_file = candidate / "fleet.config.json"
+        if cand_file.is_file():
+            return cand_file
+
+    default_ws = str(getattr(args, "default_workspace", "") or "").strip()
+    if default_ws:
+        if "\x00" in default_ws:
+            raise ValueError("Invalid --default-workspace path containing NUL byte.")
+        return Path(default_ws).expanduser().resolve() / "fleet.config.json"
+
+    return cwd / "fleet.config.json"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     allow_corrupt = args.command in ("init", "doctor", "ui")
-    cfg_arg = args.config
-    if args.command == "ui" and not cfg_arg and getattr(args, "workspace", ""):
-        ws_p = Path(args.workspace).expanduser().resolve()
-        cfg_arg = str(ws_p if ws_p.name == "fleet.config.json" else (ws_p / "fleet.config.json"))
+    cfg_arg: str | Path | None = args.config
+    if args.command == "ui":
+        try:
+            cfg_arg = _resolve_ui_config_path(args)
+        except (ValueError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
     try:
         cfg = FleetConfig.load(explicit_path=cfg_arg, allow_corrupt=allow_corrupt)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    if cfg.load_error:
+        print(f"[warn] {cfg.load_error}", file=sys.stderr)
 
     try:
         if args.command == "init":
@@ -753,14 +990,27 @@ def main(argv: list[str] | None = None) -> int:
             args.action = "audit"
             return _cmd_overseer(cfg, args)
         if args.command == "ui":
-            return run_gui_server(
-                config_path=cfg.config_path,
-                host=args.host,
-                port=args.port,
-                open_browser=not args.no_browser,
-                prefer_app_window=not args.browser,
-                verbose=args.verbose,
-            )
+            gui_kwargs: dict[str, Any] = {
+                "config_path": cfg.config_path,
+                "host": args.host,
+                "port": args.port,
+                "open_browser": not args.no_browser,
+                "prefer_app_window": not args.browser,
+                "verbose": args.verbose,
+            }
+            try:
+                sig = inspect.signature(run_gui_server)
+                if "reuse_existing" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    gui_kwargs["reuse_existing"] = bool(not args.no_browser and int(args.port) == 0)
+            except (TypeError, ValueError):
+                pass
+            try:
+                return run_gui_server(**gui_kwargs)
+            except OSError as exc:
+                print(f"ERROR: Could not start GUI server on {args.host}:{args.port}: {exc}", file=sys.stderr)
+                return 2
         return 2
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -16,6 +16,31 @@ from .config import FleetConfig, atomic_write_text, normalize_worker_id
 _EVENTS_ROTATE_BYTES = 10 * 1024 * 1024  # 10 MiB
 _EVENTS_KEEP_ARCHIVES = 3
 _INBOX_ACKED_RETENTION_SEC = 7 * 86400
+_NON_WORKER_HEARTBEAT_IDS = frozenset({"fleet", "overseer", "daemon_ctl", "refresher"})
+
+FEED_EVENT_KINDS: frozenset[str] = frozenset(
+    {
+        "nudge_sent",
+        "nudge_hook_fail",
+        "race_check",
+        "race_check_ownerless_lock",
+        "handoff",
+        "atomic_submit_ok",
+        "atomic_handoff",
+        "raced_mid_flight",
+        "submit_ok",
+        "submit_fail",
+        "submit_infra_requeue",
+        "compile_lint_fail",
+        "daemon_start",
+        "daemon_stop",
+        "daemon_start_failed",
+        "pause",
+        "resume",
+        "prune_scratch",
+        "prune_artifacts",
+    }
+)
 
 
 def utc_now_iso() -> str:
@@ -24,8 +49,8 @@ def utc_now_iso() -> str:
 
 def append_jsonl(path: Path, obj: dict[str, Any]) -> None:
     """Append one UTF-8 JSON line safely, repairing any torn trailing line lacking `\\n`."""
+    payload = (json.dumps(obj, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
     with path.open("a+b") as f:
         f.seek(0, os.SEEK_END)
         size = f.tell()
@@ -78,7 +103,7 @@ def log_event(
     except OSError:
         pass
 
-    if touch_hb and w and w not in ("fleet", "overseer"):
+    if touch_hb and w and w not in _NON_WORKER_HEARTBEAT_IDS:
         touch_heartbeat(cfg, w, kind=kind, **fields)
 
 
@@ -89,7 +114,7 @@ def touch_heartbeat(cfg: FleetConfig, worker: str, **meta: Any) -> None:
     payload = {"worker": w, "ts": utc_now_iso(), "ts_epoch": round(time.time(), 2)}
     payload.update({k: v for k, v in meta.items() if k not in ("worker", "ts", "ts_epoch")})
     try:
-        atomic_write_text(hb, json.dumps(payload, separators=(",", ":")) + "\n")
+        atomic_write_text(hb, json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
     except OSError:
         pass
 
@@ -179,7 +204,7 @@ def post_inbox_message(
         "message": message.strip(),
         "acked": False,
     }
-    atomic_write_text(new_dir / f"{msg_id}.json", json.dumps(rec, separators=(",", ":")) + "\n")
+    atomic_write_text(new_dir / f"{msg_id}.json", json.dumps(rec, separators=(",", ":"), allow_nan=False) + "\n")
     log_event(cfg, "overseer", "nudge_sent", touch_hb=False, target_worker=w, severity=severity, msg_id=msg_id)
 
     # Optional external wake hook — strictly argv list, shell=False, env vars only (never shell interpolation)
@@ -206,6 +231,7 @@ def post_inbox_message(
         try:
             proc = subprocess.run(
                 argv,
+                cwd=str(cfg.paths.root) if cfg.paths.root.is_dir() else None,
                 shell=False,
                 timeout=15,
                 env=env,

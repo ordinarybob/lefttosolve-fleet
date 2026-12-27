@@ -8,7 +8,7 @@ Unlike a raw collection of independent AI chat windows, LeftToSolve Fleet pairs 
 
 ## 1. Install the Prerequisites
 
-LeftToSolve Fleet coordinates AI agents on your machine using standard free tools: **Python 3.10+**, **Git**, the **GitHub CLI (`gh`)**, and **Lean 4 (`elan`)** (plus `coreutils` on macOS).
+LeftToSolve Fleet coordinates AI agents on your machine using standard free tools: **Git**, the **GitHub CLI (`gh`)**, **Lean 4 (`elan`)** (plus `coreutils` on macOS), and **Python 3.10+** *(required **only** for Option B/C wheel or source installs — skip Python if you use **Option A**, the Zero-Python Portable Desktop Bundle)*.
 
 ### Windows
 
@@ -21,7 +21,7 @@ winget install --id Git.Git -e
 # 2. GitHub CLI
 winget install --id GitHub.cli -e
 
-# 3. Python 3.12 (standard install — avoid the Microsoft Store WindowsApps stub)
+# 3. Python 3.12 — ONLY needed for Option B/C wheel/source installs (NOT needed for Option A Portable Bundle; avoid the Microsoft Store WindowsApps stub)
 winget install --id Python.Python.3.12 -e
 ```
 
@@ -42,7 +42,9 @@ Choose **GitHub.com -> HTTPS -> Login with a web browser** and follow the prompt
 Using [Homebrew](https://brew.sh):
 
 ```bash
-brew install git gh python@3.12 coreutils
+brew install git gh coreutils
+# Optional — ONLY needed for Option B/C wheel/source installs (NOT needed for Option A Portable Bundle):
+brew install python@3.12
 curl https://elan.lean-lang.org/elan-init.sh -sSf | sh
 ```
 
@@ -60,7 +62,9 @@ gh auth login
 
 ```bash
 sudo apt update
-sudo apt install -y git gh python3 python3-venv curl openssh-client
+sudo apt install -y git gh curl openssh-client
+# Optional — ONLY needed for Option B/C wheel/source installs (NOT needed for Option A Portable Bundle):
+sudo apt install -y python3 python3-venv
 curl https://elan.lean-lang.org/elan-init.sh -sSf | sh
 ```
 
@@ -82,8 +86,8 @@ Choose either the **Portable Desktop Bundle** (includes a bundled non-MSIX Pytho
 
 1. Download the archive for your OS from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (`windows-x64.zip`, `macos-arm64.tar.gz`, `macos-x64.tar.gz`, or `linux-x64.tar.gz`) and extract it.
 2. Launch the graphical **Setup Wizard & Fleet Monitor**:
-   - **Windows:** Double-click `LeftToSolve Fleet.cmd` *(if Windows SmartScreen prompts once for an unsigned open-source download, click **More info -> Run anyway**)*. Add the bundle's `bin\` folder to your User `PATH` so AI agents can call `lts-fleet`.
-   - **macOS:** Open `LeftToSolve Fleet.app` *(or `LeftToSolve Fleet.command`; on first open for an unsigned download, Right-click -> Open or run `xattr -dr com.apple.quarantine .`)*. Add the bundle's `bin/` folder to your `PATH`.
+   - **Windows:** Double-click `LeftToSolve Fleet.cmd` *(if Windows SmartScreen prompts once for an unsigned open-source download, click **More info -> Run anyway**)*. Add the bundle's `bin\` folder to your User `PATH` so AI agents can call `lts-fleet`. *(Programmatic tools calling via Win32 `CreateProcess` with spaced final arguments can invoke `runtime\python.exe -I -X utf8 -m lts_fleet ...` directly.)*
+   - **macOS:** Inside the extracted folder, run `xattr -dr com.apple.quarantine .` once to clear Gatekeeper quarantine on the unsigned download, then open `LeftToSolve Fleet.app` *(or `LeftToSolve Fleet.command`)*. `LeftToSolve Fleet.app` is self-contained and can be dragged to `/Applications` after clearing quarantine. Add the bundle's `bin/` folder to your `PATH`.
    - **Linux:** Run `./lefttosolve-fleet-gui` *(optionally run `./install-desktop-entry.sh` to link `~/.local/bin/lts-fleet` and add an application launcher)*.
 
 **Option B — Release Wheel (`uv`, `pipx`, or `venv`):**
@@ -98,10 +102,14 @@ uv tool install lefttosolve_fleet-0.3.0-py3-none-any.whl
 pipx install lefttosolve_fleet-0.3.0-py3-none-any.whl
 
 # Or inside a workspace virtual environment:
+# Linux / macOS / WSL2:
 mkdir -p ~/lefttosolve-fleet && cd ~/lefttosolve-fleet
 python3 -m venv .venv
-# Linux / macOS / WSL2:  source .venv/bin/activate
-# Windows PowerShell:    .\.venv\Scripts\Activate.ps1
+source .venv/bin/activate
+# Windows PowerShell (use python or py -3, not python3, to avoid the WindowsApps stub):
+# mkdir lefttosolve-fleet; cd lefttosolve-fleet
+# python -m venv .venv   # (or: py -3 -m venv .venv)
+# .\.venv\Scripts\Activate.ps1
 pip install lefttosolve_fleet-0.3.0-py3-none-any.whl
 ```
 
@@ -110,9 +118,12 @@ pip install lefttosolve_fleet-0.3.0-py3-none-any.whl
 ```bash
 git clone https://github.com/ordinarybob/lefttosolve-fleet.git
 cd lefttosolve-fleet
+# Linux / macOS / WSL2:
 python3 -m venv .venv
-# Linux / macOS / WSL2:  source .venv/bin/activate
-# Windows PowerShell:    .\.venv\Scripts\Activate.ps1
+source .venv/bin/activate
+# Windows PowerShell (use python or py -3, not python3, to avoid the WindowsApps stub):
+# python -m venv .venv   # (or: py -3 -m venv .venv)
+# .\.venv\Scripts\Activate.ps1
 pip install -e .
 ```
 
@@ -160,7 +171,7 @@ At the end of setup, `lts-fleet init` prints a single line starting with `ssh-ed
 lts-fleet doctor
 ```
 
-Confirm the summary reads `0 error(s)`. If anything reports `[ERR]`, follow the exact fix printed next to it.
+Confirm the summary reads `0 error(s)`. If anything reports `[ERR]`, follow the exact fix printed next to it. *(To stay fast and offline-safe, `lts-fleet doctor` verifies your local SSH private key exists on disk for `site` mode — emitting `[ERR]` if missing — while confirming the public key is uploaded as an Authentication Key at `github.com/settings/ssh/new` is done manually before first upload.)*
 
 ### Step 2 — Start the Background Daemons (One Command)
 
@@ -197,7 +208,8 @@ Open your AI agent app (**Claude Code, Codex, Antigravity, Gemini CLI, Cursor**,
 | :--- | :--- |
 | `gh found ... but not logged in` | Run `gh auth login`, finish signing in via browser, and re-run `lts-fleet doctor`. |
 | `lake not found` | Install Lean 4 from [elan.lean-lang.org](https://elan.lean-lang.org), open a new terminal, and re-run `lts-fleet init`. |
-| macOS `[ERR] bash runtime missing working python3 >= 3.10 or timeout` | Run `brew install coreutils`, reopen your terminal, and re-run `lts-fleet doctor`. |
+| `[ERR]` bash runtime missing `python3 >= 3.10` | For **Option A** (Portable Bundle), invoke the bundle's `bin/lts-fleet` or GUI launcher so its embedded CPython 3.12 runtime is used; for **Option B/C**, install Python 3.10+ (`brew install python@3.12` on macOS or `sudo apt install python3` on Linux/WSL2), reopen your terminal, and re-run `lts-fleet doctor`. |
+| macOS `[ERR]` bash runtime missing `timeout` (`gtimeout`) | Run `brew install coreutils`, reopen your terminal, and re-run `lts-fleet doctor`. |
 | Computer feels sluggish while agents run | Edit `"aggressiveness"` in `fleet.config.json` from `"balanced"` to `"quiet"` and save (running daemons pick it up automatically), or pass `LTS_AGGRESSIVENESS=quiet` for a single command. |
 | Rebooted computer while fleet was running | Run `lts-fleet up --detach`. Stale locks, daemon records, and compile slots from the previous boot are reaped automatically. |
 | Windows warning about `WindowsApps\python.exe` | Install standard Python (`winget install Python.Python.3.12`) or `uv`, and optionally run [`extras/windows/local_orphan_guard.ps1`](../extras/windows/local_orphan_guard.ps1). |

@@ -37,6 +37,7 @@
         <button type="button" class="btn btn-primary btn-sm" id="btn-daemons-toggle">Start Daemons</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-pause-toggle">Pause Fleet</button>
         <button type="button" class="btn btn-ghost btn-sm" id="btn-theme-toggle" title="Toggle light/dark theme">Theme</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-quit-gui" title="Stop local GUI server (keeps background daemons running)">Quit GUI</button>
       </div>
     </header>
 
@@ -62,6 +63,10 @@
 
     <!-- Main Content -->
     <main class="main-content">
+      <div class="banner banner-err hidden" id="disconnect-banner"><div><strong>GUI Server Disconnected</strong> <span id="disconnect-banner-text"></span></div><button type="button" class="btn btn-secondary btn-sm" id="btn-reconnect-retry">Retry</button></div>
+      <div class="banner banner-err hidden" id="config-error-banner"><div><strong>Configuration Error</strong> <span id="config-error-text"></span></div></div>
+      <div class="banner banner-warn hidden" id="env-override-banner"><div><strong>Environment Override Active</strong> <span id="env-override-text"></span></div></div>
+
       <!-- ==================== TAB 1: OVERVIEW ==================== -->
       <section class="tab-panel active" id="panel-overview">
         <div class="banner banner-info hidden" id="overview-setup-banner">
@@ -113,6 +118,7 @@
               </div>
               <div class="slot-pips" id="ov-slot-pips"></div>
               <div class="slot-chips" id="ov-slot-chips"></div>
+              <div class="slot-chips hidden" id="ov-slot-wait-chips"></div>
             </div>
 
             <div class="kv-strip">
@@ -199,6 +205,7 @@
             <div class="btn-row">
               <button type="button" class="btn btn-secondary btn-sm" id="btn-run-spot-check">Run Spot-Check</button>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-run-race-check">Run Race-Check</button>
+              <label class="checkbox-inline small" title="Also send URGENT inbox nudges and write skip_targets.jsonl for raced claims"><input type="checkbox" id="chk-race-auto-nudge"><span>Auto-nudge</span></label>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-open-nudge">Send Nudge</button>
               <button type="button" class="btn btn-primary btn-sm" id="btn-copy-overseer-quick">Copy Overseer Prompt</button>
             </div>
@@ -240,11 +247,11 @@
           </div>
 
           <ol class="stepper" id="wiz-stepper">
-            <li class="step active" data-step="1"><span class="step-num">1</span><span class="step-txt">Prerequisites</span></li>
-            <li class="step" data-step="2"><span class="step-num">2</span><span class="step-txt">GitHub &amp; SSH</span></li>
-            <li class="step" data-step="3"><span class="step-num">3</span><span class="step-txt">Hardware &amp; Size</span></li>
-            <li class="step" data-step="4"><span class="step-num">4</span><span class="step-txt">Provision</span></li>
-            <li class="step" data-step="5"><span class="step-num">5</span><span class="step-txt">Launch &amp; Prompts</span></li>
+            <li class="step active" data-step="1"><button type="button" class="step-btn" data-step="1"><span class="step-num">1</span><span class="step-txt">Prerequisites</span></button></li>
+            <li class="step" data-step="2"><button type="button" class="step-btn" data-step="2"><span class="step-num">2</span><span class="step-txt">GitHub &amp; SSH</span></button></li>
+            <li class="step" data-step="3"><button type="button" class="step-btn" data-step="3"><span class="step-num">3</span><span class="step-txt">Hardware &amp; Size</span></button></li>
+            <li class="step" data-step="4"><button type="button" class="step-btn" data-step="4"><span class="step-num">4</span><span class="step-txt">Provision</span></button></li>
+            <li class="step" data-step="5"><button type="button" class="step-btn" data-step="5"><span class="step-num">5</span><span class="step-txt">Launch &amp; Prompts</span></button></li>
           </ol>
 
           <!-- Step 1: Workspace & Prerequisites -->
@@ -266,6 +273,7 @@
               <span class="muted small" id="wiz-doc-summary">Checking...</span>
             </div>
             <div class="check-list" id="wiz-check-list"></div>
+            <details class="settings-advanced mt-12 hidden" id="wiz-ws-checks-details"><summary id="wiz-ws-checks-summary">Workspace State (configured in Steps 2–4)</summary><div class="check-list mt-8" id="wiz-ws-check-list"></div></details>
 
             <div class="info-callout" id="wiz-os-hints">
               <strong>Real prerequisites:</strong> Git, authenticated GitHub CLI (<code>gh auth login</code>), Lean 4 (<code>elan</code>/<code>lake</code>), <code>bash</code> (Git for Windows on Windows), and on macOS <code>brew install coreutils</code> for <code>gtimeout</code>.
@@ -292,7 +300,10 @@
 
             <div class="sub-box" id="wiz-ssh-box">
               <div class="subhead-row">
-                <strong>GitHub SSH Authentication Key (required for <code>site</code> mode)</strong>
+                <div class="btn-row">
+                  <strong>GitHub SSH Authentication Key (required for <code>site</code> mode)</strong>
+                  <span class="badge badge-muted" id="wiz-ssh-status-badge">Checking...</span>
+                </div>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-gen-ssh">Generate / Load SSH Key</button>
               </div>
               <div class="field">
@@ -373,9 +384,12 @@
                   <strong>2. Final Preflight Check</strong>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-final-doctor">Run Doctor</button>
                 </div>
-                <p class="small muted" id="wiz-final-doctor-summary">Verify 0 errors after uploading your SSH Authentication Key to GitHub.</p>
+                <p class="small muted" id="wiz-final-doctor-summary">Verify 0 errors locally after uploading your SSH Authentication Key to GitHub (GitHub .keys upload is checked manually).</p>
+                <div class="check-list mt-8 hidden" id="wiz-final-doctor-details"></div>
               </div>
             </div>
+
+            <div class="sub-box mt-12 hidden" id="wiz-path-guidance"><div class="subhead-row"><strong>Add <code>lts-fleet</code> to Your Shell PATH (Portable Bundle)</strong><button type="button" class="btn btn-secondary btn-xs" id="btn-wiz-copy-path">Copy Command</button></div><p class="small muted">Run this (or add the <code>bin</code> directory to your User PATH) so AI agent terminals can invoke <code>lts-fleet</code> directly:</p><pre class="code-box mono mt-8" id="wiz-path-snippet"></pre></div>
 
             <div class="sub-box pillar-box mt-16">
               <div class="subhead-row">
@@ -457,6 +471,7 @@
                 <p class="card-subtitle">Validated configuration editor with atomic backup (.json.bak) and safe reload guidance</p>
               </div>
               <div class="btn-row">
+                <span class="badge badge-warn hidden" id="settings-unsaved-badge">Unsaved changes</span>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-settings-reset">Revert Unsaved</button>
                 <button type="submit" class="btn btn-primary btn-sm" id="btn-settings-save">Save Settings</button>
               </div>
@@ -465,7 +480,10 @@
             <!-- Reload Impact Banner -->
             <div class="banner banner-info hidden" id="settings-reload-banner">
               <div id="settings-reload-text"></div>
-              <div class="btn-row" id="settings-reload-actions"></div>
+              <div class="btn-row">
+                <div class="btn-row" id="settings-reload-actions"></div>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-settings-banner-dismiss">Dismiss</button>
+              </div>
             </div>
 
             <!-- Section 1: Fleet & Sizing -->
@@ -761,6 +779,9 @@
       </form>
     </div>
   </div>
+
+  <!-- Modal: Worker Inbox -->
+  <div class="modal-backdrop hidden" id="modal-inbox" role="dialog" aria-modal="true" aria-labelledby="modal-inbox-title"><div class="modal modal-wide"><div class="modal-head"><h3 id="modal-inbox-title">Worker Inbox</h3><button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-inbox">Close</button></div><div class="feed-list" id="modal-inbox-list"></div></div></div>
 
   <script src="/static/app.js"></script>
 </body>

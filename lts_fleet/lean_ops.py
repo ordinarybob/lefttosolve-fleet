@@ -598,7 +598,7 @@ def compile_lean_file(
             print("STOP & PIVOT NOW (release claim & pick next target).")
             print("=" * 72)
             return 4
-        raced, _, _ = check_live_race_status(cfg, [prob_id], timeout=4, include_desk_taken=False, update_cache=True)
+        raced, _, _ = check_live_race_status(cfg, [prob_id], timeout=4, include_desk_taken=True, update_cache=True)
         if prob_id in raced:
             reason = raced[prob_id]
             log_event(cfg, w, "raced_mid_flight", problem=prob_id, reason=reason)

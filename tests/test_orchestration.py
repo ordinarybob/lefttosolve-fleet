@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -27,7 +29,11 @@ from lts_fleet.backend import (
     VerifyResult,
 )
 from lts_fleet.claims import claim_problem, find_fleet_skip, find_raced_cache, list_active_locks
-from lts_fleet.cli import main as cli_main
+from lts_fleet.cli import (
+    _acquire_refresher_singleton_lock,
+    _release_refresher_singleton_lock,
+    main as cli_main,
+)
 from lts_fleet.config import (
     MAX_WORKERS,
     FleetConfig,
@@ -35,10 +41,12 @@ from lts_fleet.config import (
     is_valid_github_handle,
     normalize_worker_id,
 )
+from lts_fleet import daemon_ctl as daemon_ctl_mod
 from lts_fleet.daemon_ctl import (
     _rotate_log_if_needed,
     daemon_status,
     down_fleet,
+    restart_fleet,
     up_fleet,
 )
 from lts_fleet.discover import (
@@ -48,7 +56,7 @@ from lts_fleet.discover import (
     refresh_root_queue,
     refresh_tree_queue,
 )
-from lts_fleet.events import post_inbox_message, read_inbox
+from lts_fleet.events import log_event, post_inbox_message, read_inbox, utc_now_iso
 from lts_fleet.http_util import (
     download_file,
     http_get_text,
@@ -58,9 +66,24 @@ from lts_fleet.http_util import (
 )
 from lts_fleet.lean_ops import compile_lean_file, prerequisite_chain, stage_target
 from lts_fleet.overseer import pause_fleet, resume_fleet, run_audit, run_race_check
-from lts_fleet.resources import HostSnapshot, compute_budget
-from lts_fleet.setup_init import generate_ready_prompts, run_doctor, run_init
-from lts_fleet.submitter import handoff_proof, run_atomic_submit, run_submitter_daemon
+from lts_fleet.resources import (
+    HostSnapshot,
+    compute_budget,
+    host_boot_id,
+    pid_is_alive,
+    process_start_id,
+    run_managed_subprocess,
+)
+from lts_fleet.setup_init import (
+    _materialize_workspace_assets,
+    _needs_self_contained_bwrap_checkout,
+    _provision_worktree,
+    _rmtree_safe,
+    generate_ready_prompts,
+    run_doctor,
+    run_init,
+)
+from lts_fleet.submitter import _ShutdownSignal, handoff_proof, run_atomic_submit, run_submitter_daemon
 
 _ENV_KEYS = (
     "OMA_GITHUB_HANDLE",
@@ -949,6 +972,499 @@ class FleetOrchestrationTests(unittest.TestCase):
         _rotate_log_if_needed(rot_log, max_bytes=128)
         self.assertFalse(rot_log.exists())
         self.assertTrue((self.cfg.paths.daemon_logs_dir / "rot_test.log.1").is_file())
+
+    # ---------- Wave 1/2 targeted regression coverage ----------
+
+    def test_x1_2_managed_subprocess_interrupt_reap_restart_abort_and_submitter_unwind(self) -> None:
+        # 1. run_managed_subprocess terminates & reaps child cleanly on KeyboardInterrupt & BaseException without ResourceWarning
+        real_popen = subprocess.Popen
+        spawned_pids: list[int] = []
+
+        def _cleanup_pids() -> None:
+            for pid in spawned_pids:
+                if pid_is_alive(pid):
+                    try:
+                        from lts_fleet.resources import terminate_process_tree
+
+                        terminate_process_tree(pid)
+                    except Exception:
+                        pass
+
+        self.addCleanup(_cleanup_pids)
+
+        for exc_cls in (KeyboardInterrupt, _ShutdownSignal):
+            captured: list[subprocess.Popen[bytes]] = []
+
+            def _interrupting_popen(*args, _cls=exc_cls, _cap=captured, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                if not _cap:
+                    spawned_pids.append(proc.pid)
+                    _cap.append(proc)
+
+                    def _fake_communicate(input=None, timeout=None):
+                        time.sleep(0.05)
+                        raise _cls("simulated interrupt")
+
+                    proc.communicate = _fake_communicate  # type: ignore[method-assign]
+                return proc
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                with mock.patch("lts_fleet.resources.subprocess.Popen", side_effect=_interrupting_popen):
+                    with self.assertRaises(exc_cls):
+                        run_managed_subprocess(
+                            [sys.executable, "-c", "import time; time.sleep(60)"],
+                            timeout=30.0,
+                        )
+                self.assertEqual(len(captured), 1)
+                proc = captured[0]
+                child_pid = proc.pid
+                child_rc = proc.returncode
+                stdout_closed = proc.stdout is None or proc.stdout.closed
+                stderr_closed = proc.stderr is None or proc.stderr.closed
+                del proc
+                captured.clear()
+                gc.collect()
+
+            self.assertIsNotNone(child_rc)
+            self.assertTrue(stdout_closed)
+            self.assertTrue(stderr_closed)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and pid_is_alive(child_pid):
+                time.sleep(0.05)
+            self.assertFalse(pid_is_alive(child_pid), f"Child {child_pid} still alive after {exc_cls.__name__}")
+            res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+            self.assertEqual(res_warnings, [], f"Unexpected ResourceWarning(s): {res_warnings}")
+
+        # 2. restart_fleet aborts and never invokes _up_fleet_unlocked or spawns daemons when stop reports ok=False
+        fake_rec = self.cfg.paths.daemons_dir / "refresher.json"
+        fake_rec.write_text(
+            json.dumps(
+                {
+                    "name": "refresher",
+                    "kind": "refresher",
+                    "pid": 999999,
+                    "boot_id": host_boot_id(),
+                    "proc_start": "stub-start",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.addCleanup(lambda: fake_rec.unlink(missing_ok=True))
+
+        with mock.patch("lts_fleet.daemon_ctl.lock_owner_is_alive", return_value=True), \
+             mock.patch("lts_fleet.daemon_ctl._stop_verified_daemon", return_value=False), \
+             mock.patch("lts_fleet.daemon_ctl._up_fleet_unlocked") as m_up, \
+             mock.patch("lts_fleet.daemon_ctl._spawn_detached") as m_spawn:
+            res = restart_fleet(
+                self.cfg,
+                only="refresher",
+                timeout_sec=0.2,
+                cmd_builder=lambda _spec: (_ for _ in ()).throw(AssertionError("cmd_builder must not run")),
+            )
+        self.assertFalse(res["ok"])
+        self.assertIsNone(res["up"])
+        self.assertFalse(res["down"]["ok"])
+        self.assertEqual(res["down"]["daemons"][0]["status"], "stop_failed")
+        self.assertIn("aborting restart", res.get("error", "").lower())
+        m_up.assert_not_called()
+        m_spawn.assert_not_called()
+
+        # 3. Submitter daemon unwinds cleanly on _ShutdownSignal: requeues in-flight item & drops singleton lock
+        proof = self.cfg.paths.worker_oma("a") / "proofs" / "x12-sigterm.lean"
+        proof.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(handoff_proof(self.cfg, "a", "x12-sigterm"), 0)
+
+        stub = _StubBackend(self.cfg)
+        stub.verify_handler = lambda _req: (_ for _ in ()).throw(_ShutdownSignal("SIGTERM"))
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter.check_live_race_status", return_value=({}, True, "")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc = run_submitter_daemon(self.cfg, sub_name="submitter", once=True)
+        self.assertEqual(rc, 0)
+        self.assertFalse((self.cfg.paths.handoff_dir / "daemon_submitter.lock").exists())
+        self.assertEqual(list(self.cfg.paths.handoff_processing.glob("*.json")), [])
+        self.assertEqual(len(list(self.cfg.paths.handoff_pending.glob("*x12-sigterm*.json"))), 1)
+
+    def test_b1_11_daemon_ctl_no_heartbeat_and_audit_excludes_daemon_ctl(self) -> None:
+        self.addCleanup(lambda: down_fleet(self.cfg, timeout_sec=2.0))
+        sleeper_cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
+        crash_cmd = [sys.executable, "-c", "import sys; sys.exit(3)"]
+
+        up_res = up_fleet(self.cfg, only="refresher", startup_wait_sec=0.2, cmd_builder=lambda _s: list(sleeper_cmd))
+        self.assertTrue(up_res["ok"], up_res)
+        dn_res = down_fleet(self.cfg, only="refresher", timeout_sec=3.0)
+        self.assertTrue(dn_res["ok"], dn_res)
+        fail_res = up_fleet(self.cfg, only="refresher", startup_wait_sec=0.4, cmd_builder=lambda _s: list(crash_cmd))
+        self.assertFalse(fail_res["ok"])
+        # Even a direct log_event(..., touch_hb=True) for daemon_ctl must never materialize daemon_ctl.json
+        log_event(self.cfg, "daemon_ctl", "daemon_start", touch_hb=True, daemon="refresher")
+
+        dc_hb = self.cfg.paths.heartbeats_dir / "daemon_ctl.json"
+        self.assertFalse(dc_hb.exists())
+
+        # Pre-existing daemon_ctl.json on disk must still be excluded from run_audit(cfg)["workers"]
+        dc_hb.write_text(
+            json.dumps({"worker": "daemon_ctl", "ts": utc_now_iso(), "ts_epoch": time.time(), "kind": "daemon_start"}),
+            encoding="utf-8",
+        )
+        host = HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)
+        rep = run_audit(self.cfg, host=host)
+        worker_ids = [w["worker"] for w in rep["workers"]]
+        self.assertNotIn("daemon_ctl", worker_ids)
+        self.assertEqual(worker_ids, ["a", "b", "c"])
+
+    def test_a2_3_bwrap_submitter_conversion_guard_and_state_preservation(self) -> None:
+        # Verify platform/bwrap detection helper directly
+        with mock.patch("lts_fleet.setup_init.sys.platform", "linux"), \
+             mock.patch("lts_fleet.setup_init.shutil.which", return_value="/usr/bin/bwrap"):
+            self.assertTrue(_needs_self_contained_bwrap_checkout(self.cfg))
+            self.cfg.data["submission"]["oma_sandbox"] = "off"
+            self.assertFalse(_needs_self_contained_bwrap_checkout(self.cfg))
+            self.cfg.data["submission"]["oma_sandbox"] = "auto"
+
+        git_bin = self.cfg.tool_bin("git_bin", ("git",))
+        if not git_bin:
+            self.skipTest("git binary required for local worktree conversion test")
+
+        oma_root = self.cfg.paths.oma_root
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        self.addCleanup(lambda: _rmtree_safe(oma_root))
+        self.addCleanup(lambda: _rmtree_safe(sub_oma))
+
+        # Initialize a minimal 100% offline local git repo at oma_root + genuine git worktree for submitter
+        (oma_root / "tools").mkdir(parents=True, exist_ok=True)
+        (oma_root / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (oma_root / "data" / "catalog.json").write_text(json.dumps({"problems": []}), encoding="utf-8")
+        git_env = os.environ.copy()
+        git_env["GIT_AUTHOR_NAME"] = "Test"
+        git_env["GIT_AUTHOR_EMAIL"] = "test@example.com"
+        git_env["GIT_COMMITTER_NAME"] = "Test"
+        git_env["GIT_COMMITTER_EMAIL"] = "test@example.com"
+        for gcmd in (
+            [git_bin, "-C", str(oma_root), "init"],
+            [git_bin, "-C", str(oma_root), "add", "."],
+            [git_bin, "-C", str(oma_root), "commit", "-m", "init"],
+            [git_bin, "-C", str(oma_root), "update-ref", "refs/remotes/upstream/main", "HEAD"],
+            [git_bin, "-C", str(oma_root), "remote", "add", "origin", "https://github.com/testuser/open-math-agents.git"],
+        ):
+            cp = subprocess.run(gcmd, env=git_env, capture_output=True, text=True, check=False)
+            self.assertEqual(cp.returncode, 0, cp.stderr or cp.stdout)
+
+        _rmtree_safe(sub_oma)
+        cp_wt = subprocess.run(
+            [git_bin, "-C", str(oma_root), "worktree", "add", "--detach", str(sub_oma), "HEAD"],
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(cp_wt.returncode, 0, cp_wt.stderr or cp_wt.stdout)
+        self.assertTrue((sub_oma / ".git").is_file())
+
+        # Populate live submitter batch queue & desk leases that must survive conversion
+        q_file = sub_oma / ".oma" / "batch" / "queue.tsv"
+        q_file.parent.mkdir(parents=True, exist_ok=True)
+        q_content = "proofs/a23-demo.lean\tdeadbeef1234\n"
+        q_file.write_text(q_content, encoding="utf-8")
+        lease_file = sub_oma / ".oma" / "leases" / "a23-demo"
+        lease_file.parent.mkdir(parents=True, exist_ok=True)
+        lease_content = "lease-uuid-a23\n"
+        lease_file.write_text(lease_content, encoding="utf-8")
+
+        # 1. While a submitter daemon is live, conversion must refuse cleanly without touching the worktree
+        live_lock = self.cfg.paths.handoff_dir / "daemon_submitter.lock"
+        live_lock.write_text(
+            json.dumps(
+                {
+                    "sub": "submitter",
+                    "pid": os.getpid(),
+                    "boot_id": host_boot_id(),
+                    "proc_start": process_start_id(os.getpid()),
+                    "token": "live-a23",
+                    "ts": time.time(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.addCleanup(lambda: live_lock.unlink(missing_ok=True))
+
+        with mock.patch("lts_fleet.setup_init._needs_self_contained_bwrap_checkout", return_value=True), \
+             mock.patch("lts_fleet.setup_init._fetch_upstream_main_locked", side_effect=AssertionError("must stay offline")):
+            with self.assertRaisesRegex(RuntimeError, r"Cannot convert submitter.*running"):
+                _provision_worktree(self.cfg, "submitter", git_bin, None, is_submitter=True, log_cb=lambda _m: None)
+
+        self.assertTrue((sub_oma / ".git").is_file())
+        self.assertEqual(q_file.read_text(encoding="utf-8"), q_content)
+        self.assertEqual(lease_file.read_text(encoding="utf-8"), lease_content)
+
+        # 2. Once submitter is stopped, conversion succeeds into a self-contained checkout preserving queue.tsv & leases/
+        live_lock.unlink(missing_ok=True)
+        with mock.patch("lts_fleet.setup_init._needs_self_contained_bwrap_checkout", return_value=True), \
+             mock.patch("lts_fleet.setup_init._fetch_upstream_main_locked", side_effect=AssertionError("must stay offline")):
+            _provision_worktree(self.cfg, "submitter", git_bin, None, is_submitter=True, log_cb=lambda _m: None)
+
+        self.assertTrue((sub_oma / ".git").is_dir())
+        self.assertTrue((sub_oma / "tools" / "oma.sh").is_file())
+        self.assertEqual((sub_oma / ".oma" / "batch" / "queue.tsv").read_text(encoding="utf-8"), q_content)
+        self.assertEqual((sub_oma / ".oma" / "leases" / "a23-demo").read_text(encoding="utf-8"), lease_content)
+
+    def test_c1_23_compile_lean_file_checks_live_race_with_desk_taken(self) -> None:
+        stub = _StubBackend(self.cfg)
+        w_oma = self.cfg.paths.worker_oma("a")
+        proof = w_oma / "proofs" / "c123-target.lean"
+        proof.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+
+        # Unraced: passes include_desk_taken=True and compiles normally
+        with mock.patch("lts_fleet.lean_ops.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.lean_ops.check_live_race_status", return_value=({}, True, "")) as m_race, \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc_ok = compile_lean_file(self.cfg, "a", str(proof), ignore_race=False)
+        self.assertEqual(rc_ok, 0)
+        m_race.assert_called_once()
+        self.assertEqual(m_race.call_args.args[1], ["c123-target"])
+        self.assertIs(m_race.call_args.kwargs.get("include_desk_taken"), True)
+        self.assertEqual(len(stub.compile_reqs), 1)
+
+        # Raced via desk-taken: aborts with exit 4 before invoking backend.compile()
+        with mock.patch("lts_fleet.lean_ops.load_backend", return_value=stub), \
+             mock.patch(
+                 "lts_fleet.lean_ops.check_live_race_status",
+                 return_value=({"c123-target": "desk taken by @rival"}, True, ""),
+             ) as m_race2, \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc_raced = compile_lean_file(self.cfg, "a", str(proof), ignore_race=False)
+        self.assertEqual(rc_raced, 4)
+        m_race2.assert_called_once()
+        self.assertIs(m_race2.call_args.kwargs.get("include_desk_taken"), True)
+        self.assertEqual(len(stub.compile_reqs), 1)
+
+    def test_l1_14_a2_24_c1_29_doctor_tags_hints_and_init_validation(self) -> None:
+        host = HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)
+        ok_probe = (mock.Mock(returncode=0, stdout="Test User\n", stderr=""), "")
+
+        # 1. run_doctor outputs exact v0.2.1 tags "[OK]   " / "[ERR]  " (never "[OK  ]" / "[ERR ]") and prints hint: lines
+        doc_out = io.StringIO()
+        with mock.patch("lts_fleet.setup_init.probe_host", return_value=host), \
+             mock.patch("lts_fleet.setup_init._doctor_probe_run", return_value=ok_probe), \
+             mock.patch.object(FleetConfig, "tool_bin", return_value="/usr/bin/fake"), \
+             mock.patch.object(FleetConfig, "resolve_bash", return_value="/bin/bash"), \
+             mock.patch.object(FleetConfig, "resolve_lake", return_value=None), \
+             contextlib.redirect_stdout(doc_out):
+            rc_doc = run_doctor(self.cfg)
+        doc_txt = doc_out.getvalue()
+        self.assertEqual(rc_doc, 1)
+        self.assertIn("[OK]   ", doc_txt)
+        self.assertIn("[ERR]  ", doc_txt)
+        self.assertNotIn("[OK  ]", doc_txt)
+        self.assertNotIn("[ERR ]", doc_txt)
+        self.assertIn("hint:", doc_txt)
+
+        # 2. run_init rejects invalid --handle immediately with exit 2 (even when saved config has a valid handle)
+        for bad_handle in ("bad handle!", "YOUR_GITHUB_HANDLE", "-leadingdash"):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+                rc_bad = run_init(self.cfg, handle=bad_handle, non_interactive=True, skip_clone=True)
+            self.assertEqual(rc_bad, 2, bad_handle)
+            self.assertIn("Invalid GitHub handle", err_buf.getvalue())
+        self.assertEqual(FleetConfig.load(explicit_path=str(self.cfg_path)).github_handle, "testuser")
+
+        # 3. run_init prints non-fatal toolchain warnings to stderr while keeping --non-interactive --skip-clone exit 0 offline
+        ws_init = self.ws / "init_offline_warn"
+        ws_init.mkdir()
+        cfg_init = FleetConfig({"workspace_dir": str(ws_init), "github_handle": ""}, ws_init / "fleet.config.json")
+        out_init, err_init = io.StringIO(), io.StringIO()
+        with mock.patch("lts_fleet.setup_init.probe_host", return_value=host), \
+             mock.patch("lts_fleet.setup_init._doctor_probe_run", return_value=ok_probe), \
+             mock.patch.object(FleetConfig, "tool_bin", return_value="/usr/bin/fake"), \
+             mock.patch.object(FleetConfig, "resolve_bash", return_value="/bin/bash"), \
+             mock.patch.object(FleetConfig, "resolve_lake", return_value=None), \
+             contextlib.redirect_stdout(out_init), contextlib.redirect_stderr(err_init):
+            rc_init = run_init(
+                cfg_init,
+                handle="alice",
+                aggressiveness="balanced",
+                workers=2,
+                submitters=1,
+                non_interactive=True,
+                skip_clone=True,
+            )
+        self.assertEqual(rc_init, 0)
+        self.assertIn("Host toolchain preflight warnings (non-fatal):", err_init.getvalue())
+        self.assertIn("lake not found", err_init.getvalue())
+        self.assertIn("hint:", err_init.getvalue())
+        self.assertTrue((ws_init / "fleet.config.json").is_file())
+        self.assertTrue((ws_init / "submit.env").is_file())
+
+    def test_a1_18_cli_refresher_error_exit_interval_validation_and_zero_max_depth(self) -> None:
+        # 1. refresher --once exits 1 when refresh_queues raises an error (and records last_error in heartbeat)
+        failing_stub = _StubBackend(self.cfg)
+        failing_stub.refresh_queues = mock.Mock(side_effect=RuntimeError("offline refresh boom"))  # type: ignore[method-assign]
+        out1, err1 = io.StringIO(), io.StringIO()
+        with mock.patch("lts_fleet.cli.load_backend", return_value=failing_stub), \
+             contextlib.redirect_stdout(out1), contextlib.redirect_stderr(err1):
+            rc_err = cli_main(["--config", str(self.cfg_path), "refresher", "--once"])
+        self.assertEqual(rc_err, 1)
+        self.assertIn("offline refresh boom", err1.getvalue())
+        hb = json.loads((self.cfg.paths.heartbeats_dir / "refresher.json").read_text(encoding="utf-8"))
+        self.assertEqual(hb["last_error"], "offline refresh boom")
+
+        # 2. refresher --interval 0 exits 2 cleanly before spawning/looping
+        err2 = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err2):
+            rc_int0 = cli_main(["--config", str(self.cfg_path), "refresher", "--interval", "0", "--once"])
+        self.assertEqual(rc_int0, 2)
+        self.assertIn("--interval", err2.getvalue())
+
+        # 3. discover refresh --max-depth 0 forwards max_depth=0 (not default 2) to backend.refresh_queues
+        self.cfg.data["discovery"] = {"max_depth": 2}
+        self.cfg.save()
+        stub = _StubBackend(self.cfg)
+        with mock.patch("lts_fleet.cli.load_backend", return_value=stub), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc_d0 = cli_main(["--config", str(self.cfg_path), "discover", "refresh", "--max-depth", "0"])
+        self.assertEqual(rc_d0, 0)
+        self.assertEqual(len(stub.refresh_reqs), 1)
+        self.assertEqual(stub.refresh_reqs[0].max_depth, 0)
+
+    def test_x1_11_l1_22_external_foreground_locks_running_total_prune_and_no_dup_spawn(self) -> None:
+        # Configure 1 submitter so submitter-2 acts as a live unconfigured foreground daemon
+        self.cfg.data["submitter_count"] = 1
+        self.cfg.save()
+
+        live_meta = {
+            "pid": os.getpid(),
+            "boot_id": host_boot_id(),
+            "proc_start": process_start_id(os.getpid()),
+            "started_at": utc_now_iso(),
+            "token": "ext-live",
+            "ts": time.time(),
+        }
+        ref_lock, ref_tok = _acquire_refresher_singleton_lock(self.cfg)
+        self.assertIsNotNone(ref_lock)
+        self.addCleanup(lambda: _release_refresher_singleton_lock(ref_lock, ref_tok))
+
+        sub1_lock = self.cfg.paths.handoff_dir / "daemon_submitter.lock"
+        sub2_lock = self.cfg.paths.handoff_dir / "daemon_submitter-2.lock"
+        dead_lock = self.cfg.paths.handoff_dir / "daemon_submitter-3.lock"
+        for lp in (sub1_lock, sub2_lock):
+            lp.write_text(json.dumps(live_meta), encoding="utf-8")
+            self.addCleanup(lambda p=lp: p.unlink(missing_ok=True))
+        dead_lock.write_text(
+            json.dumps({"pid": 99999999, "boot_id": "dead-boot", "proc_start": "dead", "ts": time.time()}),
+            encoding="utf-8",
+        )
+        self.addCleanup(lambda: dead_lock.unlink(missing_ok=True))
+
+        # Seed _DETACHED_PROCS with a real exited Popen (must be pruned) and a live mock handle (must be kept)
+        exited_proc = subprocess.Popen(
+            [sys.executable, "-c", "pass"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        exited_proc.wait(timeout=5)
+        exited_pid = exited_proc.pid
+        fake_live_pid = -987654
+        fake_live_proc = mock.Mock()
+        fake_live_proc.poll.return_value = None
+
+        with daemon_ctl_mod._DETACHED_PROCS_LOCK:
+            daemon_ctl_mod._DETACHED_PROCS[exited_pid] = exited_proc
+            daemon_ctl_mod._DETACHED_PROCS[fake_live_pid] = fake_live_proc  # type: ignore[assignment]
+
+        def _cleanup_detached() -> None:
+            with daemon_ctl_mod._DETACHED_PROCS_LOCK:
+                daemon_ctl_mod._DETACHED_PROCS.pop(exited_pid, None)
+                daemon_ctl_mod._DETACHED_PROCS.pop(fake_live_pid, None)
+
+        self.addCleanup(_cleanup_detached)
+
+        # 1. daemon_status detects live foreground locks, counts unconfigured in running_total, and prunes exited handles
+        st = daemon_status(self.cfg)
+        self.assertTrue(st["all_running"])
+        self.assertEqual(st["expected_count"], 2)
+        self.assertEqual(st["running_count"], 2)
+        self.assertEqual(st["running_total"], 3)
+        by_name = {d["name"]: d for d in st["daemons"]}
+        self.assertEqual(set(by_name.keys()), {"refresher", "submitter", "submitter-2"})
+        for nm, is_cfg in (("refresher", True), ("submitter", True), ("submitter-2", False)):
+            self.assertTrue(by_name[nm]["running"], nm)
+            self.assertTrue(by_name[nm]["external"], nm)
+            self.assertEqual(by_name[nm]["configured"], is_cfg, nm)
+            self.assertEqual(by_name[nm]["pid"], os.getpid(), nm)
+
+        with daemon_ctl_mod._DETACHED_PROCS_LOCK:
+            self.assertNotIn(exited_pid, daemon_ctl_mod._DETACHED_PROCS)
+            self.assertIn(fake_live_pid, daemon_ctl_mod._DETACHED_PROCS)
+            daemon_ctl_mod._DETACHED_PROCS.pop(fake_live_pid, None)
+        del exited_proc
+        gc.collect()
+
+        # 2. up_fleet does NOT spawn duplicates when live external foreground locks are held (and cleans dead managed record)
+        stale_rec = self.cfg.paths.daemons_dir / "refresher.json"
+        stale_rec.write_text(json.dumps({"name": "refresher", "pid": 99999999, "boot_id": "old"}), encoding="utf-8")
+        with mock.patch("lts_fleet.daemon_ctl._spawn_detached") as m_spawn:
+            up_res = up_fleet(
+                self.cfg,
+                cmd_builder=lambda _s: (_ for _ in ()).throw(AssertionError("must not spawn duplicate")),
+            )
+        self.assertTrue(up_res["ok"], up_res)
+        m_spawn.assert_not_called()
+        self.assertFalse(stale_rec.exists())
+        self.assertEqual({d["name"] for d in up_res["daemons"]}, {"refresher", "submitter"})
+        for d in up_res["daemons"]:
+            self.assertEqual(d["status"], "already_running")
+            self.assertEqual(d["action"], "already_running_external")
+            self.assertTrue(d["external"])
+            self.assertEqual(d["pid"], os.getpid())
+
+        # 3. CLI `up --status --json` reflects live external foreground locks & running_total cleanly
+        cli_out = io.StringIO()
+        with contextlib.redirect_stdout(cli_out):
+            rc_st = cli_main(["--config", str(self.cfg_path), "up", "--status", "--json"])
+        self.assertEqual(rc_st, 0)
+        cli_st = json.loads(cli_out.getvalue())
+        self.assertTrue(cli_st["all_running"])
+        self.assertEqual(cli_st["running_total"], 3)
+        self.assertTrue(all(d["external"] and d["running"] for d in cli_st["daemons"]))
+
+    def test_c1_20_materialize_workspace_assets_copies_extras_repairs_empty_preserves_custom(self) -> None:
+        ws_ext = self.ws / "external_assets_ws"
+        ws_ext.mkdir()
+        cfg_ext = FleetConfig({"workspace_dir": str(ws_ext), "github_handle": "testuser"}, ws_ext / "fleet.config.json")
+
+        src_guard = REPO_ROOT / "extras" / "windows" / "local_orphan_guard.ps1"
+        self.assertTrue(src_guard.is_file())
+        expected_guard_bytes = src_guard.read_bytes()
+        self.assertGreater(len(expected_guard_bytes), 0)
+
+        # Plant a non-empty user file (must be preserved) and a 0-byte target (must be repaired)
+        custom_prompt = ws_ext / "prompts" / "SOLVER_PROMPT.md"
+        custom_prompt.parent.mkdir(parents=True, exist_ok=True)
+        custom_prompt.write_text("# custom user solver prompt\n", encoding="utf-8")
+        empty_doc = ws_ext / "docs" / "FLEET_SOP.md"
+        empty_doc.parent.mkdir(parents=True, exist_ok=True)
+        empty_doc.write_bytes(b"")
+
+        _materialize_workspace_assets(cfg_ext)
+
+        dst_guard = ws_ext / "extras" / "windows" / "local_orphan_guard.ps1"
+        self.assertTrue(dst_guard.is_file())
+        self.assertEqual(dst_guard.read_bytes(), expected_guard_bytes)
+        self.assertEqual(custom_prompt.read_text(encoding="utf-8"), "# custom user solver prompt\n")
+        self.assertGreater(empty_doc.stat().st_size, 0)
+
+        # Truncate guard script to 0 bytes -> repaired; customize with non-empty content -> preserved
+        dst_guard.write_bytes(b"")
+        _materialize_workspace_assets(cfg_ext)
+        self.assertEqual(dst_guard.read_bytes(), expected_guard_bytes)
+
+        custom_guard_bytes = b"# user-customized orphan guard\n"
+        dst_guard.write_bytes(custom_guard_bytes)
+        _materialize_workspace_assets(cfg_ext)
+        self.assertEqual(dst_guard.read_bytes(), custom_guard_bytes)
 
 
 if __name__ == "__main__":

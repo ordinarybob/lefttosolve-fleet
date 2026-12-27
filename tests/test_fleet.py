@@ -6,11 +6,15 @@ import io
 import json
 import os
 import re
+import shlex
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -59,7 +63,13 @@ from lts_fleet.claims import (
     renew_problem,
 )
 from lts_fleet.cli import main as cli_main
-from lts_fleet.config import FleetConfig, normalize_worker_id
+from lts_fleet.config import (
+    FleetConfig,
+    is_link_or_junction,
+    is_reserved_worker_id,
+    normalize_worker_id,
+)
+from lts_fleet.daemon_ctl import _spawn_detached, expected_daemons
 from lts_fleet.events import (
     ack_inbox,
     append_jsonl,
@@ -72,6 +82,7 @@ from lts_fleet.events import (
 from lts_fleet.overseer import (
     inspect_lean_artifact,
     pause_fleet,
+    prune_merged_artifacts,
     prune_scratch,
     resume_fleet,
     run_audit,
@@ -88,6 +99,7 @@ from lts_fleet.resources import (
     run_managed_subprocess,
     subprocess_priority_kwargs,
 )
+from lts_fleet.setup_init import _create_dir_link, _hardlink_or_copy_tree, _rmtree_safe
 from lts_fleet.submitter import handoff_proof, normalize_batch_tsv_crlf
 
 _ENV_KEYS_TO_ISOLATE = (
@@ -623,10 +635,19 @@ class FleetCoreTests(unittest.TestCase):
             json.dumps({"pid": os.getpid(), "ts_epoch": time.time() - 165.0, "state": "verifying"}),
             encoding="utf-8",
         )
-        # Unread inbox on b + repeated send failures in results.jsonl + stale queue
+        # Unread inbox on b + repeated send failures in results.jsonl (real submitter.py schema) + stale queue
         post_inbox_message(self.cfg, "b", "Fix lint", severity="warn")
         for _ in range(3):
-            append_jsonl(self.cfg.paths.handoff_results, {"kind": "send", "rc": 1})
+            append_jsonl(
+                self.cfg.paths.handoff_results,
+                {
+                    "ts": "2026-12-26T00:00:00Z",
+                    "event": "send",
+                    "submitter": "submitter",
+                    "files": 2,
+                    "rc": 1,
+                },
+            )
         self.cfg.paths.tree_queue.write_text(
             json.dumps({"refreshed_epoch": time.time() - 7200, "items": []}), encoding="utf-8"
         )
@@ -653,8 +674,18 @@ class FleetCoreTests(unittest.TestCase):
         ff = " ".join(rep["fleet_flags"])
         self.assertNotIn("SUBMITTER_OFFLINE_WITH_PENDING", ff)
         self.assertIn("REPEATED_SEND_FAILURES", ff)
+        self.assertEqual(rep["submitter"]["consecutive_send_failures"], 3)
         self.assertIn("QUEUE_STALE", ff)
         self.assertIn("LOCK_COLLISION", ff)
+
+        # Verify legacy `"kind": "send"` schema still triggers REPEATED_SEND_FAILURES (after a reset row)
+        self.cfg.paths.handoff_results.unlink(missing_ok=True)
+        append_jsonl(
+            self.cfg.paths.handoff_results,
+            {"ts": "2026-12-26T00:00:00Z", "event": "send", "submitter": "submitter", "files": 1, "rc": 0},
+        )
+        for _ in range(3):
+            append_jsonl(self.cfg.paths.handoff_results, {"kind": "send", "rc": 1})
 
         # Dead submitter PID with pending + processing + unsent queue.tsv -> flags fire!
         (self.cfg.paths.handoff_dir / "daemon_submitter.heartbeat").write_text(
@@ -673,6 +704,8 @@ class FleetCoreTests(unittest.TestCase):
         self.assertIn("SUBMITTER_OFFLINE_WITH_PENDING", ff2)
         self.assertIn("STALE_PROCESSING", ff2)
         self.assertIn("OFFLINE_SUBMITTER_UNSENT", ff2)
+        self.assertIn("REPEATED_SEND_FAILURES", ff2)
+        self.assertEqual(rep2["submitter"]["consecutive_send_failures"], 3)
 
     def test_inbox_maildir_concurrency_nudge_argv_and_jsonl_durability(self) -> None:
         # D1.1: nudge_command_argv runs with shell=False, survives shell metachars & JSON braces, logs hook fail
@@ -831,6 +864,493 @@ class FleetCoreTests(unittest.TestCase):
         self.assertIn("Profile comparison", out)
         self.assertIn("OVERSEER AUDIT", out)
         self.assertIn("PRIMARY-ARTIFACT SPOT-CHECK", out)
+
+    # ---------- Wave 1/2 hardening regressions ----------
+
+    def test_config_save_load_nan_bak_and_reload_resilience(self) -> None:
+        """A1.3 / A2.16 / A2.7: NaN rejection, .json.bak preservation, schema-invalid load, and reload_if_changed."""
+        bak_path = self.cfg_path.with_suffix(".json.bak")
+
+        # Establish a valid .json.bak by saving twice
+        self.cfg.data["aggressiveness"] = "quiet"
+        self.cfg.save()
+        self.assertTrue(bak_path.is_file())
+        good_bak_bytes = bak_path.read_bytes()
+        good_cfg_bytes = self.cfg_path.read_bytes()
+
+        # 1. save() rejects NaN / +Infinity / -Infinity (allow_nan=False) without clobbering disk files
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            self.cfg.data["resources"]["ram_reserve_gb"] = bad_val
+            with self.assertRaises(ValueError):
+                self.cfg.save()
+            self.assertEqual(self.cfg_path.read_bytes(), good_cfg_bytes)
+            self.assertEqual(bak_path.read_bytes(), good_bak_bytes)
+        self.cfg.data["resources"]["ram_reserve_gb"] = "auto"
+
+        # 2. save() NEVER overwrites a valid .json.bak with corrupt/schema-invalid/non-dict/NaN bytes on disk
+        for bad_disk in (
+            b"{corrupt truncated json",
+            b'["not", "a", "dict"]',
+            b'{"worker_names": 123}',
+            b'{"worker_count": NaN}',
+        ):
+            self.cfg_path.write_bytes(bad_disk)
+            self.cfg.save()
+            self.assertEqual(bak_path.read_bytes(), good_bak_bytes)
+            reloaded = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(reloaded["aggressiveness"], "quiet")
+
+        # 3. load() catches schema-invalid JSON dicts inside try and recovers from valid .json.bak
+        self.cfg_path.write_text(json.dumps({"worker_names": "not-a-list"}), encoding="utf-8")
+        recovered = FleetConfig.load(explicit_path=self.cfg_path)
+        self.assertIn("recovered from", recovered.load_error)
+        self.assertEqual(recovered.worker_names, ["a", "b", "c"])
+
+        # 4. load() ignores non-dict .json.bak (raises ValueError when allow_corrupt=False, falls back when True)
+        bak_path.write_text('["not", "a", "dict"]\n', encoding="utf-8")
+        self.cfg_path.write_text(json.dumps({"worker_names": 42}), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            FleetConfig.load(explicit_path=self.cfg_path, allow_corrupt=False)
+        fallback = FleetConfig.load(explicit_path=self.cfg_path, allow_corrupt=True)
+        self.assertTrue(fallback.load_error)
+        self.assertNotIn("recovered from", fallback.load_error)
+        self.assertEqual(fallback.worker_names, ["a", "b", "c", "d"])
+
+        # 5. reload_if_changed() reloads valid edits and ignores corrupt disk bytes
+        bak_path.unlink(missing_ok=True)
+        self.cfg.data["aggressiveness"] = "balanced"
+        self.cfg.save()
+        self.assertFalse(self.cfg.reload_if_changed())
+
+        edited = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        edited["aggressiveness"] = "max"
+        edited["worker_names"] = ["x", "y"]
+        self.cfg_path.write_text(json.dumps(edited, indent=2) + "\n", encoding="utf-8")
+        bump = time.time() + 5.0
+        os.utime(self.cfg_path, (bump, bump))
+        self.assertTrue(self.cfg.reload_if_changed())
+        self.assertEqual(self.cfg.aggressiveness, "max")
+        self.assertEqual(self.cfg.worker_names, ["x", "y"])
+
+        for idx, corrupt in enumerate(
+            (b"{broken", b"[1, 2, 3]", b'{"worker_names": 99}', b'{"worker_count": NaN}'),
+            start=1,
+        ):
+            self.cfg_path.write_bytes(corrupt)
+            t_c = bump + idx * 2.0
+            os.utime(self.cfg_path, (t_c, t_c))
+            self.assertFalse(self.cfg.reload_if_changed())
+            self.assertEqual(self.cfg.aggressiveness, "max")
+            self.assertEqual(self.cfg.worker_names, ["x", "y"])
+
+        # Recovers cleanly on a subsequent valid write
+        edited["aggressiveness"] = "quiet"
+        self.cfg_path.write_text(json.dumps(edited, indent=2) + "\n", encoding="utf-8")
+        os.utime(self.cfg_path, (bump + 20.0, bump + 20.0))
+        self.assertTrue(self.cfg.reload_if_changed())
+        self.assertEqual(self.cfg.aggressiveness, "quiet")
+
+    def test_is_reserved_worker_id(self) -> None:
+        """A2.20: reserved internal & submitter IDs are rejected while normal worker IDs are accepted."""
+        for reserved in (
+            "fleet",
+            "overseer",
+            "refresher",
+            "daemon_ctl",
+            "submitter",
+            "submitter-2",
+            "worker-overseer",
+            "solver-submitter",
+            "FLEET",
+            "SUBMITTER-3",
+        ):
+            self.assertTrue(is_reserved_worker_id(reserved), f"expected reserved: {reserved!r}")
+
+        for allowed in ("a", "alpha", "worker-1", "solver-b", ""):
+            self.assertFalse(is_reserved_worker_id(allowed), f"expected allowed: {allowed!r}")
+
+    def test_ensure_tool_shims_quoting_cross_platform_and_no_create(self) -> None:
+        """C1.2 / C1.25: shlex.quote on $ + spaces, mocked darwin/linux/win32, create=False & custom shim_dir."""
+        # 1. create=False never creates claims/.bin/
+        self.assertFalse(self.cfg.paths.bin_dir.exists())
+        self.assertIsNone(self.cfg.ensure_tool_shims(create=False))
+        self.assertFalse(self.cfg.paths.bin_dir.exists())
+        self.cfg.resolve_oma_env(self.cfg.paths.worker_fc("a"), create_shims=False)
+        self.assertFalse(self.cfg.paths.bin_dir.exists())
+
+        # 2. Custom shim_dir creates python3 shim pointing to real sys.executable without touching claims/.bin/
+        custom_dir = self.ws / "custom_shims"
+        self.assertEqual(self.cfg.ensure_tool_shims(shim_dir=custom_dir), custom_dir)
+        self.assertFalse(self.cfg.paths.bin_dir.exists())
+        py_shim = custom_dir / "python3"
+        self.assertTrue(py_shim.is_file())
+        expected_real_py = (
+            Path(sys.executable).resolve().as_posix()
+            if sys.platform == "win32"
+            else str(Path(sys.executable).resolve())
+        )
+        self.assertIn(shlex.quote(expected_real_py), py_shim.read_text(encoding="utf-8"))
+
+        # 3. Paths containing `$` and spaces are safely single-quoted via shlex.quote()
+        weird_py = self.ws / "py $var with spaces" / "python3"
+        weird_py.parent.mkdir(parents=True, exist_ok=True)
+        weird_py.write_text("", encoding="utf-8")
+
+        # Mocked win32
+        win_dir = self.ws / "shims_win"
+        with mock.patch("lts_fleet.config.sys.platform", "win32"), \
+             mock.patch("lts_fleet.config.sys.executable", str(weird_py)):
+            self.assertEqual(self.cfg.ensure_tool_shims(shim_dir=win_dir), win_dir)
+        win_txt = (win_dir / "python3").read_text(encoding="utf-8")
+        self.assertTrue(win_txt.startswith("#!/usr/bin/env bash\n"))
+        self.assertIn("unset PYTHONHOME PYTHONPATH\n", win_txt)
+        win_quoted = shlex.quote(weird_py.resolve().as_posix())
+        self.assertIn(f'exec {win_quoted} -s -X utf8 "$@"', win_txt)
+        self.assertTrue(win_quoted.startswith("'") and "$var" in win_quoted)
+
+        # Mocked Linux
+        lin_dir = self.ws / "shims_linux"
+        with mock.patch("lts_fleet.config.sys.platform", "linux"), \
+             mock.patch("lts_fleet.config.sys.executable", str(weird_py)):
+            self.assertEqual(self.cfg.ensure_tool_shims(shim_dir=lin_dir), lin_dir)
+        lin_txt = (lin_dir / "python3").read_text(encoding="utf-8")
+        self.assertTrue(lin_txt.startswith("#!/bin/sh\n"))
+        self.assertIn("unset PYTHONHOME PYTHONPATH\n", lin_txt)
+        lin_quoted = shlex.quote(str(weird_py.resolve()))
+        self.assertIn(f'exec {lin_quoted} -s -X utf8 "$@"', lin_txt)
+        self.assertFalse((lin_dir / "timeout").exists())
+
+        # Windows resolve_bash skips WSL WindowsApps/System32/Sysnative stubs
+        git_cmd_stub = self.ws / "Git" / "cmd" / "git.exe"
+        git_cmd_stub.parent.mkdir(parents=True, exist_ok=True)
+        git_cmd_stub.write_text("", encoding="utf-8")
+        git_bash_stub = self.ws / "Git" / "bin" / "bash.exe"
+        git_bash_stub.parent.mkdir(parents=True, exist_ok=True)
+        git_bash_stub.write_text("", encoding="utf-8")
+        for wsl_stub in (
+            str(self.ws / "Microsoft" / "WindowsApps" / "bash.EXE"),
+            str(self.ws / "Windows" / "System32" / "bash.exe"),
+            str(self.ws / "Windows" / "Sysnative" / "bash.exe"),
+        ):
+            with mock.patch("lts_fleet.config.sys.platform", "win32"), \
+                 mock.patch("lts_fleet.config.shutil.which", return_value=wsl_stub), \
+                 mock.patch.object(self.cfg, "tool_bin", return_value=str(git_cmd_stub)):
+                resolved_b = self.cfg.resolve_bash()
+                self.assertEqual(Path(resolved_b or "").resolve(), git_bash_stub.resolve())
+
+        # Mocked macOS (darwin): missing timeout falls back to /opt/homebrew/bin/gtimeout
+        mac_dir = self.ws / "shims_darwin_fallback"
+        hb_gt = Path("/opt/homebrew/bin/gtimeout")
+        orig_is_file = Path.is_file
+        orig_access = os.access
+
+        def _fake_is_file(p: Path) -> bool:
+            if p == hb_gt:
+                return True
+            return orig_is_file(p)
+
+        def _fake_access(p: object, mode: int, *a: object, **kw: object) -> bool:
+            if Path(str(p)) == hb_gt:
+                return True
+            return orig_access(p, mode, *a, **kw)
+
+        with mock.patch("lts_fleet.config.sys.platform", "darwin"), \
+             mock.patch("lts_fleet.config.sys.executable", str(weird_py)), \
+             mock.patch("lts_fleet.config.shutil.which", return_value=None), \
+             mock.patch.object(Path, "is_file", _fake_is_file), \
+             mock.patch("lts_fleet.config.os.access", side_effect=_fake_access):
+            self.assertEqual(self.cfg.ensure_tool_shims(shim_dir=mac_dir), mac_dir)
+        self.assertTrue((mac_dir / "python3").is_file())
+        gt_txt = (mac_dir / "timeout").read_text(encoding="utf-8")
+        self.assertTrue(gt_txt.startswith("#!/bin/sh\n"))
+        self.assertIn(f'exec {shlex.quote(str(hb_gt))} "$@"', gt_txt)
+
+        # Mocked darwin with shutil.which("gtimeout") returning /opt/homebrew/bin/gtimeout directly
+        mac_dir2 = self.ws / "shims_darwin_which"
+        with mock.patch("lts_fleet.config.sys.platform", "darwin"), \
+             mock.patch("lts_fleet.config.sys.executable", str(weird_py)), \
+             mock.patch(
+                 "lts_fleet.config.shutil.which",
+                 side_effect=lambda name: "/opt/homebrew/bin/gtimeout" if name == "gtimeout" else None,
+             ):
+            self.assertEqual(self.cfg.ensure_tool_shims(shim_dir=mac_dir2), mac_dir2)
+        self.assertIn('exec /opt/homebrew/bin/gtimeout "$@"', (mac_dir2 / "timeout").read_text(encoding="utf-8"))
+        self.assertFalse(self.cfg.paths.bin_dir.exists())
+
+        # Once created in default bin_dir, create=False returns bin_dir cleanly
+        self.assertEqual(self.cfg.ensure_tool_shims(create=True), self.cfg.paths.bin_dir)
+        self.assertEqual(self.cfg.ensure_tool_shims(create=False), self.cfg.paths.bin_dir)
+
+    def test_create_dir_link_metachars_and_rmtree_safe_junction_readonly(self) -> None:
+        """A2.2 / A2.5: metacharacter dir links without cmd.exe injection, stale replacement, and safe rmtree."""
+        meta_root = self.ws / "a&b^c%1"
+        target1 = meta_root / "target1&^%1"
+        target2 = meta_root / "target2&^%1"
+        target_gone = meta_root / "target_gone&^%1"
+        target1.mkdir(parents=True, exist_ok=True)
+        target2.mkdir(parents=True, exist_ok=True)
+        target_gone.mkdir(parents=True, exist_ok=True)
+        (target1 / "m1.txt").write_text("one", encoding="utf-8")
+        (target2 / "m2.txt").write_text("two", encoding="utf-8")
+        link_path = meta_root / "link&^%1"
+
+        seen_cmds: list[tuple[list[str], dict[str, object]]] = []
+        real_run = subprocess.run
+
+        def _spy_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append((list(cmd), dict(kwargs)))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch("lts_fleet.setup_init.subprocess.run", side_effect=_spy_run):
+            _create_dir_link(link_path, target1)
+            self.assertTrue(is_link_or_junction(link_path))
+            self.assertEqual(link_path.resolve(), target1.resolve())
+            self.assertEqual((link_path / "m1.txt").read_text(encoding="utf-8"), "one")
+
+            # Replace stale/mismatched junction target without deleting old target contents
+            _create_dir_link(link_path, target2)
+            self.assertTrue(is_link_or_junction(link_path))
+            self.assertEqual(link_path.resolve(), target2.resolve())
+            self.assertEqual((link_path / "m2.txt").read_text(encoding="utf-8"), "two")
+            self.assertEqual((target1 / "m1.txt").read_text(encoding="utf-8"), "one")
+
+            # Replace dangling junction cleanly
+            _create_dir_link(link_path, target_gone)
+            target_gone.rmdir()
+            _create_dir_link(link_path, target2)
+            self.assertEqual(link_path.resolve(), target2.resolve())
+
+        if sys.platform == "win32":
+            self.assertTrue(seen_cmds, "expected PowerShell junction creation calls on Windows")
+            for cmd, kw in seen_cmds:
+                self.assertNotIn("cmd", cmd[0].lower())
+                self.assertNotEqual(kw.get("shell"), True)
+                self.assertEqual(cmd[0].lower(), "powershell.exe")
+                env_passed = kw.get("env")
+                self.assertIsInstance(env_passed, dict)
+                self.assertIn("a&b^c%1", str(env_passed.get("LTS_LINK", "")))
+                self.assertIn("a&b^c%1", str(env_passed.get("LTS_TARGET", "")))
+
+        # A2.5: _rmtree_safe removes read-only .git packfiles and unlinks nested junction WITHOUT touching target
+        outside_target = self.ws / "precious_target"
+        (outside_target / "sub").mkdir(parents=True, exist_ok=True)
+        keep_file = outside_target / "keep_me.txt"
+        nested_keep = outside_target / "sub" / "nested.txt"
+        keep_file.write_text("DO_NOT_DELETE", encoding="utf-8")
+        nested_keep.write_text("STILL_HERE", encoding="utf-8")
+
+        victim = self.ws / "rmtree_victim"
+        pack_dir = victim / ".git" / "objects" / "pack"
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        ro_pack = pack_dir / "pack-deadbeef.pack"
+        ro_idx = pack_dir / "pack-deadbeef.idx"
+        ro_pack.write_bytes(b"PACKDATA")
+        ro_idx.write_bytes(b"IDXDATA")
+        os.chmod(ro_pack, stat.S_IREAD)
+        os.chmod(ro_idx, stat.S_IREAD)
+
+        def _cleanup_ro() -> None:
+            for p in (ro_pack, ro_idx):
+                if p.exists():
+                    try:
+                        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                    except OSError:
+                        pass
+            if os.path.lexists(str(victim)):
+                _rmtree_safe(victim)
+
+        self.addCleanup(_cleanup_ro)
+
+        nested_link = victim / "nested" / "deep" / "linked_pkgs"
+        _create_dir_link(nested_link, outside_target)
+        self.assertTrue(is_link_or_junction(nested_link))
+        self.assertTrue((nested_link / "keep_me.txt").is_file())
+
+        _rmtree_safe(victim)
+        self.assertFalse(os.path.lexists(str(victim)))
+        self.assertTrue(outside_target.is_dir())
+        self.assertEqual(keep_file.read_text(encoding="utf-8"), "DO_NOT_DELETE")
+        self.assertEqual(nested_keep.read_text(encoding="utf-8"), "STILL_HERE")
+
+        # Direct _rmtree_safe on a top-level link also leaves target untouched
+        top_link = self.ws / "top_junction"
+        _create_dir_link(top_link, outside_target)
+        _rmtree_safe(top_link)
+        self.assertFalse(os.path.lexists(str(top_link)))
+        self.assertEqual(keep_file.read_text(encoding="utf-8"), "DO_NOT_DELETE")
+
+    def test_hardlink_or_copy_tree_reflink_always_before_hardlink(self) -> None:
+        """A2.13: _hardlink_or_copy_tree tries `cp -a --reflink=always` (never --reflink=auto) before `cp -al`."""
+        src = self.ws / "src_packages"
+        (src / "mathlib").mkdir(parents=True, exist_ok=True)
+        (src / "mathlib" / "Demo.olean").write_bytes(b"OLEAN")
+
+        # Case 1: --reflink=always fails (e.g. ext4), falls back cleanly to `cp -al`
+        dst1 = self.ws / "dst_packages_ext4"
+        calls1: list[list[str]] = []
+
+        def _fake_cp_fallback(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls1.append(list(cmd))
+            if "--reflink=always" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "failed to clone: Operation not supported")
+            if "-al" in cmd:
+                shutil.copytree(Path(cmd[-2]), Path(cmd[-1]))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "unexpected flags")
+
+        with mock.patch("lts_fleet.setup_init.sys.platform", "linux"), \
+             mock.patch("lts_fleet.setup_init.shutil.which", return_value="/bin/cp"), \
+             mock.patch("lts_fleet.setup_init.subprocess.run", side_effect=_fake_cp_fallback):
+            _hardlink_or_copy_tree(src, dst1, stamp="stamp-v1")
+
+        self.assertEqual(len(calls1), 2)
+        self.assertEqual(calls1[0][:3], ["cp", "-a", "--reflink=always"])
+        self.assertEqual(calls1[1][:2], ["cp", "-al"])
+        for c in calls1:
+            self.assertNotIn("--reflink=auto", c)
+        self.assertEqual((dst1 / "mathlib" / "Demo.olean").read_bytes(), b"OLEAN")
+        self.assertEqual((dst1 / ".lts_packages_stamp").read_text(encoding="utf-8").strip(), "stamp-v1")
+
+        # Case 2: --reflink=always succeeds (btrfs/xfs) -> stops without invoking `cp -al`
+        dst2 = self.ws / "dst_packages_cow"
+        calls2: list[list[str]] = []
+
+        def _fake_cp_cow(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls2.append(list(cmd))
+            shutil.copytree(Path(cmd[-2]), Path(cmd[-1]))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("lts_fleet.setup_init.sys.platform", "linux"), \
+             mock.patch("lts_fleet.setup_init.shutil.which", return_value="/bin/cp"), \
+             mock.patch("lts_fleet.setup_init.subprocess.run", side_effect=_fake_cp_cow):
+            _hardlink_or_copy_tree(src, dst2, stamp="stamp-v2")
+
+        self.assertEqual(len(calls2), 1)
+        self.assertEqual(calls2[0][:3], ["cp", "-a", "--reflink=always"])
+        self.assertEqual((dst2 / "mathlib" / "Demo.olean").read_bytes(), b"OLEAN")
+
+    def test_daemon_ctl_expected_flags_and_spawn_detached_env(self) -> None:
+        """C1.12 / X1.9: expected_daemons forwards -X utf8 & isolation flags; _spawn_detached sanitizes env."""
+        with mock.patch(
+            "lts_fleet.daemon_ctl.sys.flags",
+            types.SimpleNamespace(isolated=0, no_user_site=1, safe_path=1),
+        ):
+            specs = expected_daemons(self.cfg)
+        self.assertGreaterEqual(len(specs), 2)
+        for sp in specs:
+            self.assertEqual(sp.cmd[:7], [sys.executable, "-s", "-P", "-X", "utf8", "-m", "lts_fleet"])
+
+        with mock.patch(
+            "lts_fleet.daemon_ctl.sys.flags",
+            types.SimpleNamespace(isolated=1, no_user_site=1, safe_path=1),
+        ):
+            specs_iso = expected_daemons(self.cfg)
+        for sp in specs_iso:
+            self.assertEqual(sp.cmd[:6], [sys.executable, "-I", "-X", "utf8", "-m", "lts_fleet"])
+            self.assertNotIn("-s", sp.cmd[:6])
+            self.assertNotIn("-P", sp.cmd[:6])
+
+        with mock.patch(
+            "lts_fleet.daemon_ctl.sys.flags",
+            types.SimpleNamespace(isolated=0, no_user_site=0, safe_path=0),
+        ):
+            specs_plain = expected_daemons(self.cfg)
+        for sp in specs_plain:
+            self.assertEqual(sp.cmd[:5], [sys.executable, "-X", "utf8", "-m", "lts_fleet"])
+
+        # _spawn_detached sets PYTHONUTF8=1, PYTHONIOENCODING=utf-8:replace, strips LTS_AGGRESSIVENESS & OMA_GITHUB_HANDLE
+        env_out = self.ws / "spawned_env.json"
+        dump_script = self.ws / "dump_env.py"
+        dump_script.write_text(
+            "import json, os, pathlib, sys\n"
+            "keys = ('PYTHONUNBUFFERED', 'PYTHONUTF8', 'PYTHONIOENCODING', 'LTS_AGGRESSIVENESS', 'OMA_GITHUB_HANDLE')\n"
+            "pathlib.Path(sys.argv[1]).write_text(\n"
+            "    json.dumps({k: os.environ.get(k) for k in keys}), encoding='utf-8'\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        log_path = self.cfg.paths.daemon_logs_dir / "test_spawn.log"
+        with mock.patch.dict(
+            os.environ,
+            {"LTS_AGGRESSIVENESS": "max", "OMA_GITHUB_HANDLE": "shell-override"},
+        ):
+            proc = _spawn_detached(
+                [sys.executable, str(dump_script), str(env_out)],
+                cwd=self.ws,
+                log_path=log_path,
+            )
+            with proc:
+                rc = proc.wait(timeout=10)
+        self.assertEqual(rc, 0)
+        captured = json.loads(env_out.read_text(encoding="utf-8"))
+        self.assertEqual(captured["PYTHONUNBUFFERED"], "1")
+        self.assertEqual(captured["PYTHONUTF8"], "1")
+        self.assertEqual(captured["PYTHONIOENCODING"], "utf-8:replace")
+        self.assertIsNone(captured["LTS_AGGRESSIVENESS"])
+        self.assertIsNone(captured["OMA_GITHUB_HANDLE"])
+
+    def test_cli_overseer_prune_validation(self) -> None:
+        """C1.22: prune-artifacts rejects --worker with exit 2; prune-scratch/artifacts reject non-finite --hours."""
+        out1, err1 = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out1), contextlib.redirect_stderr(err1):
+            rc1 = cli_main(
+                ["--config", str(self.cfg_path), "overseer", "prune-artifacts", "--hours", "1", "--worker", "a", "--dry-run"]
+            )
+        self.assertEqual(rc1, 2)
+        self.assertEqual(out1.getvalue(), "")
+        self.assertIn("--worker", err1.getvalue())
+        self.assertIn("prune-scratch", err1.getvalue())
+
+        out2, err2 = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+            rc2 = cli_main(["--config", str(self.cfg_path), "overseer", "prune-scratch", "--hours", "nan"])
+        self.assertEqual(rc2, 2)
+        self.assertIn("--hours", err2.getvalue())
+
+        out3, err3 = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
+            rc3 = cli_main(["--config", str(self.cfg_path), "overseer", "prune-artifacts", "--hours", "inf"])
+        self.assertEqual(rc3, 2)
+        self.assertIn("--hours", err3.getvalue())
+
+        with self.assertRaises(ValueError):
+            prune_scratch(self.cfg, older_than_hours=float("nan"))
+        with self.assertRaises(ValueError):
+            prune_merged_artifacts(self.cfg, older_than_hours=float("inf"))
+
+    def test_post_inbox_nudge_argv_runs_with_workspace_cwd(self) -> None:
+        """X1.17: post_inbox_message executes overseer.nudge_command_argv with cwd=cfg.paths.root."""
+        hooks_dir = self.ws / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        rel_script = hooks_dir / "rel_nudge.py"
+        rel_script.write_text(
+            "import json, os, pathlib\n"
+            "pathlib.Path('nudge_cwd_out.json').write_text(\n"
+            "    json.dumps({'cwd': os.getcwd(), 'w': os.environ.get('LTS_WORKER'), 'm': os.environ.get('LTS_MESSAGE')}),\n"
+            "    encoding='utf-8',\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        self.cfg.data["overseer"]["nudge_command_argv"] = [sys.executable, "hooks/rel_nudge.py"]
+
+        other_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(other_tmp.cleanup)
+        orig_cwd = os.getcwd()
+        os.chdir(other_tmp.name)
+        try:
+            post_inbox_message(self.cfg, "a", "workspace cwd test", severity="warn")
+        finally:
+            os.chdir(orig_cwd)
+
+        ws_out = self.ws / "nudge_cwd_out.json"
+        self.assertTrue(ws_out.is_file())
+        self.assertFalse((Path(other_tmp.name) / "nudge_cwd_out.json").exists())
+        captured = json.loads(ws_out.read_text(encoding="utf-8"))
+        self.assertEqual(Path(captured["cwd"]).resolve(), self.cfg.paths.root.resolve())
+        self.assertEqual(captured["w"], "a")
+        self.assertEqual(captured["m"], "workspace cwd test")
+        ev_kinds = [e.get("kind") for e in read_events(self.cfg)]
+        self.assertNotIn("nudge_hook_fail", ev_kinds)
 
     def test_no_private_secrets_or_personal_paths_in_repo(self) -> None:
         """D1.13: Scan tracked repo files only (never gitignored clones/configs) including this test file."""

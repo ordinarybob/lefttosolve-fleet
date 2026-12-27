@@ -11,13 +11,18 @@ on:
         type: boolean
         default: true
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-python-dist:
     name: Build Wheel & Sdist
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,6 +34,33 @@ jobs:
         run: |
           python -m pip install --upgrade pip build
           python -m build --outdir release-dist
+      - name: Verify tag, package, and wheel METADATA versions
+        shell: python
+        env:
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          import email.parser, os, pathlib, zipfile
+          import lts_fleet
+
+          pkg_ver = lts_fleet.__version__
+          print("Package __version__:", pkg_ver)
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref[len("refs/tags/v"):]
+              assert pkg_ver == tag_ver, f"Tag version {tag_ver!r} != lts_fleet.__version__ {pkg_ver!r}"
+
+          dist = pathlib.Path("release-dist")
+          wheels = list(dist.glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel in release-dist, found {wheels}"
+          with zipfile.ZipFile(wheels[0], "r") as zf:
+              meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+              assert len(meta_names) == 1, f"Expected 1 METADATA entry in {wheels[0].name}, found {meta_names}"
+              meta_text = zf.read(meta_names[0]).decode("utf-8")
+          msg = email.parser.Parser().parsestr(meta_text)
+          wheel_ver = (msg.get("Version") or "").strip()
+          assert wheel_ver == pkg_ver, f"Wheel METADATA Version {wheel_ver!r} != lts_fleet.__version__ {pkg_ver!r}"
+          print("Verified wheel METADATA Version:", wheel_ver)
       - name: Upload wheel & sdist artifact
         uses: actions/upload-artifact@v4
         with:
@@ -36,10 +68,28 @@ jobs:
           path: release-dist/*
           if-no-files-found: error
 
+  test-matrix:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run offline unit & orchestration test suite (-W default)
+        run: python -W default -m unittest discover -s tests -v
+
   build-portable-bundles:
     name: Portable Bundle (${{ matrix.target }})
     needs: build-python-dist
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -78,39 +128,110 @@ jobs:
 
   publish-release:
     name: Checksums & GitHub Release
-    needs: [build-python-dist, build-portable-bundles]
+    needs: [build-python-dist, test-matrix, build-portable-bundles]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Download all built release artifacts
+      - name: Download Python wheel & sdist
         uses: actions/download-artifact@v4
         with:
+          name: python-dist
+          path: staging
+      - name: Download portable OS bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
           path: staging
           merge-multiple: true
-      - name: Verify expected artifacts & generate SHA256SUMS.txt
+      - name: Verify exact 6 release artifacts & generate SHA256SUMS.txt
+        shell: python
+        env:
+          GITHUB_REF: ${{ github.ref }}
         run: |
-          ls -lh staging/
-          python scripts/build_release_bundle.py --out-dir staging --checksums-only
-          cat staging/SHA256SUMS.txt
-          (cd staging && sha256sum -c SHA256SUMS.txt)
-      - name: Upload combined release bundle + checksums
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-all-artifacts
-          path: staging/*
+          import os, pathlib, subprocess, sys
+          import lts_fleet
+
+          ver = lts_fleet.__version__
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref[len("refs/tags/v"):]
+              assert ver == tag_ver, f"Tag version {tag_ver!r} != lts_fleet.__version__ {ver!r}"
+
+          staging = pathlib.Path("staging")
+          expected = {
+              f"lefttosolve_fleet-{ver}-py3-none-any.whl",
+              f"lefttosolve_fleet-{ver}.tar.gz",
+              f"lefttosolve-fleet-v{ver}-windows-x64.zip",
+              f"lefttosolve-fleet-v{ver}-macos-arm64.tar.gz",
+              f"lefttosolve-fleet-v{ver}-macos-x64.tar.gz",
+              f"lefttosolve-fleet-v{ver}-linux-x64.tar.gz",
+          }
+          entries = {p.name: p for p in staging.iterdir()}
+          missing = sorted(expected - set(entries))
+          extra = sorted(set(entries) - expected)
+          assert not missing, f"Missing expected release artifacts: {missing}"
+          assert not extra, f"Unexpected extra files in staging: {extra}"
+          for name in sorted(expected):
+              p = entries[name]
+              assert p.is_file() and p.stat().st_size > 0, f"Artifact {name} is missing or empty"
+              print(f"Verified {name}: {p.stat().st_size} bytes")
+
+          subprocess.run(
+              [sys.executable, "scripts/build_release_bundle.py", "--out-dir", "staging", "--checksums-only"],
+              check=True,
+          )
+          sums = staging / "SHA256SUMS.txt"
+          assert sums.is_file() and sums.stat().st_size > 0, "SHA256SUMS.txt was not generated"
+          print(sums.read_text(encoding="utf-8"))
+          subprocess.run(["sha256sum", "-c", "SHA256SUMS.txt"], cwd=str(staging), check=True)
       - name: Publish GitHub Release (tag push only)
         if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF#refs/tags/}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" staging/* --clobber
-          else
-            gh release create "$TAG" staging/* \
-              --title "LeftToSolve Fleet $TAG" \
-              --generate-notes
+          VER="${TAG#v}"
+          ARCHIVES=(
+            "staging/lefttosolve_fleet-${VER}-py3-none-any.whl"
+            "staging/lefttosolve_fleet-${VER}.tar.gz"
+            "staging/lefttosolve-fleet-v${VER}-windows-x64.zip"
+            "staging/lefttosolve-fleet-v${VER}-macos-arm64.tar.gz"
+            "staging/lefttosolve-fleet-v${VER}-macos-x64.tar.gz"
+            "staging/lefttosolve-fleet-v${VER}-linux-x64.tar.gz"
+          )
+          PRERELEASE_FLAG=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
           fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ARCHIVES[@]}" --clobber
+            gh release upload "$TAG" "staging/SHA256SUMS.txt" --clobber
+            IS_DRAFT="$(gh release view "$TAG" --json isDraft -q .isDraft)"
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              gh release edit "$TAG" --draft=false "${PRERELEASE_FLAG[@]}"
+            elif [[ "${#PRERELEASE_FLAG[@]}" -gt 0 ]]; then
+              gh release edit "$TAG" --prerelease
+            fi
+          else
+            gh release create "$TAG" \
+              --draft \
+              --title "LeftToSolve Fleet $TAG" \
+              --generate-notes \
+              "${PRERELEASE_FLAG[@]}"
+            gh release upload "$TAG" "${ARCHIVES[@]}" --clobber
+            gh release upload "$TAG" "staging/SHA256SUMS.txt" --clobber
+            gh release edit "$TAG" --draft=false "${PRERELEASE_FLAG[@]}"
+          fi
+      - name: Upload combined release bundle + checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-all-artifacts
+          path: staging/*
+          overwrite: true

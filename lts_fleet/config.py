@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import sys
@@ -16,6 +17,7 @@ from typing import Any
 _VALID_WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _VALID_GH_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 _PLACEHOLDER_HANDLES = {"", "your_github_handle", "your-github-handle", "changeme"}
+RESERVED_WORKER_IDS: frozenset[str] = frozenset({"fleet", "overseer", "refresher", "daemon_ctl"})
 MAX_WORKERS = 64
 SERVER_LEASE_CAP = 10
 
@@ -69,7 +71,38 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid non-standard JSON constant: {token!r}")
+
+
+def is_link_or_junction(path: Path) -> bool:
+    """Return True if `path` is a symlink or Windows NTFS junction/reparse point."""
+    p = Path(path)
+    try:
+        if p.is_symlink():
+            return True
+    except OSError:
+        return False
+    isj = getattr(os.path, "isjunction", None)
+    if callable(isj):
+        try:
+            if isj(p):
+                return True
+        except OSError:
+            return False
+    elif sys.platform == "win32":
+        try:
+            st = os.lstat(p)
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            attrs = getattr(st, "st_file_attributes", 0)
+            if bool(attrs & reparse_flag):
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
     """Atomically write bytes via PID+random-nonce sibling temp file + fsync + replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
@@ -81,6 +114,8 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
                 os.fsync(f.fileno())
             except OSError:
                 pass
+        if mode is not None and sys.platform != "win32":
+            os.chmod(tmp, mode)
         last_err: OSError | None = None
         for attempt in range(5):
             try:
@@ -96,9 +131,9 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
     """Atomically write UTF-8 text with LF line endings."""
-    atomic_write_bytes(path, text.replace("\r\n", "\n").encode("utf-8"))
+    atomic_write_bytes(path, text.replace("\r\n", "\n").encode("utf-8"), mode=mode)
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -152,6 +187,19 @@ def normalize_worker_id(worker: str, *, allow_empty: bool = True) -> str:
             f"Invalid worker ID {worker!r}: must match ^[a-z0-9][a-z0-9_-]*$ with no path separators."
         )
     return w
+
+
+def is_reserved_worker_id(worker: str) -> bool:
+    """Return True if `worker` normalizes to a reserved internal engine ID or submitter*."""
+    if not isinstance(worker, str):
+        return False
+    try:
+        w = normalize_worker_id(worker, allow_empty=True)
+    except ValueError:
+        return False
+    if not w:
+        return False
+    return w in RESERVED_WORKER_IDS or w.startswith("submitter")
 
 
 def worker_dir_name(worker: str) -> str:
@@ -268,26 +316,73 @@ class FleetPaths:
 class FleetConfig:
     """Loaded fleet configuration paired with resolved workspace paths."""
 
-    def __init__(self, data: dict[str, Any], config_path: Path, *, load_error: str = ""):
-        raw = data if isinstance(data, dict) else {}
+    @staticmethod
+    def _normalize_data(raw: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise TypeError("fleet.config.json root must be a JSON object")
         explicit_names = raw.get("worker_names")
-        self.data = _deep_merge(DEFAULT_CONFIG, raw)
-        self.config_path = config_path.resolve()
-        self.load_error = load_error
+        if explicit_names is not None and not isinstance(explicit_names, list):
+            raise TypeError("worker_names must be a list of strings")
+        merged = _deep_merge(DEFAULT_CONFIG, raw)
 
         # Honor worker_count whenever worker_names was omitted or empty in raw input
         if not explicit_names:
-            self.data["worker_names"] = default_worker_names(int(self.data.get("worker_count", 4)))
+            raw_wc = merged.get("worker_count", 4)
+            if isinstance(raw_wc, bool):
+                raise TypeError("worker_count must be an integer")
+            merged["worker_names"] = default_worker_names(int(raw_wc))
         else:
-            self.data["worker_names"] = [normalize_worker_id(str(w), allow_empty=False) for w in explicit_names]
+            normed: list[str] = []
+            for w in explicit_names:
+                if not isinstance(w, str):
+                    raise TypeError(f"worker_names entries must be strings, got {type(w).__name__}")
+                normed.append(normalize_worker_id(w, allow_empty=False))
+            merged["worker_names"] = normed
             if "worker_count" not in raw:
-                self.data["worker_count"] = len(self.data["worker_names"])
+                merged["worker_count"] = len(merged["worker_names"])
+        return merged
 
-        ws_raw = str(self.data.get("workspace_dir") or ".").strip()
+    def __init__(self, data: dict[str, Any], config_path: Path, *, load_error: str = ""):
+        raw = data if isinstance(data, dict) else {}
+        self.data = self._normalize_data(raw)
+        self.config_path = config_path.resolve()
+        self.load_error = load_error
+
+        ws_val = self.data.get("workspace_dir")
+        if ws_val is not None and not isinstance(ws_val, (str, os.PathLike)):
+            raise TypeError("workspace_dir must be a string path")
+        ws_raw = str(ws_val or ".").strip()
         ws = Path(ws_raw).expanduser()
         if not ws.is_absolute():
             ws = (self.config_path.parent / ws).resolve()
         self.paths = FleetPaths(ws)
+        self._stat_key: tuple[int, int] | None = self._read_stat_key()
+
+    def _read_stat_key(self) -> tuple[int, int] | None:
+        try:
+            st = self.config_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def reload_if_changed(self) -> bool:
+        """Reload `self.data` in-place when `self.config_path` stat changed and parses cleanly."""
+        stat_key = self._read_stat_key()
+        if stat_key is None or stat_key == self._stat_key:
+            return False
+        try:
+            raw = json.loads(
+                self.config_path.read_text(encoding="utf-8"),
+                parse_constant=_reject_json_constant,
+            )
+            if not isinstance(raw, dict):
+                return False
+            normalized = self._normalize_data(raw)
+        except (json.JSONDecodeError, OSError, ValueError, TypeError):
+            return False
+        self.data = normalized
+        self._stat_key = stat_key
+        return True
 
     @classmethod
     def load(
@@ -301,37 +396,52 @@ class FleetConfig:
         load_error = ""
         if cfg_path.is_file():
             try:
-                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                raw = json.loads(
+                    cfg_path.read_text(encoding="utf-8"),
+                    parse_constant=_reject_json_constant,
+                )
                 if not isinstance(raw, dict):
                     raise ValueError("fleet.config.json root must be a JSON object")
-            except (json.JSONDecodeError, OSError, ValueError) as exc:
+                return cls(raw, cfg_path, load_error=load_error)
+            except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
                 bak = cfg_path.with_suffix(".json.bak")
                 if bak.is_file():
                     try:
-                        raw = json.loads(bak.read_text(encoding="utf-8"))
+                        bak_raw = json.loads(
+                            bak.read_text(encoding="utf-8"),
+                            parse_constant=_reject_json_constant,
+                        )
+                        if not isinstance(bak_raw, dict):
+                            raise ValueError(f"{bak.name} root must be a JSON object")
                         load_error = f"Corrupt {cfg_path.name} ({exc}); recovered from {bak.name}"
-                        return cls(raw, cfg_path, load_error=load_error)
-                    except Exception:
+                        return cls(bak_raw, cfg_path, load_error=load_error)
+                    except (json.JSONDecodeError, OSError, ValueError, TypeError):
                         pass
                 if not allow_corrupt:
                     raise ValueError(
                         f"Could not parse {cfg_path}: {exc}. Fix the JSON or re-run `lts-fleet init`."
                     ) from exc
-                raw = {}
                 load_error = f"Corrupt {cfg_path.name}: {exc}"
-        else:
-            raw = {}
-        return cls(raw, cfg_path, load_error=load_error)
+                return cls({}, cfg_path, load_error=load_error)
+        return cls({}, cfg_path, load_error=load_error)
 
     def save(self) -> None:
+        payload = json.dumps(self.data, indent=2, allow_nan=False) + "\n"
         if self.config_path.is_file():
             try:
                 existing = self.config_path.read_bytes()
                 if existing.strip():
-                    atomic_write_bytes(self.config_path.with_suffix(".json.bak"), existing)
-            except OSError:
+                    parsed = json.loads(
+                        existing.decode("utf-8"),
+                        parse_constant=_reject_json_constant,
+                    )
+                    if isinstance(parsed, dict):
+                        self._normalize_data(parsed)
+                        atomic_write_bytes(self.config_path.with_suffix(".json.bak"), existing)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
                 pass
-        atomic_write_text(self.config_path, json.dumps(self.data, indent=2) + "\n")
+        atomic_write_text(self.config_path, payload)
+        self._stat_key = self._read_stat_key()
 
     @property
     def github_handle(self) -> str:
@@ -362,7 +472,9 @@ class FleetConfig:
         return ["submitter" if i == 1 else f"submitter-{i}" for i in range(1, self.submitter_count + 1)]
 
     def tool_bin(self, key: str, fallbacks: tuple[str, ...] = ()) -> str | None:
-        configured = str(self.data.get("tools", {}).get(key) or "").strip()
+        tools_raw = self.data.get("tools")
+        tools = tools_raw if isinstance(tools_raw, dict) else {}
+        configured = str(tools.get(key) or "").strip()
         candidates = [configured] if configured else []
         candidates.extend(fallbacks)
         for cand in candidates:
@@ -370,26 +482,50 @@ class FleetConfig:
                 continue
             p = Path(cand).expanduser()
             # Only treat as explicit file path if it contains a separator or is absolute
-            if (p.is_absolute() or os.sep in cand or "/" in cand) and p.is_file():
-                return str(p.resolve())
+            if p.is_absolute() or os.sep in cand or "/" in cand:
+                if p.is_file():
+                    if sys.platform == "win32" or os.access(p, os.X_OK):
+                        return str(p.resolve())
+                    continue
+                found = shutil.which(cand)
+                if found and (sys.platform == "win32" or os.access(found, os.X_OK)):
+                    return found
+                continue
             found = shutil.which(cand)
             if found:
                 return found
         return None
 
     def resolve_bash(self) -> str | None:
-        explicit = str(self.data.get("tools", {}).get("bash_bin") or "").strip()
+        tools_raw = self.data.get("tools")
+        tools = tools_raw if isinstance(tools_raw, dict) else {}
+        explicit = str(tools.get("bash_bin") or "").strip()
         if explicit:
             p = Path(explicit).expanduser()
-            if p.is_file():
-                return str(p.resolve())
-            w = shutil.which(explicit)
-            if w:
-                return w
+            if p.is_absolute() or os.sep in explicit or "/" in explicit:
+                if p.is_file():
+                    if sys.platform == "win32" or os.access(p, os.X_OK):
+                        return str(p.resolve())
+                else:
+                    w = shutil.which(explicit)
+                    if w and (sys.platform == "win32" or os.access(w, os.X_OK)):
+                        return w
+            else:
+                w = shutil.which(explicit)
+                if w and (sys.platform == "win32" or os.access(w, os.X_OK)):
+                    return w
 
         found = shutil.which("bash")
-        if found and not (sys.platform == "win32" and "system32\\bash.exe" in found.lower()):
-            return found
+        if found:
+            low = found.replace("/", "\\").lower()
+            if not (
+                sys.platform == "win32"
+                and any(
+                    bad in low
+                    for bad in ("\\system32\\bash.exe", "\\windowsapps\\bash.exe", "\\sysnative\\bash.exe")
+                )
+            ):
+                return found
 
         if sys.platform == "win32":
             # Derive Git Bash relative to configured/discovered git.exe first
@@ -442,7 +578,9 @@ class FleetConfig:
         return None
 
     def resolve_ssh_key_path(self) -> Path | None:
-        raw = str(self.data.get("submission", {}).get("ssh_key_path") or "").strip()
+        sub_raw = self.data.get("submission")
+        sub = sub_raw if isinstance(sub_raw, dict) else {}
+        raw = str(sub.get("ssh_key_path") or "").strip()
         if not raw:
             return None
         p = Path(raw).expanduser()
@@ -452,37 +590,80 @@ class FleetConfig:
             p = p.resolve()
         return p
 
-    def ensure_tool_shims(self) -> Path | None:
-        """Materialize small OS shims (`python3` on Windows, `timeout` -> `gtimeout` on macOS) for oma.sh."""
+    def ensure_tool_shims(
+        self,
+        *,
+        shim_dir: Path | None = None,
+        create: bool = True,
+    ) -> Path | None:
+        """Materialize small OS shims (`python3` across OSes, `timeout` -> `gtimeout` on macOS) for oma.sh."""
+        bdir = shim_dir if shim_dir is not None else self.paths.bin_dir
+        desired: dict[str, str] = {}
+
         if sys.platform == "win32":
-            bdir = self.paths.bin_dir
-            bdir.mkdir(parents=True, exist_ok=True)
-            py_posix = Path(sys.executable).resolve().as_posix()
-            # Convert C:/... to /c/...? Git Bash executes quoted C:/... directly via exec
-            shim = bdir / "python3"
-            content = f'#!/usr/bin/env bash\nexec "{py_posix}" "$@"\n'
-            if not shim.is_file() or shim.read_text(encoding="utf-8", errors="replace") != content:
-                atomic_write_text(shim, content)
-            return bdir
-        if sys.platform == "darwin" and not shutil.which("timeout"):
-            gtimeout = shutil.which("gtimeout")
-            if gtimeout:
-                bdir = self.paths.bin_dir
-                bdir.mkdir(parents=True, exist_ok=True)
-                shim = bdir / "timeout"
-                content = f'#!/bin/sh\nexec "{gtimeout}" "$@"\n'
-                if not shim.is_file() or shim.read_text(encoding="utf-8", errors="replace") != content:
-                    atomic_write_text(shim, content)
-                    try:
-                        shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                    except OSError:
-                        pass
+            if sys.executable:
+                py_posix = Path(sys.executable).resolve().as_posix()
+                desired["python3"] = (
+                    "#!/usr/bin/env bash\n"
+                    "unset PYTHONHOME PYTHONPATH\n"
+                    f'exec {shlex.quote(py_posix)} -s -X utf8 "$@"\n'
+                )
+        else:
+            if sys.version_info >= (3, 10) and sys.executable:
+                py_exec = str(Path(sys.executable).resolve())
+                desired["python3"] = (
+                    "#!/bin/sh\n"
+                    "unset PYTHONHOME PYTHONPATH\n"
+                    f'exec {shlex.quote(py_exec)} -s -X utf8 "$@"\n'
+                )
+            if sys.platform == "darwin" and not shutil.which("timeout"):
+                gtimeout = shutil.which("gtimeout")
+                if not gtimeout:
+                    for cand_gt in (Path("/opt/homebrew/bin/gtimeout"), Path("/usr/local/bin/gtimeout")):
+                        if cand_gt.is_file() and os.access(cand_gt, os.X_OK):
+                            gtimeout = str(cand_gt)
+                            break
+                if gtimeout:
+                    desired["timeout"] = f'#!/bin/sh\nexec {shlex.quote(gtimeout)} "$@"\n'
+
+        if not desired:
+            return None
+
+        if not create:
+            if bdir.is_dir() and all(
+                (bdir / name).is_file() and (sys.platform == "win32" or os.access(bdir / name, os.X_OK))
+                for name in desired
+            ):
                 return bdir
-        return None
+            return None
+
+        def _write_shim(path: Path, content: str) -> None:
+            if path.is_file():
+                try:
+                    existing = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    existing = None
+                if existing == content:
+                    if sys.platform != "win32":
+                        try:
+                            st = path.stat()
+                            if (st.st_mode & 0o111) != 0o111:
+                                os.chmod(path, 0o755)
+                        except OSError:
+                            pass
+                    return
+            atomic_write_text(path, content, mode=0o755)
+
+        bdir.mkdir(parents=True, exist_ok=True)
+        for name, content in desired.items():
+            _write_shim(bdir / name, content)
+        return bdir
 
     def resolve_elan_env(self) -> dict[str, str]:
         env = os.environ.copy()
-        cfg_elan = str(self.data.get("tools", {}).get("elan_home") or "").strip()
+        tools_raw = self.data.get("tools")
+        tools = tools_raw if isinstance(tools_raw, dict) else {}
+        cfg_elan = str(tools.get("elan_home") or "").strip()
         if cfg_elan:
             elan_home = str(Path(cfg_elan).expanduser().resolve())
         elif env.get("ELAN_HOME", "").strip():
@@ -498,10 +679,10 @@ class FleetConfig:
 
         # Propagate custom tools.{git_bin,gh_bin,curl_bin} parent dirs to PATH for child scripts
         for key in ("git_bin", "gh_bin", "curl_bin"):
-            val = str(self.data.get("tools", {}).get(key) or "").strip()
+            val = str(tools.get(key) or "").strip()
             if val and (os.sep in val or "/" in val):
                 vp = Path(val).expanduser()
-                if vp.is_file():
+                if vp.is_file() and (sys.platform == "win32" or os.access(vp, os.X_OK)):
                     prepend.append(str(vp.resolve().parent))
 
         existing_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
@@ -522,13 +703,15 @@ class FleetConfig:
         *,
         bash_bin: str | None = None,
         disable_auto_send: bool = False,
+        create_shims: bool = True,
+        shim_dir: Path | None = None,
     ) -> dict[str, str]:
         """Build clean environment for invoking upstream `tools/oma.sh` across all OSes."""
         env = self.resolve_elan_env()
         prepend: list[str] = []
-        shim_dir = self.ensure_tool_shims()
-        if shim_dir is not None:
-            prepend.append(str(shim_dir))
+        resolved_shim_dir = self.ensure_tool_shims(shim_dir=shim_dir, create=create_shims)
+        if resolved_shim_dir is not None:
+            prepend.append(str(resolved_shim_dir))
         if sys.platform == "win32":
             b = bash_bin or self.resolve_bash()
             if b:
@@ -546,7 +729,8 @@ class FleetConfig:
             env["PATH"] = os.pathsep.join(merged)
 
         env["OMA_FC"] = fc_dir.resolve().as_posix() if sys.platform == "win32" else str(fc_dir.resolve())
-        sub = self.data.get("submission", {}) or {}
+        sub_raw = self.data.get("submission")
+        sub = sub_raw if isinstance(sub_raw, dict) else {}
         env["OMA_SUBMIT"] = str(sub.get("mode", "site"))
         if disable_auto_send:
             env["OMA_BATCH"] = "1"

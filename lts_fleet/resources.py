@@ -370,6 +370,50 @@ def _threads_from_profile(prof: dict[str, Any], logical_cpus: int) -> int:
     return 1
 
 
+def _finite_float(val: Any, default: float) -> float:
+    """Return `val` as a finite float, or `default` on missing/non-numeric/non-finite input."""
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, (int, float)):
+        try:
+            fv = float(val)
+        except (OverflowError, ValueError):
+            return default
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return default
+        try:
+            fv = float(s)
+        except (OverflowError, ValueError):
+            return default
+    else:
+        return default
+    return fv if math.isfinite(fv) else default
+
+
+def _finite_positive_float(val: Any, default: float, *, allow_zero: bool = False) -> float:
+    """Return `val` as a finite float (> 0, or >= 0 when `allow_zero`), else `default`."""
+    fv = _finite_float(val, float("nan"))
+    if not math.isfinite(fv):
+        return default
+    if allow_zero:
+        return fv if fv >= 0.0 else default
+    return fv if fv > 0.0 else default
+
+
+def _finite_int_override(val: Any, *, min_value: int) -> int | None:
+    """Return `val` if it is a finite int >= `min_value` (excluding bools), else None."""
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    try:
+        if not math.isfinite(val):
+            return None
+    except OverflowError:
+        return None
+    return val if val >= min_value else None
+
+
 def compute_budget(
     aggressiveness: str = "balanced",
     host: HostSnapshot | None = None,
@@ -381,17 +425,24 @@ def compute_budget(
         mode = "balanced"
     prof = AGGRESSIVENESS_PROFILES[mode]
     snap = host or probe_host()
-    ov = overrides or {}
+    ov = overrides if isinstance(overrides, dict) else {}
 
     reserve_gb = max(prof["min_reserve_gb"], round(snap.total_ram_gb * prof["ram_reserve_frac"], 2))
-    if isinstance(ov.get("ram_reserve_gb"), (int, float)) and not isinstance(ov.get("ram_reserve_gb"), bool):
-        reserve_gb = max(1.0, float(ov["ram_reserve_gb"]))
+    raw_reserve = ov.get("ram_reserve_gb")
+    if isinstance(raw_reserve, (int, float)) and not isinstance(raw_reserve, bool):
+        try:
+            fv_reserve = float(raw_reserve)
+            if math.isfinite(fv_reserve):
+                reserve_gb = max(1.0, fv_reserve)
+        except (OverflowError, ValueError):
+            pass
 
     usable_ram = max(0.0, snap.total_ram_gb - reserve_gb)
     ram_slots = max(1, int(math.floor(usable_ram / prof["gb_per_slot"])))
 
-    if isinstance(ov.get("lean_threads"), int) and not isinstance(ov.get("lean_threads"), bool) and ov["lean_threads"] > 0:
-        lean_j = ov["lean_threads"]
+    ov_threads = _finite_int_override(ov.get("lean_threads"), min_value=1)
+    if ov_threads is not None:
+        lean_j = ov_threads
     else:
         lean_j = _threads_from_profile(prof, snap.logical_cpus)
 
@@ -399,21 +450,15 @@ def compute_budget(
     cpu_slots = max(1, int(math.floor(target_threads / max(1, lean_j))))
 
     auto_slots = max(1, min(prof["max_slots_cap"], ram_slots, cpu_slots))
-    if (
-        isinstance(ov.get("max_concurrent_compiles"), int)
-        and not isinstance(ov.get("max_concurrent_compiles"), bool)
-        and ov["max_concurrent_compiles"] > 0
-    ):
-        max_slots = ov["max_concurrent_compiles"]
+    ov_slots = _finite_int_override(ov.get("max_concurrent_compiles"), min_value=1)
+    if ov_slots is not None:
+        max_slots = ov_slots
     else:
         max_slots = auto_slots
 
-    if (
-        isinstance(ov.get("lean_memory_mb"), int)
-        and not isinstance(ov.get("lean_memory_mb"), bool)
-        and ov["lean_memory_mb"] >= 2048
-    ):
-        lean_mem = ov["lean_memory_mb"]
+    ov_mem = _finite_int_override(ov.get("lean_memory_mb"), min_value=2048)
+    if ov_mem is not None:
+        lean_mem = ov_mem
     else:
         safe_single_mb = int(max(4096, min(prof["lean_memory_mb"], (snap.total_ram_gb - min(reserve_gb, 3.0)) * 1024 * 0.70)))
         lean_mem = (safe_single_mb // 512) * 512
@@ -803,7 +848,7 @@ def run_managed_subprocess(
     timeout: float | None = None,
     budget: ResourceBudget | None = None,
 ) -> ManagedProcResult:
-    """Run a subprocess in an isolated process group / Win32 Job Object and kill the full tree on timeout."""
+    """Run a subprocess in an isolated process group / Win32 Job Object and kill the full tree on timeout or interrupt."""
     final_cmd = apply_nice_prefix(cmd, budget) if budget is not None else list(cmd)
     kwargs: dict[str, Any] = {
         "cwd": str(cwd) if cwd else None,
@@ -821,11 +866,12 @@ def run_managed_subprocess(
     else:
         kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(final_cmd, **kwargs)
-    if job:
-        _assign_win_job(job, proc.pid)
-
+    proc: subprocess.Popen[bytes] | None = None
     try:
+        proc = subprocess.Popen(final_cmd, **kwargs)
+        if job:
+            _assign_win_job(job, proc.pid)
+
         out_b, err_b = proc.communicate(timeout=timeout)
         return ManagedProcResult(
             returncode=int(proc.returncode or 0),
@@ -838,14 +884,27 @@ def run_managed_subprocess(
         if job:
             _close_win_handle(job)
             job = None
-        terminate_process_tree(proc.pid)
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            out_b, err_b = proc.communicate(timeout=5)
-        except Exception:
+        if proc is not None:
+            terminate_process_tree(proc.pid)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                out_b, err_b = proc.communicate(timeout=5)
+            except Exception:
+                out_b, err_b = b"", b""
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+        else:
             out_b, err_b = b"", b""
         return ManagedProcResult(
             returncode=124,
@@ -853,6 +912,35 @@ def run_managed_subprocess(
             stderr=_decode_stream(err_b),
             timed_out=True,
         )
+    except BaseException:
+        # Always tear down isolated child tree on SIGTERM / KeyboardInterrupt / SystemExit / errors.
+        if job:
+            _close_win_handle(job)
+            job = None
+        if proc is not None:
+            try:
+                if proc.returncode is None:
+                    try:
+                        terminate_process_tree(proc.pid)
+                    except Exception:
+                        pass
+            finally:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+        raise
     finally:
         if job:
             _close_win_handle(job)
@@ -884,52 +972,127 @@ class CompileSlotGate:
             cfg.aggressiveness, host=self.probe_fn(), overrides=cfg.data.get("resources")
         )
         self.slots_dir = cfg.paths.slots_dir
-        self.slots_dir.mkdir(parents=True, exist_ok=True)
         self.label = label
         self._slot_path: Path | None = None
         self._ticket_path: Path | None = None
         self._token: str = uuid.uuid4().hex
 
-    def _reap_dead_slots(self, *, ticket_stale_sec: float = 60.0, ticket_max_age_sec: float = 960.0) -> list[tuple[Path, dict[str, Any]]]:
+    def _default_reap_ttls(self) -> tuple[float, float, float]:
+        """Return `(slot_max_age_sec, ticket_stale_sec, ticket_max_age_sec)` derived from config resources."""
+        res = self.cfg.data.get("resources") if isinstance(self.cfg.data, dict) else {}
+        if not isinstance(res, dict):
+            res = {}
+        compile_t = _finite_positive_float(res.get("compile_timeout_sec"), 600.0)
+        poll_s = _finite_positive_float(res.get("poll_interval_sec"), 2.0)
+        wait_t = _finite_positive_float(res.get("slot_wait_timeout_sec"), 900.0)
+        slot_max_age_sec = max(3600.0, compile_t + 300.0)
+        ticket_stale_sec = max(60.0, 5.0 * poll_s)
+        ticket_max_age_sec = max(960.0, wait_t + 60.0)
+        return slot_max_age_sec, ticket_stale_sec, ticket_max_age_sec
+
+    def _scan_slot_locks(
+        self,
+        *,
+        reap: bool,
+        slot_max_age_sec: float,
+        now: float,
+    ) -> list[tuple[Path, dict[str, Any]]]:
+        if not self.slots_dir.is_dir():
+            return []
         alive: list[tuple[Path, dict[str, Any]]] = []
-        now = time.time()
         for p in sorted(self.slots_dir.glob("slot_*.lock")):
             try:
-                meta = json.loads(p.read_text(encoding="utf-8"))
-                started = float(meta.get("ts", 0))
-                if lock_owner_is_alive(meta) and (now - started) < 3600:
+                meta = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                if not isinstance(meta, dict):
+                    raise ValueError("slot lock metadata must be a JSON object")
+                started = _finite_float(meta.get("ts"), 0.0)
+                if lock_owner_is_alive(meta) and (now - started) < slot_max_age_sec:
                     alive.append((p, meta))
-                else:
+                elif reap:
                     p.unlink(missing_ok=True)
             except Exception:
                 try:
                     age = now - p.stat().st_mtime
                     if age > 30:
-                        p.unlink(missing_ok=True)
+                        if reap:
+                            p.unlink(missing_ok=True)
                     else:
                         # Count young in-progress O_EXCL slot lock as alive so RAM admission never undercounts
                         alive.append((p, {"ts": now}))
                 except OSError:
                     pass
+        return alive
 
+    def _scan_wait_tickets(
+        self,
+        *,
+        reap: bool,
+        ticket_stale_sec: float,
+        ticket_max_age_sec: float,
+        now: float,
+    ) -> list[tuple[Path, dict[str, Any], float]]:
+        if not self.slots_dir.is_dir():
+            return []
+        alive: list[tuple[Path, dict[str, Any], float]] = []
         for p in sorted(self.slots_dir.glob("wait_*.ticket")):
             try:
                 st = p.stat()
                 mtime_age = now - st.st_mtime
-                meta = json.loads(p.read_text(encoding="utf-8"))
-                started = float(meta.get("ts", st.st_mtime))
+                meta = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                if not isinstance(meta, dict):
+                    raise ValueError("wait ticket metadata must be a JSON object")
+                started = _finite_float(meta.get("ts"), st.st_mtime)
                 if (
                     not lock_owner_is_alive(meta)
                     or mtime_age > ticket_stale_sec
                     or (now - started) > ticket_max_age_sec
                 ):
-                    p.unlink(missing_ok=True)
-            except Exception:
-                try:
-                    if (now - p.stat().st_mtime) > 30:
+                    if reap:
                         p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                else:
+                    alive.append((p, meta, started))
+            except Exception:
+                if reap:
+                    try:
+                        if (now - p.stat().st_mtime) > 30:
+                            p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        return alive
+
+    def _reap_dead_slots(
+        self,
+        *,
+        ticket_stale_sec: float | None = None,
+        ticket_max_age_sec: float | None = None,
+        slot_max_age_sec: float | None = None,
+    ) -> list[tuple[Path, dict[str, Any]]]:
+        if not self.slots_dir.is_dir():
+            return []
+        default_slot_max_age, default_ticket_stale, default_ticket_max_age = self._default_reap_ttls()
+        eff_slot_max_age = (
+            _finite_positive_float(slot_max_age_sec, default_slot_max_age)
+            if slot_max_age_sec is not None
+            else default_slot_max_age
+        )
+        eff_ticket_stale = (
+            _finite_positive_float(ticket_stale_sec, default_ticket_stale)
+            if ticket_stale_sec is not None
+            else default_ticket_stale
+        )
+        eff_ticket_max_age = (
+            _finite_positive_float(ticket_max_age_sec, default_ticket_max_age)
+            if ticket_max_age_sec is not None
+            else default_ticket_max_age
+        )
+        now = time.time()
+        alive = self._scan_slot_locks(reap=True, slot_max_age_sec=eff_slot_max_age, now=now)
+        self._scan_wait_tickets(
+            reap=True,
+            ticket_stale_sec=eff_ticket_stale,
+            ticket_max_age_sec=eff_ticket_max_age,
+            now=now,
+        )
         return alive
 
     def _try_acquire_slot(self, idx: int) -> Path | None:
@@ -963,7 +1126,7 @@ class CompileSlotGate:
         now = time.time()
         reserved_ramp = 0.0
         for _, meta in alive:
-            ts = float(meta.get("ts", 0))
+            ts = _finite_float(meta.get("ts"), 0.0)
             age = max(0.0, now - ts)
             if age < _COLD_START_RAMP_SEC:
                 reserved_ramp += self.budget.gb_per_slot * (1.0 - age / _COLD_START_RAMP_SEC)
@@ -988,11 +1151,21 @@ class CompileSlotGate:
         return True
 
     def acquire(self, timeout_sec: float | None = None, poll_sec: float | None = None, quiet: bool = False) -> float:
-        res_cfg = self.cfg.data.get("resources", {})
-        timeout = float(timeout_sec if timeout_sec is not None else res_cfg.get("slot_wait_timeout_sec", 900))
-        poll = float(poll_sec if poll_sec is not None else res_cfg.get("poll_interval_sec", 2.0))
-        ticket_stale_sec = max(30.0, 5.0 * poll)
-        ticket_max_age_sec = timeout + 60.0
+        self.slots_dir.mkdir(parents=True, exist_ok=True)
+        res_cfg = self.cfg.data.get("resources") if isinstance(self.cfg.data, dict) else {}
+        if not isinstance(res_cfg, dict):
+            res_cfg = {}
+        if timeout_sec is not None:
+            timeout = _finite_positive_float(timeout_sec, 900.0, allow_zero=True)
+        else:
+            timeout = _finite_positive_float(res_cfg.get("slot_wait_timeout_sec"), 900.0)
+        if poll_sec is not None:
+            poll = _finite_positive_float(poll_sec, 2.0)
+        else:
+            poll = _finite_positive_float(res_cfg.get("poll_interval_sec"), 2.0)
+        default_slot_max_age, default_ticket_stale, default_ticket_max_age = self._default_reap_ttls()
+        ticket_stale_sec = max(default_ticket_stale, 5.0 * poll)
+        ticket_max_age_sec = max(default_ticket_max_age, timeout + 60.0)
         t0 = time.monotonic()
 
         ram_needed = self.budget.ram_reserve_gb + self.budget.admit_floor_gb
@@ -1028,6 +1201,7 @@ class CompileSlotGate:
                 alive = self._reap_dead_slots(
                     ticket_stale_sec=ticket_stale_sec,
                     ticket_max_age_sec=ticket_max_age_sec,
+                    slot_max_age_sec=default_slot_max_age,
                 )
                 tickets = sorted(self.slots_dir.glob("wait_*.ticket"))
                 snap = self.probe_fn()
@@ -1093,9 +1267,95 @@ class CompileSlotGate:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.release()
 
-    def active_slots(self) -> list[dict[str, Any]]:
+    def snapshot(self, *, reap: bool = False) -> dict[str, Any]:
+        """Return active compile slots and waiting FIFO tickets without creating directories or unlinking when reap=False."""
+        max_slots = int(self.budget.max_concurrent_compiles)
+        if not self.slots_dir.is_dir():
+            return {
+                "active_slots": [],
+                "waiting_tickets": [],
+                "active_count": 0,
+                "waiting_count": 0,
+                "max_slots": max_slots,
+            }
+
+        slot_max_age_sec, ticket_stale_sec, ticket_max_age_sec = self._default_reap_ttls()
+        now = time.time()
+        if reap:
+            alive_slots = self._reap_dead_slots(
+                ticket_stale_sec=ticket_stale_sec,
+                ticket_max_age_sec=ticket_max_age_sec,
+                slot_max_age_sec=slot_max_age_sec,
+            )
+            alive_tickets = self._scan_wait_tickets(
+                reap=False,
+                ticket_stale_sec=ticket_stale_sec,
+                ticket_max_age_sec=ticket_max_age_sec,
+                now=now,
+            )
+        else:
+            alive_slots = self._scan_slot_locks(
+                reap=False,
+                slot_max_age_sec=slot_max_age_sec,
+                now=now,
+            )
+            alive_tickets = self._scan_wait_tickets(
+                reap=False,
+                ticket_stale_sec=ticket_stale_sec,
+                ticket_max_age_sec=ticket_max_age_sec,
+                now=now,
+            )
+
+        active_slots: list[dict[str, Any]] = []
+        for idx, (p, meta) in enumerate(alive_slots):
+            m_slot = re.match(r"^slot_(\d+)\.lock$", p.name)
+            slot_num = int(m_slot.group(1)) if m_slot else idx
+            started = _finite_float(meta.get("ts"), now)
+            try:
+                pid_val = int(meta.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid_val = 0
+            active_slots.append(
+                {
+                    "slot": slot_num,
+                    "label": str(meta.get("label") or "compile"),
+                    "pid": pid_val,
+                    "age_sec": int(max(0.0, now - started)),
+                }
+            )
+
+        waiting_tickets: list[dict[str, Any]] = []
+        for _, meta, started in alive_tickets:
+            try:
+                pid_val = int(meta.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid_val = 0
+            waiting_tickets.append(
+                {
+                    "label": str(meta.get("label") or "waiting"),
+                    "pid": pid_val,
+                    "wait_sec": int(max(0.0, now - started)),
+                }
+            )
+
+        return {
+            "active_slots": active_slots,
+            "waiting_tickets": waiting_tickets,
+            "active_count": len(active_slots),
+            "waiting_count": len(waiting_tickets),
+            "max_slots": max_slots,
+        }
+
+    def active_slots(self, *, reap: bool = True) -> list[dict[str, Any]]:
+        if not self.slots_dir.is_dir():
+            return []
+        if reap:
+            alive = self._reap_dead_slots()
+        else:
+            slot_max_age_sec, _, _ = self._default_reap_ttls()
+            alive = self._scan_slot_locks(reap=False, slot_max_age_sec=slot_max_age_sec, now=time.time())
         out: list[dict[str, Any]] = []
-        for p, meta in self._reap_dead_slots():
+        for p, meta in alive:
             rec = dict(meta)
             rec["slot"] = p.name
             out.append(rec)

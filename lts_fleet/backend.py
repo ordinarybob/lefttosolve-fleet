@@ -8,6 +8,7 @@ while proof verification (`oma.sh submit`), `.oma/batch/` queues, and submission
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import re
 import time
@@ -108,6 +109,10 @@ def _extract_diagnostics(output: str) -> list[str]:
     return [line for line in output.splitlines() if _DIAG_RE.search(line)]
 
 
+def _reject_non_finite_json(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {val}")
+
+
 class LocalBackend:
     """Default single-system ComputeBackend with closed-loop RAM/CPU admission & process-tree cleanup."""
 
@@ -116,22 +121,60 @@ class LocalBackend:
     def __init__(self, cfg: FleetConfig, options: dict[str, Any] | None = None):
         self.cfg = cfg
         self.options = options or {}
+        self._cfg_stat_key: tuple[int, int] | None = self._read_cfg_stat_key()
         self._cfg_mtime: float = self._read_cfg_mtime()
 
-    def _read_cfg_mtime(self) -> float:
+    def _read_cfg_stat_key(self) -> tuple[int, int] | None:
+        cfg_path = getattr(self.cfg, "config_path", None)
+        if cfg_path is None:
+            return None
         try:
-            return self.cfg.config_path.stat().st_mtime if self.cfg.config_path.is_file() else 0.0
-        except OSError:
+            if not cfg_path.is_file():
+                return None
+            st = cfg_path.stat()
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except (OSError, AttributeError, TypeError, ValueError):
+            return None
+
+    def _read_cfg_mtime(self) -> float:
+        cfg_path = getattr(self.cfg, "config_path", None)
+        if cfg_path is None:
+            return 0.0
+        try:
+            return cfg_path.stat().st_mtime if cfg_path.is_file() else 0.0
+        except (OSError, AttributeError, TypeError):
             return 0.0
 
     def _maybe_reload_config(self) -> None:
-        """Reload fleet.config.json dynamically when modified on disk (e.g., live aggressiveness tuning)."""
-        mt = self._read_cfg_mtime()
-        if mt and mt != self._cfg_mtime:
+        """Reload fleet.config.json dynamically when modified on disk (e.g., live aggressiveness tuning).
+
+        Delegates to `self.cfg.reload_if_changed()` when available so custom backends instantiating
+        `LocalBackend(self.cfg).verify(req)` still detect disk edits via `self.cfg`'s stat key.
+        Temporarily corrupt JSON never clobbers in-memory config state.
+        """
+        reload_fn = getattr(self.cfg, "reload_if_changed", None)
+        if callable(reload_fn):
             try:
-                reloaded = FleetConfig.load(explicit_path=self.cfg.config_path)
+                reload_fn()
+            except Exception:
+                pass
+            return
+
+        # Fallback for mock configs or FleetConfig instances lacking reload_if_changed()
+        stat_key = self._read_cfg_stat_key()
+        if stat_key is not None and stat_key != self._cfg_stat_key:
+            try:
+                cfg_path = self.cfg.config_path
+                raw = json.loads(
+                    cfg_path.read_text(encoding="utf-8"),
+                    parse_constant=_reject_non_finite_json,
+                )
+                if not isinstance(raw, dict):
+                    return
+                reloaded = FleetConfig(raw, cfg_path)
                 self.cfg.data = reloaded.data
-                self._cfg_mtime = mt
+                self._cfg_stat_key = stat_key
+                self._cfg_mtime = self._read_cfg_mtime()
             except Exception:
                 pass
 

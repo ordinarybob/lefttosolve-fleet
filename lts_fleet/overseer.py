@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -26,8 +27,39 @@ from .daemon_ctl import daemon_status
 from .events import log_event, post_inbox_message, read_events, read_inbox, utc_now_iso
 from .http_util import fetch_problem_meta
 from .lean_ops import check_max_proof_bytes, run_upstream_lint, strip_lean_comments
-from .resources import CompileSlotGate, compute_budget, probe_host
+from .resources import CompileSlotGate, HostSnapshot, compute_budget, lock_owner_is_alive, probe_host
 from .submitter import _oma_batch_lock_is_live, read_submitter_heartbeats
+
+try:
+    from .config import is_link_or_junction
+except ImportError:
+
+    def is_link_or_junction(path: Path) -> bool:
+        try:
+            if path.is_symlink():
+                return True
+        except OSError:
+            return True
+        isj = getattr(os.path, "isjunction", None)
+        if callable(isj):
+            try:
+                if isj(str(path)):
+                    return True
+            except OSError:
+                return True
+        try:
+            st = os.lstat(path)
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            if getattr(st, "st_file_attributes", 0) & reparse_flag:
+                return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return False
+
+
+_is_link_or_junction = is_link_or_junction
 
 _ALLOWED_SET_OPTION = {"maxHeartbeats", "maxRecDepth", "synthInstance.maxHeartbeats", "synthInstance.maxSize"}
 # Unanchored match catches chained inline `set_option ... in set_option ...`
@@ -167,6 +199,34 @@ def inspect_lean_artifact(
     }
 
 
+def _iter_lean_files(d: Path, *, recursive: bool) -> list[Path]:
+    if not d.is_dir() or _is_link_or_junction(d):
+        return []
+    if not recursive:
+        return [fp for fp in d.glob("*.lean") if not _is_link_or_junction(fp)]
+    try:
+        d_resolved = d.resolve()
+    except OSError:
+        return []
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(d, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        dirnames[:] = [dn for dn in dirnames if not _is_link_or_junction(dp / dn)]
+        for fn in filenames:
+            if not fn.endswith(".lean"):
+                continue
+            fp = dp / fn
+            if _is_link_or_junction(fp):
+                continue
+            try:
+                if not fp.resolve().is_relative_to(d_resolved):
+                    continue
+            except OSError:
+                continue
+            found.append(fp)
+    return found
+
+
 def run_spot_check(cfg: FleetConfig, *, recent_minutes: int = 45, worker: str = "") -> dict[str, Any]:
     """Scan actual recent `.lean` files across workers (never trust worker summaries alone)."""
     max_bytes = int(cfg.data.get("overseer", {}).get("max_proof_bytes", 524288))
@@ -189,12 +249,9 @@ def run_spot_check(cfg: FleetConfig, *, recent_minutes: int = 45, worker: str = 
         ]
         hits: list[dict[str, Any]] = []
         for tag, d, recursive in scan_dirs:
-            if not d.is_dir():
-                continue
-            iterator = d.rglob("*.lean") if recursive else d.glob("*.lean")
-            for fp in iterator:
+            for fp in _iter_lean_files(d, recursive=recursive):
                 try:
-                    if fp.is_symlink() or not fp.is_file():
+                    if _is_link_or_junction(fp) or not fp.is_file():
                         continue
                     if fp.stat().st_mtime < cutoff:
                         continue
@@ -396,10 +453,10 @@ def _find_stale_git_and_batch_locks(cfg: FleetConfig) -> list[str]:
             except OSError:
                 pass
         oma_refs = git_dir / "refs" / "oma"
-        if oma_refs.is_dir():
+        if oma_refs.is_dir() and not _is_link_or_junction(oma_refs):
             for lf in oma_refs.rglob("*.lock"):
                 try:
-                    if lf.is_file() and (now - lf.stat().st_mtime) > 120.0:
+                    if not _is_link_or_junction(lf) and lf.is_file() and (now - lf.stat().st_mtime) > 120.0:
                         stale.append(lf.relative_to(git_dir).as_posix())
                 except OSError:
                     pass
@@ -428,7 +485,7 @@ def _count_consecutive_send_failures(cfg: FleetConfig) -> int:
             continue
         try:
             obj = json.loads(ln)
-            if isinstance(obj, dict) and obj.get("kind") == "send":
+            if isinstance(obj, dict) and (obj.get("event") or obj.get("kind")) == "send":
                 send_rows.append(obj)
         except Exception:
             continue
@@ -602,12 +659,132 @@ def _detect_lock_collisions(cfg: FleetConfig, locks: list[dict[str, Any]]) -> li
     return collisions
 
 
-def run_audit(cfg: FleetConfig, *, window_minutes: int = 20) -> dict[str, Any]:
+def _read_compile_gate_snapshot(
+    cfg: FleetConfig,
+    budget: Any,
+    *,
+    read_only: bool = True,
+) -> dict[str, Any]:
+    """Read live compile slots and FIFO wait tickets without creating dirs or unlinking live files."""
+    slots_dir = cfg.paths.slots_dir
+    if not slots_dir.is_dir():
+        return {
+            "active_slots": [],
+            "waiting_tickets": [],
+            "active_count": 0,
+            "waiting_count": 0,
+            "max_slots": budget.max_concurrent_compiles,
+        }
+
+    gate = CompileSlotGate(cfg, budget=budget)
+    snap_fn = getattr(gate, "snapshot", None)
+    if callable(snap_fn):
+        try:
+            res = snap_fn(reap=not read_only)
+            if isinstance(res, dict):
+                return res
+        except TypeError:
+            res = snap_fn()
+            if isinstance(res, dict):
+                return res
+
+    # Fallback when CompileSlotGate lacks .snapshot(): strictly read-only when read_only=True
+    now = time.time()
+    res_cfg = cfg.data.get("resources", {}) or {}
+    try:
+        compile_timeout = float(res_cfg.get("compile_timeout_sec", 600))
+        if not math.isfinite(compile_timeout) or compile_timeout <= 0:
+            compile_timeout = 600.0
+    except (TypeError, ValueError):
+        compile_timeout = 600.0
+    slot_max_age = max(3600.0, compile_timeout + 300.0)
+    try:
+        wait_timeout = float(res_cfg.get("slot_wait_timeout_sec", 900))
+        if not math.isfinite(wait_timeout) or wait_timeout <= 0:
+            wait_timeout = 900.0
+    except (TypeError, ValueError):
+        wait_timeout = 900.0
+    ticket_max_age = max(960.0, wait_timeout + 60.0)
+
+    active_slots: list[dict[str, Any]] = []
+    if not read_only:
+        for rec in gate.active_slots():
+            started = float(rec.get("ts") or now)
+            active_slots.append(
+                {
+                    "slot": str(rec.get("slot") or ""),
+                    "label": str(rec.get("label") or "compile"),
+                    "pid": int(rec.get("pid") or 0) or None,
+                    "age_sec": round(max(0.0, now - started), 1),
+                }
+            )
+    else:
+        for p in sorted(slots_dir.glob("slot_*.lock")):
+            try:
+                meta = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                started = float(meta.get("ts") or p.stat().st_mtime)
+                if lock_owner_is_alive(meta) and (now - started) < slot_max_age:
+                    active_slots.append(
+                        {
+                            "slot": p.name,
+                            "label": str(meta.get("label") or "compile"),
+                            "pid": int(meta.get("pid") or 0) or None,
+                            "age_sec": round(max(0.0, now - started), 1),
+                        }
+                    )
+            except Exception:
+                try:
+                    age = now - p.stat().st_mtime
+                    if age <= 30.0:
+                        active_slots.append(
+                            {
+                                "slot": p.name,
+                                "label": "compile",
+                                "pid": None,
+                                "age_sec": round(max(0.0, age), 1),
+                            }
+                        )
+                except OSError:
+                    continue
+
+    waiting: list[dict[str, Any]] = []
+    for tp in sorted(slots_dir.glob("wait_*.ticket")):
+        try:
+            st = tp.stat()
+            meta = json.loads(tp.read_text(encoding="utf-8", errors="replace"))
+            started = float(meta.get("ts") or st.st_mtime)
+            if lock_owner_is_alive(meta) and (now - started) <= ticket_max_age:
+                waiting.append(
+                    {
+                        "label": str(meta.get("label") or "waiting"),
+                        "pid": int(meta.get("pid") or 0) or None,
+                        "wait_sec": round(max(0.0, now - started), 1),
+                    }
+                )
+        except Exception:
+            continue
+
+    return {
+        "active_slots": active_slots,
+        "waiting_tickets": waiting,
+        "active_count": len(active_slots),
+        "waiting_count": len(waiting),
+        "max_slots": budget.max_concurrent_compiles,
+    }
+
+
+def run_audit(
+    cfg: FleetConfig,
+    window_minutes: int = 20,
+    *,
+    host: HostSnapshot | None = None,
+    read_only: bool = True,
+) -> dict[str, Any]:
     """Run full Layer 1 + Layer 2 fleet telemetry audit (100% harness-agnostic)."""
     now = time.time()
     since = now - window_minutes * 60.0
     events = read_events(cfg, since_epoch=since)
-    locks = list_active_locks(cfg)
+    locks = list_active_locks(cfg) if cfg.paths.claims_dir.is_dir() else []
     locks_by_worker: dict[str, list[dict[str, Any]]] = {}
     for lk in locks:
         locks_by_worker.setdefault(str(lk.get("solver", "")).strip(), []).append(lk)
@@ -617,9 +794,10 @@ def run_audit(cfg: FleetConfig, *, window_minutes: int = 20) -> dict[str, Any]:
     idle_warn = float(ov_cfg.get("idle_warn_minutes", 25))
 
     # Union of configured workers + any active lock/heartbeat/event worker IDs
-    worker_list: list[str] = list(cfg.worker_names)
+    uninitialized_no_config = not cfg.config_path.is_file() and not cfg.paths.claims_dir.is_dir()
+    worker_list: list[str] = [] if uninitialized_no_config else list(cfg.worker_names)
     known_set = set(worker_list)
-    reserved_non_workers = {"", "fleet", "overseer", "refresher"}
+    reserved_non_workers = {"", "fleet", "overseer", "refresher", "daemon_ctl"}
     for w_extra in sorted(locks_by_worker.keys()):
         if w_extra not in reserved_non_workers and w_extra not in known_set:
             worker_list.append(w_extra)
@@ -702,11 +880,11 @@ def run_audit(cfg: FleetConfig, *, window_minutes: int = 20) -> dict[str, Any]:
             }
         )
 
-    snap = probe_host()
+    snap = host if host is not None else probe_host()
     budget = compute_budget(cfg.aggressiveness, host=snap, overrides=cfg.data.get("resources"))
-    slots = CompileSlotGate(cfg, budget=budget).active_slots()
-    slots_active = len(slots)
-    slots_max = budget.max_concurrent_compiles
+    gate_snap = _read_compile_gate_snapshot(cfg, budget, read_only=read_only)
+    slots_active = int(gate_snap.get("active_count", len(gate_snap.get("active_slots", []))))
+    slots_max = int(gate_snap.get("max_slots", budget.max_concurrent_compiles))
 
     backend_name = "local"
     backend_err = ""
@@ -716,10 +894,12 @@ def run_audit(cfg: FleetConfig, *, window_minutes: int = 20) -> dict[str, Any]:
         if hasattr(backend, "resource_status") and callable(getattr(backend, "resource_status")):
             rs = backend.resource_status()
             if isinstance(rs, dict):
-                if isinstance(rs.get("compile_slots_active"), int):
-                    slots_active = rs["compile_slots_active"]
-                if isinstance(rs.get("compile_slots_max"), int):
-                    slots_max = rs["compile_slots_max"]
+                rs_active = rs.get("compile_slots_active")
+                rs_max = rs.get("compile_slots_max")
+                if isinstance(rs_active, int) and not isinstance(rs_active, bool):
+                    slots_active = rs_active
+                if isinstance(rs_max, int) and not isinstance(rs_max, bool):
+                    slots_max = rs_max
     except Exception as exc:
         backend_name = "error"
         backend_err = str(exc)
@@ -764,9 +944,16 @@ def run_audit(cfg: FleetConfig, *, window_minutes: int = 20) -> dict[str, Any]:
     for col in _detect_lock_collisions(cfg, locks):
         fleet_flags.append(f"LOCK_COLLISION ({col})")
 
+    paused_flag = (
+        "PROJECT_PAUSED.flag"
+        if cfg.paths.project_paused_flag.is_file()
+        else ("PAUSED.flag" if cfg.paths.paused_flag.is_file() else "")
+    )
+
     return {
         "ts": utc_now_iso(),
         "paused": is_paused(cfg),
+        "paused_flag": paused_flag,
         "window_minutes": window_minutes,
         "backend": backend_name,
         "host": {
@@ -781,6 +968,7 @@ def run_audit(cfg: FleetConfig, *, window_minutes: int = 20) -> dict[str, Any]:
             "compile_slots_active": slots_active,
             "compile_slots_max": slots_max,
         },
+        "compile_gate_snapshot": gate_snap,
         "submitter": sub,
         "refresher": ref,
         "daemons": daemon_status(cfg),
@@ -838,20 +1026,13 @@ def resume_fleet(cfg: FleetConfig, *, project_wide: bool = False) -> list[str]:
     return removed
 
 
-def _is_link_or_junction(path: Path) -> bool:
-    try:
-        if path.is_symlink():
-            return True
-    except OSError:
-        return True
-    isj = getattr(os.path, "isjunction", None)
-    if callable(isj):
-        try:
-            if isj(str(path)):
-                return True
-        except OSError:
-            return True
-    return False
+def _validate_positive_hours(older_than_hours: float) -> float:
+    if isinstance(older_than_hours, bool) or not isinstance(older_than_hours, (int, float)):
+        raise ValueError("older_than_hours must be a finite positive number")
+    hours = float(older_than_hours)
+    if not math.isfinite(hours) or hours <= 0:
+        raise ValueError("older_than_hours must be a finite positive number")
+    return hours
 
 
 def prune_scratch(
@@ -862,10 +1043,9 @@ def prune_scratch(
     worker: str = "",
 ) -> dict[str, Any]:
     """Subtraction-first cleanup: delete dead worker scratch files strictly older than N hours."""
-    if older_than_hours <= 0:
-        raise ValueError("older_than_hours must be > 0")
+    hours = _validate_positive_hours(older_than_hours)
     workers = [normalize_worker_id(worker)] if worker else list(cfg.worker_names)
-    cutoff = time.time() - older_than_hours * 3600.0
+    cutoff = time.time() - hours * 3600.0
     removed_files = 0
     reclaimed_bytes = 0
 
@@ -903,14 +1083,14 @@ def prune_scratch(
             "overseer",
             "prune_scratch",
             target_worker=worker or "all",
-            older_than_hours=older_than_hours,
+            older_than_hours=hours,
             files=removed_files,
             reclaimed_mb=reclaimed_mb,
         )
     return {
         "dry_run": dry_run,
         "worker": normalize_worker_id(worker) if worker else "all",
-        "older_than_hours": older_than_hours,
+        "older_than_hours": hours,
         "files": removed_files,
         "reclaimed_mb": reclaimed_mb,
     }
@@ -923,13 +1103,12 @@ def prune_merged_artifacts(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Reclaim aged staged `.lean` copies in `handoff/{done,raced}` (keeping `done_index.txt` intact)."""
-    if older_than_hours <= 0:
-        raise ValueError("older_than_hours must be > 0")
-    cutoff = time.time() - older_than_hours * 3600.0
+    hours = _validate_positive_hours(older_than_hours)
+    cutoff = time.time() - hours * 3600.0
     removed_files = 0
     reclaimed_bytes = 0
     for d in (cfg.paths.handoff_done, cfg.paths.handoff_raced):
-        if not d.is_dir():
+        if not d.is_dir() or _is_link_or_junction(d):
             continue
         for fp in d.glob("*.lean"):
             if _is_link_or_junction(fp):
@@ -949,13 +1128,13 @@ def prune_merged_artifacts(
             cfg,
             "overseer",
             "prune_artifacts",
-            older_than_hours=older_than_hours,
+            older_than_hours=hours,
             files=removed_files,
             reclaimed_mb=reclaimed_mb,
         )
     return {
         "dry_run": dry_run,
-        "older_than_hours": older_than_hours,
+        "older_than_hours": hours,
         "files": removed_files,
         "reclaimed_mb": reclaimed_mb,
     }
