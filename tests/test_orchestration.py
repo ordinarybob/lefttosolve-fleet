@@ -12,7 +12,10 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None  # type: ignore[assignment]
 import unittest
 import warnings
 from pathlib import Path
@@ -2685,10 +2688,13 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue((self.ws / ".codex" / "config.toml.bak").is_file())
         toml_txt = codex_toml.read_text(encoding="utf-8")
         self.assertIn("# User Codex settings", toml_txt)
-        parsed_t = tomllib.loads(toml_txt)
-        self.assertEqual(parsed_t["model"], "gpt-5")
-        self.assertEqual(parsed_t["mcp_servers"]["other"]["command"], "other-mcp")
-        self.assertIn("lefttosolve-fleet", parsed_t["mcp_servers"])
+        self.assertIn('model = "gpt-5"', toml_txt)
+        self.assertIn("lefttosolve-fleet", toml_txt)
+        if tomllib is not None:
+            parsed_t = tomllib.loads(toml_txt)
+            self.assertEqual(parsed_t["model"], "gpt-5")
+            self.assertEqual(parsed_t["mcp_servers"]["other"]["command"], "other-mcp")
+            self.assertIn("lefttosolve-fleet", parsed_t["mcp_servers"])
 
         t2 = register_harness_mcp(self.cfg, "codex", scope="workspace")
         self.assertTrue(t2["ok"] and t2["already_registered"])

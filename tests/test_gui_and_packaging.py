@@ -2687,11 +2687,13 @@ class GuiAndPackagingTests(unittest.TestCase):
                 )
 
         stubs: dict[str, _NodeStub] = {}
+        now_mono = time.monotonic()
         for entry in hyb._nodes:
             st_obj = _NodeStub(entry.node_id)
             stubs[entry.node_id] = st_obj
             entry.backend = st_obj
             entry.latency_ms = {"node-gpu": 25.0, "node-cpu": 10.0, "local": 50.0}[entry.node_id]
+            entry.last_health_at = now_mono
 
         hyb_fc = ssh_fc  # already has lakefile.toml
         f_p100_h1 = hyb_fc / "P100.R1.H1.lean"
