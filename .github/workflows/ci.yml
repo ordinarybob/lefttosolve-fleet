@@ -217,11 +217,15 @@ jobs:
                       proc.stdout.close()
                   reader_thread.join(timeout=2)
 
-              subprocess.run(
-                  [str(cli), "--config", str(ws / "fleet.config.json"), "up", "--status"],
+              up_status = subprocess.run(
+                  [str(cli), "--config", str(ws / "fleet.config.json"), "up", "--status", "--json"],
                   cwd=str(ws),
-                  check=True,
+                  capture_output=True,
+                  text=True,
               )
+              assert up_status.returncode == 1, f"Expected exit 1 when daemons are down, got {up_status.returncode}: {up_status.stderr}"
+              up_data = json.loads(up_status.stdout)
+              assert up_data["expected_count"] == 3 and up_data["running_count"] == 0, up_data
               subprocess.run(
                   [str(cli), "--config", str(ws / "fleet.config.json"), "down"],
                   cwd=str(ws),

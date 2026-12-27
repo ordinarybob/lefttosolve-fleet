@@ -39,7 +39,8 @@ jobs:
         env:
           GITHUB_REF: ${{ github.ref }}
         run: |
-          import email.parser, os, pathlib, zipfile
+          import email.parser, os, pathlib, sys, zipfile
+          sys.path.insert(0, os.getcwd())
           import lts_fleet
 
           pkg_ver = lts_fleet.__version__
@@ -155,6 +156,7 @@ jobs:
           GITHUB_REF: ${{ github.ref }}
         run: |
           import os, pathlib, subprocess, sys
+          sys.path.insert(0, os.getcwd())
           import lts_fleet
 
           ver = lts_fleet.__version__
