@@ -1,3 +1,5 @@
+![](docs/assets/lefttosolve-fleet.gif)
+
 # LeftToSolve Fleet
 
 **A self-improving, self-tuning Lean 4 solver-fleet orchestration engine for [lefttosolve.com](https://lefttosolve.com) — turning a group of AI agents into a collision-proof fleet that maximizes realized points per hour and gets smarter every cycle.**
