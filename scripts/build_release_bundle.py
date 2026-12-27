@@ -733,11 +733,12 @@ def _validate_symlink_inside_bundle(link_path: Path, link_target: str, bundle_ro
     lp = PurePosixPath(link_target)
     if lp.is_absolute() or lp.drive or lp.root or any(":" in seg for seg in lp.parts):
         raise ValueError(f"Refusing absolute/drive symlink {link_path} -> {link_target!r}")
-    rel_parent = link_path.parent.relative_to(bundle_root_resolved)
+    link_parent_resolved = link_path.parent.resolve()
+    rel_parent = link_parent_resolved.relative_to(bundle_root_resolved)
     norm_rel = os.path.normpath((rel_parent / Path(*lp.parts)).as_posix()).replace("\\", "/")
     if norm_rel == ".." or norm_rel.startswith("../"):
         raise ValueError(f"Symlink escapes bundle root: {link_path} -> {link_target!r}")
-    resolved_target = (link_path.parent / Path(*lp.parts)).resolve()
+    resolved_target = (link_parent_resolved / Path(*lp.parts)).resolve()
     if not resolved_target.is_relative_to(bundle_root_resolved):
         raise ValueError(f"Symlink target resolves outside bundle root: {link_path} -> {link_target!r}")
 
@@ -842,7 +843,7 @@ def build_bundle(
     bundle_name = f"lefttosolve-fleet-v{ver}-{target}"
 
     with tempfile.TemporaryDirectory() as td:
-        bundle_dir = Path(td) / bundle_name
+        bundle_dir = Path(td).resolve() / bundle_name
         runtime_dir = bundle_dir / Path(_runtime_rel_dir(target))
         _copy_runtime_tree(py_root, runtime_dir, target)
         install_pure_wheel_into_runtime(wheel_path, runtime_dir, target)
@@ -865,7 +866,7 @@ def _validate_tar_members(tf: tarfile.TarFile, dest_dir: Path) -> None:
             raise ValueError(f"Unsafe tar member path: {name!r}")
         if not (m.isreg() or m.isdir() or m.issym() or m.islnk()):
             raise ValueError(f"Unsupported special tar member: {name!r}")
-        member_path = dest_dir / Path(*pp.parts)
+        member_path = dest_resolved / Path(*pp.parts)
         if not member_path.resolve().is_relative_to(dest_resolved):
             raise ValueError(f"Tar member escapes extraction directory: {name!r}")
         if m.issym():
@@ -990,9 +991,10 @@ def smoke_test_bundle(archive_path: Path, target: str, expected_version: str) ->
     """Extract bundle to a fresh directory and verify isolation, launchers, init, doctor, and live GUI HTTP API."""
     is_win = target.startswith("windows")
     with tempfile.TemporaryDirectory() as td:
+        td_root = Path(td).resolve()
         # Use spaces and parentheses in extraction path to catch shell/cmd quoting & paren bugs
-        extract_dir = Path(td) / "extracted (1) space"
-        ws = Path(td) / "workspace"
+        extract_dir = td_root / "extracted (1) space"
+        ws = td_root / "workspace"
         extract_dir.mkdir()
         ws.mkdir()
 
