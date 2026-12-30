@@ -162,9 +162,9 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/cargo/scan": ("GET",),
     "/api/cargo/prepare": ("POST",),
     "/api/cargo/upload": ("POST",),
-    "/api/pack/status": ("GET",),
-    "/api/pack/check": ("GET",),
-    "/api/pack/sync": ("POST",),
+    "/api/cargo-pack/status": ("GET",),
+    "/api/cargo-pack/check": ("GET",),
+    "/api/cargo-pack/load": ("POST",),
     "/api/shutdown": ("POST",),
 }
 _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
@@ -2184,14 +2184,14 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
                 self._send_json(HTTPStatus.OK, _ws_call(svc, "cargo_scan", ws_hdr))
                 return
-            if path == "/api/pack/status":
+            if path == "/api/cargo-pack/status":
                 ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
-                self._send_json(HTTPStatus.OK, _ws_call(svc, "pack_status", ws_hdr))
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "cargo_pack_status", ws_hdr))
                 return
-            if path == "/api/pack/check":
+            if path == "/api/cargo-pack/check":
                 ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
                 ref = (qs.get("ref") or [""])[0].strip()
-                self._send_json(HTTPStatus.OK, _sanitize_error_fields(_ws_call(svc, "pack_check", ws_hdr, ref=ref)))
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(_ws_call(svc, "cargo_pack_check", ws_hdr, ref=ref)))
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown API endpoint: {path}"})
         except ConflictError as exc:
@@ -2375,13 +2375,13 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     status = HTTPStatus.BAD_REQUEST
                 self._send_json(status, _sanitize_error_fields(res))
                 return
-            if path == "/api/pack/sync":
+            if path == "/api/cargo-pack/load":
                 raw_force = body.get("force_docs", False)
                 if not isinstance(raw_force, bool):
                     raise ValueError("Field 'force_docs' must be a boolean.")
                 res = _ws_call(
                     svc,
-                    "pack_sync",
+                    "cargo_pack_load",
                     ws_hdr,
                     ref=_req_str(body, "ref", default=""),
                     force_docs=raw_force,

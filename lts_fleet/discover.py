@@ -69,7 +69,7 @@ from .config import (
 from .events import log_event, surface_unread_notices, utc_now_iso
 from .http_util import RAW_BASE, download_file
 from .lean_syntax import mask_lean_string_literals, strip_lean_comments
-from .knowledge_pack import load_pack_discovery_priors
+from .cargo_pack import load_cargo_pack_discovery_priors
 from .reaper import load_family_telemetry_adjustments
 
 COMPACT_MIN_BYTES = 220
@@ -2437,7 +2437,7 @@ def refresh_queues_coordinated(
 
     allow_live_probes = bool(fetch_upstream and (oma_root / ".git").exists())
     family_adj = load_family_telemetry_adjustments(cfg)
-    pack_priors = load_pack_discovery_priors(cfg.paths.root)
+    pack_priors = load_cargo_pack_discovery_priors(cfg.paths.root)
     prior_map = pack_priors.get("family_priors") or {}
     if prior_map:
         bounds_raw = (pack_priors.get("defaults") or {}).get("adjustment_bounds")

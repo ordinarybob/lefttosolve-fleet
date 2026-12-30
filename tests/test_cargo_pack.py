@@ -1,4 +1,4 @@
-"""Offline unit & integration tests for verified Knowledge Pack sync, dynamic rules, and release pin separation."""
+"""Offline unit & integration tests for verified Cargo Pack sync, dynamic rules, and release pin separation."""
 from __future__ import annotations
 
 import hashlib
@@ -16,7 +16,7 @@ from unittest import mock
 from lts_fleet import __version__
 from lts_fleet import cli
 from lts_fleet import deliver_cargo as dc
-from lts_fleet import knowledge_pack as kp
+from lts_fleet import cargo_pack as kp
 from lts_fleet.config import FleetConfig
 from lts_fleet.discover import _load_settled_elsewhere_sets_checked, refresh_queues_coordinated
 from lts_fleet.gui_server import FleetGuiServer
@@ -140,19 +140,19 @@ def _make_cfg(ws: Path) -> FleetConfig:
     return cfg
 
 
-class TestKnowledgePackSyncAndSecurity(unittest.TestCase):
+class TestCargoPackLoadAndSecurity(unittest.TestCase):
     def test_sync_applies_verified_pack_and_preserves_customized_docs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             _, fetcher = _make_pack_payload(pack_version="0.2.0", ref="v0.2.0")
 
-            check = kp.check_pack_update(ws, fetcher=fetcher)
+            check = kp.check_cargo_pack_update(ws, fetcher=fetcher)
             self.assertTrue(check["ok"])
             self.assertTrue(check["compatible"])
             self.assertTrue(check["update_available"])
             self.assertEqual(check["latest_version"], "0.2.0")
 
-            res = kp.sync_knowledge_pack(ws, fetcher=fetcher)
+            res = kp.load_cargo_pack(ws, fetcher=fetcher)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["pack_version"], "0.2.0")
             self.assertEqual(res["files_verified"], 4)
@@ -163,7 +163,7 @@ class TestKnowledgePackSyncAndSecurity(unittest.TestCase):
             self.assertIn("Clean Omega", (ws / "docs" / "LEAN4_PATTERNS.md").read_text(encoding="utf-8"))
 
             # Subsequent check reports up to date
-            check2 = kp.check_pack_update(ws, fetcher=fetcher)
+            check2 = kp.check_cargo_pack_update(ws, fetcher=fetcher)
             self.assertFalse(check2["update_available"])
 
             # Deliver Cargo diffs against synced pack doc baseline (0 extra sections when unmodified)
@@ -187,14 +187,14 @@ class TestKnowledgePackSyncAndSecurity(unittest.TestCase):
                     "knowledge/FLEET_SOP.md": b"# SOP\n\n## Rule 1: Stay Safe\nNever use native_decide.\n",
                 },
             )
-            res_keep = kp.sync_knowledge_pack(ws, fetcher=fetcher_v3)
+            res_keep = kp.load_cargo_pack(ws, fetcher=fetcher_v3)
             self.assertTrue(res_keep["ok"])
             self.assertTrue(res_keep["has_customized_docs"])
             self.assertEqual(res_keep["applied_docs"]["docs/LEAN4_PATTERNS.md"]["status"], "kept_customized")
             self.assertIn("My Custom Pattern", (ws / "docs" / "LEAN4_PATTERNS.md").read_text(encoding="utf-8"))
 
             # force_docs=True replaces customized doc
-            res_force = kp.sync_knowledge_pack(ws, force_docs=True, fetcher=fetcher_v3)
+            res_force = kp.load_cargo_pack(ws, force_docs=True, fetcher=fetcher_v3)
             self.assertTrue(res_force["ok"])
             self.assertEqual(res_force["applied_docs"]["docs/LEAN4_PATTERNS.md"]["status"], "updated")
             self.assertIn("Pack v0.3.0", (ws / "docs" / "LEAN4_PATTERNS.md").read_text(encoding="utf-8"))
@@ -269,7 +269,7 @@ class TestKnowledgePackSyncAndSecurity(unittest.TestCase):
                     ws = Path(td)
                     _, fetcher = _make_pack_payload(**kwargs)
                     try:
-                        res = kp.sync_knowledge_pack(ws, fetcher=fetcher)
+                        res = kp.load_cargo_pack(ws, fetcher=fetcher)
                         self.assertFalse(res.get("ok"), f"Expected failure for {label}, got {res}")
                     except ValueError:
                         pass
@@ -280,7 +280,7 @@ class TestKnowledgePackSyncAndSecurity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             _, fetcher = _make_pack_payload(pack_version="9.0.0", min_fleet_version="99.0.0", ref="v9.0.0")
-            res = kp.sync_knowledge_pack(ws, fetcher=fetcher)
+            res = kp.load_cargo_pack(ws, fetcher=fetcher)
             self.assertFalse(res["ok"])
             self.assertTrue(res.get("incompatible"))
             self.assertFalse((ws / "pack").exists())
@@ -315,7 +315,7 @@ class TestKnowledgePackSyncAndSecurity(unittest.TestCase):
             ws = Path(td)
             cfg = _make_cfg(ws)
             _, fetcher = _make_pack_payload(pack_version="0.2.0", ref="v0.2.0")
-            res = kp.sync_knowledge_pack(ws, fetcher=fetcher)
+            res = kp.load_cargo_pack(ws, fetcher=fetcher)
             self.assertTrue(res["ok"])
 
             cfg.paths.skip_file.write_text(
@@ -341,7 +341,7 @@ class TestKnowledgePackSyncAndSecurity(unittest.TestCase):
             self.assertEqual(rep_fb["rules_source"], "builtin")
 
             # Verify discovery_priors loader returns pack hints
-            priors = kp.load_pack_discovery_priors(ws)
+            priors = kp.load_cargo_pack_discovery_priors(ws)
             self.assertEqual(priors["source"], "pack")
             self.assertEqual(priors["family_priors"]["oeis"], 2.5)
             self.assertEqual(priors["family_priors"]["erdos"], -1.5)
@@ -425,18 +425,18 @@ class TestKnowledgePackSyncAndSecurity(unittest.TestCase):
                     return resp.status, data
 
                 with mock.patch.object(kp, "_default_fetch_bytes", side_effect=fetcher):
-                    st, status_data = _req("GET", "/api/pack/status")
+                    st, status_data = _req("GET", "/api/cargo-pack/status")
                     self.assertEqual(st, 200)
                     self.assertTrue(status_data["ok"])
 
-                    st, ck = _req("GET", "/api/pack/check")
+                    st, ck = _req("GET", "/api/cargo-pack/check")
                     self.assertEqual(st, 200)
                     self.assertTrue(ck["update_available"])
 
-                    st, bad = _req("POST", "/api/pack/sync", {"force_docs": "nope"})
+                    st, bad = _req("POST", "/api/cargo-pack/load", {"force_docs": "nope"})
                     self.assertEqual(st, 400)
 
-                    st, sy = _req("POST", "/api/pack/sync", {"force_docs": False})
+                    st, sy = _req("POST", "/api/cargo-pack/load", {"force_docs": False})
                     self.assertEqual(st, 200)
                     self.assertTrue(sy["ok"])
                     self.assertEqual(sy["pack_version"], "0.2.0")
@@ -447,7 +447,7 @@ class TestKnowledgePackSyncAndSecurity(unittest.TestCase):
                     mock.patch.object(kp, "_default_fetch_bytes", side_effect=fetcher),
                     mock.patch("sys.stdout", buf),
                 ):
-                    rc = cli.main(["--config", str(ws / "fleet.config.json"), "pack", "status", "--json"])
+                    rc = cli.main(["--config", str(ws / "fleet.config.json"), "cargo-pack", "status", "--json"])
                 self.assertEqual(rc, 0)
                 parsed = json.loads(buf.getvalue())
                 self.assertEqual(parsed["source"], "synced")

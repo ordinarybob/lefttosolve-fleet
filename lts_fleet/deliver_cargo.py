@@ -548,7 +548,7 @@ def scan_text_security(
                     "safety",
                     "untrusted_external_url",
                     lineno,
-                    f"External URL host '{host}' is not on the Knowledge Pack allowlist.",
+                    f"External URL host '{host}' is not on the Cargo Pack allowlist.",
                 )
 
     all_findings = [*privacy_findings, *safety_findings]
@@ -738,9 +738,9 @@ def collect_cargo_candidates(
         bp = None
         if category in ("lean_pattern", "sop_guardrail"):
             try:
-                from .knowledge_pack import resolve_pack_baseline_doc
+                from .cargo_pack import resolve_cargo_pack_baseline_doc
 
-                bp = resolve_pack_baseline_doc(ws, rel)
+                bp = resolve_cargo_pack_baseline_doc(ws, rel)
             except Exception:
                 bp = None
         if bp is None and baseline_root is not None:

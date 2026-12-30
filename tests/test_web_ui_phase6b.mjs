@@ -2274,7 +2274,7 @@ test("Deliver Cargo modal enforces 5-step gate, blocks unsafe payloads, previews
   assert.equal(sb.document.getElementById("cargo-upload-result").classList.contains("banner-warn"), true);
 });
 
-test("Settings Knowledge Pack card renders status, checks updates, and handles customized docs on sync", async () => {
+test("Settings Cargo Pack card renders status, checks updates, and handles customized docs on load", async () => {
   const mkResp = (status, body) => ({
     ok: status >= 200 && status < 300,
     status,
@@ -2289,19 +2289,19 @@ test("Settings Knowledge Pack card renders status, checks updates, and handles c
   const sb = makeSandbox({
     authToken: "tok-pack-1",
     prefillElements: [
-      ["pack-status-badge", "span"],
-      ["pack-status-summary", "strong"],
-      ["pack-status-meta", "span"],
-      ["pack-rules-summary", "p"],
-      ["pack-check-result", "div"],
-      ["pack-check-result-title", "strong"],
-      ["pack-check-result-text", "span"],
-      ["btn-pack-check", "button"],
-      ["btn-pack-sync", "button"],
-      ["btn-pack-force-sync", "button"],
+      ["cargo-pack-status-badge", "span"],
+      ["cargo-pack-status-summary", "strong"],
+      ["cargo-pack-status-meta", "span"],
+      ["cargo-pack-rules-summary", "p"],
+      ["cargo-pack-check-result", "div"],
+      ["cargo-pack-check-result-title", "strong"],
+      ["cargo-pack-check-result-text", "span"],
+      ["btn-cargo-pack-check", "button"],
+      ["btn-cargo-pack-load", "button"],
+      ["btn-cargo-pack-force-load", "button"],
     ],
     fetchImpl: async (url) => {
-      if (url.includes("/api/pack/status")) {
+      if (url.includes("/api/cargo-pack/status")) {
         return mkResp(200, {
           ok: true,
           repo: "ordinarybob/lefttosolve-fleet-pack",
@@ -2315,7 +2315,7 @@ test("Settings Knowledge Pack card renders status, checks updates, and handles c
           has_customized_docs: false,
         });
       }
-      if (url.includes("/api/pack/check")) {
+      if (url.includes("/api/cargo-pack/check")) {
         return mkResp(200, {
           ok: true,
           repo: "ordinarybob/lefttosolve-fleet-pack",
@@ -2329,7 +2329,7 @@ test("Settings Knowledge Pack card renders status, checks updates, and handles c
           files_count: 6,
         });
       }
-      if (url.includes("/api/pack/sync")) {
+      if (url.includes("/api/cargo-pack/load")) {
         return mkResp(200, {
           ok: true,
           repo: "ordinarybob/lefttosolve-fleet-pack",
@@ -2346,17 +2346,17 @@ test("Settings Knowledge Pack card renders status, checks updates, and handles c
     },
   });
 
-  await sb.exports.loadPackStatus();
-  assert.equal(sb.document.getElementById("pack-status-badge").textContent, "Bundled v0.1.0");
-  assert.equal(sb.document.getElementById("btn-pack-force-sync").classList.contains("hidden"), true);
+  await sb.exports.loadCargoPackStatus();
+  assert.equal(sb.document.getElementById("cargo-pack-status-badge").textContent, "Bundled v0.1.0");
+  assert.equal(sb.document.getElementById("btn-cargo-pack-force-load").classList.contains("hidden"), true);
 
-  await sb.exports.runPackCheck();
-  assert.equal(sb.document.getElementById("pack-status-badge").textContent, "Update v0.2.0");
-  assert.match(sb.document.getElementById("pack-check-result-text").textContent, /v0\.2\.0/);
+  await sb.exports.runCargoPackCheck();
+  assert.equal(sb.document.getElementById("cargo-pack-status-badge").textContent, "Update v0.2.0");
+  assert.match(sb.document.getElementById("cargo-pack-check-result-text").textContent, /v0\.2\.0/);
 
-  await sb.exports.runPackSync(false);
-  assert.equal(sb.document.getElementById("pack-status-badge").textContent, "Synced v0.2.0");
-  assert.equal(sb.document.getElementById("btn-pack-force-sync").classList.contains("hidden"), false);
-  assert.match(sb.document.getElementById("pack-rules-summary").textContent, /failure_clusters/);
-  assert.match(sb.document.getElementById("pack-status-meta").textContent, /Last synced /);
+  await sb.exports.runCargoPackLoad(false);
+  assert.equal(sb.document.getElementById("cargo-pack-status-badge").textContent, "Loaded v0.2.0");
+  assert.equal(sb.document.getElementById("btn-cargo-pack-force-load").classList.contains("hidden"), false);
+  assert.match(sb.document.getElementById("cargo-pack-rules-summary").textContent, /failure_clusters/);
+  assert.match(sb.document.getElementById("cargo-pack-status-meta").textContent, /Last loaded /);
 });

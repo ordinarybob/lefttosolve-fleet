@@ -5721,9 +5721,9 @@ class FleetService:
             ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
             return upload_cargo_bundle(ws_root, items, title=title, notes=notes, cfg=cfg)
 
-    def pack_status(self, *, expected_workspace: str = "") -> dict[str, Any]:
-        """Return installed/synced Knowledge Pack status without network access."""
-        from .knowledge_pack import get_pack_status
+    def cargo_pack_status(self, *, expected_workspace: str = "") -> dict[str, Any]:
+        """Return installed/loaded Cargo Pack status without network access."""
+        from .cargo_pack import get_cargo_pack_status
 
         with self._lock:
             self._assert_workspace_locked(expected_workspace or None)
@@ -5733,11 +5733,11 @@ class FleetService:
                 else None
             )
             ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
-            return get_pack_status(ws_root)
+            return get_cargo_pack_status(ws_root)
 
-    def pack_check(self, *, ref: str = "", expected_workspace: str = "") -> dict[str, Any]:
-        """Check GitHub for a newer compatible Knowledge Pack without holding self._lock across HTTP."""
-        from .knowledge_pack import check_pack_update
+    def cargo_pack_check(self, *, ref: str = "", expected_workspace: str = "") -> dict[str, Any]:
+        """Check GitHub for a newer compatible Cargo Pack without holding self._lock across HTTP."""
+        from .cargo_pack import check_cargo_pack_update
 
         with self._lock:
             self._assert_workspace_locked(expected_workspace or None)
@@ -5747,17 +5747,17 @@ class FleetService:
                 else None
             )
             ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
-        return check_pack_update(ws_root, ref=ref)
+        return check_cargo_pack_update(ws_root, ref=ref)
 
-    def pack_sync(
+    def cargo_pack_load(
         self,
         *,
         ref: str = "",
         force_docs: bool = False,
         expected_workspace: str = "",
     ) -> dict[str, Any]:
-        """Fetch and verify Knowledge Pack outside self._lock, then apply atomically under self._lock."""
-        from .knowledge_pack import apply_verified_pack, download_and_verify_pack
+        """Fetch and verify Cargo Pack outside self._lock, then apply atomically under self._lock."""
+        from .cargo_pack import apply_verified_cargo_pack, download_and_verify_cargo_pack
 
         with self._lock:
             self._assert_workspace_locked(expected_workspace or None)
@@ -5769,7 +5769,7 @@ class FleetService:
             ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
             target_ws_str = str(ws_root)
 
-        verified = download_and_verify_pack(ref=ref)
+        verified = download_and_verify_cargo_pack(ref=ref)
         if not verified.get("ok"):
             return verified
 
@@ -5781,4 +5781,4 @@ class FleetService:
                 else None
             )
             ws_now = cfg_now.paths.root if cfg_now is not None else self.config_path.parent
-            return apply_verified_pack(ws_now, verified, force_docs=bool(force_docs))
+            return apply_verified_cargo_pack(ws_now, verified, force_docs=bool(force_docs))

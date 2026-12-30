@@ -17,7 +17,7 @@ from .config import (
     reject_json_constant,
 )
 from .events import utc_now_iso
-from .knowledge_pack import load_pack_discovery_priors, load_pack_failure_rules
+from .cargo_pack import load_cargo_pack_discovery_priors, load_cargo_pack_failure_rules
 from .systematize import normalize_category, summarize_ledger
 
 TELEMETRY_WEIGHTS_NAME = "telemetry_weights.json"
@@ -298,8 +298,8 @@ def reap_fleet_telemetry(
     limit = max(100, int(max_lines))
     claims_dir = cfg.paths.claims_dir
 
-    pack_rules = load_pack_failure_rules(cfg.paths.root)
-    pack_priors = load_pack_discovery_priors(cfg.paths.root)
+    pack_rules = load_cargo_pack_failure_rules(cfg.paths.root)
+    pack_priors = load_cargo_pack_discovery_priors(cfg.paths.root)
     active_failure_patterns = pack_rules["failure_patterns"] or _FAILURE_PATTERNS
     active_py_patterns = pack_rules["python_scratch_patterns"] or _PY_SCRATCH_PATTERNS
     active_lean_patterns = pack_rules["lean_scratch_patterns"] or _LEAN_SCRATCH_PATTERNS
@@ -514,7 +514,7 @@ def load_family_telemetry_adjustments(cfg: FleetConfig) -> dict[str, float]:
     adj_map = raw.get("family_adjustments")
     if not isinstance(adj_map, dict):
         return {}
-    pack_priors = load_pack_discovery_priors(cfg.paths.root)
+    pack_priors = load_cargo_pack_discovery_priors(cfg.paths.root)
     bounds_raw = (pack_priors.get("defaults") or {}).get("adjustment_bounds")
     if isinstance(bounds_raw, (list, tuple)) and len(bounds_raw) == 2:
         adj_min, adj_max = float(bounds_raw[0]), float(bounds_raw[1])

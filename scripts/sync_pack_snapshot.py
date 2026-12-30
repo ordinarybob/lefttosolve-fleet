@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync a verified Knowledge Pack snapshot into the core `lefttosolve-fleet` repository.
+"""Sync a verified Cargo Pack snapshot into the core `lefttosolve-fleet` repository.
 
 Updates:
 - `docs/LEAN4_PATTERNS.md` (from `knowledge/LEAN4_PATTERNS.md`, LF line endings)
@@ -24,12 +24,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from lts_fleet.config import atomic_write_bytes, atomic_write_text, reject_json_constant  # noqa: E402
 from lts_fleet.deliver_cargo import scan_text_security  # noqa: E402
-from lts_fleet.knowledge_pack import (  # noqa: E402
+from lts_fleet.cargo_pack import (  # noqa: E402
     DOC_APPLY_MAP,
     PACK_MANIFEST_FILE,
     PACK_PIN_FILE,
     PACK_REPO,
-    download_and_verify_pack,
+    download_and_verify_cargo_pack,
     lf_sha256,
     validate_discovery_priors_json,
     validate_failure_clusters_json,
@@ -105,7 +105,7 @@ def sync_pack_snapshot(
     if local_pack_dir is not None:
         verified = _load_local_verified_pack(Path(local_pack_dir), ref)
     else:
-        verified = download_and_verify_pack(ref=ref)
+        verified = download_and_verify_cargo_pack(ref=ref)
         if not verified.get("ok"):
             raise RuntimeError(str(verified.get("error") or "Pack download/verification failed."))
 
@@ -114,7 +114,7 @@ def sync_pack_snapshot(
 
     for pack_rel, doc_rel in DOC_APPLY_MAP.items():
         if pack_rel not in files:
-            raise ValueError(f"Required doc missing from Knowledge Pack: {pack_rel}")
+            raise ValueError(f"Required doc missing from Cargo Pack: {pack_rel}")
         lf_bytes = files[pack_rel].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         atomic_write_bytes(repo / doc_rel, lf_bytes)
 
@@ -137,16 +137,16 @@ def sync_pack_snapshot(
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Sync a verified Knowledge Pack snapshot into lefttosolve-fleet.")
+    p = argparse.ArgumentParser(description="Sync a verified Cargo Pack snapshot into lefttosolve-fleet.")
     p.add_argument("--repo-root", default=str(REPO_ROOT), help="Path to lefttosolve-fleet repository root")
-    p.add_argument("--ref", default="", help="Knowledge Pack tag/ref (e.g. v0.1.0)")
+    p.add_argument("--ref", default="", help="Cargo Pack tag/ref (e.g. v0.1.0)")
     p.add_argument("--local-pack-dir", default="", help="Optional local checkout of lefttosolve-fleet-pack")
     args = p.parse_args(argv)
 
     local_dir = Path(args.local_pack_dir).expanduser().resolve() if args.local_pack_dir else None
     pin_path = sync_pack_snapshot(Path(args.repo_root), ref=args.ref, local_pack_dir=local_dir)
     data = json.loads(pin_path.read_text(encoding="utf-8"))
-    print(f"Synced Knowledge Pack snapshot {data['ref']} (v{data['pack_version']}) -> {pin_path.name}")
+    print(f"Synced Cargo Pack snapshot {data['ref']} (v{data['pack_version']}) -> {pin_path.name}")
     return 0
 
 

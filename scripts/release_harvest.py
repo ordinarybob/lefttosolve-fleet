@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from lts_fleet.knowledge_pack import (  # noqa: E402
+from lts_fleet.cargo_pack import (  # noqa: E402
     DOC_APPLY_MAP,
     PACK_PIN_FILE,
     PACK_REPO,
@@ -297,7 +297,7 @@ def verify_pack_pin(repo_root: Path) -> list[str]:
     repo_root = Path(repo_root).resolve()
     pin_path = repo_root / PACK_PIN_FILE
     if not pin_path.is_file():
-        return [f"Missing pinned Knowledge Pack manifest: {PACK_PIN_FILE}"]
+        return [f"Missing pinned Cargo Pack manifest: {PACK_PIN_FILE}"]
     try:
         pin = json.loads(pin_path.read_text(encoding="utf-8"))
     except Exception as exc:

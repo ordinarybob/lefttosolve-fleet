@@ -1,4 +1,4 @@
-"""Verified Knowledge Pack status, update checking, syncing, and declarative rule loading.
+"""Verified Cargo Pack status, update checking, syncing, and declarative rule loading.
 
 Pulls data-only Markdown and JSON packs from `ordinarybob/lefttosolve-fleet-pack` over
 strict HTTPS with:
@@ -111,12 +111,12 @@ def validate_pack_ref(ref: str) -> str:
         or s.endswith("/")
         or s.startswith("-")
     ):
-        raise ValueError(f"Invalid Knowledge Pack ref: {ref!r}")
+        raise ValueError(f"Invalid Cargo Pack ref: {ref!r}")
     return s
 
 
 def validate_pack_rel_path(rel: str) -> str:
-    """Validate a relative file path inside the Knowledge Pack allowlist."""
+    """Validate a relative file path inside the Cargo Pack allowlist."""
     s = str(rel or "").strip()
     if (
         not s
@@ -125,11 +125,11 @@ def validate_pack_rel_path(rel: str) -> str:
         or ".." in s.split("/")
         or any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
     ):
-        raise ValueError(f"Invalid Knowledge Pack path: {rel!r}")
+        raise ValueError(f"Invalid Cargo Pack path: {rel!r}")
     if not any(s.startswith(pref) for pref in ALLOWED_PACK_PREFIXES):
-        raise ValueError(f"Knowledge Pack path outside allowed directories: {rel!r}")
+        raise ValueError(f"Cargo Pack path outside allowed directories: {rel!r}")
     if not any(s.endswith(suf) for suf in ALLOWED_PACK_SUFFIXES):
-        raise ValueError(f"Knowledge Pack file type not allowed: {rel!r}")
+        raise ValueError(f"Cargo Pack file type not allowed: {rel!r}")
     return s
 
 
@@ -236,9 +236,9 @@ def _validate_https_pack_url(url: str) -> urllib.parse.SplitResult:
     parts = urllib.parse.urlsplit(str(url or ""))
     host = (parts.hostname or "").strip().lower()
     if parts.scheme.lower() != "https":
-        raise ValueError(f"Refusing non-HTTPS Knowledge Pack URL: {url!r}")
+        raise ValueError(f"Refusing non-HTTPS Cargo Pack URL: {url!r}")
     if host not in ALLOWED_FETCH_HOSTS:
-        raise ValueError(f"Refusing Knowledge Pack URL outside host allowlist: {host!r}")
+        raise ValueError(f"Refusing Cargo Pack URL outside host allowlist: {host!r}")
     if parts.username or parts.password:
         raise ValueError("Refusing URL containing embedded credentials.")
     return parts
@@ -319,14 +319,14 @@ def _check_no_link_path(path: Path, root: Path, label: str) -> None:
 
 
 def validate_pack_manifest(manifest: Any) -> dict[str, Any]:
-    """Validate a Knowledge Pack `manifest.json` structure and return a normalized copy."""
+    """Validate a Cargo Pack `manifest.json` structure and return a normalized copy."""
     if not isinstance(manifest, dict):
-        raise ValueError("Knowledge Pack manifest must be a JSON object.")
+        raise ValueError("Cargo Pack manifest must be a JSON object.")
     if manifest.get("schema_version") != 1:
-        raise ValueError(f"Unsupported Knowledge Pack manifest schema_version: {manifest.get('schema_version')!r}")
+        raise ValueError(f"Unsupported Cargo Pack manifest schema_version: {manifest.get('schema_version')!r}")
     repo = str(manifest.get("repo") or "").strip()
     if repo != PACK_REPO:
-        raise ValueError(f"Unexpected Knowledge Pack repo in manifest: {repo!r} (expected {PACK_REPO!r})")
+        raise ValueError(f"Unexpected Cargo Pack repo in manifest: {repo!r} (expected {PACK_REPO!r})")
     pack_version = str(manifest.get("pack_version") or "").strip().lstrip("v")
     parse_semver_tuple(pack_version)
     min_fleet_version = str(manifest.get("min_fleet_version") or "").strip().lstrip("v")
@@ -335,9 +335,9 @@ def validate_pack_manifest(manifest: Any) -> dict[str, Any]:
 
     raw_files = manifest.get("files")
     if not isinstance(raw_files, list) or not raw_files:
-        raise ValueError("Knowledge Pack manifest 'files' must be a non-empty list.")
+        raise ValueError("Cargo Pack manifest 'files' must be a non-empty list.")
     if len(raw_files) > MAX_PACK_FILES:
-        raise ValueError(f"Knowledge Pack manifest exceeds {MAX_PACK_FILES} files.")
+        raise ValueError(f"Cargo Pack manifest exceeds {MAX_PACK_FILES} files.")
 
     norm_files: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
@@ -347,7 +347,7 @@ def validate_pack_manifest(manifest: Any) -> dict[str, Any]:
             raise ValueError("Each manifest file entry must be an object.")
         rel = validate_pack_rel_path(str(entry.get("path") or ""))
         if rel in seen_paths:
-            raise ValueError(f"Duplicate path in Knowledge Pack manifest: {rel!r}")
+            raise ValueError(f"Duplicate path in Cargo Pack manifest: {rel!r}")
         seen_paths.add(rel)
         raw_sz = entry.get("bytes")
         if isinstance(raw_sz, bool) or not isinstance(raw_sz, int) or raw_sz <= 0:
@@ -356,7 +356,7 @@ def validate_pack_manifest(manifest: Any) -> dict[str, Any]:
             raise ValueError(f"File {rel!r} exceeds {MAX_FILE_BYTES} byte limit.")
         total_bytes += raw_sz
         if total_bytes > MAX_TOTAL_PACK_BYTES:
-            raise ValueError(f"Knowledge Pack total size exceeds {MAX_TOTAL_PACK_BYTES} byte limit.")
+            raise ValueError(f"Cargo Pack total size exceeds {MAX_TOTAL_PACK_BYTES} byte limit.")
         sha = str(entry.get("sha256") or "").strip().lower()
         if not _SHA256_HEX_RE.fullmatch(sha):
             raise ValueError(f"Invalid sha256 digest for {rel!r}.")
@@ -514,7 +514,7 @@ def resolve_latest_pack_ref(fetcher: FetcherFn | None = None) -> str:
     raw_tags = fetch(tags_url, MAX_MANIFEST_BYTES)
     tags_data = json.loads(raw_tags.decode("utf-8"), parse_constant=reject_json_constant)
     if not isinstance(tags_data, list):
-        raise ValueError("Could not parse Knowledge Pack tags from GitHub.")
+        raise ValueError("Could not parse Cargo Pack tags from GitHub.")
     best: tuple[tuple[int, int, int], str] | None = None
     for entry in tags_data:
         if not isinstance(entry, dict):
@@ -562,8 +562,8 @@ def _doc_matches_sha(path: Path, expected_sha: str) -> bool:
         return False
 
 
-def get_pack_status(workspace_root: Path | None) -> dict[str, Any]:
-    """Return merged Knowledge Pack status from workspace `pack/state.json` or bundled `pack_pin.json`."""
+def get_cargo_pack_status(workspace_root: Path | None) -> dict[str, Any]:
+    """Return merged Cargo Pack status from workspace `pack/state.json` or bundled `pack_pin.json`."""
     pin = load_bundled_pack_pin()
     if workspace_root is not None:
         ws = Path(workspace_root)
@@ -609,7 +609,7 @@ def get_pack_status(workspace_root: Path | None) -> dict[str, Any]:
     }
 
 
-def check_pack_update(
+def check_cargo_pack_update(
     workspace_root: Path | None,
     *,
     ref: str = "",
@@ -617,7 +617,7 @@ def check_pack_update(
 ) -> dict[str, Any]:
     """Check `ordinarybob/lefttosolve-fleet-pack` for a newer compatible pack without writing files."""
     fetch = fetcher or _default_fetch_bytes
-    status = get_pack_status(workspace_root)
+    status = get_cargo_pack_status(workspace_root)
     resolved_ref = validate_pack_ref(ref) if str(ref or "").strip() else resolve_latest_pack_ref(fetcher=fetch)
     manifest_url = f"https://raw.githubusercontent.com/{PACK_REPO}/{resolved_ref}/{PACK_MANIFEST_FILE}"
     raw_manifest = fetch(manifest_url, MAX_MANIFEST_BYTES)
@@ -657,12 +657,12 @@ def check_pack_update(
     }
 
 
-def download_and_verify_pack(
+def download_and_verify_cargo_pack(
     *,
     ref: str = "",
     fetcher: FetcherFn | None = None,
 ) -> dict[str, Any]:
-    """Download, hash-verify, schema-validate, and security-scan a Knowledge Pack entirely in memory."""
+    """Download, hash-verify, schema-validate, and security-scan a Cargo Pack entirely in memory."""
     from .deliver_cargo import scan_text_security
 
     fetch = fetcher or _default_fetch_bytes
@@ -670,7 +670,7 @@ def download_and_verify_pack(
     manifest_url = f"https://raw.githubusercontent.com/{PACK_REPO}/{resolved_ref}/{PACK_MANIFEST_FILE}"
     raw_manifest = fetch(manifest_url, MAX_MANIFEST_BYTES)
     if b"\x00" in raw_manifest:
-        raise ValueError("Knowledge Pack manifest contains NUL bytes.")
+        raise ValueError("Cargo Pack manifest contains NUL bytes.")
     manifest_obj = json.loads(raw_manifest.decode("utf-8"), parse_constant=reject_json_constant)
     manifest = validate_pack_manifest(manifest_obj)
     manifest_sha = hashlib.sha256(raw_manifest).hexdigest()
@@ -681,7 +681,7 @@ def download_and_verify_pack(
         return {
             "ok": False,
             "error": (
-                f"Knowledge Pack v{manifest['pack_version']} requires LeftToSolve Fleet >= v{manifest['min_fleet_version']} "
+                f"Cargo Pack v{manifest['pack_version']} requires LeftToSolve Fleet >= v{manifest['min_fleet_version']} "
                 f"(installed: v{__version__})."
             ),
             "incompatible": True,
@@ -788,7 +788,7 @@ def _baseline_doc_hashes(ws_root: Path, doc_rel: str, prev_state: dict[str, Any]
     return hashes
 
 
-def apply_verified_pack(
+def apply_verified_cargo_pack(
     workspace_root: Path,
     verified_bundle: dict[str, Any],
     *,
@@ -799,7 +799,7 @@ def apply_verified_pack(
         return verified_bundle
     ws = Path(workspace_root)
     if is_link_or_junction(ws):
-        raise ValueError(f"Refusing to sync Knowledge Pack into symlink/junction workspace: {ws}")
+        raise ValueError(f"Refusing to sync Cargo Pack into symlink/junction workspace: {ws}")
     ws.mkdir(parents=True, exist_ok=True)
     pack_dir = ws / PACK_DIR_NAME
     docs_dir = ws / "docs"
@@ -898,25 +898,25 @@ def apply_verified_pack(
     }
 
 
-def sync_knowledge_pack(
+def load_cargo_pack(
     workspace_root: Path,
     *,
     ref: str = "",
     force_docs: bool = False,
     fetcher: FetcherFn | None = None,
 ) -> dict[str, Any]:
-    """Download, verify, security-scan, and atomically apply a Knowledge Pack into `workspace_root`."""
+    """Download, verify, security-scan, and atomically apply a Cargo Pack into `workspace_root`."""
     ws = Path(workspace_root)
     if is_link_or_junction(ws):
-        raise ValueError(f"Refusing to sync Knowledge Pack into symlink/junction workspace: {ws}")
-    verified = download_and_verify_pack(ref=ref, fetcher=fetcher)
+        raise ValueError(f"Refusing to sync Cargo Pack into symlink/junction workspace: {ws}")
+    verified = download_and_verify_cargo_pack(ref=ref, fetcher=fetcher)
     if not verified.get("ok"):
         return verified
-    return apply_verified_pack(ws, verified, force_docs=force_docs)
+    return apply_verified_cargo_pack(ws, verified, force_docs=force_docs)
 
 
-def is_pack_managed_doc(workspace_root: Path, rel_key: str, current_sha: str) -> bool:
-    """Return True if `rel_key` matches a synced Knowledge Pack document hash."""
+def is_cargo_pack_managed_doc(workspace_root: Path, rel_key: str, current_sha: str) -> bool:
+    """Return True if `rel_key` matches a synced Cargo Pack document hash."""
     if rel_key not in DOC_TO_PACK_MAP or not current_sha:
         return False
     ws = Path(workspace_root)
@@ -934,7 +934,7 @@ def is_pack_managed_doc(workspace_root: Path, rel_key: str, current_sha: str) ->
     return _doc_matches_sha(pack_file, norm_sha)
 
 
-def resolve_pack_baseline_doc(workspace_root: Path, rel_doc: str) -> Path | None:
+def resolve_cargo_pack_baseline_doc(workspace_root: Path, rel_doc: str) -> Path | None:
     """Return synced pack baseline Markdown file path for `docs/LEAN4_PATTERNS.md` or `docs/FLEET_SOP.md`."""
     pack_rel = DOC_TO_PACK_MAP.get(rel_doc)
     if not pack_rel:
@@ -960,7 +960,7 @@ def _pack_version_for_workspace(ws: Path) -> str:
     return ""
 
 
-def load_pack_failure_rules(workspace_root: Path | None) -> dict[str, Any]:
+def load_cargo_pack_failure_rules(workspace_root: Path | None) -> dict[str, Any]:
     """Fail-soft mtime+size-cached loader for `<workspace>/pack/rules/failure_clusters.json`."""
     empty: dict[str, Any] = {
         "source": "builtin",
@@ -1007,7 +1007,7 @@ def load_pack_failure_rules(workspace_root: Path | None) -> dict[str, Any]:
     return result
 
 
-def load_pack_discovery_priors(workspace_root: Path | None) -> dict[str, Any]:
+def load_cargo_pack_discovery_priors(workspace_root: Path | None) -> dict[str, Any]:
     """Fail-soft mtime+size-cached loader for `<workspace>/pack/rules/discovery_priors.json`."""
     empty: dict[str, Any] = {
         "source": "builtin",

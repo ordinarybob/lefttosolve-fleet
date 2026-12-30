@@ -1770,9 +1770,9 @@ def _materialize_workspace_assets(
                         next_manifest[rel_key] = bundled_sha
                     else:
                         try:
-                            from .knowledge_pack import is_pack_managed_doc
+                            from .cargo_pack import is_cargo_pack_managed_doc
 
-                            pack_managed = is_pack_managed_doc(ws_root, rel_key, current_sha)
+                            pack_managed = is_cargo_pack_managed_doc(ws_root, rel_key, current_sha)
                         except Exception:
                             pack_managed = False
                         if pack_managed:
