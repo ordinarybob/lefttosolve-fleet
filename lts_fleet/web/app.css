@@ -163,6 +163,239 @@ body::before {
   50% { opacity: 0.90; }
 }
 
+/* Overview flight is enabled locally even with Windows animation effects off.
+   The existing star field keeps its system preference. */
+@media screen {
+  #panel-overview {
+    --turn: clamp(28px, 25vw - 450px, 5.5vw);
+    --far-turn: calc(100vw - var(--turn));
+    --pilot: clamp(24px, 1.75vw, 54px);
+    --wing-gap: min(135%, var(--turn) - 11px);
+    --flight-light: 0.32;
+  }
+  :root[data-theme="dark"] #panel-overview { --flight-light: 0.8; }
+
+  #ov-live-content::before, #ov-live-content::after,
+  .ov-shell-grid::before, .ov-shell-grid::after,
+  .ov-center-col::before,
+  #panel-overview:where(:has(> #ov-live-content:not(.hidden)))::before,
+  #panel-overview:where(:has(> #ov-live-content:not(.hidden)))::after {
+    content: "";
+    position: fixed;
+    z-index: -1;
+    pointer-events: none;
+    opacity: 0;
+    background: center / contain no-repeat;
+    animation: 96s linear infinite;
+  }
+
+  #ov-live-content::before, .ov-shell-grid::before, .ov-shell-grid::after {
+    --hull: var(--pilot);
+    --wing: 0px;
+    width: var(--hull);
+    aspect-ratio: 1 / 3;
+    left: calc(-0.5 * var(--hull));
+    top: calc(-0.48 * var(--hull));
+    transform-origin: 50% 16%;
+    animation-name: fleet-orbit, fleet-depth;
+    animation-timing-function: linear, ease-in-out;
+    animation-delay: -91s;
+  }
+  #ov-live-content::before { background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAF0AAAEXCAMAAAD4G7hPAAAA6lBMVEVMaXFk6P9gmf9bmf9cmf9hmf9dl/9elP9imP9ilv9/f/9dmf5hl/9k6/9fm/9i6f9i5/9emf9fmv5mZv9fj/9bmf9m6v9amf9j5/9bmv9emf9m6f9zXP9km/9nZ/9jVf9emv9hzv9iz/9emf9hmv9jzv9jz/9k6/9hmv9fX/9cl/9paf9jz/9hz/9emv9kz/9fl/9izv9/f/9h6v5e4v9fm/9bnf9g6/9iz/9iz/9rZP9i3v9fmf9jz/9qav9waf9zc/9kzv9gl/////8gOIsQD0y03f//UDUg7///3kYckP/K//9Beur6KXE7NyWJAAAAQ3RSTlMAUTo1NzxKK0MxBD8vZkh1WEE4CiBLfS1uPUZfFjMbElm+w2lerrMzYxhFEZyiVItAyQZwNjMqQpGoJh9ulx8iC7lPAVKxewAAAAlwSFlzAAALEgAACxIB0t1+/AAAA2dJREFUeNrtmelSKkEMhQFxQ9wVFRXcxQ1cwR0UBAR9/9e5KVLG3DDTiuXcut2d8yMVzvR8PTWTCU0Tiw2ier0ei05Kd44O6GazGdUESneO3mq1gPv6+goRcqUL+tvbm7f0sIJrNBr1D0H+wx5nMx3eRjPaMEHguW7Qw5oU+i8fwnYW1ub8oRO60+m0222IYRM4TIf23X/4+3RwgOAkvdWTAd3tdg0T9J/uKp2aVxhdtDNX6bQYEjcdIi9HotNRA8EZOu9imH9J5xOYluBO0MUKAExw8DuPJ0Sn0nSSTuUl1otYYVhqmFOCuRjfX6Zu0GlooydoSQTCDsUTpEOOg8Xdd4MehsYzDXQ+LHQCm+k4GstRoMWU8Hu13+SDqSg/vwJtpmPZcTSNw4bFOxp/M7HLi7Nw/OeC0lo6vZD8vjd7wlbOfS4+QJxLr7HtdI7mXLzp2NDFNx+a9FHM8VmUltPJfWHCYoUEX8WXv0UmDeMXhBPYTieoeTuM/8YINLloGqvpZvU/iTDzJ7KBDj8nwg61exK7pdz8mmYz3TC025OgczPwgjyh01FaR+B+hw9089BAuvmCnKGbWxCBaN2MOx2/8C+ZzfRMJkMgooMDvuf06elpTBYXF9/f3yEK31v68vIyJlNTU0CHKHxv6ZOTk5hks1lYGkIUvrf01dVVTMbGxs7OziAK31v6zMwMJrOzs1tbWxCF7y09Ho9jMjExsbm5CVH43tJHRkYwGR4efnp6gih8b+n0ciYSib29PYjC95a+srKCydzc3O7uLkThe0tPJpOYDA0N3dzcQBS+t/Tx8XFM1tfXT05OIArfW/ro6Cjhjo+PCUq+t3RSOp1+eHiAGItCFtIXFhYwWVpaur6+hih8b+m5XI5KsFQqUSGS7y19bW2N8vv7+0DfT3o+n6d8e3s70PeTzlUoFGLRyTb6/Pw85Ts7O4G+n3SujY2NCJ+qbfRUKkV5sVgM9P2kcz0/P0f4VG2m/86+hov0w8NDpQtdXFxAPD09VXqgaLtQ6WE7QUoXurq6UrpqIJXLZaUH6vb2VumBqlar/GOlUlE66vHxMcL7bjNdFaaDgwOlqwbS0dGR0lUDqVarYbK/v6901Xd0fn6udJVKpfpnury8VLpKpVKp/mfd3d0pXaVSqVQqlUpls/4A9cHBj0pMOpsAAAAASUVORK5CYII="); }
+  .ov-shell-grid::before, .ov-shell-grid::after {
+    --hull: clamp(17px, 1.2vw, 37px);
+    --wing: calc(-1 * var(--wing-gap));
+    background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEUAAADPCAMAAACUeOylAAAAtFBMVEVMaXGKXf+JW/+GVv+CXf+FXP96ev+FWv+EWf+qo/6BXf+HVv+qov+IVv6oov+ro/+IV/6FWv+JWf+Zmf+HXv+IW/+HWv+DV/+ejP+qnv9vdv6IW/6KXf+div+fi/+ei/+qoP+IXv+qpf9qc/+kpP+EWP+HW/+HXP+cif+IW/9xcf9/f/////9tbf+fi/+IWf+eiv+fiv/6/f8iRLqez/8JEktR//ISlf/6Wf//3f+WSflASv/vWxMJAAAAMnRSTlMARDI1MSwbQUdwOS9mOFNcKTtKBT5LIjqPQilwWrXDvDZhMx8fNEBNrlQkBgEVpmmXnqYcUOsAAAAJcEhZcwAACxIAAAsSAdLdfvwAAAJvSURBVGje7ZnnciIxEITJOeecc4bFxPd/r+vzmDkhXPiuzJWlqe0fjTQ781HMriQoPJ6vtNvtPN+XMRQg9vv9d0Eu5T9TDoeDGAp1hCgYW0d5/PC7e/3VKjWYQk15u+mxNeZTcEe1JBSfTqfz+Qwn0JN8AynH4/GxKRpFbY2abyCFVp3jOOpT+0jh1iDzk33HMApEFBqjBai8XC5AwDGmZlElMj9ZoiZRKIOvYUpt4tVIjWAQZerbqDEUDYEBnksaH26iKeJq2h3IJArVYO68S0093qS+AaXRe/9Zk8ZQ8MInsXMTjfmuM0LLocb9BplEURH7d+FJpbvr3IuCtCw5n0BGUfij0qrjew+93YuClMBLlFhGUahe3WsoQhlqkONq8kfEJAoJG716jQ4z7TsTHW9amufJ/EcpXPNI4e9MjxStyigKTmJtygX8vNKB/aTKKIomXI5GoxgUi0VQ4Bgj8kWZwRQokUjAI5HI9XqFc8ReSjqdhnu9XmwfcI7YS0mlUvBwONxqteAcsZeSy+XghUKh3W7DOWIvhXqRzWabzSacI/ZSYrEYPJlMTiYTOEfspQQCAbjf71+tVnCO2EvJZDJwn8+33W7hHLGXUiqV4PF4fLPZwDliLyUUCsGDwWClUoFzxF4Kq16vv+CfH5Mo6/VaGKXb7cqg5PN5GjQaDS1iKYU1nU5f0F2TKOPxWBiFfpDIoNBPx9FoJIZCKpfLwijD4VAYRZ5qtZowymw2U6fVatV2Sr/ff0FfTKLI03K5FEYRrF6vJ4wiRvP5XBhFnhaLhTCKDHU6HWEUV65+XIPBQBjFlStXrly5cvWP+gXLrPw/pqwcHgAAAABJRU5ErkJggg==");
+    animation-delay: -90.3s;
+  }
+  .ov-shell-grid::after {
+    --wing: var(--wing-gap);
+    background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEUAAADPCAMAAACUeOylAAAAtFBMVEVMaXGcov+fn/+env+jo/7/mf+cpf+kpP+hof9v6v6iov+lpf+kpP+jo/9u5v9w6/9x6/+cnP+hof/Pev+lpf+fn/+hp/6iov+B0f9+1f/Vg/+mpv/Zgv6iov+lpf/Uf//ahf9s6/9/0/9q3v9+0f9/0f9u6/+hpP9s4v9/0/+A0//Uf/+jo/7///+fo/+jo/+A0/+lpf///P9VJrnlvP8ZDVb/p8T/OXkj+//Y//8Uj/+pDubM3YpwAAAAMnRSTlMALDsyOAU5QUdwL0Q+NVNmXDFKGyJLKWm1jx80KTphJBVCph+XrjNaNp7DBnABQFS8Ta/9ARcAAAAJcEhZcwAACxIAAAsSAdLdfvwAAAJvSURBVGje7ZnnciIxEITJOeecc4bFxPd/r+vzmDkhXPiuzJWlqe0fjTQ781HMriQoPJ6vtNvtPN+XMRQg9vv9d0Eu5T9TDoeDGAp1hCgYW0d5/PC7e/3VKjWYQk15u+mxNeZTcEe1JBSfTqfz+Qwn0JN8AynH4/GxKRpFbY2abyCFVp3jOOpT+0jh1iDzk33HMApEFBqjBai8XC5AwDGmZlElMj9ZoiZRKIOvYUpt4tVIjWAQZerbqDEUDYEBnksaH26iKeJq2h3IJArVYO68S0093qS+AaXRe/9Zk8ZQ8MInsXMTjfmuM0LLocb9BplEURH7d+FJpbvr3IuCtCw5n0BGUfij0qrjew+93YuClMBLlFhGUahe3WsoQhlqkONq8kfEJAoJG716jQ4z7TsTHW9amufJ/EcpXPNI4e9MjxStyigKTmJtygX8vNKB/aTKKIomXI5GoxgUi0VQ4Bgj8kWZwRQonU7DI5HI9XqFc8ReSiaTgcfjcWwfcI7YS0mlUvBwODybzeAcsZeSy+XgiURis9nAOWIvhXrh8/kqlQqcI/ZSQqEQPBAIDIdDOEfspWSzWXgymez1enCO2EsplUpwv98/nU7hHLGXUigU4LFYbDAYwDliLyWfz8O9Xm+1WoVzxF4Ka7FYvOCfH5Mo5XJZGKXVasmgBINBGozHYy1iKYW1Xq9f0F2TKNvtVhiFfpDIoNBPx9VqJYZCajabwij1el0YRZ4ajYYwSrvdVqfdbtd2Sq1We0FfTKLIU6fTEUYRrNFoJIwiRvP5XBhFnpbLpTCKDE0mE2EUV65+XP1+XxjFlStXrly5cvWP+gUExPw/7jv4ZgAAAABJRU5ErkJggg==");
+    animation-delay: -90.17s;
+  }
+
+  /* Two brief passes, one on each side of the figure eight. */
+  #panel-overview::before, #panel-overview::after {
+    --unit: min(1.1vw, 0.31 * var(--turn), 34px);
+    width: calc(var(--unit) * 5.6);
+    height: var(--unit);
+    top: 35vh;
+    left: var(--turn);
+    margin: calc(-0.5 * var(--unit)) 0 0 calc(-2.8 * var(--unit));
+    background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAZgAAABUCAMAAACIuNEcAAAAJFBMVEVMaXHKEVkQCSL/QHz/9ftkD1z/3ugIBiHyGFT/////vNP/+u9WWPYIAAAAAXRSTlMAQObYZgAAAAlwSFlzAAALEgAACxIB0t1+/AAAAm9JREFUeNrtm9tuwjAQBaE0IdD//99aWLVWvu5uYmikOQ8VAdtT70QxxHC5kM/lIUI1EEMQc8Z8F6EmiCGIOaOYTBI1QQxBzNkXG+qAGDJbzGMUiuvO+soBdw4QgxjE2D+j8pH181YQgxjEeMXcG7mcav+j3AiZsV4O1+O1CGIQg5j3iHnPJuu89+VxFmEcuUCWh4dMp7Uep/ERgxjEvFmMv+dx78gPOTOyxbJ1eOB05Ep8/PmNGMQgppbb7dYXY7rot0arPu8W46NoDt2U1lDDTxet0RCDGMRYxVRfW9vpMDqTKV+667KTkv3b/UM3xbcqdyiIQQxiHGI681HevmyNo3nVOhMTxSHGNxermEFNEIMYxFhqsm1btcXzLyZGGM1E8VkxUaxi3HMxiRlSEIMYxLjFyEZ6Ma0Rhm1M+zFuikmMm9ISU71doqEgBjGIMYkJuV6vsWl4UIoZ3lsMvSJAdtdQVl12UrIzrH/oprQqVj2/lRTEIAYxVjEpJaaVfncN5anLURSlGB8l3pNtTSG7XaKkIAYxiDGJkU31myWdvkqKaT9mP0Vz6Kb0Z6TpixjEIGa/mNh6WZb4eNElNdYyoNgplAwxUExiYof490uX1N60rQLFSqFkiIFixYRrX+j/80oHkBrI6yyUSRRKhhgo1kiMJMXnJSNhHN93gULJEANlHiVudlZJCZMx4iYrlKkUSoYYKFZG2i2Qb/XS/kH5ZPrKCJRJFEqGGCgmMelHBem6OUwaXf/jCihWCiVDDBSTGHnplHfoYrLHWUtHoFAyxECZR9leyfYbJEbuJWSNocyjUDLEQCGEEEIIIf8yvzUQyT2dqFPiAAAAAElFTkSuQmCC");
+    animation-name: fleet-equation;
+  }
+  #panel-overview::after {
+    left: var(--far-turn);
+    background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAdEAAABUCAMAAADqF/12AAAAJFBMVEVMaXEQCSLaOBr/9rH/rB7//eeUFEn///8IBiH6Yxn/+u//5YCY359FAAAAAXRSTlMAQObYZgAAAAlwSFlzAAALEgAACxIB0t1+/AAAAqFJREFUeNrtnO1uqzAQBVOSNE15//etFSuW5Q9Y2wtZV3N+VFeEDKszvaEY2stFI48ol6nC5PSCUYxON/k9yyylMDm9YBSjkxpNjjRRL0xOLxjF6LyTz1UKk9MLRull6smvrxhcUpluciudYxSjGDXc+ThafdFZuJiCToxiFKPWOn9UkqDjHCdAF6gy+dH3PvU7xyhGMWrb6L2ScADjRtV7ecgyovPYzjGKUYzaNvqT5YgnIdSZ13oGr5Husozzj+ocoxjFqG2j+RlChZ4w47pVzkYBGPeicpVymtHi/yuMYhSj/9to3LXuCstVlnH+7sbxHyyK0Z1cczkKoxjFqA2jt9tN5WxU5OQb+4wK4X1G5XCteuWTd8AxilGM2je60bvwkEVIcXty1il+6yRnIzncZX1nd2MHvEOnHN5qtDohRjGK0RmMJq81GS0Sdl/a7boP3mS0Cd56f7R18mK9tUW0rWIxilGM2jbq8nw+k5dDBfEadLEX/0ZHqCnJ4XKjHfDjJm+67vrs5BjFKEaNG12WxR8gvsZYs4SNCd291xHk8CajrfC1nvyiqAm+ytI9ebHzvskxilGMGjcaDrB9OzBsTM4HO+gSXPjURQdcfueyFd50f7SvFsXJMYpRjNo3Gnb6liV/I3A7cHrBKKUbN+qhbj/39UuWsL/kZh7w8+H0glFKN27Uf0C7t/2+ssENO4g+zYF/Dk4vGKX0iYzGB/DbY/Tg6MDPgdMLRinduFG/BJwfINAT9NaDEcANwOkFo5RuGe6fdQgHiD/QfZKNfmfhL4cAPx9OLxildMvw+GngRRb5b+UBPx9OLxildPtG45+nw607n+TfYR/hH6EAfj6cXjBK6caNJqsY2wsTuzsANwWnF4wCN26UEEIIIYSQmfMHJPfp7zfQBV0AAAAASUVORK5CYII=");
+    animation-delay: -48s;
+  }
+  #ov-live-content::after, .ov-center-col::before {
+    --mark: clamp(18px, 1.1vw, 34px);
+    width: var(--mark);
+    height: var(--mark);
+    top: calc(-0.5 * var(--mark));
+    left: calc(-0.5 * var(--mark));
+    background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFoAAABaCAMAAAAPdrEwAAAAD1BMVEVMaXGzShn/rRb/9Zbz/f/SZaCuAAAAAXRSTlMAQObYZgAAAAlwSFlzAAALEgAACxIB0t1+/AAAAH9JREFUWMPtl0EKgDAMBFv1/29W9BIstiksQtKZ82YOJSRpKQAKqgH1pdsMSntA9ePdDTJ7cPVxg5oOYYawZQAA/jnUJbHoaruuOmXOWHT166D5KnPGMqn7964zlklNhzBDUE8tGtZu+44e9fQ3EjXqpGpmCOphmTCGGnV69aqcyOwJxzqVY8sAAAAASUVORK5CYII=");
+    animation-name: fleet-lemma;
+  }
+  .ov-center-col::before {
+    --mark: clamp(23px, 1.45vw, 42px);
+    background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFQAAABUCAMAAAArteDzAAAAD1BMVEVMaXE9/5TK/+IIZ0kILzawYZZqAAAAAXRSTlMAQObYZgAAAAlwSFlzAAALEgAACxIB0t1+/AAAAJ9JREFUWMPt2NEKgCAMhWFN3/+ZEyIQdTOP3Ry3/yooPoLKSSF4nud5i8UYr7dybAptRFNoL9pBh6IRVBJTSsejing8qos5Z1L0y1RYvk0qVHeRR8SGSi74ehKivYt/mjxoOS25+LJEhUouviTzoOUKxQXHEQ8quU3Lo5gHnbrgNoQHVdytLRgPWrtNuEiFDt1dkQp93Lp/fjjxoJ53ejfBRBBsm0dT8gAAAABJRU5ErkJggg==");
+    animation-name: fleet-check;
+  }
+}
+
+@media screen and (max-width: 1980px) {
+  #panel-overview::before, #panel-overview::after {
+    width: 52px;
+    height: 14px;
+    margin: -7px 0 0 -26px;
+    background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAH4AAAAqCAMAAABC4h9bAAAAD1BMVEVMaXH/UoP/5vNPTHvm7v9Y1fCGAAAAAXRSTlMAQObYZgAAAAlwSFlzAAALEgAACxIB0t1+/AAAAI9JREFUWMPtlEEOwCAIBKXl/2/uwUiIqLUh1MOyB2NxYZoglnJCV1NJvPr+86cS3+9O9T7xGwmzyyHxxenUA493Tp2u2xWxNVevHiTe3/t9/Pz9S3x47xP/qbUe/PtgY+NTR0REsqmy8UADNl6id5N26LQoAza+HjOzrMMBCTTA47WGyYEGYLx127EJNODiH/3xCaMIfnbuAAAAAElFTkSuQmCC");
+  }
+  #panel-overview::after { background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAJ8AAAAqCAMAAACawnkUAAAAD1BMVEVMaXH/njD/9r5PTHvm7v/PwFuZAAAAAXRSTlMAQObYZgAAAAlwSFlzAAALEgAACxIB0t1+/AAAAMFJREFUWMPtlu0KgCAMRbV8/2cukMSPueZWjeDeH1FyPZ1IoxCGbFeCNu8S4PcEQU6fNS1+9wT4acnMuxcOuu0P+FGEDsdwZ34SwtaGhzQF+Nn8utuTCIZeXzKEpe8ITYCfyo9ZFqvfF37tSp4wSBY4/MR+Qrrd74H/FPip/uXk6++N6fcQ+H0EQf6XGGM5yRnHPQvwMxfy0H6lbtTT3ArwMxfOi5RSOZLb3LMAP7NfHXKyZwF+hsLYHje/ZwF++sIBwAIM30JVM4AAAAAASUVORK5CYII="); }
+}
+
+@keyframes fleet-depth {
+  0%, 4%, 46%, 54%, 96%, 100% { opacity: var(--flight-light); }
+  13%, 37%, 63%, 87% { opacity: calc(var(--flight-light) * 0.46); }
+  25%, 75% { opacity: calc(var(--flight-light) * 0.33); }
+}
+
+@keyframes fleet-equation {
+  0%, 2.65% { opacity: 0; transform: translate3d(-6%, -3.6vh, 0) scale(0.85); }
+  3.7% { opacity: calc(0.9 * var(--flight-light)); transform: translate3d(-3%, -2.5vh, 0) scale(0.94); }
+  5.99% { opacity: var(--flight-light); transform: translate3d(0, 0, 0) scale(1); }
+  6.25%, 100% { opacity: 0; transform: translate3d(0, 0.2vh, 0) scale(0.24); }
+}
+
+@keyframes fleet-lemma {
+  0%, 100% { opacity: 0; }
+  5.2083% { opacity: 0; transform: translate3d(var(--turn), calc(56vh - 0.52 * var(--pilot)), 0) scale(0.43); }
+  5.3021% { opacity: calc(1.13 * var(--flight-light)); transform: translate3d(var(--turn), calc(53.6vh - 0.46 * var(--pilot)), 0) scale(1); }
+  5.9479% { opacity: calc(1.13 * var(--flight-light)); transform: translate3d(var(--turn), 36vh, 0) scale(1); }
+  6.0469% { opacity: 0; transform: translate3d(var(--turn), 34vh, 0) scale(0.43); }
+  55.2083% { opacity: 0; transform: translate3d(var(--far-turn), calc(56vh - 0.52 * var(--pilot)), 0) scale(0.43); }
+  55.3021% { opacity: calc(1.13 * var(--flight-light)); transform: translate3d(var(--far-turn), calc(53.6vh - 0.46 * var(--pilot)), 0) scale(1); }
+  55.9479% { opacity: calc(1.13 * var(--flight-light)); transform: translate3d(var(--far-turn), 36vh, 0) scale(1); }
+  56.0469% { opacity: 0; transform: translate3d(var(--far-turn), 34vh, 0) scale(0.43); }
+}
+
+@keyframes fleet-check {
+  0%, 100% { opacity: 0; }
+  6.0313% { opacity: 0; transform: translate3d(var(--turn), 35vh, 0) scale(0.35); }
+  6.3229% { opacity: calc(1.12 * var(--flight-light)); transform: translate3d(var(--turn), 34.65vh, 0) scale(1.08); }
+  6.5625% { opacity: calc(1.04 * var(--flight-light)); transform: translate3d(var(--turn), 34.38vh, 0) scale(1); }
+  7.1771% { opacity: var(--flight-light); transform: translate3d(var(--turn), 33.65vh, 0) scale(1); }
+  7.7813% { opacity: 0; transform: translate3d(var(--turn), 32.8vh, 0) scale(0.87); }
+  56.0313% { opacity: 0; transform: translate3d(var(--far-turn), 35vh, 0) scale(0.35); }
+  56.3229% { opacity: calc(1.12 * var(--flight-light)); transform: translate3d(var(--far-turn), 34.65vh, 0) scale(1.08); }
+  56.5625% { opacity: calc(1.04 * var(--flight-light)); transform: translate3d(var(--far-turn), 34.38vh, 0) scale(1); }
+  57.1771% { opacity: var(--flight-light); transform: translate3d(var(--far-turn), 33.65vh, 0) scale(1); }
+  57.7813% { opacity: 0; transform: translate3d(var(--far-turn), 32.8vh, 0) scale(0.87); }
+}
+
+@keyframes fleet-orbit {
+  0%, 100% { transform: translate3d(var(--turn), 56vh, 0) rotate(0deg) scale(1) translateX(var(--wing)); }
+  2.0833% { transform: translate3d(var(--turn), 47vh, 0) rotate(0deg) scale(0.9942) translateX(var(--wing)); }
+  2.7778% { transform: translate3d(calc(0.0809vw + 1 * var(--turn)), 44.0055vh, 0) rotate(5.7246deg) scale(0.9897) translateX(var(--wing)); }
+  3.4722% { transform: translate3d(calc(0.3228vw + 1 * var(--turn)), 41.0438vh, 0) rotate(11.4603deg) scale(0.9841) translateX(var(--wing)); }
+  4.1667% { transform: translate3d(calc(0.7229vw + 1 * var(--turn)), 38.1473vh, 0) rotate(17.2183deg) scale(0.9772) translateX(var(--wing)); }
+  4.8611% { transform: translate3d(calc(1.2769vw + 1 * var(--turn)), 35.3479vh, 0) rotate(23.0085deg) scale(0.9693) translateX(var(--wing)); }
+  5.5556% { transform: translate3d(calc(1.9787vw + 1 * var(--turn)), 32.6761vh, 0) rotate(28.84deg) scale(0.9602) translateX(var(--wing)); }
+  6.25% { transform: translate3d(calc(2.8207vw + 1 * var(--turn)), 30.1612vh, 0) rotate(34.7204deg) scale(0.9502) translateX(var(--wing)); }
+  6.9444% { transform: translate3d(calc(3.7936vw + 1 * var(--turn)), 27.8308vh, 0) rotate(40.6555deg) scale(0.9393) translateX(var(--wing)); }
+  7.6389% { transform: translate3d(calc(4.8868vw + 1 * var(--turn)), 25.7105vh, 0) rotate(46.6488deg) scale(0.9275) translateX(var(--wing)); }
+  8.3333% { transform: translate3d(calc(6.0882vw + 1 * var(--turn)), 23.8234vh, 0) rotate(52.7016deg) scale(0.915) translateX(var(--wing)); }
+  9.0278% { transform: translate3d(calc(7.3848vw + 1 * var(--turn)), 22.1902vh, 0) rotate(58.8122deg) scale(0.9018) translateX(var(--wing)); }
+  9.7222% { transform: translate3d(calc(8.7622vw + 1 * var(--turn)), 20.8289vh, 0) rotate(64.9766deg) scale(0.8881) translateX(var(--wing)); }
+  10.4167% { transform: translate3d(calc(10.2055vw + 1 * var(--turn)), 19.7542vh, 0) rotate(71.1878deg) scale(0.874) translateX(var(--wing)); }
+  11.1111% { transform: translate3d(calc(11.6988vw + 1 * var(--turn)), 18.9781vh, 0) rotate(77.4365deg) scale(0.8595) translateX(var(--wing)); }
+  11.8056% { transform: translate3d(calc(13.2257vw + 1 * var(--turn)), 18.509vh, 0) rotate(83.7115deg) scale(0.8448) translateX(var(--wing)); }
+  12.5% { transform: translate3d(calc(14.7696vw + 1 * var(--turn)), 18.3521vh, 0) rotate(90deg) scale(0.83) translateX(var(--wing)); }
+  13.8802% { transform: translate3d(calc(18.4772vw + 0.9 * var(--turn)), 18.8461vh, 0) rotate(99.4365deg) scale(0.8007) translateX(var(--wing)); }
+  15.2604% { transform: translate3d(calc(22.1849vw + 0.8 * var(--turn)), 20.2599vh, 0) rotate(107.4798deg) scale(0.7722) translateX(var(--wing)); }
+  16.6406% { transform: translate3d(calc(25.8926vw + 0.7 * var(--turn)), 22.4912vh, 0) rotate(114.0429deg) scale(0.7455) translateX(var(--wing)); }
+  18.0208% { transform: translate3d(calc(29.6002vw + 0.6 * var(--turn)), 25.438vh, 0) rotate(119.242deg) scale(0.7213) translateX(var(--wing)); }
+  19.401% { transform: translate3d(calc(33.3079vw + 0.5 * var(--turn)), 28.998vh, 0) rotate(123.2675deg) scale(0.7004) translateX(var(--wing)); }
+  20.7813% { transform: translate3d(calc(37.0155vw + 0.4 * var(--turn)), 33.069vh, 0) rotate(126.3082deg) scale(0.6833) translateX(var(--wing)); }
+  22.1615% { transform: translate3d(calc(40.7232vw + 0.3 * var(--turn)), 37.5488vh, 0) rotate(128.5207deg) scale(0.6707) translateX(var(--wing)); }
+  23.5417% { transform: translate3d(calc(44.4309vw + 0.2 * var(--turn)), 42.3352vh, 0) rotate(130.0224deg) scale(0.6628) translateX(var(--wing)); }
+  24.9219% { transform: translate3d(calc(48.1385vw + 0.1 * var(--turn)), 47.326vh, 0) rotate(130.8928deg) scale(0.66) translateX(var(--wing)); }
+  26.3021% { transform: translate3d(51.8462vw, 52.419vh, 0) rotate(131.178deg) scale(0.6623) translateX(var(--wing)); }
+  27.6823% { transform: translate3d(calc(55.5539vw - 0.1 * var(--turn)), 57.512vh, 0) rotate(130.8928deg) scale(0.6696) translateX(var(--wing)); }
+  29.0625% { transform: translate3d(calc(59.2615vw - 0.2 * var(--turn)), 62.5028vh, 0) rotate(130.0224deg) scale(0.6817) translateX(var(--wing)); }
+  30.4427% { transform: translate3d(calc(62.9692vw - 0.3 * var(--turn)), 67.2892vh, 0) rotate(128.5207deg) scale(0.6982) translateX(var(--wing)); }
+  31.8229% { transform: translate3d(calc(66.6768vw - 0.4 * var(--turn)), 71.769vh, 0) rotate(126.3082deg) scale(0.7188) translateX(var(--wing)); }
+  33.2031% { transform: translate3d(calc(70.3845vw - 0.5 * var(--turn)), 75.84vh, 0) rotate(123.2675deg) scale(0.7426) translateX(var(--wing)); }
+  34.5833% { transform: translate3d(calc(74.0922vw - 0.6 * var(--turn)), 79.4vh, 0) rotate(119.242deg) scale(0.7691) translateX(var(--wing)); }
+  35.9635% { transform: translate3d(calc(77.7998vw - 0.7 * var(--turn)), 82.3468vh, 0) rotate(114.0429deg) scale(0.7974) translateX(var(--wing)); }
+  37.3438% { transform: translate3d(calc(81.5075vw - 0.8 * var(--turn)), 84.5782vh, 0) rotate(107.4798deg) scale(0.8267) translateX(var(--wing)); }
+  38.724% { transform: translate3d(calc(85.2152vw - 0.9 * var(--turn)), 85.9919vh, 0) rotate(99.4365deg) scale(0.856) translateX(var(--wing)); }
+  40.1042% { transform: translate3d(calc(88.9228vw - 1 * var(--turn)), 86.4859vh, 0) rotate(90deg) scale(0.8846) translateX(var(--wing)); }
+  40.7552% { transform: translate3d(calc(90.3687vw - 1 * var(--turn)), 86.3021vh, 0) rotate(82.141deg) scale(0.8976) translateX(var(--wing)); }
+  41.4063% { transform: translate3d(calc(91.7898vw - 1 * var(--turn)), 85.7538vh, 0) rotate(74.3081deg) scale(0.9101) translateX(var(--wing)); }
+  42.0573% { transform: translate3d(calc(93.1619vw - 1 * var(--turn)), 84.8504vh, 0) rotate(66.5253deg) scale(0.9221) translateX(var(--wing)); }
+  42.7083% { transform: translate3d(calc(94.4614vw - 1 * var(--turn)), 83.6074vh, 0) rotate(58.8122deg) scale(0.9335) translateX(var(--wing)); }
+  43.3594% { transform: translate3d(calc(95.6662vw - 1 * var(--turn)), 82.0459vh, 0) rotate(51.1829deg) scale(0.9442) translateX(var(--wing)); }
+  44.0104% { transform: translate3d(calc(96.7556vw - 1 * var(--turn)), 80.1928vh, 0) rotate(43.6448deg) scale(0.9541) translateX(var(--wing)); }
+  44.6615% { transform: translate3d(calc(97.7109vw - 1 * var(--turn)), 78.0798vh, 0) rotate(36.1989deg) scale(0.9632) translateX(var(--wing)); }
+  45.3125% { transform: translate3d(calc(98.5159vw - 1 * var(--turn)), 75.743vh, 0) rotate(28.84deg) scale(0.9713) translateX(var(--wing)); }
+  45.9635% { transform: translate3d(calc(99.1568vw - 1 * var(--turn)), 73.2223vh, 0) rotate(21.5574deg) scale(0.9786) translateX(var(--wing)); }
+  46.6146% { transform: translate3d(calc(99.6226vw - 1 * var(--turn)), 70.561vh, 0) rotate(14.3359deg) scale(0.9848) translateX(var(--wing)); }
+  47.2656% { transform: translate3d(calc(99.9052vw - 1 * var(--turn)), 67.8045vh, 0) rotate(7.157deg) scale(0.9901) translateX(var(--wing)); }
+  47.9167% { transform: translate3d(var(--far-turn), 65vh, 0) rotate(0deg) scale(0.9942) translateX(var(--wing)); }
+  50% { transform: translate3d(var(--far-turn), 56vh, 0) rotate(0deg) scale(1) translateX(var(--wing)); }
+  52.0833% { transform: translate3d(var(--far-turn), 47vh, 0) rotate(0deg) scale(0.9942) translateX(var(--wing)); }
+  52.7778% { transform: translate3d(calc(99.9191vw - 1 * var(--turn)), 44.0055vh, 0) rotate(-5.7246deg) scale(0.9897) translateX(var(--wing)); }
+  53.4722% { transform: translate3d(calc(99.6772vw - 1 * var(--turn)), 41.0438vh, 0) rotate(-11.4603deg) scale(0.9841) translateX(var(--wing)); }
+  54.1667% { transform: translate3d(calc(99.2771vw - 1 * var(--turn)), 38.1473vh, 0) rotate(-17.2183deg) scale(0.9772) translateX(var(--wing)); }
+  54.8611% { transform: translate3d(calc(98.7231vw - 1 * var(--turn)), 35.3479vh, 0) rotate(-23.0085deg) scale(0.9693) translateX(var(--wing)); }
+  55.5556% { transform: translate3d(calc(98.0213vw - 1 * var(--turn)), 32.6761vh, 0) rotate(-28.84deg) scale(0.9602) translateX(var(--wing)); }
+  56.25% { transform: translate3d(calc(97.1793vw - 1 * var(--turn)), 30.1612vh, 0) rotate(-34.7204deg) scale(0.9502) translateX(var(--wing)); }
+  56.9444% { transform: translate3d(calc(96.2064vw - 1 * var(--turn)), 27.8308vh, 0) rotate(-40.6555deg) scale(0.9393) translateX(var(--wing)); }
+  57.6389% { transform: translate3d(calc(95.1132vw - 1 * var(--turn)), 25.7105vh, 0) rotate(-46.6488deg) scale(0.9275) translateX(var(--wing)); }
+  58.3333% { transform: translate3d(calc(93.9118vw - 1 * var(--turn)), 23.8234vh, 0) rotate(-52.7016deg) scale(0.915) translateX(var(--wing)); }
+  59.0278% { transform: translate3d(calc(92.6152vw - 1 * var(--turn)), 22.1902vh, 0) rotate(-58.8122deg) scale(0.9018) translateX(var(--wing)); }
+  59.7222% { transform: translate3d(calc(91.2378vw - 1 * var(--turn)), 20.8289vh, 0) rotate(-64.9766deg) scale(0.8881) translateX(var(--wing)); }
+  60.4167% { transform: translate3d(calc(89.7945vw - 1 * var(--turn)), 19.7542vh, 0) rotate(-71.1878deg) scale(0.874) translateX(var(--wing)); }
+  61.1111% { transform: translate3d(calc(88.3012vw - 1 * var(--turn)), 18.9781vh, 0) rotate(-77.4365deg) scale(0.8595) translateX(var(--wing)); }
+  61.8056% { transform: translate3d(calc(86.7743vw - 1 * var(--turn)), 18.509vh, 0) rotate(-83.7115deg) scale(0.8448) translateX(var(--wing)); }
+  62.5% { transform: translate3d(calc(85.2304vw - 1 * var(--turn)), 18.3521vh, 0) rotate(-90deg) scale(0.83) translateX(var(--wing)); }
+  63.8802% { transform: translate3d(calc(81.5228vw - 0.9 * var(--turn)), 18.8461vh, 0) rotate(-99.4365deg) scale(0.8007) translateX(var(--wing)); }
+  65.2604% { transform: translate3d(calc(77.8151vw - 0.8 * var(--turn)), 20.2599vh, 0) rotate(-107.4798deg) scale(0.7722) translateX(var(--wing)); }
+  66.6406% { transform: translate3d(calc(74.1074vw - 0.7 * var(--turn)), 22.4912vh, 0) rotate(-114.0429deg) scale(0.7455) translateX(var(--wing)); }
+  68.0208% { transform: translate3d(calc(70.3998vw - 0.6 * var(--turn)), 25.438vh, 0) rotate(-119.242deg) scale(0.7213) translateX(var(--wing)); }
+  69.401% { transform: translate3d(calc(66.6921vw - 0.5 * var(--turn)), 28.998vh, 0) rotate(-123.2675deg) scale(0.7004) translateX(var(--wing)); }
+  70.7813% { transform: translate3d(calc(62.9845vw - 0.4 * var(--turn)), 33.069vh, 0) rotate(-126.3082deg) scale(0.6833) translateX(var(--wing)); }
+  72.1615% { transform: translate3d(calc(59.2768vw - 0.3 * var(--turn)), 37.5488vh, 0) rotate(-128.5207deg) scale(0.6707) translateX(var(--wing)); }
+  73.5417% { transform: translate3d(calc(55.5691vw - 0.2 * var(--turn)), 42.3352vh, 0) rotate(-130.0224deg) scale(0.6628) translateX(var(--wing)); }
+  74.9219% { transform: translate3d(calc(51.8615vw - 0.1 * var(--turn)), 47.326vh, 0) rotate(-130.8928deg) scale(0.66) translateX(var(--wing)); }
+  76.3021% { transform: translate3d(48.1538vw, 52.419vh, 0) rotate(-131.178deg) scale(0.6623) translateX(var(--wing)); }
+  77.6823% { transform: translate3d(calc(44.4461vw + 0.1 * var(--turn)), 57.512vh, 0) rotate(-130.8928deg) scale(0.6696) translateX(var(--wing)); }
+  79.0625% { transform: translate3d(calc(40.7385vw + 0.2 * var(--turn)), 62.5028vh, 0) rotate(-130.0224deg) scale(0.6817) translateX(var(--wing)); }
+  80.4427% { transform: translate3d(calc(37.0308vw + 0.3 * var(--turn)), 67.2892vh, 0) rotate(-128.5207deg) scale(0.6982) translateX(var(--wing)); }
+  81.8229% { transform: translate3d(calc(33.3232vw + 0.4 * var(--turn)), 71.769vh, 0) rotate(-126.3082deg) scale(0.7188) translateX(var(--wing)); }
+  83.2031% { transform: translate3d(calc(29.6155vw + 0.5 * var(--turn)), 75.84vh, 0) rotate(-123.2675deg) scale(0.7426) translateX(var(--wing)); }
+  84.5833% { transform: translate3d(calc(25.9078vw + 0.6 * var(--turn)), 79.4vh, 0) rotate(-119.242deg) scale(0.7691) translateX(var(--wing)); }
+  85.9635% { transform: translate3d(calc(22.2002vw + 0.7 * var(--turn)), 82.3468vh, 0) rotate(-114.0429deg) scale(0.7974) translateX(var(--wing)); }
+  87.3438% { transform: translate3d(calc(18.4925vw + 0.8 * var(--turn)), 84.5782vh, 0) rotate(-107.4798deg) scale(0.8267) translateX(var(--wing)); }
+  88.724% { transform: translate3d(calc(14.7848vw + 0.9 * var(--turn)), 85.9919vh, 0) rotate(-99.4365deg) scale(0.856) translateX(var(--wing)); }
+  90.1042% { transform: translate3d(calc(11.0772vw + 1 * var(--turn)), 86.4859vh, 0) rotate(-90deg) scale(0.8846) translateX(var(--wing)); }
+  90.7552% { transform: translate3d(calc(9.6313vw + 1 * var(--turn)), 86.3021vh, 0) rotate(-82.141deg) scale(0.8976) translateX(var(--wing)); }
+  91.4063% { transform: translate3d(calc(8.2102vw + 1 * var(--turn)), 85.7538vh, 0) rotate(-74.3081deg) scale(0.9101) translateX(var(--wing)); }
+  92.0573% { transform: translate3d(calc(6.8381vw + 1 * var(--turn)), 84.8504vh, 0) rotate(-66.5253deg) scale(0.9221) translateX(var(--wing)); }
+  92.7083% { transform: translate3d(calc(5.5386vw + 1 * var(--turn)), 83.6074vh, 0) rotate(-58.8122deg) scale(0.9335) translateX(var(--wing)); }
+  93.3594% { transform: translate3d(calc(4.3338vw + 1 * var(--turn)), 82.0459vh, 0) rotate(-51.1829deg) scale(0.9442) translateX(var(--wing)); }
+  94.0104% { transform: translate3d(calc(3.2444vw + 1 * var(--turn)), 80.1928vh, 0) rotate(-43.6448deg) scale(0.9541) translateX(var(--wing)); }
+  94.6615% { transform: translate3d(calc(2.2891vw + 1 * var(--turn)), 78.0798vh, 0) rotate(-36.1989deg) scale(0.9632) translateX(var(--wing)); }
+  95.3125% { transform: translate3d(calc(1.4841vw + 1 * var(--turn)), 75.743vh, 0) rotate(-28.84deg) scale(0.9713) translateX(var(--wing)); }
+  95.9635% { transform: translate3d(calc(0.8432vw + 1 * var(--turn)), 73.2223vh, 0) rotate(-21.5574deg) scale(0.9786) translateX(var(--wing)); }
+  96.6146% { transform: translate3d(calc(0.3774vw + 1 * var(--turn)), 70.561vh, 0) rotate(-14.3359deg) scale(0.9848) translateX(var(--wing)); }
+  97.2656% { transform: translate3d(calc(0.0948vw + 1 * var(--turn)), 67.8045vh, 0) rotate(-7.157deg) scale(0.9901) translateX(var(--wing)); }
+  97.9167% { transform: translate3d(var(--turn), 65vh, 0) rotate(0deg) scale(0.9942) translateX(var(--wing)); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root[data-theme="dark"] body::after {
     animation: none;
