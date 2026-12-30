@@ -1011,6 +1011,90 @@ class SSHDriverPhase3Tests(_TempWorkspaceTestCase):
         msg_l = health.message.lower()
         self.assertTrue("paired helper" in msg_l or "http" in msg_l, health.message)
 
+    def test_offline_check_only_flags_and_remote_catalog_sync(self) -> None:
+        import hashlib
+        import zlib
+        from lts_fleet.backends.http_worker import HTTPCompileBackend
+        from lts_fleet.backends.hybrid import HybridBackend
+
+        self.assertIs(SSHCompileBackend.offline_check_only_verify, True)
+        self.assertIs(HTTPCompileBackend.offline_check_only_verify, True)
+
+        local_only_cfg = _make_cfg(self.ws / "hyb_local")
+        local_only_cfg.data["backend"] = {
+            "provider": "hybrid",
+            "fallback_local": True,
+            "nodes": [{"id": "local", "transport": "local", "tags": ["default"]}],
+            "options": {},
+        }
+        self.assertIs(HybridBackend(local_only_cfg).offline_check_only_verify, False)
+
+        rem_cfg = _make_cfg(self.ws / "hyb_remote")
+        rem_cfg.data["backend"] = {
+            "provider": "hybrid",
+            "fallback_local": False,
+            "nodes": [{"id": "s1", "transport": "ssh", "host": "build.example.invalid", "remote_fc_dir": "/opt/fc"}],
+            "options": {},
+        }
+        self.assertIs(HybridBackend(rem_cfg).offline_check_only_verify, True)
+
+        cat_oma = self.ws / "ssh_cat_oma"
+        (cat_oma / "tools").mkdir(parents=True, exist_ok=True)
+        (cat_oma / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (cat_oma / "data").mkdir(parents=True, exist_ok=True)
+        cat_dst = cat_oma / "data" / "catalog.json"
+        cat_dst.write_text('{"problems":{"old":1}}', encoding="utf-8")
+        cat_fc = self.ws / "ssh_cat_fc"
+        _mark_lake_present(cat_fc)
+
+        new_cat = b'{"problems":{"fresh":2}}'
+        new_sha = hashlib.sha256(new_cat).hexdigest()
+        new_gz_b64 = base64.b64encode(zlib.compress(new_cat, level=6)).decode("ascii")
+
+        def _fake_ok(cmd, cwd, env, timeout_sec, orig_ppid, rss_cap_mb=0, nice_inc=0):
+            if "oma.sh" in " ".join(cmd):
+                vp = cat_oma / ".oma" / "verdict.json"
+                vp.parent.mkdir(parents=True, exist_ok=True)
+                vp.write_text(json.dumps({"file": "proofs/catp.lean", "verdict": "accepted"}), encoding="utf-8")
+            return 0, "ok"
+
+        res_upd = self._exec_driver(
+            {
+                "action": "verify",
+                "remote_fc_dir": str(cat_fc),
+                "remote_oma_dir": str(cat_oma),
+                "problem_id": "catp",
+                "target_rel": "proofs/catp.lean",
+                "target_b64": base64.b64encode(b"theorem OMA.solution : True := trivial\n").decode("ascii"),
+                "prereqs": [],
+                "check_only": True,
+                "catalog_sha256": new_sha,
+                "catalog_gz_b64": new_gz_b64,
+            },
+            _fake_ok,
+        )
+        self.assertEqual(res_upd["exit_code"], 0, res_upd)
+        self.assertEqual(cat_dst.read_bytes(), new_cat)
+
+        bad_gz_b64 = base64.b64encode(zlib.compress(b'{"wrong":true}', level=6)).decode("ascii")
+        res_bad = self._exec_driver(
+            {
+                "action": "verify",
+                "remote_fc_dir": str(cat_fc),
+                "remote_oma_dir": str(cat_oma),
+                "problem_id": "catp",
+                "target_rel": "proofs/catp.lean",
+                "target_b64": base64.b64encode(b"theorem OMA.solution : True := trivial\n").decode("ascii"),
+                "prereqs": [],
+                "check_only": True,
+                "catalog_sha256": "0" * 64,
+                "catalog_gz_b64": bad_gz_b64,
+            },
+            _fake_ok,
+        )
+        self.assertNotEqual(res_bad["exit_code"], 0)
+        self.assertEqual(cat_dst.read_bytes(), new_cat)
+
 
 class DaemonCtlPhase3Tests(_TempWorkspaceTestCase):
     def test_down_fleet_reports_external_running_and_handles_corrupt_pid_records(self) -> None:

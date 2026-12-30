@@ -5008,6 +5008,41 @@ class FleetOrchestrationTests(unittest.TestCase):
         cooldowns = [int(m.group(1)) for m in re.finditer(r"next_cooldown=(\d+)s", buf.getvalue())]
         self.assertEqual(cooldowns[:3], [60, 120, 900], buf.getvalue())
 
+    def test_remote_offline_check_only_verify_stages_local_batch_and_blob(self) -> None:
+        stub = _StubBackend(self.cfg)
+        stub.offline_check_only_verify = True
+        w_oma = self.cfg.paths.worker_oma("a")
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        sub_oma.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(sub_oma), "init", "-q"], check=True)
+        proof_bytes = b"theorem OMA.solution : True := trivial\n"
+        (w_oma / "proofs" / "offcheck.lean").write_bytes(proof_bytes)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(handoff_proof(self.cfg, "a", "offcheck"), 0)
+        seen_check_only: list[bool] = []
+
+        def _handler(req: VerifyRequest) -> VerifyResult:
+            seen_check_only.append(bool(req.check_only))
+            return VerifyResult(0, 0.02, 0.0, "ACCEPTED", "stub-remote", node_id="n1", transfer_batch=None)
+
+        stub.verify_handler = _handler
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter.check_live_race_status", return_value=({}, True, "")), \
+             mock.patch("lts_fleet.submitter._prune_conflicted_atomic_rows_before_send", return_value=[]), \
+             mock.patch("lts_fleet.submitter._run_oma_send", return_value=(0, "sent ok")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=True), 0)
+        self.assertEqual(seen_check_only, [True])
+        self.assertTrue(any("offcheck" in p.name for p in self.cfg.paths.handoff_done.glob("*.json")))
+        q_tsv = sub_oma / ".oma" / "batch" / "queue.tsv"
+        self.assertTrue(q_tsv.is_file())
+        q_txt = q_tsv.read_text(encoding="utf-8")
+        self.assertIn("\tproofs/offcheck.lean\t", q_txt)
+        blob_sha = q_txt.strip().splitlines()[-1].split("\t")[2]
+        blob_file = sub_oma / ".oma" / "batch" / "files" / blob_sha
+        self.assertTrue(blob_file.is_file())
+        self.assertEqual(blob_file.read_bytes(), proof_bytes)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

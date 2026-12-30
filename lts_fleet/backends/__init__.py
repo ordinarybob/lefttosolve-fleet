@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -657,6 +657,7 @@ def inject_transfer_batch_blobs(
     max_blobs: int = 64,
     max_blob_bytes: int = 4 * 1024 * 1024,
     max_total_bytes: int = 16 * 1024 * 1024,
+    holds_batch_lock: bool = False,
 ) -> int:
     """Inject base64 blobs from a remote `__LTS_REMOTE_RESULT__` `transfer_batch` into the local git object store.
 
@@ -840,7 +841,8 @@ def inject_transfer_batch_blobs(
 
     if queue_rows:
         lock_guard = batch_dir / "lock.guard"
-        with file_lock(lock_guard, timeout_sec=10.0) as have_lock:
+        lock_ctx = nullcontext(True) if holds_batch_lock else file_lock(lock_guard, timeout_sec=10.0)
+        with lock_ctx as have_lock:
             if not have_lock:
                 raise TimeoutError(f"Timed out waiting for batch queue lock: {lock_guard}")
             batch_lock_dir = batch_dir / "lock"

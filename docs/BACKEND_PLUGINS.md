@@ -81,7 +81,7 @@ ssh -N -L 127.0.0.1:8790:127.0.0.1:8790 builder@builder.example.net
 - **Remote/offloadable operations:**
   - `compile(req: CompileRequest) -> CompileResult`: compiles solver `.lean` files (`lts-fleet compile`) and prerequisite upstream `.olean`s (`lts-fleet stage`), receiving ordered `req.prerequisites` paths.
   - `refresh_queues(req: QueueRefreshRequest) -> QueueRefreshResult`: refreshes shared discovery queues.
-  - Optional remote verification returning a serialized `transfer_batch` payload (`queue_rows` + blobs) inside the `__LTS_REMOTE_RESULT__` JSON result line so the coordinator can inject objects locally with `git hash-object -w`.
+  - Remote verification runs **`oma.sh check`** (`offline_check_only_verify = True` by default on `ssh`, `http`, and `hybrid` backends), syncing `data/catalog.json` when changed and staging the verified git blob and `queue.tsv` row **locally** on the coordinator — zero GitHub credentials and zero internet required on the remote server. *(The optional legacy `check_only=False` `transfer_batch` path remains supported for older callers.)*
 - **Strictly local on the coordinator host:**
   - SSH submission keys, GitHub (`gh`) tokens, `submit.env`, desk leases, and `handoff/` state **never** leave the coordinating machine.
   - `.oma/batch/` queues (`queue.tsv` / `sending.tsv`) and final `oma.sh send` batch flushes remain strictly local on the coordinator.
@@ -120,6 +120,7 @@ from lts_fleet.config import FleetConfig
 
 class MyCompileOffloadBackend:
     name = "my-compile-offload"
+    offline_check_only_verify = True  # run offline `oma.sh check` remotely; stage `.oma/batch/` locally
 
     def __init__(self, cfg: FleetConfig, options: dict | None = None):
         self.cfg = cfg
@@ -130,9 +131,13 @@ class MyCompileOffloadBackend:
         ...
 
     def verify(self, req: VerifyRequest) -> VerifyResult:
-        """Delegate to LocalBackend(self.cfg).verify(req) to keep .oma/batch/ and credentials local."""
-        from lts_fleet.backend import LocalBackend
-        return LocalBackend(self.cfg).verify(req)
+        """Offload `oma.sh check` (zero credentials / zero internet on the remote host).
+
+        `submitter.py` passes `check_only=True` when `offline_check_only_verify = True` and
+        commits the verified proof blob + `queue.tsv` row locally. Only fall back to
+        `LocalBackend(self.cfg).verify(req)` if your remote host lacks `open-math-agents`.
+        """
+        ...
 
     def refresh_queues(self, req: QueueRefreshRequest) -> QueueRefreshResult:
         """Delegate to LocalBackend(self.cfg).refresh_queues(req) or compute remotely and persist atomically."""

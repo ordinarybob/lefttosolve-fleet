@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import platform
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +142,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 
 try:
@@ -2723,6 +2726,29 @@ def _run_main(t0, orig_ppid):
                     else:
                         write_if_changed(dst, raw)
                 write_if_changed(target_dst, target_raw)
+                cat_gz_b64 = bundle.get("catalog_gz_b64")
+                if isinstance(cat_gz_b64, str) and cat_gz_b64:
+                    cat_dir = oma_dir / "data"
+                    cat_dst = cat_dir / "catalog.json"
+                    if cat_dir.is_symlink() or cat_dst.is_symlink():
+                        raise ValueError("Refusing to sync catalog.json through symlink")
+                    want_cat_sha = str(bundle.get("catalog_sha256") or "").strip().lower()
+                    cur_cat_sha = ""
+                    if cat_dst.is_file():
+                        try:
+                            cur_cat_sha = hashlib.sha256(cat_dst.read_bytes()).hexdigest().lower()
+                        except OSError:
+                            cur_cat_sha = ""
+                    if not (want_cat_sha and cur_cat_sha == want_cat_sha):
+                        raw_cat_gz = base64.b64decode(cat_gz_b64.encode("ascii"), validate=True)
+                        decomp = zlib.decompressobj()
+                        cat_raw = decomp.decompress(raw_cat_gz, 16 * 1024 * 1024 + 1)
+                        if len(cat_raw) > 16 * 1024 * 1024 or decomp.unconsumed_tail:
+                            raise ValueError("catalog.json exceeds 16 MiB decompressed limit")
+                        cat_obj = json.loads(cat_raw.decode("utf-8"))
+                        if not isinstance(cat_obj, dict) or "problems" not in cat_obj:
+                            raise ValueError("catalog.json must be a JSON object containing 'problems'")
+                        write_if_changed(cat_dst, cat_raw)
                 _reap_dead_batch_locks(oma_dir)
 
                 queue_tsv = oma_dir / ".oma" / "batch" / "queue.tsv"
@@ -3293,6 +3319,7 @@ class SSHCompileBackend:
     """
 
     name = "ssh"
+    offline_check_only_verify: bool = True
 
     def __init__(
         self,
@@ -3844,6 +3871,16 @@ class SSHCompileBackend:
             bundle["verify_rss_cap_mb"] = int(self.verify_rss_cap_mb)
         if self.max_slots is not None:
             bundle["max_slots"] = int(self.max_slots)
+        cat_p = req.oma_dir / "data" / "catalog.json"
+        try:
+            if cat_p.is_file() and not cat_p.is_symlink():
+                cat_st = cat_p.stat()
+                if 0 < cat_st.st_size <= 16 * 1024 * 1024:
+                    cat_bytes = cat_p.read_bytes()
+                    bundle["catalog_sha256"] = hashlib.sha256(cat_bytes).hexdigest()
+                    bundle["catalog_gz_b64"] = base64.b64encode(zlib.compress(cat_bytes, level=6)).decode("ascii")
+        except OSError:
+            pass
         if local_tc:
             bundle["expected_toolchain_sha256"] = local_tc
         if self.remote_git_bin:

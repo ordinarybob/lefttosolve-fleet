@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .backend import VerifyRequest, VerifyResult, load_backend
-from .resources import hidden_subprocess_kwargs
+from .resources import hidden_subprocess_kwargs, track_remote_compile
 from .backends import inject_transfer_batch_blobs
 from .claims import (
     add_raced_cache,
@@ -1183,6 +1183,7 @@ def _maybe_inject_transfer_batch(
                 git_bin=git_bin,
                 expected_problem_id=eff_problem_id,
                 allowed_rel_paths=eff_allowed,
+                holds_batch_lock=True,
             )
 
             q_path = batch_dir / "queue.tsv"
@@ -4033,20 +4034,33 @@ def _process_atomic_multi_bundle(
 
                 # Use side-effect-free `oma.sh check` (zero per-item GitHub ls-remote calls) and
                 # commit all verified 5-col queue.tsv rows atomically in Step 7 below.
-                vres = _verify_with_inplace_retries(
-                    backend,
-                    VerifyRequest(
-                        submitter_name=sub_name,
-                        problem_id=pid,
-                        proof_path=dst,
-                        oma_dir=sub_oma,
-                        fc_dir=sub_fc,
-                        check_only=True,
-                    ),
-                    batch_dir=batch_dir,
-                    sub_oma=sub_oma,
-                    on_retry=_log_retry,
+                _be_name_atomic = str(getattr(backend, "name", "local") or "local")
+                _track_atomic_ctx = (
+                    track_remote_compile(
+                        cfg,
+                        worker=sub_name,
+                        file_path=dst,
+                        backend_name=_be_name_atomic,
+                        priority="verify",
+                    )
+                    if _be_name_atomic != "local"
+                    else ExitStack()
                 )
+                with _track_atomic_ctx:
+                    vres = _verify_with_inplace_retries(
+                        backend,
+                        VerifyRequest(
+                            submitter_name=sub_name,
+                            problem_id=pid,
+                            proof_path=dst,
+                            oma_dir=sub_oma,
+                            fc_dir=sub_fc,
+                            check_only=True,
+                        ),
+                        batch_dir=batch_dir,
+                        sub_oma=sub_oma,
+                        on_retry=_log_retry,
+                    )
 
                 # Remote outage: bounded exponential backoff requeue (never drop server leases pre-exhaustion!)
                 if _is_remote_unavailable(vres.exit_code, vres.output):
@@ -5610,20 +5624,63 @@ def run_submitter_daemon(
                                         pre_queue_keys = _read_queue_tsv_keys(q_tsv_path)
                                         pre_queue_rels = {k[0] for k in pre_queue_keys}
 
-                                        vres = _verify_with_inplace_retries(
-                                            backend,
-                                            VerifyRequest(
-                                                submitter_name=safe_sub,
-                                                problem_id=prob,
-                                                proof_path=dst_proof,
-                                                oma_dir=sub_oma,
-                                                fc_dir=sub_fc,
-                                                check_only=False,
-                                            ),
-                                            batch_dir=batch_dir,
-                                            sub_oma=sub_oma,
-                                            on_retry=_log_single_retry,
+                                        _be_name_single = str(getattr(backend, "name", "local") or "local")
+                                        use_offline_check_only = (
+                                            _be_name_single != "local"
+                                            and bool(getattr(backend, "offline_check_only_verify", False))
                                         )
+                                        _track_single_ctx = (
+                                            track_remote_compile(
+                                                cfg,
+                                                worker=safe_sub,
+                                                file_path=dst_proof,
+                                                backend_name=_be_name_single,
+                                                priority="verify",
+                                            )
+                                            if _be_name_single != "local"
+                                            else ExitStack()
+                                        )
+                                        with _track_single_ctx:
+                                            vres = _verify_with_inplace_retries(
+                                                backend,
+                                                VerifyRequest(
+                                                    submitter_name=safe_sub,
+                                                    problem_id=prob,
+                                                    proof_path=dst_proof,
+                                                    oma_dir=sub_oma,
+                                                    fc_dir=sub_fc,
+                                                    check_only=use_offline_check_only,
+                                                ),
+                                                batch_dir=batch_dir,
+                                                sub_oma=sub_oma,
+                                                on_retry=_log_single_retry,
+                                            )
+                                        if (
+                                            use_offline_check_only
+                                            and vres.exit_code == 0
+                                            and not _is_remote_unavailable(vres.exit_code, vres.output)
+                                            and getattr(vres, "transfer_batch", None) is None
+                                            and (sub_oma / ".git").exists()
+                                        ):
+                                            blob_sha = _git_blob_sha1(stage_bytes)
+                                            eff_lease = _sanitize_lease_token(lease_uuid) or "none"
+                                            q_row = (
+                                                f"{int(time.time())}\t{expected_rel}\t{blob_sha}\t"
+                                                f"{lease_target_id(prob)}\t{eff_lease}"
+                                            )
+                                            local_tb = {
+                                                "queue_rows": [q_row],
+                                                "blobs": {blob_sha: base64.b64encode(stage_bytes).decode("ascii")},
+                                            }
+                                            vres = VerifyResult(
+                                                exit_code=vres.exit_code,
+                                                elapsed_sec=vres.elapsed_sec,
+                                                wait_sec=vres.wait_sec,
+                                                output=vres.output,
+                                                backend_name=vres.backend_name,
+                                                node_id=getattr(vres, "node_id", "local"),
+                                                transfer_batch=local_tb,
+                                            )
                                         if vres.exit_code == 0 and not _is_remote_unavailable(vres.exit_code, vres.output):
                                             unexpected_rels: list[str] = []
                                             inj_ok, inj_err = _maybe_inject_transfer_batch(

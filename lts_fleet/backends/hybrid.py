@@ -216,6 +216,10 @@ class HybridBackend:
 
     name = "hybrid"
 
+    @property
+    def offline_check_only_verify(self) -> bool:
+        return any(n.transport != "local" for n in self._nodes)
+
     def __init__(self, cfg: FleetConfig, options: dict[str, Any] | None = None):
         self.cfg = cfg
         self.options = dict(options or {})

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import http.client
 import ipaddress
@@ -20,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1830,6 +1832,46 @@ class CompileWorkerServer(ThreadingHTTPServer):
                 else:
                     write_if_changed(dst, raw)
             write_if_changed(target_dst, target_raw)
+            cat_gz_b64 = body.get("catalog_gz_b64")
+            if isinstance(cat_gz_b64, str) and cat_gz_b64:
+                cat_dir = self.oma_dir / "data"
+                cat_dst = cat_dir / "catalog.json"
+                if is_link_or_junction(cat_dir) or is_link_or_junction(cat_dst):
+                    return {
+                        "exit_code": 2,
+                        "elapsed_sec": 0.0,
+                        "wait_sec": round(time.monotonic() - wait_t0, 2),
+                        "output": "ERROR: refusing to sync catalog.json through symlink/junction",
+                        "node_id": self.node_id,
+                        "transfer_batch": None,
+                    }
+                want_cat_sha = str(body.get("catalog_sha256") or "").strip().lower()
+                cur_cat_sha = ""
+                if cat_dst.is_file():
+                    try:
+                        cur_cat_sha = hashlib.sha256(cat_dst.read_bytes()).hexdigest().lower()
+                    except OSError:
+                        cur_cat_sha = ""
+                if not (want_cat_sha and cur_cat_sha == want_cat_sha):
+                    try:
+                        raw_cat_gz = base64.b64decode(cat_gz_b64.encode("ascii"), validate=True)
+                        decomp = zlib.decompressobj()
+                        cat_raw = decomp.decompress(raw_cat_gz, 16 * 1024 * 1024 + 1)
+                        if len(cat_raw) > 16 * 1024 * 1024 or decomp.unconsumed_tail:
+                            raise ValueError("catalog.json exceeds 16 MiB decompressed limit")
+                        cat_obj = json.loads(cat_raw.decode("utf-8"))
+                        if not isinstance(cat_obj, dict) or "problems" not in cat_obj:
+                            raise ValueError("catalog.json must be a JSON object containing 'problems'")
+                        write_if_changed(cat_dst, cat_raw)
+                    except Exception as exc:
+                        return {
+                            "exit_code": 2,
+                            "elapsed_sec": 0.0,
+                            "wait_sec": round(time.monotonic() - wait_t0, 2),
+                            "output": f"ERROR: invalid catalog.json sync payload: {exc}",
+                            "node_id": self.node_id,
+                            "transfer_batch": None,
+                        }
 
             with self._slot_cond:
                 self._active_verifies += 1
@@ -2041,6 +2083,7 @@ class HTTPCompileBackend:
     """HTTP+JSON client implementing `ComputeBackend` against a `CompileWorkerServer`."""
 
     name = "http"
+    offline_check_only_verify: bool = True
 
     def __init__(
         self,
@@ -2400,6 +2443,16 @@ class HTTPCompileBackend:
             "slot_wait_timeout_sec": self.slot_wait_timeout_sec,
             "check_only": bool(req.check_only),
         }
+        cat_p = req.oma_dir / "data" / "catalog.json"
+        try:
+            if cat_p.is_file() and not cat_p.is_symlink():
+                cat_st = cat_p.stat()
+                if 0 < cat_st.st_size <= 16 * 1024 * 1024:
+                    cat_bytes = cat_p.read_bytes()
+                    payload["catalog_sha256"] = hashlib.sha256(cat_bytes).hexdigest()
+                    payload["catalog_gz_b64"] = base64.b64encode(zlib.compress(cat_bytes, level=6)).decode("ascii")
+        except OSError:
+            pass
         status, data, err = self._request_json(
             "POST",
             "/v1/verify",
