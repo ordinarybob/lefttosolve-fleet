@@ -10222,11 +10222,13 @@
       servicesError: "",
       daemonRestartSkipped: false,
       poolsRestarted: [],
+      poolsStarted: [],
       poolsStoppedOnly: [],
       poolsRestartSkipped: [],
       poolsManualHandoff: [],
       poolsRemovedStopped: [],
       overseersRemovedStopped: [],
+      overseersStarted: [],
       poolsError: "",
     };
 
@@ -10250,10 +10252,16 @@
     if (aa.poolsRestarted && aa.poolsRestarted.length) {
       notes.push(`Restarted active solver pool${aa.poolsRestarted.length === 1 ? "" : "s"}: ${aa.poolsRestarted.join(", ")}.`);
     }
+    if (aa.poolsStarted && aa.poolsStarted.length) {
+      notes.push(`Started new solver pool${aa.poolsStarted.length === 1 ? "" : "s"}: ${aa.poolsStarted.join(", ")}.`);
+    }
     if (aa.poolsRemovedStopped && aa.poolsRemovedStopped.length) {
       notes.push(`Stopped removed pool${aa.poolsRemovedStopped.length === 1 ? "" : "s"}: ${aa.poolsRemovedStopped.join(", ")}.`);
     } else if (!autoApply && Array.isArray(imp.removed_running_pools) && imp.removed_running_pools.length) {
       warnings.push(`Removed running pool(s) need stopping: ${imp.removed_running_pools.join(", ")}.`);
+    }
+    if (aa.overseersStarted && aa.overseersStarted.length) {
+      notes.push(`Started new overseer${aa.overseersStarted.length === 1 ? "" : "s"}: ${aa.overseersStarted.join(", ")}.`);
     }
     if (aa.overseersRemovedStopped && aa.overseersRemovedStopped.length) {
       notes.push(`Stopped removed overseer${aa.overseersRemovedStopped.length === 1 ? "" : "s"}: ${aa.overseersRemovedStopped.join(", ")}.`);
@@ -10288,7 +10296,7 @@
     }
     if (aa.poolsManualHandoff && aa.poolsManualHandoff.length) {
       warnings.push(
-        `Pool${aa.poolsManualHandoff.length === 1 ? "" : "s"} switched to manual chat (MCP) — open chat tab(s) using updated Prompts: ${aa.poolsManualHandoff.join(", ")}.`
+        `Manual chat (MCP) pool${aa.poolsManualHandoff.length === 1 ? "" : "s"} ready — open chat tab(s) using updated Prompts: ${aa.poolsManualHandoff.join(", ")}.`
       );
     }
     if (aa.poolsError) {
@@ -12245,11 +12253,13 @@
             servicesError: "",
             daemonRestartSkipped: false,
             poolsRestarted: [],
+            poolsStarted: [],
             poolsStoppedOnly: [],
             poolsRestartSkipped: [],
             poolsManualHandoff: [],
             poolsRemovedStopped: [],
             overseersRemovedStopped: [],
+            overseersStarted: [],
             poolsError: "",
           };
 
@@ -12371,6 +12381,56 @@
               }
             }
           }
+          const addedPools = Array.isArray(impact.added_pools_to_start)
+            ? impact.added_pools_to_start
+            : [];
+          if (addedPools.length > 0) {
+            if (isPausedNow || autoApply.needsFullProvision || autoApply.worktreesError) {
+              autoApply.poolsRestartSkipped.push(...addedPools);
+            } else {
+              if (btn) btn.textContent = "Starting new solvers...";
+              for (const pName of addedPools) {
+                try {
+                  const { ok: stOk, data: stData } = await api("POST", "/api/pools/start", { pool: pName });
+                  if (wsEpoch !== state.workspaceEpoch) return;
+                  if (!stOk || !stData || stData.ok === false) {
+                    pErrs.push((stData && stData.error) || `start '${pName}' failed`);
+                  } else if (stData.mode === "mcp_attached") {
+                    autoApply.poolsManualHandoff.push(pName);
+                  } else {
+                    autoApply.poolsStarted.push(pName);
+                  }
+                } catch (pErr) {
+                  if (wsEpoch !== state.workspaceEpoch) return;
+                  pErrs.push(`start '${pName}': ${pErr.message}`);
+                }
+              }
+            }
+          }
+          const addedOverseers = Array.isArray(impact.added_overseers_to_start)
+            ? impact.added_overseers_to_start
+            : [];
+          if (
+            addedOverseers.length > 0 &&
+            !isPausedNow &&
+            !autoApply.needsFullProvision &&
+            !autoApply.worktreesError
+          ) {
+            for (const ovH of addedOverseers) {
+              try {
+                const { ok: oOk, data: oData } = await api("POST", "/api/overseers/start", { harness: ovH });
+                if (wsEpoch !== state.workspaceEpoch) return;
+                if (!oOk || !oData || oData.ok === false) {
+                  pErrs.push(formatOverseerFailures(oData, `start overseer '${ovH}' failed`));
+                } else {
+                  autoApply.overseersStarted.push(ovH);
+                }
+              } catch (oErr) {
+                if (wsEpoch !== state.workspaceEpoch) return;
+                pErrs.push(`start overseer '${ovH}': ${oErr.message}`);
+              }
+            }
+          }
           if (pErrs.length) autoApply.poolsError = pErrs.join("; ");
 
           renderReloadImpact(impact, data.config, autoApply);
@@ -12393,6 +12453,8 @@
           } else if (
             autoApply.servicesRestarted ||
             autoApply.poolsRestarted.length ||
+            autoApply.poolsStarted.length ||
+            autoApply.overseersStarted.length ||
             autoApply.worktreesSynced.length ||
             autoApply.poolsRemovedStopped.length ||
             autoApply.overseersRemovedStopped.length

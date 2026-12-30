@@ -310,7 +310,7 @@
               <p class="card-subtitle">AI harnesses, solver capacity &amp; problem routing</p>
             </div>
             <div class="btn-row">
-              <button type="button" class="btn btn-secondary btn-xs" id="btn-ov-edit-pools">Configure Pools</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-ov-edit-pools" title="Add more solvers or mix additional AI apps (Codex, Claude Code, Antigravity, Gemini CLI)">+ Expand Fleet</button>
             </div>
           </div>
           <div class="pools-grid" id="ov-pools-list"></div>
@@ -324,7 +324,7 @@
               <p class="card-subtitle" id="ov-solvers-subtitle">Isolated AI solver folders</p>
             </div>
             <div class="btn-row" id="ov-solvers-actions">
-              <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-ov-configure-pools">Configure</button>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-ov-configure-pools" title="Add more solvers or mix additional AI apps (Codex, Claude Code, Antigravity, Gemini CLI)">+ Expand Fleet</button>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-ov-prompts">Prompts</button>
             </div>
           </div>
@@ -993,10 +993,10 @@
             <div class="settings-section">
               <div class="subhead-row">
                 <div>
-                  <h3 class="section-title label-with-help">Worker Pools<button type="button" class="help-tip" data-help-title="Worker Pools" data-help="Configure one or more pools to mix AI harnesses (Antigravity, Claude Code, Codex, etc.), models, and problem routing tiers. Beyond 10 total workers, extra solvers run cleanly lease-free." aria-label="Explain Worker Pools">?</button></h3>
-                  <p class="small muted">Group AI solvers by app/CLI harness, model, and target routing.</p>
+                  <h3 class="section-title label-with-help">Solver Fleet (Pools &amp; AI Apps)<button type="button" class="help-tip" data-help-title="Solver Fleet (Pools & AI Apps)" data-help="Configure one or more pools to mix AI harnesses (Antigravity, Claude Code, Codex, etc.), models, and problem routing tiers. Beyond 10 total workers, extra solvers run cleanly lease-free." aria-label="Explain Solver Fleet">?</button></h3>
+                  <p class="small muted">Increase Workers on a pool to scale up, or click + Add AI App / Pool to mix harnesses. Saving automatically creates solver folders and starts new CLI solvers when the fleet is running.</p>
                 </div>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-add-pool">+ Add Pool</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-add-pool">+ Add AI App / Pool</button>
               </div>
               <div class="pools-editor-list mt-8" id="set-pools-list"></div>
               <span class="field-error" data-err="pools"></span>

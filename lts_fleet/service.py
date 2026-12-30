@@ -5554,6 +5554,22 @@ class FleetService:
                 int(old_rt.get("running_workers", 0) or 0) > 0
                 or int(pool_runtime_status(cfg).get("running_workers", 0) or 0) > 0
             )
+            added_pools_to_start: list[str] = (
+                [pname for pname in new_pools_by_name if pname not in old_pools_by_name]
+                if any_pool_running
+                else []
+            )
+            running_ov_harnesses = {
+                str(e.get("harness") or "").strip().lower()
+                for e in (ov_rt_after.get("overseers") or [])
+                if isinstance(e, dict) and e.get("running") and str(e.get("harness") or "").strip()
+            }
+            any_overseer_running = bool(running_ov_harnesses)
+            added_overseers_to_start: list[str] = (
+                sorted(h for h in (new_cli_harnesses - old_cli_harnesses) if h not in running_ov_harnesses)
+                if (any_overseer_running and new_per_h)
+                else []
+            )
             restart_required = bool(daemon_sensitive_changed or (pools_changed and any_pool_running))
             needs_daemon_restart = bool(daemon_sensitive_changed and any_daemon_running)
 
@@ -5615,6 +5631,8 @@ class FleetService:
                 "affected_running_pools": affected_running_pools,
                 "removed_running_pools": removed_running_pools,
                 "removed_running_overseers": removed_running_overseers,
+                "added_pools_to_start": added_pools_to_start,
+                "added_overseers_to_start": added_overseers_to_start,
                 "warnings": config_warnings,
                 "backup_written": backup_written,
             },

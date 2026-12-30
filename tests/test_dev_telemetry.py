@@ -512,6 +512,69 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertTrue(stamp[0].isdigit())
         self.assertEqual(stamp[1], sha)
 
+    def test_save_settings_reports_added_pools_and_overseers_to_start(self) -> None:
+        from lts_fleet.service import FleetService
+
+        self.cfg.data["pools"] = [
+            {
+                "name": "default",
+                "harness": "codex",
+                "model": "default",
+                "effort": "default",
+                "workers": 1,
+                "tier": "any",
+                "on_quota_hit": "cooldown_and_shift",
+                "node_affinity": "any",
+                "worker_names": ["a"],
+            }
+        ]
+        self.cfg.data["overseer"] = {"per_harness": True}
+        self.cfg.save()
+        svc = FleetService(self.cfg.config_path)
+
+        new_pools = [
+            self.cfg.data["pools"][0],
+            {
+                "name": "claude-pool",
+                "harness": "claude-code",
+                "model": "default",
+                "effort": "default",
+                "workers": 1,
+                "tier": "any",
+                "on_quota_hit": "cooldown_and_shift",
+                "node_affinity": "any",
+                "worker_names": ["b"],
+            },
+        ]
+        idle_rt = {"running_workers": 0, "pools": []}
+        idle_ov = {"overseers": []}
+        with (
+            mock.patch("lts_fleet.service.pool_runtime_status", return_value=idle_rt),
+            mock.patch("lts_fleet.service.overseer_runtime_status", return_value=idle_ov),
+        ):
+            r_idle = svc.save_settings({"pools": new_pools}, auto_regen_prompts=False)
+        self.assertTrue(r_idle["ok"], r_idle)
+        self.assertEqual(r_idle["reload_impact"]["added_pools_to_start"], [])
+        self.assertEqual(r_idle["reload_impact"]["added_overseers_to_start"], [])
+
+        # Reset back to 1 pool, then simulate running codex pool + codex overseer and add claude-code pool
+        with (
+            mock.patch("lts_fleet.service.pool_runtime_status", return_value=idle_rt),
+            mock.patch("lts_fleet.service.overseer_runtime_status", return_value=idle_ov),
+        ):
+            svc.save_settings({"pools": [new_pools[0]]}, auto_regen_prompts=False)
+
+        live_rt = {"running_workers": 1, "pools": [{"name": "default", "running_count": 1}]}
+        live_ov = {"overseers": [{"harness": "codex", "running": True}]}
+        with (
+            mock.patch("lts_fleet.service.pool_runtime_status", return_value=live_rt),
+            mock.patch("lts_fleet.service.overseer_runtime_status", return_value=live_ov),
+        ):
+            r_live = svc.save_settings({"pools": new_pools}, auto_regen_prompts=False)
+        self.assertTrue(r_live["ok"], r_live)
+        self.assertEqual(r_live["reload_impact"]["added_pools_to_start"], ["claude-pool"])
+        self.assertEqual(r_live["reload_impact"]["added_overseers_to_start"], ["claude-code"])
+
 
 if __name__ == "__main__":
     unittest.main()
