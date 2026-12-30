@@ -2648,8 +2648,36 @@ def run_audit(
     cooling_set = set(cooldowns.get("cooling_worker_ids") or [])
 
     state = _load_overseer_state(cfg)
+    cli_runtime_by_worker: dict[str, dict[str, Any]] = {}
+    try:
+        from .harnesses.dispatch import pool_runtime_status
+
+        ps = pool_runtime_status(cfg)
+        for p_rec in ps.get("pools", []) if isinstance(ps, dict) else ():
+            if not isinstance(p_rec, dict) or str(p_rec.get("mode") or "") != "cli_dispatch":
+                continue
+            for w_rec in p_rec.get("workers", ()) or ():
+                if not isinstance(w_rec, dict):
+                    continue
+                wn = str(w_rec.get("worker") or "").strip().lower()
+                if not wn:
+                    continue
+                started_ep = _parse_iso_epoch(w_rec.get("started_at")) if w_rec.get("running") else None
+                cli_runtime_by_worker[wn] = {
+                    "is_cli": True,
+                    "running": bool(w_rec.get("running")),
+                    "started_epoch": float(started_ep) if started_ep is not None else 0.0,
+                }
+    except Exception:
+        cli_runtime_by_worker = {}
+    all_cli_stopped = (
+        bool(cli_runtime_by_worker)
+        and len(cli_runtime_by_worker) >= len(cfg.worker_names)
+        and not any(v["running"] for v in cli_runtime_by_worker.values())
+    )
     prev_tick = float(state.get("last_tick_epoch") or 0.0)
     was_halted = bool(state.get("was_halted", False))
+    was_all_cli_stopped = bool(state.get("was_all_cli_stopped", False))
     hyg_cfg = cfg.data.get("hygiene") if isinstance(cfg.data.get("hygiene"), dict) else {}
     hyg_iv_spec = CONFIG_FIELD_BOUNDS["hygiene"]["interval_sec"]
     hygiene_interval = max(
@@ -2681,14 +2709,16 @@ def run_audit(
         if sw and ts_ep > latest_worker_solve_epoch.get(sw, 0.0):
             latest_worker_solve_epoch[sw] = ts_ep
 
-    # Advance fleet active clock (frozen when halted; cap single-tick delta so unpaused sleep never spikes stalls)
+    # Advance fleet active clock (frozen when halted/stopped; reset fresh when resuming from inactive state)
     fleet_active_sec = float(state.get("fleet_active_seconds_since_solve") or 0.0)
+    fleet_inactive_now = is_halted or all_cli_stopped
+    fleet_was_inactive = was_halted or was_all_cli_stopped
     fleet_active_delta = 0.0
     if prev_tick > 0.0 and now > prev_tick:
         eff_start = max(prev_tick, now - max_tick_accrual)
-        if is_halted:
+        if fleet_inactive_now:
             fleet_active_delta = 0.0
-        elif was_halted:
+        elif fleet_was_inactive:
             res_ts = _latest_resume_epoch(all_events, prev_tick, now)
             if res_ts is not None and now > res_ts:
                 res_start = max(res_ts, eff_start)
@@ -2702,17 +2732,20 @@ def run_audit(
 
     prev_verified_total = int(state.get("last_verified_total") or 0)
     if total_verified > prev_verified_total or (prev_tick > 0.0 and latest_fleet_solve_epoch > prev_tick):
-        if is_halted or latest_fleet_solve_epoch <= 0.0:
+        if fleet_inactive_now or latest_fleet_solve_epoch <= 0.0:
             fleet_active_sec = 0.0
         else:
             halted_since_solve = _overlap_seconds(fleet_halts, latest_fleet_solve_epoch, now)
             fleet_active_sec = max(0.0, min(fleet_active_delta, max(0.0, (now - latest_fleet_solve_epoch) - halted_since_solve)))
+    elif not fleet_inactive_now and fleet_was_inactive:
+        fleet_active_sec = fleet_active_delta
     else:
         fleet_active_sec += fleet_active_delta
 
     state["fleet_active_seconds_since_solve"] = round(fleet_active_sec, 2)
     state["last_verified_total"] = total_verified
     state["was_halted"] = is_halted
+    state["was_all_cli_stopped"] = all_cli_stopped
     state["last_tick_epoch"] = round(now, 2)
     state["last_tick_utc"] = utc_now_iso()
     state["halted_intervals"] = [
@@ -2833,8 +2866,24 @@ def run_audit(
         w_latest_solve = latest_worker_solve_epoch.get(w, 0.0)
         w_ivs = worker_halts.get(w, fleet_halts)
 
-        w_halted_now = is_halted or is_cooling
-        w_was_halted = was_halted or w_was_cooling
+        cli_info = cli_runtime_by_worker.get(w)
+        w_is_cli = bool(cli_info and cli_info.get("is_cli"))
+        w_is_running = bool(cli_info.get("running")) if w_is_cli else True
+        w_started_ep = float(cli_info.get("started_epoch") or 0.0) if (w_is_cli and w_is_running) else 0.0
+        w_is_stopped = w_is_cli and not w_is_running
+        prev_was_running = bool(prev_ws.get("was_running", True))
+        prev_started_ep = max(0.0, _safe_float(prev_ws.get("last_session_started_epoch"), 0.0))
+
+        w_halted_now = is_halted or is_cooling or w_is_stopped
+        w_was_halted = was_halted or w_was_cooling or (w_is_cli and not prev_was_running)
+        restarted_session = (
+            w_is_cli
+            and w_is_running
+            and w_started_ep > 0.0
+            and (not prev_was_running or (prev_started_ep > 0.0 and w_started_ep > prev_started_ep + 1.0))
+        )
+        recent_res_ts = _latest_resume_epoch(all_events, max(0.0, now - 86400.0), now, worker=w, pool_name=pool_name)
+
         w_active_delta = 0.0
         if prev_tick > 0.0 and now > prev_tick:
             w_eff_start = max(prev_tick, now - max_tick_accrual)
@@ -2850,14 +2899,34 @@ def run_audit(
             else:
                 w_active_delta = max(0.0, (now - w_eff_start) - _overlap_seconds(w_ivs, w_eff_start, now))
 
-        if w_cur_verified > w_prev_verified or (prev_tick > 0.0 and w_latest_solve > prev_tick):
-            if w_halted_now or w_latest_solve <= 0.0:
-                w_active_sec = 0.0
-            else:
-                h_since = _overlap_seconds(w_ivs, w_latest_solve, now)
-                w_active_sec = max(0.0, min(w_active_delta, max(0.0, (now - w_latest_solve) - h_since)))
+        if w_is_stopped:
+            w_active_sec = 0.0
+        elif is_halted or is_cooling:
+            pass
         else:
-            w_active_sec += w_active_delta
+            if w_cur_verified > w_prev_verified or (prev_tick > 0.0 and w_latest_solve > prev_tick):
+                if w_latest_solve <= 0.0:
+                    w_active_sec = 0.0
+                else:
+                    h_since = _overlap_seconds(w_ivs, w_latest_solve, now)
+                    w_active_sec = max(0.0, min(w_active_delta, max(0.0, (now - w_latest_solve) - h_since)))
+            elif restarted_session:
+                w_active_sec = max(0.0, (now - w_started_ep) - _overlap_seconds(w_ivs, w_started_ep, now))
+            elif w_was_halted:
+                w_active_sec = w_active_delta
+            else:
+                w_active_sec += w_active_delta
+
+            if w_is_cli and w_is_running and w_started_ep > 0.0:
+                w_active_sec = min(
+                    w_active_sec,
+                    max(0.0, (now - w_started_ep) - _overlap_seconds(w_ivs, w_started_ep, now)),
+                )
+            if recent_res_ts is not None and recent_res_ts <= now:
+                w_active_sec = min(
+                    w_active_sec,
+                    max(0.0, (now - recent_res_ts) - _overlap_seconds(w_ivs, recent_res_ts, now)),
+                )
 
         # Code-write-aware CROSS_WINDOW_RETRY_BURN tracking (reset_on_code_write + reset on verified solve)
         prev_retry_count = max(0, _safe_int(prev_ws.get("retry_burn_count"), 0))
@@ -2914,6 +2983,8 @@ def run_audit(
         workers_state[w] = {
             "active_seconds_since_solve": round(w_active_sec, 2),
             "was_cooling_down": is_cooling,
+            "was_running": w_is_running,
+            "last_session_started_epoch": round(w_started_ep, 2),
             "last_verified_total": w_cur_verified,
             "retry_burn_count": retry_count,
             "windows_with_failures": win_fails,
@@ -2956,6 +3027,10 @@ def run_audit(
             liveness_candidates.append(min(float(lk.get("heartbeat_age_min", lk["age_min"])) for lk in w_locks))
         if w_slot_ages:
             liveness_candidates.append(min(w_slot_ages))
+        if w_is_cli and w_is_running and w_started_ep > 0.0:
+            liveness_candidates.append(max(0.0, (now - w_started_ep) / 60.0))
+        if recent_res_ts is not None and recent_res_ts <= now:
+            liveness_candidates.append(max(0.0, (now - recent_res_ts) / 60.0))
         liveness_age_min: float | None = round(min(liveness_candidates), 1) if liveness_candidates else None
 
         flags: list[str] = []
@@ -2965,8 +3040,8 @@ def run_audit(
             if lk["age_min"] >= claim_warn:
                 flags.append(f"CLAIM_OVER_{int(claim_warn)}M ({lk['problem']}: {lk['age_min']}m)")
 
-        # IDLE_OR_STALLED & MILESTONE_STALL suppressed while cooling down, halted, or holding an active compile slot
-        if not is_cooling and not is_halted:
+        # IDLE_OR_STALLED & MILESTONE_STALL suppressed while cooling down, halted, stopped, or holding an active compile slot
+        if not is_cooling and not is_halted and not w_is_stopped:
             if liveness_age_min is not None and liveness_age_min >= idle_warn and not has_active_compile_slot:
                 flags.append(f"IDLE_OR_STALLED ({liveness_age_min}m)")
             if w_active_sec >= milestone_stall_sec and not has_active_compile_slot:

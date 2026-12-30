@@ -1242,6 +1242,95 @@ class TestDevTelemetry(unittest.TestCase):
             self.assertIs(dispatch_mod._popen_detached(["echo", "ok"], {}), sentinel)
         self.assertEqual(retry_flags, [base_flags | breakaway_flag, base_flags])
 
+    def test_overseer_milestone_stall_excludes_stopped_paused_and_restarted_time(self) -> None:
+        from datetime import datetime, timezone
+        from lts_fleet import events as ev_mod, overseer
+        from lts_fleet.resources import HostSnapshot
+
+        host = HostSnapshot("win32", 8, 32.0, 24.0, 8.0, 25.0)
+        now = time.time()
+
+        def _iso(ts: float) -> str:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _fake_pool_status(running: bool, started_ts: float) -> dict[str, object]:
+            return {
+                "pools": [
+                    {
+                        "name": "default",
+                        "mode": "cli_dispatch",
+                        "workers": [
+                            {
+                                "worker": "a",
+                                "running": running,
+                                "started_at": _iso(started_ts) if running else "",
+                            }
+                        ],
+                    }
+                ]
+            }
+
+        def _seed_stale_state(*, active_sec: float = 7500.0, was_halted: bool = False, was_running: bool = True, last_started: float = 0.0) -> None:
+            st_p = self.cfg.paths.overseer_state_file
+            st_p.parent.mkdir(parents=True, exist_ok=True)
+            st_p.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "last_tick_epoch": now - 60.0,
+                        "was_halted": was_halted,
+                        "fleet_active_seconds_since_solve": active_sec,
+                        "last_verified_total": 0,
+                        "workers": {
+                            "a": {
+                                "active_seconds_since_solve": active_sec,
+                                "was_cooling_down": False,
+                                "was_running": was_running,
+                                "last_session_started_epoch": last_started,
+                                "last_verified_total": 0,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        # 1. Stopped CLI worker resets to 0.0 and emits no MILESTONE_STALL or IDLE_OR_STALLED
+        _seed_stale_state(active_sec=7500.0, was_running=True)
+        with mock.patch("lts_fleet.harnesses.dispatch.pool_runtime_status", return_value=_fake_pool_status(False, 0.0)):
+            rep1 = overseer.run_audit(self.cfg, host=host, read_only=False)
+        w1 = next(w for w in rep1["workers"] if w["worker"] == "a")
+        self.assertEqual(w1["active_seconds_since_solve"], 0.0)
+        self.assertFalse(any(f.startswith(("MILESTONE_STALL", "IDLE_OR_STALLED")) for f in w1["flags"]), w1["flags"])
+
+        # 2. Freshly started CLI worker (10m ago) with stale 7500s & 4h heartbeat clamps to <= 610s
+        hb_p = self.cfg.paths.heartbeats_dir / "a.json"
+        hb_p.parent.mkdir(parents=True, exist_ok=True)
+        hb_p.write_text(json.dumps({"worker": "a", "ts_epoch": now - 14400.0, "kind": "old"}), encoding="utf-8")
+        _seed_stale_state(active_sec=7500.0, was_running=True, last_started=0.0)
+        with mock.patch("lts_fleet.harnesses.dispatch.pool_runtime_status", return_value=_fake_pool_status(True, now - 600.0)):
+            rep2 = overseer.run_audit(self.cfg, host=host, read_only=False)
+        w2 = next(w for w in rep2["workers"] if w["worker"] == "a")
+        self.assertLessEqual(float(w2["active_seconds_since_solve"]), 610.0)
+        self.assertFalse(any(f.startswith(("MILESTONE_STALL", "IDLE_OR_STALLED")) for f in w2["flags"]), w2["flags"])
+
+        # 3. Worker resuming 5m ago with stale pre-pause 7500s clamps to <= 310s
+        ev_mod.log_event(self.cfg, "fleet", "resume", touch_hb=False, ts_epoch=now - 300.0, ts=_iso(now - 300.0))
+        _seed_stale_state(active_sec=7500.0, was_halted=True, was_running=True, last_started=now - 7200.0)
+        with mock.patch("lts_fleet.harnesses.dispatch.pool_runtime_status", return_value=_fake_pool_status(True, now - 7200.0)):
+            rep3 = overseer.run_audit(self.cfg, host=host, read_only=False)
+        w3 = next(w for w in rep3["workers"] if w["worker"] == "a")
+        self.assertLessEqual(float(w3["active_seconds_since_solve"]), 310.0)
+        self.assertFalse(any(f.startswith("MILESTONE_STALL") for f in w3["flags"]), w3["flags"])
+
+        # 4. Continuously running CLI worker (started 120m ago, no recent resume, 6000s active) DOES emit MILESTONE_STALL
+        self.cfg.paths.events_file.unlink(missing_ok=True)
+        _seed_stale_state(active_sec=6000.0, was_halted=False, was_running=True, last_started=now - 7200.0)
+        with mock.patch("lts_fleet.harnesses.dispatch.pool_runtime_status", return_value=_fake_pool_status(True, now - 7200.0)):
+            rep4 = overseer.run_audit(self.cfg, host=host, read_only=False)
+        w4 = next(w for w in rep4["workers"] if w["worker"] == "a")
+        self.assertTrue(any(f.startswith("MILESTONE_STALL") for f in w4["flags"]), w4["flags"])
+
 
 if __name__ == "__main__":
     unittest.main()
