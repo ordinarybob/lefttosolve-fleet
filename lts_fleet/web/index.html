@@ -273,7 +273,7 @@
             <div class="card-head">
               <div>
                 <h2 class="card-title label-with-help">Proofs &amp; Background Services<button type="button" class="help-tip" data-help-title="Proofs & Background Services" data-help="Pipeline flow: Local Handoff → To Verify → Ready to Send → Uploads Accepted / Submitted. Finished proofs are verified locally and uploaded automatically by the background services below." aria-label="Explain Proofs & Background Services">?</button></h2>
-                <p class="card-subtitle">Local verified proofs, uploads &amp; background tasks &middot; <span id="ov-sub-mode">Fast signed upload</span></p>
+                <p class="card-subtitle"><span id="ov-sub-mode">Fast signed upload</span></p>
               </div>
             </div>
 
@@ -351,17 +351,16 @@
 
         <!-- Card 5: Health & Recent Activity -->
         <article class="card">
-          <div class="card-head">
-            <div>
+          <div class="card-head card-head-inline">
+            <div class="card-head-main">
               <h2 class="card-title label-with-help">Health &amp; Recent Activity<button type="button" class="help-tip" data-help-title="Health & Recent Activity" data-help="Shows fleet alerts, automated background events, and recent proof uploads. Copy the Overseer prompt when you want an AI supervisor checking proofs and stuck loops." aria-label="Explain Health & Recent Activity">?</button></h2>
-              <p class="card-subtitle">Fleet alerts, background events &amp; recent uploads &middot; <span class="badge badge-muted" id="ov-hygiene-status">Health Monitor: --</span></p>
+              <span class="badge badge-muted" id="ov-hygiene-status">Health Monitor: --</span>
+              <div class="flags-row flags-row-inline" id="ov-fleet-flags"></div>
             </div>
             <div class="btn-row">
               <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-overseer-quick">Copy Overseer Prompt</button>
             </div>
           </div>
-
-          <div class="flags-row" id="ov-fleet-flags"></div>
 
           <div class="grid-2 compact-gap">
             <div>

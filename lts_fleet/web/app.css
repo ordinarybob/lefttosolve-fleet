@@ -2438,7 +2438,25 @@ code {
   padding: 11px 14px;
 }
 .ov-center-col .card-head {
+  align-items: center;
+  gap: 6px 12px;
   margin-bottom: 8px;
+}
+.ov-center-col .card-head > div:first-child {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  flex: 1 1 auto;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.ov-center-col .card-head .card-head-main {
+  align-items: center;
+  gap: 6px 10px;
+}
+.ov-center-col .card-head .card-subtitle {
+  margin: 0;
+  line-height: 1.3;
 }
 .ov-center-col .hero-summary-card {
   padding: 10px 14px;
@@ -2480,6 +2498,13 @@ code {
 }
 .ov-center-col .flags-row {
   margin-bottom: 5px;
+}
+.ov-center-col .flags-row.flags-row-inline {
+  margin-bottom: 0;
+  align-items: center;
+}
+.ov-center-col .card-head + .compact-gap {
+  margin-top: 2px;
 }
 .ov-center-col .compact-gap {
   gap: 10px;
