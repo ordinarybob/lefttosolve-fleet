@@ -1925,3 +1925,78 @@ test("humanizeWorkerFlag hides internal coaching flags and renders Screening + H
   assert.match(html, />Healthy</);
   assert.doesNotMatch(html, /No solve in/i);
 });
+
+test("openLogModal defaults to structured session/events views and switches to raw cleanly", async () => {
+  const mkResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    async json() {
+      return body;
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+  });
+  const requestedUrls = [];
+  const sb = makeSandbox({
+    authToken: "tok-log-modal",
+    prefillElements: [
+      ["modal-log", "div"],
+      ["modal-log-title", "h3"],
+      ["modal-log-path", "p"],
+      ["modal-log-modes", "div"],
+      ["modal-log-structured", "div"],
+      ["modal-log-content", "pre"],
+      ["btn-log-refresh", "button"],
+    ],
+    fetchImpl: async (url) => {
+      requestedUrls.push(url);
+      if (url.includes("/api/feeds/transcript")) {
+        return mkResp(200, {
+          ok: true,
+          source_label: "CLI · Codex",
+          file_name: "pool_default_a.log",
+          live: true,
+          entries: [
+            { kind: "assistant", title: "Codex", body: "Checking next queue target." },
+            { kind: "tool", status: "ok", title: "MCP: github.fetch_file", command: "codex_apps/github.fetch_file", output: "", meta: "×3" },
+          ],
+        });
+      }
+      if (url.includes("/api/daemons/log")) {
+        return mkResp(200, {
+          ok: true,
+          log_path: "G:\\ws\\logs\\daemons\\submitter.log",
+          lines: [
+            "[2026-12-30T15:40:13Z] [submitter] ACCEPTED Demo.main in 81.6s [local]",
+            "raw second line",
+          ],
+        });
+      }
+      return mkResp(200, { ok: true });
+    },
+    extraTestExports: ["openLogModal", "state"],
+  });
+
+  // 1) Solver log defaults to structured Session transcript view
+  await sb.exports.openLogModal("pool_default_a");
+  assert.ok(requestedUrls.some((u) => u.includes("/api/feeds/transcript?id=solver%3Aa")));
+  assert.equal(sb.document.getElementById("modal-log-structured").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("modal-log-content").classList.contains("hidden"), true);
+  assert.match(sb.document.getElementById("modal-log-structured").innerHTML, /MCP: github\.fetch_file/);
+  assert.match(sb.document.getElementById("modal-log-title").textContent, /Solver Activity/);
+
+  // 2) Explicit raw mode opens raw daemon log
+  await sb.exports.openLogModal("pool_default_a", { mode: "raw" });
+  assert.equal(sb.document.getElementById("modal-log-structured").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("modal-log-content").classList.contains("hidden"), false);
+  assert.match(sb.document.getElementById("modal-log-content").textContent, /ACCEPTED Demo\.main/);
+
+  // 3) Background service defaults to parsed Events view
+  await sb.exports.openLogModal("submitter");
+  assert.equal(sb.document.getElementById("modal-log-structured").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("modal-log-content").classList.contains("hidden"), true);
+  assert.match(sb.document.getElementById("modal-log-structured").innerHTML, /sev-ok/);
+  assert.match(sb.document.getElementById("modal-log-structured").innerHTML, /ACCEPTED Demo\.main/);
+});

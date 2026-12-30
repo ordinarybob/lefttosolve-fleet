@@ -1261,17 +1261,23 @@
     </footer>
   </div>
 
-  <!-- Modal: Daemon Log Tail -->
+  <!-- Modal: Activity / Daemon Log Viewer -->
   <div class="modal-backdrop hidden" id="modal-log" role="dialog" aria-modal="true" aria-labelledby="modal-log-title">
     <div class="modal modal-wide">
       <div class="modal-head">
-        <h3 id="modal-log-title">Service Log</h3>
+        <h3 id="modal-log-title">Activity Log</h3>
         <div class="btn-row">
+          <div class="segmented modal-log-modes" id="modal-log-modes" role="group" aria-label="Log view mode">
+            <button type="button" class="seg-btn active" data-log-mode="session">Session</button>
+            <button type="button" class="seg-btn" data-log-mode="events">Events</button>
+            <button type="button" class="seg-btn" data-log-mode="raw">Raw</button>
+          </div>
           <button type="button" class="btn btn-secondary btn-xs" id="btn-log-refresh">Refresh</button>
           <button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-log">Close</button>
         </div>
       </div>
       <p class="small muted mono mb-8" id="modal-log-path"></p>
+      <div class="feed-transcript-stream modal-log-structured hidden" id="modal-log-structured"></div>
       <pre class="log-box mono" id="modal-log-content"></pre>
     </div>
   </div>

@@ -2020,6 +2020,17 @@ body.tab-wizard-active .toast-stack {
   word-break: break-word;
 }
 .log-box { max-height: 300px; overflow-y: auto; }
+#modal-log .log-box { max-height: 62vh; }
+.modal-log-structured {
+  height: auto;
+  min-height: 220px;
+  max-height: 62vh;
+  overflow-y: auto;
+}
+.modal-log-modes .seg-btn {
+  padding: 3px 9px;
+  font-size: 11px;
+}
 .code-box { max-height: 320px; overflow-y: auto; }
 
 /* 6-Stage Provisioning Progress */
@@ -2169,7 +2180,7 @@ body.tab-wizard-active .toast-stack {
   padding: 16px 18px;
   box-shadow: 0 20px 48px rgba(2, 6, 23, 0.45);
 }
-.modal-wide { max-width: 820px; }
+.modal-wide { max-width: 880px; }
 .modal-head {
   display: flex;
   align-items: center;

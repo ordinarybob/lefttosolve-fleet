@@ -309,6 +309,8 @@
     serverStopped: false,
     poolActionInFlight: new Set(),
     currentLogDaemon: "",
+    currentLogMode: "session",
+    currentLogFeedId: "",
     currentInboxWorker: "",
     viewedInboxIds: new Set(),
     viewedInboxWorkerCounts: {},
@@ -2925,7 +2927,7 @@
 
             if (!isUnconfigured && rt && rt.mode === "cli_dispatch") {
               actionParts.push(
-                `<button type="button" class="btn btn-secondary btn-xs js-open-log" data-daemon="pool_${esc(rt.pool || poolName)}_${esc(w.worker)}" title="View CLI solver log">Log</button>`
+                `<button type="button" class="btn btn-secondary btn-xs js-open-log" data-daemon="pool_${esc(rt.pool || poolName)}_${esc(w.worker)}" title="View solver session transcript, events &amp; raw log">Log</button>`
               );
             }
 
@@ -3909,7 +3911,7 @@
 
     const actions = [];
     if (item.log_daemon) {
-      actions.push(`<button type="button" class="btn btn-secondary btn-xs js-open-log" data-daemon="${esc(item.log_daemon)}">Raw Log</button>`);
+      actions.push(`<button type="button" class="btn btn-secondary btn-xs js-open-log" data-daemon="${esc(item.log_daemon)}" data-log-mode="raw">Raw Log</button>`);
     }
     if (kind === "solver" && item.worker) {
       if (String(item.state || "").toUpperCase() === "QUOTA_COOLDOWN" || item.cooldown) {
@@ -4978,12 +4980,194 @@
     }
   }
 
-  async function openLogModal(daemonName) {
+  function resolveLogModalTarget(daemonName) {
+    const raw = String(daemonName || "").trim();
+    const low = raw.toLowerCase();
+    const pools = (state.overview && Array.isArray(state.overview.pools)) ? state.overview.pools : [];
+    for (const p of pools) {
+      const rws = Array.isArray(p && p.runtime_workers) ? p.runtime_workers : [];
+      for (const rw of rws) {
+        if (!rw || !rw.worker) continue;
+        const pName = String(rw.pool || p.name || "default").toLowerCase();
+        const wid = String(rw.worker).toLowerCase();
+        if (low === `pool_${pName}_${wid}`) {
+          return {
+            kind: "solver",
+            feedId: `solver:${wid}`,
+            title: `Solver Activity — solver-${wid}`,
+          };
+        }
+      }
+    }
+    const mPool = low.match(/^pool_.+_([a-z0-9-]+)$/);
+    if (mPool) {
+      const wid = mPool[1];
+      return {
+        kind: "solver",
+        feedId: `solver:${wid}`,
+        title: `Solver Activity — solver-${wid}`,
+      };
+    }
+    const mOv = low.match(/^overseer_([a-z0-9_-]+)$/);
+    if (mOv) {
+      const h = mOv[1];
+      return {
+        kind: "overseer",
+        feedId: `overseer:${h}`,
+        title: `Overseer Activity — ${harnessLabel(h)} Overseer`,
+      };
+    }
+    const svcMeta = serviceDisplayMeta(raw);
+    return {
+      kind: "daemon",
+      feedId: "",
+      title: `Service Activity — ${svcMeta.label}`,
+    };
+  }
+
+  function parseDaemonLogLineToEvent(daemonName, rawLine) {
+    const line = String(rawLine || "").trim();
+    if (!line) return null;
+    let sev = "info";
+    let ts = "";
+    let body = line;
+
+    const mLeadTs = line.match(/^\[(\d{4}-\d{2}-\d{2}T[^\]]+)\]\s*(?:\[[^\]]+\]\s*)?(.*)$/);
+    if (mLeadTs) {
+      ts = fmtTimeShort(mLeadTs[1]);
+      body = mLeadTs[2].trim();
+    }
+    const mHyg = body.match(/^\[hygiene\]\s*(\d{4}-\d{2}-\d{2}T[^|\s]+)\s*\|\s*(.+)$/i);
+    if (mHyg) {
+      ts = fmtTimeShort(mHyg[1]);
+      const kv = {};
+      mHyg[2].split(/\s+/).forEach((tok) => {
+        const eq = tok.indexOf("=");
+        if (eq > 0) kv[tok.slice(0, eq)] = tok.slice(eq + 1);
+      });
+      const parts = [];
+      if (kv.reaped_locks !== undefined) parts.push(`reaped ${kv.reaped_locks} locks`);
+      if (kv.expired_cd !== undefined) parts.push(`${kv.expired_cd} expired cooldowns`);
+      if (kv.soundness_alerts !== undefined) parts.push(`${kv.soundness_alerts} soundness alerts`);
+      if (kv.orphans_flagged !== undefined) parts.push(`${kv.orphans_flagged} orphans`);
+      body = parts.length ? parts.join(" · ") : mHyg[2].trim();
+      const alertN = Number(kv.soundness_alerts || 0) + Number(kv.orphans_flagged || 0);
+      sev = alertN > 0 ? "warn" : "ok";
+    } else {
+      const mRef = body.match(/^\[refresh\]\s*([\d.]+s)\s*\|\s*tree=\{[^}]*'total':\s*(\d+)[^}]*\}\s*\|\s*root=\{[^}]*'total':\s*(\d+)[^}]*\}/i);
+      if (mRef) {
+        body = `Queue refresh (${mRef[1]}) · ${fmtNumber(Number(mRef[2]))} tree · ${fmtNumber(Number(mRef[3]))} roots`;
+        sev = "ok";
+      } else {
+        const mUp = body.match(/^(ACCEPTED|FLUSHING|SUBMITTING|SEND\s+rc=(\d+))\b\s*(.*)$/i);
+        if (mUp) {
+          const verb = mUp[1].toUpperCase();
+          if (verb.startsWith("ACCEPTED")) sev = "ok";
+          else if (verb.startsWith("SEND")) sev = mUp[2] === "0" ? "ok" : "err";
+          else sev = "info";
+          body = `${verb} ${mUp[3]}`.trim();
+        } else if (/^\[warn\]|\bwarn(?:ing)?\b|\b429\b/i.test(body)) {
+          sev = "warn";
+        } else if (/^\[err(?:or)?\]|\bERROR\b|\bFAILED\b|\bException\b|\brc=[1-9]/i.test(body)) {
+          sev = "err";
+        } else if (/^\[(?:submitter|refresher|hygiene)\]\s*/i.test(body)) {
+          body = body.replace(/^\[(?:submitter|refresher|hygiene)\]\s*/i, "");
+        }
+      }
+    }
+    return { ts, sev, summary: body };
+  }
+
+  function renderDaemonEventsHtml(daemonName, lines) {
+    const events = (Array.isArray(lines) ? lines : [])
+      .map((ln) => parseDaemonLogLineToEvent(daemonName, ln))
+      .filter(Boolean);
+    if (!events.length) {
+      return `<div class="tx-empty">No events recorded yet.</div>`;
+    }
+    return events
+      .map((ev) => {
+        const tsHtml = ev.ts ? `<span class="feed-mini-ts mono">${esc(ev.ts)}</span>` : "";
+        return `<div class="feed-mini-item sev-${esc(ev.sev)}">${tsHtml}${esc(ev.summary)}</div>`;
+      })
+      .join("");
+  }
+
+  function renderFeedEventsListHtml(feedId) {
+    const feeds = (state.overview && state.overview.feeds) || {};
+    const allItems = [
+      ...(Array.isArray(feeds.solvers) ? feeds.solvers : []),
+      ...(Array.isArray(feeds.overseers) ? feeds.overseers : []),
+    ];
+    const item = allItems.find((it) => it && String(it.id || "") === feedId);
+    let events = item && Array.isArray(item.events) ? item.events : [];
+    if (!events.length && state.overview && state.overview.audit && Array.isArray(state.overview.audit.recent_events)) {
+      const m = feedId.match(/^(solver|overseer):(.+)$/);
+      const needle = m ? m[2].toLowerCase() : "";
+      if (needle) {
+        events = state.overview.audit.recent_events
+          .filter((ev) => ev && String(ev.worker || ev.target_worker || "").toLowerCase() === needle)
+          .slice(-40)
+          .map((ev) => ({
+            ts: ev.ts || "",
+            severity: /fail|err/i.test(String(ev.kind || "")) ? "err" : "info",
+            summary: ev.summary || `${ev.kind || "event"}${ev.problem ? ` ${ev.problem}` : ""}`,
+          }));
+      }
+    }
+    if (!events.length) {
+      return `<div class="tx-empty">No events recorded yet.</div>`;
+    }
+    return events
+      .map((ev) => {
+        const sev = String(ev.severity || "info");
+        const ts = ev.ts ? `<span class="feed-mini-ts mono">${esc(fmtTimeShort(ev.ts))}</span>` : "";
+        return `<div class="feed-mini-item sev-${esc(sev)}">${ts}${esc(ev.summary || ev.kind || "")}</div>`;
+      })
+      .join("");
+  }
+
+  function syncLogModalModeUi() {
+    const modeWrap = $("modal-log-modes");
+    if (!modeWrap) return;
+    const hasSession = Boolean(state.currentLogFeedId);
+    modeWrap.querySelectorAll("[data-log-mode]").forEach((btn) => {
+      const m = btn.getAttribute("data-log-mode");
+      if (m === "session") {
+        btn.classList.toggle("hidden", !hasSession);
+      }
+      btn.classList.toggle("active", m === state.currentLogMode);
+    });
+  }
+
+  async function openLogModal(daemonName, opts = {}) {
     state.currentLogDaemon = daemonName;
-    const svcMeta = serviceDisplayMeta(daemonName);
-    setText("modal-log-title", `Service Log — ${svcMeta.label}`);
+    const target = resolveLogModalTarget(daemonName);
+    state.currentLogFeedId = target.feedId;
+    const reqMode = String((opts && opts.mode) || "").toLowerCase();
+    if (reqMode === "raw" || reqMode === "events" || (reqMode === "session" && target.feedId)) {
+      state.currentLogMode = reqMode;
+    } else {
+      state.currentLogMode = target.feedId ? "session" : "events";
+    }
+    setText("modal-log-title", target.title);
     setText("modal-log-path", "");
-    setText("modal-log-content", "Loading...");
+    syncLogModalModeUi();
+    const structEl = $("modal-log-structured");
+    const rawEl = $("modal-log-content");
+    if (state.currentLogMode === "raw") {
+      if (structEl) structEl.classList.add("hidden");
+      if (rawEl) {
+        rawEl.classList.remove("hidden");
+        rawEl.textContent = "Loading...";
+      }
+    } else {
+      if (rawEl) rawEl.classList.add("hidden");
+      if (structEl) {
+        structEl.classList.remove("hidden");
+        structEl.innerHTML = `<div class="tx-empty">Loading…</div>`;
+      }
+    }
     openModal("modal-log", $("btn-log-refresh"));
     await refreshLogModal();
   }
@@ -4991,9 +5175,51 @@
   async function refreshLogModal() {
     const daemonName = state.currentLogDaemon;
     if (!daemonName) return;
+    const feedId = state.currentLogFeedId;
+    const mode = state.currentLogMode === "session" && !feedId ? "events" : state.currentLogMode;
+    state.currentLogMode = mode;
+    syncLogModalModeUi();
+    const structEl = $("modal-log-structured");
+    const rawEl = $("modal-log-content");
     const reqSeq = ++state.logReqSeq;
     const wsEpoch = state.workspaceEpoch;
     try {
+      if (mode === "session" && feedId) {
+        if (rawEl) rawEl.classList.add("hidden");
+        if (structEl) structEl.classList.remove("hidden");
+        const { data } = await api(
+          "GET",
+          `/api/feeds/transcript?id=${encodeURIComponent(feedId)}&tail_kb=128&max_entries=100`
+        );
+        if (
+          reqSeq !== state.logReqSeq ||
+          wsEpoch !== state.workspaceEpoch ||
+          daemonName !== state.currentLogDaemon ||
+          state.currentLogMode !== "session"
+        ) {
+          return;
+        }
+        setText("modal-log-path", data.file_name || data.source_label || "");
+        if (structEl) {
+          const prevScrolls = captureTxPreScrolls(structEl);
+          structEl.innerHTML = buildTxInnerHtml(feedId, { data, loading: false, error: "" });
+          restoreTxPreScrolls(structEl, prevScrolls);
+          structEl.scrollTop = structEl.scrollHeight;
+        }
+        return;
+      }
+
+      if (mode === "events" && feedId) {
+        if (rawEl) rawEl.classList.add("hidden");
+        if (structEl) {
+          structEl.classList.remove("hidden");
+          structEl.innerHTML = renderFeedEventsListHtml(feedId);
+          structEl.scrollTop = 0;
+        }
+        setText("modal-log-path", `${feedId} · recent structured events`);
+        return;
+      }
+
       const { data } = await api(
         "GET",
         `/api/daemons/log?name=${encodeURIComponent(daemonName)}&lines=150`
@@ -5001,18 +5227,29 @@
       if (
         reqSeq !== state.logReqSeq ||
         wsEpoch !== state.workspaceEpoch ||
-        daemonName !== state.currentLogDaemon
+        daemonName !== state.currentLogDaemon ||
+        state.currentLogMode !== mode
       ) {
         return;
       }
       setText("modal-log-path", data.log_path || "");
-      const contentEl = $("modal-log-content");
-      if (contentEl) {
-        contentEl.textContent =
-          data.lines && data.lines.length
-            ? data.lines.join("\n")
-            : "(Log file is empty or service has not been started yet.)";
-        contentEl.scrollTop = contentEl.scrollHeight;
+      if (mode === "events") {
+        if (rawEl) rawEl.classList.add("hidden");
+        if (structEl) {
+          structEl.classList.remove("hidden");
+          structEl.innerHTML = renderDaemonEventsHtml(daemonName, data.lines || []);
+          structEl.scrollTop = structEl.scrollHeight;
+        }
+      } else {
+        if (structEl) structEl.classList.add("hidden");
+        if (rawEl) {
+          rawEl.classList.remove("hidden");
+          rawEl.textContent =
+            data.lines && data.lines.length
+              ? data.lines.join("\n")
+              : "(Log file is empty or service has not been started yet.)";
+          rawEl.scrollTop = rawEl.scrollHeight;
+        }
       }
     } catch (err) {
       if (
@@ -5022,7 +5259,11 @@
       ) {
         return;
       }
-      setText("modal-log-content", `Error reading log: ${err.message}`);
+      if (mode === "raw") {
+        if (rawEl) rawEl.textContent = `Error reading log: ${err.message}`;
+      } else if (structEl) {
+        structEl.innerHTML = `<div class="tx-empty">Error loading activity: ${esc(err.message)}</div>`;
+      }
     }
   }
 
@@ -12056,7 +12297,9 @@
 
       const logBtn = target.closest(".js-open-log");
       if (logBtn) {
-        openLogModal(logBtn.getAttribute("data-daemon"));
+        openLogModal(logBtn.getAttribute("data-daemon"), {
+          mode: logBtn.getAttribute("data-log-mode") || "",
+        });
         return;
       }
 
@@ -12182,6 +12425,36 @@
 
     const logRefreshBtn = $("btn-log-refresh");
     if (logRefreshBtn) logRefreshBtn.addEventListener("click", refreshLogModal);
+
+    const logModesEl = $("modal-log-modes");
+    if (logModesEl) {
+      logModesEl.addEventListener("click", (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-log-mode]") : null;
+        if (!btn) return;
+        const nextMode = String(btn.getAttribute("data-log-mode") || "");
+        if (!nextMode || (nextMode === "session" && !state.currentLogFeedId)) return;
+        if (nextMode === state.currentLogMode) return;
+        state.currentLogMode = nextMode;
+        syncLogModalModeUi();
+        refreshLogModal();
+      });
+    }
+
+    const logStructEl = $("modal-log-structured");
+    if (logStructEl) {
+      logStructEl.addEventListener(
+        "toggle",
+        (ev) => {
+          const det = ev.target;
+          if (!det || det.tagName !== "DETAILS") return;
+          const txToolKey = det.getAttribute("data-tx-tool-key");
+          if (!txToolKey) return;
+          if (det.open) state.openTxToolKeys.add(txToolKey);
+          else state.openTxToolKeys.delete(txToolKey);
+        },
+        true
+      );
+    }
 
     // Prompts tab buttons
     const promptsCopyWsBtn = $("btn-prompts-copy-ws");
@@ -13671,7 +13944,7 @@
   const ships = routes.map(surface);
   const effects = surface();
   if (!effects || ships.some(g=>!g)) { layer.remove(); return; }
-  let width,height,dpr,hull,margins,tracks,waves,active,screenKey,shelf;
+  let width,height,dpr,hull,margins,tracks,waves,active,screenKey,shelf,fields;
   let stamp = 0, elapsed = 0, frame = 0;
   function size(g,w,h) {
     const c=g.canvas;
@@ -13751,7 +14024,9 @@
     const last={...p[0],t:period};
     const turns=depthTurns[id];
     const closest=Math.max(near-.03,.27), farthest=Math.max(.925,near*1.85);
-    return time=>{
+    const midpoint=(closest+farthest)/2;
+    const camera=d=>depthScale*mix(midpoint,Math.max(near,d),.60);
+    const track=time=>{
       const t=(time+period)%period;
       let i=0;
       while (i+1<n && p[i+1].t<=t) i++;
@@ -13769,25 +14044,32 @@
       const distance=mix(closest,farthest,j%2===0 ? phase : 1-phase);
       const x=pos("x"), y=pos("y");
       const space=Math.max(1,Math.min(x,width-x,y,height-y));
-      const depth=depthScale*Math.max(near,mix(distance,z,.10));
+      const depth=camera(mix(distance,z,.10));
       return {x,y,z:Math.max(.56*wingspan/space,depth)};
     };
+    track.front=camera(closest);
+    return track;
   }
 
   // Each glyph swoops in, settles into reading order and keeps its own hover phase.
   function target(w,i,t) {
     const age=t-w.start, p=i-(w.count-1)/2;
-    const entry=1-smooth(-2.05+.097*i,-.68+.064*i,age);
-    const scale=(1-.61*entry)*(1-.13*smooth(.22,2.65,age));
+    const entry=w.follow ? 1-smooth(-.05,.21,age) : 1-smooth(-2.05+.097*i,-.68+.064*i,age);
+    // Keep the entire equation on the attack leader's moving plane. Only
+    // the approach starts behind it. Aim and rendering use this same pose.
+    const z=w.pilot(t).z/(1-.40*entry);
+    const unit=Math.min(w.unit,Math.max(36,w.mass/z));
     const wave=age*1.5+w.index*1.81;
-    const drift=Math.sin(wave)*Math.min(.09*w.span,w.unit*(w.stacked ? .68 : 1.08));
-    const hover=w.stacked ? .42 : 1;
+    const free=w.span/2-unit*(w.vertical ? .60 : .57*w.count+.04);
+    const drift=Math.sin(wave)*Math.max(0,Math.min(free,.09*w.span,unit*(w.stacked ? .44 : 1.08)));
+    const hover=.22*Math.cos(wave*.68)+.06*Math.sin(3*age+i*1.1);
     const approach=w.low ? -.25+.04*i : [w.dir*(.25+.18*i),p*.27,-w.dir*.62][w.index%3];
+    const slide=w.follow ? 0 : entry;
     return {
-      x:w.x+(p*w.step+drift)*scale+entry*w.span*approach,
-      y:w.y+w.unit*(scale*((w.offset||0)+hover*(Math.cos(wave*.68)*.49+.15*Math.sin(3*age+i*1.1)))
-        +entry*(w.low ? .6*Math.sin(i*2) : (w.down?1:-1)*(2.7+Math.abs(p))+Math.sin(i*2))),
-      z:w.z/scale
+      x:w.x+(w.vertical ? 0 : p*1.14*unit)+drift+slide*w.span*approach,
+      y:w.y+unit*((w.vertical ? p*1.14 : w.offset||0)+hover
+        +slide*(w.low ? .6*Math.sin(i*2) : (w.down?1:-1)*(2.7+Math.abs(p))+Math.sin(i*2))),
+      z,unit,alpha:w.follow ? 1-entry : smooth(0,.47,age+2.05-.097*i)
     };
   }
   // One pellet from each pilot. Keep the README's ∴ upright on both passes.
@@ -13807,8 +14089,8 @@
     // Three stacked equations, one synchronized volley for each. Each wing
     // covers its own flank. The lead breaks the middle of the row.
     const lines=w.row.map((row,k)=>({
-      ...w,stacked:true,row,count:rows[row].length,offset:(1-k)*1.48,
-      index:w.index+k,start:w.start-.13*k
+      ...w,stacked:true,row,count:rows[row].length,offset:w.serial ? 0 : (1-k)*1.37,
+      index:w.index+k,start:w.start+(w.serial ? k*salvoInterval : -.13*k),follow:w.serial && k>0
     }));
     w.targets=[];
     w.shots=lines.flatMap((line,k)=>{
@@ -13824,8 +14106,10 @@
       const volley=w.team.map(id=>{
         const enemy=enemies[id===1 ? 0 : line.count-1];
         const b=id ? enemy.b : target(line,center,hit);
-        const origin=muzzle(id,fire,0);
-        return {id,fire,origin,heading:0,hit:id?enemy.hit:hit,b};
+        const a=tracks[id](fire);
+        const heading=w.pocket ? angle(b.x-a.x,b.y-a.y) : 0;
+        const origin=muzzle(id,fire,heading);
+        return {id,fire,origin,heading,hit:id?enemy.hit:hit,b};
       });
       return lemmaVolley(volley,false);
     });
@@ -13839,7 +14123,7 @@
     const volleys=[[],[],[]];
     for (const id of w.team) {
       const side=[0,-1,1][id], row=w.row[id], count=rows[row].length;
-      const line={...w,stacked:true,row,count,offset:side*1.55,index:w.index+id};
+      const line={...w,stacked:true,row,count,offset:side*1.37,index:w.index+id};
       const enemies=rows[row].map((_,glyph)=>{
         const col=count-1-glyph;
         const rank=Math.round(2*col/(count-1));
@@ -13868,19 +14152,33 @@
     const span=margins[right], x=right?width-span/2:span/2, dir=right?-1:1;
     const stack=Array.isArray(row);
     const count=stack ? 5 : rows[row].length;
-    const lead=tracks[team[0]](start);
-    const z=.23*depthScale+lead.z*.62;
-    const unit=Math.min(hull*(stack ? .68 : .76)/z,span*.79/(count*1.12),height*(stack ? .094 : .115));
-    const down=lead.y>height*y/100;
-    const w={start,index,count,row,team,right,dir,span,unit,step:unit*1.14,x,y:height*y/100,z,down};
-    if (shelf && start<18) {
-      w.low=true;
-      w.x=width*(stack ? .505 : start<14 ? .298 : .084);
-      w.y=shelf.y+(stack ? 0 : (start<14 ? -.08 : .085)*shelf.gap);
-      w.unit=Math.min(w.unit,shelf.gap*(stack ? .166 : .21));
-      w.step=w.unit*1.14;
-      if (stack) return broadside(w);
+    const pilot=tracks[team[0]], low=!!shelf && start<18;
+    const aimX=low ? width*(stack ? .505 : start<14 ? .298 : .084) : x;
+    const aimY=low ? shelf.y+(stack ? 0 : (start<14 ? -.08 : .085)*shelf.gap) : height*y/100;
+    const field=fields[right], pocket=!low && field.pocket;
+    const room=low ? Math.min(.27*width,2*aimX,2*(width-aimX)) : field.span;
+    let top=low ? height-shelf.gap : field.top, bottom=low ? height : field.bottom;
+    const down=pilot(start).y>aimY;
+    // Leave the pilot and its muzzle clear of the equation during the pass.
+    if (!low && !pocket) {
+      const pass=pilot(start+.72), clearance=.74*shipSize(team[0],pass);
+      const reserve=(bottom-top)*.32;
+      if (down) bottom=clamp(pass.y-clearance,top+reserve,bottom);
+      else top=clamp(pass.y+clearance,top,bottom-reserve);
     }
+    // A slim gutter can hold upright symbols in a column. In tight spaces
+    // bring in the three rows one volley at a time instead of shrinking them.
+    const vertical=!low && room<count*1.14*35 && bottom-top>room;
+    const serial=stack && !low && (vertical || bottom-top<148);
+    const wide=vertical ? 1.28 : count*1.14+.12;
+    const tall=vertical ? count*1.14+.70 : stack && !serial ? 4.46 : 1.76;
+    // Fit at the nearest pass, then project with the pilot's actual depth.
+    const mass=Math.min(Math.max(28,hull*(team[0] ? .81 : 1)),room/wide*pilot.front);
+    const unit=Math.min(room/wide,(bottom-top)/tall,Math.max(36,mass/pilot.front));
+    const pad=unit*tall/2;
+    const w={start,index,count,row,team,right,dir,span:room,unit,mass,pilot,low,vertical,serial,pocket,
+      x:low ? aimX : right ? width-room/2 : room/2, y:clamp(aimY,top+pad,bottom-pad),down};
+    if (low && stack) return broadside(w);
     if (stack) return cluster(w);
     // Offset the pilots' volleys so each projectile has a distinct destination.
     const order=[[0,1,3,2],[4,3,2,1,0],[0,4,1,3,2],[4,0,3,1,2],[0,2,1]][
@@ -13888,7 +14186,7 @@
     w.shots=order.map((glyph,j)=>{
       const id=team[j%team.length], fire=start+j*(team.length>1 ? .245 : .315)+(j>=2 ? .14 : 0);
       const a=tracks[id](fire);
-      const travel=clamp(Math.hypot(w.x-a.x,w.y-a.y)/height*.99+.126,.3,.55);
+      const travel=clamp(Math.hypot(aimX-a.x,aimY-a.y)/height*.99+.126,.3,.55);
       const hit=fire+travel, b=target(w,glyph,hit);
       const heading=angle(b.x-a.x,b.y-a.y);
       const origin=muzzle(id,fire,heading);
@@ -13914,22 +14212,28 @@
     const center=live.querySelector(".ov-center-col").getBoundingClientRect();
     const edge=(side)=>{
       const rail=live.querySelector(".feed-rail-"+side+" .rail-shell");
-      const box=w>=1540 && rail ? rail.getBoundingClientRect():center;
-      return clamp(side==="left"?box.left:w-box.right,Math.min(w*.14,68),w*.18);
+      return w>=1540 && rail ? rail.getBoundingClientRect():center;
     };
-    const left=edge("left"), right=edge("right"), factor=Math.min(devicePixelRatio||1,1.5);
+    const rails=[edge("left"),edge("right")], factor=Math.min(devicePixelRatio||1,1.5);
+    const [left,right]=[rails[0].left,w-rails[1].right].map(n=>clamp(n,Math.min(w*.14,68),w*.18));
     const feeds=Math.max(...Array.from(live.querySelectorAll(".rail-shell"),el=>el.getBoundingClientRect().bottom));
     const floor=Math.min(h,document.querySelector(".app-footer").getBoundingClientRect().top)-6;
     const gap=Math.floor(floor-Math.max(feeds,center.bottom)-10);
     const across=w>=1540 && gap>=Math.max(148,.12*h);
     const top=across && Math.min(left,right)<135 ? Math.ceil(feeds+6) : 0;
-    const key=[w,h,left,right,factor,top,across?gap:0].join(",");
+    const key=[w,h,left,right,factor,top,across?gap:0,floor,center.left,center.right,rails[0].bottom,rails[1].bottom].join(",");
     if (screenKey===key) return;
     screenKey=key;
     width=w; height=across ? floor-top : h; dpr=factor;
     layer.style.top=top+"px";
     shelf=across ? {gap,y:height-gap/2} : null;
     margins=top ? [center.left-12,w-center.right-12].map(m=>Math.min(w*.245,m)) : [left,right];
+    fields=rails.map((rail,i)=>{
+      const space=(i ? w-center.right : center.left)-10;
+      const pocket=!top && rail!==center && margins[i]<200 && space>margins[i] && floor-rail.bottom>84;
+      return {pocket,span:pocket ? space : margins[i],
+        top:pocket ? rail.bottom+6 : Math.max(0,center.top-top),bottom:floor-top};
+    });
     hull=clamp(Math.min(w*.0205,h*.041,.078*height,.34*Math.min(...margins)),21,60);
     if (shelf) hull=Math.min(hull,.218*gap);
     tracks=routes.map(makeTrack);
@@ -14104,7 +14408,7 @@
   function impact(g,s,w,t) {
     const age=t-s.hit;
     if (age<0 || age>.85) return;
-    const {x,y}=s.b, color=s.line ? "#65ffab" : colors[s.id], unit=Math.min(hull*.42/s.b.z,w.unit*.86);
+    const {x,y}=s.b, color=s.line ? "#65ffab" : colors[s.id], unit=Math.min(hull*.42/s.b.z,s.b.unit*.86);
     const flash=1-smooth(.035,.26,age);
     g.save();
     g.globalAlpha=flash;
@@ -14164,19 +14468,18 @@
       w.top=Math.floor(Math.min(...points.map(p=>p.y))-margin-3*w.unit);
       const bottom=Math.ceil(Math.max(...points.map(p=>p.y))+margin+3*w.unit);
       size(g,depth,bottom-w.top);
-      g.canvas.style.zIndex=String(Math.round(100/w.z));
       g.canvas.style.transform="translate3d("+w.left+"px,"+w.top+"px,0)";
     }
     if (!w) return;
+    g.canvas.style.zIndex=String(Math.round(100/w.pilot(t).z));
     g.clearRect(0,0,g.canvas.width/dpr,g.canvas.height/dpr);
     g.save(); g.translate(-w.left,-w.top);
     for (const s of w.targets) {
       if (t>=s.hit) continue;
       const line=s.line||w, i=s.glyph, p=target(line,i,t);
-      const age=t-w.start+2.05-.097*i;
-      g.globalAlpha=(.94-.25*smooth(.76,1.65,p.z))*smooth(0,.47,age);
+      g.globalAlpha=(.94-.25*smooth(.76,1.65,p.z))*p.alpha;
       const wing=[0,1,2,1][Math.floor((t+i*.17)*5.2)%4];
-      sprite(g,i,1+3*line.row+wing,p.x,p.y,w.unit*(40/28)*w.z/p.z);
+      sprite(g,i,1+3*line.row+wing,p.x,p.y,p.unit*(40/28));
     }
     g.globalAlpha=1;
     for (const s of w.shots) projectile(g,s,t);

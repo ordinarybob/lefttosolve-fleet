@@ -57,6 +57,16 @@ _WRAPPER_CMD_RE = re.compile(
     r'^\s*"?[^"]*(?:pwsh|powershell|bash|sh|zsh|cmd)(?:\.exe)?"?\s+(?:-[A-Za-z]+\s+)*?(?:-Command|-c|/c)\s+',
     re.I,
 )
+_EXEC_CWD_SUFFIX_RE = re.compile(r"\s+in\s+(?:[A-Za-z]:\\|/)[^\n]+$")
+_PWSH_PREAMBLE_RE = re.compile(
+    r"^(?:\[Console\]::OutputEncoding\s*=\s*[^;]+;\s*|\$OutputEncoding\s*=\s*[^;]+;\s*|chcp\s+\d+[^;]*;\s*)+",
+    re.I,
+)
+_MCP_TOOL_LINE_RE = re.compile(
+    r"^mcp:\s+(\S+)\s+(started|\(completed\)|completed|failed|error)(?:\s|$)",
+    re.I,
+)
+_WEB_SEARCH_LINE_RE = re.compile(r"^web\s+search:\s*(.*)$", re.I)
 _NOISE_PREFIXES = (
     "hook:",
     "reading additional input from stdin",
@@ -468,9 +478,11 @@ def _summarize_exec_command(cmd: str) -> str:
     raw = " ".join(str(cmd or "").replace("\r", " ").replace("\n", " ").split()).strip()
     if not raw:
         return "exec"
+    raw = _EXEC_CWD_SUFFIX_RE.sub("", raw).strip()
     inner = _WRAPPER_CMD_RE.sub("", raw).strip()
     if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ('"', "'"):
         inner = inner[1:-1].strip()
+    inner = _PWSH_PREAMBLE_RE.sub("", inner).strip()
     if not inner:
         inner = raw
     # Highlight common fleet / solver commands concisely
@@ -739,6 +751,88 @@ def parse_cli_session_log(
     tool_dur = ""
     tool_out: list[str] = []
 
+    def _bump_repeat_meta(entry: dict[str, Any]) -> None:
+        meta_s = str(entry.get("meta") or "").strip()
+        m_rep = re.search(r"×(\d+)", meta_s)
+        if m_rep:
+            new_n = int(m_rep.group(1)) + 1
+            entry["meta"] = re.sub(r"×\d+", f"×{new_n}", meta_s, count=1)
+        else:
+            entry["meta"] = f"{meta_s} · ×2" if meta_s else "×2"
+
+    def _handle_mcp_line(raw_tool: str, state_tok: str) -> None:
+        short_name = raw_tool.split("/", 1)[-1] if "/" in raw_tool else raw_tool
+        title = f"MCP: {short_name}"
+        state_low = state_tok.lower()
+        if state_low == "started":
+            entries.append(
+                {
+                    "kind": "tool",
+                    "ts": "",
+                    "title": title,
+                    "command": raw_tool[:500],
+                    "output": "",
+                    "body": "",
+                    "meta": "",
+                    "status": "running",
+                }
+            )
+            return
+        new_st = "err" if state_low in ("failed", "error") else "ok"
+        matched_idx = -1
+        for idx in range(len(entries) - 1, max(-1, len(entries) - 13), -1):
+            cand = entries[idx]
+            if (
+                cand.get("kind") == "tool"
+                and cand.get("command") == raw_tool[:500]
+                and cand.get("status") == "running"
+            ):
+                matched_idx = idx
+                break
+        if matched_idx >= 0:
+            entries[matched_idx]["status"] = new_st
+            def _can_fold_mcp(a: dict[str, Any], b: dict[str, Any]) -> bool:
+                return (
+                    a.get("kind") == "tool"
+                    and b.get("kind") == "tool"
+                    and a.get("title") == title
+                    and b.get("title") == title
+                    and a.get("status") == new_st
+                    and b.get("status") == new_st
+                    and not a.get("output")
+                    and not b.get("output")
+                )
+
+            if matched_idx > 0 and _can_fold_mcp(entries[matched_idx - 1], entries[matched_idx]):
+                _bump_repeat_meta(entries[matched_idx - 1])
+                entries.pop(matched_idx)
+                matched_idx -= 1
+            if matched_idx + 1 < len(entries) and _can_fold_mcp(entries[matched_idx], entries[matched_idx + 1]):
+                _bump_repeat_meta(entries[matched_idx])
+                entries.pop(matched_idx + 1)
+            return
+        if (
+            entries
+            and entries[-1].get("kind") == "tool"
+            and entries[-1].get("title") == title
+            and entries[-1].get("status") == new_st
+            and not entries[-1].get("output")
+        ):
+            _bump_repeat_meta(entries[-1])
+            return
+        entries.append(
+            {
+                "kind": "tool",
+                "ts": "",
+                "title": title,
+                "command": raw_tool[:500],
+                "output": "",
+                "body": "",
+                "meta": "",
+                "status": new_st,
+            }
+        )
+
     def _flush(*, interrupted: bool = False) -> None:
         nonlocal mode, cur_buf, tool_cmd, tool_cmd_chars, tool_status, tool_dur, tool_out
         if mode == "assistant":
@@ -820,6 +914,31 @@ def parse_cli_session_log(
             if mode != "tool_out" or mk in ("assistant", "tool", "user"):
                 _flush()
                 mode = "tool_cmd" if mk == "tool" else mk
+                continue
+
+        if mode != "tool_out":
+            m_mcp = _MCP_TOOL_LINE_RE.match(st)
+            if m_mcp:
+                _flush()
+                _handle_mcp_line(m_mcp.group(1), m_mcp.group(2))
+                continue
+            m_ws = _WEB_SEARCH_LINE_RE.match(st)
+            if m_ws:
+                _flush()
+                q = m_ws.group(1).strip()
+                if q:
+                    entries.append(
+                        {
+                            "kind": "tool",
+                            "ts": "",
+                            "title": f"Web search: {q[:84]}",
+                            "command": q[:500],
+                            "output": "",
+                            "body": "",
+                            "meta": "",
+                            "status": "ok",
+                        }
+                    )
                 continue
 
         m_th = _THINKING_LINE_RE.match(st)

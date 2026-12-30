@@ -6249,6 +6249,53 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(st_h2, 200)
         self.assertIs(json.loads(raw_h2)["ui_active"], True)
 
+    def test_codex_cli_log_parses_mcp_web_search_and_strips_pwsh_preamble(self) -> None:
+        from lts_fleet import transcript_feed as tf
+
+        sample = "\n".join(
+            [
+                "=== lts-fleet pool start @ 2026-12-30T15:00:00Z | cwd=G:\\ws ===",
+                "codex",
+                "Checking repo state now.",
+                "mcp: codex_apps/github.fetch_file started",
+                "mcp: codex_apps/github.fetch_file started",
+                "mcp: codex_apps/github.fetch_file (completed)",
+                "mcp: codex_apps/github.fetch_file (completed)",
+                "web search: ",
+                'web search: "Erdos Problem 243" rational sum',
+                "exec",
+                '"C:\\pwsh.exe" -Command \'[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); python scratch/check.py\' in G:\\ws\\workers\\solver-a',
+                " succeeded in 412ms:",
+                "mcp: should_stay_in_output started",
+                "hook: PostToolUse",
+                "hook: PostToolUse Completed",
+            ]
+        )
+        entries, _meta = tf.parse_cli_session_log(sample, harness="codex", is_running=True)
+        # No mcp: or web search: lines leaked into assistant prose
+        assistant_bodies = "\n".join(e["body"] for e in entries if e["kind"] == "assistant")
+        self.assertIn("Checking repo state now.", assistant_bodies)
+        self.assertNotIn("mcp:", assistant_bodies)
+        self.assertNotIn("web search:", assistant_bodies)
+
+        # Consecutive github.fetch_file completed calls fold with ×2 and ok status
+        mcp_entries = [e for e in entries if e["kind"] == "tool" and e["title"].startswith("MCP: ")]
+        self.assertEqual(len(mcp_entries), 1)
+        self.assertEqual(mcp_entries[0]["title"], "MCP: github.fetch_file")
+        self.assertEqual(mcp_entries[0]["status"], "ok")
+        self.assertIn("×2", mcp_entries[0]["meta"])
+
+        # Non-empty web search becomes tool entry; blank one is skipped
+        ws_entries = [e for e in entries if e["kind"] == "tool" and e["title"].startswith("Web search:")]
+        self.assertEqual(len(ws_entries), 1)
+        self.assertIn("Erdos Problem 243", ws_entries[0]["title"])
+
+        # Exec command strips pwsh preamble and trailing ` in G:\...` cwd suffix, keeps literal stdout
+        exec_entries = [e for e in entries if e["kind"] == "tool" and "check.py" in e["title"]]
+        self.assertEqual(len(exec_entries), 1)
+        self.assertEqual(exec_entries[0]["title"], "python scratch/check.py")
+        self.assertIn("mcp: should_stay_in_output started", exec_entries[0]["output"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
