@@ -2160,6 +2160,86 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
             return 0
         return 2
 
+    if args.action == "strategy":
+        from .discover import load_fleet_strategy, reset_fleet_strategy, save_fleet_strategy
+
+        sa = args.strategy_action
+        if sa == "show":
+            strat = load_fleet_strategy(cfg)
+            if args.json:
+                _print_json(strat)
+                return 0
+            print(
+                f"Strategy: mode={strat['primary_mode']} max_depth={strat['max_depth']} "
+                f"fast_wins={strat['prefer_fast_wins']} untouched_gems={strat['prefer_untouched_gems']} "
+                f"avoid_h4={strat['avoid_h4_leftovers']} include_rescues={strat['include_rescues']}"
+            )
+            print(
+                f"  boost={strat['boost_families']} suppress={strat['suppress_families']} "
+                f"worker_overrides={strat['worker_overrides']}"
+            )
+            if strat.get("rationale"):
+                print(f"  rationale={strat['rationale']} (by {strat.get('updated_by', '?')} @ {strat.get('updated_utc', '')})")
+            return 0
+        if sa == "reset":
+            strat = reset_fleet_strategy(cfg, updated_by="overseer")
+            if args.json:
+                _print_json(strat)
+                return 0
+            print("STRATEGY_RESET: restored empirical defaults.")
+            return 0
+        if sa == "set":
+            patch: dict[str, Any] = {}
+            if args.primary_mode is not None:
+                patch["primary_mode"] = args.primary_mode
+            if args.max_depth is not None:
+                patch["max_depth"] = args.max_depth
+            if args.prefer_fast_wins is not None:
+                patch["prefer_fast_wins"] = args.prefer_fast_wins.lower() == "true"
+            if args.prefer_untouched_gems is not None:
+                patch["prefer_untouched_gems"] = args.prefer_untouched_gems.lower() == "true"
+            if args.avoid_h4_leftovers is not None:
+                patch["avoid_h4_leftovers"] = args.avoid_h4_leftovers.lower() == "true"
+            if args.include_rescues is not None:
+                patch["include_rescues"] = args.include_rescues.lower() == "true"
+            if args.boost_families is not None:
+                patch["boost_families"] = [s.strip() for s in args.boost_families.split(",") if s.strip()]
+            if args.suppress_families is not None:
+                patch["suppress_families"] = [s.strip() for s in args.suppress_families.split(",") if s.strip()]
+            if args.clear_worker_overrides:
+                patch["clear_worker_overrides"] = True
+            if args.worker_override:
+                wov: dict[str, Any] = {}
+                for spec in args.worker_override:
+                    parts = spec.split(":", 2)
+                    if len(parts) < 2 or not parts[0].strip():
+                        print(f"ERROR: invalid --worker-override {spec!r}; expected worker:mode[:boost1,boost2]", file=sys.stderr)
+                        return 2
+                    wk = parts[0].strip().lower()
+                    wm = parts[1].strip().lower()
+                    entry: dict[str, Any] = {"mode": wm}
+                    if len(parts) == 3 and parts[2].strip():
+                        entry["boost_families"] = [x.strip() for x in parts[2].split(",") if x.strip()]
+                    wov[wk] = entry
+                patch["worker_overrides"] = wov
+            if args.rationale is not None:
+                patch["rationale"] = args.rationale
+            try:
+                strat = save_fleet_strategy(cfg, patch, updated_by="overseer")
+            except (ValueError, TimeoutError) as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            if args.json:
+                _print_json(strat)
+                return 0
+            print(
+                f"STRATEGY_UPDATED: mode={strat['primary_mode']} max_depth={strat['max_depth']} "
+                f"boost={strat['boost_families']} suppress={strat['suppress_families']} "
+                f"include_rescues={strat['include_rescues']}"
+            )
+            return 0
+        return 2
+
     if args.action == "bus":
         ba = args.bus_action
         if ba == "read":
@@ -2880,6 +2960,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sys_st = sys_sub.add_parser("status", help="Summarize systematization ledger and Rule-of-Two repeat debt")
     p_sys_st.add_argument("--json", action="store_true")
+
+    p_ov_strat = ov_sub.add_parser("strategy", help="Inspect or dynamically steer Overseer targeting strategy (claims/strategy.json)")
+    strat_sub = p_ov_strat.add_subparsers(dest="strategy_action", required=True)
+
+    p_st_sh = strat_sub.add_parser("show", help="Show active fleet targeting strategy")
+    p_st_sh.add_argument("--json", action="store_true")
+
+    p_st_rs = strat_sub.add_parser("reset", help="Reset targeting strategy to empirical defaults")
+    p_st_rs.add_argument("--json", action="store_true")
+
+    p_st_set = strat_sub.add_parser("set", help="Update fleet targeting strategy dynamically")
+    p_st_set.add_argument("--primary-mode", choices=("tree", "root", "both"), default=None)
+    p_st_set.add_argument("--max-depth", type=int, default=None)
+    p_st_set.add_argument("--prefer-fast-wins", choices=("true", "false"), default=None)
+    p_st_set.add_argument("--prefer-untouched-gems", choices=("true", "false"), default=None)
+    p_st_set.add_argument("--avoid-h4-leftovers", choices=("true", "false"), default=None)
+    p_st_set.add_argument("--include-rescues", choices=("true", "false"), default=None)
+    p_st_set.add_argument("--boost-families", default=None, help="Comma-separated families to prioritize (empty clears)")
+    p_st_set.add_argument("--suppress-families", default=None, help="Comma-separated families to demote (empty clears)")
+    p_st_set.add_argument("--worker-override", action="append", default=None, help="Repeatable w:mode[:boost1,boost2]")
+    p_st_set.add_argument("--clear-worker-overrides", action="store_true")
+    p_st_set.add_argument("--rationale", default=None)
+    p_st_set.add_argument("--json", action="store_true")
 
     p_ov_bus = ov_sub.add_parser("bus", help="Read or publish neutral cross-harness advisories (claims/armada_bus.jsonl)")
     bus_sub = p_ov_bus.add_subparsers(dest="bus_action", required=True)

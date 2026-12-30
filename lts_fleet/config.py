@@ -222,7 +222,7 @@ CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
     },
     "discovery": {
         "refresh_interval_sec": {"type": "int", "min": 10, "max": 86400, "default": 480},
-        "max_depth": {"type": "int", "min": 0, "max": 10, "default": 2},
+        "max_depth": {"type": "int", "min": 0, "max": 10, "default": 3},
         "block_depth_gte": {"type": "int", "min": 1, "max": 20, "default": 4},
         "statement_auditor": {"type": "bool", "default": True},
         "allow_reported_solved_elsewhere": {"type": "bool", "default": False},
@@ -240,7 +240,7 @@ CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
     },
     "overseer": {
         "per_harness": {"type": "bool", "default": True},
-        "review_interval_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 15},
+        "review_interval_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 10},
         "claim_warn_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 20},
         "claim_stale_minutes": {"type": "num", "min": 5.0, "max": 10080.0, "default": 60},
         "idle_warn_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 25},
@@ -2715,7 +2715,7 @@ def validate_config_data(
 
     disc = data.get("discovery")
     if isinstance(disc, dict):
-        md = disc.get("max_depth", 2)
+        md = disc.get("max_depth", 3)
         bd = disc.get("block_depth_gte", 4)
         if _is_real_int(md) and _is_real_int(bd) and bd <= md:
             errors.append(

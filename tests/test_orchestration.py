@@ -2143,7 +2143,9 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertLess(r_order.index("warm-root"), r_order.index("comm-root"))
         self.assertLess(r_order.index("settled-root"), r_order.index("comm-root"))
 
-        # In pool_tier == "any", rescues and true_last_leaf closers come ahead of regular open items
+        # In pool_tier == "any", rescues are OFF by default (no rescue hijack) until Overseer opts in
+        from lts_fleet.discover import save_fleet_strategy
+
         partial_p = self.ws / "any_tier_rescue.lean"
         partial_p.write_text(
             "import Mathlib\nlemma helper_ok : True := trivial\ntheorem OMA.solution : True := by sorry\n",
@@ -2152,8 +2154,13 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue(create_rescue_bundle(self.cfg, "a", "any-resc.R1.H1", partial_p, reason="timeout")["ok"])
         out_any = next_targets(self.cfg, worker="a", mode="tree", live_pending_check=False, unsharded=True)
         out_ids = [x["target"] for x in out_any]
-        self.assertEqual(out_ids[0], "any-resc.R1.H1")
+        self.assertNotIn("any-resc.R1.H1", out_ids)
         self.assertLess(out_ids.index("lastleaf.R1.H2"), out_ids.index("twoopen.R1.H2"))
+
+        # When Overseer explicitly enables include_rescues, rescues appear at the head
+        save_fleet_strategy(self.cfg, {"include_rescues": True}, updated_by="overseer")
+        out_with_resc = next_targets(self.cfg, worker="a", mode="tree", live_pending_check=False, unsharded=True)
+        self.assertEqual(out_with_resc[0]["target"], "any-resc.R1.H1")
 
     def test_hygiene_orphan_guard_enabled_runs_enforce_true(self) -> None:
         host = HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)
@@ -2653,8 +2660,10 @@ class FleetOrchestrationTests(unittest.TestCase):
 
         tools_r = disp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tool_names = [t["name"] for t in tools_r["result"]["tools"]]
-        self.assertEqual(len(tool_names), 24)
+        self.assertEqual(len(tool_names), 26)
         self.assertIn("fleet_next_targets", tool_names)
+        self.assertIn("fleet_overseer_strategy_get", tool_names)
+        self.assertIn("fleet_overseer_strategy_set", tool_names)
         self.assertIn("fleet_hygiene_snapshot", tool_names)
         self.assertIn("fleet_reap_insights", tool_names)
         self.assertIn("fleet_bus_publish", tool_names)
@@ -2786,7 +2795,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(out_lines[0]["id"], 101)
         self.assertEqual(out_lines[1]["id"], 102)
         self.assertEqual(out_lines[2]["id"], 103)
-        self.assertEqual(len(out_lines[2]["result"]["tools"]), 24)
+        self.assertEqual(len(out_lines[2]["result"]["tools"]), 26)
         self.assertEqual(out_lines[3]["error"]["code"], -32700)
 
         # 6. FleetMcpHttpServer loopback-only guard, /health, auth, Host/Origin checks & JSON-RPC POST

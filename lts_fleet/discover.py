@@ -82,7 +82,7 @@ _STMT_AUDIT_CACHE_MAX_ENTRIES = 20000
 _RED_BODY_CACHE_VERSION = 1
 _RED_BODY_CACHE_MAX_ENTRIES = 10000
 _RED_BODY_CACHE_MAX_ENTRY_BYTES = 65536
-_LAZY_FETCH_MAX_ATTEMPTS = 25
+_LAZY_FETCH_MAX_ATTEMPTS = 100
 _LAZY_FETCH_MAX_CONSEC_FAILURES = 3
 _LAZY_FETCH_NEG_CACHE_TTL_SEC = 900.0
 _LAZY_FETCH_NEG_CACHE_MAX_ENTRIES = 2000
@@ -223,6 +223,223 @@ def is_famous_or_filtered_target(pid: str) -> bool:
     return any(kw in low for kw in FAMOUS_OPEN_KEYWORDS) or any(kw in low for kw in NON_MATH_KEYWORDS)
 
 
+STRATEGY_FILENAME = "strategy.json"
+_VALID_STRATEGY_MODES: tuple[str, ...] = ("tree", "root", "both")
+_VALID_FAMILY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_FAMOUS_ROOT_SLUGS: tuple[str, ...] = (
+    "am-vs-np",
+    "cryptid",
+    "bb25",
+    "tachikawa",
+    "subtour-factor-two",
+)
+_HIGH_YIELD_ROOT_FAMILIES: frozenset[str] = frozenset(
+    {"mo", "mse", "arxiv", "opg", "oeis", "erdos", "wp", "burdzy", "aist"}
+)
+DEFAULT_FLEET_STRATEGY: dict[str, Any] = {
+    "primary_mode": "tree",
+    "max_depth": 3,
+    "prefer_fast_wins": True,
+    "prefer_untouched_gems": True,
+    "avoid_h4_leftovers": True,
+    "include_rescues": False,
+    "boost_families": [],
+    "suppress_families": [],
+    "worker_overrides": {},
+    "rationale": "",
+    "updated_utc": "",
+    "updated_by": "default",
+}
+
+
+def _normalize_family_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    seq = [raw] if isinstance(raw, str) else (raw if isinstance(raw, (list, tuple, set)) else None)
+    if seq is None:
+        raise ValueError("Family list must be a list of strings.")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in seq:
+        if not isinstance(item, str):
+            continue
+        for part in item.split(","):
+            clean = part.strip().lower()
+            if not clean:
+                continue
+            if not _VALID_FAMILY_NAME_RE.fullmatch(clean):
+                raise ValueError(f"Invalid family name {part!r}: must match ^[a-z0-9][a-z0-9_-]{{0,31}}$.")
+            if clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+                if len(out) >= 20:
+                    return out
+    return out
+
+
+def _normalize_strategy_dict(cfg: FleetConfig, raw: Any, *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    block_depth = _safe_int(cfg.data.get("discovery", {}).get("block_depth_gte"), 4)
+    max_allowed_depth = max(1, min(10, block_depth - 1))
+    base: dict[str, Any] = dict(DEFAULT_FLEET_STRATEGY)
+    base["max_depth"] = min(3, max_allowed_depth)
+    if isinstance(existing, dict):
+        base.update(existing)
+    if not isinstance(raw, dict):
+        return base
+
+    out = dict(base)
+    out["boost_families"] = list(base.get("boost_families") or [])
+    out["suppress_families"] = list(base.get("suppress_families") or [])
+    out["worker_overrides"] = {
+        str(k): dict(v)
+        for k, v in (base.get("worker_overrides") or {}).items()
+        if isinstance(v, dict)
+    }
+
+    if "primary_mode" in raw and raw["primary_mode"] is not None:
+        pm = str(raw["primary_mode"]).strip().lower()
+        if pm not in _VALID_STRATEGY_MODES:
+            raise ValueError(f"primary_mode must be one of {_VALID_STRATEGY_MODES}, got {raw['primary_mode']!r}.")
+        out["primary_mode"] = pm
+
+    if "max_depth" in raw and raw["max_depth"] is not None:
+        if isinstance(raw["max_depth"], bool):
+            raise ValueError("max_depth must be an integer.")
+        md = int(raw["max_depth"])
+        out["max_depth"] = max(1, min(max_allowed_depth, md))
+    else:
+        out["max_depth"] = max(1, min(max_allowed_depth, _safe_int(out.get("max_depth"), min(3, max_allowed_depth))))
+
+    for bkey in ("prefer_fast_wins", "prefer_untouched_gems", "avoid_h4_leftovers", "include_rescues"):
+        if bkey in raw and raw[bkey] is not None:
+            if not isinstance(raw[bkey], bool):
+                raise ValueError(f"{bkey} must be a boolean.")
+            out[bkey] = raw[bkey]
+
+    if "boost_families" in raw:
+        out["boost_families"] = _normalize_family_list(raw["boost_families"])
+    if "suppress_families" in raw:
+        out["suppress_families"] = _normalize_family_list(raw["suppress_families"])
+
+    if "worker_overrides" in raw and raw["worker_overrides"] is not None:
+        wov = raw["worker_overrides"]
+        if not isinstance(wov, dict):
+            raise ValueError("worker_overrides must be an object mapping worker IDs to override objects.")
+        norm_wov: dict[str, dict[str, Any]] = {}
+        for wk, wv in wov.items():
+            nw = normalize_worker_id(str(wk), allow_empty=False)
+            if wv is None:
+                continue
+            if not isinstance(wv, dict):
+                raise ValueError(f"worker_overrides[{wk!r}] must be an object.")
+            entry: dict[str, Any] = {}
+            if "mode" in wv and wv["mode"] is not None:
+                wm = str(wv["mode"]).strip().lower()
+                if wm not in _VALID_STRATEGY_MODES:
+                    raise ValueError(f"worker_overrides[{wk!r}].mode must be one of {_VALID_STRATEGY_MODES}.")
+                entry["mode"] = wm
+            if "boost_families" in wv:
+                entry["boost_families"] = _normalize_family_list(wv["boost_families"])
+            if "suppress_families" in wv:
+                entry["suppress_families"] = _normalize_family_list(wv["suppress_families"])
+            if "include_rescues" in wv and wv["include_rescues"] is not None:
+                if not isinstance(wv["include_rescues"], bool):
+                    raise ValueError(f"worker_overrides[{wk!r}].include_rescues must be a boolean.")
+                entry["include_rescues"] = wv["include_rescues"]
+            if entry:
+                norm_wov[nw] = entry
+        out["worker_overrides"] = norm_wov
+
+    if "rationale" in raw and raw["rationale"] is not None:
+        out["rationale"] = str(raw["rationale"]).strip()[:500]
+
+    return out
+
+
+def _strategy_path(cfg: FleetConfig) -> Path:
+    return cfg.paths.claims_dir / STRATEGY_FILENAME
+
+
+def load_fleet_strategy(cfg: FleetConfig) -> dict[str, Any]:
+    """Load validated Overseer-governed fleet targeting strategy (`claims/strategy.json`)."""
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return _normalize_strategy_dict(cfg, {})
+    path = _strategy_path(cfg)
+    if is_link_or_junction(path) or not path.is_file():
+        return _normalize_strategy_dict(cfg, {})
+    try:
+        raw = _loads_strict_json(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return _normalize_strategy_dict(cfg, {})
+        norm = _normalize_strategy_dict(cfg, raw)
+        norm["updated_utc"] = str(raw.get("updated_utc") or "")
+        norm["updated_by"] = str(raw.get("updated_by") or "overseer")
+        return norm
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return _normalize_strategy_dict(cfg, {})
+
+
+def save_fleet_strategy(
+    cfg: FleetConfig,
+    patch: dict[str, Any],
+    *,
+    updated_by: str = "overseer",
+) -> dict[str, Any]:
+    """Merge and atomically persist Overseer targeting strategy updates to `claims/strategy.json`."""
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        raise ValueError(f"Refusing symlink/junction claims directory: {claims_dir}")
+    path = _strategy_path(cfg)
+    if is_link_or_junction(path):
+        raise ValueError(f"Refusing symlink/junction strategy file: {path}")
+    lock_path = path.with_name(f".{path.name}.lock")
+    if is_link_or_junction(lock_path):
+        raise ValueError(f"Refusing symlink/junction strategy lock: {lock_path}")
+    claims_dir.mkdir(parents=True, exist_ok=True)
+    with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+        if not have_lock:
+            raise TimeoutError(f"Timed out acquiring lock for {path}")
+        existing = load_fleet_strategy(cfg)
+        merged_patch = dict(patch or {})
+        if "worker_overrides" in merged_patch and isinstance(merged_patch["worker_overrides"], dict):
+            base_wov = dict(existing.get("worker_overrides") or {})
+            for wk, wv in merged_patch["worker_overrides"].items():
+                nw = normalize_worker_id(str(wk), allow_empty=False)
+                if wv is None:
+                    base_wov.pop(nw, None)
+                else:
+                    base_wov[nw] = wv
+            merged_patch["worker_overrides"] = base_wov
+        if merged_patch.pop("clear_worker_overrides", False):
+            merged_patch["worker_overrides"] = {}
+        updated = _normalize_strategy_dict(cfg, merged_patch, existing=existing)
+        updated["updated_utc"] = utc_now_iso()
+        updated["updated_by"] = str(updated_by or "overseer").strip()[:64] or "overseer"
+        atomic_write_text(path, json.dumps(updated, indent=2, allow_nan=False) + "\n")
+        return updated
+
+
+def reset_fleet_strategy(cfg: FleetConfig, *, updated_by: str = "overseer") -> dict[str, Any]:
+    """Reset `claims/strategy.json` back to empirical defaults."""
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        raise ValueError(f"Refusing symlink/junction claims directory: {claims_dir}")
+    path = _strategy_path(cfg)
+    if is_link_or_junction(path):
+        raise ValueError(f"Refusing symlink/junction strategy file: {path}")
+    lock_path = path.with_name(f".{path.name}.lock")
+    claims_dir.mkdir(parents=True, exist_ok=True)
+    with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+        if not have_lock:
+            raise TimeoutError(f"Timed out acquiring lock for {path}")
+        fresh = _normalize_strategy_dict(cfg, {})
+        fresh["updated_utc"] = utc_now_iso()
+        fresh["updated_by"] = str(updated_by or "overseer").strip()[:64] or "overseer"
+        atomic_write_text(path, json.dumps(fresh, indent=2, allow_nan=False) + "\n")
+        return fresh
+
+
 def extract_root_family(problem_id: str) -> str:
     """Normalize a problem/reduction ID into its root family bucket for round-robin balancing."""
     root = re.sub(r"\.R\d+.*$", "", clean_problem_id(problem_id))
@@ -241,8 +458,14 @@ def extract_root_family(problem_id: str) -> str:
         return "erdos"
     if low.startswith(("wp-", "wpc-")):
         return "wp"
-    head = re.split(r"[-.]", low, maxsplit=1)[0]
-    return head or "catalog"
+    if low.startswith("burdzy-"):
+        return "burdzy"
+    if low.startswith("aist-"):
+        return "aist"
+    if "." in root or (root and root[:1].isupper()):
+        head = re.sub(r"\d+.*$", "", root.split(".", 1)[0]).lower()
+        return head or "catalog"
+    return "community"
 
 
 def _safe_oma_lean_path(oma_root: Path, subdir: str, raw_id: str) -> tuple[str, Path] | None:
@@ -1686,7 +1909,6 @@ def _family_round_robin(
             key=lambda x: (
                 -_safe_float(x.get(score_key), 0.0),
                 len(x.get("open_hs", [])) if isinstance(x.get("open_hs"), list) else _safe_int(x.get("difficulty"), 50),
-                _safe_int(x.get("depth"), 0),
                 str(x.get(tie_key) or x.get("id") or ""),
             )
         )
@@ -1738,6 +1960,197 @@ def _blend_weighted_slates(
     return out
 
 
+def _stable_id_hash(pid: str) -> str:
+    return hashlib.sha256(pid.encode("utf-8")).hexdigest()[:8]
+
+
+def _probe_first_parallel_downloads(
+    cfg: FleetConfig,
+    items: list[tuple[str, str, Path]],
+    *,
+    probe_count: int = 3,
+    max_workers: int = 8,
+    max_consec_failures: int = _LAZY_FETCH_MAX_CONSEC_FAILURES,
+    timeout: int = 5,
+    on_result: Any = None,
+) -> int:
+    """Download `(item_id, url, dst)` with sequential probe first, then bounded parallel waves."""
+    if not items:
+        return 0
+    if time.time() < http_util._read_api_backoff_until(cfg, url=RAW_BASE):
+        return 0
+    attempted = 0
+    consec_failures = 0
+
+    def _do_one(entry: tuple[str, str, Path]) -> tuple[str, Path, bool]:
+        item_id, url, dst = entry
+        try:
+            if not is_link_or_junction(dst.parent):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return item_id, dst, False
+        ok = download_file(url, dst, timeout=timeout, cfg=cfg)
+        return item_id, dst, ok
+
+    head = items[: max(1, probe_count)]
+    tail = items[len(head) :]
+
+    for entry in head:
+        if consec_failures >= max_consec_failures:
+            return attempted
+        if time.time() < http_util._read_api_backoff_until(cfg, url=RAW_BASE):
+            return attempted
+        attempted += 1
+        item_id, dst, ok = _do_one(entry)
+        if ok:
+            consec_failures = 0
+        else:
+            consec_failures += 1
+        if callable(on_result):
+            on_result(item_id, dst, ok)
+
+    if consec_failures >= max_consec_failures or not tail:
+        return attempted
+
+    wave_size = max(1, min(8, int(max_workers)))
+    for i in range(0, len(tail), wave_size):
+        if consec_failures >= max_consec_failures:
+            break
+        if time.time() < http_util._read_api_backoff_until(cfg, url=RAW_BASE):
+            break
+        wave = tail[i : i + wave_size]
+        attempted += len(wave)
+        results: list[tuple[str, Path, bool]] = []
+        with ThreadPoolExecutor(max_workers=wave_size) as ex:
+            futs = [ex.submit(_do_one, entry) for entry in wave]
+            for fut in futs:
+                try:
+                    results.append(fut.result())
+                except Exception:
+                    pass
+        for item_id, dst, ok in results:
+            if ok:
+                consec_failures = 0
+            else:
+                consec_failures += 1
+            if callable(on_result):
+                on_result(item_id, dst, ok)
+        if consec_failures >= max_consec_failures:
+            break
+    return attempted
+
+
+def _select_stratified_reduction_fetches(
+    pending_fetch: list[tuple[str, int]],
+    *,
+    proved_hs_by_rid: dict[str, set[str]],
+    base_solved: set[str],
+    ours_done: set[str] | None,
+    catalog: dict[str, dict[str, Any]] | None,
+    settled_known: set[str] | None,
+    limit: int,
+) -> list[tuple[str, int]]:
+    """Select P0/known closers first, then depth-stratified (45% d3 / 35% d2 / 20% d1), family-diversified fetches."""
+    if not pending_fetch or limit <= 0:
+        return []
+    ours_rids = {
+        m.group(1)
+        for p in (ours_done or ())
+        if (m := _REDUCTION_LEAF_RE.match(p))
+    }
+    cat = catalog or {}
+    settled = settled_known or set()
+
+    prio0: list[tuple[str, int]] = []
+    by_depth: dict[int, dict[str, list[tuple[str, int]]]] = {3: {}, 2: {}, 1: {}}
+    other_depths: list[tuple[str, int]] = []
+
+    for safe_rid, depth in pending_fetch:
+        root = re.sub(r"\.R\d+.*$", "", safe_rid)
+        if root in base_solved:
+            continue
+        if is_famous_or_filtered_target(safe_rid) or is_famous_or_filtered_target(root):
+            continue
+        is_known = root in settled or str(cat.get(root, {}).get("kind") or "") in ("known", "warmup")
+        if safe_rid in ours_rids or (is_known and len(proved_hs_by_rid.get(safe_rid, ())) > 0):
+            prio0.append((safe_rid, depth))
+            continue
+        if depth in by_depth:
+            fam = extract_root_family(root)
+            by_depth[depth].setdefault(fam, []).append((safe_rid, depth))
+        else:
+            other_depths.append((safe_rid, depth))
+
+    prio0.sort(key=lambda item: (-len(proved_hs_by_rid.get(item[0], ())), _stable_id_hash(item[0])))
+    selected: list[tuple[str, int]] = prio0[: min(15, limit)]
+    seen: set[str] = {rid for rid, _ in selected}
+    rem = limit - len(selected)
+    if rem <= 0:
+        return selected
+
+    def _rr_depth(depth: int) -> list[tuple[str, int]]:
+        fmap = by_depth.get(depth, {})
+        for items in fmap.values():
+            items.sort(
+                key=lambda item: (
+                    0 if len(proved_hs_by_rid.get(item[0], ())) <= 1 else 1,
+                    _stable_id_hash(item[0]),
+                )
+            )
+        fams = sorted(fmap.keys(), key=lambda f: (0 if f in _HIGH_YIELD_ROOT_FAMILIES else 1, f))
+        cursors = {f: 0 for f in fams}
+        out: list[tuple[str, int]] = []
+        while True:
+            progressed = False
+            for f in fams:
+                idx = cursors[f]
+                if idx < len(fmap[f]):
+                    out.append(fmap[f][idx])
+                    cursors[f] = idx + 1
+                    progressed = True
+            if not progressed:
+                break
+        return out
+
+    rr_by_depth = {d: _rr_depth(d) for d in (3, 2, 1)}
+    quotas = {
+        3: int(round(rem * 0.45)),
+        2: int(round(rem * 0.35)),
+        1: max(0, rem - int(round(rem * 0.45)) - int(round(rem * 0.35))),
+    }
+    taken_by_depth: dict[int, int] = {3: 0, 2: 0, 1: 0}
+    for d in (3, 2, 1):
+        for item in rr_by_depth[d]:
+            if taken_by_depth[d] >= quotas[d] or len(selected) >= limit:
+                break
+            if item[0] in seen:
+                continue
+            selected.append(item)
+            seen.add(item[0])
+            taken_by_depth[d] += 1
+
+    # Spill any unused quota across depths (3 -> 2 -> 1 -> other)
+    if len(selected) < limit:
+        for d in (3, 2, 1):
+            for item in rr_by_depth[d][taken_by_depth[d] :]:
+                if len(selected) >= limit:
+                    break
+                if item[0] in seen:
+                    continue
+                selected.append(item)
+                seen.add(item[0])
+    if len(selected) < limit and other_depths:
+        other_depths.sort(key=lambda item: _stable_id_hash(item[0]))
+        for item in other_depths:
+            if len(selected) >= limit:
+                break
+            if item[0] in seen:
+                continue
+            selected.append(item)
+            seen.add(item[0])
+    return selected
+
+
 def _collect_closure_and_reduction_index(
     cfg: FleetConfig,
     reds: list[str],
@@ -1748,6 +2161,9 @@ def _collect_closure_and_reduction_index(
     allow_lazy_fetch: bool,
     parse_all_shallow: bool,
     red_mtimes: dict[str, int] | None = None,
+    ours_done: set[str] | None = None,
+    catalog: dict[str, dict[str, Any]] | None = None,
+    settled_known: set[str] | None = None,
 ) -> tuple[set[str], dict[str, list[str]], dict[str, dict[str, str]], set[str]]:
     """Phase 1: build verified reduction graph, compute transitive closure, and cache parsed hyp bodies."""
     oma_root = cfg.paths.oma_root
@@ -1831,24 +2247,29 @@ def _collect_closure_and_reduction_index(
         elif allow_lazy_fetch and need_for_tree and has_git and safe_rid not in neg_cache:
             pending_fetch.append((safe_rid, depth))
 
-    # Prioritize reductions with >= 2 proved hypotheses ahead of the lazy-fetch attempt cap
+    # Prioritize P0/known closers, then depth-stratified (45% d3 / 35% d2 / 20% d1), family-diversified fetches
     if allow_lazy_fetch and pending_fetch and has_git:
-        pending_fetch.sort(key=lambda item: (-len(proved_hs_by_rid.get(item[0], ())), item[1], item[0]))
-        lazy_attempts = 0
-        consec_failures = 0
-        for safe_rid, _depth in pending_fetch:
-            if lazy_attempts >= _LAZY_FETCH_MAX_ATTEMPTS or consec_failures >= _LAZY_FETCH_MAX_CONSEC_FAILURES:
-                break
-            if time.time() < http_util._read_api_backoff_until(cfg, url=RAW_BASE):
-                break
+        fetch_batch = _select_stratified_reduction_fetches(
+            pending_fetch,
+            proved_hs_by_rid=proved_hs_by_rid,
+            base_solved=base_solved,
+            ours_done=ours_done,
+            catalog=catalog,
+            settled_known=settled_known,
+            limit=_LAZY_FETCH_MAX_ATTEMPTS,
+        )
+        dl_items: list[tuple[str, str, Path]] = []
+        for safe_rid, _depth in fetch_batch:
             safe_pair = _safe_oma_lean_path(oma_root, "reductions", safe_rid)
             if safe_pair is None:
                 continue
             _, dst_r = safe_pair
             encoded_rid = urllib.parse.quote(safe_rid, safe="")
-            lazy_attempts += 1
-            if download_file(f"{RAW_BASE}/reductions/{encoded_rid}.lean", dst_r, timeout=5, cfg=cfg):
-                consec_failures = 0
+            dl_items.append((safe_rid, f"{RAW_BASE}/reductions/{encoded_rid}.lean", dst_r))
+
+        def _on_red_dl(safe_rid: str, dst_r: Path, ok: bool) -> None:
+            nonlocal neg_cache_dirty
+            if ok:
                 if safe_rid in neg_cache:
                     neg_cache.pop(safe_rid, None)
                     neg_cache_dirty = True
@@ -1865,9 +2286,18 @@ def _collect_closure_and_reduction_index(
                 bodies, syntax_clean = _load_or_cache_bodies(safe_rid, dst_r, sz, mt)
                 _record_parsed(safe_rid, bodies, syntax_clean)
             else:
-                consec_failures += 1
                 neg_cache[safe_rid] = time.time()
                 neg_cache_dirty = True
+
+        _probe_first_parallel_downloads(
+            cfg,
+            dl_items,
+            probe_count=3,
+            max_workers=8,
+            max_consec_failures=_LAZY_FETCH_MAX_CONSEC_FAILURES,
+            timeout=5,
+            on_result=_on_red_dl,
+        )
 
     if body_cache_dirty:
         _save_red_body_cache(cfg, body_cache)
@@ -1896,7 +2326,7 @@ def refresh_queues_coordinated(
     cfg: FleetConfig,
     *,
     kinds: tuple[str, ...] = ("tree", "root"),
-    max_depth: int = 2,
+    max_depth: int = 3,
     ours_done_override: frozenset[str] | None = None,
     fetch_upstream: bool = True,
 ) -> tuple[dict[str, int], dict[str, int]]:
@@ -1998,6 +2428,9 @@ def refresh_queues_coordinated(
         allow_lazy_fetch=("tree" in kinds),
         parse_all_shallow=("tree" in kinds),
         red_mtimes=local_red_mtimes,
+        ours_done=ours_done,
+        catalog=catalog,
+        settled_known=settled_known,
     )
     closure_s = round(time.monotonic() - t_closure, 3)
 
@@ -2075,6 +2508,7 @@ def refresh_queues_coordinated(
             allow_reported_solved_elsewhere=allow_rse,
             family_adj=family_adj,
             reported_roots_budget=reported_roots_budget,
+            reserve_reported_budget=(10 if "root" in kinds else 0),
         )
         tree_s = round(time.monotonic() - t_tree, 3)
     if "root" in kinds:
@@ -2334,9 +2768,20 @@ def _build_tree_queue(
     allow_reported_solved_elsewhere: bool = False,
     family_adj: dict[str, float] | None = None,
     reported_roots_budget: list[int] | None = None,
+    reserve_reported_budget: int = 0,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
+    strategy = load_fleet_strategy(cfg)
+    prefer_fast_wins = bool(strategy.get("prefer_fast_wins", True))
+    prefer_untouched = bool(strategy.get("prefer_untouched_gems", True))
+    avoid_h4 = bool(strategy.get("avoid_h4_leftovers", True))
+    boost_fams = set(strategy.get("boost_families") or ())
+    suppress_fams = set(strategy.get("suppress_families") or ())
     eff_p01_max = p01_max_depth if p01_max_depth is not None else max_depth
+    if strategy.get("updated_by") != "default":
+        eff_max_depth = max(1, min(eff_p01_max, int(strategy.get("max_depth", max_depth))))
+    else:
+        eff_max_depth = max_depth
     eff_family_adj = family_adj or {}
     now_ns = time.time_ns()
 
@@ -2454,8 +2899,8 @@ def _build_tree_queue(
         else:
             tier, prio = "P3_untouched_gems", 3
 
-        # Keep depth=3 exclusively for P0 own-partial and P1 known/warmup trees
-        if depth > max_depth and tier not in ("P0_own_partial", "P1_curated_catalog"):
+        # Keep depth beyond eff_max_depth exclusively for P0 own-partial and P1 known/warmup trees
+        if depth > eff_max_depth and tier not in ("P0_own_partial", "P1_curated_catalog"):
             continue
 
         # Exclude hypotheses already carrying child reductions in untouched P3 gems
@@ -2521,6 +2966,11 @@ def _build_tree_queue(
 
         open_hs.sort(key=lambda h: (-hyp_scores.get(h, 0.0), int(h[1:])))
 
+        top_h = open_hs[0] if open_hs else ""
+        top_tags = fast_tags_map.get(top_h, []) if top_h else []
+        body_preview = _compact_preview(bodies.get(top_h, "")) if top_h else ""
+        closer_eligible = bool(is_known or bool(ours_hs) or has_urgent or ("FINITE" in top_tags))
+
         true_last_leaf = bool(
             hs_verified
             and len(open_hs) == 1
@@ -2532,23 +2982,24 @@ def _build_tree_queue(
         item_score = best_h_score
         if ours_hs:
             item_score += 18.0
-        if not open_hs and needs_fetch and len(done_hs) > 0:
-            item_score += 15.0
-        elif len(open_hs) == 1 and len(done_hs) > 0:
-            item_score += 22.0
+        if len(open_hs) == 1 and len(done_hs) > 0:
+            if closer_eligible:
+                item_score += 22.0
+            elif avoid_h4 and len(done_hs) >= 2:
+                # Penalize survivorship-bias leftover tails (e.g. lone community H3/H4 after peers peeled H1..H2)
+                item_score -= 18.0
         elif len(open_hs) == 2 and len(done_hs) > 0:
             item_score += 10.0
-        if true_last_leaf:
+        if true_last_leaf and closer_eligible:
             item_score += 18.0
         if has_urgent:
-            item_score += 40.0
+            item_score += 65.0 if prefer_fast_wins else 40.0
         if kind == "warmup":
             item_score += 16.0
         elif is_known:
             item_score += 12.0
         if rid in frontier_rids or root in frontier_rids:
             item_score += 10.0
-        item_score += max(0, 2 - depth) * 6.0
         if red_mtimes is not None and rid in red_mtimes:
             age_days = max(0.0, (now_ns - red_mtimes[rid]) / 86400e9)
             if age_days <= 3.0:
@@ -2561,12 +3012,12 @@ def _build_tree_queue(
             rp = audit_res.get("risk_p_flagged")
             if not is_confirmed and kind == "community" and isinstance(rp, (int, float)) and not isinstance(rp, bool):
                 item_score -= max(0.0, (float(rp) - 0.50) * 30.0)
+        if root_fam in boost_fams:
+            item_score += 20.0
+        if root_fam in suppress_fams:
+            item_score -= 25.0
         item_score += eff_family_adj.get(root_fam, 0.0)
         item_score = round(item_score, 2)
-
-        top_h = open_hs[0] if open_hs else ""
-        top_tags = fast_tags_map.get(top_h, []) if top_h else []
-        body_preview = _compact_preview(bodies.get(top_h, "")) if top_h else ""
 
         if tier != "P0_own_partial":
             seen_roots_non_p0[root] = seen_roots_non_p0.get(root, 0) + 1
@@ -2626,7 +3077,11 @@ def _build_tree_queue(
         bad_roots: set[str] = set()
         if allow_live_probes:
             uniq_roots = list(dict.fromkeys(it["root"] for it in all_bucket_items))
-            rr_limit = max(0, int(reported_roots_budget[0])) if reported_roots_budget is not None else 30
+            raw_rr_limit = max(0, int(reported_roots_budget[0])) if reported_roots_budget is not None else 30
+            if reserve_reported_budget > 0:
+                rr_limit = max(0, min(raw_rr_limit - reserve_reported_budget, 20))
+            else:
+                rr_limit = raw_rr_limit
             rr_stats: dict[str, int] = {}
             bad_roots = http_util.fetch_reported_roots_batch(
                 cfg,
@@ -2688,37 +3143,54 @@ def _build_tree_queue(
         "P3_untouched_gems": len(tier_buckets["P3_high_gems"]) + len(tier_buckets["P3_other_gems"]),
     }
 
-    # Float urgent fast-win items ahead within each bucket's round-robin slate
+    # Partition verified vs unverified/empty so live top slots are 100% verified with real bodies & targets
     def _rr_urgent_first(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         urg = [x for x in items if x.get("has_urgent_fast_win")]
         rest = [x for x in items if not x.get("has_urgent_fast_win")]
         return _family_round_robin(urg) + _family_round_robin(rest)
 
-    rr_p0 = _rr_urgent_first(tier_buckets["P0_own_partial"])
-    rr_p0a = _rr_urgent_first(tier_buckets["P0a_known_closers"])
-    rr_p3_hi = _rr_urgent_first(tier_buckets["P3_high_gems"])
-    rr_p2 = _rr_urgent_first(tier_buckets["P2_fresh_sweep"])
-    rr_p1 = _rr_urgent_first(tier_buckets["P1_curated_catalog"])
-    rr_p3_lo = _rr_urgent_first(tier_buckets["P3_other_gems"])
+    def _split_bucket(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        ver: list[dict[str, Any]] = []
+        unver_nonempty: list[dict[str, Any]] = []
+        unver_empty: list[dict[str, Any]] = []
+        for it in items:
+            if not it.get("targets"):
+                unver_empty.append(it)
+            elif it.get("hs_verified") is True:
+                ver.append(it)
+            else:
+                unver_nonempty.append(it)
+        return ver, unver_nonempty, unver_empty
 
-    # Blend balanced multi-tier default slate optimizing verified solves/hour
-    blended = _blend_weighted_slates(
-        [
-            (2, rr_p0),
-            (2, rr_p0a),
-            (3, rr_p3_hi),
-            (2, rr_p2),
-            (2, rr_p1),
-            (1, rr_p3_lo),
-        ],
-        limit=1500,
-    )
+    p3_hi_w = 4 if prefer_untouched else 2
+    split_map = {k: _split_bucket(tier_buckets[k]) for k in ("P3_high_gems", "P0_own_partial", "P0a_known_closers", "P1_curated_catalog", "P2_fresh_sweep", "P3_other_gems")}
+
+    def _blend_part(part_idx: int, limit: int) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        return _blend_weighted_slates(
+            [
+                (p3_hi_w, _rr_urgent_first(split_map["P3_high_gems"][part_idx])),
+                (2, _rr_urgent_first(split_map["P0_own_partial"][part_idx])),
+                (2, _rr_urgent_first(split_map["P0a_known_closers"][part_idx])),
+                (2, _rr_urgent_first(split_map["P1_curated_catalog"][part_idx])),
+                (2, _rr_urgent_first(split_map["P2_fresh_sweep"][part_idx])),
+                (1, _rr_urgent_first(split_map["P3_other_gems"][part_idx])),
+            ],
+            limit=limit,
+        )
+
+    blended = _blend_part(0, 1500)
+    if len(blended) < 1500:
+        blended.extend(_blend_part(1, 1500 - len(blended)))
+    if len(blended) < 1500:
+        blended.extend(_blend_part(2, 1500 - len(blended)))
 
     total_items = sum(counts.values())
     payload = {
         "refreshed_utc": utc_now_iso(),
         "refreshed_epoch": int(time.time()),
-        "max_depth": max_depth,
+        "max_depth": eff_max_depth,
         "counts": {**counts, "total": total_items},
         "closed_count": len(closed_nodes),
         "items": blended,
@@ -2751,6 +3223,9 @@ def _build_root_queue(
     reported_roots_budget: list[int] | None = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
+    strategy = load_fleet_strategy(cfg)
+    boost_fams = set(strategy.get("boost_families") or ())
+    suppress_fams = set(strategy.get("suppress_families") or ())
     eff_family_adj = family_adj or {}
     flagged_roots = open_review.get("flagged", set())
     confirmed_roots = open_review.get("confirmed", set())
@@ -2847,6 +3322,12 @@ def _build_root_queue(
         stmt_entry = local_stmt_scan.get(sid)
         sp = stmt_entry[0] if stmt_entry is not None else safe_sp
         file_size = stmt_entry[1] if stmt_entry is not None else None
+        if file_size is not None and file_size < 50:
+            continue
+        is_confirmed = sid in confirmed_roots
+        sid_low = sid.lower()
+        if not is_confirmed and any(slug in sid_low for slug in _FAMOUS_ROOT_SLUGS):
+            continue
         stmt_mt = stmt_mtimes.get(sid) if stmt_mtimes is not None else None
         stmt_meta = _load_statement_metadata(oma_root, sid, catalog=catalog, open_review=open_review)
         audit_res, feats, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
@@ -2868,7 +3349,6 @@ def _build_root_queue(
 
         pool = "known" if sid in settled_known else "community"
         eff_kind = "settled_known" if pool == "known" else "community"
-        is_confirmed = sid in confirmed_roots
         root_fam = extract_root_family(sid)
         t_score = _score_from_statement_features(
             feats,
@@ -2882,6 +3362,16 @@ def _build_root_queue(
             rp = audit_res.get("risk_p_flagged")
             if isinstance(rp, (int, float)) and not isinstance(rp, bool):
                 t_score -= max(0.0, (float(rp) - 0.50) * 30.0)
+        if not is_confirmed and pool == "community" and "conjecture" in sid_low:
+            t_score -= 12.0
+        if root_fam in _HIGH_YIELD_ROOT_FAMILIES:
+            t_score += 12.0
+        elif root_fam == "community" and not is_confirmed:
+            t_score -= 8.0
+        if root_fam in boost_fams:
+            t_score += 20.0
+        if root_fam in suppress_fams:
+            t_score -= 25.0
         t_score = round(t_score + eff_family_adj.get(root_fam, 0.0), 2)
         rec = {
             "id": sid,
@@ -2899,6 +3389,136 @@ def _build_root_queue(
         if is_confirmed:
             rec["open_review"] = "confirmed"
         (known_items if pool == "known" else comm_items).append(rec)
+
+    # Sort BEFORE live probing so probe budgets vet the smallest, highest-yield families instead of alphabetical slugs
+    known_items.sort(key=lambda r: (r["difficulty"], r.get("level", 50), -r["tractability_score"], r.get("file_size") if r.get("file_size") is not None else 99999, _stable_id_hash(r["id"])))
+    comm_items.sort(
+        key=lambda r: (
+            0 if r["root_family"] in _HIGH_YIELD_ROOT_FAMILIES else 1,
+            0 if (r.get("file_size") is not None and 220 <= r["file_size"] <= 2500) else 1,
+            -r["tractability_score"],
+            r.get("file_size") if r.get("file_size") is not None else 99999,
+            _stable_id_hash(r["id"]),
+        )
+    )
+
+    if allow_live_probes and (oma_root / ".git").exists() and (known_items or comm_items):
+        # Sparse-checkout lazy statement fetch: pull up to 24 missing `.lean` files across diverse families
+        known_missing = [r for r in _family_round_robin(known_items, tie_key="id") if r.get("file_size") is None][:8]
+        hi_comm_missing = [
+            r
+            for r in _family_round_robin([x for x in comm_items if x["root_family"] in _HIGH_YIELD_ROOT_FAMILIES], tie_key="id")
+            if r.get("file_size") is None
+        ][:16]
+        if len(hi_comm_missing) < 16:
+            seen_cm = {r["id"] for r in hi_comm_missing}
+            for r in _family_round_robin(comm_items, tie_key="id"):
+                if len(hi_comm_missing) >= 16:
+                    break
+                if r.get("file_size") is None and r["id"] not in seen_cm:
+                    hi_comm_missing.append(r)
+                    seen_cm.add(r["id"])
+        stmt_dl_targets = known_missing + hi_comm_missing
+        dl_stmt_items: list[tuple[str, str, Path]] = []
+        rec_by_id: dict[str, dict[str, Any]] = {}
+        for r in stmt_dl_targets:
+            pid = r["id"]
+            safe_pair = _safe_oma_lean_path(oma_root, "statements", pid)
+            if safe_pair is None:
+                continue
+            _, dst_s = safe_pair
+            encoded_pid = urllib.parse.quote(pid, safe="")
+            dl_stmt_items.append((pid, f"{RAW_BASE}/statements/{encoded_pid}.lean", dst_s))
+            rec_by_id[pid] = r
+
+        fetched_stmt_ids: list[str] = []
+
+        def _on_stmt_dl(pid: str, dst_s: Path, ok: bool) -> None:
+            if not ok:
+                return
+            try:
+                st = dst_s.stat()
+                sz = int(st.st_size)
+                mt = int(st.st_mtime_ns)
+            except OSError:
+                return
+            local_stmt_scan[pid] = (dst_s, sz)
+            if stmt_mtimes is not None:
+                stmt_mtimes[pid] = mt
+            fetched_stmt_ids.append(pid)
+
+        if dl_stmt_items:
+            _probe_first_parallel_downloads(
+                cfg,
+                dl_stmt_items,
+                probe_count=3,
+                max_workers=8,
+                max_consec_failures=_LAZY_FETCH_MAX_CONSEC_FAILURES,
+                timeout=5,
+                on_result=_on_stmt_dl,
+            )
+
+        drop_stmt_ids: set[str] = set()
+        for pid in fetched_stmt_ids:
+            r = rec_by_id[pid]
+            sp, sz = local_stmt_scan[pid]
+            if sz < 50 and r.get("pool") != "known":
+                drop_stmt_ids.add(pid)
+                continue
+            stmt_mt = stmt_mtimes.get(pid) if stmt_mtimes is not None else None
+            stmt_meta = _load_statement_metadata(oma_root, pid, catalog=catalog, open_review=open_review)
+            audit_res, feats, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
+                cfg,
+                pid,
+                stmt_path=sp,
+                stmt_mtime_ns=stmt_mt,
+                stmt_size=sz,
+                metadata=stmt_meta,
+                need_features=True,
+                audit_cache=audit_cache,
+                persisted_cache=persisted_audit_cache,
+                persisted_dirty=persisted_audit_dirty,
+            )
+            if _is_audit_blocked(audit_res):
+                drop_stmt_ids.add(pid)
+                continue
+            if r.get("pool") != "known" and isinstance(feats, dict) and feats.get("open_conj"):
+                drop_stmt_ids.add(pid)
+                continue
+            is_confirmed = bool(r.get("open_review") == "confirmed")
+            root_fam = r["root_family"]
+            t_score = _score_from_statement_features(
+                feats,
+                file_size=sz,
+                difficulty=r["difficulty"],
+                kind=r["kind"],
+                is_confirmed_open=is_confirmed,
+                audit_result=audit_res,
+            )
+            if r.get("pool") != "known":
+                if isinstance(audit_res, dict) and not is_confirmed:
+                    rp = audit_res.get("risk_p_flagged")
+                    if isinstance(rp, (int, float)) and not isinstance(rp, bool):
+                        t_score -= max(0.0, (float(rp) - 0.50) * 30.0)
+                if not is_confirmed and "conjecture" in pid.lower():
+                    t_score -= 12.0
+                if root_fam in _HIGH_YIELD_ROOT_FAMILIES:
+                    t_score += 12.0
+                elif root_fam == "community" and not is_confirmed:
+                    t_score -= 8.0
+                if root_fam in boost_fams:
+                    t_score += 20.0
+                if root_fam in suppress_fams:
+                    t_score -= 25.0
+            r["file_size"] = sz
+            r["tractability_score"] = round(t_score + eff_family_adj.get(root_fam, 0.0), 2)
+            if audit_mtime_ns is not None and audit_size is not None:
+                r["audit_mtime_ns"] = audit_mtime_ns
+                r["audit_size"] = audit_size
+
+        if drop_stmt_ids:
+            known_items = [r for r in known_items if r["id"] not in drop_stmt_ids]
+            comm_items = [r for r in comm_items if r["id"] not in drop_stmt_ids]
 
     if allow_live_probes and (known_items or comm_items):
         all_ids = [r["id"] for r in known_items] + [r["id"] for r in comm_items]
@@ -2919,7 +3539,12 @@ def _build_root_queue(
             known_items = [r for r in known_items if r["id"] not in bad_roots]
             comm_items = [r for r in comm_items if r["id"] not in bad_roots]
 
-        probe_ids = ([r["id"] for r in known_items[:10]] + [r["id"] for r in comm_items[:10]])[:20]
+        probe_ids = list(
+            dict.fromkeys(
+                [r["id"] for r in _family_round_robin(known_items, tie_key="id")[:8]]
+                + [r["id"] for r in _family_round_robin(comm_items, tie_key="id")[:12]]
+            )
+        )[:20]
         meta_map = http_util.fetch_problem_meta_batch(
             cfg,
             probe_ids,
@@ -2957,7 +3582,16 @@ def _build_root_queue(
             known_items = _filter_root_list(known_items, is_comm=False)
             comm_items = _filter_root_list(comm_items, is_comm=True)
 
-    known_items.sort(key=lambda r: (r["difficulty"], r.get("level", 50), -r["tractability_score"], r["id"]))
+    known_items.sort(key=lambda r: (r["difficulty"], r.get("level", 50), -r["tractability_score"], r.get("file_size") if r.get("file_size") is not None else 99999, _stable_id_hash(r["id"])))
+    comm_items.sort(
+        key=lambda r: (
+            0 if ("points" in r or r.get("file_size") is not None) else 1,
+            0 if r["root_family"] in _HIGH_YIELD_ROOT_FAMILIES else 1,
+            -r["tractability_score"],
+            r.get("file_size") if r.get("file_size") is not None else 99999,
+            _stable_id_hash(r["id"]),
+        )
+    )
     rr_known = _family_round_robin(known_items, tie_key="id")[:400]
     rr_comm = _family_round_robin(comm_items, tie_key="id")[:400]
     items = _blend_weighted_slates([(3, rr_known), (2, rr_comm)], limit=800)
@@ -2973,7 +3607,7 @@ def _build_root_queue(
     return counts
 
 
-def refresh_tree_queue(cfg: FleetConfig, max_depth: int = 2, *, fetch_upstream: bool = False) -> dict[str, int]:
+def refresh_tree_queue(cfg: FleetConfig, max_depth: int = 3, *, fetch_upstream: bool = False) -> dict[str, int]:
     """Build prioritized `workers/.tree_queue.json` atomically."""
     tree_counts, _ = refresh_queues_coordinated(cfg, kinds=("tree",), max_depth=max_depth, fetch_upstream=fetch_upstream)
     return tree_counts
@@ -3028,7 +3662,7 @@ def _rescue_bundle_to_candidate(bundle: dict[str, Any]) -> dict[str, Any]:
     sorries = _safe_int(analysis.get("sorry_count"), 0)
     total_decls = _safe_int(analysis.get("total_theorems_lemmas"), 0)
     depth = reduction_depth(pid)
-    score = round(100.0 + helpers * 15.0 - sorries * 8.0, 2)
+    score = round(min(90.0, max(20.0, 45.0 + helpers * 3.0 - sorries * 8.0)), 2)
     return {
         "target": pid,
         "tier": "RESCUE",
@@ -3196,15 +3830,26 @@ def next_targets(
             backend.refresh_queues(
                 QueueRefreshRequest(
                     kinds=(q_kind,),
-                    max_depth=_safe_int(cfg.data.get("discovery", {}).get("max_depth"), 2),
+                    max_depth=_safe_int(cfg.data.get("discovery", {}).get("max_depth"), 3),
                     ours_done=frozenset(_ours_done_problems(cfg)),
                 )
             )
             return _read_queue_json_if_present(qp)
 
+    strategy = load_fleet_strategy(cfg)
+    w_ov = (strategy.get("worker_overrides") or {}).get(w, {}) if w else {}
+    eff_boost_fams = set(strategy.get("boost_families") or ()) | set(w_ov.get("boost_families") or ())
+    eff_suppress_fams = set(strategy.get("suppress_families") or ()) | set(w_ov.get("suppress_families") or ())
+    eff_include_rescues = bool(w_ov.get("include_rescues", strategy.get("include_rescues", False)))
+    avoid_h4_leftovers = bool(strategy.get("avoid_h4_leftovers", True))
+
     tree_data: dict[str, Any] | None = None
     root_data: dict[str, Any] | None = None
     mode_norm = (mode or "tree").strip().lower()
+    if mode_norm == "auto":
+        mode_norm = str(w_ov.get("mode") or strategy.get("primary_mode") or "tree").strip().lower()
+    elif mode_norm == "tree" and w_ov.get("mode"):
+        mode_norm = str(w_ov["mode"]).strip().lower()
     want_both = mode_norm in ("both", "all")
 
     if pool_tier == "rescue_only":
@@ -3307,10 +3952,13 @@ def next_targets(
                 return False
         return True
 
-    # Load open rescue bundles via rescue.list_rescue_bundles(cfg, include_claimed=False)
+    # Load open rescue bundles only for explicit rescue pools/requests or Overseer opt-in
     rescue_candidates: list[dict[str, Any]] = []
-    if pool_tier in ("rescue_only", "deep_and_rescue", "any") and (
-        tier == "all" or tier.lower().startswith("rescue")
+    if (
+        pool_tier in ("rescue_only", "deep_and_rescue")
+        or tier.lower().startswith("rescue")
+        or mode_norm == "rescue"
+        or eff_include_rescues
     ):
         raw_rescues = rescue.list_rescue_bundles(cfg, include_claimed=False)
         filtered_rescues: list[dict[str, Any]] = []
@@ -3509,62 +4157,90 @@ def next_targets(
             prioritized_front = _blend_weighted_slates([(1, root_cands), (1, compact_p3)], limit=max_scan)
             candidates = _dedup_candidates(prioritized_front + other_d1 + deeper)
     else:
-        # pool_tier == "any": top open rescues + verified closers + balanced multi-tier slate
-        def _is_closer_tree(it: dict[str, Any]) -> bool:
-            return bool(it.get("true_last_leaf")) or str(it.get("tier") or "") == "P0a_known_closers"
+        # pool_tier == "any": empirical order steered dynamically by Overseer `claims/strategy.json`
+        # Urgent fast-wins & untouched H1/H2 gems ahead of survivorship-biased H3/H4 leftovers; NO auto-rescue hijack.
+        def _is_h4_leftover_item(it: dict[str, Any]) -> bool:
+            if not avoid_h4_leftovers:
+                return False
+            if str(it.get("tier") or "") != "P2_fresh_sweep" or it.get("has_urgent_fast_win"):
+                return False
+            open_cnt = _safe_int(it.get("open_leaves"), 0)
+            if open_cnt == 0 and isinstance(it.get("open_hs"), list):
+                open_cnt = len(it["open_hs"])
+            tgts = it.get("targets") if isinstance(it.get("targets"), list) else ([it.get("target")] if it.get("target") else [])
+            return open_cnt == 1 and any(str(t).endswith((".H3", ".H4")) for t in tgts)
 
-        if tier.lower().startswith("rescue"):
+        def _strategy_item_key(it: dict[str, Any]) -> tuple[int, int, int, int]:
+            fam = str(it.get("root_family") or "")
+            if not fam:
+                t_ref = str(it.get("target") or it.get("rid") or "")
+                fam = extract_root_family(t_ref) if t_ref else ""
+            fam_rank = 0 if fam in eff_boost_fams else (2 if fam in eff_suppress_fams else 1)
+            h4_rank = 1 if _is_h4_leftover_item(it) else 0
+            urg_rank = 0 if it.get("has_urgent_fast_win") else 1
+            t_str = str(it.get("tier") or "")
+            if t_str == "P0_own_partial":
+                tier_rank = 0
+            elif t_str == "P0a_known_closers":
+                tier_rank = 1
+            elif t_str == "P3_untouched_gems":
+                tier_rank = 2
+            elif t_str == "P1_curated_catalog":
+                tier_rank = 3
+            else:
+                tier_rank = 4
+            return (fam_rank, h4_rank, urg_rank, tier_rank)
+
+        def _order_by_strategy(items_seq: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            # Stable sort preserves _build_tree_queue / _build_root_queue intra-bucket tractability & round-robin order
+            return sorted(items_seq, key=_strategy_item_key)
+
+        if tier.lower().startswith("rescue") or mode_norm == "rescue":
             candidates = _dedup_candidates(rescue_candidates)
         elif want_both:
             raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
-            ordered_any_items = (
-                [it for it in raw_tree_items if _is_closer_tree(it)]
-                + [it for it in raw_tree_items if not _is_closer_tree(it)]
+            ordered_any_items = _order_by_strategy(raw_tree_items)
+            root_slate = _order_by_strategy(_collect_root_candidates(root_data, respect_tier_filter=True))
+            tree_slate = _order_by_strategy(
+                _collect_tree_candidates(
+                    tree_data,
+                    respect_tier_filter=True,
+                    item_order=ordered_any_items,
+                )
             )
-            root_slate = _collect_root_candidates(root_data, respect_tier_filter=True)
-            tree_slate = _collect_tree_candidates(
-                tree_data,
-                respect_tier_filter=True,
-                item_order=ordered_any_items,
-            )
-            closer_trees = [c for c in tree_slate if _is_closer_tree(c)]
-            general_trees = [c for c in tree_slate if not _is_closer_tree(c)]
-            slate = _blend_weighted_slates([(1, root_slate), (1, general_trees)], limit=max_scan)
-            if rescue_candidates and tier == "all":
+            slate = _blend_weighted_slates([(1, root_slate), (2, tree_slate)], limit=max_scan)
+            if eff_include_rescues and rescue_candidates and tier == "all":
                 head_cap = max(1, top // 3)
                 candidates = _dedup_candidates(
-                    rescue_candidates[:head_cap] + closer_trees + slate + rescue_candidates[head_cap:]
+                    rescue_candidates[:head_cap] + slate + rescue_candidates[head_cap:]
                 )
             else:
-                candidates = _dedup_candidates(closer_trees + slate)
+                candidates = _dedup_candidates(slate)
         else:
             if mode_norm == "root":
-                slate = _collect_root_candidates(root_data, respect_tier_filter=True)
-                if rescue_candidates and tier == "all":
+                slate = _order_by_strategy(_collect_root_candidates(root_data, respect_tier_filter=True))
+                if eff_include_rescues and rescue_candidates and tier == "all":
                     head_cap = max(1, top // 3)
                     candidates = _dedup_candidates(rescue_candidates[:head_cap] + slate + rescue_candidates[head_cap:])
                 else:
                     candidates = _dedup_candidates(slate)
             else:
                 raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
-                ordered_any_items = (
-                    [it for it in raw_tree_items if _is_closer_tree(it)]
-                    + [it for it in raw_tree_items if not _is_closer_tree(it)]
+                ordered_any_items = _order_by_strategy(raw_tree_items)
+                tree_slate = _order_by_strategy(
+                    _collect_tree_candidates(
+                        tree_data,
+                        respect_tier_filter=True,
+                        item_order=ordered_any_items,
+                    )
                 )
-                tree_slate = _collect_tree_candidates(
-                    tree_data,
-                    respect_tier_filter=True,
-                    item_order=ordered_any_items,
-                )
-                closer_trees = [c for c in tree_slate if _is_closer_tree(c)]
-                general_trees = [c for c in tree_slate if not _is_closer_tree(c)]
-                if rescue_candidates and tier == "all":
+                if eff_include_rescues and rescue_candidates and tier == "all":
                     head_cap = max(1, top // 3)
                     head_rescues = rescue_candidates[:head_cap]
                     tail_rescues = rescue_candidates[head_cap:]
-                    candidates = _dedup_candidates(head_rescues + closer_trees + general_trees + tail_rescues)
+                    candidates = _dedup_candidates(head_rescues + tree_slate + tail_rescues)
                 else:
-                    candidates = _dedup_candidates(closer_trees + general_trees)
+                    candidates = _dedup_candidates(tree_slate)
 
     # Filter out unregistered 4th+ split reduction IDs (probe live only when live_pending_check is enabled)
     tree_for_unreg = [c for c in candidates if c.get("source") == "tree"]

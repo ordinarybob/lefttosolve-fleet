@@ -621,13 +621,8 @@
                     <input type="text" id="wiz-model" value="default">
                   </div>
                   <div class="field">
-                    <span class="field-label-row label-with-help"><label for="wiz-tier">Target Tier</label><button type="button" class="help-tip" data-help-title="Target Tier (Problem Routing)" data-help="Controls which problems this pool prioritizes: 'Balanced mix' takes any open problem; 'Fast roots & leaves' focuses on quick standalone solves; 'Deep trees & rescues' tackles multi-step reduction trees; 'Rescues only' finishes timed-out sibling work." aria-label="Explain Target Tier">?</button></span>
-                    <select id="wiz-tier">
-                      <option value="any">Balanced mix — all open targets (Recommended)</option>
-                      <option value="roots_and_leaves">Fast roots &amp; leaves — quick standalone targets</option>
-                      <option value="deep_and_rescue">Deep trees &amp; rescues — multi-step reductions</option>
-                      <option value="rescue_only">Rescues only — finish partial sibling proofs</option>
-                    </select>
+                    <span class="field-label-row"><strong>Target Routing</strong></span>
+                    <p class="field-help">Managed dynamically by your Active Overseer based on what is actually converting into verified solves.</p>
                   </div>
                 </div>
               </div>

@@ -1624,7 +1624,6 @@
     toggleHidden("wiz-remote-cache-note", true);
     setVal("wiz-harness", "generic-mcp");
     setVal("wiz-model", "default");
-    setVal("wiz-tier", "any");
     setText("wiz-mcp-status", "");
     setText("set-backend-health-out", "");
     setText("wiz-ssh-pub", "");
@@ -2019,7 +2018,7 @@
       const metaParts = [hLabel];
       const meText = formatModelEffortSummary(model, effort);
       if (meText) metaParts.push(meText);
-      metaParts.push(tierLabel(tier), `${workerCount} solver${workerCount === 1 ? "" : "s"}`);
+      metaParts.push("Overseer-managed", `${workerCount} solver${workerCount === 1 ? "" : "s"}`);
       if (isCooling) metaParts.push("cooling down");
       if (ovSolversSub) ovSolversSub.textContent = metaParts.join(" · ");
     } else if (ovSolversSub) {
@@ -2112,7 +2111,7 @@
           </div>
           <div class="pool-card-meta">
             <span>${esc(workerCount)} solver slot${workerCount === 1 ? "" : "s"}</span>
-            <span class="badge badge-muted">${esc(tierLabel(tier))}</span>
+            <span class="badge badge-muted">Overseer-managed</span>
             ${showModel ? `<span class="mono small muted">${esc(showModel)}</span>` : ""}
           </div>
           <div class="btn-row">
@@ -5517,7 +5516,7 @@
         const tier = s.tier || fallbackMeta.tier;
         const isOpen = openSolverPreviews.has(wid);
         const showPoolMeta = !(isSinglePool && String(poolName || "").toLowerCase() === "default");
-        const metaParts = [harnessLabel(harness), tierLabel(tier)];
+        const metaParts = [harnessLabel(harness), "Overseer-managed"];
         if (showPoolMeta) metaParts.push(`pool: ${poolName}`);
         if (model && model !== "default") metaParts.push(model);
         return `<div class="prompt-card" data-worker-card="${esc(wid)}">
@@ -8197,9 +8196,6 @@
     if (!state.wizardTouched.has("model")) {
       setVal("wiz-model", doc.model || (primaryPool && primaryPool.model) || "default");
     }
-    if (!state.wizardTouched.has("tier")) {
-      setVal("wiz-tier", doc.tier || (primaryPool && primaryPool.tier) || "any");
-    }
 
     if (!state.wizardTouched.has("workers")) {
       const poolTotal = countWorkersFromPools(docPools);
@@ -8453,7 +8449,7 @@
       fleetRows.push(
         ["Default Harness", harnessLabel(harness), false],
         ["Model", model, true],
-        ["Target Tier", tierLabel(tier), false]
+        ["Target Routing", "Overseer-managed (dynamic)", false]
       );
     }
 
@@ -8589,7 +8585,7 @@
         : "site";
     const wizHarness = getVal("wiz-harness", "generic-mcp") || "generic-mcp";
     const wizModel = getVal("wiz-model", "default").trim() || "default";
-    const wizTier = getVal("wiz-tier", "any") || "any";
+    const wizTier = "any";
     const wizWorkers = Number(getVal("wiz-workers", "4") || 4);
     const wizSubmitters = Number(getVal("wiz-submitters", "1") || 1);
 
@@ -8608,7 +8604,6 @@
     const singlePoolTouched =
       state.wizardTouched.has("harness") ||
       state.wizardTouched.has("model") ||
-      state.wizardTouched.has("tier") ||
       state.wizardTouched.has("workers");
     const preserveExistingPools =
       existingPools.length > 1 || (existingPools.length === 1 && !singlePoolTouched);
@@ -9715,11 +9710,7 @@
         </div>
       </div>
       <div class="pool-secondary-row">
-        <div class="field">
-          ${labelWithHelp(`${prefix}-${idx}-tier`, "Problem Focus", "Problem Focus", "Choose which open problems this group picks first: Balanced mix, Fast roots & leaves, Deep trees & rescues, or Rescues only.")}
-          <select id="${prefix}-${idx}-tier" ${idxAttr}="${idx}" ${keyAttr}="tier">${tierOptions}</select>
-          ${errSpan("tier")}
-        </div>
+        <p class="field-help">Targeting is governed dynamically by the Active Overseer based on live conversion rates.</p>
         <details class="subtle-disclosure pool-more-disclosure"${detOpen}>
           <summary>More options</summary>
           <div class="form-grid-2 mt-8">
@@ -12688,13 +12679,6 @@
     if (wizModelEl) {
       wizModelEl.addEventListener("input", () => {
         state.wizardTouched.add("model");
-        if (state.wizardStep === 4) renderWizardSummary();
-      });
-    }
-    const wizTierEl = $("wiz-tier");
-    if (wizTierEl) {
-      wizTierEl.addEventListener("change", () => {
-        state.wizardTouched.add("tier");
         if (state.wizardStep === 4) renderWizardSummary();
       });
     }

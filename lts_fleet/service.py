@@ -3316,6 +3316,7 @@ class FleetService:
             "backend_health": backend_health,
             "hygiene": hygiene_summary,
             "rescue_count": int(audit.get("rescue_count", 0) or 0),
+            "strategy": audit.get("strategy") or {},
             "systematization": audit.get("systematization", {}),
             "host": audit.get("host", {}),
             "daemons": daemons_dict,

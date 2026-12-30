@@ -2498,6 +2498,94 @@ def _latest_resume_epoch(
     return latest
 
 
+def _compute_conversion_telemetry(
+    all_events: list[dict[str, Any]],
+    now: float,
+) -> dict[str, dict[str, Any]]:
+    """Compute empirical claims-to-solves conversion telemetry by depth, leaf slot, family, and rescue."""
+    from .discover import extract_root_family
+
+    def _leaf_bucket(pid: str) -> str:
+        m = re.search(r"\.H(\d+)$", pid)
+        if not m:
+            return "ROOT"
+        num = int(m.group(1))
+        if num <= 4:
+            return f"H{num}"
+        return "H5+"
+
+    def _depth_key(pid: str) -> str:
+        return str(len(re.findall(r"\.R\d+", pid)))
+
+    out: dict[str, dict[str, Any]] = {}
+    for label, horizon_sec in (("6h", 6.0 * 3600.0), ("24h", 24.0 * 3600.0)):
+        cutoff = now - horizon_sec
+        claims_n = 0
+        solves_n = 0
+        by_depth: dict[str, dict[str, int]] = {}
+        by_leaf: dict[str, dict[str, int]] = {}
+        by_family: dict[str, dict[str, int]] = {}
+        resc_created = 0
+        resc_hydrated = 0
+        hydrated_probs: set[str] = set()
+        solved_probs: set[str] = set()
+
+        for ev in all_events:
+            if not isinstance(ev, dict):
+                continue
+            ts_ep = _parse_iso_epoch(ev.get("ts_epoch")) or _parse_iso_epoch(ev.get("ts"))
+            if ts_ep is None or ts_ep < cutoff:
+                continue
+            kind = str(ev.get("kind") or ev.get("event") or "")
+            prob = clean_problem_id(str(ev.get("problem") or ev.get("problem_id") or ev.get("target") or ""))
+            if kind == "rescue_created":
+                resc_created += 1
+                continue
+            if kind == "rescue_hydrate":
+                resc_hydrated += 1
+                if prob:
+                    hydrated_probs.add(prob)
+                continue
+            if kind == "claim" and prob:
+                claims_n += 1
+                dk = _depth_key(prob)
+                lk = _leaf_bucket(prob)
+                fk = extract_root_family(prob)
+                by_depth.setdefault(dk, {"claims": 0, "solves": 0})["claims"] += 1
+                by_leaf.setdefault(lk, {"claims": 0, "solves": 0})["claims"] += 1
+                by_family.setdefault(fk, {"claims": 0, "solves": 0})["claims"] += 1
+            elif kind in ("handoff", "atomic_handoff") and prob:
+                solves_n += 1
+                solved_probs.add(prob)
+                dk = _depth_key(prob)
+                lk = _leaf_bucket(prob)
+                fk = extract_root_family(prob)
+                by_depth.setdefault(dk, {"claims": 0, "solves": 0})["solves"] += 1
+                by_leaf.setdefault(lk, {"claims": 0, "solves": 0})["solves"] += 1
+                by_family.setdefault(fk, {"claims": 0, "solves": 0})["solves"] += 1
+
+        top_fams = dict(
+            sorted(
+                by_family.items(),
+                key=lambda kv: (-(kv[1]["claims"] + kv[1]["solves"]), kv[0]),
+            )[:12]
+        )
+        out[label] = {
+            "claims": claims_n,
+            "solves": solves_n,
+            "conversion_rate": round(solves_n / claims_n, 3) if claims_n > 0 else None,
+            "by_depth": by_depth,
+            "by_leaf": by_leaf,
+            "by_family": top_fams,
+            "rescues": {
+                "created": resc_created,
+                "hydrated": resc_hydrated,
+                "solves": len(hydrated_probs & solved_probs),
+            },
+        }
+    return out
+
+
 def run_audit(
     cfg: FleetConfig,
     window_minutes: int = 20,
@@ -3244,6 +3332,33 @@ def run_audit(
     except Exception:
         reap_insights = {}
 
+    from .discover import load_fleet_strategy
+
+    conversion = _compute_conversion_telemetry(all_events, now)
+    strategy = load_fleet_strategy(cfg)
+    c6 = conversion.get("6h", {})
+    c6_claims = int(c6.get("claims") or 0)
+    c6_rate = c6.get("conversion_rate")
+    if not is_halted and c6_claims >= 12 and c6_rate is not None and float(c6_rate) < 0.10:
+        depth_bits = ", ".join(
+            f"d{dk}:{dv['solves']}/{dv['claims']}"
+            for dk, dv in sorted((c6.get("by_depth") or {}).items(), key=lambda kv: -kv[1]["claims"])[:3]
+        )
+        leaf_bits = ", ".join(
+            f"{lk}:{lv['solves']}/{lv['claims']}"
+            for lk, lv in sorted((c6.get("by_leaf") or {}).items(), key=lambda kv: -kv[1]["claims"])[:3]
+        )
+        fam_bits = ", ".join(
+            f"{fk}:{fv['solves']}/{fv['claims']}"
+            for fk, fv in sorted((c6.get("by_family") or {}).items(), key=lambda kv: -kv[1]["claims"])[:3]
+        )
+        resc = c6.get("rescues") or {}
+        fleet_flags.append(
+            f"LOW_CONVERSION_COLLAPSE ({c6.get('solves', 0)}/{c6_claims} = {float(c6_rate) * 100:.1f}% over 6h; "
+            f"depth[{depth_bits}] leaf[{leaf_bits}] fam[{fam_bits}] "
+            f"rescues[{resc.get('solves', 0)}/{resc.get('hydrated', 0)}]; adjust claims/strategy.json)"
+        )
+
     return {
         "ts": utc_now_iso(),
         "ts_epoch": round(now, 2),
@@ -3257,6 +3372,8 @@ def run_audit(
         "window_minutes": window_minutes,
         "backend": backend_name,
         "verified_solves_per_hour": velocity,
+        "conversion": conversion,
+        "strategy": strategy,
         "active_seconds_since_solve": round(fleet_active_sec, 1),
         "overseer_state": {
             "fleet_active_seconds_since_solve": round(fleet_active_sec, 1),

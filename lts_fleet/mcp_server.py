@@ -142,7 +142,7 @@ _HTTP_HANDLER_TIMEOUT_SEC = 30.0
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 VALID_MCP_ROLES: frozenset[str] = frozenset({"all", "solver", "overseer"})
 _SOLVER_DENIED_TOOLS: frozenset[str] = frozenset(
-    {"fleet_block_external", "fleet_unblock_external"}
+    {"fleet_block_external", "fleet_unblock_external", "fleet_overseer_strategy_set"}
 )
 _FORBIDDEN_INLINE_PATH_PARTS: frozenset[str] = frozenset(
     {"claims", ".git", ".lake", "tools", "plugins"}
@@ -1463,6 +1463,34 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "fleet_overseer_strategy_get",
+            "description": "Read the active Overseer-governed fleet targeting strategy (claims/strategy.json).",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "fleet_overseer_strategy_set",
+            "description": (
+                "Update the active Overseer-governed fleet targeting strategy (claims/strategy.json) "
+                "to dynamically steer discovery based on empirical conversion telemetry."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "primary_mode": {"type": "string", "enum": ["tree", "root", "both"]},
+                    "max_depth": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "prefer_fast_wins": {"type": "boolean"},
+                    "prefer_untouched_gems": {"type": "boolean"},
+                    "avoid_h4_leftovers": {"type": "boolean"},
+                    "include_rescues": {"type": "boolean"},
+                    "boost_families": {"type": "array", "items": {"type": "string"}},
+                    "suppress_families": {"type": "array", "items": {"type": "string"}},
+                    "worker_overrides": {"type": "object"},
+                    "clear_worker_overrides": {"type": "boolean"},
+                    "rationale": {"type": "string"},
+                },
+            },
+        },
+        {
             "name": "fleet_overseer_post_advisory",
             "description": (
                 "Write a surgical, evidence-backed advisory strictly to a worker's neutral Maildir inbox "
@@ -1746,6 +1774,8 @@ class FleetMcpDispatcher:
             "fleet_rescue_list": self._tool_rescue_list,
             "fleet_hygiene_snapshot": self._tool_hygiene_snapshot,
             "fleet_overseer_spot_check": self._tool_overseer_spot_check,
+            "fleet_overseer_strategy_get": self._tool_overseer_strategy_get,
+            "fleet_overseer_strategy_set": self._tool_overseer_strategy_set,
             "fleet_overseer_post_advisory": self._tool_overseer_post_advisory,
             "fleet_sys_nudge": self._tool_sys_nudge,
             "fleet_sys_fix": self._tool_sys_fix,
@@ -3160,6 +3190,36 @@ class FleetMcpDispatcher:
         recent_minutes = _opt_int(args, "recent_minutes", 45, min_val=1, max_val=10080)
         report = run_spot_check(cfg, recent_minutes=recent_minutes, worker=w)
         return {"ok": True, **report}
+
+    def _tool_overseer_strategy_get(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .discover import load_fleet_strategy
+
+        cfg = self._active_cfg()
+        return {"ok": True, "strategy": load_fleet_strategy(cfg)}
+
+    def _tool_overseer_strategy_set(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .discover import save_fleet_strategy
+
+        cfg = self._active_cfg()
+        patch = {
+            k: args[k]
+            for k in (
+                "primary_mode",
+                "max_depth",
+                "prefer_fast_wins",
+                "prefer_untouched_gems",
+                "avoid_h4_leftovers",
+                "include_rescues",
+                "boost_families",
+                "suppress_families",
+                "worker_overrides",
+                "clear_worker_overrides",
+                "rationale",
+            )
+            if k in args
+        }
+        updated = save_fleet_strategy(cfg, patch, updated_by="overseer")
+        return {"ok": True, "strategy": updated}
 
     def _tool_overseer_post_advisory(self, args: dict[str, Any]) -> dict[str, Any]:
         local_cfg = self._active_cfg()

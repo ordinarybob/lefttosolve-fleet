@@ -1,6 +1,6 @@
 # LeftToSolve Fleet — Standard Operating Process (`FLEET_SOP`)
 
-> **In plain English:** This is the rulebook that keeps your AI solver agents fast, polite to your computer, and focused on **verified solves per hour** (with realized points tracked as secondary platform telemetry). The big ideas are simple: **(1)** work on standalone problems or shallow problem trees you can finish completely, **(2)** claim a problem before starting so teammates don't duplicate work, **(3)** cut losses after 20 minutes on stuck problems (or use `lts-fleet release --rescue` if you already proved real sub-lemmas), and **(4)** drop finished proofs into the background uploader and move straight to the next one.
+> **In plain English:** This is the rulebook that keeps your AI solver agents fast, polite to your computer, and focused on **verified solves per hour** (and high claims-to-solves conversion). The big ideas are simple: **(1)** work on depth `1–3` fast-win leaves, untouched `0/k` `H1`/`H2` gems, and sibling sweeps steered dynamically by the Overseer (`claims/strategy.json`), **(2)** claim a problem before starting so teammates don't duplicate work, **(3)** cut losses after 20 minutes on stuck problems by releasing into `skip_targets.jsonl` (do NOT recycle dead ends into `--rescue`), and **(4)** drop finished proofs into the background uploader and sweep the next sibling leaf right away.
 >
 > *Audience: AI solver agents read this directly before starting, and operators can skim it to understand how agents make decisions.*
 
@@ -52,12 +52,12 @@
 
 > **North-Star Metric:** Optimize strictly for **verified solves/hour** (clean, self-contained completions and full tree closures); treat realized points as secondary platform telemetry. A reduction step's points remain held (`0` realized) until **every** sibling hypothesis in its reduction tree is proved all the way up to the root problem.
 
-### Priority Tiers
-- **Tier 1 (Always Pick First — Highest Verified Solves/Hour & Zero Held Waste):**
-  1. **Nearly-Finished Trees & Open Rescues (`lts-fleet discover next --mode tree`):** Own partial trees (`P0_own_partial`) and shallow closable trees (`depth <= 2`, 1–3 open leaves; `depth <= 3` for `P0`/`P1` known trees) where finishing the remaining leaves immediately closes the tree, plus open rescue checkpoints (`claims/rescue/`). Discovery auto-tags `[URGENT-FAST-WIN]` leaves (`SELF_PROVED`, `NOT_NONEMPTY`, `VACUOUS`, `FINITE`) with compact previews, filters reported/flagged/refuted roots and `FAMOUS_BODY_KW` leaves, credits true verified last-leaf closers, and folds in closed-loop family telemetry weights from `lts-fleet reap` (`claims/telemetry_weights.json`).
-  2. **Direct Root Solves (`depth = 0`, `--mode root` fallback):** Instant verified completions on merge with zero sibling dependency, prioritizing `warmup` and `settled_known` roots (plus `known` and `erdosState`-promoted solved problems).
-- **Tier 2 (Solid Value & Rescue Pool):**
-  - Clean self-contained leaves on active `depth <= 3` reductions whose sibling hypotheses are all genuinely provable, plus partial-work rescues (`claims/rescue/`) routed to `deep_and_rescue` / `rescue_only` pools.
+### Priority Tiers (Dynamic Overseer Strategy via `claims/strategy.json`)
+- **Tier 1 (Empirically Proven Engine — Highest Verified Solves/Hour):**
+  1. **Depth `1–3` Urgent Fast-Win Leaves & Untouched `0/k` `H1`/`H2` Gems (`lts-fleet discover next --mode tree`):** Own partial trees (`P0_own_partial`), known closers (`P0a_known_closers`), and untouched `0/k` `P3_untouched_gems` (`depth <= 3` default; `depth >= 4` blocked by `claim` exit code `7`). Discovery floats `[URGENT-FAST-WIN]` leaves (`SELF_PROVED`, `NOT_NONEMPTY`, `VACUOUS`, `FINITE`), penalizes survivorship-biased lone community `H3`/`H4` leftovers, filters reported/flagged/refuted roots and `FAMOUS_BODY_KW` leaves, and honors live Overseer boosts/suppressions in `claims/strategy.json` (`lts-fleet overseer strategy show|set|reset`).
+  2. **Compact Vetted Direct Roots (`depth = 0`, `--mode root` when Overseer directs or tree queue is empty):** Smallest statement files in high-yield families (`mo`, `mse`, `arxiv`, `opg`, `oeis`, `erdos`, `wp`) sorted *before* live vetting.
+- **Tier 2 (Opt-In Only):**
+  - Partial-work rescues (`claims/rescue/`) are **OFF by default** (`include_rescues: false`) after live data showed `0/16` conversion from recycled timeouts. Only work rescues when the Overseer explicitly enables them in `claims/strategy.json`.
 - **Tier 3 (Avoid — Blocked by Default in `lts-fleet claim`):**
   - Deep reduction chains (`depth >= 4`, exit code `7`) and unregistered 4th+ splits (`unregistered != null` earns `0` points) unless every remaining sibling up to the root is actively closing.
   - Side-lemmas of famous unsolved conjectures (Collatz, Riemann, Goldbach, Beal, BSD, P vs NP, etc., exit code `5`).
@@ -95,9 +95,9 @@ Before writing production Lean code:
    - Before emitting a large generated batch (20+ files), run a 5-second `sorry`-stubbed template typecheck in `scratch/` (Pattern 24) to catch binder/type typos before entering the verification queue, and cap individual leaf complexity for `~90–150s` CI-safe verification (Pattern 23).
    - Profile slow tactics immediately with `--max-heartbeats 60000`.
    - Consult [`docs/LEAN4_PATTERNS.md`](LEAN4_PATTERNS.md) (Patterns 1–26; Pattern 26 comes from live fleet experience solving `Fin`/`Finset`/`Multiset.dedup` `whnf` timeouts via opaque / `Classical.choose` encapsulation) before writing heavy `decide +kernel` or algebraic/computational certificates.
-4. **Hard Kill-Switch & Structured Partial-Work Rescue (`--rescue`):**
+4. **Hard Kill-Switch & Dead-End Skip Rule (Default — NO Dead-End Recycling):**
    - If errors are not monotonically decreasing across **3 compile passes**, or wall time hits `overseer.claim_warn_minutes` (default **20 minutes**; 35m for `>= 30 pt` Tier-1 tree closers) without clear convergence, stop immediately and pivot.
-   - **Structured partial-work rescue:** If you hit the timeout with real, compiled partial progress (proven helper sub-lemmas on disk), run `lts-fleet release --rescue` (passing your worker/target and proven sub-lemma artifacts) instead of discarding the work — `deep_and_rescue` / `rescue_only` pools can then pick up the saved partial checkpoint and finish the proof cleanly. Otherwise release with `--reason "..."` so no sibling repeats a dead end. Leftover released skeleton/checkpoint drafts are auto-archived into `scratch/` on release so stale drafts never linger in `proofs/`.
+   - **Release into `skip_targets.jsonl` (DEFAULT):** Run `lts-fleet claim release --worker <x> --problem <id> --reason "<concrete blocker>"` so no sibling repeats the dead end. Leftover released skeleton/checkpoint drafts are auto-archived into `scratch/` on release. Only use `lts-fleet release --rescue` if **1 tiny mechanical subgoal remains** and the Overseer has explicitly enabled `include_rescues: true` in `claims/strategy.json`.
 
 ---
 

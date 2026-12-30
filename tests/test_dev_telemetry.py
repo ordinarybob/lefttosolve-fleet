@@ -807,6 +807,360 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertEqual(len(dup2_calls), 2)
         self.assertEqual(dup2_calls[1], (dup_fds[0], 0))
 
+    def test_extract_root_family_buckets_freeform_community_slugs(self) -> None:
+        self.assertEqual(discover.extract_root_family("am-vs-np"), "community")
+        self.assertEqual(discover.extract_root_family("bonus-cryptid-bb25"), "community")
+        self.assertEqual(discover.extract_root_family("atsp-subtour-factor-two"), "community")
+        self.assertEqual(discover.extract_root_family("mo-12345.R1.H2"), "mo")
+        self.assertEqual(discover.extract_root_family("mse-9999"), "mse")
+        self.assertEqual(discover.extract_root_family("arxiv-2401.12345.R2.H1"), "arxiv")
+        self.assertEqual(discover.extract_root_family("oeis-a257918-c2"), "oeis")
+        self.assertEqual(discover.extract_root_family("opg-wide-partition-conjecture.R1.H4"), "opg")
+        self.assertEqual(discover.extract_root_family("erdos-528.R1.H4"), "erdos")
+        self.assertEqual(discover.extract_root_family("Erdos288.erdos_288.R1.H1"), "erdos")
+        self.assertEqual(discover.extract_root_family("Borsuk.borsuk_conjecture.four.R1.H1"), "borsuk")
+
+    def test_build_root_queue_sorts_compact_before_probing_and_filters_famous_slugs(self) -> None:
+        oma = self.cfg.paths.oma_root
+        (oma / ".git").mkdir(parents=True, exist_ok=True)
+        for sid, size_pad in (
+            ("achilles-register-machine-8", 4000),
+            ("am-vs-np", 300),
+            ("bonus-cryptid-bb25", 300),
+            ("mo-compact-win", 320),
+            ("oeis-a100001", 350),
+        ):
+            (oma / "statements" / f"{sid}.lean").write_text(
+                f"import Mathlib\ntheorem stmt_{sid.replace('-', '_')} (n : Nat) : n + 0 = n := by sorry\n"
+                + ("-- x\n" * (size_pad // 5)),
+                encoding="utf-8",
+            )
+        probed_ids: list[str] = []
+
+        def _fake_meta_batch(cfg, pids, **kwargs):
+            probed_ids.extend(pids)
+            return {pid: {"id": pid, "points": 25, "difficulty": 40} for pid in pids if pid == "mo-compact-win"}
+
+        with (
+            mock.patch.object(discover, "_sync_upstream_and_metadata"),
+            mock.patch.object(discover, "_is_audit_blocked", return_value=False),
+            mock.patch.object(discover.http_util, "fetch_reported_roots_batch", return_value=set()),
+            mock.patch.object(discover.http_util, "fetch_problem_meta_batch", side_effect=_fake_meta_batch),
+        ):
+            discover.refresh_queues_coordinated(self.cfg, kinds=("root",), max_depth=3, fetch_upstream=True)
+        rq = json.loads(self.cfg.paths.root_queue.read_text(encoding="utf-8"))
+        ids = [it["id"] for it in rq["items"]]
+        self.assertNotIn("am-vs-np", ids)
+        self.assertNotIn("bonus-cryptid-bb25", ids)
+        self.assertIn("mo-compact-win", ids)
+        self.assertLess(ids.index("mo-compact-win"), ids.index("achilles-register-machine-8"))
+        self.assertIn("mo-compact-win", probed_ids[:2])
+
+    def test_build_tree_queue_depth3_no_empty_targets_and_h4_penalty(self) -> None:
+        oma = self.cfg.paths.oma_root
+        (oma / "proofs").mkdir(parents=True, exist_ok=True)
+        # Depth-3 untouched gem (should be included by default max_depth=3!)
+        (oma / "reductions" / "oeis-d3.R1.H1.R1.H1.R1.lean").write_text(
+            "def H1 : Prop := ∃ n ≤ 10, n = 3\ndef H2 : Prop := True\n",
+            encoding="utf-8",
+        )
+        # Already-complete reduction (open_hs == [] must NOT enter queue!)
+        (oma / "reductions" / "done-red.R1.lean").write_text(
+            "def H1 : Prop := True\ndef H2 : Prop := True\n",
+            encoding="utf-8",
+        )
+        (oma / "proofs" / "done-red.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        (oma / "proofs" / "done-red.R1.H2.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        # Community 3/4 done leaving lone non-urgent H4 tail (should score below urgent fast-win!)
+        (oma / "reductions" / "comm-h4.R1.lean").write_text(
+            "def H1 : Prop := True\ndef H2 : Prop := True\ndef H3 : Prop := True\ndef H4 : Prop := ∀ n : Nat, n = n\n",
+            encoding="utf-8",
+        )
+        for h in ("H1", "H2", "H3"):
+            (oma / "proofs" / f"comm-h4.R1.{h}.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        # Urgent fast-win leaf (NOT_NONEMPTY)
+        (oma / "reductions" / "urg-gem.R1.lean").write_text(
+            "def H1 : Prop := ¬ Nonempty (Fin 0)\ndef H2 : Prop := ∀ n : Nat, n = n\n",
+            encoding="utf-8",
+        )
+        discover.refresh_queues_coordinated(self.cfg, kinds=("tree",), max_depth=3, fetch_upstream=False)
+        tq = json.loads(self.cfg.paths.tree_queue.read_text(encoding="utf-8"))
+        by_rid = {it["rid"]: it for it in tq["items"]}
+        self.assertIn("oeis-d3.R1.H1.R1.H1.R1", by_rid)
+        self.assertNotIn("done-red.R1", by_rid)
+        self.assertTrue(all(bool(it.get("targets")) for it in tq["items"]))
+        self.assertGreater(by_rid["urg-gem.R1"]["tractability_score"], by_rid["comm-h4.R1"]["tractability_score"])
+
+    def test_strategy_cli_mcp_and_dynamic_steering(self) -> None:
+        from lts_fleet.mcp_server import FleetMcpDispatcher
+
+        # Seed queue with two families: mo and arxiv
+        self.cfg.paths.tree_queue.write_text(
+            json.dumps(
+                {
+                    "items": [
+                        {
+                            "rid": "arxiv-1.R1",
+                            "root": "arxiv-1",
+                            "root_family": "arxiv",
+                            "tier": "P3_untouched_gems",
+                            "depth": 1,
+                            "total_h": 2,
+                            "open_hs": ["H1"],
+                            "targets": ["arxiv-1.R1.H1"],
+                            "tractability_score": 80.0,
+                        },
+                        {
+                            "rid": "mo-1.R1",
+                            "root": "mo-1",
+                            "root_family": "mo",
+                            "tier": "P3_untouched_gems",
+                            "depth": 1,
+                            "total_h": 2,
+                            "open_hs": ["H1"],
+                            "targets": ["mo-1.R1.H1"],
+                            "tractability_score": 50.0,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        # CLI set boosts mo, suppresses arxiv
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(
+                [
+                    "--config",
+                    str(self.cfg.config_path),
+                    "overseer",
+                    "strategy",
+                    "set",
+                    "--boost-families",
+                    "mo",
+                    "--suppress-families",
+                    "arxiv",
+                    "--worker-override",
+                    "a:tree:mo",
+                    "--rationale",
+                    "mo converting",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        saved = json.loads(buf.getvalue())
+        self.assertEqual(saved["boost_families"], ["mo"])
+        self.assertEqual(saved["suppress_families"], ["arxiv"])
+
+        cands = discover.next_targets(self.cfg, worker="a", mode="tree", live_pending_check=False, unsharded=True)
+        self.assertEqual([c["target"] for c in cands[:2]], ["mo-1.R1.H1", "arxiv-1.R1.H1"])
+
+        # CLI show + reset
+        buf_show = io.StringIO()
+        with redirect_stdout(buf_show):
+            self.assertEqual(cli_main(["--config", str(self.cfg.config_path), "overseer", "strategy", "show", "--json"]), 0)
+        self.assertEqual(json.loads(buf_show.getvalue())["boost_families"], ["mo"])
+
+        buf_reset = io.StringIO()
+        with redirect_stdout(buf_reset):
+            self.assertEqual(cli_main(["--config", str(self.cfg.config_path), "overseer", "strategy", "reset", "--json"]), 0)
+        self.assertEqual(json.loads(buf_reset.getvalue())["boost_families"], [])
+
+        # MCP RBAC: solver denied strategy_set, overseer allowed
+        solver_disp = FleetMcpDispatcher(self.cfg, role="solver")
+        ov_disp = FleetMcpDispatcher(self.cfg, role="overseer")
+        solver_resp = solver_disp.handle_payload(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fleet_overseer_strategy_set", "arguments": {"include_rescues": True}}}
+        )
+        self.assertTrue((solver_resp or {}).get("result", {}).get("isError"), solver_resp)
+        self.assertIn("not permitted", json.dumps(solver_resp))
+        self.assertFalse(discover.load_fleet_strategy(self.cfg)["include_rescues"])
+        ov_resp = ov_disp.handle_payload(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fleet_overseer_strategy_set", "arguments": {"boost_families": ["erdos"], "rationale": "hot"}}}
+        )
+        self.assertIn("result", ov_resp or {})
+        self.assertEqual(discover.load_fleet_strategy(self.cfg)["boost_families"], ["erdos"])
+
+    def test_overseer_audit_conversion_telemetry_and_collapse_flag(self) -> None:
+        from lts_fleet import events as ev_mod, overseer
+
+        for i in range(14):
+            ev_mod.log_event(self.cfg, "a", "claim", problem=f"oeis-a{i}.R1.H4")
+        ev_mod.log_event(self.cfg, "a", "handoff", problem="oeis-a0.R1.H4")
+        ev_mod.log_event(self.cfg, "a", "rescue_created", problem="oeis-a1.R1.H4")
+        ev_mod.log_event(self.cfg, "a", "rescue_hydrate", problem="oeis-a1.R1.H4")
+        report = overseer.run_audit(self.cfg, read_only=True)
+        conv6 = report["conversion"]["6h"]
+        self.assertEqual(conv6["claims"], 14)
+        self.assertEqual(conv6["solves"], 1)
+        self.assertEqual(conv6["rescues"], {"created": 1, "hydrated": 1, "solves": 0})
+        self.assertTrue(any(f.startswith("LOW_CONVERSION_COLLAPSE") for f in report["fleet_flags"]), report["fleet_flags"])
+
+    def test_lazy_fetch_stratified_p0_first_and_probe_cap(self) -> None:
+        oma = self.cfg.paths.oma_root
+        (oma / ".git").mkdir(parents=True, exist_ok=True)
+        reds = ["my-p0.R1"]
+        for i in range(40):
+            reds.append(f"mo-d1-{i}.R1")
+            reds.append(f"mse-d2-{i}.R1.H1.R1")
+            reds.append(f"erdos-d3-{i}.R1.H1.R1.H1.R1")
+            reds.append(f"arxiv-d3-{i}.R1.H1.R1.H1.R1")
+        fetched: list[str] = []
+
+        def _fake_ok(url: str, dst: Path, **kwargs: object) -> bool:
+            stem = dst.stem
+            fetched.append(stem)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text("def H1 : Prop := True\ndef H2 : Prop := True\n", encoding="utf-8")
+            return True
+
+        with mock.patch.object(discover, "download_file", side_effect=_fake_ok):
+            discover._collect_closure_and_reduction_index(
+                self.cfg,
+                reds,
+                max_depth=3,
+                base_solved={"my-p0.R1.H1"},
+                local_red_scan={},
+                allow_lazy_fetch=True,
+                parse_all_shallow=True,
+                ours_done={"my-p0.R1.H1"},
+            )
+        self.assertEqual(fetched[0], "my-p0.R1")
+        self.assertEqual(len(fetched), discover._LAZY_FETCH_MAX_ATTEMPTS)
+        d3_count = sum(1 for r in fetched if discover.reduction_depth(r) == 3)
+        d2_count = sum(1 for r in fetched if discover.reduction_depth(r) == 2)
+        d1_count = sum(1 for r in fetched if discover.reduction_depth(r) == 1)
+        self.assertGreaterEqual(d3_count, 40)
+        self.assertGreaterEqual(d2_count, 30)
+        self.assertGreaterEqual(d1_count, 15)
+        fams = {discover.extract_root_family(r) for r in fetched[1:10]}
+        self.assertGreaterEqual(len(fams), 2)
+
+        # Probe-first failure cap stops after 3 consecutive failures
+        fail_calls = 0
+
+        def _fake_fail(url: str, dst: Path, **kwargs: object) -> bool:
+            nonlocal fail_calls
+            fail_calls += 1
+            return False
+
+        neg_cache_p = discover._neg_fetch_cache_path(self.cfg)
+        neg_cache_p.unlink(missing_ok=True)
+        with mock.patch.object(discover, "download_file", side_effect=_fake_fail):
+            discover._collect_closure_and_reduction_index(
+                self.cfg,
+                [f"fail-{i}.R1" for i in range(50)],
+                max_depth=3,
+                base_solved=set(),
+                local_red_scan={},
+                allow_lazy_fetch=True,
+                parse_all_shallow=True,
+            )
+        self.assertEqual(fail_calls, 3)
+
+    def test_tree_queue_verified_first_and_empty_targets_last(self) -> None:
+        oma = self.cfg.paths.oma_root
+        red_d3 = oma / "reductions" / "oeis-ver-d3.R1.H1.R1.H1.R1.lean"
+        red_d3.write_text("def H1 : Prop := ∃ n ≤ 5, n = 2\ndef H2 : Prop := True\n", encoding="utf-8")
+        scan = {"oeis-ver-d3.R1.H1.R1.H1.R1": (red_d3, red_d3.stat().st_size)}
+        bodies = {"oeis-ver-d3.R1.H1.R1.H1.R1": {"H1": "∃ n ≤ 5, n = 2", "H2": "True"}}
+        discover._build_tree_queue(
+            self.cfg,
+            3,
+            ["oeis-ver-d3.R1.H1.R1.H1.R1", "unver-empty.R1", "unver-nonempty.R1"],
+            {"unver-empty.R1.H1", "unver-empty.R1.H2"},
+            set(),
+            bodies,
+            {"oeis-ver-d3.R1.H1.R1.H1.R1"},
+            scan,
+            {},
+            {},
+            set(),
+            set(),
+            {},
+            {},
+            {"unver-empty.R1.H1"},
+            ({}, {}),
+            {},
+            set(),
+            {},
+        )
+        tq = json.loads(self.cfg.paths.tree_queue.read_text(encoding="utf-8"))
+        rids = [it["rid"] for it in tq["items"]]
+        self.assertEqual(rids, ["oeis-ver-d3.R1.H1.R1.H1.R1", "unver-nonempty.R1", "unver-empty.R1"])
+        self.assertTrue(tq["items"][0]["hs_verified"])
+        self.assertTrue(bool(tq["items"][0]["targets"]))
+        self.assertEqual(tq["items"][-1]["targets"], [])
+
+    def test_root_queue_sparse_lazy_fetch_and_family_separation(self) -> None:
+        oma = self.cfg.paths.oma_root
+        (oma / ".git").mkdir(parents=True, exist_ok=True)
+        stmt_dir = oma / "statements"
+        if stmt_dir.exists():
+            import shutil
+
+            shutil.rmtree(stmt_dir)
+        all_stmts = {
+            "achilles-register-machine-8",
+            "mo-good-1",
+            "mse-good-1",
+            "arxiv-2401.0001",
+            "oeis-open-conj-drop",
+            "erdos-good-1",
+            "opg-good-1",
+        }
+        downloaded: list[str] = []
+
+        def _fake_stmt_dl(url: str, dst: Path, **kwargs: object) -> bool:
+            pid = dst.stem
+            downloaded.append(pid)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if pid == "oeis-open-conj-drop":
+                txt = "/- Goldbach conjecture: still an open problem -/\ntheorem s : True := by sorry\n" + ("-- p\n" * 60)
+            else:
+                txt = "import Mathlib\ntheorem s (n : Nat) : ∃ k ≤ 10, k = n := by sorry\n" + ("-- p\n" * 60)
+            dst.write_text(txt, encoding="utf-8")
+            return True
+
+        probed_meta: list[str] = []
+
+        def _fake_meta_batch(cfg, pids, **kwargs):
+            probed_meta.extend(pids)
+            return {pid: {"id": pid, "points": 20, "difficulty": 45} for pid in pids if pid in ("mo-good-1", "mse-good-1")}
+
+        with (
+            mock.patch.object(discover, "download_file", side_effect=_fake_stmt_dl),
+            mock.patch.object(discover, "_is_audit_blocked", return_value=False),
+            mock.patch.object(discover.http_util, "fetch_reported_roots_batch", return_value=set()),
+            mock.patch.object(discover.http_util, "fetch_problem_meta_batch", side_effect=_fake_meta_batch),
+        ):
+            discover._build_root_queue(
+                self.cfg,
+                all_stmts,
+                set(),
+                {},
+                {},
+                set(),
+                set(),
+                {},
+                {},
+                set(),
+                ({}, {}),
+                {},
+                {},
+                allow_live_probes=True,
+            )
+        rq = json.loads(self.cfg.paths.root_queue.read_text(encoding="utf-8"))
+        ids = [it["id"] for it in rq["items"]]
+        self.assertNotIn("oeis-open-conj-drop", ids)
+        self.assertIn("mo-good-1", downloaded)
+        self.assertIn("mse-good-1", downloaded)
+        by_id = {it["id"]: it for it in rq["items"]}
+        self.assertIsNotNone(by_id["mo-good-1"]["file_size"])
+        self.assertIsNotNone(by_id["mse-good-1"]["file_size"])
+        self.assertGreaterEqual(len({discover.extract_root_family(p) for p in probed_meta}), 3)
+        self.assertEqual(ids[-1], "achilles-register-machine-8")
+
 
 if __name__ == "__main__":
     unittest.main()
