@@ -4114,15 +4114,15 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(missing_fields, [], f"Static Settings fields missing help-tip: {missing_fields}")
         self.assertEqual(missing_cbs, [], f"Settings checkboxes missing help-tip: {missing_cbs}")
 
-        # Verify all 8 dynamically rendered Worker Pool fields in renderSettingsPools()
-        fn_start = js.index("function renderSettingsPools(")
-        fn_end = js.index("function addSettingsPoolRow()", fn_start)
+        # Verify all 8 dynamically rendered solver group fields in renderPoolGroupCardHtml()
+        fn_start = js.index("function renderPoolGroupCardHtml(")
+        fn_end = js.index("function syncPoolsFromDom(", fn_start)
         fn_body = js[fn_start:fn_end]
-        field_chunks = fn_body.split('<div class="field">')[1:]
+        field_chunks = re.split(r'<div class="field(?:\s+[^"]*)?">', fn_body)[1:]
         self.assertEqual(len(field_chunks), 8, f"Expected 8 pool fields, got {len(field_chunks)}")
         for idx, chunk in enumerate(field_chunks):
             self.assertIn("labelWithHelp(", chunk, f"Pool field #{idx + 1} missing labelWithHelp(): {chunk[:120]}")
-        lh_start = js.index("const labelWithHelp =")
+        lh_start = js.index("const labelWithHelp =", fn_start)
         lh_body = js[lh_start : lh_start + 500]
         self.assertIn("helpTip(", lh_body)
         self.assertIn("Reasoning Effort", fn_body)

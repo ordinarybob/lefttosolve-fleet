@@ -302,12 +302,12 @@
           </article>
         </div>
 
-        <!-- Card 3: Worker Pools -->
+        <!-- Card 3: AI Apps & Solvers -->
         <article class="card" id="ov-card-pools">
           <div class="card-head">
             <div>
-              <h2 class="card-title label-with-help">Worker Pools<button type="button" class="help-tip" data-help-title="Worker Pools" data-help="Groups of solver agents sharing a harness (Antigravity, Claude Code, Codex, etc.), model, and problem routing tier." aria-label="Explain Worker Pools">?</button></h2>
-              <p class="card-subtitle">AI harnesses, solver capacity &amp; problem routing</p>
+              <h2 class="card-title label-with-help">AI Apps &amp; Solvers<button type="button" class="help-tip" data-help-title="AI Apps & Solvers" data-help="Active AI app groups, solver counts, models, and problem focus." aria-label="Explain AI Apps and Solvers">?</button></h2>
+              <p class="card-subtitle">Active AI apps, solver counts &amp; problem focus</p>
             </div>
             <div class="btn-row">
               <button type="button" class="btn btn-secondary btn-xs" id="btn-ov-edit-pools" title="Add more solvers or mix additional AI apps (Codex, Claude Code, Antigravity, Gemini CLI)">+ Expand Fleet</button>
@@ -920,7 +920,7 @@
         <div class="banner banner-info hidden" id="settings-uninit-banner">
           <div>
             <strong>Workspace not set up yet.</strong>
-            <span>Run the Guided Setup Wizard first to create <code>fleet.config.json</code> and provision your repositories cleanly.</span>
+            <span>Finish Setup first so your workspace folders and repositories are ready.</span>
           </div>
           <button type="button" class="btn btn-primary btn-sm" id="btn-settings-goto-wizard">Continue Setup →</button>
         </div>
@@ -928,12 +928,12 @@
           <article class="card">
             <div class="card-head">
               <div>
-                <h2 class="card-title">Fleet Settings (<span class="mono">fleet.config.json</span>)</h2>
-                <p class="card-subtitle">Validated configuration editor with atomic backup (.json.bak) and automatic live apply</p>
+                <h2 class="card-title">Settings</h2>
+                <p class="card-subtitle">Changes save and apply automatically.</p>
               </div>
               <div class="btn-row">
                 <span class="badge badge-warn hidden" id="settings-unsaved-badge">Unsaved changes</span>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-settings-reset">Revert Unsaved</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-settings-reset">Discard Changes</button>
                 <button type="submit" class="btn btn-primary btn-sm" id="btn-settings-save">Save Settings</button>
               </div>
             </div>
@@ -947,309 +947,313 @@
               </div>
             </div>
 
-            <!-- Section 1: Account, Pace & Submission (Primary Everyday Controls) -->
+            <!-- Section 1: Solvers & AI Apps -->
             <div class="settings-section">
-              <h3 class="section-title">Account, Pace &amp; Submission</h3>
+              <div class="subhead-row">
+                <div>
+                  <h3 class="section-title label-with-help">Solvers &amp; AI Apps<button type="button" class="help-tip" data-help-title="Solvers & AI Apps" data-help="Run one or more AI apps side by side. More than 10 total solvers automatically continue lease-free." aria-label="Explain Solvers and AI Apps">?</button></h3>
+                  <p class="small muted">Scale solvers up or down, pick models and effort, or mix multiple AI apps. Saving creates folders and starts new CLI solvers automatically.</p>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-add-pool">+ Add AI App</button>
+              </div>
+              <div class="pools-editor-list mt-8" id="set-pools-list"></div>
+              <div class="fleet-quick-add mt-8">
+                <span class="small muted">Quick add:</span>
+                <div class="btn-row fleet-add-chips" id="set-pools-add-chips"></div>
+              </div>
+              <span class="field-error" data-err="pools"></span>
+            </div>
+
+            <!-- Section 2: Account & Uploads -->
+            <div class="settings-section">
+              <h3 class="section-title">Account &amp; Uploads</h3>
               <div class="form-grid-2">
                 <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-handle">GitHub Handle</label><button type="button" class="help-tip" data-help-title="GitHub Handle" data-help="Your GitHub username. Credited on lefttosolve.com for accepted proofs and used to sync your fork of open-math-agents." aria-label="Explain GitHub Handle">?</button></span>
+                  <span class="field-label-row label-with-help"><label for="set-handle">GitHub Username</label><button type="button" class="help-tip" data-help-title="GitHub Username" data-help="Your GitHub username credited on lefttosolve.com for accepted proofs." aria-label="Explain GitHub Username">?</button></span>
                   <input type="text" id="set-handle" data-field="github_handle" placeholder="your-github-username">
                   <span class="field-error" data-err="github_handle"></span>
                 </div>
                 <div class="field" id="set-local-pace-field">
-                  <span class="field-label-row label-with-help"><label for="set-agg">Machine Pace (Hot-Reloads Live)</label><button type="button" class="help-tip" data-help-title="Machine Pace" data-help="Adjusts live RAM reserve and max concurrent Lean 4 compiles immediately without restarting background services." aria-label="Explain Machine Pace">?</button></span>
+                  <span class="field-label-row label-with-help"><label for="set-agg">Computer Pace</label><button type="button" class="help-tip" data-help-title="Computer Pace" data-help="Balances proof-checking speed against free memory so your computer stays responsive." aria-label="Explain Computer Pace">?</button></span>
                   <select id="set-agg" data-field="aggressiveness">
-                    <option value="quiet">Quiet — Passive Background (&ge;35% RAM free)</option>
-                    <option value="balanced">Balanced — Daily Driver (&ge;20% RAM free)</option>
-                    <option value="max">Max — Dedicated Machine (&ge;10% RAM free)</option>
+                    <option value="quiet">Quiet — Light background use</option>
+                    <option value="balanced">Balanced — Everyday use</option>
+                    <option value="max">Max — Dedicated computer</option>
                   </select>
                   <span class="field-error" data-err="aggressiveness"></span>
                 </div>
               </div>
-              <p class="small muted hidden mt-8" id="set-remote-only-note">Running a remote-only proof checker: local workstation pace, compile slot limit, RAM reserve, and local Lean path controls are hidden.</p>
+              <p class="small muted hidden mt-8" id="set-remote-only-note">Proof checking runs remotely — local computer speed and memory settings are hidden.</p>
               <div class="form-grid-3 mt-12">
                 <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-sub-mode">Submission Mode</label><button type="button" class="help-tip" data-help-title="Submission Mode" data-help="Fast 'site' mode signs direct batched uploads using your GitHub SSH Authentication Key. 'pr' mode opens standard GitHub Pull Requests without an SSH key." aria-label="Explain Submission Mode">?</button></span>
+                  <span class="field-label-row label-with-help"><label for="set-sub-mode">Upload Method</label><button type="button" class="help-tip" data-help-title="Upload Method" data-help="Fast direct upload signs proofs with your SSH key. GitHub Pull Requests skips SSH keys and opens PRs instead." aria-label="Explain Upload Method">?</button></span>
                   <select id="set-sub-mode" data-field="submission.mode">
-                    <option value="site">Fast direct signed upload (site)</option>
-                    <option value="pr">GitHub Pull Requests (pr)</option>
+                    <option value="site">Fast direct upload</option>
+                    <option value="pr">GitHub Pull Requests</option>
                   </select>
                   <span class="field-error" data-err="submission.mode"></span>
                 </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-sub-ssh">SSH Signing Key Path</label><button type="button" class="help-tip" data-help-title="SSH Signing Key Path" data-help="Private Ed25519 key used to sign fast site submissions. Its matching .pub key must be listed as an Authentication Key on your GitHub account." aria-label="Explain SSH Key Path">?</button></span>
+                <div class="field" id="set-sub-ssh-field">
+                  <span class="field-label-row label-with-help"><label for="set-sub-ssh">SSH Signing Key</label><button type="button" class="help-tip" data-help-title="SSH Signing Key" data-help="Private key used for fast direct uploads. Its matching .pub key must be added to your GitHub account." aria-label="Explain SSH Signing Key">?</button></span>
                   <input type="text" id="set-sub-ssh" data-field="submission.ssh_key_path" class="mono" placeholder="~/.ssh/oma_lefttosolve_ed25519">
                   <span class="field-error" data-err="submission.ssh_key_path"></span>
                 </div>
                 <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-sub-count">Background Submitters (1–4)</label><button type="button" class="help-tip" data-help-title="Background Submitters" data-help="Number of parallel background services verifying and uploading finished proofs. 1–2 is optimal for most fleets." aria-label="Explain Background Submitters">?</button></span>
+                  <span class="field-label-row label-with-help"><label for="set-sub-count">Parallel Uploaders</label><button type="button" class="help-tip" data-help-title="Parallel Uploaders" data-help="How many proofs verify and upload at the same time (1–4). 1 is plenty for most setups." aria-label="Explain Parallel Uploaders">?</button></span>
                   <input type="number" id="set-sub-count" data-field="submission.submitters" min="1" max="4">
                   <span class="field-error" data-err="submission.submitters"></span>
                 </div>
               </div>
             </div>
 
-            <!-- Section 2: Worker Pools -->
+            <!-- Section 3: Proof Checker -->
             <div class="settings-section">
-              <div class="subhead-row">
-                <div>
-                  <h3 class="section-title label-with-help">Solver Fleet (Pools &amp; AI Apps)<button type="button" class="help-tip" data-help-title="Solver Fleet (Pools & AI Apps)" data-help="Configure one or more pools to mix AI harnesses (Antigravity, Claude Code, Codex, etc.), models, and problem routing tiers. Beyond 10 total workers, extra solvers run cleanly lease-free." aria-label="Explain Solver Fleet">?</button></h3>
-                  <p class="small muted">Increase Workers on a pool to scale up, or click + Add AI App / Pool to mix harnesses. Saving automatically creates solver folders and starts new CLI solvers when the fleet is running.</p>
-                </div>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-add-pool">+ Add AI App / Pool</button>
-              </div>
-              <div class="pools-editor-list mt-8" id="set-pools-list"></div>
-              <span class="field-error" data-err="pools"></span>
-            </div>
-
-            <!-- Section 3: Compile Backend -->
-            <div class="settings-section">
-              <h3 class="section-title label-with-help">Compile Backend<button type="button" class="help-tip" data-help-title="Compile Backend" data-help="Choose whether Lean 4 compilation runs locally on this computer, offloads to remote machine(s) over HTTP compile-worker (Paired Helper: Windows, macOS, or Linux) or SSH (Linux/macOS only), or pools them together in Hybrid mode." aria-label="Explain Compile Backend">?</button></h3>
+              <h3 class="section-title label-with-help">Proof Checker<button type="button" class="help-tip" data-help-title="Proof Checker" data-help="Choose whether proofs are checked on this computer or sent to remote machine(s)." aria-label="Explain Proof Checker">?</button></h3>
               <div class="form-grid-2 mt-8">
                 <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-backend-provider">Compile Provider</label><button type="button" class="help-tip" data-help-title="Compile Provider" data-help="Where Lean 4 proof checks run: 'Local' checks on this computer; 'SSH' or 'HTTP' offloads to remote machine(s); 'Hybrid' pools multiple machines together; custom plugins (module:Class) load from workspace/plugins/." aria-label="Explain Compile Provider">?</button></span>
+                  <span class="field-label-row label-with-help"><label for="set-backend-provider">Where Proofs Are Checked</label><button type="button" class="help-tip" data-help-title="Where Proofs Are Checked" data-help="Pick this computer, a remote machine over SSH or paired helper, multiple machines together, or an installed plugin." aria-label="Explain Where Proofs Are Checked">?</button></span>
                   <select id="set-backend-provider" data-field="backend.provider">
-                    <option value="local">Local — Compile on this computer only</option>
-                    <option value="ssh">SSH — Offload to remote Linux/macOS machine(s) (use HTTP Paired Helper for Windows)</option>
-                    <option value="http">HTTP — Offload to remote compile-worker machine(s)</option>
-                    <option value="hybrid">Hybrid — Pool multiple machines (local and/or remote)</option>
+                    <option value="local">This computer (Local)</option>
+                    <option value="ssh">Remote Linux/macOS machine (SSH)</option>
+                    <option value="http">Remote paired helper (HTTP)</option>
+                    <option value="hybrid">Multiple machines (Hybrid)</option>
                   </select>
                   <span class="field-error" data-err="backend.provider"></span>
                 </div>
                 <div class="field field-end">
                   <div class="btn-row">
-                    <button type="button" class="btn btn-secondary btn-sm" id="btn-test-backend">Test Compute Nodes</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-test-backend">Test Connection</button>
                     <span class="small muted" id="set-backend-health-out"></span>
                   </div>
                 </div>
               </div>
-              <div class="check-options mt-8">
+              <div class="check-options mt-8" id="set-backend-fallback-wrap">
                 <div class="checkbox-with-help">
                   <label class="checkbox-row">
                     <input type="checkbox" id="set-backend-fallback" data-field="backend.fallback_local">
-                    <span>Fall back to local Lean compile if remote machines are unreachable</span>
+                    <span>Fall back to this computer if remote proof checking is unavailable</span>
                   </label>
-                  <button type="button" class="help-tip" data-help-title="Fallback to Local Lean" data-help="If enabled and all remote compile machines go offline, proof checks automatically fall back to local Lean 4 on this computer instead of failing." aria-label="Explain Fallback to Local Lean">?</button>
+                  <button type="button" class="help-tip" data-help-title="Local Fallback" data-help="If remote machines go offline, proof checks run on this computer instead of waiting." aria-label="Explain Local Fallback">?</button>
                 </div>
                 <span class="field-error" data-err="backend.fallback_local"></span>
               </div>
-              <details class="subtle-disclosure mt-8">
-                <summary>Edit compute nodes configuration (<code>backend.nodes</code> JSON)</summary>
+              <details class="subtle-disclosure mt-8" id="set-backend-nodes-wrap">
+                <summary>Edit remote machine list</summary>
                 <div class="field mt-8">
-                  <span class="field-label-row label-with-help"><label for="set-backend-nodes-json">Compute Nodes JSON</label><button type="button" class="help-tip" data-help-title="Compute Nodes JSON (backend.nodes)" data-help="JSON array defining compile machines for SSH, HTTP, or Hybrid backends (each with id, transport, host/url, ram_gb, and optional tags used by Preferred Compute Machine). Saved tokens appear as [REDACTED] and are preserved automatically if left unchanged; prefer $LTS_WORKER_TOKEN env references." aria-label="Explain Compute Nodes JSON">?</button></span>
+                  <span class="field-label-row label-with-help"><label for="set-backend-nodes-json">Remote Machines</label><button type="button" class="help-tip" data-help-title="Remote Machines" data-help="List of SSH, HTTP, or hybrid machines. Saved tokens show as [REDACTED] and stay preserved if left unchanged." aria-label="Explain Remote Machines">?</button></span>
                   <textarea id="set-backend-nodes-json" data-field="backend.nodes" rows="4" class="mono" placeholder='[{"id": "local", "transport": "local", "tags": ["default"]}]'></textarea>
-                  <p class="field-help">Config key: <code>backend.nodes</code>. Saved secrets appear as <code>[REDACTED]</code> and are preserved automatically if left unchanged. Prefer environment references like <code>"$LTS_WORKER_TOKEN"</code> instead of storing raw secrets.</p>
+                  <p class="field-help">Saved secrets appear as <code>[REDACTED]</code> and are kept automatically if unchanged.</p>
                   <span class="field-error" data-err="backend.nodes"></span>
                 </div>
               </details>
             </div>
 
-            <!-- Collapsed Advanced Tuning Sections (keeps 95% everyday Settings crystal clean!) -->
-            <details class="settings-advanced mt-12">
-              <summary>Advanced: Compile-Slot Gate Overrides (slots, <code>-j</code>, <code>-M</code>, RAM reserve, timeouts)</summary>
-              <p class="small muted mt-8 mb-12">Leave as <code>auto</code> to let the self-tuning controller adapt to live host RAM &amp; CPUs automatically.</p>
-              <div class="form-grid-4">
-                <div class="field" id="set-local-res-slots-field">
-                  <span class="field-label-row label-with-help"><label for="set-res-slots">Max Concurrent Compiles</label><button type="button" class="help-tip" data-help-title="Max Concurrent Compiles" data-help="Maximum Lean 4 proof checks allowed at once on this machine. Leave as 'auto' to follow Machine Pace, or enter an integer (e.g. 2) to hard-cap concurrency." aria-label="Explain Max Concurrent Compiles">?</button></span>
-                  <input type="text" id="set-res-slots" data-field="resources.max_concurrent_compiles" class="mono" placeholder="auto">
-                  <span class="field-error" data-err="resources.max_concurrent_compiles"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-res-threads">Lean Threads (<code>-j</code>)</label><button type="button" class="help-tip" data-help-title="Lean Threads (-j)" data-help="CPU threads given to each Lean 4 proof check (-j). Leave as 'auto' to match Machine Pace and core count; lower values reduce CPU spikes." aria-label="Explain Lean Threads">?</button></span>
-                  <input type="text" id="set-res-threads" data-field="resources.lean_threads" class="mono" placeholder="auto">
-                  <span class="field-error" data-err="resources.lean_threads"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-res-mem">Lean Memory MB (<code>-M</code>)</label><button type="button" class="help-tip" data-help-title="Lean Memory MB (-M)" data-help="Hard per-process memory cap in megabytes passed to Lean (-M), e.g. 6144 = 6 GiB. Leave as 'auto' to size automatically from host RAM." aria-label="Explain Lean Memory MB">?</button></span>
-                  <input type="text" id="set-res-mem" data-field="resources.lean_memory_mb" class="mono" placeholder="auto">
-                  <span class="field-error" data-err="resources.lean_memory_mb"></span>
-                </div>
-                <div class="field" id="set-local-res-reserve-field">
-                  <span class="field-label-row label-with-help"><label for="set-res-reserve">RAM Reserve (GiB)</label><button type="button" class="help-tip" data-help-title="RAM Reserve (GiB)" data-help="Minimum free host RAM (in GiB) kept untouched for your OS and desktop apps. New local compiles wait in queue if free RAM drops below this floor. Leave as 'auto' to follow Machine Pace." aria-label="Explain RAM Reserve">?</button></span>
-                  <input type="text" id="set-res-reserve" data-field="resources.ram_reserve_gb" class="mono" placeholder="auto">
-                  <span class="field-error" data-err="resources.ram_reserve_gb"></span>
-                </div>
-              </div>
-              <div class="form-grid-3 mt-8">
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-res-ct">Compile Timeout (sec)</label><button type="button" class="help-tip" data-help-title="Compile Timeout (sec)" data-help="Maximum seconds a single Lean 4 proof check may run before being stopped (default: 600s). Prevents stuck tactics from holding a compile slot forever." aria-label="Explain Compile Timeout">?</button></span>
-                  <input type="number" id="set-res-ct" data-field="resources.compile_timeout_sec" min="30" max="7200">
-                  <span class="field-error" data-err="resources.compile_timeout_sec"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-res-swt">Slot Wait Timeout (sec)</label><button type="button" class="help-tip" data-help-title="Slot Wait Timeout (sec)" data-help="Maximum seconds a solver waits in the compile queue for a free slot or RAM headroom before timing out (default: 900s)." aria-label="Explain Slot Wait Timeout">?</button></span>
-                  <input type="number" id="set-res-swt" data-field="resources.slot_wait_timeout_sec" min="10" max="7200">
-                  <span class="field-error" data-err="resources.slot_wait_timeout_sec"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-res-poll">Slot Poll Interval (sec)</label><button type="button" class="help-tip" data-help-title="Slot Poll Interval (sec)" data-help="How often (in seconds) queued proof checks re-check for a free compile slot and available RAM (default: 2.0s)." aria-label="Explain Slot Poll Interval">?</button></span>
-                  <input type="number" id="set-res-poll" data-field="resources.poll_interval_sec" min="0.1" max="60" step="0.1">
-                  <span class="field-error" data-err="resources.poll_interval_sec"></span>
-                </div>
-              </div>
-            </details>
+            <!-- Section 4: Single Collapsed Advanced Settings Block -->
+            <details class="settings-advanced settings-advanced-root mt-12" id="settings-advanced-root">
+              <summary>Advanced Settings</summary>
+              <div class="settings-advanced-body">
+                <details class="settings-advanced settings-sub-advanced mt-8">
+                  <summary>Proof Checking Limits &amp; Timeouts</summary>
+                  <p class="small muted mt-8 mb-12">Leave values as <code>auto</code> to let the app manage memory and CPU safely.</p>
+                  <div class="form-grid-4">
+                    <div class="field" id="set-local-res-slots-field">
+                      <span class="field-label-row label-with-help"><label for="set-res-slots">Max Parallel Checks</label><button type="button" class="help-tip" data-help-title="Max Parallel Checks" data-help="Hard cap on simultaneous Lean 4 proof checks on this computer. Leave as 'auto' to match Computer Pace." aria-label="Explain Max Parallel Checks">?</button></span>
+                      <input type="text" id="set-res-slots" data-field="resources.max_concurrent_compiles" class="mono" placeholder="auto">
+                      <span class="field-error" data-err="resources.max_concurrent_compiles"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-res-threads">Threads per Check</label><button type="button" class="help-tip" data-help-title="Threads per Check" data-help="CPU threads given to each proof check. Leave as 'auto' to pick automatically." aria-label="Explain Threads per Check">?</button></span>
+                      <input type="text" id="set-res-threads" data-field="resources.lean_threads" class="mono" placeholder="auto">
+                      <span class="field-error" data-err="resources.lean_threads"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-res-mem">Memory Cap per Check (MB)</label><button type="button" class="help-tip" data-help-title="Memory Cap per Check (MB)" data-help="Maximum memory per Lean 4 proof check in megabytes (e.g. 6144 = 6 GiB). Leave as 'auto' to size from your RAM." aria-label="Explain Memory Cap per Check">?</button></span>
+                      <input type="text" id="set-res-mem" data-field="resources.lean_memory_mb" class="mono" placeholder="auto">
+                      <span class="field-error" data-err="resources.lean_memory_mb"></span>
+                    </div>
+                    <div class="field" id="set-local-res-reserve-field">
+                      <span class="field-label-row label-with-help"><label for="set-res-reserve">Keep Free RAM (GiB)</label><button type="button" class="help-tip" data-help-title="Keep Free RAM (GiB)" data-help="Minimum free memory reserved for your apps and OS. Leave as 'auto' to follow Computer Pace." aria-label="Explain Keep Free RAM">?</button></span>
+                      <input type="text" id="set-res-reserve" data-field="resources.ram_reserve_gb" class="mono" placeholder="auto">
+                      <span class="field-error" data-err="resources.ram_reserve_gb"></span>
+                    </div>
+                  </div>
+                  <div class="form-grid-3 mt-8">
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-res-ct">Check Timeout (sec)</label><button type="button" class="help-tip" data-help-title="Check Timeout (sec)" data-help="Maximum seconds a single proof check may run before stopping (default: 600)." aria-label="Explain Check Timeout">?</button></span>
+                      <input type="number" id="set-res-ct" data-field="resources.compile_timeout_sec" min="30" max="7200">
+                      <span class="field-error" data-err="resources.compile_timeout_sec"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-res-swt">Queue Wait Timeout (sec)</label><button type="button" class="help-tip" data-help-title="Queue Wait Timeout (sec)" data-help="Maximum seconds a solver waits for a free proof-checking slot (default: 900)." aria-label="Explain Queue Wait Timeout">?</button></span>
+                      <input type="number" id="set-res-swt" data-field="resources.slot_wait_timeout_sec" min="10" max="7200">
+                      <span class="field-error" data-err="resources.slot_wait_timeout_sec"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-res-poll">Queue Check Interval (sec)</label><button type="button" class="help-tip" data-help-title="Queue Check Interval (sec)" data-help="How often waiting checks look for a free slot (default: 2.0)." aria-label="Explain Queue Check Interval">?</button></span>
+                      <input type="number" id="set-res-poll" data-field="resources.poll_interval_sec" min="0.1" max="60" step="0.1">
+                      <span class="field-error" data-err="resources.poll_interval_sec"></span>
+                    </div>
+                  </div>
+                </details>
 
-            <details class="settings-advanced mt-8">
-              <summary>Advanced: Batching, Discovery &amp; Health Monitor Intervals</summary>
-              <div class="form-grid-3 mt-12">
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-sub-sandbox">Linux Verification Sandbox</label><button type="button" class="help-tip" data-help-title="Linux Verification Sandbox (bubblewrap)" data-help="Linux/WSL2 only: runs open-math-agents verification inside a filesystem sandbox (bubblewrap) when available. Ignored on native Windows/macOS. Leave as 'Auto'." aria-label="Explain Linux Verification Sandbox">?</button></span>
-                  <select id="set-sub-sandbox" data-field="submission.oma_sandbox">
-                    <option value="auto">Auto (use if installed on Linux)</option>
-                    <option value="on">Require Linux sandbox (bubblewrap)</option>
-                    <option value="off">Off</option>
-                  </select>
-                  <span class="field-error" data-err="submission.oma_sandbox"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-sub-fmin">Batch Flush Min Files</label><button type="button" class="help-tip" data-help-title="Batch Flush Min Files" data-help="Minimum verified proofs queued before the Proof Submitter immediately sends a batch upload (default: 5). Smaller batches still upload once Batch Flush Idle expires." aria-label="Explain Batch Flush Min Files">?</button></span>
-                  <input type="number" id="set-sub-fmin" data-field="submission.flush_min_files" min="1" max="100">
-                  <span class="field-error" data-err="submission.flush_min_files"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-sub-fidle">Batch Flush Idle (sec)</label><button type="button" class="help-tip" data-help-title="Batch Flush Idle (sec)" data-help="Maximum seconds a verified proof waits in the upload queue before being sent even if fewer than Batch Flush Min Files are ready (default: 90s)." aria-label="Explain Batch Flush Idle">?</button></span>
-                  <input type="number" id="set-sub-fidle" data-field="submission.flush_idle_sec" min="5" max="3600">
-                  <span class="field-error" data-err="submission.flush_idle_sec"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-sub-wd">Send Watchdog (sec)</label><button type="button" class="help-tip" data-help-title="Send Watchdog (sec)" data-help="Hard timeout (in seconds) for a single proof upload attempt before aborting and retrying safely (default: 300s)." aria-label="Explain Send Watchdog">?</button></span>
-                  <input type="number" id="set-sub-wd" data-field="submission.send_watchdog_sec" min="30" max="3600">
-                  <span class="field-error" data-err="submission.send_watchdog_sec"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-disc-int">Queue Refresh Interval (sec)</label><button type="button" class="help-tip" data-help-title="Queue Refresh Interval (sec)" data-help="How often the Problem Refresher fetches newly opened and solved problems from upstream (default: 480s = 8 min)." aria-label="Explain Queue Refresh Interval">?</button></span>
-                  <input type="number" id="set-disc-int" data-field="discovery.refresh_interval_sec" min="10" max="86400">
-                  <span class="field-error" data-err="discovery.refresh_interval_sec"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-disc-maxd">Discovery Max Depth</label><button type="button" class="help-tip" data-help-title="Discovery Max Depth" data-help="Maximum reduction-tree depth included in the problem queue (default: 2). Deeper sub-problems are further from root conjectures." aria-label="Explain Discovery Max Depth">?</button></span>
-                  <input type="number" id="set-disc-maxd" data-field="discovery.max_depth" min="0" max="10">
-                  <span class="field-error" data-err="discovery.max_depth"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-disc-block">Block Claim Depth (&ge;)</label><button type="button" class="help-tip" data-help-title="Block Claim Depth (>=)" data-help="Hard guardrail refusing claims at or beyond this reduction depth (default: 4; must be strictly greater than Discovery Max Depth) so solvers don't chase runaway reduction chains." aria-label="Explain Block Claim Depth">?</button></span>
-                  <input type="number" id="set-disc-block" data-field="discovery.block_depth_gte" min="1" max="20">
-                  <span class="field-error" data-err="discovery.block_depth_gte"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-hyg-int">Health Monitor Interval (sec)</label><button type="button" class="help-tip" data-help-title="Health Monitor Interval (sec)" data-help="How often the background Health Monitor runs its main sweep for stale locks, race/spot-check scheduling, and dashboard snapshots (default: 60s). Maintenance cleanup runs on a separate 30-minute cadence." aria-label="Explain Health Monitor Interval">?</button></span>
-                  <input type="number" id="set-hyg-int" data-field="hygiene.interval_sec" min="5" max="3600">
-                  <span class="field-error" data-err="hygiene.interval_sec"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-hyg-race-int">Race-Check Interval (sec)</label><button type="button" class="help-tip" data-help-title="Race-Check Interval (sec)" data-help="How often the Health Monitor checks lefttosolve.com to see if another user already solved a problem your solvers are working on (default: 90s)." aria-label="Explain Race-Check Interval">?</button></span>
-                  <input type="number" id="set-hyg-race-int" data-field="hygiene.race_check_interval_sec" min="10" max="3600">
-                  <span class="field-error" data-err="hygiene.race_check_interval_sec"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-hyg-spot-int">Spot-Check Interval (sec)</label><button type="button" class="help-tip" data-help-title="Spot-Check Interval (sec)" data-help="How often the Health Monitor audits in-progress solver .lean files on disk for hard soundness violations: OVER_MAX_BYTES, CUSTOM_AXIOM, NATIVE_DECIDE, FORBIDDEN_ADMIT, FORBIDDEN_SORRYAX, and ILLEGAL_SET_OPTION (default: 120s)." aria-label="Explain Spot-Check Interval">?</button></span>
-                  <input type="number" id="set-hyg-spot-int" data-field="hygiene.spot_check_interval_sec" min="10" max="3600">
-                  <span class="field-error" data-err="hygiene.spot_check_interval_sec"></span>
-                </div>
-              </div>
-              <div class="check-options mt-8">
-                <div class="checkbox-with-help">
-                  <label class="checkbox-row">
-                    <input type="checkbox" id="set-sub-fork-sync" data-field="submission.fork_sync_enabled">
-                    <span>Auto-sync fork <code>main</code> before PR / site-cap fallback</span>
-                  </label>
-                  <button type="button" class="help-tip" data-help-title="Auto-Sync Fork Main" data-help="Automatically fast-forwards your GitHub fork's main branch with upstream before opening Pull Requests so PRs stay conflict-free." aria-label="Explain Auto-Sync Fork Main">?</button>
-                </div>
-                <span class="field-error" data-err="submission.fork_sync_enabled"></span>
-                <div class="checkbox-with-help">
-                  <label class="checkbox-row">
-                    <input type="checkbox" id="set-hyg-enabled" data-field="hygiene.enabled">
-                    <span>Enable automated background Health Monitor</span>
-                  </label>
-                  <button type="button" class="help-tip" data-help-title="Automated Health Monitor" data-help="Enables the background Health Monitor service that detects online races, audits proof soundness on disk, and reaps stale locks automatically." aria-label="Explain Automated Health Monitor">?</button>
-                </div>
-                <span class="field-error" data-err="hygiene.enabled"></span>
-                <div class="checkbox-with-help">
-                  <label class="checkbox-row">
-                    <input type="checkbox" id="set-hyg-orphan-enabled" data-field="hygiene.orphan_guard_enabled">
-                    <span>Auto-clean stuck orphaned Lean processes</span>
-                  </label>
-                  <button type="button" class="help-tip" data-help-title="Orphan Process Guard" data-help="On by default. Automatically cleans up stuck orphaned Lean processes left behind by crashed solvers. Uncheck to report them without terminating." aria-label="Explain Orphan Process Guard">?</button>
-                </div>
-                <span class="field-error" data-err="hygiene.orphan_guard_enabled"></span>
-              </div>
-            </details>
+                <details class="settings-advanced settings-sub-advanced mt-8">
+                  <summary>Upload Batching &amp; Background Check Intervals</summary>
+                  <div class="form-grid-3 mt-12">
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-sub-sandbox">Linux Verification Sandbox</label><button type="button" class="help-tip" data-help-title="Linux Verification Sandbox" data-help="Linux/WSL2 only: uses bubblewrap when installed. Ignored on Windows and macOS." aria-label="Explain Linux Verification Sandbox">?</button></span>
+                      <select id="set-sub-sandbox" data-field="submission.oma_sandbox">
+                        <option value="auto">Auto (use if installed on Linux)</option>
+                        <option value="on">Require sandbox</option>
+                        <option value="off">Off</option>
+                      </select>
+                      <span class="field-error" data-err="submission.oma_sandbox"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-sub-fmin">Batch Upload Size</label><button type="button" class="help-tip" data-help-title="Batch Upload Size" data-help="Upload immediately once this many verified proofs are queued (default: 5)." aria-label="Explain Batch Upload Size">?</button></span>
+                      <input type="number" id="set-sub-fmin" data-field="submission.flush_min_files" min="1" max="100">
+                      <span class="field-error" data-err="submission.flush_min_files"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-sub-fidle">Max Upload Wait (sec)</label><button type="button" class="help-tip" data-help-title="Max Upload Wait (sec)" data-help="Send queued proofs after this many seconds even if a full batch isn't ready (default: 90)." aria-label="Explain Max Upload Wait">?</button></span>
+                      <input type="number" id="set-sub-fidle" data-field="submission.flush_idle_sec" min="5" max="3600">
+                      <span class="field-error" data-err="submission.flush_idle_sec"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-sub-wd">Upload Timeout (sec)</label><button type="button" class="help-tip" data-help-title="Upload Timeout (sec)" data-help="Stop and safely retry if one upload takes longer than this (default: 300)." aria-label="Explain Upload Timeout">?</button></span>
+                      <input type="number" id="set-sub-wd" data-field="submission.send_watchdog_sec" min="30" max="3600">
+                      <span class="field-error" data-err="submission.send_watchdog_sec"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-disc-int">Problem List Refresh (sec)</label><button type="button" class="help-tip" data-help-title="Problem List Refresh (sec)" data-help="How often to check for new open and solved problems (default: 480)." aria-label="Explain Problem List Refresh">?</button></span>
+                      <input type="number" id="set-disc-int" data-field="discovery.refresh_interval_sec" min="10" max="86400">
+                      <span class="field-error" data-err="discovery.refresh_interval_sec"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-disc-maxd">Max Tree Depth</label><button type="button" class="help-tip" data-help-title="Max Tree Depth" data-help="How deep into reduction trees to discover open problems (default: 2)." aria-label="Explain Max Tree Depth">?</button></span>
+                      <input type="number" id="set-disc-maxd" data-field="discovery.max_depth" min="0" max="10">
+                      <span class="field-error" data-err="discovery.max_depth"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-disc-block">Stop Claiming at Depth (&ge;)</label><button type="button" class="help-tip" data-help-title="Stop Claiming at Depth" data-help="Prevent solvers from claiming sub-problems at or beyond this depth (must exceed Max Tree Depth)." aria-label="Explain Stop Claiming at Depth">?</button></span>
+                      <input type="number" id="set-disc-block" data-field="discovery.block_depth_gte" min="1" max="20">
+                      <span class="field-error" data-err="discovery.block_depth_gte"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-hyg-int">Health Monitor Interval (sec)</label><button type="button" class="help-tip" data-help-title="Health Monitor Interval (sec)" data-help="How often the background Health Monitor runs checks and updates Overview (default: 60)." aria-label="Explain Health Monitor Interval">?</button></span>
+                      <input type="number" id="set-hyg-int" data-field="hygiene.interval_sec" min="5" max="3600">
+                      <span class="field-error" data-err="hygiene.interval_sec"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-hyg-race-int">Already-Solved Check (sec)</label><button type="button" class="help-tip" data-help-title="Already-Solved Check (sec)" data-help="How often to check if someone else solved a problem your solvers are working on (default: 90)." aria-label="Explain Already-Solved Check">?</button></span>
+                      <input type="number" id="set-hyg-race-int" data-field="hygiene.race_check_interval_sec" min="10" max="3600">
+                      <span class="field-error" data-err="hygiene.race_check_interval_sec"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-hyg-spot-int">Draft Safety Check (sec)</label><button type="button" class="help-tip" data-help-title="Draft Safety Check (sec)" data-help="How often to scan in-progress proofs for disallowed tactics or oversized files (default: 120)." aria-label="Explain Draft Safety Check">?</button></span>
+                      <input type="number" id="set-hyg-spot-int" data-field="hygiene.spot_check_interval_sec" min="10" max="3600">
+                      <span class="field-error" data-err="hygiene.spot_check_interval_sec"></span>
+                    </div>
+                  </div>
+                  <div class="check-options mt-8">
+                    <div class="checkbox-with-help">
+                      <label class="checkbox-row">
+                        <input type="checkbox" id="set-sub-fork-sync" data-field="submission.fork_sync_enabled">
+                        <span>Keep GitHub fork up to date before Pull Requests</span>
+                      </label>
+                      <button type="button" class="help-tip" data-help-title="Sync GitHub Fork" data-help="Automatically updates your fork's main branch before opening Pull Requests." aria-label="Explain Sync GitHub Fork">?</button>
+                    </div>
+                    <span class="field-error" data-err="submission.fork_sync_enabled"></span>
+                    <div class="checkbox-with-help">
+                      <label class="checkbox-row">
+                        <input type="checkbox" id="set-hyg-enabled" data-field="hygiene.enabled">
+                        <span>Run background Health Monitor automatically</span>
+                      </label>
+                      <button type="button" class="help-tip" data-help-title="Background Health Monitor" data-help="Detects solved-elsewhere races, checks proof drafts, and clears stale locks automatically." aria-label="Explain Background Health Monitor">?</button>
+                    </div>
+                    <span class="field-error" data-err="hygiene.enabled"></span>
+                    <div class="checkbox-with-help">
+                      <label class="checkbox-row">
+                        <input type="checkbox" id="set-hyg-orphan-enabled" data-field="hygiene.orphan_guard_enabled">
+                        <span>Clean up stuck leftover Lean processes automatically</span>
+                      </label>
+                      <button type="button" class="help-tip" data-help-title="Leftover Process Cleanup" data-help="Stops abandoned Lean processes left behind by crashed solvers. Uncheck to report without stopping." aria-label="Explain Leftover Process Cleanup">?</button>
+                    </div>
+                    <span class="field-error" data-err="hygiene.orphan_guard_enabled"></span>
+                  </div>
+                </details>
 
-            <details class="settings-advanced mt-8">
-              <summary>Advanced: Active Overseer Mode, Thresholds &amp; External Nudge Hook</summary>
-              <div class="form-grid-4 mt-12">
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-ov-warn">Claim Warn (min)</label><button type="button" class="help-tip" data-help-title="Claim Warn (min)" data-help="Minutes a solver may hold a single problem before Active Overseer flags it as running long (default: 20 min)." aria-label="Explain Claim Warn">?</button></span>
-                  <input type="number" id="set-ov-warn" data-field="overseer.claim_warn_minutes" min="1" max="1440">
-                  <span class="field-error" data-err="overseer.claim_warn_minutes"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-ov-stale">Claim Stale (min)</label><button type="button" class="help-tip" data-help-title="Claim Stale (min)" data-help="Minutes of inactivity on a claimed problem before it is treated as abandoned/stale and eligible for reclaim (default: 60 min)." aria-label="Explain Claim Stale">?</button></span>
-                  <input type="number" id="set-ov-stale" data-field="overseer.claim_stale_minutes" min="5" max="10080">
-                  <span class="field-error" data-err="overseer.claim_stale_minutes"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-ov-idle">Idle Warn (min)</label><button type="button" class="help-tip" data-help-title="Idle Warn (min)" data-help="Minutes without solver activity before Active Overseer flags the solver as idle (default: 25 min)." aria-label="Explain Idle Warn">?</button></span>
-                  <input type="number" id="set-ov-idle" data-field="overseer.idle_warn_minutes" min="1" max="1440">
-                  <span class="field-error" data-err="overseer.idle_warn_minutes"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-ov-bytes">Max Proof Size (bytes)</label><button type="button" class="help-tip" data-help-title="Max Proof Size (bytes)" data-help="Maximum allowed size in bytes of a single submitted .lean proof file (default: 1894400 = 1,850 KiB), matching upstream site limits. Files in reductions/ and statements/ remain capped at 512 KiB." aria-label="Explain Max Proof Size">?</button></span>
-                  <input type="number" id="set-ov-bytes" data-field="overseer.max_proof_bytes" min="1024" max="16777216">
-                  <span class="field-error" data-err="overseer.max_proof_bytes"></span>
-                </div>
-              </div>
-              <div class="check-options mt-8">
-                <div class="checkbox-with-help">
-                  <label class="checkbox-row">
-                    <input type="checkbox" id="set-ov-per-harness" data-field="overseer.per_harness">
-                    <span>Per-harness Overseer isolation (<code>overseer.per_harness</code>)</span>
-                  </label>
-                  <button type="button" class="help-tip" data-help-title="Per-Harness Overseer Isolation" data-help="When enabled (default), each configured AI harness gets its own isolated Overseer instance and prompt (overseer-&lt;harness&gt;.md) restricted to that harness's pools. When disabled, runs a single unified Overseer across all configured harnesses using overseer.md." aria-label="Explain Per-Harness Overseer Isolation">?</button>
-                </div>
-                <span class="field-error" data-err="overseer.per_harness"></span>
-              </div>
-              <div class="field mt-8">
-                <span class="field-label-row label-with-help"><label for="set-ov-argv">Optional External Nudge Hook</label><button type="button" class="help-tip" data-help-title="External Nudge Hook" data-help="Optional command (JSON string array, executed directly without a shell) triggered whenever Active Overseer nudges a worker, e.g. to send a desktop or webhook alert. Leave as [] if unused." aria-label="Explain External Nudge Hook">?</button></span>
-                <input type="text" id="set-ov-argv" data-field="overseer.nudge_command_argv" class="mono" placeholder='[]  e.g. ["python3", "notify.py"]'>
-                <p class="field-help">Config key: <code>overseer.nudge_command_argv</code> — JSON string array executed without a shell.</p>
-                <span class="field-error" data-err="overseer.nudge_command_argv"></span>
-              </div>
-            </details>
+                <details class="settings-advanced settings-sub-advanced mt-8">
+                  <summary>Overseer Rules &amp; Alerts</summary>
+                  <div class="form-grid-4 mt-12">
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-ov-warn">Long-Running Warning (min)</label><button type="button" class="help-tip" data-help-title="Long-Running Warning" data-help="Minutes on one problem before the Overseer flags it (default: 20)." aria-label="Explain Long-Running Warning">?</button></span>
+                      <input type="number" id="set-ov-warn" data-field="overseer.claim_warn_minutes" min="1" max="1440">
+                      <span class="field-error" data-err="overseer.claim_warn_minutes"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-ov-stale">Stale Claim Timeout (min)</label><button type="button" class="help-tip" data-help-title="Stale Claim Timeout" data-help="Minutes without progress before a claim can be reclaimed (default: 60)." aria-label="Explain Stale Claim Timeout">?</button></span>
+                      <input type="number" id="set-ov-stale" data-field="overseer.claim_stale_minutes" min="5" max="10080">
+                      <span class="field-error" data-err="overseer.claim_stale_minutes"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-ov-idle">Idle Solver Warning (min)</label><button type="button" class="help-tip" data-help-title="Idle Solver Warning" data-help="Minutes with no activity before flagging a solver as idle (default: 25)." aria-label="Explain Idle Solver Warning">?</button></span>
+                      <input type="number" id="set-ov-idle" data-field="overseer.idle_warn_minutes" min="1" max="1440">
+                      <span class="field-error" data-err="overseer.idle_warn_minutes"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-ov-bytes">Max Proof File Size (bytes)</label><button type="button" class="help-tip" data-help-title="Max Proof File Size" data-help="Maximum size for submitted proof files (default: 1,894,400 bytes / 1,850 KiB)." aria-label="Explain Max Proof File Size">?</button></span>
+                      <input type="number" id="set-ov-bytes" data-field="overseer.max_proof_bytes" min="1024" max="16777216">
+                      <span class="field-error" data-err="overseer.max_proof_bytes"></span>
+                    </div>
+                  </div>
+                  <div class="check-options mt-8">
+                    <div class="checkbox-with-help">
+                      <label class="checkbox-row">
+                        <input type="checkbox" id="set-ov-per-harness" data-field="overseer.per_harness">
+                        <span>Give each AI app its own Overseer</span>
+                      </label>
+                      <button type="button" class="help-tip" data-help-title="Separate Overseer per AI App" data-help="When checked, each AI app gets its own Overseer focused on its solvers. Uncheck to share one Overseer across all apps." aria-label="Explain Separate Overseer per AI App">?</button>
+                    </div>
+                    <span class="field-error" data-err="overseer.per_harness"></span>
+                  </div>
+                  <div class="field mt-8">
+                    <span class="field-label-row label-with-help"><label for="set-ov-argv">Custom Alert Command (Optional)</label><button type="button" class="help-tip" data-help-title="Custom Alert Command" data-help="Optional command array run directly when an Overseer sends a note (for example a desktop notification script). Leave as [] if unused." aria-label="Explain Custom Alert Command">?</button></span>
+                    <input type="text" id="set-ov-argv" data-field="overseer.nudge_command_argv" class="mono" placeholder='[]  e.g. ["python3", "notify.py"]'>
+                    <p class="field-help">JSON argument list run without a shell. Leave as <code>[]</code> if unused.</p>
+                    <span class="field-error" data-err="overseer.nudge_command_argv"></span>
+                  </div>
+                </details>
 
-            <details class="settings-advanced mt-8">
-              <summary>Advanced: Local Tool Paths (Lean, Git, GitHub CLI, curl, Bash)</summary>
-              <div class="form-grid-3 mt-12">
-                <div class="field" id="set-local-elan-field">
-                  <span class="field-label-row label-with-help"><label for="set-tool-elan">Lean / Elan Folder</label><button type="button" class="help-tip" data-help-title="Lean / Elan Folder (elan_home)" data-help="Custom folder containing your Lean 4 / elan installation (bin/lake). Leave blank to auto-detect (~/.elan or PATH)." aria-label="Explain Lean / Elan Folder">?</button></span>
-                  <input type="text" id="set-tool-elan" data-field="tools.elan_home" class="mono" placeholder="auto (~/.elan)">
-                  <p class="field-help">Config key: <code>tools.elan_home</code></p>
-                  <span class="field-error" data-err="tools.elan_home"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-tool-git">Git Command</label><button type="button" class="help-tip" data-help-title="Git Command (git_bin)" data-help="Path or command name for Git. Leave as 'git' to auto-detect from PATH." aria-label="Explain Git Command">?</button></span>
-                  <input type="text" id="set-tool-git" data-field="tools.git_bin" class="mono" placeholder="git">
-                  <p class="field-help">Config key: <code>tools.git_bin</code></p>
-                  <span class="field-error" data-err="tools.git_bin"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-tool-gh">GitHub CLI Command</label><button type="button" class="help-tip" data-help-title="GitHub CLI Command (gh_bin)" data-help="Path or command name for GitHub CLI (gh). Leave as 'gh' to auto-detect from PATH." aria-label="Explain GitHub CLI Command">?</button></span>
-                  <input type="text" id="set-tool-gh" data-field="tools.gh_bin" class="mono" placeholder="gh">
-                  <p class="field-help">Config key: <code>tools.gh_bin</code></p>
-                  <span class="field-error" data-err="tools.gh_bin"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-tool-curl">curl Command</label><button type="button" class="help-tip" data-help-title="curl Command (curl_bin)" data-help="Path or command name for curl. Leave as 'curl' to auto-detect from PATH." aria-label="Explain curl Command">?</button></span>
-                  <input type="text" id="set-tool-curl" data-field="tools.curl_bin" class="mono" placeholder="curl">
-                  <p class="field-help">Config key: <code>tools.curl_bin</code></p>
-                  <span class="field-error" data-err="tools.curl_bin"></span>
-                </div>
-                <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-tool-bash">GNU Bash Path</label><button type="button" class="help-tip" data-help-title="GNU Bash Path (bash_bin)" data-help="Path to GNU Bash (on Windows, Git Bash). Leave blank to auto-detect." aria-label="Explain GNU Bash Path">?</button></span>
-                  <input type="text" id="set-tool-bash" data-field="tools.bash_bin" class="mono" placeholder="auto">
-                  <p class="field-help">Config key: <code>tools.bash_bin</code></p>
-                  <span class="field-error" data-err="tools.bash_bin"></span>
-                </div>
+                <details class="settings-advanced settings-sub-advanced mt-8">
+                  <summary>Tool Locations</summary>
+                  <div class="form-grid-3 mt-12">
+                    <div class="field" id="set-local-elan-field">
+                      <span class="field-label-row label-with-help"><label for="set-tool-elan">Lean / Elan Folder</label><button type="button" class="help-tip" data-help-title="Lean / Elan Folder" data-help="Custom folder containing Lean 4 / elan. Leave blank to auto-detect." aria-label="Explain Lean / Elan Folder">?</button></span>
+                      <input type="text" id="set-tool-elan" data-field="tools.elan_home" class="mono" placeholder="auto (~/.elan)">
+                      <span class="field-error" data-err="tools.elan_home"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-tool-git">Git Command</label><button type="button" class="help-tip" data-help-title="Git Command" data-help="Path or command name for Git. Leave as 'git' to auto-detect." aria-label="Explain Git Command">?</button></span>
+                      <input type="text" id="set-tool-git" data-field="tools.git_bin" class="mono" placeholder="git">
+                      <span class="field-error" data-err="tools.git_bin"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-tool-gh">GitHub CLI Command</label><button type="button" class="help-tip" data-help-title="GitHub CLI Command" data-help="Path or command name for GitHub CLI (gh). Leave as 'gh' to auto-detect." aria-label="Explain GitHub CLI Command">?</button></span>
+                      <input type="text" id="set-tool-gh" data-field="tools.gh_bin" class="mono" placeholder="gh">
+                      <span class="field-error" data-err="tools.gh_bin"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-tool-curl">curl Command</label><button type="button" class="help-tip" data-help-title="curl Command" data-help="Path or command name for curl. Leave as 'curl' to auto-detect." aria-label="Explain curl Command">?</button></span>
+                      <input type="text" id="set-tool-curl" data-field="tools.curl_bin" class="mono" placeholder="curl">
+                      <span class="field-error" data-err="tools.curl_bin"></span>
+                    </div>
+                    <div class="field">
+                      <span class="field-label-row label-with-help"><label for="set-tool-bash">Bash Path</label><button type="button" class="help-tip" data-help-title="Bash Path" data-help="Path to GNU Bash (Git Bash on Windows). Leave blank to auto-detect." aria-label="Explain Bash Path">?</button></span>
+                      <input type="text" id="set-tool-bash" data-field="tools.bash_bin" class="mono" placeholder="auto">
+                      <span class="field-error" data-err="tools.bash_bin"></span>
+                    </div>
+                  </div>
+                </details>
               </div>
             </details>
           </article>
@@ -1308,6 +1312,48 @@
 
   <!-- Modal: Overseer Notes -->
   <div class="modal-backdrop hidden" id="modal-inbox" role="dialog" aria-modal="true" aria-labelledby="modal-inbox-title"><div class="modal modal-wide"><div class="modal-head"><h3 id="modal-inbox-title">Overseer Notes</h3><div class="btn-row"><button type="button" class="btn btn-secondary btn-xs hidden" id="btn-inbox-ack-all">Mark All Read</button><button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-inbox">Close</button></div></div><p class="small muted mb-8" id="modal-inbox-sub"></p><div class="feed-list" id="modal-inbox-list"></div></div></div>
+
+  <!-- Modal: Manage Solvers & AI Apps -->
+  <div class="modal-backdrop hidden" id="modal-fleet" role="dialog" aria-modal="true" aria-labelledby="modal-fleet-title">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <div class="fleet-modal-title-row">
+          <h3 id="modal-fleet-title">Manage Solvers &amp; AI Apps</h3>
+          <span class="badge badge-muted" id="fleet-modal-total">0 solvers</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-fleet">Close</button>
+      </div>
+      <p class="small muted mb-8">Scale your solvers up or down, or mix multiple AI apps. Saving creates missing folders and starts new CLI solvers automatically.</p>
+      <div class="banner banner-err hidden mb-8" id="fleet-modal-error">
+        <div>
+          <strong id="fleet-modal-error-title">Could not save</strong>
+          <span id="fleet-modal-error-text"></span>
+        </div>
+      </div>
+      <div class="banner banner-ok hidden mb-8" id="fleet-modal-handoff">
+        <div>
+          <strong>Ready to connect.</strong>
+          <span id="fleet-modal-handoff-text"></span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary btn-xs" id="btn-fleet-modal-open-prompts">Open Prompts</button>
+        </div>
+      </div>
+      <div class="pools-editor-list" id="fleet-modal-list"></div>
+      <div class="fleet-quick-add mt-12">
+        <span class="small muted">Add another AI app:</span>
+        <div class="btn-row fleet-add-chips" id="fleet-modal-add-chips"></div>
+      </div>
+      <p class="small muted hidden mt-8" id="fleet-modal-lease-note">More than 10 solvers total: the first 10 use server desk leases and extra solvers run lease-free automatically.</p>
+      <div class="modal-foot modal-foot-split">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-fleet-modal-settings">All Settings…</button>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary btn-sm modal-close" data-close="modal-fleet">Cancel</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-fleet-modal-save">Save &amp; Apply</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Toast Stack (direct child of body so z-index sits above modals) -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>

@@ -601,6 +601,7 @@ function makeSandbox({ harnessMode = true, hash = "", fetchImpl = null, prefillE
     document,
     navigator: {},
     Element: MockElement,
+    HTMLElement: MockElement,
     location,
     history,
     fetch: defaultFetch,
@@ -1519,7 +1520,177 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
   ]);
   assert.equal(sb.document.getElementById("btn-inbox-ack-all").classList.contains("hidden"), false);
   const inboxHtml = sb.document.getElementById("modal-inbox-list").innerHTML;
-  assert.ok(inboxHtml.includes("Waiting for solver-a"));
+  assert.equal(inboxHtml.includes("Waiting for solver-a"), true);
   assert.ok(inboxHtml.includes("Read by solver-a"));
   assert.ok(inboxHtml.includes("Mark Read"));
+});
+
+test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto-start and MCP handoff", async () => {
+  const prefill = [
+    ["modal-fleet", "div"],
+    ["fleet-modal-total", "span"],
+    ["fleet-modal-error", "div"],
+    ["fleet-modal-error-title", "strong"],
+    ["fleet-modal-error-text", "span"],
+    ["fleet-modal-handoff", "div"],
+    ["fleet-modal-handoff-text", "span"],
+    ["fleet-modal-list", "div"],
+    ["fleet-modal-add-chips", "div"],
+    ["fleet-modal-lease-note", "p"],
+    ["btn-fleet-modal-save", "button"],
+    ["btn-fleet-modal-open-prompts", "button"],
+    ["btn-fleet-modal-settings", "button"],
+  ];
+  const calls = [];
+  const sb = makeSandbox({
+    authToken: "tok-test",
+    prefillElements: prefill,
+    fetchImpl: async (url, opts) => {
+      const body = opts && opts.body ? JSON.parse(opts.body) : null;
+      calls.push({ method: opts.method || "GET", url, body });
+      if (url === "/api/settings" && (opts.method || "GET") === "GET") {
+        return jsonResponse(200, {
+          ok: true,
+          has_config: true,
+          config_version: "v1",
+          config: {
+            schema_version: 2,
+            github_handle: "bob",
+            pools: [{ name: "default", harness: "codex", model: "default", effort: "xhigh", workers: 1, tier: "any" }],
+            backend: { provider: "lts_boxqueue:BoxQueueBackend", fallback_local: false, nodes: [] },
+          },
+        });
+      }
+      if (url === "/api/harnesses") {
+        return jsonResponse(200, { harnesses: [{ id: "codex", installed: true }, { id: "claude-code", installed: true }] });
+      }
+      if (url === "/api/settings" && opts.method === "POST") {
+        return jsonResponse(200, {
+          ok: true,
+          config_version: "v2",
+          config: {
+            schema_version: 2,
+            github_handle: "bob",
+            pools: body.pools,
+            backend: { provider: "lts_boxqueue:BoxQueueBackend", fallback_local: false, nodes: [] },
+          },
+          paused: false,
+          project_paused: false,
+          blocked_external: false,
+          reload_impact: {
+            needs_worktree_provision: true,
+            needs_daemon_restart: false,
+            added_pools_to_start: body.pools
+              .filter((p) => p.name !== "default" && ["codex", "claude-code", "gemini-cli", "grok-build"].includes(p.harness))
+              .map((p) => p.name),
+            added_overseers_to_start: body.pools.some((p) => p.harness === "claude-code") ? ["claude-code"] : [],
+            affected_running_pools: [],
+            removed_running_pools: [],
+          },
+        });
+      }
+      if (url === "/api/workspace/sync-worktrees") {
+        return jsonResponse(200, { ok: true, created_workers: ["b"], created_submitters: [] });
+      }
+      if (url === "/api/pools/start") {
+        const isMcp = body.pool.startsWith("antigravity");
+        return jsonResponse(200, { ok: true, mode: isMcp ? "mcp_attached" : "cli_dispatch" });
+      }
+      if (url === "/api/overseers/start") {
+        return jsonResponse(200, { ok: true, overseers: [{ harness: body.harness, status: "started" }] });
+      }
+      return jsonResponse(200, { ok: true, audit: { workers: [], daemons: { daemons: [] } }, pools: [] });
+    },
+  });
+
+  // Smart naming avoids generic pool-2 and deduplicates cleanly
+  assert.equal(sb.exports.makeSmartPoolName("codex", [{ name: "default" }]), "codex");
+  assert.equal(sb.exports.makeSmartPoolName("codex", [{ name: "codex" }]), "codex-2");
+  assert.equal(sb.exports.makeSmartPoolName("generic-mcp", []), "mcp");
+
+  await sb.exports.openFleetModal();
+  assert.equal(sb.document.getElementById("modal-fleet").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("fleet-modal-total").textContent, "1 solver");
+
+  // Add Claude Code CLI pool and save -> auto-starts pool + overseer and closes modal
+  sb.exports.addFleetModalPool("claude-code");
+  assert.equal(sb.document.getElementById("fleet-modal-total").textContent, "2 solvers");
+  assert.equal(sb.exports.state.fleetModalPools[1].name, "claude-code");
+  await sb.exports.saveFleetModal();
+
+  const postSave = calls.find((c) => c.url === "/api/settings" && c.method === "POST");
+  assert.ok(postSave);
+  assert.equal(postSave.body.config_version, "v1");
+  assert.deepEqual(Object.keys(postSave.body).sort(), ["config_version", "pools", "schema_version"]);
+  assert.ok(calls.some((c) => c.url === "/api/workspace/sync-worktrees"));
+  assert.ok(calls.some((c) => c.url === "/api/pools/start" && c.body.pool === "claude-code"));
+  assert.ok(calls.some((c) => c.url === "/api/overseers/start" && c.body.harness === "claude-code"));
+  assert.equal(sb.document.getElementById("modal-fleet").classList.contains("hidden"), true);
+
+  // Reopen, add Antigravity (manual chat tab), and save -> keeps modal open with Open Prompts handoff
+  await sb.exports.openFleetModal();
+  sb.exports.addFleetModalPool("antigravity");
+  await sb.exports.saveFleetModal();
+  assert.equal(sb.document.getElementById("modal-fleet").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("fleet-modal-handoff").classList.contains("hidden"), false);
+  assert.match(sb.document.getElementById("fleet-modal-handoff-text").textContent, /Antigravity/);
+});
+
+test("settings visibility hides nodes JSON for local/custom plugin, fallback for local, and SSH key for PR mode", () => {
+  const prefill = [
+    ["set-local-pace-field", "div"],
+    ["set-local-res-slots-field", "div"],
+    ["set-local-res-reserve-field", "div"],
+    ["set-local-elan-field", "div"],
+    ["set-remote-only-note", "p"],
+    ["set-backend-fallback", "input"],
+    ["set-backend-fallback-wrap", "div"],
+    ["set-backend-nodes-wrap", "details"],
+    ["set-backend-nodes-json", "textarea"],
+    ["set-sub-mode", "select"],
+    ["set-sub-ssh-field", "div"],
+  ];
+  const sb = makeSandbox({ prefillElements: prefill, extraTestExports: ["populateSettingsForm"] });
+
+  // Custom plugin remote-only + PR mode
+  sb.exports.populateSettingsForm({
+    uses_local_compute: false,
+    config: {
+      schema_version: 2,
+      submission: { mode: "pr" },
+      backend: { provider: "lts_boxqueue:BoxQueueBackend", fallback_local: false, nodes: [] },
+      pools: [{ name: "default", harness: "codex", workers: 1 }],
+    },
+  });
+  assert.equal(sb.document.getElementById("set-backend-nodes-wrap").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("set-backend-fallback-wrap").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("set-local-pace-field").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("set-sub-ssh-field").classList.contains("hidden"), true);
+
+  // Local provider + site mode
+  sb.exports.populateSettingsForm({
+    uses_local_compute: true,
+    config: {
+      schema_version: 2,
+      submission: { mode: "site" },
+      backend: { provider: "local", fallback_local: true, nodes: [] },
+      pools: [{ name: "default", harness: "codex", workers: 1 }],
+    },
+  });
+  assert.equal(sb.document.getElementById("set-backend-nodes-wrap").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("set-backend-fallback-wrap").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("set-sub-ssh-field").classList.contains("hidden"), false);
+
+  // Built-in SSH provider -> nodes disclosure visible
+  sb.exports.populateSettingsForm({
+    uses_local_compute: false,
+    config: {
+      schema_version: 2,
+      submission: { mode: "site" },
+      backend: { provider: "ssh", fallback_local: false, nodes: [{ id: "r1", transport: "ssh", host: "box" }] },
+      pools: [{ name: "default", harness: "codex", workers: 1 }],
+    },
+  });
+  assert.equal(sb.document.getElementById("set-backend-nodes-wrap").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("set-backend-fallback-wrap").classList.contains("hidden"), false);
 });

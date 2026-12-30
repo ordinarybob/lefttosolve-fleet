@@ -1103,6 +1103,7 @@ class TestPhase2JsSerializerRoundTrip(unittest.TestCase):
                 "cloneJson",
                 "countPoolWorkers",
                 "makeDefaultPool",
+                "validateAndCollectPools",
                 "normalizePoolForEditor",
                 "populateSettingsForm",
                 "readSettingsFormPayload",

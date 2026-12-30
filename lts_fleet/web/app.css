@@ -3508,6 +3508,125 @@ details[open] > summary .feed-chevron {
   padding: 12px;
   min-width: 0;
 }
+.pool-card-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.pool-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.pool-card-title-row strong {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+.pool-mode-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.pool-secondary-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 260px) 1fr;
+  gap: 12px;
+  align-items: end;
+  margin-top: 2px;
+}
+.pool-more-disclosure {
+  padding-bottom: 4px;
+}
+.num-stepper-sm {
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  height: 34px;
+}
+.num-stepper-sm button {
+  width: 32px;
+  height: 32px;
+  font-size: 15px;
+  flex-shrink: 0;
+}
+.field .num-stepper-sm input[type="number"] {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 40px;
+  height: 32px;
+  font-size: 14px;
+  padding: 0 4px;
+}
+.fleet-modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.fleet-quick-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fleet-add-chips {
+  gap: 6px;
+}
+.fleet-add-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.chip-installed-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex-shrink: 0;
+}
+.modal-foot-split {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.settings-advanced-root {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.settings-advanced-root > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  user-select: none;
+}
+.settings-advanced-root > summary:hover {
+  color: var(--text);
+}
+.settings-advanced-body {
+  padding-top: 6px;
+}
+.settings-sub-advanced {
+  padding: 10px 12px;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.settings-sub-advanced > summary {
+  color: var(--text-secondary);
+}
+@media (max-width: 720px) {
+  .pool-secondary-row {
+    grid-template-columns: 1fr;
+  }
+}
 
 @media (max-width: 1120px) {
   .kv-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }

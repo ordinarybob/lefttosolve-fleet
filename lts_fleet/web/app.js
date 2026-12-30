@@ -184,6 +184,10 @@
     settings: null,
     settingsPools: [],
     settingsDirty: false,
+    fleetModalPools: [],
+    fleetModalErrors: {},
+    fleetModalSaving: false,
+    fleetModalBaseSettings: null,
     settingsEditSeq: 0,
     settingsTouchedAgg: false,
     settingsTouchedBackendNodes: false,
@@ -1534,6 +1538,10 @@
     state.prompts = null;
     state.settings = null;
     state.settingsPools = [];
+    state.fleetModalPools = [];
+    state.fleetModalErrors = {};
+    state.fleetModalSaving = false;
+    state.fleetModalBaseSettings = null;
     state.settingsEditSeq = 0;
     state.settingsRedactedNodeIds = new Set();
     state.settingsTouchedBackendNodes = false;
@@ -1549,7 +1557,11 @@
     railRenderSigs.overseer = "";
     railRenderSigs.solver = "";
     hideHelpPopover();
-    if (state.activeModalId === "modal-log" || state.activeModalId === "modal-inbox") {
+    if (
+      state.activeModalId === "modal-log" ||
+      state.activeModalId === "modal-inbox" ||
+      state.activeModalId === "modal-fleet"
+    ) {
       closeModal(state.activeModalId);
     }
     state.wizardTouched.clear();
@@ -9413,7 +9425,172 @@
     syncWizardProgressUi();
   }
 
-  // ---------- Settings Tab (schema_version: 2) ----------
+  // ---------- Settings Tab & Expand Fleet Modal (schema_version: 2) ----------
+
+  const POOL_HARNESS_ORDER = [
+    "codex",
+    "claude-code",
+    "antigravity",
+    "gemini-cli",
+    "grok-build",
+    "generic-mcp",
+  ];
+  const BUILTIN_REMOTE_PROVIDERS = new Set(["ssh", "http", "hybrid"]);
+
+  function chipHarnessLabel(harness) {
+    const h = String(harness || "").trim().toLowerCase();
+    if (h === "generic-mcp") return "Other MCP";
+    if (h === "antigravity") return "Antigravity";
+    return harnessLabel(h);
+  }
+
+  function makeSmartPoolName(harness, existingPools = []) {
+    const h = String(harness || "generic-mcp").trim().toLowerCase();
+    const base = h === "generic-mcp" ? "mcp" : h.replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "pool";
+    const taken = new Set(
+      (Array.isArray(existingPools) ? existingPools : []).map((p) =>
+        String((p && p.name) || "").trim().toLowerCase()
+      )
+    );
+    if (!taken.has(base)) return base;
+    let n = 2;
+    while (taken.has(`${base}-${n}`)) n += 1;
+    return `${base}-${n}`;
+  }
+
+  function isAutoPoolName(name, harness) {
+    const cur = String(name || "").trim().toLowerCase();
+    if (!cur) return true;
+    if (cur === "default" || /^pool-\d+$/.test(cur)) return true;
+    const h = String(harness || "").trim().toLowerCase();
+    const base = h === "generic-mcp" ? "mcp" : h.replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+    if (!base) return false;
+    return cur === base || new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-\\d+$`).test(cur);
+  }
+
+  function poolLaunchModeSummary(harness) {
+    const h = String(harness || "").trim().toLowerCase();
+    return CLI_DISPATCH_HARNESSES.has(h)
+      ? "Runs automatically in background"
+      : "Chat tab via Prompts";
+  }
+
+  function isMultiNodeBackendConfigured(settingsData = state.settings) {
+    const curBe = (settingsData && settingsData.config && settingsData.config.backend) || {};
+    const provider = String(getVal("set-backend-provider", curBe.provider || "local"))
+      .trim()
+      .toLowerCase();
+    if (provider === "hybrid") return true;
+    if (provider !== "ssh" && provider !== "http") return false;
+    if (hasEl("set-backend-nodes-json")) {
+      const raw = getVal("set-backend-nodes-json").trim();
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return parsed.length > 1;
+        } catch (_e) {
+          // fall through to saved nodes
+        }
+      }
+    }
+    return Array.isArray(curBe.nodes) && curBe.nodes.length > 1;
+  }
+
+  function formatCustomProviderLabel(provider) {
+    const raw = String(provider || "").trim();
+    const clsPart = raw.includes(":") ? raw.split(":").pop() : raw;
+    const clean = String(clsPart || raw).replace(/Backend$/, "").trim() || raw;
+    return `${clean} (Custom plugin)`;
+  }
+
+  function validateAndCollectPools(rawPools, bounds = getPoolBounds("workers", 1, 64)) {
+    const errors = {};
+    const collectedPools = [];
+    const seenPoolNames = new Set();
+    let totalWorkers = 0;
+    if (!Array.isArray(rawPools) || !rawPools.length) {
+      errors["pools"] = "At least one AI app group is required.";
+      return { pools: collectedPools, errors, totalWorkers: 0 };
+    }
+    rawPools.forEach((p, idx) => {
+      const name = String(p.name || "").trim().toLowerCase();
+      if (!name) {
+        errors[`pools.${idx}.name`] = "Group name is required.";
+      } else if (!POOL_NAME_RE.test(name)) {
+        errors[`pools.${idx}.name`] =
+          "Pool name must match lowercase letters, digits, '-' or '_' (max 64 chars, starting with letter/digit).";
+      } else if (seenPoolNames.has(name)) {
+        errors[`pools.${idx}.name`] = `Duplicate group name '${name}'.`;
+      } else {
+        seenPoolNames.add(name);
+      }
+      const workersNum = p.workers === "" ? NaN : Number(p.workers);
+      if (!Number.isInteger(workersNum) || workersNum < bounds.min || workersNum > bounds.max) {
+        errors[`pools.${idx}.workers`] = `Solvers must be an integer between ${bounds.min} and ${bounds.max}.`;
+      } else {
+        totalWorkers += workersNum;
+      }
+      const outPool = {
+        name,
+        harness: String(p.harness || "generic-mcp").trim().toLowerCase(),
+        model: String(p.model || "default").trim() || "default",
+        effort: String(p.effort || "default").trim().toLowerCase() || "default",
+        workers: Number.isInteger(workersNum) ? workersNum : p.workers,
+        tier: String(p.tier || "any").trim().toLowerCase(),
+        on_quota_hit: String(p.on_quota_hit || "cooldown_and_shift").trim().toLowerCase(),
+        node_affinity: String(p.node_affinity || "any").trim() || "any",
+      };
+      if (
+        Array.isArray(p.worker_names) &&
+        Number.isInteger(workersNum) &&
+        p.worker_names.length === workersNum
+      ) {
+        outPool.worker_names = p.worker_names.map((w) => String(w));
+      } else {
+        delete outPool.worker_names;
+      }
+      collectedPools.push(outPool);
+    });
+    if (totalWorkers > bounds.max) {
+      errors["pools"] = `Total workers across all pools cannot exceed ${bounds.max} (currently ${totalWorkers}).`;
+    }
+    return { pools: collectedPools, errors, totalWorkers };
+  }
+
+  function renderPoolQuickAddChips(containerEl, dataAttr) {
+    if (!containerEl) return;
+    const detectedSet = new Set();
+    (Array.isArray(state.harnesses) ? state.harnesses : []).forEach((h) => {
+      if (h && (h.detected || h.installed || h.available)) {
+        const hid = String(h.id || h.harness || "").trim().toLowerCase();
+        if (hid) detectedSet.add(hid);
+      }
+    });
+    containerEl.innerHTML = POOL_HARNESS_ORDER.map((hid) => {
+      const installed = detectedSet.has(hid);
+      const dot = installed ? `<span class="chip-installed-dot" title="Detected on this computer"></span>` : "";
+      return `<button type="button" class="btn btn-secondary btn-xs fleet-add-chip" ${dataAttr}="${esc(hid)}">${dot}+ ${esc(chipHarnessLabel(hid))}</button>`;
+    }).join("");
+  }
+
+  function pickNextSmartHarness(existingPools) {
+    const used = new Set(
+      (Array.isArray(existingPools) ? existingPools : []).map((p) =>
+        String((p && p.harness) || "").trim().toLowerCase()
+      )
+    );
+    const detected = (Array.isArray(state.harnesses) ? state.harnesses : [])
+      .filter((h) => h && (h.detected || h.installed || h.available))
+      .map((h) => String(h.id || h.harness || "").trim().toLowerCase())
+      .filter(Boolean);
+    for (const hid of detected) {
+      if (VALID_HARNESSES.includes(hid) && !used.has(hid)) return hid;
+    }
+    for (const hid of POOL_HARNESS_ORDER) {
+      if (!used.has(hid)) return hid;
+    }
+    return "codex";
+  }
 
   function makeDefaultPool(name = "default", harness = "generic-mcp", workers = 4) {
     return {
@@ -9448,6 +9625,125 @@
     return out;
   }
 
+  function renderPoolGroupCardHtml(p, idx, opts = {}) {
+    const prefix = opts.prefix || "set-pool";
+    const keyAttr = opts.keyAttr || "data-pool-key";
+    const idxAttr = opts.idxAttr || "data-pool-idx";
+    const rowClass = opts.rowClass || "pool-row-card";
+    const rowAttr = opts.rowAttr || "data-pool-row";
+    const removeClass = opts.removeClass || "js-remove-pool";
+    const removeAttr = opts.removeAttr || "data-pool-idx";
+    const stepAttr = opts.stepAttr || "data-set-pool-step";
+    const noteAttr = opts.noteAttr || "data-pool-effort-note";
+    const canRemove = Boolean(opts.canRemove);
+    const detOpen = opts.detOpen ? " open" : "";
+    const multiNode = Boolean(opts.showNodeAffinity);
+    const errorsMap = opts.errorsMap instanceof Map ? opts.errorsMap : new Map();
+
+    const workersBounds = getPoolBounds("workers", 1, 64);
+    const validEfforts = getValidPoolEfforts();
+    const hKey = String(p.harness || "generic-mcp").trim().toLowerCase();
+    const hDisplay = harnessLabel(hKey);
+    const isCli = CLI_DISPATCH_HARNESSES.has(hKey);
+    const effortUnsupported = EFFORT_UNSUPPORTED_HARNESSES.has(hKey);
+    const modelVal = String(p.model || "").trim();
+    const modelDisplay = modelVal.toLowerCase() === "default" ? "" : modelVal;
+
+    const harnessOptions = VALID_HARNESSES.map(
+      (h) => `<option value="${esc(h)}"${hKey === h ? " selected" : ""}>${esc(harnessLabel(h))}</option>`
+    ).join("");
+    const tierOptions = VALID_POOL_TIERS.map(
+      (t) => `<option value="${esc(t)}"${p.tier === t ? " selected" : ""}>${esc(tierLabel(t))}</option>`
+    ).join("");
+    const quotaOptions = VALID_QUOTA_POLICIES.map(
+      (q) => `<option value="${esc(q)}"${p.on_quota_hit === q ? " selected" : ""}>${esc(QUOTA_LABELS[q] || q)}</option>`
+    ).join("");
+    const effortOptions = validEfforts.map(
+      (ef) => `<option value="${esc(ef)}"${String(p.effort || "default").toLowerCase() === ef ? " selected" : ""}>${esc(effortLabel(ef))}</option>`
+    ).join("");
+    const errSpan = (field) => {
+      const key = `pools.${idx}.${field}`;
+      return `<span class="field-error" data-err="${key}">${esc(errorsMap.get(key) || "")}</span>`;
+    };
+    const removeBtn = canRemove
+      ? `<button type="button" class="btn btn-danger btn-xs ${removeClass}" ${removeAttr}="${idx}">Remove</button>`
+      : "";
+    const curWorkersNum = Number(p.workers);
+    const decDisabled = Number.isFinite(curWorkersNum) && curWorkersNum <= workersBounds.min ? " disabled" : "";
+    const incDisabled = Number.isFinite(curWorkersNum) && curWorkersNum >= workersBounds.max ? " disabled" : "";
+    const modeClass = isCli ? "badge-ok" : "badge-accent";
+    const affHiddenClass = multiNode ? "" : " hidden";
+
+    const helpTip = (title, text) =>
+      `<button type="button" class="help-tip" data-help-title="${esc(title)}" data-help="${esc(text)}" aria-label="Explain ${esc(title)}">?</button>`;
+    const labelWithHelp = (forId, labelTxt, helpTitle, helpText) =>
+      `<span class="field-label-row label-with-help"><label for="${esc(forId)}">${labelTxt}</label>${helpTip(helpTitle, helpText)}</span>`;
+
+    return `<div class="${rowClass}" ${rowAttr}="${idx}">
+      <div class="pool-card-head-row">
+        <div class="pool-card-title-row">
+          <strong class="js-pool-card-title">${esc(hDisplay)}</strong>
+          <span class="badge ${modeClass} pool-mode-hint js-pool-mode-badge">${esc(poolLaunchModeSummary(hKey))}</span>
+        </div>
+        ${removeBtn}
+      </div>
+      <div class="form-grid-4">
+        <div class="field">
+          ${labelWithHelp(`${prefix}-${idx}-harness`, "AI App", "AI App", "Which AI coding app runs these solvers. CLI apps start and stop automatically; Antigravity and Other MCP connect via chat tabs using Prompts.")}
+          <select id="${prefix}-${idx}-harness" ${idxAttr}="${idx}" ${keyAttr}="harness">${harnessOptions}</select>
+          ${errSpan("harness")}
+        </div>
+        <div class="field">
+          ${labelWithHelp(`${prefix}-${idx}-workers`, "Solvers", "Solvers", "How many isolated solver folders to run in this group. More than 10 total solvers automatically continue lease-free.")}
+          <div class="num-stepper num-stepper-sm">
+            <button type="button" ${stepAttr}="-1" ${idxAttr}="${idx}" aria-label="Decrease solvers"${decDisabled}>−</button>
+            <input type="number" id="${prefix}-${idx}-workers" min="${workersBounds.min}" max="${workersBounds.max}" ${idxAttr}="${idx}" ${keyAttr}="workers" value="${esc(p.workers)}">
+            <button type="button" ${stepAttr}="1" ${idxAttr}="${idx}" aria-label="Increase solvers"${incDisabled}>+</button>
+          </div>
+          ${errSpan("workers")}
+        </div>
+        <div class="field">
+          ${labelWithHelp(`${prefix}-${idx}-model`, "Model", "Model", "Optional model name for this group (for example sonnet or o3). Leave blank to use the AI app's default model.")}
+          <input type="text" id="${prefix}-${idx}-model" class="mono" ${idxAttr}="${idx}" ${keyAttr}="model" value="${esc(modelDisplay)}" placeholder="App default">
+          ${errSpan("model")}
+        </div>
+        <div class="field">
+          ${labelWithHelp(`${prefix}-${idx}-effort`, "Effort", "Reasoning Effort", "Optional reasoning level for apps that support it (such as Codex and Claude Code). Leave as App default if unsure.")}
+          <select id="${prefix}-${idx}-effort" ${idxAttr}="${idx}" ${keyAttr}="effort"${effortUnsupported ? " disabled" : ""}>${effortOptions}</select>
+          <span class="field-help" ${noteAttr}="${idx}">${effortUnsupported ? `Not used by ${esc(hDisplay)}` : ""}</span>
+          ${errSpan("effort")}
+        </div>
+      </div>
+      <div class="pool-secondary-row">
+        <div class="field">
+          ${labelWithHelp(`${prefix}-${idx}-tier`, "Problem Focus", "Problem Focus", "Choose which open problems this group picks first: Balanced mix, Fast roots & leaves, Deep trees & rescues, or Rescues only.")}
+          <select id="${prefix}-${idx}-tier" ${idxAttr}="${idx}" ${keyAttr}="tier">${tierOptions}</select>
+          ${errSpan("tier")}
+        </div>
+        <details class="subtle-disclosure pool-more-disclosure"${detOpen}>
+          <summary>More options</summary>
+          <div class="form-grid-2 mt-8">
+            <div class="field">
+              ${labelWithHelp(`${prefix}-${idx}-name`, "Group Name", "Group Name", "Short lowercase label used in logs, prompts, and solver folders. Generated automatically when you pick an AI app.")}
+              <input type="text" id="${prefix}-${idx}-name" class="mono" ${idxAttr}="${idx}" ${keyAttr}="name" value="${esc(p.name)}" placeholder="default">
+              ${errSpan("name")}
+            </div>
+            <div class="field">
+              ${labelWithHelp(`${prefix}-${idx}-quota`, "If Rate-Limited", "If Rate-Limited", "What happens if this AI app hits a rate limit: cool down and let other groups continue, or pause this group until resumed.")}
+              <select id="${prefix}-${idx}-quota" ${idxAttr}="${idx}" ${keyAttr}="on_quota_hit">${quotaOptions}</select>
+              ${errSpan("on_quota_hit")}
+            </div>
+            <div class="field js-pool-affinity-field${affHiddenClass}">
+              ${labelWithHelp(`${prefix}-${idx}-affinity`, "Preferred Compute Machine", "Preferred Compute Machine", "When using multiple proof-checking machines, enter a machine name, tag, or transport. Leave as 'any' to pick automatically.")}
+              <input type="text" id="${prefix}-${idx}-affinity" class="mono" ${idxAttr}="${idx}" ${keyAttr}="node_affinity" value="${esc(p.node_affinity)}" placeholder="any">
+              ${errSpan("node_affinity")}
+            </div>
+          </div>
+        </details>
+      </div>
+    </div>`;
+  }
+
   function syncPoolsFromDom() {
     const container = $("set-pools-list");
     if (!container) return state.settingsPools;
@@ -9462,6 +9758,8 @@
         const raw = String(el.value ?? "").trim();
         if (key === "workers") {
           item[key] = raw === "" ? "" : Number(raw);
+        } else if (key === "model") {
+          item[key] = raw === "" ? "default" : raw;
         } else {
           item[key] = raw;
         }
@@ -9500,116 +9798,42 @@
       });
     });
 
-    const workersBounds = getPoolBounds("workers", 1, 64);
-    const validEfforts = getValidPoolEfforts();
     const canRemove = state.settingsPools.length > 1;
-    const helpTip = (title, text) =>
-      `<button type="button" class="help-tip" data-help-title="${esc(title)}" data-help="${esc(text)}" aria-label="Explain ${esc(title)}">?</button>`;
-    const labelWithHelp = (forId, labelTxt, helpTitle, helpText) =>
-      `<span class="field-label-row label-with-help"><label for="${esc(forId)}">${labelTxt}</label>${helpTip(helpTitle, helpText)}</span>`;
-
+    const multiNode = isMultiNodeBackendConfigured();
     container.innerHTML = state.settingsPools
-      .map((p, idx) => {
-        const harnessOptions = VALID_HARNESSES.map(
-          (h) =>
-            `<option value="${esc(h)}"${p.harness === h ? " selected" : ""}>${esc(harnessLabel(h))}</option>`
-        ).join("");
-        const tierOptions = VALID_POOL_TIERS.map(
-          (t) => `<option value="${esc(t)}"${p.tier === t ? " selected" : ""}>${esc(tierLabel(t))}</option>`
-        ).join("");
-        const quotaOptions = VALID_QUOTA_POLICIES.map(
-          (q) =>
-            `<option value="${esc(q)}"${p.on_quota_hit === q ? " selected" : ""}>${esc(QUOTA_LABELS[q] || q)}</option>`
-        ).join("");
-        const effortUnsupported = EFFORT_UNSUPPORTED_HARNESSES.has(
-          String(p.harness || "").trim().toLowerCase()
-        );
-        const effortOptions = validEfforts.map(
-          (ef) =>
-            `<option value="${esc(ef)}"${String(p.effort || "default").toLowerCase() === ef ? " selected" : ""}>${esc(effortLabel(ef))}</option>`
-        ).join("");
-        const removeBtn = canRemove
-          ? `<button type="button" class="btn btn-danger btn-xs js-remove-pool" data-pool-idx="${idx}">Remove Pool</button>`
-          : "";
-        const detOpen = openDetailsRows.has(idx) ? " open" : "";
-        const errSpan = (field) => {
-          const key = `pools.${idx}.${field}`;
-          return `<span class="field-error" data-err="${key}">${esc(savedPoolErrors.get(key) || "")}</span>`;
-        };
-        return `<div class="pool-row-card" data-pool-row="${idx}">
-          <div class="subhead-row">
-            <strong>Pool #${idx + 1}: <span class="mono">${esc(p.name || "unnamed")}</span></strong>
-            ${removeBtn}
-          </div>
-          <div class="form-grid-4">
-            <div class="field">
-              ${labelWithHelp(`set-pool-${idx}-name`, "Pool Name", "Pool Name", "Short label identifying this group of solvers (e.g. 'default', 'codex', 'claude'). Used in logs, prompts, and the dashboard.")}
-              <input type="text" id="set-pool-${idx}-name" class="mono" data-pool-idx="${idx}" data-pool-key="name" value="${esc(p.name)}" placeholder="default">
-              ${errSpan("name")}
-            </div>
-            <div class="field">
-              ${labelWithHelp(`set-pool-${idx}-harness`, "AI Harness", "AI Harness", "Which AI coding app or CLI runs solvers in this pool. CLI harnesses (Codex, Claude Code, Gemini CLI, Grok Build) can be started/stopped directly from the GUI; Antigravity and Any AI App (MCP) run in chat tabs.")}
-              <select id="set-pool-${idx}-harness" data-pool-idx="${idx}" data-pool-key="harness">${harnessOptions}</select>
-              ${errSpan("harness")}
-            </div>
-            <div class="field">
-              ${labelWithHelp(`set-pool-${idx}-workers`, `Parallel Solvers (${workersBounds.min}–${workersBounds.max})`, `Parallel Solvers (${workersBounds.min}–${workersBounds.max})`, "How many isolated solver folders to create in this pool. More solvers increase parallel attempts up to your compute and AI quota limits. Beyond 10 total solvers, extra workers run lease-free via local atomic locks.")}
-              <input type="number" id="set-pool-${idx}-workers" min="${workersBounds.min}" max="${workersBounds.max}" data-pool-idx="${idx}" data-pool-key="workers" value="${esc(p.workers)}">
-              ${errSpan("workers")}
-            </div>
-            <div class="field">
-              ${labelWithHelp(`set-pool-${idx}-tier`, "Target Routing", "Target Routing", "Which open problems this pool prioritizes: 'Balanced mix' takes any open problem; 'Fast roots & leaves' focuses on quick standalone solves; 'Deep trees & rescues' works multi-step reductions; 'Rescues only' finishes partial sibling proofs.")}
-              <select id="set-pool-${idx}-tier" data-pool-idx="${idx}" data-pool-key="tier">${tierOptions}</select>
-              ${errSpan("tier")}
-            </div>
-          </div>
-          <details class="subtle-disclosure mt-8"${detOpen}>
-            <summary>Advanced pool options (model, effort, quota policy, machine preference)</summary>
-            <div class="form-grid-2 mt-8">
-              <div class="field">
-                ${labelWithHelp(`set-pool-${idx}-model`, "Model Label", "Model Label", "Optional model name passed to CLI launchers or shown in prompts (e.g. 'default', 'sonnet', 'o3'). Leave as 'default' to use your AI app's configured default model.")}
-                <input type="text" id="set-pool-${idx}-model" class="mono" data-pool-idx="${idx}" data-pool-key="model" value="${esc(p.model)}" placeholder="default">
-                ${errSpan("model")}
-              </div>
-              <div class="field">
-                ${labelWithHelp(`set-pool-${idx}-effort`, "Reasoning Effort", "Reasoning Effort", "Optional reasoning effort passed to CLI harnesses: Codex uses -c model_reasoning_effort=... (maps 'max' to 'xhigh'); Claude Code uses --effort ... (maps 'xhigh' to 'max'). Gemini CLI and Grok Build ignore this field entirely (unsupported in headless dispatch). Leave as 'App default' to inherit your app's default.")}
-                <select id="set-pool-${idx}-effort" data-pool-idx="${idx}" data-pool-key="effort"${effortUnsupported ? " disabled" : ""}>${effortOptions}</select>
-                <span class="field-help" data-pool-effort-note="${idx}">${effortUnsupported ? `Ignored for ${esc(harnessLabel(p.harness))} headless dispatch (unsupported).` : ""}</span>
-                ${errSpan("effort")}
-              </div>
-              <div class="field">
-                ${labelWithHelp(`set-pool-${idx}-quota`, "On Quota Hit", "On Quota Hit", "Enforced at runtime when this pool hits an AI provider rate limit or quota cap: 'Cooldown & shift targets' (cooldown_and_shift) cools down the affected worker/pool and stops live CLI workers while other pools keep working; 'Pause this pool' (pause_pool) pauses the affected pool cleanly until resumed.")}
-                <select id="set-pool-${idx}-quota" data-pool-idx="${idx}" data-pool-key="on_quota_hit">${quotaOptions}</select>
-                ${errSpan("on_quota_hit")}
-              </div>
-              <div class="field">
-                ${labelWithHelp(`set-pool-${idx}-affinity`, "Preferred Compute Machine", "Preferred Compute Machine (Node Affinity)", "Used when pooling multiple compile machines in Hybrid mode or multi-machine Admiral pools. Leave as 'any' to automatically pick the fastest healthy machine. To steer this pool's Lean checks to specific machine(s), enter a node id, tag, or transport (local, ssh, http) from Compute Nodes below.")}
-                <input type="text" id="set-pool-${idx}-affinity" class="mono" data-pool-idx="${idx}" data-pool-key="node_affinity" value="${esc(p.node_affinity)}" placeholder="any">
-                ${errSpan("node_affinity")}
-              </div>
-            </div>
-          </details>
-        </div>`;
-      })
+      .map((p, idx) =>
+        renderPoolGroupCardHtml(p, idx, {
+          prefix: "set-pool",
+          keyAttr: "data-pool-key",
+          idxAttr: "data-pool-idx",
+          rowClass: "pool-row-card",
+          rowAttr: "data-pool-row",
+          removeClass: "js-remove-pool",
+          removeAttr: "data-pool-idx",
+          stepAttr: "data-set-pool-step",
+          noteAttr: "data-pool-effort-note",
+          canRemove,
+          detOpen: openDetailsRows.has(idx),
+          showNodeAffinity: multiNode,
+          errorsMap: savedPoolErrors,
+        })
+      )
       .join("");
+    renderPoolQuickAddChips($("set-pools-add-chips"), "data-set-add-harness");
     if (Number.isInteger(opts.focusPoolIdx)) {
-      const focusEl = $(`set-pool-${opts.focusPoolIdx}-name`);
+      const focusEl = $(`set-pool-${opts.focusPoolIdx}-model`) || $(`set-pool-${opts.focusPoolIdx}-harness`);
       if (focusEl) focusEl.focus();
     }
   }
 
-  function addSettingsPoolRow() {
+  function addSettingsPoolRow(preferredHarness = "") {
     syncPoolsFromDom();
-    const existingNames = new Set(
-      state.settingsPools.map((p) => String(p.name || "").trim().toLowerCase())
-    );
-    let n = state.settingsPools.length + 1;
-    let candidate = `pool-${n}`;
-    while (existingNames.has(candidate)) {
-      n += 1;
-      candidate = `pool-${n}`;
-    }
-    state.settingsPools.push(makeDefaultPool(candidate, "generic-mcp", 2));
+    const nextHarness =
+      preferredHarness && VALID_HARNESSES.includes(String(preferredHarness).trim().toLowerCase())
+        ? String(preferredHarness).trim().toLowerCase()
+        : pickNextSmartHarness(state.settingsPools);
+    const candidate = makeSmartPoolName(nextHarness, state.settingsPools);
+    state.settingsPools.push(makeDefaultPool(candidate, nextHarness, 1));
     renderSettingsPools({ focusPoolIdx: state.settingsPools.length - 1 });
     state.settingsEditSeq += 1;
     setSettingsDirty(true);
@@ -9623,6 +9847,493 @@
     renderSettingsPools({ removedIdx: idx });
     state.settingsEditSeq += 1;
     setSettingsDirty(true);
+  }
+
+  function syncFleetModalMeta() {
+    const total = (Array.isArray(state.fleetModalPools) ? state.fleetModalPools : []).reduce(
+      (sum, p) => sum + (Number.isFinite(Number(p && p.workers)) && Number(p.workers) > 0 ? Math.floor(Number(p.workers)) : 0),
+      0
+    );
+    setText("fleet-modal-total", `${total} solver${total === 1 ? "" : "s"}`);
+    toggleHidden("fleet-modal-lease-note", total <= 10);
+  }
+
+  function renderFleetModal(opts = {}) {
+    const container = $("fleet-modal-list");
+    if (!container) return;
+    if (!Array.isArray(state.fleetModalPools) || !state.fleetModalPools.length) {
+      state.fleetModalPools = [makeDefaultPool("codex", "codex", 1)];
+    }
+    const openDetailsRows = new Set();
+    const removedIdx = Number.isInteger(opts.removedIdx) ? opts.removedIdx : -1;
+    container.querySelectorAll(".fleet-group-card[data-fm-row]").forEach((row) => {
+      let idx = Number(row.getAttribute("data-fm-row"));
+      if (!Number.isInteger(idx) || idx < 0) return;
+      if (removedIdx >= 0) {
+        if (idx === removedIdx) return;
+        if (idx > removedIdx) idx -= 1;
+      }
+      const det = row.querySelector("details");
+      if (det && det.open) openDetailsRows.add(idx);
+    });
+    const errorsMap = new Map();
+    Object.entries(state.fleetModalErrors || {}).forEach(([k, v]) => {
+      if (v) errorsMap.set(k, String(v));
+      if (k.startsWith("pools.")) {
+        const m = k.match(/^pools\.(\d+)\.name$/);
+        if (m) openDetailsRows.add(Number(m[1]));
+      }
+    });
+    const canRemove = state.fleetModalPools.length > 1;
+    const baseSettings = state.fleetModalBaseSettings || state.settings;
+    const multiNode = isMultiNodeBackendConfigured(baseSettings);
+    container.innerHTML = state.fleetModalPools
+      .map((p, idx) =>
+        renderPoolGroupCardHtml(p, idx, {
+          prefix: "fm-pool",
+          keyAttr: "data-fm-key",
+          idxAttr: "data-fm-idx",
+          rowClass: "pool-row-card fleet-group-card",
+          rowAttr: "data-fm-row",
+          removeClass: "js-fm-remove-pool",
+          removeAttr: "data-fm-remove",
+          stepAttr: "data-fm-step",
+          noteAttr: "data-fm-effort-note",
+          canRemove,
+          detOpen: openDetailsRows.has(idx),
+          showNodeAffinity: multiNode,
+          errorsMap,
+        })
+      )
+      .join("");
+    renderPoolQuickAddChips($("fleet-modal-add-chips"), "data-fm-add-harness");
+    syncFleetModalMeta();
+    if (Number.isInteger(opts.focusPoolIdx)) {
+      const focusEl = $(`fm-pool-${opts.focusPoolIdx}-workers`) || $(`fm-pool-${opts.focusPoolIdx}-model`);
+      if (focusEl) focusEl.focus();
+    }
+  }
+
+  function addFleetModalPool(harness) {
+    const h = VALID_HARNESSES.includes(String(harness || "").trim().toLowerCase())
+      ? String(harness).trim().toLowerCase()
+      : pickNextSmartHarness(state.fleetModalPools);
+    const name = makeSmartPoolName(h, state.fleetModalPools);
+    state.fleetModalPools.push(makeDefaultPool(name, h, 1));
+    state.fleetModalErrors = {};
+    toggleHidden("fleet-modal-error", true);
+    toggleHidden("fleet-modal-handoff", true);
+    renderFleetModal({ focusPoolIdx: state.fleetModalPools.length - 1 });
+  }
+
+  async function openFleetModal() {
+    toggleHidden("fleet-modal-error", true);
+    toggleHidden("fleet-modal-handoff", true);
+    state.fleetModalErrors = {};
+    state.fleetModalSaving = false;
+    const saveBtn = $("btn-fleet-modal-save");
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Save & Apply";
+    }
+    const wsEpoch = state.workspaceEpoch;
+    let srcSettings = state.settings;
+    if (!srcSettings || !srcSettings.config || !srcSettings.config_version) {
+      try {
+        const { data } = await api("GET", "/api/settings");
+        if (wsEpoch !== state.workspaceEpoch) return;
+        srcSettings = data;
+        if (!state.settingsDirty) {
+          state.settings = data;
+          populateSettingsForm(data);
+        }
+      } catch (err) {
+        if (wsEpoch !== state.workspaceEpoch) return;
+        if (!err.handled) toast(`Could not load current solvers: ${err.message}`, "err");
+        return;
+      }
+    } else if (!state.settingsDirty) {
+      // Refresh silently to avoid stale config_version conflicts
+      try {
+        const { data } = await api("GET", "/api/settings");
+        if (wsEpoch !== state.workspaceEpoch) return;
+        srcSettings = data;
+        state.settings = data;
+        populateSettingsForm(data);
+      } catch (_e) {
+        // Use cached settings snapshot if refresh fails transiently
+      }
+    }
+    state.fleetModalBaseSettings = srcSettings;
+    const rawPools =
+      srcSettings && srcSettings.config && Array.isArray(srcSettings.config.pools) && srcSettings.config.pools.length
+        ? srcSettings.config.pools
+        : [makeDefaultPool("codex", "codex", 1)];
+    state.fleetModalPools = rawPools.map((p, idx) => normalizePoolForEditor(p, idx));
+    renderFleetModal();
+    openModal("modal-fleet");
+    if (!state.harnesses.length) {
+      api("GET", "/api/harnesses")
+        .then(({ data }) => {
+          if (wsEpoch !== state.workspaceEpoch) return;
+          const list = Array.isArray(data) ? data : data && Array.isArray(data.harnesses) ? data.harnesses : [];
+          if (list.length) {
+            state.harnesses = list;
+            renderPoolQuickAddChips($("fleet-modal-add-chips"), "data-fm-add-harness");
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  async function applySavedSettingsImpact(data, { setStatusText = () => {}, wsEpoch = state.workspaceEpoch } = {}) {
+    const impact = (data && data.reload_impact) || {};
+    const isPausedNow = Boolean(
+      data.paused ||
+        data.project_paused ||
+        data.blocked_external ||
+        (data.paused === undefined && resolvePauseState(state.overview).isPaused)
+    );
+    const autoApply = {
+      worktreesSynced: [],
+      worktreesError: "",
+      needsFullProvision: false,
+      servicesRestarted: false,
+      servicesError: "",
+      daemonRestartSkipped: false,
+      poolsRestarted: [],
+      poolsStarted: [],
+      poolsStoppedOnly: [],
+      poolsRestartSkipped: [],
+      poolsManualHandoff: [],
+      poolsRemovedStopped: [],
+      overseersRemovedStopped: [],
+      overseersStarted: [],
+      poolsError: "",
+      aborted: false,
+    };
+
+    if (impact.needs_worktree_provision) {
+      setStatusText("Preparing folders...");
+      try {
+        const { ok: wtOk, data: wtData } = await api("POST", "/api/workspace/sync-worktrees", {});
+        if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+        if (wtOk && wtData && wtData.ok) {
+          autoApply.worktreesSynced = [
+            ...(wtData.created_workers || []),
+            ...(wtData.created_submitters || []),
+          ];
+        } else if (wtData && wtData.needs_full_provision) {
+          autoApply.needsFullProvision = true;
+        } else {
+          autoApply.worktreesError = (wtData && wtData.error) || "Failed to create missing solver folders.";
+        }
+      } catch (wtErr) {
+        if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+        autoApply.worktreesError = wtErr.message || "Failed to create missing solver folders.";
+      }
+    }
+
+    if (impact.needs_daemon_restart) {
+      if (autoApply.needsFullProvision || autoApply.worktreesError) {
+        autoApply.daemonRestartSkipped = true;
+      } else {
+        setStatusText("Restarting services...");
+        state.overviewReqSeq += 1;
+        try {
+          const { ok: rOk, data: rData } = await api("POST", "/api/daemons/restart", { only: "all" });
+          if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+          if (!rOk || !rData || !rData.ok) {
+            autoApply.servicesError = formatDaemonFailure("Service restart failed", rData);
+          } else {
+            autoApply.servicesRestarted = true;
+          }
+        } catch (rErr) {
+          if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+          autoApply.servicesError = rErr.data
+            ? formatDaemonFailure("Service restart failed", rErr.data)
+            : rErr.message || "Service restart failed.";
+        }
+      }
+    }
+
+    const pErrs = [];
+    const removedOverseers = Array.isArray(data.removed_running_overseers)
+      ? data.removed_running_overseers
+      : Array.isArray(impact.removed_running_overseers)
+        ? impact.removed_running_overseers
+        : [];
+    for (const ovH of removedOverseers) {
+      try {
+        const { ok: oOk, data: oData } = await api("POST", "/api/overseers/stop", { harness: ovH });
+        if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+        if (!oOk || !oData || oData.ok === false) {
+          pErrs.push(formatOverseerFailures(oData, `stop overseer '${ovH}' failed`));
+        } else {
+          autoApply.overseersRemovedStopped.push(ovH);
+        }
+      } catch (oErr) {
+        if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+        pErrs.push(`stop overseer '${ovH}': ${oErr.message}`);
+      }
+    }
+
+    const affectedPools = Array.isArray(impact.affected_running_pools) ? impact.affected_running_pools : [];
+    const removedPools = Array.isArray(impact.removed_running_pools) ? impact.removed_running_pools : [];
+    if (removedPools.length > 0) {
+      setStatusText("Stopping removed groups...");
+      for (const pName of removedPools) {
+        try {
+          const { ok: sOk, data: sData } = await api("POST", "/api/pools/stop", { pool: pName });
+          if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+          if (!sOk || !sData || sData.ok === false) {
+            pErrs.push((sData && sData.error) || `stop '${pName}' failed`);
+          } else {
+            autoApply.poolsRemovedStopped.push(pName);
+          }
+        } catch (sErr) {
+          if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+          pErrs.push(`stop '${pName}': ${sErr.message}`);
+        }
+      }
+    }
+    if (affectedPools.length > 0) {
+      if (isPausedNow || autoApply.needsFullProvision || autoApply.worktreesError) {
+        autoApply.poolsRestartSkipped.push(...affectedPools);
+      } else {
+        setStatusText("Restarting solvers...");
+        for (const pName of affectedPools) {
+          try {
+            const { ok: sOk, data: sData } = await api("POST", "/api/pools/stop", { pool: pName });
+            if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+            if (!sOk || !sData || sData.ok === false) {
+              pErrs.push((sData && sData.error) || `stop '${pName}' failed`);
+              continue;
+            }
+            const { ok: stOk, data: stData } = await api("POST", "/api/pools/start", { pool: pName });
+            if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+            if (!stOk || !stData || stData.ok === false) {
+              autoApply.poolsStoppedOnly.push(pName);
+              pErrs.push((stData && stData.error) || `start '${pName}' failed`);
+            } else if (stData.mode === "mcp_attached") {
+              autoApply.poolsManualHandoff.push(pName);
+            } else {
+              autoApply.poolsRestarted.push(pName);
+            }
+          } catch (pErr) {
+            if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+            pErrs.push(`restart '${pName}': ${pErr.message}`);
+          }
+        }
+      }
+    }
+    const addedPools = Array.isArray(impact.added_pools_to_start) ? impact.added_pools_to_start : [];
+    if (addedPools.length > 0) {
+      if (isPausedNow || autoApply.needsFullProvision || autoApply.worktreesError) {
+        autoApply.poolsRestartSkipped.push(...addedPools);
+      } else {
+        setStatusText("Starting new solvers...");
+        for (const pName of addedPools) {
+          try {
+            const { ok: stOk, data: stData } = await api("POST", "/api/pools/start", { pool: pName });
+            if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+            if (!stOk || !stData || stData.ok === false) {
+              pErrs.push((stData && stData.error) || `start '${pName}' failed`);
+            } else if (stData.mode === "mcp_attached") {
+              autoApply.poolsManualHandoff.push(pName);
+            } else {
+              autoApply.poolsStarted.push(pName);
+            }
+          } catch (pErr) {
+            if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+            pErrs.push(`start '${pName}': ${pErr.message}`);
+          }
+        }
+      }
+    }
+    const addedOverseers = Array.isArray(impact.added_overseers_to_start) ? impact.added_overseers_to_start : [];
+    if (
+      addedOverseers.length > 0 &&
+      !isPausedNow &&
+      !autoApply.needsFullProvision &&
+      !autoApply.worktreesError
+    ) {
+      for (const ovH of addedOverseers) {
+        try {
+          const { ok: oOk, data: oData } = await api("POST", "/api/overseers/start", { harness: ovH });
+          if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+          if (!oOk || !oData || oData.ok === false) {
+            pErrs.push(formatOverseerFailures(oData, `start overseer '${ovH}' failed`));
+          } else {
+            autoApply.overseersStarted.push(ovH);
+          }
+        } catch (oErr) {
+          if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+          pErrs.push(`start overseer '${ovH}': ${oErr.message}`);
+        }
+      }
+    }
+    if (pErrs.length) autoApply.poolsError = pErrs.join("; ");
+    return autoApply;
+  }
+
+  async function saveFleetModal() {
+    if (state.fleetModalSaving) return;
+    const baseSettings = state.fleetModalBaseSettings || state.settings || {};
+    const prevPools =
+      baseSettings && baseSettings.config && Array.isArray(baseSettings.config.pools)
+        ? baseSettings.config.pools
+        : [];
+    const prevManualKeys = new Set(
+      prevPools
+        .filter((p) => p && !CLI_DISPATCH_HARNESSES.has(String(p.harness || "").trim().toLowerCase()))
+        .map((p) => String(p.name || "").trim().toLowerCase())
+    );
+    const { pools, errors } = validateAndCollectPools(state.fleetModalPools);
+    if (Object.keys(errors).length) {
+      state.fleetModalErrors = errors;
+      setText("fleet-modal-error-title", "Fix these fields");
+      setText("fleet-modal-error-text", Object.values(errors).join(" · "));
+      toggleHidden("fleet-modal-error", false);
+      toggleHidden("fleet-modal-handoff", true);
+      renderFleetModal();
+      return;
+    }
+    const cfgVersion = String(baseSettings.config_version || "").trim();
+    const cfgExists = Boolean(
+      baseSettings.has_config || (state.overview && state.overview.has_config) || (state.doctor && state.doctor.has_config)
+    );
+    if (cfgExists && !cfgVersion) {
+      setText("fleet-modal-error-title", "Reload required");
+      setText("fleet-modal-error-text", "Settings changed elsewhere — close and reopen this window to reload.");
+      toggleHidden("fleet-modal-error", false);
+      return;
+    }
+
+    const wsEpoch = state.workspaceEpoch;
+    const btn = $("btn-fleet-modal-save");
+    state.fleetModalSaving = true;
+    state.fleetModalErrors = {};
+    toggleHidden("fleet-modal-error", true);
+    toggleHidden("fleet-modal-handoff", true);
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Saving...";
+    }
+    try {
+      const payload = {
+        schema_version: 2,
+        config_version: cfgVersion,
+        pools,
+      };
+      const { ok, data } = await api("POST", "/api/settings", payload);
+      if (wsEpoch !== state.workspaceEpoch) return;
+      if (!ok || !data || !data.ok) {
+        const apiErrs = (data && data.errors) || {};
+        state.fleetModalErrors = apiErrs;
+        const msg =
+          Object.values(apiErrs).join(" · ") || (data && data.error) || "Could not save your changes.";
+        setText("fleet-modal-error-title", "Could not save");
+        setText("fleet-modal-error-text", msg);
+        toggleHidden("fleet-modal-error", false);
+        renderFleetModal();
+        return;
+      }
+      if (!state.settings) state.settings = {};
+      state.settings.config = data.config;
+      if (data.config_version !== undefined) state.settings.config_version = data.config_version;
+      state.fleetModalBaseSettings = state.settings;
+      if (!state.settingsDirty) {
+        populateSettingsForm(state.settings);
+      }
+
+      const autoApply = await applySavedSettingsImpact(data, {
+        wsEpoch,
+        setStatusText: (txt) => {
+          if (btn) btn.textContent = txt;
+        },
+      });
+      if (autoApply.aborted) return;
+
+      state.prompts = null;
+      state.doctor = null;
+      broadcastSync("config_saved");
+      await refreshOverview({ silent: true, force: true });
+
+      const addedManualNames = pools
+        .filter(
+          (p) =>
+            !CLI_DISPATCH_HARNESSES.has(String(p.harness || "").trim().toLowerCase()) &&
+            !prevManualKeys.has(String(p.name || "").trim().toLowerCase())
+        )
+        .map((p) => harnessLabel(p.harness));
+      const allManualHandoff = Array.from(
+        new Set([...(autoApply.poolsManualHandoff || []), ...addedManualNames])
+      );
+      const hasAutoErr = Boolean(
+        autoApply.needsFullProvision ||
+          autoApply.worktreesError ||
+          autoApply.servicesError ||
+          autoApply.poolsError
+      );
+      if (hasAutoErr) {
+        const errMsgs = [
+          autoApply.needsFullProvision ? "Finish workspace setup before starting new solvers." : "",
+          autoApply.worktreesError,
+          autoApply.servicesError,
+          autoApply.poolsError,
+        ].filter(Boolean);
+        setText("fleet-modal-error-title", "Saved with notes");
+        setText("fleet-modal-error-text", errMsgs.join(" · "));
+        toggleHidden("fleet-modal-error", false);
+        return;
+      }
+      if (allManualHandoff.length > 0) {
+        setText(
+          "fleet-modal-handoff-text",
+          `${allManualHandoff.join(", ")} uses chat tabs inside this workspace folder. Open Prompts to copy the ready prompt.`
+        );
+        toggleHidden("fleet-modal-handoff", false);
+        state.fleetModalPools = (
+          Array.isArray(data.config && data.config.pools) ? data.config.pools : pools
+        ).map((p, idx) => normalizePoolForEditor(p, idx));
+        renderFleetModal();
+        toast("Fleet saved — open Prompts to connect chat tabs.", "ok");
+        return;
+      }
+
+      closeModal("modal-fleet");
+      const summaryParts = [];
+      if (autoApply.poolsStarted.length) {
+        summaryParts.push(`started ${autoApply.poolsStarted.join(", ")}`);
+      }
+      if (autoApply.poolsRestarted.length) {
+        summaryParts.push(`restarted ${autoApply.poolsRestarted.join(", ")}`);
+      }
+      if (autoApply.poolsRemovedStopped.length) {
+        summaryParts.push(`stopped ${autoApply.poolsRemovedStopped.join(", ")}`);
+      }
+      if (autoApply.worktreesSynced.length) {
+        summaryParts.push(`created ${autoApply.worktreesSynced.length} folder${autoApply.worktreesSynced.length === 1 ? "" : "s"}`);
+      }
+      toast(
+        summaryParts.length
+          ? `Fleet updated — ${summaryParts.join(", ")}.`
+          : "Fleet updated and saved.",
+        "ok"
+      );
+    } catch (err) {
+      if (wsEpoch !== state.workspaceEpoch) return;
+      setText("fleet-modal-error-title", "Could not save");
+      setText("fleet-modal-error-text", err.message || "Unexpected error while saving.");
+      toggleHidden("fleet-modal-error", false);
+    } finally {
+      state.fleetModalSaving = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Save & Apply";
+      }
+    }
   }
 
   function setSettingsDirty(dirty) {
@@ -9661,7 +10372,7 @@
     if (!exists) {
       const opt = document.createElement("option");
       opt.value = val;
-      opt.textContent = `${val} (custom plugin)`;
+      opt.textContent = formatCustomProviderLabel(val);
       opt.setAttribute("data-custom-provider", "1");
       sel.appendChild(opt);
     }
@@ -9708,11 +10419,31 @@
 
   function syncLocalOnlyControlsVisibility(settingsData = state.settings) {
     const remoteOnly = isSettingsRemoteOnly(settingsData);
+    const refSettings = settingsData && typeof settingsData === "object" ? settingsData : state.settings;
+    const curBe = (refSettings && refSettings.config && refSettings.config.backend) || {};
+    const curSub = (refSettings && refSettings.config && refSettings.config.submission) || {};
+    const provider = String(getVal("set-backend-provider", curBe.provider || "local"))
+      .trim()
+      .toLowerCase();
+    const subMode = String(getVal("set-sub-mode", curSub.mode || "site")).trim().toLowerCase();
+    const showNodes = BUILTIN_REMOTE_PROVIDERS.has(provider);
+    const showFallback = provider !== "local";
+    const multiNode = isMultiNodeBackendConfigured(refSettings);
+
     toggleHidden("set-local-pace-field", remoteOnly);
     toggleHidden("set-local-res-slots-field", remoteOnly);
     toggleHidden("set-local-res-reserve-field", remoteOnly);
     toggleHidden("set-local-elan-field", remoteOnly);
     toggleHidden("set-remote-only-note", !remoteOnly);
+    toggleHidden("set-backend-fallback-wrap", !showFallback);
+    toggleHidden("set-backend-nodes-wrap", !showNodes);
+    toggleHidden("set-sub-ssh-field", subMode === "pr");
+    const poolsListEl = $("set-pools-list");
+    if (poolsListEl && typeof poolsListEl.querySelectorAll === "function") {
+      poolsListEl.querySelectorAll(".js-pool-affinity-field").forEach((el) => {
+        el.classList.toggle("hidden", !multiNode);
+      });
+    }
     return remoteOnly;
   }
 
@@ -9728,6 +10459,26 @@
 
     setVal("set-handle", c.github_handle || "");
     setVal("set-agg", c.aggressiveness || "balanced");
+
+    setBackendProviderValue(be.provider || "local");
+    setChecked("set-backend-fallback", be.fallback_local !== false);
+    const rawNodesVal = Array.isArray(be.nodes) ? be.nodes : [];
+    state.settingsRedactedNodeIds = new Set();
+    const displayNodesVal = rawNodesVal.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+      const copyNode = { ...item };
+      const nid = String(copyNode.id || "").trim();
+      const hasSecret =
+        Boolean(copyNode.has_token) || String(copyNode.token || "").trim() === REDACTED_SENTINEL;
+      if (hasSecret) {
+        if (nid) state.settingsRedactedNodeIds.add(nid);
+        copyNode.token = REDACTED_SENTINEL;
+      }
+      delete copyNode.has_token;
+      return copyNode;
+    });
+    state.settingsTouchedBackendNodes = false;
+    setVal("set-backend-nodes-json", JSON.stringify(displayNodesVal, null, 2));
 
     const rawPools = Array.isArray(c.pools) && c.pools.length ? c.pools : [makeDefaultPool()];
     state.settingsPools = rawPools.map((p, idx) => normalizePoolForEditor(p, idx));
@@ -9773,25 +10524,6 @@
     setVal("set-tool-curl", tools.curl_bin || "curl");
     setVal("set-tool-bash", tools.bash_bin || "");
 
-    setBackendProviderValue(be.provider || "local");
-    setChecked("set-backend-fallback", be.fallback_local !== false);
-    const rawNodesVal = Array.isArray(be.nodes) ? be.nodes : [];
-    state.settingsRedactedNodeIds = new Set();
-    const displayNodesVal = rawNodesVal.map((item) => {
-      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
-      const copyNode = { ...item };
-      const nid = String(copyNode.id || "").trim();
-      const hasSecret =
-        Boolean(copyNode.has_token) || String(copyNode.token || "").trim() === REDACTED_SENTINEL;
-      if (hasSecret) {
-        if (nid) state.settingsRedactedNodeIds.add(nid);
-        copyNode.token = REDACTED_SENTINEL;
-      }
-      delete copyNode.has_token;
-      return copyNode;
-    });
-    state.settingsTouchedBackendNodes = false;
-    setVal("set-backend-nodes-json", JSON.stringify(displayNodesVal, null, 2));
     syncLocalOnlyControlsVisibility(data);
 
     clearFieldErrors();
@@ -9927,56 +10659,9 @@
     }
 
     const rawPools = syncPoolsFromDom();
-    const collectedPools = [];
-    const seenPoolNames = new Set();
-    const workersBounds = getPoolBounds("workers", 1, 64);
-    let totalWorkers = 0;
-    if (!rawPools.length) {
-      errors["pools"] = "At least one worker pool is required.";
-    } else {
-      rawPools.forEach((p, idx) => {
-        const name = String(p.name || "").trim().toLowerCase();
-        if (!name) {
-          errors[`pools.${idx}.name`] = "Pool name is required.";
-        } else if (!POOL_NAME_RE.test(name)) {
-          errors[`pools.${idx}.name`] =
-            "Pool name must match lowercase letters, digits, '-' or '_' (max 64 chars, starting with letter/digit).";
-        } else if (seenPoolNames.has(name)) {
-          errors[`pools.${idx}.name`] = `Duplicate pool name '${name}'.`;
-        } else {
-          seenPoolNames.add(name);
-        }
-        const workersNum = p.workers === "" ? NaN : Number(p.workers);
-        if (!Number.isInteger(workersNum) || workersNum < workersBounds.min || workersNum > workersBounds.max) {
-          errors[`pools.${idx}.workers`] = `Workers must be an integer between ${workersBounds.min} and ${workersBounds.max}.`;
-        } else {
-          totalWorkers += workersNum;
-        }
-        const outPool = {
-          name,
-          harness: String(p.harness || "generic-mcp").trim().toLowerCase(),
-          model: String(p.model || "default").trim() || "default",
-          effort: String(p.effort || "default").trim().toLowerCase() || "default",
-          workers: Number.isInteger(workersNum) ? workersNum : p.workers,
-          tier: String(p.tier || "any").trim().toLowerCase(),
-          on_quota_hit: String(p.on_quota_hit || "cooldown_and_shift").trim().toLowerCase(),
-          node_affinity: String(p.node_affinity || "any").trim() || "any",
-        };
-        if (
-          Array.isArray(p.worker_names) &&
-          Number.isInteger(workersNum) &&
-          p.worker_names.length === workersNum
-        ) {
-          outPool.worker_names = p.worker_names.map((w) => String(w));
-        } else {
-          delete outPool.worker_names;
-        }
-        collectedPools.push(outPool);
-      });
-      if (totalWorkers > workersBounds.max) {
-        errors["pools"] = `Total workers across all pools cannot exceed ${workersBounds.max} (currently ${totalWorkers}).`;
-      }
-    }
+    const poolResult = validateAndCollectPools(rawPools, getPoolBounds("workers", 1, 64));
+    Object.assign(errors, poolResult.errors);
+    const collectedPools = poolResult.pools;
 
     if (Object.keys(errors).length) {
       toggleHidden("settings-reload-banner", true);
@@ -10178,10 +10863,10 @@
 
     const msg = String(
       message ||
-        "fleet.config.json changed elsewhere. Your unsaved edits have been kept — reload from disk before saving."
+        "Settings changed elsewhere. Your unsaved edits have been kept — reload from disk before saving."
     );
     banner.className = "banner banner-warn";
-    textEl.innerHTML = `<strong>Configuration Conflict.</strong> <span>${esc(msg)}</span>`;
+    textEl.innerHTML = `<strong>Settings changed elsewhere.</strong> <span>${esc(msg)}</span>`;
     actEl.innerHTML = "";
 
     const reloadBtn = document.createElement("button");
@@ -10306,11 +10991,7 @@
     actEl.innerHTML = "";
     if (!warnings.length) {
       if (!notes.length) {
-        notes.push(
-          imp.backup_written
-            ? "Saved fleet.config.json cleanly (backup written to fleet.config.json.bak)."
-            : "Saved fleet.config.json cleanly."
-        );
+        notes.push("Settings saved.");
       }
       banner.className = "banner banner-ok";
       textEl.innerHTML = `<strong>Settings Saved.</strong> <span>${esc(notes.join(" "))}</span>`;
@@ -10767,21 +11448,125 @@
     const ovPromptsBtn = $("btn-ov-prompts");
     if (ovPromptsBtn) ovPromptsBtn.addEventListener("click", () => switchTab("prompts"));
 
-    const goConfigurePools = () => {
-      switchTab("settings");
-      const poolsEl = $("set-pools-list");
-      if (poolsEl && typeof poolsEl.scrollIntoView === "function") {
-        try {
-          poolsEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        } catch (_e) {
-          poolsEl.scrollIntoView();
-        }
-      }
-    };
     const editPoolsBtn = $("btn-ov-edit-pools");
-    if (editPoolsBtn) editPoolsBtn.addEventListener("click", goConfigurePools);
+    if (editPoolsBtn) editPoolsBtn.addEventListener("click", () => openFleetModal());
     const cfgPoolsBtn = $("btn-ov-configure-pools");
-    if (cfgPoolsBtn) cfgPoolsBtn.addEventListener("click", goConfigurePools);
+    if (cfgPoolsBtn) cfgPoolsBtn.addEventListener("click", () => openFleetModal());
+
+    // Manage Solvers & AI Apps modal
+    const fmSettingsBtn = $("btn-fleet-modal-settings");
+    if (fmSettingsBtn) {
+      fmSettingsBtn.addEventListener("click", () => {
+        closeModal("modal-fleet");
+        switchTab("settings");
+      });
+    }
+    const fmOpenPromptsBtn = $("btn-fleet-modal-open-prompts");
+    if (fmOpenPromptsBtn) {
+      fmOpenPromptsBtn.addEventListener("click", () => {
+        closeModal("modal-fleet");
+        switchTab("prompts");
+      });
+    }
+    const fmSaveBtn = $("btn-fleet-modal-save");
+    if (fmSaveBtn) fmSaveBtn.addEventListener("click", () => saveFleetModal());
+    const fmChips = $("fleet-modal-add-chips");
+    if (fmChips) {
+      fmChips.addEventListener("click", (ev) => {
+        const btn = ev.target instanceof Element ? ev.target.closest("[data-fm-add-harness]") : null;
+        if (!btn) return;
+        addFleetModalPool(btn.getAttribute("data-fm-add-harness") || "");
+      });
+    }
+    const fmList = $("fleet-modal-list");
+    if (fmList) {
+      const updateFmField = (ev) => {
+        const el = ev.target;
+        if (!(el instanceof Element) || !el.hasAttribute("data-fm-key")) return;
+        const idx = Number(el.getAttribute("data-fm-idx"));
+        const key = el.getAttribute("data-fm-key");
+        if (!Number.isInteger(idx) || !state.fleetModalPools[idx] || !key) return;
+        const raw = String(el.value ?? "").trim();
+        const curPool = state.fleetModalPools[idx];
+        const prevHarness = curPool.harness;
+        if (key === "workers") {
+          curPool.workers = raw === "" ? "" : Number(raw);
+          const bounds = getPoolBounds("workers", 1, 64);
+          const row = el.closest(".fleet-group-card");
+          const decBtn = row && row.querySelector('[data-fm-step="-1"]');
+          const incBtn = row && row.querySelector('[data-fm-step="1"]');
+          const wn = Number(curPool.workers);
+          if (decBtn) decBtn.disabled = Number.isFinite(wn) && wn <= bounds.min;
+          if (incBtn) incBtn.disabled = Number.isFinite(wn) && wn >= bounds.max;
+          syncFleetModalMeta();
+        } else if (key === "model") {
+          curPool.model = raw === "" ? "default" : raw;
+        } else if (key === "harness") {
+          const nextH = raw.toLowerCase();
+          curPool.harness = nextH;
+          if (isAutoPoolName(curPool.name, prevHarness)) {
+            const others = state.fleetModalPools.filter((_p, j) => j !== idx);
+            curPool.name = makeSmartPoolName(nextH, others);
+            const nameInp = $(`fm-pool-${idx}-name`);
+            if (nameInp) nameInp.value = curPool.name;
+          }
+          const row = el.closest(".fleet-group-card");
+          const titleEl = row && row.querySelector(".js-pool-card-title");
+          if (titleEl) titleEl.textContent = harnessLabel(nextH);
+          const modeEl = row && row.querySelector(".js-pool-mode-badge");
+          if (modeEl) {
+            const isCli = CLI_DISPATCH_HARNESSES.has(nextH);
+            modeEl.textContent = poolLaunchModeSummary(nextH);
+            modeEl.className = `badge ${isCli ? "badge-ok" : "badge-accent"} pool-mode-hint js-pool-mode-badge`;
+          }
+          const unsupported = EFFORT_UNSUPPORTED_HARNESSES.has(nextH);
+          const effSel = row && row.querySelector('select[data-fm-key="effort"]');
+          if (effSel) effSel.disabled = unsupported;
+          const effNote = row && row.querySelector(`[data-fm-effort-note="${idx}"]`);
+          if (effNote) effNote.textContent = unsupported ? `Not used by ${harnessLabel(nextH)}` : "";
+        } else {
+          curPool[key] = raw;
+        }
+        toggleHidden("fleet-modal-handoff", true);
+      };
+      fmList.addEventListener("input", updateFmField);
+      fmList.addEventListener("change", updateFmField);
+      fmList.addEventListener("click", (ev) => {
+        const t = ev.target instanceof Element ? ev.target : null;
+        if (!t) return;
+        const rmBtn = t.closest("[data-fm-remove]");
+        if (rmBtn) {
+          const idx = Number(rmBtn.getAttribute("data-fm-remove"));
+          if (state.fleetModalPools.length > 1 && Number.isInteger(idx) && idx >= 0 && idx < state.fleetModalPools.length) {
+            state.fleetModalPools.splice(idx, 1);
+            state.fleetModalErrors = {};
+            toggleHidden("fleet-modal-error", true);
+            toggleHidden("fleet-modal-handoff", true);
+            renderFleetModal({ removedIdx: idx });
+          }
+          return;
+        }
+        const stepBtn = t.closest("[data-fm-step]");
+        if (stepBtn) {
+          const idx = Number(stepBtn.getAttribute("data-fm-idx"));
+          const delta = Number(stepBtn.getAttribute("data-fm-step"));
+          if (!Number.isInteger(idx) || !state.fleetModalPools[idx] || !Number.isFinite(delta)) return;
+          const bounds = getPoolBounds("workers", 1, 64);
+          const cur = Number(state.fleetModalPools[idx].workers);
+          const next = Math.max(bounds.min, Math.min(bounds.max, (Number.isFinite(cur) ? cur : 1) + delta));
+          state.fleetModalPools[idx].workers = next;
+          const inp = $(`fm-pool-${idx}-workers`);
+          if (inp) inp.value = String(next);
+          const row = stepBtn.closest(".fleet-group-card");
+          const decBtn = row && row.querySelector('[data-fm-step="-1"]');
+          const incBtn = row && row.querySelector('[data-fm-step="1"]');
+          if (decBtn) decBtn.disabled = next <= bounds.min;
+          if (incBtn) incBtn.disabled = next >= bounds.max;
+          syncFleetModalMeta();
+          toggleHidden("fleet-modal-handoff", true);
+        }
+      });
+    }
 
     // Quick speed mode toggle
     document.querySelectorAll("#topbar-speed .seg-btn").forEach((btn) => {
@@ -12143,7 +12928,40 @@
 
     // Settings form, pools editor, and backend health test
     const addPoolBtn = $("btn-add-pool");
-    if (addPoolBtn) addPoolBtn.addEventListener("click", addSettingsPoolRow);
+    if (addPoolBtn) addPoolBtn.addEventListener("click", () => addSettingsPoolRow());
+
+    const setAddChips = $("set-pools-add-chips");
+    if (setAddChips) {
+      setAddChips.addEventListener("click", (ev) => {
+        const btn = ev.target instanceof Element ? ev.target.closest("[data-set-add-harness]") : null;
+        if (!btn) return;
+        addSettingsPoolRow(btn.getAttribute("data-set-add-harness") || "");
+      });
+    }
+
+    const setPoolsContainer = $("set-pools-list");
+    if (setPoolsContainer) {
+      setPoolsContainer.addEventListener("click", (ev) => {
+        const stepBtn = ev.target instanceof Element ? ev.target.closest("[data-set-pool-step]") : null;
+        if (!stepBtn) return;
+        const idx = Number(stepBtn.getAttribute("data-pool-idx"));
+        const delta = Number(stepBtn.getAttribute("data-set-pool-step"));
+        if (!Number.isInteger(idx) || !state.settingsPools[idx] || !Number.isFinite(delta)) return;
+        const bounds = getPoolBounds("workers", 1, 64);
+        const cur = Number(state.settingsPools[idx].workers);
+        const next = Math.max(bounds.min, Math.min(bounds.max, (Number.isFinite(cur) ? cur : 1) + delta));
+        state.settingsPools[idx].workers = next;
+        const inp = $(`set-pool-${idx}-workers`);
+        if (inp) inp.value = String(next);
+        const row = stepBtn.closest(".pool-row-card");
+        const decBtn = row && row.querySelector('[data-set-pool-step="-1"]');
+        const incBtn = row && row.querySelector('[data-set-pool-step="1"]');
+        if (decBtn) decBtn.disabled = next <= bounds.min;
+        if (incBtn) incBtn.disabled = next >= bounds.max;
+        state.settingsEditSeq += 1;
+        setSettingsDirty(true);
+      });
+    }
 
     const testBackendBtn = $("btn-test-backend");
     if (testBackendBtn) testBackendBtn.addEventListener("click", testBackendHealth);
@@ -12163,7 +12981,8 @@
           ev.target &&
           (ev.target.id === "set-backend-provider" ||
             ev.target.id === "set-backend-fallback" ||
-            ev.target.id === "set-backend-nodes-json")
+            ev.target.id === "set-backend-nodes-json" ||
+            ev.target.id === "set-sub-mode")
         ) {
           syncLocalOnlyControlsVisibility();
         }
@@ -12172,26 +12991,46 @@
           const key = ev.target.getAttribute("data-pool-key");
           if (Number.isInteger(idx) && state.settingsPools[idx] && key) {
             const raw = String(ev.target.value ?? "").trim();
+            const curPool = state.settingsPools[idx];
+            const prevHarness = curPool.harness;
             if (key === "workers") {
-              state.settingsPools[idx][key] = raw === "" ? "" : Number(raw);
-            } else {
-              state.settingsPools[idx][key] = raw;
-            }
-            if (key === "name") {
+              curPool[key] = raw === "" ? "" : Number(raw);
+              const bounds = getPoolBounds("workers", 1, 64);
               const row = ev.target.closest(".pool-row-card");
-              const monoSpan = row && row.querySelector(".subhead-row strong .mono");
-              if (monoSpan) monoSpan.textContent = raw || "unnamed";
+              const decBtn = row && row.querySelector('[data-set-pool-step="-1"]');
+              const incBtn = row && row.querySelector('[data-set-pool-step="1"]');
+              const wn = Number(curPool.workers);
+              if (decBtn) decBtn.disabled = Number.isFinite(wn) && wn <= bounds.min;
+              if (incBtn) incBtn.disabled = Number.isFinite(wn) && wn >= bounds.max;
+            } else if (key === "model") {
+              curPool[key] = raw === "" ? "default" : raw;
             } else if (key === "harness") {
+              const nextH = raw.toLowerCase();
+              curPool.harness = nextH;
+              if (isAutoPoolName(curPool.name, prevHarness)) {
+                const others = state.settingsPools.filter((_p, j) => j !== idx);
+                curPool.name = makeSmartPoolName(nextH, others);
+                const nameInp = $(`set-pool-${idx}-name`);
+                if (nameInp) nameInp.value = curPool.name;
+              }
               const row = ev.target.closest(".pool-row-card");
-              const unsupported = EFFORT_UNSUPPORTED_HARNESSES.has(raw.toLowerCase());
+              const titleEl = row && row.querySelector(".js-pool-card-title");
+              if (titleEl) titleEl.textContent = harnessLabel(nextH);
+              const modeEl = row && row.querySelector(".js-pool-mode-badge");
+              if (modeEl) {
+                const isCli = CLI_DISPATCH_HARNESSES.has(nextH);
+                modeEl.textContent = poolLaunchModeSummary(nextH);
+                modeEl.className = `badge ${isCli ? "badge-ok" : "badge-accent"} pool-mode-hint js-pool-mode-badge`;
+              }
+              const unsupported = EFFORT_UNSUPPORTED_HARNESSES.has(nextH);
               const effortSel = row && row.querySelector('select[data-pool-key="effort"]');
               if (effortSel) effortSel.disabled = unsupported;
               const effortNote = row && row.querySelector(`[data-pool-effort-note="${idx}"]`);
               if (effortNote) {
-                effortNote.textContent = unsupported
-                  ? `Ignored for ${harnessLabel(raw)} headless dispatch (unsupported).`
-                  : "";
+                effortNote.textContent = unsupported ? `Not used by ${harnessLabel(nextH)}` : "";
               }
+            } else {
+              curPool[key] = raw;
             }
           }
         }
@@ -12239,199 +13078,13 @@
           }
 
           const impact = (data && data.reload_impact) || {};
-          const isPausedNow = Boolean(
-            data.paused ||
-              data.project_paused ||
-              data.blocked_external ||
-              (data.paused === undefined && resolvePauseState(state.overview).isPaused)
-          );
-          const autoApply = {
-            worktreesSynced: [],
-            worktreesError: "",
-            needsFullProvision: false,
-            servicesRestarted: false,
-            servicesError: "",
-            daemonRestartSkipped: false,
-            poolsRestarted: [],
-            poolsStarted: [],
-            poolsStoppedOnly: [],
-            poolsRestartSkipped: [],
-            poolsManualHandoff: [],
-            poolsRemovedStopped: [],
-            overseersRemovedStopped: [],
-            overseersStarted: [],
-            poolsError: "",
-          };
-
-          if (impact.needs_worktree_provision) {
-            if (btn) btn.textContent = "Preparing folders...";
-            try {
-              const { ok: wtOk, data: wtData } = await api("POST", "/api/workspace/sync-worktrees", {});
-              if (wsEpoch !== state.workspaceEpoch) return;
-              if (wtOk && wtData && wtData.ok) {
-                autoApply.worktreesSynced = [
-                  ...(wtData.created_workers || []),
-                  ...(wtData.created_submitters || []),
-                ];
-              } else if (wtData && wtData.needs_full_provision) {
-                autoApply.needsFullProvision = true;
-              } else {
-                autoApply.worktreesError = (wtData && wtData.error) || "Failed to create missing solver folders.";
-              }
-            } catch (wtErr) {
-              if (wsEpoch !== state.workspaceEpoch) return;
-              autoApply.worktreesError = wtErr.message || "Failed to create missing solver folders.";
-            }
-          }
-
-          if (impact.needs_daemon_restart) {
-            if (autoApply.needsFullProvision || autoApply.worktreesError) {
-              autoApply.daemonRestartSkipped = true;
-            } else {
-              if (btn) btn.textContent = "Restarting services...";
-              state.overviewReqSeq += 1;
-              try {
-                const { ok: rOk, data: rData } = await api("POST", "/api/daemons/restart", { only: "all" });
-                if (wsEpoch !== state.workspaceEpoch) return;
-                if (!rOk || !rData || !rData.ok) {
-                  autoApply.servicesError = formatDaemonFailure("Service restart failed", rData);
-                } else {
-                  autoApply.servicesRestarted = true;
-                }
-              } catch (rErr) {
-                if (wsEpoch !== state.workspaceEpoch) return;
-                autoApply.servicesError = rErr.data
-                  ? formatDaemonFailure("Service restart failed", rErr.data)
-                  : rErr.message || "Service restart failed.";
-              }
-            }
-          }
-
-          const pErrs = [];
-          const removedOverseers = Array.isArray(data.removed_running_overseers)
-            ? data.removed_running_overseers
-            : Array.isArray(impact.removed_running_overseers)
-              ? impact.removed_running_overseers
-              : [];
-          for (const ovH of removedOverseers) {
-            try {
-              const { ok: oOk, data: oData } = await api("POST", "/api/overseers/stop", { harness: ovH });
-              if (wsEpoch !== state.workspaceEpoch) return;
-              if (!oOk || !oData || oData.ok === false) {
-                pErrs.push(formatOverseerFailures(oData, `stop overseer '${ovH}' failed`));
-              } else {
-                autoApply.overseersRemovedStopped.push(ovH);
-              }
-            } catch (oErr) {
-              if (wsEpoch !== state.workspaceEpoch) return;
-              pErrs.push(`stop overseer '${ovH}': ${oErr.message}`);
-            }
-          }
-
-          const affectedPools = Array.isArray(impact.affected_running_pools)
-            ? impact.affected_running_pools
-            : [];
-          const removedPools = Array.isArray(impact.removed_running_pools)
-            ? impact.removed_running_pools
-            : [];
-          if (removedPools.length > 0) {
-            if (btn) btn.textContent = "Stopping removed pools...";
-            for (const pName of removedPools) {
-              try {
-                const { ok: sOk, data: sData } = await api("POST", "/api/pools/stop", { pool: pName });
-                if (wsEpoch !== state.workspaceEpoch) return;
-                if (!sOk || !sData || sData.ok === false) {
-                  pErrs.push((sData && sData.error) || `stop '${pName}' failed`);
-                } else {
-                  autoApply.poolsRemovedStopped.push(pName);
-                }
-              } catch (sErr) {
-                if (wsEpoch !== state.workspaceEpoch) return;
-                pErrs.push(`stop '${pName}': ${sErr.message}`);
-              }
-            }
-          }
-          if (affectedPools.length > 0) {
-            if (isPausedNow || autoApply.needsFullProvision || autoApply.worktreesError) {
-              autoApply.poolsRestartSkipped.push(...affectedPools);
-            } else {
-              if (btn) btn.textContent = "Restarting solvers...";
-              for (const pName of affectedPools) {
-                try {
-                  const { ok: sOk, data: sData } = await api("POST", "/api/pools/stop", { pool: pName });
-                  if (wsEpoch !== state.workspaceEpoch) return;
-                  if (!sOk || !sData || sData.ok === false) {
-                    pErrs.push((sData && sData.error) || `stop '${pName}' failed`);
-                    continue;
-                  }
-                  const { ok: stOk, data: stData } = await api("POST", "/api/pools/start", { pool: pName });
-                  if (wsEpoch !== state.workspaceEpoch) return;
-                  if (!stOk || !stData || stData.ok === false) {
-                    autoApply.poolsStoppedOnly.push(pName);
-                    pErrs.push((stData && stData.error) || `start '${pName}' failed`);
-                  } else if (stData.mode === "mcp_attached") {
-                    autoApply.poolsManualHandoff.push(pName);
-                  } else {
-                    autoApply.poolsRestarted.push(pName);
-                  }
-                } catch (pErr) {
-                  if (wsEpoch !== state.workspaceEpoch) return;
-                  pErrs.push(`restart '${pName}': ${pErr.message}`);
-                }
-              }
-            }
-          }
-          const addedPools = Array.isArray(impact.added_pools_to_start)
-            ? impact.added_pools_to_start
-            : [];
-          if (addedPools.length > 0) {
-            if (isPausedNow || autoApply.needsFullProvision || autoApply.worktreesError) {
-              autoApply.poolsRestartSkipped.push(...addedPools);
-            } else {
-              if (btn) btn.textContent = "Starting new solvers...";
-              for (const pName of addedPools) {
-                try {
-                  const { ok: stOk, data: stData } = await api("POST", "/api/pools/start", { pool: pName });
-                  if (wsEpoch !== state.workspaceEpoch) return;
-                  if (!stOk || !stData || stData.ok === false) {
-                    pErrs.push((stData && stData.error) || `start '${pName}' failed`);
-                  } else if (stData.mode === "mcp_attached") {
-                    autoApply.poolsManualHandoff.push(pName);
-                  } else {
-                    autoApply.poolsStarted.push(pName);
-                  }
-                } catch (pErr) {
-                  if (wsEpoch !== state.workspaceEpoch) return;
-                  pErrs.push(`start '${pName}': ${pErr.message}`);
-                }
-              }
-            }
-          }
-          const addedOverseers = Array.isArray(impact.added_overseers_to_start)
-            ? impact.added_overseers_to_start
-            : [];
-          if (
-            addedOverseers.length > 0 &&
-            !isPausedNow &&
-            !autoApply.needsFullProvision &&
-            !autoApply.worktreesError
-          ) {
-            for (const ovH of addedOverseers) {
-              try {
-                const { ok: oOk, data: oData } = await api("POST", "/api/overseers/start", { harness: ovH });
-                if (wsEpoch !== state.workspaceEpoch) return;
-                if (!oOk || !oData || oData.ok === false) {
-                  pErrs.push(formatOverseerFailures(oData, `start overseer '${ovH}' failed`));
-                } else {
-                  autoApply.overseersStarted.push(ovH);
-                }
-              } catch (oErr) {
-                if (wsEpoch !== state.workspaceEpoch) return;
-                pErrs.push(`start overseer '${ovH}': ${oErr.message}`);
-              }
-            }
-          }
-          if (pErrs.length) autoApply.poolsError = pErrs.join("; ");
+          const autoApply = await applySavedSettingsImpact(data, {
+            wsEpoch,
+            setStatusText: (txt) => {
+              if (btn) btn.textContent = txt;
+            },
+          });
+          if (autoApply.aborted) return;
 
           renderReloadImpact(impact, data.config, autoApply);
           const hasAutoErr = Boolean(
@@ -12449,7 +13102,7 @@
           if (editedMidSave) {
             toast("Saved previous snapshot — newer edits made during save were kept unsaved.", "warn");
           } else if (hasAutoErr) {
-            toast("Saved fleet.config.json — review the banner above for details.", "warn");
+            toast("Settings saved — review the banner above for details.", "warn");
           } else if (
             autoApply.servicesRestarted ||
             autoApply.poolsRestarted.length ||
@@ -12461,7 +13114,7 @@
           ) {
             toast("Settings saved and applied automatically.", "ok");
           } else {
-            toast("Saved fleet.config.json.", "ok");
+            toast("Settings saved.", "ok");
           }
           state.prompts = null;
           state.doctor = null;
@@ -12894,6 +13547,11 @@
       applyRailGeometry,
       readSettingsFormPayload,
       normalizePoolForEditor,
+      makeSmartPoolName,
+      openFleetModal,
+      renderFleetModal,
+      addFleetModalPool,
+      saveFleetModal,
       isSettingsRemoteOnly,
       syncLocalOnlyControlsVisibility,
       saveWizardStep1Backend,

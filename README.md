@@ -98,25 +98,25 @@ Download the archive for your OS from [**GitHub Releases**](https://github.com/o
 
 | Platform | Release Artifact | How to Launch GUI | CLI for AI Agents |
 | :--- | :--- | :--- | :--- |
-| **Windows (x64)** | `lefttosolve-fleet-v0.4.3-windows-x64.zip` | Double-click `LeftToSolve Fleet.cmd` | Add `bin\` to User `PATH` (`lts-fleet`) |
-| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.4.3-macos-arm64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
-| **macOS (Intel)** | `lefttosolve-fleet-v0.4.3-macos-x64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
-| **Linux (x64)** | `lefttosolve-fleet-v0.4.3-linux-x64.tar.gz` | Run `./lefttosolve-fleet-gui` *(or `./install-desktop-entry.sh`)* | `bin/lts-fleet` *(or `~/.local/bin/lts-fleet`)* |
+| **Windows (x64)** | `lefttosolve-fleet-v0.4.4-windows-x64.zip` | Double-click `LeftToSolve Fleet.cmd` | Add `bin\` to User `PATH` (`lts-fleet`) |
+| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.4.4-macos-arm64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
+| **macOS (Intel)** | `lefttosolve-fleet-v0.4.4-macos-x64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
+| **Linux (x64)** | `lefttosolve-fleet-v0.4.4-linux-x64.tar.gz` | Run `./lefttosolve-fleet-gui` *(or `./install-desktop-entry.sh`)* | `bin/lts-fleet` *(or `~/.local/bin/lts-fleet`)* |
 
 Each portable bundle embeds an isolated, non-MSIX CPython 3.12 runtime and launches the **local desktop GUI (`127.0.0.1`)** directly with a guided 5-step **Setup Wizard**, live **Overview** monitor, one-click **Prompts & MCP Registration**, and validated **`fleet.config.json` Settings** editor.
 - **macOS Gatekeeper (unsigned download):** Run `xattr -dr com.apple.quarantine .` inside the extracted folder before first launch. `LeftToSolve Fleet.app` is self-contained and can be dragged to `/Applications` after clearing quarantine.
 - **Windows SmartScreen & `CreateProcess`:** Click **More info -> Run anyway** on first launch if SmartScreen prompts. Programmatic tools calling via Win32 `CreateProcess` with spaced final arguments can invoke `runtime\python.exe -I -X utf8 -m lts_fleet ...` directly.
 
-**Option B — Install from the `v0.4.3` Release Wheel (Zero Dependencies):**
+**Option B — Install from the `v0.4.4` Release Wheel (Zero Dependencies):**
 
-Download `lefttosolve_fleet-0.4.3-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
+Download `lefttosolve_fleet-0.4.4-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
 
 ```bash
 # With uv:
-uv tool install lefttosolve_fleet-0.4.3-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.4.4-py3-none-any.whl
 
 # Or with pipx:
-pipx install lefttosolve_fleet-0.4.3-py3-none-any.whl
+pipx install lefttosolve_fleet-0.4.4-py3-none-any.whl
 
 # Or in a standard Python virtual environment:
 # Linux / macOS / WSL2:
@@ -125,7 +125,7 @@ source .venv/bin/activate
 # Windows PowerShell (use python or py -3, not python3, to avoid the WindowsApps stub):
 # python -m venv .venv   # (or: py -3 -m venv .venv)
 # .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.4.3-py3-none-any.whl
+pip install lefttosolve_fleet-0.4.4-py3-none-any.whl
 ```
 
 <details>

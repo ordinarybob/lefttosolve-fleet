@@ -19,7 +19,7 @@ from lts_fleet import dev_telemetry, discover, http_util, hygiene, submitter
 from lts_fleet.cli import main as cli_main
 from lts_fleet.config import FleetConfig, derive_rss_cap_mb
 from lts_fleet.gui_server import create_gui_server
-from lts_fleet.resources import compute_budget
+from lts_fleet.resources import HostSnapshot, compute_budget
 
 
 def _make_cfg(tmp: Path) -> FleetConfig:
@@ -441,7 +441,8 @@ class TestDevTelemetry(unittest.TestCase):
         )
         (self.cfg.paths.handoff_processing / "t1.json").write_text('{"problem":"x"}', encoding="utf-8")
 
-        lean_mem = compute_budget(self.cfg.aggressiveness, overrides=self.cfg.data.get("resources")).lean_memory_mb
+        fake_snap = HostSnapshot("win32", 16, 32.0, 24.0, 8.0, 25.0)
+        lean_mem = compute_budget(self.cfg.aggressiveness, host=fake_snap, overrides=self.cfg.data.get("resources")).lean_memory_mb
         compile_cap = float(derive_rss_cap_mb(lean_mem, verify=False))
         verify_cap = float(derive_rss_cap_mb(lean_mem, verify=True))
         mid_rss = min(verify_cap - 10.0, compile_cap + 250.0) if verify_cap > compile_cap + 20.0 else compile_cap - 10.0
@@ -455,15 +456,34 @@ class TestDevTelemetry(unittest.TestCase):
         }
         with (
             mock.patch.object(hygiene.sys, "platform", "win32"),
+            mock.patch("lts_fleet.resources.probe_host", return_value=fake_snap),
             mock.patch.object(hygiene, "_enumerate_processes", return_value=([fake_proc], "")),
             mock.patch.object(hygiene, "lock_owner_is_alive", return_value=True),
             mock.patch.object(hygiene, "pid_is_alive", return_value=False),
             mock.patch.object(hygiene, "_terminate_verified_pid", return_value=True) as mock_kill,
         ):
             res = hygiene.sweep_worker_orphans(self.cfg, enforce=True)
+        self.assertEqual(res["matched_boundary"], 1)
         self.assertEqual(res["flagged"], [])
         self.assertEqual(res["reaped"], [])
         mock_kill.assert_not_called()
+
+        # Negative control: once submitter is idle (no processing ticket), dead-parent orphan is flagged
+        (self.cfg.paths.handoff_processing / "t1.json").unlink()
+        idle_proc = dict(fake_proc, rss_mb=compile_cap - 10.0)
+        with (
+            mock.patch.object(hygiene.sys, "platform", "win32"),
+            mock.patch("lts_fleet.resources.probe_host", return_value=fake_snap),
+            mock.patch.object(hygiene, "_enumerate_processes", return_value=([idle_proc], "")),
+            mock.patch.object(hygiene, "lock_owner_is_alive", return_value=True),
+            mock.patch.object(hygiene, "pid_is_alive", return_value=False),
+            mock.patch.object(hygiene, "_terminate_verified_pid", return_value=True) as mock_kill2,
+        ):
+            res2 = hygiene.sweep_worker_orphans(self.cfg, enforce=False)
+        self.assertEqual(res2["matched_boundary"], 1)
+        self.assertEqual(len(res2["flagged"]), 1)
+        self.assertIn("dead_parent_orphan", res2["flagged"][0]["reason"])
+        mock_kill2.assert_not_called()
 
     def test_resolve_oma_env_first_send_timeout_and_github_auth(self) -> None:
         fc = self.cfg.paths.worker_fc("a")
