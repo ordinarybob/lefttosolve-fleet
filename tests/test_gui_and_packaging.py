@@ -6249,6 +6249,76 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(st_h2, 200)
         self.assertIs(json.loads(raw_h2)["ui_active"], True)
 
+        # 6) POST /api/shutdown closes standalone app window synchronously once (both tray and non-tray managed runs)
+        orig_create_srv = gui_server.create_gui_server
+        for use_tray, open_browser in ((True, False), (False, True)):
+            srv_box: list[gui_server.FleetGuiServer] = []
+            sync_close_events: list[str] = []
+
+            def _wrap_create(*args: object, **kwargs: object) -> gui_server.FleetGuiServer:
+                s = orig_create_srv(*args, **kwargs)
+                srv_box.append(s)
+                return s
+
+            def _fake_create_tray2(service: object, **kwargs: object) -> object:
+                class _Tray2:
+                    def start(self) -> bool:
+                        return True
+                    def stop(self) -> None:
+                        return None
+                return _Tray2()
+
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(gui_server, "create_gui_server", side_effect=_wrap_create),
+                mock.patch.object(gui_server, "create_tray_controller", side_effect=_fake_create_tray2),
+                mock.patch.object(gui_server, "launch_ui_window", return_value=(True, "mock-app", None)),
+                mock.patch.object(
+                    gui_server,
+                    "close_existing_ui_windows",
+                    side_effect=lambda: (sync_close_events.append("closed") or 1),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                t2 = threading.Thread(
+                    target=gui_server.run_gui_server,
+                    kwargs={
+                        "config_path": self.cfg_path,
+                        "host": "127.0.0.1",
+                        "port": 0,
+                        "open_browser": open_browser,
+                        "allow_multiple": True,
+                        "enable_tray": use_tray,
+                    },
+                    daemon=True,
+                )
+                t2.start()
+                dl = time.monotonic() + 5.0
+                while (not srv_box or not srv_box[0]._serving_event.is_set()) and time.monotonic() < dl:
+                    time.sleep(0.02)
+                self.assertEqual(len(srv_box), 1)
+                msrv = srv_box[0]
+                if use_tray:
+                    dl_tray = time.monotonic() + 2.0
+                    while not getattr(msrv, "tray_active", False) and time.monotonic() < dl_tray:
+                        time.sleep(0.01)
+                c2 = http.client.HTTPConnection("127.0.0.1", msrv.bound_port, timeout=5.0)
+                try:
+                    c2.request(
+                        "POST",
+                        "/api/shutdown",
+                        body=b"{}",
+                        headers={"X-LTS-Token": msrv.auth_token, "Content-Type": "application/json"},
+                    )
+                    r2 = c2.getresponse()
+                    self.assertEqual(r2.status, 200)
+                    r2.read()
+                finally:
+                    c2.close()
+                t2.join(timeout=5.0)
+                self.assertFalse(t2.is_alive())
+                self.assertEqual(sync_close_events, ["closed"])
+
     def test_codex_cli_log_parses_mcp_web_search_and_strips_pwsh_preamble(self) -> None:
         from lts_fleet import transcript_feed as tf
 

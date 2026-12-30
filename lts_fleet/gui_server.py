@@ -1410,6 +1410,8 @@ class FleetGuiServer(ThreadingHTTPServer):
         self._redirect_dirs: list[Path] = []
         self._closed = False
         self._managed_by_run_loop = False
+        self._close_ui_on_shutdown = False
+        self._ui_windows_closed = False
         self._serving = False
         self._shutdown_dispatched = False
         self.verbose = verbose
@@ -1552,6 +1554,16 @@ class FleetGuiServer(ThreadingHTTPServer):
             self._redirect_dirs.clear()
         for d in dirs:
             shutil.rmtree(d, ignore_errors=True)
+
+    def close_ui_windows_once(self) -> int:
+        with self._cleanup_lock:
+            if self._ui_windows_closed:
+                return 0
+            self._ui_windows_closed = True
+        try:
+            return close_existing_ui_windows()
+        except Exception:
+            return 0
 
     def request_shutdown(self) -> None:
         """Signal the GUI server to stop cleanly without affecting detached fleet daemons."""
@@ -2301,17 +2313,9 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         if path == "/api/shutdown":
             self.server.stop_event.set()
             self._send_json(HTTPStatus.OK, {"ok": True, "stopping": True}, close_connection=True)
+            if getattr(self.server, "_close_ui_on_shutdown", False) or getattr(self.server, "tray_active", False):
+                self.server.close_ui_windows_once()
             self.server.request_shutdown()
-            if getattr(self.server, "tray_active", False):
-                def _close_windows_fallback() -> None:
-                    try:
-                        close_existing_ui_windows()
-                    except Exception:
-                        pass
-
-                timer = threading.Timer(0.15, _close_windows_fallback)
-                timer.daemon = True
-                timer.start()
             return
 
         if path not in _API_ROUTE_METHODS:
@@ -2887,6 +2891,7 @@ def run_gui_server(
         nonlocal serve_thread
         srv = create_gui_server(config_path=config_path, host=host, port=port, verbose=verbose)
         srv._managed_by_run_loop = True
+        srv._close_ui_on_shutdown = bool(open_browser)
         srv.on_workspace_changed = _migrate_instance_record
         if hasattr(srv.service, "on_workspace_changed"):
             try:
@@ -2943,6 +2948,7 @@ def run_gui_server(
             if enable_tray is None
             else (bool(enable_tray) and sys.platform == "win32")
         )
+        server._close_ui_on_shutdown = bool(open_browser or use_tray)
         ui_open_lock = threading.Lock()
         last_ui_launch_ts_ref: list[float] = [0.0]
 
@@ -2982,10 +2988,7 @@ def run_gui_server(
                     )
 
         def _quit_gui_from_tray() -> None:
-            try:
-                close_existing_ui_windows()
-            except Exception:
-                pass
+            server.close_ui_windows_once()
             server.request_shutdown()
 
         def _on_tray_closed() -> None:
@@ -3070,6 +3073,8 @@ def run_gui_server(
             server.stop_event.set()
     finally:
         try:
+            if server is not None and getattr(server, "_close_ui_on_shutdown", False):
+                server.close_ui_windows_once()
             if tray is not None:
                 try:
                     tray.stop()

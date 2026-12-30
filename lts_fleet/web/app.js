@@ -12019,11 +12019,14 @@
           return;
         }
         quitBtn.disabled = true;
+        const prevStopped = state.serverStopped;
         try {
           await flushPendingUiPrefs();
+          state.serverStopped = true;
           await api("POST", "/api/shutdown", {});
           applyServerStoppedState({ broadcast: true, showToast: true });
         } catch (err) {
+          state.serverStopped = prevStopped;
           quitBtn.disabled = false;
           if (!err.handled) toast(`Could not stop GUI server: ${err.message}`, "err");
         }
