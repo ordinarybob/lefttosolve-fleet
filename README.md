@@ -21,50 +21,50 @@ Opening a few AI agents in a single harness to work as solvers is easy. Opening 
 
 **LeftToSolve Fleet (`lts-fleet`)** is not a passive script wrapper — it is a **closed-loop, self-tuning solver-fleet orchestration engine** built around four pillars that continuously maximize **solving efficiency**:
 
-1. **Deterministic Hygiene Daemon & Harness-Local Active Overseers:** A deterministic background Hygiene Daemon handles continuous race-checks, soundness spot-checks, orphan-process cleanup (controlled by a single `hygiene.orphan_guard_enabled` toggle), and scratch/artifact pruning automatically. Each supported harness runs its own harness-local Active Overseer (`overseer.per_harness: true`), skeptically inspecting actual `.lean` files on disk, killing sunk-cost loops, salvaging timed-out progress via **Structured Partial-Work Rescue (`lts-fleet release --rescue`)**, and exchanging cross-harness wins and dead-end blocks exclusively through the neutral `lts-fleet` bus (`claims/armada_bus.jsonl`, `claims/skip_targets.jsonl`, and `docs/LEAN4_PATTERNS.md`).
-2. **Closed-Loop Self-Tuning Resource Controller & Remote Compile Offload:** Locally, `CompileSlotGate` (`quiet` | `balanced` | `max`) continuously probes live OS/cgroup/commit-safe RAM, accounts for the 20-second cold-start memory ramp of sibling Lean runs, dynamically paces concurrent compiles with shipping-lane priority and per-worker interactive serialization, and hot-reloads config edits with zero restarts. For heavy builds, built-in **SSH (`"ssh"`), HTTP (`"http"` + cross-platform `lts-fleet compile-worker` on Windows/macOS/Linux), and Hybrid (`"hybrid"`) remote compile offload** provide per-host `.olean` caching, per-problem-root `oma_lake_build_<root>.lock` (plus `oma_lake_build_fc.lock`) + `.olean`/`.trace` parity, zero hold-and-wait slot scheduling, and strictly local credentials. *(In the Setup Wizard, these map to **Starfighter** = `"local"`, **Admiral** = remote `"ssh"`/`"http"`, and **Armada** = `"hybrid"`.)*
-3. **Unified `pools` Dispatch, MCP Server & Atomic Root Inlining:** `schema_version: 2` `pools` configuration lets you mix harnesses, models, and target tiers (`any`, `roots_and_leaves`, `deep_and_rescue`, `rescue_only`), expose shared fleet tools over **`lts-fleet mcp`** (with one-click harness registration), acquire collision-proof atomic `O_CREAT|O_EXCL` claim locks, and merge internal `H1..Hk` helper proofs into one standalone `<= 1,600 KiB` `proofs/<root>.lean` via **`lts-fleet inline`**.
-4. **Zero-Wait Non-Blocking Submission Pipeline (`<1s` Handoff):** The moment a proof compiles cleanly, the solver hands it off in under a second and sweeps the next sibling leaf while managed background daemons (`lts-fleet up --detach` — refresher, Hygiene Daemon, and submitter(s)) run full verification (accelerated by an 8-hour live exact-SHA256 verification cache), auto-recover from transient hiccups, and flush `OMA_SUBMIT=site` batches with adaptive backoff.
+1. **Automated Hygiene & Active Overseers:** A background hygiene service continuously handles race checks, soundness spot-checks, orphan-process cleanup, and workspace pruning. Optional harness-local Overseers inspect actual proof files on disk, stop stuck loops early, salvage partial work from timed-out runs, and share wins and dead ends across harnesses through a neutral fleet bus.
+2. **Self-Tuning Hardware Pacing & Multi-Machine Offload:** Locally, LeftToSolve Fleet continuously tracks live free RAM and CPU, accounts for sibling Lean startups, paces concurrent compiles smoothly across **Quiet**, **Balanced**, and **Max** modes, and picks up config changes without restarts. When you need more muscle, built-in **Admiral** and **Armada** remote offload routes heavy proof checking to other Windows, macOS, or Linux machines over SSH or HTTP while keeping your GitHub credentials strictly on your main computer.
+3. **Multi-Harness Pools, Shared Tools & Root Inlining:** Mix different AI apps, models, and problem tiers in one unified fleet, connect any agent through the shared MCP tool server with one-click registration, prevent duplicate work with collision-proof claim locks, and combine verified helper lemmas into clean standalone proofs automatically.
+4. **Instant Proof Handoff:** The moment a proof compiles cleanly, the solver drops it off in under a second and moves straight to the next problem. Managed background services handle full verification, reuse recent verification caches, recover automatically from transient hiccups, and batch-upload accepted proofs to LeftToSolve.com.
 
 ---
 
 ## How the Self-Improving Fleet Works
 
 ```
-                 ┌──────────────────────────────────────────────────────┐
-                 │  Hygiene Daemon + Harness-Local Active Overseers     │
-                 │  • Automated race-checks, spot-checks & orphan guard │
-                 │  • Kills stuck loops, rescues partials (--rescue)    │
-                 │  • Shares wins & blocks via neutral lts-fleet bus    │
-                 └───────────────┬──────────────────────▲───────────────┘
-      inbox nudges + upgraded    │                      │ live telemetry + actual .lean
-      SOP / patterns / skip-list │                      │ files + submitter outcomes
-       ┌─────────────────────────┼──────────────────────┼─────────────────┐
-       ▼                         ▼                      │                 ▼
-┌──────────────┐          ┌──────────────┐              │          ┌──────────────┐
-│  Solver A    │          │  Solver B    │     ...      │          │  Solver N    │
-│ (worktree A) │          │ (worktree B) │              │          │ (worktree N) │
-└──────┬───────┘          └──────┬───────┘              │          └──────┬───────┘
-       └────────────┬────────────┴──────────────────────┴───────┬─────────┘
-                    ▼                                           ▼
-      ┌──────────────────────────────────┐        ┌──────────────────────────────┐
-      │ Self-Tuning RAM & CPU Controller │        │ Instant Drop-Off (<1s)       │
-      │ Live OS RAM probe + 20s ramp cap │        │ → Managed Background Daemons │
-      │ quiet | balanced | max hot-reload│        │   (lts-fleet up --detach)    │
-      └────────────────┬─────────────────┘        └──────────────┬───────────────┘
-                       ▼                                         ▼
-      ┌──────────────────────────────────┐        ┌──────────────────────────────┐
-      │ Lean 4 Kernel Proof Checker      │        │ Full Verification & Adaptive │
-      │ (shared Mathlib .olean cache)    │        │ Batch Upload (OMA_SUBMIT)    │
-      └──────────────────────────────────┘        └──────────────────────────────┘
+                 ┌──────────────────────────────────────────────────┐
+                 │      Hygiene Service + Active AI Overseers       │
+                 │  • Race checks, spot-checks & automatic cleanup  │
+                 │  • Stops stuck loops & salvages partial proofs   │
+                 │  • Shares wins & dead ends across every harness  │
+                 └───────────────┬──────────────────▲───────────────┘
+      nudges + updated guides,   │                  │ live activity, proof files
+      patterns & skip lists      │                  │ & upload results
+       ┌─────────────────────────┼──────────────────┼─────────────────┐
+       ▼                         ▼                  │                 ▼
+┌──────────────┐          ┌──────────────┐          │          ┌──────────────┐
+│  Solver A    │          │  Solver B    │   ...    │          │  Solver N    │
+│ (isolated)   │          │ (isolated)   │          │          │ (isolated)   │
+└──────┬───────┘          └──────┬───────┘          │          └──────┬───────┘
+       └────────────┬────────────┴──────────────────┴───────┬─────────┘
+                    ▼                                       ▼
+      ┌──────────────────────────────────┐    ┌─────────────────────────────┐
+      │ Self-Tuning RAM & CPU Pacing     │    │ Instant Proof Drop-Off (<1s)│
+      │ Starfighter • Admiral • Armada   │    │ → Background Verify & Send  │
+      │ Quiet • Balanced • Max           │    │   with Auto-Recovery        │
+      └────────────────┬─────────────────┘    └──────────────┬──────────────┘
+                       ▼                                     ▼
+      ┌──────────────────────────────────┐    ┌─────────────────────────────┐
+      │ Lean 4 Proof Checker             │    │ Verified Batch Upload       │
+      │ Shared Mathlib cache             │    │ to LeftToSolve.com          │
+      └──────────────────────────────────┘    └─────────────────────────────┘
 ```
 
 ### Why the Fleet Compounds Over Time
 
-- **Failure Immunity (Shared Fleet Memory):** When any solver hits an unprovable core, mis-stated lemma, or dead tree, releasing with `--reason` writes to `claims/skip_targets.jsonl` — mechanically blocking every sibling agent from ever wasting cycles on that dead end again.
-- **Anti-Drift Active Optimization:** Unsupervised LLM fleets degrade over long runs (shopping without compiling, chasing held points on open conjectures, retrying flaky steps). The Active Overseer enforces hard 5-minute feasibility and 20-minute kill-switch discipline, catches live online PR races, and turns repeated failure classes (`>= 2` times) into permanent workflow/config upgrades ("every retry is a tooling bug").
-- **Cross-Agent Pattern Harvesting:** Breakthrough Lean 4 kernel speedups and proof techniques discovered by top-performing solvers are codified into [`docs/LEAN4_PATTERNS.md`](docs/LEAN4_PATTERNS.md) (already seeded with **26 production-verified patterns** giving up to 30–50× kernel speedups) and [`docs/FLEET_SOP.md`](docs/FLEET_SOP.md) and shared through the neutral fleet bus so every pool benefits immediately.
-- **Self-Tuning Hardware Saturation:** Because AI agents spend ~65–80% of wall time thinking on LLM calls and only ~20–35% compiling, `CompileSlotGate` safely oversubscribes agents (`~2×` compile slots) while dynamically throttling bursts against live free RAM — delivering maximum throughput without OOM-thrashing your machine.
+- **Shared Failure Memory:** When any solver hits an unprovable core, mis-stated lemma, or dead tree, that target is added to a shared skip list so no sibling agent ever wastes time on it again.
+- **Anti-Drift Active Oversight:** Unsupervised AI fleets drift over long runs — shopping without compiling, chasing dead points, or looping on flaky steps. Active Overseers enforce strict time budgets, catch live online races, and turn repeated snags into permanent workflow upgrades.
+- **Cross-Agent Pattern Harvesting & Cargo Packs:** Breakthrough Lean 4 speedups discovered by your strongest solvers are captured into [`docs/LEAN4_PATTERNS.md`](docs/LEAN4_PATTERNS.md) and [`docs/FLEET_SOP.md`](docs/FLEET_SOP.md), shared across every pool, and synced between fleets via Cargo Packs.
+- **Full Hardware Utilization Without Lockups:** Because AI agents spend most of their time waiting on model responses and only a fraction compiling Lean, the resource controller safely runs more solvers than compile slots while throttling bursts against live free RAM.
 
 ---
 
