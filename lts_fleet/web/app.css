@@ -3791,25 +3791,25 @@ details[open] > summary .feed-chevron::before {
   }
 }
 
-/* Topbar animation toggle & 5-step Harvest Optimizations modal */
+/* Topbar animation toggle & 5-step Deliver Munitions modal */
 .topbar-anim-toggle.is-off {
   color: var(--text-secondary);
   border-color: var(--border-strong, var(--border));
   background: var(--surface-alt, rgba(255, 255, 255, 0.04));
 }
 
-.modal-harvest {
+.modal-munitions {
   max-width: 880px;
 }
 
-.harvest-stepper {
+.munitions-stepper {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 12px;
 }
 
-.harvest-step-pill {
+.munitions-step-pill {
   flex: 1 1 120px;
   padding: 6px 10px;
   border-radius: 6px;
@@ -3822,29 +3822,29 @@ details[open] > summary .feed-chevron::before {
   text-align: center;
 }
 
-.harvest-step-pill.is-active {
+.munitions-step-pill.is-active {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--text);
 }
 
-.harvest-step-pill.is-done {
+.munitions-step-pill.is-done {
   border-color: var(--ok);
   color: var(--ok);
 }
 
-.harvest-step-pill:disabled {
+.munitions-step-pill:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
 
-.harvest-sources-grid {
+.munitions-sources-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
 }
 
-.harvest-source-row {
+.munitions-source-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3856,8 +3856,8 @@ details[open] > summary .feed-chevron::before {
   font-size: 12px;
 }
 
-.harvest-litigate-bar,
-.harvest-review-bar {
+.munitions-litigate-bar,
+.munitions-review-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3865,7 +3865,7 @@ details[open] > summary .feed-chevron::before {
   flex-wrap: wrap;
 }
 
-.harvest-items-list {
+.munitions-items-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3874,7 +3874,7 @@ details[open] > summary .feed-chevron::before {
   padding-right: 4px;
 }
 
-.harvest-item-card {
+.munitions-item-card {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 12px;
@@ -3884,11 +3884,11 @@ details[open] > summary .feed-chevron::before {
   gap: 6px;
 }
 
-.harvest-item-card.is-unchecked {
+.munitions-item-card.is-unchecked {
   opacity: 0.65;
 }
 
-.harvest-item-head {
+.munitions-item-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3896,15 +3896,15 @@ details[open] > summary .feed-chevron::before {
   flex-wrap: wrap;
 }
 
-.harvest-item-meta {
+.munitions-item-meta {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
 
-.harvest-item-card input[type="text"],
-.harvest-item-card textarea {
+.munitions-item-card input[type="text"],
+.munitions-item-card textarea {
   width: 100%;
   box-sizing: border-box;
   border: 1px solid var(--border);
@@ -3915,14 +3915,14 @@ details[open] > summary .feed-chevron::before {
   font-size: 12px;
 }
 
-.harvest-item-card textarea {
+.munitions-item-card textarea {
   min-height: 92px;
   resize: vertical;
   line-height: 1.4;
 }
 
-.harvest-redactions-box,
-.harvest-upload-summary {
+.munitions-redactions-box,
+.munitions-upload-summary {
   padding: 9px 12px;
   border-radius: 7px;
   border: 1px solid var(--border);
@@ -3930,35 +3930,35 @@ details[open] > summary .feed-chevron::before {
   font-size: 12.5px;
 }
 
-.harvest-scan-grid {
+.munitions-scan-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 10px;
 }
 
-.harvest-check-card {
+.munitions-check-card {
   padding: 10px 12px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface-alt, rgba(255, 255, 255, 0.03));
 }
 
-.harvest-check-card.harvest-check-ok {
+.munitions-check-card.munitions-check-ok {
   border-color: var(--ok);
 }
 
-.harvest-check-card.harvest-check-fail {
+.munitions-check-card.munitions-check-fail {
   border-color: var(--err);
 }
 
-.harvest-check-head {
+.munitions-check-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
 
-.harvest-findings-list {
+.munitions-findings-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -3970,19 +3970,19 @@ details[open] > summary .feed-chevron::before {
   background: var(--code-bg);
 }
 
-.harvest-finding-row {
+.munitions-finding-row {
   font-size: 12px;
   line-height: 1.4;
 }
 
-.harvest-review-pre {
+.munitions-review-pre {
   max-height: 360px;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
 }
 
-.harvest-upload-actions {
+.munitions-upload-actions {
   flex-wrap: wrap;
 }
 

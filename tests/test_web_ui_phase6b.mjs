@@ -2097,7 +2097,7 @@ test("animations toggle persists locally, updates DOM/aria, and syncs ui_prefs",
   assert.equal(btn.getAttribute("aria-pressed"), "true");
 });
 
-test("harvest modal enforces 5-step gate, blocks unsafe payloads, previews, and handles upload/fallback", async () => {
+test("Deliver Munitions modal enforces 5-step gate, blocks unsafe payloads, previews, and handles delivery/fallback", async () => {
   let preparePass = false;
   let uploadMode = "gh_ok";
   const mkResp = (status, body) => ({
@@ -2114,49 +2114,49 @@ test("harvest modal enforces 5-step gate, blocks unsafe payloads, previews, and 
   const sb = makeSandbox({
     authToken: "tok-harv-1",
     prefillElements: [
-      ["modal-harvest", "div"],
-      ["harvest-target-repo", "span"],
-      ["harvest-stepper", "div"],
-      ["harvest-error-banner", "div"],
-      ["harvest-error-text", "span"],
-      ["harvest-step-1", "section"],
-      ["harvest-scan-status", "div"],
-      ["harvest-sources-list", "div"],
-      ["harvest-category-chips", "div"],
-      ["btn-harvest-rescan", "button"],
-      ["btn-harvest-to-litigate", "button"],
-      ["harvest-step-2", "section"],
-      ["harvest-selected-count", "span"],
-      ["harvest-title-input", "input"],
-      ["harvest-notes-input", "textarea"],
-      ["harvest-items-list", "div"],
-      ["btn-harvest-to-sanitize", "button"],
-      ["harvest-step-3", "section"],
-      ["harvest-redactions-box", "div"],
-      ["harvest-privacy-card", "div"],
-      ["harvest-privacy-status", "span"],
-      ["harvest-privacy-detail", "p"],
-      ["harvest-safety-card", "div"],
-      ["harvest-safety-status", "span"],
-      ["harvest-safety-detail", "p"],
-      ["harvest-findings-list", "div"],
-      ["btn-harvest-to-review", "button"],
-      ["harvest-step-4", "section"],
-      ["harvest-review-modes", "div"],
-      ["harvest-review-preview", "pre"],
-      ["harvest-step-5", "section"],
-      ["harvest-upload-summary", "div"],
-      ["harvest-upload-result", "div"],
-      ["harvest-upload-result-title", "strong"],
-      ["harvest-upload-result-text", "span"],
-      ["harvest-upload-link-wrap", "div"],
-      ["harvest-upload-link", "a"],
-      ["btn-harvest-upload-gh", "button"],
-      ["btn-harvest-open-url", "button"],
-      ["harvest-gh-hint", "p"],
+      ["modal-munitions", "div"],
+      ["munitions-target-repo", "span"],
+      ["munitions-stepper", "div"],
+      ["munitions-error-banner", "div"],
+      ["munitions-error-text", "span"],
+      ["munitions-step-1", "section"],
+      ["munitions-scan-status", "div"],
+      ["munitions-sources-list", "div"],
+      ["munitions-category-chips", "div"],
+      ["btn-munitions-rescan", "button"],
+      ["btn-munitions-to-litigate", "button"],
+      ["munitions-step-2", "section"],
+      ["munitions-selected-count", "span"],
+      ["munitions-title-input", "input"],
+      ["munitions-notes-input", "textarea"],
+      ["munitions-items-list", "div"],
+      ["btn-munitions-to-sanitize", "button"],
+      ["munitions-step-3", "section"],
+      ["munitions-redactions-box", "div"],
+      ["munitions-privacy-card", "div"],
+      ["munitions-privacy-status", "span"],
+      ["munitions-privacy-detail", "p"],
+      ["munitions-safety-card", "div"],
+      ["munitions-safety-status", "span"],
+      ["munitions-safety-detail", "p"],
+      ["munitions-findings-list", "div"],
+      ["btn-munitions-to-review", "button"],
+      ["munitions-step-4", "section"],
+      ["munitions-review-modes", "div"],
+      ["munitions-review-preview", "pre"],
+      ["munitions-step-5", "section"],
+      ["munitions-upload-summary", "div"],
+      ["munitions-upload-result", "div"],
+      ["munitions-upload-result-title", "strong"],
+      ["munitions-upload-result-text", "span"],
+      ["munitions-upload-link-wrap", "div"],
+      ["munitions-upload-link", "a"],
+      ["btn-munitions-upload-gh", "button"],
+      ["btn-munitions-open-url", "button"],
+      ["munitions-gh-hint", "p"],
     ],
     fetchImpl: async (url) => {
-      if (url.includes("/api/harvest/scan")) {
+      if (url.includes("/api/munitions/scan")) {
         return mkResp(200, {
           ok: true,
           target_repo: "ordinarybob/lefttosolve-fleet-pack",
@@ -2177,7 +2177,7 @@ test("harvest modal enforces 5-step gate, blocks unsafe payloads, previews, and 
           ],
         });
       }
-      if (url.includes("/api/harvest/prepare")) {
+      if (url.includes("/api/munitions/prepare")) {
         if (!preparePass) {
           return mkResp(200, {
             ok: true,
@@ -2200,13 +2200,13 @@ test("harvest modal enforces 5-step gate, blocks unsafe payloads, previews, and 
           target_repo: "ordinarybob/lefttosolve-fleet-pack",
           redactions: ["windows_users_path"],
           security_scan: { passed: true, privacy_findings: [], safety_findings: [], findings: [] },
-          issue_markdown: "## Optimization Harvest Submission\nPattern 42",
+          issue_markdown: "## Deliver Munitions Submission\nPattern 42",
           bundle_json: { schema_version: 1, items: [{ title: "Pattern 42" }] },
-          manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new?labels=optimization-harvest",
+          manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new?labels=deliver-munitions",
           gh: { available: true, authenticated: true, login: "tester" },
         });
       }
-      if (url.includes("/api/harvest/upload")) {
+      if (url.includes("/api/munitions/upload")) {
         if (uploadMode === "gh_ok") {
           return mkResp(200, {
             ok: true,
@@ -2218,58 +2218,58 @@ test("harvest modal enforces 5-step gate, blocks unsafe payloads, previews, and 
           ok: false,
           fallback: "manual_url",
           error: "gh not signed in",
-          manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new?labels=optimization-harvest",
+          manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new?labels=deliver-munitions",
         });
       }
       return mkResp(200, { ok: true });
     },
     extraTestExports: [
       "state",
-      "openHarvestModal",
-      "setHarvestStep",
-      "addCustomHarvestItem",
-      "runHarvestPrepare",
-      "runHarvestUpload",
-      "renderHarvestModal",
+      "openMunitionsModal",
+      "setMunitionsStep",
+      "addCustomMunitionsItem",
+      "runMunitionsPrepare",
+      "runMunitionsUpload",
+      "renderMunitionsModal",
     ],
   });
 
-  await sb.exports.openHarvestModal();
-  assert.equal(sb.exports.state.harvest.items.length, 1);
-  assert.equal(sb.document.getElementById("harvest-target-repo").textContent, "ordinarybob/lefttosolve-fleet-pack");
+  await sb.exports.openMunitionsModal();
+  assert.equal(sb.exports.state.munitions.items.length, 1);
+  assert.equal(sb.document.getElementById("munitions-target-repo").textContent, "ordinarybob/lefttosolve-fleet-pack");
 
-  sb.exports.setHarvestStep(2);
-  sb.exports.addCustomHarvestItem();
-  assert.equal(sb.exports.state.harvest.items.length, 2);
+  sb.exports.setMunitionsStep(2);
+  sb.exports.addCustomMunitionsItem();
+  assert.equal(sb.exports.state.munitions.items.length, 2);
 
   // Blocked sanitize stops progression to Review (step 4)
-  const badOk = await sb.exports.runHarvestPrepare();
+  const badOk = await sb.exports.runMunitionsPrepare();
   assert.equal(badOk, false);
-  assert.equal(sb.document.getElementById("btn-harvest-to-review").disabled, true);
-  assert.equal(sb.document.getElementById("harvest-findings-list").classList.contains("hidden"), false);
-  sb.exports.setHarvestStep(4);
-  assert.equal(sb.exports.state.harvest.step, 3);
+  assert.equal(sb.document.getElementById("btn-munitions-to-review").disabled, true);
+  assert.equal(sb.document.getElementById("munitions-findings-list").classList.contains("hidden"), false);
+  sb.exports.setMunitionsStep(4);
+  assert.equal(sb.exports.state.munitions.step, 3);
 
   // Clean sanitize enables Review and switches between Issue/JSON preview
   preparePass = true;
-  const goodOk = await sb.exports.runHarvestPrepare();
+  const goodOk = await sb.exports.runMunitionsPrepare();
   assert.equal(goodOk, true);
-  assert.equal(sb.document.getElementById("btn-harvest-to-review").disabled, false);
-  sb.exports.setHarvestStep(4);
-  assert.equal(sb.exports.state.harvest.step, 4);
-  assert.match(sb.document.getElementById("harvest-review-preview").textContent, /Pattern 42/);
-  sb.exports.state.harvest.reviewMode = "json";
-  sb.exports.renderHarvestModal();
-  assert.match(sb.document.getElementById("harvest-review-preview").textContent, /"schema_version": 1/);
+  assert.equal(sb.document.getElementById("btn-munitions-to-review").disabled, false);
+  sb.exports.setMunitionsStep(4);
+  assert.equal(sb.exports.state.munitions.step, 4);
+  assert.match(sb.document.getElementById("munitions-review-preview").textContent, /Pattern 42/);
+  sb.exports.state.munitions.reviewMode = "json";
+  sb.exports.renderMunitionsModal();
+  assert.match(sb.document.getElementById("munitions-review-preview").textContent, /"schema_version": 1/);
 
   // Upload success via gh
-  sb.exports.setHarvestStep(5);
-  await sb.exports.runHarvestUpload();
-  assert.equal(sb.document.getElementById("harvest-upload-link").getAttribute("href"), "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/7");
-  assert.equal(sb.document.getElementById("harvest-upload-link-wrap").classList.contains("hidden"), false);
+  sb.exports.setMunitionsStep(5);
+  await sb.exports.runMunitionsUpload();
+  assert.equal(sb.document.getElementById("munitions-upload-link").getAttribute("href"), "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/7");
+  assert.equal(sb.document.getElementById("munitions-upload-link-wrap").classList.contains("hidden"), false);
 
   // Manual URL fallback
   uploadMode = "fallback";
-  await sb.exports.runHarvestUpload();
-  assert.equal(sb.document.getElementById("harvest-upload-result").classList.contains("banner-warn"), true);
+  await sb.exports.runMunitionsUpload();
+  assert.equal(sb.document.getElementById("munitions-upload-result").classList.contains("banner-warn"), true);
 });

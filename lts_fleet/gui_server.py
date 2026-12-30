@@ -159,9 +159,9 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/overseer/nudge": ("POST",),
     "/api/overseer/prune-scratch": ("POST",),
     "/api/overseer/prune-artifacts": ("POST",),
-    "/api/harvest/scan": ("GET",),
-    "/api/harvest/prepare": ("POST",),
-    "/api/harvest/upload": ("POST",),
+    "/api/munitions/scan": ("GET",),
+    "/api/munitions/prepare": ("POST",),
+    "/api/munitions/upload": ("POST",),
     "/api/shutdown": ("POST",),
 }
 _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
@@ -2165,9 +2165,9 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 cfg = FleetConfig.load(explicit_path=svc.config_path, allow_corrupt=True)
                 self._send_json(HTTPStatus.OK, collect_dev_health(cfg, live_check=True, lookback_hours=float(hours)))
                 return
-            if path == "/api/harvest/scan":
+            if path == "/api/munitions/scan":
                 ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
-                self._send_json(HTTPStatus.OK, _ws_call(svc, "harvest_scan", ws_hdr))
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "munitions_scan", ws_hdr))
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown API endpoint: {path}"})
         except ConflictError as exc:
@@ -2327,13 +2327,13 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             if path == "/api/ui-prefs":
                 self._send_json(HTTPStatus.OK, svc.save_ui_prefs(body))
                 return
-            if path == "/api/harvest/prepare":
+            if path == "/api/munitions/prepare":
                 items = body.get("items")
                 if not isinstance(items, list) or any(not isinstance(x, dict) for x in items):
                     raise ValueError("Field 'items' must be a list of objects.")
                 res = _ws_call(
                     svc,
-                    "harvest_prepare",
+                    "munitions_prepare",
                     ws_hdr,
                     items=items,
                     title=_req_str(body, "title", default=""),
@@ -2341,13 +2341,13 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
-            if path == "/api/harvest/upload":
+            if path == "/api/munitions/upload":
                 items = body.get("items")
                 if not isinstance(items, list) or any(not isinstance(x, dict) for x in items):
                     raise ValueError("Field 'items' must be a list of objects.")
                 res = _ws_call(
                     svc,
-                    "harvest_upload",
+                    "munitions_upload",
                     ws_hdr,
                     items=items,
                     title=_req_str(body, "title", default=""),

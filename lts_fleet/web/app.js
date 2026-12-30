@@ -189,7 +189,7 @@
     fleetModalErrors: {},
     fleetModalSaving: false,
     fleetModalBaseSettings: null,
-    harvest: {
+    munitions: {
       step: 1,
       loading: false,
       scan: null,
@@ -11412,9 +11412,9 @@
     }
   }
 
-  // ---------- Harvest Optimizations (5-step community pack modal) ----------
+  // ---------- Deliver Munitions (5-step community pack modal) ----------
 
-  const HARVEST_CATEGORY_LABELS = {
+  const MUNITIONS_CATEGORY_LABELS = {
     lean_pattern: "Lean 4 Pattern",
     sop_guardrail: "SOP Guardrail",
     prompt_refinement: "Prompt Refinement",
@@ -11423,35 +11423,35 @@
     custom: "Custom Optimization",
   };
 
-  function getSelectedHarvestItems() {
-    return (state.harvest.items || []).filter((it) => it && it.selected !== false && (String(it.title || "").trim() || String(it.content || "").trim()));
+  function getSelectedMunitionsItems() {
+    return (state.munitions.items || []).filter((it) => it && it.selected !== false && (String(it.title || "").trim() || String(it.content || "").trim()));
   }
 
-  function setHarvestStep(step) {
+  function setMunitionsStep(step) {
     const next = Math.max(1, Math.min(5, Number(step) || 1));
-    if (next >= 4 && !(state.harvest.prepared && state.harvest.prepared.security_scan && state.harvest.prepared.security_scan.passed)) {
+    if (next >= 4 && !(state.munitions.prepared && state.munitions.prepared.security_scan && state.munitions.prepared.security_scan.passed)) {
       return;
     }
-    state.harvest.step = next;
-    state.harvest.error = "";
-    renderHarvestModal();
+    state.munitions.step = next;
+    state.munitions.error = "";
+    renderMunitionsModal();
   }
 
-  function syncHarvestHeaderFields() {
-    const titleEl = $("harvest-title-input");
-    const notesEl = $("harvest-notes-input");
-    if (titleEl) state.harvest.title = String(titleEl.value || "");
-    if (notesEl) state.harvest.notes = String(notesEl.value || "");
+  function syncMunitionsHeaderFields() {
+    const titleEl = $("munitions-title-input");
+    const notesEl = $("munitions-notes-input");
+    if (titleEl) state.munitions.title = String(titleEl.value || "");
+    if (notesEl) state.munitions.notes = String(notesEl.value || "");
   }
 
-  function addCustomHarvestItem() {
-    syncHarvestHeaderFields();
-    if (!Array.isArray(state.harvest.items)) state.harvest.items = [];
-    const idx = state.harvest.items.length + 1;
-    state.harvest.items.push({
+  function addCustomMunitionsItem() {
+    syncMunitionsHeaderFields();
+    if (!Array.isArray(state.munitions.items)) state.munitions.items = [];
+    const idx = state.munitions.items.length + 1;
+    state.munitions.items.push({
       id: `custom:${Date.now()}:${idx}`,
       category: "custom",
-      category_label: HARVEST_CATEGORY_LABELS.custom,
+      category_label: MUNITIONS_CATEGORY_LABELS.custom,
       target_file: "intake/README.md",
       source: "Manual entry",
       title: "",
@@ -11459,22 +11459,22 @@
       content: "",
       selected: true,
     });
-    state.harvest.prepared = null;
-    state.harvest.uploadResult = null;
-    renderHarvestModal();
+    state.munitions.prepared = null;
+    state.munitions.uploadResult = null;
+    renderMunitionsModal();
   }
 
-  function renderHarvestModal() {
-    const h = state.harvest;
+  function renderMunitionsModal() {
+    const h = state.munitions;
     const step = Math.max(1, Math.min(5, Number(h.step) || 1));
     const prepPassed = Boolean(h.prepared && h.prepared.security_scan && h.prepared.security_scan.passed);
-    setText("harvest-target-repo", h.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
+    setText("munitions-target-repo", h.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
 
     // Stepper pills
-    const stepper = $("harvest-stepper");
+    const stepper = $("munitions-stepper");
     if (stepper && typeof stepper.querySelectorAll === "function") {
-      stepper.querySelectorAll("[data-harvest-step]").forEach((btn) => {
-        const s = Number(btn.getAttribute("data-harvest-step") || 0);
+      stepper.querySelectorAll("[data-munitions-step]").forEach((btn) => {
+        const s = Number(btn.getAttribute("data-munitions-step") || 0);
         btn.classList.toggle("is-active", s === step);
         btn.classList.toggle("is-done", s < step || (s === 3 && prepPassed));
         btn.disabled = s >= 4 && !prepPassed;
@@ -11482,20 +11482,20 @@
     }
 
     for (let i = 1; i <= 5; i += 1) {
-      const panel = $(`harvest-step-${i}`);
+      const panel = $(`munitions-step-${i}`);
       if (panel) panel.classList.toggle("hidden", i !== step);
     }
 
-    const errBanner = $("harvest-error-banner");
+    const errBanner = $("munitions-error-banner");
     if (errBanner) {
       errBanner.classList.toggle("hidden", !h.error);
-      setText("harvest-error-text", h.error || "");
+      setText("munitions-error-text", h.error || "");
     }
 
     // Step 1: Harvest
-    const scanStatusEl = $("harvest-scan-status");
-    const sourcesEl = $("harvest-sources-list");
-    const chipsEl = $("harvest-category-chips");
+    const scanStatusEl = $("munitions-scan-status");
+    const sourcesEl = $("munitions-sources-list");
+    const chipsEl = $("munitions-category-chips");
     if (h.loading) {
       if (scanStatusEl) scanStatusEl.textContent = "Scanning workspace locally (read-only)...";
     } else if (h.scan) {
@@ -11512,7 +11512,7 @@
             const count = Number(s.candidates || 0);
             const badgeCls = s.present ? (count > 0 ? "badge-ok" : "badge-muted") : "badge-muted";
             const badgeTxt = !s.present ? "Absent" : (count > 0 ? `${count} found` : "Clean");
-            return `<div class="harvest-source-row"><span class="mono">${esc(s.source || "")}</span><span class="badge ${badgeCls}">${esc(badgeTxt)}</span></div>`;
+            return `<div class="munitions-source-row"><span class="mono">${esc(s.source || "")}</span><span class="badge ${badgeCls}">${esc(badgeTxt)}</span></div>`;
           })
           .join("");
       }
@@ -11521,67 +11521,67 @@
         const entries = Object.entries(counts);
         chipsEl.innerHTML = entries.length
           ? entries
-              .map(([k, v]) => `<span class="badge badge-info">${esc(HARVEST_CATEGORY_LABELS[k] || k)}: ${esc(String(v))}</span>`)
+              .map(([k, v]) => `<span class="badge badge-info">${esc(MUNITIONS_CATEGORY_LABELS[k] || k)}: ${esc(String(v))}</span>`)
               .join("")
           : "";
       }
     } else if (scanStatusEl) {
       scanStatusEl.textContent = "Ready to scan workspace.";
     }
-    const rescanBtn = $("btn-harvest-rescan");
+    const rescanBtn = $("btn-munitions-rescan");
     if (rescanBtn) rescanBtn.disabled = Boolean(h.loading);
-    const toLitBtn = $("btn-harvest-to-litigate");
+    const toLitBtn = $("btn-munitions-to-litigate");
     if (toLitBtn) toLitBtn.disabled = Boolean(h.loading);
 
     // Step 2: Litigate
-    const selectedItems = getSelectedHarvestItems();
-    setText("harvest-selected-count", `${selectedItems.length} selected`);
-    const titleEl = $("harvest-title-input");
+    const selectedItems = getSelectedMunitionsItems();
+    setText("munitions-selected-count", `${selectedItems.length} selected`);
+    const titleEl = $("munitions-title-input");
     if (titleEl && titleEl.value !== h.title) titleEl.value = h.title || "";
-    const notesEl = $("harvest-notes-input");
+    const notesEl = $("munitions-notes-input");
     if (notesEl && notesEl.value !== h.notes) notesEl.value = h.notes || "";
-    const itemsEl = $("harvest-items-list");
+    const itemsEl = $("munitions-items-list");
     if (itemsEl) {
       if (!h.items.length) {
-        itemsEl.innerHTML = `<div class="harvest-redactions-box muted">No candidates discovered yet. Click <strong>+ Add Custom Entry</strong> above to draft a Lean pattern, SOP guardrail, or note manually.</div>`;
+        itemsEl.innerHTML = `<div class="munitions-redactions-box muted">No candidates discovered yet. Click <strong>+ Add Custom Entry</strong> above to draft a Lean pattern, SOP guardrail, or note manually.</div>`;
       } else {
         itemsEl.innerHTML = h.items
           .map((it, idx) => {
             const checked = it.selected !== false ? "checked" : "";
             const uncheckedCls = it.selected === false ? " is-unchecked" : "";
-            const catLbl = HARVEST_CATEGORY_LABELS[it.category] || it.category_label || "Custom";
+            const catLbl = MUNITIONS_CATEGORY_LABELS[it.category] || it.category_label || "Custom";
             return `
-              <div class="harvest-item-card${uncheckedCls}" data-harvest-idx="${idx}">
-                <div class="harvest-item-head">
+              <div class="munitions-item-card${uncheckedCls}" data-munitions-idx="${idx}">
+                <div class="munitions-item-head">
                   <label class="checkbox-row">
-                    <input type="checkbox" class="js-harvest-check" data-harvest-idx="${idx}" ${checked}>
+                    <input type="checkbox" class="js-munitions-check" data-munitions-idx="${idx}" ${checked}>
                     <strong>Include</strong>
                   </label>
-                  <div class="harvest-item-meta">
+                  <div class="munitions-item-meta">
                     <span class="badge badge-info">${esc(catLbl)}</span>
                     <span class="badge badge-muted mono">${esc(it.target_file || "intake/README.md")}</span>
                     <span class="small muted">${esc(it.source || "")}</span>
                   </div>
                 </div>
-                <input type="text" class="js-harvest-title" data-harvest-idx="${idx}" value="${esc(it.title || "")}" placeholder="Short descriptive title">
-                <textarea class="js-harvest-content mono" data-harvest-idx="${idx}" placeholder="Sanitized Markdown or JSON content (no raw logs or secrets)">${esc(it.content || "")}</textarea>
+                <input type="text" class="js-munitions-title" data-munitions-idx="${idx}" value="${esc(it.title || "")}" placeholder="Short descriptive title">
+                <textarea class="js-munitions-content mono" data-munitions-idx="${idx}" placeholder="Sanitized Markdown or JSON content (no raw logs or secrets)">${esc(it.content || "")}</textarea>
               </div>
             `;
           })
           .join("");
       }
     }
-    const toSanitizeBtn = $("btn-harvest-to-sanitize");
+    const toSanitizeBtn = $("btn-munitions-to-sanitize");
     if (toSanitizeBtn) toSanitizeBtn.disabled = Boolean(h.loading) || selectedItems.length === 0;
 
     // Step 3: Sanitize
-    const redBox = $("harvest-redactions-box");
-    const privCard = $("harvest-privacy-card");
-    const safeCard = $("harvest-safety-card");
-    const privBadge = $("harvest-privacy-status");
-    const safeBadge = $("harvest-safety-status");
-    const findingsEl = $("harvest-findings-list");
-    const toReviewBtn = $("btn-harvest-to-review");
+    const redBox = $("munitions-redactions-box");
+    const privCard = $("munitions-privacy-card");
+    const safeCard = $("munitions-safety-card");
+    const privBadge = $("munitions-privacy-status");
+    const safeBadge = $("munitions-safety-status");
+    const findingsEl = $("munitions-findings-list");
+    const toReviewBtn = $("btn-munitions-to-review");
     if (h.loading) {
       if (redBox) redBox.textContent = "Scrubbing and running privacy + prompt-safety checks...";
       if (toReviewBtn) toReviewBtn.disabled = true;
@@ -11598,12 +11598,12 @@
       const pOk = pFindings.length === 0;
       const sOk = sFindings.length === 0;
       if (privCard) {
-        privCard.classList.toggle("harvest-check-ok", pOk);
-        privCard.classList.toggle("harvest-check-fail", !pOk);
+        privCard.classList.toggle("munitions-check-ok", pOk);
+        privCard.classList.toggle("munitions-check-fail", !pOk);
       }
       if (safeCard) {
-        safeCard.classList.toggle("harvest-check-ok", sOk);
-        safeCard.classList.toggle("harvest-check-fail", !sOk);
+        safeCard.classList.toggle("munitions-check-ok", sOk);
+        safeCard.classList.toggle("munitions-check-fail", !sOk);
       }
       if (privBadge) {
         privBadge.textContent = pOk ? "Passed" : `${pFindings.length} finding${pFindings.length === 1 ? "" : "s"}`;
@@ -11614,11 +11614,11 @@
         safeBadge.className = `badge ${sOk ? "badge-ok" : "badge-err"}`;
       }
       setText(
-        "harvest-privacy-detail",
+        "munitions-privacy-detail",
         pOk ? "No private paths, IPs, emails, tokens, or host names remain." : "Resolve the blocked privacy findings below before uploading."
       );
       setText(
-        "harvest-safety-detail",
+        "munitions-safety-detail",
         sOk ? "No prompt injections, hidden Unicode, untrusted URLs, or banned Lean shortcuts found." : "Resolve the blocked safety findings below before uploading."
       );
       const allFindings = [...pFindings, ...sFindings];
@@ -11626,7 +11626,7 @@
         findingsEl.classList.toggle("hidden", allFindings.length === 0);
         findingsEl.innerHTML = allFindings
           .map(
-            (f) => `<div class="harvest-finding-row"><strong>[${esc(String(f.kind || "check").toUpperCase())}]</strong> line ${esc(String(f.line || 0))} · <code>${esc(String(f.rule || ""))}</code> — ${esc(String(f.detail || ""))}</div>`
+            (f) => `<div class="munitions-finding-row"><strong>[${esc(String(f.kind || "check").toUpperCase())}]</strong> line ${esc(String(f.line || 0))} · <code>${esc(String(f.rule || ""))}</code> — ${esc(String(f.detail || ""))}</div>`
           )
           .join("");
       }
@@ -11646,13 +11646,13 @@
     }
 
     // Step 4: Review
-    const reviewModes = $("harvest-review-modes");
+    const reviewModes = $("munitions-review-modes");
     if (reviewModes && typeof reviewModes.querySelectorAll === "function") {
-      reviewModes.querySelectorAll("[data-harvest-mode]").forEach((btn) => {
-        btn.classList.toggle("active", btn.getAttribute("data-harvest-mode") === h.reviewMode);
+      reviewModes.querySelectorAll("[data-munitions-mode]").forEach((btn) => {
+        btn.classList.toggle("active", btn.getAttribute("data-munitions-mode") === h.reviewMode);
       });
     }
-    const preEl = $("harvest-review-preview");
+    const preEl = $("munitions-review-preview");
     if (preEl && h.prepared) {
       preEl.textContent =
         h.reviewMode === "json"
@@ -11663,25 +11663,25 @@
     // Step 5: Upload
     const gh = (h.prepared && h.prepared.gh) || (h.scan && h.scan.gh) || {};
     const ghReady = Boolean(gh.available && gh.authenticated);
-    const upSum = $("harvest-upload-summary");
+    const upSum = $("munitions-upload-summary");
     if (upSum && h.prepared) {
       const count = Array.isArray(h.prepared.bundle_json && h.prepared.bundle_json.items)
         ? h.prepared.bundle_json.items.length
         : selectedItems.length;
       upSum.innerHTML = `<strong>Target:</strong> <span class="mono">${esc(h.targetRepo)}</span> · <strong>Items:</strong> ${esc(String(count))} · <strong>Security Scan:</strong> <span class="badge badge-ok">Passed</span> · <strong>GitHub CLI:</strong> ${ghReady ? `Signed in${gh.login ? ` as ${esc(gh.login)}` : ""}` : "Not signed in (manual form ready)"}`;
     }
-    const ghBtn = $("btn-harvest-upload-gh");
+    const ghBtn = $("btn-munitions-upload-gh");
     if (ghBtn) {
       ghBtn.disabled = Boolean(h.uploading) || !prepPassed;
-      ghBtn.textContent = h.uploading ? "Uploading..." : "Upload via GitHub CLI";
+      ghBtn.textContent = h.uploading ? "Delivering..." : "Deliver via GitHub CLI";
       ghBtn.className = `btn btn-sm ${ghReady ? "btn-primary" : "btn-secondary"}`;
     }
-    const openUrlBtn = $("btn-harvest-open-url");
+    const openUrlBtn = $("btn-munitions-open-url");
     if (openUrlBtn) {
       openUrlBtn.disabled = !prepPassed || !(h.prepared && h.prepared.manual_issue_url);
       openUrlBtn.className = `btn btn-sm ${ghReady ? "btn-secondary" : "btn-primary"}`;
     }
-    const hintEl = $("harvest-gh-hint");
+    const hintEl = $("munitions-gh-hint");
     if (hintEl) {
       if (ghReady) {
         hintEl.textContent = "Submissions land as labeled intake issues and are never auto-merged or auto-applied without review.";
@@ -11689,9 +11689,9 @@
         hintEl.textContent = "gh CLI is not signed in. Click Open Pre-filled GitHub Form (and Copy Sanitized Bundle if the bundle was too long for a browser URL).";
       }
     }
-    const resBanner = $("harvest-upload-result");
-    const linkWrap = $("harvest-upload-link-wrap");
-    const linkEl = $("harvest-upload-link");
+    const resBanner = $("munitions-upload-result");
+    const linkWrap = $("munitions-upload-link-wrap");
+    const linkEl = $("munitions-upload-link");
     if (resBanner) {
       if (!h.uploadResult) {
         resBanner.classList.add("hidden");
@@ -11701,8 +11701,8 @@
         resBanner.classList.toggle("banner-ok", ok);
         resBanner.classList.toggle("banner-err", !ok && h.uploadResult.fallback !== "manual_url");
         resBanner.classList.toggle("banner-warn", !ok && h.uploadResult.fallback === "manual_url");
-        setText("harvest-upload-result-title", ok ? "Uploaded to GitHub" : "Upload not completed");
-        setText("harvest-upload-result-text", ok ? "Your sanitized bundle is now queued for security review." : String(h.uploadResult.error || "Use the manual GitHub form or copy the bundle."));
+        setText("munitions-upload-result-title", ok ? "Delivered to GitHub" : "Delivery not completed");
+        setText("munitions-upload-result-text", ok ? "Your sanitized bundle is now queued for security review." : String(h.uploadResult.error || "Use the manual GitHub form or copy the bundle."));
         const issueUrl = String(h.uploadResult.issue_url || "");
         const safeUrl = issueUrl.startsWith("https://github.com/") ? issueUrl : "";
         if (linkWrap && linkEl) {
@@ -11716,105 +11716,105 @@
     }
   }
 
-  async function runHarvestScan() {
-    state.harvest.loading = true;
-    state.harvest.error = "";
-    state.harvest.prepared = null;
-    state.harvest.uploadResult = null;
-    renderHarvestModal();
+  async function runMunitionsScan() {
+    state.munitions.loading = true;
+    state.munitions.error = "";
+    state.munitions.prepared = null;
+    state.munitions.uploadResult = null;
+    renderMunitionsModal();
     try {
-      const { data } = await api("GET", "/api/harvest/scan");
-      state.harvest.scan = data;
-      state.harvest.targetRepo = String((data && data.target_repo) || state.harvest.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
-      state.harvest.items = Array.isArray(data && data.candidates)
+      const { data } = await api("GET", "/api/munitions/scan");
+      state.munitions.scan = data;
+      state.munitions.targetRepo = String((data && data.target_repo) || state.munitions.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
+      state.munitions.items = Array.isArray(data && data.candidates)
         ? data.candidates.map((it) => ({ ...it }))
         : [];
-      if (!state.harvest.title && state.harvest.items.length > 0) {
-        state.harvest.title = `Optimization harvest (${state.harvest.items.filter((x) => x.selected !== false).length} items)`;
+      if (!state.munitions.title && state.munitions.items.length > 0) {
+        state.munitions.title = `Deliver Munitions (${state.munitions.items.filter((x) => x.selected !== false).length} items)`;
       }
     } catch (err) {
-      state.harvest.error = (err && err.message) || "Failed to scan workspace.";
+      state.munitions.error = (err && err.message) || "Failed to scan workspace.";
     } finally {
-      state.harvest.loading = false;
-      renderHarvestModal();
+      state.munitions.loading = false;
+      renderMunitionsModal();
     }
   }
 
-  async function runHarvestPrepare() {
-    syncHarvestHeaderFields();
-    const selected = getSelectedHarvestItems();
+  async function runMunitionsPrepare() {
+    syncMunitionsHeaderFields();
+    const selected = getSelectedMunitionsItems();
     if (!selected.length) {
-      state.harvest.error = "Select at least one optimization item before sanitizing.";
-      renderHarvestModal();
+      state.munitions.error = "Select at least one item before sanitizing.";
+      renderMunitionsModal();
       return false;
     }
-    state.harvest.loading = true;
-    state.harvest.error = "";
-    state.harvest.uploadResult = null;
-    state.harvest.step = 3;
-    renderHarvestModal();
+    state.munitions.loading = true;
+    state.munitions.error = "";
+    state.munitions.uploadResult = null;
+    state.munitions.step = 3;
+    renderMunitionsModal();
     try {
-      const { data } = await api("POST", "/api/harvest/prepare", {
+      const { data } = await api("POST", "/api/munitions/prepare", {
         items: selected,
-        title: state.harvest.title,
-        notes: state.harvest.notes,
+        title: state.munitions.title,
+        notes: state.munitions.notes,
       });
-      state.harvest.prepared = data;
+      state.munitions.prepared = data;
       return Boolean(data && data.security_scan && data.security_scan.passed);
     } catch (err) {
-      state.harvest.error = (err && err.message) || "Sanitize scan failed.";
+      state.munitions.error = (err && err.message) || "Sanitize scan failed.";
       return false;
     } finally {
-      state.harvest.loading = false;
-      renderHarvestModal();
+      state.munitions.loading = false;
+      renderMunitionsModal();
     }
   }
 
-  async function runHarvestUpload() {
-    syncHarvestHeaderFields();
-    const selected = getSelectedHarvestItems();
+  async function runMunitionsUpload() {
+    syncMunitionsHeaderFields();
+    const selected = getSelectedMunitionsItems();
     if (!selected.length) {
-      state.harvest.error = "Select at least one optimization item before uploading.";
-      renderHarvestModal();
+      state.munitions.error = "Select at least one item before delivering.";
+      renderMunitionsModal();
       return null;
     }
-    state.harvest.uploading = true;
-    state.harvest.error = "";
-    state.harvest.uploadResult = null;
-    renderHarvestModal();
+    state.munitions.uploading = true;
+    state.munitions.error = "";
+    state.munitions.uploadResult = null;
+    renderMunitionsModal();
     try {
-      const { data } = await api("POST", "/api/harvest/upload", {
+      const { data } = await api("POST", "/api/munitions/upload", {
         items: selected,
-        title: state.harvest.title,
-        notes: state.harvest.notes,
+        title: state.munitions.title,
+        notes: state.munitions.notes,
       });
-      state.harvest.uploadResult = data;
-      if (data && data.manual_issue_url && state.harvest.prepared) {
-        state.harvest.prepared.manual_issue_url = data.manual_issue_url;
-        state.harvest.prepared.url_truncated = Boolean(data.url_truncated);
+      state.munitions.uploadResult = data;
+      if (data && data.manual_issue_url && state.munitions.prepared) {
+        state.munitions.prepared.manual_issue_url = data.manual_issue_url;
+        state.munitions.prepared.url_truncated = Boolean(data.url_truncated);
       }
       if (data && data.ok) {
-        toast("Sanitized optimization bundle uploaded to GitHub.", "ok");
+        toast("Sanitized Deliver Munitions bundle delivered to GitHub.", "ok");
       } else if (data && data.fallback === "manual_url") {
         toast("GitHub CLI not signed in — use Open Pre-filled GitHub Form.", "warn");
       }
       return data;
     } catch (err) {
       const errData = err && err.data && typeof err.data === "object" ? err.data : null;
-      state.harvest.uploadResult = errData || { ok: false, error: (err && err.message) || "Upload failed." };
-      if (errData && errData.security_scan && state.harvest.prepared) {
-        state.harvest.prepared.security_scan = errData.security_scan;
+      state.munitions.uploadResult = errData || { ok: false, error: (err && err.message) || "Delivery failed." };
+      if (errData && errData.security_scan && state.munitions.prepared) {
+        state.munitions.prepared.security_scan = errData.security_scan;
       }
-      state.harvest.error = (err && err.message) || "Upload blocked.";
-      return state.harvest.uploadResult;
+      state.munitions.error = (err && err.message) || "Delivery blocked.";
+      return state.munitions.uploadResult;
     } finally {
-      state.harvest.uploading = false;
-      renderHarvestModal();
+      state.munitions.uploading = false;
+      renderMunitionsModal();
     }
   }
 
-  function openHarvestManualUrl() {
-    const prep = state.harvest.prepared;
+  function openMunitionsManualUrl() {
+    const prep = state.munitions.prepared;
     if (!prep || !prep.manual_issue_url) return;
     const url = String(prep.manual_issue_url);
     if (!url.startsWith("https://github.com/")) return;
@@ -11828,14 +11828,14 @@
     }
   }
 
-  async function openHarvestModal() {
-    state.harvest.step = 1;
-    state.harvest.error = "";
-    state.harvest.prepared = null;
-    state.harvest.uploadResult = null;
-    state.harvest.reviewMode = "issue";
-    openModal("modal-harvest", $("btn-harvest-rescan"));
-    await runHarvestScan();
+  async function openMunitionsModal() {
+    state.munitions.step = 1;
+    state.munitions.error = "";
+    state.munitions.prepared = null;
+    state.munitions.uploadResult = null;
+    state.munitions.reviewMode = "issue";
+    openModal("modal-munitions", $("btn-munitions-rescan"));
+    await runMunitionsScan();
   }
 
   // ---------- Event Wiring ----------
@@ -11847,8 +11847,8 @@
     const animToggleBtn = $("btn-animations-toggle");
     if (animToggleBtn) animToggleBtn.addEventListener("click", toggleBgAnimations);
 
-    const harvestOpenBtn = $("btn-harvest-optimizations");
-    if (harvestOpenBtn) harvestOpenBtn.addEventListener("click", openHarvestModal);
+    const munitionsOpenBtn = $("btn-deliver-munitions");
+    if (munitionsOpenBtn) munitionsOpenBtn.addEventListener("click", openMunitionsModal);
 
     const opacitySlider = $("ui-opacity-slider");
     if (opacitySlider) {
@@ -12956,126 +12956,126 @@
       );
     }
 
-    // Harvest Optimizations 5-step modal bindings
-    const hStepper = $("harvest-stepper");
+    // Deliver Munitions 5-step modal bindings
+    const hStepper = $("munitions-stepper");
     if (hStepper) {
       hStepper.addEventListener("click", (ev) => {
-        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-harvest-step]") : null;
+        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-munitions-step]") : null;
         if (!btn || btn.disabled) return;
-        const targetStep = Number(btn.getAttribute("data-harvest-step") || 0);
+        const targetStep = Number(btn.getAttribute("data-munitions-step") || 0);
         if (targetStep === 3) {
-          runHarvestPrepare();
+          runMunitionsPrepare();
         } else if (targetStep >= 1 && targetStep <= 5) {
-          setHarvestStep(targetStep);
+          setMunitionsStep(targetStep);
         }
       });
     }
-    const hRescan = $("btn-harvest-rescan");
-    if (hRescan) hRescan.addEventListener("click", runHarvestScan);
-    const hToLit = $("btn-harvest-to-litigate");
-    if (hToLit) hToLit.addEventListener("click", () => setHarvestStep(2));
-    const hBack1 = $("btn-harvest-back-1");
-    if (hBack1) hBack1.addEventListener("click", () => setHarvestStep(1));
-    const hSelAll = $("btn-harvest-select-all");
+    const hRescan = $("btn-munitions-rescan");
+    if (hRescan) hRescan.addEventListener("click", runMunitionsScan);
+    const hToLit = $("btn-munitions-to-litigate");
+    if (hToLit) hToLit.addEventListener("click", () => setMunitionsStep(2));
+    const hBack1 = $("btn-munitions-back-1");
+    if (hBack1) hBack1.addEventListener("click", () => setMunitionsStep(1));
+    const hSelAll = $("btn-munitions-select-all");
     if (hSelAll) {
       hSelAll.addEventListener("click", () => {
-        state.harvest.items.forEach((it) => { it.selected = true; });
-        state.harvest.prepared = null;
-        renderHarvestModal();
+        state.munitions.items.forEach((it) => { it.selected = true; });
+        state.munitions.prepared = null;
+        renderMunitionsModal();
       });
     }
-    const hSelNone = $("btn-harvest-select-none");
+    const hSelNone = $("btn-munitions-select-none");
     if (hSelNone) {
       hSelNone.addEventListener("click", () => {
-        state.harvest.items.forEach((it) => { it.selected = false; });
-        state.harvest.prepared = null;
-        renderHarvestModal();
+        state.munitions.items.forEach((it) => { it.selected = false; });
+        state.munitions.prepared = null;
+        renderMunitionsModal();
       });
     }
-    const hAddCustom = $("btn-harvest-add-custom");
-    if (hAddCustom) hAddCustom.addEventListener("click", addCustomHarvestItem);
-    const hTitleIn = $("harvest-title-input");
+    const hAddCustom = $("btn-munitions-add-custom");
+    if (hAddCustom) hAddCustom.addEventListener("click", addCustomMunitionsItem);
+    const hTitleIn = $("munitions-title-input");
     if (hTitleIn) {
       hTitleIn.addEventListener("input", () => {
-        state.harvest.title = String(hTitleIn.value || "");
-        state.harvest.prepared = null;
+        state.munitions.title = String(hTitleIn.value || "");
+        state.munitions.prepared = null;
       });
     }
-    const hNotesIn = $("harvest-notes-input");
+    const hNotesIn = $("munitions-notes-input");
     if (hNotesIn) {
       hNotesIn.addEventListener("input", () => {
-        state.harvest.notes = String(hNotesIn.value || "");
-        state.harvest.prepared = null;
+        state.munitions.notes = String(hNotesIn.value || "");
+        state.munitions.prepared = null;
       });
     }
-    const hItemsList = $("harvest-items-list");
+    const hItemsList = $("munitions-items-list");
     if (hItemsList) {
       hItemsList.addEventListener("change", (ev) => {
         const el = ev.target;
-        if (!el || !el.classList || !el.classList.contains("js-harvest-check")) return;
-        const idx = Number(el.getAttribute("data-harvest-idx"));
-        if (Number.isInteger(idx) && state.harvest.items[idx]) {
-          state.harvest.items[idx].selected = Boolean(el.checked);
-          state.harvest.prepared = null;
-          renderHarvestModal();
+        if (!el || !el.classList || !el.classList.contains("js-munitions-check")) return;
+        const idx = Number(el.getAttribute("data-munitions-idx"));
+        if (Number.isInteger(idx) && state.munitions.items[idx]) {
+          state.munitions.items[idx].selected = Boolean(el.checked);
+          state.munitions.prepared = null;
+          renderMunitionsModal();
         }
       });
       hItemsList.addEventListener("input", (ev) => {
         const el = ev.target;
         if (!el || !el.classList) return;
-        const idx = Number(el.getAttribute("data-harvest-idx"));
-        if (!Number.isInteger(idx) || !state.harvest.items[idx]) return;
-        if (el.classList.contains("js-harvest-title")) {
-          state.harvest.items[idx].title = String(el.value || "");
-          state.harvest.prepared = null;
-        } else if (el.classList.contains("js-harvest-content")) {
-          state.harvest.items[idx].content = String(el.value || "");
-          state.harvest.prepared = null;
+        const idx = Number(el.getAttribute("data-munitions-idx"));
+        if (!Number.isInteger(idx) || !state.munitions.items[idx]) return;
+        if (el.classList.contains("js-munitions-title")) {
+          state.munitions.items[idx].title = String(el.value || "");
+          state.munitions.prepared = null;
+        } else if (el.classList.contains("js-munitions-content")) {
+          state.munitions.items[idx].content = String(el.value || "");
+          state.munitions.prepared = null;
         }
       });
     }
-    const hToSan = $("btn-harvest-to-sanitize");
-    if (hToSan) hToSan.addEventListener("click", runHarvestPrepare);
-    const hBack2 = $("btn-harvest-back-2");
-    if (hBack2) hBack2.addEventListener("click", () => setHarvestStep(2));
-    const hRerunSan = $("btn-harvest-rerun-sanitize");
-    if (hRerunSan) hRerunSan.addEventListener("click", runHarvestPrepare);
-    const hToRev = $("btn-harvest-to-review");
-    if (hToRev) hToRev.addEventListener("click", () => setHarvestStep(4));
-    const hRevModes = $("harvest-review-modes");
+    const hToSan = $("btn-munitions-to-sanitize");
+    if (hToSan) hToSan.addEventListener("click", runMunitionsPrepare);
+    const hBack2 = $("btn-munitions-back-2");
+    if (hBack2) hBack2.addEventListener("click", () => setMunitionsStep(2));
+    const hRerunSan = $("btn-munitions-rerun-sanitize");
+    if (hRerunSan) hRerunSan.addEventListener("click", runMunitionsPrepare);
+    const hToRev = $("btn-munitions-to-review");
+    if (hToRev) hToRev.addEventListener("click", () => setMunitionsStep(4));
+    const hRevModes = $("munitions-review-modes");
     if (hRevModes) {
       hRevModes.addEventListener("click", (ev) => {
-        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-harvest-mode]") : null;
+        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-munitions-mode]") : null;
         if (!btn) return;
-        state.harvest.reviewMode = btn.getAttribute("data-harvest-mode") === "json" ? "json" : "issue";
-        renderHarvestModal();
+        state.munitions.reviewMode = btn.getAttribute("data-munitions-mode") === "json" ? "json" : "issue";
+        renderMunitionsModal();
       });
     }
-    const hCopyPrev = $("btn-harvest-copy-preview");
+    const hCopyPrev = $("btn-munitions-copy-preview");
     if (hCopyPrev) {
       hCopyPrev.addEventListener("click", () => {
-        const prep = state.harvest.prepared;
+        const prep = state.munitions.prepared;
         if (!prep) return;
-        const txt = state.harvest.reviewMode === "json"
+        const txt = state.munitions.reviewMode === "json"
           ? JSON.stringify(prep.bundle_json || {}, null, 2)
           : String(prep.issue_markdown || "");
-        copyText(txt, state.harvest.reviewMode === "json" ? "JSON bundle" : "issue preview");
+        copyText(txt, state.munitions.reviewMode === "json" ? "JSON bundle" : "issue preview");
       });
     }
-    const hBack3 = $("btn-harvest-back-3");
-    if (hBack3) hBack3.addEventListener("click", () => setHarvestStep(3));
-    const hToUp = $("btn-harvest-to-upload");
-    if (hToUp) hToUp.addEventListener("click", () => setHarvestStep(5));
-    const hBack4 = $("btn-harvest-back-4");
-    if (hBack4) hBack4.addEventListener("click", () => setHarvestStep(4));
-    const hUploadGh = $("btn-harvest-upload-gh");
-    if (hUploadGh) hUploadGh.addEventListener("click", runHarvestUpload);
-    const hOpenUrl = $("btn-harvest-open-url");
-    if (hOpenUrl) hOpenUrl.addEventListener("click", openHarvestManualUrl);
-    const hCopyBundle = $("btn-harvest-copy-bundle");
+    const hBack3 = $("btn-munitions-back-3");
+    if (hBack3) hBack3.addEventListener("click", () => setMunitionsStep(3));
+    const hToUp = $("btn-munitions-to-upload");
+    if (hToUp) hToUp.addEventListener("click", () => setMunitionsStep(5));
+    const hBack4 = $("btn-munitions-back-4");
+    if (hBack4) hBack4.addEventListener("click", () => setMunitionsStep(4));
+    const hUploadGh = $("btn-munitions-upload-gh");
+    if (hUploadGh) hUploadGh.addEventListener("click", runMunitionsUpload);
+    const hOpenUrl = $("btn-munitions-open-url");
+    if (hOpenUrl) hOpenUrl.addEventListener("click", openMunitionsManualUrl);
+    const hCopyBundle = $("btn-munitions-copy-bundle");
     if (hCopyBundle) {
       hCopyBundle.addEventListener("click", () => {
-        const prep = state.harvest.prepared;
+        const prep = state.munitions.prepared;
         if (prep && prep.issue_markdown) copyText(prep.issue_markdown, "sanitized bundle");
       });
     }
@@ -14468,13 +14468,13 @@
       applyBgAnimations,
       initBgAnimations,
       toggleBgAnimations,
-      openHarvestModal,
-      setHarvestStep,
-      runHarvestScan,
-      runHarvestPrepare,
-      runHarvestUpload,
-      addCustomHarvestItem,
-      renderHarvestModal,
+      openMunitionsModal,
+      setMunitionsStep,
+      runMunitionsScan,
+      runMunitionsPrepare,
+      runMunitionsUpload,
+      addCustomMunitionsItem,
+      renderMunitionsModal,
     };
     return;
   }
