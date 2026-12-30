@@ -9,7 +9,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from lts_fleet.auditor import audit_statement_text, load_statement_metadata
+from lts_fleet.auditor import (
+    _load_open_review_flagged_map,
+    audit_statement_text,
+    load_statement_metadata,
+)
 from lts_fleet.claims import (
     _DEAD_TREE_REASON_RE,
     _PERMANENT_RACED_REASON_RE,
@@ -124,6 +128,17 @@ class TestReaperAndParityFixes(unittest.TestCase):
         meta_oeis = load_statement_metadata("oeis-a000777", oma_root=self.cfg.paths.oma_root)
         self.assertIn("uned", meta_oeis.get("keywords", []))
         self.assertIn("oeis_kw_dead_uned", audit_statement_text("oeis-a000777", short, metadata=meta_oeis)["flags"])
+
+        # _load_open_review_flagged_map caches by (mtime_ns, size) to avoid re-parsing open_review.json
+        or_dir = self.cfg.paths.oma_root / "content"
+        or_dir.mkdir(parents=True, exist_ok=True)
+        (or_dir / "open_review.json").write_text(json.dumps({"flagged": {"mo-888": True}}), encoding="utf-8")
+        with mock.patch("lts_fleet.auditor._read_json_file_safe", return_value={"flagged": {"mo-888": True}}) as m_read:
+            f1 = _load_open_review_flagged_map(self.cfg.paths.oma_root)
+            f2 = _load_open_review_flagged_map(self.cfg.paths.oma_root)
+        self.assertIn("mo-888", f1)
+        self.assertEqual(f1, f2)
+        self.assertEqual(m_read.call_count, 1)
 
     # --- Step 2: Closed-loop telemetry reaper ---
 

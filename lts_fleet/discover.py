@@ -708,9 +708,21 @@ def _load_statement_metadata(
     loader = getattr(auditor, "load_statement_metadata", None)
     if callable(loader):
         try:
-            loaded = loader(safe_root, oma_root=oma_root)
+            loaded = loader(
+                safe_root,
+                oma_root=oma_root,
+                catalog_index=catalog,
+                flagged_map=(open_review.get("flagged") if open_review is not None else None),
+            )
             if isinstance(loaded, dict):
                 meta.update(loaded)
+        except TypeError:
+            try:
+                loaded = loader(safe_root, oma_root=oma_root)
+                if isinstance(loaded, dict):
+                    meta.update(loaded)
+            except Exception:
+                pass
         except Exception:
             pass
 

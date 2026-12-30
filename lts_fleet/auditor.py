@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import stat
 from pathlib import Path
@@ -26,6 +27,9 @@ _MAX_CATALOG_BYTES = 64 * 1024 * 1024  # 64 MiB
 _MAX_COMPANION_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB
 _CATALOG_CACHE_MAX_ENTRIES = 4
 _CATALOG_INDEX_CACHE: dict[str, tuple[int, int, dict[str, dict[str, Any]]]] = {}
+_OPEN_REVIEW_FLAGGED_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_DIR_STEMS_CACHE_MAX_ENTRIES = 16
+_DIR_STEMS_CACHE: dict[str, tuple[int, frozenset[str]]] = {}
 
 FAMILY_BLOCK_THRESHOLDS: dict[str, float] = {
     "oeis": 0.65,
@@ -465,6 +469,36 @@ def _load_contained_companion_json(base_dir: Path, stem: str) -> dict[str, Any] 
     return data if isinstance(data, dict) else None
 
 
+def _cached_dir_json_stems(base_dir: Path) -> frozenset[str]:
+    """Return cached set of `.json` file stems inside `base_dir`, keyed by directory mtime_ns."""
+    if is_unc_or_network_path(base_dir) or is_link_or_junction(base_dir):
+        return frozenset()
+    try:
+        st = base_dir.lstat()
+    except OSError:
+        return frozenset()
+    if not stat.S_ISDIR(st.st_mode):
+        return frozenset()
+    cache_key = str(base_dir)
+    cached = _DIR_STEMS_CACHE.get(cache_key)
+    if cached and cached[0] == st.st_mtime_ns:
+        return cached[1]
+    stems: set[str] = set()
+    try:
+        with os.scandir(base_dir) as it:
+            for entry in it:
+                name = entry.name
+                if name.endswith(".json"):
+                    stems.add(name[:-5])
+    except OSError:
+        return frozenset()
+    frozen = frozenset(stems)
+    if len(_DIR_STEMS_CACHE) >= _DIR_STEMS_CACHE_MAX_ENTRIES:
+        _DIR_STEMS_CACHE.pop(next(iter(_DIR_STEMS_CACHE)), None)
+    _DIR_STEMS_CACHE[cache_key] = (st.st_mtime_ns, frozen)
+    return frozen
+
+
 def _load_open_review_flagged_map(oma_root: Path) -> dict[str, Any]:
     content_dir = oma_root / "content"
     if is_unc_or_network_path(content_dir) or is_link_or_junction(content_dir):
@@ -472,6 +506,16 @@ def _load_open_review_flagged_map(oma_root: Path) -> dict[str, Any]:
     or_path = content_dir / "open_review.json"
     if is_unc_or_network_path(or_path) or is_link_or_junction(or_path):
         return {}
+    try:
+        st = or_path.lstat()
+    except OSError:
+        return {}
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CATALOG_BYTES:
+        return {}
+    cache_key = str(or_path)
+    cached = _OPEN_REVIEW_FLAGGED_CACHE.get(cache_key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
     try:
         if or_path.resolve().parent != content_dir.resolve():
             return {}
@@ -492,6 +536,9 @@ def _load_open_review_flagged_map(oma_root: Path) -> dict[str, Any]:
                 out[item.strip()] = True
             elif isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
                 out[item["id"].strip()] = item
+    if len(_OPEN_REVIEW_FLAGGED_CACHE) >= _CATALOG_CACHE_MAX_ENTRIES:
+        _OPEN_REVIEW_FLAGGED_CACHE.pop(next(iter(_OPEN_REVIEW_FLAGGED_CACHE)), None)
+    _OPEN_REVIEW_FLAGGED_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, out)
     return out
 
 
@@ -500,6 +547,8 @@ def load_statement_metadata(
     statement_path: Path | None = None,
     *,
     oma_root: Path | None = None,
+    catalog_index: dict[str, dict[str, Any]] | None = None,
+    flagged_map: dict[str, Any] | set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Load local companion metadata from catalog, proposals, physics, or open_review JSON files.
 
@@ -530,7 +579,7 @@ def load_statement_metadata(
     merged: dict[str, Any] = {}
     ids_to_check = [root_id] if root_id == pid else [root_id, pid]
 
-    cat_index = _load_catalog_index(repo_root)
+    cat_index = catalog_index if catalog_index is not None else _load_catalog_index(repo_root)
     for cid in ids_to_check:
         entry = cat_index.get(cid)
         if isinstance(entry, dict):
@@ -538,7 +587,12 @@ def load_statement_metadata(
 
     for rel_dir in (("content", "proposals"), ("content", "physics", "problems")):
         base_dir = repo_root.joinpath(*rel_dir)
+        stems = _cached_dir_json_stems(base_dir)
+        if not stems:
+            continue
         for cid in ids_to_check:
+            if cid not in stems:
+                continue
             comp = _load_contained_companion_json(base_dir, cid)
             if comp:
                 merged = _merge_metadata(merged, comp)
@@ -550,7 +604,8 @@ def load_statement_metadata(
             cache_dirs.append(repo_root.parent / "source_cache")
         cache_dirs.append(repo_root / "source_cache")
         for cdir in cache_dirs:
-            if is_unc_or_network_path(cdir) or is_link_or_junction(cdir) or not cdir.is_dir():
+            stems = _cached_dir_json_stems(cdir)
+            if sc_stem not in stems:
                 continue
             sc_raw = _load_contained_companion_json(cdir, sc_stem)
             if sc_raw:
@@ -559,13 +614,18 @@ def load_statement_metadata(
                     merged = _merge_metadata(merged, sc_meta)
                 break
 
-    flagged_map = _load_open_review_flagged_map(repo_root)
-    for cid in ids_to_check:
-        if cid in flagged_map:
-            entry = flagged_map[cid]
-            if isinstance(entry, dict):
-                merged = _merge_metadata(merged, {"open_review": {**entry, "status": "flagged"}})
-            else:
+    eff_flagged = flagged_map if flagged_map is not None else _load_open_review_flagged_map(repo_root)
+    if isinstance(eff_flagged, dict):
+        for cid in ids_to_check:
+            if cid in eff_flagged:
+                entry = eff_flagged[cid]
+                if isinstance(entry, dict):
+                    merged = _merge_metadata(merged, {"open_review": {**entry, "status": "flagged"}})
+                else:
+                    merged = _merge_metadata(merged, {"open_review": "flagged"})
+    else:
+        for cid in ids_to_check:
+            if cid in eff_flagged:
                 merged = _merge_metadata(merged, {"open_review": "flagged"})
 
     return merged

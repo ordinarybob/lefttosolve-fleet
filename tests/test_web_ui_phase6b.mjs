@@ -1489,7 +1489,29 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
   assert.ok(tbodyHtml.includes("1 note"));
   assert.ok(!tbodyHtml.includes("repeat drafts"));
   assert.ok(!tbodyHtml.includes("1 unread"));
-  assert.ok(sb.document.getElementById("ov-overseer-flags").innerHTML.includes("5 saved partial proofs"));
+  assert.ok(!sb.document.getElementById("ov-overseer-flags").innerHTML.includes("saved partial proofs"));
+
+  // QUEUE_STALE is suppressed while Problem Refresher is live with no error, and shown only when failing
+  sb.exports.renderOverview({
+    audit: {
+      fleet_flags: ["QUEUE_STALE"],
+      refresher: { last_error: "" },
+      daemons: [{ name: "refresher", running: true }, { name: "submitter", running: true }, { name: "hygiene", running: true }],
+      workers: [],
+    },
+    pools: [],
+  });
+  assert.ok(!sb.document.getElementById("ov-overseer-flags").innerHTML.includes("Problem list is out of date"));
+  sb.exports.renderOverview({
+    audit: {
+      fleet_flags: ["QUEUE_STALE"],
+      refresher: { last_error: "timeout" },
+      daemons: [{ name: "refresher", running: true }, { name: "submitter", running: true }, { name: "hygiene", running: true }],
+      workers: [],
+    },
+    pools: [],
+  });
+  assert.ok(sb.document.getElementById("ov-overseer-flags").innerHTML.includes("Problem list refresh failed"));
 
   sb.exports.renderInboxMessages("a", [
     { id: "m1", severity: "warn", sender: "overseer", acked: false, message: "check proof", ts: "2026-12-30T00:00:00Z" },
