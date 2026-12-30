@@ -1465,7 +1465,7 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
     uses_local_compute: false,
     rescue_count: 5,
     audit: {
-      backend: "boxqueue",
+      backend: "custom-remote",
       daemons: { running_count: 3, daemons: [{ name: "refresher", running: true }] },
       workers: [
         {
@@ -1660,7 +1660,7 @@ test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto
             schema_version: 2,
             github_handle: "bob",
             pools: [{ name: "default", harness: "codex", model: "default", effort: "xhigh", workers: 1, tier: "any" }],
-            backend: { provider: "lts_boxqueue:BoxQueueBackend", fallback_local: false, nodes: [] },
+            backend: { provider: "custom_remote:RemoteBackend", fallback_local: false, nodes: [] },
           },
         });
       }
@@ -1675,7 +1675,7 @@ test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto
             schema_version: 2,
             github_handle: "bob",
             pools: body.pools,
-            backend: { provider: "lts_boxqueue:BoxQueueBackend", fallback_local: false, nodes: [] },
+            backend: { provider: "custom_remote:RemoteBackend", fallback_local: false, nodes: [] },
           },
           paused: false,
           project_paused: false,
@@ -1761,7 +1761,7 @@ test("settings visibility hides nodes JSON for local/custom plugin, fallback for
     config: {
       schema_version: 2,
       submission: { mode: "pr" },
-      backend: { provider: "lts_boxqueue:BoxQueueBackend", fallback_local: false, nodes: [] },
+      backend: { provider: "custom_remote:RemoteBackend", fallback_local: false, nodes: [] },
       pools: [{ name: "default", harness: "codex", workers: 1 }],
     },
   });
@@ -1895,7 +1895,7 @@ test("humanizeWorkerFlag hides internal coaching flags and renders Screening + H
             harness: "codex",
             mode: "cli_dispatch",
             running: true,
-            effective_model: "gpt-6.3-astra",
+            effective_model: "gpt-5.4",
             effective_effort: "xhigh",
             model_source: "live",
             effort_source: "live",
@@ -1967,7 +1967,7 @@ test("openLogModal defaults to structured session/events views and switches to r
       if (url.includes("/api/daemons/log")) {
         return mkResp(200, {
           ok: true,
-          log_path: "G:\\ws\\logs\\daemons\\submitter.log",
+          log_path: "C:\\fleet_ws\\logs\\daemons\\submitter.log",
           lines: [
             "[2026-12-30T15:40:13Z] [submitter] ACCEPTED Demo.main in 81.6s [local]",
             "raw second line",

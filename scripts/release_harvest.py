@@ -37,7 +37,11 @@ TRACKED_DOCS: tuple[str, ...] = (
 )
 LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("windows_users_path", re.compile(r"[A-Za-z]:\\+Users\\+", re.I)),
-    ("windows_local_install", re.compile(r"G:\\+LeftToSolve", re.I)),
+    ("windows_abs_path", re.compile(r"(?<![A-Za-z])[A-Za-z]:\\+[A-Za-z0-9._-]+")),
+    (
+        "private_lan_ip",
+        re.compile(r"\b(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|192\.168|10\.\d{1,3})\.\d{1,3}\.\d{1,3}\b"),
+    ),
     ("posix_users_path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
     ("posix_home_path", re.compile(r"/home/[A-Za-z0-9._-]+/")),
     ("workspace_worker_rel_link", re.compile(r"\.\./workers/")),
@@ -70,6 +74,8 @@ def _sanitize_summary(text: str, max_len: int = 200) -> str:
     clean = re.sub(r"[A-Za-z]:\\[^\s\"']+", "<win-path>", clean)
     clean = re.sub(r"/(?:Users|home)/[A-Za-z0-9._-]+/[^\s\"']*", "<home-path>", clean)
     clean = clean.replace("../workers/", "<worker-rel>/")
+    clean = re.sub(r"(?i)\blts_boxqueue(?:\.py)?\b", "custom_backend_plugin", clean)
+    clean = re.sub(r"(?i)boxqueue", "remote_backend", clean)
     if len(clean) > max_len:
         clean = clean[: max_len - 1].rstrip() + "…"
     return clean

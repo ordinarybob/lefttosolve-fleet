@@ -4418,7 +4418,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             "OpenAI Codex v0.180\n"
             "--------\n"
             "workdir: /tmp/ws\n"
-            "model: gpt-test-astra\n"
+            "model: gpt-5.4-preview\n"
             "reasoning effort: xhigh\n"
             "--------\n",
             encoding="utf-8",
@@ -4426,7 +4426,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         det = _detect_runtime_model_effort(
             log_p, harness="codex", configured_model="default", configured_effort="default"
         )
-        self.assertEqual(det["effective_model"], "gpt-test-astra")
+        self.assertEqual(det["effective_model"], "gpt-5.4-preview")
         self.assertEqual(det["effective_effort"], "xhigh")
         self.assertEqual(det["model_source"], "live")
         self.assertEqual(det["effort_source"], "live")
@@ -6109,8 +6109,8 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(gui_server._classify_ui_window("LeftToSolve Fleet - Work - Microsoft Edge", "Chrome_WidgetWin_1", "msedge.exe"), "tab")
         self.assertEqual(gui_server._classify_ui_window("LeftToSolve Fleet — Mozilla Firefox", "MozillaWindowClass", "firefox.exe"), "tab")
         self.assertIsNone(gui_server._classify_ui_window("LeftToSolve Fleet", "Chrome_WidgetWin_1", "Antigravity.exe"))
-        self.assertIsNone(gui_server._classify_ui_window("LeftToSolve - Antigravity", "Chrome_WidgetWin_1", "Antigravity.exe"))
-        self.assertIsNone(gui_server._classify_ui_window("G:\\LeftToSolve-Fleet - File Explorer", "CabinetWClass", "explorer.exe"))
+        self.assertIsNone(gui_server._classify_ui_window("MyProject - Antigravity", "Chrome_WidgetWin_1", "Antigravity.exe"))
+        self.assertIsNone(gui_server._classify_ui_window("D:\\FleetWorkspace - File Explorer", "CabinetWClass", "explorer.exe"))
         self.assertIsNone(gui_server._classify_ui_window("ordinarybob/lefttosolve-fleet — Mozilla Firefox", "MozillaWindowClass", "firefox.exe"))
         self.assertIsNone(gui_server._classify_ui_window("LeftToSolve Fleet", "OtherClass", "msedge.exe"))
 
@@ -6254,7 +6254,7 @@ class GuiAndPackagingTests(unittest.TestCase):
 
         sample = "\n".join(
             [
-                "=== lts-fleet pool start @ 2026-12-30T15:00:00Z | cwd=G:\\ws ===",
+                "=== lts-fleet pool start @ 2026-12-30T15:00:00Z | cwd=C:\\ws ===",
                 "codex",
                 "Checking repo state now.",
                 "mcp: codex_apps/github.fetch_file started",
@@ -6264,7 +6264,7 @@ class GuiAndPackagingTests(unittest.TestCase):
                 "web search: ",
                 'web search: "Erdos Problem 243" rational sum',
                 "exec",
-                '"C:\\pwsh.exe" -Command \'[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); python scratch/check.py\' in G:\\ws\\workers\\solver-a',
+                '"C:\\pwsh.exe" -Command \'[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); python scratch/check.py\' in C:\\ws\\workers\\solver-a',
                 " succeeded in 412ms:",
                 "mcp: should_stay_in_output started",
                 "hook: PostToolUse",
@@ -6290,7 +6290,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(len(ws_entries), 1)
         self.assertIn("Erdos Problem 243", ws_entries[0]["title"])
 
-        # Exec command strips pwsh preamble and trailing ` in G:\...` cwd suffix, keeps literal stdout
+        # Exec command strips pwsh preamble and trailing ` in C:\...` cwd suffix, keeps literal stdout
         exec_entries = [e for e in entries if e["kind"] == "tool" and "check.py" in e["title"]]
         self.assertEqual(len(exec_entries), 1)
         self.assertEqual(exec_entries[0]["title"], "python scratch/check.py")
@@ -6356,6 +6356,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertTrue(any("reap" in e for e in bad_errs), bad_errs)
         self.assertTrue(any("workspace_worker_rel_link" in e for e in bad_errs), bad_errs)
         self.assertTrue(any("windows_users_path" in e for e in bad_errs), bad_errs)
+        self.assertTrue(any("windows_abs_path" in e for e in bad_errs), bad_errs)
 
 
 if __name__ == "__main__":

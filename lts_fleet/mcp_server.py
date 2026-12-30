@@ -145,7 +145,7 @@ _SOLVER_DENIED_TOOLS: frozenset[str] = frozenset(
     {"fleet_block_external", "fleet_unblock_external", "fleet_overseer_strategy_set"}
 )
 _NON_LLM_COOLDOWN_REASON_RE = re.compile(
-    r"(?i)(?:github|lefttosolve|git[\s_-]?fetch|ls-remote|curl\s*22|rpc\s+failed|upstream|fetch_file|search_prs|site[\s_-]?api|boxqueue|lean)"
+    r"(?i)(?:github|lefttosolve|git[\s_-]?fetch|ls-remote|curl\s*22|rpc\s+failed|upstream|fetch_file|search_prs|site[\s_-]?api|remote[\s_-]?backend|compile[\s_-]?worker|scheduler|lean)"
 )
 _FORBIDDEN_INLINE_PATH_PARTS: frozenset[str] = frozenset(
     {"claims", ".git", ".lake", "tools", "plugins"}

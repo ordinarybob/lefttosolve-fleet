@@ -2,19 +2,19 @@
   "schema_version": 1,
   "version": "0.4.5",
   "since_tag": "v0.4.4",
-  "harvested_utc": "2026-12-30T16:55:40Z",
+  "harvested_utc": "2026-12-30T17:08:07Z",
   "sources_checked": {
     "docs_diff": {
       "docs/LEAN4_PATTERNS.md": {
         "present_in_workspace": true,
-        "same": false,
-        "byte_delta": 502,
+        "same": true,
+        "byte_delta": 0,
         "workspace_only_headings": []
       },
       "docs/FLEET_SOP.md": {
         "present_in_workspace": true,
-        "same": false,
-        "byte_delta": 415,
+        "same": true,
+        "byte_delta": 0,
         "workspace_only_headings": []
       },
       "prompts/SOLVER_PROMPT.md": {
@@ -45,16 +45,16 @@
         "milestone_stall",
         "downstream_limit_parity",
         "prerequisite_build",
-        "boxqueue_toolchain",
+        "remote_backend_toolchain",
         "first_send_checkout_lock",
         "sparse_statement_index",
         "active_send_lock_reap",
         "Prime-rich intervals via residue-class L-series comparison (Pattern 27)",
         "mcp_transport_timeout",
         "sparse_index_lookup_timeout",
-        "boxqueue_lease_race",
+        "remote_backend_lease_race",
         "staging",
-        "boxqueue_compile_timeout",
+        "remote_backend_compile_timeout",
         "open_pr_overlap",
         "Construct an accumulation point from frequent blocks of carries (Pattern 28)",
         "Prove sibling goals with one induction and check the interfaces first (Pattern…"
@@ -63,31 +63,31 @@
     "reap": {
       "present": true,
       "totals": {
-        "events_scanned": 3729,
-        "skips_scanned": 252,
-        "raced_scanned": 47,
+        "events_scanned": 3842,
+        "skips_scanned": 267,
+        "raced_scanned": 57,
         "results_scanned": 15,
         "submit_ok": 7,
-        "skips": 252,
-        "raced": 47,
+        "skips": 267,
+        "raced": 57,
         "submit_fail": 1
       },
       "failure_categories": [
         {
           "category": "open_conjecture_core",
-          "count": 38
+          "count": 39
         },
         {
           "category": "reported_elsewhere",
-          "count": 14
+          "count": 17
         },
         {
           "category": "false_or_misstated",
-          "count": 13
+          "count": 14
         },
         {
           "category": "size_or_cert_budget",
-          "count": 7
+          "count": 8
         },
         {
           "category": "open_pr_duplicate",
@@ -99,7 +99,7 @@
         },
         {
           "category": "oom_or_memory",
-          "count": 2
+          "count": 3
         },
         {
           "category": "submit_fail",
@@ -109,11 +109,11 @@
       "scratch_patterns": [
         {
           "pattern": "decide_kernel_cert",
-          "files": 66
+          "files": 68
         },
         {
           "pattern": "grind_tactic",
-          "files": 5
+          "files": 6
         },
         {
           "pattern": "plift_decide_chunking",
@@ -128,8 +128,9 @@
     "dev_health": {
       "present": true,
       "status": "warn",
-      "finding_count": 1,
+      "finding_count": 2,
       "finding_kinds": [
+        "REFRESHER_SLOW",
         "API_RATE_LIMIT_BURST"
       ]
     },
@@ -153,7 +154,7 @@
   "deferred": [
     "extras/windows/save_released_draft.py: Superseded by core claims.py fixes; not bundled as a separate script.",
     "extras/windows/closing_targets.py: Workspace-local closing-target shortlist helper; discovery already enforces depth 1-3 queues and dynamic claims/strategy.json steering.",
-    "plugins/lts_boxqueue.py: Site-specific remote scheduler plugin outside core release repo.",
+    "workspace custom remote-scheduler plugin: Site-specific backend plugin outside core release repo.",
     "dev_health API_RATE_LIMIT_BURST / refresher_slow (>120s): External upstream throttling and occasional refresh latency spikes; tracked for future pacing tuning."
   ]
 }
