@@ -2000,3 +2000,51 @@ test("openLogModal defaults to structured session/events views and switches to r
   assert.match(sb.document.getElementById("modal-log-structured").innerHTML, /sev-ok/);
   assert.match(sb.document.getElementById("modal-log-structured").innerHTML, /ACCEPTED Demo\.main/);
 });
+
+test("fmtTimeShort and sync-indicator convert UTC ISO timestamps to local machine timezone", async () => {
+  const mkResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    async json() {
+      return body;
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+  });
+  const isoUtc = "2026-12-30T17:31:53Z";
+  const dt = new Date(isoUtc);
+  const expectedLocal = dt.toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const sb = makeSandbox({
+    authToken: "tok-tz-1",
+    prefillElements: [["sync-indicator", "span"]],
+    fetchImpl: async (url) => {
+      if (url.includes("/api/overview")) {
+        return mkResp(200, { ok: true, has_config: false, ts: isoUtc });
+      }
+      return mkResp(200, { ok: true });
+    },
+    extraTestExports: ["fmtTimeShort", "formatTxTimestamp", "refreshOverview"],
+  });
+
+  assert.equal(sb.exports.fmtTimeShort(isoUtc), expectedLocal);
+  assert.equal(sb.exports.fmtTimeShort("2026-12-30T11:31:53-06:00"), expectedLocal);
+  assert.equal(sb.exports.fmtTimeShort("2026-12-30T17:31:53.456789Z"), expectedLocal);
+  assert.equal(sb.exports.fmtTimeShort("2026-12-30T17:31:53"), expectedLocal);
+  assert.equal(sb.exports.fmtTimeShort("2026-12-30 17:31:53Z"), expectedLocal);
+  assert.equal(sb.exports.formatTxTimestamp("2026-12-30 17:31:53Z"), expectedLocal);
+  assert.equal(sb.exports.fmtTimeShort(""), "");
+  assert.equal(sb.exports.fmtTimeShort("just now"), "just now");
+
+  await sb.exports.refreshOverview({ silent: true, force: true });
+  const indicator = sb.document.getElementById("sync-indicator").textContent;
+  assert.equal(indicator, `Updated ${expectedLocal}`);
+  if (dt.getTimezoneOffset() !== 0) {
+    assert.notEqual(indicator, "Updated 17:31:53");
+  }
+});
