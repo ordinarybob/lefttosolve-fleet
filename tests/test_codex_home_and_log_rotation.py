@@ -215,19 +215,29 @@ class TestCodexHomeAndLogRotation(unittest.TestCase):
 
             rec = {
                 "pid": os.getpid(),
-                "boot_id": host_boot_id(),
-                "proc_start": process_start_id(os.getpid()),
+                "boot_id": "boot-test-1",
+                "proc_start": "start-test-1",
                 "log_path": str(lp),
             }
             rec_path = cfg.paths.daemons_dir / "pool_default_a.json"
             rec_path.write_text(json.dumps(rec), encoding="utf-8")
 
-            with mock.patch.object(sys, "platform", "win32"):
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(hygiene, "host_boot_id", return_value="boot-test-1"),
+                mock.patch.object(hygiene, "pid_is_alive", return_value=True),
+                mock.patch.object(hygiene, "process_start_id", return_value="start-test-1"),
+            ):
                 self.assertEqual(hygiene._rotate_daemon_logs_if_needed(cfg, max_bytes=2048), [])
 
             rec["log_append_safe"] = True
             rec_path.write_text(json.dumps(rec), encoding="utf-8")
-            with mock.patch.object(sys, "platform", "win32"):
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(hygiene, "host_boot_id", return_value="boot-test-1"),
+                mock.patch.object(hygiene, "pid_is_alive", return_value=True),
+                mock.patch.object(hygiene, "process_start_id", return_value="start-test-1"),
+            ):
                 self.assertEqual(
                     hygiene._rotate_daemon_logs_if_needed(cfg, max_bytes=2048),
                     ["pool_default_a.log"],

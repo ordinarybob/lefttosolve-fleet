@@ -718,7 +718,7 @@ def _classify_ui_window(title: str, class_name: str, exe_name: str) -> str | Non
     """Classify a top-level desktop window as ``'app'``, ``'tab'``, or ``None``."""
     clean_title = (title or "").strip()
     cls = (class_name or "").strip()
-    exe = os.path.basename(exe_name or "").strip().lower()
+    exe = (exe_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
     if exe in _CHROMIUM_APP_WINDOW_EXES and cls == "Chrome_WidgetWin_1" and clean_title in _APP_WINDOW_TITLES:
         return "app"
     if exe in _BROWSER_WINDOW_EXES and any(clean_title.startswith(prefix) for prefix in _TAB_TITLE_PREFIXES):

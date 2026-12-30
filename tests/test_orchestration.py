@@ -4281,6 +4281,7 @@ class FleetOrchestrationTests(unittest.TestCase):
             mock.patch("lts_fleet.harnesses.registry.Path.home", return_value=fake_home),
             mock.patch("lts_fleet.harnesses.registry.shutil.which", return_value=None),
             mock.patch("lts_fleet.harnesses.dispatch.shutil.which", return_value=None),
+            mock.patch("lts_fleet.harnesses.dispatch._codex_supported_exec_flags", return_value=frozenset()),
             mock.patch.dict(
                 os.environ,
                 {

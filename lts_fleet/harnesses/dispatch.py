@@ -1058,7 +1058,7 @@ def _codex_supported_exec_flags(binary: str) -> frozenset[str]:
             for cand in ("--trust", "--ephemeral", "--no-read-memories"):
                 if cand in combined:
                     flags.add(cand)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         flags = set()
     frozen = frozenset(flags)
     with _CODEX_TRUST_CACHE_LOCK:
