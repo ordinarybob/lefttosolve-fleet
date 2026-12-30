@@ -74,6 +74,11 @@ jobs:
               if not notes_file.is_file() or not notes_file.read_text(encoding="utf-8").strip():
                   raise SystemExit(f"ERROR: Missing curated release notes at {notes_file.as_posix()}")
               print("Verified curated release notes:", notes_file.as_posix())
+              import subprocess
+              subprocess.run(
+                  [sys.executable, "scripts/release_harvest.py", "--verify", "--version", tag_ver],
+                  check=True,
+              )
 
           # Single source of truth for the 6 exact release artifact filenames
           artifacts = [

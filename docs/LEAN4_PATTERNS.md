@@ -2,7 +2,7 @@
 
 > **Who this guide is for:** You do **not** need to read this to run a fleet! This is a technical recipe book that your AI solver agents (and advanced Lean 4 proof authors) consult when a proof is mathematically right but runs too slowly or hits memory/heartbeat limits inside Lean 4's strict kernel checker.
 
-A collection of **26 battle-tested Lean 4 proof engineering patterns** proven live on `lefttosolve.com` under strict kernel verification (**zero `native_decide`, zero custom axioms, `<= 1,850 KiB` proof cap / `<= 512 KiB` for `reductions/` and `statements/`**).
+A collection of **29 battle-tested Lean 4 proof engineering patterns** proven live on `lefttosolve.com` under strict kernel verification (**zero `native_decide`, zero custom axioms, `<= 1,850 KiB` proof cap / `<= 512 KiB` for `reductions/` and `statements/`**).
 
 ---
 
@@ -155,6 +155,42 @@ Proven in live fleet experience: when auxiliary values built from `Fin`, `Finset
 - Hide heavy auxiliary definitions behind `Classical.choose` (proved from a compact existence lemma) or an `opaque` `private def` so `whnf` stops unfolding the underlying container construction.
 - Expose only small characterizing specification lemmas and rewrite solely through those lemmas when completing the main theorem.
 - Eliminates definitional unfolding blowups and cuts `> 200k`-heartbeat timeouts down to `~12s` under strict kernel verification.
+
+---
+
+## Analytic number theory
+
+### 27. Find prime-rich intervals by comparing residues at the pole
+
+Use this when the goal asks for **arbitrarily large** intervals with many primes in a fixed invertible residue class (the argument does not guarantee a count in every interval; proven via `oeis-a387231-c2.R3.H1` `ProgressionBoxes` lemmas).
+
+1. **Prove the contradiction at the pole first.** For `q > 0`, let `L(s)` sum the von Mangoldt weights in the class −1 modulo `q`, divided by `n^s`. If `C * L(s) ≤ A + 64 * ζ(s)` for `1 < s ≤ 2` with `A` independent of `s`, then `C ≤ 64 * q.totient`. Use `LSeries_residueClass_lower_bound`, multiply by `s - 1`, and apply `ge_of_tendsto` with `tendsto_sub_mul_tsum_nat_rpow`. Choose `C = 64 * q.totient + 1`.
+2. **Build the comparison on finite sums.** Assume a shortage beyond `B`. For `N > 2*B+10`, take `T = N - N/5`. Filter `Ico T N` to the primes with `q ∣ p+1`. Each prime contributes at most `2 * (Nat.log 2 T + 1) / T^s`, while each zeta term is at least `1 / (4 * T^s)`. The shortage `C * (Nat.log 2 T + 1) * S.card < T` and `T ≤ 8*(N-T)` give the factor `2*4*8 = 64`. Recompute these bounds if the interval changes.
+3. **Pass to the series once.** Use `Nat.strong_induction_on` and `sum_range_add_sum_Ico` to peel off each final interval. Bound the initial segment uniformly. Fold the nonprime terms into the same constant with `summable_residueClass_non_primes_div`, then use `le_of_tendsto` on the partial sums. This keeps convergence arguments out of the induction.
+
+---
+
+## Sequences and limits
+
+### 28. Construct an accumulation point from frequent blocks of carries
+
+Use this when a bounded sequence admits a recurrence `f n = digit n / b + r * f (n+1)` with finitely many digits, `b > 0` and `0 < r < 1` (proven via `Equidistribution.isAccumulationPoint_three_halves_pow` `CarrySeries` using a noncomputable frequency test).
+
+1. **Derive the digits.** For `z n = ⌊(3/2)^n⌋`, the integer `2 * z (n+1) - 3 * z n` equals `3 * f n - 2 * f (n+1)`. Since the fractional parts lie in `[0, 1)`, the four possible digits are −1, 0, 1, and 2.
+2. **Choose compatible prefixes.** For an alphabet of size `q`, maintain `∃ᶠ N in atTop, N ≤ q^k * count P N`, where `P` selects starts of the chosen length-`k` prefix. Partition the count by the next digit. If every extension fails, `Filter.not_frequently` and `and_eventually` give a common cutoff contradicting the count identity. Pick the first qualifying digit in a fixed order so arbitrarily late occurrences of each prefix are guaranteed.
+3. **Prove the error identity before taking limits.** Prove `approx` (prefix sum plus `r^k * f (n+k)` at every matching start), bound the series by geometric comparison, and make both the series tail and remaining term smaller than `ε/2`. For punctured closure, two distinct starts and injectivity yield a value distinct from the series sum; without injectivity, prove that condition separately.
+
+---
+
+## Shared inductions
+
+### 29. Prove sibling goals with one induction and check the interfaces first
+
+Use this when two goals need the same expensive invariant (proven via `oeis-a194696.R2`, where bounding all candidate edges reaching a fresh interior vertex replaced two aborted combined proofs with a verified split bundle).
+
+1. **State the joint result.** In `chamberTests`, four hypotheses yield `P7R1.H1_x ∧ P7R1.H2_x`. Use `joint.1` for the shell bound and `cages joint.2` for the fixed snapshots, combining them with `diamond` and `straight` in `assembleChamberObservations`.
+2. **Test the shared definitions before porting proofs.** Put the two models in separate scratch namespaces (as in `ChamberInterfaces.lean`) and verify the evolution rule and each exported proposition with `rfl` examples such as `example : RootSide.H4 = ChildSide.H4 := rfl`. Prove any differing representation equalities explicitly.
+3. **Keep each independent proof in its own file.** Import the common reduction and prove the exact exported goal (e.g., `oeis-a194696.R2.H4` via `fixedCageStep`). Preserve upstream credits, verify the root uses every hypothesis, and hand off the reduction with all its proofs as one bundle.
 
 ---
 

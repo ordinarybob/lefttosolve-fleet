@@ -1238,6 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out-dir", default=str(REPO_ROOT / "dist"), help="Output directory for release artifacts")
     p.add_argument("--smoke-test", action="store_true", help="Extract & smoke-test the built archive (native host only)")
     p.add_argument("--checksums-only", action="store_true", help="Only generate SHA256SUMS.txt for --out-dir")
+    p.add_argument("--skip-harvest-check", action="store_true", help="Bypass mandatory pre-release harvest receipt verification")
     args = p.parse_args(argv)
 
     out_dir = Path(args.out_dir).expanduser().resolve()
@@ -1255,6 +1256,16 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     version = read_package_version()
+    if not args.skip_harvest_check:
+        if str(REPO_ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import release_harvest
+
+        harvest_errors = release_harvest.verify_release_harvest(REPO_ROOT, version)
+        if harvest_errors:
+            raise RuntimeError(
+                "Mandatory release harvest check failed:\n- " + "\n- ".join(harvest_errors)
+            )
 
     if args.wheel:
         wheel_path = Path(args.wheel).expanduser().resolve()

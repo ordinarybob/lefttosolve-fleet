@@ -29,10 +29,18 @@ _ADJ_MAX = 10.0
 
 _FAILURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
+        "open_pr_duplicate",
+        re.compile(
+            r"\bopen\s+(?:github\s+)?pr\b|\bcompeting\s+(?:root\s+)?pr\b|\bduplicate\s+(?:pr|submission)\b",
+            re.I,
+        ),
+    ),
+    (
         "open_conjecture_core",
         re.compile(
-            r"open\b|conjecture|unsolved|famous|research[\s_-]*core|millennium|"
-            r"riemann|collatz|goldbach",
+            r"open\s+(?:problem|conjecture|core|question|case|branch)|remains\s+open|"
+            r"leaves?\s+[^\n]{0,40}\bopen\b|still\s+open|conjecture|unsolved|famous|"
+            r"research[\s_-]*core|millennium|riemann|collatz|goldbach",
             re.I,
         ),
     ),

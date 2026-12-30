@@ -2915,6 +2915,21 @@ def heartbeat_worker_locks(cfg: FleetConfig, worker: str) -> int:
     return touched
 
 
+def _draft_extends_checkpoint(draft: bytes, saved: bytes) -> bool:
+    """Return True if `saved` extends `draft` directly or inserts lemmas inside its closing namespace."""
+    if saved.startswith(draft):
+        return True
+    body, _, closing = draft.rstrip(b"\r\n").rpartition(b"\n")
+    if not body or not re.fullmatch(rb"end [A-Za-z_][A-Za-z0-9_']*", closing):
+        return False
+    opening = b"namespace " + closing[4:]
+    return (
+        opening in body.splitlines()
+        and saved.startswith(body + b"\n")
+        and saved.rstrip(b"\r\n").endswith(b"\n" + closing)
+    )
+
+
 def _archive_released_proof_draft(cfg: FleetConfig, worker: str, pid: str) -> Path | None:
     """Move an untracked skeleton or open-rescue checkpoint draft out of `proofs/` into worker `scratch/`."""
     w = normalize_worker_id(worker, allow_empty=False)
@@ -3006,11 +3021,17 @@ def _archive_released_proof_draft(cfg: FleetConfig, worker: str, pid: str) -> Pa
             r_bytes = rescue_lean.read_bytes()
         except (OSError, UnicodeDecodeError, ValueError, TypeError):
             return None
-        if (
+        own_open = (
             isinstance(r_obj, dict)
             and (r_obj.get("status"), r_obj.get("source_worker"), r_obj.get("problem_id")) == ("open", w, clean_pid)
-            and r_bytes.startswith(data)
-        ):
+            and _draft_extends_checkpoint(data, r_bytes)
+        )
+        borrowed_claimed = (
+            isinstance(r_obj, dict)
+            and (r_obj.get("status"), r_obj.get("claimed_by"), r_obj.get("problem_id")) == ("claimed", w, clean_pid)
+            and r_bytes == data
+        )
+        if own_open or borrowed_claimed:
             kind = "checkpoint"
         else:
             return None
@@ -3031,7 +3052,20 @@ def _archive_released_proof_draft(cfg: FleetConfig, worker: str, pid: str) -> Pa
     except ValueError:
         return None
     if dest.exists() or is_link_or_junction(dest):
-        return None
+        chosen: Path | None = None
+        for idx in range(10):
+            suffix = "" if idx == 0 else f"_{idx}"
+            cand_name = f"{clean_pid}.{kind}.{st.st_mtime_ns}{suffix}.txt"
+            try:
+                cand = ensure_contained_path(scratch_dir / cand_name, scratch_dir, allow_missing=True)
+            except ValueError:
+                return None
+            if not cand.exists() and not is_link_or_junction(cand):
+                chosen = cand
+                break
+        if chosen is None:
+            return None
+        dest = chosen
     if lock_path.exists() or is_link_or_junction(lock_path):
         return None
     if is_link_or_junction(draft):
@@ -3123,6 +3157,19 @@ def release_problem(
 
     try:
         _archive_released_proof_draft(cfg, w, pid)
+    except Exception:
+        pass
+
+    try:
+        rescue_dir = cfg.paths.rescue_dir
+        if not is_link_or_junction(rescue_dir) and rescue_dir.is_dir():
+            r_meta = ensure_contained_path(rescue_dir / f"{pid}.json", rescue_dir, allow_missing=True)
+            if r_meta.is_file() and not is_link_or_junction(r_meta):
+                r_obj = json.loads(r_meta.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+                if isinstance(r_obj, dict) and r_obj.get("status") == "claimed" and r_obj.get("claimed_by") == w:
+                    from . import rescue as rescue_mod
+
+                    rescue_mod.release_rescue_claim(cfg, pid, worker=w)
     except Exception:
         pass
 

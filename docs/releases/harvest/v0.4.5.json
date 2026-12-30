@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "version": "0.4.5",
+  "since_tag": "v0.4.4",
+  "harvested_utc": "2026-12-30T16:55:40Z",
+  "sources_checked": {
+    "docs_diff": {
+      "docs/LEAN4_PATTERNS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 502,
+        "workspace_only_headings": []
+      },
+      "docs/FLEET_SOP.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 415,
+        "workspace_only_headings": []
+      },
+      "prompts/SOLVER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "prompts/OVERSEER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "prompts/AGENT_INSTRUCTIONS.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      }
+    },
+    "systematization_ledger": {
+      "present": true,
+      "fixes": 20,
+      "harvests": 3,
+      "categories": [
+        "released_draft",
+        "milestone_stall",
+        "downstream_limit_parity",
+        "prerequisite_build",
+        "boxqueue_toolchain",
+        "first_send_checkout_lock",
+        "sparse_statement_index",
+        "active_send_lock_reap",
+        "Prime-rich intervals via residue-class L-series comparison (Pattern 27)",
+        "mcp_transport_timeout",
+        "sparse_index_lookup_timeout",
+        "boxqueue_lease_race",
+        "staging",
+        "boxqueue_compile_timeout",
+        "open_pr_overlap",
+        "Construct an accumulation point from frequent blocks of carries (Pattern 28)",
+        "Prove sibling goals with one induction and check the interfaces first (Pattern…"
+      ]
+    },
+    "reap": {
+      "present": true,
+      "totals": {
+        "events_scanned": 3729,
+        "skips_scanned": 252,
+        "raced_scanned": 47,
+        "results_scanned": 15,
+        "submit_ok": 7,
+        "skips": 252,
+        "raced": 47,
+        "submit_fail": 1
+      },
+      "failure_categories": [
+        {
+          "category": "open_conjecture_core",
+          "count": 38
+        },
+        {
+          "category": "reported_elsewhere",
+          "count": 14
+        },
+        {
+          "category": "false_or_misstated",
+          "count": 13
+        },
+        {
+          "category": "size_or_cert_budget",
+          "count": 7
+        },
+        {
+          "category": "open_pr_duplicate",
+          "count": 6
+        },
+        {
+          "category": "rate_limit_429",
+          "count": 3
+        },
+        {
+          "category": "oom_or_memory",
+          "count": 2
+        },
+        {
+          "category": "submit_fail",
+          "count": 1
+        }
+      ],
+      "scratch_patterns": [
+        {
+          "pattern": "decide_kernel_cert",
+          "files": 66
+        },
+        {
+          "pattern": "grind_tactic",
+          "files": 5
+        },
+        {
+          "pattern": "plift_decide_chunking",
+          "files": 8
+        },
+        {
+          "pattern": "lean_code_generator",
+          "files": 4
+        }
+      ]
+    },
+    "dev_health": {
+      "present": true,
+      "status": "warn",
+      "finding_count": 1,
+      "finding_kinds": [
+        "API_RATE_LIMIT_BURST"
+      ]
+    },
+    "workspace_extras": {
+      "present": true,
+      "files": [
+        "windows/closing_targets.py",
+        "windows/local_orphan_guard.ps1",
+        "windows/save_released_draft.py"
+      ]
+    }
+  },
+  "absorbed": [
+    "docs/LEAN4_PATTERNS.md: Absorbed Patterns 27-29 (residue-class L-series bounds, carry-block accumulation points, shared induction interface checks), sanitized with zero workspace-local links.",
+    "docs/FLEET_SOP.md: Added 429-safe open PR overlap screening and backend-agnostic remote compile timeout reconciliation rules; updated pattern count to 1-29.",
+    "lts_fleet/claims.py: Absorbed all 3 save_released_draft.py fixes — collision-free timestamped scratch archive names for repeat skeletons, namespace-extended checkpoint recognition, and returning borrowed rescue claims on release.",
+    "lts_fleet/reaper.py: Added open_pr_duplicate classification ahead of tightened open_conjecture_core so open GitHub PR skips are no longer misclassified as open conjectures.",
+    "lts_fleet/harnesses/dispatch.py, lts_fleet/mcp_server.py, prompts/: Earlier v0.4.5 fixes absorbed sparse statement indexing, active send-lock guards, Windows job breakaway, hung-worker auto-recycle, and GitHub/git/site 429 cooldown blocks.",
+    "lts_fleet/web/app.js: Absorbed Codex Overview space-flight animation updates including flight-depth smoothing."
+  ],
+  "deferred": [
+    "extras/windows/save_released_draft.py: Superseded by core claims.py fixes; not bundled as a separate script.",
+    "extras/windows/closing_targets.py: Workspace-local closing-target shortlist helper; discovery already enforces depth 1-3 queues and dynamic claims/strategy.json steering.",
+    "plugins/lts_boxqueue.py: Site-specific remote scheduler plugin outside core release repo.",
+    "dev_health API_RATE_LIMIT_BURST / refresher_slow (>120s): External upstream throttling and occasional refresh latency spikes; tracked for future pacing tuning."
+  ]
+}

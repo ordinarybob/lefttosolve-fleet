@@ -1574,6 +1574,73 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertIn("GitHub", prompt_txt)
         self.assertIn("fleet_worker_cooldown", prompt_txt)
 
+    def test_claims_archive_repeat_skeleton_namespace_checkpoint_and_borrowed_rescue(self) -> None:
+        import subprocess
+        from lts_fleet import claims, reaper
+
+        # 1) _draft_extends_checkpoint supports lemmas inserted inside closing namespace
+        draft = b"namespace Demo\ntheorem a : True := by trivial\nend Demo\n"
+        extended = b"namespace Demo\ntheorem a : True := by trivial\ntheorem b : True := by trivial\nend Demo\n"
+        unrelated = b"namespace Demo\ntheorem x : True := by trivial\nend Demo\n"
+        self.assertTrue(claims._draft_extends_checkpoint(draft, draft))
+        self.assertTrue(claims._draft_extends_checkpoint(draft, extended))
+        self.assertFalse(claims._draft_extends_checkpoint(draft, unrelated))
+
+        # 2) Repeat skeleton staging archives collision-free timestamped file instead of leaving sorry in proofs/
+        w_oma = self.cfg.paths.worker_oma("a")
+        proofs_dir = w_oma / "proofs"
+        proofs_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q"], cwd=w_oma, check=True)
+        skel = b"import Foo\nimport Mathlib\n\ntheorem OMA.solution : type_of% @Foo.bar := by\n  sorry\n"
+        scratch_dir = self.cfg.paths.worker_scratch("a")
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        (scratch_dir / "Demo.p1.skeleton.txt").write_bytes(skel)
+        draft_p1 = proofs_dir / "Demo.p1.lean"
+        draft_p1.write_bytes(skel)
+        archived = claims._archive_released_proof_draft(self.cfg, "a", "Demo.p1")
+        self.assertIsNotNone(archived)
+        assert archived is not None
+        self.assertTrue(archived.is_file())
+        self.assertNotEqual(archived.name, "Demo.p1.skeleton.txt")
+        self.assertFalse(draft_p1.exists())
+
+        # 3) Releasing a borrowed rescue archives its draft and returns rescue status to "open"
+        rescue_dir = self.cfg.paths.rescue_dir
+        rescue_dir.mkdir(parents=True, exist_ok=True)
+        chk = b"import Foo\nimport Mathlib\n\ntheorem helper : True := by trivial\n"
+        (rescue_dir / "Demo.p2.lean").write_bytes(chk)
+        (rescue_dir / "Demo.p2.json").write_text(
+            json.dumps(
+                {
+                    "problem_id": "Demo.p2",
+                    "status": "claimed",
+                    "source_worker": "b",
+                    "claimed_by": "a",
+                    "source_harness": self.cfg.worker_harness("a"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        draft_p2 = proofs_dir / "Demo.p2.lean"
+        draft_p2.write_bytes(chk)
+        res = claims.release_problem(self.cfg, "a", "Demo.p2", reason="open PR duplicate", force=True)
+        self.assertTrue(res.ok)
+        self.assertFalse(draft_p2.exists())
+        r_after = json.loads((rescue_dir / "Demo.p2.json").read_text(encoding="utf-8"))
+        self.assertEqual(r_after.get("status"), "open")
+
+        # 4) reaper classifies "open GitHub PR" as open_pr_duplicate, not open_conjecture_core
+        cat = next(
+            (name for name, pat in reaper._FAILURE_PATTERNS if pat.search("Existing open GitHub PR 264626 covers target.")),
+            "",
+        )
+        self.assertEqual(cat, "open_pr_duplicate")
+        cat_open = next(
+            (name for name, pat in reaper._FAILURE_PATTERNS if pat.search("Leaves the open conjecture branch unsolved.")),
+            "",
+        )
+        self.assertEqual(cat_open, "open_conjecture_core")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6296,6 +6296,67 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(exec_entries[0]["title"], "python scratch/check.py")
         self.assertIn("mcp: should_stay_in_output started", exec_entries[0]["output"])
 
+    def test_mandatory_release_harvest_gate_and_receipt_validation(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("release_harvest", REPO_ROOT / "scripts" / "release_harvest.py")
+        assert spec is not None and spec.loader is not None
+        rh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rh)
+
+        # 1) release.yml and build_release_bundle.py enforce mandatory harvest check
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("release_harvest.py", wf_text)
+        self.assertIn("--verify", wf_text)
+        brb_text = (REPO_ROOT / "scripts" / "build_release_bundle.py").read_text(encoding="utf-8")
+        self.assertIn("verify_release_harvest", brb_text)
+        self.assertIn("--skip-harvest-check", brb_text)
+
+        # 2) Current version (< 0.4.5 exempt) and checked-in v0.4.5 receipt both pass
+        self.assertEqual(rh.verify_release_harvest(REPO_ROOT, __version__), [])
+        self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "0.4.5"), [])
+
+        # 3) Missing receipt for >= 0.4.5 fails
+        missing_errs = rh.verify_release_harvest(REPO_ROOT, "9.9.9")
+        self.assertTrue(any("Missing mandatory harvest receipt" in e for e in missing_errs), missing_errs)
+
+        # 4) Synthetic repo: leak scan + missing required source fail; clean round-trip passes
+        fake_repo = Path(self._tmp.name) / "rh_repo"
+        fake_ws = Path(self._tmp.name) / "rh_ws"
+        (fake_repo / "docs").mkdir(parents=True)
+        (fake_ws / "docs").mkdir(parents=True)
+        (fake_ws / "claims").mkdir(parents=True)
+        (fake_ws / "extras" / "windows").mkdir(parents=True)
+        (fake_repo / "docs" / "LEAN4_PATTERNS.md").write_text("# Patterns\n", encoding="utf-8")
+        (fake_repo / "docs" / "FLEET_SOP.md").write_text("# SOP\n", encoding="utf-8")
+        (fake_ws / "docs" / "LEAN4_PATTERNS.md").write_text("# Patterns\n\n## New Pattern\n", encoding="utf-8")
+        (fake_ws / "claims" / "systematization_ledger.jsonl").write_text(
+            json.dumps({"type": "harvest", "pattern": "P1"}) + "\n",
+            encoding="utf-8",
+        )
+        (fake_ws / "extras" / "windows" / "helper.py").write_text("# helper\n", encoding="utf-8")
+
+        summary = rh.collect_workspace_harvest(fake_repo, fake_ws, since_tag="v0.4.4")
+        receipt = rh.write_harvest_receipt(
+            fake_repo,
+            version="0.4.6",
+            since_tag="v0.4.5",
+            summary=summary,
+            absorbed=["docs/LEAN4_PATTERNS.md: Absorbed P1"],
+            deferred=["extras/windows/helper.py: Workspace-only"],
+        )
+        self.assertTrue(receipt.is_file())
+        self.assertEqual(rh.verify_release_harvest(fake_repo, "0.4.6"), [])
+
+        bad_data = json.loads(receipt.read_text(encoding="utf-8"))
+        bad_data["sources_checked"].pop("reap")
+        bad_data["absorbed"].append("leaked ../workers/solver-a/foo.lean and C:\\Users\\bob\\x")
+        receipt.write_text(json.dumps(bad_data), encoding="utf-8")
+        bad_errs = rh.verify_release_harvest(fake_repo, "0.4.6")
+        self.assertTrue(any("reap" in e for e in bad_errs), bad_errs)
+        self.assertTrue(any("workspace_worker_rel_link" in e for e in bad_errs), bad_errs)
+        self.assertTrue(any("windows_users_path" in e for e in bad_errs), bad_errs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
