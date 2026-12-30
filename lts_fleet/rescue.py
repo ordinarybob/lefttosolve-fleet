@@ -1001,7 +1001,7 @@ def resolve_rescue_bundle(
         cfg,
         norm_worker or "fleet",
         "rescue_resolved",
-        touch_hb=bool(norm_worker),
+        touch_hb=bool(norm_worker and norm_worker in cfg.worker_names),
         problem_id=safe_id,
         status=norm_status,
     )

@@ -1161,6 +1161,48 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertGreaterEqual(len({discover.extract_root_family(p) for p in probed_meta}), 3)
         self.assertEqual(ids[-1], "achilles-register-machine-8")
 
+    def test_detect_quota_hit_ignores_prompt_prose_and_account_switch_errors(self) -> None:
+        from lts_fleet.harnesses.dispatch import detect_quota_hit
+
+        prompt_log = (
+            "5. **Preemptive Failure-Mode Triage:** Catch upstream rate limits and quota limit issues.\n"
+            + ("normal tool output line\n" * 800)
+            + "exec done\n"
+        )
+        self.assertEqual(detect_quota_hit(1, prompt_log), "")
+        self.assertEqual(detect_quota_hit(1, '5. **Check:** upstream rate limits\nError exiting cleanly\n'), "")
+        self.assertEqual(detect_quota_hit(1, '{"rate_limits": {"remaining": 100}}\n'), "")
+        self.assertEqual(detect_quota_hit(1, "HTTP 401 Unauthorized: session expired, please log in\n"), "")
+        self.assertEqual(detect_quota_hit(1, "Error: account switched while running; re-authenticate\n"), "")
+        self.assertEqual(detect_quota_hit(0, "Error: 429 rate limit quota exceeded\n"), "")
+
+        for real_err in (
+            "Error: 429 rate limit quota exceeded",
+            "HTTP 429 Too Many Requests",
+            "insufficient_quota",
+            "You've hit your usage limit",
+            "credit balance is too low",
+            "rate limit exceeded",
+        ):
+            res = detect_quota_hit(1, real_err)
+            self.assertTrue(res.startswith("quota_hit:"), f"expected quota_hit for {real_err!r}, got {res!r}")
+
+    def test_resolve_rescue_bundle_non_worker_does_not_create_heartbeat(self) -> None:
+        from lts_fleet import rescue
+
+        lean_src = self.cfg.paths.root / "tmp_rescue.lean"
+        lean_src.write_text("theorem t : True := by sorry\n", encoding="utf-8")
+        rescue.create_rescue_bundle(
+            self.cfg,
+            "a",
+            "mo-nonworker-hb",
+            lean_src,
+            reason="test",
+            force=True,
+        )
+        self.assertTrue(rescue.resolve_rescue_bundle(self.cfg, "mo-nonworker-hb", status="abandoned", worker="overhaul"))
+        self.assertFalse((self.cfg.paths.heartbeats_dir / "overhaul.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

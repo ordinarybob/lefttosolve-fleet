@@ -79,19 +79,45 @@ _STARTUP_STABILITY_SEC = 0.35
 _MAX_BACKOFF_SEC = 3600
 _QUOTA_ERROR_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:http\s*)?429\b|"
+    r"(?:http(?:/[12](?:\.\d)?)?\s+|status(?:\s+code)?[\s:=]+|error[\s:]+)429\b|"
+    r"\b429\s+(?:too\s+many\s+requests|rate[\s_-]?limit)|"
     r"too\s+many\s+requests|"
-    r"rate[\s_-]?limit(?:ed|s|\s+exceeded|\s+reached)?|"
-    r"quota[\s_-]?(?:exceeded|exhausted|reached|limit)|"
+    r"rate[\s_-]?limit(?:ed|\s+exceeded|\s+reached|\s+error|\s+hit)|"
+    r"hit\s+(?:your\s+|the\s+)?rate[\s_-]?limit|"
+    r"quota[\s_-]?(?:exceeded|exhausted|reached)|"
+    r"exceeded\s+(?:your\s+)?(?:current\s+)?quota|"
     r"insufficient_quota|"
     r"resource_exhausted|"
-    r"usage\s+limit\s+(?:reached|exceeded)|"
-    r"billing\s+(?:limit|quota|hard\s+limit)|"
+    r"(?:usage|spending|billing|monthly|daily|hourly|weekly)\s+limit\s+(?:reached|exceeded|hit)|"
+    r"billing\s+(?:quota|hard\s+limit)|"
     r"credit\s+balance\s+is\s+too\s+low|"
-    r"exceeded\s+your\s+current\s+quota|"
-    r"out\s+of\s+(?:credits|quota)"
+    r"out\s+of\s+(?:credits|quota)|"
+    r"you['\u2019]ve\s+hit\s+your\s+(?:usage\s+)?limit"
     r")"
 )
+_EXPLICIT_QUOTA_OVERRIDE_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:http(?:/[12](?:\.\d)?)?\s+|status(?:\s+code)?[\s:=]+|error[\s:]+)429\b|"
+    r"too\s+many\s+requests|"
+    r"insufficient_quota|"
+    r"quota[\s_-]?(?:exceeded|exhausted)"
+    r")"
+)
+_AUTH_OR_ACCOUNT_ERROR_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:http(?:/[12](?:\.\d)?)?\s+|status(?:\s+code)?[\s:=]+|error[\s:]+)401\b|"
+    r"\bunauthorized\b|"
+    r"invalid_api_key|"
+    r"authentication\s+(?:failed|error|required)|"
+    r"(?:token|session|auth)\s+(?:expired|invalid|revoked)|"
+    r"invalid_token|"
+    r"account\s+(?:switched|changed)|"
+    r"logged\s+out|"
+    r"re-?authenticate|"
+    r"please\s+(?:log|sign)\s+in"
+    r")"
+)
+_PROMPT_PROSE_LINE_RE = re.compile(r"^(?:#|>|[-*]\s+\*\*|\d+\.\s+\*\*|===\s+lts-fleet\s+)")
 _VALID_POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MiB per worker log before single-generation rotation
 _SPAWNED_PROCS: dict[int, subprocess.Popen[bytes]] = {}
@@ -353,13 +379,21 @@ def _read_log_since_offset(log_path: Path, offset: int, *, max_bytes: int = 3276
 
 
 def detect_quota_hit(returncode: int | None, output_text: str) -> str:
-    """Return a normalized quota-hit reason string when a non-zero exit/stderr indicates rate limiting."""
+    """Return a normalized quota-hit reason string only when the exit tail shows a real rate/quota error."""
     if returncode == 0:
         return ""
-    text = (output_text or "").strip()
-    if not text:
+    raw = (output_text or "").strip()
+    if not raw:
         return ""
-    match = _QUOTA_ERROR_RE.search(text)
+    tail_slice = raw[-3072:]
+    non_empty = [ln.strip() for ln in tail_slice.splitlines() if ln.strip()]
+    tail_lines = [ln for ln in non_empty[-25:] if not _PROMPT_PROSE_LINE_RE.match(ln)]
+    if not tail_lines:
+        return ""
+    tail_text = "\n".join(tail_lines)
+    if _AUTH_OR_ACCOUNT_ERROR_RE.search(tail_text) and not _EXPLICIT_QUOTA_OVERRIDE_RE.search(tail_text):
+        return ""
+    match = _QUOTA_ERROR_RE.search(tail_text)
     if match is None:
         return ""
     token = re.sub(r"\s+", "_", match.group(0).strip().lower())[:48]
@@ -1784,7 +1818,7 @@ def start_pool_workers(
                     continue
                 all_ok = False
                 tail = _tail_log_lines(log_path, max_lines=10)
-                cycle_out = _read_log_since_offset(log_path, pre_log_offset, max_bytes=16384)
+                cycle_out = _read_log_since_offset(log_path, pre_log_offset, max_bytes=4096)
                 quota_reason = detect_quota_hit(exited_rc, cycle_out)
                 log_event(
                     cfg,
@@ -2840,7 +2874,7 @@ def run_overseer_loop(
             base_wait = max(60, int(standby_interval_sec if blocked_external else interval_sec))
 
             if not stop_requested and rc != 0:
-                cycle_out = _read_log_since_offset(log_path, pre_log_offset, max_bytes=32768)
+                cycle_out = _read_log_since_offset(log_path, pre_log_offset, max_bytes=4096)
                 quota_reason = detect_quota_hit(rc, cycle_out)
                 if quota_reason:
                     for p in cur_cfg.pools:
