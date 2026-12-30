@@ -2200,10 +2200,24 @@
     return `${clean} — solvers will finish current proofs and stop starting new ones until resumed.`;
   }
 
+  const _INTERNAL_FLEET_FLAGS = new Set([
+    "LOW_CONVERSION_COLLAPSE",
+    "THROUGHPUT_ASYMMETRY",
+    "WIN_HARVEST_DUE",
+    "STEP_BACK_DUE",
+    "UNSYSTEMATIZED_REPEAT",
+    "SYSTEMATIZATION_INCOMPLETE",
+    "DOWNSTREAM_LIMIT_PARITY",
+    "OWNERLESS_CLAIM_LOCKS",
+    "STALE_GIT_OR_BATCH_LOCKS",
+    "QUEUE_EXHAUSTION_APPROACHING",
+  ]);
+
   function humanizeFleetFlag(rawFlag, { allServicesStopped, refresherStopped, refresherLastError }) {
     const raw = String(rawFlag || "").trim();
     if (!raw) return null;
     const code = raw.split(/[\s(]/, 1)[0].toUpperCase();
+    if (_INTERNAL_FLEET_FLAGS.has(code)) return null;
     if (code === "QUEUE_STALE") {
       if (allServicesStopped) return null;
       if (!refresherStopped && !refresherLastError) return null;
@@ -2223,23 +2237,13 @@
       BACKLOG_PRESSURE: ["Upload queue backing up", "badge-warn"],
       STALE_PROCESSING: ["Proof check stuck in queue", "badge-warn"],
       REPEATED_SEND_FAILURES: ["Repeated upload failures", "badge-err"],
-      STALE_GIT_OR_BATCH_LOCKS: ["Stale upload lock detected", "badge-warn"],
-      OWNERLESS_CLAIM_LOCKS: ["Orphaned problem claim", "badge-warn"],
       LOCK_COLLISION: ["Duplicate solver claim", "badge-err"],
-      UNSYSTEMATIZED_REPEAT: ["Recurring solver issue", "badge-warn"],
-      SYSTEMATIZATION_INCOMPLETE: ["Incomplete reliability fix", "badge-warn"],
-      DOWNSTREAM_LIMIT_PARITY: ["Proof file near size limit", "badge-warn"],
       BACKEND_LOAD_ERROR: ["Compute backend error", "badge-err"],
     };
     if (map[code]) {
       return { text: map[code][0], cls: map[code][1], raw };
     }
-    const parenIdx = raw.indexOf("(");
-    const head = parenIdx >= 0 ? raw.slice(0, parenIdx).trim() : raw;
-    const suffix = parenIdx >= 0 ? " " + raw.slice(parenIdx).trim() : "";
-    const words = head.replace(/_/g, " ").toLowerCase();
-    const nice = words ? words.charAt(0).toUpperCase() + words.slice(1) : raw;
-    return { text: `${nice}${suffix}`, cls: "badge-warn", raw };
+    return null;
   }
 
   const _INTERNAL_OVERSEER_FLAGS = new Set([
@@ -3030,14 +3034,6 @@
             );
           }
         });
-      if (unsystematized.length > 0) {
-        const debtTip = unsystematized
-          .map((r) => `${r.category || "?"} (${r.open_nudges ?? r.nudge_count_since_fix ?? "?"})`)
-          .join(", ");
-        pills.push(
-          `<span class="badge badge-warn" title="${esc(debtTip)}">${esc(unsystematized.length)} recurring issue${unsystematized.length === 1 ? "" : "s"}</span>`
-        );
-      }
       if (!pills.length) {
         flagsEl.innerHTML = allServicesStopped
           ? `<span class="badge badge-muted">Services stopped — start services when ready</span>`
@@ -3246,8 +3242,8 @@
       const a = Number(item.alert_count || 0);
       return {
         text: `${a} alert${a === 1 ? "" : "s"}`,
-        cls: a > 0 ? "is-alert" : "",
-        title: `${a} active alert${a === 1 ? "" : "s"}`,
+        cls: "",
+        title: `${a} internal alert${a === 1 ? "" : "s"}`,
       };
     }
     if (mode === "recent") {
@@ -3259,14 +3255,6 @@
         text: txt,
         cls: ageSec < 300 ? "is-ok" : "",
         title: `Last event ${txt} ago`,
-      };
-    }
-    const a = Number(item.alert_count || 0);
-    if (a > 0) {
-      return {
-        text: `${a}!`,
-        cls: "is-alert",
-        title: `${a} active alert${a === 1 ? "" : "s"}`,
       };
     }
     const pts = Number(item.pending_points || 0);
@@ -3900,8 +3888,6 @@
       if (Number(item.compile_fails || 0) > 0) {
         statsParts.push(`<span class="muted">${esc(Number(item.compile_fails))} failed</span>`);
       }
-    } else if (Number(item.alert_count || 0) > 0) {
-      statsParts.push(`<span class="feed-stat-warn">${esc(Number(item.alert_count))} alert(s)</span>`);
     }
 
     const actions = [];

@@ -1446,6 +1446,8 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
       "renderInboxMessages",
       "markInboxViewed",
       "getUnviewedInboxCount",
+      "feedMetricBadge",
+      "buildFeedDropdownHtml",
     ],
   });
 
@@ -1591,6 +1593,39 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
   sb.exports.markInboxViewed("a", [{ id: "m1", acked: false }]);
   assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1, unread_inbox_ids: ["m1"] }), 0);
   assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 2, unread_inbox_ids: ["m1", "m3"] }), 1);
+
+  // Unactionable alert badges are hidden from Overseer Feeds & Overview flags
+  const pill = sb.exports.feedMetricBadge({ alert_count: 3, pending_points: 39, events: [] }, "harness");
+  assert.equal(pill.text, "39 pend.");
+  assert.notEqual(pill.cls, "is-alert");
+  const alertModePill = sb.exports.feedMetricBadge({ alert_count: 3, pending_points: 39, events: [] }, "alerts");
+  assert.notEqual(alertModePill.cls, "is-alert");
+  const ovCardHtml = sb.exports.buildFeedDropdownHtml(
+    { id: "overseer:codex", label: "Codex Overseer", harness: "codex", status: "live", alert_count: 3, pending_points: 39, solves_1h: 0, events: [] },
+    "overseer",
+    "harness"
+  );
+  assert.ok(!ovCardHtml.includes("3 alert(s)"));
+  assert.ok(!ovCardHtml.includes("3!"));
+  sb.exports.renderOverview({
+    audit: {
+      fleet_flags: [
+        "LOW_CONVERSION_COLLAPSE (1/54 = 1.9%)",
+        "THROUGHPUT_ASYMMETRY",
+        "UNSYSTEMATIZED_REPEAT",
+        "OWNERLESS_CLAIM_LOCKS",
+        "STALE_GIT_OR_BATCH_LOCKS",
+      ],
+      unsystematized_repeats: [{ category: "x", open_nudges: 3 }],
+      daemons: [{ name: "refresher", running: true }, { name: "submitter", running: true }, { name: "hygiene", running: true }],
+      workers: [],
+    },
+    pools: [],
+  });
+  const flagsHtml = sb.document.getElementById("ov-overseer-flags").innerHTML;
+  assert.ok(flagsHtml.includes("All checks healthy"));
+  assert.ok(!flagsHtml.includes("recurring issue"));
+  assert.ok(!flagsHtml.includes("Low conversion collapse"));
 });
 
 test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto-start and MCP handoff", async () => {
