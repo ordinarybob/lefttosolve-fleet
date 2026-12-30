@@ -3791,25 +3791,25 @@ details[open] > summary .feed-chevron::before {
   }
 }
 
-/* Topbar animation toggle & 5-step Deliver Munitions modal */
+/* Topbar animation toggle & 5-step Deliver Cargo modal */
 .topbar-anim-toggle.is-off {
   color: var(--text-secondary);
   border-color: var(--border-strong, var(--border));
   background: var(--surface-alt, rgba(255, 255, 255, 0.04));
 }
 
-.modal-munitions {
+.modal-cargo {
   max-width: 880px;
 }
 
-.munitions-stepper {
+.cargo-stepper {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 12px;
 }
 
-.munitions-step-pill {
+.cargo-step-pill {
   flex: 1 1 120px;
   padding: 6px 10px;
   border-radius: 6px;
@@ -3822,29 +3822,29 @@ details[open] > summary .feed-chevron::before {
   text-align: center;
 }
 
-.munitions-step-pill.is-active {
+.cargo-step-pill.is-active {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--text);
 }
 
-.munitions-step-pill.is-done {
+.cargo-step-pill.is-done {
   border-color: var(--ok);
   color: var(--ok);
 }
 
-.munitions-step-pill:disabled {
+.cargo-step-pill:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
 
-.munitions-sources-grid {
+.cargo-sources-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
 }
 
-.munitions-source-row {
+.cargo-source-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3856,8 +3856,8 @@ details[open] > summary .feed-chevron::before {
   font-size: 12px;
 }
 
-.munitions-litigate-bar,
-.munitions-review-bar {
+.cargo-litigate-bar,
+.cargo-review-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3865,7 +3865,7 @@ details[open] > summary .feed-chevron::before {
   flex-wrap: wrap;
 }
 
-.munitions-items-list {
+.cargo-items-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3874,7 +3874,7 @@ details[open] > summary .feed-chevron::before {
   padding-right: 4px;
 }
 
-.munitions-item-card {
+.cargo-item-card {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 12px;
@@ -3884,11 +3884,11 @@ details[open] > summary .feed-chevron::before {
   gap: 6px;
 }
 
-.munitions-item-card.is-unchecked {
+.cargo-item-card.is-unchecked {
   opacity: 0.65;
 }
 
-.munitions-item-head {
+.cargo-item-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3896,15 +3896,15 @@ details[open] > summary .feed-chevron::before {
   flex-wrap: wrap;
 }
 
-.munitions-item-meta {
+.cargo-item-meta {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
 
-.munitions-item-card input[type="text"],
-.munitions-item-card textarea {
+.cargo-item-card input[type="text"],
+.cargo-item-card textarea {
   width: 100%;
   box-sizing: border-box;
   border: 1px solid var(--border);
@@ -3915,14 +3915,14 @@ details[open] > summary .feed-chevron::before {
   font-size: 12px;
 }
 
-.munitions-item-card textarea {
+.cargo-item-card textarea {
   min-height: 92px;
   resize: vertical;
   line-height: 1.4;
 }
 
-.munitions-redactions-box,
-.munitions-upload-summary {
+.cargo-redactions-box,
+.cargo-upload-summary {
   padding: 9px 12px;
   border-radius: 7px;
   border: 1px solid var(--border);
@@ -3930,35 +3930,35 @@ details[open] > summary .feed-chevron::before {
   font-size: 12.5px;
 }
 
-.munitions-scan-grid {
+.cargo-scan-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 10px;
 }
 
-.munitions-check-card {
+.cargo-check-card {
   padding: 10px 12px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface-alt, rgba(255, 255, 255, 0.03));
 }
 
-.munitions-check-card.munitions-check-ok {
+.cargo-check-card.cargo-check-ok {
   border-color: var(--ok);
 }
 
-.munitions-check-card.munitions-check-fail {
+.cargo-check-card.cargo-check-fail {
   border-color: var(--err);
 }
 
-.munitions-check-head {
+.cargo-check-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
 
-.munitions-findings-list {
+.cargo-findings-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -3970,19 +3970,19 @@ details[open] > summary .feed-chevron::before {
   background: var(--code-bg);
 }
 
-.munitions-finding-row {
+.cargo-finding-row {
   font-size: 12px;
   line-height: 1.4;
 }
 
-.munitions-review-pre {
+.cargo-review-pre {
   max-height: 360px;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
 }
 
-.munitions-upload-actions {
+.cargo-upload-actions {
   flex-wrap: wrap;
 }
 

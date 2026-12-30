@@ -2097,7 +2097,7 @@ test("animations toggle persists locally, updates DOM/aria, and syncs ui_prefs",
   assert.equal(btn.getAttribute("aria-pressed"), "true");
 });
 
-test("Deliver Munitions modal enforces 5-step gate, blocks unsafe payloads, previews, and handles delivery/fallback", async () => {
+test("Deliver Cargo modal enforces 5-step gate, blocks unsafe payloads, previews, and handles delivery/fallback", async () => {
   let preparePass = false;
   let uploadMode = "gh_ok";
   const mkResp = (status, body) => ({
@@ -2114,49 +2114,49 @@ test("Deliver Munitions modal enforces 5-step gate, blocks unsafe payloads, prev
   const sb = makeSandbox({
     authToken: "tok-harv-1",
     prefillElements: [
-      ["modal-munitions", "div"],
-      ["munitions-target-repo", "span"],
-      ["munitions-stepper", "div"],
-      ["munitions-error-banner", "div"],
-      ["munitions-error-text", "span"],
-      ["munitions-step-1", "section"],
-      ["munitions-scan-status", "div"],
-      ["munitions-sources-list", "div"],
-      ["munitions-category-chips", "div"],
-      ["btn-munitions-rescan", "button"],
-      ["btn-munitions-to-litigate", "button"],
-      ["munitions-step-2", "section"],
-      ["munitions-selected-count", "span"],
-      ["munitions-title-input", "input"],
-      ["munitions-notes-input", "textarea"],
-      ["munitions-items-list", "div"],
-      ["btn-munitions-to-sanitize", "button"],
-      ["munitions-step-3", "section"],
-      ["munitions-redactions-box", "div"],
-      ["munitions-privacy-card", "div"],
-      ["munitions-privacy-status", "span"],
-      ["munitions-privacy-detail", "p"],
-      ["munitions-safety-card", "div"],
-      ["munitions-safety-status", "span"],
-      ["munitions-safety-detail", "p"],
-      ["munitions-findings-list", "div"],
-      ["btn-munitions-to-review", "button"],
-      ["munitions-step-4", "section"],
-      ["munitions-review-modes", "div"],
-      ["munitions-review-preview", "pre"],
-      ["munitions-step-5", "section"],
-      ["munitions-upload-summary", "div"],
-      ["munitions-upload-result", "div"],
-      ["munitions-upload-result-title", "strong"],
-      ["munitions-upload-result-text", "span"],
-      ["munitions-upload-link-wrap", "div"],
-      ["munitions-upload-link", "a"],
-      ["btn-munitions-upload-gh", "button"],
-      ["btn-munitions-open-url", "button"],
-      ["munitions-gh-hint", "p"],
+      ["modal-cargo", "div"],
+      ["cargo-target-repo", "span"],
+      ["cargo-stepper", "div"],
+      ["cargo-error-banner", "div"],
+      ["cargo-error-text", "span"],
+      ["cargo-step-1", "section"],
+      ["cargo-scan-status", "div"],
+      ["cargo-sources-list", "div"],
+      ["cargo-category-chips", "div"],
+      ["btn-cargo-rescan", "button"],
+      ["btn-cargo-to-litigate", "button"],
+      ["cargo-step-2", "section"],
+      ["cargo-selected-count", "span"],
+      ["cargo-title-input", "input"],
+      ["cargo-notes-input", "textarea"],
+      ["cargo-items-list", "div"],
+      ["btn-cargo-to-sanitize", "button"],
+      ["cargo-step-3", "section"],
+      ["cargo-redactions-box", "div"],
+      ["cargo-privacy-card", "div"],
+      ["cargo-privacy-status", "span"],
+      ["cargo-privacy-detail", "p"],
+      ["cargo-safety-card", "div"],
+      ["cargo-safety-status", "span"],
+      ["cargo-safety-detail", "p"],
+      ["cargo-findings-list", "div"],
+      ["btn-cargo-to-review", "button"],
+      ["cargo-step-4", "section"],
+      ["cargo-review-modes", "div"],
+      ["cargo-review-preview", "pre"],
+      ["cargo-step-5", "section"],
+      ["cargo-upload-summary", "div"],
+      ["cargo-upload-result", "div"],
+      ["cargo-upload-result-title", "strong"],
+      ["cargo-upload-result-text", "span"],
+      ["cargo-upload-link-wrap", "div"],
+      ["cargo-upload-link", "a"],
+      ["btn-cargo-upload-gh", "button"],
+      ["btn-cargo-open-url", "button"],
+      ["cargo-gh-hint", "p"],
     ],
     fetchImpl: async (url) => {
-      if (url.includes("/api/munitions/scan")) {
+      if (url.includes("/api/cargo/scan")) {
         return mkResp(200, {
           ok: true,
           target_repo: "ordinarybob/lefttosolve-fleet-pack",
@@ -2177,7 +2177,7 @@ test("Deliver Munitions modal enforces 5-step gate, blocks unsafe payloads, prev
           ],
         });
       }
-      if (url.includes("/api/munitions/prepare")) {
+      if (url.includes("/api/cargo/prepare")) {
         if (!preparePass) {
           return mkResp(200, {
             ok: true,
@@ -2200,13 +2200,13 @@ test("Deliver Munitions modal enforces 5-step gate, blocks unsafe payloads, prev
           target_repo: "ordinarybob/lefttosolve-fleet-pack",
           redactions: ["windows_users_path"],
           security_scan: { passed: true, privacy_findings: [], safety_findings: [], findings: [] },
-          issue_markdown: "## Deliver Munitions Submission\nPattern 42",
+          issue_markdown: "## Deliver Cargo Submission\nPattern 42",
           bundle_json: { schema_version: 1, items: [{ title: "Pattern 42" }] },
-          manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new?labels=deliver-munitions",
+          manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new?labels=deliver-cargo",
           gh: { available: true, authenticated: true, login: "tester" },
         });
       }
-      if (url.includes("/api/munitions/upload")) {
+      if (url.includes("/api/cargo/upload")) {
         if (uploadMode === "gh_ok") {
           return mkResp(200, {
             ok: true,
@@ -2218,58 +2218,58 @@ test("Deliver Munitions modal enforces 5-step gate, blocks unsafe payloads, prev
           ok: false,
           fallback: "manual_url",
           error: "gh not signed in",
-          manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new?labels=deliver-munitions",
+          manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new?labels=deliver-cargo",
         });
       }
       return mkResp(200, { ok: true });
     },
     extraTestExports: [
       "state",
-      "openMunitionsModal",
-      "setMunitionsStep",
-      "addCustomMunitionsItem",
-      "runMunitionsPrepare",
-      "runMunitionsUpload",
-      "renderMunitionsModal",
+      "openCargoModal",
+      "setCargoStep",
+      "addCustomCargoItem",
+      "runCargoPrepare",
+      "runCargoUpload",
+      "renderCargoModal",
     ],
   });
 
-  await sb.exports.openMunitionsModal();
-  assert.equal(sb.exports.state.munitions.items.length, 1);
-  assert.equal(sb.document.getElementById("munitions-target-repo").textContent, "ordinarybob/lefttosolve-fleet-pack");
+  await sb.exports.openCargoModal();
+  assert.equal(sb.exports.state.cargo.items.length, 1);
+  assert.equal(sb.document.getElementById("cargo-target-repo").textContent, "ordinarybob/lefttosolve-fleet-pack");
 
-  sb.exports.setMunitionsStep(2);
-  sb.exports.addCustomMunitionsItem();
-  assert.equal(sb.exports.state.munitions.items.length, 2);
+  sb.exports.setCargoStep(2);
+  sb.exports.addCustomCargoItem();
+  assert.equal(sb.exports.state.cargo.items.length, 2);
 
   // Blocked sanitize stops progression to Review (step 4)
-  const badOk = await sb.exports.runMunitionsPrepare();
+  const badOk = await sb.exports.runCargoPrepare();
   assert.equal(badOk, false);
-  assert.equal(sb.document.getElementById("btn-munitions-to-review").disabled, true);
-  assert.equal(sb.document.getElementById("munitions-findings-list").classList.contains("hidden"), false);
-  sb.exports.setMunitionsStep(4);
-  assert.equal(sb.exports.state.munitions.step, 3);
+  assert.equal(sb.document.getElementById("btn-cargo-to-review").disabled, true);
+  assert.equal(sb.document.getElementById("cargo-findings-list").classList.contains("hidden"), false);
+  sb.exports.setCargoStep(4);
+  assert.equal(sb.exports.state.cargo.step, 3);
 
   // Clean sanitize enables Review and switches between Issue/JSON preview
   preparePass = true;
-  const goodOk = await sb.exports.runMunitionsPrepare();
+  const goodOk = await sb.exports.runCargoPrepare();
   assert.equal(goodOk, true);
-  assert.equal(sb.document.getElementById("btn-munitions-to-review").disabled, false);
-  sb.exports.setMunitionsStep(4);
-  assert.equal(sb.exports.state.munitions.step, 4);
-  assert.match(sb.document.getElementById("munitions-review-preview").textContent, /Pattern 42/);
-  sb.exports.state.munitions.reviewMode = "json";
-  sb.exports.renderMunitionsModal();
-  assert.match(sb.document.getElementById("munitions-review-preview").textContent, /"schema_version": 1/);
+  assert.equal(sb.document.getElementById("btn-cargo-to-review").disabled, false);
+  sb.exports.setCargoStep(4);
+  assert.equal(sb.exports.state.cargo.step, 4);
+  assert.match(sb.document.getElementById("cargo-review-preview").textContent, /Pattern 42/);
+  sb.exports.state.cargo.reviewMode = "json";
+  sb.exports.renderCargoModal();
+  assert.match(sb.document.getElementById("cargo-review-preview").textContent, /"schema_version": 1/);
 
   // Upload success via gh
-  sb.exports.setMunitionsStep(5);
-  await sb.exports.runMunitionsUpload();
-  assert.equal(sb.document.getElementById("munitions-upload-link").getAttribute("href"), "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/7");
-  assert.equal(sb.document.getElementById("munitions-upload-link-wrap").classList.contains("hidden"), false);
+  sb.exports.setCargoStep(5);
+  await sb.exports.runCargoUpload();
+  assert.equal(sb.document.getElementById("cargo-upload-link").getAttribute("href"), "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/7");
+  assert.equal(sb.document.getElementById("cargo-upload-link-wrap").classList.contains("hidden"), false);
 
   // Manual URL fallback
   uploadMode = "fallback";
-  await sb.exports.runMunitionsUpload();
-  assert.equal(sb.document.getElementById("munitions-upload-result").classList.contains("banner-warn"), true);
+  await sb.exports.runCargoUpload();
+  assert.equal(sb.document.getElementById("cargo-upload-result").classList.contains("banner-warn"), true);
 });

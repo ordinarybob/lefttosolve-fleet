@@ -189,7 +189,7 @@
     fleetModalErrors: {},
     fleetModalSaving: false,
     fleetModalBaseSettings: null,
-    munitions: {
+    cargo: {
       step: 1,
       loading: false,
       scan: null,
@@ -11412,9 +11412,9 @@
     }
   }
 
-  // ---------- Deliver Munitions (5-step community pack modal) ----------
+  // ---------- Deliver Cargo (5-step community pack modal) ----------
 
-  const MUNITIONS_CATEGORY_LABELS = {
+  const CARGO_CATEGORY_LABELS = {
     lean_pattern: "Lean 4 Pattern",
     sop_guardrail: "SOP Guardrail",
     prompt_refinement: "Prompt Refinement",
@@ -11423,35 +11423,35 @@
     custom: "Custom Optimization",
   };
 
-  function getSelectedMunitionsItems() {
-    return (state.munitions.items || []).filter((it) => it && it.selected !== false && (String(it.title || "").trim() || String(it.content || "").trim()));
+  function getSelectedCargoItems() {
+    return (state.cargo.items || []).filter((it) => it && it.selected !== false && (String(it.title || "").trim() || String(it.content || "").trim()));
   }
 
-  function setMunitionsStep(step) {
+  function setCargoStep(step) {
     const next = Math.max(1, Math.min(5, Number(step) || 1));
-    if (next >= 4 && !(state.munitions.prepared && state.munitions.prepared.security_scan && state.munitions.prepared.security_scan.passed)) {
+    if (next >= 4 && !(state.cargo.prepared && state.cargo.prepared.security_scan && state.cargo.prepared.security_scan.passed)) {
       return;
     }
-    state.munitions.step = next;
-    state.munitions.error = "";
-    renderMunitionsModal();
+    state.cargo.step = next;
+    state.cargo.error = "";
+    renderCargoModal();
   }
 
-  function syncMunitionsHeaderFields() {
-    const titleEl = $("munitions-title-input");
-    const notesEl = $("munitions-notes-input");
-    if (titleEl) state.munitions.title = String(titleEl.value || "");
-    if (notesEl) state.munitions.notes = String(notesEl.value || "");
+  function syncCargoHeaderFields() {
+    const titleEl = $("cargo-title-input");
+    const notesEl = $("cargo-notes-input");
+    if (titleEl) state.cargo.title = String(titleEl.value || "");
+    if (notesEl) state.cargo.notes = String(notesEl.value || "");
   }
 
-  function addCustomMunitionsItem() {
-    syncMunitionsHeaderFields();
-    if (!Array.isArray(state.munitions.items)) state.munitions.items = [];
-    const idx = state.munitions.items.length + 1;
-    state.munitions.items.push({
+  function addCustomCargoItem() {
+    syncCargoHeaderFields();
+    if (!Array.isArray(state.cargo.items)) state.cargo.items = [];
+    const idx = state.cargo.items.length + 1;
+    state.cargo.items.push({
       id: `custom:${Date.now()}:${idx}`,
       category: "custom",
-      category_label: MUNITIONS_CATEGORY_LABELS.custom,
+      category_label: CARGO_CATEGORY_LABELS.custom,
       target_file: "intake/README.md",
       source: "Manual entry",
       title: "",
@@ -11459,22 +11459,22 @@
       content: "",
       selected: true,
     });
-    state.munitions.prepared = null;
-    state.munitions.uploadResult = null;
-    renderMunitionsModal();
+    state.cargo.prepared = null;
+    state.cargo.uploadResult = null;
+    renderCargoModal();
   }
 
-  function renderMunitionsModal() {
-    const h = state.munitions;
+  function renderCargoModal() {
+    const h = state.cargo;
     const step = Math.max(1, Math.min(5, Number(h.step) || 1));
     const prepPassed = Boolean(h.prepared && h.prepared.security_scan && h.prepared.security_scan.passed);
-    setText("munitions-target-repo", h.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
+    setText("cargo-target-repo", h.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
 
     // Stepper pills
-    const stepper = $("munitions-stepper");
+    const stepper = $("cargo-stepper");
     if (stepper && typeof stepper.querySelectorAll === "function") {
-      stepper.querySelectorAll("[data-munitions-step]").forEach((btn) => {
-        const s = Number(btn.getAttribute("data-munitions-step") || 0);
+      stepper.querySelectorAll("[data-cargo-step]").forEach((btn) => {
+        const s = Number(btn.getAttribute("data-cargo-step") || 0);
         btn.classList.toggle("is-active", s === step);
         btn.classList.toggle("is-done", s < step || (s === 3 && prepPassed));
         btn.disabled = s >= 4 && !prepPassed;
@@ -11482,20 +11482,20 @@
     }
 
     for (let i = 1; i <= 5; i += 1) {
-      const panel = $(`munitions-step-${i}`);
+      const panel = $(`cargo-step-${i}`);
       if (panel) panel.classList.toggle("hidden", i !== step);
     }
 
-    const errBanner = $("munitions-error-banner");
+    const errBanner = $("cargo-error-banner");
     if (errBanner) {
       errBanner.classList.toggle("hidden", !h.error);
-      setText("munitions-error-text", h.error || "");
+      setText("cargo-error-text", h.error || "");
     }
 
     // Step 1: Harvest
-    const scanStatusEl = $("munitions-scan-status");
-    const sourcesEl = $("munitions-sources-list");
-    const chipsEl = $("munitions-category-chips");
+    const scanStatusEl = $("cargo-scan-status");
+    const sourcesEl = $("cargo-sources-list");
+    const chipsEl = $("cargo-category-chips");
     if (h.loading) {
       if (scanStatusEl) scanStatusEl.textContent = "Scanning workspace locally (read-only)...";
     } else if (h.scan) {
@@ -11512,7 +11512,7 @@
             const count = Number(s.candidates || 0);
             const badgeCls = s.present ? (count > 0 ? "badge-ok" : "badge-muted") : "badge-muted";
             const badgeTxt = !s.present ? "Absent" : (count > 0 ? `${count} found` : "Clean");
-            return `<div class="munitions-source-row"><span class="mono">${esc(s.source || "")}</span><span class="badge ${badgeCls}">${esc(badgeTxt)}</span></div>`;
+            return `<div class="cargo-source-row"><span class="mono">${esc(s.source || "")}</span><span class="badge ${badgeCls}">${esc(badgeTxt)}</span></div>`;
           })
           .join("");
       }
@@ -11521,67 +11521,67 @@
         const entries = Object.entries(counts);
         chipsEl.innerHTML = entries.length
           ? entries
-              .map(([k, v]) => `<span class="badge badge-info">${esc(MUNITIONS_CATEGORY_LABELS[k] || k)}: ${esc(String(v))}</span>`)
+              .map(([k, v]) => `<span class="badge badge-info">${esc(CARGO_CATEGORY_LABELS[k] || k)}: ${esc(String(v))}</span>`)
               .join("")
           : "";
       }
     } else if (scanStatusEl) {
       scanStatusEl.textContent = "Ready to scan workspace.";
     }
-    const rescanBtn = $("btn-munitions-rescan");
+    const rescanBtn = $("btn-cargo-rescan");
     if (rescanBtn) rescanBtn.disabled = Boolean(h.loading);
-    const toLitBtn = $("btn-munitions-to-litigate");
+    const toLitBtn = $("btn-cargo-to-litigate");
     if (toLitBtn) toLitBtn.disabled = Boolean(h.loading);
 
     // Step 2: Litigate
-    const selectedItems = getSelectedMunitionsItems();
-    setText("munitions-selected-count", `${selectedItems.length} selected`);
-    const titleEl = $("munitions-title-input");
+    const selectedItems = getSelectedCargoItems();
+    setText("cargo-selected-count", `${selectedItems.length} selected`);
+    const titleEl = $("cargo-title-input");
     if (titleEl && titleEl.value !== h.title) titleEl.value = h.title || "";
-    const notesEl = $("munitions-notes-input");
+    const notesEl = $("cargo-notes-input");
     if (notesEl && notesEl.value !== h.notes) notesEl.value = h.notes || "";
-    const itemsEl = $("munitions-items-list");
+    const itemsEl = $("cargo-items-list");
     if (itemsEl) {
       if (!h.items.length) {
-        itemsEl.innerHTML = `<div class="munitions-redactions-box muted">No candidates discovered yet. Click <strong>+ Add Custom Entry</strong> above to draft a Lean pattern, SOP guardrail, or note manually.</div>`;
+        itemsEl.innerHTML = `<div class="cargo-redactions-box muted">No candidates discovered yet. Click <strong>+ Add Custom Entry</strong> above to draft a Lean pattern, SOP guardrail, or note manually.</div>`;
       } else {
         itemsEl.innerHTML = h.items
           .map((it, idx) => {
             const checked = it.selected !== false ? "checked" : "";
             const uncheckedCls = it.selected === false ? " is-unchecked" : "";
-            const catLbl = MUNITIONS_CATEGORY_LABELS[it.category] || it.category_label || "Custom";
+            const catLbl = CARGO_CATEGORY_LABELS[it.category] || it.category_label || "Custom";
             return `
-              <div class="munitions-item-card${uncheckedCls}" data-munitions-idx="${idx}">
-                <div class="munitions-item-head">
+              <div class="cargo-item-card${uncheckedCls}" data-cargo-idx="${idx}">
+                <div class="cargo-item-head">
                   <label class="checkbox-row">
-                    <input type="checkbox" class="js-munitions-check" data-munitions-idx="${idx}" ${checked}>
+                    <input type="checkbox" class="js-cargo-check" data-cargo-idx="${idx}" ${checked}>
                     <strong>Include</strong>
                   </label>
-                  <div class="munitions-item-meta">
+                  <div class="cargo-item-meta">
                     <span class="badge badge-info">${esc(catLbl)}</span>
                     <span class="badge badge-muted mono">${esc(it.target_file || "intake/README.md")}</span>
                     <span class="small muted">${esc(it.source || "")}</span>
                   </div>
                 </div>
-                <input type="text" class="js-munitions-title" data-munitions-idx="${idx}" value="${esc(it.title || "")}" placeholder="Short descriptive title">
-                <textarea class="js-munitions-content mono" data-munitions-idx="${idx}" placeholder="Sanitized Markdown or JSON content (no raw logs or secrets)">${esc(it.content || "")}</textarea>
+                <input type="text" class="js-cargo-title" data-cargo-idx="${idx}" value="${esc(it.title || "")}" placeholder="Short descriptive title">
+                <textarea class="js-cargo-content mono" data-cargo-idx="${idx}" placeholder="Sanitized Markdown or JSON content (no raw logs or secrets)">${esc(it.content || "")}</textarea>
               </div>
             `;
           })
           .join("");
       }
     }
-    const toSanitizeBtn = $("btn-munitions-to-sanitize");
+    const toSanitizeBtn = $("btn-cargo-to-sanitize");
     if (toSanitizeBtn) toSanitizeBtn.disabled = Boolean(h.loading) || selectedItems.length === 0;
 
     // Step 3: Sanitize
-    const redBox = $("munitions-redactions-box");
-    const privCard = $("munitions-privacy-card");
-    const safeCard = $("munitions-safety-card");
-    const privBadge = $("munitions-privacy-status");
-    const safeBadge = $("munitions-safety-status");
-    const findingsEl = $("munitions-findings-list");
-    const toReviewBtn = $("btn-munitions-to-review");
+    const redBox = $("cargo-redactions-box");
+    const privCard = $("cargo-privacy-card");
+    const safeCard = $("cargo-safety-card");
+    const privBadge = $("cargo-privacy-status");
+    const safeBadge = $("cargo-safety-status");
+    const findingsEl = $("cargo-findings-list");
+    const toReviewBtn = $("btn-cargo-to-review");
     if (h.loading) {
       if (redBox) redBox.textContent = "Scrubbing and running privacy + prompt-safety checks...";
       if (toReviewBtn) toReviewBtn.disabled = true;
@@ -11598,12 +11598,12 @@
       const pOk = pFindings.length === 0;
       const sOk = sFindings.length === 0;
       if (privCard) {
-        privCard.classList.toggle("munitions-check-ok", pOk);
-        privCard.classList.toggle("munitions-check-fail", !pOk);
+        privCard.classList.toggle("cargo-check-ok", pOk);
+        privCard.classList.toggle("cargo-check-fail", !pOk);
       }
       if (safeCard) {
-        safeCard.classList.toggle("munitions-check-ok", sOk);
-        safeCard.classList.toggle("munitions-check-fail", !sOk);
+        safeCard.classList.toggle("cargo-check-ok", sOk);
+        safeCard.classList.toggle("cargo-check-fail", !sOk);
       }
       if (privBadge) {
         privBadge.textContent = pOk ? "Passed" : `${pFindings.length} finding${pFindings.length === 1 ? "" : "s"}`;
@@ -11614,11 +11614,11 @@
         safeBadge.className = `badge ${sOk ? "badge-ok" : "badge-err"}`;
       }
       setText(
-        "munitions-privacy-detail",
+        "cargo-privacy-detail",
         pOk ? "No private paths, IPs, emails, tokens, or host names remain." : "Resolve the blocked privacy findings below before uploading."
       );
       setText(
-        "munitions-safety-detail",
+        "cargo-safety-detail",
         sOk ? "No prompt injections, hidden Unicode, untrusted URLs, or banned Lean shortcuts found." : "Resolve the blocked safety findings below before uploading."
       );
       const allFindings = [...pFindings, ...sFindings];
@@ -11626,7 +11626,7 @@
         findingsEl.classList.toggle("hidden", allFindings.length === 0);
         findingsEl.innerHTML = allFindings
           .map(
-            (f) => `<div class="munitions-finding-row"><strong>[${esc(String(f.kind || "check").toUpperCase())}]</strong> line ${esc(String(f.line || 0))} · <code>${esc(String(f.rule || ""))}</code> — ${esc(String(f.detail || ""))}</div>`
+            (f) => `<div class="cargo-finding-row"><strong>[${esc(String(f.kind || "check").toUpperCase())}]</strong> line ${esc(String(f.line || 0))} · <code>${esc(String(f.rule || ""))}</code> — ${esc(String(f.detail || ""))}</div>`
           )
           .join("");
       }
@@ -11646,13 +11646,13 @@
     }
 
     // Step 4: Review
-    const reviewModes = $("munitions-review-modes");
+    const reviewModes = $("cargo-review-modes");
     if (reviewModes && typeof reviewModes.querySelectorAll === "function") {
-      reviewModes.querySelectorAll("[data-munitions-mode]").forEach((btn) => {
-        btn.classList.toggle("active", btn.getAttribute("data-munitions-mode") === h.reviewMode);
+      reviewModes.querySelectorAll("[data-cargo-mode]").forEach((btn) => {
+        btn.classList.toggle("active", btn.getAttribute("data-cargo-mode") === h.reviewMode);
       });
     }
-    const preEl = $("munitions-review-preview");
+    const preEl = $("cargo-review-preview");
     if (preEl && h.prepared) {
       preEl.textContent =
         h.reviewMode === "json"
@@ -11663,25 +11663,25 @@
     // Step 5: Upload
     const gh = (h.prepared && h.prepared.gh) || (h.scan && h.scan.gh) || {};
     const ghReady = Boolean(gh.available && gh.authenticated);
-    const upSum = $("munitions-upload-summary");
+    const upSum = $("cargo-upload-summary");
     if (upSum && h.prepared) {
       const count = Array.isArray(h.prepared.bundle_json && h.prepared.bundle_json.items)
         ? h.prepared.bundle_json.items.length
         : selectedItems.length;
       upSum.innerHTML = `<strong>Target:</strong> <span class="mono">${esc(h.targetRepo)}</span> · <strong>Items:</strong> ${esc(String(count))} · <strong>Security Scan:</strong> <span class="badge badge-ok">Passed</span> · <strong>GitHub CLI:</strong> ${ghReady ? `Signed in${gh.login ? ` as ${esc(gh.login)}` : ""}` : "Not signed in (manual form ready)"}`;
     }
-    const ghBtn = $("btn-munitions-upload-gh");
+    const ghBtn = $("btn-cargo-upload-gh");
     if (ghBtn) {
       ghBtn.disabled = Boolean(h.uploading) || !prepPassed;
       ghBtn.textContent = h.uploading ? "Delivering..." : "Deliver via GitHub CLI";
       ghBtn.className = `btn btn-sm ${ghReady ? "btn-primary" : "btn-secondary"}`;
     }
-    const openUrlBtn = $("btn-munitions-open-url");
+    const openUrlBtn = $("btn-cargo-open-url");
     if (openUrlBtn) {
       openUrlBtn.disabled = !prepPassed || !(h.prepared && h.prepared.manual_issue_url);
       openUrlBtn.className = `btn btn-sm ${ghReady ? "btn-secondary" : "btn-primary"}`;
     }
-    const hintEl = $("munitions-gh-hint");
+    const hintEl = $("cargo-gh-hint");
     if (hintEl) {
       if (ghReady) {
         hintEl.textContent = "Submissions land as labeled intake issues and are never auto-merged or auto-applied without review.";
@@ -11689,9 +11689,9 @@
         hintEl.textContent = "gh CLI is not signed in. Click Open Pre-filled GitHub Form (and Copy Sanitized Bundle if the bundle was too long for a browser URL).";
       }
     }
-    const resBanner = $("munitions-upload-result");
-    const linkWrap = $("munitions-upload-link-wrap");
-    const linkEl = $("munitions-upload-link");
+    const resBanner = $("cargo-upload-result");
+    const linkWrap = $("cargo-upload-link-wrap");
+    const linkEl = $("cargo-upload-link");
     if (resBanner) {
       if (!h.uploadResult) {
         resBanner.classList.add("hidden");
@@ -11701,8 +11701,8 @@
         resBanner.classList.toggle("banner-ok", ok);
         resBanner.classList.toggle("banner-err", !ok && h.uploadResult.fallback !== "manual_url");
         resBanner.classList.toggle("banner-warn", !ok && h.uploadResult.fallback === "manual_url");
-        setText("munitions-upload-result-title", ok ? "Delivered to GitHub" : "Delivery not completed");
-        setText("munitions-upload-result-text", ok ? "Your sanitized bundle is now queued for security review." : String(h.uploadResult.error || "Use the manual GitHub form or copy the bundle."));
+        setText("cargo-upload-result-title", ok ? "Delivered to GitHub" : "Delivery not completed");
+        setText("cargo-upload-result-text", ok ? "Your sanitized bundle is now queued for security review." : String(h.uploadResult.error || "Use the manual GitHub form or copy the bundle."));
         const issueUrl = String(h.uploadResult.issue_url || "");
         const safeUrl = issueUrl.startsWith("https://github.com/") ? issueUrl : "";
         if (linkWrap && linkEl) {
@@ -11716,105 +11716,105 @@
     }
   }
 
-  async function runMunitionsScan() {
-    state.munitions.loading = true;
-    state.munitions.error = "";
-    state.munitions.prepared = null;
-    state.munitions.uploadResult = null;
-    renderMunitionsModal();
+  async function runCargoScan() {
+    state.cargo.loading = true;
+    state.cargo.error = "";
+    state.cargo.prepared = null;
+    state.cargo.uploadResult = null;
+    renderCargoModal();
     try {
-      const { data } = await api("GET", "/api/munitions/scan");
-      state.munitions.scan = data;
-      state.munitions.targetRepo = String((data && data.target_repo) || state.munitions.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
-      state.munitions.items = Array.isArray(data && data.candidates)
+      const { data } = await api("GET", "/api/cargo/scan");
+      state.cargo.scan = data;
+      state.cargo.targetRepo = String((data && data.target_repo) || state.cargo.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
+      state.cargo.items = Array.isArray(data && data.candidates)
         ? data.candidates.map((it) => ({ ...it }))
         : [];
-      if (!state.munitions.title && state.munitions.items.length > 0) {
-        state.munitions.title = `Deliver Munitions (${state.munitions.items.filter((x) => x.selected !== false).length} items)`;
+      if (!state.cargo.title && state.cargo.items.length > 0) {
+        state.cargo.title = `Deliver Cargo (${state.cargo.items.filter((x) => x.selected !== false).length} items)`;
       }
     } catch (err) {
-      state.munitions.error = (err && err.message) || "Failed to scan workspace.";
+      state.cargo.error = (err && err.message) || "Failed to scan workspace.";
     } finally {
-      state.munitions.loading = false;
-      renderMunitionsModal();
+      state.cargo.loading = false;
+      renderCargoModal();
     }
   }
 
-  async function runMunitionsPrepare() {
-    syncMunitionsHeaderFields();
-    const selected = getSelectedMunitionsItems();
+  async function runCargoPrepare() {
+    syncCargoHeaderFields();
+    const selected = getSelectedCargoItems();
     if (!selected.length) {
-      state.munitions.error = "Select at least one item before sanitizing.";
-      renderMunitionsModal();
+      state.cargo.error = "Select at least one item before sanitizing.";
+      renderCargoModal();
       return false;
     }
-    state.munitions.loading = true;
-    state.munitions.error = "";
-    state.munitions.uploadResult = null;
-    state.munitions.step = 3;
-    renderMunitionsModal();
+    state.cargo.loading = true;
+    state.cargo.error = "";
+    state.cargo.uploadResult = null;
+    state.cargo.step = 3;
+    renderCargoModal();
     try {
-      const { data } = await api("POST", "/api/munitions/prepare", {
+      const { data } = await api("POST", "/api/cargo/prepare", {
         items: selected,
-        title: state.munitions.title,
-        notes: state.munitions.notes,
+        title: state.cargo.title,
+        notes: state.cargo.notes,
       });
-      state.munitions.prepared = data;
+      state.cargo.prepared = data;
       return Boolean(data && data.security_scan && data.security_scan.passed);
     } catch (err) {
-      state.munitions.error = (err && err.message) || "Sanitize scan failed.";
+      state.cargo.error = (err && err.message) || "Sanitize scan failed.";
       return false;
     } finally {
-      state.munitions.loading = false;
-      renderMunitionsModal();
+      state.cargo.loading = false;
+      renderCargoModal();
     }
   }
 
-  async function runMunitionsUpload() {
-    syncMunitionsHeaderFields();
-    const selected = getSelectedMunitionsItems();
+  async function runCargoUpload() {
+    syncCargoHeaderFields();
+    const selected = getSelectedCargoItems();
     if (!selected.length) {
-      state.munitions.error = "Select at least one item before delivering.";
-      renderMunitionsModal();
+      state.cargo.error = "Select at least one item before delivering.";
+      renderCargoModal();
       return null;
     }
-    state.munitions.uploading = true;
-    state.munitions.error = "";
-    state.munitions.uploadResult = null;
-    renderMunitionsModal();
+    state.cargo.uploading = true;
+    state.cargo.error = "";
+    state.cargo.uploadResult = null;
+    renderCargoModal();
     try {
-      const { data } = await api("POST", "/api/munitions/upload", {
+      const { data } = await api("POST", "/api/cargo/upload", {
         items: selected,
-        title: state.munitions.title,
-        notes: state.munitions.notes,
+        title: state.cargo.title,
+        notes: state.cargo.notes,
       });
-      state.munitions.uploadResult = data;
-      if (data && data.manual_issue_url && state.munitions.prepared) {
-        state.munitions.prepared.manual_issue_url = data.manual_issue_url;
-        state.munitions.prepared.url_truncated = Boolean(data.url_truncated);
+      state.cargo.uploadResult = data;
+      if (data && data.manual_issue_url && state.cargo.prepared) {
+        state.cargo.prepared.manual_issue_url = data.manual_issue_url;
+        state.cargo.prepared.url_truncated = Boolean(data.url_truncated);
       }
       if (data && data.ok) {
-        toast("Sanitized Deliver Munitions bundle delivered to GitHub.", "ok");
+        toast("Sanitized Deliver Cargo bundle delivered to GitHub.", "ok");
       } else if (data && data.fallback === "manual_url") {
         toast("GitHub CLI not signed in — use Open Pre-filled GitHub Form.", "warn");
       }
       return data;
     } catch (err) {
       const errData = err && err.data && typeof err.data === "object" ? err.data : null;
-      state.munitions.uploadResult = errData || { ok: false, error: (err && err.message) || "Delivery failed." };
-      if (errData && errData.security_scan && state.munitions.prepared) {
-        state.munitions.prepared.security_scan = errData.security_scan;
+      state.cargo.uploadResult = errData || { ok: false, error: (err && err.message) || "Delivery failed." };
+      if (errData && errData.security_scan && state.cargo.prepared) {
+        state.cargo.prepared.security_scan = errData.security_scan;
       }
-      state.munitions.error = (err && err.message) || "Delivery blocked.";
-      return state.munitions.uploadResult;
+      state.cargo.error = (err && err.message) || "Delivery blocked.";
+      return state.cargo.uploadResult;
     } finally {
-      state.munitions.uploading = false;
-      renderMunitionsModal();
+      state.cargo.uploading = false;
+      renderCargoModal();
     }
   }
 
-  function openMunitionsManualUrl() {
-    const prep = state.munitions.prepared;
+  function openCargoManualUrl() {
+    const prep = state.cargo.prepared;
     if (!prep || !prep.manual_issue_url) return;
     const url = String(prep.manual_issue_url);
     if (!url.startsWith("https://github.com/")) return;
@@ -11828,14 +11828,14 @@
     }
   }
 
-  async function openMunitionsModal() {
-    state.munitions.step = 1;
-    state.munitions.error = "";
-    state.munitions.prepared = null;
-    state.munitions.uploadResult = null;
-    state.munitions.reviewMode = "issue";
-    openModal("modal-munitions", $("btn-munitions-rescan"));
-    await runMunitionsScan();
+  async function openCargoModal() {
+    state.cargo.step = 1;
+    state.cargo.error = "";
+    state.cargo.prepared = null;
+    state.cargo.uploadResult = null;
+    state.cargo.reviewMode = "issue";
+    openModal("modal-cargo", $("btn-cargo-rescan"));
+    await runCargoScan();
   }
 
   // ---------- Event Wiring ----------
@@ -11847,8 +11847,8 @@
     const animToggleBtn = $("btn-animations-toggle");
     if (animToggleBtn) animToggleBtn.addEventListener("click", toggleBgAnimations);
 
-    const munitionsOpenBtn = $("btn-deliver-munitions");
-    if (munitionsOpenBtn) munitionsOpenBtn.addEventListener("click", openMunitionsModal);
+    const cargoOpenBtn = $("btn-deliver-cargo");
+    if (cargoOpenBtn) cargoOpenBtn.addEventListener("click", openCargoModal);
 
     const opacitySlider = $("ui-opacity-slider");
     if (opacitySlider) {
@@ -12956,126 +12956,126 @@
       );
     }
 
-    // Deliver Munitions 5-step modal bindings
-    const hStepper = $("munitions-stepper");
+    // Deliver Cargo 5-step modal bindings
+    const hStepper = $("cargo-stepper");
     if (hStepper) {
       hStepper.addEventListener("click", (ev) => {
-        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-munitions-step]") : null;
+        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-cargo-step]") : null;
         if (!btn || btn.disabled) return;
-        const targetStep = Number(btn.getAttribute("data-munitions-step") || 0);
+        const targetStep = Number(btn.getAttribute("data-cargo-step") || 0);
         if (targetStep === 3) {
-          runMunitionsPrepare();
+          runCargoPrepare();
         } else if (targetStep >= 1 && targetStep <= 5) {
-          setMunitionsStep(targetStep);
+          setCargoStep(targetStep);
         }
       });
     }
-    const hRescan = $("btn-munitions-rescan");
-    if (hRescan) hRescan.addEventListener("click", runMunitionsScan);
-    const hToLit = $("btn-munitions-to-litigate");
-    if (hToLit) hToLit.addEventListener("click", () => setMunitionsStep(2));
-    const hBack1 = $("btn-munitions-back-1");
-    if (hBack1) hBack1.addEventListener("click", () => setMunitionsStep(1));
-    const hSelAll = $("btn-munitions-select-all");
+    const hRescan = $("btn-cargo-rescan");
+    if (hRescan) hRescan.addEventListener("click", runCargoScan);
+    const hToLit = $("btn-cargo-to-litigate");
+    if (hToLit) hToLit.addEventListener("click", () => setCargoStep(2));
+    const hBack1 = $("btn-cargo-back-1");
+    if (hBack1) hBack1.addEventListener("click", () => setCargoStep(1));
+    const hSelAll = $("btn-cargo-select-all");
     if (hSelAll) {
       hSelAll.addEventListener("click", () => {
-        state.munitions.items.forEach((it) => { it.selected = true; });
-        state.munitions.prepared = null;
-        renderMunitionsModal();
+        state.cargo.items.forEach((it) => { it.selected = true; });
+        state.cargo.prepared = null;
+        renderCargoModal();
       });
     }
-    const hSelNone = $("btn-munitions-select-none");
+    const hSelNone = $("btn-cargo-select-none");
     if (hSelNone) {
       hSelNone.addEventListener("click", () => {
-        state.munitions.items.forEach((it) => { it.selected = false; });
-        state.munitions.prepared = null;
-        renderMunitionsModal();
+        state.cargo.items.forEach((it) => { it.selected = false; });
+        state.cargo.prepared = null;
+        renderCargoModal();
       });
     }
-    const hAddCustom = $("btn-munitions-add-custom");
-    if (hAddCustom) hAddCustom.addEventListener("click", addCustomMunitionsItem);
-    const hTitleIn = $("munitions-title-input");
+    const hAddCustom = $("btn-cargo-add-custom");
+    if (hAddCustom) hAddCustom.addEventListener("click", addCustomCargoItem);
+    const hTitleIn = $("cargo-title-input");
     if (hTitleIn) {
       hTitleIn.addEventListener("input", () => {
-        state.munitions.title = String(hTitleIn.value || "");
-        state.munitions.prepared = null;
+        state.cargo.title = String(hTitleIn.value || "");
+        state.cargo.prepared = null;
       });
     }
-    const hNotesIn = $("munitions-notes-input");
+    const hNotesIn = $("cargo-notes-input");
     if (hNotesIn) {
       hNotesIn.addEventListener("input", () => {
-        state.munitions.notes = String(hNotesIn.value || "");
-        state.munitions.prepared = null;
+        state.cargo.notes = String(hNotesIn.value || "");
+        state.cargo.prepared = null;
       });
     }
-    const hItemsList = $("munitions-items-list");
+    const hItemsList = $("cargo-items-list");
     if (hItemsList) {
       hItemsList.addEventListener("change", (ev) => {
         const el = ev.target;
-        if (!el || !el.classList || !el.classList.contains("js-munitions-check")) return;
-        const idx = Number(el.getAttribute("data-munitions-idx"));
-        if (Number.isInteger(idx) && state.munitions.items[idx]) {
-          state.munitions.items[idx].selected = Boolean(el.checked);
-          state.munitions.prepared = null;
-          renderMunitionsModal();
+        if (!el || !el.classList || !el.classList.contains("js-cargo-check")) return;
+        const idx = Number(el.getAttribute("data-cargo-idx"));
+        if (Number.isInteger(idx) && state.cargo.items[idx]) {
+          state.cargo.items[idx].selected = Boolean(el.checked);
+          state.cargo.prepared = null;
+          renderCargoModal();
         }
       });
       hItemsList.addEventListener("input", (ev) => {
         const el = ev.target;
         if (!el || !el.classList) return;
-        const idx = Number(el.getAttribute("data-munitions-idx"));
-        if (!Number.isInteger(idx) || !state.munitions.items[idx]) return;
-        if (el.classList.contains("js-munitions-title")) {
-          state.munitions.items[idx].title = String(el.value || "");
-          state.munitions.prepared = null;
-        } else if (el.classList.contains("js-munitions-content")) {
-          state.munitions.items[idx].content = String(el.value || "");
-          state.munitions.prepared = null;
+        const idx = Number(el.getAttribute("data-cargo-idx"));
+        if (!Number.isInteger(idx) || !state.cargo.items[idx]) return;
+        if (el.classList.contains("js-cargo-title")) {
+          state.cargo.items[idx].title = String(el.value || "");
+          state.cargo.prepared = null;
+        } else if (el.classList.contains("js-cargo-content")) {
+          state.cargo.items[idx].content = String(el.value || "");
+          state.cargo.prepared = null;
         }
       });
     }
-    const hToSan = $("btn-munitions-to-sanitize");
-    if (hToSan) hToSan.addEventListener("click", runMunitionsPrepare);
-    const hBack2 = $("btn-munitions-back-2");
-    if (hBack2) hBack2.addEventListener("click", () => setMunitionsStep(2));
-    const hRerunSan = $("btn-munitions-rerun-sanitize");
-    if (hRerunSan) hRerunSan.addEventListener("click", runMunitionsPrepare);
-    const hToRev = $("btn-munitions-to-review");
-    if (hToRev) hToRev.addEventListener("click", () => setMunitionsStep(4));
-    const hRevModes = $("munitions-review-modes");
+    const hToSan = $("btn-cargo-to-sanitize");
+    if (hToSan) hToSan.addEventListener("click", runCargoPrepare);
+    const hBack2 = $("btn-cargo-back-2");
+    if (hBack2) hBack2.addEventListener("click", () => setCargoStep(2));
+    const hRerunSan = $("btn-cargo-rerun-sanitize");
+    if (hRerunSan) hRerunSan.addEventListener("click", runCargoPrepare);
+    const hToRev = $("btn-cargo-to-review");
+    if (hToRev) hToRev.addEventListener("click", () => setCargoStep(4));
+    const hRevModes = $("cargo-review-modes");
     if (hRevModes) {
       hRevModes.addEventListener("click", (ev) => {
-        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-munitions-mode]") : null;
+        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-cargo-mode]") : null;
         if (!btn) return;
-        state.munitions.reviewMode = btn.getAttribute("data-munitions-mode") === "json" ? "json" : "issue";
-        renderMunitionsModal();
+        state.cargo.reviewMode = btn.getAttribute("data-cargo-mode") === "json" ? "json" : "issue";
+        renderCargoModal();
       });
     }
-    const hCopyPrev = $("btn-munitions-copy-preview");
+    const hCopyPrev = $("btn-cargo-copy-preview");
     if (hCopyPrev) {
       hCopyPrev.addEventListener("click", () => {
-        const prep = state.munitions.prepared;
+        const prep = state.cargo.prepared;
         if (!prep) return;
-        const txt = state.munitions.reviewMode === "json"
+        const txt = state.cargo.reviewMode === "json"
           ? JSON.stringify(prep.bundle_json || {}, null, 2)
           : String(prep.issue_markdown || "");
-        copyText(txt, state.munitions.reviewMode === "json" ? "JSON bundle" : "issue preview");
+        copyText(txt, state.cargo.reviewMode === "json" ? "JSON bundle" : "issue preview");
       });
     }
-    const hBack3 = $("btn-munitions-back-3");
-    if (hBack3) hBack3.addEventListener("click", () => setMunitionsStep(3));
-    const hToUp = $("btn-munitions-to-upload");
-    if (hToUp) hToUp.addEventListener("click", () => setMunitionsStep(5));
-    const hBack4 = $("btn-munitions-back-4");
-    if (hBack4) hBack4.addEventListener("click", () => setMunitionsStep(4));
-    const hUploadGh = $("btn-munitions-upload-gh");
-    if (hUploadGh) hUploadGh.addEventListener("click", runMunitionsUpload);
-    const hOpenUrl = $("btn-munitions-open-url");
-    if (hOpenUrl) hOpenUrl.addEventListener("click", openMunitionsManualUrl);
-    const hCopyBundle = $("btn-munitions-copy-bundle");
+    const hBack3 = $("btn-cargo-back-3");
+    if (hBack3) hBack3.addEventListener("click", () => setCargoStep(3));
+    const hToUp = $("btn-cargo-to-upload");
+    if (hToUp) hToUp.addEventListener("click", () => setCargoStep(5));
+    const hBack4 = $("btn-cargo-back-4");
+    if (hBack4) hBack4.addEventListener("click", () => setCargoStep(4));
+    const hUploadGh = $("btn-cargo-upload-gh");
+    if (hUploadGh) hUploadGh.addEventListener("click", runCargoUpload);
+    const hOpenUrl = $("btn-cargo-open-url");
+    if (hOpenUrl) hOpenUrl.addEventListener("click", openCargoManualUrl);
+    const hCopyBundle = $("btn-cargo-copy-bundle");
     if (hCopyBundle) {
       hCopyBundle.addEventListener("click", () => {
-        const prep = state.munitions.prepared;
+        const prep = state.cargo.prepared;
         if (prep && prep.issue_markdown) copyText(prep.issue_markdown, "sanitized bundle");
       });
     }
@@ -14468,13 +14468,13 @@
       applyBgAnimations,
       initBgAnimations,
       toggleBgAnimations,
-      openMunitionsModal,
-      setMunitionsStep,
-      runMunitionsScan,
-      runMunitionsPrepare,
-      runMunitionsUpload,
-      addCustomMunitionsItem,
-      renderMunitionsModal,
+      openCargoModal,
+      setCargoStep,
+      runCargoScan,
+      runCargoPrepare,
+      runCargoUpload,
+      addCustomCargoItem,
+      renderCargoModal,
     };
     return;
   }
@@ -14585,7 +14585,7 @@
   const effects = surface();
   if (!effects || ships.some(g=>!g)) { layer.remove(); return; }
   let width,height,dpr,hull,margins,tracks,waves,active,screenKey,shelf,fields;
-  let stamp = 0, elapsed = 0, frame = 0;
+  let stamp = 0, elapsed = 0, frame = 0, lap = 0;
   function size(g,w,h) {
     const c=g.canvas;
     c.width=Math.ceil(w*dpr);
@@ -14691,6 +14691,7 @@
     return track;
   }
 
+  const glyphSize=(w,z)=>Math.min(w.unit,Math.max(36,w.mass/z));
   // Each glyph swoops in, settles into reading order and keeps its own hover phase.
   function target(w,i,t) {
     const age=t-w.start, p=i-(w.count-1)/2;
@@ -14698,17 +14699,16 @@
     // Keep the entire equation on the attack leader's moving plane. Only
     // the approach starts behind it. Aim and rendering use this same pose.
     const z=w.pilot(t).z/(1-.40*entry);
-    const unit=Math.min(w.unit,Math.max(36,w.mass/z));
+    const unit=glyphSize(w,z);
     const wave=age*1.5+w.index*1.81;
-    const free=w.span/2-unit*(w.vertical ? .60 : .57*w.count+.04);
+    const free=w.roomX-unit*(w.vertical ? .60 : .57*w.count+.04);
     const drift=Math.sin(wave)*Math.max(0,Math.min(free,.09*w.span,unit*(w.stacked ? .44 : 1.08)));
     const hover=.22*Math.cos(wave*.68)+.06*Math.sin(3*age+i*1.1);
-    const approach=w.low ? -.25+.04*i : [w.dir*(.25+.18*i),p*.27,-w.dir*.62][w.index%3];
     const slide=w.follow ? 0 : entry;
     return {
-      x:w.x+(w.vertical ? 0 : p*1.14*unit)+drift+slide*w.span*approach,
-      y:w.y+unit*((w.vertical ? p*1.14 : w.offset||0)+hover
-        +slide*(w.low ? .6*Math.sin(i*2) : (w.down?1:-1)*(2.7+Math.abs(p))+Math.sin(i*2))),
+      x:w.x+(w.vertical ? 0 : p*1.14*unit)+drift+slide*(w.entryX+p*unit*.28),
+      y:w.y+unit*((w.vertical ? p*1.14 : w.offset||0)+hover)
+        +slide*(w.entryY+unit*.65*Math.sin(i*2)),
       z,unit,alpha:w.follow ? 1-entry : smooth(0,.47,age+2.05-.097*i)
     };
   }
@@ -14788,8 +14788,66 @@
     const nose=shipSize(id,a)*.43*Math.cos(pitch);
     return {x:a.x+nose*Math.sin(heading),y:a.y-nose*Math.cos(heading),z:a.z};
   }
-  function battle([start,right,y,team,row],index) {
-    const span=margins[right], x=right?width-span/2:span/2, dir=right?-1:1;
+  // Choose once per wave, before aiming. Keep the whole formation in open
+  // space, separated from the firing ships and from recent encounters.
+  function placeWave(w,wide,tall,placed,previous) {
+    const field=fields[w.right], rx=wide*w.unit/2, ry=tall*w.unit/2;
+    const stack=Array.isArray(w.row);
+    const pilots=w.team.flatMap(id=>[-.25,0,.72,1.45].map(dt=>{
+      const p=tracks[id](w.start+dt);
+      return {...p,r:shipSize(id,p)*.78,unit:glyphSize(w,w.pilot(w.start+dt).z)};
+    }));
+    const lead=pilots[2];
+    const recent=placed.slice(-3);
+    let best=-Infinity;
+    function sample(left,right,top,bottom) {
+      if (right-left<2*rx-.001 || bottom-top<2*ry-.001) return;
+      // Low-discrepancy samples cover the rectangle without a visible grid.
+      for (let i=0;i<32;i++) {
+        const n=1+i+32*(w.index+raids.length*lap);
+        const x=mix(left+rx,right-rx,n*.754877666%1);
+        const y=mix(top+ry,bottom-ry,n*.569840296%1);
+        const separation=p=>Math.hypot(p.x-x,p.y-y);
+        const clearance=Math.min(...pilots.map(p=>Math.max(
+          Math.abs(p.x-x)-wide*p.unit/2,Math.abs(p.y-y)-tall*p.unit/2)/p.r));
+        const gap=Math.min(hull*10,...placed.map(separation));
+        const lastGap=Math.min(hull*14,...recent.map(separation));
+        const moved=previous ? Math.min(hull*7,separation(previous)) : 0;
+        const distance=separation(lead);
+        const score=gap+lastGap*.6+moved*.75
+          -hull*28*Math.max(0,1-clearance)-Math.max(0,distance-width*.38);
+        if (score>best) {
+          best=score;
+          w.x=x; w.y=y;
+          w.roomX=Math.min(x-left,right-x);
+        }
+      }
+    }
+    if (w.low) {
+      // The opening broadside travels right to left across the full shelf.
+      const [left,right]=stack ? [.23,.62] : w.index===1 ? [.14,.46] : [0,.26];
+      sample(width*left,width*right,height-shelf.gap,height);
+    } else {
+      const left=w.right ? width-field.span : 0;
+      const bottom=stack && !field.pocket ? Math.min(field.bottom,lead.y-lead.r) : field.bottom;
+      sample(left,left+field.span,field.top,Math.max(field.top+ry*2,bottom));
+      if (!stack && field.floorTop<field.bottom)
+        sample(w.right ? width*.44 : 0,w.right ? width : width*.56,field.floorTop,field.bottom);
+    }
+    const bearing=(w.index+1+lap*raids.length)*2.39996323;
+    w.entryX=Math.cos(bearing)*Math.min(3*w.unit,w.span*.45);
+    w.entryY=Math.sin(bearing)*2.6*w.unit;
+  }
+  function planWaves(previous=[]) {
+    // Keep the end of the previous circuit in the spacing check at the seam.
+    const placed=previous.slice(-3);
+    const first=placed.length;
+    for (const [i,raid] of raids.entries())
+      placed.push(battle(raid,i,placed,previous[i]));
+    return placed.slice(first);
+  }
+  function battle([start,right,y,team,row],index,placed,previous) {
+    const span=margins[right], x=right?width-span/2:span/2;
     const stack=Array.isArray(row);
     const count=stack ? 5 : rows[row].length;
     const pilot=tracks[team[0]], low=!!shelf && start<18;
@@ -14815,9 +14873,8 @@
     // Fit at the nearest pass, then project with the pilot's actual depth.
     const mass=Math.min(Math.max(28,hull*(team[0] ? .81 : 1)),room/wide*pilot.front);
     const unit=Math.min(room/wide,(bottom-top)/tall,Math.max(36,mass/pilot.front));
-    const pad=unit*tall/2;
-    const w={start,index,count,row,team,right,dir,span:room,unit,mass,pilot,low,vertical,serial,pocket,
-      x:low ? aimX : right ? width-room/2 : room/2, y:clamp(aimY,top+pad,bottom-pad),down};
+    const w={start,index,count,row,team,right,span:room,unit,mass,pilot,low,vertical,serial,pocket};
+    placeWave(w,wide,tall,placed,previous);
     if (low && stack) return broadside(w);
     if (stack) return cluster(w);
     // Offset the pilots' volleys so each projectile has a distinct destination.
@@ -14861,7 +14918,7 @@
     const gap=Math.floor(floor-Math.max(feeds,center.bottom)-10);
     const across=w>=1540 && gap>=Math.max(148,.12*h);
     const top=across && Math.min(left,right)<135 ? Math.ceil(feeds+6) : 0;
-    const key=[w,h,left,right,factor,top,across?gap:0,floor,center.left,center.right,rails[0].bottom,rails[1].bottom].join(",");
+    const key=[w,h,left,right,factor,top,gap,floor,center.left,center.right,rails[0].bottom,rails[1].bottom].join(",");
     if (screenKey===key) return;
     screenKey=key;
     width=w; height=across ? floor-top : h; dpr=factor;
@@ -14871,13 +14928,13 @@
     fields=rails.map((rail,i)=>{
       const space=(i ? w-center.right : center.left)-10;
       const pocket=!top && rail!==center && margins[i]<200 && space>margins[i] && floor-rail.bottom>84;
-      return {pocket,span:pocket ? space : margins[i],
+      return {pocket,span:pocket ? space : margins[i],floorTop:floor-top-gap,
         top:pocket ? rail.bottom+6 : Math.max(0,center.top-top),bottom:floor-top};
     });
     hull=clamp(Math.min(w*.0205,h*.041,.078*height,.34*Math.min(...margins)),21,60);
     if (shelf) hull=Math.min(hull,.218*gap);
     tracks=routes.map(makeTrack);
-    waves=raids.map(battle);
+    waves=planWaves();
     for (const g of ships) size(g,Math.ceil(6.4*hull),Math.ceil(6.4*hull));
     active=null;
   }
@@ -15100,14 +15157,13 @@
       const margin=2.35*hull;
       const points=[...w.shots.map(s=>s.origin),{x:w.x,y:w.y}];
       if (w.reply) points.push(w.reply.b);
-      const padding=w.low ? 4*w.unit+.28*w.span : margin;
-      const xs=points.map(p=>p.x);
-      w.left=w.low ? Math.floor(Math.min(...xs)-padding) : w.right ? width-Math.ceil(Math.max(w.span,width-Math.min(...xs))+margin) : 0;
-      const depth=w.low ? Math.ceil(Math.max(...xs)+padding-w.left)
-        : w.right ? width-w.left : Math.ceil(Math.max(w.span,...xs)+margin);
-      w.top=Math.floor(Math.min(...points.map(p=>p.y))-margin-3*w.unit);
-      const bottom=Math.ceil(Math.max(...points.map(p=>p.y))+margin+3*w.unit);
-      size(g,depth,bottom-w.top);
+      const xs=points.map(p=>p.x), ys=points.map(p=>p.y);
+      const pad=4*w.unit;
+      w.left=Math.floor(Math.max(0,Math.min(...xs.map(x=>x-margin),w.x-pad+Math.min(0,w.entryX))));
+      const right=Math.ceil(Math.min(width,Math.max(...xs.map(x=>x+margin),w.x+pad+Math.max(0,w.entryX))));
+      w.top=Math.floor(Math.max(0,Math.min(...ys.map(y=>y-margin),w.y-pad+Math.min(0,w.entryY))));
+      const bottom=Math.ceil(Math.min(height,Math.max(...ys.map(y=>y+margin),w.y+pad+Math.max(0,w.entryY))));
+      size(g,right-w.left,bottom-w.top);
       g.canvas.style.transform="translate3d("+w.left+"px,"+w.top+"px,0)";
     }
     if (!w) return;
@@ -15140,7 +15196,12 @@
     encounter(wave,t);
   }
   function animate(now) {
-    if (stamp) elapsed=(elapsed+Math.max(0,now-stamp)/1000)%period;
+    if (stamp) elapsed+=Math.max(0,now-stamp)/1000;
+    if (elapsed>=period) {
+      elapsed%=period;
+      lap++;
+      waves=planWaves(waves);
+    }
     stamp=now;
     draw(elapsed);
     frame=requestAnimationFrame(animate);

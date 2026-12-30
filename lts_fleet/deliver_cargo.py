@@ -1,7 +1,7 @@
-"""Shared Deliver Munitions collector, privacy/prompt-safety scanner, and GitHub pack uploader.
+"""Shared Deliver Cargo collector, privacy/prompt-safety scanner, and GitHub pack uploader.
 
 Powers both:
-- the in-app 5-step **Deliver Munitions** workflow (`Collect -> Litigate -> Sanitize -> Review -> Deliver`)
+- the in-app 5-step **Deliver Cargo** workflow (`Collect -> Litigate -> Sanitize -> Review -> Deliver`)
   targeting the companion data-only pack repository (`ordinarybob/lefttosolve-fleet-pack`), and
 - `scripts/release_harvest.py` (mandatory pre-release full-repo privacy scan & harvest receipt gate).
 
@@ -25,10 +25,10 @@ from urllib.parse import quote, urlparse
 from . import __version__
 
 PACK_REPO = "ordinarybob/lefttosolve-fleet-pack"
-PACK_ISSUE_LABEL = "deliver-munitions"
+PACK_ISSUE_LABEL = "deliver-cargo"
 PACK_ISSUE_NEW_URL = f"https://github.com/{PACK_REPO}/issues/new"
 MAX_MANUAL_URL_LEN = 6500
-MAX_MUNITIONS_ITEMS = 50
+MAX_CARGO_ITEMS = 50
 MAX_ITEM_TITLE_LEN = 180
 MAX_ITEM_SUMMARY_LEN = 400
 MAX_ITEM_CONTENT_LEN = 12000
@@ -670,7 +670,7 @@ def _is_boilerplate_diff(ws_section: str, base_section: str) -> bool:
     return meaningful == 0
 
 
-def collect_munitions_candidates(
+def collect_cargo_candidates(
     workspace_root: Path,
     *,
     cfg: Any | None = None,
@@ -692,7 +692,7 @@ def collect_munitions_candidates(
         *,
         selected: bool = True,
     ) -> None:
-        if cid in seen_ids or len(candidates) >= MAX_MUNITIONS_ITEMS:
+        if cid in seen_ids or len(candidates) >= MAX_CARGO_ITEMS:
             return
         cat_key = category if category in _ALLOWED_CATEGORIES else "custom"
         cat_label, target_file = _ALLOWED_CATEGORIES[cat_key]
@@ -896,9 +896,9 @@ def collect_munitions_candidates(
 
 def _normalize_selected_items(raw_items: Any) -> list[dict[str, str]]:
     if not isinstance(raw_items, list):
-        raise ValueError("Field 'items' must be a list of Deliver Munitions entries.")
+        raise ValueError("Field 'items' must be a list of Deliver Cargo entries.")
     out: list[dict[str, str]] = []
-    for raw in raw_items[:MAX_MUNITIONS_ITEMS]:
+    for raw in raw_items[:MAX_CARGO_ITEMS]:
         if not isinstance(raw, dict):
             continue
         if raw.get("selected") is False:
@@ -929,7 +929,7 @@ def _normalize_selected_items(raw_items: Any) -> list[dict[str, str]]:
 def _build_issue_markdown(bundle: dict[str, Any]) -> str:
     items = bundle.get("items") or []
     lines: list[str] = [
-        "## Deliver Munitions Submission",
+        "## Deliver Cargo Submission",
         "",
         f"- **Target Pack:** `{PACK_REPO}`",
         f"- **Fleet Version:** `v{bundle['fleet_version']}`",
@@ -988,7 +988,7 @@ def _build_manual_issue_url(title: str, body: str) -> tuple[str, bool]:
     if len(full_url) <= MAX_MANUAL_URL_LEN:
         return full_url, False
     short_body = (
-        "Sanitized Deliver Munitions bundle prepared in LeftToSolve Fleet.\n\n"
+        "Sanitized Deliver Cargo bundle prepared in LeftToSolve Fleet.\n\n"
         "The full bundle exceeded browser URL length limits — paste the copied "
         "bundle below this line before submitting:\n\n"
         "<!-- Paste copied bundle here -->\n"
@@ -1000,7 +1000,7 @@ def _build_manual_issue_url(title: str, body: str) -> tuple[str, bool]:
     return short_url, True
 
 
-def prepare_munitions_bundle(
+def prepare_cargo_bundle(
     workspace_root: Path,
     items: list[dict[str, Any]],
     *,
@@ -1030,7 +1030,7 @@ def prepare_munitions_bundle(
                 all_redactions.append(r)
         return cleaned
 
-    clean_title = _clean(title or f"Deliver Munitions ({len(normalized)} item{'s' if len(normalized) != 1 else ''})")
+    clean_title = _clean(title or f"Deliver Cargo ({len(normalized)} item{'s' if len(normalized) != 1 else ''})")
     clean_title = re.sub(r"\s+", " ", clean_title).strip()[:160]
     clean_notes = _clean(notes).strip()[:4000]
     clean_items: list[dict[str, str]] = []
@@ -1105,7 +1105,7 @@ def prepare_munitions_bundle(
     }
 
 
-def upload_munitions_bundle(
+def upload_cargo_bundle(
     workspace_root: Path,
     items: list[dict[str, Any]],
     *,
@@ -1113,9 +1113,9 @@ def upload_munitions_bundle(
     notes: str = "",
     cfg: Any | None = None,
 ) -> dict[str, Any]:
-    """Re-sanitize, enforce security scan, and submit a Deliver Munitions issue via `gh` (or return manual URL fallback)."""
+    """Re-sanitize, enforce security scan, and submit a Deliver Cargo issue via `gh` (or return manual URL fallback)."""
     try:
-        prepared = prepare_munitions_bundle(workspace_root, items, title=title, notes=notes, cfg=cfg)
+        prepared = prepare_cargo_bundle(workspace_root, items, title=title, notes=notes, cfg=cfg)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
 

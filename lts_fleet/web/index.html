@@ -23,7 +23,7 @@
           <span class="mono truncate" id="topbar-workspace">...</span>
         </button>
         <button type="button" class="btn btn-secondary btn-sm topbar-anim-toggle" id="btn-animations-toggle" aria-pressed="true" title="Pause or resume background ship and starfield animations">Animations: On</button>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-deliver-munitions" title="Collect, review, sanitize, and deliver workspace optimizations to GitHub">Deliver Munitions</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-deliver-cargo" title="Collect, review, sanitize, and deliver workspace optimizations to GitHub">Deliver Cargo</button>
       </div>
 
       <div class="topbar-right">
@@ -1357,145 +1357,145 @@
     </div>
   </div>
 
-  <!-- Modal: Deliver Munitions (5-step community pack workflow) -->
-  <div class="modal-backdrop hidden" id="modal-munitions" role="dialog" aria-modal="true" aria-labelledby="modal-munitions-title">
-    <div class="modal modal-wide modal-munitions">
+  <!-- Modal: Deliver Cargo (5-step community pack workflow) -->
+  <div class="modal-backdrop hidden" id="modal-cargo" role="dialog" aria-modal="true" aria-labelledby="modal-cargo-title">
+    <div class="modal modal-wide modal-cargo">
       <div class="modal-head">
         <div class="fleet-modal-title-row">
-          <h3 id="modal-munitions-title">Deliver Munitions</h3>
-          <span class="badge badge-muted mono" id="munitions-target-repo">ordinarybob/lefttosolve-fleet-pack</span>
+          <h3 id="modal-cargo-title">Deliver Cargo</h3>
+          <span class="badge badge-muted mono" id="cargo-target-repo">ordinarybob/lefttosolve-fleet-pack</span>
         </div>
-        <button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-munitions">Close</button>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-cargo">Close</button>
       </div>
 
-      <div class="munitions-stepper" id="munitions-stepper" role="tablist" aria-label="Deliver Munitions steps">
-        <button type="button" class="munitions-step-pill is-active" data-munitions-step="1">1. Collect</button>
-        <button type="button" class="munitions-step-pill" data-munitions-step="2">2. Litigate</button>
-        <button type="button" class="munitions-step-pill" data-munitions-step="3">3. Sanitize</button>
-        <button type="button" class="munitions-step-pill" data-munitions-step="4">4. Review</button>
-        <button type="button" class="munitions-step-pill" data-munitions-step="5">5. Deliver</button>
+      <div class="cargo-stepper" id="cargo-stepper" role="tablist" aria-label="Deliver Cargo steps">
+        <button type="button" class="cargo-step-pill is-active" data-cargo-step="1">1. Collect</button>
+        <button type="button" class="cargo-step-pill" data-cargo-step="2">2. Litigate</button>
+        <button type="button" class="cargo-step-pill" data-cargo-step="3">3. Sanitize</button>
+        <button type="button" class="cargo-step-pill" data-cargo-step="4">4. Review</button>
+        <button type="button" class="cargo-step-pill" data-cargo-step="5">5. Deliver</button>
       </div>
 
-      <div class="banner banner-err hidden mb-12" id="munitions-error-banner">
+      <div class="banner banner-err hidden mb-12" id="cargo-error-banner">
         <div>
           <strong>Notice</strong>
-          <span id="munitions-error-text"></span>
+          <span id="cargo-error-text"></span>
         </div>
       </div>
 
       <!-- Step 1: Collect -->
-      <section class="munitions-step-panel" id="munitions-step-1">
+      <section class="cargo-step-panel" id="cargo-step-1">
         <p class="small muted mb-8">Scans your workspace locally (read-only) for new or updated Lean 4 patterns, SOP guardrails, prompt refinements, systematization entries, and anonymized failure-cluster counts. Raw daemon logs, SSH keys, and secrets are never read.</p>
-        <div class="munitions-status-line small mb-8" id="munitions-scan-status">Ready to scan workspace.</div>
-        <div class="munitions-sources-grid" id="munitions-sources-list"></div>
-        <div class="btn-row mt-12" id="munitions-category-chips"></div>
+        <div class="cargo-status-line small mb-8" id="cargo-scan-status">Ready to scan workspace.</div>
+        <div class="cargo-sources-grid" id="cargo-sources-list"></div>
+        <div class="btn-row mt-12" id="cargo-category-chips"></div>
         <div class="modal-foot modal-foot-split">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-munitions-rescan">Re-scan Workspace</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cargo-rescan">Re-scan Workspace</button>
           <div class="btn-row">
-            <button type="button" class="btn btn-ghost btn-sm modal-close" data-close="modal-munitions">Cancel</button>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-munitions-to-litigate">Continue to Litigate →</button>
+            <button type="button" class="btn btn-ghost btn-sm modal-close" data-close="modal-cargo">Cancel</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-cargo-to-litigate">Continue to Litigate →</button>
           </div>
         </div>
       </section>
 
       <!-- Step 2: Litigate -->
-      <section class="munitions-step-panel hidden" id="munitions-step-2">
-        <div class="munitions-litigate-bar mb-8">
+      <section class="cargo-step-panel hidden" id="cargo-step-2">
+        <div class="cargo-litigate-bar mb-8">
           <div class="btn-row">
-            <button type="button" class="btn btn-secondary btn-xs" id="btn-munitions-select-all">Select All</button>
-            <button type="button" class="btn btn-secondary btn-xs" id="btn-munitions-select-none">Select None</button>
-            <button type="button" class="btn btn-secondary btn-xs" id="btn-munitions-add-custom">+ Add Custom Entry</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-cargo-select-all">Select All</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-cargo-select-none">Select None</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-cargo-add-custom">+ Add Custom Entry</button>
           </div>
-          <span class="small muted" id="munitions-selected-count">0 selected</span>
+          <span class="small muted" id="cargo-selected-count">0 selected</span>
         </div>
         <div class="field mb-8">
-          <label for="munitions-title-input">Submission Title</label>
-          <input type="text" id="munitions-title-input" placeholder="e.g. Lean 4 bit-width pattern &amp; open-PR screening rule">
+          <label for="cargo-title-input">Submission Title</label>
+          <input type="text" id="cargo-title-input" placeholder="e.g. Lean 4 bit-width pattern &amp; open-PR screening rule">
         </div>
         <div class="field mb-8">
-          <label for="munitions-notes-input">Notes for Reviewers (optional)</label>
-          <textarea id="munitions-notes-input" rows="2" placeholder="Briefly explain why these optimizations helped and any caveats."></textarea>
+          <label for="cargo-notes-input">Notes for Reviewers (optional)</label>
+          <textarea id="cargo-notes-input" rows="2" placeholder="Briefly explain why these optimizations helped and any caveats."></textarea>
         </div>
-        <div class="munitions-items-list" id="munitions-items-list"></div>
+        <div class="cargo-items-list" id="cargo-items-list"></div>
         <div class="modal-foot modal-foot-split">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-munitions-back-1">← Back</button>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-munitions-to-sanitize">Continue to Sanitize →</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cargo-back-1">← Back</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-cargo-to-sanitize">Continue to Sanitize →</button>
         </div>
       </section>
 
       <!-- Step 3: Sanitize -->
-      <section class="munitions-step-panel hidden" id="munitions-step-3">
+      <section class="cargo-step-panel hidden" id="cargo-step-3">
         <p class="small muted mb-8">Automatically strips local paths, usernames, hostnames, private IPs, emails, tokens, custom plugin names, and invisible Unicode before checking prompt safety and Lean soundness.</p>
-        <div class="munitions-redactions-box mb-12" id="munitions-redactions-box"></div>
-        <div class="munitions-scan-grid mb-12">
-          <div class="munitions-check-card" id="munitions-privacy-card">
-            <div class="munitions-check-head">
+        <div class="cargo-redactions-box mb-12" id="cargo-redactions-box"></div>
+        <div class="cargo-scan-grid mb-12">
+          <div class="cargo-check-card" id="cargo-privacy-card">
+            <div class="cargo-check-head">
               <strong>Privacy Check</strong>
-              <span class="badge badge-muted" id="munitions-privacy-status">Pending</span>
+              <span class="badge badge-muted" id="cargo-privacy-status">Pending</span>
             </div>
-            <p class="small muted mt-4" id="munitions-privacy-detail">Waiting for scan.</p>
+            <p class="small muted mt-4" id="cargo-privacy-detail">Waiting for scan.</p>
           </div>
-          <div class="munitions-check-card" id="munitions-safety-card">
-            <div class="munitions-check-head">
+          <div class="cargo-check-card" id="cargo-safety-card">
+            <div class="cargo-check-head">
               <strong>Prompt-Safety &amp; Lean Soundness</strong>
-              <span class="badge badge-muted" id="munitions-safety-status">Pending</span>
+              <span class="badge badge-muted" id="cargo-safety-status">Pending</span>
             </div>
-            <p class="small muted mt-4" id="munitions-safety-detail">Waiting for scan.</p>
+            <p class="small muted mt-4" id="cargo-safety-detail">Waiting for scan.</p>
           </div>
         </div>
-        <div class="munitions-findings-list hidden mb-12" id="munitions-findings-list"></div>
+        <div class="cargo-findings-list hidden mb-12" id="cargo-findings-list"></div>
         <div class="modal-foot modal-foot-split">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-munitions-back-2">← Back to Edit</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cargo-back-2">← Back to Edit</button>
           <div class="btn-row">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-munitions-rerun-sanitize">Re-run Scan</button>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-munitions-to-review" disabled>Continue to Review →</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-cargo-rerun-sanitize">Re-run Scan</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-cargo-to-review" disabled>Continue to Review →</button>
           </div>
         </div>
       </section>
 
       <!-- Step 4: Review -->
-      <section class="munitions-step-panel hidden" id="munitions-step-4">
+      <section class="cargo-step-panel hidden" id="cargo-step-4">
         <div class="banner banner-info mb-8">
           <div>
             <strong>Nothing has been uploaded yet.</strong>
             <span>Inspect the exact sanitized payload below before moving to upload.</span>
           </div>
         </div>
-        <div class="munitions-review-bar mb-8">
-          <div class="segmented" id="munitions-review-modes" role="group" aria-label="Preview format">
-            <button type="button" class="seg-btn active" data-munitions-mode="issue">Issue Preview</button>
-            <button type="button" class="seg-btn" data-munitions-mode="json">JSON Bundle</button>
+        <div class="cargo-review-bar mb-8">
+          <div class="segmented" id="cargo-review-modes" role="group" aria-label="Preview format">
+            <button type="button" class="seg-btn active" data-cargo-mode="issue">Issue Preview</button>
+            <button type="button" class="seg-btn" data-cargo-mode="json">JSON Bundle</button>
           </div>
-          <button type="button" class="btn btn-secondary btn-xs" id="btn-munitions-copy-preview">Copy Preview</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-cargo-copy-preview">Copy Preview</button>
         </div>
-        <pre class="log-box mono munitions-review-pre" id="munitions-review-preview"></pre>
+        <pre class="log-box mono cargo-review-pre" id="cargo-review-preview"></pre>
         <div class="modal-foot modal-foot-split">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-munitions-back-3">← Back</button>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-munitions-to-upload">Continue to Deliver →</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cargo-back-3">← Back</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-cargo-to-upload">Continue to Deliver →</button>
         </div>
       </section>
 
       <!-- Step 5: Deliver -->
-      <section class="munitions-step-panel hidden" id="munitions-step-5">
-        <div class="munitions-upload-summary mb-12" id="munitions-upload-summary"></div>
-        <div class="banner hidden mb-12" id="munitions-upload-result">
+      <section class="cargo-step-panel hidden" id="cargo-step-5">
+        <div class="cargo-upload-summary mb-12" id="cargo-upload-summary"></div>
+        <div class="banner hidden mb-12" id="cargo-upload-result">
           <div>
-            <strong id="munitions-upload-result-title">Result</strong>
-            <span id="munitions-upload-result-text"></span>
-            <div class="mt-4 hidden" id="munitions-upload-link-wrap">
-              <a id="munitions-upload-link" href="#" target="_blank" rel="noopener noreferrer" class="mono small">Open submitted issue on GitHub</a>
+            <strong id="cargo-upload-result-title">Result</strong>
+            <span id="cargo-upload-result-text"></span>
+            <div class="mt-4 hidden" id="cargo-upload-link-wrap">
+              <a id="cargo-upload-link" href="#" target="_blank" rel="noopener noreferrer" class="mono small">Open submitted issue on GitHub</a>
             </div>
           </div>
         </div>
-        <div class="btn-row munitions-upload-actions">
-          <button type="button" class="btn btn-primary btn-sm" id="btn-munitions-upload-gh">Deliver via GitHub CLI</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-munitions-open-url">Open Pre-filled GitHub Form</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-munitions-copy-bundle">Copy Sanitized Bundle</button>
+        <div class="btn-row cargo-upload-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-cargo-upload-gh">Deliver via GitHub CLI</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cargo-open-url">Open Pre-filled GitHub Form</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cargo-copy-bundle">Copy Sanitized Bundle</button>
         </div>
-        <p class="small muted mt-8" id="munitions-gh-hint"></p>
+        <p class="small muted mt-8" id="cargo-gh-hint"></p>
         <div class="modal-foot modal-foot-split">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-munitions-back-4">← Back</button>
-          <button type="button" class="btn btn-secondary btn-sm modal-close" data-close="modal-munitions">Done</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cargo-back-4">← Back</button>
+          <button type="button" class="btn btn-secondary btn-sm modal-close" data-close="modal-cargo">Done</button>
         </div>
       </section>
     </div>

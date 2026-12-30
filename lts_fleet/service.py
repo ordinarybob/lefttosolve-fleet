@@ -5665,9 +5665,9 @@ class FleetService:
                 expected_workspace=expected_workspace,
             )
 
-    def munitions_scan(self, *, expected_workspace: str = "") -> dict[str, Any]:
-        """Read-only workspace scan for shareable Deliver Munitions optimizations."""
-        from .deliver_munitions import collect_munitions_candidates
+    def cargo_scan(self, *, expected_workspace: str = "") -> dict[str, Any]:
+        """Read-only workspace scan for shareable Deliver Cargo optimizations."""
+        from .deliver_cargo import collect_cargo_candidates
 
         with self._lock:
             self._assert_workspace_locked(expected_workspace or None)
@@ -5677,9 +5677,9 @@ class FleetService:
                 else None
             )
             ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
-            return collect_munitions_candidates(ws_root, cfg=cfg)
+            return collect_cargo_candidates(ws_root, cfg=cfg)
 
-    def munitions_prepare(
+    def cargo_prepare(
         self,
         *,
         items: list[dict[str, Any]],
@@ -5688,7 +5688,7 @@ class FleetService:
         expected_workspace: str = "",
     ) -> dict[str, Any]:
         """Scrub, format, and security-scan selected optimization candidates (no upload)."""
-        from .deliver_munitions import prepare_munitions_bundle
+        from .deliver_cargo import prepare_cargo_bundle
 
         with self._lock:
             self._assert_workspace_locked(expected_workspace or None)
@@ -5698,9 +5698,9 @@ class FleetService:
                 else None
             )
             ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
-            return prepare_munitions_bundle(ws_root, items, title=title, notes=notes, cfg=cfg)
+            return prepare_cargo_bundle(ws_root, items, title=title, notes=notes, cfg=cfg)
 
-    def munitions_upload(
+    def cargo_upload(
         self,
         *,
         items: list[dict[str, Any]],
@@ -5708,8 +5708,8 @@ class FleetService:
         notes: str = "",
         expected_workspace: str = "",
     ) -> dict[str, Any]:
-        """Re-sanitize, enforce security scan, and submit a Deliver Munitions issue to the pack repo."""
-        from .deliver_munitions import upload_munitions_bundle
+        """Re-sanitize, enforce security scan, and submit a Deliver Cargo issue to the pack repo."""
+        from .deliver_cargo import upload_cargo_bundle
 
         with self._lock:
             self._assert_workspace_locked(expected_workspace or None)
@@ -5719,4 +5719,4 @@ class FleetService:
                 else None
             )
             ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
-            return upload_munitions_bundle(ws_root, items, title=title, notes=notes, cfg=cfg)
+            return upload_cargo_bundle(ws_root, items, title=title, notes=notes, cfg=cfg)
