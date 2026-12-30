@@ -184,6 +184,15 @@ You can switch modes live from the top bar in the app, run `lts-fleet resources 
 
 ---
 
+## Cargo Packs (Load Cargo & Deliver Cargo)
+
+A **Cargo Pack** is a separate, versioned community knowledge pack ([`ordinarybob/lefttosolve-fleet-pack`](https://github.com/ordinarybob/lefttosolve-fleet-pack)) carrying proven Lean 4 speedup patterns, solver SOPs, and failure-cluster rules. Keeping it decoupled from app releases lets your fleet get smarter anytime without waiting for a new build.
+
+- **Load Cargo:** Pulls the latest SHA-256-verified, security-scanned Cargo Pack into your workspace from the top bar (or **Settings**), preserving any locally customized docs unless you choose to overwrite them.
+- **Deliver Cargo:** Harvests new patterns and optimizations your fleet discovers, runs mandatory privacy and security scans with a full review preview, and submits sanitized contributions for community review and inclusion.
+
+---
+
 ## Guides & Docs
 
 - [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) — Step-by-step OS installs, SSH key setup, troubleshooting, and a plain-English glossary.
@@ -221,6 +230,7 @@ You can switch modes live from the top bar in the app, run `lts-fleet resources 
 | `lts-fleet atomic-submit` / `audit-statement` | Bundle reduction + leaves uploads or pre-check Lean statements |
 | `lts-fleet worker cooldown\|clear-cooldown\|cooldowns` | Manage per-worker or per-pool quota cooldowns |
 | `lts-fleet inbox read\|ack` | Read or acknowledge Overseer messages |
+| `lts-fleet cargo-pack status\|check\|load` | Check status, check for updates, or verify and load the latest Cargo Pack |
 | `lts-fleet submitter` / `refresher` / `hygiene` | Run individual background services directly |
 
 </details>
