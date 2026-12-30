@@ -89,6 +89,8 @@ _CSP_HEADER = (
 )
 _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/health": ("GET", "HEAD"),
+    "/api/dev/health": ("GET",),
+    "/api/dev/client-error": ("POST",),
     "/api/auth/exchange": ("POST",),
     "/api/auth/relaunch": ("POST",),
     "/api/bootstrap": ("GET",),
@@ -143,6 +145,7 @@ _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
         "/api/workspace/switch",
         "/api/workspace/browse",
         "/api/wizard/provision",
+        "/api/dev/client-error",
         "/api/shutdown",
     }
 )
@@ -1861,6 +1864,13 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 unread = (qs.get("unread") or ["0"])[0].lower() in ("1", "true", "yes")
                 self._send_json(HTTPStatus.OK, svc.get_worker_inbox(w, unread_only=unread))
                 return
+            if path == "/api/dev/health":
+                from .dev_telemetry import collect_dev_health
+
+                hours = max(1, min(168, _qs_int(qs, "hours", default=6)))
+                cfg = FleetConfig.load(explicit_path=svc.config_path, allow_corrupt=True)
+                self._send_json(HTTPStatus.OK, collect_dev_health(cfg, live_check=True, lookback_hours=float(hours)))
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown API endpoint: {path}"})
         except ConflictError as exc:
             self._send_conflict(exc)
@@ -1869,6 +1879,22 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         except TimeoutError as exc:
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": sanitize_error_for_client(exc)})
         except Exception as exc:
+            try:
+                from .dev_telemetry import record_dev_anomaly
+
+                cfg_err = FleetConfig.load(explicit_path=svc.config_path, allow_corrupt=True)
+                record_dev_anomaly(
+                    cfg_err,
+                    kind="gui_http_5xx",
+                    source="gui_server",
+                    severity="error",
+                    summary=f"GET {path} failed ({type(exc).__name__}): {sanitize_error_for_client(exc)}",
+                    metrics={"method": "GET", "path": path, "exc_type": type(exc).__name__},
+                    dedup_key=f"GET:{path}:{type(exc).__name__}",
+                    cooldown_sec=60.0,
+                )
+            except Exception:
+                pass
             if getattr(self.server, "verbose", False):
                 msg = sanitize_error_for_client(exc) or "Internal server error."
             else:
@@ -1918,9 +1944,13 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            body = self._read_json_body(
-                max_bytes=_AUTH_MAX_BODY_BYTES if is_auth_route else _MAX_BODY_BYTES
-            )
+            if is_auth_route:
+                post_max_bytes = _AUTH_MAX_BODY_BYTES
+            elif path == "/api/dev/client-error":
+                post_max_bytes = 2048
+            else:
+                post_max_bytes = _MAX_BODY_BYTES
+            body = self._read_json_body(max_bytes=post_max_bytes)
         except _HttpRequestError as exc:
             self._send_json(exc.status, {"ok": False, "error": str(exc)}, close_connection=exc.close_connection)
             return
@@ -2303,6 +2333,36 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
                 self._send_json(status, _sanitize_error_fields(res))
                 return
+            if path == "/api/dev/client-error":
+                from .dev_telemetry import record_dev_anomaly
+
+                cfg = FleetConfig.load(explicit_path=svc.config_path, allow_corrupt=True)
+                msg_raw = str(body.get("message") or "").strip()[:320]
+                if not msg_raw:
+                    raise ValueError("Field 'message' is required.")
+                src_raw = str(body.get("source") or "window").strip()[:160]
+                lineno_raw = body.get("lineno")
+                colno_raw = body.get("colno")
+                stack_raw = str(body.get("stack") or "").strip()[:600]
+                metrics: dict[str, Any] = {"source": src_raw}
+                if isinstance(lineno_raw, int) and not isinstance(lineno_raw, bool) and lineno_raw >= 0:
+                    metrics["lineno"] = lineno_raw
+                if isinstance(colno_raw, int) and not isinstance(colno_raw, bool) and colno_raw >= 0:
+                    metrics["colno"] = colno_raw
+                if stack_raw:
+                    metrics["stack"] = stack_raw
+                recorded = record_dev_anomaly(
+                    cfg,
+                    kind="frontend_js_error",
+                    source="web_ui",
+                    severity="warn",
+                    summary=f"{src_raw}: {msg_raw}",
+                    metrics=metrics,
+                    dedup_key=f"{src_raw}:{msg_raw[:120]}",
+                    cooldown_sec=60.0,
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "recorded": bool(recorded)})
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown API endpoint: {path}"})
         except ConflictError as exc:
             self._send_conflict(exc)
@@ -2311,6 +2371,22 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         except TimeoutError as exc:
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": sanitize_error_for_client(exc)})
         except Exception as exc:
+            try:
+                from .dev_telemetry import record_dev_anomaly
+
+                cfg_err = FleetConfig.load(explicit_path=svc.config_path, allow_corrupt=True)
+                record_dev_anomaly(
+                    cfg_err,
+                    kind="gui_http_5xx",
+                    source="gui_server",
+                    severity="error",
+                    summary=f"POST {path} failed ({type(exc).__name__}): {sanitize_error_for_client(exc)}",
+                    metrics={"method": "POST", "path": path, "exc_type": type(exc).__name__},
+                    dedup_key=f"POST:{path}:{type(exc).__name__}",
+                    cooldown_sec=60.0,
+                )
+            except Exception:
+                pass
             if getattr(self.server, "verbose", False):
                 msg = sanitize_error_for_client(exc) or "Internal server error."
             else:

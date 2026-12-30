@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -1908,8 +1909,16 @@ def refresh_queues_coordinated(
     eff_max_depth = min(max_depth, max(0, block_depth - 1))
     p01_max_depth = min(max(eff_max_depth, 3), max(0, block_depth - 1))
 
+    t_start = time.monotonic()
+    sync_s = 0.0
+    closure_s = 0.0
+    tree_s = 0.0
+    root_s = 0.0
+
     if fetch_upstream:
+        t_sync = time.monotonic()
         _sync_upstream_and_metadata(cfg)
+        sync_s = round(time.monotonic() - t_sync, 3)
 
     ref = resolve_newest_upstream_ref(oma_root, git_bin=git_bin)
     # Single-pass os.scandir() file-size and mtime scans across reductions/ and statements/
@@ -1978,6 +1987,7 @@ def refresh_queues_coordinated(
     raced_idx = load_raced_index(cfg)
 
     # Phase 1: optimistic transitive parallel-reduction closure (excluding bare reductions from solved_nodes)
+    t_closure = time.monotonic()
     base_solved = {p for p in (proofs_set | ours_done) if p and not is_reduction_id(p)}
     closed_nodes, reduction_graph, bodies_by_rid, verified_rids = _collect_closure_and_reduction_index(
         cfg,
@@ -1989,6 +1999,7 @@ def refresh_queues_coordinated(
         parse_all_shallow=("tree" in kinds),
         red_mtimes=local_red_mtimes,
     )
+    closure_s = round(time.monotonic() - t_closure, 3)
 
     allow_live_probes = bool(fetch_upstream and (oma_root / ".git").exists())
     family_adj = load_family_telemetry_adjustments(cfg)
@@ -2030,8 +2041,10 @@ def refresh_queues_coordinated(
     persisted_audit_dirty = [False]
     tree_counts: dict[str, int] = {}
     root_counts: dict[str, int] = {}
+    reported_roots_budget = [30]
 
     if "tree" in kinds:
+        t_tree = time.monotonic()
         tree_counts = _build_tree_queue(
             cfg,
             eff_max_depth,
@@ -2061,8 +2074,11 @@ def refresh_queues_coordinated(
             allow_live_probes=allow_live_probes,
             allow_reported_solved_elsewhere=allow_rse,
             family_adj=family_adj,
+            reported_roots_budget=reported_roots_budget,
         )
+        tree_s = round(time.monotonic() - t_tree, 3)
     if "root" in kinds:
+        t_root = time.monotonic()
         root_counts = _build_root_queue(
             cfg,
             stmts_set,
@@ -2083,9 +2099,48 @@ def refresh_queues_coordinated(
             allow_live_probes=allow_live_probes,
             allow_reported_solved_elsewhere=allow_rse,
             family_adj=family_adj,
+            reported_roots_budget=reported_roots_budget,
         )
+        root_s = round(time.monotonic() - t_root, 3)
     if persisted_audit_dirty[0]:
         _save_stmt_audit_cache(cfg, persisted_audit_cache)
+    total_s = round(time.monotonic() - t_start, 3)
+    try:
+        log_event(
+            cfg,
+            "refresher",
+            "queue_refresh_timing",
+            touch_hb=False,
+            total_s=total_s,
+            sync_s=sync_s,
+            closure_s=closure_s,
+            tree_s=tree_s,
+            root_s=root_s,
+        )
+    except Exception:
+        pass
+    if total_s > 120.0:
+        try:
+            from .dev_telemetry import record_dev_anomaly
+
+            record_dev_anomaly(
+                cfg,
+                kind="refresher_slow",
+                source="refresher",
+                severity="warn",
+                summary=f"Queue refresh took {total_s:.1f}s (>120s).",
+                metrics={
+                    "total_s": total_s,
+                    "sync_s": sync_s,
+                    "closure_s": closure_s,
+                    "tree_s": tree_s,
+                    "root_s": root_s,
+                },
+                dedup_key="refresher_slow",
+                cooldown_sec=300.0,
+            )
+        except Exception:
+            pass
     return tree_counts, root_counts
 
 
@@ -2093,6 +2148,9 @@ def _fetch_unregistered_rids(
     cfg: FleetConfig,
     candidates: list[Any],
     max_probe: int = 60,
+    *,
+    max_workers: int = 3,
+    stagger_sec: float = 0.15,
 ) -> set[str]:
     """Probe and TTL-cache unregistered 4th+ split reduction IDs via leaf `<rid>.H1` (fail-open)."""
     claims_dir = cfg.paths.claims_dir
@@ -2166,10 +2224,24 @@ def _fetch_unregistered_rids(
     limit = max(0, int(max_probe))
     updates: dict[str, dict[str, Any]] = {}
     if probe_pairs and limit > 0 and time.time() >= http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+        pace = max(0.0, float(stagger_sec))
+        pace_lock = threading.Lock()
+        next_slot = [0.0]
+        workers = max(1, min(8, int(max_workers)))
+
         def _probe_unreg(pair: tuple[str, str]) -> tuple[str, dict[str, Any]] | None:
             r_id, leaf_id = pair
             if time.time() < http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
                 return None
+            if pace > 0.0:
+                with pace_lock:
+                    now_m = time.monotonic()
+                    wait = max(0.0, next_slot[0] - now_m)
+                    next_slot[0] = max(next_slot[0], now_m) + pace
+                if wait > 0.0:
+                    time.sleep(wait)
+                if time.time() < http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+                    return None
             try:
                 meta = http_util.fetch_problem_meta(leaf_id, timeout=5, cfg=cfg, use_cache=True)
             except Exception:
@@ -2178,7 +2250,7 @@ def _fetch_unregistered_rids(
                 return None
             return r_id, {"unregistered": meta.get("unregistered") is not None, "ts": round(time.time(), 2)}
 
-        with ThreadPoolExecutor(max_workers=8) as ex:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
             futs = [ex.submit(_probe_unreg, pair) for pair in probe_pairs[:limit]]
             for fut in as_completed(futs):
                 try:
@@ -2261,6 +2333,7 @@ def _build_tree_queue(
     allow_live_probes: bool = False,
     allow_reported_solved_elsewhere: bool = False,
     family_adj: dict[str, float] | None = None,
+    reported_roots_budget: list[int] | None = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
     eff_p01_max = p01_max_depth if p01_max_depth is not None else max_depth
@@ -2546,25 +2619,39 @@ def _build_tree_queue(
         unreg_post = _fetch_unregistered_rids(
             cfg,
             all_bucket_items,
-            max_probe=(60 if allow_live_probes else 0),
+            max_probe=(20 if allow_live_probes else 0),
+            max_workers=3,
+            stagger_sec=0.15,
         )
         bad_roots: set[str] = set()
         if allow_live_probes:
             uniq_roots = list(dict.fromkeys(it["root"] for it in all_bucket_items))
+            rr_limit = max(0, int(reported_roots_budget[0])) if reported_roots_budget is not None else 30
+            rr_stats: dict[str, int] = {}
             bad_roots = http_util.fetch_reported_roots_batch(
                 cfg,
                 uniq_roots,
-                max_workers=8,
-                max_probe=200,
+                max_workers=3,
+                max_probe=rr_limit,
+                stagger_sec=0.15,
+                probed_out=rr_stats,
                 allow_reported_solved_elsewhere=allow_reported_solved_elsewhere,
             )
-            # Fetch live points/liveAgents for top 60 candidate leaves
+            if reported_roots_budget is not None:
+                reported_roots_budget[0] = max(0, reported_roots_budget[0] - rr_stats.get("probed", 0))
+            # Fetch live points/liveAgents for top 20 candidate leaves
             top_leaves: list[str] = []
             for b_key in ("P0_own_partial", "P0a_known_closers", "P3_high_gems", "P2_fresh_sweep", "P1_curated_catalog"):
                 for it in sorted(tier_buckets[b_key], key=lambda x: (-int(bool(x.get("has_urgent_fast_win"))), -x["tractability_score"]))[:16]:
                     if it["targets"]:
                         top_leaves.append(it["targets"][0])
-            meta_map = http_util.fetch_problem_meta_batch(cfg, top_leaves[:60], max_workers=8, timeout=5)
+            meta_map = http_util.fetch_problem_meta_batch(
+                cfg,
+                top_leaves[:20],
+                max_workers=3,
+                timeout=5,
+                stagger_sec=0.15,
+            )
         else:
             meta_map = {}
 
@@ -2661,6 +2748,7 @@ def _build_root_queue(
     allow_live_probes: bool = False,
     allow_reported_solved_elsewhere: bool = False,
     family_adj: dict[str, float] | None = None,
+    reported_roots_budget: list[int] | None = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
     eff_family_adj = family_adj or {}
@@ -2814,19 +2902,31 @@ def _build_root_queue(
 
     if allow_live_probes and (known_items or comm_items):
         all_ids = [r["id"] for r in known_items] + [r["id"] for r in comm_items]
+        rr_limit = max(0, int(reported_roots_budget[0])) if reported_roots_budget is not None else 30
+        rr_stats: dict[str, int] = {}
         bad_roots = http_util.fetch_reported_roots_batch(
             cfg,
             all_ids,
-            max_workers=8,
-            max_probe=200,
+            max_workers=3,
+            max_probe=rr_limit,
+            stagger_sec=0.15,
+            probed_out=rr_stats,
             allow_reported_solved_elsewhere=allow_reported_solved_elsewhere,
         )
+        if reported_roots_budget is not None:
+            reported_roots_budget[0] = max(0, reported_roots_budget[0] - rr_stats.get("probed", 0))
         if bad_roots:
             known_items = [r for r in known_items if r["id"] not in bad_roots]
             comm_items = [r for r in comm_items if r["id"] not in bad_roots]
 
-        probe_ids = [r["id"] for r in known_items[:60]] + [r["id"] for r in comm_items[:60]]
-        meta_map = http_util.fetch_problem_meta_batch(cfg, probe_ids, max_workers=8, timeout=5)
+        probe_ids = ([r["id"] for r in known_items[:10]] + [r["id"] for r in comm_items[:10]])[:20]
+        meta_map = http_util.fetch_problem_meta_batch(
+            cfg,
+            probe_ids,
+            max_workers=3,
+            timeout=5,
+            stagger_sec=0.15,
+        )
         if meta_map:
             def _filter_root_list(lst: list[dict[str, Any]], *, is_comm: bool) -> list[dict[str, Any]]:
                 out: list[dict[str, Any]] = []

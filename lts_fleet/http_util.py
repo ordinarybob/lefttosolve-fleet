@@ -432,6 +432,8 @@ def _record_api_backoff(
     host_key = _normalize_backoff_host(host or url) or _SITE_HOST
     backoff_path = cfg.paths.api_backoff_file
     lock_path = backoff_path.with_name(backoff_path.name + ".lock")
+    should_record_anomaly = False
+    anomaly_reason = ""
     try:
         with file_lock(lock_path, timeout_sec=5.0) as have_lock:
             if not have_lock:
@@ -458,6 +460,8 @@ def _record_api_backoff(
             else:
                 eff_until = new_until
                 eff_reason = clean_reason
+                should_record_anomaly = True
+                anomaly_reason = eff_reason
             hosts[host_key] = {"until_epoch": round(eff_until, 1), "reason": eff_reason}
 
             top_host_entry = max(hosts.values(), key=lambda item: float(item["until_epoch"]))
@@ -468,7 +472,23 @@ def _record_api_backoff(
             }
             atomic_write_text(backoff_path, json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
     except (OSError, ValueError, TypeError):
-        pass
+        return
+    if should_record_anomaly:
+        try:
+            from .dev_telemetry import record_dev_anomaly
+
+            record_dev_anomaly(
+                cfg,
+                kind="api_429_backoff",
+                source="http_util",
+                severity="warn",
+                summary=f"API backoff on {host_key}: {anomaly_reason} ({round(sec, 1)}s)",
+                metrics={"host": host_key, "backoff_sec": round(sec, 1), "reason": anomaly_reason[:120]},
+                dedup_key=host_key,
+                cooldown_sec=60.0,
+            )
+        except Exception:
+            pass
 
 
 def _parse_retry_after_value(raw_value: str | None, default_sec: float = 30.0) -> float:
@@ -1618,6 +1638,7 @@ def fetch_problem_meta_batch(
     *,
     max_workers: int = 8,
     timeout: int = 6,
+    stagger_sec: float = 0.0,
 ) -> dict[str, dict[str, Any]]:
     """Parallel fail-open batch wrapper over `fetch_problem_meta` honoring shared backoff."""
     clean_ids = list(dict.fromkeys(str(p).strip() for p in problem_ids if str(p or "").strip()))
@@ -1626,11 +1647,23 @@ def fetch_problem_meta_batch(
     if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
         return {}
     workers = max(1, min(16, int(max_workers)))
+    pace = max(0.0, float(stagger_sec))
+    pace_lock = threading.Lock()
+    next_slot = [0.0]
     out: dict[str, dict[str, Any]] = {}
 
     def _one(pid: str) -> tuple[str, dict[str, Any] | None]:
         if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
             return pid, None
+        if pace > 0.0:
+            with pace_lock:
+                now_m = time.monotonic()
+                wait = max(0.0, next_slot[0] - now_m)
+                next_slot[0] = max(next_slot[0], now_m) + pace
+            if wait > 0.0:
+                time.sleep(wait)
+            if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
+                return pid, None
         try:
             meta = fetch_problem_meta(pid, timeout=timeout, cfg=cfg, use_cache=True)
         except Exception:
@@ -1663,6 +1696,8 @@ def fetch_reported_roots_batch(
     max_probe: int = 200,
     timeout: int = 6,
     allow_reported_solved_elsewhere: bool = False,
+    stagger_sec: float = 0.0,
+    probed_out: dict[str, int] | None = None,
 ) -> set[str]:
     """Batch-probe compact `/api/problems?q=<root>&limit=5` with persistent TTL cache.
 
@@ -1700,12 +1735,29 @@ def fetch_reported_roots_batch(
     to_probe: list[str] = [r for r in clean_roots if r not in cache]
     limit = max(0, int(max_probe))
     updates: dict[str, dict[str, Any]] = {}
-    if to_probe and limit > 0 and time.time() >= _read_api_backoff_until(cfg, url=SITE_BASE):
+    probed_slice = to_probe[:limit]
+    if probed_out is not None:
+        probed_out["probed"] = 0
+    if probed_slice and time.time() >= _read_api_backoff_until(cfg, url=SITE_BASE):
         workers = max(1, min(16, int(max_workers)))
+        pace = max(0.0, float(stagger_sec))
+        pace_lock = threading.Lock()
+        next_slot = [0.0]
+        if probed_out is not None:
+            probed_out["probed"] = len(probed_slice)
 
         def _probe_one(rid: str) -> tuple[str, str | None] | None:
             if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
                 return None
+            if pace > 0.0:
+                with pace_lock:
+                    now_m = time.monotonic()
+                    wait = max(0.0, next_slot[0] - now_m)
+                    next_slot[0] = max(next_slot[0], now_m) + pace
+                if wait > 0.0:
+                    time.sleep(wait)
+                if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
+                    return None
             enc = urllib.parse.quote(rid, safe="")
             code, data = http_get_json(
                 f"{SITE_BASE}/api/problems?q={enc}&limit=5",
@@ -1743,7 +1795,7 @@ def fetch_reported_roots_batch(
             return rid, matched_state
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_probe_one, r) for r in to_probe[:limit]]
+            futs = [ex.submit(_probe_one, r) for r in probed_slice]
             for fut in as_completed(futs):
                 try:
                     res = fut.result()

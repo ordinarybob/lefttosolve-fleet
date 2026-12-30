@@ -879,6 +879,26 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
     return res.exit_code
 
 
+def _mark_refresher_started(cfg: FleetConfig, *, backend_name: str) -> None:
+    try:
+        cfg.paths.heartbeats_dir.mkdir(parents=True, exist_ok=True)
+        hb_path = cfg.paths.heartbeats_dir / "refresher.json"
+        payload: dict[str, Any] = {}
+        if hb_path.is_file():
+            try:
+                raw = json.loads(hb_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, dict):
+                    payload = raw
+            except (OSError, ValueError, TypeError):
+                payload = {}
+        payload["pid"] = os.getpid()
+        payload["backend"] = backend_name
+        payload["refresh_started_epoch"] = round(time.time(), 3)
+        atomic_write_text(hb_path, json.dumps(payload) + "\n")
+    except OSError:
+        pass
+
+
 def _write_refresher_heartbeat(
     cfg: FleetConfig,
     *,
@@ -1048,6 +1068,7 @@ def _cmd_refresher(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
             had_error = False
             try:
+                _mark_refresher_started(cfg, backend_name=backend.name)
                 res = backend.refresh_queues(QueueRefreshRequest(kinds=("tree", "root"), max_depth=max_depth))
                 _write_refresher_heartbeat(
                     cfg,
@@ -2895,6 +2916,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_reap.add_argument("--no-write", action="store_true", help="Do not update claims/telemetry_weights.json")
     p_reap.add_argument("--max-lines", type=int, default=20000, help="Max tail lines to read per log file")
 
+    p_dev = sub.add_parser("dev-health", help="Inspect automated runtime anomalies, stuck refreshes, errors, and timings")
+    p_dev.add_argument("--json", action="store_true")
+    p_dev.add_argument("--hours", type=float, default=6.0, help="Lookback window in hours (default: 6)")
+    p_dev.add_argument("--strict", action="store_true", help="Exit 1 on warnings as well as errors")
+
     # ui (local web GUI & graphical setup wizard)
     p_ui = sub.add_parser("ui", help="Launch the local desktop GUI, setup wizard, and fleet monitor (127.0.0.1)")
     p_ui.add_argument(
@@ -3426,6 +3452,43 @@ def main(argv: list[str] | None = None) -> int:
                     )
             if not args.no_write:
                 print(f"Updated {cfg.paths.claims_dir / 'telemetry_weights.json'}")
+            return 0
+        if args.command == "dev-health":
+            from .dev_telemetry import collect_dev_health
+
+            rep = collect_dev_health(cfg, live_check=True, lookback_hours=float(args.hours))
+            if args.json:
+                _print_json(rep)
+            else:
+                print(
+                    f"Dev health: {rep['status'].upper()} "
+                    f"(findings={rep['finding_count']}, lookback={rep['lookback_hours']}h)"
+                )
+                for f in rep["findings"]:
+                    print(f"  [{str(f.get('severity', '')).upper()}] {f.get('kind')} ({f.get('source')}): {f.get('summary')}")
+                tsum = rep.get("timing_summary") or {}
+                if tsum:
+                    last_t = tsum.get("last") or {}
+                    print(
+                        f"Refresh timings ({tsum.get('refreshes', 0)} runs): "
+                        f"last={last_t.get('total_s')}s "
+                        f"(sync={last_t.get('sync_s')}s closure={last_t.get('closure_s')}s "
+                        f"tree={last_t.get('tree_s')}s root={last_t.get('root_s')}s), "
+                        f"avg={tsum.get('avg_total_s')}s, max={tsum.get('max_total_s')}s"
+                    )
+                recent_an = rep.get("recent_anomalies") or []
+                if recent_an:
+                    print(f"Recent anomalies ({len(recent_an)} shown):")
+                    for a in recent_an[-8:]:
+                        print(
+                            f"  - {a.get('ts', '')} [{str(a.get('severity', '')).upper()}] "
+                            f"{a.get('kind')} ({a.get('source')}): {a.get('summary')}"
+                        )
+            status = str(rep.get("status") or "healthy")
+            if status == "error":
+                return 1
+            if args.strict and status == "warn":
+                return 1
             return 0
         if args.command == "ui":
             if args.port < 0 or args.port > 65535:

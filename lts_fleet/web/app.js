@@ -558,6 +558,7 @@
     "/api/auth/exchange",
     "/api/workspace/switch",
     "/api/wizard/provision",
+    "/api/dev/client-error",
     "/api/shutdown",
   ]);
 
@@ -12762,6 +12763,51 @@
         ev.preventDefault();
         ev.returnValue = "";
       }
+    });
+
+    // Silent, rate-limited frontend error telemetry (max 5/min, zero UI popups).
+    const _clientErrTimes = [];
+    const _reportClientError = (payload) => {
+      try {
+        if (!authToken) return;
+        const now = Date.now();
+        while (_clientErrTimes.length && now - _clientErrTimes[0] > 60000) {
+          _clientErrTimes.shift();
+        }
+        if (_clientErrTimes.length >= 5) return;
+        _clientErrTimes.push(now);
+        const body = JSON.stringify(payload).slice(0, 1900);
+        fetch("/api/dev/client-error", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-LTS-Token": authToken,
+          },
+          credentials: "same-origin",
+          keepalive: true,
+          body,
+        }).catch(() => {});
+      } catch (_e) {
+        // Silent fail-open.
+      }
+    };
+    window.addEventListener("error", (ev) => {
+      _reportClientError({
+        message: String((ev && ev.message) || "Window error").slice(0, 320),
+        source: String((ev && ev.filename) || "").slice(0, 160),
+        lineno: Number((ev && ev.lineno) || 0) || 0,
+        colno: Number((ev && ev.colno) || 0) || 0,
+        stack: String((ev && ev.error && ev.error.stack) || "").slice(0, 600),
+      });
+    });
+    window.addEventListener("unhandledrejection", (ev) => {
+      const reason = ev && ev.reason;
+      const msg = reason && reason.message ? reason.message : String(reason || "Unhandled rejection");
+      _reportClientError({
+        message: String(msg).slice(0, 320),
+        source: "unhandledrejection",
+        stack: String((reason && reason.stack) || "").slice(0, 600),
+      });
     });
 
     pendingBootstrapNonce = consumeBootstrapHash();

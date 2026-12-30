@@ -2505,6 +2505,27 @@ def run_hygiene_tick(
             "warnings": warnings,
         }
 
+        try:
+            from .dev_telemetry import collect_dev_health
+
+            dh = collect_dev_health(cfg, live_check=False, record_findings=True)
+            snapshot["dev_health"] = {
+                "status": dh.get("status", "unknown"),
+                "finding_count": int(dh.get("finding_count", 0)),
+                "top_findings": [
+                    {
+                        "severity": f.get("severity"),
+                        "kind": f.get("kind"),
+                        "source": f.get("source"),
+                        "summary": f.get("summary"),
+                    }
+                    for f in (dh.get("findings") or [])[:5]
+                    if isinstance(f, dict)
+                ],
+            }
+        except Exception:
+            pass
+
         snapshot = redact_mapping(snapshot)
         snap_path = cfg.paths.hygiene_snapshot_file
         if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(snap_path):
