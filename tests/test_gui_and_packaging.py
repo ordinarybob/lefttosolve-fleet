@@ -6100,6 +6100,155 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertNotIn("3 quiet background helpers", html_txt)
         self.assertNotIn("3 quiet background helpers", js_txt)
 
+    def test_tray_single_window_focus_dedupe_and_close_on_quit(self) -> None:
+        from lts_fleet import gui_server
+
+        # 1) Strict classification: only browser app windows are "app"; tabs are "tab"; IDE/explorer ignored
+        self.assertEqual(gui_server._classify_ui_window("LeftToSolve Fleet", "Chrome_WidgetWin_1", "C:\\Program Files\\msedge.exe"), "app")
+        self.assertEqual(gui_server._classify_ui_window("LeftToSolve Fleet — Session Required", "Chrome_WidgetWin_1", "chrome.exe"), "app")
+        self.assertEqual(gui_server._classify_ui_window("LeftToSolve Fleet - Work - Microsoft Edge", "Chrome_WidgetWin_1", "msedge.exe"), "tab")
+        self.assertEqual(gui_server._classify_ui_window("LeftToSolve Fleet — Mozilla Firefox", "MozillaWindowClass", "firefox.exe"), "tab")
+        self.assertIsNone(gui_server._classify_ui_window("LeftToSolve Fleet", "Chrome_WidgetWin_1", "Antigravity.exe"))
+        self.assertIsNone(gui_server._classify_ui_window("LeftToSolve - Antigravity", "Chrome_WidgetWin_1", "Antigravity.exe"))
+        self.assertIsNone(gui_server._classify_ui_window("G:\\LeftToSolve-Fleet - File Explorer", "CabinetWClass", "explorer.exe"))
+        self.assertIsNone(gui_server._classify_ui_window("ordinarybob/lefttosolve-fleet — Mozilla Firefox", "MozillaWindowClass", "firefox.exe"))
+        self.assertIsNone(gui_server._classify_ui_window("LeftToSolve Fleet", "OtherClass", "msedge.exe"))
+
+        # 2) close_existing_ui_windows queries strictly include_tabs=False and posts WM_CLOSE only to app windows
+        posted: list[tuple[int, int, int, int]] = []
+        fake_user32 = mock.Mock()
+        fake_user32.PostMessageW.side_effect = lambda h, m, w, l: (posted.append((h, m, w, l)) or True)
+        enum_calls: list[bool] = []
+
+        def _fake_enum(*, include_tabs: bool = False) -> list[dict[str, object]]:
+            enum_calls.append(include_tabs)
+            return [
+                {"hwnd": 101, "kind": "app", "title": "LeftToSolve Fleet"},
+                {"hwnd": 202, "kind": "app", "title": "LeftToSolve Fleet"},
+            ]
+
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gui_server, "_get_win32_window_apis", return_value=(fake_user32, mock.Mock())),
+            mock.patch.object(gui_server, "_enum_ui_windows", side_effect=_fake_enum),
+        ):
+            self.assertEqual(gui_server.close_existing_ui_windows(), 2)
+        self.assertEqual(enum_calls, [False])
+        self.assertEqual(posted, [(101, 0x0010, 0, 0), (202, 0x0010, 0, 0)])
+
+        # 3) run_gui_server tray callbacks focus existing window, dedupe rapid clicks within grace window,
+        #    and close app windows on tray quit
+        captured: dict[str, object] = {}
+
+        class _FakeTray:
+            def start(self) -> bool:
+                return True
+
+            def stop(self) -> None:
+                pass
+
+        def _fake_create_tray(svc: object, **kwargs: object) -> _FakeTray:
+            captured.update(kwargs)
+            return _FakeTray()
+
+        launch_calls: list[str] = []
+        close_calls: list[int] = []
+        focus_results: list[bool] = [True, False, False, True]
+
+        def _fake_focus(*, include_tabs: bool = True) -> bool:
+            return focus_results.pop(0) if focus_results else False
+
+        def _fake_launch(url: str, **kwargs: object) -> tuple[bool, str, None]:
+            launch_calls.append(url)
+            return True, "mock-app", None
+
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gui_server, "create_tray_controller", side_effect=_fake_create_tray),
+            mock.patch.object(gui_server, "focus_existing_ui_window", side_effect=_fake_focus),
+            mock.patch.object(gui_server, "launch_ui_window", side_effect=_fake_launch),
+            mock.patch.object(gui_server, "close_existing_ui_windows", side_effect=lambda: (close_calls.append(1) or 1)),
+            mock.patch.object(gui_server, "_REOPEN_LAUNCH_GRACE_SEC", 0.5),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            t = threading.Thread(
+                target=gui_server.run_gui_server,
+                kwargs={
+                    "config_path": self.cfg_path,
+                    "host": "127.0.0.1",
+                    "port": 0,
+                    "open_browser": False,
+                    "allow_multiple": True,
+                    "enable_tray": True,
+                },
+                daemon=True,
+            )
+            t.start()
+            deadline = time.monotonic() + 5.0
+            while "on_open_ui" not in captured and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertIn("on_open_ui", captured)
+            on_open_ui = captured["on_open_ui"]
+            on_quit_gui = captured["on_quit_gui"]
+
+            # First click: window already exists -> focus without launching
+            on_open_ui()
+            self.assertEqual(len(launch_calls), 0)
+
+            # Second click: no window exists -> launches once
+            on_open_ui()
+            self.assertEqual(len(launch_calls), 1)
+
+            # Rapid third click inside grace window: polls focus instead of launching duplicate
+            on_open_ui()
+            self.assertEqual(len(launch_calls), 1)
+
+            # Quit from tray -> closes app window(s) and shuts server down cleanly
+            on_quit_gui()
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(len(close_calls), 1)
+
+        # 4) Instance reuse focuses existing window when running instance reports live UI/tray
+        with (
+            mock.patch.object(
+                gui_server,
+                "_probe_existing_instance_info",
+                return_value=("http://127.0.0.1:41234", "http://127.0.0.1:41234/#bootstrap=abc", True),
+            ),
+            mock.patch.object(gui_server, "focus_existing_ui_window", return_value=True) as m_focus,
+            mock.patch.object(gui_server, "launch_ui_window") as m_launch,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = gui_server.run_gui_server(
+                config_path=self.cfg_path,
+                host="127.0.0.1",
+                port=0,
+                open_browser=True,
+                reuse_existing=True,
+                enable_tray=False,
+            )
+        self.assertEqual(rc, 0)
+        m_focus.assert_called_once_with(include_tabs=True)
+        m_launch.assert_not_called()
+
+        # 5) /api/health reports ui_active and shutting_down; /api/overview reports shutting_down
+        srv, client, tok = self._start_server()
+        st_h1, _, raw_h1 = client.request("GET", "/api/health")
+        self.assertEqual(st_h1, 200)
+        h1 = json.loads(raw_h1)
+        self.assertIs(h1["ui_active"], False)
+        self.assertIs(h1["shutting_down"], False)
+
+        st_ov, _, raw_ov = client.request("GET", "/api/overview?window_minutes=20", headers={"X-LTS-Token": tok})
+        self.assertEqual(st_ov, 200)
+        ov = json.loads(raw_ov)
+        self.assertIs(ov["shutting_down"], False)
+
+        st_h2, _, raw_h2 = client.request("GET", "/api/health")
+        self.assertEqual(st_h2, 200)
+        self.assertIs(json.loads(raw_h2)["ui_active"], True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

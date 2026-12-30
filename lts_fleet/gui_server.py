@@ -69,7 +69,31 @@ _MAX_KEEP_ALIVE_REQUESTS = 100
 _BOOTSTRAP_TTL_SEC = 120.0
 _MAX_PENDING_BOOTSTRAP_TOKENS = 64
 _REUSE_REDIRECT_CLEANUP_SEC = 2.0
+_REOPEN_LAUNCH_GRACE_SEC = 2.5
+_UI_CLIENT_ACTIVE_TTL_SEC = 30.0
 _GUI_ERROR_LOG_MAX_BYTES = 65536
+_CHROMIUM_APP_WINDOW_EXES = frozenset(
+    {
+        "msedge.exe",
+        "msedge_dev.exe",
+        "msedge_beta.exe",
+        "msedge_canary.exe",
+        "chrome.exe",
+        "chrome_beta.exe",
+        "chrome_canary.exe",
+        "chromium.exe",
+        "brave.exe",
+        "vivaldi.exe",
+        "opera.exe",
+    }
+)
+_BROWSER_WINDOW_EXES = _CHROMIUM_APP_WINDOW_EXES | frozenset(
+    {"firefox.exe", "waterfox.exe", "librewolf.exe", "floorp.exe"}
+)
+_APP_WINDOW_TITLES = frozenset({"LeftToSolve Fleet", "LeftToSolve Fleet — Session Required"})
+_TAB_TITLE_PREFIXES = ("LeftToSolve Fleet - ", "LeftToSolve Fleet — ", "LeftToSolve Fleet \u2013 ")
+_WIN32_WINDOW_APIS: tuple[Any, Any] | None = None
+_WIN32_WINDOW_APIS_LOCK = threading.Lock()
 _SAFE_USER_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _WEB_DIR = Path(__file__).resolve().parent / "web"
 _STATIC_ASSETS: dict[str, tuple[str, str]] = {
@@ -684,6 +708,242 @@ def launch_ui_window(
     return False, "manual-url", None
 
 
+def _classify_ui_window(title: str, class_name: str, exe_name: str) -> str | None:
+    """Classify a top-level desktop window as ``'app'``, ``'tab'``, or ``None``."""
+    clean_title = (title or "").strip()
+    cls = (class_name or "").strip()
+    exe = os.path.basename(exe_name or "").strip().lower()
+    if exe in _CHROMIUM_APP_WINDOW_EXES and cls == "Chrome_WidgetWin_1" and clean_title in _APP_WINDOW_TITLES:
+        return "app"
+    if exe in _BROWSER_WINDOW_EXES and any(clean_title.startswith(prefix) for prefix in _TAB_TITLE_PREFIXES):
+        return "tab"
+    return None
+
+
+def _get_win32_window_apis() -> tuple[Any, Any] | None:
+    global _WIN32_WINDOW_APIS
+    if sys.platform != "win32":
+        return None
+    if _WIN32_WINDOW_APIS is not None:
+        return _WIN32_WINDOW_APIS
+    with _WIN32_WINDOW_APIS_LOCK:
+        if _WIN32_WINDOW_APIS is not None:
+            return _WIN32_WINDOW_APIS
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        _WIN32_WINDOW_APIS = (user32, kernel32)
+        return _WIN32_WINDOW_APIS
+
+
+def _enum_ui_windows(*, include_tabs: bool = False) -> list[dict[str, Any]]:
+    apis = _get_win32_window_apis()
+    if apis is None:
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    user32, kernel32 = apis
+    matches: list[dict[str, Any]] = []
+    process_query_limited = 0x1000
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        try:
+            is_iconic = bool(user32.IsIconic(hwnd))
+            if not user32.IsWindowVisible(hwnd) and not is_iconic:
+                return True
+            length = int(user32.GetWindowTextLengthW(hwnd))
+            if length <= 0:
+                return True
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            title = title_buf.value
+            cls_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls_buf, 256)
+            class_name = cls_buf.value
+            pid_val = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+            exe_name = ""
+            if pid_val.value:
+                handle = kernel32.OpenProcess(process_query_limited, False, pid_val.value)
+                if handle:
+                    try:
+                        exe_buf = ctypes.create_unicode_buffer(1024)
+                        size = wintypes.DWORD(1024)
+                        if kernel32.QueryFullProcessImageNameW(handle, 0, exe_buf, ctypes.byref(size)):
+                            exe_name = os.path.basename(exe_buf.value)
+                    finally:
+                        kernel32.CloseHandle(handle)
+            kind = _classify_ui_window(title, class_name, exe_name)
+            if kind == "app" or (include_tabs and kind == "tab"):
+                matches.append(
+                    {
+                        "hwnd": int(hwnd),
+                        "title": title,
+                        "class_name": class_name,
+                        "exe_name": exe_name,
+                        "pid": int(pid_val.value),
+                        "kind": kind,
+                        "iconic": is_iconic,
+                    }
+                )
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(_callback, 0)
+    except Exception:
+        return []
+    matches.sort(key=lambda item: (0 if item["kind"] == "app" else 1, 1 if item["iconic"] else 0))
+    return matches
+
+
+def _activate_hwnd(hwnd: int) -> bool:
+    apis = _get_win32_window_apis()
+    if apis is None or not hwnd:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32, kernel32 = apis
+    if not user32.IsWindow(hwnd):
+        return False
+    sw_show = 5
+    sw_restore = 9
+    swp_nomove = 0x0002
+    swp_nosize = 0x0001
+    swp_showwindow = 0x0040
+    swp_flags = swp_nomove | swp_nosize | swp_showwindow
+    asfw_any = 0xFFFFFFFF
+
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, sw_restore)
+    else:
+        user32.ShowWindow(hwnd, sw_show)
+
+    try:
+        user32.AllowSetForegroundWindow(asfw_any)
+    except Exception:
+        pass
+
+    cur_tid = int(kernel32.GetCurrentThreadId())
+    target_pid = wintypes.DWORD(0)
+    target_tid = int(user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid)))
+    fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    fg_pid = wintypes.DWORD(0)
+    fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))) if fg_hwnd else 0
+
+    attached: list[int] = []
+    try:
+        for tid in (fg_tid, target_tid):
+            if tid and tid != cur_tid and tid not in attached:
+                if user32.AttachThreadInput(cur_tid, tid, True):
+                    attached.append(tid)
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        if int(user32.GetForegroundWindow() or 0) != int(hwnd):
+            user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, swp_flags)
+            user32.SetWindowPos(hwnd, ctypes.c_void_p(-2), 0, 0, 0, 0, swp_flags)
+            user32.SetForegroundWindow(hwnd)
+    finally:
+        for tid in reversed(attached):
+            try:
+                user32.AttachThreadInput(cur_tid, tid, False)
+            except Exception:
+                pass
+    return True
+
+
+def focus_existing_ui_window(*, include_tabs: bool = True) -> bool:
+    """Restore and focus an existing LeftToSolve Fleet desktop window if one is open."""
+    if sys.platform != "win32":
+        return False
+    for entry in _enum_ui_windows(include_tabs=include_tabs):
+        if _activate_hwnd(int(entry["hwnd"])):
+            return True
+    return False
+
+
+def close_existing_ui_windows() -> int:
+    """Send ``WM_CLOSE`` strictly to LeftToSolve Fleet ``--app=`` windows (never multi-tab browsers)."""
+    if sys.platform != "win32":
+        return 0
+    apis = _get_win32_window_apis()
+    if apis is None:
+        return 0
+    user32, _kernel32 = apis
+    wm_close = 0x0010
+    closed = 0
+    for entry in _enum_ui_windows(include_tabs=False):
+        try:
+            if user32.PostMessageW(int(entry["hwnd"]), wm_close, 0, 0):
+                closed += 1
+        except Exception:
+            pass
+    return closed
+
+
 def _safe_username_token() -> str:
     raw = ""
     try:
@@ -985,50 +1245,50 @@ def _read_http_response_capped(resp: http.client.HTTPResponse, max_bytes: int) -
     return raw
 
 
-def _probe_existing_instance(
+def _probe_existing_instance_info(
     workspace_root: Path,
     *,
     mint_relaunch: bool = True,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, bool]:
     """Check if a healthy verified GUI server serves `workspace_root`.
 
-    Returns `(base_url, relaunch_url)`. `relaunch_url` is populated only when
+    Returns `(base_url, relaunch_url, has_live_ui)`. `relaunch_url` is populated only when
     `mint_relaunch=True` and `/api/auth/relaunch` succeeds.
     """
     record_path = _instance_record_path(workspace_root)
     rec = _read_instance_record(record_path)
     if rec is None:
-        return None, None
+        return None, None, False
 
     if not _instance_owner_is_verified_alive(rec):
         try:
             record_path.unlink(missing_ok=True)
         except OSError:
             pass
-        return None, None
+        return None, None, False
 
     rec_ws = str(rec.get("workspace_root") or "").strip()
     if not rec_ws:
-        return None, None
+        return None, None, False
     try:
         if _norm_ws_key(Path(rec_ws)) != _norm_ws_key(workspace_root):
-            return None, None
+            return None, None, False
     except OSError:
-        return None, None
+        return None, None, False
 
     raw_host = str(rec.get("host") or "").strip().lower().strip("[]")
     if raw_host not in _LOOPBACK_HOSTS:
-        return None, None
+        return None, None, False
     try:
         rec_port = int(rec.get("port") or 0)
     except (TypeError, ValueError):
-        return None, None
+        return None, None, False
     if rec_port < 1 or rec_port > 65535:
-        return None, None
+        return None, None, False
     relaunch_secret = str(rec.get("relaunch_secret") or "").strip()
     rec_inst_id = str(rec.get("instance_id") or "").strip()
     if not relaunch_secret or not rec_inst_id:
-        return None, None
+        return None, None, False
 
     host_disp = f"[{raw_host}]" if ":" in raw_host else raw_host
     base_url = f"http://{host_disp}:{rec_port}"
@@ -1039,16 +1299,17 @@ def _probe_existing_instance(
         health_resp = conn.getresponse()
         health_raw = _read_http_response_capped(health_resp, _MAX_REUSE_RESPONSE_BYTES)
         if health_raw is None or health_resp.status != HTTPStatus.OK:
-            return None, None
+            return None, None, False
         health_data = json.loads(health_raw.decode("utf-8"), parse_constant=_reject_json_constant)
         if not isinstance(health_data, dict) or not health_data.get("ok"):
-            return None, None
+            return None, None, False
         resp_inst_id = str(health_data.get("instance_id") or "").strip()
         if not resp_inst_id or not secrets.compare_digest(resp_inst_id, rec_inst_id):
-            return None, None
+            return None, None, False
+        has_live_ui = bool(health_data.get("tray_active") or health_data.get("ui_active"))
 
         if not mint_relaunch:
-            return base_url, None
+            return base_url, None, has_live_ui
 
         req_body = json.dumps(
             {
@@ -1067,24 +1328,41 @@ def _probe_existing_instance(
         rel_resp = conn.getresponse()
         rel_raw = _read_http_response_capped(rel_resp, _MAX_REUSE_RESPONSE_BYTES)
         if rel_resp.status in (HTTPStatus.CONFLICT, HTTPStatus.UNAUTHORIZED):
-            return None, None
+            return None, None, False
         if rel_raw is None or rel_resp.status != HTTPStatus.OK:
-            return base_url, None
+            return base_url, None, has_live_ui
         rel_data = json.loads(rel_raw.decode("utf-8"), parse_constant=_reject_json_constant)
         if not isinstance(rel_data, dict) or not rel_data.get("ok"):
-            return base_url, None
+            return base_url, None, has_live_ui
         nonce = str(rel_data.get("bootstrap_token") or "").strip()
         if not nonce:
-            return base_url, None
-        return base_url, f"{base_url}/#bootstrap={nonce}"
+            return base_url, None, has_live_ui
+        return base_url, f"{base_url}/#bootstrap={nonce}", has_live_ui
     except Exception:
-        return None, None
+        return None, None, False
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
+
+
+def _probe_existing_instance(
+    workspace_root: Path,
+    *,
+    mint_relaunch: bool = True,
+) -> tuple[str | None, str | None]:
+    """Check if a healthy verified GUI server serves `workspace_root`.
+
+    Returns `(base_url, relaunch_url)`. `relaunch_url` is populated only when
+    `mint_relaunch=True` and `/api/auth/relaunch` succeeds.
+    """
+    base_url, relaunch_url, _has_live_ui = _probe_existing_instance_info(
+        workspace_root,
+        mint_relaunch=mint_relaunch,
+    )
+    return base_url, relaunch_url
 
 
 def _try_reuse_existing_instance(workspace_root: Path) -> str | None:
@@ -1134,9 +1412,17 @@ class FleetGuiServer(ThreadingHTTPServer):
         self.verbose = verbose
         self.tray_active: bool = False
         self.tray_error: str = ""
+        self._last_ui_activity_ts: float = 0.0
         self.on_workspace_changed: Callable[[Path], None] | None = None
         self.web_dir = _WEB_DIR
         super().__init__((clean_host, port_int), _FleetGuiHandler)
+
+    def mark_ui_activity(self) -> None:
+        self._last_ui_activity_ts = time.monotonic()
+
+    def has_recent_ui_client(self, ttl_sec: float = _UI_CLIENT_ACTIVE_TTL_SEC) -> bool:
+        last_ts = self._last_ui_activity_ts
+        return last_ts > 0.0 and (time.monotonic() - last_ts) <= max(1.0, float(ttl_sec))
 
     def notify_workspace_changed(self, workspace_root: Path) -> None:
         cb = self.on_workspace_changed
@@ -1748,6 +2034,8 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "version": __version__,
                     "tray_active": bool(getattr(self.server, "tray_active", False)),
+                    "ui_active": bool(self.server.has_recent_ui_client()),
+                    "shutting_down": bool(self.server.stop_event.is_set()),
                     "instance_id": self.server.instance_id,
                 },
             )
@@ -1803,6 +2091,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         svc = self.server.service
         try:
             if path == "/api/bootstrap":
+                self.server.mark_ui_activity()
                 boot = dict(svc.get_bootstrap())
                 boot["tray_active"] = bool(getattr(self.server, "tray_active", False))
                 self._send_json(HTTPStatus.OK, boot)
@@ -1811,12 +2100,14 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "ui_prefs": svc.get_ui_prefs()})
                 return
             if path == "/api/overview":
+                self.server.mark_ui_activity()
                 win = _qs_int(qs, "window_minutes", default=20)
                 refresh_prof = _qs_bool(qs, "refresh_profile", default=False)
-                self._send_json(
-                    HTTPStatus.OK,
-                    svc.get_overview(window_minutes=win, refresh_profile=refresh_prof),
-                )
+                ov = svc.get_overview(window_minutes=win, refresh_profile=refresh_prof)
+                if isinstance(ov, dict):
+                    ov = dict(ov)
+                    ov["shutting_down"] = bool(self.server.stop_event.is_set())
+                self._send_json(HTTPStatus.OK, ov)
                 return
             if path == "/api/harnesses":
                 self._send_json(HTTPStatus.OK, svc.get_harnesses())
@@ -1969,6 +2260,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     close_connection=True,
                 )
                 return
+            self.server.mark_ui_activity()
             self.server.cleanup_redirect_dirs()
             self._send_json(HTTPStatus.OK, {"ok": True, "token": tok})
             return
@@ -2003,6 +2295,16 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             self.server.stop_event.set()
             self._send_json(HTTPStatus.OK, {"ok": True, "stopping": True}, close_connection=True)
             self.server.request_shutdown()
+            if getattr(self.server, "tray_active", False):
+                def _close_windows_fallback() -> None:
+                    try:
+                        close_existing_ui_windows()
+                    except Exception:
+                        pass
+
+                timer = threading.Timer(0.15, _close_windows_fallback)
+                timer.daemon = True
+                timer.start()
             return
 
         if path not in _API_ROUTE_METHODS:
@@ -2431,10 +2733,13 @@ def run_gui_server(
     probe_ws = FleetConfig.load(explicit_path=config_path, allow_corrupt=True).paths.root
     can_reuse_url = bool(reuse_existing and open_browser and int(port) == 0)
 
-    def _finish_reuse(base_url: str, relaunch_url: str) -> int:
+    def _finish_reuse(base_url: str, relaunch_url: str, *, try_focus_existing: bool = False) -> int:
         print("=== LeftToSolve Fleet GUI (Already Running) ===", flush=True)
         print(f"Workspace: {probe_ws}", flush=True)
         print(f"Local URL: {base_url}", flush=True)
+        if try_focus_existing and focus_existing_ui_window(include_tabs=True):
+            print("Focused existing UI window.", flush=True)
+            return 0
         launched = False
         tmp_dir: Path | None = None
         try:
@@ -2577,10 +2882,13 @@ def run_gui_server(
                         "Another LeftToSolve Fleet GUI launch is already in progress for this workspace."
                     )
                     return 1
-                existing_base, relaunch_url = _probe_existing_instance(probe_ws, mint_relaunch=can_reuse_url)
+                existing_base, relaunch_url, has_live_ui = _probe_existing_instance_info(
+                    probe_ws,
+                    mint_relaunch=can_reuse_url,
+                )
                 if existing_base is not None:
                     if can_reuse_url and relaunch_url:
-                        return _finish_reuse(existing_base, relaunch_url)
+                        return _finish_reuse(existing_base, relaunch_url, try_focus_existing=has_live_ui)
                     return _refuse_duplicate(existing_base)
                 _install_signals()
                 server = _bind_and_start_server(lock_held=True)
@@ -2596,25 +2904,50 @@ def run_gui_server(
             if enable_tray is None
             else (bool(enable_tray) and sys.platform == "win32")
         )
+        ui_open_lock = threading.Lock()
+        last_ui_launch_ts_ref: list[float] = [0.0]
 
         def _reopen_ui_window() -> None:
-            if server.stop_event.is_set():
-                return
-            nonce = server.mint_bootstrap_token()
-            reopen_url = f"{server.base_url}/#bootstrap={nonce}"
-            launched, method, _tmp = launch_ui_window(
-                reopen_url,
-                prefer_app_window=prefer_app_window,
-                use_redirect_file=True,
-                on_temp_dir=server.register_redirect_dir,
-            )
-            if not launched or method == "manual-url":
-                _report_gui_message(
-                    "Could not open UI window automatically (manual-url). "
-                    "Use the tray icon or run 'lts-fleet ui'.",
-                    server=server,
-                    tray=tray,
+            with ui_open_lock:
+                if server.stop_event.is_set():
+                    return
+                if focus_existing_ui_window(include_tabs=True):
+                    return
+                last_ts = last_ui_launch_ts_ref[0]
+                if last_ts > 0.0:
+                    grace_deadline = last_ts + _REOPEN_LAUNCH_GRACE_SEC
+                    while time.monotonic() < grace_deadline:
+                        if server.stop_event.is_set():
+                            return
+                        time.sleep(min(0.15, max(0.01, grace_deadline - time.monotonic())))
+                        if server.stop_event.is_set():
+                            return
+                        if focus_existing_ui_window(include_tabs=True):
+                            return
+                nonce = server.mint_bootstrap_token()
+                reopen_url = f"{server.base_url}/#bootstrap={nonce}"
+                launched, method, _tmp = launch_ui_window(
+                    reopen_url,
+                    prefer_app_window=prefer_app_window,
+                    use_redirect_file=True,
+                    on_temp_dir=server.register_redirect_dir,
                 )
+                if launched and method != "manual-url":
+                    last_ui_launch_ts_ref[0] = time.monotonic()
+                else:
+                    _report_gui_message(
+                        "Could not open UI window automatically (manual-url). "
+                        "Use the tray icon or run 'lts-fleet ui'.",
+                        server=server,
+                        tray=tray,
+                    )
+
+        def _quit_gui_from_tray() -> None:
+            try:
+                close_existing_ui_windows()
+            except Exception:
+                pass
+            server.request_shutdown()
 
         def _on_tray_closed() -> None:
             server.tray_active = False
@@ -2623,7 +2956,7 @@ def run_gui_server(
             try:
                 tray_kwargs: dict[str, Any] = {
                     "on_open_ui": _reopen_ui_window,
-                    "on_quit_gui": server.request_shutdown,
+                    "on_quit_gui": _quit_gui_from_tray,
                 }
                 if _fn_accepts_kwarg(create_tray_controller, "on_tray_closed"):
                     tray_kwargs["on_tray_closed"] = _on_tray_closed
@@ -2666,25 +2999,27 @@ def run_gui_server(
 
         if open_browser:
             def _open_browser_bg() -> None:
-                if server.stop_event.is_set():
-                    return
-                launched, method, _tmp = launch_ui_window(
-                    url,
-                    prefer_app_window=prefer_app_window,
-                    use_redirect_file=True,
-                    on_temp_dir=server.register_redirect_dir,
-                )
-                if not launched or method == "manual-url":
-                    _report_gui_message(
-                        "Could not open UI window automatically (manual-url). "
-                        "Use the tray icon or run 'lts-fleet ui'.",
-                        server=server,
-                        tray=tray,
+                with ui_open_lock:
+                    if server.stop_event.is_set():
+                        return
+                    launched, method, _tmp = launch_ui_window(
+                        url,
+                        prefer_app_window=prefer_app_window,
+                        use_redirect_file=True,
+                        on_temp_dir=server.register_redirect_dir,
                     )
-                    if sys.stdout is not None:
-                        print(f"Bootstrap URL: {url}", flush=True)
-                else:
-                    print(f"Opened UI via: {method}", flush=True)
+                    if launched and method != "manual-url":
+                        last_ui_launch_ts_ref[0] = time.monotonic()
+                        print(f"Opened UI via: {method}", flush=True)
+                    else:
+                        _report_gui_message(
+                            "Could not open UI window automatically (manual-url). "
+                            "Use the tray icon or run 'lts-fleet ui'.",
+                            server=server,
+                            tray=tray,
+                        )
+                        if sys.stdout is not None:
+                            print(f"Bootstrap URL: {url}", flush=True)
 
             threading.Thread(target=_open_browser_bg, name="lts-gui-browser", daemon=True).start()
 

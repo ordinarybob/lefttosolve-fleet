@@ -1797,3 +1797,70 @@ test("settings visibility hides nodes JSON for local/custom plugin, fallback for
   assert.equal(sb.document.getElementById("set-backend-nodes-wrap").classList.contains("hidden"), false);
   assert.equal(sb.document.getElementById("set-backend-fallback-wrap").classList.contains("hidden"), false);
 });
+
+test("shutdown signal closes UI window and updates stopped banner", async () => {
+  const mkResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    async json() {
+      return body;
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+  });
+
+  // 1) /api/overview reporting shutting_down: true stops client and calls window.close()
+  let closeCalls1 = 0;
+  const sb1 = makeSandbox({
+    authToken: "tok-shutdown-1",
+    prefillElements: [
+      ["btn-quit-gui", "button"],
+      ["sync-indicator", "span"],
+      ["disconnect-banner", "div"],
+      ["disconnect-banner-title", "strong"],
+      ["disconnect-banner-text", "span"],
+      ["btn-reconnect-retry", "button"],
+    ],
+    fetchImpl: async (url) => {
+      if (url.includes("/api/overview")) {
+        return mkResp(200, { ok: true, shutting_down: true });
+      }
+      return mkResp(200, { ok: true });
+    },
+    extraTestExports: ["refreshOverview", "handleSyncMessage"],
+  });
+  sb1.window.close = () => {
+    closeCalls1 += 1;
+  };
+  const ok1 = await sb1.exports.refreshOverview({ silent: true, force: true });
+  assert.equal(ok1, false);
+  assert.equal(closeCalls1, 1);
+  assert.equal(sb1.document.getElementById("btn-quit-gui").disabled, true);
+  assert.equal(sb1.document.getElementById("sync-indicator").textContent, "Server stopped");
+  assert.equal(sb1.document.getElementById("disconnect-banner").classList.contains("hidden"), false);
+
+  // 2) server_shutdown sync message also stops client and calls window.close()
+  let closeCalls2 = 0;
+  const sb2 = makeSandbox({
+    authToken: "tok-shutdown-2",
+    prefillElements: [
+      ["btn-quit-gui", "button"],
+      ["sync-indicator", "span"],
+      ["disconnect-banner", "div"],
+      ["disconnect-banner-title", "strong"],
+      ["disconnect-banner-text", "span"],
+      ["btn-reconnect-retry", "button"],
+    ],
+    extraTestExports: ["handleSyncMessage"],
+  });
+  sb2.window.close = () => {
+    closeCalls2 += 1;
+  };
+  await sb2.exports.handleSyncMessage({ kind: "server_shutdown", sender: "other-tab", eventId: "evt-1" });
+  assert.equal(closeCalls2, 1);
+  assert.equal(sb2.document.getElementById("btn-quit-gui").disabled, true);
+  assert.equal(sb2.document.getElementById("sync-indicator").textContent, "Server stopped");
+  assert.equal(sb2.document.getElementById("disconnect-banner").classList.contains("hidden"), false);
+});

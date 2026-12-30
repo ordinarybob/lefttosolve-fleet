@@ -1114,6 +1114,39 @@
     }
   }
 
+  function attemptCloseUiWindow() {
+    try {
+      if (typeof window.close === "function") {
+        window.close();
+      }
+    } catch (_e) {
+      // Browsers may ignore window.close() on tabs not opened by script.
+    }
+  }
+
+  function applyServerStoppedState({ broadcast = false, showToast = false } = {}) {
+    state.serverStopped = true;
+    clearPendingTimers();
+    hideHelpPopover();
+    if (broadcast) {
+      broadcastSync("server_shutdown");
+    }
+    authToken = "";
+    safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
+    safeStorageRemove(window.localStorage, SYNC_CHANNEL_NAME);
+    const qBtn = $("btn-quit-gui");
+    if (qBtn) qBtn.disabled = true;
+    setText("sync-indicator", "Server stopped");
+    showDisconnectBanner(SERVER_STOPPED_MSG, {
+      title: "GUI Server Stopped",
+      showRetry: false,
+    });
+    if (showToast) {
+      toast(SERVER_STOPPED_MSG, "info");
+    }
+    attemptCloseUiWindow();
+  }
+
   async function handleSyncMessage(msg) {
     if (!msg || typeof msg !== "object" || msg.sender === TAB_ID) return;
     if (msg.eventId && seenSyncEvents.has(msg.eventId)) return;
@@ -1126,19 +1159,7 @@
     }
 
     if (msg.kind === "server_shutdown") {
-      state.serverStopped = true;
-      clearPendingTimers();
-      hideHelpPopover();
-      authToken = "";
-      safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
-      safeStorageRemove(window.localStorage, SYNC_CHANNEL_NAME);
-      const qBtn = $("btn-quit-gui");
-      if (qBtn) qBtn.disabled = true;
-      setText("sync-indicator", "Server stopped");
-      showDisconnectBanner(SERVER_STOPPED_MSG, {
-        title: "GUI Server Stopped",
-        showRetry: false,
-      });
+      applyServerStoppedState({ broadcast: false, showToast: false });
       return;
     }
 
@@ -1746,6 +1767,10 @@
       const qs = opts.refreshProfile ? "window_minutes=20&refresh_profile=1" : "window_minutes=20";
       const { data } = await api("GET", `/api/overview?${qs}`);
       if (reqSeq !== state.overviewReqSeq || wsEpoch !== state.workspaceEpoch) {
+        return false;
+      }
+      if (data && data.shutting_down === true) {
+        applyServerStoppedState({ broadcast: true, showToast: false });
         return false;
       }
 
@@ -11264,19 +11289,7 @@
         try {
           await flushPendingUiPrefs();
           await api("POST", "/api/shutdown", {});
-          state.serverStopped = true;
-          clearPendingTimers();
-          hideHelpPopover();
-          broadcastSync("server_shutdown");
-          authToken = "";
-          safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
-          safeStorageRemove(window.localStorage, SYNC_CHANNEL_NAME);
-          setText("sync-indicator", "Server stopped");
-          showDisconnectBanner(SERVER_STOPPED_MSG, {
-            title: "GUI Server Stopped",
-            showRetry: false,
-          });
-          toast(SERVER_STOPPED_MSG, "info");
+          applyServerStoppedState({ broadcast: true, showToast: true });
         } catch (err) {
           quitBtn.disabled = false;
           if (!err.handled) toast(`Could not stop GUI server: ${err.message}`, "err");

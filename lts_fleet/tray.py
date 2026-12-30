@@ -655,8 +655,11 @@ if sys.platform == "win32":
     _user32.TranslateMessage.restype = wintypes.BOOL
     _user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
     _user32.DispatchMessageW.restype = _LRESULT
+    _ASFW_ANY = 0xFFFFFFFF
     _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     _user32.PostMessageW.restype = wintypes.BOOL
+    _user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    _user32.AllowSetForegroundWindow.restype = wintypes.BOOL
     _user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
     _user32.RegisterWindowMessageW.restype = wintypes.UINT
     _user32.GetDC.argtypes = [wintypes.HWND]
@@ -1127,6 +1130,11 @@ if sys.platform == "win32":
                 _user32.DestroyMenu(hmenu)
 
             if cmd:
+                if cmd == IDM_OPEN:
+                    try:
+                        _user32.AllowSetForegroundWindow(_ASFW_ANY)
+                    except Exception:
+                        pass
                 self._dispatch_command(cmd, snap)
 
         def _wnd_proc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
@@ -1134,6 +1142,10 @@ if sys.platform == "win32":
                 if msg == _WM_TRAYICON:
                     event = lparam & 0xFFFF
                     if event in (_WM_LBUTTONUP, _WM_LBUTTONDBLCLK):
+                        try:
+                            _user32.AllowSetForegroundWindow(_ASFW_ANY)
+                        except Exception:
+                            pass
                         self._dispatch_open_ui()
                     elif event in (_WM_RBUTTONUP, _WM_CONTEXTMENU):
                         self._show_context_menu(hwnd)
