@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -19,7 +20,6 @@ from lts_fleet import hygiene
 from lts_fleet.config import FleetConfig, open_atomic_append_log
 from lts_fleet.harnesses import codex_home as ch
 from lts_fleet.harnesses import dispatch
-from lts_fleet.resources import host_boot_id, process_start_id
 
 
 def _make_cfg(ws: Path) -> FleetConfig:
@@ -227,6 +227,7 @@ class TestCodexHomeAndLogRotation(unittest.TestCase):
                 mock.patch.object(hygiene, "host_boot_id", return_value="boot-test-1"),
                 mock.patch.object(hygiene, "pid_is_alive", return_value=True),
                 mock.patch.object(hygiene, "process_start_id", return_value="start-test-1"),
+                mock.patch.object(hygiene, "file_lock", side_effect=lambda *a, **kw: contextlib.nullcontext(True)),
             ):
                 self.assertEqual(hygiene._rotate_daemon_logs_if_needed(cfg, max_bytes=2048), [])
 
@@ -237,6 +238,7 @@ class TestCodexHomeAndLogRotation(unittest.TestCase):
                 mock.patch.object(hygiene, "host_boot_id", return_value="boot-test-1"),
                 mock.patch.object(hygiene, "pid_is_alive", return_value=True),
                 mock.patch.object(hygiene, "process_start_id", return_value="start-test-1"),
+                mock.patch.object(hygiene, "file_lock", side_effect=lambda *a, **kw: contextlib.nullcontext(True)),
             ):
                 self.assertEqual(
                     hygiene._rotate_daemon_logs_if_needed(cfg, max_bytes=2048),
