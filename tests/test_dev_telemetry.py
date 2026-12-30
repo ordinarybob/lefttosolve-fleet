@@ -4,6 +4,9 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -12,10 +15,11 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from lts_fleet import dev_telemetry, discover, http_util
+from lts_fleet import dev_telemetry, discover, http_util, hygiene
 from lts_fleet.cli import main as cli_main
-from lts_fleet.config import FleetConfig
+from lts_fleet.config import FleetConfig, derive_rss_cap_mb
 from lts_fleet.gui_server import create_gui_server
+from lts_fleet.resources import compute_budget
 
 
 def _make_cfg(tmp: Path) -> FleetConfig:
@@ -55,12 +59,13 @@ class TestDevTelemetry(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_record_dedup_redaction_symlink_and_rotation(self) -> None:
+        fake_ghp = "ghp_" + "1234567890" + "abcdefghijklmnopqrstuvwx"
         ok1 = dev_telemetry.record_dev_anomaly(
             self.cfg,
             kind="api_429_backoff",
             source="http_util",
             severity="warn",
-            summary="Token ghp_1234567890abcdefghijklmnopqrstuvwx failed with Bearer secret_token_value",
+            summary=f"Token {fake_ghp} failed with Bearer secret_token_value",
             metrics={"authorization": "Bearer abcdef123456"},
             dedup_key="k1",
             cooldown_sec=120.0,
@@ -294,8 +299,9 @@ class TestDevTelemetry(unittest.TestCase):
             self.assertEqual(st, 413)
 
             # POST /api/dev/client-error records redacted anomaly
+            fake_ghp = "ghp_" + "1234567890" + "abcdefghijklmnopqrstuvwx"
             ok_body = json.dumps({
-                "message": "Uncaught TypeError ghp_1234567890abcdefghijklmnopqrstuvwx",
+                "message": f"Uncaught TypeError {fake_ghp}",
                 "source": "app.js",
                 "lineno": 42,
             }).encode("utf-8")
@@ -316,6 +322,148 @@ class TestDevTelemetry(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=3)
+
+    def test_collect_dev_health_skips_ai_transcript_logs(self) -> None:
+        dlog_dir = self.cfg.paths.logs_dir / "daemons"
+        dlog_dir.mkdir(parents=True, exist_ok=True)
+        (dlog_dir / "overseer_codex.log").write_text("reading 0xC0000022 and SetEnv rejected\n", encoding="utf-8")
+        (dlog_dir / "pool_default_a.log").write_text("Traceback (most recent call last):\nfake\n", encoding="utf-8")
+        res_clean = dev_telemetry.collect_dev_health(self.cfg, live_check=False)
+        self.assertEqual(res_clean["finding_count"], 0)
+        self.assertEqual(res_clean["status"], "healthy")
+
+        (dlog_dir / "submitter.log").write_text("Traceback (most recent call last):\nreal\n", encoding="utf-8")
+        res_err = dev_telemetry.collect_dev_health(self.cfg, live_check=False)
+        self.assertTrue(any(f["kind"] == "LOG_TRACEBACK" and f["source"] == "submitter" for f in res_err["findings"]))
+
+    def test_resolve_bash_prefers_usr_bin_over_bin_on_win32(self) -> None:
+        git_cmd = self.root / "Git" / "cmd" / "git.exe"
+        bin_bash = self.root / "Git" / "bin" / "bash.exe"
+        usr_bash = self.root / "Git" / "usr" / "bin" / "bash.exe"
+        git_cmd.parent.mkdir(parents=True, exist_ok=True)
+        bin_bash.parent.mkdir(parents=True, exist_ok=True)
+        usr_bash.parent.mkdir(parents=True, exist_ok=True)
+        git_cmd.write_bytes(b"")
+        bin_bash.write_bytes(b"")
+        usr_bash.write_bytes(b"")
+
+        # 1. Both exist -> prefers usr/bin/bash.exe (both from PATH and git_bin fallback)
+        with (
+            mock.patch("lts_fleet.config.sys.platform", "win32"),
+            mock.patch("lts_fleet.config.which_no_cwd", return_value=str(bin_bash)),
+        ):
+            self.assertEqual(Path(self.cfg.resolve_bash() or "").resolve(), usr_bash.resolve())
+
+        with (
+            mock.patch("lts_fleet.config.sys.platform", "win32"),
+            mock.patch("lts_fleet.config.which_no_cwd", return_value=None),
+            mock.patch.object(self.cfg, "tool_bin", return_value=str(git_cmd)),
+        ):
+            self.assertEqual(Path(self.cfg.resolve_bash() or "").resolve(), usr_bash.resolve())
+
+        # 2. Only bin/bash.exe exists -> falls back cleanly
+        usr_bash.unlink()
+        with (
+            mock.patch("lts_fleet.config.sys.platform", "win32"),
+            mock.patch("lts_fleet.config.which_no_cwd", return_value=None),
+            mock.patch.object(self.cfg, "tool_bin", return_value=str(git_cmd)),
+        ):
+            self.assertEqual(Path(self.cfg.resolve_bash() or "").resolve(), bin_bash.resolve())
+
+    def test_win32_python3_shim_translates_msys_paths(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows-only Git Bash shim test")
+        bash = self.cfg.resolve_bash()
+        if not bash:
+            self.skipTest("Git Bash not installed")
+        shim_dir = self.root / "shims"
+        self.cfg.ensure_tool_shims(shim_dir=shim_dir, create=True)
+        cat_path = self.root / "catalog.json"
+        cat_path.write_text(json.dumps({"meta": {"upstreamCommit": "deadbeef1234"}}), encoding="utf-8")
+        a_path = self.root / "a.txt"
+        b_path = self.root / "b.txt"
+        a_path.write_text("hello", encoding="utf-8")
+        b_path.write_text("world!!", encoding="utf-8")
+
+        def to_msys(p: Path) -> str:
+            drv = p.drive.rstrip(":").lower()
+            rest = p.resolve().as_posix()[len(p.drive):]
+            return f"/{drv}{rest}"
+
+        msys_cat = to_msys(cat_path)
+        msys_a = to_msys(a_path)
+        msys_b = to_msys(b_path)
+        env = dict(os.environ)
+        env["PATH"] = str(shim_dir) + os.pathsep + str(Path(bash).parent) + os.pathsep + env.get("PATH", "")
+
+        # Case 1: embedded POSIX path inside `-c` code (like check.sh:77 / oma.sh:2916)
+        r1 = subprocess.run(
+            [
+                bash,
+                "-c",
+                f"""python3 -I -c 'import json; print(json.load(open("{msys_cat}"))["meta"]["upstreamCommit"])'""",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r1.stdout.strip(), "deadbeef1234")
+
+        # Case 2: newline-delimited POSIX paths in argv (like check.sh:215 INSERT)
+        r2 = subprocess.run(
+            [
+                bash,
+                "-c",
+                f"""INS="{msys_a}"$'\\n'"{msys_b}"; python3 -I -c 'import sys; print(sum(len(open(p).read()) for p in sys.argv[1].split("\\n") if p))' "$INS" """,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(r2.stdout.strip(), "12")
+
+    def test_sweep_worker_orphans_protects_active_submitter_verification(self) -> None:
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        oma_sh = sub_oma / "tools" / "oma.sh"
+        oma_sh.parent.mkdir(parents=True, exist_ok=True)
+        oma_sh.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+        # Live submitter daemon + active handoff/processing ticket
+        self.cfg.paths.daemons_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg.paths.handoff_processing.mkdir(parents=True, exist_ok=True)
+        (self.cfg.paths.daemons_dir / "submitter.json").write_text(
+            json.dumps({"pid": 4242, "boot_id": "test", "proc_start": "123"}),
+            encoding="utf-8",
+        )
+        (self.cfg.paths.handoff_processing / "t1.json").write_text('{"problem":"x"}', encoding="utf-8")
+
+        lean_mem = compute_budget(self.cfg.aggressiveness, overrides=self.cfg.data.get("resources")).lean_memory_mb
+        compile_cap = float(derive_rss_cap_mb(lean_mem, verify=False))
+        verify_cap = float(derive_rss_cap_mb(lean_mem, verify=True))
+        mid_rss = min(verify_cap - 10.0, compile_cap + 250.0) if verify_cap > compile_cap + 20.0 else compile_cap - 10.0
+
+        fake_proc = {
+            "pid": 99999,
+            "ppid": 21924,
+            "rss_mb": mid_rss,
+            "cmdline": f'"C:\\Program Files\\Git\\usr\\bin\\bash.exe" {oma_sh} check oeis-a380414.R2.H2',
+            "proc_start": "999",
+        }
+        with (
+            mock.patch.object(hygiene.sys, "platform", "win32"),
+            mock.patch.object(hygiene, "_enumerate_processes", return_value=([fake_proc], "")),
+            mock.patch.object(hygiene, "lock_owner_is_alive", return_value=True),
+            mock.patch.object(hygiene, "pid_is_alive", return_value=False),
+            mock.patch.object(hygiene, "_terminate_verified_pid", return_value=True) as mock_kill,
+        ):
+            res = hygiene.sweep_worker_orphans(self.cfg, enforce=True)
+        self.assertEqual(res["flagged"], [])
+        self.assertEqual(res["reaped"], [])
+        mock_kill.assert_not_called()
 
 
 if __name__ == "__main__":

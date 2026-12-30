@@ -298,6 +298,9 @@ def collect_dev_health(
         except OSError:
             log_files = []
         for lf in log_files:
+            # AI agent transcripts frequently contain source snippets mentioning error codes.
+            if lf.stem.startswith(("overseer_", "pool_")):
+                continue
             tail = _read_tail_text(lf)
             if not tail:
                 continue

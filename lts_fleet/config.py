@@ -3350,6 +3350,12 @@ class FleetConfig:
             elif is_linux and _is_windows_exe_path(found):
                 found = None
             else:
+                if is_win:
+                    fp = Path(found)
+                    if fp.parent.name.lower() == "bin" and fp.parent.parent.name.lower() != "usr":
+                        usr_sibling = fp.parent.parent / "usr" / "bin" / "bash.exe"
+                        if usr_sibling.is_file() and not is_wsl_bash_path(usr_sibling):
+                            return str(usr_sibling)
                 return found
 
         if is_win:
@@ -3360,38 +3366,38 @@ class FleetConfig:
                 raw_gp = Path(git_bin)
                 for gp in (raw_gp, raw_gp.resolve()):
                     for root in (gp.parent.parent.parent, gp.parent.parent, gp.parent):
-                        cands.append(root / "bin" / "bash.exe")
                         cands.append(root / "usr" / "bin" / "bash.exe")
+                        cands.append(root / "bin" / "bash.exe")
                     if gp.parent.name.lower() == "shims":
                         scoop_base = gp.parent.parent
-                        cands.append(scoop_base / "apps" / "git" / "current" / "bin" / "bash.exe")
                         cands.append(scoop_base / "apps" / "git" / "current" / "usr" / "bin" / "bash.exe")
+                        cands.append(scoop_base / "apps" / "git" / "current" / "bin" / "bash.exe")
             scoop_roots: list[Path] = []
             env_scoop = os.environ.get("SCOOP", "").strip()
             if env_scoop:
                 scoop_roots.append(Path(_expand_path_str(env_scoop)))
             scoop_roots.append(Path.home() / "scoop")
             for sr in scoop_roots:
-                cands.append(sr / "apps" / "git" / "current" / "bin" / "bash.exe")
                 cands.append(sr / "apps" / "git" / "current" / "usr" / "bin" / "bash.exe")
+                cands.append(sr / "apps" / "git" / "current" / "bin" / "bash.exe")
             choco_root = os.environ.get("ChocolateyInstall", "").strip() or r"C:\ProgramData\chocolatey"
-            cands.append(Path(choco_root) / "tools" / "git" / "bin" / "bash.exe")
             cands.append(Path(choco_root) / "tools" / "git" / "usr" / "bin" / "bash.exe")
+            cands.append(Path(choco_root) / "tools" / "git" / "bin" / "bash.exe")
             local_app = os.environ.get("LOCALAPPDATA", "")
             if local_app:
-                cands.append(Path(local_app) / "Programs" / "Git" / "bin" / "bash.exe")
                 cands.append(Path(local_app) / "Programs" / "Git" / "usr" / "bin" / "bash.exe")
+                cands.append(Path(local_app) / "Programs" / "Git" / "bin" / "bash.exe")
             pf = os.environ.get("ProgramFiles", "") or r"C:\Program Files"
             pf86 = os.environ.get("ProgramFiles(x86)", "") or r"C:\Program Files (x86)"
             sys_drive = os.environ.get("SystemDrive", "C:") or "C:"
             cands.extend(
                 [
-                    Path(pf) / "Git" / "bin" / "bash.exe",
                     Path(pf) / "Git" / "usr" / "bin" / "bash.exe",
-                    Path(pf86) / "Git" / "bin" / "bash.exe",
+                    Path(pf) / "Git" / "bin" / "bash.exe",
                     Path(pf86) / "Git" / "usr" / "bin" / "bash.exe",
-                    Path(r"C:\Program Files\Git\bin\bash.exe"),
+                    Path(pf86) / "Git" / "bin" / "bash.exe",
                     Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+                    Path(r"C:\Program Files\Git\bin\bash.exe"),
                     Path(r"C:\Program Files (x86)\Git\bin\bash.exe"),
                     Path(f"{sys_drive}\\msys64\\usr\\bin\\bash.exe"),
                     Path(r"C:\msys64\usr\bin\bash.exe"),
@@ -3460,10 +3466,77 @@ class FleetConfig:
             py_exe = resolve_console_python()
             if py_exe:
                 py_posix = Path(py_exe).resolve().as_posix()
+                msys_norm = (
+                    "_lts_fix_msys_c() {\n"
+                    '  local _s="$1" _out="" _pre="" _q="" _d=""\n'
+                    "  while [[ $_s =~ ([\\\"\\'])/([a-zA-Z])/ ]]; do\n"
+                    '    _pre="${_s%%"${BASH_REMATCH[0]}"*}"\n'
+                    '    _q="${BASH_REMATCH[1]}"\n'
+                    '    _d="${BASH_REMATCH[2]}"\n'
+                    '    _s="${_s#*"${BASH_REMATCH[0]}"}"\n'
+                    '    if [[ -d "/${_d,,}" ]]; then\n'
+                    '      _out+="${_pre}${_q}${_d^^}:/"\n'
+                    "    else\n"
+                    '      _out+="${_pre}${_q}/${_d}/"\n'
+                    "    fi\n"
+                    "  done\n"
+                    '  _LTS_FIXED="${_out}${_s}"\n'
+                    "}\n"
+                    "_lts_fix_msys_lines() {\n"
+                    '  local _s="$1" _line="" _out="" _first=1 _d=""\n'
+                    "  while IFS= read -r _line || [[ -n $_line ]]; do\n"
+                    "    if [[ $_line =~ ^/([a-zA-Z])/(.*)$ ]]; then\n"
+                    '      _d="${BASH_REMATCH[1]}"\n'
+                    '      if [[ -d "/${_d,,}" ]]; then\n'
+                    '        _line="${_d^^}:/${BASH_REMATCH[2]}"\n'
+                    "      fi\n"
+                    "    fi\n"
+                    '    if (( _first )); then _out="$_line"; _first=0; else _out+=$' + "'\\n'" + r'"$_line"; fi' + "\n"
+                    '  done <<< "$_s"\n'
+                    '  _LTS_FIXED="$_out"\n'
+                    "}\n"
+                    "_lts_args=()\n"
+                    "_lts_changed=0\n"
+                    "_lts_in_opts=1\n"
+                    "_lts_expect_c=0\n"
+                    'for _lts_a in "$@"; do\n'
+                    "  if (( _lts_expect_c )); then\n"
+                    "    _lts_expect_c=0\n"
+                    "    _lts_in_opts=0\n"
+                    "    if [[ $_lts_a =~ [\\\"\\']/[a-zA-Z]/ ]]; then\n"
+                    '      _lts_fix_msys_c "$_lts_a"\n'
+                    '      if [[ $_LTS_FIXED != "$_lts_a" ]]; then\n'
+                    '        _lts_a="$_LTS_FIXED"\n'
+                    "        _lts_changed=1\n"
+                    "      fi\n"
+                    "    fi\n"
+                    "  else\n"
+                    "    if (( _lts_in_opts )); then\n"
+                    '      if [[ $_lts_a == "--" ]]; then\n'
+                    "        _lts_in_opts=0\n"
+                    '      elif [[ $_lts_a == "-c" || $_lts_a =~ ^-[a-zA-Z]*c$ ]]; then\n'
+                    "        _lts_expect_c=1\n"
+                    "      elif [[ $_lts_a != -* ]]; then\n"
+                    "        _lts_in_opts=0\n"
+                    "      fi\n"
+                    "    fi\n"
+                    "    if [[ $_lts_a == *$'\\n'* && $_lts_a =~ (^|$'\\n')/[a-zA-Z]/ ]]; then\n"
+                    '      _lts_fix_msys_lines "$_lts_a"\n'
+                    '      if [[ $_LTS_FIXED != "$_lts_a" ]]; then\n'
+                    '        _lts_a="$_LTS_FIXED"\n'
+                    "        _lts_changed=1\n"
+                    "      fi\n"
+                    "    fi\n"
+                    "  fi\n"
+                    '  _lts_args+=("$_lts_a")\n'
+                    "done\n"
+                    'if (( _lts_changed )); then set -- "${_lts_args[@]}"; fi\n'
+                )
                 desired["python3"] = (
                     "#!/usr/bin/env bash\n"
                     "unset PYTHONHOME PYTHONPATH\n"
-                    f'exec {shlex.quote(py_posix)} -s -X utf8 "$@"\n'
+                    + msys_norm
+                    + f'exec {shlex.quote(py_posix)} -s -X utf8 "$@"\n'
                 )
         else:
             if sys.version_info >= (3, 10) and sys.executable:

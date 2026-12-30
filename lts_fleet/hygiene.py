@@ -1161,6 +1161,102 @@ def _terminate_verified_pid(pid: int, *, expected_start: str = "") -> bool:
     return True
 
 
+def _submitter_boundary_prefixes(cfg: FleetConfig, *, active_only: bool = False) -> tuple[str, ...]:
+    """Return normalized boundary prefixes for configured submitter directories.
+
+    When `active_only=True`, only includes submitters while a submitter daemon is alive
+    AND there is active verification work (`handoff/processing/*.json`, live `.oma/verify.lock`,
+    or a live `compile_slots/slot_*.lock` held by a live submitter PID).
+    """
+    sub_names = list(cfg.submitter_names or [])
+    if not sub_names:
+        return ()
+
+    has_processing_ticket = False
+    slot_held_by_sub = False
+    if active_only:
+        live_sub_pids: set[int] = set()
+        if cfg.paths.daemons_dir.is_dir() and not is_link_or_junction(cfg.paths.daemons_dir):
+            for dp in sorted(cfg.paths.daemons_dir.glob("submitter*.json")):
+                meta = _read_json_dict(dp)
+                if meta is None:
+                    continue
+                raw_pid = meta.get("pid")
+                if not isinstance(raw_pid, bool) and raw_pid:
+                    try:
+                        pid = int(raw_pid)
+                    except (TypeError, ValueError):
+                        continue
+                    if pid > 0 and lock_owner_is_alive(meta):
+                        live_sub_pids.add(pid)
+        for sname in sub_names:
+            dlock = cfg.paths.handoff_dir / f"daemon_{sname}.lock"
+            if dlock.is_file() and not is_link_or_junction(dlock):
+                meta = _read_json_dict(dlock)
+                if meta is None:
+                    continue
+                raw_pid = meta.get("pid")
+                if not isinstance(raw_pid, bool) and raw_pid:
+                    try:
+                        pid = int(raw_pid)
+                    except (TypeError, ValueError):
+                        continue
+                    if pid > 0 and lock_owner_is_alive(meta):
+                        live_sub_pids.add(pid)
+        if not live_sub_pids:
+            return ()
+
+        if cfg.paths.handoff_processing.is_dir() and not is_link_or_junction(cfg.paths.handoff_processing):
+            try:
+                has_processing_ticket = any(cfg.paths.handoff_processing.glob("*.json"))
+            except OSError:
+                has_processing_ticket = False
+
+        if not has_processing_ticket and cfg.paths.slots_dir.is_dir() and not is_link_or_junction(cfg.paths.slots_dir):
+            for sp in sorted(cfg.paths.slots_dir.glob("slot_*.lock")):
+                meta = _read_json_dict(sp)
+                if meta is None:
+                    continue
+                raw_pid = meta.get("pid")
+                if not isinstance(raw_pid, bool) and raw_pid:
+                    try:
+                        pid = int(raw_pid)
+                    except (TypeError, ValueError):
+                        continue
+                    if pid in live_sub_pids and lock_owner_is_alive(meta):
+                        slot_held_by_sub = True
+                        break
+
+    prefixes: list[str] = []
+    for sname in sub_names:
+        if active_only:
+            has_verify_lock = False
+            vlock = cfg.paths.submitter_oma(sname) / ".oma" / "verify.lock"
+            if vlock.is_file() and not is_link_or_junction(vlock):
+                vmeta = _read_json_dict(vlock)
+                if isinstance(vmeta, dict) and lock_owner_is_alive(vmeta):
+                    has_verify_lock = True
+            elif vlock.is_dir() and not is_link_or_junction(vlock):
+                vmeta = _read_json_dict(vlock / "owner.json") or _read_json_dict(vlock / "pid.json")
+                if isinstance(vmeta, dict) and lock_owner_is_alive(vmeta):
+                    has_verify_lock = True
+            if not (has_processing_ticket or slot_held_by_sub or has_verify_lock):
+                continue
+
+        base = cfg.paths.submitter_base(sname)
+        try:
+            resolved = base.resolve()
+        except OSError:
+            resolved = base
+        if len(resolved.parts) < 2:
+            continue
+        for cand in (resolved, base):
+            norm = _normalize_boundary_path(cand)
+            if norm and norm not in prefixes:
+                prefixes.append(norm)
+    return tuple(prefixes)
+
+
 def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str, Any]:
     """Scan for dead-parent orphan or runaway-RSS worker processes strictly inside `<workspace>/workers/`.
 
@@ -1174,13 +1270,12 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
         terminating strictly verified PIDs and logs `hygiene_reap` (`touch_hb=False`) when
         `enforce=True`.
     """
-    max_rss_mb = float(
-        derive_rss_cap_mb(
-            compute_budget(cfg.aggressiveness, overrides=cfg.data.get("resources")).lean_memory_mb,
-            verify=False,
-        )
-    )
+    lean_mem_mb = compute_budget(cfg.aggressiveness, overrides=cfg.data.get("resources")).lean_memory_mb
+    max_rss_mb = float(derive_rss_cap_mb(lean_mem_mb, verify=False))
+    max_verify_rss_mb = float(derive_rss_cap_mb(lean_mem_mb, verify=True))
     resolved_workers, prefixes = _worker_boundary_prefixes(cfg)
+    all_sub_prefixes = _submitter_boundary_prefixes(cfg, active_only=False)
+    active_sub_prefixes = _submitter_boundary_prefixes(cfg, active_only=True)
     procs, enum_err = _enumerate_processes()
 
     if enum_err or not prefixes:
@@ -1232,12 +1327,17 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
         if not _tokens_match_workers_boundary(tokens, prefixes):
             continue
 
+        in_any_sub = bool(all_sub_prefixes) and _tokens_match_workers_boundary(tokens, all_sub_prefixes)
+        in_active_sub = bool(active_sub_prefixes) and _tokens_match_workers_boundary(tokens, active_sub_prefixes)
+
         matched_count += 1
         reasons: list[str] = []
 
         if sys.platform == "win32":
-            is_orphan = ppid <= 0 or (
-                ppid not in live_pids and not pid_is_alive(ppid, treat_permission_error_alive=True)
+            is_orphan = not in_active_sub and (
+                ppid <= 0 or (
+                    ppid not in live_pids and not pid_is_alive(ppid, treat_permission_error_alive=True)
+                )
             )
         else:
             is_orphan = ppid <= 1 or (
@@ -1246,8 +1346,9 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
 
         if is_orphan:
             reasons.append(f"dead_parent_orphan (ppid={ppid})")
-        if rss_mb > max_rss_mb:
-            reasons.append(f"excessive_rss ({rss_mb:.1f} MiB > {max_rss_mb:.0f} MiB)")
+        eff_rss_cap_mb = max_verify_rss_mb if in_any_sub else max_rss_mb
+        if rss_mb > eff_rss_cap_mb:
+            reasons.append(f"excessive_rss ({rss_mb:.1f} MiB > {eff_rss_cap_mb:.0f} MiB)")
 
         if not reasons:
             continue
