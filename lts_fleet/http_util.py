@@ -25,9 +25,12 @@ from .config import (
     FleetConfig,
     _is_windows_exe_path,
     atomic_write_text,
+    ensure_contained_path,
     file_lock,
+    is_link_or_junction,
     is_valid_github_handle,
     reject_json_constant,
+    validate_problem_id,
     which_no_cwd,
 )
 from .resources import hidden_subprocess_kwargs
@@ -1244,6 +1247,117 @@ def check_reported_solved_elsewhere(
             _RSE_CACHE_TTL_SEC,
         )
     return result
+
+
+def acquire_desk_lease(
+    cfg: FleetConfig,
+    oma_dir: Path,
+    problem_id: str,
+    *,
+    timeout: int = 25,
+) -> tuple[bool, str, str]:
+    """Acquire a server desk lease directly via HTTP and persist it like upstream `tools/lease_files.py`.
+
+    Returns `(ok, leased_id_or_error_code, detail)`. Never spawns `bash.exe`, so it works inside
+    restricted Windows sandboxes.
+    """
+    pid = validate_problem_id(problem_id)
+    handle = (cfg.github_handle or "").strip()
+    if not is_valid_github_handle(handle):
+        return False, "missing_github_handle", ""
+
+    url = (
+        f"{SITE_BASE}/api/desk/next?"
+        f"handle={urllib.parse.quote(handle, safe='')}"
+        f"&agent=lts-fleet&batch=1"
+        f"&problem={urllib.parse.quote(pid, safe='')}"
+    )
+    code, body = http_get_text(url, timeout=timeout, cfg=cfg, respect_backoff=True)
+    data: dict[str, Any] | None = None
+    if body.strip():
+        try:
+            parsed = _loads_strict_json(body)
+            if isinstance(parsed, dict):
+                data = parsed
+        except (json.JSONDecodeError, ValueError, TypeError):
+            data = None
+
+    if isinstance(data, dict) and data.get("error"):
+        err = str(data.get("error") or "").strip()
+        hint = str(data.get("hint") or "").strip()
+        src_url = str(data.get("url") or "").strip()
+        detail = f"desk said: {err}" + (f" {hint}" if hint else "") + (f" (source: {src_url})" if src_url else "")
+        return False, err, detail
+
+    if code != 200 or not isinstance(data, dict):
+        return False, f"http_{code}", f"HTTP {code}: {body.strip()[:200]}"
+
+    lease_tok = str(data.get("lease") or "").strip()
+    raw_prob_obj = data.get("problem")
+    raw_prob = str(raw_prob_obj.get("id") if isinstance(raw_prob_obj, dict) else pid).strip() or pid
+    try:
+        leased_id = validate_problem_id(raw_prob)
+    except ValueError:
+        return False, "invalid_response", "Desk returned an invalid problem ID."
+    if (
+        not lease_tok
+        or lease_tok.lower() == "none"
+        or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in lease_tok)
+    ):
+        return False, "invalid_response", "Desk returned an invalid lease response."
+
+    state_dir = oma_dir / ".oma"
+    leases_dir = state_dir / "leases"
+    locks_dir = state_dir / "lease-locks"
+    for p in (state_dir, leases_dir, locks_dir):
+        if is_link_or_junction(p):
+            return False, "unsafe_path", f"Refusing symlink or junction path: {p}"
+    leases_dir.mkdir(parents=True, exist_ok=True)
+    locks_dir.mkdir(parents=True, exist_ok=True)
+
+    lease_path = ensure_contained_path(leases_dir / leased_id, leases_dir, allow_missing=True)
+    lock_path = ensure_contained_path(locks_dir / leased_id, locks_dir, allow_missing=True)
+    if is_link_or_junction(lease_path) or is_link_or_junction(lock_path):
+        return False, "unsafe_path", f"Refusing symlink or junction lease path for {leased_id}"
+
+    # Match upstream tools/lease_files.py locking semantics (never unlink the lock inode).
+    with open(lock_path, "a+b") as lock_fh:
+        locked = False
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock_fh.seek(0)
+                msvcrt.locking(lock_fh.fileno(), msvcrt.LK_LOCK, 1)
+                locked = True
+            else:
+                import fcntl
+
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                locked = True
+            atomic_write_text(lease_path, lease_tok + "\n")
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        lock_fh.seek(0)
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
+    me_path = state_dir / "me"
+    if not is_link_or_junction(me_path):
+        try:
+            atomic_write_text(me_path, handle + "\n")
+        except OSError:
+            pass
+    return True, leased_id, ""
 
 
 def release_desk_lease(

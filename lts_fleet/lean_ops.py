@@ -56,6 +56,7 @@ from .events import log_event, surface_unread_notices
 from .http_util import (
     RAW_BASE,
     SITE_BASE,
+    acquire_desk_lease,
     check_reported_solved_elsewhere,
     download_file,
     http_get_text,
@@ -1140,23 +1141,33 @@ def _fetch_agent_brief(
 
 
 def _acquire_target_lease(cfg: FleetConfig, oma_dir: Path, fc_dir: Path, target_id: str) -> None:
-    """Optionally call `tools/oma.sh next --problem <id>`, verifying any reported_solved_elsewhere banner."""
+    """Acquire a desk lease via pure-Python HTTP (falling back to `oma.sh` only if handle is unset)."""
     pid = validate_problem_id(target_id)
-    bash = cfg.resolve_bash()
-    oma_sh = oma_dir / "tools" / "oma.sh"
-    if not bash or not oma_sh.is_file():
+    ok, err_code, detail = acquire_desk_lease(cfg, oma_dir, pid)
+    if ok:
+        print(f"[lease] Acquired desk lease for {err_code or pid}")
         return
-    env = cfg.resolve_oma_env(fc_dir, bash_bin=bash)
-    res = run_managed_subprocess(
-        [bash, str(oma_sh), "next", "--problem", pid],
-        cwd=oma_dir,
-        env=env,
-        timeout=25,
-    )
-    out = (res.stdout + "\n" + res.stderr).strip()
-    if res.returncode == 0:
-        print(f"[lease] Acquired desk lease for {pid}")
-    elif "reported_solved_elsewhere" in out.lower():
+
+    if err_code == "missing_github_handle":
+        bash = cfg.resolve_bash()
+        oma_sh = oma_dir / "tools" / "oma.sh"
+        if not bash or not oma_sh.is_file():
+            return
+        env = cfg.resolve_oma_env(fc_dir, bash_bin=bash)
+        res = run_managed_subprocess(
+            [bash, str(oma_sh), "next", "--problem", pid],
+            cwd=oma_dir,
+            env=env,
+            timeout=25,
+        )
+        out = (res.stdout + "\n" + res.stderr).strip()
+        if res.returncode == 0:
+            print(f"[lease] Acquired desk lease for {pid}")
+            return
+    else:
+        out = detail or err_code
+
+    if "reported_solved_elsewhere" in err_code.lower() or "reported_solved_elsewhere" in out.lower():
         root_id, _ = prerequisite_chain(pid)
         disc = cfg.data.get("discovery") if isinstance(getattr(cfg, "data", None), dict) else {}
         allow_rse = bool(disc.get("allow_reported_solved_elsewhere", False)) if isinstance(disc, dict) else False
@@ -1181,7 +1192,7 @@ def _acquire_target_lease(cfg: FleetConfig, oma_dir: Path, fc_dir: Path, target_
                 "proceeding lease-free (full points eligible)."
             )
     else:
-        print(f"[lease] Desk lease unavailable (rc={res.returncode}): {out[:200]}")
+        print(f"[lease] Desk lease unavailable ({err_code or 'error'}): {out[:200]}")
 
 
 def stage_target(

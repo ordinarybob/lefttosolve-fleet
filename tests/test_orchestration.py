@@ -4299,6 +4299,50 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.assertEqual(len(ps["pools"]), 1)
             self.assertTrue(ps["pools"][0]["binary_available"])
 
+    def test_codex_trust_flag_gating(self) -> None:
+        from lts_fleet.harnesses.dispatch import _build_cli_command
+
+        codex_cfg = self.cfg.paths.root / ".codex" / "config.toml"
+        codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+        codex_cfg.write_text('[mcp_servers."lefttosolve-fleet"]\ncommand = "lts-fleet"\n', encoding="utf-8")
+
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_win_cmd_wrapper", side_effect=lambda b: [b]), \
+             mock.patch("lts_fleet.harnesses.dispatch._codex_supports_trust_flag", return_value=True):
+            cmd_on = _build_cli_command(
+                self.cfg,
+                harness="codex",
+                model="default",
+                workdir=self.cfg.paths.worker_base("a"),
+                bootstrap_instruction="run solver",
+                resolved_bin="codex",
+            )
+        self.assertEqual(cmd_on[1:6], ["exec", "--skip-git-repo-check", "-s", "workspace-write", "--trust"])
+
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_win_cmd_wrapper", side_effect=lambda b: [b]), \
+             mock.patch("lts_fleet.harnesses.dispatch._codex_supports_trust_flag", return_value=False):
+            cmd_off = _build_cli_command(
+                self.cfg,
+                harness="codex",
+                model="default",
+                workdir=self.cfg.paths.worker_base("a"),
+                bootstrap_instruction="run solver",
+                resolved_bin="codex",
+            )
+        self.assertNotIn("--trust", cmd_off)
+
+        codex_cfg.unlink()
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_win_cmd_wrapper", side_effect=lambda b: [b]), \
+             mock.patch("lts_fleet.harnesses.dispatch._codex_supports_trust_flag", return_value=True):
+            cmd_nocfg = _build_cli_command(
+                self.cfg,
+                harness="codex",
+                model="default",
+                workdir=self.cfg.paths.worker_base("a"),
+                bootstrap_instruction="run solver",
+                resolved_bin="codex",
+            )
+        self.assertNotIn("--trust", cmd_nocfg)
+
     def test_doctor_auto_heals_workspace_issues_and_remote_lake_ok(self) -> None:
         from lts_fleet.setup_init import collect_doctor_report
 

@@ -48,6 +48,7 @@ from ..daemon_ctl import list_managed_daemon_records, should_stop_daemon
 from ..events import log_event, publish_bus_event, utc_now_iso
 from ..resources import (
     boot_id_matches,
+    hidden_subprocess_kwargs,
     host_boot_id,
     pid_is_alive,
     process_start_id,
@@ -977,6 +978,41 @@ def _resolve_win_cmd_wrapper(binary: str) -> list[str]:
     return [binary]
 
 
+_CODEX_TRUST_CACHE: dict[str, bool] = {}
+_CODEX_TRUST_CACHE_LOCK = threading.Lock()
+
+
+def _codex_supports_trust_flag(binary: str) -> bool:
+    """Return True iff `codex exec --help` advertises `--trust` (cached per binary path)."""
+    key = str(binary or "").strip()
+    if not key:
+        return False
+    with _CODEX_TRUST_CACHE_LOCK:
+        cached = _CODEX_TRUST_CACHE.get(key)
+        if cached is not None:
+            return cached
+    supported = False
+    try:
+        argv = [*_resolve_win_cmd_wrapper(key), "exec", "--help"]
+        res = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+        combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+        supported = res.returncode == 0 and "--trust" in combined
+    except (OSError, subprocess.SubprocessError):
+        supported = False
+    with _CODEX_TRUST_CACHE_LOCK:
+        _CODEX_TRUST_CACHE[key] = supported
+    return supported
+
+
 def _build_cli_command(
     cfg: FleetConfig,
     *,
@@ -1011,6 +1047,9 @@ def _build_cli_command(
             cmd.extend(["--mcp-config", str(ws_mcp)])
     elif harness == "codex":
         cmd = [*cmd_prefix, "exec", "--skip-git-repo-check", "-s", "workspace-write"]
+        codex_cfg = cfg.paths.root / ".codex" / "config.toml"
+        if codex_cfg.is_file() and not is_link_or_junction(codex_cfg) and _codex_supports_trust_flag(binary):
+            cmd.append("--trust")
         if use_model:
             cmd.extend(["-m", norm_model])
         if use_effort:

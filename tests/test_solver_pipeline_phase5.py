@@ -1170,17 +1170,12 @@ class LeanOpsAndBackendsTests(_FleetTestBase):
         self.assertIn("p%231%20test", brief_calls[0][0])
         self.assertTrue(brief_calls[0][1].get("respect_backoff", False))
 
-        # _acquire_target_lease checks RSE banner instead of advising lease-free continuation
-        bash_fake = self.ws / "bash.sh"
-        bash_fake.write_text("#!/bin/sh\n", encoding="utf-8")
-        oma_sh = self.cfg.paths.worker_oma("a") / "tools" / "oma.sh"
-        oma_sh.parent.mkdir(parents=True, exist_ok=True)
-        oma_sh.write_text("#!/bin/sh\n", encoding="utf-8")
+        # _acquire_target_lease checks RSE banner via pure-Python acquire_desk_lease (no bash required)
         buf = io.StringIO()
-        with mock.patch.object(self.cfg, "resolve_bash", return_value=str(bash_fake)), mock.patch.object(
+        with mock.patch.object(
             lean_ops,
-            "run_managed_subprocess",
-            return_value=subprocess.CompletedProcess(["bash"], 1, "reported_solved_elsewhere", ""),
+            "acquire_desk_lease",
+            return_value=(False, "reported_solved_elsewhere", "desk said: reported_solved_elsewhere"),
         ), mock.patch.object(
             lean_ops,
             "check_reported_solved_elsewhere",
@@ -1188,6 +1183,43 @@ class LeanOpsAndBackendsTests(_FleetTestBase):
         ), contextlib.redirect_stdout(buf):
             lean_ops._acquire_target_lease(self.cfg, self.cfg.paths.worker_oma("a"), self.cfg.paths.worker_fc("a"), "rse-1")
         self.assertNotIn("full points eligible", buf.getvalue().lower())
+
+        # Pure-Python acquire_desk_lease writes .oma/leases/<id> and .oma/me without spawning bash
+        lease_cfg = FleetConfig(
+            {"schema_version": 2, "github_handle": "demo-user"},
+            self.ws / "lease_fleet.config.json",
+        )
+        w_oma = self.cfg.paths.worker_oma("a")
+        seen_lease_urls: list[str] = []
+
+        def _fake_lease_http(url: str, **kwargs: object) -> tuple[int, str]:
+            seen_lease_urls.append(url)
+            return 200, json.dumps({"lease": "tok-abc-123", "problem": {"id": "p-lease-1"}})
+
+        ok_buf = io.StringIO()
+        with mock.patch.object(
+            http_util, "http_get_text", side_effect=_fake_lease_http
+        ), mock.patch.object(
+            lease_cfg, "resolve_bash", return_value=None
+        ), mock.patch.object(
+            lean_ops, "run_managed_subprocess", side_effect=AssertionError("must not invoke bash")
+        ), contextlib.redirect_stdout(ok_buf):
+            lean_ops._acquire_target_lease(lease_cfg, w_oma, self.cfg.paths.worker_fc("a"), "p-lease-1")
+        self.assertTrue(seen_lease_urls and "/api/desk/next?" in seen_lease_urls[0])
+        self.assertEqual((w_oma / ".oma" / "leases" / "p-lease-1").read_text(encoding="utf-8").strip(), "tok-abc-123")
+        self.assertEqual((w_oma / ".oma" / "me").read_text(encoding="utf-8").strip(), "demo-user")
+        self.assertIn("Acquired desk lease for p-lease-1", ok_buf.getvalue())
+
+        # Desk error JSON maps cleanly to (False, error_code, detail)
+        with mock.patch.object(
+            http_util,
+            "http_get_text",
+            return_value=(409, json.dumps({"error": "reported_solved_elsewhere", "hint": "skip", "url": "https://example.invalid/r"})),
+        ):
+            ok_rse, err_rse, detail_rse = http_util.acquire_desk_lease(lease_cfg, w_oma, "p-lease-rse")
+        self.assertFalse(ok_rse)
+        self.assertEqual(err_rse, "reported_solved_elsewhere")
+        self.assertIn("reported_solved_elsewhere", detail_rse)
 
         # run_upstream_lint accepts lint_base kwarg
         lint_py = self.cfg.paths.worker_oma("a") / "tools" / "lint.py"
