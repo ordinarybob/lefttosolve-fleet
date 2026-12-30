@@ -97,6 +97,7 @@ _PERSISTED_STATE_KEYS: tuple[str, ...] = (
     "spot_mtime_cache",
     "last_soundness_alert",
     "worker_auto_restarts",
+    "auth_waiting_pools",
 )
 _URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api[_-]?key|apikey|token|access[_-]?token|sig|signature|secret|auth|password|passwd)=)([^&#\s\"']+)"
@@ -365,7 +366,7 @@ def _load_persisted_state(cfg: FleetConfig, *, tick_errors: dict[str, str], warn
         if key not in raw:
             continue
         val = raw[key]
-        if key in ("blocker_notified", "spot_mtime_cache", "last_soundness_alert", "worker_auto_restarts"):
+        if key in ("blocker_notified", "spot_mtime_cache", "last_soundness_alert", "worker_auto_restarts", "auth_waiting_pools"):
             if isinstance(val, dict):
                 loaded[key] = dict(val)
         elif key == "blocker_flag_mtime_ns":
@@ -2540,7 +2541,7 @@ def run_hygiene_tick(
             for key, val in persisted.items():
                 if key not in state:
                     state[key] = val
-                elif key in ("blocker_notified", "spot_mtime_cache", "last_soundness_alert"):
+                elif key in ("blocker_notified", "spot_mtime_cache", "last_soundness_alert", "auth_waiting_pools"):
                     if isinstance(val, dict) and isinstance(state[key], dict):
                         merged = dict(val)
                         merged.update(state[key])
@@ -2616,9 +2617,24 @@ def run_hygiene_tick(
                         restarts_map[rk] = kept[-6:]
             st["worker_auto_restarts"] = restarts_map
 
+            raw_auth_waiting = st.get("auth_waiting_pools")
+            auth_waiting_pools: dict[str, dict[str, Any]] = {}
+            if isinstance(raw_auth_waiting, dict):
+                for ak, av in raw_auth_waiting.items():
+                    if isinstance(ak, str) and isinstance(av, dict):
+                        auth_waiting_pools[ak] = dict(av)
+            st["auth_waiting_pools"] = auth_waiting_pools
+
             if not is_halted and not prov_live:
+                from .harnesses.codex_home import (
+                    codex_global_auth_changed,
+                    fleet_codex_home_dir,
+                    prepare_fleet_codex_home,
+                )
                 from .harnesses.dispatch import (
                     CLI_DISPATCH_HARNESSES,
+                    clear_harness_auth_recovery_state,
+                    detect_auth_error,
                     detect_quota_hit,
                     enforce_quota_policy,
                     overseer_runtime_status,
@@ -2626,8 +2642,53 @@ def run_hygiene_tick(
                     start_harness_overseer,
                     start_pool_workers,
                     stop_pool_workers,
+                    wake_harness_overseer,
                 )
 
+                auth_refreshed_harnesses: set[str] = set()
+                auth_cleared_pools: set[str] = set()
+                codex_auth_changed = False
+                codex_auth_sha = ""
+                if "codex" in cfg.active_harnesses():
+                    codex_home_dir = fleet_codex_home_dir(cfg)
+                    codex_initialized = (
+                        (codex_home_dir / ".auth_sync_meta.json").is_file()
+                        or (codex_home_dir / "auth.json").is_file()
+                        or any(
+                            str((av or {}).get("harness") or "").strip().lower() == "codex"
+                            for av in auth_waiting_pools.values()
+                        )
+                    )
+                    if codex_initialized:
+                        codex_auth_changed, codex_auth_sha = codex_global_auth_changed(cfg)
+                        if codex_auth_changed:
+                            try:
+                                prepare_fleet_codex_home(cfg, prune_sqlite=False)
+                            except Exception as exc:
+                                _record_tick_error(tick_errors, warnings, "codex_auth_sync", exc)
+                            try:
+                                rec_info = clear_harness_auth_recovery_state(
+                                    cfg, "codex", reason="codex_auth_switched"
+                                )
+                                auth_cleared_pools.update(rec_info.get("pools") or [])
+                            except Exception as exc:
+                                _record_tick_error(tick_errors, warnings, "codex_auth_clear", exc)
+                            auth_refreshed_harnesses.add("codex")
+                            for p_cfg in cfg.pools:
+                                if isinstance(p_cfg, dict) and str(p_cfg.get("harness") or "").strip().lower() == "codex":
+                                    pn = str(p_cfg.get("name") or "").strip().lower()
+                                    if pn:
+                                        auth_cleared_pools.add(pn)
+                                        auth_waiting_pools.pop(pn, None)
+                                        for rk in [k for k in restarts_map if k.startswith(f"{pn}:")]:
+                                            restarts_map.pop(rk, None)
+                            restarts_map.pop("overseer:codex", None)
+                            restarts_map.pop("overseer:all", None)
+                            wake_harness_overseer(cfg, "codex", reason="auth_switched")
+                            cd_info = claims.get_active_cooldowns(cfg, prune_expired=True)
+                            expired_cooldowns += int(cd_info.get("expired_cleared", 0))
+
+                ov_rt = overseer_runtime_status(cfg)
                 active_slot_workers = _active_compile_slot_workers(cfg)
                 locks_by_worker: dict[str, list[dict[str, Any]]] = {}
                 try:
@@ -2654,40 +2715,61 @@ def run_hygiene_tick(
                     dead_workers = [
                         we for we in w_entries if not we.get("running") and not we.get("cooling_down")
                     ]
+                    if not dead_workers:
+                        auth_waiting_pools.pop(p_name, None)
+                    if p_name in auth_waiting_pools and harness not in auth_refreshed_harnesses:
+                        continue
                     should_revive = bool(dead_workers) and (
                         expired_cooldowns > 0
+                        or harness in auth_refreshed_harnesses
+                        or p_name in auth_cleared_pools
                         or int(p_entry.get("running_count") or 0) > 0
                         or any(bool(we.get("stale")) for we in dead_workers)
                     )
                     quota_hit_found = False
+                    auth_wait_found = False
                     if should_revive:
-                        for we in dead_workers:
-                            lp_raw = str(we.get("log_path") or "").strip()
-                            if not lp_raw:
-                                continue
-                            lp = Path(lp_raw)
-                            if is_link_or_junction(lp) or not lp.is_file():
-                                continue
-                            try:
-                                with lp.open("rb") as fh:
-                                    sz = lp.stat().st_size
-                                    if sz > 4096:
-                                        fh.seek(sz - 4096)
-                                    tail_txt = fh.read(4096).decode("utf-8", errors="replace")
-                            except OSError:
-                                continue
-                            quota_reason = detect_quota_hit(1, tail_txt)
-                            if quota_reason:
-                                enforce_quota_policy(
-                                    cfg,
-                                    p_name,
-                                    worker=str(we.get("worker") or ""),
-                                    reason=quota_reason,
-                                    stop_workers=True,
-                                )
-                                quota_hit_found = True
-                                break
-                        if quota_hit_found:
+                        if harness not in auth_refreshed_harnesses:
+                            for we in dead_workers:
+                                lp_raw = str(we.get("log_path") or "").strip()
+                                if not lp_raw:
+                                    continue
+                                lp = Path(lp_raw)
+                                if is_link_or_junction(lp) or not lp.is_file():
+                                    continue
+                                try:
+                                    with lp.open("rb") as fh:
+                                        sz = lp.stat().st_size
+                                        if sz > 8192:
+                                            fh.seek(sz - 8192)
+                                        tail_txt = fh.read(8192).decode("utf-8", errors="replace")
+                                except OSError:
+                                    continue
+                                auth_err = detect_auth_error(1, tail_txt)
+                                if auth_err:
+                                    if harness == "codex" and codex_global_auth_changed(cfg)[0]:
+                                        continue
+                                    prev_wait = auth_waiting_pools.get(p_name) or {}
+                                    auth_waiting_pools[p_name] = {
+                                        "harness": harness,
+                                        "reason": auth_err,
+                                        "failed_sha": codex_auth_sha if harness == "codex" else "",
+                                        "since_epoch": prev_wait.get("since_epoch", round(now, 2)),
+                                    }
+                                    auth_wait_found = True
+                                    break
+                                quota_reason = detect_quota_hit(1, tail_txt)
+                                if quota_reason:
+                                    enforce_quota_policy(
+                                        cfg,
+                                        p_name,
+                                        worker=str(we.get("worker") or ""),
+                                        reason=quota_reason,
+                                        stop_workers=True,
+                                    )
+                                    quota_hit_found = True
+                                    break
+                        if auth_wait_found or quota_hit_found:
                             continue
 
                         eligible: list[str] = []
@@ -2732,7 +2814,13 @@ def run_hygiene_tick(
                                     rkey = f"{p_name}:{wid}"
                                     restarts_map.setdefault(rkey, []).append(round(now, 2))
                                 if restarted_ids:
+                                    auth_waiting_pools.pop(p_name, None)
                                     auto_resumed_pools.append(p_name)
+                                    wake_harness_overseer(
+                                        cfg,
+                                        harness,
+                                        reason="auth_switched_workers_revived" if harness in auth_refreshed_harnesses else "workers_revived",
+                                    )
                                     log_event(
                                         cfg,
                                         "hygiene",
@@ -2783,7 +2871,6 @@ def run_hygiene_tick(
                             _record_tick_error(tick_errors, warnings, f"worker_auto_recycle:{p_name}:{wid}", exc)
 
                 try:
-                    ov_rt = overseer_runtime_status(cfg)
                     for ov in ov_rt.get("overseers") or []:
                         if not isinstance(ov, dict):
                             continue
@@ -3080,6 +3167,7 @@ def run_hygiene_tick(
             "cleaned_batch_locks": cleaned_batch_locks,
             "cleaned_git_locks": cleaned_git_locks,
             "expired_cooldowns": expired_cooldowns,
+            "auth_waiting_pools": auth_waiting_pools,
             **({"auto_recycled_hung_workers": auto_recycled_hung_workers} if auto_recycled_hung_workers else {}),
             **({"interrupted_recovery": interrupted_recovery} if interrupted_recovery else {}),
             "race_check": race_summary,
@@ -3217,6 +3305,69 @@ def _release_hygiene_singleton_lock(
     )
 
 
+def _hygiene_fast_wake_needed(cfg: FleetConfig, state: dict[str, Any]) -> bool:
+    """Zero-subprocess check for auth switches or newly exited pool workers needing quick recovery."""
+    if (
+        cfg.paths.paused_flag.is_file()
+        or cfg.paths.project_paused_flag.is_file()
+        or cfg.paths.blocked_external_flag.is_file()
+    ):
+        return False
+    auth_waiting = state.get("auth_waiting_pools") if isinstance(state.get("auth_waiting_pools"), dict) else {}
+    try:
+        if "codex" in cfg.active_harnesses():
+            from .harnesses.codex_home import codex_global_auth_changed, fleet_codex_home_dir
+
+            codex_home_dir = fleet_codex_home_dir(cfg)
+            codex_initialized = (
+                (codex_home_dir / ".auth_sync_meta.json").is_file()
+                or (codex_home_dir / "auth.json").is_file()
+                or any(
+                    isinstance(v, dict) and str(v.get("harness") or "").strip().lower() == "codex"
+                    for v in auth_waiting.values()
+                )
+            )
+            if codex_initialized and codex_global_auth_changed(cfg)[0]:
+                return True
+    except Exception:
+        pass
+    try:
+        d_dir = cfg.paths.daemons_dir
+        if d_dir.is_dir() and not is_link_or_junction(d_dir):
+            now = time.time()
+            restarts = state.get("worker_auto_restarts") if isinstance(state.get("worker_auto_restarts"), dict) else {}
+            cd_dir = cfg.paths.cooldowns_dir
+            for rec_p in d_dir.glob("pool_*.json"):
+                if is_link_or_junction(rec_p) or not rec_p.is_file():
+                    continue
+                meta = _read_json_dict(rec_p)
+                if not meta or lock_owner_is_alive(meta):
+                    continue
+                p_name = str(meta.get("pool") or "").strip().lower()
+                wid = str(meta.get("worker") or "").strip().lower()
+                if not p_name or not wid or p_name in auth_waiting:
+                    continue
+                if cd_dir.is_dir():
+                    if (cd_dir / f"pool_{p_name}.json").is_file() or (cd_dir / f"worker_{wid}.json").is_file():
+                        continue
+                rhist = restarts.get(f"{p_name}:{wid}")
+                if isinstance(rhist, list):
+                    recent = [
+                        float(x)
+                        for x in rhist
+                        if isinstance(x, (int, float))
+                        and not isinstance(x, bool)
+                        and math.isfinite(x)
+                        and float(x) >= now - 600.0
+                    ]
+                    if len(recent) >= 3 or (recent and (now - recent[-1]) < 30.0):
+                        continue
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def run_hygiene_loop(
     cfg: FleetConfig,
     *,
@@ -3299,14 +3450,21 @@ def run_hygiene_loop(
                 if fixed_interval is not None
                 else _hygiene_bounded_float(_hygiene_cfg(cfg), "interval_sec")
             )
-            deadline = time.monotonic() + cur_interval
+            tick_done_mono = time.monotonic()
+            deadline = tick_done_mono + cur_interval
+            last_fast_check = tick_done_mono
             while not stop_event.is_set():
                 if should_stop_daemon(cfg, "hygiene"):
                     stop_event.set()
                     return 0
-                remaining = deadline - time.monotonic()
+                now_mono = time.monotonic()
+                remaining = deadline - now_mono
                 if remaining <= 0.0:
                     break
+                if (now_mono - tick_done_mono) >= 5.0 and (now_mono - last_fast_check) >= 2.0:
+                    last_fast_check = now_mono
+                    if _hygiene_fast_wake_needed(cfg, state):
+                        break
                 try:
                     stop_event.wait(timeout=min(0.5, remaining))
                 except KeyboardInterrupt:

@@ -2569,9 +2569,31 @@
         }
         toggleHidden("ov-live-status-banner", false);
       } else if (!isPaused && !fleetBlockedExt && servicesUpNow && !anyCliActiveNow && Number(rtBanner.active_mcp_solvers_count ?? 0) === 0) {
-        liveStatusBanner.className = "banner banner-info";
-        setText("ov-live-status-title", "No solvers running");
-        setText("ov-live-status-detail", "Background services are live, but no solver is currently running. Click Start Fleet to begin solving.");
+        const authWaitingMap =
+          audit.hygiene && audit.hygiene.auth_waiting_pools && typeof audit.hygiene.auth_waiting_pools === "object"
+            ? audit.hygiene.auth_waiting_pools
+            : {};
+        const authWaitingEntries = Object.values(authWaitingMap).filter((v) => v && typeof v === "object");
+        if (authWaitingEntries.length > 0) {
+          const harnessNames = Array.from(
+            new Set(
+              authWaitingEntries
+                .map((e) => harnessLabel(String(e.harness || "")))
+                .filter(Boolean)
+            )
+          );
+          const waitingHarnessLabel = harnessNames.length > 0 ? harnessNames.join(" / ") : "AI";
+          liveStatusBanner.className = "banner banner-warn";
+          setText("ov-live-status-title", `Waiting for ${waitingHarnessLabel} sign-in`);
+          setText(
+            "ov-live-status-detail",
+            "Account sign-in expired or switched. Solvers and Overseer will resume automatically within seconds after you sign in."
+          );
+        } else {
+          liveStatusBanner.className = "banner banner-info";
+          setText("ov-live-status-title", "No solvers running");
+          setText("ov-live-status-detail", "Background services are live, but no solver is currently running. Click Start Fleet to begin solving.");
+        }
         if (clearCooldownBannerBtn) {
           clearCooldownBannerBtn.hidden = true;
           toggleHidden("btn-banner-clear-cooldown", true);
@@ -2777,7 +2799,7 @@
     if (ext.rank != null) {
       setText(
         "ov-earned-points-sub",
-        ext.rank_of != null
+        ext.rank_of != null && Number(ext.rank_of) > 0
           ? `Rank #${fmtNumber(ext.rank)} of ${fmtNumber(ext.rank_of)}`
           : `Rank #${fmtNumber(ext.rank)}`
       );
@@ -3141,7 +3163,7 @@
               ? "Not started"
               : isCliWorker && !cliRunning
                 ? w.idle_min !== null && w.idle_min !== undefined
-                  ? `Stopped · ${w.idle_min}m ago`
+                  ? `Last active ${w.idle_min}m ago`
                   : "Stopped"
                 : hasFreshActivity
                   ? "Active now"

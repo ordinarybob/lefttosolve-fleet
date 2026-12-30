@@ -132,8 +132,30 @@ class TestCodexHomeAndLogRotation(unittest.TestCase):
 
             # Switching account in global auth.json propagates cleanly into .codex_fleet
             (src / "auth.json").write_text('{"account":"acct2","token":"t2"}', encoding="utf-8")
+            self.assertTrue(ch.codex_global_auth_changed(cfg, source_home=src, target_home=target)[0])
             ch.sync_codex_auth_files(cfg, source_home=src, target_home=target)
             self.assertIn("acct2", (target / "auth.json").read_text(encoding="utf-8"))
+            self.assertFalse(ch.codex_global_auth_changed(cfg, source_home=src, target_home=target)[0])
+
+    def test_codex_global_auth_changed_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            src = Path(td) / "global_codex"
+            target = Path(td) / "fleet_codex"
+            src.mkdir()
+            target.mkdir()
+            cfg = _make_cfg(ws)
+            self.assertEqual(ch.codex_global_auth_changed(cfg, source_home=src, target_home=target), (False, ""))
+            (src / "auth.json").write_text('{"account":"acct1","token":"t1"}', encoding="utf-8")
+            changed, sha = ch.codex_global_auth_changed(cfg, source_home=src, target_home=target)
+            self.assertTrue(changed)
+            self.assertEqual(len(sha), 64)
+            ch.sync_codex_auth_files(cfg, source_home=src, target_home=target)
+            self.assertEqual(ch.codex_global_auth_changed(cfg, source_home=src, target_home=target), (False, sha))
+            (src / "auth.json").write_text('{"account":"acct2","token":"t2"}', encoding="utf-8")
+            changed2, sha2 = ch.codex_global_auth_changed(cfg, source_home=src, target_home=target)
+            self.assertTrue(changed2)
+            self.assertNotEqual(sha, sha2)
 
     def test_bundles_set_lean_codex_home_and_ephemeral_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:

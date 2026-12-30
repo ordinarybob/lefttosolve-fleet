@@ -170,6 +170,31 @@ def _is_disallowed_sync_name(name: str) -> bool:
     return ".sqlite" in low or low.endswith((".db", ".db-wal", ".db-shm", ".jsonl", ".zst"))
 
 
+def codex_global_auth_changed(
+    cfg: FleetConfig,
+    *,
+    source_home: Path | None = None,
+    target_home: Path | None = None,
+) -> tuple[bool, str]:
+    """Return `(changed, source_sha256)` when global `auth.json` differs from the last synced hash."""
+    src = Path(source_home) if source_home is not None else resolve_source_codex_home(cfg)
+    dst = Path(target_home) if target_home is not None else fleet_codex_home_dir(cfg)
+    src_auth = src / "auth.json"
+    dst_auth = dst / "auth.json"
+    try:
+        if is_link_or_junction(src_auth) or is_link_or_junction(dst_auth) or not src_auth.is_file():
+            return False, ""
+        st_auth = src_auth.stat()
+        if st_auth.st_size <= 0 or st_auth.st_size > _MAX_SYNC_FILE_BYTES:
+            return False, ""
+        src_sha = _sha256_bytes(src_auth.read_bytes())
+        meta = _read_auth_sync_meta(dst)
+        changed = (not dst_auth.is_file()) or (meta.get("source_sha256") != src_sha)
+        return changed, src_sha
+    except OSError:
+        return False, ""
+
+
 def sync_codex_auth_files(
     cfg: FleetConfig,
     *,

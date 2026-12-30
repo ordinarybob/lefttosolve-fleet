@@ -1641,6 +1641,189 @@ class TestDevTelemetry(unittest.TestCase):
         )
         self.assertEqual(cat_open, "open_conjecture_core")
 
+    def test_detect_auth_error_and_account_switch_recovery_end_to_end(self) -> None:
+        from lts_fleet import claims, hygiene
+        from lts_fleet.harnesses import codex_home, dispatch as dispatch_mod
+
+        # 1. detect_auth_error matches token_revoked / 401 and ignores pre-banner errors or rc=0
+        self.assertTrue(
+            dispatch_mod.detect_auth_error(
+                1,
+                "ERROR: Your access token could not be refreshed because your refresh token was revoked.\n",
+            ).startswith("auth_error:")
+        )
+        self.assertTrue(
+            dispatch_mod.detect_auth_error(1, "401 Unauthorized: token_revoked\n").startswith("auth_error:")
+        )
+        self.assertEqual(dispatch_mod.detect_auth_error(0, "token_revoked\n"), "")
+        self.assertEqual(
+            dispatch_mod.detect_auth_error(
+                1,
+                "=== lts-fleet pool start @ 2026-12-30T22:30:36Z ===\n"
+                "token_revoked\n"
+                "=== lts-fleet pool start @ 2026-12-30T22:31:42Z ===\n"
+                "clean session output\n",
+            ),
+            "",
+        )
+        self.assertEqual(
+            dispatch_mod.detect_auth_error(1, "HTTP 429 Too Many Requests token_revoked"),
+            "",
+        )
+
+        # 2. Configure a codex pool and initialize .codex_fleet with acct1
+        self.cfg.data["pools"] = [
+            {
+                "name": "default",
+                "harness": "codex",
+                "model": "default",
+                "effort": "default",
+                "workers": 2,
+                "tier": "any",
+                "on_quota_hit": "cooldown_and_shift",
+                "node_affinity": "any",
+                "worker_names": ["a", "b"],
+            }
+        ]
+        self.cfg.config_path.write_text(json.dumps(self.cfg.data, indent=2), encoding="utf-8")
+        src_home = self.cfg.paths.root / "_fake_global_codex"
+        src_home.mkdir(parents=True, exist_ok=True)
+        (src_home / "auth.json").write_text('{"account":"acct1"}', encoding="utf-8")
+        dst_home = codex_home.fleet_codex_home_dir(self.cfg)
+        codex_home.sync_codex_auth_files(self.cfg, source_home=src_home, target_home=dst_home)
+
+        dead_log = self.cfg.paths.root / "solver_auth_dead.log"
+        dead_log.write_text(
+            "=== lts-fleet pool start @ 2026-12-30T22:30:36Z ===\n"
+            "ERROR: Your access token could not be refreshed because your refresh token was revoked.\n",
+            encoding="utf-8",
+        )
+        rt_stale = {
+            "pools": [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "paused": False,
+                    "cooling_down": False,
+                    "binary_available": True,
+                    "running_count": 0,
+                    "workers": [
+                        {"worker": "a", "running": False, "cooling_down": False, "stale": True, "log_path": str(dead_log)},
+                        {"worker": "b", "running": False, "cooling_down": False, "stale": True, "log_path": str(dead_log)},
+                    ],
+                }
+            ]
+        }
+        ov_idle = {"overseers": []}
+
+        # First tick while token is still revoked: records auth_waiting_pools, NO restart, NO crash-loop bump
+        with (
+            mock.patch.object(codex_home, "resolve_source_codex_home", return_value=src_home),
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt_stale),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
+            mock.patch.object(dispatch_mod, "start_pool_workers") as m_start_wait,
+        ):
+            snap1 = hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start_wait.assert_not_called()
+        self.assertIn("default", snap1["hygiene"]["auth_waiting_pools"])
+        self.assertFalse((self.cfg.paths.claims_dir / dev_telemetry.DEV_ANOMALIES_NAME).is_file())
+
+        # Simulate old-account cooldown + quota-triggered pool pause
+        claims.set_worker_cooldown(self.cfg, worker="a", seconds=3600, reason="quota_hit:429")
+        dispatch_mod.set_pool_paused(self.cfg, "default", reason="quota_hit:rate_limit")
+
+        # User switches global auth.json -> fast wake sees it immediately
+        (src_home / "auth.json").write_text('{"account":"acct2"}', encoding="utf-8")
+        with mock.patch.object(codex_home, "resolve_source_codex_home", return_value=src_home):
+            self.assertTrue(
+                hygiene._hygiene_fast_wake_needed(
+                    self.cfg,
+                    {"auth_waiting_pools": snap1["hygiene"]["auth_waiting_pools"]},
+                )
+            )
+
+        # Next tick syncs auth, clears old cooldown & quota pause, restarts pool, and writes overseer wake sentinel
+        with (
+            mock.patch.object(codex_home, "resolve_source_codex_home", return_value=src_home),
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt_stale),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
+            mock.patch.object(
+                dispatch_mod,
+                "start_pool_workers",
+                return_value={"ok": True, "workers": [{"worker": "a", "status": "started"}, {"worker": "b", "status": "started"}]},
+            ) as m_start_ok,
+        ):
+            snap2 = hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start_ok.assert_called_once_with(self.cfg, "default")
+        self.assertIn("acct2", (dst_home / "auth.json").read_text(encoding="utf-8"))
+        self.assertEqual(snap2["hygiene"]["auth_waiting_pools"], {})
+        self.assertIsNone(dispatch_mod.read_pool_paused_state(self.cfg, "default"))
+        self.assertEqual(claims.get_active_cooldowns(self.cfg)["workers"], {})
+        wake_file = self.cfg.paths.daemons_dir / "overseer_codex.wake"
+        self.assertTrue(wake_file.is_file())
+        self.assertIn("auth_switched", wake_file.read_text(encoding="utf-8"))
+
+        # 3. _wait_interruptible wakes immediately on .wake sentinel
+        stop_ev = threading.Event()
+        t0 = time.monotonic()
+        res_wake = dispatch_mod._wait_interruptible(
+            stop_ev, self.cfg, "overseer_codex", 60.0, wake_path=wake_file
+        )
+        self.assertFalse(res_wake)
+        self.assertLess(time.monotonic() - t0, 5.0)
+
+        # 4. run_overseer_loop consumes .wake, revives dead solvers, and does NOT backoff on auth errors
+        wake_file.write_text('{"reason":"auth_switched"}\n', encoding="utf-8")
+        fake_bundle = {
+            "command": ["fake-codex"],
+            "binary_available": True,
+            "env": {},
+            "warnings": [],
+        }
+
+        class _FakeProc:
+            def __init__(self, rc: int, log_fh: Any) -> None:
+                self.pid = 987654
+                self.returncode = rc
+                log_fh.write(b"401 Unauthorized: token_revoked\n")
+                log_fh.flush()
+
+            def poll(self) -> int:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                return self.returncode
+
+        waited_secs: list[float] = []
+
+        def _fake_wait(_ev: Any, _cfg: Any, _dn: str, secs: float, **_kw: Any) -> bool:
+            waited_secs.append(secs)
+            return False
+
+        def _fake_popen(_cmd: Any, **kw: Any) -> _FakeProc:
+            return _FakeProc(1, kw["stdout"])
+
+        with (
+            mock.patch.object(codex_home, "resolve_source_codex_home", return_value=src_home),
+            mock.patch.object(dispatch_mod, "build_overseer_launch_bundle", return_value=fake_bundle),
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt_stale),
+            mock.patch.object(dispatch_mod, "start_pool_workers", return_value={"ok": True, "workers": [{"worker": "a", "status": "started"}]}) as m_ov_revive,
+            mock.patch.object(dispatch_mod.subprocess, "Popen", side_effect=_fake_popen),
+            mock.patch.object(dispatch_mod, "process_start_id", return_value="fake-start"),
+            mock.patch.object(dispatch_mod, "_wait_interruptible", side_effect=_fake_wait),
+            mock.patch.object(dispatch_mod, "enforce_quota_policy") as m_ov_quota,
+        ):
+            rc_loop = dispatch_mod.run_overseer_loop(self.cfg, "codex", interval_sec=600, max_cycles=1)
+        self.assertEqual(rc_loop, 0)
+        m_ov_revive.assert_called_once()
+        self.assertEqual(m_ov_revive.call_args[0][1], "default")
+        m_ov_quota.assert_not_called()
+        ov_log = dispatch_mod._overseer_log_path(self.cfg, "codex").read_text(encoding="utf-8")
+        self.assertIn("overseer wake", ov_log)
+        self.assertIn("overseer auth wait", ov_log)
+        self.assertNotIn("OVERSEER_FAILURE_BACKOFF", ov_log)
+        self.assertEqual(waited_secs, [])  # max_cycles=1 breaks before trailing wait
+
 
 if __name__ == "__main__":
     unittest.main()

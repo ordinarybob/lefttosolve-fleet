@@ -2626,3 +2626,56 @@ test("renderOverview shows live remote compile slots, reduction pill, checks/hr,
   assert.equal(sb.exports.feedMetricBadge({ state: "active", pending_points: 71, reductions_total: 1 }, "harness").text, "71 pts · 1 red");
   assert.equal(sb.exports.feedMetricBadge({ state: "active", pending_points: 0, reductions_total: 0, checks_1h: 12, checks_pass_1h: 5 }, "harness").text, "5/12 ok");
 });
+
+test("renderOverview hides rank_of=0, uses Last active for stopped CLI solvers, and shows auth-wait banner", () => {
+  const sb = makeSandbox({
+    prefillElements: [
+      ["ov-earned-points-sub", "span"],
+      ["ov-live-status-banner", "div"],
+      ["ov-live-status-title", "strong"],
+      ["ov-live-status-detail", "span"],
+      ["btn-banner-clear-cooldown", "button"],
+      ["ov-workers-tbody", "tbody"],
+    ],
+  });
+  sb.exports.renderOverview({
+    initialized: true,
+    submission_mode: "site",
+    external_profile: {
+      status: "ok",
+      github_handle: "example",
+      earned_points: 537,
+      rank: 1,
+      rank_of: 0,
+    },
+    pools: [{ name: "default", harness: "codex", mode: "cli_dispatch", running_count: 0, workers: [{ worker: "a", running: false, mode: "cli_dispatch" }] }],
+    audit: {
+      backend: "local",
+      daemons: { running_count: 3 },
+      hygiene: {
+        auth_waiting_pools: {
+          default: { harness: "codex", reason: "auth_error:token_revoked" },
+        },
+      },
+      submitter: { heartbeats: { daemon_submitter: 5.0 } },
+      refresher: { hb_age_sec: 10.0 },
+      workers: [
+        {
+          worker: "a",
+          state: "STOPPED",
+          harness: "codex",
+          idle_min: 12,
+          active_claims: [],
+          flags: [],
+        },
+      ],
+    },
+  });
+
+  assert.equal(sb.document.getElementById("ov-earned-points-sub").textContent, "Rank #1");
+  assert.equal(sb.document.getElementById("ov-live-status-title").textContent, "Waiting for Codex sign-in");
+  assert.match(sb.document.getElementById("ov-live-status-detail").textContent, /resume automatically/i);
+  const tbodyHtml = sb.document.getElementById("ov-workers-tbody").innerHTML;
+  assert.match(tbodyHtml, /Last active 12m ago/);
+  assert.doesNotMatch(tbodyHtml, /Stopped · 12m ago/);
+});
