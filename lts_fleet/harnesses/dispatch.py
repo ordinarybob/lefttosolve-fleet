@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import errno
 import json
 import math
 import os
@@ -1426,6 +1427,37 @@ def _build_worker_env(bundle_env: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def _popen_detached(cmd: list[str], kwargs: dict[str, Any]) -> subprocess.Popen[bytes]:
+    """Spawn a detached background process matching `daemon_ctl.py` (Win32 job breakaway with fallback)."""
+    spawn_kwargs = dict(kwargs)
+    cflags = 0
+    breakaway_flag = 0
+    if sys.platform == "win32":
+        cflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(
+            subprocess, "CREATE_NO_WINDOW", 0x08000000
+        )
+        breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        spawn_kwargs["creationflags"] = cflags | breakaway_flag
+    else:
+        spawn_kwargs["start_new_session"] = True
+    try:
+        return subprocess.Popen(cmd, **spawn_kwargs)
+    except OSError as exc:
+        if (
+            sys.platform == "win32"
+            and breakaway_flag
+            and (spawn_kwargs.get("creationflags", 0) & breakaway_flag)
+            and (
+                getattr(exc, "winerror", None) == 5
+                or exc.errno == errno.EACCES
+                or isinstance(exc, PermissionError)
+            )
+        ):
+            spawn_kwargs["creationflags"] = cflags
+            return subprocess.Popen(cmd, **spawn_kwargs)
+        raise
+
+
 def _spawn_pool_worker(
     cmd: list[str],
     *,
@@ -1445,13 +1477,6 @@ def _spawn_pool_worker(
         "stdin": subprocess.DEVNULL,
         "close_fds": True,
     }
-    if sys.platform == "win32":
-        cflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(
-            subprocess, "CREATE_NO_WINDOW", 0x08000000
-        )
-        kwargs["creationflags"] = cflags
-    else:
-        kwargs["start_new_session"] = True
 
     with log_path.open("ab") as log_fh:
         if not _is_json_log_path(log_path):
@@ -1460,7 +1485,7 @@ def _spawn_pool_worker(
             log_fh.flush()
         kwargs["stdout"] = log_fh
         kwargs["stderr"] = subprocess.STDOUT
-        proc = subprocess.Popen(cmd, **kwargs)
+        proc = _popen_detached(cmd, kwargs)
     return proc
 
 
@@ -3188,12 +3213,6 @@ def start_harness_overseer(
                 "stdin": subprocess.DEVNULL,
                 "close_fds": True,
             }
-            if sys.platform == "win32":
-                kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(
-                    subprocess, "CREATE_NO_WINDOW", 0x08000000
-                )
-            else:
-                kwargs["start_new_session"] = True
 
             try:
                 _rotate_log_if_needed(log_path)
@@ -3205,7 +3224,7 @@ def start_harness_overseer(
                     log_fh.flush()
                     kwargs["stdout"] = log_fh
                     kwargs["stderr"] = subprocess.STDOUT
-                    proc = subprocess.Popen(sup_cmd, **kwargs)
+                    proc = _popen_detached(sup_cmd, kwargs)
             except OSError as exc:
                 all_ok = False
                 results.append(

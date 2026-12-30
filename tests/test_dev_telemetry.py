@@ -1203,6 +1203,45 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertTrue(rescue.resolve_rescue_bundle(self.cfg, "mo-nonworker-hb", status="abandoned", worker="overhaul"))
         self.assertFalse((self.cfg.paths.heartbeats_dir / "overhaul.json").exists())
 
+    def test_dispatch_popen_detached_uses_breakaway_with_fallback(self) -> None:
+        import errno
+        import subprocess
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        base_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(
+            subprocess, "CREATE_NO_WINDOW", 0x08000000
+        )
+        breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+
+        seen_flags: list[int] = []
+        sentinel = object()
+
+        def _fake_popen_ok(cmd: list[str], **kwargs: object) -> object:
+            seen_flags.append(int(kwargs.get("creationflags", 0)))  # type: ignore[arg-type]
+            return sentinel
+
+        with (
+            mock.patch.object(dispatch_mod.sys, "platform", "win32"),
+            mock.patch.object(dispatch_mod.subprocess, "Popen", side_effect=_fake_popen_ok),
+        ):
+            self.assertIs(dispatch_mod._popen_detached(["echo", "ok"], {}), sentinel)
+        self.assertEqual(seen_flags, [base_flags | breakaway_flag])
+
+        retry_flags: list[int] = []
+
+        def _fake_popen_retry(cmd: list[str], **kwargs: object) -> object:
+            retry_flags.append(int(kwargs.get("creationflags", 0)))  # type: ignore[arg-type]
+            if len(retry_flags) == 1:
+                raise PermissionError(errno.EACCES, "Access is denied")
+            return sentinel
+
+        with (
+            mock.patch.object(dispatch_mod.sys, "platform", "win32"),
+            mock.patch.object(dispatch_mod.subprocess, "Popen", side_effect=_fake_popen_retry),
+        ):
+            self.assertIs(dispatch_mod._popen_detached(["echo", "ok"], {}), sentinel)
+        self.assertEqual(retry_flags, [base_flags | breakaway_flag, base_flags])
+
 
 if __name__ == "__main__":
     unittest.main()
