@@ -2068,6 +2068,8 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
         v = _clamp_pref_int(raw["ui_opacity"], 15, 100)
         if v is not None:
             out["ui_opacity"] = v
+    if "bg_animations" in raw and isinstance(raw["bg_animations"], bool):
+        out["bg_animations"] = raw["bg_animations"]
     for k in ("overseer_feed_sort", "solver_feed_sort"):
         if k in raw and isinstance(raw[k], str):
             s = raw[k].strip().lower()
@@ -5662,3 +5664,59 @@ class FleetService:
                 force_overwrite_corrupt=False,
                 expected_workspace=expected_workspace,
             )
+
+    def harvest_scan(self, *, expected_workspace: str = "") -> dict[str, Any]:
+        """Read-only workspace harvest scan for shareable, non-executable optimizations."""
+        from .optimization_harvest import harvest_workspace_candidates
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = (
+                FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
+                if self.config_path.is_file()
+                else None
+            )
+            ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
+            return harvest_workspace_candidates(ws_root, cfg=cfg)
+
+    def harvest_prepare(
+        self,
+        *,
+        items: list[dict[str, Any]],
+        title: str = "",
+        notes: str = "",
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """Scrub, format, and security-scan selected optimization candidates (no upload)."""
+        from .optimization_harvest import prepare_sanitized_bundle
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = (
+                FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
+                if self.config_path.is_file()
+                else None
+            )
+            ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
+            return prepare_sanitized_bundle(ws_root, items, title=title, notes=notes, cfg=cfg)
+
+    def harvest_upload(
+        self,
+        *,
+        items: list[dict[str, Any]],
+        title: str = "",
+        notes: str = "",
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """Re-sanitize, enforce security scan, and submit an optimization issue to the pack repo."""
+        from .optimization_harvest import upload_sanitized_bundle
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = (
+                FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
+                if self.config_path.is_file()
+                else None
+            )
+            ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
+            return upload_sanitized_bundle(ws_root, items, title=title, notes=notes, cfg=cfg)

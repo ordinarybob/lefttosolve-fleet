@@ -22,6 +22,8 @@
         <button class="workspace-pill" id="btn-switch-workspace" type="button" title="Switch workspace folder">
           <span class="mono truncate" id="topbar-workspace">...</span>
         </button>
+        <button type="button" class="btn btn-secondary btn-sm topbar-anim-toggle" id="btn-animations-toggle" aria-pressed="true" title="Pause or resume background ship and starfield animations">Animations: On</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-harvest-optimizations" title="Harvest, review, sanitize, and share workspace optimizations to GitHub">Harvest Optimizations</button>
       </div>
 
       <div class="topbar-right">
@@ -1352,6 +1354,150 @@
           <button type="button" class="btn btn-primary btn-sm" id="btn-fleet-modal-save">Save &amp; Apply</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Modal: Harvest Optimizations (5-step community pack workflow) -->
+  <div class="modal-backdrop hidden" id="modal-harvest" role="dialog" aria-modal="true" aria-labelledby="modal-harvest-title">
+    <div class="modal modal-wide modal-harvest">
+      <div class="modal-head">
+        <div class="fleet-modal-title-row">
+          <h3 id="modal-harvest-title">Harvest Optimizations</h3>
+          <span class="badge badge-muted mono" id="harvest-target-repo">ordinarybob/lefttosolve-fleet-pack</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-harvest">Close</button>
+      </div>
+
+      <div class="harvest-stepper" id="harvest-stepper" role="tablist" aria-label="Harvest steps">
+        <button type="button" class="harvest-step-pill is-active" data-harvest-step="1">1. Harvest</button>
+        <button type="button" class="harvest-step-pill" data-harvest-step="2">2. Litigate</button>
+        <button type="button" class="harvest-step-pill" data-harvest-step="3">3. Sanitize</button>
+        <button type="button" class="harvest-step-pill" data-harvest-step="4">4. Review</button>
+        <button type="button" class="harvest-step-pill" data-harvest-step="5">5. Upload</button>
+      </div>
+
+      <div class="banner banner-err hidden mb-12" id="harvest-error-banner">
+        <div>
+          <strong>Notice</strong>
+          <span id="harvest-error-text"></span>
+        </div>
+      </div>
+
+      <!-- Step 1: Harvest -->
+      <section class="harvest-step-panel" id="harvest-step-1">
+        <p class="small muted mb-8">Scans your workspace locally (read-only) for new or updated Lean 4 patterns, SOP guardrails, prompt refinements, systematization entries, and anonymized failure-cluster counts. Raw daemon logs, SSH keys, and secrets are never read.</p>
+        <div class="harvest-status-line small mb-8" id="harvest-scan-status">Ready to scan workspace.</div>
+        <div class="harvest-sources-grid" id="harvest-sources-list"></div>
+        <div class="btn-row mt-12" id="harvest-category-chips"></div>
+        <div class="modal-foot modal-foot-split">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-harvest-rescan">Re-scan Workspace</button>
+          <div class="btn-row">
+            <button type="button" class="btn btn-ghost btn-sm modal-close" data-close="modal-harvest">Cancel</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-harvest-to-litigate">Continue to Litigate →</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 2: Litigate -->
+      <section class="harvest-step-panel hidden" id="harvest-step-2">
+        <div class="harvest-litigate-bar mb-8">
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-harvest-select-all">Select All</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-harvest-select-none">Select None</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-harvest-add-custom">+ Add Custom Entry</button>
+          </div>
+          <span class="small muted" id="harvest-selected-count">0 selected</span>
+        </div>
+        <div class="field mb-8">
+          <label for="harvest-title-input">Submission Title</label>
+          <input type="text" id="harvest-title-input" placeholder="e.g. Lean 4 bit-width pattern &amp; open-PR screening rule">
+        </div>
+        <div class="field mb-8">
+          <label for="harvest-notes-input">Notes for Reviewers (optional)</label>
+          <textarea id="harvest-notes-input" rows="2" placeholder="Briefly explain why these optimizations helped and any caveats."></textarea>
+        </div>
+        <div class="harvest-items-list" id="harvest-items-list"></div>
+        <div class="modal-foot modal-foot-split">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-harvest-back-1">← Back</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-harvest-to-sanitize">Continue to Sanitize →</button>
+        </div>
+      </section>
+
+      <!-- Step 3: Sanitize -->
+      <section class="harvest-step-panel hidden" id="harvest-step-3">
+        <p class="small muted mb-8">Automatically strips local paths, usernames, hostnames, private IPs, emails, tokens, custom plugin names, and invisible Unicode before checking prompt safety and Lean soundness.</p>
+        <div class="harvest-redactions-box mb-12" id="harvest-redactions-box"></div>
+        <div class="harvest-scan-grid mb-12">
+          <div class="harvest-check-card" id="harvest-privacy-card">
+            <div class="harvest-check-head">
+              <strong>Privacy Check</strong>
+              <span class="badge badge-muted" id="harvest-privacy-status">Pending</span>
+            </div>
+            <p class="small muted mt-4" id="harvest-privacy-detail">Waiting for scan.</p>
+          </div>
+          <div class="harvest-check-card" id="harvest-safety-card">
+            <div class="harvest-check-head">
+              <strong>Prompt-Safety &amp; Lean Soundness</strong>
+              <span class="badge badge-muted" id="harvest-safety-status">Pending</span>
+            </div>
+            <p class="small muted mt-4" id="harvest-safety-detail">Waiting for scan.</p>
+          </div>
+        </div>
+        <div class="harvest-findings-list hidden mb-12" id="harvest-findings-list"></div>
+        <div class="modal-foot modal-foot-split">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-harvest-back-2">← Back to Edit</button>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-harvest-rerun-sanitize">Re-run Scan</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-harvest-to-review" disabled>Continue to Review →</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 4: Review -->
+      <section class="harvest-step-panel hidden" id="harvest-step-4">
+        <div class="banner banner-info mb-8">
+          <div>
+            <strong>Nothing has been uploaded yet.</strong>
+            <span>Inspect the exact sanitized payload below before moving to upload.</span>
+          </div>
+        </div>
+        <div class="harvest-review-bar mb-8">
+          <div class="segmented" id="harvest-review-modes" role="group" aria-label="Preview format">
+            <button type="button" class="seg-btn active" data-harvest-mode="issue">Issue Preview</button>
+            <button type="button" class="seg-btn" data-harvest-mode="json">JSON Bundle</button>
+          </div>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-harvest-copy-preview">Copy Preview</button>
+        </div>
+        <pre class="log-box mono harvest-review-pre" id="harvest-review-preview"></pre>
+        <div class="modal-foot modal-foot-split">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-harvest-back-3">← Back</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-harvest-to-upload">Continue to Upload →</button>
+        </div>
+      </section>
+
+      <!-- Step 5: Upload -->
+      <section class="harvest-step-panel hidden" id="harvest-step-5">
+        <div class="harvest-upload-summary mb-12" id="harvest-upload-summary"></div>
+        <div class="banner hidden mb-12" id="harvest-upload-result">
+          <div>
+            <strong id="harvest-upload-result-title">Result</strong>
+            <span id="harvest-upload-result-text"></span>
+            <div class="mt-4 hidden" id="harvest-upload-link-wrap">
+              <a id="harvest-upload-link" href="#" target="_blank" rel="noopener noreferrer" class="mono small">Open submitted issue on GitHub</a>
+            </div>
+          </div>
+        </div>
+        <div class="btn-row harvest-upload-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-harvest-upload-gh">Upload via GitHub CLI</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-harvest-open-url">Open Pre-filled GitHub Form</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-harvest-copy-bundle">Copy Sanitized Bundle</button>
+        </div>
+        <p class="small muted mt-8" id="harvest-gh-hint"></p>
+        <div class="modal-foot modal-foot-split">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-harvest-back-4">← Back</button>
+          <button type="button" class="btn btn-secondary btn-sm modal-close" data-close="modal-harvest">Done</button>
+        </div>
+      </section>
     </div>
   </div>
 

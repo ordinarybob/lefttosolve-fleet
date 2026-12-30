@@ -2048,3 +2048,228 @@ test("fmtTimeShort and sync-indicator convert UTC ISO timestamps to local machin
     assert.notEqual(indicator, "Updated 17:31:53");
   }
 });
+
+test("animations toggle persists locally, updates DOM/aria, and syncs ui_prefs", async () => {
+  const sentPrefs = [];
+  const mkResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    async json() {
+      return body;
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+  });
+  const sb = makeSandbox({
+    authToken: "tok-anim-1",
+    prefillElements: [["btn-animations-toggle", "button"]],
+    fetchImpl: async (url, opts) => {
+      if (url.includes("/api/ui-prefs") && opts && opts.method === "POST") {
+        const parsed = JSON.parse(String(opts.body || "{}"));
+        sentPrefs.push(parsed);
+        return mkResp(200, { ok: true, ui_prefs: parsed });
+      }
+      return mkResp(200, { ok: true });
+    },
+    extraTestExports: ["initBgAnimations", "toggleBgAnimations", "applyServerUiPrefs"],
+  });
+
+  sb.exports.initBgAnimations();
+  const btn = sb.document.getElementById("btn-animations-toggle");
+  assert.equal(sb.document.documentElement.getAttribute("data-animations"), "on");
+  assert.equal(btn.textContent, "Animations: On");
+  assert.equal(btn.getAttribute("aria-pressed"), "true");
+
+  sb.exports.toggleBgAnimations();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sb.document.documentElement.getAttribute("data-animations"), "off");
+  assert.equal(btn.textContent, "Animations: Off");
+  assert.equal(btn.getAttribute("aria-pressed"), "false");
+  assert.equal(btn.classList.contains("is-off"), true);
+  assert.equal(sb.window.localStorage.getItem("lts_bg_animations"), "off");
+  assert.ok(sentPrefs.some((p) => p.bg_animations === false));
+
+  sb.exports.applyServerUiPrefs({ bg_animations: true }, { respectLocalDirty: false });
+  assert.equal(sb.document.documentElement.getAttribute("data-animations"), "on");
+  assert.equal(btn.textContent, "Animations: On");
+  assert.equal(btn.getAttribute("aria-pressed"), "true");
+});
+
+test("harvest modal enforces 5-step gate, blocks unsafe payloads, previews, and handles upload/fallback", async () => {
+  let preparePass = false;
+  let uploadMode = "gh_ok";
+  const mkResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    async json() {
+      return body;
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+  });
+  const sb = makeSandbox({
+    authToken: "tok-harv-1",
+    prefillElements: [
+      ["modal-harvest", "div"],
+      ["harvest-target-repo", "span"],
+      ["harvest-stepper", "div"],
+      ["harvest-error-banner", "div"],
+      ["harvest-error-text", "span"],
+      ["harvest-step-1", "section"],
+      ["harvest-scan-status", "div"],
+      ["harvest-sources-list", "div"],
+      ["harvest-category-chips", "div"],
+      ["btn-harvest-rescan", "button"],
+      ["btn-harvest-to-litigate", "button"],
+      ["harvest-step-2", "section"],
+      ["harvest-selected-count", "span"],
+      ["harvest-title-input", "input"],
+      ["harvest-notes-input", "textarea"],
+      ["harvest-items-list", "div"],
+      ["btn-harvest-to-sanitize", "button"],
+      ["harvest-step-3", "section"],
+      ["harvest-redactions-box", "div"],
+      ["harvest-privacy-card", "div"],
+      ["harvest-privacy-status", "span"],
+      ["harvest-privacy-detail", "p"],
+      ["harvest-safety-card", "div"],
+      ["harvest-safety-status", "span"],
+      ["harvest-safety-detail", "p"],
+      ["harvest-findings-list", "div"],
+      ["btn-harvest-to-review", "button"],
+      ["harvest-step-4", "section"],
+      ["harvest-review-modes", "div"],
+      ["harvest-review-preview", "pre"],
+      ["harvest-step-5", "section"],
+      ["harvest-upload-summary", "div"],
+      ["harvest-upload-result", "div"],
+      ["harvest-upload-result-title", "strong"],
+      ["harvest-upload-result-text", "span"],
+      ["harvest-upload-link-wrap", "div"],
+      ["harvest-upload-link", "a"],
+      ["btn-harvest-upload-gh", "button"],
+      ["btn-harvest-open-url", "button"],
+      ["harvest-gh-hint", "p"],
+    ],
+    fetchImpl: async (url) => {
+      if (url.includes("/api/harvest/scan")) {
+        return mkResp(200, {
+          ok: true,
+          target_repo: "ordinarybob/lefttosolve-fleet-pack",
+          gh: { available: true, authenticated: true, login: "tester" },
+          sources_checked: [{ source: "LEAN4_PATTERNS.md", present: true, candidates: 1 }],
+          counts: { lean_pattern: 1 },
+          candidates: [
+            {
+              id: "lean_pattern:1",
+              category: "lean_pattern",
+              category_label: "Lean 4 Pattern",
+              target_file: "knowledge/LEAN4_PATTERNS.md",
+              source: "LEAN4_PATTERNS.md",
+              title: "Pattern 42",
+              content: "Clean lemma split.",
+              selected: true,
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/harvest/prepare")) {
+        if (!preparePass) {
+          return mkResp(200, {
+            ok: true,
+            target_repo: "ordinarybob/lefttosolve-fleet-pack",
+            redactions: ["windows_users_path"],
+            security_scan: {
+              passed: false,
+              privacy_findings: [],
+              safety_findings: [{ kind: "safety", rule: "prompt_injection_override", line: 1, detail: "Blocked." }],
+              findings: [{ kind: "safety", rule: "prompt_injection_override", line: 1, detail: "Blocked." }],
+            },
+            issue_markdown: "## Unsafe",
+            bundle_json: { schema_version: 1, items: [] },
+            manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new",
+            gh: { available: true, authenticated: true, login: "tester" },
+          });
+        }
+        return mkResp(200, {
+          ok: true,
+          target_repo: "ordinarybob/lefttosolve-fleet-pack",
+          redactions: ["windows_users_path"],
+          security_scan: { passed: true, privacy_findings: [], safety_findings: [], findings: [] },
+          issue_markdown: "## Optimization Harvest Submission\nPattern 42",
+          bundle_json: { schema_version: 1, items: [{ title: "Pattern 42" }] },
+          manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new?labels=optimization-harvest",
+          gh: { available: true, authenticated: true, login: "tester" },
+        });
+      }
+      if (url.includes("/api/harvest/upload")) {
+        if (uploadMode === "gh_ok") {
+          return mkResp(200, {
+            ok: true,
+            method: "gh_cli",
+            issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/7",
+          });
+        }
+        return mkResp(200, {
+          ok: false,
+          fallback: "manual_url",
+          error: "gh not signed in",
+          manual_issue_url: "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/new?labels=optimization-harvest",
+        });
+      }
+      return mkResp(200, { ok: true });
+    },
+    extraTestExports: [
+      "state",
+      "openHarvestModal",
+      "setHarvestStep",
+      "addCustomHarvestItem",
+      "runHarvestPrepare",
+      "runHarvestUpload",
+      "renderHarvestModal",
+    ],
+  });
+
+  await sb.exports.openHarvestModal();
+  assert.equal(sb.exports.state.harvest.items.length, 1);
+  assert.equal(sb.document.getElementById("harvest-target-repo").textContent, "ordinarybob/lefttosolve-fleet-pack");
+
+  sb.exports.setHarvestStep(2);
+  sb.exports.addCustomHarvestItem();
+  assert.equal(sb.exports.state.harvest.items.length, 2);
+
+  // Blocked sanitize stops progression to Review (step 4)
+  const badOk = await sb.exports.runHarvestPrepare();
+  assert.equal(badOk, false);
+  assert.equal(sb.document.getElementById("btn-harvest-to-review").disabled, true);
+  assert.equal(sb.document.getElementById("harvest-findings-list").classList.contains("hidden"), false);
+  sb.exports.setHarvestStep(4);
+  assert.equal(sb.exports.state.harvest.step, 3);
+
+  // Clean sanitize enables Review and switches between Issue/JSON preview
+  preparePass = true;
+  const goodOk = await sb.exports.runHarvestPrepare();
+  assert.equal(goodOk, true);
+  assert.equal(sb.document.getElementById("btn-harvest-to-review").disabled, false);
+  sb.exports.setHarvestStep(4);
+  assert.equal(sb.exports.state.harvest.step, 4);
+  assert.match(sb.document.getElementById("harvest-review-preview").textContent, /Pattern 42/);
+  sb.exports.state.harvest.reviewMode = "json";
+  sb.exports.renderHarvestModal();
+  assert.match(sb.document.getElementById("harvest-review-preview").textContent, /"schema_version": 1/);
+
+  // Upload success via gh
+  sb.exports.setHarvestStep(5);
+  await sb.exports.runHarvestUpload();
+  assert.equal(sb.document.getElementById("harvest-upload-link").getAttribute("href"), "https://github.com/ordinarybob/lefttosolve-fleet-pack/issues/7");
+  assert.equal(sb.document.getElementById("harvest-upload-link-wrap").classList.contains("hidden"), false);
+
+  // Manual URL fallback
+  uploadMode = "fallback";
+  await sb.exports.runHarvestUpload();
+  assert.equal(sb.document.getElementById("harvest-upload-result").classList.contains("banner-warn"), true);
+});

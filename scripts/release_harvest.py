@@ -13,11 +13,8 @@ privacy scan across every tracked file regardless of target version.
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
-import os
 import re
-import socket
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -25,6 +22,26 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from lts_fleet.optimization_harvest import (  # noqa: E402
+    LEAK_PATTERNS,
+    _BINARY_SUFFIXES,
+    _GENERIC_HOST_TOKENS,
+    _REL_WORKERS_RE,
+    _REL_WORKERS_TOKEN,
+    _SKIP_WALK_DIRS,
+    _STRICT_DOC_PREFIXES,
+    _SYNTHETIC_KEY_TEST_RE,
+    _WINDOWS_ABS_PATH_RE,
+    _discover_workspace_plugin_terms,
+    _is_exempt_match,
+    _list_repo_files,
+    derive_runtime_privacy_terms,
+    scan_repo_privacy,
+)
+
 HARVEST_REQUIRED_MIN_VERSION = (0, 4, 5)
 REQUIRED_SOURCES: tuple[str, ...] = (
     "docs_diff",
@@ -41,57 +58,6 @@ TRACKED_DOCS: tuple[str, ...] = (
     "prompts/OVERSEER_PROMPT.md",
     "prompts/AGENT_INSTRUCTIONS.md",
 )
-_BINARY_SUFFIXES: frozenset[str] = frozenset(
-    {".gif", ".png", ".jpg", ".jpeg", ".ico", ".svg", ".whl", ".zip", ".gz", ".tar", ".pdf"}
-)
-_SKIP_WALK_DIRS: frozenset[str] = frozenset({".git", "__pycache__", ".venv", "venv", ".pytest_cache"})
-_GENERIC_HOST_TOKENS: frozenset[str] = frozenset(
-    {
-        "user",
-        "root",
-        "admin",
-        "administrator",
-        "runner",
-        "runneradmin",
-        "vscode",
-        "codespace",
-        "default",
-        "win10",
-        "win11",
-        "windows",
-        "linux",
-        "macos",
-        "ubuntu",
-        "local",
-        "localhost",
-        "build",
-    }
-)
-_STRICT_DOC_PREFIXES: tuple[str, ...] = (
-    "docs/releases/",
-    "docs/LEAN4_PATTERNS.md",
-    "docs/FLEET_SOP.md",
-    "prompts/",
-)
-_REL_WORKERS_TOKEN = ".." + "/workers/"
-_REL_WORKERS_RE = re.compile(r"\.\./" + r"workers/")
-_SYNTHETIC_KEY_TEST_RE = re.compile(r"BEGIN OPENSSH PRIVATE KEY-----\\nabc")
-
-LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("windows_users_path", re.compile(r"[A-Za-z]:\\+Users\\+", re.I)),
-    ("posix_users_path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
-    ("posix_home_path", re.compile(r"/home/[A-Za-z0-9._-]+/")),
-    (
-        "private_lan_ip",
-        re.compile(r"\b(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|192\.168|10\.\d{1,3})\.\d{1,3}\.\d{1,3}\b"),
-    ),
-    ("workspace_worker_rel_link", _REL_WORKERS_RE),
-    ("private_key_header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
-    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
-    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
-)
-_WINDOWS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:\\+[A-Za-z0-9._-]+")
 _HEADING_RE = re.compile(r"^(#{2,4}\s+.+?)\s*$", re.M)
 _SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)")
 
@@ -101,194 +67,6 @@ def parse_semver_tuple(version: str) -> tuple[int, int, int]:
     if not m:
         raise ValueError(f"Could not parse semver version: {version!r}")
     return int(m.group(1)), int(m.group(2)), int(m.group(3))
-
-
-def _token_boundary_re(token: str, *, case_insensitive: bool = True) -> re.Pattern[str]:
-    flags = re.I if case_insensitive else 0
-    return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])", flags)
-
-
-def _discover_workspace_plugin_terms(workspace_root: Path | None) -> list[str]:
-    if workspace_root is None:
-        return []
-    plugins_dir = Path(workspace_root) / "plugins"
-    if not plugins_dir.is_dir():
-        return []
-    terms: list[str] = []
-    seen: set[str] = set()
-    for py_file in sorted(plugins_dir.glob("*.py")):
-        stem = py_file.stem.strip()
-        if not stem or stem.startswith("_"):
-            continue
-        for cand in (stem, stem[4:] if stem.lower().startswith("lts_") else ""):
-            c = cand.strip()
-            cl = c.lower()
-            if len(c) >= 4 and cl not in _GENERIC_HOST_TOKENS and cl not in seen:
-                seen.add(cl)
-                terms.append(c)
-    return terms
-
-
-def derive_runtime_privacy_terms(
-    workspace_root: Path | None = None,
-    denylist_path: Path | None = None,
-    *,
-    repo_root: Path | None = None,
-) -> list[tuple[str, re.Pattern[str]]]:
-    """Derive host/workspace-specific privacy patterns dynamically without storing them in Git."""
-    patterns: list[tuple[str, re.Pattern[str]]] = []
-    seen_keys: set[str] = set()
-
-    def _add(label: str, pat: re.Pattern[str], key: str) -> None:
-        kl = key.lower()
-        if kl not in seen_keys:
-            seen_keys.add(kl)
-            patterns.append((label, pat))
-
-    # OS username (full token + split components >= 4 chars, token-bounded)
-    try:
-        user_raw = getpass.getuser().strip()
-    except Exception:
-        user_raw = ""
-    if user_raw:
-        u_parts = [user_raw, *re.split(r"[-_.\s]+", user_raw)]
-        for part in u_parts:
-            p = part.strip()
-            if len(p) >= 4 and p.lower() not in _GENERIC_HOST_TOKENS:
-                _add("host_username", _token_boundary_re(p), f"user:{p}")
-
-    # Hostname (exact-case for short pure-alpha words to avoid colliding with lowercase math/code vars)
-    try:
-        host_raw = socket.gethostname().strip()
-    except Exception:
-        host_raw = ""
-    if host_raw and len(host_raw) >= 4 and host_raw.lower() not in _GENERIC_HOST_TOKENS:
-        is_short_alpha = host_raw.isalpha() and len(host_raw) < 10
-        _add(
-            "host_name",
-            _token_boundary_re(host_raw, case_insensitive=not is_short_alpha),
-            f"host:{host_raw}",
-        )
-
-    # Workspace paths & custom plugin stems
-    if workspace_root is not None:
-        ws = Path(workspace_root).resolve()
-        ws_paths = [ws]
-        parent = ws.parent
-        if parent != ws and len(str(parent).rstrip("\\/")) > 3:
-            ws_paths.append(parent)
-        for wp in ws_paths:
-            wp_str = str(wp)
-            if len(wp_str) > 6:
-                escaped = re.escape(wp_str).replace(r"\\", r"\\+").replace(r"\/", r"[/\\]+")
-                escaped_fwd = re.escape(wp.as_posix()).replace(r"\/", r"[/\\]+")
-                _add("workspace_abs_path", re.compile(escaped, re.I), f"path:{wp_str}")
-                _add("workspace_abs_path", re.compile(escaped_fwd, re.I), f"path_fwd:{wp.as_posix()}")
-        for stem in _discover_workspace_plugin_terms(ws):
-            _add("workspace_plugin_name", _token_boundary_re(stem), f"plugin:{stem}")
-
-    # Optional local untracked denylist file
-    deny_candidates: list[Path] = []
-    if denylist_path is not None:
-        deny_candidates.append(Path(denylist_path))
-    env_deny = os.environ.get("LTS_PRIVACY_DENYLIST", "").strip()
-    if env_deny:
-        deny_candidates.append(Path(env_deny))
-    if repo_root is not None:
-        deny_candidates.append(Path(repo_root) / ".release_privacy_denylist.txt")
-
-    for dp in deny_candidates:
-        if not dp.is_file():
-            continue
-        try:
-            lines = dp.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        for raw_ln in lines:
-            tok = raw_ln.strip()
-            if not tok or tok.startswith("#"):
-                continue
-            _add("local_denylist", _token_boundary_re(tok), f"deny:{tok}")
-    return patterns
-
-
-def _list_repo_files(repo_root: Path) -> list[str]:
-    if (repo_root / ".git").exists():
-        try:
-            res = subprocess.run(
-                ["git", "-C", str(repo_root), "ls-files"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=15,
-                check=False,
-            )
-            if res.returncode == 0:
-                return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-        except Exception:
-            pass
-    out: list[str] = []
-    for root, dirs, files in os.walk(repo_root):
-        dirs[:] = sorted(d for d in dirs if d not in _SKIP_WALK_DIRS)
-        for fn in sorted(files):
-            rel = (Path(root) / fn).relative_to(repo_root).as_posix()
-            out.append(rel)
-    return out
-
-
-def _is_exempt_match(rel_path: str, rule: str, line: str) -> bool:
-    if rule == "posix_home_path" and "/home/linuxbrew/" in line:
-        return True
-    if rule == "private_key_header" and rel_path.startswith("tests/") and _SYNTHETIC_KEY_TEST_RE.search(line):
-        return True
-    return False
-
-
-def scan_repo_privacy(
-    repo_root: Path,
-    *,
-    extra_patterns: list[tuple[str, re.Pattern[str]]] | None = None,
-) -> dict[str, Any]:
-    """Scan every non-binary tracked file for private paths, IPs, tokens, and runtime terms."""
-    repo_root = Path(repo_root).resolve()
-    files = _list_repo_files(repo_root)
-    extra = list(extra_patterns or [])
-    findings: list[str] = []
-    scanned = 0
-
-    for rel in files:
-        if Path(rel).suffix.lower() in _BINARY_SUFFIXES:
-            continue
-        fp = repo_root / rel
-        if not fp.is_file():
-            continue
-        try:
-            txt = fp.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        scanned += 1
-        strict_win_abs = rel.startswith(_STRICT_DOC_PREFIXES)
-        for lineno, line in enumerate(txt.splitlines(), 1):
-            for rule, pat in LEAK_PATTERNS:
-                if pat.search(line) and not _is_exempt_match(rel, rule, line):
-                    findings.append(f"{rel}:{lineno} ({rule})")
-            if strict_win_abs and _WINDOWS_ABS_PATH_RE.search(line):
-                findings.append(f"{rel}:{lineno} (windows_abs_path)")
-            for rule, pat in extra:
-                if pat.search(line):
-                    findings.append(f"{rel}:{lineno} ({rule})")
-            if len(findings) >= 100:
-                break
-        if len(findings) >= 100:
-            break
-
-    return {
-        "files_scanned": scanned,
-        "passed": len(findings) == 0,
-        "host_env_checked": bool(extra),
-        "findings": findings,
-    }
 
 
 def _scan_leaks(text: str, label: str, *, strict_win_abs: bool = True) -> list[str]:
