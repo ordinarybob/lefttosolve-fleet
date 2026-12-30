@@ -5714,11 +5714,25 @@ class GuiAndPackagingTests(unittest.TestCase):
 
         # pyproject.toml covers all tracked prompts/*.md, docs/*.md, extras/windows/*.ps1, and lts_fleet/web/*
         import fnmatch
-        import tomllib
+
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            tomllib = None
 
         self.assertIn('lts_fleet = ["web/*"]', pyproject_txt)
-        data_files = tomllib.loads(pyproject_txt)["tool"]["setuptools"]["data-files"]
-        all_patterns = [pat for pats in data_files.values() for pat in pats]
+        if tomllib is not None:
+            data_files = tomllib.loads(pyproject_txt)["tool"]["setuptools"]["data-files"]
+            all_patterns = [pat for pats in data_files.values() for pat in pats]
+        else:
+            m_sec = re.search(
+                r"(?ms)^\[tool\.setuptools\.data-files\]\s*(.*?)(?=^\[|\Z)",
+                pyproject_txt,
+            )
+            self.assertIsNotNone(m_sec, "Missing [tool.setuptools.data-files] section in pyproject.toml")
+            all_patterns = []
+            for m_val in re.finditer(r"=\s*\[([^\]]*)\]", m_sec.group(1), re.S):
+                all_patterns.extend(re.findall(r'"([^"]+)"', m_val.group(1)))
         for p in (
             *sorted((REPO_ROOT / "prompts").glob("*.md")),
             *sorted((REPO_ROOT / "docs").glob("*.md")),

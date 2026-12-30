@@ -3862,9 +3862,10 @@ class FleetOrchestrationTests(unittest.TestCase):
         # Plant an aborted 0-byte mathlib clone (only .git inside) + .pkg.*.tmp dir -> recover cleans both
         aborted_mathlib = fc_root / ".lake" / "packages" / "mathlib"
         (aborted_mathlib / ".git").mkdir(parents=True, exist_ok=True)
-        stale_pkg_tmp = fc_root / ".lake" / "packages" / ".pkg.stale.123.tmp"
+        stale_pkg_tmp = fc_root / ".lake" / "packages" / ".pkg.stale.9999999.tmp"
         stale_pkg_tmp.mkdir(parents=True, exist_ok=True)
-        rep = recover_interrupted_workspace(self.cfg, include_broken_repos=True)
+        with mock.patch("lts_fleet.setup_init.pid_is_alive", return_value=False):
+            rep = recover_interrupted_workspace(self.cfg, include_broken_repos=True)
         self.assertTrue(rep["ok"], rep)
         self.assertFalse(aborted_mathlib.exists())
         self.assertFalse(stale_pkg_tmp.exists())
@@ -4312,6 +4313,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         }
         self.cfg.data["github_handle"] = "healuser"
         self.cfg.data["backend"] = {"provider": "ssh", "fallback_local": False, "nodes": [], "options": {}}
+        self.cfg.data.setdefault("submission", {})["oma_sandbox"] = "off"
         self.cfg.save()
         self.cfg.save()
         bak_bytes = self.cfg.config_path.read_bytes()

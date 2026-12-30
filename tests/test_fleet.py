@@ -306,7 +306,8 @@ class FleetCoreTests(unittest.TestCase):
             "Pages speculative:                      5000.\n"
             "Pages purgeable:                        25000.\n"
         )
-        with mock.patch("lts_fleet.resources.subprocess.check_output") as m_co:
+        with mock.patch("lts_fleet.resources._MAC_HW_MEMSIZE_CACHE", None), \
+             mock.patch("lts_fleet.resources.subprocess.check_output") as m_co:
             m_co.side_effect = [str(16 * 1024**3) + "\n", fake_vm]
             total_gb, avail_gb = _probe_memory_macos()
         self.assertAlmostEqual(total_gb, 16.0, places=2)
@@ -2494,6 +2495,7 @@ class FleetCoreTests(unittest.TestCase):
             return ManagedProcResult(0, "ok", "", False)
 
         with mock.patch("lts_fleet.backend.sys.platform", "win32"), \
+             mock.patch("lts_fleet.resources.probe_host", return_value=HostSnapshot("win32", 8, 32.0, 20.0, 12.0, 37.5)), \
              mock.patch("lts_fleet.backend._WIN_COMPILE_RETRY_DELAY_SEC", 0.0), \
              mock.patch.object(self.cfg, "resolve_elan_env", return_value=dict(os.environ)), \
              mock.patch.object(self.cfg, "resolve_lake", return_value="/fake/lake"), \
