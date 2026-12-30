@@ -7,6 +7,7 @@ submit.env
 *.env
 .env
 .env.*
+.release_privacy_denylist.txt
 *.pem
 *.key
 *.ppk

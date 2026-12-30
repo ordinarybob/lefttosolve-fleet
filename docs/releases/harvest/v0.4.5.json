@@ -2,7 +2,7 @@
   "schema_version": 1,
   "version": "0.4.5",
   "since_tag": "v0.4.4",
-  "harvested_utc": "2026-12-30T17:08:07Z",
+  "harvested_utc": "2026-12-30T17:21:29Z",
   "sources_checked": {
     "docs_diff": {
       "docs/LEAN4_PATTERNS.md": {
@@ -63,27 +63,27 @@
     "reap": {
       "present": true,
       "totals": {
-        "events_scanned": 3842,
-        "skips_scanned": 267,
-        "raced_scanned": 57,
+        "events_scanned": 3955,
+        "skips_scanned": 281,
+        "raced_scanned": 33,
         "results_scanned": 15,
         "submit_ok": 7,
-        "skips": 267,
-        "raced": 57,
+        "skips": 281,
+        "raced": 33,
         "submit_fail": 1
       },
       "failure_categories": [
         {
           "category": "open_conjecture_core",
-          "count": 39
-        },
-        {
-          "category": "reported_elsewhere",
-          "count": 17
+          "count": 37
         },
         {
           "category": "false_or_misstated",
-          "count": 14
+          "count": 16
+        },
+        {
+          "category": "reported_elsewhere",
+          "count": 10
         },
         {
           "category": "size_or_cert_budget",
@@ -109,7 +109,7 @@
       "scratch_patterns": [
         {
           "pattern": "decide_kernel_cert",
-          "files": 68
+          "files": 70
         },
         {
           "pattern": "grind_tactic",
@@ -128,9 +128,8 @@
     "dev_health": {
       "present": true,
       "status": "warn",
-      "finding_count": 2,
+      "finding_count": 1,
       "finding_kinds": [
-        "REFRESHER_SLOW",
         "API_RATE_LIMIT_BURST"
       ]
     },
@@ -141,6 +140,11 @@
         "windows/local_orphan_guard.ps1",
         "windows/save_released_draft.py"
       ]
+    },
+    "privacy_scan": {
+      "files_scanned": 79,
+      "passed": true,
+      "host_env_checked": true
     }
   },
   "absorbed": [

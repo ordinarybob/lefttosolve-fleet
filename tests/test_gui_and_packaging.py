@@ -6312,7 +6312,10 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertIn("verify_release_harvest", brb_text)
         self.assertIn("--skip-harvest-check", brb_text)
 
-        # 2) Current version (< 0.4.5 exempt) and checked-in v0.4.5 receipt both pass
+        # 2) Mandatory full-repo privacy scan passes on the real repo, and v0.4.5 receipt passes
+        real_scan = rh.scan_repo_privacy(REPO_ROOT)
+        self.assertTrue(real_scan["passed"], real_scan["findings"])
+        self.assertGreaterEqual(real_scan["files_scanned"], 50)
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, __version__), [])
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "0.4.5"), [])
 
@@ -6320,13 +6323,15 @@ class GuiAndPackagingTests(unittest.TestCase):
         missing_errs = rh.verify_release_harvest(REPO_ROOT, "9.9.9")
         self.assertTrue(any("Missing mandatory harvest receipt" in e for e in missing_errs), missing_errs)
 
-        # 4) Synthetic repo: leak scan + missing required source fail; clean round-trip passes
+        # 4) Synthetic repo: leak scan + missing required source + failed privacy_scan fail; clean round-trip passes
         fake_repo = Path(self._tmp.name) / "rh_repo"
         fake_ws = Path(self._tmp.name) / "rh_ws"
         (fake_repo / "docs").mkdir(parents=True)
         (fake_ws / "docs").mkdir(parents=True)
         (fake_ws / "claims").mkdir(parents=True)
         (fake_ws / "extras" / "windows").mkdir(parents=True)
+        (fake_ws / "plugins").mkdir(parents=True)
+        (fake_ws / "plugins" / "lts_myprivsched.py").write_text("# custom plugin\n", encoding="utf-8")
         (fake_repo / "docs" / "LEAN4_PATTERNS.md").write_text("# Patterns\n", encoding="utf-8")
         (fake_repo / "docs" / "FLEET_SOP.md").write_text("# SOP\n", encoding="utf-8")
         (fake_ws / "docs" / "LEAN4_PATTERNS.md").write_text("# Patterns\n\n## New Pattern\n", encoding="utf-8")
@@ -6350,13 +6355,30 @@ class GuiAndPackagingTests(unittest.TestCase):
 
         bad_data = json.loads(receipt.read_text(encoding="utf-8"))
         bad_data["sources_checked"].pop("reap")
-        bad_data["absorbed"].append("leaked ../workers/solver-a/foo.lean and C:\\Users\\bob\\x")
+        bad_data["sources_checked"]["privacy_scan"] = {"files_scanned": 0, "passed": False}
+        bad_data["absorbed"].append(
+            "leaked ../" + "workers/solver-a/foo.lean and C:\\" + "Users\\bob\\x"
+        )
         receipt.write_text(json.dumps(bad_data), encoding="utf-8")
         bad_errs = rh.verify_release_harvest(fake_repo, "0.4.6")
         self.assertTrue(any("reap" in e for e in bad_errs), bad_errs)
+        self.assertTrue(any("privacy_scan" in e for e in bad_errs), bad_errs)
         self.assertTrue(any("workspace_worker_rel_link" in e for e in bad_errs), bad_errs)
         self.assertTrue(any("windows_users_path" in e for e in bad_errs), bad_errs)
         self.assertTrue(any("windows_abs_path" in e for e in bad_errs), bad_errs)
+
+        # 5) Dynamic runtime terms catch private LAN IP, custom plugin stem, and local denylist entries
+        deny_file = Path(self._tmp.name) / "deny.txt"
+        deny_file.write_text("# local terms\nSecretLabHost\n", encoding="utf-8")
+        leak_note = fake_repo / "docs" / "note.md"
+        leak_note.write_text("ip=192." + "168.1.50 host=SecretLabHost plugin=myprivsched\n", encoding="utf-8")
+        extra_pats = rh.derive_runtime_privacy_terms(fake_ws, deny_file, repo_root=fake_repo)
+        leak_scan = rh.scan_repo_privacy(fake_repo, extra_patterns=extra_pats)
+        self.assertFalse(leak_scan["passed"])
+        joined = "\n".join(leak_scan["findings"])
+        self.assertIn("private_lan_ip", joined)
+        self.assertIn("workspace_plugin_name", joined)
+        self.assertIn("local_denylist", joined)
 
 
 if __name__ == "__main__":
