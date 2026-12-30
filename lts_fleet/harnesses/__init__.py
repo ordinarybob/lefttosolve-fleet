@@ -3,9 +3,13 @@ from __future__ import annotations
 
 from .dispatch import (
     CLI_DISPATCH_HARNESSES,
+    build_overseer_launch_bundle,
     build_worker_launch_bundle,
+    overseer_runtime_status,
     pool_runtime_status,
+    start_harness_overseer,
     start_pool_workers,
+    stop_harness_overseer,
     stop_pool_workers,
 )
 from .registry import (
@@ -22,11 +26,15 @@ __all__ = [
     "MCP_SERVER_NAME",
     "TIER1_HARNESSES",
     "build_mcp_server_entry",
+    "build_overseer_launch_bundle",
     "build_worker_launch_bundle",
     "detect_installed_harnesses",
+    "overseer_runtime_status",
     "pool_runtime_status",
     "register_all_configured_harnesses",
     "register_harness_mcp",
+    "start_harness_overseer",
     "start_pool_workers",
+    "stop_harness_overseer",
     "stop_pool_workers",
 ]

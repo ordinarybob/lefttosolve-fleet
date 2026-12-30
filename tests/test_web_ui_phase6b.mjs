@@ -1,0 +1,1426 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_JS_PATH = path.resolve(__dirname, "..", "lts_fleet", "web", "app.js");
+const APP_JS_SOURCE = fs.readFileSync(APP_JS_PATH, "utf8");
+
+function matchesSimpleSelector(el, selector) {
+  if (!el || el.nodeType !== 1) return false;
+  const sel = String(selector || "").trim();
+  if (!sel) return false;
+
+  // Support comma-separated selector lists
+  if (sel.includes(",")) {
+    return sel.split(",").some((part) => matchesSimpleSelector(el, part.trim()));
+  }
+
+  // Handle single-level descendant selectors like "details .foo" sparingly
+  const attrParts = [];
+  const stripped = sel.replace(/\[([^\]]+)\]/g, (_m, inner) => {
+    attrParts.push(inner.trim());
+    return "";
+  });
+
+  const tagMatch = stripped.match(/^[a-zA-Z][a-zA-Z0-9-]*/);
+  if (tagMatch && el.tagName.toLowerCase() !== tagMatch[0].toLowerCase()) {
+    return false;
+  }
+
+  const idMatch = stripped.match(/#([a-zA-Z0-9_-]+)/);
+  if (idMatch && el.id !== idMatch[1]) {
+    return false;
+  }
+
+  const classRe = /\.([a-zA-Z0-9_-]+)/g;
+  let cm;
+  while ((cm = classRe.exec(stripped)) !== null) {
+    if (!el.classList.contains(cm[1])) return false;
+  }
+
+  for (const attrExpr of attrParts) {
+    const eqIdx = attrExpr.indexOf("=");
+    if (eqIdx === -1) {
+      if (!el.hasAttribute(attrExpr)) return false;
+    } else {
+      const name = attrExpr.slice(0, eqIdx).trim();
+      const rawVal = attrExpr.slice(eqIdx + 1).trim();
+      const expected = rawVal.replace(/^["']|["']$/g, "");
+      if (String(el.getAttribute(name) ?? "") !== expected) return false;
+    }
+  }
+  return true;
+}
+
+class MockClassList {
+  constructor(el) {
+    this._el = el;
+  }
+  _tokens() {
+    return String(this._el._className || "")
+      .split(/\s+/)
+      .filter(Boolean);
+  }
+  _save(tokens) {
+    this._el._className = Array.from(new Set(tokens)).join(" ");
+  }
+  add(...names) {
+    const set = new Set(this._tokens());
+    for (const n of names) {
+      if (n) set.add(String(n));
+    }
+    this._save(set);
+  }
+  remove(...names) {
+    const drop = new Set(names.map(String));
+    this._save(this._tokens().filter((t) => !drop.has(t)));
+  }
+  contains(name) {
+    return this._tokens().includes(String(name));
+  }
+  toggle(name, force) {
+    const key = String(name);
+    const has = this.contains(key);
+    const next = force === undefined ? !has : Boolean(force);
+    if (next) this.add(key);
+    else this.remove(key);
+    return next;
+  }
+}
+
+class MockStyle {
+  constructor() {
+    this._props = new Map();
+  }
+  setProperty(k, v) {
+    this._props.set(String(k), String(v));
+  }
+  removeProperty(k) {
+    this._props.delete(String(k));
+  }
+  getPropertyValue(k) {
+    return this._props.get(String(k)) || "";
+  }
+}
+
+class MockElement {
+  constructor(tagName = "div", id = "") {
+    this.nodeType = 1;
+    this.tagName = String(tagName).toUpperCase();
+    this._id = String(id || "");
+    this._className = "";
+    this.classList = new MockClassList(this);
+    this.style = new MockStyle();
+    this._attrs = new Map();
+    this._listeners = new Map();
+    this._children = [];
+    this.parentElement = null;
+    this.ownerDocument = null;
+    this.textContent = "";
+    this._innerHTML = "";
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.open = false;
+    this.title = "";
+    this.href = "";
+    this.placeholder = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 100;
+    this.offsetWidth = 300;
+    this.offsetHeight = 100;
+    this.isConnected = true;
+    this.options = [];
+    this._rect = { left: 20, top: 20, right: 340, bottom: 44, width: 320, height: 24 };
+    if (this._id) this._attrs.set("id", this._id);
+  }
+  get id() {
+    return this._id;
+  }
+  set id(val) {
+    this._id = String(val || "");
+    if (this._id) this._attrs.set("id", this._id);
+    else this._attrs.delete("id");
+    if (this.ownerDocument && this._id) {
+      this.ownerDocument._register(this);
+    }
+  }
+  get className() {
+    return this._className;
+  }
+  set className(val) {
+    this._className = String(val || "");
+    this._attrs.set("class", this._className);
+  }
+  get innerHTML() {
+    return this._innerHTML;
+  }
+  set innerHTML(val) {
+    this._innerHTML = String(val ?? "");
+    if (this._innerHTML === "") {
+      this._children = [];
+    }
+  }
+  get children() {
+    return this._children.slice();
+  }
+  get firstElementChild() {
+    return this._children[0] || null;
+  }
+  getAttribute(name) {
+    const key = String(name);
+    if (key === "id") return this._id || null;
+    if (key === "class") return this._className || null;
+    return this._attrs.has(key) ? this._attrs.get(key) : null;
+  }
+  hasAttribute(name) {
+    const key = String(name);
+    if (key === "id") return Boolean(this._id);
+    if (key === "class") return Boolean(this._className);
+    return this._attrs.has(key);
+  }
+  setAttribute(name, val) {
+    const key = String(name);
+    const s = String(val);
+    this._attrs.set(key, s);
+    if (key === "id") this.id = s;
+    else if (key === "class") this._className = s;
+    else if (key === "value") this.value = s;
+    else if (key === "open") this.open = true;
+  }
+  removeAttribute(name) {
+    const key = String(name);
+    this._attrs.delete(key);
+    if (key === "open") this.open = false;
+  }
+  appendChild(child) {
+    if (!child) return child;
+    if (child.parentElement) child.parentElement.removeChild(child);
+    child.parentElement = this;
+    child.ownerDocument = this.ownerDocument;
+    child.isConnected = this.isConnected;
+    this._children.push(child);
+    if (this.tagName === "SELECT" && child.tagName === "OPTION") {
+      this.options.push(child);
+    }
+    if (this.ownerDocument) {
+      this.ownerDocument._registerTree(child);
+    }
+    return child;
+  }
+  removeChild(child) {
+    const idx = this._children.indexOf(child);
+    if (idx !== -1) this._children.splice(idx, 1);
+    if (this.tagName === "SELECT") {
+      const oi = this.options.indexOf(child);
+      if (oi !== -1) this.options.splice(oi, 1);
+    }
+    child.parentElement = null;
+    return child;
+  }
+  remove() {
+    if (this.parentElement) this.parentElement.removeChild(this);
+    this.isConnected = false;
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  closest(selector) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (matchesSimpleSelector(cur, selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const results = [];
+    const visit = (node) => {
+      for (const ch of node._children) {
+        if (matchesSimpleSelector(ch, selector)) results.push(ch);
+        visit(ch);
+      }
+    };
+    visit(this);
+    return results;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+  addEventListener(type, fn) {
+    const k = String(type);
+    if (!this._listeners.has(k)) this._listeners.set(k, []);
+    this._listeners.get(k).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const k = String(type);
+    const arr = this._listeners.get(k);
+    if (!arr) return;
+    const idx = arr.indexOf(fn);
+    if (idx !== -1) arr.splice(idx, 1);
+  }
+  dispatchEvent(ev) {
+    const event = {
+      type: ev.type,
+      target: ev.target || this,
+      relatedTarget: ev.relatedTarget || null,
+      key: ev.key || "",
+      bubbles: ev.bubbles !== false,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+    };
+    let cur = this;
+    while (cur) {
+      const fns = cur._listeners.get(event.type) || [];
+      for (const fn of fns.slice()) fn(event);
+      if (!event.bubbles) break;
+      cur = cur.parentElement || (cur === this.ownerDocument?.body ? this.ownerDocument : null);
+    }
+    return event;
+  }
+  getBoundingClientRect() {
+    return { ...this._rect };
+  }
+  focus() {}
+  blur() {}
+  select() {}
+  scrollIntoView() {}
+}
+
+class MockStorage {
+  constructor() {
+    this._map = new Map();
+  }
+  getItem(k) {
+    const key = String(k);
+    return this._map.has(key) ? this._map.get(key) : null;
+  }
+  setItem(k, v) {
+    this._map.set(String(k), String(v));
+  }
+  removeItem(k) {
+    this._map.delete(String(k));
+  }
+}
+
+class MockClock {
+  constructor() {
+    this.now = 1000000;
+    this._nextId = 1;
+    this._timers = new Map();
+  }
+  setTimeout(fn, delay = 0) {
+    const id = this._nextId++;
+    this._timers.set(id, { id, fn, at: this.now + Math.max(0, Number(delay) || 0) });
+    return id;
+  }
+  clearTimeout(id) {
+    this._timers.delete(id);
+  }
+  async advance(ms) {
+    const target = this.now + Math.max(0, Number(ms) || 0);
+    while (true) {
+      let next = null;
+      for (const t of this._timers.values()) {
+        if (t.at <= target && (!next || t.at < next.at || (t.at === next.at && t.id < next.id))) {
+          next = t;
+        }
+      }
+      if (!next) break;
+      this._timers.delete(next.id);
+      this.now = next.at;
+      next.fn();
+      await flushMicrotasks();
+    }
+    this.now = target;
+  }
+  get pendingCount() {
+    return this._timers.size;
+  }
+}
+
+async function flushMicrotasks(turns = 6) {
+  for (let i = 0; i < turns; i++) {
+    await Promise.resolve();
+  }
+}
+
+function makeSandbox({ harnessMode = true, hash = "", fetchImpl = null, prefillElements = [], authToken = "", extraTestExports = [] } = {}) {
+  const clock = new MockClock();
+  const byId = new Map();
+  const docListeners = new Map();
+  const winListeners = new Map();
+
+  const documentElement = new MockElement("html");
+  documentElement.setAttribute("data-theme", "dark");
+  const body = new MockElement("body");
+
+  const document = {
+    documentElement,
+    body,
+    hidden: false,
+    _register(el) {
+      if (el.id) byId.set(el.id, el);
+    },
+    _registerTree(el) {
+      if (el.id) byId.set(el.id, el);
+      for (const ch of el._children) this._registerTree(ch);
+    },
+    createElement(tag) {
+      const el = new MockElement(tag);
+      el.ownerDocument = document;
+      return el;
+    },
+    ensureElement(id, tag = "div") {
+      if (byId.has(id)) return byId.get(id);
+      const el = new MockElement(tag, id);
+      body.appendChild(el);
+      byId.set(id, el);
+      return el;
+    },
+    getElementById(id) {
+      return byId.get(String(id)) || null;
+    },
+    querySelectorAll(selector) {
+      return body.querySelectorAll(selector);
+    },
+    querySelector(selector) {
+      return body.querySelector(selector);
+    },
+    addEventListener(type, fn) {
+      const k = String(type);
+      if (!docListeners.has(k)) docListeners.set(k, []);
+      docListeners.get(k).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = docListeners.get(String(type));
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx !== -1) arr.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      const event = {
+        type: ev.type,
+        target: ev.target || body,
+        relatedTarget: ev.relatedTarget || null,
+        key: ev.key || "",
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {},
+      };
+      const fns = docListeners.get(event.type) || [];
+      for (const fn of fns.slice()) fn(event);
+      return event;
+    },
+    execCommand() {
+      return false;
+    },
+  };
+
+  documentElement.ownerDocument = document;
+  body.ownerDocument = document;
+  documentElement.appendChild(body);
+
+  // Common elements used across UI tests
+  const commonIds = [
+    ["toast-stack", "div"],
+    ["disconnect-banner", "div"],
+    ["disconnect-banner-title", "strong"],
+    ["disconnect-banner-text", "span"],
+    ["btn-reconnect-retry", "button"],
+    ["sync-indicator", "span"],
+    ["btn-theme-toggle", "button"],
+    ["ui-opacity-slider", "input"],
+    ["ui-opacity-val", "span"],
+    ["ov-uninit-hero", "div"],
+    ["ov-live-content", "div"],
+    ["ov-rail-overseers", "aside"],
+    ["ov-rail-solvers", "aside"],
+    ["overview-paused-banner", "div"],
+    ["paused-banner-title", "strong"],
+    ["paused-banner-detail", "span"],
+    ["btn-banner-clear-project-pause", "button"],
+    ["ov-rt-sub", "span"],
+    ["ov-pending-points", "span"],
+    ["ov-pending-points-sub", "span"],
+    ["ov-tile-pending-pts", "div"],
+    ["ov-solves-total", "span"],
+    ["ov-local-proofs-sub", "span"],
+    ["ov-solves-1h", "span"],
+    ["ov-pts-1h", "span"],
+    ["ov-solves-4h", "span"],
+    ["ov-solves-24h", "span"],
+    ["ov-local-active", "span"],
+    ["ov-local-queue-sub", "span"],
+    ["ov-ext-handle-link", "a"],
+    ["ov-ext-sync-meta", "span"],
+    ["ov-earned-points", "span"],
+    ["ov-earned-points-sub", "span"],
+    ["ov-credited-proofs", "span"],
+    ["ov-credited-proofs-sub", "span"],
+    ["ov-ext-waiting", "span"],
+    ["ov-ext-waiting-sub", "span"],
+    ["ov-ext-leases", "span"],
+    ["ov-ext-leases-sub", "span"],
+    ["ov-workers-tbody", "tbody"],
+    ["ov-hygiene-status", "span"],
+    ["ov-fleet-flags", "div"],
+    ["ov-feed-list", "div"],
+    ["ov-results-list", "div"],
+    ["ov-pools-list", "div"],
+    ["ov-daemon-list", "div"],
+    ["ov-overseer-feeds-list", "div"],
+    ["ov-solver-feeds-list", "div"],
+    ["ov-overseer-feed-count", "span"],
+    ["ov-solver-feed-count", "span"],
+    ["ov-overseer-sort", "select"],
+    ["ov-solver-sort", "select"],
+    ["btn-overseer-feeds-toggle", "button"],
+    ["btn-solver-feeds-toggle", "button"],
+    ["btn-wiz-provision", "button"],
+    ["btn-wiz-provision-cancel", "button"],
+    ["wiz-prov-status", "span"],
+    ["wiz-prov-progress", "div"],
+    ["wiz-prov-stages", "ol"],
+    ["wiz-prov-bar-fill", "div"],
+    ["wiz-prov-pct", "span"],
+    ["wiz-prov-stage-summary", "span"],
+    ["wiz-prov-done-banner", "div"],
+    ["wiz-prov-log-details", "details"],
+    ["wiz-prov-log", "pre"],
+    ["wiz-step4-mcp-summary", "div"],
+    ["wiz-ssh-path", "input"],
+    ["wiz-ssh-status-badge", "span"],
+    ["wiz-ssh-pub", "pre"],
+    ["wiz-ssh-pub-wrap", "div"],
+    ["wiz-skip-clone", "input"],
+    ["wiz-skip-cache", "input"],
+    ["wiz-workers", "input"],
+    ["wiz-submitters", "input"],
+    ["wiz-handle", "input"],
+    ["wiz-sub-mode", "select"],
+    ["wiz-workspace", "input"],
+    ["wiz-harness", "select"],
+    ["wiz-model", "input"],
+    ["wiz-tier", "select"],
+    ["wiz-remote-nodes-list", "div"],
+    ["wiz-remote-test-result", "div"],
+    ["wiz-lease-cap-note", "div"],
+    ["wiz-hw-summary", "span"],
+    ["wiz-profile-cards", "div"],
+    ["set-pools-list", "div"],
+    ["set-backend-provider", "select"],
+    ["settings-reload-banner", "div"],
+    ["settings-unsaved-badge", "span"],
+    ["blocked-external-banner", "div"],
+    ["blocked-external-text", "span"],
+    ["lts-help-popover", "div"],
+    ["lts-help-title", "div"],
+    ["lts-help-body", "div"],
+  ];
+  for (const [id, tag] of commonIds) {
+    document.ensureElement(id, tag);
+  }
+  for (const [id, tag] of prefillElements) {
+    document.ensureElement(id, tag);
+  }
+
+  const sessionStorage = new MockStorage();
+  const localStorage = new MockStorage();
+  const location = {
+    pathname: "/",
+    search: "",
+    hash,
+    port: "8787",
+  };
+  const history = {
+    replaceState(_state, _title, url) {
+      const s = String(url || "");
+      const hashIdx = s.indexOf("#");
+      const beforeHash = hashIdx === -1 ? s : s.slice(0, hashIdx);
+      location.hash = hashIdx === -1 ? "" : s.slice(hashIdx);
+      const qIdx = beforeHash.indexOf("?");
+      location.pathname = qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx);
+      location.search = qIdx === -1 ? "" : beforeHash.slice(qIdx);
+    },
+  };
+
+  const fetchCalls = [];
+  const defaultFetch = async (url, opts = {}) => {
+    fetchCalls.push({ url: String(url), opts });
+    if (typeof fetchImpl === "function") {
+      return fetchImpl(String(url), opts);
+    }
+    return jsonResponse(200, { ok: true });
+  };
+
+  const window = {
+    location,
+    history,
+    sessionStorage,
+    localStorage,
+    innerWidth: 1440,
+    innerHeight: 900,
+    getComputedStyle() {
+      return { overflowY: "visible", overflowX: "visible", maxHeight: "none" };
+    },
+    addEventListener(type, fn) {
+      const k = String(type);
+      if (!winListeners.has(k)) winListeners.set(k, []);
+      winListeners.get(k).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = winListeners.get(String(type));
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx !== -1) arr.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      const fns = winListeners.get(String(ev.type)) || [];
+      for (const fn of fns.slice()) fn(ev);
+    },
+  };
+
+  const contextObj = {
+    window,
+    document,
+    navigator: {},
+    Element: MockElement,
+    location,
+    history,
+    fetch: defaultFetch,
+    setTimeout: (fn, ms) => clock.setTimeout(fn, ms),
+    clearTimeout: (id) => clock.clearTimeout(id),
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    RegExp,
+    Number,
+    String,
+    Boolean,
+    Error,
+    Promise,
+  };
+  if (harnessMode) {
+    contextObj.__LTS_NODE_TEST_HARNESS__ = true;
+  }
+  contextObj.globalThis = contextObj;
+
+  const ctx = vm.createContext(contextObj);
+  let srcToRun = authToken
+    ? APP_JS_SOURCE.replace('let authToken = "";', () => `let authToken = ${JSON.stringify(String(authToken))};`)
+    : APP_JS_SOURCE;
+  if (extraTestExports.length > 0) {
+    const marker = "globalThis.__LTS_TEST_EXPORTS__ = {";
+    const missing = extraTestExports.filter((name) => {
+      const m = srcToRun.slice(srcToRun.indexOf(marker));
+      return !new RegExp(`\\b${name}\\b`).test(m);
+    });
+    if (missing.length > 0) {
+      srcToRun = srcToRun.replace(marker, `${marker}\n      ${missing.join(",\n      ")},`);
+    }
+  }
+  vm.runInContext(srcToRun, ctx, { filename: APP_JS_PATH });
+
+  return {
+    ctx,
+    exports: contextObj.__LTS_TEST_EXPORTS__ || null,
+    document,
+    window,
+    location,
+    sessionStorage,
+    localStorage,
+    clock,
+    fetchCalls,
+    docListeners,
+    toastTexts() {
+      return document.getElementById("toast-stack").children.map((c) => c.textContent);
+    },
+  };
+}
+
+function jsonResponse(status, body) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    async json() {
+      return body;
+    },
+  };
+}
+
+function addPoolRow(document, container, idx, fields) {
+  const row = document.createElement("div");
+  row.className = "pool-row-card";
+  row.setAttribute("data-pool-row", String(idx));
+  for (const [k, v] of Object.entries(fields)) {
+    const inp = document.createElement("input");
+    inp.setAttribute("data-pool-idx", String(idx));
+    inp.setAttribute("data-pool-key", k);
+    inp.value = v == null ? "" : String(v);
+    row.appendChild(inp);
+  }
+  container.appendChild(row);
+}
+
+test("applyRailGeometry clamps dimensions and preserves null auto-width on height-only drag", () => {
+  const sb = makeSandbox();
+  const leftRail = sb.document.getElementById("ov-rail-overseers");
+  const leftShell = sb.document.createElement("div");
+  leftShell.className = "rail-shell";
+  leftRail.appendChild(leftShell);
+  leftRail._rect = { left: 0, top: 80, right: 500, bottom: 800, width: 500, height: 720 };
+
+  // Height-only drag while width is auto (null) must keep width null and gap 0
+  const autoRes = sb.exports.applyRailGeometry("left", { height: 420, persist: true, skipServer: true });
+  assert.equal(autoRes.width, null);
+  assert.equal(autoRes.gap, 0);
+  assert.equal(autoRes.height, 420);
+  assert.equal(sb.exports.state.railLeftW, null);
+  assert.equal(sb.exports.state.railLeftH, 420);
+  assert.equal(leftShell.classList.contains("has-custom-height"), true);
+
+  // Out-of-range width/gap/height are clamped to container bounds; below-min height resets to auto (null)
+  const clamped = sb.exports.applyRailGeometry("left", { width: 900, gap: 250, height: 90, persist: true, skipServer: true });
+  assert.equal(clamped.width, 500);
+  assert.equal(clamped.gap, 0);
+  assert.equal(clamped.height, null);
+
+  const shrunk = sb.exports.applyRailGeometry("left", { width: 100, gap: 400, height: 9999, persist: true, skipServer: true });
+  assert.equal(shrunk.width, null);
+  assert.equal(shrunk.gap, 0);
+  assert.equal(shrunk.height, 808);
+});
+
+test("readSettingsFormPayload validates pool names, 64-worker cap, 40+24 acceptance, and canonical bounds", () => {
+  const sb = makeSandbox();
+  const poolsBox = sb.document.getElementById("set-pools-list");
+  sb.exports.state.settings = {
+    has_config: true,
+    config_version: "abc123",
+    config: {},
+    validation_bounds: {
+      pools: {
+        workers: { min: 1, max: 64 },
+      },
+    },
+  };
+
+  // Create field error targets for inspection
+  const errPools = sb.document.createElement("span");
+  errPools.className = "field-error";
+  errPools.setAttribute("data-err", "pools");
+  sb.document.body.appendChild(errPools);
+  const errName0 = sb.document.createElement("span");
+  errName0.className = "field-error";
+  errName0.setAttribute("data-err", "pools.0.name");
+  sb.document.body.appendChild(errName0);
+  const errWorkers0 = sb.document.createElement("span");
+  errWorkers0.className = "field-error";
+  errWorkers0.setAttribute("data-err", "pools.0.workers");
+  sb.document.body.appendChild(errWorkers0);
+  const errWorkers1 = sb.document.createElement("span");
+  errWorkers1.className = "field-error";
+  errWorkers1.setAttribute("data-err", "pools.1.workers");
+  sb.document.body.appendChild(errWorkers1);
+
+  // Invalid pool name rejected
+  addPoolRow(sb.document, poolsBox, 0, {
+    name: "Invalid Name!",
+    harness: "codex",
+    workers: 2,
+    tier: "any",
+  });
+  sb.exports.state.settingsPools = [{ name: "Invalid Name!" }];
+  assert.equal(sb.exports.readSettingsFormPayload(), null);
+  assert.match(errName0.textContent, /Pool name must match/);
+
+  // 40 + 25 = 65 > 64 rejected
+  poolsBox.innerHTML = "";
+  addPoolRow(sb.document, poolsBox, 0, {
+    name: "alpha",
+    harness: "codex",
+    workers: 40,
+    tier: "any",
+  });
+  addPoolRow(sb.document, poolsBox, 1, {
+    name: "beta",
+    harness: "claude-code",
+    workers: 25,
+    tier: "any",
+  });
+  sb.exports.state.settingsPools = [{ name: "alpha" }, { name: "beta" }];
+  assert.equal(sb.exports.readSettingsFormPayload(), null);
+  assert.match(errPools.textContent, /exceed 64/);
+
+  // 40 + 24 = 64 accepted
+  poolsBox.querySelectorAll("[data-pool-idx]").forEach((el) => {
+    if (el.getAttribute("data-pool-idx") === "1" && el.getAttribute("data-pool-key") === "workers") {
+      el.value = "24";
+    }
+  });
+  const okPayload = sb.exports.readSettingsFormPayload();
+  assert.ok(okPayload);
+  assert.equal(okPayload.pools[0].workers + okPayload.pools[1].workers, 64);
+
+  // Canonical validation_bounds overrides respected (pool 0's 40 exceeds new max 32)
+  sb.exports.state.settings.validation_bounds.pools.workers = { min: 1, max: 32 };
+  assert.equal(sb.exports.readSettingsFormPayload(), null);
+  assert.match(errWorkers0.textContent, /between 1 and 32/);
+});
+
+test("normalizePoolForEditor fills missing and invalid pool fields cleanly", () => {
+  const sb = makeSandbox();
+  const empty = sb.exports.normalizePoolForEditor(null, 1);
+  assert.equal(empty.name, "pool-2");
+  assert.equal(empty.effort, "default");
+  assert.ok(empty.workers >= 1);
+
+  const normalized = sb.exports.normalizePoolForEditor(
+    {
+      name: "mixed",
+      harness: "codex",
+      effort: " HIGH ",
+      workers: ["w1", "w2", "w3"],
+      worker_names: ["w1", "w2", "w3"],
+    },
+    0
+  );
+  assert.equal(normalized.effort, "high");
+  assert.equal(normalized.workers, 3);
+  assert.deepEqual(Array.from(normalized.worker_names), ["w1", "w2", "w3"]);
+  assert.equal("max_attempt_minutes" in normalized, false);
+  assert.equal("daily_budget_usd" in normalized, false);
+});
+
+test("saveWizardStep1Backend keeps running pools untouched on failed save and restarts only previously running ones on success", async () => {
+  // Failure path: /api/settings returns ok:false -> zero stop calls
+  const sbFail = makeSandbox({
+    authToken: "tok-test",
+    fetchImpl: async (url) => {
+      if (url === "/api/settings") {
+        return jsonResponse(400, { ok: false, errors: { backend: "Invalid backend" } });
+      }
+      return jsonResponse(200, { ok: true });
+    },
+  });
+  sbFail.exports.state.wizardCompileMode = "local";
+  sbFail.exports.state.overview = {
+    has_config: true,
+    config_version: "v1",
+    audit: { daemons: { running_count: 1, daemons: [{ name: "submitter-1", running: true }] } },
+    pools: [
+      { name: "running-pool", harness: "codex", running_count: 2 },
+      { name: "stopped-pool", harness: "claude-code", running_count: 0 },
+    ],
+    overseers_runtime: {
+      overseers: [
+        { harness: "codex", mode: "cli_dispatch", running: true, binary_available: true },
+        { harness: "claude-code", mode: "cli_dispatch", running: false, binary_available: true },
+      ],
+    },
+  };
+  await sbFail.exports.saveWizardStep1Backend();
+  const failUrls = sbFail.fetchCalls.map((c) => c.url);
+  assert.ok(failUrls.includes("/api/settings"));
+  assert.equal(failUrls.includes("/api/pools/stop"), false);
+  assert.equal(failUrls.includes("/api/overseers/stop"), false);
+
+  // Success path: restarts only running-pool and codex overseer
+  const calls = [];
+  const sbOk = makeSandbox({
+    authToken: "tok-test",
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, body: opts.body ? JSON.parse(opts.body) : null });
+      if (url === "/api/settings") {
+        return jsonResponse(200, {
+          ok: true,
+          config_version: "v2",
+          config: { backend: { provider: "local", fallback_local: true, nodes: [] } },
+          paused: false,
+          project_paused: false,
+          blocked_external: false,
+          reload_impact: { needs_daemon_restart: false, needs_worktree_provision: false },
+          removed_running_overseers: [],
+        });
+      }
+      return jsonResponse(200, { ok: true, overseers: [] });
+    },
+  });
+  sbOk.exports.state.wizardCompileMode = "local";
+  sbOk.exports.state.overview = {
+    has_config: true,
+    config_version: "v1",
+    audit: { daemons: { running_count: 1, daemons: [{ name: "submitter-1", running: true }] } },
+    pools: [
+      { name: "running-pool", harness: "codex", running_count: 2 },
+      { name: "stopped-pool", harness: "claude-code", running_count: 0 },
+    ],
+    overseers_runtime: {
+      overseers: [
+        { harness: "codex", mode: "cli_dispatch", running: true, binary_available: true },
+        { harness: "claude-code", mode: "cli_dispatch", running: false, binary_available: true },
+      ],
+    },
+  };
+  await sbOk.exports.saveWizardStep1Backend();
+  assert.deepEqual(
+    calls.filter((c) => c.url === "/api/pools/start").map((c) => c.body.pool),
+    ["running-pool"]
+  );
+  assert.deepEqual(
+    calls.filter((c) => c.url === "/api/overseers/start").map((c) => c.body.harness),
+    ["codex"]
+  );
+});
+
+test("stopEntireFleet surfaces overseer stop failure and ensureFleetUnpausedForStart passes project_wide false", async () => {
+  const sb = makeSandbox({
+    authToken: "tok-test",
+    fetchImpl: async (url, opts) => {
+      if (url === "/api/pools/stop") return jsonResponse(200, { ok: true, stopped_count: 1 });
+      if (url === "/api/overseers/stop") {
+        return jsonResponse(500, {
+          ok: false,
+          overseers: [{ harness: "codex", ok: false, error: "pid protected" }],
+        });
+      }
+      if (url === "/api/daemons/down") return jsonResponse(200, { ok: true, results: [] });
+      if (url === "/api/fleet/resume") {
+        const body = JSON.parse(opts.body);
+        assert.equal(body.project_wide, false);
+        return jsonResponse(200, { ok: true, project_paused_remaining: false });
+      }
+      return jsonResponse(200, { ok: true });
+    },
+  });
+  sb.exports.state.overview = {
+    paused: "PAUSED.flag",
+    paused_flag: "PAUSED.flag",
+    audit: { daemons: { running_count: 1, daemons: [] }, halt: { paused: true } },
+  };
+
+  const stopRes = await sb.exports.stopEntireFleet();
+  assert.equal(stopRes.ok, false);
+  assert.ok(stopRes.errors.some((e) => e.includes("codex") && e.includes("pid protected")));
+  assert.ok(sb.toastTexts().some((t) => t.includes("pid protected")));
+
+  const unpauseRes = await sb.exports.ensureFleetUnpausedForStart();
+  assert.equal(unpauseRes.ok, true);
+  assert.equal(unpauseRes.unpaused, true);
+  const resumeCall = sb.fetchCalls.find((c) => c.url === "/api/fleet/resume");
+  assert.ok(resumeCall);
+  assert.equal(JSON.parse(resumeCall.opts.body).project_wide, false);
+});
+
+test("consumeBootstrapHash preserves hash on 503 failure and strips it after successful exchange", async () => {
+  // Direct helper preserves #bootstrap=
+  const sbDirect = makeSandbox({ hash: "#bootstrap=nonce%2Dabc&tab=overview" });
+  const nonce = sbDirect.exports.consumeBootstrapHash();
+  assert.equal(nonce, "nonce-abc");
+  assert.equal(sbDirect.location.hash, "#bootstrap=nonce%2Dabc&tab=overview");
+
+  // Full bootstrap: 503 transient failure keeps #bootstrap=
+  const sb503 = makeSandbox({
+    harnessMode: false,
+    hash: "#bootstrap=retry-token&keep=1",
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/exchange") {
+        return jsonResponse(503, { ok: false, error: "temporarily unavailable" });
+      }
+      return jsonResponse(200, { ok: true });
+    },
+  });
+  const init503 = sb503.docListeners.get("DOMContentLoaded")[0];
+  await init503();
+  assert.ok(sb503.location.hash.includes("bootstrap=retry-token"));
+
+  // Full bootstrap: 200 success strips #bootstrap= while preserving unrelated fragment params
+  const sb200 = makeSandbox({
+    harnessMode: false,
+    hash: "#bootstrap=good-token&keep=1",
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/exchange") {
+        return jsonResponse(200, { ok: true, token: "session-xyz" });
+      }
+      if (url === "/api/bootstrap") {
+        return jsonResponse(200, { ok: true, initialized: true, workspace_root: "/tmp/ws" });
+      }
+      if (url.startsWith("/api/overview")) {
+        return jsonResponse(200, { ok: true, initialized: true, has_config: true, audit: {}, pools: [] });
+      }
+      if (url.startsWith("/api/wizard/provision")) {
+        return jsonResponse(200, { status: "idle" });
+      }
+      return jsonResponse(200, { ok: true });
+    },
+  });
+  const init200 = sb200.docListeners.get("DOMContentLoaded")[0];
+  await init200();
+  await flushMicrotasks();
+  assert.equal(sb200.location.hash.includes("bootstrap="), false);
+  assert.equal(sb200.location.hash, "#keep=1");
+  assert.equal(sb200.sessionStorage.getItem("lts_api_token"), "session-xyz");
+});
+
+test("pollProvisionJob clears provJobId on idle/retry exhaustion and renders MCP snippet & clears ghVerify on done", async () => {
+  // idle clears provJobId
+  const sbIdle = makeSandbox({
+    authToken: "tok-test",
+    fetchImpl: async () => jsonResponse(200, { status: "idle", total_lines: 0, logs: [] }),
+  });
+  sbIdle.exports.state.provJobId = "job-1";
+  sbIdle.exports.pollProvisionJob(1);
+  await sbIdle.clock.advance(5);
+  assert.equal(sbIdle.exports.state.provJobId, "");
+  assert.equal(sbIdle.document.getElementById("wiz-prov-status").textContent, "Server Reset");
+
+  // retry exhaustion clears provJobId
+  let errCount = 0;
+  const sbErr = makeSandbox({
+    authToken: "tok-test",
+    fetchImpl: async () => {
+      errCount += 1;
+      throw new Error("boom");
+    },
+  });
+  sbErr.exports.state.provJobId = "job-2";
+  sbErr.exports.pollProvisionJob(1);
+  await sbErr.clock.advance(60000);
+  assert.equal(errCount, 6);
+  assert.equal(sbErr.exports.state.provJobId, "");
+  assert.equal(sbErr.document.getElementById("wiz-prov-status").textContent, "Poll Error");
+
+  // done renders mcp_registrations snippet and clears wizardGhVerify when SSH key was created
+  const sbDone = makeSandbox({
+    authToken: "tok-test",
+    fetchImpl: async (url) => {
+      if (url.startsWith("/api/wizard/provision")) {
+        return jsonResponse(200, {
+          id: "job-3",
+          status: "done",
+          total_lines: 1,
+          logs: ["done"],
+          result: {
+            ssh_key: { path: "/home/u/.ssh/id_ed25519", public_key: "ssh-ed25519 AAAATEST" },
+            mcp_registrations: [
+              {
+                harness: "generic-mcp",
+                ok: true,
+                written: false,
+                manual_required: true,
+                snippet: { mcpServers: { lts: { command: "lts-fleet" } } },
+                message: "Paste manually",
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse(200, { ok: true, audit: {}, pools: [] });
+    },
+  });
+  sbDone.exports.state.provJobId = "job-3";
+  sbDone.exports.state.wizardGhVerify = { handle: "olduser", on_github: false };
+  sbDone.exports.pollProvisionJob(1);
+  await sbDone.clock.advance(5);
+  assert.equal(sbDone.exports.state.wizardGhVerify, null);
+  const sumEl = sbDone.document.getElementById("wiz-step4-mcp-summary");
+  assert.equal(sumEl.classList.contains("hidden"), false);
+  assert.match(sumEl.innerHTML, /Manual setup needed/);
+  assert.match(sumEl.innerHTML, /mcpServers/);
+});
+
+test("renderOverview renders stale hygiene, fallback est, graduated count placement, sync unavailable, blocked/paused, FAIL on rc=0, and bare hidden", () => {
+  const sb = makeSandbox();
+  sb.exports.renderOverview({
+    initialized: true,
+    has_config: true,
+    project_paused: false,
+    paused: false,
+    hygiene: { status: "stale", snapshot_age_sec: 300 },
+    realtime_metrics: {
+      pending_points_total: 12,
+      pending_points_direct: 8,
+      pending_points_step_held: 4,
+      pending_points_has_fallback_estimates: true,
+      pending_points_has_catalog_estimates: false,
+      local_verified_total: 5,
+      pending_proofs_queued: 1,
+      pending_proofs_uploading: 1,
+      pending_proofs_sent: 1,
+      graduated_proofs_total: 2,
+      active_solvers_count: 2,
+      configured_workers_count: 4,
+      active_claims_count: 2,
+      local_queue_count: 3,
+      solves_per_hour: { "1h": 1, "4h": 0.5, "24h": 0.25 },
+      pts_per_hour: { "1h": 12 },
+    },
+    external_profile: {
+      status: "stale",
+      handle: "tester",
+      earned_points: null,
+      age_sec: null,
+    },
+    audit: {
+      host: { ram_used_gb: 8, ram_total_gb: 32, ram_avail_gb: 24, ram_used_pct: 25, cpus: 8 },
+      daemons: { running_count: 0, daemons: [] },
+      fleet_flags: ["NO_AUTO_FLAGS"],
+      workers: [
+        { worker: "a", harness: "antigravity", state: "BLOCKED_EXTERNAL", active_claims: [], flags: [] },
+        { worker: "b", harness: "antigravity", state: "PAUSED", active_claims: [], flags: [] },
+      ],
+    },
+    pools: [],
+    feed: [],
+    recent_results: [
+      { event: "submit_fail_no_transfer", rc: 0, problem: "prob_xyz", ts: "2026-12-29T10:00:00Z" },
+    ],
+  });
+
+  assert.equal(sb.document.getElementById("ov-hygiene-status").textContent, "Health Monitor: Stale");
+  assert.equal(sb.document.getElementById("ov-rt-sub").textContent, "Includes fallback est.");
+  assert.match(sb.document.getElementById("ov-local-proofs-sub").textContent, /2 credited/);
+  assert.equal(sb.document.getElementById("ov-credited-proofs-sub").textContent.includes("credited"), false);
+  assert.equal(sb.document.getElementById("ov-ext-sync-meta").textContent, "Sync unavailable");
+  assert.equal(sb.document.getElementById("ov-ext-sync-meta").textContent.includes("(stale)"), false);
+  const tbodyHtml = sb.document.getElementById("ov-workers-tbody").innerHTML;
+  assert.match(tbodyHtml, />Blocked</);
+  assert.match(tbodyHtml, />Paused</);
+  assert.match(sb.document.getElementById("ov-results-list").innerHTML, /badge-err">FAIL</);
+  assert.equal(sb.document.getElementById("btn-banner-clear-project-pause").hidden, true);
+
+  // Project-paused flips bare hidden to false
+  sb.exports.renderOverview({
+    initialized: true,
+    has_config: true,
+    project_paused: true,
+    paused: "PROJECT_PAUSED.flag",
+    audit: { halt: { paused: true, project_paused: true }, workers: [], daemons: { daemons: [] } },
+    pools: [],
+  });
+  assert.equal(sb.document.getElementById("btn-banner-clear-project-pause").hidden, false);
+});
+
+test("initHelpPopovers switches immediately between tips and hides cleanly on leave", async () => {
+  const sb = makeSandbox();
+  const tip1 = sb.document.createElement("button");
+  tip1.className = "help-tip";
+  tip1.setAttribute("data-help-title", "Tip One");
+  tip1.setAttribute("data-help", "Body one");
+  const tip2 = sb.document.createElement("button");
+  tip2.className = "help-tip";
+  tip2.setAttribute("data-help-title", "Tip Two");
+  tip2.setAttribute("data-help", "Body two");
+  sb.document.body.appendChild(tip1);
+  sb.document.body.appendChild(tip2);
+
+  sb.exports.initHelpPopovers();
+  const pop = sb.document.getElementById("lts-help-popover");
+
+  sb.document.dispatchEvent({ type: "mouseover", target: tip1 });
+  await sb.clock.advance(250);
+  assert.equal(pop.classList.contains("hidden"), false);
+  assert.equal(tip1.classList.contains("open"), true);
+  assert.equal(sb.document.getElementById("lts-help-title").textContent, "Tip One");
+
+  // Move directly to tip2 then leave before 250ms
+  sb.document.dispatchEvent({ type: "mouseout", target: tip1, relatedTarget: tip2 });
+  sb.document.dispatchEvent({ type: "mouseover", target: tip2 });
+  assert.equal(tip1.classList.contains("open"), false);
+  assert.equal(tip1.getAttribute("aria-expanded"), "false");
+  assert.equal(tip2.classList.contains("open"), true);
+  assert.equal(sb.document.getElementById("lts-help-title").textContent, "Tip Two");
+
+  sb.document.dispatchEvent({ type: "mouseout", target: tip2, relatedTarget: sb.document.body });
+  await sb.clock.advance(250);
+  assert.equal(pop.classList.contains("hidden"), true);
+  assert.equal(tip1.classList.contains("open"), false);
+  assert.equal(tip2.classList.contains("open"), false);
+});
+
+test("saveUiPrefsToServer dirtied keys are not clobbered by older applyServerUiPrefs payloads", () => {
+  const sb = makeSandbox();
+  sb.exports.saveUiPrefsToServer({ theme: "light", ui_opacity: 75 });
+  sb.exports.applyServerUiPrefs(
+    { theme: "dark", ui_opacity: 20, overseer_feed_sort: "recent" },
+    { respectLocalDirty: true }
+  );
+  // Dirtied keys were ignored; non-dirty key applied
+  assert.equal(sb.localStorage.getItem("lts_theme"), null);
+  assert.equal(sb.localStorage.getItem("lts_ui_opacity"), null);
+  assert.equal(sb.exports.state.overseerFeedSort, "recent");
+
+  // Older msgTs also cannot clobber dirty key
+  sb.exports.applyServerUiPrefs({ theme: "dark" }, { msgTs: 1 });
+  assert.equal(sb.localStorage.getItem("lts_theme"), null);
+});
+
+test("renderWizardDoctor reads saved submitter_count and sets skip_cache on remote-only configs", () => {
+  const sb = makeSandbox();
+  sb.exports.renderWizardDoctor({
+    has_config: true,
+    workspace_root: "/tmp/ws",
+    submitter_count: 3,
+    backend: { provider: "ssh", nodes: [{ id: "r1", transport: "ssh", host: "box" }] },
+    pools: [{ name: "default", harness: "codex", workers: 2 }],
+    host: { platform: "linux", logical_cpus: 8, total_ram_gb: 32, avail_ram_gb: 24 },
+    checks: [],
+    profiles: [],
+  });
+  assert.equal(sb.document.getElementById("wiz-submitters").value, "3");
+  assert.equal(sb.document.getElementById("wiz-skip-cache").checked, true);
+
+  // Local config leaves skip_cache unchecked
+  const sbLocal = makeSandbox();
+  sbLocal.exports.renderWizardDoctor({
+    has_config: true,
+    workspace_root: "/tmp/ws",
+    submission: { submitters: 2 },
+    backend: { provider: "local", nodes: [{ id: "local", transport: "local" }] },
+    pools: [{ name: "default", harness: "codex", workers: 2 }],
+    host: { platform: "linux", logical_cpus: 8, total_ram_gb: 32, avail_ram_gb: 24 },
+    checks: [],
+    profiles: [],
+  });
+  assert.equal(sbLocal.document.getElementById("wiz-submitters").value, "2");
+  assert.equal(sbLocal.document.getElementById("wiz-skip-cache").checked, false);
+});
+
+test("resetWorkspaceUiState clears wizardStep, skip boxes, custom provider options, feed state, and MCP summary", () => {
+  const sb = makeSandbox();
+  sb.exports.state.wizardStep = 4;
+  sb.document.getElementById("wiz-skip-clone").checked = true;
+  sb.document.getElementById("wiz-skip-cache").checked = true;
+  const provSel = sb.document.getElementById("set-backend-provider");
+  const customOpt = sb.document.createElement("option");
+  customOpt.value = "my.plugin:Backend";
+  customOpt.setAttribute("data-custom-provider", "1");
+  provSel.appendChild(customOpt);
+  sb.exports.state.openFeedItems.add("solver:a");
+  sb.exports.state.closedFeedGroups.add("codex");
+  sb.exports.state.feedViewMode.set("solver:a", "tx");
+  sb.exports.state.feedTranscripts.set("solver:a", { entries: [] });
+  sb.exports.state.feedPinnedBottom.set("solver:a", false);
+  sb.exports.state.openTxToolKeys.add("k1");
+  const mcpSum = sb.document.getElementById("wiz-step4-mcp-summary");
+  mcpSum.classList.remove("hidden");
+  mcpSum.innerHTML = "<div>old summary</div>";
+
+  sb.exports.resetWorkspaceUiState();
+
+  assert.equal(sb.exports.state.wizardStep, 1);
+  assert.equal(sb.document.getElementById("wiz-skip-clone").checked, false);
+  assert.equal(sb.document.getElementById("wiz-skip-cache").checked, false);
+  assert.equal(provSel.querySelectorAll("option[data-custom-provider]").length, 0);
+  assert.equal(sb.exports.state.openFeedItems.size, 0);
+  assert.equal(sb.exports.state.closedFeedGroups.size, 0);
+  assert.equal(sb.exports.state.feedViewMode.size, 0);
+  assert.equal(sb.exports.state.feedTranscripts.size, 0);
+  assert.equal(sb.exports.state.feedPinnedBottom.size, 0);
+  assert.equal(sb.exports.state.openTxToolKeys.size, 0);
+  assert.equal(mcpSum.classList.contains("hidden"), true);
+  assert.equal(mcpSum.innerHTML, "");
+});
+
+test("getCliOverseerCounts keeps stray running overseer counted when binary_available is false", () => {
+  const sb = makeSandbox();
+  const counts = sb.exports.getCliOverseerCounts({
+    overseers_runtime: {
+      overseers: [
+        { harness: "codex", mode: "cli_dispatch", running: true, stray: true, binary_available: false },
+        { harness: "claude-code", mode: "cli_dispatch", running: false, stray: true, binary_available: false },
+      ],
+    },
+  });
+  assert.deepEqual({ ...counts }, { expected: 1, running: 1 });
+});
+
+test("formatFeedEvent avoids colliding Armada label and raw rc= strings", () => {
+  const sb = makeSandbox();
+  const adv = sb.exports.formatFeedEvent({
+    kind: "bus_advisory",
+    topic: "WIN",
+    summary: "reuse simp lemma",
+  });
+  assert.equal(adv.includes("Armada"), false);
+  assert.match(adv, /Cross-harness advisory/);
+
+  for (const ev of [
+    { kind: "nudge_hook_fail", target_worker: "a", rc: 2, reason: "hook error" },
+    { kind: "submit_fail", problem: "p1", rc: 1 },
+    { kind: "compile_lint_fail", file: "Foo.lean", rc: 3 },
+  ]) {
+    const out = sb.exports.formatFeedEvent(ev);
+    assert.equal(out.includes("rc="), false, out);
+    assert.match(out, /code \d+/);
+  }
+});
+
+test("stale in-flight pollProvisionJob does not resurrect polling or overwrite cancelled state", async () => {
+  let resolvePoll;
+  const sb = makeSandbox({
+    authToken: "tok-test",
+    fetchImpl: (url) => {
+      if (url.startsWith("/api/wizard/provision")) {
+        return new Promise((res) => { resolvePoll = res; });
+      }
+      return Promise.resolve(jsonResponse(200, { ok: true }));
+    },
+  });
+  sb.exports.state.provJobId = "job-stale-1";
+  sb.exports.state.provPollSeq = 1;
+  sb.exports.pollProvisionJob(1);
+  await sb.clock.advance(5);
+  assert.ok(resolvePoll, "expected in-flight poll GET");
+
+  // Simulate Cancel: clear provJobId and bump provPollSeq before stale GET resolves
+  sb.exports.state.provJobId = "";
+  sb.exports.state.provPollSeq += 1;
+  sb.document.getElementById("wiz-prov-status").textContent = "Cancelled";
+
+  resolvePoll(jsonResponse(200, { id: "job-stale-1", status: "done", total_lines: 1, logs: ["late"] }));
+  await flushMicrotasks();
+  assert.equal(sb.document.getElementById("wiz-prov-status").textContent, "Cancelled");
+  assert.equal(sb.exports.state.wizardProvisionDone, false);
+});
+
+test("saveWizardStep1Backend stops stray running overseers without restarting them", async () => {
+  const calls = [];
+  const sb = makeSandbox({
+    authToken: "tok-test",
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, body: opts.body ? JSON.parse(opts.body) : null });
+      if (url === "/api/settings") {
+        return jsonResponse(200, {
+          ok: true,
+          config_version: "v2",
+          config: { backend: { provider: "local", fallback_local: true, nodes: [] } },
+          paused: false,
+          project_paused: false,
+          blocked_external: false,
+          reload_impact: { needs_daemon_restart: false, needs_worktree_provision: false },
+          removed_running_overseers: [],
+        });
+      }
+      return jsonResponse(200, { ok: true, overseers: [] });
+    },
+  });
+  sb.exports.state.wizardCompileMode = "local";
+  sb.exports.state.overview = {
+    has_config: true,
+    config_version: "v1",
+    audit: { daemons: { running_count: 0, daemons: [] } },
+    pools: [],
+    overseers_runtime: {
+      overseers: [
+        { harness: "codex", mode: "cli_dispatch", running: true, stray: false, binary_available: true },
+        { harness: "all", mode: "cli_dispatch", running: true, stray: true, binary_available: true },
+      ],
+    },
+  };
+  await sb.exports.saveWizardStep1Backend();
+  const stopped = calls.filter((c) => c.url === "/api/overseers/stop").map((c) => c.body.harness);
+  const started = calls.filter((c) => c.url === "/api/overseers/start").map((c) => c.body.harness);
+  assert.ok(stopped.includes("codex"));
+  assert.ok(stopped.includes("all"));
+  assert.deepEqual(started, ["codex"]);
+});
+
+test("failed non-unload ui_prefs POST retries once after backoff and stops on success", async () => {
+  let attempts = 0;
+  const sb = makeSandbox({
+    authToken: "tok-test",
+    fetchImpl: async (url) => {
+      if (url === "/api/ui-prefs") {
+        attempts += 1;
+        if (attempts === 1) return jsonResponse(503, { ok: false, error: "busy" });
+        return jsonResponse(200, { ok: true });
+      }
+      return jsonResponse(200, { ok: true });
+    },
+  });
+  sb.exports.saveUiPrefsToServer({ ui_opacity: 40 });
+  await sb.clock.advance(400);
+  assert.equal(attempts, 1);
+  await sb.clock.advance(5100);
+  assert.equal(attempts, 2);
+  await sb.clock.advance(15000);
+  assert.equal(attempts, 2);
+});
+
+test("remote-only config hides topbar-speed and local-only settings fields while showing remote-only note", () => {
+  const prefill = [
+    ["topbar-speed", "div"],
+    ["set-local-pace-field", "div"],
+    ["set-local-res-slots-field", "div"],
+    ["set-local-res-reserve-field", "div"],
+    ["set-local-elan-field", "div"],
+    ["set-remote-only-note", "div"],
+    ["set-hyg-orphan-enabled", "input"],
+  ];
+  const sb = makeSandbox({ prefillElements: prefill, extraTestExports: ["populateSettingsForm"] });
+
+  // Overview hides #topbar-speed on uses_local_compute === false, keeps visible on local
+  sb.exports.renderOverview({
+    initialized: true,
+    has_config: true,
+    uses_local_compute: false,
+    audit: { workers: [], daemons: { running_count: 0, daemons: [] } },
+    pools: [],
+  });
+  assert.equal(sb.document.getElementById("topbar-speed").classList.contains("hidden"), true);
+
+  sb.exports.renderOverview({
+    initialized: true,
+    has_config: true,
+    uses_local_compute: true,
+    audit: { workers: [], daemons: { running_count: 0, daemons: [] } },
+    pools: [],
+  });
+  assert.equal(sb.document.getElementById("topbar-speed").classList.contains("hidden"), false);
+
+  // Settings hides local-only fields and shows remote-only note on remote-only config
+  sb.exports.populateSettingsForm({
+    uses_local_compute: false,
+    config: {
+      schema_version: 2,
+      github_handle: "alice",
+      pools: [{ name: "default", harness: "codex", workers: 1, worker_names: ["a"], tier: "any" }],
+      backend: { provider: "ssh", fallback_local: false, nodes: [{ id: "r1", transport: "ssh", host: "box" }] },
+      hygiene: { enabled: true, orphan_guard_enabled: true },
+    },
+  });
+  for (const id of [
+    "set-local-pace-field",
+    "set-local-res-slots-field",
+    "set-local-res-reserve-field",
+    "set-local-elan-field",
+  ]) {
+    assert.equal(sb.document.getElementById(id).classList.contains("hidden"), true, `${id} should be hidden`);
+  }
+  assert.equal(sb.document.getElementById("set-remote-only-note").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("set-hyg-orphan-enabled").checked, true);
+});

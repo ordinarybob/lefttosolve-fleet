@@ -1,11 +1,16 @@
-"""Hybrid multi-node compile & verification router (`HybridBackend`) with warm affinity & cooldowns."""
+"""Hybrid multi-node compile & verification router (`HybridBackend`) with warm affinity, capability tags, and persistent cooldowns."""
 from __future__ import annotations
 
+import json
+import logging
+import math
+import re
 import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from ..backend import (
@@ -18,7 +23,14 @@ from ..backend import (
     VerifyRequest,
     VerifyResult,
 )
-from ..config import FleetConfig
+from ..config import (
+    FleetConfig,
+    atomic_write_text,
+    file_lock,
+    is_link_or_junction,
+    is_workspace_trusted_for_plugins,
+)
+from ..resources import compute_budget
 from . import (
     _extract_root_key,
     _fallback_local_enabled,
@@ -28,8 +40,117 @@ from . import (
 from .http_worker import HTTPCompileBackend
 from .ssh_offload import SSHCompileBackend
 
+_LOG = logging.getLogger(__name__)
+
 _DEFAULT_COOLDOWN_SEC = 60.0
+_MAX_COOLDOWN_SEC = 900.0
 _MAX_WARM_ROOTS_PER_NODE = 64
+_LATENCY_EWMA_ALPHA = 0.3
+_STATE_VERSION = 1
+_STATE_LOCK_TIMEOUT_SEC = 5.0
+_CLOCK_SKEW_CLAMP_SLACK_SEC = 60.0
+
+_PERMANENT_HTTP_FAIL_RE = re.compile(r"\bHTTP\s+(400|401|403|404|405|411|413|414|415|422)\b")
+_TRANSIENT_HTTP_SATURATION_RE = re.compile(r"\bHTTP\s+429\b")
+_SLOT_WAIT_TIMEOUT_RE = re.compile(
+    r"\bSLOT_WAIT_TIMEOUT\b|timed out waiting for .*slot|slot wait timeout",
+    re.I,
+)
+_REMOTE_TIMEOUT_RE = re.compile(r"\bREMOTE_TIMEOUT\b", re.I)
+_PROOF_OR_CALLER_RC2_RE = re.compile(
+    r"\bVERDICT_MISMATCH\b|\bVERDICT_MISSING\b|target file not found|proof file not found|lean source file not found",
+    re.I,
+)
+_NODE_BROKEN_RC2_RE = re.compile(
+    r"(?:lakefile(?:\.(?:toml|lean))?|tools/oma\.sh|formal-conjectures|manifest|"
+    r"lean-toolchain mismatch|fcntl module is unavailable|posix\) targets only|"
+    r"not found|no such file|cannot find|missing)",
+    re.I,
+)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def _is_real_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _parse_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _parse_positive_int(val: Any) -> int | None:
+    if not _is_real_int(val) or val <= 0:
+        return None
+    return int(val)
+
+
+def _node_allows_operation(entry: _NodeEntry, operation: str) -> bool:
+    """Enforce capability tag isolation for compile and verify routing.
+
+    Local nodes with `"default"` or omitted tags remain eligible for both `compile()` and
+    `verify()`. Remote nodes (`http`, `ssh`) are eligible for `verify()` only when their
+    `tags` explicitly include `"verify"`.
+    """
+    if operation == "verify":
+        if entry.is_remote:
+            return "verify" in entry.tags
+        return ("verify" in entry.tags) or ("default" in entry.tags) or (not entry.tags)
+    if operation == "compile":
+        if ("compile" in entry.tags) or ("default" in entry.tags) or (not entry.tags):
+            return True
+        if "verify" in entry.tags:
+            return False
+        return True
+    return True
+
+
+def _classify_failover(res: Any) -> str:
+    """Classify a backend result as `""` (return), `"skip"` (try next without cooldown), or `"dead"`."""
+    rc = int(getattr(res, "exit_code", 1))
+    out = str(getattr(res, "output", "") or "")
+    if rc == 0:
+        return ""
+    if _PERMANENT_HTTP_FAIL_RE.search(out):
+        return ""
+    if rc == 1:
+        return ""
+    if rc == 75:
+        if _TRANSIENT_HTTP_SATURATION_RE.search(out):
+            return "skip"
+        return "dead"
+    if rc == 127:
+        return "dead"
+    if rc == 2:
+        if _PROOF_OR_CALLER_RC2_RE.search(out):
+            return ""
+        if _NODE_BROKEN_RC2_RE.search(out):
+            return "dead"
+        return ""
+    if rc == 124:
+        if _SLOT_WAIT_TIMEOUT_RE.search(out) or _REMOTE_TIMEOUT_RE.search(out):
+            return "skip"
+        return ""
+    return ""
+
+
+def _with_node_id(res: Any, node_id: str) -> Any:
+    """Return a copy of `res` with `node_id` set without mutating caller-shared dataclass objects."""
+    if is_dataclass(res) and not isinstance(res, type):
+        return replace(res, node_id=node_id)
+    try:
+        res.node_id = node_id
+    except Exception:
+        pass
+    return res
 
 
 @dataclass
@@ -39,13 +160,18 @@ class _NodeEntry:
     tags: frozenset[str]
     backend: Any
     is_remote: bool
+    priority: float = 0.0
     max_slots: int = 1
     free_slots: int = 1
     in_flight: int = 0
+    probe_baseline_in_flight: int = 0
     latency_ms: float = 10.0
+    has_latency_sample: bool = False
+    has_rtt_sample: bool = False
     healthy: bool = True
     consecutive_failures: int = 0
-    cooldown_until: float = 0.0
+    cooldown_until_wall: float = 0.0
+    probe_in_flight: bool = False
     last_health_at: float = 0.0
     last_message: str = ""
     warm_roots: OrderedDict[str, float] = field(default_factory=OrderedDict)
@@ -59,7 +185,30 @@ class _NodeEntry:
             self.warm_roots.popitem(last=False)
 
     def effective_free_slots(self) -> int:
-        return max(0, self.free_slots - self.in_flight)
+        delta = max(0, self.in_flight - self.probe_baseline_in_flight)
+        return max(0, self.free_slots - delta)
+
+    def release_dispatch(self) -> None:
+        self.in_flight = max(0, self.in_flight - 1)
+        if self.in_flight < self.probe_baseline_in_flight:
+            freed = self.probe_baseline_in_flight - self.in_flight
+            self.probe_baseline_in_flight = self.in_flight
+            self.free_slots = min(max(self.max_slots, self.free_slots), self.free_slots + freed)
+
+    def update_latency_ewma(self, sample_ms: float, *, is_rtt: bool) -> None:
+        if not math.isfinite(sample_ms) or sample_ms <= 0.0:
+            return
+        if not is_rtt:
+            # Keep compile execution duration separate from routing RTT latency so
+            # proof complexity (or fast stubs) never distorts node latency ranking.
+            return
+        if self.has_rtt_sample:
+            updated = (1.0 - _LATENCY_EWMA_ALPHA) * self.latency_ms + _LATENCY_EWMA_ALPHA * sample_ms
+            self.latency_ms = max(0.1, round(updated, 1))
+        else:
+            self.latency_ms = max(0.1, round(sample_ms, 1))
+            self.has_rtt_sample = True
+            self.has_latency_sample = True
 
 
 class HybridBackend:
@@ -71,18 +220,49 @@ class HybridBackend:
         self.cfg = cfg
         self.options = dict(options or {})
         self.fallback_local = _fallback_local_enabled(cfg, self.options)
+        self.strict_affinity = bool(self.options.get("strict_affinity", False))
         raw_cd = self.options.get("dead_node_cooldown_sec", _DEFAULT_COOLDOWN_SEC)
-        try:
-            self.cooldown_sec = max(1.0, float(raw_cd))
-        except (TypeError, ValueError):
-            self.cooldown_sec = _DEFAULT_COOLDOWN_SEC
+        parsed_cd = _parse_finite_float(raw_cd)
+        self.cooldown_sec = max(1.0, parsed_cd) if parsed_cd is not None else _DEFAULT_COOLDOWN_SEC
         self._lock = threading.Lock()
+        self._state_io_lock = threading.Lock()
+        self._state_file = Path(cfg.paths.hybrid_state_file)
+        self._state_lock_file = self._state_file.with_name(self._state_file.name + ".lock")
+        self._state_stat_key: tuple[int, int, int] | None = None
+        self._pool_errors: list[str] = []
         self._nodes: list[_NodeEntry] = self._build_pool()
+        self._load_persisted_state()
+
+    def _compute_cooldown_sec(self, consecutive_failures: int) -> float:
+        exp = max(0, min(int(consecutive_failures) - 1, 6))
+        cap = max(self.cooldown_sec, _MAX_COOLDOWN_SEC)
+        return min(cap, self.cooldown_sec * (2**exp))
+
+    def _child_options(self) -> dict[str, Any]:
+        child_opts = dict(self.options)
+        # HybridBackend owns multi-node failover & fallback.
+        child_opts["fallback_local"] = False
+        # Never let untrusted config options bypass workspace plugin trust gating.
+        if "allow_plugins" in child_opts and not is_workspace_trusted_for_plugins(self.cfg.paths.root):
+            child_opts.pop("allow_plugins", None)
+        return child_opts
+
+    def _fallback_options(self) -> dict[str, Any]:
+        opts = dict(self.options)
+        opts["fallback_local"] = False
+        if "allow_plugins" in opts and not is_workspace_trusted_for_plugins(self.cfg.paths.root):
+            opts.pop("allow_plugins", None)
+        return opts
 
     def _build_pool(self) -> list[_NodeEntry]:
         bcfg = self.cfg.data.get("backend") if isinstance(self.cfg.data, dict) else {}
         raw_nodes = bcfg.get("nodes") if isinstance(bcfg, dict) else None
-        if raw_nodes is None or not isinstance(raw_nodes, list):
+        if raw_nodes is None:
+            raw_nodes = [{"id": "local", "transport": "local", "tags": ["default"]}]
+        elif not isinstance(raw_nodes, list):
+            msg = f"Malformed backend.nodes (expected list, got {type(raw_nodes).__name__}); defaulting to local node."
+            _LOG.warning("%s", msg)
+            self._pool_errors.append(msg)
             raw_nodes = [{"id": "local", "transport": "local", "tags": ["default"]}]
         elif not raw_nodes:
             if self.fallback_local:
@@ -90,43 +270,126 @@ class HybridBackend:
             else:
                 return []
 
+        res_cfg = self.cfg.data.get("resources") if isinstance(self.cfg.data, dict) else None
+        aggressiveness = getattr(self.cfg, "aggressiveness", "balanced")
+        local_budget = compute_budget(
+            aggressiveness,
+            overrides=res_cfg if isinstance(res_cfg, dict) else None,
+        )
+
         entries: list[_NodeEntry] = []
         seen_ids: set[str] = set()
         for idx, raw in enumerate(raw_nodes):
             if not isinstance(raw, dict):
+                msg = f"Skipping malformed backend node at index {idx}: expected dict, got {type(raw).__name__}"
+                _LOG.warning("%s", msg)
+                self._pool_errors.append(msg)
                 continue
-            transport = str(raw.get("transport") or "local").strip().lower()
-            node_id = str(raw.get("id") or f"{transport}-{idx + 1}").strip()
+
+            raw_transport = raw.get("transport")
+            if raw_transport is None or (isinstance(raw_transport, str) and not raw_transport.strip()):
+                transport = "local"
+            elif isinstance(raw_transport, str):
+                transport = raw_transport.strip().lower()
+            else:
+                msg = f"Skipping backend node at index {idx}: invalid transport type {type(raw_transport).__name__}"
+                _LOG.warning("%s", msg)
+                self._pool_errors.append(msg)
+                continue
+
+            raw_id = raw.get("id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                node_id = raw_id.strip()
+            else:
+                node_id = f"{transport}-{idx + 1}"
             if node_id in seen_ids:
                 node_id = f"{node_id}-{idx + 1}"
             seen_ids.add(node_id)
 
             raw_tags = raw.get("tags")
-            tags = frozenset(str(t).strip() for t in raw_tags if str(t).strip()) if isinstance(raw_tags, list) else frozenset()
-
-            child_opts = dict(self.options)
-            child_opts["fallback_local"] = False  # HybridBackend owns multi-node failover & fallback
-
-            if transport == "local":
-                backend: Any = LocalBackend(self.cfg, options=child_opts)
-                is_remote = False
-                init_slots = max(1, int(raw.get("max_slots") or 1))
-                init_latency = 1.0
-            elif transport == "ssh":
-                backend = SSHCompileBackend(self.cfg, options=child_opts, node_cfg=raw)
-                is_remote = True
-                ram_gb = float(raw.get("ram_gb") or 32.0)
-                ov = raw.get("max_slots")
-                init_slots = compute_remote_slots(ram_gb, max_slots_override=int(ov) if isinstance(ov, int) and not isinstance(ov, bool) and ov > 0 else None)
-                init_latency = 20.0
-            elif transport == "http":
-                backend = HTTPCompileBackend(self.cfg, options=child_opts, node_cfg=raw)
-                is_remote = True
-                ram_gb = float(raw.get("ram_gb") or 32.0)
-                ov = raw.get("max_slots")
-                init_slots = compute_remote_slots(ram_gb, max_slots_override=int(ov) if isinstance(ov, int) and not isinstance(ov, bool) and ov > 0 else None)
-                init_latency = 15.0
+            if raw_tags is None:
+                tags: frozenset[str] = frozenset()
+            elif isinstance(raw_tags, list):
+                tags = frozenset(
+                    t.strip()
+                    for t in raw_tags
+                    if isinstance(t, str) and t.strip()
+                )
             else:
+                _LOG.warning(
+                    "Node %r has non-list tags (%s); treating tags as empty.",
+                    node_id,
+                    type(raw_tags).__name__,
+                )
+                tags = frozenset()
+
+            raw_prio = raw.get("priority")
+            parsed_prio = _parse_finite_float(raw_prio) if raw_prio is not None else 0.0
+            if raw_prio is not None and parsed_prio is None:
+                _LOG.warning("Node %r has invalid priority %r; defaulting to 0.0.", node_id, raw_prio)
+            priority = parsed_prio if parsed_prio is not None else 0.0
+
+            raw_ov = raw.get("max_slots")
+            slot_ov = _parse_positive_int(raw_ov)
+            if raw_ov is not None and slot_ov is None:
+                _LOG.warning("Node %r has invalid max_slots %r; ignoring override.", node_id, raw_ov)
+
+            child_opts = self._child_options()
+
+            try:
+                if transport == "local":
+                    backend: Any = LocalBackend(self.cfg, options=child_opts)
+                    is_remote = False
+                    init_slots = slot_ov if slot_ov is not None else max(1, int(local_budget.max_concurrent_compiles))
+                    init_latency = 1.0
+                elif transport in ("ssh", "http"):
+                    raw_ram = raw.get("ram_gb")
+                    if raw_ram is None:
+                        ram_gb = 32.0
+                    else:
+                        parsed_ram = _parse_finite_float(raw_ram)
+                        if parsed_ram is None or parsed_ram <= 0.0:
+                            _LOG.warning(
+                                "Node %r has invalid ram_gb %r; defaulting to 32.0 GiB for initial slot sizing.",
+                                node_id,
+                                raw_ram,
+                            )
+                            ram_gb = 32.0
+                        else:
+                            ram_gb = parsed_ram
+
+                    raw_node_aggr = raw.get("aggressiveness") or self.options.get("aggressiveness") or "max"
+                    cand_node_aggr = raw_node_aggr.strip().lower() if isinstance(raw_node_aggr, str) else ""
+                    remote_aggressiveness = (
+                        cand_node_aggr if cand_node_aggr in ("quiet", "balanced", "max") else "max"
+                    )
+                    raw_cpus = raw.get("cores", raw.get("logical_cpus"))
+                    logical_cpus = _parse_positive_int(raw_cpus)
+                    init_slots = compute_remote_slots(
+                        ram_gb,
+                        max_slots_override=slot_ov,
+                        logical_cpus=logical_cpus,
+                        aggressiveness=remote_aggressiveness,
+                    )
+                    if transport == "ssh":
+                        backend = SSHCompileBackend(self.cfg, options=child_opts, node_cfg=raw)
+                        init_latency = 20.0
+                    else:
+                        backend = HTTPCompileBackend(self.cfg, options=child_opts, node_cfg=raw)
+                        init_latency = 15.0
+                    is_remote = True
+                else:
+                    msg = (
+                        f"Skipping backend node {node_id!r}: unsupported transport {transport!r} "
+                        "(expected 'local', 'ssh', or 'http')."
+                    )
+                    _LOG.error("%s", msg)
+                    self._pool_errors.append(msg)
+                    continue
+            except Exception as exc:
+                msg = f"Skipping malformed {transport!r} backend node {node_id!r}: {exc}"
+                _LOG.warning("%s", msg)
+                self._pool_errors.append(msg)
                 continue
 
             entries.append(
@@ -136,6 +399,7 @@ class HybridBackend:
                     tags=tags,
                     backend=backend,
                     is_remote=is_remote,
+                    priority=priority,
                     max_slots=init_slots,
                     free_slots=init_slots,
                     latency_ms=init_latency,
@@ -143,6 +407,144 @@ class HybridBackend:
                 )
             )
         return entries
+
+    def _read_state_stat_key(self) -> tuple[int, int, int] | None:
+        try:
+            st = self._state_file.stat()
+            return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
+
+    def _apply_state_nodes(self, nodes_map: dict[str, Any]) -> None:
+        now_wall = time.time()
+        max_future = max(self.cooldown_sec, _MAX_COOLDOWN_SEC) + _CLOCK_SKEW_CLAMP_SLACK_SEC
+        with self._lock:
+            for entry in self._nodes:
+                rec = nodes_map.get(entry.node_id)
+                if not isinstance(rec, dict):
+                    continue
+                raw_lat = rec.get("latency_ms")
+                parsed_lat = _parse_finite_float(raw_lat)
+                if parsed_lat is not None and parsed_lat > 0.0:
+                    entry.latency_ms = round(parsed_lat, 1)
+                    if isinstance(rec.get("has_latency_sample"), bool):
+                        entry.has_latency_sample = rec["has_latency_sample"]
+                    else:
+                        entry.has_latency_sample = True
+                    if isinstance(rec.get("has_rtt_sample"), bool):
+                        entry.has_rtt_sample = rec["has_rtt_sample"]
+
+                raw_fails = rec.get("consecutive_failures")
+                if _is_real_int(raw_fails) and raw_fails >= 0:
+                    entry.consecutive_failures = int(raw_fails)
+
+                raw_cd_until = rec.get("cooldown_until_wall")
+                parsed_cd_until = _parse_finite_float(raw_cd_until)
+                if parsed_cd_until is not None and parsed_cd_until > 0.0:
+                    if parsed_cd_until - now_wall > max_future:
+                        parsed_cd_until = now_wall + max(self.cooldown_sec, _MAX_COOLDOWN_SEC)
+                    entry.cooldown_until_wall = parsed_cd_until
+                    if parsed_cd_until > now_wall:
+                        entry.healthy = False
+                    else:
+                        entry.healthy = True
+                elif isinstance(rec.get("healthy"), bool) and rec["healthy"]:
+                    entry.cooldown_until_wall = 0.0
+                    entry.healthy = True
+
+                raw_msg = rec.get("last_message")
+                if isinstance(raw_msg, str):
+                    entry.last_message = raw_msg[:240]
+
+    def _read_state_dict_unlocked(self) -> dict[str, Any]:
+        if is_link_or_junction(self._state_file) or is_link_or_junction(self._state_file.parent):
+            _LOG.warning("Refusing to read hybrid routing state through symlink/junction: %s", self._state_file)
+            return {"version": _STATE_VERSION, "nodes": {}}
+        if not self._state_file.is_file():
+            return {"version": _STATE_VERSION, "nodes": {}}
+        try:
+            raw = self._state_file.read_text(encoding="utf-8-sig")
+            parsed = json.loads(raw, parse_constant=_reject_json_constant)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            _LOG.warning("Ignoring corrupt hybrid routing state %s: %s", self._state_file, exc)
+            return {"version": _STATE_VERSION, "nodes": {}}
+        if not isinstance(parsed, dict):
+            _LOG.warning("Ignoring non-object hybrid routing state %s", self._state_file)
+            return {"version": _STATE_VERSION, "nodes": {}}
+        nodes = parsed.get("nodes")
+        if not isinstance(nodes, dict):
+            _LOG.warning("Ignoring hybrid routing state %s with invalid 'nodes' mapping", self._state_file)
+            return {"version": _STATE_VERSION, "nodes": {}}
+        return {"version": _STATE_VERSION, "nodes": dict(nodes)}
+
+    def _load_persisted_state(self) -> None:
+        if is_link_or_junction(self._state_file) or is_link_or_junction(self._state_file.parent):
+            _LOG.warning("Skipping hybrid routing state load through symlink/junction: %s", self._state_file)
+            return
+        with self._state_io_lock:
+            if not self._state_file.is_file():
+                self._state_stat_key = None
+                return
+            try:
+                with file_lock(self._state_lock_file, timeout_sec=_STATE_LOCK_TIMEOUT_SEC) as locked:
+                    if not locked:
+                        _LOG.warning("Timed out acquiring hybrid state lock %s for read.", self._state_lock_file)
+                        return
+                    data = self._read_state_dict_unlocked()
+                    stat_key = self._read_state_stat_key()
+            except (OSError, ValueError, TimeoutError) as exc:
+                _LOG.warning("Could not load hybrid routing state %s: %s", self._state_file, exc)
+                return
+            self._apply_state_nodes(data["nodes"])
+            self._state_stat_key = stat_key
+
+    def _maybe_reload_state(self) -> None:
+        with self._state_io_lock:
+            cur_key = self._read_state_stat_key()
+            if cur_key is None or cur_key == self._state_stat_key:
+                return
+        self._load_persisted_state()
+
+    def _persist_node_state(self, node_id: str, snapshot: dict[str, Any]) -> None:
+        if is_link_or_junction(self._state_file) or is_link_or_junction(self._state_file.parent):
+            _LOG.warning("Refusing to write hybrid routing state through symlink/junction: %s", self._state_file)
+            return
+        with self._state_io_lock:
+            with self._lock:
+                valid_node_ids = {entry.node_id for entry in self._nodes}
+            try:
+                with file_lock(self._state_lock_file, timeout_sec=_STATE_LOCK_TIMEOUT_SEC) as locked:
+                    if not locked:
+                        _LOG.warning("Timed out acquiring hybrid state lock %s for write.", self._state_lock_file)
+                        return
+                    data = self._read_state_dict_unlocked()
+                    nodes = {
+                        nid: rec
+                        for nid, rec in data["nodes"].items()
+                        if nid in valid_node_ids and isinstance(rec, dict)
+                    }
+                    nodes[node_id] = snapshot
+                    data["version"] = _STATE_VERSION
+                    data["nodes"] = nodes
+                    atomic_write_text(
+                        self._state_file,
+                        json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                    )
+                    self._state_stat_key = self._read_state_stat_key()
+            except (OSError, ValueError, TimeoutError) as exc:
+                _LOG.warning("Could not persist hybrid routing state %s: %s", self._state_file, exc)
+
+    def _snapshot_node_state_locked(self, entry: _NodeEntry) -> dict[str, Any]:
+        return {
+            "healthy": bool(entry.healthy),
+            "consecutive_failures": int(entry.consecutive_failures),
+            "cooldown_until_wall": round(float(entry.cooldown_until_wall), 3),
+            "latency_ms": round(float(entry.latency_ms), 1),
+            "has_latency_sample": bool(entry.has_latency_sample),
+            "has_rtt_sample": bool(entry.has_rtt_sample),
+            "last_message": str(entry.last_message or "")[:240],
+            "updated_at": round(time.time(), 3),
+        }
 
     def _worker_affinity(self, worker: str) -> str:
         if not worker:
@@ -162,23 +564,36 @@ class HybridBackend:
             or affinity == entry.transport
         )
 
-    def _select_candidates(self, affinity: str, root_key: str) -> list[_NodeEntry]:
-        """Rank candidate nodes by:
-        1. Matching worker `node_affinity` tag (if != "any")
+    def _select_candidates(
+        self,
+        affinity: str,
+        root_key: str,
+        *,
+        operation: str = "compile",
+    ) -> list[_NodeEntry]:
+        """Rank capability-eligible nodes:
+        1. Matching worker `node_affinity` (if != "any")
         2. Healthy remote node with warm root affinity & free slots
-        3. Lowest-latency healthy node with free slots
-        4. Remaining non-cooldown healthy nodes (overflow)
+        3. Healthy node with free slots, preferring remote nodes over local, then priority/latency/headroom
+        4. Remaining non-cooldown healthy nodes (overflow when all slots are busy)
         """
-        now = time.monotonic()
+        self._maybe_reload_state()
+        now_wall = time.time()
+        max_future = max(self.cooldown_sec, _MAX_COOLDOWN_SEC) + _CLOCK_SKEW_CLAMP_SLACK_SEC
         with self._lock:
             active: list[_NodeEntry] = []
             for entry in self._nodes:
-                if entry.cooldown_until > now:
+                if not _node_allows_operation(entry, operation):
                     continue
-                if entry.cooldown_until > 0.0 and entry.cooldown_until <= now:
-                    # Cooldown elapsed: allow half-open retry probe
-                    entry.healthy = True
-                    entry.cooldown_until = 0.0
+                if entry.cooldown_until_wall > now_wall:
+                    if entry.cooldown_until_wall - now_wall > max_future:
+                        entry.cooldown_until_wall = now_wall + max(self.cooldown_sec, _MAX_COOLDOWN_SEC)
+                    continue
+                if entry.cooldown_until_wall > 0.0 and entry.cooldown_until_wall <= now_wall:
+                    if entry.probe_in_flight:
+                        continue
+                    active.append(entry)
+                    continue
                 if entry.healthy:
                     active.append(entry)
 
@@ -191,18 +606,26 @@ class HybridBackend:
                         seen.add(n.node_id)
                         ordered.append(n)
 
-            # Tier 1: matching worker node_affinity tag (if != "any")
-            if affinity and affinity != "any":
+            has_explicit_affinity = bool(affinity and affinity != "any")
+            if has_explicit_affinity:
                 matched_free = sorted(
                     [n for n in active if self._matches_affinity(n, affinity) and n.effective_free_slots() > 0],
-                    key=lambda n: (root_key not in n.warm_roots, n.latency_ms, not n.is_remote),
+                    key=lambda n: (
+                        root_key not in n.warm_roots,
+                        n.priority,
+                        n.latency_ms,
+                        -n.effective_free_slots(),
+                        not n.is_remote,
+                    ),
                 )
                 matched_busy = sorted(
                     [n for n in active if self._matches_affinity(n, affinity) and n.effective_free_slots() <= 0],
-                    key=lambda n: (root_key not in n.warm_roots, n.latency_ms),
+                    key=lambda n: (root_key not in n.warm_roots, n.priority, n.latency_ms, not n.is_remote),
                 )
                 _add(matched_free)
                 _add(matched_busy)
+                if self.strict_affinity:
+                    return ordered
 
             # Tier 2: healthy remote node with warm root affinity & free slots
             warm_remote = sorted(
@@ -211,143 +634,188 @@ class HybridBackend:
                     for n in active
                     if n.is_remote and n.effective_free_slots() > 0 and root_key in n.warm_roots
                 ],
-                key=lambda n: (n.latency_ms, -n.warm_roots[root_key]),
+                key=lambda n: (n.priority, n.latency_ms, -n.effective_free_slots(), -n.warm_roots[root_key]),
             )
             _add(warm_remote)
 
-            # Tier 3: lowest-latency healthy node with free slots
-            low_lat_free = sorted(
+            # Tier 3: healthy nodes with free slots; prefer remote nodes over local
+            free_nodes = sorted(
                 [n for n in active if n.effective_free_slots() > 0],
-                key=lambda n: (n.latency_ms, not n.is_remote),
+                key=lambda n: (not n.is_remote, n.priority, n.latency_ms, -n.effective_free_slots()),
             )
-            _add(low_lat_free)
+            _add(free_nodes)
 
             # Overflow: remaining healthy non-cooldown nodes (all slots busy)
-            remaining = sorted(active, key=lambda n: (n.latency_ms, not n.is_remote))
+            remaining = sorted(
+                active,
+                key=lambda n: (not n.is_remote, n.priority, n.latency_ms),
+            )
             _add(remaining)
             return ordered
 
-    def _mark_success(self, entry: _NodeEntry, root_key: str, elapsed_ms: float) -> None:
+    def _begin_dispatch(self, entry: _NodeEntry) -> tuple[bool, bool]:
+        """Atomically reserve an in-flight slot and single-flight half-open probe flag if cooling elapsed."""
+        now_wall = time.time()
         with self._lock:
+            if entry.cooldown_until_wall > now_wall:
+                return False, False
+            claimed_probe = False
+            if entry.cooldown_until_wall > 0.0:
+                if entry.probe_in_flight:
+                    return False, False
+                entry.probe_in_flight = True
+                claimed_probe = True
+            elif not entry.healthy:
+                return False, False
+            entry.in_flight += 1
+            return True, claimed_probe
+
+    def _end_dispatch(self, entry: _NodeEntry, claimed_probe: bool) -> None:
+        with self._lock:
+            entry.release_dispatch()
+            if claimed_probe:
+                entry.probe_in_flight = False
+
+    def _mark_success(
+        self,
+        entry: _NodeEntry,
+        root_key: str,
+        elapsed_ms: float,
+        *,
+        record_warm: bool = True,
+    ) -> None:
+        with self._lock:
+            was_degraded = (not entry.healthy) or entry.consecutive_failures > 0 or entry.cooldown_until_wall > 0.0
             entry.healthy = True
             entry.consecutive_failures = 0
-            entry.cooldown_until = 0.0
-            entry.record_warm_root(root_key)
-            if elapsed_ms > 0 and entry.last_health_at == 0.0:
-                entry.latency_ms = round(min(entry.latency_ms, elapsed_ms), 1)
+            entry.cooldown_until_wall = 0.0
+            if record_warm:
+                entry.record_warm_root(root_key)
+                entry.update_latency_ewma(elapsed_ms, is_rtt=False)
+            persist_needed = was_degraded or record_warm
+            snap = self._snapshot_node_state_locked(entry) if persist_needed else None
+        if snap is not None:
+            self._persist_node_state(entry.node_id, snap)
 
     def _mark_dead(self, entry: _NodeEntry, reason: str) -> None:
         with self._lock:
             entry.consecutive_failures += 1
             entry.healthy = False
-            entry.cooldown_until = time.monotonic() + self.cooldown_sec
-            entry.last_message = reason
+            entry.cooldown_until_wall = time.time() + self._compute_cooldown_sec(entry.consecutive_failures)
+            entry.last_message = reason[:240]
+            snap = self._snapshot_node_state_locked(entry)
+        self._persist_node_state(entry.node_id, snap)
 
-    def compile(self, req: CompileRequest) -> CompileResult:
+    def _execute(
+        self,
+        *,
+        operation: str,
+        req: CompileRequest | VerifyRequest,
+        affinity: str,
+        root_key: str,
+    ) -> CompileResult | VerifyResult:
         t0 = time.monotonic()
-        affinity = self._worker_affinity(req.worker)
-        root_key = _extract_root_key(req.file_path)
-        candidates = self._select_candidates(affinity, root_key)
+        candidates = self._select_candidates(affinity, root_key, operation=operation)
         tried_local = False
         last_err = ""
+        last_skip_res: CompileResult | VerifyResult | None = None
 
         for entry in candidates:
             if not entry.is_remote:
                 if not has_functional_local_lake(req.fc_dir):
                     continue
                 tried_local = True
-            with self._lock:
-                entry.in_flight += 1
+            ok_start, claimed_probe = self._begin_dispatch(entry)
+            if not ok_start:
+                continue
             call_t0 = time.monotonic()
             try:
-                res = entry.backend.compile(req)
+                res = entry.backend.compile(req) if operation == "compile" else entry.backend.verify(req)
             except Exception as exc:
                 self._mark_dead(entry, f"exception: {exc}")
                 last_err = f"{entry.node_id}: {exc}"
                 continue
             finally:
-                with self._lock:
-                    entry.in_flight = max(0, entry.in_flight - 1)
+                self._end_dispatch(entry, claimed_probe)
 
-            if res.exit_code == 75 and "REMOTE_UNAVAILABLE" in (res.output or ""):
-                self._mark_dead(entry, res.output[:200])
-                last_err = res.output
+            action = _classify_failover(res)
+            if action == "dead":
+                out_msg = str(getattr(res, "output", "") or "")
+                self._mark_dead(entry, out_msg[:200] or f"exit {getattr(res, 'exit_code', '')}")
+                last_err = out_msg or f"{entry.node_id}: exit {getattr(res, 'exit_code', '')}"
+                continue
+            if action == "skip":
+                last_skip_res = _with_node_id(res, entry.node_id)
+                last_err = str(getattr(res, "output", "") or "")
                 continue
 
-            self._mark_success(entry, root_key, (time.monotonic() - call_t0) * 1000.0)
-            res.node_id = entry.node_id
-            return res
+            rc = int(getattr(res, "exit_code", 1))
+            out_msg = str(getattr(res, "output", "") or "")
+            if rc == 0:
+                self._mark_success(entry, root_key, (time.monotonic() - call_t0) * 1000.0, record_warm=True)
+            elif not _PERMANENT_HTTP_FAIL_RE.search(out_msg):
+                # Node executed normally (proof failure / non-4xx error); clear half-open state without warming.
+                self._mark_success(entry, root_key, 0.0, record_warm=False)
+            return _with_node_id(res, entry.node_id)
 
-        # Tier 4: local fallback if enabled and functional local lake exists
-        if self.fallback_local and not tried_local and has_functional_local_lake(req.fc_dir):
-            res = LocalBackend(self.cfg).compile(req)
-            res.node_id = "local"
-            return res
+        with self._lock:
+            has_local_node = any(not n.is_remote for n in self._nodes)
+        allow_strict_block = self.strict_affinity and bool(affinity and affinity != "any")
+        if (
+            self.fallback_local
+            and not tried_local
+            and not has_local_node
+            and not allow_strict_block
+            and has_functional_local_lake(req.fc_dir)
+        ):
+            local_be = LocalBackend(self.cfg, options=self._fallback_options())
+            res = local_be.compile(req) if operation == "compile" else local_be.verify(req)
+            return _with_node_id(res, "local")
 
-        return CompileResult(
-            exit_code=75,
-            elapsed_sec=round(time.monotonic() - t0, 2),
-            wait_sec=0.0,
-            output=f"REMOTE_UNAVAILABLE (hybrid): no healthy nodes available. {last_err}".strip(),
-            diagnostics=[],
-            backend_name=self.name,
-            node_id="none",
-        )
+        if last_skip_res is not None:
+            return last_skip_res
 
-    def verify(self, req: VerifyRequest) -> VerifyResult:
-        t0 = time.monotonic()
-        affinity = str(self.options.get("verify_node_affinity") or "any").strip() or "any"
-        root_key = _extract_root_key(req.problem_id)
-        candidates = self._select_candidates(affinity, root_key)
-        tried_local = False
-        last_err = ""
-
-        for entry in candidates:
-            if not entry.is_remote:
-                if not has_functional_local_lake(req.fc_dir):
-                    continue
-                tried_local = True
-            with self._lock:
-                entry.in_flight += 1
-            call_t0 = time.monotonic()
-            try:
-                res = entry.backend.verify(req)
-            except Exception as exc:
-                self._mark_dead(entry, f"exception: {exc}")
-                last_err = f"{entry.node_id}: {exc}"
-                continue
-            finally:
-                with self._lock:
-                    entry.in_flight = max(0, entry.in_flight - 1)
-
-            if res.exit_code == 75 and "REMOTE_UNAVAILABLE" in (res.output or ""):
-                self._mark_dead(entry, res.output[:200])
-                last_err = res.output
-                continue
-
-            self._mark_success(entry, root_key, (time.monotonic() - call_t0) * 1000.0)
-            res.node_id = entry.node_id
-            return res
-
-        if self.fallback_local and not tried_local and has_functional_local_lake(req.fc_dir):
-            res = LocalBackend(self.cfg).verify(req)
-            res.node_id = "local"
-            return res
-
+        detail = last_err.strip()
+        if not detail and self._pool_errors:
+            detail = "; ".join(self._pool_errors)
+        msg = f"REMOTE_UNAVAILABLE (hybrid): no healthy nodes available. {detail}".strip()
+        elapsed = round(time.monotonic() - t0, 2)
+        if operation == "compile":
+            return CompileResult(
+                exit_code=75,
+                elapsed_sec=elapsed,
+                wait_sec=0.0,
+                output=msg,
+                diagnostics=[],
+                backend_name=self.name,
+                node_id="none",
+            )
         return VerifyResult(
             exit_code=75,
-            elapsed_sec=round(time.monotonic() - t0, 2),
+            elapsed_sec=elapsed,
             wait_sec=0.0,
-            output=f"REMOTE_UNAVAILABLE (hybrid): no healthy nodes available. {last_err}".strip(),
+            output=msg,
             backend_name=self.name,
             node_id="none",
         )
 
+    def compile(self, req: CompileRequest) -> CompileResult:
+        affinity = self._worker_affinity(req.worker)
+        root_key = _extract_root_key(req.file_path)
+        return self._execute(operation="compile", req=req, affinity=affinity, root_key=root_key)  # type: ignore[return-value]
+
+    def verify(self, req: VerifyRequest) -> VerifyResult:
+        affinity = str(self.options.get("verify_node_affinity") or "any").strip() or "any"
+        root_key = _extract_root_key(req.problem_id)
+        return self._execute(operation="verify", req=req, affinity=affinity, root_key=root_key)  # type: ignore[return-value]
+
     def refresh_queues(self, req: QueueRefreshRequest) -> QueueRefreshResult:
-        return LocalBackend(self.cfg).refresh_queues(req)
+        return LocalBackend(self.cfg, options=self._fallback_options()).refresh_queues(req)
 
     def _probe_node(self, entry: _NodeEntry) -> dict[str, Any]:
-        now = time.monotonic()
+        with self._lock:
+            pre_in_flight = entry.in_flight
+        now_mono = time.monotonic()
         try:
             h: BackendHealth = entry.backend.health_check()
             node_info = dict(h.nodes[0]) if h.nodes else {}
@@ -364,22 +832,31 @@ class HybridBackend:
             msg = f"health probe error: {exc}"
             node_info = {}
 
+        now_wall = time.time()
         with self._lock:
-            entry.last_health_at = now
-            entry.latency_ms = lat if lat > 0 else entry.latency_ms
+            entry.last_health_at = now_mono
             entry.max_slots = max(0, max_slots)
-            entry.free_slots = max(0, free_slots)
-            entry.last_message = msg
+            entry.last_message = msg[:240]
             if ok:
+                if lat > 0.0:
+                    entry.update_latency_ewma(lat, is_rtt=True)
+                entry.free_slots = max(0, free_slots)
+                entry.probe_baseline_in_flight = min(pre_in_flight, entry.in_flight)
                 entry.healthy = True
                 entry.consecutive_failures = 0
-                entry.cooldown_until = 0.0
+                entry.cooldown_until_wall = 0.0
             else:
+                entry.free_slots = 0
+                entry.probe_baseline_in_flight = 0
                 entry.healthy = False
                 entry.consecutive_failures += 1
-                entry.cooldown_until = now + self.cooldown_sec
-            cd_rem = round(max(0.0, entry.cooldown_until - now), 1)
+                entry.cooldown_until_wall = now_wall + self._compute_cooldown_sec(entry.consecutive_failures)
+            cd_rem = round(max(0.0, entry.cooldown_until_wall - now_wall), 1)
             warm_cnt = len(entry.warm_roots)
+            reported_lat = entry.latency_ms if lat <= 0.0 else lat
+            snap = self._snapshot_node_state_locked(entry)
+
+        self._persist_node_state(entry.node_id, snap)
 
         merged = dict(node_info)
         merged.update(
@@ -390,7 +867,7 @@ class HybridBackend:
                 "ok": ok,
                 "max_slots": max_slots,
                 "free_slots": free_slots if ok else 0,
-                "latency_ms": lat,
+                "latency_ms": reported_lat,
                 "message": msg,
                 "cooldown_remaining_sec": cd_rem,
                 "warm_roots_count": warm_cnt,
@@ -402,10 +879,11 @@ class HybridBackend:
         t0 = time.monotonic()
         nodes_snapshot = list(self._nodes)
         if not nodes_snapshot:
+            extra = f": {'; '.join(self._pool_errors)}" if self._pool_errors else ""
             return BackendHealth(
                 ok=False,
                 backend_name=self.name,
-                message="hybrid backend has no configured nodes",
+                message=f"hybrid backend has no configured nodes{extra}",
                 latency_ms=0.0,
                 total_slots=0,
                 free_slots=0,

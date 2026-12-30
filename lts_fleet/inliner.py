@@ -2,271 +2,225 @@
 
 Inlines verified internal helper proofs `H1..Hk` together with a root combining
 reduction/proof file into a single standalone `proofs/<root>.lean` file (capped
-at `max_bytes`, defaulting to 480 KiB) so submissions land atomically without
+at `max_bytes`, defaulting to 1,600 KiB) so submissions land atomically without
 `filed-early` rejections or leaf sniping.
 """
 from __future__ import annotations
 
 import re
+import stat
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from .config import atomic_write_text
-
-DEFAULT_MAX_INLINED_BYTES = 491520  # 480 KiB
-
-# Forbidden code tokens outside comments and string literals.
-_FORBIDDEN_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("sorry", re.compile(r"(?<![A-Za-z0-9_])sorry(?![A-Za-z0-9_'])")),
-    ("admit", re.compile(r"(?<![A-Za-z0-9_])admit(?![A-Za-z0-9_'])")),
-    ("sorryAx", re.compile(r"(?<![A-Za-z0-9_])sorryAx(?![A-Za-z0-9_'])")),
-    ("native_decide", re.compile(r"(?<![A-Za-z0-9_])native_decide(?![A-Za-z0-9_'])")),
-    ("axiom", re.compile(r"(?<![A-Za-z0-9_.])axiom(?=\s)")),
-    ("opaque", re.compile(r"(?<![A-Za-z0-9_.])opaque(?=\s)")),
-    ("_root_.", re.compile(r"(?<![A-Za-z0-9_])_root_\.")),
+from .config import atomic_write_text, is_link_or_junction
+from .lean_syntax import (
+    extract_lean_imports,
+    mask_lean_string_literals,
+    match_lean_char_literal,
+    match_lean_double_quoted_string,
+    match_lean_interpolated_string,
+    match_lean_raw_string,
+    scan_banned_lean_constructs,
+    strip_lean_comments,
 )
+
+DEFAULT_MAX_INLINED_BYTES = 1_638_400  # 1,600 KiB
+HARD_MAX_FRAGMENT_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap per input file
+HARD_MAX_TOTAL_INPUT_BYTES = 8 * 1024 * 1024  # 8 MiB hard cap across all inputs
+_STRICT_REQUIRED_IMPORT_RE = re.compile(
+    r"\Aimport [A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*\Z"
+)
+
+_ROOT_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9_])(?:«_root_»|_root_)\s*\.")
 
 _LEAN_IDENT_SEG = r"(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_']*)"
-_LEAN_QUAL_IDENT = rf"{_LEAN_IDENT_SEG}(?:\.{_LEAN_IDENT_SEG})*"
-_LEAN_QUAL_TAIL = rf"(?:\.{_LEAN_IDENT_SEG})*"
-_LEAN_CHAR_LIT_RE = re.compile(
-    r"'(?:\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|u\{[0-9A-Fa-f]{1,6}\}|[^\r\n])|[^'\\\r\n])'"
-)
 _LEAN_GUILLEMET_RE = re.compile(r"«[^«»\r\n]+»")
-
-_OMA_STMT_OR_RED_ROOT = r"(?:«(?:OMAStatements|OMAReductions)»|OMAStatements|OMAReductions)"
-_OMA_ROOT = r"(?:«OMA»|OMA)"
-_OMA_S_SEG = r"(?:«S_[^«»\r\n]*»|S_[A-Za-z0-9_']*)"
-_OMA_R_SEG = r"(?:«R_[^«»\r\n]*»|R_[A-Za-z0-9_']*)"
+_LEAN_IDENT_SEG_RE = re.compile(_LEAN_IDENT_SEG)
+_LEAN_MOD_SEG_RE = re.compile(r"«[^«»\r\n]+»|[A-Za-z0-9_'-]+")
+_SCAN_TOKEN_RE = re.compile(
+    r"(?P<guil>«[^«»\r\n]+»)|(?P<ident>[A-Za-z_][A-Za-z0-9_']*)|"
+    r"(?P<num>[0-9]+)|(?P<dot>\.)|(?P<semi>;)|(?P<punct>[^\sA-Za-z0-9_.;«]+)"
+)
 
 _SET_OPTION_START_RE = re.compile(r"(?<![A-Za-z0-9_.])set_option\b")
 _SET_OPTION_SCOPED_RE = re.compile(
     r'^set_option\s+[A-Za-z_][A-Za-z0-9_.\']*\s+(?:"[^"]*"|\S+)\s+in(?:\s+(.*))?$'
 )
-_BLOCK_OPEN_CLOSE_RE = re.compile(
-    r"^[ \t]*(?:(?P<noncomp>noncomputable[ \t]+)?(?P<kind>section|namespace|mutual|end))"
-    rf"(?:[ \t]+(?P<name>{_LEAN_QUAL_IDENT}))?[ \t]*$"
-)
 _IMPORT_LINE_RE = re.compile(
-    r"^[ \t]*import[ \t]+(?P<mod>(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_'-]*)(?:\.(?:«[^«»\r\n]+»|[A-Za-z0-9_'-]+))*)[ \t]*$"
-)
-
-# Forbidden OMA namespace / declaration collisions.
-_OMA_FORBIDDEN_NS_RE = re.compile(
-    rf"^[ \t]*namespace[ \t]+(?P<ns>{_OMA_STMT_OR_RED_ROOT}{_LEAN_QUAL_TAIL}"
-    rf"|{_OMA_ROOT}\.{_OMA_S_SEG}{_LEAN_QUAL_TAIL})(?=[ \t]|$)",
-    re.M,
-)
-_OMA_FORBIDDEN_DECL_RE = re.compile(
-    r"(?<![A-Za-z0-9_.»])(?:theorem|lemma|def|abbrev|structure|class|inductive|instance)\s+"
-    rf"(?P<target>{_OMA_STMT_OR_RED_ROOT}\.{_LEAN_IDENT_SEG}{_LEAN_QUAL_TAIL}"
-    rf"|{_OMA_ROOT}\.{_OMA_S_SEG}{_LEAN_QUAL_TAIL})"
-)
-_HELPER_OMA_RED_NS_RE = re.compile(
-    rf"^[ \t]*namespace[ \t]+(?P<ns>{_OMA_ROOT}\.{_OMA_R_SEG}{_LEAN_QUAL_TAIL})(?=[ \t]|$)",
-    re.M,
-)
-_HELPER_OMA_RED_DECL_RE = re.compile(
-    r"(?<![A-Za-z0-9_.»])(?:theorem|lemma|def|abbrev|structure|class|inductive|instance)\s+"
-    rf"(?P<target>{_OMA_ROOT}\.{_OMA_R_SEG}{_LEAN_QUAL_TAIL})"
+    r"^[ \t]*(?P<mods>(?:(?:public|meta|private)\s+)*)import\s+(?P<all>(?:all\s+)?)"
+    r"(?P<mod>(?:«[^«»\r\n]+»|[A-Za-z0-9_'-]+)(?:\.(?:«[^«»\r\n]+»|[A-Za-z0-9_'-]+))*)[ \t]*(?=\n|$)",
+    re.MULTILINE,
 )
 
 _UNSCOPED_NEXT_BLOCK_RE = re.compile(r"^[ \t]*(?:namespace|section|end)\b")
 
+_DECL_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "theorem",
+        "lemma",
+        "def",
+        "abbrev",
+        "structure",
+        "class",
+        "inductive",
+        "coinductive",
+        "instance",
+        "alias",
+    }
+)
+_NON_BLOCK_NAME_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "theorem",
+        "lemma",
+        "def",
+        "abbrev",
+        "structure",
+        "class",
+        "inductive",
+        "coinductive",
+        "instance",
+        "namespace",
+        "section",
+        "mutual",
+        "end",
+        "open",
+        "export",
+        "variable",
+        "variables",
+        "universe",
+        "universes",
+        "set_option",
+        "attribute",
+        "example",
+        "noncomputable",
+        "private",
+        "protected",
+        "scoped",
+        "local",
+        "deriving",
+        "where",
+        "by",
+        "import",
+        "public",
+        "meta",
+        "all",
+        "axiom",
+        "opaque",
+        "unsafe",
+        "partial",
+        "macro",
+        "macro_rules",
+        "elab",
+        "elab_rules",
+        "syntax",
+        "run_cmd",
+        "initialize",
+        "builtin_initialize",
+        "include",
+        "omit",
+        "in",
+        "let",
+        "have",
+        "show",
+        "from",
+        "match",
+        "if",
+        "then",
+        "else",
+        "do",
+        "return",
+        "for",
+        "while",
+        "repeat",
+        "try",
+        "catch",
+        "finally",
+        "fun",
+        "forall",
+        "exists",
+        "calc",
+        "suffices",
+        "rename_i",
+        "notation",
+        "infix",
+        "infixl",
+        "infixr",
+        "prefix",
+        "postfix",
+        "declare_syntax_cat",
+        "declare_aesop_rule_sets",
+        "aesop",
+        "register_option",
+        "add_decl_doc",
+        "add_tactic_doc",
+        "add_aesop_rules",
+        "alias",
+        "binder_predicate",
+        "recommended_spelling",
+    }
+)
 
-def _is_lean_ident_prefix_char(ch: str) -> bool:
-    return ch.isalnum() or ch in ("_", "'", "»")
+
+def _line_number_at(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
 
 
-def _match_lean_raw_string(text: str, pos: int) -> tuple[int, int, int] | None:
-    """Match a Lean 4 raw string literal `r#*"..."#*` at `pos`.
-
-    Returns `(body_start, close_idx, end_idx)` if a raw string starts at `pos`, else `None`.
-    """
+def _find_unclosed_block_comment_line(text: str) -> int | None:
+    """Return the 1-based line number of an unclosed `/-` block comment, else `None`."""
     n = len(text)
-    if pos >= n or text[pos] != "r":
-        return None
-    if pos > 0 and _is_lean_ident_prefix_char(text[pos - 1]):
-        return None
-    j = pos + 1
-    while j < n and text[j] == "#":
-        j += 1
-    if j >= n or text[j] != '"':
-        return None
-    hashes = j - (pos + 1)
-    body_start = j + 1
-    closing = '"' + ("#" * hashes)
-    close_idx = text.find(closing, body_start)
-    if close_idx == -1:
-        return body_start, n, n
-    return body_start, close_idx, close_idx + len(closing)
-
-
-def _match_lean_char_literal(text: str, pos: int) -> int:
-    """Return end index (> pos) if a Lean 4 character literal starts at `pos`, else -1."""
-    if pos >= len(text) or text[pos] != "'":
-        return -1
-    if pos > 0 and _is_lean_ident_prefix_char(text[pos - 1]):
-        return -1
-    m = _LEAN_CHAR_LIT_RE.match(text, pos)
-    return m.end() if m is not None else -1
-
-
-def strip_lean_comments(text: str) -> str:
-    """Strip Lean `--` line comments and nested `/- ... -/` block comments while preserving line structure.
-
-    Double-quoted strings (`"..."`), Lean 4 raw strings (`r#*"..."#*`), single-character
-    literals (e.g. `'"'`, `'\\''`, `'\\x22'`, `'\\u0022'`), and guillemeted identifiers
-    (`«...»`) are preserved verbatim so comment delimiters inside literals do not corrupt stripping.
-    """
-    n = len(text)
-    out: list[str] = []
     i = 0
     depth = 0
-    block_had_newline = False
+    open_line = 0
 
     while i < n:
         ch = text[i]
         if depth == 0:
-            # Lean 4 raw string literal `r#*"..."#*`
             if ch == "r":
-                raw_m = _match_lean_raw_string(text, i)
-                if raw_m is not None:
-                    _, _, end_idx = raw_m
-                    out.append(text[i:end_idx])
+                end_idx = match_lean_raw_string(text, i)
+                if end_idx > i:
                     i = end_idx
                     continue
-
-            # Double-quoted string literal
             if ch == '"':
-                start = i
-                i += 1
-                while i < n:
-                    c = text[i]
-                    if c == "\\":
-                        i = min(n, i + 2)
-                        continue
-                    i += 1
-                    if c == '"':
-                        break
-                out.append(text[start:i])
+                i = match_lean_double_quoted_string(text, i)
                 continue
-
-            # Single-character literal (only when not preceded by an identifier character,
-            # so primed identifiers like `x'` are untouched).
-            if ch == "'":
-                char_end = _match_lean_char_literal(text, i)
-                if char_end > i:
-                    out.append(text[i:char_end])
-                    i = char_end
+            if ch == "!" and i + 1 < n and text[i + 1] == '"':
+                end_idx = match_lean_interpolated_string(text, i)
+                if end_idx > i:
+                    i = end_idx
                     continue
-
-            # Guillemeted Lean identifier `«...»`
+            if ch == "'":
+                end_idx = match_lean_char_literal(text, i)
+                if end_idx > i:
+                    i = end_idx
+                    continue
             if ch == "«":
                 gm = _LEAN_GUILLEMET_RE.match(text, i)
                 if gm is not None:
-                    out.append(text[i : gm.end()])
                     i = gm.end()
                     continue
-
-            # Line comment `-- ...` (preserve trailing newline)
             if ch == "-" and i + 1 < n and text[i + 1] == "-":
                 i += 2
-                while i < n and text[i] != "\n":
+                while i < n and text[i] not in ("\n", "\r"):
                     i += 1
                 continue
-
-            # Start of (possibly nested) block comment `/- ... -/`
             if ch == "/" and i + 1 < n and text[i + 1] == "-":
                 depth = 1
-                block_had_newline = False
+                open_line = _line_number_at(text, i)
                 i += 2
                 continue
-
-            out.append(ch)
             i += 1
         else:
-            # Inside `/- ... -/`: only nested `/-`, `-/`, and newlines matter.
             if ch == "/" and i + 1 < n and text[i + 1] == "-":
                 depth += 1
                 i += 2
             elif ch == "-" and i + 1 < n and text[i + 1] == "/":
                 depth -= 1
                 i += 2
-                if depth == 0 and not block_had_newline:
-                    out.append(" ")
-            elif ch == "\n":
-                block_had_newline = True
-                out.append("\n")
-                i += 1
             else:
                 i += 1
 
-    return "".join(out)
-
-
-def _mask_lean_strings(code: str) -> str:
-    """Replace contents of Lean string and raw-string literals with spaces (preserving newlines).
-
-    Properly skips single-character literals (`'"'`, `'\\''`, `'\\x22'`, `'\\u0022'`) and
-    guillemeted identifiers (`«...»`) so `def q : Char := '"'` never opens a string.
-    """
-    n = len(code)
-    out: list[str] = []
-    i = 0
-    while i < n:
-        ch = code[i]
-        if ch == "r":
-            raw_m = _match_lean_raw_string(code, i)
-            if raw_m is not None:
-                body_start, close_idx, end_idx = raw_m
-                out.append(code[i:body_start])
-                for c in code[body_start:close_idx]:
-                    out.append("\n" if c == "\n" else " ")
-                if close_idx < end_idx:
-                    out.append(code[close_idx:end_idx])
-                i = end_idx
-                continue
-
-        if ch == "'":
-            char_end = _match_lean_char_literal(code, i)
-            if char_end > i:
-                out.append(code[i:char_end])
-                i = char_end
-                continue
-
-        if ch == "«":
-            gm = _LEAN_GUILLEMET_RE.match(code, i)
-            if gm is not None:
-                out.append(code[i : gm.end()])
-                i = gm.end()
-                continue
-
-        if ch == '"':
-            out.append('"')
-            i += 1
-            while i < n:
-                c = code[i]
-                if c == "\\":
-                    out.append(" ")
-                    if i + 1 < n:
-                        out.append("\n" if code[i + 1] == "\n" else " ")
-                    i = min(n, i + 2)
-                    continue
-                if c == '"':
-                    out.append('"')
-                    i += 1
-                    break
-                out.append("\n" if c == "\n" else " ")
-                i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
-def _line_number_at(text: str, offset: int) -> int:
-    return text.count("\n", 0, offset) + 1
+    return open_line if depth > 0 else None
 
 
 def _check_set_options(name: str, code_lines: list[str]) -> list[str]:
@@ -314,9 +268,6 @@ def _check_set_options(name: str, code_lines: list[str]) -> list[str]:
     return violations
 
 
-_LEAN_IDENT_SEG_RE = re.compile(_LEAN_IDENT_SEG)
-
-
 def _split_lean_name_parts(name: str) -> list[str]:
     """Split a dotted Lean identifier into normalized segment names (stripping `«»` quoting)."""
     raw_parts = _LEAN_IDENT_SEG_RE.findall(name)
@@ -329,73 +280,242 @@ def _split_lean_name_parts(name: str) -> list[str]:
     return out
 
 
-def _check_block_balance(name: str, code_lines: list[str]) -> list[str]:
+def _strip_module_guillemets(mod: str) -> str:
+    """Remove Lean guillemet delimiters from each segment of a dotted module name."""
+    raw_parts = _LEAN_MOD_SEG_RE.findall(mod)
+    if not raw_parts:
+        return mod.replace("«", "").replace("»", "")
+    parts = [
+        seg[1:-1] if (len(seg) >= 2 and seg[0] == "«" and seg[-1] == "»") else seg
+        for seg in raw_parts
+    ]
+    return ".".join(parts)
+
+
+def _tokenize_lean_code(masked: str) -> list[tuple[str, str, int]]:
+    return [(m.lastgroup or "", m.group(0), m.start()) for m in _SCAN_TOKEN_RE.finditer(masked)]
+
+
+def _consume_qualified_name(
+    tokens: list[tuple[str, str, int]],
+    start_idx: int,
+) -> tuple[str, list[str], int]:
+    """Consume an optional qualified Lean identifier starting at `start_idx`."""
+    n = len(tokens)
+    if start_idx >= n:
+        return "", [], start_idx
+    kind, val, _ = tokens[start_idx]
+    if kind == "ident" and val in _NON_BLOCK_NAME_KEYWORDS:
+        return "", [], start_idx
+    if kind not in ("ident", "guil"):
+        return "", [], start_idx
+
+    raw_parts = [val]
+    norm_parts = [val[1:-1] if kind == "guil" else val]
+    j = start_idx + 1
+    while j + 1 < n and tokens[j][0] == "dot" and tokens[j + 1][0] in ("ident", "guil"):
+        n_kind, n_val, _ = tokens[j + 1]
+        raw_parts.append(n_val)
+        norm_parts.append(n_val[1:-1] if n_kind == "guil" else n_val)
+        j += 2
+    return ".".join(raw_parts), norm_parts, j
+
+
+def _is_forbidden_oma_parts(parts: list[str], *, is_helper: bool) -> bool:
+    if not parts:
+        return False
+    first = parts[0]
+    if first in ("OMAStatements", "OMAReductions"):
+        return True
+    if first == "OMA" and len(parts) >= 2:
+        second = parts[1]
+        if second.startswith("S_"):
+            return True
+        if is_helper and second.startswith("R_"):
+            return True
+    return False
+
+
+def _format_lean_name_parts(parts: list[str]) -> str:
+    return ".".join(
+        p if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", p) else f"«{p}»"
+        for p in parts
+    )
+
+
+def _check_blocks_and_oma_collisions(
+    name: str,
+    masked: str,
+    *,
+    is_helper: bool,
+) -> list[str]:
+    """Token-scan `masked` for unbalanced blocks, wrapper escapes, and OMA namespace collisions."""
     violations: list[str] = []
+    tokens = _tokenize_lean_code(masked)
     stack: list[tuple[str, str, list[str], int]] = []  # (kind, raw_name, norm_parts, line_no)
 
-    for idx, line in enumerate(code_lines):
-        m = _BLOCK_OPEN_CLOSE_RE.match(line)
-        if not m:
-            continue
-        kind = m.group("kind")
-        bname = m.group("name") or ""
-        noncomp = bool(m.group("noncomp"))
-        line_no = idx + 1
+    def _current_ns_parts() -> list[str]:
+        out: list[str] = []
+        for s_kind, _, s_parts, _ in stack:
+            if s_kind == "namespace":
+                out.extend(s_parts)
+        return out
 
-        if noncomp and kind != "section":
-            continue
-
-        if kind in ("namespace", "section", "mutual"):
-            stack.append((kind, bname, _split_lean_name_parts(bname) if bname else [], line_no))
-            continue
-
-        # kind == "end"
-        if not stack:
-            label = f"end {bname}" if bname else "end"
-            violations.append(f"{name}: unmatched '{label}' at line {line_no}")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        kind, val, pos = tokens[i]
+        prev_kind = tokens[i - 1][0] if i > 0 else ""
+        prev_val = tokens[i - 1][1] if i > 0 else ""
+        if kind != "ident" or prev_kind == "dot":
+            i += 1
             continue
 
-        top_kind, top_name, top_parts, top_line = stack[-1]
-        if not bname:
-            stack.pop()
+        if val in ("namespace", "section", "mutual"):
+            line_no = _line_number_at(masked, pos)
+            if val == "mutual":
+                stack.append(("mutual", "", [], line_no))
+                i += 1
+                continue
+            bname, parts, next_i = _consume_qualified_name(tokens, i + 1)
+            stack.append((val, bname, parts, line_no))
+            if val == "namespace" and parts:
+                eff = _current_ns_parts()
+                if _is_forbidden_oma_parts(eff, is_helper=is_helper):
+                    if is_helper and len(eff) >= 2 and eff[0] == "OMA" and eff[1].startswith("R_"):
+                        label = "helper OMA reduction namespace"
+                    else:
+                        label = "OMA collision"
+                    violations.append(
+                        f"{name}: forbidden {label} 'namespace {'.'.join(eff)}' at line {line_no}"
+                    )
+            i = next_i
             continue
 
-        if top_kind == "mutual":
+        if val == "end":
+            if prev_kind == "ident" and prev_val == "noncomputable":
+                i += 1
+                continue
+            line_no = _line_number_at(masked, pos)
+            bname, end_parts, next_i = _consume_qualified_name(tokens, i + 1)
+            if not stack:
+                label = f"end {bname}" if bname else "end"
+                violations.append(f"{name}: unmatched '{label}' at line {line_no}")
+                i = next_i
+                continue
+
+            top_kind, top_name, top_parts, top_line = stack[-1]
+            if not bname:
+                stack.pop()
+                i = next_i
+                continue
+
+            if top_kind == "mutual":
+                violations.append(
+                    f"{name}: mismatched 'end {bname}' at line {line_no} closing 'mutual' opened at line {top_line}"
+                )
+                stack.pop()
+                i = next_i
+                continue
+
+            if top_name == bname or (top_parts and top_parts == end_parts):
+                stack.pop()
+                i = next_i
+                continue
+
+            # Support Lean 4 closing a suffix of a dotted `namespace A.B` via `end B` then `end A`.
+            if (
+                top_kind == "namespace"
+                and end_parts
+                and len(end_parts) < len(top_parts)
+                and top_parts[-len(end_parts) :] == end_parts
+            ):
+                rem_parts = top_parts[: -len(end_parts)]
+                stack[-1] = (top_kind, _format_lean_name_parts(rem_parts), rem_parts, top_line)
+                i = next_i
+                continue
+
+            expected = f"{top_kind} {top_name}".strip()
             violations.append(
-                f"{name}: mismatched 'end {bname}' at line {line_no} closing 'mutual' opened at line {top_line}"
+                f"{name}: mismatched 'end {bname}' at line {line_no} (expected end of '{expected}' opened at line {top_line})"
             )
             stack.pop()
+            i = next_i
             continue
 
-        end_parts = _split_lean_name_parts(bname)
-        if top_name == bname or (top_parts and top_parts == end_parts):
-            stack.pop()
+        if val in _DECL_KEYWORDS:
+            line_no = _line_number_at(masked, pos)
+            _, dparts, next_i = _consume_qualified_name(tokens, i + 1)
+            if dparts:
+                eff = _current_ns_parts() + dparts
+                if _is_forbidden_oma_parts(eff, is_helper=is_helper):
+                    if is_helper and len(eff) >= 2 and eff[0] == "OMA" and eff[1].startswith("R_"):
+                        label = "helper OMA reduction declaration"
+                    else:
+                        label = "OMA declaration"
+                    violations.append(
+                        f"{name}: forbidden {label} '{'.'.join(eff)}' at line {line_no}"
+                    )
+            i = next_i
             continue
 
-        # Support Lean 4 closing a suffix of a dotted `namespace A.B` via `end B` then `end A`.
-        if (
-            top_kind == "namespace"
-            and end_parts
-            and len(end_parts) < len(top_parts)
-            and top_parts[-len(end_parts) :] == end_parts
-        ):
-            rem_parts = top_parts[: -len(end_parts)]
-            rem_raw = ".".join(
-                p if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", p) else f"«{p}»"
-                for p in rem_parts
-            )
-            stack[-1] = (top_kind, rem_raw, rem_parts, top_line)
-            continue
+        i += 1
 
-        expected = f"{top_kind} {top_name}".strip()
-        violations.append(
-            f"{name}: mismatched 'end {bname}' at line {line_no} (expected end of '{expected}' opened at line {top_line})"
-        )
-        stack.pop()
-
-    for kind, bname, _, line_no in stack:
-        label = f"{kind} {bname}".strip()
+    for s_kind, bname, _, line_no in stack:
+        label = f"{s_kind} {bname}".strip()
         violations.append(f"{name}: unclosed '{label}' opened at line {line_no}")
+
+    return violations
+
+
+def _find_banned_label_line(masked: str, label: str) -> int | None:
+    if label == "import Lean":
+        m = re.search(
+            r"(?m)^[ \t]*(?:(?:public|meta|private)\s+)*import\s+(?:all\s+)?(?:«Lean»|Lean)(?![A-Za-z0-9_'-])",
+            masked,
+        )
+        return _line_number_at(masked, m.start()) if m else None
+    m = re.search(rf"(?<![A-Za-z0-9_]){re.escape(label)}(?![A-Za-z0-9_'])", masked)
+    return _line_number_at(masked, m.start()) if m else None
+
+
+def _validate_lean_fragment_impl(
+    name: str,
+    normalized: str,
+    *,
+    is_helper: bool = False,
+    stripped: str,
+) -> list[str]:
+    violations: list[str] = []
+    if "\x00" in normalized:
+        violations.append(f"{name}: contains NUL byte")
+
+    unclosed_line = _find_unclosed_block_comment_line(normalized)
+    if unclosed_line is not None:
+        violations.append(f"{name}: unclosed block comment opened at line {unclosed_line}")
+
+    masked = mask_lean_string_literals(stripped)
+
+    # 1. Forbidden soundness, kernel, and metaprogramming constructs outside comments/string text
+    for tok_label in scan_banned_lean_constructs(masked, allow_sorry=False):
+        line_no = _find_banned_label_line(masked, tok_label)
+        if line_no is not None:
+            violations.append(f"{name}: forbidden token '{tok_label}' at line {line_no}")
+        else:
+            violations.append(f"{name}: forbidden token '{tok_label}'")
+
+    root_m = _ROOT_PREFIX_RE.search(masked)
+    if root_m:
+        line_no = _line_number_at(masked, root_m.start())
+        violations.append(f"{name}: forbidden token '{root_m.group(0)}' at line {line_no}")
+
+    code_lines = masked.split("\n")
+
+    # 2. Unscoped global set_option
+    violations.extend(_check_set_options(name, code_lines))
+
+    # 3. Unbalanced namespace / section / mutual vs end and OMA namespace collisions
+    violations.extend(_check_blocks_and_oma_collisions(name, masked, is_helper=is_helper))
 
     return violations
 
@@ -405,78 +525,49 @@ def validate_lean_fragment(name: str, text: str, *, is_helper: bool = False) -> 
 
     Returns a list of human-readable hard violation strings (empty when valid).
     """
-    violations: list[str] = []
-    if "\x00" in text:
-        violations.append(f"{name}: contains NUL byte")
-
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     stripped = strip_lean_comments(normalized)
-    masked = _mask_lean_strings(stripped)
-
-    # 1. Forbidden tokens outside comments
-    for tok_label, pat in _FORBIDDEN_TOKEN_PATTERNS:
-        m = pat.search(masked)
-        if m:
-            line_no = _line_number_at(masked, m.start())
-            violations.append(f"{name}: forbidden token '{tok_label}' at line {line_no}")
-
-    code_lines = masked.split("\n")
-
-    # 2. Unscoped global set_option
-    violations.extend(_check_set_options(name, code_lines))
-
-    # 3. Unbalanced namespace / section / mutual vs end
-    violations.extend(_check_block_balance(name, code_lines))
-
-    # 4. Forbidden OMA. / OMAStatements / OMAReductions collisions
-    for m in _OMA_FORBIDDEN_NS_RE.finditer(masked):
-        line_no = _line_number_at(masked, m.start())
-        violations.append(
-            f"{name}: forbidden OMA collision 'namespace {m.group('ns')}' at line {line_no}"
-        )
-    for m in _OMA_FORBIDDEN_DECL_RE.finditer(masked):
-        line_no = _line_number_at(masked, m.start())
-        violations.append(
-            f"{name}: forbidden OMA declaration '{m.group('target')}' at line {line_no}"
-        )
-    if is_helper:
-        for m in _HELPER_OMA_RED_NS_RE.finditer(masked):
-            line_no = _line_number_at(masked, m.start())
-            violations.append(
-                f"{name}: forbidden helper OMA reduction namespace '{m.group('ns')}' at line {line_no}"
-            )
-        for m in _HELPER_OMA_RED_DECL_RE.finditer(masked):
-            line_no = _line_number_at(masked, m.start())
-            violations.append(
-                f"{name}: forbidden helper OMA reduction declaration '{m.group('target')}' at line {line_no}"
-            )
-
-    return violations
+    return _validate_lean_fragment_impl(name, normalized, is_helper=is_helper, stripped=stripped)
 
 
-def extract_imports_and_body(text: str) -> tuple[list[str], str]:
-    """Split leading `import ...` statements (preserving order) from the remaining Lean body."""
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+def _extract_imports_and_body_impl(
+    normalized: str,
+    stripped: str,
+) -> tuple[list[str], str, str]:
     raw_lines = normalized.split("\n")
-    stripped_lines = strip_lean_comments(normalized).split("\n")
+    stripped_lines = stripped.split("\n")
 
     imports: list[str] = []
     last_import_idx = -1
+    pos = 0
+    s_len = len(stripped)
 
-    for idx, sline in enumerate(stripped_lines):
-        trimmed = sline.strip()
-        if not trimmed:
+    while pos < s_len:
+        line_end = stripped.find("\n", pos)
+        if line_end == -1:
+            line_end = s_len
+        if not stripped[pos:line_end].strip():
+            if line_end == s_len:
+                break
+            pos = line_end + 1
             continue
-        m = _IMPORT_LINE_RE.match(sline)
+        m = _IMPORT_LINE_RE.match(stripped, pos)
         if m:
-            imports.append(f"import {m.group('mod')}")
-            last_import_idx = idx
+            mod = m.group("mod")
+            mods_raw = " ".join((m.group("mods") or "").split())
+            all_raw = " ".join((m.group("all") or "").split())
+            prefix_parts = [p for p in (mods_raw, "import", all_raw) if p]
+            imports.append(" ".join(prefix_parts + [mod]))
+            last_import_idx = stripped.count("\n", 0, m.end())
+            pos = m.end()
+            if pos < s_len and stripped[pos] == "\n":
+                pos += 1
             continue
         # First non-empty, non-comment, non-import line marks the start of the body.
         break
 
     if last_import_idx < 0:
-        return [], normalized.strip("\n")
+        return [], normalized.strip("\n"), stripped.strip("\n")
 
     # If the last import line opened a multi-line `/- ... -/` block comment, advance past its closing `-/`.
     body_start_idx = last_import_idx + 1
@@ -514,11 +605,21 @@ def extract_imports_and_body(text: str) -> tuple[list[str], str]:
         body_start_idx += 1
 
     body_lines = raw_lines[body_start_idx:]
+    stripped_body_lines = stripped_lines[body_start_idx:]
     # Trim leading blank lines between imports and body while keeping doc comments intact.
     start = 0
     while start < len(body_lines) and not body_lines[start].strip():
         start += 1
     body = "\n".join(body_lines[start:]).rstrip("\n")
+    stripped_body = "\n".join(stripped_body_lines[start:]).rstrip("\n")
+    return imports, body, stripped_body
+
+
+def extract_imports_and_body(text: str) -> tuple[list[str], str]:
+    """Split leading `import ...` statements (preserving order) from the remaining Lean body."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    stripped = strip_lean_comments(normalized)
+    imports, body, _ = _extract_imports_and_body_impl(normalized, stripped)
     return imports, body
 
 
@@ -527,54 +628,132 @@ def _safe_ident(raw: str, fallback: str = "helper") -> str:
     return cleaned or fallback
 
 
-def _is_internal_inlined_import(imp_line: str, root_id: str, reduction_stem: str) -> bool:
-    """Return True if `imp_line` imports an `OMAReductions` module belonging to `root_id`."""
-    if not imp_line.startswith("import "):
+def _module_variants_for_stem(stem: str) -> set[str]:
+    clean = stem.strip()
+    if not clean:
+        return set()
+    safe_flat = re.sub(r"[^A-Za-z0-9]", "_", clean)
+    safe_dotted = ".".join(re.sub(r"[^A-Za-z0-9]", "_", seg) for seg in clean.split("."))
+    variants = {clean, safe_flat, f"R_{safe_flat}", safe_dotted}
+    if safe_dotted != safe_flat:
+        variants.add(f"R_{safe_dotted}")
+    return {v for v in variants if v}
+
+
+def _is_internal_inlined_import(
+    imp_line: str,
+    root_id: str,
+    reduction_stem: str,
+    *,
+    inlined_stems: Collection[str] = (),
+) -> bool:
+    """Return True if `imp_line` imports one of the exact inlined `OMAReductions` modules."""
+    mods = extract_lean_imports(imp_line)
+    if not mods:
         return False
-    mod = imp_line[len("import ") :].strip()
+    mod = _strip_module_guillemets(mods[0])
     if not mod.startswith("OMAReductions."):
         return False
     rest = mod[len("OMAReductions.") :]
 
-    safe_root = re.sub(r"[^A-Za-z0-9]", "_", root_id)
-    safe_stem = re.sub(r"[^A-Za-z0-9]", "_", reduction_stem)
-    prefixes = {
-        root_id,
-        safe_root,
-        f"R_{safe_root}",
-        reduction_stem,
-        safe_stem,
-        f"R_{safe_stem}",
-    }
-    for pref in prefixes:
-        if not pref:
+    exact_mods: set[str] = set()
+    if reduction_stem:
+        exact_mods.update(_module_variants_for_stem(reduction_stem))
+    # Only include root_id when reduction_stem is empty or equals root_id so sibling
+    # reductions (e.g. `R_erdos_1_R2` when inlining `erdos-1.R1`) are never stripped.
+    if root_id and (not reduction_stem or reduction_stem == root_id):
+        exact_mods.update(_module_variants_for_stem(root_id))
+    for st in inlined_stems:
+        if not st:
             continue
-        if rest == pref or rest.startswith(f"{pref}.") or rest.startswith(f"{pref}_"):
-            return True
-    return False
+        norm_st = _strip_module_guillemets(st)
+        if norm_st.startswith("OMAReductions."):
+            norm_st = norm_st[len("OMAReductions.") :]
+        exact_mods.update(_module_variants_for_stem(norm_st))
+
+    return rest in exact_mods
 
 
 def _normalize_required_import(required_import: str) -> str:
-    req = (required_import or "").strip()
+    if required_import is None:
+        return ""
+    if not isinstance(required_import, str):
+        raise ValueError(f"Invalid required_import {required_import!r}: must be a string.")
+    if any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in required_import):
+        raise ValueError(
+            f"Invalid required_import {required_import!r}: control characters, newlines, and NUL bytes are not allowed."
+        )
+    req = required_import.strip()
     if not req:
         return ""
-    if req.startswith("import "):
-        mod = req[len("import ") :].strip()
-        return f"import {mod}" if mod else ""
-    return f"import {req}"
+    if req == "import":
+        raise ValueError(f"Invalid required_import {required_import!r}: missing Lean module path.")
+    if req.startswith("import ") or req.startswith("import\t"):
+        mod = req[len("import") :].strip()
+        if not mod:
+            raise ValueError(f"Invalid required_import {required_import!r}: missing Lean module path.")
+        normalized = f"import {mod}"
+    else:
+        normalized = f"import {req}"
+    if not _STRICT_REQUIRED_IMPORT_RE.fullmatch(normalized):
+        raise ValueError(
+            f"Invalid required_import {required_import!r}: must be a single-line Lean module path "
+            "(matching 'import [A-Za-z_][A-Za-z0-9_.]*' with no trailing tokens, semicolons, or comments)."
+        )
+    return normalized
 
 
-def _read_utf8_fragment(path: Path) -> tuple[str | None, str | None]:
-    if not path.is_file():
-        return None, f"{path.name}: file not found ({path})"
+def _read_utf8_fragment_ex(
+    path: Path,
+    *,
+    max_read_bytes: int | None = None,
+) -> tuple[str | None, str | None, int | None]:
+    if is_link_or_junction(path):
+        return None, f"{path.name}: symlinks/junctions are not allowed ({path})", None
     try:
-        raw = path.read_bytes()
+        st = path.lstat()
+    except FileNotFoundError:
+        return None, f"{path.name}: file not found ({path})", None
     except OSError as exc:
-        return None, f"{path.name}: could not read file ({exc})"
+        return None, f"{path.name}: could not stat file ({exc})", None
+
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"{path.name}: not a regular file ({path})", None
+
+    if max_read_bytes is not None and st.st_size > max_read_bytes:
+        return (
+            None,
+            f"{path.name}: file size ({st.st_size} bytes) exceeds maximum input limit ({max_read_bytes} bytes)",
+            st.st_size,
+        )
+
     try:
-        return raw.decode("utf-8"), None
+        if max_read_bytes is not None:
+            with path.open("rb") as fh:
+                raw = fh.read(max_read_bytes + 1)
+            if len(raw) > max_read_bytes:
+                return (
+                    None,
+                    f"{path.name}: file size exceeded maximum input limit ({max_read_bytes} bytes) during read",
+                    len(raw),
+                )
+        else:
+            raw = path.read_bytes()
+    except OSError as exc:
+        return None, f"{path.name}: could not read file ({exc})", None
+    try:
+        return raw.decode("utf-8"), None, None
     except UnicodeDecodeError as exc:
-        return None, f"{path.name}: invalid UTF-8 ({exc})"
+        return None, f"{path.name}: invalid UTF-8 ({exc})", None
+
+
+def _read_utf8_fragment(
+    path: Path,
+    *,
+    max_read_bytes: int | None = None,
+) -> tuple[str | None, str | None]:
+    text, err, _ = _read_utf8_fragment_ex(path, max_read_bytes=max_read_bytes)
+    return text, err
 
 
 def inline_root_proof(
@@ -594,27 +773,27 @@ def inline_root_proof(
       - Success:          `{"ok": True, "root_id": ..., "bytes": size, "helper_count": ...,
                             "imports": [...], "out_path": ..., "content": ...}`
     """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        return {
+            "ok": False,
+            "fallback": "none",
+            "errors": [f"max_bytes must be a positive integer (got {max_bytes!r})"],
+            "bytes": 0,
+        }
+
     root_path = Path(root_reduction_path)
     helper_paths = [Path(p) for p in helper_proof_paths]
 
     errors: list[str] = []
 
-    root_text, root_read_err = _read_utf8_fragment(root_path)
-    if root_read_err:
-        errors.append(root_read_err)
+    req_imp = ""
+    try:
+        req_imp = _normalize_required_import(required_import)
+    except ValueError as exc:
+        errors.append(str(exc))
 
-    helper_texts: list[tuple[Path, str]] = []
-    for hp in helper_paths:
-        htext, herr = _read_utf8_fragment(hp)
-        if herr:
-            errors.append(herr)
-        elif htext is not None:
-            helper_texts.append((hp, htext))
-
-    if root_text is not None:
-        errors.extend(validate_lean_fragment(root_path.name, root_text, is_helper=False))
-    for hp, htext in helper_texts:
-        errors.extend(validate_lean_fragment(hp.name, htext, is_helper=True))
+    if out_path is not None and is_link_or_junction(Path(out_path)):
+        errors.append(f"{Path(out_path).name}: refusing to write through symlink/junction ({out_path})")
 
     if errors:
         return {
@@ -624,18 +803,108 @@ def inline_root_proof(
             "bytes": 0,
         }
 
+    max_fragment_bytes = min(max(max_bytes, 1) * 4, HARD_MAX_FRAGMENT_BYTES)
+    max_total_input_bytes = min(max(max_bytes, 1) * 16, HARD_MAX_TOTAL_INPUT_BYTES)
+    remaining_budget = max_total_input_bytes
+    oversize_errors: list[str] = []
+    oversize_total_bytes = 0
+
+    root_text, root_read_err, root_oversize = _read_utf8_fragment_ex(
+        root_path,
+        max_read_bytes=min(max_fragment_bytes, remaining_budget),
+    )
+    if root_oversize is not None:
+        oversize_errors.append(root_read_err or f"{root_path.name}: file size exceeds cap")
+        oversize_total_bytes += root_oversize
+    elif root_read_err:
+        errors.append(root_read_err)
+    elif root_text is not None:
+        remaining_budget = max(0, remaining_budget - len(root_text.encode("utf-8")))
+
+    helper_texts: list[tuple[Path, str]] = []
+    for hp in helper_paths:
+        htext, herr, hoversize = _read_utf8_fragment_ex(
+            hp,
+            max_read_bytes=min(max_fragment_bytes, remaining_budget),
+        )
+        if hoversize is not None:
+            oversize_errors.append(herr or f"{hp.name}: file size exceeds cap")
+            oversize_total_bytes += hoversize
+        elif herr:
+            errors.append(herr)
+        elif htext is not None:
+            remaining_budget = max(0, remaining_budget - len(htext.encode("utf-8")))
+            helper_texts.append((hp, htext))
+
+    if errors:
+        return {
+            "ok": False,
+            "fallback": "none",
+            "errors": errors,
+            "bytes": 0,
+        }
+
+    if oversize_errors:
+        return {
+            "ok": False,
+            "fallback": "atomic_bundle",
+            "reason": (
+                f"{'; '.join(oversize_errors)}; use atomic-submit."
+            ),
+            "bytes": oversize_total_bytes,
+        }
+
     assert root_text is not None
-    root_imports, root_body = extract_imports_and_body(root_text)
-    parsed_helpers: list[tuple[Path, list[str], str]] = []
+    root_norm = root_text.replace("\r\n", "\n").replace("\r", "\n")
+    root_stripped = strip_lean_comments(root_norm)
+    errors.extend(
+        _validate_lean_fragment_impl(
+            root_path.name,
+            root_norm,
+            is_helper=False,
+            stripped=root_stripped,
+        )
+    )
+
+    helper_prepped: list[tuple[Path, str, str]] = []
     for hp, htext in helper_texts:
-        h_imports, h_body = extract_imports_and_body(htext)
-        parsed_helpers.append((hp, h_imports, h_body))
+        h_norm = htext.replace("\r\n", "\n").replace("\r", "\n")
+        h_stripped = strip_lean_comments(h_norm)
+        errors.extend(
+            _validate_lean_fragment_impl(
+                hp.name,
+                h_norm,
+                is_helper=True,
+                stripped=h_stripped,
+            )
+        )
+        helper_prepped.append((hp, h_norm, h_stripped))
+
+    if errors:
+        return {
+            "ok": False,
+            "fallback": "none",
+            "errors": errors,
+            "bytes": 0,
+        }
+
+    root_imports, root_body, root_body_stripped = _extract_imports_and_body_impl(
+        root_norm,
+        root_stripped,
+    )
+    parsed_helpers: list[tuple[Path, list[str], str, str]] = []
+    for hp, h_norm, h_stripped in helper_prepped:
+        h_imports, h_body, h_body_stripped = _extract_imports_and_body_impl(
+            h_norm,
+            h_stripped,
+        )
+        parsed_helpers.append((hp, h_imports, h_body, h_body_stripped))
 
     # Deduplicate imports with `required_import` strictly on line 1, stripping internal inlined OMAReductions imports.
     imports: list[str] = []
     seen_imports: set[str] = set()
+    helper_stems = tuple(hp.stem for hp, _, _, _ in parsed_helpers)
 
-    req_imp = _normalize_required_import(required_import)
     if req_imp:
         imports.append(req_imp)
         seen_imports.add(req_imp)
@@ -643,16 +912,16 @@ def inline_root_proof(
     for imp in root_imports:
         if imp in seen_imports:
             continue
-        if _is_internal_inlined_import(imp, root_id, root_path.stem):
+        if _is_internal_inlined_import(imp, root_id, root_path.stem, inlined_stems=helper_stems):
             continue
         imports.append(imp)
         seen_imports.add(imp)
 
-    for _, h_imports, _ in parsed_helpers:
+    for _, h_imports, _, _ in parsed_helpers:
         for imp in h_imports:
             if imp in seen_imports:
                 continue
-            if _is_internal_inlined_import(imp, root_id, root_path.stem):
+            if _is_internal_inlined_import(imp, root_id, root_path.stem, inlined_stems=helper_stems):
                 continue
             imports.append(imp)
             seen_imports.add(imp)
@@ -661,8 +930,9 @@ def inline_root_proof(
     used_ns_names: set[str] = set()
     helper_namespaces: list[str] = []
     helper_blocks: list[str] = []
+    helper_stripped_blocks: list[str] = []
 
-    for idx, (hp, _, h_body) in enumerate(parsed_helpers, start=1):
+    for idx, (hp, _, h_body, h_body_stripped) in enumerate(parsed_helpers, start=1):
         base_name = _safe_ident(hp.stem, fallback=f"H{idx}")
         candidate = base_name
         suffix = 2
@@ -675,19 +945,43 @@ def inline_root_proof(
         helper_namespaces.append(ns)
         if h_body.strip():
             helper_blocks.append(f"namespace {ns}\n{h_body}\nend {ns}")
+            helper_stripped_blocks.append(f"namespace {ns}\n{h_body_stripped}\nend {ns}")
         else:
             helper_blocks.append(f"namespace {ns}\nend {ns}")
+            helper_stripped_blocks.append(f"namespace {ns}\nend {ns}")
 
     sections: list[str] = []
+    stripped_sections: list[str] = []
     if imports:
-        sections.append("\n".join(imports))
+        joined_imports = "\n".join(imports)
+        sections.append(joined_imports)
+        stripped_sections.append(joined_imports)
     if helper_blocks:
+        open_line = f"open {' '.join(helper_namespaces)}"
         sections.extend(helper_blocks)
-        sections.append(f"open {' '.join(helper_namespaces)}")
+        sections.append(open_line)
+        stripped_sections.extend(helper_stripped_blocks)
+        stripped_sections.append(open_line)
     if root_body.strip():
         sections.append(root_body)
+        stripped_sections.append(root_body_stripped)
 
     assembled = "\n\n".join(sections).rstrip("\n") + "\n"
+    assembled_stripped = "\n\n".join(stripped_sections).rstrip("\n") + "\n"
+    final_errors = _validate_lean_fragment_impl(
+        f"{root_id}.lean",
+        assembled,
+        is_helper=False,
+        stripped=assembled_stripped,
+    )
+    if final_errors:
+        return {
+            "ok": False,
+            "fallback": "none",
+            "errors": final_errors,
+            "bytes": 0,
+        }
+
     size = len(assembled.encode("utf-8"))
 
     if size > max_bytes:
@@ -704,6 +998,13 @@ def inline_root_proof(
     out_str = ""
     if out_path is not None:
         resolved_out = Path(out_path)
+        if is_link_or_junction(resolved_out):
+            return {
+                "ok": False,
+                "fallback": "none",
+                "errors": [f"{resolved_out.name}: refusing to write through symlink/junction ({resolved_out})"],
+                "bytes": 0,
+            }
         atomic_write_text(resolved_out, assembled)
         out_str = str(resolved_out)
 

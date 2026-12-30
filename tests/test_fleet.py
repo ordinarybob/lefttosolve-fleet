@@ -145,6 +145,7 @@ _ENV_KEYS_TO_ISOLATE = (
     "OMA_SUBMIT",
     "OMA_SUBMIT_KEY",
     "ELAN_HOME",
+    "LTS_FLEET_ALLOW_PLUGINS",
 )
 
 
@@ -235,21 +236,46 @@ class FleetCoreTests(unittest.TestCase):
         m = compute_budget("max", host=host_64)
         self.assertLess(q.max_concurrent_compiles, b.max_concurrent_compiles)
         self.assertLess(b.max_concurrent_compiles, m.max_concurrent_compiles)
-        self.assertEqual((q.lean_threads, b.lean_threads, m.lean_threads), (1, 2, 3))
+        self.assertEqual((q.lean_threads, b.lean_threads, m.lean_threads), (1, 2, 2))
         self.assertEqual((q.lean_memory_mb, b.lean_memory_mb, m.lean_memory_mb), (6144, 8192, 10240))
         self.assertGreater(q.ram_reserve_gb, b.ram_reserve_gb)
         self.assertGreater(b.ram_reserve_gb, m.ram_reserve_gb)
         self.assertLessEqual(m.recommended_workers, 10)
-        # 16 CPUs / 64 GB: balanced uses -j 2, max uses -j 3
+        # 16 CPUs / 64 GB: -j 1-first sizing keeps full RAM slots before raising threads
         host_16 = HostSnapshot("linux", 16, 64.0, 50.0, 14.0, 21.9)
-        self.assertEqual(compute_budget("balanced", host=host_16).lean_threads, 2)
-        self.assertEqual(compute_budget("max", host=host_16).lean_threads, 3)
+        self.assertEqual(compute_budget("balanced", host=host_16).lean_threads, 1)
+        self.assertEqual(compute_budget("max", host=host_16).lean_threads, 1)
 
-        # CPU threshold checks (4 / 8 / 16 CPUs)
+        # CPU threshold checks on 32 GB (slots stay monotonic; threads scale up only with surplus cores)
         self.assertEqual(compute_budget("balanced", host=HostSnapshot("linux", 4, 32.0, 24.0, 8.0, 25.0)).lean_threads, 1)
-        self.assertEqual(compute_budget("balanced", host=HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)).lean_threads, 2)
+        self.assertEqual(compute_budget("balanced", host=HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)).max_concurrent_compiles, 5)
+        self.assertEqual(compute_budget("balanced", host=HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)).lean_threads, 1)
+        self.assertEqual(compute_budget("balanced", host=HostSnapshot("linux", 16, 32.0, 24.0, 8.0, 25.0)).lean_threads, 2)
         self.assertEqual(compute_budget("max", host=HostSnapshot("linux", 4, 32.0, 24.0, 8.0, 25.0)).lean_threads, 1)
-        self.assertEqual(compute_budget("max", host=HostSnapshot("linux", 6, 32.0, 24.0, 8.0, 25.0)).lean_threads, 2)
+        self.assertEqual(compute_budget("max", host=HostSnapshot("linux", 6, 32.0, 24.0, 8.0, 25.0)).max_concurrent_compiles, 6)
+        self.assertEqual(compute_budget("max", host=HostSnapshot("linux", 6, 32.0, 24.0, 8.0, 25.0)).lean_threads, 1)
+        self.assertEqual(compute_budget("max", host=HostSnapshot("linux", 12, 32.0, 24.0, 8.0, 25.0)).lean_threads, 2)
+
+        # Monotonicity across 1..64 CPUs for every profile and RAM tier
+        for ram_gb in (16.0, 32.0, 64.0, 128.0):
+            for mode in ("quiet", "balanced", "max"):
+                prev_slots = 0
+                prev_workers = 0
+                for cpus in range(1, 65):
+                    snap = HostSnapshot("linux", cpus, ram_gb, ram_gb * 0.8, ram_gb * 0.2, 20.0)
+                    cur = compute_budget(mode, host=snap)
+                    self.assertGreaterEqual(
+                        cur.max_concurrent_compiles,
+                        prev_slots,
+                        f"slot cliff for mode={mode} ram={ram_gb} cpus={cpus}",
+                    )
+                    self.assertGreaterEqual(
+                        cur.recommended_workers,
+                        prev_workers,
+                        f"worker cliff for mode={mode} ram={ram_gb} cpus={cpus}",
+                    )
+                    prev_slots = cur.max_concurrent_compiles
+                    prev_workers = cur.recommended_workers
 
         # <14 GB laptop cap: recommended_workers <= 2 and >= 1 slot
         host_small = HostSnapshot("linux", 4, 12.0, 4.0, 8.0, 66.7)
@@ -299,13 +325,16 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(t_kb, 8 * 1024 * 1024)
         self.assertEqual(a_kb, 5 * 1024 * 1024)  # 8 - (5 - 2) = 5 GiB
 
-        # POSIX never emits preexec_fn; Windows max inherits priority (0)
+        # POSIX never emits preexec_fn; Windows max inherits priority (0) with CREATE_NO_WINDOW
         b_bal = compute_budget("balanced", host=HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0))
         b_max = compute_budget("max", host=HostSnapshot("win32", 8, 32.0, 24.0, 8.0, 25.0))
         with mock.patch("lts_fleet.resources.sys.platform", "linux"):
             self.assertNotIn("preexec_fn", subprocess_priority_kwargs(b_bal))
         with mock.patch("lts_fleet.resources.sys.platform", "win32"):
-            self.assertEqual(subprocess_priority_kwargs(b_max), {})
+            self.assertEqual(
+                subprocess_priority_kwargs(b_max),
+                {"creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))},
+            )
 
         # run_managed_subprocess kills grandchild tree promptly on timeout without hanging
         script = (
@@ -788,29 +817,37 @@ class FleetCoreTests(unittest.TestCase):
             str(hook_out),
             '{"text":"literal-braces"}',
         ]
-        payload = f'$(touch "{marker}"); `touch "{marker}"`; "; touch "{marker}"; #'
-        rec1 = post_inbox_message(self.cfg, "a", payload, severity="urgent")
-        rec2 = post_inbox_message(self.cfg, "a", "second urgent notice", severity="warn")
-        self.assertNotEqual(rec1["id"], rec2["id"])
-        self.assertFalse(marker.exists())
-        captured = json.loads(hook_out.read_text(encoding="utf-8"))
-        self.assertEqual(captured["w"], "a")
-        self.assertEqual(captured["arg2"], '{"text":"literal-braces"}')
-
-        # Failing hook logs nudge_hook_fail without crashing
-        self.cfg.data["overseer"]["nudge_command_argv"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
+        # Untrusted workspace skips external nudge_command_argv hook safely without execution
         with contextlib.redirect_stderr(io.StringIO()):
-            post_inbox_message(self.cfg, "a", "triggers fail", severity="info")
-        ev_kinds = [e.get("kind") for e in read_events(self.cfg)]
-        self.assertIn("nudge_hook_fail", ev_kinds)
-
-        # External hook suppressed while paused
-        hook_out.unlink()
-        self.cfg.data["overseer"]["nudge_command_argv"] = [sys.executable, str(hook_script), str(hook_out), "{}"]
-        pause_fleet(self.cfg, reason="test")
-        post_inbox_message(self.cfg, "a", "during pause", severity="info")
+            rec_untrusted = post_inbox_message(self.cfg, "a", "untrusted hook check", severity="info")
+        self.assertEqual(rec_untrusted.get("nudge_hook_skipped"), "untrusted_workspace")
         self.assertFalse(hook_out.exists())
-        resume_fleet(self.cfg)
+        self.assertEqual(ack_inbox(self.cfg, "a", msg_ids=[rec_untrusted["id"]]), 1)
+
+        payload = f'$(touch "{marker}"); `touch "{marker}"`; "; touch "{marker}"; #'
+        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+            rec1 = post_inbox_message(self.cfg, "a", payload, severity="urgent")
+            rec2 = post_inbox_message(self.cfg, "a", "second urgent notice", severity="warn")
+            self.assertNotEqual(rec1["id"], rec2["id"])
+            self.assertFalse(marker.exists())
+            captured = json.loads(hook_out.read_text(encoding="utf-8"))
+            self.assertEqual(captured["w"], "a")
+            self.assertEqual(captured["arg2"], '{"text":"literal-braces"}')
+
+            # Failing hook logs nudge_hook_fail without crashing
+            self.cfg.data["overseer"]["nudge_command_argv"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
+            with contextlib.redirect_stderr(io.StringIO()):
+                post_inbox_message(self.cfg, "a", "triggers fail", severity="info")
+            ev_kinds = [e.get("kind") for e in read_events(self.cfg)]
+            self.assertIn("nudge_hook_fail", ev_kinds)
+
+            # External hook suppressed while paused
+            hook_out.unlink()
+            self.cfg.data["overseer"]["nudge_command_argv"] = [sys.executable, str(hook_script), str(hook_out), "{}"]
+            pause_fleet(self.cfg, reason="test")
+            post_inbox_message(self.cfg, "a", "during pause", severity="info")
+            self.assertFalse(hook_out.exists())
+            resume_fleet(self.cfg)
 
         # Selective --id ack preserves newer unread messages
         self.assertEqual(ack_inbox(self.cfg, "a", msg_ids=[rec1["id"]]), 1)
@@ -904,15 +941,20 @@ class FleetCoreTests(unittest.TestCase):
         os.utime(self.cfg_path, (time.time() + 2, time.time() + 2))
         self.assertEqual(b_local._budget().aggressiveness, "quiet")
 
-        # Load via __name__ to avoid double-importing tests.test_fleet
+        # Load via __name__ to avoid double-importing tests.test_fleet:
+        # Custom plugins are refused by default in untrusted workspaces and succeed with allow_plugins=True
         self.cfg.data["backend"] = {"provider": f"{__name__}:_DummyRemoteBackend", "options": {"x": 1}}
-        b_custom = load_backend(self.cfg)
+        with self.assertRaises(PermissionError):
+            load_backend(self.cfg)
+        b_custom = load_backend(self.cfg, allow_plugins=True)
         self.assertEqual(b_custom.name, "dummy-remote")
         self.assertEqual(b_custom.options, {"x": 1})
 
         self.cfg.data["backend"] = {"provider": "nonexistent_mod_xyz:NoSuchClass"}
-        with self.assertRaises(Exception):
+        with self.assertRaises(PermissionError):
             load_backend(self.cfg)
+        with self.assertRaises(Exception):
+            load_backend(self.cfg, allow_plugins=True)
 
     def test_cli_smoke_captured_stdout(self) -> None:
         buf = io.StringIO()
@@ -1191,15 +1233,7 @@ class FleetCoreTests(unittest.TestCase):
             self.assertEqual(link_path.resolve(), target2.resolve())
 
         if sys.platform == "win32":
-            self.assertTrue(seen_cmds, "expected PowerShell junction creation calls on Windows")
-            for cmd, kw in seen_cmds:
-                self.assertNotIn("cmd", cmd[0].lower())
-                self.assertNotEqual(kw.get("shell"), True)
-                self.assertEqual(cmd[0].lower(), "powershell.exe")
-                env_passed = kw.get("env")
-                self.assertIsInstance(env_passed, dict)
-                self.assertIn("a&b^c%1", str(env_passed.get("LTS_LINK", "")))
-                self.assertIn("a&b^c%1", str(env_passed.get("LTS_TARGET", "")))
+            self.assertEqual(seen_cmds, [], "Win32 junction creation must not spawn subprocesses/PowerShell")
 
         # _rmtree_safe removes read-only .git packfiles and unlinks nested junction WITHOUT touching target
         outside_target = self.ws / "precious_target"
@@ -1259,18 +1293,18 @@ class FleetCoreTests(unittest.TestCase):
         dst1 = self.ws / "dst_packages_ext4"
         calls1: list[list[str]] = []
 
-        def _fake_cp_fallback(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        def _fake_cp_fallback(cmd: list[str], **_kwargs: object) -> int:
             calls1.append(list(cmd))
             if "--reflink=always" in cmd:
-                return subprocess.CompletedProcess(cmd, 1, "", "failed to clone: Operation not supported")
+                return 1
             if "-al" in cmd:
                 shutil.copytree(Path(cmd[-2]), Path(cmd[-1]))
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            return subprocess.CompletedProcess(cmd, 1, "", "unexpected flags")
+                return 0
+            return 1
 
         with mock.patch("lts_fleet.setup_init.sys.platform", "linux"), \
              mock.patch("lts_fleet.setup_init.shutil.which", return_value="/bin/cp"), \
-             mock.patch("lts_fleet.setup_init.subprocess.run", side_effect=_fake_cp_fallback):
+             mock.patch("lts_fleet.setup_init._run_maybe_streamed", side_effect=_fake_cp_fallback):
             _hardlink_or_copy_tree(src, dst1, stamp="stamp-v1")
 
         self.assertEqual(len(calls1), 2)
@@ -1285,14 +1319,14 @@ class FleetCoreTests(unittest.TestCase):
         dst2 = self.ws / "dst_packages_cow"
         calls2: list[list[str]] = []
 
-        def _fake_cp_cow(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        def _fake_cp_cow(cmd: list[str], **_kwargs: object) -> int:
             calls2.append(list(cmd))
             shutil.copytree(Path(cmd[-2]), Path(cmd[-1]))
-            return subprocess.CompletedProcess(cmd, 0, "", "")
+            return 0
 
         with mock.patch("lts_fleet.setup_init.sys.platform", "linux"), \
              mock.patch("lts_fleet.setup_init.shutil.which", return_value="/bin/cp"), \
-             mock.patch("lts_fleet.setup_init.subprocess.run", side_effect=_fake_cp_cow):
+             mock.patch("lts_fleet.setup_init._run_maybe_streamed", side_effect=_fake_cp_cow):
             _hardlink_or_copy_tree(src, dst2, stamp="stamp-v2")
 
         self.assertEqual(len(calls2), 1)
@@ -1345,12 +1379,15 @@ class FleetCoreTests(unittest.TestCase):
         for sp in specs_plain:
             self.assertEqual(sp.cmd[:5], [sys.executable, "-X", "utf8", "-m", "lts_fleet"])
 
-        # _spawn_detached sets PYTHONUTF8=1, PYTHONIOENCODING=utf-8:replace, strips LTS_AGGRESSIVENESS & OMA_GITHUB_HANDLE
+        # _spawn_detached sets PYTHONUTF8=1, PYTHONIOENCODING=utf-8:replace, PYTHONPATH, strips LTS_AGGRESSIVENESS & OMA_GITHUB_HANDLE
+        from lts_fleet import __version__ as lts_version, daemon_ctl as _daemon_ctl_mod
+
+        expected_pkg_root = str(Path(_daemon_ctl_mod.__file__).resolve().parent.parent)
         env_out = self.ws / "spawned_env.json"
         dump_script = self.ws / "dump_env.py"
         dump_script.write_text(
             "import json, os, pathlib, sys\n"
-            "keys = ('PYTHONUNBUFFERED', 'PYTHONUTF8', 'PYTHONIOENCODING', 'LTS_AGGRESSIVENESS', 'OMA_GITHUB_HANDLE')\n"
+            "keys = ('PYTHONUNBUFFERED', 'PYTHONUTF8', 'PYTHONIOENCODING', 'PYTHONPATH', 'LTS_AGGRESSIVENESS', 'OMA_GITHUB_HANDLE')\n"
             "pathlib.Path(sys.argv[1]).write_text(\n"
             "    json.dumps({k: os.environ.get(k) for k in keys}), encoding='utf-8'\n"
             ")\n",
@@ -1373,8 +1410,25 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(captured["PYTHONUNBUFFERED"], "1")
         self.assertEqual(captured["PYTHONUTF8"], "1")
         self.assertEqual(captured["PYTHONIOENCODING"], "utf-8:replace")
+        pp_entries = [p for p in (captured["PYTHONPATH"] or "").split(os.pathsep) if p]
+        self.assertIn(
+            os.path.normcase(os.path.abspath(expected_pkg_root)),
+            [os.path.normcase(os.path.abspath(p)) for p in pp_entries],
+        )
         self.assertIsNone(captured["LTS_AGGRESSIVENESS"])
         self.assertIsNone(captured["OMA_GITHUB_HANDLE"])
+
+        # Detached `-m lts_fleet --version` succeeds from external workspace cwd (source-tree launch)
+        ver_log = self.cfg.paths.daemon_logs_dir / "test_spawn_version.log"
+        ver_proc = _spawn_detached(
+            [sys.executable, "-X", "utf8", "-m", "lts_fleet", "--version"],
+            cwd=self.ws,
+            log_path=ver_log,
+        )
+        with ver_proc:
+            ver_rc = ver_proc.wait(timeout=10)
+        self.assertEqual(ver_rc, 0, ver_log.read_text(encoding="utf-8", errors="replace"))
+        self.assertIn(lts_version, ver_log.read_text(encoding="utf-8", errors="replace"))
 
     def test_cli_overseer_prune_validation(self) -> None:
         """prune-artifacts rejects --worker with exit 2; prune-scratch/artifacts reject non-finite --hours."""
@@ -1425,7 +1479,12 @@ class FleetCoreTests(unittest.TestCase):
         orig_cwd = os.getcwd()
         os.chdir(other_tmp.name)
         try:
-            post_inbox_message(self.cfg, "a", "workspace cwd test", severity="warn")
+            with contextlib.redirect_stderr(io.StringIO()):
+                untrusted_rec = post_inbox_message(self.cfg, "a", "untrusted cwd test", severity="warn")
+            self.assertEqual(untrusted_rec.get("nudge_hook_skipped"), "untrusted_workspace")
+            self.assertFalse((self.ws / "nudge_cwd_out.json").exists())
+            with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+                post_inbox_message(self.cfg, "a", "workspace cwd test", severity="warn")
         finally:
             os.chdir(orig_cwd)
 
@@ -2087,19 +2146,53 @@ class FleetCoreTests(unittest.TestCase):
         finally:
             g_a1.release()
 
-        # 2) Shipping-lane slot reservation: while a shipping verify holds a slot, interactive caps at 1/3
+        # 2) Shipping-lane slot reservation on 3 slots:
+        #    - 1 active shipping + no second shipping waiter admits 2 interactive compiles (3/3 utilization)
+        #    - A 3rd interactive compile is blocked, and a queued eligible shipping ticket reserves its slot
         g_ship1 = CompileSlotGate(self.cfg, budget=budget, label="verify:sub1", probe_fn=probe, priority="shipping")
         g_ship2 = CompileSlotGate(self.cfg, budget=budget, label="verify:sub2", probe_fn=probe, priority="shipping")
         g_int1 = CompileSlotGate(self.cfg, budget=budget, label="compile:a", probe_fn=probe, priority="interactive", worker="a")
         g_int2 = CompileSlotGate(self.cfg, budget=budget, label="compile:b", probe_fn=probe, priority="interactive", worker="b")
+        g_int3 = CompileSlotGate(self.cfg, budget=budget, label="compile:c", probe_fn=probe, priority="interactive", worker="c")
         g_ship1.acquire(timeout_sec=1.0, poll_sec=0.02, quiet=True)
         try:
             g_int1.acquire(timeout_sec=1.0, poll_sec=0.02, quiet=True)
             try:
-                # 2nd interactive compile must be blocked while shipping is active (reserving slot for shipping)
-                with self.assertRaises(TimeoutError):
-                    g_int2.acquire(timeout_sec=0.08, poll_sec=0.02, quiet=True)
-                # 2nd shipping verify MUST still be admitted into the reserved slot!
+                g_int2.acquire(timeout_sec=1.0, poll_sec=0.02, quiet=True)
+                try:
+                    # 3/3 slots are now busy (1 shipping + 2 interactive): a 3rd interactive compile must block
+                    with self.assertRaises(TimeoutError):
+                        g_int3.acquire(timeout_sec=0.08, poll_sec=0.02, quiet=True)
+                finally:
+                    g_int2.release()
+
+                # When a second eligible shipping ticket is waiting, interactive caps at 1/3 so shipping keeps the slot
+                ship_wait_ticket = g_int2.slots_dir / f"wait_{int(time.time() * 1000)}_{os.getpid()}_shipq1.ticket"
+                ship_wait_ticket.write_text(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "token": "shipq1",
+                            "label": "verify:sub2",
+                            "priority": "shipping",
+                            "ts": time.time(),
+                            "mono_ts": time.monotonic(),
+                            "stale_sec": 60.0,
+                            "max_age_sec": 960.0,
+                            "max_slots": 3,
+                            "ram_needed": budget.ram_reserve_gb + budget.admit_floor_gb,
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                try:
+                    with self.assertRaises(TimeoutError):
+                        g_int2.acquire(timeout_sec=0.08, poll_sec=0.02, quiet=True)
+                finally:
+                    ship_wait_ticket.unlink(missing_ok=True)
+
+                # 2nd shipping verify MUST be admitted into the reserved slot!
                 g_ship2.acquire(timeout_sec=1.0, poll_sec=0.02, quiet=True)
                 g_ship2.release()
             finally:
@@ -2114,22 +2207,140 @@ class FleetCoreTests(unittest.TestCase):
         p_ghp = "gh[oprsu]_" + "[A-Za-z0-9_]{20,}"
         p_pat = "github_" + "pat_[A-Za-z0-9_]{20,}"
         p_aws = "AK" + "IA[0-9A-Z]{16}"
+        p_sk = "sk-" + "[A-Za-z0-9_-]{16,}"
+        p_aiza = "AI" + "za[0-9A-Za-z_-]{35}"
+        p_hf = "hf_" + "[A-Za-z0-9]{20,}"
+        p_tskey = "ts" + "key-[A-Za-z0-9_-]{10,}"
+        p_xox = "xox" + "[bpars]-[A-Za-z0-9-]{10,}"
+        p_jwt = "eyJ" + r"[A-Za-z0-9_-]{10,}\." + "eyJ" + r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+"
+        p_tsnet = r"[A-Za-z0-9._-]+\." + "ts" + r"\.net\b"
         p_win = r"[A-Za-z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[A-Za-z0-9._-]+"
         p_wsl = "/mnt/[a-z]/Users" + "/[A-Za-z0-9._-]+"
         p_mac = "/Users" + "/[A-Za-z0-9._-]+"
-        p_lin = "/home" + "/[A-Za-z0-9._-]+"
-        p_audit_id = r"\b[ABCDLX]" + r"[12]\.\d+\b"
-        p_test_id = r"\btest_[abcdlx]" + r"[12]_\d+"
+        p_lin = "/home" + "/(?!linuxbrew(?:/|\\b))[A-Za-z0-9._-]+"
+        p_audit_id = r"\b[ABCDLX]" + r"[1-9]\.\d+\b"
+        p_audit_dash = r"\b[ABCDLX]" + r"[1-9]-\d+\b"
+        p_test_id = r"\btest_[abcdlx]" + r"[1-9]_\d+"
         p_owner_dec = r"\bOwner\s+" + r"Decision\b"
         p_wave = r"\bWave\s+" + r"[123](?:/[123])?\b"
         forbidden = re.compile(
             "|".join(
-                [p_priv, p_ghp, p_pat, p_aws, p_win, p_wsl, p_mac, p_lin, p_audit_id, p_test_id, p_owner_dec, p_wave]
+                [
+                    p_priv,
+                    p_ghp,
+                    p_pat,
+                    p_aws,
+                    p_sk,
+                    p_aiza,
+                    p_hf,
+                    p_tskey,
+                    p_xox,
+                    p_jwt,
+                    p_tsnet,
+                    p_win,
+                    p_wsl,
+                    p_mac,
+                    p_lin,
+                    p_audit_id,
+                    p_audit_dash,
+                    p_test_id,
+                    p_owner_dec,
+                    p_wave,
+                ]
+            ),
+            re.I,
+        )
+        email_re = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b", re.I)
+        allowed_email_domains = (
+            "example.com",
+            "example.org",
+            "example.net",
+            "example.invalid",
+            "users.noreply.github.com",
+        )
+        win_other_re = re.compile(
+            r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|\\|/)(?!Users\b)([A-Za-z0-9._-]+)",
+            re.I,
+        )
+        allowed_win_roots = {
+            "windows",
+            "program",
+            "programdata",
+            "msys64",
+            "tools",
+            "path",
+            "lefttosolve-fleet",
+            "nonexistent",
+            "escape",
+            "ws",
+            "r",
+            "n",
+            "t",
+        }
+        public_doc_forbidden = re.compile(
+            "|".join(
+                [
+                    "audit" + r"-v0\d+\b",
+                    "massive" + r"[- ]audit\b",
+                    r"\b(?:" + "TO" + "DO" + "|" + "FIX" + "ME" + r")\b",
+                ]
             ),
             re.I,
         )
 
-        files: list[Path] = []
+        def _scan_text(rel_label: str, txt: str, *, is_public_doc: bool) -> list[str]:
+            hits: list[str] = []
+            for m in forbidden.finditer(txt):
+                hits.append(f"{rel_label}: matched '{m.group(0)}'")
+            for m in email_re.finditer(txt):
+                dom = m.group(1).lower()
+                if not any(dom == a or dom.endswith("." + a) for a in allowed_email_domains):
+                    hits.append(f"{rel_label}: email '{m.group(0)}'")
+            for m in win_other_re.finditer(txt):
+                if m.group(1).lower() not in allowed_win_roots:
+                    hits.append(f"{rel_label}: winpath '{m.group(0)}'")
+            if is_public_doc:
+                for m in public_doc_forbidden.finditer(txt):
+                    hits.append(f"{rel_label}: pubdoc '{m.group(0)}'")
+            return hits
+
+        # Self-test: synthetic concatenated tokens must ALL be caught (including multiple leaks in one string)
+        fake_sk = "sk-" + "1234567890abcdef1234"
+        fake_aiza = "AI" + "za" + ("B" * 35)
+        fake_hf = "hf_" + "abcdefghijklmnopqrstuv"
+        fake_tskey = "ts" + "key-auth-1234567890"
+        fake_xox = "xox" + "b-1234567890-abcdef"
+        fake_jwt = "eyJ" + "abcdefghijkl" + ".eyJ" + "mnopqrstuvwx" + ".sig12345678"
+        fake_tsnet = "alice" + "@internal." + "ts" + ".net"
+        fake_audit_ver = "audit" + "-v099"
+        fake_massive = "massive" + "-audit"
+        fake_email = "bob" + "@company.corp"
+        fake_winpath = "G:\\" + "PrivateProj\\secret"
+        fake_aid_dot = "X" + "4.12"
+        fake_aid_dash = "D" + "1-33"
+        fake_tid = "test_" + "x4_12"
+        for sample in (
+            fake_sk,
+            fake_aiza,
+            fake_hf,
+            fake_tskey,
+            fake_xox,
+            fake_jwt,
+            fake_tsnet,
+            fake_email,
+            fake_winpath,
+            fake_aid_dot,
+            fake_aid_dash,
+            fake_tid,
+        ):
+            self.assertTrue(_scan_text("<selftest>", sample, is_public_doc=False), f"Missed leak: {sample!r}")
+        for sample in (fake_audit_ver, fake_massive, "TO" + "DO"):
+            self.assertTrue(_scan_text("<selftest-doc>", sample, is_public_doc=True), f"Missed pubdoc leak: {sample!r}")
+        multi_hits = _scan_text("<selftest-multi>", f"{fake_sk} and {fake_hf}", is_public_doc=False)
+        self.assertEqual(len(multi_hits), 2, multi_hits)
+        self.assertEqual(_scan_text("<selftest-ok>", "dev" + "@example.com C:\\Program Files\\Git", is_public_doc=True), [])
+
+        files_by_res: dict[Path, Path] = {}
         if (REPO_ROOT / ".git").exists():
             res = subprocess.run(
                 ["git", "-C", str(REPO_ROOT), "ls-files", "-z"],
@@ -2142,8 +2353,8 @@ class FleetCoreTests(unittest.TestCase):
                         continue
                     fp = REPO_ROOT / raw_rel.decode("utf-8", errors="replace")
                     if fp.is_file():
-                        files.append(fp)
-        if not files:
+                        files_by_res[fp.resolve()] = fp
+        if not files_by_res:
             skip_dirs = {
                 ".git", "__pycache__", "open-math-agents", "formal-conjectures",
                 "workers", "claims", "logs", "scratch", ".venv", "venv", "build", "dist",
@@ -2156,18 +2367,262 @@ class FleetCoreTests(unittest.TestCase):
                     continue
                 if fp.name in skip_files:
                     continue
-                files.append(fp)
+                files_by_res[fp.resolve()] = fp
+        for extra_rel in (
+            "fleet.config.example.json",
+            "MANIFEST.in",
+            "pyproject.toml",
+            "extras/windows/local_orphan_guard.ps1",
+        ):
+            efp = REPO_ROOT / extra_rel
+            if efp.is_file():
+                files_by_res[efp.resolve()] = efp
 
         leaks: list[str] = []
         binary_exts = {".gif", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".zip", ".gz", ".whl", ".pyc"}
-        for fp in files:
+        for fp in sorted(files_by_res.values(), key=lambda p: p.relative_to(REPO_ROOT).as_posix()):
             if fp.suffix.lower() in binary_exts:
                 continue
+            rel_posix = fp.relative_to(REPO_ROOT).as_posix()
+            is_public_doc = (
+                rel_posix in ("README.md", "AGENTS.md", "CLAUDE.md")
+                or rel_posix.startswith(("docs/", "prompts/"))
+            ) and fp.suffix.lower() == ".md"
             txt = fp.read_text(encoding="utf-8", errors="replace")
-            m = forbidden.search(txt)
-            if m:
-                leaks.append(f"{fp.relative_to(REPO_ROOT)}: matched '{m.group(0)}'")
+            leaks.extend(_scan_text(rel_posix, txt, is_public_doc=is_public_doc))
         self.assertEqual(leaks, [], f"Leaked secrets or personal paths found: {leaks}")
+
+    def test_harvested_diag_tags_reported_solved_pr_path_commit_gate_and_win_retry(self) -> None:
+        from lts_fleet.backend import _extract_diagnostics
+        from lts_fleet.backends import extract_hard_lean_errors, format_lean_diagnostics
+        from lts_fleet.claims import check_remote_taken
+        from lts_fleet.http_util import (
+            check_reported_solved_elsewhere,
+            pr_touches_exact_path,
+            query_pending_earliest_status,
+        )
+        from lts_fleet.resources import CompileSlotGate, HostSnapshot, ManagedProcResult, compute_budget
+
+        # 1. Lean 4.33 named diagnostic tags
+        sample = "\n".join([
+            "foo.lean:12:4: error(lean.unknownIdentifier): unknown identifier 'bar'",
+            "foo.lean:15:2: warning(linter.unusedVariables): unused variable 'x'",
+            "error(lean.elaborator): failed to elaborate",
+        ])
+        diags = _extract_diagnostics(sample)
+        self.assertEqual(len(diags), 2)
+        hard = extract_hard_lean_errors(sample)
+        self.assertEqual(len(hard), 2)
+        fmt = format_lean_diagnostics(sample, 1)
+        self.assertEqual(fmt["error_count"], 2)
+        self.assertEqual(fmt["diagnostic_count"], 2)
+
+        # 2. REPORTED SOLVED ELSEWHERE guard (strict header, no template boilerplate false positive, fail-open)
+        with mock.patch("lts_fleet.http_util.http_get_text", return_value=(200, "SOLVED ELSEWHERE: <url> template")):
+            self.assertIsNone(check_reported_solved_elsewhere("tpl-1", cfg=self.cfg))
+        with mock.patch(
+            "lts_fleet.http_util.http_get_text",
+            return_value=(
+                200,
+                "== STATUS: REPORTED SOLVED ELSEWHERE, BEING CHECKED\nSOLVED ELSEWHERE: https://example.org/p.pdf\n",
+            ),
+        ):
+            rse = check_reported_solved_elsewhere("ext-1", cfg=self.cfg)
+            self.assertIsNotNone(rse)
+            assert rse is not None
+            self.assertIn("REPORTED SOLVED ELSEWHERE", rse)
+            self.assertIn("https://example.org/p.pdf", rse)
+        with mock.patch("lts_fleet.http_util.http_get_text", return_value=(404, "")):
+            self.assertIsNone(check_reported_solved_elsewhere("miss-1", cfg=self.cfg))
+
+        with mock.patch("lts_fleet.claims.check_local_upstream_merged", return_value=None), \
+             mock.patch("lts_fleet.claims.find_raced_cache", return_value=None), \
+             mock.patch("lts_fleet.claims.check_live_race_status", return_value=({}, True, "")), \
+             mock.patch("lts_fleet.claims.fetch_problem_meta", return_value=None), \
+             mock.patch(
+                 "lts_fleet.claims.check_reported_solved_elsewhere",
+                 return_value="root ext-1 is REPORTED SOLVED ELSEWHERE, BEING CHECKED",
+             ):
+            self.assertIsNotNone(check_remote_taken(self.cfg, "ext-1.R1.H1"))
+            self.cfg.data.setdefault("discovery", {})["allow_reported_solved_elsewhere"] = True
+            self.assertIsNone(check_remote_taken(self.cfg, "ext-2.R1.H1"))
+            self.cfg.data["discovery"]["allow_reported_solved_elsewhere"] = False
+
+        # 3. PR exact-path filtering ignores statements/-only PRs
+        self.assertFalse(pr_touches_exact_path({"files": [{"path": "statements/foo.lean"}]}, "proofs/foo.lean"))
+        self.assertTrue(pr_touches_exact_path({"files": [{"path": "proofs/foo.lean"}]}, "proofs/foo.lean"))
+        self.assertTrue(pr_touches_exact_path({}, "proofs/foo.lean"))
+        payload = {
+            "earliest": {
+                "proofs/foo.lean": {"by": "rival", "pr": 42, "files": [{"path": "statements/foo.lean"}]}
+            }
+        }
+        with mock.patch("lts_fleet.http_util.http_get_json", return_value=(200, payload)):
+            earliest, ok, _ = query_pending_earliest_status(["proofs/foo.lean"], cfg=self.cfg, use_cache=False)
+        self.assertTrue(ok)
+        self.assertEqual(earliest, {})
+
+        # 4. Windows commit-charge gate + bypass_slot0 + periodic wait heartbeat
+        high_commit = HostSnapshot("win32", 16, 64.0, 48.0, 16.0, 25.0, commit_used_pct=92.0)
+        budget = compute_budget("balanced", host=high_commit, overrides={"max_concurrent_compiles": 2})
+        g1 = CompileSlotGate(self.cfg, budget=budget, label="s1", probe_fn=lambda: high_commit)
+        g2 = CompileSlotGate(self.cfg, budget=budget, label="s2", probe_fn=lambda: high_commit)
+        g1.acquire(timeout_sec=1.0, poll_sec=0.05, quiet=True)
+        try:
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                with self.assertRaises(TimeoutError):
+                    g2.acquire(timeout_sec=0.2, poll_sec=0.05, quiet=False)
+            msg = err_buf.getvalue()
+            self.assertIn("commit=92%/87%", msg)
+            self.assertIn("NOT hung", msg)
+        finally:
+            g1.release()
+
+        # 5. LocalBackend.compile Windows transient .olean mmap retry
+        fake_fc = self.cfg.paths.root / "fake_fc_win"
+        fake_fc.mkdir(parents=True, exist_ok=True)
+        fake_lean = fake_fc / "Test.lean"
+        fake_lean.write_text("theorem t : True := trivial\n", encoding="utf-8")
+        be = LocalBackend(self.cfg)
+        calls = {"n": 0}
+
+        def _fake_proc(*_a, **_kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ManagedProcResult(1, "", "failed to read file Foo.olean", False)
+            return ManagedProcResult(0, "ok", "", False)
+
+        with mock.patch("lts_fleet.backend.sys.platform", "win32"), \
+             mock.patch("lts_fleet.backend._WIN_COMPILE_RETRY_DELAY_SEC", 0.0), \
+             mock.patch.object(self.cfg, "resolve_lake", return_value="/fake/lake"), \
+             mock.patch("lts_fleet.backend.CompileSlotGate.acquire", return_value=0.0), \
+             mock.patch("lts_fleet.backend.CompileSlotGate.release", return_value=None), \
+             mock.patch("lts_fleet.backend.run_managed_subprocess", side_effect=_fake_proc), \
+             contextlib.redirect_stderr(io.StringIO()):
+            cres = be.compile(CompileRequest(worker="a", file_path=fake_lean, fc_dir=fake_fc, oma_dir=self.cfg.paths.oma_root))
+        self.assertEqual(cres.exit_code, 0)
+        self.assertEqual(calls["n"], 2)
+
+    def test_legacy_cut_keys_ignored_on_load_stripped_on_save_and_constants(self) -> None:
+        import lts_fleet
+        from lts_fleet import inliner as inliner_mod
+        from lts_fleet.config import (
+            CI_MEMORY_CEILING_MB,
+            DEFAULT_CONFIG,
+            DEFAULT_MAX_NON_PROOF_BYTES,
+            DEFAULT_MAX_PROOF_BYTES,
+            derive_rss_cap_mb,
+        )
+        from lts_fleet.overseer import validate_config
+
+        self.assertEqual(lts_fleet.__version__, "0.4.2")
+        self.assertEqual(CI_MEMORY_CEILING_MB, 16384)
+        self.assertEqual(DEFAULT_MAX_PROOF_BYTES, 1894400)
+        self.assertEqual(DEFAULT_MAX_NON_PROOF_BYTES, 524288)
+        self.assertEqual(inliner_mod.DEFAULT_MAX_INLINED_BYTES, 1_638_400)
+        self.assertEqual(derive_rss_cap_mb(2048, verify=False), 4096)
+        self.assertEqual(derive_rss_cap_mb(8192, verify=False), 9216)
+        self.assertEqual(derive_rss_cap_mb(8192, verify=True), 16384)
+        self.assertEqual(derive_rss_cap_mb(20000, verify=True), 22048)
+
+        self.assertIs(DEFAULT_CONFIG["hygiene"]["orphan_guard_enabled"], True)
+        self.assertNotIn("daily_budget_usd", DEFAULT_CONFIG["pools"][0])
+        self.assertNotIn("max_attempt_minutes", DEFAULT_CONFIG["pools"][0])
+        for k in ("rss_cap_mb", "verify_rss_cap_mb"):
+            self.assertNotIn(k, DEFAULT_CONFIG["resources"])
+        for k in ("orphan_guard_enforce", "max_worker_rss_mb"):
+            self.assertNotIn(k, DEFAULT_CONFIG["hygiene"])
+        for k in ("north_star_metric", "ci_memory_ceiling_mb"):
+            self.assertNotIn(k, DEFAULT_CONFIG["overseer"])
+
+        legacy_path = self.ws / "legacy_fleet.config.json"
+        legacy_doc = {
+            "schema_version": 2,
+            "github_handle": "testuser",
+            "workspace_dir": str(self.ws),
+            "pools": [
+                {
+                    "name": "default",
+                    "harness": "antigravity",
+                    "workers": 2,
+                    "worker_names": ["a", "b"],
+                    "daily_budget_usd": 25.0,
+                    "max_attempt_minutes": 45,
+                }
+            ],
+            "resources": {
+                "rss_cap_mb": 4096,
+                "verify_rss_cap_mb": 16384,
+            },
+            "hygiene": {
+                "enabled": True,
+                "orphan_guard_enabled": True,
+                "orphan_guard_enforce": True,
+                "max_worker_rss_mb": 12288,
+            },
+            "overseer": {
+                "north_star_metric": "custom_metric",
+                "ci_memory_ceiling_mb": 12000,
+            },
+            "submission": {"mode": "site", "submitters": 1},
+            "backend": {"provider": "local", "fallback_local": True, "nodes": [{"id": "local", "transport": "local"}]},
+        }
+        legacy_path.write_text(json.dumps(legacy_doc, indent=2), encoding="utf-8")
+
+        loaded = FleetConfig.load(explicit_path=str(legacy_path), allow_corrupt=False)
+        report = validate_config(loaded)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["errors"], [])
+        self.assertNotIn("daily_budget_usd", loaded.data["pools"][0])
+        self.assertNotIn("max_attempt_minutes", loaded.data["pools"][0])
+        self.assertNotIn("rss_cap_mb", loaded.data["resources"])
+        self.assertNotIn("verify_rss_cap_mb", loaded.data["resources"])
+        self.assertNotIn("orphan_guard_enforce", loaded.data["hygiene"])
+        self.assertNotIn("max_worker_rss_mb", loaded.data["hygiene"])
+        self.assertNotIn("north_star_metric", loaded.data["overseer"])
+        self.assertNotIn("ci_memory_ceiling_mb", loaded.data["overseer"])
+
+        loaded.save()
+        saved_raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+        for cut_key in ("daily_budget_usd", "max_attempt_minutes"):
+            self.assertNotIn(cut_key, saved_raw["pools"][0])
+        for cut_key in ("rss_cap_mb", "verify_rss_cap_mb"):
+            self.assertNotIn(cut_key, saved_raw["resources"])
+        for cut_key in ("orphan_guard_enforce", "max_worker_rss_mb"):
+            self.assertNotIn(cut_key, saved_raw["hygiene"])
+        for cut_key in ("north_star_metric", "ci_memory_ceiling_mb"):
+            self.assertNotIn(cut_key, saved_raw["overseer"])
+
+    def test_check_max_proof_bytes_split_proof_vs_non_proof_defaults(self) -> None:
+        from lts_fleet import lean_ops
+
+        oma_dir = self.ws / "size_check_oma"
+        for sub in ("proofs", "reductions", "statements"):
+            (oma_dir / sub).mkdir(parents=True, exist_ok=True)
+
+        proof_ok = oma_dir / "proofs" / "big_ok.lean"
+        proof_ok.write_bytes(b"a" * (1800 * 1024))
+        ok_p, msg_p = lean_ops.check_max_proof_bytes(self.cfg, oma_dir, proof_ok)
+        self.assertTrue(ok_p, msg_p)
+
+        proof_bad = oma_dir / "proofs" / "too_big.lean"
+        proof_bad.write_bytes(b"a" * (1894400 + 1))
+        ok_pb, msg_pb = lean_ops.check_max_proof_bytes(self.cfg, oma_dir, proof_bad)
+        self.assertFalse(ok_pb)
+        self.assertIn("OVER_MAX_BYTES", msg_pb)
+
+        for sub in ("reductions", "statements"):
+            non_ok = oma_dir / sub / "ok.lean"
+            non_ok.write_bytes(b"a" * 524288)
+            ok_n, msg_n = lean_ops.check_max_proof_bytes(self.cfg, oma_dir, non_ok)
+            self.assertTrue(ok_n, f"{sub} 512 KiB rejected: {msg_n}")
+
+            non_bad = oma_dir / sub / "too_big.lean"
+            non_bad.write_bytes(b"a" * (524288 + 1))
+            ok_nb, msg_nb = lean_ops.check_max_proof_bytes(self.cfg, oma_dir, non_bad)
+            self.assertFalse(ok_nb, f"{sub} >512 KiB unexpectedly accepted")
+            self.assertIn("OVER_MAX_BYTES", msg_nb)
 
 
 if __name__ == "__main__":

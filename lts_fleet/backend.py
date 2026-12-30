@@ -1,22 +1,36 @@
-"""Backend Provider interface for single-system local execution & v1 compile-only remote offload add-ons.
+"""Backend Provider interface for single-system local execution & remote offload add-ons.
 
-In v1, a custom `ComputeBackend` plugin offloads Lean 4 compilation (`compile`, including prerequisite
+A custom `ComputeBackend` plugin offloads Lean 4 compilation (`compile`, including prerequisite
 `.olean` builds from `stage`) via `fleet.config.json`:
     "backend": { "provider": "my_addon.ssh_backend:SSHBackend", "options": { ... } }
-while proof verification (`oma.sh submit`), `.oma/batch/` queues, and submission credentials remain local.
+Built-in `ssh`, `http`, and `hybrid` backends can also offload `oma.sh check`/`submit` via
+transfer batches while `.oma/batch/` queues and submission credentials remain local.
 """
 from __future__ import annotations
 
 import importlib
 import json
+import math
 import os
 import re
+import sys
+import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from .config import FleetConfig, atomic_write_bytes, normalize_worker_id
+from .config import (
+    CONFIG_FIELD_BOUNDS,
+    FleetConfig,
+    derive_rss_cap_mb,
+    is_link_or_junction,
+    is_workspace_trusted_for_plugins,
+    normalize_worker_id,
+    reject_json_constant,
+    replace_with_retry,
+)
 from .resources import (
     CompileSlotGate,
     ResourceBudget,
@@ -58,6 +72,7 @@ class VerifyRequest:
     fc_dir: Path
     timeout_sec: int = 1800
     check_only: bool = False
+    rss_cap_mb: int | None = None
 
 
 @dataclass
@@ -110,7 +125,7 @@ class QueueRefreshResult:
 
 @runtime_checkable
 class ComputeBackend(Protocol):
-    """Extension seam for local execution and v1 compile-only remote offload plugins."""
+    """Extension seam for local execution and remote offload plugins."""
 
     name: str
 
@@ -119,23 +134,228 @@ class ComputeBackend(Protocol):
         ...
 
     def verify(self, req: VerifyRequest) -> VerifyResult:
-        """Run upstream `oma.sh check` (when check_only=True) or `oma.sh submit` locally."""
+        """Run upstream `oma.sh check` (when check_only=True) or `oma.sh submit`."""
         ...
 
     def refresh_queues(self, req: QueueRefreshRequest) -> QueueRefreshResult:
         """Refresh the shared tree and/or root discovery queues."""
         ...
 
+    def health_check(self) -> BackendHealth:
+        """Return backend health; unimplemented backends report ok=False rather than assuming health."""
+        be_name = str(getattr(self, "name", "unknown") or "unknown")
+        return BackendHealth(
+            ok=False,
+            backend_name=be_name,
+            message="health_check() not implemented by backend",
+        )
 
-_DIAG_RE = re.compile(r":\d+:\d+:\s*(?:error|warning):")
+    def capacity(self) -> dict[str, Any]:
+        """Return structured backend slot capacity; unimplemented backends report ok=False."""
+        be_name = str(getattr(self, "name", "unknown") or "unknown")
+        return {
+            "ok": False,
+            "backend_name": be_name,
+            "total_slots": 0,
+            "active_slots": 0,
+            "free_slots": 0,
+            "compile_slots_active": 0,
+            "compile_slots_max": 0,
+            "message": "capacity() not implemented by backend",
+        }
+
+    @classmethod
+    def __subclasshook__(cls, subclass: type) -> Any:
+        if cls is ComputeBackend:
+            for method in ("compile", "verify", "refresh_queues"):
+                if not any(method in base.__dict__ and callable(base.__dict__[method]) for base in subclass.__mro__):
+                    return False
+            return True
+        return NotImplemented
+
+
+def _normalize_health_result(val: Any, *, backend_name: str, elapsed_ms: float) -> dict[str, Any]:
+    """Normalize a backend `health_check()` return value without fabricating `ok=True`."""
+    if isinstance(val, BackendHealth):
+        return val.to_dict()
+    if hasattr(val, "to_dict") and callable(val.to_dict):
+        try:
+            d = val.to_dict()
+            if isinstance(d, dict):
+                val = d
+        except Exception as exc:
+            return BackendHealth(
+                ok=False,
+                backend_name=backend_name,
+                message=f"health_check().to_dict() failed ({type(exc).__name__}: {exc})",
+                latency_ms=elapsed_ms,
+            ).to_dict()
+    if isinstance(val, dict):
+        raw_lat = val.get("latency_ms", elapsed_ms)
+        try:
+            lat = float(raw_lat)
+            if not math.isfinite(lat):
+                lat = elapsed_ms
+        except (TypeError, ValueError):
+            lat = elapsed_ms
+        total = _bounded_int_value(val.get("total_slots"), default=0, lo=0, hi=100000)
+        free = _bounded_int_value(val.get("free_slots"), default=0, lo=0, hi=100000)
+        nodes = list(val.get("nodes") or []) if isinstance(val.get("nodes"), list) else []
+        out = {
+            "ok": bool(val.get("ok", False)),
+            "backend_name": str(val.get("backend_name") or backend_name),
+            "message": str(val.get("message") or ""),
+            "latency_ms": round(lat, 1),
+            "total_slots": total,
+            "free_slots": free,
+            "nodes": nodes,
+        }
+        if val.get("timed_out"):
+            out["timed_out"] = True
+        return out
+    if isinstance(val, tuple) and len(val) >= 2:
+        return BackendHealth(
+            ok=bool(val[0]),
+            backend_name=backend_name,
+            message=str(val[1]),
+            latency_ms=elapsed_ms,
+        ).to_dict()
+    if isinstance(val, bool):
+        return BackendHealth(
+            ok=val,
+            backend_name=backend_name,
+            message="healthy" if val else "unhealthy",
+            latency_ms=elapsed_ms,
+        ).to_dict()
+    return BackendHealth(
+        ok=False,
+        backend_name=backend_name,
+        message=f"health_check() returned unexpected type {type(val).__name__}",
+        latency_ms=elapsed_ms,
+    ).to_dict()
+
+
+def probe_backend_health(backend: Any, *, timeout_sec: float = 8.0) -> dict[str, Any]:
+    """Run `backend.health_check()` with a bounded timeout and strict `ok=False` defaults."""
+    t0 = time.monotonic()
+    be_name = str(getattr(backend, "name", "unknown") or "unknown")
+    hc_fn = getattr(backend, "health_check", None)
+    if not callable(hc_fn):
+        return BackendHealth(
+            ok=False,
+            backend_name=be_name,
+            message=f"{be_name}: health_check() not implemented",
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+        ).to_dict()
+
+    try:
+        t_val = float(timeout_sec)
+    except (TypeError, ValueError):
+        t_val = 8.0
+    if not math.isfinite(t_val) or t_val <= 0.0:
+        t_val = 8.0
+
+    result_box: dict[str, Any] = {}
+
+    def _run_probe() -> None:
+        try:
+            result_box["value"] = hc_fn()
+        except Exception as exc:
+            result_box["error"] = exc
+
+    th = threading.Thread(target=_run_probe, name="lts-backend-health", daemon=True)
+    th.start()
+    th.join(timeout=max(0.05, t_val))
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+
+    if th.is_alive():
+        out = BackendHealth(
+            ok=False,
+            backend_name=be_name,
+            message=f"health_check() timed out after {t_val:.1f}s",
+            latency_ms=elapsed_ms,
+        ).to_dict()
+        out["timed_out"] = True
+        return out
+    if "error" in result_box:
+        err = result_box["error"]
+        return BackendHealth(
+            ok=False,
+            backend_name=be_name,
+            message=f"health_check() failed ({type(err).__name__}: {err})",
+            latency_ms=elapsed_ms,
+        ).to_dict()
+    return _normalize_health_result(result_box.get("value"), backend_name=be_name, elapsed_ms=elapsed_ms)
+
+
+_DIAG_RE = re.compile(r":\d+:\d+:\s*(?:error|warning)(?:\([^)]+\))?:")
+_TRANSIENT_WIN_COMPILE_RE = re.compile(
+    r"failed to read file.*\.olean|std::bad_alloc|paging file is too small",
+    re.I,
+)
+_WIN_COMPILE_RETRY_DELAY_SEC = 8.0
+
+
+def _validate_oma_check_verdict(oma_dir: Path, oma_sh: Path, proof_path: Path) -> tuple[bool, str]:
+    """Strictly validate `.oma/verdict.json` after `oma.sh check` exits 0."""
+    try:
+        target_rel = proof_path.resolve().relative_to(oma_dir.resolve()).as_posix()
+    except ValueError:
+        target_rel = f"proofs/{proof_path.name}"
+    verdict_path = oma_dir / ".oma" / "verdict.json"
+    if verdict_path.is_file():
+        try:
+            vobj = json.loads(
+                verdict_path.read_text(encoding="utf-8", errors="replace"),
+                parse_constant=reject_json_constant,
+            )
+        except Exception as exc:
+            return False, f"VERDICT_MISMATCH: invalid JSON in .oma/verdict.json ({exc})"
+        if not isinstance(vobj, dict):
+            return False, "VERDICT_MISMATCH: .oma/verdict.json is not a JSON object"
+        got_file = str(vobj.get("file") or "").replace("\\", "/")
+        got_verdict = str(vobj.get("verdict") or "")
+        if got_file != target_rel or got_verdict != "accepted":
+            return (
+                False,
+                f"VERDICT_MISMATCH: file={got_file!r} expected={target_rel!r} verdict={got_verdict!r}",
+            )
+        return True, ""
+    try:
+        oma_txt = oma_sh.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        oma_txt = ""
+    if "verdict.json" in oma_txt:
+        return False, "VERDICT_MISSING: oma.sh check exited 0 without writing .oma/verdict.json"
+    return True, ""
 
 
 def _extract_diagnostics(output: str) -> list[str]:
     return [line for line in output.splitlines() if _DIAG_RE.search(line)]
 
 
-def _reject_non_finite_json(val: str) -> Any:
-    raise ValueError(f"Non-finite JSON constant not allowed: {val}")
+def _bounded_int_value(raw: Any, *, default: int, lo: int, hi: int) -> int:
+    """Validate and clamp an integer/numeric config value, rejecting bool and non-finite inputs."""
+    val: int | None = None
+    if not isinstance(raw, bool) and raw is not None:
+        if isinstance(raw, int):
+            val = raw
+        elif isinstance(raw, float):
+            try:
+                if math.isfinite(raw):
+                    val = int(raw)
+            except (ValueError, TypeError, OverflowError):
+                val = None
+        elif isinstance(raw, str):
+            try:
+                fv = float(raw.strip())
+                if math.isfinite(fv):
+                    val = int(fv)
+            except (ValueError, TypeError, OverflowError):
+                val = None
+    if val is None:
+        val = int(default)
+    return max(lo, min(hi, val))
 
 
 class LocalBackend:
@@ -192,7 +412,7 @@ class LocalBackend:
                 cfg_path = self.cfg.config_path
                 raw = json.loads(
                     cfg_path.read_text(encoding="utf-8"),
-                    parse_constant=_reject_non_finite_json,
+                    parse_constant=reject_json_constant,
                 )
                 if not isinstance(raw, dict):
                     return
@@ -207,6 +427,14 @@ class LocalBackend:
         self._maybe_reload_config()
         return compute_budget(self.cfg.aggressiveness, overrides=self.cfg.data.get("resources"))
 
+    def _resolve_verify_rss_cap_mb(self, req: VerifyRequest, budget: ResourceBudget) -> int:
+        mem_max = int(CONFIG_FIELD_BOUNDS["resources"]["lean_memory_mb"]["max"])
+        cap_max = mem_max + 2048
+        raw_req_cap = getattr(req, "rss_cap_mb", None)
+        if isinstance(raw_req_cap, int) and not isinstance(raw_req_cap, bool) and raw_req_cap >= 0:
+            return min(raw_req_cap, cap_max)
+        return derive_rss_cap_mb(budget.lean_memory_mb, verify=True)
+
     def compile(self, req: CompileRequest) -> CompileResult:
         if not req.fc_dir.is_dir():
             return CompileResult(
@@ -217,169 +445,324 @@ class LocalBackend:
                 diagnostics=[],
                 backend_name=self.name,
             )
-
-        budget = self._budget()
-        norm_w = normalize_worker_id(req.worker)
-        gate = CompileSlotGate(
-            self.cfg,
-            budget=budget,
-            label=f"compile:{norm_w}",
-            priority="interactive",
-            worker=norm_w,
-        )
-        try:
-            wait_sec = gate.acquire()
-        except TimeoutError as exc:
+        if not req.file_path.is_file():
             return CompileResult(
-                exit_code=124,
+                exit_code=2,
                 elapsed_sec=0.0,
                 wait_sec=0.0,
-                output=f"SLOT_WAIT_TIMEOUT: {exc}",
+                output=f"ERROR: Lean source file not found at {req.file_path}.",
                 diagnostics=[],
                 backend_name=self.name,
             )
 
-        t0 = time.monotonic()
-        tmp_ol: Path | None = None
-        try:
-            env = self.cfg.resolve_elan_env()
-            env["LEAN_NUM_THREADS"] = str(budget.lean_threads)
-            lake_bin = self.cfg.resolve_lake(env)
-            if not lake_bin:
+        base_env = self.cfg.resolve_elan_env()
+        lake_bin = self.cfg.resolve_lake(base_env)
+        if not lake_bin:
+            return CompileResult(
+                exit_code=127,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output="ERROR: `lake` binary not found in PATH or configured elan_home. Run `lts-fleet doctor`.",
+                diagnostics=[],
+                backend_name=self.name,
+            )
+
+        norm_w = normalize_worker_id(req.worker)
+        # Ensure FormalConjectures.* imports exist before acquiring a compile slot
+        # (covers hybrid/fallback-local execution without risking recursive slot deadlock).
+        fc_t0 = time.monotonic()
+        from .lean_ops import ensure_fc_imports_built
+
+        fc_scan_files = [req.file_path, *(p for p in req.prerequisites if p.is_file())]
+        fc_rc = ensure_fc_imports_built(self.cfg, norm_w, req.fc_dir, fc_scan_files)
+        if fc_rc != 0:
+            return CompileResult(
+                exit_code=fc_rc,
+                elapsed_sec=round(time.monotonic() - fc_t0, 2),
+                wait_sec=0.0,
+                output=f"ERROR: FormalConjectures prerequisite build failed (exit {fc_rc}).",
+                diagnostics=[],
+                backend_name=self.name,
+            )
+
+        res_bounds = CONFIG_FIELD_BOUNDS["resources"]
+        mem_min = int(res_bounds["lean_memory_mb"]["min"])
+        mem_max = int(res_bounds["lean_memory_mb"]["max"])
+        ct_min = int(res_bounds["compile_timeout_sec"]["min"])
+        ct_max = int(res_bounds["compile_timeout_sec"]["max"])
+        eff_timeout_sec = _bounded_int_value(
+            req.timeout_sec, default=600, lo=ct_min, hi=ct_max
+        )
+
+        max_attempts = 2 if sys.platform == "win32" else 1
+        wait_sec = 0.0
+        compile_elapsed = 0.0
+        out = ""
+        rc = 1
+
+        for attempt in range(max_attempts):
+            budget = self._budget()
+            gate = CompileSlotGate(
+                self.cfg,
+                budget=budget,
+                label=f"compile:{norm_w}",
+                priority="interactive",
+                worker=norm_w,
+            )
+            try:
+                wait_sec += gate.acquire()
+            except TimeoutError as exc:
                 return CompileResult(
-                    exit_code=127,
-                    elapsed_sec=0.0,
-                    wait_sec=wait_sec,
-                    output="ERROR: `lake` binary not found in PATH or configured elan_home. Run `lts-fleet doctor`.",
+                    exit_code=124,
+                    elapsed_sec=round(compile_elapsed, 2),
+                    wait_sec=round(wait_sec, 2),
+                    output=f"SLOT_WAIT_TIMEOUT: {exc}",
                     diagnostics=[],
                     backend_name=self.name,
                 )
 
-            cmd = [
-                lake_bin,
-                "env",
-                "lean",
-                "-j",
-                str(budget.lean_threads),
-                "-M",
-                str(budget.lean_memory_mb),
-            ]
-            if req.max_heartbeats > 0:
-                cmd.append(f"-DmaxHeartbeats={req.max_heartbeats}")
-            if req.extra_args:
-                cmd.extend(req.extra_args)
-            if req.olean_out is not None:
-                req.olean_out.parent.mkdir(parents=True, exist_ok=True)
-                tmp_ol = req.olean_out.parent / f".{req.olean_out.name}.{os.getpid()}.{time.time_ns()}.tmp"
-                cmd.extend(["-o", str(tmp_ol)])
-            cmd.append(str(req.file_path))
-
+            attempt_t0 = time.monotonic()
+            tmp_ol: Path | None = None
+            should_retry_win = False
             try:
-                proc = run_managed_subprocess(
-                    cmd,
-                    cwd=req.fc_dir,
-                    env=env,
-                    timeout=req.timeout_sec,
-                    budget=budget,
-                )
-                out = (proc.stdout + "\n" + proc.stderr).strip()
-                rc = proc.returncode
-                if proc.timed_out:
-                    out = f"COMPILE_TIMEOUT: exceeded {req.timeout_sec}s\n{out}".strip()
-                elif rc == 0 and tmp_ol is not None and req.olean_out is not None:
-                    if tmp_ol.is_file() and tmp_ol.stat().st_size > 0:
-                        tmp_ol.replace(req.olean_out)
-                        tmp_ol = None
-                    else:
-                        rc = 1
-                        out = f"ERROR: Lean exited 0 but produced empty .olean for {req.olean_out.name}\n{out}".strip()
-            except FileNotFoundError:
-                out = f"ERROR: `{lake_bin}` binary could not be executed. Run `lts-fleet doctor`."
-                rc = 127
-        finally:
-            if tmp_ol is not None:
-                tmp_ol.unlink(missing_ok=True)
-            gate.release()
+                pre_compile_bytes = b""
+                toolchain_sha = ""
+                if req.olean_out is not None:
+                    try:
+                        pre_compile_bytes = req.file_path.read_bytes()
+                    except OSError as exc:
+                        rc = 2
+                        out = f"ERROR: could not read Lean source file {req.file_path}: {exc}"
+                        break
+                    from .backends import _toolchain_sha256
 
-        elapsed = round(time.monotonic() - t0, 2)
+                    toolchain_sha = _toolchain_sha256(req.fc_dir)
+
+                attempt_env = dict(base_env)
+                attempt_env["LEAN_NUM_THREADS"] = str(budget.lean_threads)
+                cmd = [
+                    lake_bin,
+                    "env",
+                    "lean",
+                    "-j",
+                    str(budget.lean_threads),
+                    "-M",
+                    str(budget.lean_memory_mb),
+                ]
+                if req.max_heartbeats > 0:
+                    cmd.append(f"-DmaxHeartbeats={req.max_heartbeats}")
+                if req.extra_args:
+                    cmd.extend(req.extra_args)
+                if req.olean_out is not None:
+                    try:
+                        req.olean_out.parent.mkdir(parents=True, exist_ok=True)
+                    except OSError as exc:
+                        rc = 1
+                        out = f"ERROR: failed to create .olean output directory for {req.olean_out.name}: {exc}"
+                        break
+                    tmp_ol = req.olean_out.parent / f".{req.olean_out.name}.{os.getpid()}.{time.time_ns()}.tmp"
+                    cmd.extend(["-o", str(tmp_ol)])
+                cmd.append(str(req.file_path))
+
+                bounded_mem_mb = _bounded_int_value(
+                    budget.lean_memory_mb, default=8192, lo=mem_min, hi=mem_max
+                )
+                rss_cap_mb = derive_rss_cap_mb(bounded_mem_mb, verify=False)
+
+                try:
+                    proc = run_managed_subprocess(
+                        cmd,
+                        cwd=req.fc_dir,
+                        env=attempt_env,
+                        timeout=eff_timeout_sec,
+                        budget=budget,
+                        rss_cap_mb=rss_cap_mb,
+                    )
+                    out = (proc.stdout + "\n" + proc.stderr).strip()
+                    rc = proc.returncode
+                    if (
+                        sys.platform == "win32"
+                        and attempt == 0
+                        and rc != 0
+                        and not proc.timed_out
+                        and _TRANSIENT_WIN_COMPILE_RE.search(out)
+                    ):
+                        should_retry_win = True
+                    elif proc.timed_out:
+                        out = f"COMPILE_TIMEOUT: exceeded {eff_timeout_sec}s\n{out}".strip()
+                    elif rc == 0 and tmp_ol is not None and req.olean_out is not None:
+                        try:
+                            if not tmp_ol.is_file() or tmp_ol.stat().st_size <= 0:
+                                rc = 1
+                                out = f"ERROR: Lean exited 0 but produced empty .olean for {req.olean_out.name}\n{out}".strip()
+                            else:
+                                trace_out = req.olean_out.with_suffix(".trace")
+                                if (
+                                    is_link_or_junction(req.olean_out.parent)
+                                    or is_link_or_junction(req.olean_out)
+                                    or is_link_or_junction(trace_out)
+                                ):
+                                    rc = 1
+                                    out = f"ERROR: refusing to write .olean/.trace through symlink/junction: {req.olean_out}\n{out}".strip()
+                                else:
+                                    from .backends import write_oma_trace
+
+                                    replace_with_retry(tmp_ol, req.olean_out)
+                                    tmp_ol = None
+                                    write_oma_trace(trace_out, pre_compile_bytes, toolchain_sha256=toolchain_sha)
+                        except (OSError, ValueError) as exc:
+                            rc = 1
+                            out = f"ERROR: failed to commit .olean/.trace for {req.olean_out.name}: {exc}\n{out}".strip()
+                except FileNotFoundError:
+                    out = f"ERROR: `{lake_bin}` binary could not be executed. Run `lts-fleet doctor`."
+                    rc = 127
+            finally:
+                try:
+                    if tmp_ol is not None:
+                        try:
+                            tmp_ol.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                finally:
+                    gate.release()
+                compile_elapsed += time.monotonic() - attempt_t0
+
+            if should_retry_win:
+                print(
+                    "[local-gate] Transient Windows .olean mmap / paging-file hiccup detected "
+                    f"— retrying once after {_WIN_COMPILE_RETRY_DELAY_SEC:.0f}s...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if _WIN_COMPILE_RETRY_DELAY_SEC > 0:
+                    time.sleep(_WIN_COMPILE_RETRY_DELAY_SEC)
+                continue
+            break
+
         return CompileResult(
             exit_code=rc,
-            elapsed_sec=elapsed,
-            wait_sec=wait_sec,
+            elapsed_sec=round(compile_elapsed, 2),
+            wait_sec=round(wait_sec, 2),
             output=out,
             diagnostics=_extract_diagnostics(out),
             backend_name=self.name,
         )
 
     def verify(self, req: VerifyRequest) -> VerifyResult:
+        from .backends import remote_oma_verify_lock
         from .submitter import normalize_batch_tsv_crlf
 
-        budget = self._budget()
-        gate = CompileSlotGate(
-            self.cfg,
-            budget=budget,
-            label=f"verify:{req.submitter_name}",
-            priority="shipping",
-        )
-        try:
-            wait_sec = gate.acquire()
-        except TimeoutError as exc:
+        bash = self.cfg.resolve_bash()
+        if not bash:
             return VerifyResult(
-                exit_code=124,
+                exit_code=127,
                 elapsed_sec=0.0,
                 wait_sec=0.0,
-                output=f"SLOT_WAIT_TIMEOUT: {exc}",
+                output="ERROR: `bash` not found (required by upstream tools/oma.sh). Run `lts-fleet doctor`.",
+                backend_name=self.name,
+            )
+        oma_sh = req.oma_dir / "tools" / "oma.sh"
+        if not oma_sh.is_file():
+            return VerifyResult(
+                exit_code=2,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output=f"ERROR: upstream tools/oma.sh not found at {oma_sh}",
                 backend_name=self.name,
             )
 
-        t0 = time.monotonic()
-        try:
-            bash = self.cfg.resolve_bash()
-            if not bash:
-                return VerifyResult(
-                    exit_code=127,
-                    elapsed_sec=0.0,
-                    wait_sec=wait_sec,
-                    output="ERROR: `bash` not found (required by upstream tools/oma.sh). Run `lts-fleet doctor`.",
-                    backend_name=self.name,
-                )
-            oma_sh = req.oma_dir / "tools" / "oma.sh"
-            if not oma_sh.is_file():
-                return VerifyResult(
-                    exit_code=2,
-                    elapsed_sec=0.0,
-                    wait_sec=wait_sec,
-                    output=f"ERROR: upstream tools/oma.sh not found at {oma_sh}",
-                    backend_name=self.name,
+        budget = self._budget()
+        eff_timeout_sec = _bounded_int_value(req.timeout_sec, default=1800, lo=1, hi=7200)
+        rss_cap_mb = self._resolve_verify_rss_cap_mb(req, budget)
+        env = self.cfg.resolve_oma_env(
+            req.fc_dir,
+            bash_bin=bash,
+            disable_auto_send=True,
+        )
+        if req.check_only and sys.platform != "win32" and env.get("OMA_SANDBOX", "").lower() != "off":
+            if (req.oma_dir / ".git").is_file() or is_link_or_junction(req.fc_dir / ".lake" / "packages"):
+                print(
+                    "[local-verify] Warning: OMA_SANDBOX (bwrap) may hide linked .git or symlinked "
+                    ".lake/packages in a worktree checkout; verify against a self-contained submitter checkout.",
+                    file=sys.stderr,
+                    flush=True,
                 )
 
-            batch_dir = req.oma_dir / ".oma" / "batch"
-            if not req.check_only:
-                normalize_batch_tsv_crlf(batch_dir)
+        lock_wait_t0 = time.monotonic()
+        lock_timeout = max(120.0, min(7200.0, float(eff_timeout_sec)))
+        with ExitStack() as stack:
+            if req.check_only:
+                try:
+                    got_vlock = stack.enter_context(
+                        remote_oma_verify_lock(req.oma_dir, timeout_sec=lock_timeout)
+                    )
+                except ValueError as exc:
+                    return VerifyResult(
+                        exit_code=2,
+                        elapsed_sec=0.0,
+                        wait_sec=0.0,
+                        output=f"ERROR: {exc}",
+                        backend_name=self.name,
+                    )
+                if not got_vlock:
+                    return VerifyResult(
+                        exit_code=124,
+                        elapsed_sec=0.0,
+                        wait_sec=round(time.monotonic() - lock_wait_t0, 2),
+                        output=f"VERIFY_LOCK_TIMEOUT: could not acquire .oma/verify.lock within {lock_timeout:.0f}s",
+                        backend_name=self.name,
+                    )
+            vlock_wait = time.monotonic() - lock_wait_t0
 
-            env = self.cfg.resolve_oma_env(
-                req.fc_dir,
-                bash_bin=bash,
-                disable_auto_send=True,
+            gate = CompileSlotGate(
+                self.cfg,
+                budget=budget,
+                label=f"verify:{req.submitter_name}",
+                priority="shipping",
             )
-            action = "check" if req.check_only else "submit"
             try:
-                proc = run_managed_subprocess(
-                    [bash, str(oma_sh), action, req.problem_id],
-                    cwd=req.oma_dir,
-                    env=env,
-                    timeout=req.timeout_sec,
-                    budget=budget,
+                wait_sec = round(vlock_wait + gate.acquire(), 2)
+            except TimeoutError as exc:
+                return VerifyResult(
+                    exit_code=124,
+                    elapsed_sec=0.0,
+                    wait_sec=round(vlock_wait, 2),
+                    output=f"SLOT_WAIT_TIMEOUT: {exc}",
+                    backend_name=self.name,
                 )
-                out = (proc.stdout + "\n" + proc.stderr).strip()
-                rc = proc.returncode
-                if proc.timed_out:
-                    out = f"VERIFY_TIMEOUT: oma.sh {action} exceeded {req.timeout_sec}s\n{out}".strip()
-            finally:
+
+            t0 = time.monotonic()
+            try:
+                batch_dir = req.oma_dir / ".oma" / "batch"
                 if not req.check_only:
                     normalize_batch_tsv_crlf(batch_dir)
-        finally:
-            gate.release()
+
+                action = "check" if req.check_only else "submit"
+                if req.check_only:
+                    (req.oma_dir / ".oma" / "verdict.json").unlink(missing_ok=True)
+                try:
+                    proc = run_managed_subprocess(
+                        [bash, str(oma_sh), action, req.problem_id],
+                        cwd=req.oma_dir,
+                        env=env,
+                        timeout=eff_timeout_sec,
+                        budget=budget,
+                        rss_cap_mb=rss_cap_mb,
+                    )
+                    out = (proc.stdout + "\n" + proc.stderr).strip()
+                    rc = proc.returncode
+                    if proc.timed_out:
+                        out = f"VERIFY_TIMEOUT: oma.sh {action} exceeded {eff_timeout_sec}s\n{out}".strip()
+                    elif req.check_only and rc == 0:
+                        ok_v, v_err = _validate_oma_check_verdict(req.oma_dir, oma_sh, req.proof_path)
+                        if not ok_v:
+                            rc = 2
+                            out = f"{v_err}\n{out}".strip()
+                finally:
+                    if not req.check_only:
+                        normalize_batch_tsv_crlf(batch_dir)
+            finally:
+                gate.release()
 
         return VerifyResult(
             exit_code=rc,
@@ -406,22 +789,39 @@ class LocalBackend:
             backend_name=self.name,
         )
 
-    def health_check(self) -> BackendHealth:
-        t0 = time.monotonic()
+    def capacity(self) -> dict[str, Any]:
         budget = self._budget()
-        gate = CompileSlotGate(self.cfg, budget=budget, label="health")
+        gate = CompileSlotGate(self.cfg, budget=budget, label="capacity")
         snap = gate.snapshot(reap=False)
         lake_bin = self.cfg.resolve_lake()
         ok = bool(lake_bin)
         active = int(snap.get("active_count", 0))
         total = int(snap.get("max_slots", budget.max_concurrent_compiles))
         free = max(0, total - active)
+        return {
+            "ok": ok,
+            "backend_name": self.name,
+            "total_slots": total,
+            "active_slots": active,
+            "free_slots": free,
+            "compile_slots_active": active,
+            "compile_slots_max": total,
+        }
+
+    def health_check(self) -> BackendHealth:
+        t0 = time.monotonic()
+        cap = self.capacity()
+        ok = bool(cap["ok"])
+        active = int(cap["active_slots"])
+        total = int(cap["total_slots"])
+        free = int(cap["free_slots"])
         msg = f"local ready ({free}/{total} slots free)" if ok else "local lake binary not found"
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
         return BackendHealth(
             ok=ok,
             backend_name=self.name,
             message=msg,
-            latency_ms=(time.monotonic() - t0) * 1000.0,
+            latency_ms=elapsed_ms,
             total_slots=total,
             free_slots=free,
             nodes=[
@@ -432,7 +832,7 @@ class LocalBackend:
                     "active_slots": active,
                     "max_slots": total,
                     "free_slots": free,
-                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    "latency_ms": round(elapsed_ms, 1),
                     "message": msg,
                 }
             ],
@@ -449,24 +849,82 @@ _BUILTIN_BACKENDS: dict[str, str] = {
 }
 
 
-def load_backend(cfg: FleetConfig) -> ComputeBackend:
+_PLUGIN_PATH_LOCK = threading.Lock()
+
+
+def _activate_workspace_plugins(plugins_dir: Path) -> None:
+    """Safely expose `<workspace>/plugins` on `sys.path` (and its `bin`/`Scripts` dirs on `PATH`)."""
+    if not plugins_dir.is_dir() or is_link_or_junction(plugins_dir):
+        return
+    with _PLUGIN_PATH_LOCK:
+        resolved = str(plugins_dir.resolve())
+        if resolved not in sys.path:
+            sys.path.insert(0, resolved)
+            importlib.invalidate_caches()
+        cur_path = os.environ.get("PATH", "")
+        path_parts = cur_path.split(os.pathsep) if cur_path else []
+        norm_existing = {os.path.normcase(os.path.normpath(p)) for p in path_parts if p}
+        additions: list[str] = []
+        for sub in ("bin", "Scripts"):
+            sdir = plugins_dir / sub
+            if not sdir.is_dir() or is_link_or_junction(sdir):
+                continue
+            sres = str(sdir.resolve())
+            key = os.path.normcase(os.path.normpath(sres))
+            if key not in norm_existing:
+                additions.append(sres)
+                norm_existing.add(key)
+        if additions:
+            os.environ["PATH"] = os.pathsep.join([*additions, *path_parts]) if path_parts else os.pathsep.join(additions)
+
+
+def load_backend(cfg: FleetConfig, *, allow_plugins: bool | None = None) -> ComputeBackend:
     """Instantiate the configured backend provider (`local`, `ssh`, `http`, `hybrid`, or `module:ClassName`)."""
     bcfg = cfg.data.get("backend", {}) or {}
     provider = str(bcfg.get("provider") or "local").strip()
     options = bcfg.get("options") if isinstance(bcfg.get("options"), dict) else {}
 
-    if provider in ("", "local"):
+    provider_low = provider.lower()
+    if provider_low in ("", "local"):
         return LocalBackend(cfg, options=options)
 
-    resolved_provider = _BUILTIN_BACKENDS.get(provider.lower(), provider)
+    is_builtin = provider_low in _BUILTIN_BACKENDS
+    resolved_provider = _BUILTIN_BACKENDS.get(provider_low, provider)
     if ":" not in resolved_provider:
         raise ValueError(
             f"Invalid backend provider '{provider}'. Expected 'local', 'ssh', 'http', 'hybrid', or 'package.module:ClassName'."
         )
     mod_name, cls_name = resolved_provider.split(":", 1)
+    if not mod_name.strip() or not cls_name.strip():
+        raise ValueError(
+            f"Invalid backend provider '{provider}'. Expected 'local', 'ssh', 'http', 'hybrid', or 'package.module:ClassName'."
+        )
+
+    if not is_builtin:
+        allowed = (
+            is_workspace_trusted_for_plugins(cfg.paths.root)
+            if allow_plugins is None
+            else bool(allow_plugins)
+        )
+        if not allowed:
+            raise PermissionError(
+                f"Refusing to load untrusted workspace plugin backend {provider!r}. "
+                "Opt in via LTS_FLEET_ALLOW_PLUGINS=1 or trust this workspace explicitly."
+            )
+        _activate_workspace_plugins(cfg.paths.plugins_dir)
+
     mod = importlib.import_module(mod_name)
     cls = getattr(mod, cls_name)
+    if not is_builtin:
+        if not isinstance(cls, type) or not all(
+            callable(getattr(cls, m, None)) for m in ("compile", "verify", "refresh_queues")
+        ):
+            raise TypeError(
+                f"Backend '{provider}' must resolve to a ComputeBackend class implementing compile, verify, and refresh_queues."
+            )
+    elif not callable(cls):
+        raise TypeError(f"Backend '{provider}' is not callable.")
     instance = cls(cfg, options=options)
-    if not isinstance(instance, ComputeBackend):
+    if not isinstance(instance, ComputeBackend) or not hasattr(instance, "name"):
         raise TypeError(f"Backend '{provider}' does not implement the ComputeBackend protocol.")
     return instance

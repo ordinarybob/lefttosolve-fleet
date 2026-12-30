@@ -5,23 +5,27 @@ Security guarantees:
   - Strict `Host` header verification scoped to the bound loopback address family & port (blocks DNS rebinding).
   - Independent permanent session secret (`X-LTS-Token` header only; no cookies) exchanged from a
     short-lived single-use bootstrap nonce (`POST /api/auth/exchange`).
-  - Browser auto-launch uses a mode-`0600` HTML redirect inside a mode-`0700` temp directory so no
-    secret ever appears in browser `argv` or HTTP query strings.
+  - Browser auto-launch (including WSL2) uses a mode-`0600` HTML redirect inside a mode-`0700`
+    temp directory so no secret ever appears in browser `argv` or HTTP query strings.
   - Mutating `POST` routes require `X-LTS-Token`, loopback `Origin` match (if present), strict JSON
-    typing, and optional `X-LTS-Workspace` preconditions.
+    typing, and optional `X-LTS-Workspace` preconditions enforced with `FleetService` locking.
   - Strict `Content-Security-Policy` with zero external CDN dependencies (100% offline).
-  - Bounded connection concurrency, finite socket timeouts, strict HTTP/1.1 framing, and static
-    asset allowlist inside `lts_fleet/web/`.
+  - Bounded connection concurrency, keep-alive caps, finite header/body deadlines, strict HTTP/1.1
+    framing, and static asset allowlist inside `lts_fleet/web/`.
 """
 from __future__ import annotations
 
+import contextlib
+import getpass
 import hashlib
 import html
 import http.client
+import inspect
 import json
 import math
 import os
 import platform
+import re
 import secrets
 import shutil
 import signal
@@ -35,21 +39,38 @@ import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from .config import FleetConfig, file_lock, is_link_or_junction, sanitize_error_for_client
 from .daemon_ctl import _VALID_ONLY
-from .resources import host_boot_id, lock_owner_is_alive, process_start_id
+from .resources import (
+    boot_id_matches,
+    hidden_subprocess_kwargs,
+    host_boot_id,
+    lock_owner_is_alive,
+    pid_is_alive,
+    process_start_id,
+)
 from .service import ConflictError, FleetService
+from .tray import create_tray_controller
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _MAX_BODY_BYTES = 1024 * 1024  # 1 MiB max JSON request body
+_AUTH_MAX_BODY_BYTES = 4096
+_MAX_REUSE_RESPONSE_BYTES = 65536
 _MAX_CONCURRENT_CONNECTIONS = 32
-_HANDLER_TIMEOUT_SEC = 15.0
+_HEADER_READ_TIMEOUT_SEC = 5.0
+_BODY_READ_DEADLINE_SEC = 10.0
+_BODY_READ_CHUNK_BYTES = 8192
+_MAX_KEEP_ALIVE_REQUESTS = 100
 _BOOTSTRAP_TTL_SEC = 120.0
 _MAX_PENDING_BOOTSTRAP_TOKENS = 64
+_REUSE_REDIRECT_CLEANUP_SEC = 2.0
+_GUI_ERROR_LOG_MAX_BYTES = 65536
+_SAFE_USER_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _WEB_DIR = Path(__file__).resolve().parent / "web"
 _STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "app.css": ("app.css", "text/css; charset=utf-8"),
@@ -71,6 +92,7 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/auth/exchange": ("POST",),
     "/api/auth/relaunch": ("POST",),
     "/api/bootstrap": ("GET",),
+    "/api/ui-prefs": ("GET", "POST"),
     "/api/overview": ("GET",),
     "/api/harnesses": ("GET",),
     "/api/harnesses/register": ("POST",),
@@ -78,17 +100,26 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/pools/status": ("GET",),
     "/api/pools/start": ("POST",),
     "/api/pools/stop": ("POST",),
+    "/api/overseers/start": ("POST",),
+    "/api/overseers/stop": ("POST",),
     "/api/doctor": ("GET",),
     "/api/prompts": ("GET",),
     "/api/prompts/regenerate": ("POST",),
     "/api/settings": ("GET", "POST"),
     "/api/wizard/ssh-key": ("POST",),
+    "/api/wizard/verify-github-ssh": ("POST",),
+    "/api/wizard/test-backend": ("POST",),
     "/api/wizard/provision": ("GET", "POST"),
+    "/api/wizard/provision/cancel": ("POST",),
     "/api/daemons/log": ("GET",),
+    "/api/feeds/transcript": ("GET",),
     "/api/daemons/up": ("POST",),
     "/api/daemons/down": ("POST",),
     "/api/daemons/restart": ("POST",),
     "/api/workspace/switch": ("POST",),
+    "/api/workspace/browse": ("POST",),
+    "/api/workspace/repair": ("POST",),
+    "/api/workspace/sync-worktrees": ("POST",),
     "/api/fleet/pause": ("POST",),
     "/api/fleet/resume": ("POST",),
     "/api/fleet/block": ("POST",),
@@ -106,7 +137,9 @@ _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
     {
         "/api/auth/exchange",
         "/api/auth/relaunch",
+        "/api/ui-prefs",
         "/api/workspace/switch",
+        "/api/workspace/browse",
         "/api/wizard/provision",
         "/api/shutdown",
     }
@@ -273,6 +306,61 @@ def _find_wsl_windows_browser() -> str | None:
     return None
 
 
+def _safe_which_no_cwd(name: str) -> str | None:
+    """Resolve an executable on PATH without searching CWD or relative entries."""
+    raw_path = os.environ.get("PATH", "")
+    if not raw_path:
+        return None
+    try:
+        cwd_norm = os.path.normcase(os.path.normpath(str(Path.cwd().resolve())))
+    except OSError:
+        cwd_norm = ""
+    parts: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or cleaned == ".":
+            continue
+        p = Path(cleaned)
+        if not p.is_absolute():
+            continue
+        try:
+            if cwd_norm and os.path.normcase(os.path.normpath(str(p.resolve()))) == cwd_norm:
+                continue
+        except OSError:
+            continue
+        parts.append(str(p))
+    if not parts:
+        return None
+    if sys.platform == "win32":
+        exts_raw = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        exts = [e if e.startswith(".") else f".{e}" for e in exts_raw.split(";") if e.strip()]
+        has_ext = Path(name).suffix.lower() in {e.lower() for e in exts}
+        cand_names = [name] if has_ext else [f"{name}{e}" for e in exts]
+        for d in parts:
+            dir_p = Path(d)
+            for cname in cand_names:
+                cand = dir_p / cname
+                try:
+                    if cand.is_file():
+                        resolved_parent = os.path.normcase(os.path.normpath(str(cand.resolve().parent)))
+                        if cwd_norm and resolved_parent == cwd_norm:
+                            continue
+                        return str(cand)
+                except OSError:
+                    continue
+        return None
+    found = shutil.which(name, path=os.pathsep.join(parts))
+    if not found:
+        return None
+    try:
+        resolved_parent = os.path.normcase(os.path.normpath(str(Path(found).resolve().parent)))
+        if cwd_norm and resolved_parent == cwd_norm:
+            return None
+    except OSError:
+        return None
+    return found
+
+
 def _find_chromium_app_binary() -> str | None:
     """Locate Edge/Chrome/Chromium for optional chromeless `--app=` desktop window mode."""
     if sys.platform == "win32":
@@ -290,7 +378,7 @@ def _find_chromium_app_binary() -> str | None:
             cand = Path(base).joinpath(*rel_parts)
             if cand.is_file():
                 return str(cand)
-        return shutil.which("msedge") or shutil.which("chrome")
+        return _safe_which_no_cwd("msedge") or _safe_which_no_cwd("chrome")
     if sys.platform == "darwin":
         app_rels = (
             "Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -314,9 +402,13 @@ def _find_chromium_app_binary() -> str | None:
     return None
 
 
-def _prune_stale_redirect_dirs(max_age_sec: float = _BOOTSTRAP_TTL_SEC + 60.0) -> None:
+def _prune_stale_redirect_dirs(
+    max_age_sec: float = _BOOTSTRAP_TTL_SEC + 60.0,
+    *,
+    base_dir: Path | None = None,
+) -> None:
     """Best-effort cleanup of expired `lts_ui_*` temp redirect dirs owned by the current user."""
-    tmp_root = Path(tempfile.gettempdir())
+    tmp_root = Path(base_dir) if base_dir is not None else Path(tempfile.gettempdir())
     now = time.time()
     uid = os.getuid() if hasattr(os, "getuid") else None
     try:
@@ -324,7 +416,7 @@ def _prune_stale_redirect_dirs(max_age_sec: float = _BOOTSTRAP_TTL_SEC + 60.0) -
             if not entry.name.startswith("lts_ui_"):
                 continue
             try:
-                if entry.is_symlink() or not entry.is_dir():
+                if is_link_or_junction(entry) or not entry.is_dir():
                     continue
                 st = entry.lstat()
                 if uid is not None and st.st_uid != uid:
@@ -337,13 +429,18 @@ def _prune_stale_redirect_dirs(max_age_sec: float = _BOOTSTRAP_TTL_SEC + 60.0) -
         pass
 
 
-def _create_redirect_file(url: str) -> tuple[Path, Path]:
+def _create_redirect_file(url: str, *, base_dir: Path | None = None) -> tuple[Path, Path]:
     """Create a mode-`0700` temp dir containing a mode-`0600` HTML redirect to `url`."""
-    _prune_stale_redirect_dirs()
-    tmp_dir = Path(tempfile.mkdtemp(prefix="lts_ui_"))
+    _prune_stale_redirect_dirs(base_dir=base_dir)
+    mkdtemp_dir = str(base_dir) if base_dir is not None else None
+    tmp_dir = Path(tempfile.mkdtemp(prefix="lts_ui_", dir=mkdtemp_dir))
     try:
         if sys.platform != "win32":
-            os.chmod(tmp_dir, 0o700)
+            try:
+                os.chmod(tmp_dir, 0o700)
+            except OSError:
+                if base_dir is None:
+                    raise
         html_path = tmp_dir / "open.html"
         escaped = html.escape(url, quote=True)
         doc = (
@@ -361,11 +458,102 @@ def _create_redirect_file(url: str) -> tuple[Path, Path]:
         finally:
             os.close(fd)
         if sys.platform != "win32":
-            os.chmod(html_path, 0o600)
+            try:
+                os.chmod(html_path, 0o600)
+            except OSError:
+                if base_dir is None:
+                    raise
         return tmp_dir, html_path
     except BaseException:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
+
+
+def _find_wslpath() -> str | None:
+    cand = Path("/usr/bin/wslpath")
+    if cand.is_file():
+        return str(cand)
+    return _safe_which_no_cwd("wslpath")
+
+
+def _run_wslpath(flag: str, value: str) -> str | None:
+    wslpath_bin = _find_wslpath()
+    if not wslpath_bin or not value:
+        return None
+    try:
+        res = subprocess.run(
+            [wslpath_bin, flag, value],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+        if res.returncode != 0:
+            return None
+        out = (res.stdout or "").strip()
+        return out or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _find_wsl_windows_temp_dir() -> Path | None:
+    cmd_cand = Path("/mnt/c/Windows/System32/cmd.exe")
+    cmd_exe = str(cmd_cand) if cmd_cand.is_file() else _safe_which_no_cwd("cmd.exe")
+    if not cmd_exe:
+        return None
+    try:
+        res = subprocess.run(
+            [cmd_exe, "/c", "echo", "%LOCALAPPDATA%"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+        if res.returncode != 0:
+            return None
+        win_local = (res.stdout or "").strip().splitlines()
+        raw_val = win_local[-1].strip() if win_local else ""
+        if not raw_val or raw_val.upper() == "%LOCALAPPDATA%":
+            return None
+        posix_str = _run_wslpath("-u", raw_val)
+        if not posix_str:
+            return None
+        base_p = Path(posix_str)
+        if not base_p.is_dir() or is_link_or_junction(base_p):
+            return None
+        temp_sub = base_p / "Temp"
+        if temp_sub.is_dir() and not is_link_or_junction(temp_sub):
+            return temp_sub
+        return base_p
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _create_wsl_redirect_file(url: str) -> tuple[Path, str] | None:
+    """Create a restricted redirect HTML file reachable from Windows via `wslpath -w`."""
+    if not _find_wslpath():
+        return None
+    base_dir = _find_wsl_windows_temp_dir()
+    temp_dir: Path | None = None
+    try:
+        temp_dir, html_path = _create_redirect_file(url, base_dir=base_dir)
+        win_path = _run_wslpath("-w", str(html_path))
+        if not win_path:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return None
+        uri = PureWindowsPath(win_path).as_uri()
+        if not uri.startswith("file://") or "#bootstrap=" in uri:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return None
+        return temp_dir, uri
+    except (OSError, ValueError):
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        return None
 
 
 def _spawn_browser_proc(cmd: list[str], *, poll_sec: float = 0.25) -> bool:
@@ -377,7 +565,11 @@ def _spawn_browser_proc(cmd: list[str], *, poll_sec: float = 0.25) -> bool:
         "close_fds": True,
     }
     if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        kwargs.update(
+            hidden_subprocess_kwargs(
+                extra_flags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+        )
     else:
         kwargs["start_new_session"] = True
     try:
@@ -415,23 +607,44 @@ def launch_ui_window(
     use_redirect_file: bool = True,
     on_temp_dir: Callable[[Path], None] | None = None,
 ) -> tuple[bool, str, Path | None]:
-    """Open the local GUI via a mode-`0600` HTML redirect (no secret in argv) or WSL2 bridge.
+    """Open the local GUI via a mode-`0600` HTML redirect (never placing secrets in browser `argv`).
 
     Returns `(launched, method, temp_dir_path)`.
     """
     is_wsl = _is_wsl2()
     if is_wsl:
-        # Crossing the WSL2 boundary: Windows Chrome/Edge cannot read Linux `/tmp` redirect paths.
-        win_bin = _find_wsl_windows_browser()
-        if prefer_app_window and win_bin:
-            if _spawn_browser_proc([win_bin, f"--app={url}", "--window-size=1280,860"]):
-                return True, f"wsl-app-window ({Path(win_bin).name})", None
-        wslview = shutil.which("wslview")
-        if wslview and _spawn_browser_proc([wslview, url]):
-            return True, "wslview", None
-        if not prefer_app_window and win_bin:
-            if _spawn_browser_proc([win_bin, url]):
-                return True, f"wsl-browser ({Path(win_bin).name})", None
+        wsl_redirect = _create_wsl_redirect_file(url) if use_redirect_file else None
+        if wsl_redirect is not None:
+            wsl_tmp_dir, wsl_target = wsl_redirect
+            win_bin = _find_wsl_windows_browser()
+            if prefer_app_window and win_bin:
+                if _spawn_browser_proc([win_bin, f"--app={wsl_target}", "--start-maximized", "--window-size=1600,960"]):
+                    if on_temp_dir is not None:
+                        on_temp_dir(wsl_tmp_dir)
+                    return True, f"wsl-app-window ({Path(win_bin).name})", wsl_tmp_dir
+            wslview = _safe_which_no_cwd("wslview")
+            if wslview and _spawn_browser_proc([wslview, wsl_target]):
+                if on_temp_dir is not None:
+                    on_temp_dir(wsl_tmp_dir)
+                return True, "wslview", wsl_tmp_dir
+            if not prefer_app_window and win_bin:
+                if _spawn_browser_proc([win_bin, wsl_target]):
+                    if on_temp_dir is not None:
+                        on_temp_dir(wsl_tmp_dir)
+                    return True, f"wsl-browser ({Path(win_bin).name})", wsl_tmp_dir
+            shutil.rmtree(wsl_tmp_dir, ignore_errors=True)
+        elif not use_redirect_file:
+            # Explicit opt-out only when caller passes use_redirect_file=False.
+            win_bin = _find_wsl_windows_browser()
+            if prefer_app_window and win_bin:
+                if _spawn_browser_proc([win_bin, f"--app={url}", "--start-maximized", "--window-size=1600,960"]):
+                    return True, f"wsl-app-window ({Path(win_bin).name})", None
+            wslview = _safe_which_no_cwd("wslview")
+            if wslview and _spawn_browser_proc([wslview, url]):
+                return True, "wslview", None
+            if not prefer_app_window and win_bin:
+                if _spawn_browser_proc([win_bin, url]):
+                    return True, f"wsl-browser ({Path(win_bin).name})", None
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
             return False, "manual-url", None
 
@@ -440,20 +653,19 @@ def launch_ui_window(
 
     temp_dir: Path | None = None
     launch_target = url
-    if use_redirect_file and not is_wsl:
+    if use_redirect_file:
         try:
             temp_dir, html_path = _create_redirect_file(url)
             launch_target = html_path.resolve().as_uri()
             if on_temp_dir is not None:
                 on_temp_dir(temp_dir)
         except OSError:
-            temp_dir = None
-            launch_target = url
+            return False, "manual-url", None
 
     if prefer_app_window:
         browser_bin = _find_chromium_app_binary()
         if browser_bin:
-            if _spawn_browser_proc([browser_bin, f"--app={launch_target}", "--window-size=1280,860"]):
+            if _spawn_browser_proc([browser_bin, f"--app={launch_target}", "--start-maximized", "--window-size=1600,960"]):
                 return True, f"app-window ({Path(browser_bin).name})", temp_dir
 
     try:
@@ -467,42 +679,169 @@ def launch_ui_window(
     return False, "manual-url", None
 
 
+def _safe_username_token() -> str:
+    raw = ""
+    try:
+        raw = getpass.getuser()
+    except Exception:
+        raw = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    cleaned = _SAFE_USER_RE.sub("_", str(raw or "").strip()).strip("._-")
+    return cleaned[:48] or "user"
+
+
+def _norm_ws_key(workspace_root: Path) -> str:
+    return os.path.normcase(os.path.normpath(str(workspace_root.resolve())))
+
+
+def _safe_pid(rec: dict[str, Any] | None) -> int:
+    if not isinstance(rec, dict):
+        return 0
+    raw = rec.get("pid")
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        return raw if raw > 0 else 0
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isascii() and s.isdigit():
+            val = int(s)
+            return val if val > 0 else 0
+    return 0
+
+
 def _instance_dir() -> Path:
-    if sys.platform != "win32" and hasattr(os, "getuid"):
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            return Path(local_app) / "LeftToSolve-Fleet" / "ui"
+        return Path(tempfile.gettempdir()) / f"lts_fleet_ui_{_safe_username_token()}"
+    if hasattr(os, "getuid"):
         return Path(tempfile.gettempdir()) / f"lts_fleet_ui_{os.getuid()}"
-    return Path(tempfile.gettempdir()) / "lts_fleet_ui"
+    return Path(tempfile.gettempdir()) / f"lts_fleet_ui_{_safe_username_token()}"
+
+
+def _instance_digest(workspace_root: Path) -> str:
+    return hashlib.sha256(_norm_ws_key(workspace_root).encode("utf-8")).hexdigest()[:16]
 
 
 def _instance_record_path(workspace_root: Path) -> Path:
-    digest = hashlib.sha256(str(workspace_root.resolve()).encode("utf-8")).hexdigest()[:16]
-    return _instance_dir() / f"{digest}.json"
+    return _instance_dir() / f"{_instance_digest(workspace_root)}.json"
+
+
+def _instance_lock_path(workspace_root: Path) -> Path:
+    return _instance_dir() / f"{_instance_digest(workspace_root)}.lock"
+
+
+def _apply_win_private_acl(inst_dir: Path) -> bool:
+    if sys.platform != "win32":
+        return False
+    if os.environ.get("LOCALAPPDATA", "").strip():
+        return False
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    icacls = Path(sys_root) / "System32" / "icacls.exe"
+    if not icacls.is_file():
+        return False
+    user = (os.environ.get("USERNAME") or "").strip()
+    domain = (os.environ.get("USERDOMAIN") or "").strip()
+    principal = f"{domain}\\{user}" if domain and user else user
+    if not principal:
+        return False
+    try:
+        proc = subprocess.run(
+            [str(icacls), str(inst_dir), "/inheritance:r", "/grant:r", f"{principal}:(OI)(CI)F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _ensure_private_instance_dir() -> Path | None:
+    using_win_temp_fallback = sys.platform == "win32" and not os.environ.get("LOCALAPPDATA", "").strip()
     inst_dir = _instance_dir()
     try:
-        if inst_dir.is_symlink():
+        if is_link_or_junction(inst_dir):
             return None
         inst_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if inst_dir.is_symlink():
+        if is_link_or_junction(inst_dir):
             return None
         if sys.platform != "win32":
             st = inst_dir.lstat()
             if hasattr(os, "getuid") and st.st_uid != os.getuid():
                 return None
             os.chmod(inst_dir, 0o700)
+        elif using_win_temp_fallback and not _apply_win_private_acl(inst_dir):
+            return None
         return inst_dir
     except OSError:
         return None
 
 
+def _gui_error_log_path() -> Path | None:
+    inst_dir = _ensure_private_instance_dir()
+    if inst_dir is None:
+        return None
+    return inst_dir / "gui_errors.log"
+
+
+def _report_gui_message(
+    message: str,
+    *,
+    server: "FleetGuiServer | None" = None,
+    tray: Any | None = None,
+    title: str = "LeftToSolve Fleet",
+) -> None:
+    safe_msg = sanitize_error_for_client(message, max_len=400)
+    if not safe_msg:
+        return
+    stderr_obj = sys.stderr
+    if stderr_obj is not None:
+        try:
+            stderr_obj.write(f"[lts-fleet ui] {safe_msg}\n")
+            stderr_obj.flush()
+        except Exception:
+            pass
+    else:
+        log_path = _gui_error_log_path()
+        if log_path is not None and not is_link_or_junction(log_path):
+            try:
+                ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                entry = f"[{ts}] {safe_msg}\n".encode("utf-8", errors="replace")
+                cur_size = log_path.stat().st_size if log_path.is_file() else 0
+                flags = os.O_CREAT | os.O_WRONLY | (os.O_TRUNC if cur_size >= _GUI_ERROR_LOG_MAX_BYTES else os.O_APPEND)
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(str(log_path), flags, 0o600)
+                try:
+                    os.write(fd, entry)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+    if tray is not None and (server is None or getattr(server, "tray_active", False)):
+        notify_fn = getattr(tray, "notify", None) or getattr(tray, "_queue_balloon", None)
+        if callable(notify_fn):
+            try:
+                notify_fn(title, safe_msg, error=True)
+            except Exception:
+                pass
+
+
 def _read_instance_record(record_path: Path) -> dict[str, Any] | None:
     try:
-        if record_path.is_symlink() or not record_path.is_file():
+        if is_link_or_junction(record_path) or not record_path.is_file():
             return None
+        st = record_path.lstat()
         if sys.platform != "win32" and hasattr(os, "getuid"):
-            if record_path.lstat().st_uid != os.getuid():
+            if st.st_uid != os.getuid():
                 return None
+        if st.st_size > _MAX_REUSE_RESPONSE_BYTES:
+            return None
         data = json.loads(
             record_path.read_text(encoding="utf-8"),
             parse_constant=_reject_json_constant,
@@ -512,14 +851,47 @@ def _read_instance_record(record_path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _write_instance_record(workspace_root: Path, server: "FleetGuiServer") -> Path | None:
-    inst_dir = _ensure_private_instance_dir()
-    if inst_dir is None:
-        return None
-    record_path = _instance_record_path(workspace_root)
+def _instance_owner_is_verified_alive(rec: dict[str, Any] | None) -> bool:
+    """Strictly verify a GUI instance record owner without treating ACCESS_DENIED as alive.
+
+    Also supports in-process/parent probes where `lock_owner_is_alive(..., require_verified_identity=True)`
+    rejects `os.getpid()`/`os.getppid()` via `is_protected_pid()`.
+    """
+    if not isinstance(rec, dict):
+        return False
+    pid = _safe_pid(rec)
+    if pid <= 1:
+        return False
+    if pid == os.getpid() or pid == os.getppid():
+        rec_boot = str(rec.get("boot_id") or "").strip()
+        cur_boot = host_boot_id()
+        if rec_boot and cur_boot and not boot_id_matches(rec_boot, cur_boot):
+            return False
+        if cur_boot and not rec_boot:
+            return False
+        rec_start = str(rec.get("proc_start") or "").strip()
+        if not rec_start:
+            return False
+        if not pid_is_alive(pid, treat_permission_error_alive=False):
+            return False
+        cur_start = process_start_id(pid)
+        return bool(cur_start and cur_start == rec_start)
+    return lock_owner_is_alive(rec, require_verified_identity=True)
+
+
+def _write_instance_record_locked(
+    workspace_root: Path,
+    server: "FleetGuiServer",
+    inst_dir: Path,
+) -> Path | None:
+    record_path = inst_dir / f"{_instance_digest(workspace_root)}.json"
     existing = _read_instance_record(record_path)
-    if existing is not None and int(existing.get("pid") or 0) != os.getpid() and lock_owner_is_alive(existing):
-        # Preserve an already-live instance record for this workspace.
+    if (
+        existing is not None
+        and _safe_pid(existing) != os.getpid()
+        and _instance_owner_is_verified_alive(existing)
+    ):
+        # Preserve an already-live verified instance record for this workspace.
         return None
 
     payload = (
@@ -528,6 +900,7 @@ def _write_instance_record(workspace_root: Path, server: "FleetGuiServer") -> Pa
                 "pid": os.getpid(),
                 "boot_id": host_boot_id(),
                 "proc_start": process_start_id(os.getpid()),
+                "instance_id": server.instance_id,
                 "workspace_root": str(workspace_root.resolve()),
                 "host": server.bound_host,
                 "port": server.bound_port,
@@ -563,6 +936,27 @@ def _write_instance_record(workspace_root: Path, server: "FleetGuiServer") -> Pa
         return None
 
 
+def _write_instance_record(
+    workspace_root: Path,
+    server: "FleetGuiServer",
+    *,
+    _lock_held: bool = False,
+) -> Path | None:
+    inst_dir = _ensure_private_instance_dir()
+    if inst_dir is None:
+        return None
+    if _lock_held:
+        return _write_instance_record_locked(workspace_root, server, inst_dir)
+    lock_path = inst_dir / f"{_instance_digest(workspace_root)}.lock"
+    try:
+        with file_lock(lock_path, timeout_sec=5.0) as acquired:
+            if not acquired:
+                return None
+            return _write_instance_record_locked(workspace_root, server, inst_dir)
+    except (OSError, ValueError):
+        return None
+
+
 def _remove_instance_record(record_path: Path | None, relaunch_secret: str) -> None:
     if record_path is None:
         return
@@ -570,7 +964,7 @@ def _remove_instance_record(record_path: Path | None, relaunch_secret: str) -> N
         cur = _read_instance_record(record_path)
         if cur is None:
             return
-        if int(cur.get("pid") or 0) != os.getpid():
+        if _safe_pid(cur) != os.getpid():
             return
         if not secrets.compare_digest(str(cur.get("relaunch_secret") or ""), relaunch_secret):
             return
@@ -579,52 +973,77 @@ def _remove_instance_record(record_path: Path | None, relaunch_secret: str) -> N
         pass
 
 
-def _try_reuse_existing_instance(workspace_root: Path) -> str | None:
-    """If a healthy GUI server already serves `workspace_root`, mint a fresh bootstrap URL and return it."""
+def _read_http_response_capped(resp: http.client.HTTPResponse, max_bytes: int) -> bytes | None:
+    raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        return None
+    return raw
+
+
+def _probe_existing_instance(
+    workspace_root: Path,
+    *,
+    mint_relaunch: bool = True,
+) -> tuple[str | None, str | None]:
+    """Check if a healthy verified GUI server serves `workspace_root`.
+
+    Returns `(base_url, relaunch_url)`. `relaunch_url` is populated only when
+    `mint_relaunch=True` and `/api/auth/relaunch` succeeds.
+    """
     record_path = _instance_record_path(workspace_root)
     rec = _read_instance_record(record_path)
     if rec is None:
-        return None
+        return None, None
 
-    if not lock_owner_is_alive(rec):
+    if not _instance_owner_is_verified_alive(rec):
         try:
             record_path.unlink(missing_ok=True)
         except OSError:
             pass
-        return None
+        return None, None
 
     rec_ws = str(rec.get("workspace_root") or "").strip()
-    if rec_ws:
-        try:
-            if Path(rec_ws).resolve() != workspace_root.resolve():
-                return None
-        except OSError:
-            return None
+    if not rec_ws:
+        return None, None
+    try:
+        if _norm_ws_key(Path(rec_ws)) != _norm_ws_key(workspace_root):
+            return None, None
+    except OSError:
+        return None, None
 
     raw_host = str(rec.get("host") or "").strip().lower().strip("[]")
     if raw_host not in _LOOPBACK_HOSTS:
-        return None
+        return None, None
     try:
         rec_port = int(rec.get("port") or 0)
     except (TypeError, ValueError):
-        return None
+        return None, None
     if rec_port < 1 or rec_port > 65535:
-        return None
+        return None, None
     relaunch_secret = str(rec.get("relaunch_secret") or "").strip()
-    if not relaunch_secret:
-        return None
+    rec_inst_id = str(rec.get("instance_id") or "").strip()
+    if not relaunch_secret or not rec_inst_id:
+        return None, None
 
+    host_disp = f"[{raw_host}]" if ":" in raw_host else raw_host
+    base_url = f"http://{host_disp}:{rec_port}"
     conn: http.client.HTTPConnection | None = None
     try:
         conn = http.client.HTTPConnection(raw_host, rec_port, timeout=2.0)
         conn.request("GET", "/api/health")
         health_resp = conn.getresponse()
-        health_raw = health_resp.read()
-        if health_resp.status != HTTPStatus.OK:
-            return None
+        health_raw = _read_http_response_capped(health_resp, _MAX_REUSE_RESPONSE_BYTES)
+        if health_raw is None or health_resp.status != HTTPStatus.OK:
+            return None, None
         health_data = json.loads(health_raw.decode("utf-8"), parse_constant=_reject_json_constant)
         if not isinstance(health_data, dict) or not health_data.get("ok"):
-            return None
+            return None, None
+        resp_inst_id = str(health_data.get("instance_id") or "").strip()
+        if not resp_inst_id or not secrets.compare_digest(resp_inst_id, rec_inst_id):
+            return None, None
+
+        if not mint_relaunch:
+            return base_url, None
 
         req_body = json.dumps(
             {
@@ -641,26 +1060,32 @@ def _try_reuse_existing_instance(workspace_root: Path) -> str | None:
             headers={"Content-Type": "application/json"},
         )
         rel_resp = conn.getresponse()
-        rel_raw = rel_resp.read()
-        if rel_resp.status != HTTPStatus.OK:
-            return None
+        rel_raw = _read_http_response_capped(rel_resp, _MAX_REUSE_RESPONSE_BYTES)
+        if rel_resp.status in (HTTPStatus.CONFLICT, HTTPStatus.UNAUTHORIZED):
+            return None, None
+        if rel_raw is None or rel_resp.status != HTTPStatus.OK:
+            return base_url, None
         rel_data = json.loads(rel_raw.decode("utf-8"), parse_constant=_reject_json_constant)
         if not isinstance(rel_data, dict) or not rel_data.get("ok"):
-            return None
+            return base_url, None
         nonce = str(rel_data.get("bootstrap_token") or "").strip()
         if not nonce:
-            return None
-        host_disp = f"[{raw_host}]" if ":" in raw_host else raw_host
-        base_url = f"http://{host_disp}:{rec_port}"
-        return f"{base_url}/#bootstrap={nonce}"
+            return base_url, None
+        return base_url, f"{base_url}/#bootstrap={nonce}"
     except Exception:
-        return None
+        return None, None
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
+
+
+def _try_reuse_existing_instance(workspace_root: Path) -> str | None:
+    """If a healthy GUI server already serves `workspace_root`, mint a fresh bootstrap URL and return it."""
+    _base_url, relaunch_url = _probe_existing_instance(workspace_root, mint_relaunch=True)
+    return relaunch_url
 
 
 class FleetGuiServer(ThreadingHTTPServer):
@@ -688,11 +1113,13 @@ class FleetGuiServer(ThreadingHTTPServer):
         self.service = service
         self.auth_token = auth_token or secrets.token_urlsafe(32)
         self.relaunch_secret = secrets.token_urlsafe(24)
+        self.instance_id = secrets.token_hex(16)
         self._bootstrap_lock = threading.Lock()
         self._bootstrap_tokens: dict[str, float] = {}
         self.bootstrap_token = self.mint_bootstrap_token(ttl_sec=_BOOTSTRAP_TTL_SEC)
         self._conn_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_CONNECTIONS)
         self.stop_event = threading.Event()
+        self._serving_event = threading.Event()
         self._cleanup_lock = threading.Lock()
         self._redirect_dirs: list[Path] = []
         self._closed = False
@@ -700,8 +1127,16 @@ class FleetGuiServer(ThreadingHTTPServer):
         self._serving = False
         self._shutdown_dispatched = False
         self.verbose = verbose
+        self.tray_active: bool = False
+        self.tray_error: str = ""
+        self.on_workspace_changed: Callable[[Path], None] | None = None
         self.web_dir = _WEB_DIR
         super().__init__((clean_host, port_int), _FleetGuiHandler)
+
+    def notify_workspace_changed(self, workspace_root: Path) -> None:
+        cb = self.on_workspace_changed
+        if callable(cb):
+            cb(workspace_root)
 
     def server_bind(self) -> None:
         """Bind loopback socket directly without slow reverse-DNS, enforcing exclusive bind on Windows."""
@@ -714,10 +1149,12 @@ class FleetGuiServer(ThreadingHTTPServer):
 
     def serve_forever(self, poll_interval: float = 0.5) -> None:
         self._serving = True
+        self._serving_event.set()
         try:
             super().serve_forever(poll_interval=poll_interval)
         finally:
             self._serving = False
+            self._serving_event.clear()
 
     def _reject_busy_connection(self, request: Any) -> None:
         body = (
@@ -866,13 +1303,87 @@ class FleetGuiServer(ThreadingHTTPServer):
         return {f"http://{h}" for h in self.allowed_hosts()}
 
 
+def _sanitize_error_fields(res: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(res, dict):
+        return res
+    out = dict(res)
+    for key in ("error", "error_summary"):
+        if key in out and isinstance(out[key], str) and out[key]:
+            out[key] = sanitize_error_for_client(out[key], max_len=400)
+    for list_key in ("errors", "warnings"):
+        items = out.get(list_key)
+        if isinstance(items, list):
+            cleaned: list[Any] = []
+            for item in items:
+                if isinstance(item, str):
+                    cleaned.append(sanitize_error_for_client(item, max_len=400) if item else item)
+                elif isinstance(item, dict):
+                    item_copy = dict(item)
+                    for subkey in ("error", "message"):
+                        val = item_copy.get(subkey)
+                        if isinstance(val, str) and val:
+                            item_copy[subkey] = sanitize_error_for_client(val, max_len=400)
+                    cleaned.append(item_copy)
+                else:
+                    cleaned.append(item)
+            out[list_key] = cleaned
+    return out
+
+
+def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == kwarg for p in params)
+
+
+def _ws_call(
+    svc: FleetService,
+    method_name: str,
+    ws_hdr: str,
+    *args: Any,
+    hold_lock_fallback: bool = True,
+    **kwargs: Any,
+) -> Any:
+    """Invoke a `FleetService` method with `X-LTS-Workspace` checked under the service lock."""
+    fn = getattr(svc, method_name)
+    if ws_hdr and _fn_accepts_kwarg(fn, "expected_workspace"):
+        return fn(*args, expected_workspace=ws_hdr, **kwargs)
+    if not ws_hdr:
+        return fn(*args, **kwargs)
+    svc_lock = getattr(svc, "_lock", None)
+    lock_ctx = svc_lock if svc_lock is not None else contextlib.nullcontext()
+    if hold_lock_fallback:
+        with lock_ctx:
+            svc.assert_workspace(ws_hdr)
+            return fn(*args, **kwargs)
+    with lock_ctx:
+        svc.assert_workspace(ws_hdr)
+    return fn(*args, **kwargs)
+
+
 class _FleetGuiHandler(BaseHTTPRequestHandler):
     server: FleetGuiServer  # type: ignore[assignment]
     protocol_version = "HTTP/1.1"
-    timeout = _HANDLER_TIMEOUT_SEC
+    timeout = _HEADER_READ_TIMEOUT_SEC
+
+    def setup(self) -> None:
+        super().setup()
+        self._requests_served = 0
+
+    def handle_one_request(self) -> None:
+        try:
+            self.connection.settimeout(_HEADER_READ_TIMEOUT_SEC)
+        except OSError:
+            pass
+        self._requests_served = getattr(self, "_requests_served", 0) + 1
+        super().handle_one_request()
+        if self._requests_served >= _MAX_KEEP_ALIVE_REQUESTS:
+            self.close_connection = True
 
     def log_message(self, format: str, *args: Any) -> None:
-        if getattr(self.server, "verbose", False):
+        if getattr(self.server, "verbose", False) and sys.stderr is not None:
             super().log_message(format, *args)
 
     def _common_headers(self, *, content_type: str, content_length: int, extra: dict[str, str] | None = None) -> None:
@@ -897,7 +1408,8 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         close_connection: bool = False,
     ) -> None:
         hdrs = dict(extra_headers or {})
-        if close_connection:
+        limit_reached = getattr(self, "_requests_served", 0) >= _MAX_KEEP_ALIVE_REQUESTS
+        if close_connection or self.close_connection or limit_reached:
             self.close_connection = True
             hdrs.setdefault("Connection", "close")
         try:
@@ -956,7 +1468,9 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     close_connection=True,
                 )
                 return
-        err_msg = message or (HTTPStatus(code).phrase if code in HTTPStatus._value2member_map_ else "Request error")
+        err_msg = sanitize_error_for_client(
+            message or (HTTPStatus(code).phrase if code in HTTPStatus._value2member_map_ else "Request error")
+        )
         self._send_json(code, {"ok": False, "error": err_msg}, close_connection=True)
 
     def _check_host(self) -> bool:
@@ -989,7 +1503,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             return True
         return False
 
-    def _read_json_body(self) -> dict[str, Any]:
+    def _read_json_body(self, *, max_bytes: int = _MAX_BODY_BYTES) -> dict[str, Any]:
         if self.headers.get_all("Transfer-Encoding"):
             raise _HttpRequestError(
                 HTTPStatus.NOT_IMPLEMENTED,
@@ -1013,16 +1527,37 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 close_connection=True,
             )
         length = int(raw_len)
-        if length > _MAX_BODY_BYTES:
+        if length > max_bytes:
             raise _HttpRequestError(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                f"Request body exceeds {_MAX_BODY_BYTES} byte limit.",
+                f"Request body exceeds {max_bytes} byte limit.",
                 close_connection=True,
             )
         if length == 0:
             return {}
+        chunks: list[bytes] = []
+        received = 0
+        deadline = time.monotonic() + _BODY_READ_DEADLINE_SEC
+        read1 = getattr(self.rfile, "read1", None)
         try:
-            raw = self.rfile.read(length)
+            while received < length:
+                rem_sec = deadline - time.monotonic()
+                if rem_sec <= 0:
+                    raise _HttpRequestError(
+                        HTTPStatus.REQUEST_TIMEOUT,
+                        "Timed out reading request body.",
+                        close_connection=True,
+                    )
+                try:
+                    self.connection.settimeout(max(0.01, min(_HEADER_READ_TIMEOUT_SEC, rem_sec)))
+                except OSError:
+                    pass
+                to_read = min(_BODY_READ_CHUNK_BYTES, length - received)
+                chunk = read1(to_read) if callable(read1) else self.rfile.read(to_read)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
         except (TimeoutError, socket.timeout) as exc:
             raise _HttpRequestError(
                 HTTPStatus.REQUEST_TIMEOUT,
@@ -1035,18 +1570,24 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 "Connection closed while reading request body.",
                 close_connection=True,
             ) from exc
-        if len(raw) != length:
+        finally:
+            try:
+                self.connection.settimeout(_HEADER_READ_TIMEOUT_SEC)
+            except OSError:
+                pass
+        if received != length:
             raise _HttpRequestError(
                 HTTPStatus.BAD_REQUEST,
                 "Truncated request body.",
                 close_connection=True,
             )
+        raw = b"".join(chunks)
         try:
             parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         except Exception as exc:
             raise _HttpRequestError(
                 HTTPStatus.BAD_REQUEST,
-                f"Invalid JSON request body: {exc}",
+                f"Invalid JSON request body: {sanitize_error_for_client(exc)}",
                 close_connection=False,
             ) from exc
         if not isinstance(parsed, dict):
@@ -1081,7 +1622,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             **extra,
             "ok": False,
             "code": getattr(exc, "code", "conflict"),
-            "error": str(exc),
+            "error": sanitize_error_for_client(exc),
         }
         self._send_json(HTTPStatus.CONFLICT, payload)
 
@@ -1089,7 +1630,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         if res.get("ok"):
             self._send_json(HTTPStatus.OK, res)
             return
-        err_msg = str(res.get("error") or "").strip()
+        err_msg = str(res.get("error_summary") or res.get("error") or "").strip()
         if not err_msg:
             entries: list[dict[str, Any]] = []
             if isinstance(res.get("daemons"), list):
@@ -1103,16 +1644,23 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 act = str(item.get("action") or item.get("status") or "").lower()
                 rc = item.get("returncode")
                 item_err = str(item.get("error") or "").strip()
-                if "fail" in act or item_err or (rc is not None and int(rc) != 0):
+                rc_nonzero = False
+                if rc is not None and not isinstance(rc, bool):
+                    try:
+                        rc_nonzero = int(rc) != 0
+                    except (TypeError, ValueError):
+                        rc_nonzero = True
+                if "fail" in act or item_err or rc_nonzero:
                     reason = item_err or act or f"rc={rc}"
                     failed_parts.append(f"{item.get('name') or 'daemon'} ({reason})")
             if failed_parts:
                 err_msg = "; ".join(failed_parts)
             else:
                 err_msg = "One or more daemon operations failed."
+        safe_err = sanitize_error_for_client(err_msg, max_len=400)
         self._send_json(
             HTTPStatus.INTERNAL_SERVER_ERROR,
-            {**res, "ok": False, "error": err_msg},
+            {**res, "ok": False, "error": safe_err, "error_summary": safe_err},
         )
 
     def _reject_nonzero_content_length_if_present(self) -> bool:
@@ -1140,6 +1688,13 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         if not self._check_host():
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid Host header."}, close_connection=True)
             return
+        if self.headers.get("Origin") and not self._check_origin_for_post():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Cross-origin request rejected."},
+                close_connection=True,
+            )
+            return
         if self._reject_transfer_encoding_if_present():
             return
         if self._reject_nonzero_content_length_if_present():
@@ -1164,6 +1719,13 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         if not self._check_host():
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid Host header."}, close_connection=True)
             return
+        if self.headers.get("Origin") and not self._check_origin_for_post():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Cross-origin GET rejected."},
+                close_connection=True,
+            )
+            return
         if self._reject_transfer_encoding_if_present():
             return
         if self._reject_nonzero_content_length_if_present():
@@ -1175,7 +1737,15 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
 
         # Unauthenticated liveness check
         if path == "/api/health":
-            self._send_json(HTTPStatus.OK, {"ok": True, "version": __version__})
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "version": __version__,
+                    "tray_active": bool(getattr(self.server, "tray_active", False)),
+                    "instance_id": self.server.instance_id,
+                },
+            )
             return
 
         # Static assets via explicit allowlist
@@ -1228,11 +1798,20 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         svc = self.server.service
         try:
             if path == "/api/bootstrap":
-                self._send_json(HTTPStatus.OK, svc.get_bootstrap())
+                boot = dict(svc.get_bootstrap())
+                boot["tray_active"] = bool(getattr(self.server, "tray_active", False))
+                self._send_json(HTTPStatus.OK, boot)
+                return
+            if path == "/api/ui-prefs":
+                self._send_json(HTTPStatus.OK, {"ok": True, "ui_prefs": svc.get_ui_prefs()})
                 return
             if path == "/api/overview":
                 win = _qs_int(qs, "window_minutes", default=20)
-                self._send_json(HTTPStatus.OK, svc.get_overview(window_minutes=win))
+                refresh_prof = _qs_bool(qs, "refresh_profile", default=False)
+                self._send_json(
+                    HTTPStatus.OK,
+                    svc.get_overview(window_minutes=win, refresh_profile=refresh_prof),
+                )
                 return
             if path == "/api/harnesses":
                 self._send_json(HTTPStatus.OK, svc.get_harnesses())
@@ -1247,7 +1826,8 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, res)
                 return
             if path == "/api/doctor":
-                self._send_json(HTTPStatus.OK, svc.get_doctor())
+                elan_q = (qs.get("elan_home") or [""])[0].strip()
+                self._send_json(HTTPStatus.OK, svc.get_doctor(elan_home=elan_q))
                 return
             if path == "/api/prompts":
                 # Strictly read-only (regeneration lives exclusively on POST /api/prompts/regenerate)
@@ -1265,6 +1845,15 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 max_l = _qs_int(qs, "lines", default=120)
                 self._send_json(HTTPStatus.OK, svc.get_daemon_log(dname, max_lines=max_l))
                 return
+            if path == "/api/feeds/transcript":
+                fid = (qs.get("id") or [""])[0].strip()
+                tail_kb = _qs_int(qs, "tail_kb", default=128)
+                max_e = _qs_int(qs, "max_entries", default=80)
+                self._send_json(
+                    HTTPStatus.OK,
+                    svc.get_feed_transcript(fid, tail_kb=tail_kb, max_entries=max_e),
+                )
+                return
             if path == "/api/overseer/inbox":
                 w = (qs.get("worker") or [""])[0]
                 unread = (qs.get("unread") or ["0"])[0].lower() in ("1", "true", "yes")
@@ -1274,11 +1863,19 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         except ConflictError as exc:
             self._send_conflict(exc)
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": sanitize_error_for_client(exc)})
         except TimeoutError as exc:
-            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": sanitize_error_for_client(exc)})
         except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            if getattr(self.server, "verbose", False):
+                msg = sanitize_error_for_client(exc) or "Internal server error."
+            else:
+                _report_gui_message(
+                    f"Unhandled GET {path} error ({type(exc).__name__}): {sanitize_error_for_client(exc)}",
+                    server=self.server,
+                )
+                msg = "Internal server error."
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": msg})
 
     def do_POST(self) -> None:
         if not self._check_host():
@@ -1319,7 +1916,9 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            body = self._read_json_body()
+            body = self._read_json_body(
+                max_bytes=_AUTH_MAX_BODY_BYTES if is_auth_route else _MAX_BODY_BYTES
+            )
         except _HttpRequestError as exc:
             self._send_json(exc.status, {"ok": False, "error": str(exc)}, close_connection=exc.close_connection)
             return
@@ -1328,13 +1927,14 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             try:
                 nonce = _req_str(body, "bootstrap_token", default="")
             except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": sanitize_error_for_client(exc)})
                 return
             tok = self.server.redeem_bootstrap_token(nonce)
             if tok is None:
                 self._send_json(
                     HTTPStatus.UNAUTHORIZED,
                     {"ok": False, "error": "Invalid or expired bootstrap token."},
+                    close_connection=True,
                 )
                 return
             self.server.cleanup_redirect_dirs()
@@ -1346,10 +1946,14 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 secret = _req_str(body, "relaunch_secret", default="")
                 req_ws = _req_str(body, "workspace_root", default="")
             except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": sanitize_error_for_client(exc)})
                 return
             if not secret or not secrets.compare_digest(secret, self.server.relaunch_secret):
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Invalid relaunch secret."})
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"ok": False, "error": "Invalid relaunch secret."},
+                    close_connection=True,
+                )
                 return
             if req_ws:
                 try:
@@ -1358,12 +1962,13 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     self._send_conflict(exc)
                     return
                 except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": sanitize_error_for_client(exc)})
                     return
             self._send_json(HTTPStatus.OK, {"ok": True, "bootstrap_token": self.server.mint_bootstrap_token()})
             return
 
         if path == "/api/shutdown":
+            self.server.stop_event.set()
             self._send_json(HTTPStatus.OK, {"ok": True, "stopping": True}, close_connection=True)
             self.server.request_shutdown()
             return
@@ -1374,30 +1979,57 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
 
         svc = self.server.service
         try:
-            if path not in _WORKSPACE_CHECK_EXEMPT_POSTS:
-                ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
-                if ws_hdr:
-                    svc.assert_workspace(ws_hdr)
+            ws_hdr = "" if path in _WORKSPACE_CHECK_EXEMPT_POSTS else (self.headers.get("X-LTS-Workspace") or "").strip()
+            if ws_hdr and path in _API_ROUTE_METHODS:
+                svc.assert_workspace(ws_hdr)
 
+            if path == "/api/ui-prefs":
+                self._send_json(HTTPStatus.OK, svc.save_ui_prefs(body))
+                return
+            if path == "/api/workspace/browse":
+                res = svc.browse_workspace_directory(
+                    initial_dir=_req_str(body, "initial_dir", default=""),
+                    title=_req_str(body, "title", default=""),
+                )
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(status, _sanitize_error_fields(res))
+                return
+            if path == "/api/workspace/repair":
+                res = _ws_call(svc, "repair_workspace", ws_hdr, dry_run=_req_bool(body, "dry_run", default=False))
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
+                return
+            if path == "/api/workspace/sync-worktrees":
+                res = _ws_call(svc, "sync_missing_worktrees", ws_hdr)
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
+                return
             if path == "/api/workspace/switch":
                 res = svc.switch_workspace(
                     _req_str(body, "workspace_dir", default=""),
                     create_dir=_req_bool(body, "create_dir", default=False),
                 )
+                new_ws = str(res.get("workspace_root") or "").strip()
+                if new_ws:
+                    try:
+                        self.server.notify_workspace_changed(Path(new_ws))
+                    except Exception:
+                        pass
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
             if path == "/api/daemons/up":
                 only = (_req_str(body, "only", default="all") or "all").strip().lower()
                 if only not in _VALID_ONLY:
                     raise ValueError(f"Field 'only' must be one of: {', '.join(_VALID_ONLY)}.")
-                res = svc.start_daemons(only=only)
+                res = _ws_call(svc, "start_daemons", ws_hdr, only=only)
                 self._send_daemon_result(res)
                 return
             if path == "/api/daemons/down":
                 only = (_req_str(body, "only", default="all") or "all").strip().lower()
                 if only not in _VALID_ONLY:
                     raise ValueError(f"Field 'only' must be one of: {', '.join(_VALID_ONLY)}.")
-                res = svc.stop_daemons(
+                res = _ws_call(
+                    svc,
+                    "stop_daemons",
+                    ws_hdr,
                     only=only,
                     timeout_sec=_req_float(body, "timeout_sec", default=5.0, min_val=0.5, max_val=120.0),
                 )
@@ -1407,73 +2039,131 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 only = (_req_str(body, "only", default="all") or "all").strip().lower()
                 if only not in _VALID_ONLY:
                     raise ValueError(f"Field 'only' must be one of: {', '.join(_VALID_ONLY)}.")
-                res = svc.restart_daemons(only=only)
+                res = _ws_call(svc, "restart_daemons", ws_hdr, only=only)
                 self._send_daemon_result(res)
                 return
             if path == "/api/harnesses/register":
-                res = svc.register_harness(
+                res = _ws_call(
+                    svc,
+                    "register_harness",
+                    ws_hdr,
                     _req_str(body, "harness", required=True),
                     scope=_req_str(body, "scope", default="workspace") or "workspace",
                     dry_run=_req_bool(body, "dry_run", default=False),
                 )
-                self._send_json(HTTPStatus.OK, res)
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(status, _sanitize_error_fields(res))
                 return
             if path == "/api/pools/start":
-                res = svc.start_pool(
+                res = _ws_call(
+                    svc,
+                    "start_pool",
+                    ws_hdr,
                     _req_str(body, "pool", required=True),
                     dry_run=_req_bool(body, "dry_run", default=False),
                 )
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
-                self._send_json(status, res)
+                self._send_json(status, _sanitize_error_fields(res))
                 return
             if path == "/api/pools/stop":
-                res = svc.stop_pool(
+                res = _ws_call(
+                    svc,
+                    "stop_pool",
+                    ws_hdr,
                     _req_str(body, "pool", default=""),
                     timeout_sec=_req_float(body, "timeout_sec", default=10.0, min_val=0.5, max_val=120.0),
                 )
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR
-                self._send_json(status, res)
+                self._send_json(status, _sanitize_error_fields(res))
+                return
+            if path == "/api/overseers/start":
+                res = _ws_call(
+                    svc,
+                    "start_overseers",
+                    ws_hdr,
+                    _req_str(body, "harness", default=""),
+                    interval_sec=_req_int(body, "interval_sec", default=900, min_val=60, max_val=7200),
+                    dry_run=_req_bool(body, "dry_run", default=False),
+                )
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(status, _sanitize_error_fields(res))
+                return
+            if path == "/api/overseers/stop":
+                res = _ws_call(
+                    svc,
+                    "stop_overseers",
+                    ws_hdr,
+                    _req_str(body, "harness", default=""),
+                    timeout_sec=_req_float(body, "timeout_sec", default=10.0, min_val=0.5, max_val=120.0),
+                )
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR
+                self._send_json(status, _sanitize_error_fields(res))
                 return
             if path == "/api/fleet/pause":
-                res = svc.pause(
+                res = _ws_call(
+                    svc,
+                    "pause",
+                    ws_hdr,
                     reason=_req_str(body, "reason", default="owner_pause") or "owner_pause",
                     project_wide=_req_bool(body, "project_wide", default=False),
                 )
-                self._send_json(HTTPStatus.OK, res)
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
             if path == "/api/fleet/resume":
-                res = svc.resume(project_wide=_req_bool(body, "project_wide", default=False))
-                self._send_json(HTTPStatus.OK, res)
+                res = _ws_call(
+                    svc,
+                    "resume",
+                    ws_hdr,
+                    project_wide=_req_bool(body, "project_wide", default=False),
+                )
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
             if path == "/api/fleet/block":
-                res = svc.block_external_state(_req_str(body, "reason", required=True))
-                self._send_json(HTTPStatus.OK, res)
+                res = _ws_call(svc, "block_external_state", ws_hdr, _req_str(body, "reason", required=True))
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
             if path == "/api/fleet/unblock":
-                res = svc.unblock_external_state()
-                self._send_json(HTTPStatus.OK, res)
+                res = _ws_call(svc, "unblock_external_state", ws_hdr)
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
             if path == "/api/fleet/speed":
-                res = svc.set_aggressiveness(_req_str(body, "aggressiveness", default=""))
+                exp_ver = _req_str(body, "expected_config_version", default="")
+                cfg_ver = _req_str(body, "config_version", default="")
+                res = _ws_call(
+                    svc,
+                    "set_aggressiveness",
+                    ws_hdr,
+                    _req_str(body, "aggressiveness", default=""),
+                    expected_config_version=exp_ver or cfg_ver,
+                )
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
-                self._send_json(status, res)
+                self._send_json(status, _sanitize_error_fields(res))
                 return
             if path == "/api/overseer/spot-check":
-                res = svc.spot_check(
+                res = _ws_call(
+                    svc,
+                    "spot_check",
+                    ws_hdr,
                     recent_minutes=_req_int(body, "recent_minutes", default=45, min_val=1, max_val=1440),
                     worker=_req_str(body, "worker", default=""),
                 )
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
             if path == "/api/overseer/race-check":
-                res = svc.race_check(
+                res = _ws_call(
+                    svc,
+                    "race_check",
+                    ws_hdr,
                     auto_nudge=_req_bool(body, "auto_nudge", default=False),
                     touch_unraced=_req_bool(body, "touch_unraced", default=False),
                 )
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
             if path == "/api/overseer/nudge":
-                rec = svc.send_nudge(
+                rec = _ws_call(
+                    svc,
+                    "send_nudge",
+                    ws_hdr,
                     _req_str(body, "worker", default=""),
                     _req_str(body, "message", default=""),
                     severity=_req_str(body, "severity", default="warn") or "warn",
@@ -1481,7 +2171,10 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "record": rec})
                 return
             if path == "/api/overseer/prune-scratch":
-                res = svc.prune_scratch_files(
+                res = _ws_call(
+                    svc,
+                    "prune_scratch_files",
+                    ws_hdr,
                     older_than_hours=_req_float(
                         body, "older_than_hours", default=24.0, min_val=0.0, exclusive_min=True, max_val=87600.0
                     ),
@@ -1491,7 +2184,10 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
             if path == "/api/overseer/prune-artifacts":
-                res = svc.prune_staged_artifacts(
+                res = _ws_call(
+                    svc,
+                    "prune_staged_artifacts",
+                    ws_hdr,
                     older_than_hours=_req_float(
                         body, "older_than_hours", default=48.0, min_val=0.0, exclusive_min=True, max_val=87600.0
                     ),
@@ -1500,12 +2196,36 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
             if path == "/api/wizard/ssh-key":
-                res = svc.generate_ssh_key(
+                res = _ws_call(
+                    svc,
+                    "generate_ssh_key",
+                    ws_hdr,
                     handle=_req_str(body, "handle", default=""),
                     key_path=_req_str(body, "key_path", default=""),
                 )
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
-                self._send_json(status, res)
+                self._send_json(status, _sanitize_error_fields(res))
+                return
+            if path == "/api/wizard/verify-github-ssh":
+                res = _ws_call(
+                    svc,
+                    "verify_github_ssh_key",
+                    ws_hdr,
+                    handle=_req_str(body, "handle", default=""),
+                    key_path=_req_str(body, "key_path", default=""),
+                )
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
+                return
+            if path == "/api/wizard/test-backend":
+                be_obj = body.get("backend")
+                if not isinstance(be_obj, dict):
+                    raise ValueError("Field 'backend' must be a JSON object.")
+                try:
+                    res = _ws_call(svc, "test_draft_backend", ws_hdr, be_obj)
+                except (ValueError, PermissionError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": sanitize_error_for_client(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
             if path == "/api/wizard/provision":
                 if "skip_clone" in body and body["skip_clone"] is not None:
@@ -1514,7 +2234,9 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     _req_bool(body, "skip_cache")
                 if "pools" in body and body["pools"] is not None and not isinstance(body["pools"], list):
                     raise ValueError("Field 'pools' must be a list of pool objects.")
-                for skey in ("handle", "github_handle", "mode", "submission_mode", "harness", "model", "tier"):
+                if "backend" in body and body["backend"] is not None and not isinstance(body["backend"], dict):
+                    raise ValueError("Field 'backend' must be a JSON object.")
+                for skey in ("handle", "github_handle", "mode", "submission_mode", "harness", "model", "effort", "tier"):
                     if skey in body and body[skey] is not None:
                         _req_str(body, skey)
                 if "workers" in body and body["workers"] is not None:
@@ -1526,29 +2248,44 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 res = svc.start_provision_job(body)
                 self._send_json(HTTPStatus.ACCEPTED, {"ok": True, **res})
                 return
+            if path == "/api/wizard/provision/cancel":
+                res = _ws_call(svc, "cancel_provision_job", ws_hdr, hold_lock_fallback=False)
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
+                return
             if path == "/api/prompts/regenerate":
-                res = svc.get_prompts(regenerate=True)
+                res = _ws_call(svc, "get_prompts", ws_hdr, regenerate=True)
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
             if path == "/api/settings":
-                res = svc.save_settings(
+                res = _ws_call(
+                    svc,
+                    "save_settings",
+                    ws_hdr,
                     body,
                     auto_regen_prompts=_req_bool(body, "_auto_regen_prompts", default=True),
                     expected_config_version=_req_str(body, "config_version", default=""),
                     force_overwrite_corrupt=_req_bool(body, "force_overwrite_corrupt", default=False),
                 )
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
-                self._send_json(status, res)
+                self._send_json(status, _sanitize_error_fields(res))
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown API endpoint: {path}"})
         except ConflictError as exc:
             self._send_conflict(exc)
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": sanitize_error_for_client(exc)})
         except TimeoutError as exc:
-            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": sanitize_error_for_client(exc)})
         except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            if getattr(self.server, "verbose", False):
+                msg = sanitize_error_for_client(exc) or "Internal server error."
+            else:
+                _report_gui_message(
+                    f"Unhandled POST {path} error ({type(exc).__name__}): {sanitize_error_for_client(exc)}",
+                    server=self.server,
+                )
+                msg = "Internal server error."
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": msg})
 
 
 def create_gui_server(
@@ -1576,75 +2313,268 @@ def run_gui_server(
     open_browser: bool = True,
     prefer_app_window: bool = True,
     reuse_existing: bool = True,
+    allow_multiple: bool = False,
+    enable_tray: bool | None = None,
     verbose: bool = False,
 ) -> int:
     """Start the local GUI server, open browser/app window asynchronously, and wait for clean shutdown."""
-    if reuse_existing and open_browser and int(port) == 0:
-        probe_ws = FleetService(config_path=config_path).load_config(allow_corrupt=True).paths.root
-        relaunch_url = _try_reuse_existing_instance(probe_ws)
-        if relaunch_url:
-            print("=== LeftToSolve Fleet GUI (Already Running) ===", flush=True)
-            print(f"Workspace: {probe_ws}", flush=True)
-            print(f"Local URL: {relaunch_url}", flush=True)
-            _launched, method, _tmp_dir = launch_ui_window(
+    probe_ws = FleetConfig.load(explicit_path=config_path, allow_corrupt=True).paths.root
+    can_reuse_url = bool(reuse_existing and open_browser and int(port) == 0)
+
+    def _finish_reuse(base_url: str, relaunch_url: str) -> int:
+        print("=== LeftToSolve Fleet GUI (Already Running) ===", flush=True)
+        print(f"Workspace: {probe_ws}", flush=True)
+        print(f"Local URL: {base_url}", flush=True)
+        launched = False
+        tmp_dir: Path | None = None
+        try:
+            launched, method, tmp_dir = launch_ui_window(
                 relaunch_url,
                 prefer_app_window=prefer_app_window,
                 use_redirect_file=True,
             )
-            print(f"Opened UI via: {method}", flush=True)
+            if not launched or method == "manual-url":
+                _report_gui_message(
+                    "Could not open UI window automatically (manual-url). "
+                    "Open the local URL printed by 'lts-fleet ui'."
+                )
+                if sys.stdout is not None:
+                    print(f"Bootstrap URL: {relaunch_url}", flush=True)
+            else:
+                print(f"Opened UI via: {method}", flush=True)
             return 0
+        finally:
+            if tmp_dir is not None:
+                if launched and _REUSE_REDIRECT_CLEANUP_SEC > 0:
+                    time.sleep(_REUSE_REDIRECT_CLEANUP_SEC)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    server = create_gui_server(config_path=config_path, host=host, port=port, verbose=verbose)
-    server._managed_by_run_loop = True
-    instance_rec_path: Path | None = None
+    def _refuse_duplicate(base_url: str) -> int:
+        msg = (
+            f"LeftToSolve Fleet GUI is already running for this workspace ({base_url}). "
+            "Pass --allow-multiple to launch an additional GUI server."
+        )
+        _report_gui_message(msg)
+        if sys.stdout is not None:
+            print("=== LeftToSolve Fleet GUI (Already Running) ===", flush=True)
+            print(f"Workspace: {probe_ws}", flush=True)
+            print(f"Existing URL: {base_url}", flush=True)
+            print("Pass --allow-multiple to launch an additional GUI server for this workspace.", flush=True)
+        return 1
+
+    server: FleetGuiServer | None = None
     serve_thread: threading.Thread | None = None
+    instance_rec_lock = threading.Lock()
+    instance_rec_ref: list[Path | None] = [None]
+    instance_ws_ref: list[Path | None] = [None]
     prev_signals: list[tuple[int, Any]] = []
+    tray: Any | None = None
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
-        server.stop_event.set()
+        if server is not None:
+            server.stop_event.set()
 
-    try:
-        cfg = server.service.load_config(allow_corrupt=True)
-        ws_root = cfg.paths.root
-        if reuse_existing:
-            instance_rec_path = _write_instance_record(ws_root, server)
+    def _migrate_instance_record(new_ws: Path) -> None:
+        if allow_multiple or server is None:
+            return
+        with instance_rec_lock:
+            old_path = instance_rec_ref[0]
+            old_ws = instance_ws_ref[0]
+            inst_dir = _ensure_private_instance_dir()
+            if inst_dir is None:
+                return
+            new_path = inst_dir / f"{_instance_digest(new_ws)}.json"
+            if old_path is not None and old_path == new_path:
+                instance_ws_ref[0] = new_ws
+                return
+            lock_targets: list[Path] = []
+            if old_ws is not None:
+                lock_targets.append(inst_dir / f"{_instance_digest(old_ws)}.lock")
+            new_lock = inst_dir / f"{_instance_digest(new_ws)}.lock"
+            if all(_norm_ws_key(p) != _norm_ws_key(new_lock) for p in lock_targets):
+                lock_targets.append(new_lock)
+            lock_targets.sort(key=lambda p: os.path.normcase(str(p)))
+            try:
+                with contextlib.ExitStack() as stack:
+                    for lp in lock_targets:
+                        got = stack.enter_context(file_lock(lp, timeout_sec=5.0))
+                        if not got:
+                            return
+                    written = _write_instance_record_locked(new_ws, server, inst_dir)
+                    _remove_instance_record(old_path, server.relaunch_secret)
+                    instance_rec_ref[0] = written
+                    instance_ws_ref[0] = new_ws if written is not None else None
+            except (OSError, ValueError):
+                return
 
+    def _install_signals() -> None:
         for sig_name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
             sig_num = getattr(signal, sig_name, None)
             if sig_num is None:
                 continue
             try:
                 prev = signal.getsignal(sig_num)
+                if sig_name == "SIGHUP" and prev == signal.SIG_IGN:
+                    continue
                 signal.signal(sig_num, _handle_sig)
                 prev_signals.append((sig_num, prev))
             except (ValueError, OSError):
                 pass
 
+    def _restore_signals() -> None:
+        for sig_num, prev in reversed(prev_signals):
+            try:
+                signal.signal(sig_num, prev)
+            except (ValueError, OSError):
+                pass
+        prev_signals.clear()
+
+    def _bind_and_start_server(*, lock_held: bool) -> FleetGuiServer:
+        nonlocal serve_thread
+        srv = create_gui_server(config_path=config_path, host=host, port=port, verbose=verbose)
+        srv._managed_by_run_loop = True
+        srv.on_workspace_changed = _migrate_instance_record
+        if hasattr(srv.service, "on_workspace_changed"):
+            try:
+                srv.service.on_workspace_changed = _migrate_instance_record
+            except Exception:
+                pass
+        ws_root = srv.service.load_config(allow_corrupt=True).paths.root
+        if not allow_multiple:
+            rec_path = _write_instance_record(ws_root, srv, _lock_held=lock_held)
+            instance_rec_ref[0] = rec_path
+            instance_ws_ref[0] = ws_root if rec_path is not None else None
         serve_thread = threading.Thread(
-            target=server.serve_forever,
+            target=srv.serve_forever,
             kwargs={"poll_interval": 0.25},
             name="lts-gui-http",
             daemon=True,
         )
         serve_thread.start()
+        srv._serving_event.wait(timeout=1.0)
+        return srv
+
+    try:
+        if not allow_multiple:
+            inst_dir = _ensure_private_instance_dir()
+            if inst_dir is None:
+                _report_gui_message("Could not initialize private GUI instance directory.")
+                return 1
+            lock_path = inst_dir / f"{_instance_digest(probe_ws)}.lock"
+            with file_lock(lock_path, timeout_sec=5.0) as got_lock:
+                if not got_lock:
+                    _report_gui_message(
+                        "Another LeftToSolve Fleet GUI launch is already in progress for this workspace."
+                    )
+                    return 1
+                existing_base, relaunch_url = _probe_existing_instance(probe_ws, mint_relaunch=can_reuse_url)
+                if existing_base is not None:
+                    if can_reuse_url and relaunch_url:
+                        return _finish_reuse(existing_base, relaunch_url)
+                    return _refuse_duplicate(existing_base)
+                _install_signals()
+                server = _bind_and_start_server(lock_held=True)
+        else:
+            _install_signals()
+            server = _bind_and_start_server(lock_held=False)
+
+        assert server is not None
+        assert serve_thread is not None
+        ws_root = server.service.load_config(allow_corrupt=True).paths.root
+        use_tray = (
+            (sys.platform == "win32" and bool(open_browser))
+            if enable_tray is None
+            else (bool(enable_tray) and sys.platform == "win32")
+        )
+
+        def _reopen_ui_window() -> None:
+            if server.stop_event.is_set():
+                return
+            nonce = server.mint_bootstrap_token()
+            reopen_url = f"{server.base_url}/#bootstrap={nonce}"
+            launched, method, _tmp = launch_ui_window(
+                reopen_url,
+                prefer_app_window=prefer_app_window,
+                use_redirect_file=True,
+                on_temp_dir=server.register_redirect_dir,
+            )
+            if not launched or method == "manual-url":
+                _report_gui_message(
+                    "Could not open UI window automatically (manual-url). "
+                    "Use the tray icon or run 'lts-fleet ui'.",
+                    server=server,
+                    tray=tray,
+                )
+
+        def _on_tray_closed() -> None:
+            server.tray_active = False
+
+        if use_tray:
+            try:
+                tray_kwargs: dict[str, Any] = {
+                    "on_open_ui": _reopen_ui_window,
+                    "on_quit_gui": server.request_shutdown,
+                }
+                if _fn_accepts_kwarg(create_tray_controller, "on_tray_closed"):
+                    tray_kwargs["on_tray_closed"] = _on_tray_closed
+                tray = create_tray_controller(server.service, **tray_kwargs)
+                if tray is None:
+                    server.tray_active = False
+                    server.tray_error = "System tray controller is unavailable on this platform."
+                    _report_gui_message(server.tray_error, server=server)
+                elif tray.start():
+                    server.tray_active = True
+                    server.tray_error = ""
+                    print("System tray: active (close window to keep running in tray)", flush=True)
+                else:
+                    server.tray_active = False
+                    server.tray_error = "System tray icon failed to start."
+                    _report_gui_message(server.tray_error, server=server)
+                    try:
+                        tray.stop()
+                    except Exception:
+                        pass
+                    tray = None
+            except Exception as exc:
+                server.tray_active = False
+                server.tray_error = sanitize_error_for_client(exc) or "System tray startup failed."
+                _report_gui_message(f"System tray unavailable: {server.tray_error}", server=server)
+                if tray is not None:
+                    try:
+                        tray.stop()
+                    except Exception:
+                        pass
+                tray = None
 
         url = server.bootstrap_url
         print("=== LeftToSolve Fleet GUI ===", flush=True)
         print(f"Workspace: {ws_root}", flush=True)
-        print(f"Local URL: {url}", flush=True)
+        print(f"Local URL: {server.base_url}", flush=True)
+        if not open_browser and sys.stdout is not None:
+            print(f"Bootstrap URL: {url}", flush=True)
         print("Press Ctrl+C to stop the GUI server (running background daemons stay alive).", flush=True)
 
         if open_browser:
             def _open_browser_bg() -> None:
                 if server.stop_event.is_set():
                     return
-                _launched, method, _tmp = launch_ui_window(
+                launched, method, _tmp = launch_ui_window(
                     url,
                     prefer_app_window=prefer_app_window,
                     use_redirect_file=True,
                     on_temp_dir=server.register_redirect_dir,
                 )
-                print(f"Opened UI via: {method}", flush=True)
+                if not launched or method == "manual-url":
+                    _report_gui_message(
+                        "Could not open UI window automatically (manual-url). "
+                        "Use the tray icon or run 'lts-fleet ui'.",
+                        server=server,
+                        tray=tray,
+                    )
+                    if sys.stdout is not None:
+                        print(f"Bootstrap URL: {url}", flush=True)
+                else:
+                    print(f"Opened UI via: {method}", flush=True)
 
             threading.Thread(target=_open_browser_bg, name="lts-gui-browser", daemon=True).start()
 
@@ -1652,29 +2582,45 @@ def run_gui_server(
             if not serve_thread.is_alive():
                 break
     except KeyboardInterrupt:
-        server.stop_event.set()
+        if server is not None:
+            server.stop_event.set()
     finally:
-        for sig_num, prev in reversed(prev_signals):
-            try:
-                signal.signal(sig_num, prev)
-            except (ValueError, OSError):
-                pass
-        if serve_thread is not None:
-            try:
-                server.shutdown()
-            except Exception:
-                pass
-            serve_thread.join(timeout=5.0)
         try:
-            server.server_close()
-        except Exception:
-            pass
-        try:
-            shutdown_fn = getattr(server.service, "shutdown", None)
-            if callable(shutdown_fn):
-                shutdown_fn()
-        except Exception:
-            pass
-        server.cleanup_redirect_dirs(final=True)
-        _remove_instance_record(instance_rec_path, server.relaunch_secret)
+            if tray is not None:
+                try:
+                    tray.stop()
+                except Exception as exc:
+                    if server is not None:
+                        server.tray_error = sanitize_error_for_client(exc) or "System tray shutdown failed."
+                    _report_gui_message(
+                        f"System tray shutdown failed: {sanitize_error_for_client(exc)}",
+                        server=server,
+                    )
+                if server is not None:
+                    server.tray_active = False
+                tray = None
+            if server is not None:
+                if serve_thread is not None:
+                    try:
+                        server.shutdown()
+                    except Exception:
+                        pass
+                    serve_thread.join(timeout=5.0)
+                try:
+                    server.server_close()
+                except Exception:
+                    pass
+                try:
+                    shutdown_fn = getattr(server.service, "shutdown", None)
+                    if callable(shutdown_fn):
+                        shutdown_fn()
+                except Exception:
+                    pass
+                server.cleanup_redirect_dirs(final=True)
+                with instance_rec_lock:
+                    _remove_instance_record(instance_rec_ref[0], server.relaunch_secret)
+                    instance_rec_ref[0] = None
+                    instance_ws_ref[0] = None
+        finally:
+            _restore_signals()
     return 0

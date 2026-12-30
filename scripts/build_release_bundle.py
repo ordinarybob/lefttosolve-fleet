@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build and smoke-test relocatable per-OS LeftToSolve Fleet portable release bundles.
 
-Produces self-contained archives embedding a real relocatable CPython 3.12 runtime
+Produces self-contained archives embedding a real relocatable CPython runtime
 (`python-build-standalone`, via `--use-uv-python` or `--python-dir`), the pure-Python
 `lefttosolve-fleet` wheel (including bundled `lts_fleet/web/` UI assets, prompts, and docs),
 100% relocatable CLI shims (`bin/lts-fleet`, `bin/lts-fleet-gui`), and OS-native GUI launchers:
@@ -15,10 +15,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import platform
-import queue
 import re
 import shutil
 import stat
@@ -26,21 +24,26 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
-import time
-import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape as xml_escape
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VALID_TARGETS = ("windows-x64", "macos-arm64", "macos-x64", "linux-x64")
+PINNED_PYTHON_VERSION = "3.12.15"
 TARGET_UV_PYTHON_SPECS: dict[str, str] = {
-    "windows-x64": "cpython-3.12-windows-x86_64",
-    "macos-arm64": "cpython-3.12-macos-aarch64",
-    "macos-x64": "cpython-3.12-macos-x86_64",
-    "linux-x64": "cpython-3.12-linux-x86_64-gnu",
+    "windows-x64": f"cpython-{PINNED_PYTHON_VERSION}-windows-x86_64",
+    "macos-arm64": f"cpython-{PINNED_PYTHON_VERSION}-macos-aarch64",
+    "macos-x64": f"cpython-{PINNED_PYTHON_VERSION}-macos-x86_64",
+    "linux-x64": f"cpython-{PINNED_PYTHON_VERSION}-linux-x86_64-gnu",
 }
+
+_PY3_BIN_RE = re.compile(r"^python3\.\d+$")
+_PEP440_RE = re.compile(
+    r"^(?:[1-9][0-9]*!)?(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))*"
+    r"(?:(?:a|b|rc)(?:0|[1-9][0-9]*))?(?:\.post(?:0|[1-9][0-9]*))?(?:\.dev(?:0|[1-9][0-9]*))?$",
+    re.IGNORECASE,
+)
 
 # CPython stdlib subtrees safely stripped from embedded runtime to keep bundles compact (~20-25 MB)
 _PRUNE_STDLIB_SUBDIRS = (
@@ -82,17 +85,26 @@ def _runtime_rel_dir(target: str) -> str:
     return "runtime"
 
 
+def _find_posix_python_minor_bin(bin_dir: Path) -> str | None:
+    """Return the versioned `python3.<minor>` executable name inside `bin_dir`, if present."""
+    if not bin_dir.is_dir():
+        return None
+    candidates = sorted(
+        (
+            p.name
+            for p in bin_dir.glob("python3.[0-9]*")
+            if _PY3_BIN_RE.match(p.name) and (p.is_file() or p.is_symlink())
+        ),
+        key=lambda name: int(name.rsplit(".", 1)[1]),
+    )
+    return candidates[-1] if candidates else None
+
+
 def read_package_version(repo_root: Path = REPO_ROOT) -> str:
     init_py = repo_root / "lts_fleet" / "__init__.py"
     if init_py.is_file():
         txt = init_py.read_text(encoding="utf-8")
         m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', txt, re.M)
-        if m:
-            return m.group(1).strip()
-    pyproject = repo_root / "pyproject.toml"
-    if pyproject.is_file():
-        txt = pyproject.read_text(encoding="utf-8")
-        m = re.search(r'^version\s*=\s*["\']([^"\']+)["\']', txt, re.M)
         if m:
             return m.group(1).strip()
     raise RuntimeError(f"Could not find __version__ in {init_py}")
@@ -120,7 +132,7 @@ def detect_host_target() -> str:
 
 
 def resolve_uv_python_spec(target: str, python_spec: str = "3.12") -> str:
-    """Resolve the explicit `uv python install` spec for `target`, honoring custom overrides."""
+    """Resolve the explicit pinned `uv python install` spec for `target`, honoring custom overrides."""
     spec = (python_spec or "3.12").strip()
     if spec == "3.12" and target:
         if target not in TARGET_UV_PYTHON_SPECS:
@@ -136,12 +148,12 @@ def _resolve_python_root(base_dir: Path, target: str) -> Path:
     def _is_py_root(p: Path) -> bool:
         if is_win:
             return (p / "python.exe").is_file()
-        return (p / "bin" / "python3").exists() or (p / "bin" / "python3.12").exists()
+        return (p / "bin" / "python3").exists() or (_find_posix_python_minor_bin(p / "bin") is not None)
 
     if _is_py_root(base_dir):
         return base_dir.resolve()
 
-    # Check immediate subdirectories (e.g. `uv python install --install-dir` creates cpython-3.12.*/)
+    # Check immediate subdirectories (e.g. `uv python install --install-dir` creates cpython-3.12.16-*/)
     for child in sorted(base_dir.iterdir()):
         if not child.is_dir():
             continue
@@ -153,6 +165,61 @@ def _resolve_python_root(base_dir: Path, target: str) -> Path:
             return (resolved / "python").resolve()
 
     raise FileNotFoundError(f"Could not locate a relocatable Python runtime inside {base_dir}")
+
+
+def _detect_python_version_info(runtime_dir: Path, target: str, *, src_root: Path | None = None) -> tuple[str, str]:
+    """Return `(major.minor, display_version)` for the embedded runtime."""
+    is_win = target.startswith("windows")
+    host_matches = (
+        (is_win and sys.platform == "win32")
+        or (target.startswith("macos") and sys.platform == "darwin")
+        or (target.startswith("linux") and sys.platform.startswith("linux"))
+    )
+    py_exe = (runtime_dir / "python.exe") if is_win else (runtime_dir / "bin" / "python3")
+    if host_matches and py_exe.exists():
+        try:
+            out = subprocess.check_output(
+                [
+                    str(py_exe),
+                    "-I",
+                    "-c",
+                    "import platform, sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}'); print(platform.python_version())",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            ).strip()
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                return (lines[0], lines[1])
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if src_root is not None:
+        m = re.search(r"cpython-(\d+\.\d+)(?:\.(\d+))?", src_root.name, re.I)
+        if m:
+            xy = m.group(1)
+            full = f"{xy}.{m.group(2)}" if m.group(2) else xy
+            return (xy, full)
+
+    if not is_win:
+        lib_dir = runtime_dir / "lib"
+        if lib_dir.is_dir():
+            py_libs = sorted(
+                p.name
+                for p in lib_dir.glob("python3.[0-9]*")
+                if p.is_dir() and _PY3_BIN_RE.match(p.name)
+            )
+            if py_libs:
+                xy = py_libs[-1][len("python"):]
+                return (xy, xy)
+        minor_bin = _find_posix_python_minor_bin(runtime_dir / "bin")
+        if minor_bin:
+            xy = minor_bin[len("python"):]
+            return (xy, xy)
+
+    default_xy = ".".join(PINNED_PYTHON_VERSION.split(".")[:2])
+    return (default_xy, PINNED_PYTHON_VERSION)
 
 
 def fetch_uv_python(
@@ -181,14 +248,14 @@ def _copy_runtime_tree(src_root: Path, dst_root: Path, target: str) -> None:
     dst_root.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src_root, dst_root, symlinks=not is_win)
 
-    # Ensure POSIX runtimes always expose relative `bin/python3 -> python3.12`
+    # Ensure POSIX runtimes always expose relative `bin/python3 -> python3.<minor>`
     if not is_win:
         bin_dir = dst_root / "bin"
         py3 = bin_dir / "python3"
-        py312 = bin_dir / "python3.12"
-        if not py3.exists() and not py3.is_symlink() and (py312.exists() or py312.is_symlink()):
+        minor_name = _find_posix_python_minor_bin(bin_dir)
+        if not py3.exists() and not py3.is_symlink() and minor_name:
             try:
-                py3.symlink_to("python3.12")
+                py3.symlink_to(minor_name)
             except OSError:
                 if sys.platform != "win32":
                     raise
@@ -257,7 +324,15 @@ def _detect_site_packages(runtime_dir: Path, target: str) -> Path:
     else:
         lib_dir = runtime_dir / "lib"
         py_libs = sorted(p for p in lib_dir.glob("python3.*") if p.is_dir()) if lib_dir.is_dir() else []
-        sp = (py_libs[0] / "site-packages") if py_libs else (runtime_dir / "lib" / "python3.12" / "site-packages")
+        if py_libs:
+            sp = py_libs[-1] / "site-packages"
+        else:
+            minor_bin = _find_posix_python_minor_bin(runtime_dir / "bin")
+            if not minor_bin:
+                raise FileNotFoundError(
+                    f"Could not detect python3.<minor> lib or bin directory inside {runtime_dir}"
+                )
+            sp = lib_dir / minor_bin / "site-packages"
     if not sp.resolve().is_relative_to(runtime_resolved):
         raise ValueError(
             f"Fallback site-packages path {sp.resolve()} escapes embedded runtime {runtime_resolved}"
@@ -287,7 +362,11 @@ def _validate_wheel_member_parts(name: str) -> tuple[str, ...]:
 
 
 def _validate_wheel_version(wheel_path: Path, expected_version: str) -> None:
-    """Verify the wheel's `.dist-info/METADATA` declares `Version: <expected_version>`."""
+    """Verify PEP 440 format and that wheel `.dist-info/METADATA` declares `Version: <expected_version>`."""
+    if not expected_version or not _PEP440_RE.match(expected_version):
+        raise ValueError(
+            f"Expected version {expected_version!r} is not a valid PEP 440 version (e.g. 0.4.2, 0.4.2rc1, 0.4.2.dev1)."
+        )
     with zipfile.ZipFile(wheel_path, "r") as zf:
         meta_names: list[str] = []
         for info in zf.infolist():
@@ -309,6 +388,10 @@ def _validate_wheel_version(wheel_path: Path, expected_version: str) -> None:
         if line.lower().startswith("version:"):
             wheel_ver = line.split(":", 1)[1].strip()
             break
+    if not wheel_ver or not _PEP440_RE.match(wheel_ver):
+        raise ValueError(
+            f"Wheel {wheel_path.name} METADATA Version {wheel_ver!r} is not a valid PEP 440 version."
+        )
     if wheel_ver != expected_version:
         raise ValueError(
             f"Wheel {wheel_path.name} METADATA Version {wheel_ver!r} does not match expected version {expected_version!r}."
@@ -375,18 +458,153 @@ def _write_text_crlf(path: Path, text: str) -> None:
     path.write_bytes(norm.encode("utf-8"))
 
 
-def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> list[str]:
+def _posix_gui_launcher_script(
+    *,
+    root_setup: str,
+    py_bin_expr: str,
+    path_expr: str,
+    log_dir_expr: str,
+    strip_psn: bool,
+    notify_kind: str,
+) -> str:
+    """Build a POSIX GUI launcher preserving stdout, appending redacted stderr, and forwarding exit codes."""
+    psn_block = (
+        'case "${1:-}" in\n'
+        '  -psn_*) shift ;;\n'
+        'esac\n'
+        if strip_psn
+        else ""
+    )
+    if notify_kind == "macos":
+        alert_block = (
+            '  if [ -z "${LTS_NO_GUI_DIALOG:-}" ] && command -v osascript >/dev/null 2>&1; then\n'
+            '    osascript - "$RC" "$LOG_FILE" <<\'APPLESCRIPT\' >/dev/null 2>&1 || true\n'
+            'on run argv\n'
+            '  display alert ("LeftToSolve Fleet failed to start (exit " & item 1 of argv & ")") message ("See startup log: " & item 2 of argv) as critical\n'
+            'end run\n'
+            'APPLESCRIPT\n'
+            '  fi\n'
+        )
+    else:
+        alert_block = (
+            '  if [ -z "${LTS_NO_GUI_DIALOG:-}" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then\n'
+            '    if command -v notify-send >/dev/null 2>&1; then\n'
+            '      notify-send -u critical "LeftToSolve Fleet failed to start (exit $RC)" "See startup log: $LOG_FILE" >/dev/null 2>&1 || true\n'
+            '    elif command -v zenity >/dev/null 2>&1; then\n'
+            '      zenity --error --title="LeftToSolve Fleet" --text="LeftToSolve Fleet failed to start (exit $RC). See log: $LOG_FILE" >/dev/null 2>&1 || true\n'
+            '    fi\n'
+            '  fi\n'
+        )
+
+    return (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        + _POSIX_SYMLINK_RESOLVE
+        + root_setup
+        + psn_block
+        + "unset PYTHONHOME PYTHONPATH\n"
+        + "export PYTHONNOUSERSITE=1\n"
+        + "export PYTHONUTF8=1\n"
+        + f'export PATH="{path_expr}"\n'
+        + f'PY_BIN="{py_bin_expr}"\n'
+        + 'case "${1:-}" in\n'
+        + '  --version|-h|--help)\n'
+        + '    exec "$PY_BIN" -I -X utf8 -m lts_fleet ui "$@"\n'
+        + '    ;;\n'
+        + 'esac\n'
+        + f'LOG_DIR="{log_dir_expr}"\n'
+        + 'LOG_FILE=""\n'
+        + 'if [ -n "$LOG_DIR" ]; then\n'
+        + '  mkdir -p "$LOG_DIR" 2>/dev/null || true\n'
+        + '  if [ -d "$LOG_DIR" ] && [ -w "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then\n'
+        + '    LOG_FILE="$LOG_DIR/gui.log"\n'
+        + '  fi\n'
+        + 'fi\n'
+        + 'RUN_LOG="$(mktemp "${TMPDIR:-/tmp}/lefttosolve-fleet-gui.log.XXXXXX" 2>/dev/null || printf \'/dev/null\')"\n'
+        + 'CHILD_PID=""\n'
+        + '_flush_log() {\n'
+        + '  _rc="${1:-?}"\n'
+        + '  if [ -n "${RUN_LOG:-}" ] && [ -f "$RUN_LOG" ] && [ "$RUN_LOG" != "/dev/null" ]; then\n'
+        + '    if [ -s "$RUN_LOG" ]; then\n'
+        + '      if [ -z "${LOG_FILE:-}" ]; then\n'
+        + '        LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/lefttosolve-fleet-gui.log.XXXXXX" 2>/dev/null || printf \'/dev/null\')"\n'
+        + '      fi\n'
+        + '      if [ -n "${LOG_FILE:-}" ] && [ "$LOG_FILE" != "/dev/null" ] && [ ! -L "$LOG_FILE" ]; then\n'
+        + '        if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || printf 0)" -gt 2097152 ]; then\n'
+        + '          mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true\n'
+        + '        fi\n'
+        + '        printf \'\\n=== %s (pid=%s rc=%s) ===\\n\' "$(date -u \'+%Y-%m-%dT%H:%M:%SZ\')" "${CHILD_PID:-unknown}" "$_rc" >>"$LOG_FILE" 2>/dev/null || true\n'
+        + r'''        sed 's|/#bootstrap=[^[:space:]"'\'']*|/#bootstrap=<redacted>|g' "$RUN_LOG" >>"$LOG_FILE" 2>/dev/null || true''' + '\n'
+        + '      fi\n'
+        + '    fi\n'
+        + '    if [ "$_rc" != "0" ] && [ "$_rc" != "?" ] && [ -s "$RUN_LOG" ]; then\n'
+        + r'''      sed 's|/#bootstrap=[^[:space:]"'\'']*|/#bootstrap=<redacted>|g' "$RUN_LOG" >&2 || true''' + '\n'
+        + '    fi\n'
+        + '    rm -f "$RUN_LOG" 2>/dev/null || true\n'
+        + '    RUN_LOG=""\n'
+        + '  fi\n'
+        + '}\n'
+        + 'cleanup_signal() {\n'
+        + '  set +e\n'
+        + '  SIG_RC="${1:-143}"\n'
+        + "  trap '' TERM INT HUP\n"
+        + '  CHILD_RC="$SIG_RC"\n'
+        + '  if [ -n "$CHILD_PID" ]; then\n'
+        + '    kill -TERM "$CHILD_PID" 2>/dev/null || true\n'
+        + '    if wait "$CHILD_PID" 2>/dev/null; then\n'
+        + '      CHILD_RC=0\n'
+        + '    else\n'
+        + '      CHILD_RC=$?\n'
+        + '    fi\n'
+        + '    CHILD_PID=""\n'
+        + '  fi\n'
+        + '  _flush_log "$CHILD_RC"\n'
+        + '  if [ "$CHILD_RC" -eq 0 ]; then\n'
+        + '    exit "$SIG_RC"\n'
+        + '  fi\n'
+        + '  exit "$CHILD_RC"\n'
+        + '}\n'
+        + "trap 'cleanup_signal 143' TERM\n"
+        + "trap 'cleanup_signal 130' INT\n"
+        + "trap 'cleanup_signal 129' HUP\n"
+        + 'set +e\n'
+        + 'if [ -n "${HOME:-}" ]; then\n'
+        + '  "$PY_BIN" -I -X utf8 -m lts_fleet ui --default-workspace "$HOME/lefttosolve-fleet" "$@" 2>"$RUN_LOG" &\n'
+        + 'else\n'
+        + '  "$PY_BIN" -I -X utf8 -m lts_fleet ui "$@" 2>"$RUN_LOG" &\n'
+        + 'fi\n'
+        + 'CHILD_PID=$!\n'
+        + 'wait "$CHILD_PID"\n'
+        + 'RC=$?\n'
+        + 'CHILD_PID=""\n'
+        + 'set -e\n'
+        + '_flush_log "$RC"\n'
+        + 'if [ "$RC" -ne 0 ]; then\n'
+        + alert_block
+        + 'fi\n'
+        + 'exit "$RC"\n'
+    )
+
+
+def _write_portable_launchers(
+    bundle_dir: Path,
+    target: str,
+    version: str,
+    python_version: str = "",
+) -> list[str]:
     """Create 100% relocatable CLI shims and OS-native GUI launchers. Returns POSIX-executable relative paths."""
     exec_rels: list[str] = []
     bin_dir = bundle_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
+    py_label = f"Python {python_version}" if python_version else "Python"
 
     if target.startswith("windows"):
         # Relocatable Windows CLI wrappers (`bin/lts-fleet.cmd`, `bin/lts-fleet-gui.cmd`)
+        # No inline `%PATH%` expansion: Python startup calls `ensure_portable_path_in_env(include_runtime=True)`.
         _write_text_crlf(
             bin_dir / "lts-fleet.cmd",
             '@echo off\n'
-            'setlocal\n'
+            'setlocal DisableDelayedExpansion\n'
             'set "LTS_ROOT=%~dp0.."\n'
             'set "PYTHONHOME="\n'
             'set "PYTHONPATH="\n'
@@ -398,7 +616,7 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
         _write_text_crlf(
             bin_dir / "lts-fleet-gui.cmd",
             '@echo off\n'
-            'setlocal\n'
+            'setlocal DisableDelayedExpansion\n'
             'set "LTS_ROOT=%~dp0.."\n'
             'set "PYTHONHOME="\n'
             'set "PYTHONPATH="\n'
@@ -436,7 +654,7 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
         )
         exec_rels.extend(["bin/lts-fleet", "bin/lts-fleet-gui"])
 
-        # Double-click GUI launcher at bundle root (no `if (...)` blocks; safe for `)` in paths and quoted `&|<>` in PATH)
+        # Double-click GUI launcher at bundle root (no `if (...)` blocks, no inline `%PATH%` expansion)
         _write_text_crlf(
             bundle_dir / "LeftToSolve Fleet.cmd",
             '@echo off\n'
@@ -446,30 +664,91 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
             'set "PYTHONPATH="\n'
             'set "PYTHONNOUSERSITE=1"\n'
             'set "PYTHONUTF8=1"\n'
-            'if not defined PATH goto :set_empty_path\n'
-            'set "PATH=%LTS_ROOT%bin;%LTS_ROOT%runtime;%PATH:"=%"\n'
-            'goto :run_gui\n'
-            ':set_empty_path\n'
-            'set "PATH=%LTS_ROOT%bin;%LTS_ROOT%runtime"\n'
-            ':run_gui\n'
-            '"%LTS_ROOT%runtime\\python.exe" -I -X utf8 -m lts_fleet ui --default-workspace "%USERPROFILE%\\lefttosolve-fleet" %*\n'
+            'set "LTS_USE_CONSOLE="\n'
+            'set "LTS_HAS_WS="\n'
+            'set "LTS_NO_PAUSE_FLAG="\n'
+            'set "LTS_WS_PATH="\n'
+            'if defined LTS_CONSOLE set "LTS_USE_CONSOLE=1"\n'
+            'if not exist "%LTS_ROOT%runtime\\pythonw.exe" set "LTS_USE_CONSOLE=1"\n'
+            'if defined LTS_NO_PAUSE set "LTS_NO_PAUSE_FLAG=1"\n'
+            ':scan_args\n'
+            'if "%~1"=="" goto :args_done\n'
+            'if /I "%~1"=="--version" goto :flag_noninteractive\n'
+            'if /I "%~1"=="-h" goto :flag_noninteractive\n'
+            'if /I "%~1"=="--help" goto :flag_noninteractive\n'
+            'if /I "%~1"=="--no-browser" goto :flag_noninteractive\n'
+            'if /I "%~1"=="--no-tray" goto :flag_console\n'
+            'if /I "%~1"=="--verbose" goto :flag_console\n'
+            'if /I "%~1"=="--browser" goto :flag_next\n'
+            'if /I "%~1"=="--allow-multiple" goto :flag_next\n'
+            'if /I "%~1"=="--port" goto :flag_val\n'
+            'if /I "%~1"=="--host" goto :flag_val\n'
+            'if /I "%~1"=="--config" goto :flag_ws_val\n'
+            'if /I "%~1"=="--workspace" goto :flag_ws_val\n'
+            'if /I "%~1"=="--default-workspace" goto :flag_ws_val\n'
+            'set "LTS_ARG=%~1"\n'
+            'if not defined LTS_ARG goto :flag_next\n'
+            'if /I "%LTS_ARG:~0,9%"=="--config=" set "LTS_HAS_WS=1"\n'
+            'if /I "%LTS_ARG:~0,12%"=="--workspace=" set "LTS_HAS_WS=1"\n'
+            'if /I "%LTS_ARG:~0,20%"=="--default-workspace=" set "LTS_HAS_WS=1"\n'
+            'goto :flag_next\n'
+            ':flag_noninteractive\n'
+            'set "LTS_USE_CONSOLE=1"\n'
+            'set "LTS_NO_PAUSE_FLAG=1"\n'
+            'goto :flag_next\n'
+            ':flag_console\n'
+            'set "LTS_USE_CONSOLE=1"\n'
+            'goto :flag_next\n'
+            ':flag_ws_val\n'
+            'set "LTS_HAS_WS=1"\n'
+            'shift\n'
+            'goto :flag_next\n'
+            ':flag_val\n'
+            'shift\n'
+            'goto :flag_next\n'
+            ':flag_next\n'
+            'shift\n'
+            'goto :scan_args\n'
+            ':args_done\n'
+            'if defined LTS_HAS_WS goto :dispatch_nows\n'
+            'if defined USERPROFILE set "LTS_WS_PATH=%USERPROFILE%\\lefttosolve-fleet"\n'
+            'if not defined LTS_WS_PATH if defined HOMEDRIVE if defined HOMEPATH set "LTS_WS_PATH=%HOMEDRIVE%%HOMEPATH%\\lefttosolve-fleet"\n'
+            'if "%LTS_WS_PATH%"=="\\lefttosolve-fleet" set "LTS_WS_PATH="\n'
+            'if not defined LTS_WS_PATH goto :dispatch_nows\n'
+            'if defined LTS_USE_CONSOLE goto :run_console_ws\n'
+            'goto :run_tray_ws\n'
+            ':dispatch_nows\n'
+            'if defined LTS_USE_CONSOLE goto :run_console_nows\n'
+            ':run_tray\n'
+            'start "" "%LTS_ROOT%runtime\\pythonw.exe" -I -X utf8 -m lts_fleet ui %*\n'
+            'exit /b 0\n'
+            ':run_tray_ws\n'
+            'start "" "%LTS_ROOT%runtime\\pythonw.exe" -I -X utf8 -m lts_fleet ui --default-workspace "%LTS_WS_PATH%" %*\n'
+            'exit /b 0\n'
+            ':run_console_nows\n'
+            '"%LTS_ROOT%runtime\\python.exe" -I -X utf8 -m lts_fleet ui %*\n'
+            'set "RC=%ERRORLEVEL%"\n'
+            'if not "%RC%"=="0" goto :failed\n'
+            'exit /b 0\n'
+            ':run_console_ws\n'
+            '"%LTS_ROOT%runtime\\python.exe" -I -X utf8 -m lts_fleet ui --default-workspace "%LTS_WS_PATH%" %*\n'
             'set "RC=%ERRORLEVEL%"\n'
             'if not "%RC%"=="0" goto :failed\n'
             'exit /b 0\n'
             ':failed\n'
-            'if not defined LTS_NO_PAUSE pause\n'
+            'if not defined LTS_NO_PAUSE_FLAG pause\n'
             'exit /b %RC%\n',
         )
         readme = (
             f"LeftToSolve Fleet v{version} — Portable Windows Bundle\n"
             "=====================================================\n\n"
-            "Includes a self-contained non-MSIX Python 3.12 runtime (no separate Python install needed).\n\n"
+            f"Includes a self-contained non-MSIX {py_label} runtime (no separate Python install needed).\n\n"
             "1. Launch the Graphical Setup Wizard & Fleet Monitor:\n"
             "   Double-click `LeftToSolve Fleet.cmd`.\n"
             "   (If Windows SmartScreen prompts on first launch for this unsigned open-source download,\n"
             "   click 'More info' -> 'Run anyway'.)\n\n"
             "2. Put `lts-fleet` on PATH so your AI agents (Claude Code, Codex, Antigravity, Gemini CLI,\n"
-            "   Cursor, etc.) can invoke `lts-fleet` commands from any terminal:\n"
+            "   Grok Build, etc.) can invoke `lts-fleet` commands from any terminal:\n"
             "   Add the `bin\\` folder inside this extracted directory to your User PATH.\n"
             "   (Includes `bin\\lts-fleet.cmd`, `bin\\lts-fleet-gui.cmd`, and Git Bash `bin/lts-fleet` +\n"
             "   `bin/lts-fleet-gui`. Tools invoking CreateProcess directly with spaced paths can also\n"
@@ -490,7 +769,7 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
             "unset PYTHONHOME PYTHONPATH\n"
             "export PYTHONNOUSERSITE=1\n"
             "export PYTHONUTF8=1\n"
-            f'export PATH="$LTS_ROOT/bin:$LTS_ROOT/{mac_runtime_rel}/bin:$PATH"\n'
+            f'export PATH="$LTS_ROOT/bin:$LTS_ROOT/{mac_runtime_rel}/bin:${{HOME:+$HOME/.local/bin:}}/opt/homebrew/bin:/usr/local/bin:${{HOME:+$HOME/.elan/bin:}}$PATH"\n'
             f'exec "$LTS_ROOT/{mac_runtime_rel}/bin/python3" -I -X utf8 -m lts_fleet "$@"\n'
         )
         gui_cli_sh = (
@@ -501,7 +780,7 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
             "unset PYTHONHOME PYTHONPATH\n"
             "export PYTHONNOUSERSITE=1\n"
             "export PYTHONUTF8=1\n"
-            f'export PATH="$LTS_ROOT/bin:$LTS_ROOT/{mac_runtime_rel}/bin:$PATH"\n'
+            f'export PATH="$LTS_ROOT/bin:$LTS_ROOT/{mac_runtime_rel}/bin:${{HOME:+$HOME/.local/bin:}}/opt/homebrew/bin:/usr/local/bin:${{HOME:+$HOME/.elan/bin:}}$PATH"\n'
             f'exec "$LTS_ROOT/{mac_runtime_rel}/bin/python3" -I -X utf8 -m lts_fleet ui "$@"\n'
         )
         _write_text_lf(bin_dir / "lts-fleet", cli_sh, executable=True)
@@ -509,6 +788,38 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
         exec_rels.extend(["bin/lts-fleet", "bin/lts-fleet-gui"])
 
         app_contents = bundle_dir / "LeftToSolve Fleet.app" / "Contents"
+        app_res_bin = app_contents / "Resources" / "bin"
+        app_cli_sh = (
+            "#!/bin/sh\n"
+            "set -eu\n"
+            + _POSIX_SYMLINK_RESOLVE
+            + 'APP_RESOURCES="$(cd -P "$(dirname "$SELF")/.." && pwd)"\n'
+            "unset PYTHONHOME PYTHONPATH\n"
+            "export PYTHONNOUSERSITE=1\n"
+            "export PYTHONUTF8=1\n"
+            'export PATH="$APP_RESOURCES/bin:$APP_RESOURCES/runtime/bin:${HOME:+$HOME/.local/bin:}/opt/homebrew/bin:/usr/local/bin:${HOME:+$HOME/.elan/bin:}$PATH"\n'
+            'exec "$APP_RESOURCES/runtime/bin/python3" -I -X utf8 -m lts_fleet "$@"\n'
+        )
+        app_gui_cli_sh = (
+            "#!/bin/sh\n"
+            "set -eu\n"
+            + _POSIX_SYMLINK_RESOLVE
+            + 'APP_RESOURCES="$(cd -P "$(dirname "$SELF")/.." && pwd)"\n'
+            "unset PYTHONHOME PYTHONPATH\n"
+            "export PYTHONNOUSERSITE=1\n"
+            "export PYTHONUTF8=1\n"
+            'export PATH="$APP_RESOURCES/bin:$APP_RESOURCES/runtime/bin:${HOME:+$HOME/.local/bin:}/opt/homebrew/bin:/usr/local/bin:${HOME:+$HOME/.elan/bin:}$PATH"\n'
+            'exec "$APP_RESOURCES/runtime/bin/python3" -I -X utf8 -m lts_fleet ui "$@"\n'
+        )
+        _write_text_lf(app_res_bin / "lts-fleet", app_cli_sh, executable=True)
+        _write_text_lf(app_res_bin / "lts-fleet-gui", app_gui_cli_sh, executable=True)
+        exec_rels.extend(
+            [
+                "LeftToSolve Fleet.app/Contents/Resources/bin/lts-fleet",
+                "LeftToSolve Fleet.app/Contents/Resources/bin/lts-fleet-gui",
+            ]
+        )
+
         ver_xml = xml_escape(version)
         plist = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -529,66 +840,27 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
             "</plist>\n"
         )
         _write_text_lf(app_contents / "Info.plist", plist)
-        app_exec = (
-            "#!/bin/sh\n"
-            "set -eu\n"
-            + _POSIX_SYMLINK_RESOLVE
-            + 'MACOS_DIR="$(cd -P "$(dirname "$SELF")" && pwd)"\n'
-            'LTS_ROOT="$(cd -P "$MACOS_DIR/../../.." && pwd)"\n'
-            'case "${1:-}" in\n'
-            '  -psn_*) shift ;;\n'
-            'esac\n'
-            "unset PYTHONHOME PYTHONPATH\n"
-            "export PYTHONNOUSERSITE=1\n"
-            "export PYTHONUTF8=1\n"
-            'export PATH="$LTS_ROOT/bin:$MACOS_DIR/../Resources/runtime/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.elan/bin:$PATH"\n'
-            'LOG_DIR="$HOME/Library/Logs/LeftToSolveFleet"\n'
-            'mkdir -p "$LOG_DIR" 2>/dev/null || true\n'
-            'if [ -d "$LOG_DIR" ] && [ -w "$LOG_DIR" ]; then\n'
-            '  LOG_FILE="$LOG_DIR/gui.log"\n'
-            'else\n'
-            '  LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/lefttosolve-fleet-gui.XXXXXX.log" 2>/dev/null || printf \'/dev/null\')"\n'
-            'fi\n'
-            'CHILD_PID=""\n'
-            'cleanup_signal() {\n'
-            '  if [ -n "$CHILD_PID" ]; then\n'
-            '    kill -TERM "$CHILD_PID" 2>/dev/null || true\n'
-            '    wait "$CHILD_PID" 2>/dev/null || true\n'
-            '  fi\n'
-            '  exit 0\n'
-            '}\n'
-            "trap 'cleanup_signal' TERM INT HUP\n"
-            "set +e\n"
-            '"$MACOS_DIR/../Resources/runtime/bin/python3" -I -X utf8 -m lts_fleet ui --default-workspace "$HOME/lefttosolve-fleet" "$@" 2>"$LOG_FILE" &\n'
-            'CHILD_PID=$!\n'
-            'wait "$CHILD_PID"\n'
-            'RC=$?\n'
-            "set -e\n"
-            'if [ "$RC" -ne 0 ]; then\n'
-            '  cat "$LOG_FILE" >&2 || true\n'
-            '  if [ -z "${LTS_NO_GUI_DIALOG:-}" ] && command -v osascript >/dev/null 2>&1; then\n'
-            '    osascript - "$RC" "$LOG_FILE" <<\'APPLESCRIPT\' >/dev/null 2>&1 || true\n'
-            'on run argv\n'
-            '  display alert ("LeftToSolve Fleet failed to start (exit " & item 1 of argv & ")") message ("See startup log: " & item 2 of argv) as critical\n'
-            'end run\n'
-            'APPLESCRIPT\n'
-            '  fi\n'
-            'fi\n'
-            'exit "$RC"\n'
+        app_exec = _posix_gui_launcher_script(
+            root_setup=(
+                'MACOS_DIR="$(cd -P "$(dirname "$SELF")" && pwd)"\n'
+                'APP_RESOURCES="$(cd -P "$MACOS_DIR/../Resources" && pwd)"\n'
+            ),
+            py_bin_expr="$APP_RESOURCES/runtime/bin/python3",
+            path_expr="$APP_RESOURCES/bin:$APP_RESOURCES/runtime/bin:${HOME:+$HOME/.local/bin:}/opt/homebrew/bin:/usr/local/bin:${HOME:+$HOME/.elan/bin:}$PATH",
+            log_dir_expr="${HOME:+$HOME/Library/Logs/LeftToSolveFleet}",
+            strip_psn=True,
+            notify_kind="macos",
         )
         _write_text_lf(app_contents / "MacOS" / "LeftToSolve Fleet", app_exec, executable=True)
         exec_rels.append("LeftToSolve Fleet.app/Contents/MacOS/LeftToSolve Fleet")
 
-        cmd_launcher = (
-            "#!/bin/sh\n"
-            "set -eu\n"
-            + _POSIX_SYMLINK_RESOLVE
-            + 'LTS_ROOT="$(cd -P "$(dirname "$SELF")" && pwd)"\n'
-            "unset PYTHONHOME PYTHONPATH\n"
-            "export PYTHONNOUSERSITE=1\n"
-            "export PYTHONUTF8=1\n"
-            f'export PATH="$LTS_ROOT/bin:$LTS_ROOT/{mac_runtime_rel}/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.elan/bin:$PATH"\n'
-            f'exec "$LTS_ROOT/{mac_runtime_rel}/bin/python3" -I -X utf8 -m lts_fleet ui --default-workspace "$HOME/lefttosolve-fleet" "$@"\n'
+        cmd_launcher = _posix_gui_launcher_script(
+            root_setup='LTS_ROOT="$(cd -P "$(dirname "$SELF")" && pwd)"\n',
+            py_bin_expr=f"$LTS_ROOT/{mac_runtime_rel}/bin/python3",
+            path_expr=f"$LTS_ROOT/bin:$LTS_ROOT/{mac_runtime_rel}/bin:${{HOME:+$HOME/.local/bin:}}/opt/homebrew/bin:/usr/local/bin:${{HOME:+$HOME/.elan/bin:}}$PATH",
+            log_dir_expr="${HOME:+$HOME/Library/Logs/LeftToSolveFleet}",
+            strip_psn=False,
+            notify_kind="macos",
         )
         _write_text_lf(bundle_dir / "LeftToSolve Fleet.command", cmd_launcher, executable=True)
         exec_rels.append("LeftToSolve Fleet.command")
@@ -596,7 +868,7 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
         readme = (
             f"LeftToSolve Fleet v{version} — Portable macOS Bundle ({target})\n"
             "==============================================================\n\n"
-            "Includes a self-contained Python 3.12 runtime embedded inside `LeftToSolve Fleet.app`\n"
+            f"Includes a self-contained {py_label} runtime embedded inside `LeftToSolve Fleet.app`\n"
             "(no separate Python install needed).\n\n"
             "1. First-Launch Quarantine Removal (Required for Unsigned macOS Downloads):\n"
             "   Unsigned browser downloads carry macOS quarantine flags on the embedded Python\n"
@@ -610,7 +882,7 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
             '   export PATH="<path-to-this-folder>/bin:$PATH"\n\n'
             "4. Required host prerequisites on macOS:\n"
             "   `brew install git gh coreutils` (coreutils provides `gtimeout` required by oma.sh),\n"
-            "   `gh auth login`, and Lean 4 via https://elan.lean-lang.org.\n"
+            "   `gh auth login`, and Lean 4 via https://lean-lang.org/install/.\n"
         )
         _write_text_lf(bundle_dir / "README-PORTABLE.txt", readme)
         return exec_rels
@@ -624,7 +896,7 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
         "unset PYTHONHOME PYTHONPATH\n"
         "export PYTHONNOUSERSITE=1\n"
         "export PYTHONUTF8=1\n"
-        'export PATH="$LTS_ROOT/bin:$LTS_ROOT/runtime/bin:$PATH"\n'
+        'export PATH="$LTS_ROOT/bin:$LTS_ROOT/runtime/bin:${HOME:+$HOME/.local/bin:}/usr/local/bin:$PATH"\n'
         'exec "$LTS_ROOT/runtime/bin/python3" -I -X utf8 -m lts_fleet "$@"\n'
     )
     gui_cli_sh = (
@@ -635,55 +907,20 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
         "unset PYTHONHOME PYTHONPATH\n"
         "export PYTHONNOUSERSITE=1\n"
         "export PYTHONUTF8=1\n"
-        'export PATH="$LTS_ROOT/bin:$LTS_ROOT/runtime/bin:$PATH"\n'
+        'export PATH="$LTS_ROOT/bin:$LTS_ROOT/runtime/bin:${HOME:+$HOME/.local/bin:}/usr/local/bin:$PATH"\n'
         'exec "$LTS_ROOT/runtime/bin/python3" -I -X utf8 -m lts_fleet ui "$@"\n'
     )
     _write_text_lf(bin_dir / "lts-fleet", cli_sh, executable=True)
     _write_text_lf(bin_dir / "lts-fleet-gui", gui_cli_sh, executable=True)
     exec_rels.extend(["bin/lts-fleet", "bin/lts-fleet-gui"])
 
-    gui_launcher = (
-        "#!/bin/sh\n"
-        "set -eu\n"
-        + _POSIX_SYMLINK_RESOLVE
-        + 'LTS_ROOT="$(cd -P "$(dirname "$SELF")" && pwd)"\n'
-        "unset PYTHONHOME PYTHONPATH\n"
-        "export PYTHONNOUSERSITE=1\n"
-        "export PYTHONUTF8=1\n"
-        'export PATH="$LTS_ROOT/bin:$LTS_ROOT/runtime/bin:$HOME/.elan/bin:$PATH"\n'
-        'LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/lefttosolve-fleet"\n'
-        'mkdir -p "$LOG_DIR" 2>/dev/null || true\n'
-        'if [ -d "$LOG_DIR" ] && [ -w "$LOG_DIR" ]; then\n'
-        '  LOG_FILE="$LOG_DIR/gui.log"\n'
-        'else\n'
-        '  LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/lefttosolve-fleet-gui.XXXXXX.log" 2>/dev/null || printf \'/dev/null\')"\n'
-        'fi\n'
-        'CHILD_PID=""\n'
-        'cleanup_signal() {\n'
-        '  if [ -n "$CHILD_PID" ]; then\n'
-        '    kill -TERM "$CHILD_PID" 2>/dev/null || true\n'
-        '    wait "$CHILD_PID" 2>/dev/null || true\n'
-        '  fi\n'
-        '  exit 0\n'
-        '}\n'
-        "trap 'cleanup_signal' TERM INT HUP\n"
-        "set +e\n"
-        '"$LTS_ROOT/runtime/bin/python3" -I -X utf8 -m lts_fleet ui --default-workspace "$HOME/lefttosolve-fleet" "$@" 2>"$LOG_FILE" &\n'
-        'CHILD_PID=$!\n'
-        'wait "$CHILD_PID"\n'
-        'RC=$?\n'
-        "set -e\n"
-        'if [ "$RC" -ne 0 ]; then\n'
-        '  cat "$LOG_FILE" >&2 || true\n'
-        '  if [ -z "${LTS_NO_GUI_DIALOG:-}" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then\n'
-        '    if command -v notify-send >/dev/null 2>&1; then\n'
-        '      notify-send -u critical "LeftToSolve Fleet failed to start (exit $RC)" "See startup log: $LOG_FILE" >/dev/null 2>&1 || true\n'
-        '    elif command -v zenity >/dev/null 2>&1; then\n'
-        '      zenity --error --title="LeftToSolve Fleet" --text="LeftToSolve Fleet failed to start (exit $RC). See log: $LOG_FILE" >/dev/null 2>&1 || true\n'
-        '    fi\n'
-        '  fi\n'
-        'fi\n'
-        'exit "$RC"\n'
+    gui_launcher = _posix_gui_launcher_script(
+        root_setup='LTS_ROOT="$(cd -P "$(dirname "$SELF")" && pwd)"\n',
+        py_bin_expr="$LTS_ROOT/runtime/bin/python3",
+        path_expr="$LTS_ROOT/bin:$LTS_ROOT/runtime/bin:${HOME:+$HOME/.local/bin:}/usr/local/bin:${HOME:+$HOME/.elan/bin:}$PATH",
+        log_dir_expr="${XDG_STATE_HOME:-${HOME:+$HOME/.local/state/lefttosolve-fleet}}",
+        strip_psn=False,
+        notify_kind="linux",
     )
     _write_text_lf(bundle_dir / "lefttosolve-fleet-gui", gui_launcher, executable=True)
     exec_rels.append("lefttosolve-fleet-gui")
@@ -714,13 +951,15 @@ def _write_portable_launchers(bundle_dir: Path, target: str, version: str) -> li
     readme = (
         f"LeftToSolve Fleet v{version} — Portable Linux Bundle ({target})\n"
         "==============================================================\n\n"
-        "Includes a self-contained Python 3.12 runtime (no separate Python install needed).\n\n"
+        f"Includes a self-contained {py_label} runtime (no separate Python install needed).\n\n"
         "1. Launch the Graphical Setup Wizard & Fleet Monitor:\n"
         "   ./lefttosolve-fleet-gui\n\n"
         "2. Optional: register ~/.local/bin/lts-fleet and a desktop menu entry:\n"
         "   ./install-desktop-entry.sh\n\n"
         "3. Required host prerequisites: git, gh (`gh auth login`), curl, openssh-client,\n"
-        "   and Lean 4 via https://elan.lean-lang.org.\n"
+        "   and Lean 4 via https://lean-lang.org/install/.\n"
+        "   Note: `tkinter`/`tcl` are pruned from the Linux portable runtime. Install `zenity`\n"
+        "   or `kdialog` for the native Browse folder dialog (manual path entry always works).\n"
     )
     _write_text_lf(bundle_dir / "README-PORTABLE.txt", readme)
     return exec_rels
@@ -812,15 +1051,21 @@ def _archive_bundle(bundle_dir: Path, out_dir: Path, target: str, exec_rels: lis
                 tf.addfile(tinfo)
             archived_rels.add(rel)
 
-        # Cross-build fallback (e.g. non-privileged Windows host building a POSIX bundle from python3.12-only tree)
+        # Cross-build fallback (e.g. non-privileged Windows host building a POSIX bundle from python3.<minor>-only tree)
         py3_rel = f"{runtime_rel}/bin/python3"
-        py312_rel = f"{runtime_rel}/bin/python3.12"
-        if py312_rel in archived_rels and py3_rel not in archived_rels:
-            sym_info = tarfile.TarInfo(name=f"{root_name}/{py3_rel}")
-            sym_info.type = tarfile.SYMTYPE
-            sym_info.linkname = "python3.12"
-            sym_info.mode = 0o777
-            tf.addfile(sym_info)
+        if py3_rel not in archived_rels:
+            minor_candidates = sorted(
+                r for r in archived_rels
+                if r.startswith(runtime_bin_prefix)
+                and _PY3_BIN_RE.match(r[len(runtime_bin_prefix):])
+            )
+            if minor_candidates:
+                minor_name = minor_candidates[-1][len(runtime_bin_prefix):]
+                sym_info = tarfile.TarInfo(name=f"{root_name}/{py3_rel}")
+                sym_info.type = tarfile.SYMTYPE
+                sym_info.linkname = minor_name
+                sym_info.mode = 0o777
+                tf.addfile(sym_info)
     return archive
 
 
@@ -846,11 +1091,33 @@ def build_bundle(
         bundle_dir = Path(td).resolve() / bundle_name
         runtime_dir = bundle_dir / Path(_runtime_rel_dir(target))
         _copy_runtime_tree(py_root, runtime_dir, target)
+        _py_xy, py_full_ver = _detect_python_version_info(runtime_dir, target, src_root=py_root)
+        print(f"Resolved embedded Python ({target}): {py_full_ver}")
         install_pure_wheel_into_runtime(wheel_path, runtime_dir, target)
-        exec_rels = _write_portable_launchers(bundle_dir, target, ver)
-        lic = REPO_ROOT / "LICENSE"
-        if lic.is_file():
-            shutil.copy2(lic, bundle_dir / "LICENSE")
+        exec_rels = _write_portable_launchers(bundle_dir, target, ver, python_version=py_full_ver)
+
+        for doc_name in ("LICENSE", "AGENTS.md", "CLAUDE.md"):
+            doc_src = REPO_ROOT / doc_name
+            if not doc_src.is_file():
+                raise FileNotFoundError(f"Required root doc missing from {REPO_ROOT}: {doc_name}")
+            shutil.copy2(doc_src, bundle_dir / doc_name)
+
+        docs_src = REPO_ROOT / "docs"
+        if not docs_src.is_dir():
+            raise FileNotFoundError(f"Required docs/ directory missing from {REPO_ROOT}")
+        for doc_md in sorted(docs_src.glob("*.md")):
+            if doc_md.is_file() and not doc_md.is_symlink():
+                dst = bundle_dir / "docs" / doc_md.name
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(doc_md, dst)
+        releases_src = docs_src / "releases"
+        if releases_src.is_dir():
+            for rel_md in sorted(releases_src.glob("*.md")):
+                if rel_md.is_file() and not rel_md.is_symlink():
+                    dst = bundle_dir / "docs" / "releases" / rel_md.name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(rel_md, dst)
+
         return _archive_bundle(bundle_dir, out_dir, target, exec_rels)
 
 
@@ -910,575 +1177,33 @@ def _safe_extract_archive(archive_path: Path, extract_dir: Path) -> None:
                 tf.extractall(extract_dir)
 
 
-def _read_gui_local_url(proc: subprocess.Popen[str], timeout_sec: float = 20.0) -> tuple[str, list[str], threading.Thread]:
-    """Read GUI startup stdout on a background thread + queue so stalls never block past `timeout_sec`."""
-    assert proc.stdout is not None
-    q: queue.Queue[str | None] = queue.Queue()
-
-    def _reader() -> None:
-        assert proc.stdout is not None
-        try:
-            for line in iter(proc.stdout.readline, ""):
-                q.put(line)
-        except Exception:
-            pass
-        finally:
-            q.put(None)
-
-    reader_thread = threading.Thread(target=_reader, daemon=True)
-    reader_thread.start()
-
-    deadline = time.monotonic() + timeout_sec
-    collected: list[str] = []
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return "", collected, reader_thread
-        try:
-            item = q.get(timeout=min(remaining, 0.25))
-        except queue.Empty:
-            if proc.poll() is not None:
-                while True:
-                    try:
-                        extra = q.get_nowait()
-                    except queue.Empty:
-                        break
-                    if extra is None:
-                        return "", collected, reader_thread
-                    collected.append(extra.strip())
-                    m = re.search(r"Local URL:\s+(http://\S+)", extra)
-                    if m:
-                        return m.group(1), collected, reader_thread
-                return "", collected, reader_thread
-            continue
-        if item is None:
-            return "", collected, reader_thread
-        collected.append(item.strip())
-        m = re.search(r"Local URL:\s+(http://\S+)", item)
-        if m:
-            return m.group(1), collected, reader_thread
-
-
-def _build_host_python_mask_env(base_env: dict[str, str], mask_bin: Path, *, is_win: bool) -> dict[str, str]:
-    """Prepend a failing `python3`/`python` stub dir onto PATH to ensure embedded Python 3.12 is resolved."""
-    mask_bin.mkdir(parents=True, exist_ok=True)
-    if is_win:
-        _write_text_lf(
-            mask_bin / "python3",
-            '#!/usr/bin/env bash\necho "HOST PYTHON3 MASKED" >&2\nexit 1\n',
-            executable=True,
-        )
-        _write_text_crlf(mask_bin / "python3.cmd", "@echo off\necho HOST PYTHON3 MASKED 1>&2\nexit /b 1\n")
-        _write_text_lf(
-            mask_bin / "python",
-            '#!/usr/bin/env bash\necho "HOST PYTHON MASKED" >&2\nexit 1\n',
-            executable=True,
-        )
-    else:
-        for name in ("python3", "python"):
-            _write_text_lf(
-                mask_bin / name,
-                '#!/bin/sh\necho "HOST PYTHON MASKED" >&2\nexit 1\n',
-                executable=True,
-            )
-    masked = dict(base_env)
-    old_path = masked.get("PATH", "")
-    masked["PATH"] = f"{mask_bin}{os.pathsep}{old_path}" if old_path else str(mask_bin)
-    return masked
-
-
 def smoke_test_bundle(archive_path: Path, target: str, expected_version: str) -> None:
-    """Extract bundle to a fresh directory and verify isolation, launchers, init, doctor, and live GUI HTTP API."""
-    is_win = target.startswith("windows")
+    """Extract bundle to a fresh directory and delegate checks to `smoke_test_dist.run_smoke_checks`."""
+    try:
+        import smoke_test_dist
+    except ImportError:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import smoke_test_dist
+
     with tempfile.TemporaryDirectory() as td:
         td_root = Path(td).resolve()
         # Use spaces and parentheses in extraction path to catch shell/cmd quoting & paren bugs
         extract_dir = td_root / "extracted (1) space"
-        ws = td_root / "workspace"
         extract_dir.mkdir()
-        ws.mkdir()
-
         _safe_extract_archive(archive_path, extract_dir)
-
         roots = [p for p in extract_dir.iterdir() if p.is_dir()]
         if len(roots) != 1:
             raise AssertionError(f"Expected 1 top-level bundle directory, found {roots}")
-        bundle_root = roots[0]
-
-        cli = bundle_root / "bin" / ("lts-fleet.cmd" if is_win else "lts-fleet")
-        gui_cli = bundle_root / "bin" / ("lts-fleet-gui.cmd" if is_win else "lts-fleet-gui")
-        if not cli.is_file():
-            raise AssertionError(f"Missing CLI launcher: {cli}")
-        if not gui_cli.is_file():
-            raise AssertionError(f"Missing GUI CLI launcher: {gui_cli}")
-
-        # Plant a decoy lts_fleet package in CWD and poisoned PYTHONHOME/PYTHONPATH to verify -I isolation
-        decoy_pkg = ws / "lts_fleet"
-        decoy_pkg.mkdir(parents=True, exist_ok=True)
-        (decoy_pkg / "__init__.py").write_text(
-            'raise RuntimeError("DECOY lts_fleet imported from CWD!")\n',
-            encoding="utf-8",
+        smoke_test_dist.run_smoke_checks(
+            mode="bundle",
+            bundle_dir=roots[0],
+            repo_root=REPO_ROOT,
+            target=target,
+            expected_version=expected_version,
+            extract_root=extract_dir,
         )
-        poison_dir = Path(td) / "poison_pythonpath"
-        poison_pkg = poison_dir / "lts_fleet"
-        poison_pkg.mkdir(parents=True, exist_ok=True)
-        (poison_pkg / "__init__.py").write_text(
-            'raise RuntimeError("POISON lts_fleet imported from PYTHONPATH!")\n',
-            encoding="utf-8",
-        )
-
-        poison_env = os.environ.copy()
-        for k in ("LTS_FLEET_CONFIG", "OMA_GITHUB_HANDLE", "LTS_AGGRESSIVENESS"):
-            poison_env.pop(k, None)
-        poison_env["PYTHONHOME"] = str(Path(td) / "nonexistent_pythonhome")
-        poison_env["PYTHONPATH"] = str(poison_dir)
-        poison_env["LTS_NO_PAUSE"] = "1"
-        poison_env["LTS_NO_GUI_DIALOG"] = "1"
-
-        # 0. Verify embedded lts_fleet resolves strictly inside extract_dir under poisoned env
-        runtime_root = bundle_root / Path(_runtime_rel_dir(target))
-        py_exe = (runtime_root / "python.exe") if is_win else (runtime_root / "bin" / "python3")
-        if not py_exe.exists():
-            raise AssertionError(f"Missing embedded Python executable: {py_exe}")
-        pkg_file = subprocess.check_output(
-            [str(py_exe), "-I", "-X", "utf8", "-c", "import lts_fleet; print(lts_fleet.__file__)"],
-            cwd=str(ws),
-            env=poison_env,
-            text=True,
-            timeout=30,
-        ).strip()
-        if not Path(pkg_file).resolve().is_relative_to(extract_dir.resolve()):
-            raise AssertionError(f"Embedded Python imported lts_fleet outside bundle: {pkg_file!r}")
-
-        # 1. Verify bin/lts-fleet --version and bin/lts-fleet-gui --version
-        ver_out = subprocess.check_output(
-            [str(cli), "--version"],
-            cwd=str(ws),
-            env=poison_env,
-            text=True,
-            timeout=30,
-        ).strip()
-        if ver_out != f"lefttosolve-fleet {expected_version}":
-            raise AssertionError(f"Unexpected bin/lts-fleet --version output: {ver_out!r}")
-
-        gui_ver_out = subprocess.check_output(
-            [str(gui_cli), "--version"],
-            cwd=str(ws),
-            env=poison_env,
-            text=True,
-            timeout=30,
-        ).strip()
-        if gui_ver_out != f"lefttosolve-fleet {expected_version}":
-            raise AssertionError(f"Unexpected bin/lts-fleet-gui --version output: {gui_ver_out!r}")
-
-        # 1b. OS-specific launcher & symlink tests
-        if is_win:
-            for bash_shim in (bundle_root / "bin" / "lts-fleet", bundle_root / "bin" / "lts-fleet-gui"):
-                if not bash_shim.is_file():
-                    raise AssertionError(f"Missing Windows Git Bash shim: {bash_shim}")
-            win_gui_cmd = bundle_root / "LeftToSolve Fleet.cmd"
-            if not win_gui_cmd.is_file():
-                raise AssertionError(f"Missing Windows GUI launcher: {win_gui_cmd}")
-            cmd_env = dict(poison_env)
-            cmd_env["PATH"] = f'"C:\\NonExistent\\A&B\\bin";{cmd_env.get("PATH", "")}'
-            win_cmd_ver = subprocess.check_output(
-                [str(win_gui_cmd), "--version"],
-                cwd=str(ws),
-                env=cmd_env,
-                text=True,
-                timeout=30,
-            ).strip()
-            if win_cmd_ver != f"lefttosolve-fleet {expected_version}":
-                raise AssertionError(f"LeftToSolve Fleet.cmd failed under spaced/paren path + quoted & PATH: {win_cmd_ver!r}")
-        else:
-            # Symlinked CLI outside the bundle must dereference $0 cleanly
-            ext_bin = Path(td) / "external_bin"
-            ext_bin.mkdir()
-            sym_cli = ext_bin / "lts-fleet-link"
-            sym_cli.symlink_to(cli)
-            sym_out = subprocess.check_output(
-                [str(sym_cli), "--version"],
-                cwd=str(ws),
-                env=poison_env,
-                text=True,
-                timeout=30,
-            ).strip()
-            if sym_out != f"lefttosolve-fleet {expected_version}":
-                raise AssertionError(f"Symlinked CLI outside bundle failed: {sym_out!r}")
-
-            if target.startswith("linux"):
-                temp_home = Path(td) / "temp_home"
-                temp_home.mkdir()
-                desk_env = dict(poison_env)
-                desk_env["HOME"] = str(temp_home)
-                installer = bundle_root / "install-desktop-entry.sh"
-                if not installer.is_file():
-                    raise AssertionError(f"Missing Linux desktop installer: {installer}")
-                subprocess.run([str(installer)], cwd=str(ws), env=desk_env, check=True, timeout=30)
-                installed_cli = temp_home / ".local" / "bin" / "lts-fleet"
-                if not installed_cli.is_symlink():
-                    raise AssertionError(f"install-desktop-entry.sh did not create {installed_cli}")
-                inst_out = subprocess.check_output(
-                    [str(installed_cli), "--version"],
-                    cwd=str(ws),
-                    env=desk_env,
-                    text=True,
-                    timeout=30,
-                ).strip()
-                if inst_out != f"lefttosolve-fleet {expected_version}":
-                    raise AssertionError(f"Installed ~/.local/bin/lts-fleet failed: {inst_out!r}")
-                desktop_entry = temp_home / ".local" / "share" / "applications" / "lefttosolve-fleet.desktop"
-                if not desktop_entry.is_file():
-                    raise AssertionError(f"Missing desktop entry file: {desktop_entry}")
-                lin_gui = bundle_root / "lefttosolve-fleet-gui"
-                lin_gui_ver = subprocess.check_output(
-                    [str(lin_gui), "--version"],
-                    cwd=str(ws),
-                    env=desk_env,
-                    text=True,
-                    timeout=30,
-                ).strip()
-                if lin_gui_ver != f"lefttosolve-fleet {expected_version}":
-                    raise AssertionError(f"lefttosolve-fleet-gui --version failed: {lin_gui_ver!r}")
-            elif target.startswith("macos"):
-                # Copy LeftToSolve Fleet.app alone to verify self-contained runtime (App Translocation / /Applications)
-                app_src = bundle_root / "LeftToSolve Fleet.app"
-                if not app_src.is_dir():
-                    raise AssertionError(f"Missing macOS .app bundle: {app_src}")
-                iso_apps = Path(td) / "isolated_apps"
-                iso_apps.mkdir()
-                iso_app = iso_apps / "LeftToSolve Fleet.app"
-                shutil.copytree(app_src, iso_app, symlinks=True)
-                iso_exec = iso_app / "Contents" / "MacOS" / "LeftToSolve Fleet"
-                app_ver = subprocess.check_output(
-                    [str(iso_exec), "-psn_0_12345", "--version"],
-                    cwd=str(ws),
-                    env=poison_env,
-                    text=True,
-                    timeout=30,
-                ).strip()
-                if app_ver != f"lefttosolve-fleet {expected_version}":
-                    raise AssertionError(f"Isolated LeftToSolve Fleet.app failed (-psn_* + --version): {app_ver!r}")
-                cmd_launcher = bundle_root / "LeftToSolve Fleet.command"
-                cmd_ver = subprocess.check_output(
-                    [str(cmd_launcher), "--version"],
-                    cwd=str(ws),
-                    env=poison_env,
-                    text=True,
-                    timeout=30,
-                ).strip()
-                if cmd_ver != f"lefttosolve-fleet {expected_version}":
-                    raise AssertionError(f"LeftToSolve Fleet.command --version failed: {cmd_ver!r}")
-
-        # 2. Verify resources --compare
-        subprocess.run([str(cli), "resources", "--compare"], cwd=str(ws), env=poison_env, check=True, timeout=30)
-
-        # 3. Verify init --non-interactive --skip-clone + materialized docs, prompts, and extras
-        cfg_p = ws / "fleet.config.json"
-        subprocess.run(
-            [
-                str(cli),
-                "--config",
-                str(cfg_p),
-                "init",
-                "--non-interactive",
-                "--skip-clone",
-                "--handle",
-                "smokeuser",
-                "--workers",
-                "4",
-                "--submitters",
-                "1",
-            ],
-            cwd=str(ws),
-            env=poison_env,
-            check=True,
-            timeout=30,
-        )
-        cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
-        if (
-            cfg_data.get("schema_version") != 2
-            or not isinstance(cfg_data.get("pools"), list)
-            or not cfg_data["pools"]
-            or not isinstance(cfg_data.get("submission"), dict)
-            or cfg_data["submission"].get("submitters") != 1
-        ):
-            raise AssertionError(f"Unexpected v0.4.0 config schema from init: {cfg_data!r}")
-
-        for req_p in (
-            ws / "prompts" / "ready" / "overseer.md",
-            ws / "prompts" / "ready" / "overseer-antigravity.md",
-            ws / "prompts" / "ready" / "solver-a.md",
-            ws / "prompts" / "ready" / "solver-d.md",
-            ws / "prompts" / "AGENT_INSTRUCTIONS.md",
-            ws / "docs" / "GETTING_STARTED.md",
-            ws / "docs" / "FLEET_SOP.md",
-            ws / "docs" / "LEAN4_PATTERNS.md",
-            ws / "extras" / "windows" / "local_orphan_guard.ps1",
-        ):
-            if not req_p.is_file():
-                raise AssertionError(f"Expected initialized file missing: {req_p}")
-
-        # 3b. Verify `doctor` with host Python masked from PATH uses embedded Python 3.12 in bash_runtime
-        mask_env = _build_host_python_mask_env(poison_env, Path(td) / "mask_python_bin", is_win=is_win)
-        doc_res = subprocess.run(
-            [str(cli), "--config", str(cfg_p), "doctor"],
-            cwd=str(ws),
-            env=mask_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-        doc_out = doc_res.stdout or ""
-        if "=== LeftToSolve Fleet Doctor ===" not in doc_out or "Doctor summary:" not in doc_out:
-            raise AssertionError(f"doctor failed to run cleanly: rc={doc_res.returncode} stdout={doc_out!r} stderr={doc_res.stderr!r}")
-        if not any("[OK]" in ln and "Python 3." in ln for ln in doc_out.splitlines()):
-            raise AssertionError(f"doctor did not report embedded Python 3.x:\n{doc_out}")
-        if any("[OK]" in ln and "bash:" in ln for ln in doc_out.splitlines()):
-            err_py_lines = [
-                ln for ln in doc_out.splitlines()
-                if "[ERR]" in ln and "python3" in ln.lower()
-            ]
-            if err_py_lines:
-                raise AssertionError(f"doctor bash_runtime failed python3 check with host Python masked:\n{doc_out}")
-            has_timeout = is_win or bool(
-                shutil.which("timeout")
-                or shutil.which("gtimeout")
-                or Path("/opt/homebrew/bin/gtimeout").is_file()
-                or Path("/usr/local/bin/gtimeout").is_file()
-            )
-            if has_timeout and not any("[OK]" in ln and "python3" in ln.lower() and "bash" in ln.lower() for ln in doc_out.splitlines()):
-                raise AssertionError(f"Expected doctor bash_runtime OK line using embedded python3:\n{doc_out}")
-            # Directly verify bash resolves embedded Python 3.12 under resolve_oma_env with host Python masked
-            bash_probe = subprocess.check_output(
-                [
-                    str(py_exe),
-                    "-I",
-                    "-X",
-                    "utf8",
-                    "-c",
-                    (
-                        "import subprocess, sys; "
-                        "from lts_fleet.config import FleetConfig; "
-                        "cfg = FleetConfig.load(explicit_path=sys.argv[1]); "
-                        "b = cfg.resolve_bash(); "
-                        "assert b, 'bash missing'; "
-                        "env = cfg.resolve_oma_env(cfg.paths.fc_root, bash_bin=b); "
-                        "out = subprocess.check_output("
-                        "[b, '-c', 'python3 -c \"import sys; assert sys.version_info >= (3, 10); print(sys.executable)\"'], "
-                        "env=env, text=True, timeout=15).strip(); "
-                        "print(out)"
-                    ),
-                    str(cfg_p),
-                ],
-                cwd=str(ws),
-                env=mask_env,
-                text=True,
-                timeout=30,
-            ).strip()
-            if not bash_probe or not Path(bash_probe).resolve().is_relative_to(extract_dir.resolve()):
-                raise AssertionError(
-                    f"bash python3 under resolve_oma_env did not resolve inside bundle: {bash_probe!r}"
-                )
-
-        # 3c. Verify daemon status/down CLI plumbing (non-spawning; v0.4.0 includes refresher + 1 submitter + hygiene = 3)
-        up_st = subprocess.run(
-            [str(cli), "--config", str(cfg_p), "up", "--status", "--json"],
-            cwd=str(ws),
-            env=poison_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-        up_data = json.loads(up_st.stdout or "{}")
-        if (
-            up_st.returncode != 1
-            or up_data.get("expected_count") != 3
-            or up_data.get("running_count") != 0
-            or "daemons" not in up_data
-        ):
-            raise AssertionError(f"Unexpected `up --status --json` result: rc={up_st.returncode} out={up_st.stdout!r}")
-        subprocess.run(
-            [str(cli), "--config", str(cfg_p), "down"],
-            cwd=str(ws),
-            env=poison_env,
-            check=True,
-            timeout=30,
-        )
-
-        # 3d. Verify `overseer check-config --json` and MCP stdio JSON-RPC (initialize + tools/list) probes
-        chk_res = subprocess.run(
-            [str(cli), "--config", str(cfg_p), "overseer", "check-config", "--json"],
-            cwd=str(ws),
-            env=poison_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=True,
-        )
-        chk_data = json.loads(chk_res.stdout or "{}")
-        if not chk_data.get("ok") or chk_data.get("schema_version") != 2 or chk_data.get("errors"):
-            raise AssertionError(f"Unexpected `overseer check-config --json` result: {chk_data!r}")
-
-        mcp_input = (
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": {"name": "bundle-smoke", "version": "1.0"},
-                    },
-                }
-            )
-            + "\n"
-            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-            + "\n"
-        )
-        mcp_res = subprocess.run(
-            [str(cli), "--config", str(cfg_p), "mcp"],
-            cwd=str(ws),
-            env=poison_env,
-            input=mcp_input,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=True,
-        )
-        mcp_lines = [json.loads(ln) for ln in (mcp_res.stdout or "").splitlines() if ln.strip()]
-        if len(mcp_lines) != 2:
-            raise AssertionError(
-                f"Expected 2 JSON-RPC responses from `mcp` stdio probe, got {len(mcp_lines)}: {mcp_res.stdout!r}"
-            )
-        init_resp, tools_resp = mcp_lines[0], mcp_lines[1]
-        if (
-            init_resp.get("id") != 1
-            or init_resp.get("result", {}).get("serverInfo", {}).get("name") != "lefttosolve-fleet"
-        ):
-            raise AssertionError(f"Unexpected MCP initialize response: {init_resp!r}")
-        mcp_tools = tools_resp.get("result", {}).get("tools", [])
-        if tools_resp.get("id") != 2 or not isinstance(mcp_tools, list) or len(mcp_tools) != 23:
-            raise AssertionError(
-                f"Expected 23 MCP tools from tools/list, got {len(mcp_tools) if isinstance(mcp_tools, list) else tools_resp!r}"
-            )
-
-        # 4. Launch real GUI server from the extracted portable bundle & probe bootstrap exchange + HTTP endpoints
-        proc = subprocess.Popen(
-            [str(cli), "--config", str(cfg_p), "ui", "--no-browser", "--port", "0"],
-            cwd=str(ws),
-            env=poison_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        reader_thread: threading.Thread | None = None
-        try:
-            url, collected, reader_thread = _read_gui_local_url(proc, timeout_sec=20.0)
-            if not url or "/#bootstrap=" not in url:
-                raise AssertionError(
-                    f"GUI server did not print Local URL with /#bootstrap=. Output: {collected}"
-                )
-
-            base, nonce = url.split("/#bootstrap=", 1)
-            nonce = nonce.strip()
-            if not nonce:
-                raise AssertionError(f"Empty bootstrap nonce in Local URL: {url!r}")
-
-            def _get_json(path: str, *, auth_token: str = "") -> dict[str, object]:
-                req = urllib.request.Request(f"{base}{path}")
-                if auth_token:
-                    req.add_header("X-LTS-Token", auth_token)
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    if resp.status != 200:
-                        raise AssertionError(f"GET {path} returned {resp.status}")
-                    return json.loads(resp.read().decode("utf-8"))
-
-            def _post_json(path: str, payload: dict[str, object], *, auth_token: str = "") -> dict[str, object]:
-                body = json.dumps(payload).encode("utf-8")
-                req = urllib.request.Request(f"{base}{path}", data=body, method="POST")
-                req.add_header("Content-Type", "application/json")
-                req.add_header("Origin", base)
-                if auth_token:
-                    req.add_header("X-LTS-Token", auth_token)
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    if resp.status != 200:
-                        raise AssertionError(f"POST {path} returned {resp.status}")
-                    return json.loads(resp.read().decode("utf-8"))
-
-            # Redeem single-use bootstrap nonce for X-LTS-Token session token
-            exch = _post_json("/api/auth/exchange", {"bootstrap_token": nonce})
-            token = str(exch.get("token") or "").strip()
-            if not token:
-                raise AssertionError(f"POST /api/auth/exchange did not return session token: {exch}")
-
-            # Verify HTML shell and static assets served cleanly from bundled wheel web/
-            with urllib.request.urlopen(f"{base}/", timeout=10) as resp:
-                html = resp.read().decode("utf-8", errors="replace")
-                if resp.status != 200 or "<html" not in html.lower() or "LeftToSolve Fleet" not in html:
-                    raise AssertionError(f"GET / did not return expected HTML shell (status={resp.status}, len={len(html)})")
-
-            for static_path, min_bytes in (
-                ("/static/app.css", 200),
-                ("/static/app.js", 1000),
-                ("/static/favicon.svg", 50),
-            ):
-                with urllib.request.urlopen(f"{base}{static_path}", timeout=10) as resp:
-                    data = resp.read()
-                    if resp.status != 200 or len(data) < min_bytes:
-                        raise AssertionError(
-                            f"Bundled {static_path} missing or truncated (status={resp.status}, len={len(data)})"
-                        )
-
-            health = _get_json("/api/health")
-            if not health.get("ok"):
-                raise AssertionError(f"Unexpected /api/health payload: {health}")
-            boot = _get_json("/api/bootstrap", auth_token=token)
-            if boot.get("version") != expected_version:
-                raise AssertionError(f"Unexpected /api/bootstrap version: {boot}")
-            ov = _get_json("/api/overview", auth_token=token)
-            if "audit" not in ov or "compile_gate" not in ov:
-                raise AssertionError(f"Incomplete /api/overview payload: {list(ov.keys())}")
-            pr = _get_json("/api/prompts", auth_token=token)
-            if not isinstance(pr.get("overseer"), dict) or not pr["overseer"].get("required") or len(pr.get("solvers", [])) != 4:
-                raise AssertionError(f"Unexpected /api/prompts payload: {list(pr.keys())}")
-
-            # Verify authenticated mutating POST route works end-to-end
-            spd = _post_json("/api/fleet/speed", {"aggressiveness": "quiet"}, auth_token=token)
-            if not spd.get("ok") or not isinstance(spd.get("config"), dict) or spd["config"].get("aggressiveness") != "quiet":
-                raise AssertionError(f"Unexpected POST /api/fleet/speed payload: {spd}")
-        finally:
-            if sys.platform == "win32":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    check=False,
-                )
-            else:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
-            if reader_thread is not None:
-                reader_thread.join(timeout=2.0)
-            if proc.stdout is not None:
-                proc.stdout.close()
 
 
 def write_sha256sums(dist_dir: Path, output_file: Path | None = None) -> Path:
@@ -1506,10 +1231,10 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Build & smoke-test portable LeftToSolve Fleet release bundles.")
     p.add_argument("--target", choices=VALID_TARGETS, default="")
     p.add_argument("--wheel", default="", help="Path to built .whl file (auto-discovers in --out-dir if omitted)")
-    p.add_argument("--python-dir", default="", help="Path to pre-installed relocatable CPython 3.12 directory")
-    p.add_argument("--use-uv-python", action="store_true", help="Download relocatable CPython 3.12 via `uv python install`")
+    p.add_argument("--python-dir", default="", help="Path to pre-installed relocatable CPython directory")
+    p.add_argument("--use-uv-python", action="store_true", help="Download pinned relocatable CPython via `uv python install`")
     p.add_argument("--uv-bin", default="", help="Explicit path to uv binary")
-    p.add_argument("--python-spec", default="3.12", help="Python version passed to uv python install (default: 3.12)")
+    p.add_argument("--python-spec", default="3.12", help="Python version passed to uv python install (default: 3.12 -> pinned patch)")
     p.add_argument("--out-dir", default=str(REPO_ROOT / "dist"), help="Output directory for release artifacts")
     p.add_argument("--smoke-test", action="store_true", help="Extract & smoke-test the built archive (native host only)")
     p.add_argument("--checksums-only", action="store_true", help="Only generate SHA256SUMS.txt for --out-dir")

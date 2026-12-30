@@ -3,34 +3,79 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import math
 import os
+import platform
 import re
 import subprocess
+import sys
 import time
 import uuid
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from ..backend import CompileRequest
-from ..config import FleetConfig, atomic_write_bytes
-from ..resources import host_boot_id, lock_owner_is_alive, process_start_id
+from ..config import (
+    CONFIG_FIELD_BOUNDS,
+    FleetConfig,
+    acquire_reapable_lock,
+    atomic_write_bytes,
+    derive_rss_cap_mb,
+    ensure_contained_path,
+    file_lock,
+    is_link_or_junction,
+    reject_json_constant,
+    release_reapable_lock,
+    replace_with_retry,
+    validate_problem_id,
+)
+from ..lean_syntax import extract_lean_imports, strip_lean_comments
+from ..resources import (
+    AGGRESSIVENESS_PROFILES,
+    compute_budget,
+    hidden_subprocess_kwargs,
+    host_boot_id,
+    lock_owner_is_alive,
+    process_start_id,
+)
+
+MAX_OLEAN_TRANSFER_BYTES: int = 16 * 1024 * 1024
+_MAX_TRACE_TRANSFER_BYTES: int = 1024 * 1024
+_LAKE_BUILD_LOCK_MIN_STALE_SEC: float = 4200.0
+_RES_BOUNDS = CONFIG_FIELD_BOUNDS["resources"]
+_SLOTS_MIN = int(_RES_BOUNDS["max_concurrent_compiles"]["min"])
+_SLOTS_MAX = int(_RES_BOUNDS["max_concurrent_compiles"]["max"])
+_THREADS_MIN = int(_RES_BOUNDS["lean_threads"]["min"])
+_THREADS_MAX = int(_RES_BOUNDS["lean_threads"]["max"])
+_MEM_MIN_MB = int(_RES_BOUNDS["lean_memory_mb"]["min"])
+_MEM_MAX_MB = int(_RES_BOUNDS["lean_memory_mb"]["max"])
+_COMPILE_TIMEOUT_MIN = int(_RES_BOUNDS["compile_timeout_sec"]["min"])
+_COMPILE_TIMEOUT_MAX = int(_RES_BOUNDS["compile_timeout_sec"]["max"])
+_COMPILE_TIMEOUT_DEFAULT = int(_RES_BOUNDS["compile_timeout_sec"]["default"])
+_SLOT_WAIT_MIN = float(_RES_BOUNDS["slot_wait_timeout_sec"]["min"])
+_SLOT_WAIT_MAX = float(_RES_BOUNDS["slot_wait_timeout_sec"]["max"])
+_SLOT_WAIT_DEFAULT = float(_RES_BOUNDS["slot_wait_timeout_sec"]["default"])
+
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
 
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
 _LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}\Z")
-_OMA_WRITE_REL_RE = re.compile(r"^(?:proofs|reductions|statements)/[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.lean\Z")
+_OMA_WRITE_REL_RE = re.compile(
+    r"^(?:(?:proofs|reductions|statements)/[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.lean|"
+    r"content/(?:proposals|physics/problems)/[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.json)\Z"
+)
 _FC_WRITE_REL_RE = re.compile(r"^(?:OMAStatements|OMAReductions|\.lts_remote_targets)/[A-Za-z0-9_./«»-]+\.lean\Z")
 _OLEAN_OUT_REL_RE = re.compile(r"^\.lake/build/lib/lean/[A-Za-z0-9_./-]+\.olean\Z")
 _EXTRA_ARG_RE = re.compile(r"^-D[A-Za-z][A-Za-z0-9_.]*=[A-Za-z0-9_.-]+\Z")
 _FC_MODULE_RE = re.compile(r"^FormalConjectures\.[A-Za-z0-9_.«»]+\Z")
 _PROBLEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 _QUEUE_ROW_PATH_RE = re.compile(r"^(?:proofs|reductions|statements)/[A-Za-z0-9][A-Za-z0-9._-]*\.lean\Z")
-_FC_IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+(FormalConjectures\.[A-Za-z0-9_.«»]+)", re.M)
-_OMA_IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+((?:OMAStatements|OMAReductions)\.[A-Za-z0-9_.«»]+)", re.M)
-_LEAN_OUTSIDE_RE = re.compile(r'"(?:\\.|[^"\\])*"|--[^\n]*|/-')
-_LEAN_INSIDE_RE = re.compile(r'/-|-/')
-_HARD_LEAN_ERROR_RE = re.compile(r"(?::\d+:\d+:\s*error:|^\s*error:|\(kernel\)\s)")
-_DIAG_LINE_RE = re.compile(r":\d+:\d+:\s*(?:error|warning):")
+_OMA_MOD_RE = re.compile(r"^(?:OMAStatements|OMAReductions)\.[A-Za-z0-9_.«»]+\Z")
+_HARD_LEAN_ERROR_RE = re.compile(r"(?::\d+:\d+:\s*error(?:\([^)]+\))?:|^\s*error(?:\([^)]+\))?:|\(kernel\)\s)")
+_DIAG_LINE_RE = re.compile(r":\d+:\d+:\s*(?:error|warning)(?:\([^)]+\))?:")
 
 
 def strip_lean_guillemets(module_name: str) -> str:
@@ -104,10 +149,17 @@ def format_lean_diagnostics(
     }
 
 
-def compute_remote_slots(ram_gb: float, *, max_slots_override: int | None = None) -> int:
-    """Compute zero-swap safe Lean compile slot count from node RAM.
+def compute_remote_slots(
+    ram_gb: float,
+    *,
+    max_slots_override: int | None = None,
+    logical_cpus: int | None = None,
+    aggressiveness: str | None = None,
+) -> int:
+    """Compute zero-swap safe Lean compile slot count from node RAM and optional CPU/profile bounds.
 
-    Formula: `max(1, int((ram_gb - 6.0) // 8.5))` unless `max_slots_override` is explicitly > 0.
+    Formula: `max(1, int((ram_gb - 6.0) // 8.5))` capped by `logical_cpus` (scaled by
+    `aggressiveness` CPU fraction when supplied) unless `max_slots_override` is explicitly > 0.
     """
     if max_slots_override is not None and not isinstance(max_slots_override, bool):
         try:
@@ -122,7 +174,318 @@ def compute_remote_slots(ram_gb: float, *, max_slots_override: int | None = None
         return 1
     if not math.isfinite(ram) or ram <= 6.0:
         return 1
-    return max(1, int((ram - 6.0) // 8.5))
+    slots = max(1, int((ram - 6.0) // 8.5))
+    if logical_cpus is not None and not isinstance(logical_cpus, bool):
+        try:
+            cpus = int(logical_cpus)
+        except (TypeError, ValueError):
+            cpus = 0
+        if cpus > 0:
+            cpu_cap = cpus
+            if isinstance(aggressiveness, str):
+                mode = aggressiveness.strip().lower()
+                prof = AGGRESSIVENESS_PROFILES.get(mode)
+                if isinstance(prof, dict) and "cpu_frac" in prof:
+                    cpu_cap = max(1, int(math.floor(cpus * float(prof["cpu_frac"]))))
+            slots = min(slots, cpu_cap)
+    return max(1, slots)
+
+
+def _lookup_strict_value(
+    sources: tuple[dict[str, Any] | None, ...],
+    keys: tuple[str, ...],
+    *,
+    skip_auto: bool = False,
+) -> tuple[bool, Any]:
+    """Return `(found, value)` for the first present non-None key without truthiness fallback."""
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in keys:
+            if key not in src:
+                continue
+            val = src[key]
+            if val is None:
+                continue
+            if skip_auto and isinstance(val, str) and val.strip().lower() == "auto":
+                continue
+            return True, val
+    return False, None
+
+
+def _parse_bounded_int(raw: Any, *, default: int, lo: int, hi: int) -> int:
+    if isinstance(raw, bool):
+        return max(lo, min(hi, int(default)))
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return max(lo, min(hi, int(default)))
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return max(lo, min(hi, int(default)))
+    return max(lo, min(hi, val))
+
+
+def _parse_bounded_float(raw: Any, *, default: float, lo: float, hi: float) -> float:
+    if isinstance(raw, bool):
+        return max(lo, min(hi, float(default)))
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return max(lo, min(hi, float(default)))
+    if not math.isfinite(val):
+        return max(lo, min(hi, float(default)))
+    return max(lo, min(hi, val))
+
+
+def resolve_remote_compile_limits(
+    cfg: FleetConfig | None,
+    node_cfg: dict[str, Any] | None = None,
+    options: dict[str, Any] | None = None,
+    host_snap: Any = None,
+) -> dict[str, Any]:
+    """Resolve remote compile limits from explicit node/options/config settings and host budget.
+
+    Uses strict key-presence checks (`node_cfg` -> `options` -> `cfg.data["resources"]` ->
+    host-aware `compute_budget()`) clamped to `CONFIG_FIELD_BOUNDS["resources"]` with no hardcoded
+    thread or memory overrides. Rejects non-positive `rss_cap_mb` values by falling back to a
+    bounded positive cap.
+    """
+    cfg_data = getattr(cfg, "data", None) if cfg is not None else None
+    res_cfg = cfg_data.get("resources") if isinstance(cfg_data, dict) else None
+    if not isinstance(res_cfg, dict):
+        res_cfg = {}
+    found_aggr, raw_aggr = _lookup_strict_value((node_cfg, options), ("aggressiveness",), skip_auto=True)
+    aggressiveness = "max"
+    if found_aggr and isinstance(raw_aggr, str):
+        cand_aggr = raw_aggr.strip().lower()
+        if cand_aggr in AGGRESSIVENESS_PROFILES:
+            aggressiveness = cand_aggr
+
+    budget = compute_budget(aggressiveness, host=host_snap, overrides=res_cfg)
+    sources = (node_cfg, options, res_cfg)
+
+    found_threads, raw_threads = _lookup_strict_value(sources, ("lean_threads",), skip_auto=True)
+    lean_threads = _parse_bounded_int(
+        raw_threads if found_threads else budget.lean_threads,
+        default=budget.lean_threads,
+        lo=_THREADS_MIN,
+        hi=_THREADS_MAX,
+    )
+
+    found_mem, raw_mem = _lookup_strict_value(sources, ("lean_memory_mb",), skip_auto=True)
+    lean_memory_mb = _parse_bounded_int(
+        raw_mem if found_mem else budget.lean_memory_mb,
+        default=budget.lean_memory_mb,
+        lo=_MEM_MIN_MB,
+        hi=_MEM_MAX_MB,
+    )
+
+    found_slots, raw_slots = _lookup_strict_value(
+        (node_cfg, options),
+        ("max_concurrent_compiles", "max_slots"),
+        skip_auto=True,
+    )
+    if not found_slots:
+        found_slots, raw_slots = _lookup_strict_value((res_cfg,), ("max_concurrent_compiles",), skip_auto=True)
+    max_concurrent_compiles = _parse_bounded_int(
+        raw_slots if found_slots else budget.max_concurrent_compiles,
+        default=budget.max_concurrent_compiles,
+        lo=_SLOTS_MIN,
+        hi=_SLOTS_MAX,
+    )
+
+    found_timeout, raw_timeout = _lookup_strict_value(sources, ("compile_timeout_sec",), skip_auto=True)
+    compile_timeout_sec = _parse_bounded_int(
+        raw_timeout if found_timeout else _COMPILE_TIMEOUT_DEFAULT,
+        default=_COMPILE_TIMEOUT_DEFAULT,
+        lo=_COMPILE_TIMEOUT_MIN,
+        hi=_COMPILE_TIMEOUT_MAX,
+    )
+
+    found_wait, raw_wait = _lookup_strict_value(sources, ("slot_wait_timeout_sec",), skip_auto=True)
+    slot_wait_timeout_sec = _parse_bounded_float(
+        raw_wait if found_wait else _SLOT_WAIT_DEFAULT,
+        default=_SLOT_WAIT_DEFAULT,
+        lo=_SLOT_WAIT_MIN,
+        hi=_SLOT_WAIT_MAX,
+    )
+
+    max_rss_bound = _MEM_MAX_MB + 1024
+    host_ram_gb = getattr(budget.host, "total_ram_gb", 0.0)
+    if isinstance(host_ram_gb, (int, float)) and not isinstance(host_ram_gb, bool) and math.isfinite(host_ram_gb):
+        if host_ram_gb > 0:
+            max_rss_bound = max(512, min(max_rss_bound, int(host_ram_gb * 1024.0)))
+    default_rss_mb = min(max_rss_bound, derive_rss_cap_mb(lean_memory_mb, verify=False))
+    found_rss, raw_rss = _lookup_strict_value((node_cfg, options), ("rss_cap_mb",), skip_auto=True)
+    rss_cap_mb = default_rss_mb
+    if found_rss and not isinstance(raw_rss, bool):
+        try:
+            if not (isinstance(raw_rss, float) and not math.isfinite(raw_rss)):
+                parsed_rss = int(raw_rss)
+                if parsed_rss > 0:
+                    rss_cap_mb = max(512, min(max_rss_bound, parsed_rss))
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    return {
+        "lean_threads": lean_threads,
+        "lean_memory_mb": lean_memory_mb,
+        "rss_cap_mb": rss_cap_mb,
+        "compile_timeout_sec": compile_timeout_sec,
+        "slot_wait_timeout_sec": slot_wait_timeout_sec,
+        "max_concurrent_compiles": max_concurrent_compiles,
+    }
+
+
+@contextmanager
+def remote_oma_verify_lock(oma_dir: Path, *, timeout_sec: float = 120.0) -> Iterator[bool]:
+    """Serialize concurrent `verify()` calls sharing an `oma_dir` via `.oma/verify.lock`."""
+    oma_root = Path(oma_dir)
+    if is_link_or_junction(oma_root / ".oma"):
+        raise ValueError(f"Refusing to acquire verify lock through symlink/junction: {oma_root / '.oma'}")
+    with file_lock(oma_root / ".oma" / "verify.lock", timeout_sec=timeout_sec) as acquired:
+        yield acquired
+
+
+def olean_platform_subdir(os_name: str = "", arch: str = "", lean_toolchain: str = "") -> str:
+    """Return a filesystem-safe per-platform `.olean` isolation subdirectory name."""
+    raw_os = (str(os_name or "").strip() or sys.platform).lower()
+    if raw_os in ("windows", "win"):
+        raw_os = "win32"
+    elif raw_os in ("macos", "osx"):
+        raw_os = "darwin"
+    os_seg = re.sub(r"[^a-z0-9._-]+", "_", raw_os).strip("._-")[:24] or "unknown"
+
+    raw_arch = (str(arch or "").strip() or platform.machine()).lower()
+    if raw_arch == "amd64":
+        raw_arch = "x86_64"
+    elif raw_arch == "aarch64":
+        raw_arch = "arm64"
+    arch_seg = re.sub(r"[^a-z0-9._-]+", "_", raw_arch).strip("._-")[:24] or "unknown"
+
+    tc_norm = str(lean_toolchain or "").strip()
+    if not tc_norm:
+        return f"{os_seg}-{arch_seg}"
+    if re.fullmatch(r"[0-9a-fA-F]{12,64}", tc_norm):
+        tc_seg = tc_norm[:12].lower()
+    else:
+        tc_seg = hashlib.sha256(tc_norm.encode("utf-8")).hexdigest()[:12]
+    return f"{os_seg}-{arch_seg}-{tc_seg}"
+
+
+def write_oma_trace(
+    trace_path: Path,
+    pre_compile_bytes: bytes,
+    *,
+    toolchain_sha256: str = "",
+) -> str:
+    """Atomically write a `.trace` file from pre-compile source bytes, always updating mtime."""
+    src_sha = hashlib.sha256(pre_compile_bytes).hexdigest()
+    payload: dict[str, Any] = {"src_sha256": src_sha}
+    tc = str(toolchain_sha256 or "").strip()
+    if tc:
+        payload["toolchain_sha256"] = tc
+    atomic_write_bytes(Path(trace_path), (json.dumps(payload) + "\n").encode("utf-8"))
+    return src_sha
+
+
+def encode_olean_artifact(
+    olean_path: Path,
+    *,
+    max_bytes: int = MAX_OLEAN_TRANSFER_BYTES,
+) -> str:
+    """Read and base64-encode a non-empty `.olean` file, raising if missing, empty, or over cap."""
+    limit = int(max_bytes)
+    if isinstance(max_bytes, bool) or limit < 1:
+        raise ValueError("max_bytes must be a positive integer.")
+    ol = Path(olean_path)
+    if is_link_or_junction(ol):
+        raise ValueError(f"Refusing to encode .olean through symlink/junction: {ol}")
+    if not ol.is_file():
+        raise FileNotFoundError(f".olean artifact not found: {ol}")
+    size = ol.stat().st_size
+    if size <= 0:
+        raise ValueError(f".olean artifact is empty: {ol}")
+    if size > limit:
+        raise ValueError(
+            f".olean artifact size ({size} bytes) exceeds transfer cap ({limit} bytes): {ol.name}"
+        )
+    raw = ol.read_bytes()
+    if not raw:
+        raise ValueError(f".olean artifact is empty: {ol}")
+    if len(raw) > limit:
+        raise ValueError(
+            f".olean artifact size ({len(raw)} bytes) exceeds transfer cap ({limit} bytes): {ol.name}"
+        )
+    return base64.b64encode(raw).decode("ascii")
+
+
+def write_olean_and_trace(
+    olean_out: Path,
+    olean_b64: str,
+    *,
+    trace_b64: str | None = None,
+    src_bytes: bytes | None = None,
+    toolchain_sha256: str = "",
+    max_bytes: int = MAX_OLEAN_TRANSFER_BYTES,
+) -> Path:
+    """Decode and atomically write `.olean` and matching `.trace` using retry-safe replacement.
+
+    Raises explicitly on oversized payloads, invalid base64, empty artifacts, symlink targets, or
+    write errors so callers never report silent success on dropped or failed transfers.
+    """
+    limit = int(max_bytes)
+    if isinstance(max_bytes, bool) or limit < 1:
+        raise ValueError("max_bytes must be a positive integer.")
+    if not isinstance(olean_b64, str) or not olean_b64:
+        raise ValueError("olean_b64 must be a non-empty base64 string.")
+    max_b64_len = ((limit + 2) // 3) * 4
+    if len(olean_b64) > max_b64_len:
+        raise ValueError(f"olean_b64 payload exceeds maximum size ({limit} bytes).")
+    try:
+        ol_bytes = base64.b64decode(olean_b64.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ValueError(f"Invalid base64 payload for .olean artifact: {exc}") from exc
+    if not ol_bytes:
+        raise ValueError("Decoded .olean artifact is empty.")
+    if len(ol_bytes) > limit:
+        raise ValueError(f"Decoded .olean size ({len(ol_bytes)} bytes) exceeds cap ({limit} bytes).")
+
+    trace_raw: bytes | None = None
+    if trace_b64 is not None:
+        if not isinstance(trace_b64, str) or not trace_b64:
+            raise ValueError("trace_b64 must be a non-empty base64 string when provided.")
+        max_tr_b64_len = ((_MAX_TRACE_TRANSFER_BYTES + 2) // 3) * 4
+        if len(trace_b64) > max_tr_b64_len:
+            raise ValueError(f"trace_b64 payload exceeds maximum size ({_MAX_TRACE_TRANSFER_BYTES} bytes).")
+        try:
+            trace_raw = base64.b64decode(trace_b64.encode("ascii"), validate=True)
+        except Exception as exc:
+            raise ValueError(f"Invalid base64 payload for .trace artifact: {exc}") from exc
+        if not trace_raw:
+            raise ValueError("Decoded .trace artifact is empty.")
+        if len(trace_raw) > _MAX_TRACE_TRANSFER_BYTES:
+            raise ValueError(
+                f"Decoded .trace size ({len(trace_raw)} bytes) exceeds cap ({_MAX_TRACE_TRANSFER_BYTES} bytes)."
+            )
+
+    dst = Path(olean_out)
+    trace_dst = dst.with_suffix(".trace")
+    if is_link_or_junction(dst) or is_link_or_junction(trace_dst) or is_link_or_junction(dst.parent):
+        raise ValueError(f"Refusing to write .olean/.trace through symlink/junction: {dst}")
+
+    atomic_write_bytes(dst, ol_bytes)
+    if trace_raw is not None:
+        atomic_write_bytes(trace_dst, trace_raw)
+    elif src_bytes is not None:
+        write_oma_trace(trace_dst, src_bytes, toolchain_sha256=toolchain_sha256)
+    else:
+        payload: dict[str, Any] = {"olean_sha256": hashlib.sha256(ol_bytes).hexdigest()}
+        tc = str(toolchain_sha256 or "").strip()
+        if tc:
+            payload["toolchain_sha256"] = tc
+        atomic_write_bytes(trace_dst, (json.dumps(payload) + "\n").encode("utf-8"))
+    return dst
 
 
 def write_if_changed(path: Path, data: bytes) -> bool:
@@ -175,7 +538,7 @@ def _extract_blob_b64(mapping: dict[str, Any], *, label: str) -> str:
 
 
 def _iter_transfer_blobs(transfer_batch: dict[str, Any]) -> list[tuple[str | None, str]]:
-    """Normalize supported `__TRANSFER_BATCH__` blob encodings into `(expected_sha, b64_str)` pairs."""
+    """Normalize supported `transfer_batch` blob encodings from `__LTS_REMOTE_RESULT__` into `(expected_sha, b64_str)` pairs."""
     raw_blobs = transfer_batch.get("blobs")
     if raw_blobs is None:
         raw_blobs = transfer_batch.get("objects")
@@ -229,49 +592,153 @@ def _iter_transfer_blobs(transfer_batch: dict[str, Any]) -> list[tuple[str | Non
     return out
 
 
+def _oma_batch_lock_dir_is_live(lock_dir: Path, *, grace_sec: float = 15.0) -> bool:
+    """Return True if `.oma/batch/lock` is owned by a live process or within mid-write grace."""
+    if is_link_or_junction(lock_dir):
+        return True
+    if not lock_dir.is_dir():
+        return False
+
+    def _within_grace() -> bool:
+        try:
+            now = time.time()
+            mtime = lock_dir.stat().st_mtime
+            pid_path = lock_dir / "pid"
+            if pid_path.is_file():
+                mtime = max(mtime, pid_path.stat().st_mtime)
+            return (now - mtime) < grace_sec
+        except OSError:
+            return False
+
+    pid_f = lock_dir / "pid"
+    if not pid_f.is_file():
+        return _within_grace()
+    try:
+        raw = pid_f.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return _within_grace()
+    if not raw:
+        return _within_grace()
+    meta: dict[str, Any]
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw, parse_constant=reject_json_constant)
+        except Exception:
+            return _within_grace()
+        if not isinstance(parsed, dict):
+            return _within_grace()
+        meta = parsed
+    else:
+        if not _ASCII_DIGITS_RE.fullmatch(raw):
+            return _within_grace()
+        pid = int(raw)
+        if pid <= 0:
+            return _within_grace()
+        meta = {"pid": pid}
+        for key in ("boot_id", "proc_start"):
+            aux_f = lock_dir / key
+            if aux_f.is_file():
+                try:
+                    aux_val = aux_f.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    aux_val = ""
+                if aux_val:
+                    meta[key] = aux_val
+    return lock_owner_is_alive(meta)
+
+
 def inject_transfer_batch_blobs(
     oma_dir: Path,
     transfer_batch: dict[str, Any],
     *,
     git_bin: str = "git",
+    expected_problem_id: str = "",
+    allowed_rel_paths: set[str] | None = None,
+    max_blobs: int = 64,
+    max_blob_bytes: int = 4 * 1024 * 1024,
+    max_total_bytes: int = 16 * 1024 * 1024,
 ) -> int:
-    """Inject base64 blobs from a remote `__TRANSFER_BATCH__` into the local git object store.
+    """Inject base64 blobs from a remote `__LTS_REMOTE_RESULT__` `transfer_batch` into the local git object store.
 
-    Pre-verifies pure-Python Git blob SHA-1 digests and validates every 5-column `queue_rows`
-    entry before invoking `git hash-object -w --stdin`, mirroring into `.oma/batch/files/<sha>`,
-    and merging into `.oma/batch/queue.tsv` so local `tools/oma.sh send` operates with zero
-    remote credentials.
+    Pre-verifies blob count/size caps, pure-Python Git blob SHA-1 digests, and every 5-column
+    `queue_rows` entry (rejecting unbound paths, invalid targets/leases, and unreferenced blobs)
+    before invoking `git hash-object -w --stdin`, mirroring into `.oma/batch/files/<sha>`, and
+    merging into `.oma/batch/queue.tsv` so local `tools/oma.sh send` operates with zero remote
+    credentials.
     """
     if not isinstance(transfer_batch, dict):
         raise ValueError("transfer_batch must be a JSON object.")
+    if (
+        isinstance(max_blobs, bool)
+        or isinstance(max_blob_bytes, bool)
+        or isinstance(max_total_bytes, bool)
+        or int(max_blobs) < 1
+        or int(max_blob_bytes) < 1
+        or int(max_total_bytes) < 1
+    ):
+        raise ValueError("max_blobs, max_blob_bytes, and max_total_bytes must be positive integers.")
+    blob_limit = int(max_blobs)
+    per_blob_limit = int(max_blob_bytes)
+    total_limit = int(max_total_bytes)
+
+    allowed_rels: set[str] | None = None
+    if allowed_rel_paths is not None:
+        allowed_rels = {str(p).replace("\\", "/") for p in allowed_rel_paths}
+    elif expected_problem_id:
+        pid = validate_problem_id(expected_problem_id)
+        allowed_rels = {f"proofs/{pid}.lean", f"reductions/{pid}.lean"}
+
     oma_root = Path(oma_dir)
     if not oma_root.is_dir():
         raise FileNotFoundError(f"Local open-math-agents directory not found: {oma_root}")
 
     entries = _iter_transfer_blobs(transfer_batch)
+    if len(entries) > blob_limit:
+        raise ValueError(
+            f"transfer_batch blob count ({len(entries)}) exceeds max_blobs limit ({blob_limit})."
+        )
 
-    decoded_blobs: list[tuple[str, bytes]] = []
+    max_b64_len = ((per_blob_limit + 2) // 3) * 4
+    decoded_by_sha: dict[str, bytes] = {}
     verified_shas: set[str] = set()
+    total_decoded_bytes = 0
     for expected_sha, b64_str in entries:
+        if len(b64_str) > max_b64_len:
+            raise ValueError(
+                f"transfer_batch blob base64 payload exceeds max_blob_bytes limit ({per_blob_limit})."
+            )
         try:
             raw = base64.b64decode(b64_str.encode("ascii"), validate=True)
         except Exception as exc:
             raise ValueError(f"Invalid base64 payload in transfer_batch: {exc}") from exc
+        if len(raw) > per_blob_limit:
+            raise ValueError(
+                f"transfer_batch blob size ({len(raw)} bytes) exceeds max_blob_bytes limit ({per_blob_limit})."
+            )
+        total_decoded_bytes += len(raw)
+        if total_decoded_bytes > total_limit:
+            raise ValueError(
+                f"transfer_batch total decoded size ({total_decoded_bytes} bytes) exceeds max_total_bytes limit ({total_limit})."
+            )
         computed_sha = _git_blob_sha1(raw)
         if expected_sha is not None and computed_sha != expected_sha:
             raise ValueError(
                 f"Transfer batch blob SHA mismatch: expected {expected_sha}, got {computed_sha}"
             )
-        decoded_blobs.append((computed_sha, raw))
+        decoded_by_sha[computed_sha] = raw
         verified_shas.add(computed_sha)
 
     raw_rows = transfer_batch.get("queue_rows")
     if raw_rows is None:
         raw_rows = transfer_batch.get("queue_lines")
     queue_rows: list[str] = []
+    referenced_shas: set[str] = set()
+    seen_rel_paths: set[str] = set()
     if raw_rows is not None:
         if not isinstance(raw_rows, list):
             raise ValueError(f"transfer_batch['queue_rows'] must be a list, got {type(raw_rows).__name__}")
+        if len(raw_rows) > max(blob_limit * 4, 256):
+            raise ValueError(f"transfer_batch['queue_rows'] has too many rows ({len(raw_rows)}).")
         for idx, row in enumerate(raw_rows):
             if not isinstance(row, str):
                 raise ValueError(f"transfer_batch queue_rows[{idx}] must be a string.")
@@ -284,27 +751,72 @@ def inject_transfer_batch_blobs(
                 raise ValueError(
                     f"transfer_batch queue_rows[{idx}] must have exactly 5 tab-separated columns (got {len(cols)})."
                 )
-            if any((not c) or any(ord(ch) < 32 for ch in c) for c in cols):
+            if any((not c) or any(ord(ch) < 32 or ord(ch) == 127 for ch in c) for c in cols):
                 raise ValueError(
                     f"transfer_batch queue_rows[{idx}] contains an empty column or control character."
                 )
-            rel_path = cols[1]
+            ts_col, rel_path, row_sha, target_col, lease_col = cols
+            if not _ASCII_DIGITS_RE.fullmatch(ts_col):
+                raise ValueError(
+                    f"transfer_batch queue_rows[{idx}] timestamp column must be ASCII digits: {ts_col!r}"
+                )
             if ".." in rel_path or not _QUEUE_ROW_PATH_RE.fullmatch(rel_path):
                 raise ValueError(
                     f"transfer_batch queue_rows[{idx}] has disallowed target path: {rel_path!r}"
                 )
-            row_sha = cols[2]
+            if allowed_rels is not None and rel_path not in allowed_rels:
+                raise ValueError(
+                    f"transfer_batch queue_rows[{idx}] path {rel_path!r} is not in allowed_rel_paths."
+                )
+            if rel_path in seen_rel_paths:
+                raise ValueError(
+                    f"transfer_batch queue_rows[{idx}] duplicates path {rel_path!r}."
+                )
+            seen_rel_paths.add(rel_path)
+            if expected_problem_id and allowed_rel_paths is None and len(seen_rel_paths) > 1:
+                raise ValueError(
+                    f"transfer_batch queue_rows[{idx}] contains multiple paths for single problem {expected_problem_id!r}."
+                )
             if not _LOWER_HEX40_RE.fullmatch(row_sha) or row_sha not in verified_shas:
                 raise ValueError(
                     f"transfer_batch queue_rows[{idx}] SHA {row_sha!r} is not a verified blob in this batch."
                 )
+            if any(ch.isspace() for ch in target_col) or validate_problem_id(target_col) != target_col:
+                raise ValueError(
+                    f"transfer_batch queue_rows[{idx}] has invalid problem target: {target_col!r}"
+                )
+            row_stem = rel_path.rsplit("/", 1)[-1][:-5]
+            m_red = re.match(r"^(.+)\.R\d+$", row_stem)
+            lease_target = m_red.group(1) if (rel_path.startswith("reductions/") and m_red) else row_stem
+            if target_col not in {row_stem, lease_target}:
+                raise ValueError(
+                    f"transfer_batch queue_rows[{idx}] target {target_col!r} does not match path {rel_path!r}."
+                )
+            if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in lease_col):
+                raise ValueError(
+                    f"transfer_batch queue_rows[{idx}] lease column contains whitespace or control chars: {lease_col!r}"
+                )
+            referenced_shas.add(row_sha)
             queue_rows.append(row)
 
+    unreferenced_shas = verified_shas - referenced_shas
+    if unreferenced_shas:
+        raise ValueError(
+            f"transfer_batch contains {len(unreferenced_shas)} unreferenced blob(s) not cited by any queue_rows entry."
+        )
+
     batch_dir = oma_root / ".oma" / "batch"
+    if (
+        is_link_or_junction(oma_root / ".oma")
+        or is_link_or_junction(batch_dir)
+        or is_link_or_junction(batch_dir / "files")
+        or is_link_or_junction(batch_dir / "queue.tsv")
+    ):
+        raise ValueError("Refusing to write transfer_batch through symlink or junction under .oma/batch.")
     mirror_batch_files = bool(queue_rows) or batch_dir.is_dir()
 
     written = 0
-    for computed_sha, raw in decoded_blobs:
+    for computed_sha, raw in decoded_by_sha.items():
         proc = subprocess.run(
             [git_bin, "-C", str(oma_root), "hash-object", "-w", "--stdin"],
             input=raw,
@@ -312,6 +824,7 @@ def inject_transfer_batch_blobs(
             stderr=subprocess.PIPE,
             timeout=30,
             check=False,
+            **hidden_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -326,35 +839,91 @@ def inject_transfer_batch_blobs(
         written += 1
 
     if queue_rows:
-        queue_tsv = batch_dir / "queue.tsv"
-        existing_lines: list[str] = []
-        if queue_tsv.is_file():
-            try:
-                existing_lines = [
-                    ln.rstrip("\r\n")
-                    for ln in queue_tsv.read_text(encoding="utf-8", errors="replace").splitlines()
-                    if ln.strip()
-                ]
-            except OSError:
-                existing_lines = []
-        seen = set(existing_lines)
-        merged = list(existing_lines)
-        changed = False
-        for row in queue_rows:
-            if row not in seen:
-                merged.append(row)
-                seen.add(row)
-                changed = True
-        if changed or not queue_tsv.is_file():
-            atomic_write_bytes(queue_tsv, ("\n".join(merged) + "\n").encode("utf-8"))
+        lock_guard = batch_dir / "lock.guard"
+        with file_lock(lock_guard, timeout_sec=10.0) as have_lock:
+            if not have_lock:
+                raise TimeoutError(f"Timed out waiting for batch queue lock: {lock_guard}")
+            batch_lock_dir = batch_dir / "lock"
+            if _oma_batch_lock_dir_is_live(batch_lock_dir):
+                raise RuntimeError(
+                    f"OMA_BATCH_LOCK_BUSY: active batch lock detected at {batch_lock_dir}; "
+                    "refusing to race oma.sh on queue.tsv."
+                )
+            queue_tsv = batch_dir / "queue.tsv"
+            if is_link_or_junction(queue_tsv):
+                raise ValueError(
+                    "Refusing to write transfer_batch queue.tsv through symlink or junction."
+                )
+            existing_lines: list[str] = []
+            if queue_tsv.is_file():
+                try:
+                    existing_lines = [
+                        ln.rstrip("\r\n")
+                        for ln in queue_tsv.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if ln.strip()
+                    ]
+                except OSError:
+                    existing_lines = []
+
+            def _row_dedup_key(line: str) -> tuple[str, str, str] | str:
+                parts = line.split("\t")
+                if len(parts) >= 4:
+                    return (parts[1].replace("\\", "/"), parts[2].lower(), parts[3])
+                return line
+
+            merged: list[str] = []
+            key_to_idx: dict[tuple[str, str, str] | str, int] = {}
+            changed = False
+            for ln in existing_lines:
+                rk = _row_dedup_key(ln)
+                if rk in key_to_idx:
+                    merged[key_to_idx[rk]] = ln
+                    changed = True
+                else:
+                    key_to_idx[rk] = len(merged)
+                    merged.append(ln)
+            for row in queue_rows:
+                rk = _row_dedup_key(row)
+                if rk in key_to_idx:
+                    idx = key_to_idx[rk]
+                    if merged[idx] != row:
+                        merged[idx] = row
+                        changed = True
+                else:
+                    key_to_idx[rk] = len(merged)
+                    merged.append(row)
+                    changed = True
+            if changed or not queue_tsv.is_file():
+                queue_tsv.parent.mkdir(parents=True, exist_ok=True)
+                tmp_q = queue_tsv.parent / f".{queue_tsv.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+                encoded_q = ("\n".join(merged) + "\n").encode("utf-8")
+                try:
+                    with tmp_q.open("wb") as qf:
+                        qf.write(encoded_q)
+                        qf.flush()
+                        try:
+                            os.fsync(qf.fileno())
+                        except OSError:
+                            pass
+                    replace_with_retry(tmp_q, queue_tsv)
+                except BaseException:
+                    tmp_q.unlink(missing_ok=True)
+                    raise
 
     return written
 
 
-def is_oma_tree_fresh(fc_dir: Path, rel_lean_path: Path) -> bool:
-    """Return True iff non-empty `.olean` AND `.trace` both exist and are >= source `.lean` mtime.
+def is_oma_tree_fresh(
+    fc_dir: Path,
+    rel_lean_path: Path,
+    *,
+    _visited: set[str] | None = None,
+) -> bool:
+    """Return True iff non-empty `.olean` AND `.trace` are fresh vs source, toolchain, and imports.
 
-    Automatically strips Lean guillemets (`«`, `»`) when mapping module paths to build outputs.
+    Automatically strips Lean guillemets (`«`, `»`) when mapping module paths to build outputs,
+    and cascades staleness across imported `OMAStatements.*`, `OMAReductions.*`, and local
+    `FormalConjectures.*` prerequisites as well as `lean-toolchain`.
     """
     try:
         root = Path(fc_dir)
@@ -396,8 +965,77 @@ def is_oma_tree_fresh(fc_dir: Path, rel_lean_path: Path) -> bool:
         tr_st = trace.stat()
         if ol_st.st_size <= 0 or tr_st.st_size <= 0:
             return False
-        return ol_st.st_mtime_ns >= src_st.st_mtime_ns and tr_st.st_mtime_ns >= src_st.st_mtime_ns
-    except OSError:
+        if ol_st.st_mtime_ns < src_st.st_mtime_ns or tr_st.st_mtime_ns < src_st.st_mtime_ns:
+            return False
+
+        tc_file = root / "lean-toolchain"
+        if tc_file.is_file():
+            tc_st = tc_file.stat()
+            if ol_st.st_mtime_ns < tc_st.st_mtime_ns or tr_st.st_mtime_ns < tc_st.st_mtime_ns:
+                return False
+
+        src_bytes = src.read_bytes()
+        if tr_st.st_size <= 65536:
+            tr_raw = trace.read_text(encoding="utf-8", errors="replace").strip()
+            if tr_raw.startswith("{"):
+                try:
+                    tr_meta = json.loads(tr_raw, parse_constant=reject_json_constant)
+                except Exception:
+                    tr_meta = None
+                if isinstance(tr_meta, dict):
+                    rec_tc = tr_meta.get("toolchain_sha256")
+                    if isinstance(rec_tc, str) and rec_tc.strip():
+                        cur_tc = _toolchain_sha256(root)
+                        if cur_tc and rec_tc.strip() != cur_tc:
+                            return False
+                    rec_sha = tr_meta.get("src_sha256")
+                    if isinstance(rec_sha, str) and len(rec_sha) == 64:
+                        if rec_sha.lower() != hashlib.sha256(src_bytes).hexdigest():
+                            return False
+
+        visited = _visited if _visited is not None else set()
+        clean_key = clean_rel.as_posix()
+        if clean_key in visited:
+            return True
+        visited.add(clean_key)
+
+        src_text = src_bytes.decode("utf-8", errors="replace")
+        for oma_mod in _extract_oma_imports(src_text):
+            dep_parts = strip_lean_guillemets(oma_mod).split(".")
+            if not dep_parts or any((not p) or p in (".", "..") for p in dep_parts):
+                continue
+            dep_rel = Path(*dep_parts).with_suffix(".lean")
+            dep_src = root / dep_rel
+            dep_ol = build_lib / dep_rel.with_suffix(".olean")
+            if dep_src.is_file():
+                if not is_oma_tree_fresh(root, dep_rel, _visited=visited):
+                    return False
+                dep_src_st = dep_src.stat()
+                if ol_st.st_mtime_ns < dep_src_st.st_mtime_ns or tr_st.st_mtime_ns < dep_src_st.st_mtime_ns:
+                    return False
+            if dep_ol.is_file():
+                dep_ol_st = dep_ol.stat()
+                if ol_st.st_mtime_ns < dep_ol_st.st_mtime_ns or tr_st.st_mtime_ns < dep_ol_st.st_mtime_ns:
+                    return False
+
+        for fc_mod in _extract_fc_imports(src_text):
+            dep_parts = strip_lean_guillemets(fc_mod).split(".")
+            if not dep_parts or any((not p) or p in (".", "..") for p in dep_parts):
+                continue
+            dep_rel = Path(*dep_parts).with_suffix(".lean")
+            dep_src = root / dep_rel
+            dep_ol = build_lib / dep_rel.with_suffix(".olean")
+            if dep_src.is_file():
+                dep_src_st = dep_src.stat()
+                if ol_st.st_mtime_ns < dep_src_st.st_mtime_ns:
+                    return False
+            if dep_ol.is_file():
+                dep_ol_st = dep_ol.stat()
+                if ol_st.st_mtime_ns < dep_ol_st.st_mtime_ns:
+                    return False
+
+        return True
+    except (OSError, ValueError):
         return False
 
 
@@ -406,8 +1044,7 @@ def is_oma_tree_fresh(fc_dir: Path, rel_lean_path: Path) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+_reject_json_constant = reject_json_constant
 
 
 def _safe_rel_path(rel: str | Path) -> Path:
@@ -495,20 +1132,27 @@ def _validate_fc_module(mod: Any) -> str:
 
 def _validate_problem_id(problem_id: Any) -> str:
     """Validate a verification `problem_id` against strict identifier rules (no `..`, no leading `-`)."""
-    if not isinstance(problem_id, str) or ".." in problem_id or not _PROBLEM_ID_RE.fullmatch(problem_id):
+    pid = validate_problem_id(problem_id)
+    if pid != problem_id:
         raise ValueError(f"Disallowed problem_id: {problem_id!r}")
-    return problem_id
+    return pid
 
 
 def _resolve_oma_write(oma_dir: Path, rel: Any) -> Path:
     """Resolve and allowlist-check a write destination inside `oma_dir`."""
     norm = _validate_oma_write_rel(rel)
     base = Path(oma_dir).resolve()
+    parts = norm.split("/")
+    cur = base
+    for part in parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(
+                f"Refusing write through symlinked oma_dir subdirectory: {cur.relative_to(base).as_posix()!r}"
+            )
     target = _resolve_within(base, norm)
-    top_dir = norm.split("/", 1)[0]
+    top_dir = parts[0]
     expected_prefix = base / top_dir
-    if expected_prefix.is_symlink():
-        raise ValueError(f"Refusing write through symlinked oma_dir subdirectory: {top_dir!r}")
     try:
         target.relative_to(expected_prefix)
     except ValueError as exc:
@@ -569,54 +1213,14 @@ def _local_toolchain_sha256(cfg: FleetConfig, fc_dir: Path | None = None) -> str
     return _toolchain_sha256(cfg.paths.fc_root)
 
 
-def _strip_lean_comments_minimal(text: str) -> str:
-    """Two-state Lean comment stripper handling string literals, `--` comments, and nested `/- ... -/`."""
-    out: list[str] = []
-    pos = 0
-    n = len(text)
-    depth = 0
-    while pos < n:
-        if depth == 0:
-            m = _LEAN_OUTSIDE_RE.search(text, pos)
-            if m is None:
-                out.append(text[pos:])
-                break
-            start, end = m.span()
-            if start > pos:
-                out.append(text[pos:start])
-            tok = m.group(0)
-            if tok.startswith('"'):
-                out.append(tok)
-            elif tok == "/-":
-                depth = 1
-            pos = end
-        else:
-            m = _LEAN_INSIDE_RE.search(text, pos)
-            if m is None:
-                seg = text[pos:]
-                if "\n" in seg:
-                    out.append("\n" * seg.count("\n"))
-                break
-            start, end = m.span()
-            seg = text[pos:start]
-            if "\n" in seg:
-                out.append("\n" * seg.count("\n"))
-            if m.group(0) == "/-":
-                depth += 1
-            else:
-                depth -= 1
-                if depth == 0:
-                    out.append(" ")
-            pos = end
-    return "".join(out)
+_strip_lean_comments_minimal = strip_lean_comments
 
 
 def _extract_fc_imports(lean_text: str) -> list[str]:
-    clean = _strip_lean_comments_minimal(lean_text)
     seen: list[str] = []
-    for m in _FC_IMPORT_RE.finditer(clean):
-        mod = m.group(1).strip()
-        if not mod or mod in seen:
+    for mod in extract_lean_imports(lean_text):
+        mod = mod.strip()
+        if not mod or not mod.startswith("FormalConjectures.") or mod in seen:
             continue
         try:
             _validate_fc_module(mod)
@@ -627,12 +1231,12 @@ def _extract_fc_imports(lean_text: str) -> list[str]:
 
 
 def _extract_oma_imports(lean_text: str) -> list[str]:
-    clean = _strip_lean_comments_minimal(lean_text)
     seen: list[str] = []
-    for m in _OMA_IMPORT_RE.finditer(clean):
-        mod = m.group(1).strip()
-        if mod and mod not in seen:
-            seen.append(mod)
+    for mod in extract_lean_imports(lean_text):
+        mod = mod.strip()
+        if not mod or mod in seen or not _OMA_MOD_RE.fullmatch(mod):
+            continue
+        seen.append(mod)
     return seen
 
 
@@ -646,11 +1250,131 @@ def _fallback_local_enabled(cfg: FleetConfig, options: dict[str, Any] | None = N
     return True
 
 
+def _prereq_sort_key(rel: str) -> tuple[int, str]:
+    norm = strip_lean_guillemets(str(rel).replace("\\", "/"))
+    if norm.startswith("OMAStatements/"):
+        return (0, norm)
+    if norm.startswith("OMAReductions/"):
+        return (1, norm)
+    if norm.startswith("oma:"):
+        return (3, norm)
+    return (2, norm)
+
+
+def _rel_to_lean_module(rel: str) -> str:
+    norm = str(rel).replace("\\", "/")
+    if norm.endswith(".lean"):
+        norm = norm[:-5]
+    return strip_lean_guillemets(".".join(p for p in norm.split("/") if p))
+
+
+def order_prereq_rels(
+    prereq_map: dict[str, bytes],
+    *,
+    exclude_dependents_of: str | None = None,
+    target_bytes: bytes | None = None,
+) -> list[str]:
+    """Topologically sort prerequisite relative paths so `OMAStatements` always precede `OMAReductions`.
+
+    When `exclude_dependents_of` is supplied, omits any prerequisite that transitively imports
+    the target (and any `OMAReductions/` entry not transitively imported by an `OMAStatements/`
+    target) so cold remote staging compiles prerequisites strictly before dependents.
+    """
+    keys = [k for k in prereq_map if isinstance(k, str)]
+    lean_keys = [k for k in keys if not k.startswith("oma:")]
+    other_keys = [k for k in keys if k.startswith("oma:")]
+
+    mod_to_rel: dict[str, str] = {}
+    deps_by_rel: dict[str, list[str]] = {}
+    raw_mods_by_rel: dict[str, set[str]] = {}
+    for rel in lean_keys:
+        mod_to_rel[_rel_to_lean_module(rel)] = rel
+
+    for rel in lean_keys:
+        txt = prereq_map[rel].decode("utf-8", errors="replace")
+        imp_mods = {strip_lean_guillemets(m) for m in _extract_oma_imports(txt)}
+        raw_mods_by_rel[rel] = imp_mods
+        deps_by_rel[rel] = [mod_to_rel[m] for m in imp_mods if m in mod_to_rel and mod_to_rel[m] != rel]
+
+    excluded: set[str] = set()
+    if exclude_dependents_of:
+        target_norm = exclude_dependents_of.replace("\\", "/")
+        target_mod = _rel_to_lean_module(target_norm)
+        target_clean = strip_lean_guillemets(target_norm)
+        target_is_statement = target_clean.startswith("OMAStatements/")
+
+        target_imported_rels: set[str] = set()
+        if target_bytes is not None:
+            t_txt = target_bytes.decode("utf-8", errors="replace")
+            stack = [
+                mod_to_rel[strip_lean_guillemets(m)]
+                for m in _extract_oma_imports(t_txt)
+                if strip_lean_guillemets(m) in mod_to_rel
+            ]
+            while stack:
+                cur = stack.pop()
+                if cur in target_imported_rels:
+                    continue
+                target_imported_rels.add(cur)
+                for dep in deps_by_rel.get(cur, ()):
+                    if dep not in target_imported_rels:
+                        stack.append(dep)
+
+        depends_on_target: dict[str, bool] = {}
+
+        def _imports_target(rel: str, stack_seen: set[str]) -> bool:
+            if rel in depends_on_target:
+                return depends_on_target[rel]
+            if rel in stack_seen:
+                return False
+            stack_seen.add(rel)
+            if target_mod and target_mod in raw_mods_by_rel.get(rel, ()):
+                depends_on_target[rel] = True
+                return True
+            for dep in deps_by_rel.get(rel, ()):
+                if _imports_target(dep, stack_seen):
+                    depends_on_target[rel] = True
+                    return True
+            depends_on_target[rel] = False
+            return False
+
+        for rel in lean_keys:
+            if _imports_target(rel, set()):
+                excluded.add(rel)
+            elif (
+                target_is_statement
+                and strip_lean_guillemets(rel.replace("\\", "/")).startswith("OMAReductions/")
+                and rel not in target_imported_rels
+            ):
+                excluded.add(rel)
+
+    ordered: list[str] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _visit(rel: str) -> None:
+        if rel in excluded or rel in visited or rel in visiting:
+            return
+        visiting.add(rel)
+        for dep in sorted(deps_by_rel.get(rel, ()), key=_prereq_sort_key):
+            _visit(dep)
+        visiting.discard(rel)
+        visited.add(rel)
+        ordered.append(rel)
+
+    for rel in sorted(lean_keys, key=_prereq_sort_key):
+        _visit(rel)
+    ordered.extend(sorted(other_keys, key=_prereq_sort_key))
+    return ordered
+
+
 def _collect_compile_bundle(
     req: CompileRequest,
     *,
-    lean_threads: int,
-    lean_memory_mb: int,
+    lean_threads: int | None = None,
+    lean_memory_mb: int | None = None,
+    rss_cap_mb: int | None = None,
+    slot_wait_timeout_sec: float | None = None,
     remote_fc_dir: str = "",
     remote_oma_dir: str = "",
 ) -> dict[str, Any]:
@@ -724,53 +1448,25 @@ def _collect_compile_bundle(
                 except OSError:
                     pass
 
-    # Topologically order prerequisites (OMAStatements before OMAReductions, parents before children)
-    rel_to_mod: dict[str, str] = {}
-    mod_to_rel: dict[str, str] = {}
-    for rel in prereq_map:
-        p_no_ext = rel[:-5] if rel.endswith(".lean") else rel
-        mod = ".".join(p_no_ext.split("/"))
-        rel_to_mod[rel] = mod
-        mod_to_rel[mod] = rel
-
-    ordered_rels: list[str] = []
-    visiting: set[str] = set()
-    visited_order: set[str] = set()
-
-    def _visit(rel: str) -> None:
-        if rel in visited_order or rel in visiting:
-            return
-        visiting.add(rel)
-        txt = prereq_map[rel].decode("utf-8", errors="replace")
-        for dep_mod in _extract_oma_imports(txt):
-            dep_rel = mod_to_rel.get(strip_lean_guillemets(dep_mod))
-            if dep_rel and dep_rel in prereq_map:
-                _visit(dep_rel)
-        visiting.discard(rel)
-        visited_order.add(rel)
-        ordered_rels.append(rel)
-
-    for rel in sorted(
-        prereq_map.keys(),
-        key=lambda r: (0 if r.startswith("OMAStatements/") else 1 if r.startswith("OMAReductions/") else 2, r),
-    ):
-        _visit(rel)
+    ordered_rels = order_prereq_rels(
+        prereq_map,
+        exclude_dependents_of=target_rel,
+        target_bytes=target_bytes,
+    )
 
     prereqs = [
         {"rel": rel, "b64": base64.b64encode(prereq_map[rel]).decode("ascii")}
         for rel in ordered_rels
     ]
 
-    return {
+    bundle: dict[str, Any] = {
         "action": "compile",
         "worker": str(req.worker or ""),
         "target_rel": target_rel,
         "target_b64": base64.b64encode(target_bytes).decode("ascii"),
         "prereqs": prereqs,
         "max_heartbeats": int(req.max_heartbeats or 0),
-        "timeout_sec": int(req.timeout_sec or 600),
-        "lean_threads": max(1, int(lean_threads)),
-        "lean_memory_mb": max(1024, int(lean_memory_mb)),
+        "timeout_sec": int(req.timeout_sec or _COMPILE_TIMEOUT_DEFAULT),
         "olean_out_rel": olean_out_rel,
         "extra_args": list(req.extra_args),
         "check_only": False,
@@ -778,119 +1474,183 @@ def _collect_compile_bundle(
         "remote_fc_dir": str(remote_fc_dir or ""),
         "remote_oma_dir": str(remote_oma_dir or ""),
     }
+    if lean_threads is not None and not isinstance(lean_threads, bool):
+        bundle["lean_threads"] = max(_THREADS_MIN, min(_THREADS_MAX, int(lean_threads)))
+    if lean_memory_mb is not None and not isinstance(lean_memory_mb, bool):
+        bundle["lean_memory_mb"] = max(1024, min(_MEM_MAX_MB, int(lean_memory_mb)))
+    if rss_cap_mb is not None and not isinstance(rss_cap_mb, bool) and int(rss_cap_mb) > 0:
+        bundle["rss_cap_mb"] = int(rss_cap_mb)
+    if slot_wait_timeout_sec is not None and not isinstance(slot_wait_timeout_sec, bool):
+        wait_f = float(slot_wait_timeout_sec)
+        if math.isfinite(wait_f) and wait_f > 0.0:
+            bundle["slot_wait_timeout_sec"] = max(_SLOT_WAIT_MIN, min(_SLOT_WAIT_MAX, wait_f))
+    return bundle
 
 
-def _collect_verify_prereqs(oma_dir: Path, fc_dir: Path, proof_path: Path) -> list[dict[str, str]]:
+def _collect_verify_prereqs(
+    oma_dir: Path,
+    fc_dir: Path,
+    proof_path: Path,
+    *,
+    max_total_bytes: int = 32 * 1024 * 1024,
+) -> list[dict[str, str]]:
     """Collect OMAStatements/OMAReductions sources referenced by `proof_path` for remote verify."""
-    if not proof_path.is_file():
+    if not proof_path.is_file() or is_link_or_junction(proof_path):
+        return []
+    if is_link_or_junction(Path(fc_dir)) or is_link_or_junction(Path(oma_dir)):
         return []
     fc_resolved = Path(fc_dir).resolve()
     oma_resolved = Path(oma_dir).resolve()
+    cap_bytes = max(1, int(max_total_bytes))
+    total_bytes = 0
     out_map: dict[str, bytes] = {}
-    queue: list[str] = [proof_path.read_text(encoding="utf-8", errors="replace")]
+    try:
+        initial_text = proof_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    queue: list[str] = [initial_text]
     seen: set[str] = set()
+
+    def _safe_read_contained(cand: Path, base_dir: Path, *, require_nonempty: bool = False) -> bytes | None:
+        nonlocal total_bytes
+        try:
+            safe_path = ensure_contained_path(cand, base_dir, allow_missing=False, require_file=True)
+            st = safe_path.stat()
+            if require_nonempty and st.st_size <= 0:
+                return None
+            if total_bytes + st.st_size > cap_bytes:
+                return None
+            raw = safe_path.read_bytes()
+        except (ValueError, OSError):
+            return None
+        if require_nonempty and not raw:
+            return None
+        if total_bytes + len(raw) > cap_bytes:
+            return None
+        total_bytes += len(raw)
+        return raw
+
     while queue:
         txt = queue.pop(0)
         for mod in _extract_oma_imports(txt):
             if mod in seen:
                 continue
             seen.add(mod)
-            rel_mod = Path(*strip_lean_guillemets(mod).split(".")).with_suffix(".lean")
-            cand = fc_resolved / rel_mod
-            if cand.is_file():
-                rel_posix = rel_mod.as_posix()
-                try:
-                    raw = cand.read_bytes()
-                    out_map[rel_posix] = raw
-                    queue.append(raw.decode("utf-8", errors="replace"))
-                except OSError:
-                    pass
+            parts = strip_lean_guillemets(mod).split(".")
+            if any((not p) or p in (".", "..") for p in parts):
+                continue
+            rel_mod = Path(*parts).with_suffix(".lean")
+            rel_posix = rel_mod.as_posix()
+            try:
+                _validate_fc_write_rel(rel_posix)
+            except ValueError:
+                continue
+            raw = _safe_read_contained(fc_resolved / rel_mod, fc_resolved, require_nonempty=False)
+            if raw is not None:
+                out_map[rel_posix] = raw
+                queue.append(raw.decode("utf-8", errors="replace"))
 
     # Also carry statement/reduction source files from oma_dir when present
-    stem = proof_path.stem
-    m_step = re.match(r"^(.+\.R\d+)\.H\d+$", stem)
-    cur = m_step.group(1) if m_step else stem
-    reds: list[str] = []
-    while True:
-        mr = re.match(r"^(.+)\.R\d+$", cur)
-        if not mr:
-            break
-        reds.append(cur)
-        parent = mr.group(1)
-        mp = re.match(r"^(.+\.R\d+)\.H\d+$", parent)
-        cur = mp.group(1) if mp else parent
-    root_id = cur
-    for rel_oma in [f"statements/{root_id}.lean", *[f"reductions/{r}.lean" for r in reversed(reds)]]:
-        cand = oma_resolved / rel_oma
-        if cand.is_file():
+    from ..lean_ops import prerequisite_chain
+
+    try:
+        root_id, reds = prerequisite_chain(proof_path.stem)
+    except ValueError:
+        root_id, reds = "", []
+    if root_id:
+        for rel_oma in [
+            f"statements/{root_id}.lean",
+            *[f"reductions/{r}.lean" for r in reds],
+            f"content/proposals/{root_id}.json",
+            f"content/physics/problems/{root_id}.json",
+        ]:
             try:
-                out_map[f"oma:{rel_oma}"] = cand.read_bytes()
-            except OSError:
-                pass
+                _validate_oma_write_rel(rel_oma)
+            except ValueError:
+                continue
+            raw = _safe_read_contained(oma_resolved / rel_oma, oma_resolved, require_nonempty=True)
+            if raw is not None:
+                out_map[f"oma:{rel_oma}"] = raw
 
-    return [{"rel": rel, "b64": base64.b64encode(raw).decode("ascii")} for rel, raw in out_map.items()]
+    ordered_rels = order_prereq_rels(out_map)
+    return [{"rel": rel, "b64": base64.b64encode(out_map[rel]).decode("ascii")} for rel in ordered_rels]
 
 
-def _acquire_lake_build_lock(lock_path: Path, *, timeout_sec: float = 300.0, stale_sec: float = 1800.0) -> str:
-    """Acquire an atomic cross-platform `oma_lake_build.lock` file, returning ownership token."""
+def _acquire_lake_build_lock(
+    lock_path: Path,
+    *,
+    timeout_sec: float = 300.0,
+    stale_sec: float = _LAKE_BUILD_LOCK_MIN_STALE_SEC,
+) -> str:
+    """Acquire an atomic cross-platform per-problem-root lock (`oma_lake_build_<root>.lock`, `oma_lake_build_fc.lock`, or `oma_lake_build_global.lock`), returning ownership token."""
     lp = Path(lock_path)
     lp.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        raw_stale = float(stale_sec)
+        eff_stale_sec = max(_LAKE_BUILD_LOCK_MIN_STALE_SEC, raw_stale) if math.isfinite(raw_stale) else _LAKE_BUILD_LOCK_MIN_STALE_SEC
+    except (TypeError, ValueError, OverflowError):
+        eff_stale_sec = _LAKE_BUILD_LOCK_MIN_STALE_SEC
     token = uuid.uuid4().hex
-    deadline = time.monotonic() + max(1.0, float(timeout_sec))
     payload = (
-        f'{{"pid":{os.getpid()},"boot_id":"{host_boot_id()}",'
-        f'"proc_start":"{process_start_id(os.getpid())}",'
-        f'"token":"{token}","ts":{time.time():.3f}}}\n'
-    ).encode("utf-8")
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "boot_id": host_boot_id(),
+                "proc_start": process_start_id(os.getpid()),
+                "token": token,
+                "ts": round(time.time(), 3),
+                "stale_sec": round(eff_stale_sec, 1),
+            }
+        )
+        + "\n"
+    )
 
-    while True:
+    def _is_stale(path: Path) -> bool:
         try:
-            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            st = path.stat()
+            age = time.time() - st.st_mtime
+            raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return False
+        if not raw:
+            return age > 15.0
+        if raw.startswith("{"):
             try:
-                os.write(fd, payload)
-            finally:
-                os.close(fd)
-            return token
-        except FileExistsError:
-            try:
-                st = lp.stat()
-                age = time.time() - st.st_mtime
-                raw = lp.read_text(encoding="utf-8", errors="replace").strip()
-                dead = False
-                if raw.startswith("{"):
-                    import json as _json
+                meta = json.loads(raw, parse_constant=reject_json_constant)
+                if isinstance(meta, dict):
+                    owner_limit = eff_stale_sec
+                    raw_owner_stale = meta.get("stale_sec")
+                    if (
+                        isinstance(raw_owner_stale, (int, float))
+                        and not isinstance(raw_owner_stale, bool)
+                        and math.isfinite(raw_owner_stale)
+                    ):
+                        owner_limit = max(owner_limit, float(raw_owner_stale))
+                    return (not lock_owner_is_alive(meta)) or age > owner_limit
+            except Exception:
+                return age > 15.0
+        return age > 15.0
 
-                    try:
-                        meta = _json.loads(raw)
-                        if isinstance(meta, dict):
-                            dead = (not lock_owner_is_alive(meta)) or age > stale_sec
-                    except Exception:
-                        dead = age > 15.0
-                else:
-                    dead = age > 15.0
-                if dead:
-                    lp.unlink(missing_ok=True)
-                    continue
-            except OSError:
-                pass
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for lake build lock: {lp}")
-            time.sleep(0.25)
+    fd = acquire_reapable_lock(
+        lp,
+        payload=payload,
+        is_stale_fn=_is_stale,
+        timeout_sec=max(1.0, float(timeout_sec)),
+        poll_sec=0.25,
+    )
+    if fd is None:
+        raise TimeoutError(f"Timed out waiting for lake build lock: {lp}")
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return token
 
 
 def _release_lake_build_lock(lock_path: Path, token: str | None) -> None:
     if not token:
         return
-    lp = Path(lock_path)
-    try:
-        if lp.is_file():
-            import json as _json
-
-            meta = _json.loads(lp.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(meta, dict) and meta.get("token") == token:
-                lp.unlink(missing_ok=True)
-    except Exception:
-        pass
+    release_reapable_lock(Path(lock_path), expected_token=token, owner_pid=os.getpid())
 
 
 def _extract_root_key(problem_or_path: str | Path) -> str:
@@ -903,6 +1663,115 @@ def _extract_root_key(problem_or_path: str | Path) -> str:
     return s or "default"
 
 
+def cleanup_packaged_batch_rows(
+    oma_dir: Path,
+    row_keys: Iterable[str | tuple[str, ...]],
+) -> int:
+    """Remove packaged rows from `.oma/batch/queue.tsv` and unlink unreferenced blob files.
+
+    Holds `.oma/batch/lock.guard` and refuses to mutate while `.oma/batch/lock` is live so
+    remote cleanup never races upstream `oma.sh`.
+    """
+    oma_root = Path(oma_dir)
+    batch_dir = oma_root / ".oma" / "batch"
+    queue_tsv = batch_dir / "queue.tsv"
+    if (
+        is_link_or_junction(oma_root / ".oma")
+        or is_link_or_junction(batch_dir)
+        or is_link_or_junction(batch_dir / "files")
+        or is_link_or_junction(queue_tsv)
+    ):
+        raise ValueError("Refusing to clean up .oma/batch through symlink or junction.")
+    if not queue_tsv.is_file():
+        return 0
+
+    exact_rows: set[str] = set()
+    dedup_keys: set[tuple[str, str, str]] = set()
+    pair_keys: set[tuple[str, str]] = set()
+    shas: set[str] = set()
+    rel_or_targets: set[str] = set()
+    for item in row_keys:
+        if isinstance(item, tuple):
+            if len(item) >= 3:
+                dedup_keys.add((str(item[0]).replace("\\", "/"), str(item[1]).lower(), str(item[2])))
+            elif len(item) == 2:
+                pair_keys.add((str(item[0]).replace("\\", "/"), str(item[1]).lower()))
+            continue
+        if not isinstance(item, str):
+            continue
+        s = item.rstrip("\r\n")
+        if not s:
+            continue
+        if "\t" in s:
+            exact_rows.add(s)
+            parts = s.split("\t")
+            if len(parts) >= 4:
+                dedup_keys.add((parts[1].replace("\\", "/"), parts[2].lower(), parts[3]))
+        elif _HEX40_RE.fullmatch(s):
+            shas.add(s.lower())
+        else:
+            rel_or_targets.add(s.replace("\\", "/"))
+
+    if not (exact_rows or dedup_keys or pair_keys or shas or rel_or_targets):
+        return 0
+
+    lock_guard = batch_dir / "lock.guard"
+    with file_lock(lock_guard, timeout_sec=10.0) as have_lock:
+        if not have_lock:
+            raise TimeoutError(f"Timed out waiting for batch queue lock: {lock_guard}")
+        batch_lock_dir = batch_dir / "lock"
+        if _oma_batch_lock_dir_is_live(batch_lock_dir):
+            raise RuntimeError(
+                f"OMA_BATCH_LOCK_BUSY: active batch lock detected at {batch_lock_dir}; "
+                "refusing to race oma.sh on queue.tsv."
+            )
+        if not queue_tsv.is_file():
+            return 0
+        existing_lines = [
+            ln.rstrip("\r\n")
+            for ln in queue_tsv.read_text(encoding="utf-8", errors="replace").splitlines()
+            if ln.strip()
+        ]
+        kept: list[str] = []
+        removed_shas: set[str] = set()
+        kept_shas: set[str] = set()
+        removed_count = 0
+
+        for ln in existing_lines:
+            parts = ln.split("\t")
+            row_rel = parts[1].replace("\\", "/") if len(parts) >= 2 else ""
+            row_sha = parts[2].strip().lower() if len(parts) >= 3 else ""
+            row_target = parts[3] if len(parts) >= 4 else ""
+            matched = (
+                ln in exact_rows
+                or (len(parts) >= 4 and (row_rel, row_sha, row_target) in dedup_keys)
+                or (len(parts) >= 3 and (row_rel, row_sha) in pair_keys)
+                or (bool(row_sha) and row_sha in shas)
+                or (bool(row_rel) and row_rel in rel_or_targets)
+                or (bool(row_target) and row_target in rel_or_targets)
+            )
+            if matched:
+                removed_count += 1
+                if _LOWER_HEX40_RE.fullmatch(row_sha):
+                    removed_shas.add(row_sha)
+            else:
+                kept.append(ln)
+                if _LOWER_HEX40_RE.fullmatch(row_sha):
+                    kept_shas.add(row_sha)
+
+        if removed_count > 0:
+            if kept:
+                atomic_write_bytes(queue_tsv, ("\n".join(kept) + "\n").encode("utf-8"))
+            else:
+                queue_tsv.unlink(missing_ok=True)
+            files_dir = batch_dir / "files"
+            for sha in removed_shas - kept_shas:
+                bf = files_dir / sha
+                if not is_link_or_junction(bf):
+                    bf.unlink(missing_ok=True)
+        return removed_count
+
+
 def _package_local_transfer_batch(
     oma_dir: Path,
     problem_id: str,
@@ -910,82 +1779,134 @@ def _package_local_transfer_batch(
     pre_queue_lines: set[str],
     *,
     git_bin: str = "git",
+    include_existing_if_empty: bool = False,
+    cleanup_after: bool = False,
 ) -> dict[str, Any]:
-    """Collect newly queued `.oma/batch` blobs & rows after a verified run (zero credentials)."""
-    batch_dir = oma_dir / ".oma" / "batch"
+    """Collect newly queued (or matching existing) `.oma/batch` blobs & rows after a verified run.
+
+    Omits any queue row whose referenced blob cannot be loaded so callers never receive dangling
+    rows, records `dropped_missing_blob` when any matching row was dropped, and filters to
+    `target_path`'s relative path when resolvable inside `oma_dir`.
+    """
+    oma_root = Path(oma_dir)
+    batch_dir = oma_root / ".oma" / "batch"
     queue_tsv = batch_dir / "queue.tsv"
     new_rows: list[str] = []
     blobs: dict[str, str] = {}
+    dropped_missing_blob = 0
 
-    if queue_tsv.is_file():
-        try:
-            for ln in queue_tsv.read_text(encoding="utf-8", errors="replace").splitlines():
-                clean = ln.rstrip("\r\n")
-                if clean and clean not in pre_queue_lines:
-                    new_rows.append(clean)
-                    cols = clean.split("\t")
-                    if len(cols) >= 3 and _HEX40_RE.fullmatch(cols[2].strip()):
-                        sha = cols[2].strip().lower()
-                        bf = batch_dir / "files" / sha
-                        if bf.is_file():
-                            blobs[sha] = base64.b64encode(bf.read_bytes()).decode("ascii")
-                        elif (oma_dir / ".git").exists():
-                            p = subprocess.run(
-                                [git_bin, "-C", str(oma_dir), "cat-file", "blob", sha],
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
-                                timeout=15,
-                                check=False,
-                            )
-                            if p.returncode == 0:
-                                blobs[sha] = base64.b64encode(p.stdout).decode("ascii")
-        except OSError:
-            pass
+    try:
+        target_rel = Path(target_path).resolve().relative_to(oma_root.resolve()).as_posix()
+    except (OSError, ValueError):
+        target_rel = ""
+    filter_rel = target_rel if (target_rel and _QUEUE_ROW_PATH_RE.fullmatch(target_rel)) else ""
 
-    if not blobs and target_path.is_file():
-        raw = target_path.read_bytes()
-        sha = ""
-        if (oma_dir / ".git").exists():
+    def _read_blob_b64(sha: str) -> str | None:
+        bf = batch_dir / "files" / sha
+        if bf.is_file() and not is_link_or_junction(bf):
+            try:
+                return base64.b64encode(bf.read_bytes()).decode("ascii")
+            except OSError:
+                return None
+        if (oma_root / ".git").exists():
             p = subprocess.run(
-                [git_bin, "-C", str(oma_dir), "hash-object", "--stdin"],
-                input=raw,
+                [git_bin, "-C", str(oma_root), "cat-file", "blob", sha],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=15,
                 check=False,
+                **hidden_subprocess_kwargs(),
             )
             if p.returncode == 0:
-                sha = p.stdout.decode("utf-8", errors="replace").strip().lower()
-        if not _HEX40_RE.fullmatch(sha):
-            # Pure git blob SHA-1 fallback when target dir has no .git
-            header = f"blob {len(raw)}\x00".encode("ascii")
-            sha = hashlib.sha1(header + raw).hexdigest()
-        blobs[sha] = base64.b64encode(raw).decode("ascii")
+                return base64.b64encode(p.stdout).decode("ascii")
+        return None
 
-    return {
+    if queue_tsv.is_file():
+        try:
+            all_lines = [
+                ln.rstrip("\r\n")
+                for ln in queue_tsv.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip()
+            ]
+        except OSError:
+            all_lines = []
+        for clean in all_lines:
+            if clean in pre_queue_lines:
+                continue
+            cols = clean.split("\t")
+            if len(cols) != 5:
+                continue
+            row_rel = cols[1].replace("\\", "/")
+            if filter_rel and row_rel != filter_rel:
+                continue
+            raw_sha = cols[2].strip()
+            if not _HEX40_RE.fullmatch(raw_sha):
+                continue
+            sha = raw_sha.lower()
+            b64 = _read_blob_b64(sha)
+            if b64 is None:
+                dropped_missing_blob += 1
+                continue
+            new_rows.append(clean)
+            blobs[sha] = b64
+
+        if not new_rows and include_existing_if_empty and filter_rel:
+            for clean in reversed(all_lines):
+                cols = clean.split("\t")
+                if (
+                    len(cols) == 5
+                    and cols[1].replace("\\", "/") == filter_rel
+                    and _HEX40_RE.fullmatch(cols[2].strip())
+                ):
+                    sha = cols[2].strip().lower()
+                    b64 = _read_blob_b64(sha)
+                    if b64 is not None:
+                        new_rows.append(clean)
+                        blobs[sha] = b64
+                        break
+                    dropped_missing_blob += 1
+
+    if cleanup_after and new_rows and not dropped_missing_blob:
+        cleanup_packaged_batch_rows(oma_root, new_rows)
+
+    result: dict[str, Any] = {
         "problem_id": problem_id,
         "blobs": blobs,
         "queue_rows": new_rows,
     }
+    if dropped_missing_blob > 0:
+        result["dropped_missing_blob"] = dropped_missing_blob
+    return result
 
 
 from .http_worker import CompileWorkerServer, HTTPCompileBackend, run_compile_worker_server
 from .hybrid import HybridBackend
-from .ssh_offload import SSHCompileBackend
+from .ssh_offload import SSHCompileBackend, validate_ssh_bin, validate_ssh_options
 
 __all__ = [
     "CompileWorkerServer",
     "HTTPCompileBackend",
     "HybridBackend",
+    "MAX_OLEAN_TRANSFER_BYTES",
     "SSHCompileBackend",
+    "cleanup_packaged_batch_rows",
     "compute_remote_slots",
+    "encode_olean_artifact",
     "extract_hard_lean_errors",
     "format_lean_diagnostics",
     "has_functional_local_lake",
     "inject_transfer_batch_blobs",
     "is_oma_tree_fresh",
+    "olean_platform_subdir",
     "oma_root_lock_name",
+    "order_prereq_rels",
+    "remote_oma_verify_lock",
+    "resolve_remote_compile_limits",
     "run_compile_worker_server",
     "strip_lean_guillemets",
+    "validate_ssh_bin",
+    "validate_ssh_options",
     "write_if_changed",
+    "write_olean_and_trace",
+    "write_oma_trace",
 ]

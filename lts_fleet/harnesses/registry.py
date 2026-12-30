@@ -1,8 +1,11 @@
 """Tier-1 agent harness detection and atomic MCP registration for lts-fleet.
 
-Maintains a strict provider-boundary invariant: only inspects standard CLI
-binaries and standard MCP registration files, and never reads private session
-transcripts or automates another harness's UI.
+Fleet CLI, MCP, and harness registration remain strictly provider-isolated:
+this module only inspects standard CLI binaries and standard MCP registration
+files, and never automates another harness's UI or mutates external session
+state. One documented local-only GUI exception (`lts_fleet.transcript_feed`)
+reads external harness session files read-only for the local Overview rails
+using exact workspace-path matching and secret redaction.
 """
 from __future__ import annotations
 
@@ -11,8 +14,12 @@ import datetime as _dt
 import json
 import math
 import os
+import re
 import shutil
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +33,15 @@ from ..config import (
     VALID_HARNESSES,
     atomic_write_bytes,
     atomic_write_text,
+    detect_portable_bin_dir,
+    file_lock,
     is_link_or_junction,
+    resolve_console_python,
 )
+
+_ORIG_DETECT_PORTABLE_BIN_DIR = detect_portable_bin_dir
+_SEMVER_DIR_RE = re.compile(r"^v?(\d+(?:\.\d+)*)$")
+from ..resources import hidden_subprocess_kwargs
 
 TIER1_HARNESSES: tuple[str, ...] = (
     "antigravity",
@@ -39,12 +53,29 @@ TIER1_HARNESSES: tuple[str, ...] = (
 MCP_SERVER_NAME = "lefttosolve-fleet"
 
 _VALID_SCOPES: tuple[str, ...] = ("workspace", "user")
+_VALID_MCP_ROLES: tuple[str, ...] = ("", "all", "solver", "overseer")
+
+
+def _normalize_mcp_role(role: str = "") -> str:
+    """Validate optional MCP server role (`""`, `"all"`, `"solver"`, `"overseer"`)."""
+    if role is None:
+        return ""
+    if not isinstance(role, str):
+        raise ValueError(
+            f"Invalid MCP role {role!r}; expected one of '', 'all', 'solver', 'overseer'."
+        )
+    r = role.strip().lower()
+    if r not in _VALID_MCP_ROLES:
+        raise ValueError(
+            f"Invalid MCP role {role!r}; expected one of '', 'all', 'solver', 'overseer'."
+        )
+    return r
 
 _HARNESS_SPECS: dict[str, dict[str, Any]] = {
     "antigravity": {
-        "display_name": "Antigravity",
-        "mode": "ide",
-        "binaries": ("antigravity",),
+        "display_name": "Antigravity (agy)",
+        "mode": "cli+ide",
+        "binaries": ("agy", "antigravity"),
         "format": "json",
         "workspace_rel": Path(".antigravity") / "mcp.json",
         "user_rel": Path(".gemini") / "antigravity" / "mcp_config.json",
@@ -60,8 +91,8 @@ _HARNESS_SPECS: dict[str, dict[str, Any]] = {
         "user_writable": True,
     },
     "codex": {
-        "display_name": "Codex CLI",
-        "mode": "cli",
+        "display_name": "Codex",
+        "mode": "cli+app",
         "binaries": ("codex",),
         "format": "toml",
         "workspace_rel": Path(".codex") / "config.toml",
@@ -89,48 +120,280 @@ _HARNESS_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+_CODEX_APPX_CACHE: dict[str, tuple[float, str | None]] = {}
+_CODEX_APPX_CACHE_LOCK = threading.Lock()
+_CODEX_APPX_CACHE_TTL_SEC = 60.0
+_CODEX_APPX_NEGATIVE_TTL_SEC = 600.0
+_MSIX_VERSION_RE = re.compile(r"^[^_]+_(\d+(?:\.\d+)*)")
+
+
+def _msix_version_key(name: str) -> tuple[tuple[int, ...], str]:
+    """Parse numeric MSIX package version tuple so e.g. 2.10 sorts above 2.9."""
+    m = _MSIX_VERSION_RE.match(name)
+    if m:
+        try:
+            return (tuple(int(part) for part in m.group(1).split(".")), name)
+        except ValueError:
+            pass
+    return ((), name)
+
+
+def _resolve_windowsapps_codex_binary(*, refresh: bool = False) -> str | None:
+    """Locate the bundled Codex CLI binary inside WindowsApps MSIX installs (Windows only)."""
+    if sys.platform != "win32":
+        return None
+    prog_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    win_apps = prog_files / "WindowsApps"
+    cache_key = str(win_apps)
+
+    with _CODEX_APPX_CACHE_LOCK:
+        now = time.monotonic()
+        if not refresh:
+            cached = _CODEX_APPX_CACHE.get(cache_key)
+            if cached is not None:
+                ttl = _CODEX_APPX_CACHE_TTL_SEC if cached[1] is not None else _CODEX_APPX_NEGATIVE_TTL_SEC
+                if (now - cached[0]) < ttl:
+                    if cached[1] is None or Path(cached[1]).is_file():
+                        return cached[1]
+
+        result: str | None = None
+        try:
+            if win_apps.is_dir():
+                pkg_dirs = sorted(
+                    (p for p in win_apps.glob("OpenAI.Codex_*") if p.is_dir()),
+                    key=lambda p: _msix_version_key(p.name),
+                    reverse=True,
+                )
+                for pkg in pkg_dirs:
+                    cand = pkg / "app" / "resources" / "codex.exe"
+                    try:
+                        if cand.is_file():
+                            result = str(cand)
+                            break
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+        # WindowsApps blocks unprivileged directory enumeration (glob returns []), so fall back to Get-AppxPackage.
+        if result is None:
+            ps_bin = shutil.which("powershell") or "powershell"
+            try:
+                proc = subprocess.run(
+                    [
+                        ps_bin,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object { try { [version]$_.Version } catch { [version]'0.0' } } -Descending | Select-Object -First 1).InstallLocation",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    stdin=subprocess.DEVNULL,
+                    **hidden_subprocess_kwargs(),
+                )
+                if proc.returncode == 0:
+                    loc = (proc.stdout or "").strip()
+                    if loc:
+                        cand = Path(loc) / "app" / "resources" / "codex.exe"
+                        if cand.is_file():
+                            result = str(cand)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        _CODEX_APPX_CACHE[cache_key] = (time.monotonic(), result)
+        return result
+
+
+def _nvm_node_bin_dirs(home: Path) -> list[Path]:
+    """Return nvm Node `bin/` directories sorted highest version first (numeric tuple sort)."""
+    versions_dir = home / ".nvm" / "versions" / "node"
+    try:
+        if not versions_dir.is_dir():
+            return []
+        entries = list(versions_dir.iterdir())
+    except OSError:
+        return []
+
+    def _ver_key(p: Path) -> tuple[int, tuple[int, ...], str]:
+        m = _SEMVER_DIR_RE.match(p.name.strip())
+        if m:
+            try:
+                return (1, tuple(int(part) for part in m.group(1).split(".")), p.name)
+            except ValueError:
+                pass
+        return (0, (), p.name)
+
+    out: list[Path] = []
+    for entry in sorted(entries, key=_ver_key, reverse=True):
+        try:
+            bin_dir = entry / "bin"
+            if entry.is_dir() and bin_dir.is_dir():
+                out.append(bin_dir)
+        except OSError:
+            continue
+    return out
+
+
 def _resolve_first_binary(candidates: tuple[str, ...]) -> str | None:
     for name in candidates:
         found = shutil.which(name)
         if found:
             return found
+    # Check common per-user CLI directories that may not be on inherited PATH yet
+    extra_dirs: list[Path] = []
+    home = Path.home()
+    extra_dirs.append(home / ".local" / "bin")
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA")
+        roaming_app = os.environ.get("APPDATA")
+        if local_app:
+            extra_dirs.append(Path(local_app) / "agy" / "bin")
+            extra_dirs.append(Path(local_app) / "Volta" / "bin")
+        if roaming_app:
+            extra_dirs.append(Path(roaming_app) / "npm")
+        extra_dirs.append(home / ".bun" / "bin")
+        exts = (".exe", ".cmd", ".bat")
+    else:
+        extra_dirs.extend(
+            [
+                home / ".npm-global" / "bin",
+                home / ".volta" / "bin",
+                home / ".bun" / "bin",
+                Path("/usr/local/bin"),
+                Path("/opt/homebrew/bin"),
+                Path("/home/linuxbrew/.linuxbrew/bin"),
+                *_nvm_node_bin_dirs(home),
+            ]
+        )
+        exts = ("",)
+
+    for d in extra_dirs:
+        try:
+            if not d.is_dir():
+                continue
+        except OSError:
+            continue
+        for name in candidates:
+            for ext in exts:
+                cand = d / f"{name}{ext}"
+                try:
+                    if cand.is_file() and (sys.platform == "win32" or os.access(cand, os.X_OK)):
+                        return str(cand)
+                except OSError:
+                    continue
+    if sys.platform == "win32" and "codex" in candidates:
+        return _resolve_windowsapps_codex_binary()
     return None
 
 
-def _resolve_lts_fleet_command(cfg: FleetConfig) -> tuple[str, list[str]]:
+def _detect_desktop_or_config_install(hid: str, user_path: Path) -> tuple[bool, str]:
+    """Detect desktop-app or config-backed harness installs (e.g. Windows Codex AppX, Antigravity IDE)."""
+    home = Path.home()
+    if hid == "antigravity":
+        if (home / ".gemini" / "antigravity").is_dir():
+            return True, "Antigravity config (~/.gemini/antigravity)"
+        return False, ""
+    if hid == "codex":
+        if sys.platform == "win32":
+            local_app = os.environ.get("LOCALAPPDATA")
+            if local_app:
+                win_apps = Path(local_app) / "Microsoft" / "WindowsApps"
+                try:
+                    if win_apps.is_dir():
+                        if (win_apps / "codex-core-command-runner.exe").exists() or any(
+                            win_apps.glob("OpenAI.Codex_*")
+                        ):
+                            return True, "Codex Desktop App (WindowsApps)"
+                except OSError:
+                    pass
+        if user_path.is_file():
+            return True, "Codex config (~/.codex/config.toml)"
+        return False, ""
+    if hid == "claude-code":
+        if user_path.is_file():
+            return True, "Claude Code config (~/.claude.json)"
+        return False, ""
+    if hid == "gemini-cli":
+        # Check settings.json explicitly (not ~/.gemini dir alone, which Antigravity also uses)
+        if user_path.is_file():
+            return True, "Gemini CLI config (~/.gemini/settings.json)"
+        return False, ""
+    if hid == "grok-build":
+        if user_path.is_file():
+            return True, "Grok Build config (~/.grok/mcp.json)"
+        return False, ""
+    return False, ""
+
+
+def _detect_portable_bundle_bin() -> str:
+    """Return portable bundle `bin/` dir without dereferencing venv symlinks via `Path.resolve()`."""
+    if detect_portable_bin_dir is _ORIG_DETECT_PORTABLE_BIN_DIR and sys.executable:
+        parent = Path(os.path.abspath(sys.executable)).parent
+        if not (
+            parent.name.lower() == "runtime"
+            or (parent.name == "bin" and parent.parent.name == "runtime")
+        ):
+            return ""
+    return detect_portable_bin_dir()
+
+
+def _resolve_lts_fleet_command(cfg: FleetConfig, role: str = "") -> tuple[str, list[str]]:
     """Resolve portable `(command, args)` for invoking `lts-fleet --config <cfg> mcp`."""
+    norm_role = _normalize_mcp_role(role)
+    role_args = ["--role", norm_role] if norm_role in ("solver", "overseer") else []
     cfg_arg = str(cfg.config_path)
 
-    # Prefer a console script co-located with the active Python interpreter first.
+    # In portable bundles, always invoke the embedded runtime directly with -I instead of
+    # selecting a .cmd/.bat shim or falling through to an unrelated global lts-fleet on PATH.
+    if _detect_portable_bundle_bin():
+        py_exec = os.path.abspath(str(resolve_console_python())) if sys.executable else "python"
+        return py_exec, ["-I", "-X", "utf8", "-m", "lts_fleet", "--config", cfg_arg, "mcp", *role_args]
+
+    # Prefer a console script co-located with the active Python interpreter without dereferencing venv symlinks.
     if sys.executable:
-        bin_dir = Path(sys.executable).resolve().parent
+        bin_dir = Path(os.path.abspath(sys.executable)).parent
         script_names = ("lts-fleet.exe", "lts-fleet") if sys.platform == "win32" else ("lts-fleet",)
         for sname in script_names:
             cand = bin_dir / sname
             try:
                 if cand.is_file() and (sys.platform == "win32" or os.access(cand, os.X_OK)):
-                    return str(cand), ["--config", cfg_arg, "mcp"]
+                    return str(cand), ["--config", cfg_arg, "mcp", *role_args]
             except OSError:
                 continue
 
     found = shutil.which("lts-fleet")
+    rejected_win_shim = False
     if found:
-        return found, ["--config", cfg_arg, "mcp"]
+        if sys.platform == "win32" and Path(found).suffix.lower() in (".cmd", ".bat"):
+            rejected_win_shim = True
+        else:
+            return found, ["--config", cfg_arg, "mcp", *role_args]
 
-    py_exec = str(Path(sys.executable).resolve()) if sys.executable else "python"
-    return py_exec, ["-X", "utf8", "-m", "lts_fleet", "--config", cfg_arg, "mcp"]
+    py_exec = os.path.abspath(str(resolve_console_python())) if sys.executable else "python"
+    if rejected_win_shim or getattr(sys.flags, "isolated", 0):
+        iso_flags = ["-I"]
+    else:
+        iso_flags = ["-s", "-P"] if sys.version_info >= (3, 11) else ["-s"]
+    return py_exec, [*iso_flags, "-X", "utf8", "-m", "lts_fleet", "--config", cfg_arg, "mcp", *role_args]
 
 
-def build_mcp_server_entry(cfg: FleetConfig) -> dict[str, Any]:
+def build_mcp_server_entry(cfg: FleetConfig, role: str = "") -> dict[str, Any]:
     """Build the portable MCP server descriptor for `lefttosolve-fleet`."""
-    command, args = _resolve_lts_fleet_command(cfg)
+    command, args = _resolve_lts_fleet_command(cfg, role=role)
+    env: dict[str, str] = {
+        "LTS_FLEET_CONFIG": str(cfg.config_path),
+        "PYTHONUTF8": "1",
+    }
+    if "-m" in args and "lts_fleet" in args:
+        env["PYTHONNOUSERSITE"] = "1"
+        env["PYTHONHOME"] = ""
+        env["PYTHONPATH"] = ""
     return {
         "command": command,
         "args": args,
-        "env": {
-            "LTS_FLEET_CONFIG": str(cfg.config_path),
-            "PYTHONUTF8": "1",
-        },
+        "env": env,
     }
 
 
@@ -142,7 +405,7 @@ def _json_has_mcp_server(path: Path, server_name: str = MCP_SERVER_NAME) -> bool
     if not path.is_file() or is_link_or_junction(path):
         return False
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        raw = path.read_text(encoding="utf-8-sig", errors="replace").strip()
         if not raw:
             return False
         data = json.loads(raw, parse_constant=_reject_json_constant)
@@ -591,7 +854,7 @@ def _toml_has_mcp_server(path: Path, server_name: str = MCP_SERVER_NAME) -> bool
     if not path.is_file() or is_link_or_junction(path):
         return False
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return False
     if not raw.strip():
@@ -864,14 +1127,17 @@ def detect_installed_harnesses(cfg: FleetConfig) -> list[dict[str, Any]]:
 
     for hid in TIER1_HARNESSES:
         spec = _HARNESS_SPECS[hid]
-        cli_bin = _resolve_first_binary(spec["binaries"])
-        if hid == "antigravity":
-            ag_dir = Path.home() / ".gemini" / "antigravity"
-            installed = bool(cli_bin) or ag_dir.is_dir()
-        else:
-            installed = bool(cli_bin)
-
         ws_path, user_path = _config_paths_for_harness(cfg, hid)
+        cli_bin = _resolve_first_binary(spec["binaries"])
+        app_found, detect_source = _detect_desktop_or_config_install(hid, user_path)
+        installed = bool(cli_bin) or app_found
+        if cli_bin and app_found:
+            detect_note = f"{Path(cli_bin).name} + {detect_source}"
+        elif cli_bin:
+            detect_note = f"CLI: {Path(cli_bin).name}"
+        else:
+            detect_note = detect_source
+
         fmt = str(spec["format"])
         ws_reg = _is_mcp_registered_at(ws_path, fmt)
         user_reg = _is_mcp_registered_at(user_path, fmt)
@@ -894,6 +1160,7 @@ def detect_installed_harnesses(cfg: FleetConfig) -> list[dict[str, Any]]:
                 "mode": str(spec["mode"]),
                 "cli_binary": cli_bin,
                 "installed": installed,
+                "detection_source": detect_note,
                 "config_path": str(effective_cfg),
                 "workspace_config_path": str(ws_path),
                 "user_config_path": str(user_path),
@@ -916,59 +1183,70 @@ def _merge_json_mcp_file(
     if is_link_or_junction(target_path):
         raise OSError(f"Refusing to modify symlink or junction: {target_path}")
 
-    existed = target_path.is_file()
-    raw_bytes = b""
-    existing_obj: dict[str, Any] = {}
-    existing_norm = ""
+    def _apply() -> dict[str, Any]:
+        if is_link_or_junction(target_path):
+            raise OSError(f"Refusing to modify symlink or junction: {target_path}")
+        existed = target_path.is_file()
+        raw_bytes = b""
+        existing_obj: dict[str, Any] = {}
+        existing_norm = ""
 
-    if existed:
-        raw_bytes = target_path.read_bytes()
-        existing_text = raw_bytes.decode("utf-8")
-        existing_norm = existing_text.replace("\r\n", "\n")
-        if existing_norm.strip():
-            try:
-                parsed = json.loads(existing_norm, parse_constant=_reject_json_constant)
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise ValueError(f"Refusing to overwrite invalid JSON config {target_path}: {exc}") from exc
-            if not isinstance(parsed, dict):
-                raise ValueError(f"Expected JSON object root in {target_path}, got {type(parsed).__name__}.")
-            existing_obj = parsed
-
-    merged_obj = copy.deepcopy(existing_obj)
-    raw_servers = merged_obj.get("mcpServers")
-    if raw_servers is None:
-        servers: dict[str, Any] = {}
-        merged_obj["mcpServers"] = servers
-    elif isinstance(raw_servers, dict):
-        servers = raw_servers
-    else:
-        raise ValueError(f"Expected `mcpServers` to be a JSON object in {target_path}.")
-
-    already_matching = existed and servers.get(MCP_SERVER_NAME) == entry
-    servers[MCP_SERVER_NAME] = copy.deepcopy(entry)
-    rendered = json.dumps(merged_obj, indent=2, allow_nan=False) + "\n"
-    changed = (not existed) or (not already_matching and existing_norm != rendered)
-
-    backup_path: str | None = None
-    written = False
-    if not dry_run and changed:
         if existed:
-            bak = target_path.with_name(target_path.name + ".bak")
-            if is_link_or_junction(bak):
-                raise OSError(f"Refusing to write backup through symlink or junction: {bak}")
-            atomic_write_bytes(bak, raw_bytes)
-            backup_path = str(bak)
-        atomic_write_text(target_path, rendered)
-        written = True
+            raw_bytes = target_path.read_bytes()
+            existing_text = raw_bytes.decode("utf-8-sig")
+            existing_norm = existing_text.replace("\r\n", "\n")
+            if existing_norm.strip():
+                try:
+                    parsed = json.loads(existing_norm, parse_constant=_reject_json_constant)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise ValueError(f"Refusing to overwrite invalid JSON config {target_path}: {exc}") from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"Expected JSON object root in {target_path}, got {type(parsed).__name__}.")
+                existing_obj = parsed
 
-    return {
-        "config_path": str(target_path),
-        "written": written,
-        "changed": changed,
-        "already_registered": already_matching,
-        "backup_path": backup_path,
-        "preview": existing_norm if (already_matching and not changed) else rendered,
-    }
+        merged_obj = copy.deepcopy(existing_obj)
+        raw_servers = merged_obj.get("mcpServers")
+        if raw_servers is None:
+            servers: dict[str, Any] = {}
+            merged_obj["mcpServers"] = servers
+        elif isinstance(raw_servers, dict):
+            servers = raw_servers
+        else:
+            raise ValueError(f"Expected `mcpServers` to be a JSON object in {target_path}.")
+
+        already_matching = existed and servers.get(MCP_SERVER_NAME) == entry
+        servers[MCP_SERVER_NAME] = copy.deepcopy(entry)
+        rendered = json.dumps(merged_obj, indent=2, allow_nan=False) + "\n"
+        changed = (not existed) or (not already_matching and existing_norm != rendered)
+
+        backup_path: str | None = None
+        written = False
+        if not dry_run and changed:
+            if existed:
+                bak = target_path.with_name(target_path.name + ".bak")
+                if is_link_or_junction(bak):
+                    raise OSError(f"Refusing to write backup through symlink or junction: {bak}")
+                atomic_write_bytes(bak, raw_bytes)
+                backup_path = str(bak)
+            atomic_write_text(target_path, rendered)
+            written = True
+
+        return {
+            "config_path": str(target_path),
+            "written": written,
+            "changed": changed,
+            "already_registered": already_matching,
+            "backup_path": backup_path,
+            "preview": existing_norm if (already_matching and not changed) else rendered,
+        }
+
+    if dry_run:
+        return _apply()
+    lock_path = target_path.with_name(target_path.name + ".lock")
+    with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+        if not have_lock:
+            raise TimeoutError(f"Timed out acquiring lock for {target_path}")
+        return _apply()
 
 
 def _merge_toml_mcp_file(
@@ -981,38 +1259,49 @@ def _merge_toml_mcp_file(
     if is_link_or_junction(target_path):
         raise OSError(f"Refusing to modify symlink or junction: {target_path}")
 
-    existed = target_path.is_file()
-    raw_bytes = b""
-    existing_norm = ""
+    def _apply() -> dict[str, Any]:
+        if is_link_or_junction(target_path):
+            raise OSError(f"Refusing to modify symlink or junction: {target_path}")
+        existed = target_path.is_file()
+        raw_bytes = b""
+        existing_norm = ""
 
-    if existed:
-        raw_bytes = target_path.read_bytes()
-        existing_norm = raw_bytes.decode("utf-8").replace("\r\n", "\n")
-
-    rendered = _merge_codex_toml(existing_norm, entry, MCP_SERVER_NAME)
-    changed = (not existed) or (existing_norm != rendered)
-    already_matching = existed and not changed
-
-    backup_path: str | None = None
-    written = False
-    if not dry_run and changed:
         if existed:
-            bak = target_path.with_name(target_path.name + ".bak")
-            if is_link_or_junction(bak):
-                raise OSError(f"Refusing to write backup through symlink or junction: {bak}")
-            atomic_write_bytes(bak, raw_bytes)
-            backup_path = str(bak)
-        atomic_write_text(target_path, rendered)
-        written = True
+            raw_bytes = target_path.read_bytes()
+            existing_norm = raw_bytes.decode("utf-8-sig").replace("\r\n", "\n")
 
-    return {
-        "config_path": str(target_path),
-        "written": written,
-        "changed": changed,
-        "already_registered": already_matching,
-        "backup_path": backup_path,
-        "preview": rendered,
-    }
+        rendered = _merge_codex_toml(existing_norm, entry, MCP_SERVER_NAME)
+        changed = (not existed) or (existing_norm != rendered)
+        already_matching = existed and not changed
+
+        backup_path: str | None = None
+        written = False
+        if not dry_run and changed:
+            if existed:
+                bak = target_path.with_name(target_path.name + ".bak")
+                if is_link_or_junction(bak):
+                    raise OSError(f"Refusing to write backup through symlink or junction: {bak}")
+                atomic_write_bytes(bak, raw_bytes)
+                backup_path = str(bak)
+            atomic_write_text(target_path, rendered)
+            written = True
+
+        return {
+            "config_path": str(target_path),
+            "written": written,
+            "changed": changed,
+            "already_registered": already_matching,
+            "backup_path": backup_path,
+            "preview": rendered,
+        }
+
+    if dry_run:
+        return _apply()
+    lock_path = target_path.with_name(target_path.name + ".lock")
+    with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+        if not have_lock:
+            raise TimeoutError(f"Timed out acquiring lock for {target_path}")
+        return _apply()
 
 
 def register_harness_mcp(
@@ -1021,6 +1310,7 @@ def register_harness_mcp(
     *,
     scope: str = "workspace",
     dry_run: bool = False,
+    role: str = "",
 ) -> dict[str, Any]:
     """Register the `lefttosolve-fleet` MCP server for a single validated harness."""
     h = (harness or "").strip().lower()
@@ -1029,8 +1319,9 @@ def register_harness_mcp(
     sc = (scope or "workspace").strip().lower()
     if sc not in _VALID_SCOPES:
         raise ValueError(f"Invalid scope {scope!r}; expected one of {', '.join(_VALID_SCOPES)}.")
+    norm_role = _normalize_mcp_role(role)
 
-    entry = build_mcp_server_entry(cfg)
+    entry = build_mcp_server_entry(cfg, role=norm_role)
     json_snippet = {"mcpServers": {MCP_SERVER_NAME: copy.deepcopy(entry)}}
 
     if h == "generic-mcp":
@@ -1038,18 +1329,20 @@ def register_harness_mcp(
             "ok": True,
             "harness": h,
             "scope": sc,
+            "role": norm_role or "all",
             "format": "json",
             "server_name": MCP_SERVER_NAME,
             "config_path": "",
             "written": False,
             "changed": False,
             "already_registered": False,
+            "manual_paste": True,
             "dry_run": bool(dry_run),
             "backup_path": None,
             "preview": json.dumps(json_snippet, indent=2, allow_nan=False) + "\n",
             "entry": entry,
             "snippet": json_snippet,
-            "message": "Add `snippet` to your MCP-compatible harness configuration.",
+            "message": "Add the JSON configuration below to your MCP-compatible harness configuration.",
         }
 
     spec = _HARNESS_SPECS[h]
@@ -1062,19 +1355,23 @@ def register_harness_mcp(
             "ok": True,
             "harness": h,
             "scope": sc,
+            "role": norm_role or "all",
             "format": "json",
             "server_name": MCP_SERVER_NAME,
-            "config_path": str(ws_path),
+            "config_path": str(user_path),
+            "user_config_path": str(user_path),
+            "workspace_config_path": str(ws_path),
             "written": False,
             "changed": False,
             "already_registered": user_already,
+            "manual_paste": True,
             "dry_run": bool(dry_run),
             "backup_path": None,
             "preview": json.dumps(json_snippet, indent=2, allow_nan=False) + "\n",
             "entry": entry,
             "snippet": json_snippet,
             "message": (
-                "Paste `snippet` into your Antigravity user MCP settings "
+                "Paste the JSON configuration below into your Antigravity user MCP settings "
                 "(or run with scope='workspace' to write `.antigravity/mcp.json`)."
             ),
         }
@@ -1091,6 +1388,7 @@ def register_harness_mcp(
         "ok": True,
         "harness": h,
         "scope": sc,
+        "role": norm_role or "all",
         "format": fmt,
         "server_name": MCP_SERVER_NAME,
         **merge_res,
@@ -1099,11 +1397,12 @@ def register_harness_mcp(
         "snippet": snippet,
     }
     if h == "antigravity":
+        result["manual_paste"] = True
         result["message"] = (
-            "Wrote workspace manifest `.antigravity/mcp.json`; also paste `snippet` into "
+            "Wrote workspace manifest `.antigravity/mcp.json`; also paste the JSON configuration below into "
             "Antigravity user MCP settings if needed."
             if merge_res["written"]
-            else "Workspace manifest `.antigravity/mcp.json` ready; paste `snippet` into "
+            else "Workspace manifest `.antigravity/mcp.json` ready; paste the JSON configuration below into "
             "Antigravity user MCP settings if needed."
         )
     return result
@@ -1114,9 +1413,11 @@ def register_all_configured_harnesses(
     *,
     scope: str = "workspace",
     dry_run: bool = False,
+    role: str = "",
 ) -> list[dict[str, Any]]:
     """Register the `lefttosolve-fleet` MCP server for every harness configured in `cfg.pools`."""
+    norm_role = _normalize_mcp_role(role)
     results: list[dict[str, Any]] = []
     for harness in cfg.active_harnesses():
-        results.append(register_harness_mcp(cfg, harness, scope=scope, dry_run=dry_run))
+        results.append(register_harness_mcp(cfg, harness, scope=scope, dry_run=dry_run, role=norm_role))
     return results

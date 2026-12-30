@@ -5,16 +5,17 @@
   const PROV_POLL_MS = 650;
   const PROV_MAX_POLL_RETRIES = 5;
   const SESSION_TOKEN_KEY = "lts_api_token";
+  const REDACTED_SENTINEL = "[REDACTED]";
   const SYNC_CHANNEL_NAME = "lts-fleet-sync-" + window.location.port;
   const TAB_ID = `${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`;
   const DEFAULT_PROV_LOG_PLACEHOLDER =
-    'Click "Provision Workspace" to write fleet.config.json, clone pinned repositories, warm the shared Mathlib cache, create worktrees, and generate ready prompts.';
+    'Click "Set Up Workspace" to write fleet.config.json, clone pinned repositories, create isolated solver folders, and generate ready prompts.';
   const DEFAULT_FINAL_DOC_SUMMARY =
-    "Verify 0 errors locally after uploading your SSH Authentication Key to GitHub (GitHub .keys upload is checked manually).";
+    "Run a full diagnostic check anytime to confirm zero local errors.";
   const SESSION_EXPIRED_MSG =
     "Session expired — reopen the Local URL printed by lts-fleet ui (or relaunch the app).";
   const SERVER_STOPPED_MSG =
-    "GUI server stopped — background daemons continue running.";
+    "GUI server stopped — background services continue running.";
 
   const VALID_HARNESSES = [
     "antigravity",
@@ -30,14 +31,58 @@
     "gemini-cli",
     "grok-build",
   ]);
+  const EFFORT_UNSUPPORTED_HARNESSES = new Set([
+    "gemini-cli",
+    "grok-build",
+  ]);
   const HARNESS_DISPLAY_NAMES = {
-    antigravity: "Antigravity",
+    antigravity: "Antigravity (agy)",
     "claude-code": "Claude Code",
-    codex: "Codex CLI",
+    codex: "Codex",
     "gemini-cli": "Gemini CLI",
     "grok-build": "Grok Build",
-    "generic-mcp": "Generic MCP",
+    "generic-mcp": "Any AI App (MCP)",
   };
+  const SPEED_FLAVORS = {
+    quiet: {
+      title: "Quiet",
+      flavor: "Passive Background",
+      desc: "Keeps ≥35% RAM & ≥65% CPU free so your desktop stays completely snappy.",
+    },
+    balanced: {
+      title: "Balanced",
+      flavor: "Daily Driver",
+      desc: "High solve throughput while keeping everyday desktop apps responsive.",
+    },
+    max: {
+      title: "Max",
+      flavor: "Dedicated Machine",
+      desc: "Saturates CPU cores and RAM while still preventing OOM freezes.",
+    },
+  };
+
+  const TIER_LABELS = {
+    any: "Balanced mix",
+    roots_and_leaves: "Fast roots & leaves",
+    deep_and_rescue: "Deep trees & rescues",
+    rescue_only: "Rescues only",
+  };
+  const QUOTA_LABELS = {
+    cooldown_and_shift: "Cooldown & shift targets",
+    pause_pool: "Pause this pool",
+  };
+
+  function tierLabel(t) {
+    return TIER_LABELS[String(t || "any")] || String(t || "any");
+  }
+
+  function formatPlatformLabel(raw) {
+    const s = String(raw || "").toLowerCase();
+    if (s.startsWith("win")) return "Windows";
+    if (s === "darwin") return "macOS";
+    if (s.startsWith("linux")) return "Linux";
+    return String(raw || "Host");
+  }
   const VALID_POOL_TIERS = [
     "any",
     "roots_and_leaves",
@@ -48,13 +93,86 @@
     "cooldown_and_shift",
     "pause_pool",
   ];
+  const VALID_POOL_EFFORTS = [
+    "default",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+  ];
+  const POOL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+  function getValidPoolEfforts() {
+    const serverEfforts = state.settings && Array.isArray(state.settings.valid_pool_efforts)
+      ? state.settings.valid_pool_efforts.filter((e) => typeof e === "string" && e.trim())
+      : [];
+    return serverEfforts.length ? serverEfforts : VALID_POOL_EFFORTS;
+  }
+  function getPoolBounds(field, fallbackMin, fallbackMax) {
+    const spec =
+      state.settings &&
+      state.settings.validation_bounds &&
+      state.settings.validation_bounds.pools &&
+      state.settings.validation_bounds.pools[field];
+    const min = spec && Number.isFinite(Number(spec.min)) ? Number(spec.min) : fallbackMin;
+    const max = spec && Number.isFinite(Number(spec.max)) ? Number(spec.max) : fallbackMax;
+    return { min, max };
+  }
+  function isBackendRemoteOnly(be) {
+    if (!be || typeof be !== "object") return false;
+    const prov = String(be.provider || "local").trim().toLowerCase();
+    if (prov === "local") return false;
+    const nodes = Array.isArray(be.nodes) ? be.nodes : [];
+    if (nodes.length > 0) {
+      return !nodes.some((n) => n && String(n.transport || "").trim().toLowerCase() === "local");
+    }
+    return true;
+  }
+  const EFFORT_LABELS = {
+    default: "App default",
+    low: "Low",
+    medium: "Medium",
+    high: "High",
+    xhigh: "Extra High (xhigh)",
+    max: "Max",
+  };
+  function effortLabel(val) {
+    const k = String(val || "default").trim().toLowerCase();
+    return EFFORT_LABELS[k] || k;
+  }
+  function fmtNumber(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return "--";
+    return n.toLocaleString("en-US");
+  }
+  function formatModelEffortSummary(model, effort) {
+    const m = model && String(model).trim().toLowerCase() !== "default" ? String(model).trim() : "";
+    const e = effort && String(effort).trim().toLowerCase() !== "default" ? String(effort).trim().toLowerCase() : "";
+    if (m && e) return `${m} (${e})`;
+    if (m) return m;
+    if (e) return `effort: ${e}`;
+    return "";
+  }
 
   let authToken = "";
+  let pendingBootstrapNonce = "";
+  let bootstrapInFlight = false;
+  let pollActiveCount = 0;
+  let lastTabPromptsPromise = null;
+  let hideHelpPopoverFn = () => {};
+  let isHelpPopoverOpenFn = () => false;
+  const railRenderSigs = { overseer: "", solver: "" };
   let syncChannel = null;
   const seenSyncEvents = new Set();
 
+  function hideHelpPopover() {
+    hideHelpPopoverFn();
+  }
+
   const state = {
     activeTab: "overview",
+    bootstrapped: false,
+    trayActive: false,
     wizardStep: 1,
     workspaceRoot: "",
     platform: "",
@@ -66,14 +184,118 @@
     settings: null,
     settingsPools: [],
     settingsDirty: false,
+    settingsEditSeq: 0,
     settingsTouchedAgg: false,
+    settingsTouchedBackendNodes: false,
+    settingsRedactedNodeIds: new Set(),
     wizardSpeed: "balanced",
     wizardTouched: new Set(),
+    wizardVisitedSteps: new Set([1]),
     wizardSshReady: false,
+    wizardCompileMode: "local",
+    wizardElanHome: "",
+    wizardSavedElanHome: "",
+    wizardProvisionDone: false,
+    wizardOverseerCopied: false,
+    wizardCopiedSolvers: new Set(),
+    wizardRemoteNodes: [],
+    wizardRemoteTestedOk: false,
+    wizardRemoteTestMsg: "",
+    wizardStartingOverseer: false,
+    overseerFeedSort: (() => {
+      try {
+        return window.localStorage.getItem("lts_overseer_feed_sort") || "harness";
+      } catch (_e) {
+        return "harness";
+      }
+    })(),
+    solverFeedSort: (() => {
+      try {
+        return window.localStorage.getItem("lts_solver_feed_sort") || "harness";
+      } catch (_e) {
+        return "harness";
+      }
+    })(),
+    openFeedItems: new Set(),
+    closedFeedGroups: new Set(),
+    feedViewMode: new Map(),
+    feedTranscripts: new Map(),
+    feedPinnedBottom: new Map(),
+    openTxToolKeys: new Set(),
+    railLeftW: (() => {
+      try {
+        const raw = window.localStorage.getItem("lts_rail_left_w");
+        if (!raw) return null;
+        const v = Number(raw);
+        return Number.isFinite(v) && v >= 240 ? Math.round(v) : null;
+      } catch (_e) {
+        return null;
+      }
+    })(),
+    railRightW: (() => {
+      try {
+        const raw = window.localStorage.getItem("lts_rail_right_w");
+        if (!raw) return null;
+        const v = Number(raw);
+        return Number.isFinite(v) && v >= 240 ? Math.round(v) : null;
+      } catch (_e) {
+        return null;
+      }
+    })(),
+    railLeftGap: (() => {
+      try {
+        const v = Number(window.localStorage.getItem("lts_rail_left_gap"));
+        return Number.isFinite(v) && v >= 0 ? Math.round(v) : 0;
+      } catch (_e) {
+        return 0;
+      }
+    })(),
+    railRightGap: (() => {
+      try {
+        const v = Number(window.localStorage.getItem("lts_rail_right_gap"));
+        return Number.isFinite(v) && v >= 0 ? Math.round(v) : 0;
+      } catch (_e) {
+        return 0;
+      }
+    })(),
+    railLeftH: (() => {
+      try {
+        const raw = window.localStorage.getItem("lts_rail_left_h");
+        if (!raw) return null;
+        const v = Number(raw);
+        return Number.isFinite(v) && v >= 220 ? Math.round(v) : null;
+      } catch (_e) {
+        return null;
+      }
+    })(),
+    railRightH: (() => {
+      try {
+        const raw = window.localStorage.getItem("lts_rail_right_h");
+        if (!raw) return null;
+        const v = Number(raw);
+        return Number.isFinite(v) && v >= 220 ? Math.round(v) : null;
+      } catch (_e) {
+        return null;
+      }
+    })(),
+    _renderingFeeds: false,
+    wizardRemoteTestDetail: null,
+    wizardPreservedBackend: null,
+    wizardSavingStep1: false,
+    wizardGhVerify: null,
+    wizardGhVerifyLoading: false,
+    wizardGhVerifyTimer: null,
+    wizardGhVerifyReqSeq: 0,
+    wizardBackendTestReqSeq: 0,
+    cliOnPath: false,
     provTimer: null,
     provLogOffset: 0,
     provJobId: "",
     provPollErrors: 0,
+    provPollSeq: 0,
+    provCheckReqSeq: 0,
+    provAttemptSeq: 0,
+    provCancelPending: false,
     pollTimer: null,
     pollInFlight: false,
     pollFailureCount: 0,
@@ -104,6 +326,15 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function cloneJson(val) {
+    if (val === null || val === undefined || typeof val !== "object") return val;
+    try {
+      return JSON.parse(JSON.stringify(val));
+    } catch (_e) {
+      return Array.isArray(val) ? val.slice() : { ...val };
+    }
   }
 
   function $(id) {
@@ -175,17 +406,27 @@
   function toast(msg, kind = "info") {
     const stack = $("toast-stack");
     if (!stack) return;
+    while (stack.children.length >= 2) {
+      stack.firstElementChild.remove();
+    }
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
     el.textContent = msg;
+    el.addEventListener("click", () => el.remove());
     stack.appendChild(el);
     setTimeout(() => {
       el.remove();
-    }, 4200);
+    }, 3400);
   }
 
-  function showDisconnectBanner(msg) {
+  function showDisconnectBanner(msg, opts = {}) {
+    const banner = $("disconnect-banner");
+    const titleText = opts.title || "GUI Server Disconnected";
+    const titleEl = $("disconnect-banner-title") || (banner ? banner.querySelector("strong") : null);
+    if (titleEl) titleEl.textContent = titleText;
     setText("disconnect-banner-text", msg);
+    const showRetry = opts.showRetry !== undefined ? Boolean(opts.showRetry) : true;
+    toggleHidden("btn-reconnect-retry", !showRetry);
     toggleHidden("disconnect-banner", false);
   }
 
@@ -200,21 +441,55 @@
     }
   }
 
+  function clearPendingTimers() {
+    stopPolling();
+    if (state.provTimer) {
+      clearTimeout(state.provTimer);
+      state.provTimer = null;
+    }
+    if (state.wizardGhVerifyTimer) {
+      clearTimeout(state.wizardGhVerifyTimer);
+      state.wizardGhVerifyTimer = null;
+    }
+    if (uiPrefsRetryTimer) {
+      clearTimeout(uiPrefsRetryTimer);
+      uiPrefsRetryTimer = null;
+    }
+  }
+
   function handleSessionExpired() {
     const wasExpired = state.sessionExpired;
     authToken = "";
     safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
     state.sessionExpired = true;
     state.disconnected = true;
-    stopPolling();
-    if (state.provTimer) {
-      clearTimeout(state.provTimer);
-      state.provTimer = null;
-    }
+    clearPendingTimers();
+    hideHelpPopover();
     setText("sync-indicator", "Session Expired");
-    showDisconnectBanner(SESSION_EXPIRED_MSG);
+    showDisconnectBanner(SESSION_EXPIRED_MSG, {
+      title: "Session Expired",
+      showRetry: false,
+    });
     if (!wasExpired) {
       toast(SESSION_EXPIRED_MSG, "err");
+    }
+  }
+
+  function stripBootstrapHash() {
+    const hash = window.location.hash || "";
+    if (!hash) return;
+    const trimmed = hash.startsWith("#") ? hash.slice(1) : hash;
+    const remaining = trimmed
+      .split("&")
+      .filter((part) => part && !part.startsWith("bootstrap="));
+    const nextUrl =
+      window.location.pathname +
+      (window.location.search || "") +
+      (remaining.length ? `#${remaining.join("&")}` : "");
+    try {
+      window.history.replaceState(null, "", nextUrl);
+    } catch (_e) {
+      // Ignore restricted history API
     }
   }
 
@@ -232,14 +507,49 @@
     }
     if (!rawNonce) return "";
     try {
-      window.history.replaceState(null, "", window.location.pathname);
-    } catch (_e) {
-      // Ignore restricted history API
-    }
-    try {
       return decodeURIComponent(rawNonce).trim();
     } catch (_e) {
       return rawNonce.trim();
+    }
+  }
+
+  async function exchangeBootstrapToken(nonce) {
+    if (!nonce) {
+      handleSessionExpired();
+      return false;
+    }
+    try {
+      const { ok, data } = await api("POST", "/api/auth/exchange", {
+        bootstrap_token: nonce,
+      });
+      if (ok && data && data.token) {
+        stripBootstrapHash();
+        pendingBootstrapNonce = "";
+        authToken = String(data.token);
+        state.sessionExpired = false;
+        state.disconnected = false;
+        safeStorageSet(window.sessionStorage, SESSION_TOKEN_KEY, authToken);
+        return true;
+      }
+      stripBootstrapHash();
+      pendingBootstrapNonce = "";
+      handleSessionExpired();
+      return false;
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        stripBootstrapHash();
+        pendingBootstrapNonce = "";
+        handleSessionExpired();
+        return false;
+      }
+      state.disconnected = true;
+      setText("sync-indicator", "Disconnected");
+      showDisconnectBanner(
+        "Could not exchange session bootstrap token with the local GUI server. Click Retry to try again.",
+        { title: "GUI Server Disconnected", showRetry: true }
+      );
+      toast(`Session exchange failed: ${err.message}`, "err");
+      return false;
     }
   }
 
@@ -255,7 +565,7 @@
     "/api/health",
   ]);
 
-  async function api(method, path, body = null) {
+  async function api(method, path, body = null, fetchOpts = {}) {
     const upperMethod = String(method || "GET").toUpperCase();
     const routePath = String(path || "").split("?")[0];
     const needsAuth = routePath.startsWith("/api/") && !AUTH_EXEMPT_ROUTES.has(routePath);
@@ -285,6 +595,9 @@
       headers,
       credentials: "same-origin",
     };
+    if (fetchOpts && fetchOpts.keepalive) {
+      opts.keepalive = true;
+    }
     if (body !== null) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -340,10 +653,18 @@
         }
         refreshAfterConflict("workspace");
       } else {
-        toast(
-          data.error || "Configuration changed elsewhere — reloading latest settings.",
-          "warn"
-        );
+        if (state.settingsDirty) {
+          const conflictMsg =
+            data.error ||
+            "Configuration changed elsewhere — your unsaved edits were kept. Reload from disk before saving.";
+          toast(conflictMsg, "warn");
+          showSettingsConflictBanner(conflictMsg);
+        } else {
+          toast(
+            data.error || "Configuration changed elsewhere — reloading latest settings.",
+            "warn"
+          );
+        }
         refreshAfterConflict("config");
       }
       const err = new Error(data.error || `Conflict (${data.code})`);
@@ -369,27 +690,33 @@
   }
 
   async function refreshAfterConflict(kind) {
-    await refreshOverview({ silent: true });
+    await refreshOverview({ silent: true, force: true });
     if (kind === "workspace") {
       if (state.activeTab === "wizard") await loadWizardData();
       else if (state.activeTab === "prompts") await loadPrompts(false);
       else if (state.activeTab === "settings") await loadSettings(true);
       await checkActiveProvisionJob();
     } else if (kind === "config") {
-      await loadSettings(true);
+      state.doctor = null;
+      if (!state.settingsDirty) {
+        await loadSettings(true);
+      }
+      if (state.activeTab === "wizard") {
+        await loadWizardData();
+      }
     }
   }
 
   async function copyText(text, label) {
     if (!text) {
       toast(`No content available to copy for ${label}.`, "warn");
-      return;
+      return false;
     }
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
         await navigator.clipboard.writeText(text);
         toast(`Copied ${label} to clipboard.`, "ok");
-        return;
+        return true;
       }
     } catch (_e) {
       // Fall through to execCommand fallback
@@ -410,9 +737,10 @@
     }
     if (copied) {
       toast(`Copied ${label} to clipboard.`, "ok");
-    } else {
-      toast("Clipboard copy blocked by browser.", "warn");
+      return true;
     }
+    toast("Clipboard copy blocked by browser.", "warn");
+    return false;
   }
 
   function fmtSec(sec) {
@@ -504,15 +832,45 @@
     return { isBlockedExternal, blockedText, isPaused, pauseReason, isProjectPaused };
   }
 
-  function formatDaemonFailure(prefix, data) {
-    if (!data || typeof data !== "object") return `${prefix} — check daemon logs.`;
+  function collectDaemonEntries(data) {
+    if (!data || typeof data !== "object") return [];
     const lists = [];
     if (Array.isArray(data.daemons)) lists.push(...data.daemons);
     if (data.down && Array.isArray(data.down.daemons)) lists.push(...data.down.daemons);
     if (data.up && Array.isArray(data.up.daemons)) lists.push(...data.up.daemons);
+    return lists.filter((x) => x && typeof x === "object");
+  }
+
+  function extractExternalRunningDaemons(data) {
+    return collectDaemonEntries(data).filter((x) => {
+      const act = String(x.status || x.action || "").toLowerCase();
+      return act === "external_running" || (Boolean(x.external) && x.ok === false);
+    });
+  }
+
+  function hasHardDaemonFailure(data) {
+    return collectDaemonEntries(data).some((x) => {
+      const act = String(x.action || x.status || "").toLowerCase();
+      if (act === "external_running" || (Boolean(x.external) && x.ok === false)) return false;
+      return (
+        act.includes("fail") ||
+        Boolean(x.error) ||
+        (x.returncode != null && Number(x.returncode) !== 0)
+      );
+    });
+  }
+
+  function formatDaemonFailure(prefix, data) {
+    if (!data || typeof data !== "object") return `${prefix} — check service logs.`;
+    const lists = collectDaemonEntries(data);
+    const externalRunning = extractExternalRunningDaemons(data).map((x) => {
+      const pidLabel = x.pid != null ? ` (PID ${x.pid})` : "";
+      return `${x.name || "service"}${pidLabel}`;
+    });
     const failed = lists
       .filter((x) => {
         const act = String(x.action || x.status || "").toLowerCase();
+        if (act === "external_running" || (Boolean(x.external) && x.ok === false)) return false;
         return (
           act.includes("fail") ||
           Boolean(x.error) ||
@@ -525,13 +883,30 @@
           x.action ||
           x.status ||
           (x.returncode != null ? `rc=${x.returncode}` : "failed");
-        return `${x.name || "daemon"} (${reason})`;
+        let detail = "";
+        if (Array.isArray(x.log_tail)) {
+          const useful = x.log_tail
+            .map((ln) => String(ln || "").trim())
+            .filter((ln) => ln && !ln.startsWith("=== lts-fleet"));
+          if (useful.length) {
+            const last = useful[useful.length - 1].slice(0, 120);
+            if (!String(reason).includes(last)) detail = last;
+          }
+        }
+        return `${x.name || "service"} (${detail ? `${reason}: ${detail}` : reason})`;
       });
-    if (failed.length) {
-      return `${prefix}: ${failed.join(", ")}.`;
+    const messages = [];
+    if (externalRunning.length) {
+      messages.push(
+        `Foreground daemon(s) still running externally — stop them in their terminal: ${externalRunning.join(", ")}`
+      );
     }
+    if (failed.length) {
+      messages.push(`${prefix}: ${failed.join(", ")}.`);
+    }
+    if (messages.length) return messages.join(" ");
     if (data.error) return `${prefix}: ${data.error}`;
-    return `${prefix} — check daemon logs.`;
+    return `${prefix} — check service logs.`;
   }
 
   function formatPoolWorkerFailures(workers) {
@@ -550,14 +925,82 @@
     return Boolean(ov && ov.audit && ov.audit.daemons && (ov.audit.daemons.running_count || 0) > 0);
   }
 
+  function getAutoLaunchPoolsFromOverview(ov) {
+    const pools = ov && Array.isArray(ov.pools) ? ov.pools : [];
+    return pools.filter((p) => {
+      if (!p || typeof p !== "object") return false;
+      const h = String(p.harness || "").trim().toLowerCase();
+      return CLI_DISPATCH_HARNESSES.has(h) && p.binary_available !== false;
+    });
+  }
+
+  function getRunningCliWorkerCount(ov) {
+    const pools = ov && Array.isArray(ov.pools) ? ov.pools : [];
+    return pools.reduce((sum, p) => sum + Number((p && p.running_count) || 0), 0);
+  }
+
+  function getTotalAutoLaunchWorkers(ov) {
+    return getAutoLaunchPoolsFromOverview(ov).reduce((sum, p) => sum + countPoolWorkers(p), 0);
+  }
+
+  function getCliOverseerCounts(ov) {
+    const rtList =
+      ov && ov.overseers_runtime && Array.isArray(ov.overseers_runtime.overseers)
+        ? ov.overseers_runtime.overseers
+        : ov && ov.feeds && Array.isArray(ov.feeds.overseers)
+          ? ov.feeds.overseers
+          : [];
+    const cli = rtList.filter(
+      (o) =>
+        o &&
+        (o.mode === "cli_dispatch" || Boolean(o.stray)) &&
+        (o.binary_available !== false || Boolean(o.running))
+    );
+    const running = cli.filter((o) => Boolean(o.running)).length;
+    return { expected: cli.length, running };
+  }
+
+  function formatOverseerFailures(ovData, fallbackPrefix = "Overseer action failed") {
+    if (!ovData || typeof ovData !== "object") return fallbackPrefix;
+    const failed = Array.isArray(ovData.overseers)
+      ? ovData.overseers
+          .filter(
+            (o) =>
+              o &&
+              (o.ok === false ||
+                Boolean(o.error) ||
+                String(o.status || "").toLowerCase().includes("fail"))
+          )
+          .map((o) => `${o.harness || "overseer"}: ${o.error || o.status || "failed"}`)
+      : [];
+    if (failed.length) return `${fallbackPrefix}: ${failed.join("; ")}`;
+    if (ovData.error) return `${fallbackPrefix}: ${ovData.error}`;
+    if (ovData.ok === false) return fallbackPrefix;
+    return "";
+  }
+
+  function hasManualHarnessPools(ov) {
+    const pools = ov && Array.isArray(ov.pools) ? ov.pools : [];
+    if (!pools.length) return true;
+    return pools.some((p) => {
+      if (!p || typeof p !== "object") return false;
+      const h = String(p.harness || "").trim().toLowerCase();
+      return !CLI_DISPATCH_HARNESSES.has(h) || p.binary_available === false;
+    });
+  }
+
   function syncDaemonToggleDisabled() {
     const btn = $("btn-daemons-toggle");
-    if (!btn) return;
+    const stopBtn = $("btn-fleet-stop-all");
     const ov = state.overview;
     const hasConfig = Boolean(ov && ov.has_config);
     const initialized = Boolean(ov && ov.initialized);
-    const anyRunning = getAnyDaemonRunning(ov);
-    btn.disabled = (!hasConfig || !initialized) && !anyRunning;
+    const ovCounts = getCliOverseerCounts(ov);
+    const anyRunning =
+      getAnyDaemonRunning(ov) || getRunningCliWorkerCount(ov) > 0 || ovCounts.running > 0;
+    const disabled = (!hasConfig || !initialized) && !anyRunning;
+    if (btn) btn.disabled = disabled;
+    if (stopBtn) stopBtn.disabled = !anyRunning;
   }
 
   function syncSpeedButtonsDisabled(data) {
@@ -592,7 +1035,7 @@
       if (hasOv) {
         setText(
           "env-override-text",
-          `${parts.join(" · ")} — active in this GUI process environment (managed background daemons follow fleet.config.json).`
+          `${parts.join(" · ")} — active in this GUI process environment (background services follow fleet.config.json).`
         );
       }
     }
@@ -606,6 +1049,16 @@
       if (blockedText) {
         setText("blocked-external-text", blockedText);
       }
+    }
+
+    if (
+      "project_paused" in data ||
+      (data.audit && data.audit.halt && "project_paused" in data.audit.halt)
+    ) {
+      const isProjPaused = resolvePauseState(data).isProjectPaused;
+      const cppBtn = $("btn-banner-clear-project-pause");
+      if (cppBtn) cppBtn.hidden = !isProjPaused;
+      toggleHidden("btn-banner-clear-project-pause", !isProjPaused);
     }
 
     if (data.portable_bin_dir !== undefined) {
@@ -625,10 +1078,12 @@
       eventId,
       sender: TAB_ID,
       kind,
-      workspaceRoot: state.workspaceRoot,
       ts: Date.now(),
       ...detail,
     };
+    if (kind !== "server_shutdown") {
+      msg.workspaceRoot = state.workspaceRoot;
+    }
     seenSyncEvents.add(eventId);
     if (seenSyncEvents.size > 200) {
       const first = seenSyncEvents.values().next().value;
@@ -640,9 +1095,11 @@
       } catch (_e) {
         // Ignore closed channel
       }
+      return;
     }
     try {
       window.localStorage.setItem(SYNC_CHANNEL_NAME, JSON.stringify(msg));
+      window.localStorage.removeItem(SYNC_CHANNEL_NAME);
     } catch (_e) {
       // Ignore storage quota/access issues
     }
@@ -661,13 +1118,18 @@
 
     if (msg.kind === "server_shutdown") {
       state.serverStopped = true;
-      stopPolling();
-      if (state.provTimer) {
-        clearTimeout(state.provTimer);
-        state.provTimer = null;
-      }
+      clearPendingTimers();
+      hideHelpPopover();
+      authToken = "";
+      safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
+      safeStorageRemove(window.localStorage, SYNC_CHANNEL_NAME);
+      const qBtn = $("btn-quit-gui");
+      if (qBtn) qBtn.disabled = true;
       setText("sync-indicator", "Server stopped");
-      showDisconnectBanner(SERVER_STOPPED_MSG);
+      showDisconnectBanner(SERVER_STOPPED_MSG, {
+        title: "GUI Server Stopped",
+        showRetry: false,
+      });
       return;
     }
 
@@ -679,7 +1141,7 @@
         resetWorkspaceUiState();
         state.workspaceRoot = nextWs;
         toast(`Workspace switched in another tab to ${nextWs}`, "info");
-        await refreshOverview({ silent: true });
+        await refreshOverview({ silent: true, force: true });
         if (state.activeTab === "wizard") await loadWizardData();
         else if (state.activeTab === "prompts") await loadPrompts(false);
         else if (state.activeTab === "settings") await loadSettings(true);
@@ -692,14 +1154,14 @@
       state.prompts = null;
       state.doctor = null;
       if (msg.aggressiveness) {
-        if (state.settings && state.settings.config) {
+        if (!state.settingsDirty && state.settings && state.settings.config) {
           state.settings.config.aggressiveness = msg.aggressiveness;
         }
         if (state.settingsDirty && !state.settingsTouchedAgg) {
           setVal("set-agg", msg.aggressiveness);
         }
       }
-      await refreshOverview({ silent: true });
+      await refreshOverview({ silent: true, force: true });
       if (state.activeTab === "settings" && !state.settingsDirty) await loadSettings(true);
       if (state.activeTab === "prompts") await loadPrompts(false);
       return;
@@ -711,7 +1173,7 @@
       if (msg.kind === "provision_done") {
         toggleHidden("settings-reload-banner", true);
       }
-      await refreshOverview({ silent: true });
+      await refreshOverview({ silent: true, force: true });
       if (state.activeTab === "settings" && !state.settingsDirty) await loadSettings(true);
       if (state.activeTab === "prompts") await loadPrompts(false);
       if (state.activeTab === "wizard") await loadWizardData();
@@ -722,6 +1184,18 @@
       state.prompts = null;
       if (state.activeTab === "prompts") await loadPrompts(false);
       else if (state.activeTab === "wizard" && state.wizardStep === 5) await loadWizardStep5();
+      return;
+    }
+
+    if (msg.kind === "ui_prefs_changed") {
+      const hasPatch = msg.patch && typeof msg.patch === "object" && Object.keys(msg.patch).length > 0;
+      const incoming = hasPatch ? msg.patch : msg.ui_prefs;
+      if (incoming && typeof incoming === "object") {
+        applyServerUiPrefs(incoming, {
+          respectPending: true,
+          msgTs: Number(msg.ts || 0),
+        });
+      }
     }
   }
 
@@ -747,17 +1221,246 @@
     });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden || !authToken || state.sessionExpired || state.serverStopped) return;
-      refreshOverview({ silent: true });
+      refreshOverview({ silent: true, force: true });
     });
+  }
+
+  const UI_PREFS_RETRY_MS = 5000;
+  const UI_PREFS_MAX_RETRIES = 3;
+  let pendingUiPrefs = {};
+  let uiPrefsSaveTimer = null;
+  let uiPrefsRetryTimer = null;
+  let uiPrefsRetryCount = 0;
+  let uiPrefsInFlight = false;
+  let uiPrefsSeq = 0;
+  let uiPrefsLastTs = 0;
+  const localUiPrefsDirty = new Set();
+  const uiPrefsKeyTs = new Map();
+
+  function nextUiPrefsTs() {
+    uiPrefsLastTs = Math.max(Date.now(), uiPrefsLastTs + 1);
+    return uiPrefsLastTs;
+  }
+
+  async function flushPendingUiPrefs({ keepalive = false } = {}) {
+    if (uiPrefsSaveTimer) {
+      clearTimeout(uiPrefsSaveTimer);
+      uiPrefsSaveTimer = null;
+    }
+    if (uiPrefsRetryTimer) {
+      clearTimeout(uiPrefsRetryTimer);
+      uiPrefsRetryTimer = null;
+    }
+    const keys = Object.keys(pendingUiPrefs);
+    if (!keys.length || !authToken || state.sessionExpired || state.serverStopped) return;
+    if (uiPrefsInFlight && !keepalive) return;
+
+    const payload = { ...pendingUiPrefs };
+    pendingUiPrefs = {};
+    const sendTs = nextUiPrefsTs();
+    const trackInFlight = !uiPrefsInFlight;
+    if (trackInFlight) uiPrefsInFlight = true;
+    let succeeded = false;
+    try {
+      const { ok, data } = await api(
+        "POST",
+        "/api/ui-prefs",
+        payload,
+        keepalive ? { keepalive: true } : {}
+      );
+      if (!ok || !data || data.ok === false) {
+        pendingUiPrefs = { ...payload, ...pendingUiPrefs };
+      } else {
+        succeeded = true;
+        uiPrefsRetryCount = 0;
+        const patch = {};
+        const src = data.ui_prefs && typeof data.ui_prefs === "object" ? data.ui_prefs : payload;
+        Object.keys(payload).forEach((k) => {
+          if (Object.prototype.hasOwnProperty.call(src, k)) patch[k] = src[k];
+          else patch[k] = payload[k];
+        });
+        broadcastSync("ui_prefs_changed", {
+          patch,
+          seq: ++uiPrefsSeq,
+          ts: sendTs,
+          ui_prefs: data.ui_prefs,
+        });
+      }
+    } catch (_e) {
+      // Re-merge failed keys underneath any newer local edits so next save retries them
+      pendingUiPrefs = { ...payload, ...pendingUiPrefs };
+    } finally {
+      if (trackInFlight) uiPrefsInFlight = false;
+      if (
+        !keepalive &&
+        !uiPrefsInFlight &&
+        Object.keys(pendingUiPrefs).length > 0 &&
+        authToken &&
+        !state.sessionExpired &&
+        !state.serverStopped
+      ) {
+        if (succeeded) {
+          flushPendingUiPrefs();
+        } else if (uiPrefsRetryCount < UI_PREFS_MAX_RETRIES && !uiPrefsRetryTimer) {
+          uiPrefsRetryCount += 1;
+          uiPrefsRetryTimer = setTimeout(() => {
+            uiPrefsRetryTimer = null;
+            flushPendingUiPrefs();
+          }, UI_PREFS_RETRY_MS);
+        }
+      }
+    }
+  }
+
+  function saveUiPrefsToServer(patch, { immediate = false } = {}) {
+    if (!patch || typeof patch !== "object") return;
+    const ts = nextUiPrefsTs();
+    Object.keys(patch).forEach((k) => {
+      localUiPrefsDirty.add(k);
+      uiPrefsKeyTs.set(k, ts);
+    });
+    Object.assign(pendingUiPrefs, patch);
+    uiPrefsRetryCount = 0;
+    if (uiPrefsRetryTimer) {
+      clearTimeout(uiPrefsRetryTimer);
+      uiPrefsRetryTimer = null;
+    }
+    if (!authToken || state.sessionExpired || state.serverStopped) return;
+    if (immediate) {
+      flushPendingUiPrefs();
+      return;
+    }
+    if (uiPrefsSaveTimer) clearTimeout(uiPrefsSaveTimer);
+    uiPrefsSaveTimer = setTimeout(() => {
+      uiPrefsSaveTimer = null;
+      flushPendingUiPrefs();
+    }, 180);
+  }
+
+  function applyServerUiPrefs(prefs, opts = {}) {
+    if (!prefs || typeof prefs !== "object") return;
+    const respectLocalDirty = Boolean(opts.respectLocalDirty);
+    const respectPending = Boolean(opts.respectPending);
+    const msgTs = Number(opts.msgTs || 0);
+    const canApply = (key) => {
+      if (!Object.prototype.hasOwnProperty.call(prefs, key)) return false;
+      if (
+        respectLocalDirty &&
+        (localUiPrefsDirty.has(key) || Object.prototype.hasOwnProperty.call(pendingUiPrefs, key))
+      ) {
+        return false;
+      }
+      if (respectPending && Object.prototype.hasOwnProperty.call(pendingUiPrefs, key)) {
+        return false;
+      }
+      if (msgTs > 0) {
+        const prevTs = uiPrefsKeyTs.get(key) || 0;
+        if (msgTs < prevTs) return false;
+        uiPrefsKeyTs.set(key, msgTs);
+      }
+      return true;
+    };
+
+    if (canApply("theme") && (prefs.theme === "light" || prefs.theme === "dark")) {
+      document.documentElement.setAttribute("data-theme", prefs.theme);
+      safeStorageSet(window.localStorage, "lts_theme", prefs.theme);
+      setText("btn-theme-toggle", prefs.theme === "dark" ? "Light" : "Dark");
+    }
+    if (canApply("ui_opacity") && prefs.ui_opacity !== undefined && prefs.ui_opacity !== null) {
+      applyUiOpacity(Number(prefs.ui_opacity), { persist: true, skipServer: true });
+    }
+    let feedsChanged = false;
+    if (canApply("overseer_feed_sort") && typeof prefs.overseer_feed_sort === "string") {
+      state.overseerFeedSort = normalizeFeedSort(prefs.overseer_feed_sort);
+      safeStorageSet(window.localStorage, "lts_overseer_feed_sort", state.overseerFeedSort);
+      feedsChanged = true;
+    }
+    if (canApply("solver_feed_sort") && typeof prefs.solver_feed_sort === "string") {
+      state.solverFeedSort = normalizeFeedSort(prefs.solver_feed_sort);
+      safeStorageSet(window.localStorage, "lts_solver_feed_sort", state.solverFeedSort);
+      feedsChanged = true;
+    }
+    let leftChanged = false;
+    if (canApply("rail_left_w")) {
+      leftChanged = true;
+      if (prefs.rail_left_w === null || prefs.rail_left_w === "") {
+        state.railLeftW = null;
+        safeStorageSet(window.localStorage, "lts_rail_left_w", "");
+      } else {
+        const w = Math.max(RAIL_MIN_W, Math.min(1600, Math.round(Number(prefs.rail_left_w))));
+        if (Number.isFinite(w)) {
+          state.railLeftW = w;
+          safeStorageSet(window.localStorage, "lts_rail_left_w", String(w));
+        }
+      }
+    }
+    if (canApply("rail_left_gap")) {
+      leftChanged = true;
+      const g = Math.max(0, Math.min(1600, Math.round(Number(prefs.rail_left_gap))));
+      if (Number.isFinite(g)) {
+        state.railLeftGap = g;
+        safeStorageSet(window.localStorage, "lts_rail_left_gap", String(g));
+      }
+    }
+    if (canApply("rail_left_h")) {
+      leftChanged = true;
+      if (prefs.rail_left_h === null || prefs.rail_left_h === "") {
+        state.railLeftH = null;
+        safeStorageSet(window.localStorage, "lts_rail_left_h", "");
+      } else {
+        const h = Math.max(RAIL_MIN_H, Math.min(3000, Math.round(Number(prefs.rail_left_h))));
+        if (Number.isFinite(h)) {
+          state.railLeftH = h;
+          safeStorageSet(window.localStorage, "lts_rail_left_h", String(h));
+        }
+      }
+    }
+    if (leftChanged) applyRailGeometry("left", { persist: false, skipServer: true });
+
+    let rightChanged = false;
+    if (canApply("rail_right_w")) {
+      rightChanged = true;
+      if (prefs.rail_right_w === null || prefs.rail_right_w === "") {
+        state.railRightW = null;
+        safeStorageSet(window.localStorage, "lts_rail_right_w", "");
+      } else {
+        const w = Math.max(RAIL_MIN_W, Math.min(1600, Math.round(Number(prefs.rail_right_w))));
+        if (Number.isFinite(w)) {
+          state.railRightW = w;
+          safeStorageSet(window.localStorage, "lts_rail_right_w", String(w));
+        }
+      }
+    }
+    if (canApply("rail_right_gap")) {
+      rightChanged = true;
+      const g = Math.max(0, Math.min(1600, Math.round(Number(prefs.rail_right_gap))));
+      if (Number.isFinite(g)) {
+        state.railRightGap = g;
+        safeStorageSet(window.localStorage, "lts_rail_right_gap", String(g));
+      }
+    }
+    if (canApply("rail_right_h")) {
+      rightChanged = true;
+      if (prefs.rail_right_h === null || prefs.rail_right_h === "") {
+        state.railRightH = null;
+        safeStorageSet(window.localStorage, "lts_rail_right_h", "");
+      } else {
+        const h = Math.max(RAIL_MIN_H, Math.min(3000, Math.round(Number(prefs.rail_right_h))));
+        if (Number.isFinite(h)) {
+          state.railRightH = h;
+          safeStorageSet(window.localStorage, "lts_rail_right_h", String(h));
+        }
+      }
+    }
+    if (rightChanged) applyRailGeometry("right", { persist: false, skipServer: true });
+    if (feedsChanged && state.overview) renderSideFeeds(state.overview);
   }
 
   // ---------- Theme ----------
 
   function initTheme() {
     const saved = safeStorageGet(window.localStorage, "lts_theme");
-    const prefersDark =
-      window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const theme = saved || (prefersDark ? "dark" : "light");
+    const theme = saved || "dark";
     document.documentElement.setAttribute("data-theme", theme);
     setText("btn-theme-toggle", theme === "dark" ? "Light" : "Dark");
   }
@@ -768,6 +1471,38 @@
     document.documentElement.setAttribute("data-theme", next);
     safeStorageSet(window.localStorage, "lts_theme", next);
     setText("btn-theme-toggle", next === "dark" ? "Light" : "Dark");
+    saveUiPrefsToServer({ theme: next }, { immediate: true });
+  }
+
+  const DEFAULT_UI_OPACITY = 40;
+
+  function applyUiOpacity(rawPct, opts = {}) {
+    const parsed = Math.round(Number(rawPct));
+    const pct = Number.isFinite(parsed) ? Math.max(15, Math.min(100, parsed)) : DEFAULT_UI_OPACITY;
+    const t = pct / 100;
+    const panelAlpha = t.toFixed(3);
+    const dataAlpha = Math.min(0.96, 0.56 + 0.40 * t).toFixed(3);
+    const blurPx = `${(2 + 10 * ((pct - 15) / 85)).toFixed(1)}px`;
+    const haloAlpha = Math.min(0.92, Math.max(0, (1 - t) * 0.95)).toFixed(2);
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty("--panel-alpha", panelAlpha);
+    rootStyle.setProperty("--data-alpha", dataAlpha);
+    rootStyle.setProperty("--panel-blur", blurPx);
+    rootStyle.setProperty("--halo-alpha", haloAlpha);
+    const slider = $("ui-opacity-slider");
+    if (slider && slider.value !== String(pct)) slider.value = String(pct);
+    setText("ui-opacity-val", `${pct}%`);
+    if (opts.persist) {
+      safeStorageSet(window.localStorage, "lts_ui_opacity", String(pct));
+      if (!opts.skipServer) {
+        saveUiPrefsToServer({ ui_opacity: pct }, { immediate: Boolean(opts.immediate) });
+      }
+    }
+  }
+
+  function initUiOpacity() {
+    const saved = safeStorageGet(window.localStorage, "lts_ui_opacity");
+    applyUiOpacity(saved ? Number(saved) : DEFAULT_UI_OPACITY, { persist: false });
   }
 
   // ---------- Workspace Reset ----------
@@ -789,27 +1524,91 @@
     state.provJobId = "";
     state.provLogOffset = 0;
     state.provPollErrors = 0;
+    state.provPollSeq += 1;
+    state.provCheckReqSeq += 1;
+    state.provAttemptSeq += 1;
+    state.provCancelPending = false;
     state.overview = null;
     state.prompts = null;
     state.settings = null;
     state.settingsPools = [];
+    state.settingsEditSeq = 0;
+    state.settingsRedactedNodeIds = new Set();
+    state.settingsTouchedBackendNodes = false;
     state.doctor = null;
     state.harnesses = [];
     state.poolActionInFlight.clear();
+    state.openFeedItems.clear();
+    state.closedFeedGroups.clear();
+    state.feedViewMode.clear();
+    state.feedTranscripts.clear();
+    state.feedPinnedBottom.clear();
+    state.openTxToolKeys.clear();
+    railRenderSigs.overseer = "";
+    railRenderSigs.solver = "";
+    hideHelpPopover();
+    if (state.activeModalId === "modal-log" || state.activeModalId === "modal-inbox") {
+      closeModal(state.activeModalId);
+    }
     state.wizardTouched.clear();
+    state.wizardVisitedSteps = new Set([1]);
     state.wizardSshReady = false;
     state.wizardSpeed = "balanced";
+    state.wizardCompileMode = "local";
+    state.wizardElanHome = "";
+    state.wizardSavedElanHome = "";
+    state.wizardSavingStep1 = false;
+    state.wizardStartingOverseer = false;
+    state.wizardProvisionDone = false;
+    state.wizardOverseerCopied = false;
+    state.wizardCopiedSolvers = new Set();
+    state.wizardRemoteNodes = [makeEmptyRemoteNode("http")];
+    state.wizardRemoteTestedOk = false;
+    state.wizardRemoteTestMsg = "";
+    state.wizardRemoteTestDetail = null;
+    state.wizardPreservedBackend = null;
+    state.wizardGhVerify = null;
+    state.wizardGhVerifyLoading = false;
+    if (state.wizardGhVerifyTimer) {
+      clearTimeout(state.wizardGhVerifyTimer);
+      state.wizardGhVerifyTimer = null;
+    }
+    state.wizardGhVerifyReqSeq += 1;
+    state.wizardBackendTestReqSeq += 1;
+    state.cliOnPath = false;
     setSettingsDirty(false);
 
     toggleHidden("settings-reload-banner", true);
     toggleHidden("blocked-external-banner", true);
     setText("blocked-external-text", "");
+    setVal("wiz-workspace", "");
     setVal("wiz-handle", "");
     const modeEl = getWizModeEl();
     if (modeEl) modeEl.value = "site";
     toggleHidden("wiz-ssh-box", false);
     setVal("wiz-ssh-path", "");
-    setVal("wiz-harness", "antigravity");
+    setChecked("wiz-skip-clone", false);
+    setChecked("wiz-skip-cache", false);
+    setVal("wiz-workers", "4");
+    setVal("wiz-submitters", "1");
+    const provCancelReset = $("btn-wiz-provision-cancel");
+    if (provCancelReset) provCancelReset.disabled = false;
+    toggleHidden("btn-wiz-provision-cancel", true);
+    const mcpSumReset = $("wiz-step4-mcp-summary");
+    if (mcpSumReset) {
+      mcpSumReset.classList.add("hidden");
+      mcpSumReset.innerHTML = "";
+    }
+    const provSelReset = $("set-backend-provider");
+    if (provSelReset) {
+      provSelReset.querySelectorAll("option[data-custom-provider]").forEach((opt) => opt.remove());
+    }
+    renderWizardRemoteNodes();
+    toggleHidden("wiz-remote-test-result", true);
+    toggleHidden("wiz-prov-done-banner", true);
+    toggleHidden("wiz-prov-blocker", true);
+    toggleHidden("wiz-remote-cache-note", true);
+    setVal("wiz-harness", "generic-mcp");
     setVal("wiz-model", "default");
     setVal("wiz-tier", "any");
     setText("wiz-mcp-status", "");
@@ -828,6 +1627,13 @@
     }
     const provBtn = $("btn-wiz-provision");
     if (provBtn) provBtn.disabled = false;
+    toggleHidden("wiz-prov-progress", true);
+    toggleHidden("wiz-prov-log-details", true);
+    const provStages = $("wiz-prov-stages");
+    if (provStages) provStages.innerHTML = "";
+    const provBar = $("wiz-prov-bar-fill");
+    if (provBar) provBar.style.width = "0%";
+    setText("wiz-prov-pct", "0%");
     setText("wiz-prov-log", DEFAULT_PROV_LOG_PLACEHOLDER);
     setText("wiz-final-doctor-summary", DEFAULT_FINAL_DOC_SUMMARY);
     toggleHidden("wiz-final-doctor-details", true);
@@ -838,25 +1644,55 @@
     if (wcl) wcl.innerHTML = "";
     const whl = $("wiz-harnesses-list");
     if (whl) whl.innerHTML = "";
+    const wohl = $("wiz-other-harnesses-list");
+    if (wohl) wohl.innerHTML = "";
+    toggleHidden("wiz-other-harnesses-details", true);
+    const ghCard = $("wiz-gh-guided-card");
+    if (ghCard) ghCard.innerHTML = "";
+    setWizardStep(1, { force: true });
     clearFieldErrors();
   }
 
   // ---------- Tabs ----------
 
+  function syncOverviewWideLayout() {
+    const mainEl = document.querySelector("main.main-content");
+    if (!mainEl) return;
+    const ovData = state.overview;
+    const isInit = Boolean(
+      ovData && (ovData.initialized || (state.wizardProvisionDone && ovData.has_config))
+    );
+    const wide = state.activeTab === "overview" && isInit;
+    mainEl.classList.toggle("main-wide-overview", wide);
+    if (wide && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => syncAllRailGeometry());
+    }
+  }
+
   function switchTab(tab) {
+    hideHelpPopover();
     state.activeTab = tab;
+    document.body.classList.toggle("tab-wizard-active", tab === "wizard");
+    syncOverviewWideLayout();
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tab === tab);
     });
     document.querySelectorAll(".tab-panel").forEach((panel) => {
       panel.classList.toggle("active", panel.id === `panel-${tab}`);
     });
-    if (tab === "overview") refreshOverview({ silent: true });
+    if (tab === "overview") refreshOverview({ silent: true, force: true });
     if (tab === "wizard") {
       loadWizardData();
       if (state.wizardStep === 4) checkActiveProvisionJob();
     }
-    if (tab === "prompts") loadPrompts(false);
+    if (tab === "prompts") {
+      lastTabPromptsPromise = loadPrompts(false);
+      if (!state.harnesses.length) {
+        loadWizardHarnesses().then(() => {
+          if (state.activeTab === "prompts" && state.prompts) renderPromptsRuntimeState();
+        });
+      }
+    }
     if (tab === "settings") loadSettings(false);
   }
 
@@ -882,14 +1718,17 @@
   }
 
   async function refreshOverview(opts = {}) {
-    if (state.sessionExpired || state.serverStopped || !authToken) return false;
-    if (state.pollInFlight && opts.silent && !opts.manual) return false;
+    if (state.sessionExpired || !authToken) return false;
+    if (state.serverStopped && !opts.allowWhenStopped) return false;
+    if (state.pollInFlight && opts.silent && !opts.manual && !opts.force) return false;
 
     const reqSeq = ++state.overviewReqSeq;
     const wsEpoch = state.workspaceEpoch;
+    pollActiveCount += 1;
     state.pollInFlight = true;
     try {
-      const { data } = await api("GET", "/api/overview?window_minutes=20");
+      const qs = opts.refreshProfile ? "window_minutes=20&refresh_profile=1" : "window_minutes=20";
+      const { data } = await api("GET", `/api/overview?${qs}`);
       if (reqSeq !== state.overviewReqSeq || wsEpoch !== state.workspaceEpoch) {
         return false;
       }
@@ -908,30 +1747,50 @@
       }
 
       const wasDisconnected = state.disconnected;
+      const wasStopped = state.serverStopped;
+      state.serverStopped = false;
       state.pollFailureCount = 0;
       state.disconnected = false;
-      if (wasDisconnected) {
+      if (wasDisconnected || wasStopped) {
         hideDisconnectBanner();
+        const qBtn = $("btn-quit-gui");
+        if (qBtn) qBtn.disabled = false;
         toast("Reconnected to local GUI server.", "ok");
+        if (state.activeTab === "wizard" && state.wizardStep === 4) {
+          checkActiveProvisionJob(false);
+        }
       }
 
       state.overview = data;
       renderGlobalBanners(data);
       renderTopbar(data);
       renderOverview(data);
+      if (state.activeTab === "overview" && state.openFeedItems.size > 0) {
+        refreshOpenFeedTranscripts();
+      }
+      if (state.activeTab === "prompts" && state.prompts) {
+        renderPromptsRuntimeState();
+      }
       setText("sync-indicator", `Updated ${fmtTimeShort(data.ts)}`);
+      if (!state.bootstrapped && !bootstrapInFlight) {
+        completeBootstrap({ skipInitialOverview: true });
+      }
       return true;
     } catch (err) {
       if (reqSeq !== state.overviewReqSeq || wsEpoch !== state.workspaceEpoch) {
         return false;
       }
-      if (state.sessionExpired || state.serverStopped) {
+      if (state.sessionExpired) {
+        return false;
+      }
+      if (state.serverStopped) {
         return false;
       }
       state.pollFailureCount += 1;
       setText("sync-indicator", "Disconnected");
       showDisconnectBanner(
-        "Could not reach the local GUI server (background daemons continue running). Retrying automatically..."
+        "Could not reach the local GUI server (background services continue running). Retrying automatically...",
+        { title: "GUI Server Disconnected", showRetry: true }
       );
       if (!state.disconnected || opts.manual) {
         if (!err.handled) {
@@ -941,7 +1800,8 @@
       state.disconnected = true;
       return false;
     } finally {
-      state.pollInFlight = false;
+      pollActiveCount = Math.max(0, pollActiveCount - 1);
+      state.pollInFlight = pollActiveCount > 0;
     }
   }
 
@@ -954,21 +1814,47 @@
     const d = audit.daemons || {};
     const statusEl = $("topbar-status");
     const daemonsBtn = $("btn-daemons-toggle");
+    const stopAllBtn = $("btn-fleet-stop-all");
     const pauseBtn = $("btn-pause-toggle");
 
     const hasConfig = Boolean(data.has_config);
     const initialized = Boolean(data.initialized);
+    const readyForDashboard = initialized || Boolean(state.wizardProvisionDone && hasConfig);
     const anyRunning = getAnyDaemonRunning(data);
+    const autoPools = getAutoLaunchPoolsFromOverview(data);
+    const hasAutoPools = autoPools.length > 0;
+    const cliRunning = getRunningCliWorkerCount(data);
+    const cliTotal = getTotalAutoLaunchWorkers(data);
+    const ovCounts = getCliOverseerCounts(data);
+    const anyFleetRunning = anyRunning || cliRunning > 0 || ovCounts.running > 0;
     const { isBlockedExternal, blockedText, isPaused, pauseReason, isProjectPaused } =
       resolvePauseState(data);
 
-    toggleHidden("wizard-needed-dot", initialized);
+    // During initial uninitialized setup, hide the 4-tab bar and runtime topbar controls
+    // so there are ZERO competing Setup buttons, orange dots, or dead dashboard tabs.
+    const showRuntimeControls = readyForDashboard || anyFleetRunning || isPaused;
+    const isRemoteOnly = hasConfig && data.uses_local_compute === false;
+    toggleHidden("main-tabbar", !showRuntimeControls);
+    toggleHidden("wizard-needed-dot", true);
+    toggleHidden("topbar-speed", !showRuntimeControls || isRemoteOnly);
+    toggleHidden("btn-daemons-toggle", !showRuntimeControls);
+    toggleHidden("btn-pause-toggle", !showRuntimeControls);
+    toggleHidden("topbar-status", !showRuntimeControls);
+    document.querySelectorAll(".toolbar-sep-rt").forEach((el) => {
+      el.classList.toggle("hidden", !showRuntimeControls);
+    });
+
+    const allServicesUp = d.running_count > 0 && d.all_running;
+    const allCliUp = !hasAutoPools || cliRunning >= cliTotal;
+    const allOvUp = ovCounts.running >= ovCounts.expected;
+    const allFleetUp = allServicesUp && allCliUp && allOvUp;
 
     if (statusEl) {
       statusEl.title = "";
-      if (!initialized) {
-        statusEl.textContent = "Setup Needed";
-        statusEl.className = "status-pill status-warn";
+      if (!readyForDashboard) {
+        statusEl.textContent = "Setup";
+        statusEl.title = "Open Setup";
+        statusEl.className = "status-pill status-warn hidden";
       } else if (isBlockedExternal) {
         statusEl.textContent = "Externally Blocked";
         statusEl.title = blockedText;
@@ -977,29 +1863,98 @@
         statusEl.textContent = isProjectPaused ? "Project Paused" : "Paused";
         statusEl.title = pauseReason;
         statusEl.className = "status-pill status-warn";
-      } else if (d.running_count > 0 && d.all_running) {
-        statusEl.textContent = `Running (${d.running_count}/${d.expected_count} daemons)`;
+      } else if (allFleetUp) {
+        statusEl.textContent = hasAutoPools
+          ? `Running (${d.running_count}/${d.expected_count} services · ${cliRunning}/${cliTotal} solver${cliTotal === 1 ? "" : "s"}${ovCounts.expected > 0 ? ` · ${ovCounts.running}/${ovCounts.expected} overseer` : ""})`
+          : `Running (${d.running_count}/${d.expected_count} services)`;
         statusEl.className = "status-pill status-ok";
+      } else if (allServicesUp && hasAutoPools && cliRunning === 0) {
+        statusEl.textContent = `Services Running (${d.running_count}/${d.expected_count}) · Solvers Stopped (0/${cliTotal})`;
+        statusEl.className = "status-pill status-warn";
+      } else if (allServicesUp && hasAutoPools) {
+        const parts = [`${d.running_count}/${d.expected_count} services`, `${cliRunning}/${cliTotal} solver${cliTotal === 1 ? "" : "s"}`];
+        if (ovCounts.expected > 0 && !allOvUp) {
+          parts.push(`${ovCounts.running}/${ovCounts.expected} overseer`);
+        }
+        statusEl.textContent = `Partial (${parts.join(" · ")})`;
+        statusEl.className = "status-pill status-warn";
+      } else if (!anyRunning && cliRunning > 0) {
+        statusEl.textContent = `Solvers Running (${cliRunning}/${cliTotal}) · Services Stopped`;
+        if (ovCounts.expected > 0 && !allOvUp) {
+          statusEl.title = "Background services and CLI overseer are stopped";
+        }
+        statusEl.className = "status-pill status-warn";
+      } else if (!anyRunning && ovCounts.running > 0) {
+        statusEl.textContent = `Overseer Running (${ovCounts.running}/${ovCounts.expected}) · Services Stopped`;
+        statusEl.className = "status-pill status-warn";
       } else if (d.running_count > 0) {
-        statusEl.textContent = `Partial (${d.running_count}/${d.expected_count} daemons)`;
+        statusEl.textContent = `Partial (${d.running_count}/${d.expected_count} services)`;
         statusEl.className = "status-pill status-warn";
       } else if (anyRunning) {
-        statusEl.textContent = "Stray Daemon Running";
+        statusEl.textContent = "Extra Service Running";
         statusEl.className = "status-pill status-warn";
       } else {
-        statusEl.textContent = "Daemons Stopped";
+        statusEl.textContent = hasAutoPools ? "Fleet Stopped" : "Services Stopped";
         statusEl.className = "status-pill status-muted";
       }
     }
 
+    let showStopAll = false;
     if (daemonsBtn) {
-      daemonsBtn.textContent = anyRunning ? "Stop Daemons" : "Start Daemons";
-      daemonsBtn.className = anyRunning ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
-      daemonsBtn.disabled = (!hasConfig || !initialized) && !anyRunning;
+      let btnAction = "start_services";
+      if (hasAutoPools) {
+        if (allFleetUp) {
+          btnAction = "stop_fleet";
+          daemonsBtn.textContent = "Stop Fleet";
+          daemonsBtn.title = "Stop background services, CLI solvers, and CLI overseers";
+        } else if (!anyFleetRunning) {
+          btnAction = "start_fleet";
+          daemonsBtn.textContent = "Start Fleet";
+          daemonsBtn.title = "Start background services, CLI solvers, and CLI overseers";
+        } else {
+          btnAction = "start_fleet";
+          daemonsBtn.textContent = "Start Missing";
+          const missingParts = [];
+          const missSvc = Math.max(0, Number(d.expected_count || 0) - Number(d.running_count || 0));
+          if (missSvc > 0) missingParts.push(`${missSvc} service${missSvc === 1 ? "" : "s"}`);
+          const missSol = Math.max(0, cliTotal - cliRunning);
+          if (missSol > 0) missingParts.push(`${missSol} solver${missSol === 1 ? "" : "s"}`);
+          const missOv = Math.max(0, ovCounts.expected - ovCounts.running);
+          if (missOv > 0) missingParts.push(`${missOv} overseer${missOv === 1 ? "" : "s"}`);
+          daemonsBtn.title = missingParts.length
+            ? `Start missing (${missingParts.join(", ")}) without interrupting running workers`
+            : "Start missing background services, CLI solvers, and CLI overseers without interrupting running workers";
+          showStopAll = true;
+        }
+      } else if (anyRunning) {
+        btnAction = "stop_services";
+        daemonsBtn.textContent = "Stop Services";
+        daemonsBtn.title = "Stop background services";
+        if (ovCounts.running > 0) showStopAll = true;
+      } else {
+        btnAction = "start_services";
+        daemonsBtn.textContent = "Start Services";
+        daemonsBtn.title = "Start background services";
+        if (ovCounts.running > 0) showStopAll = true;
+      }
+      daemonsBtn.dataset.action = btnAction;
+      const isStopAction = btnAction === "stop_fleet" || btnAction === "stop_services";
+      daemonsBtn.className = isStopAction ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
+      daemonsBtn.disabled = (!hasConfig || !initialized) && !anyFleetRunning;
+      daemonsBtn.classList.toggle("hidden", !showRuntimeControls);
+    }
+    if (stopAllBtn) {
+      stopAllBtn.textContent = "Stop All";
+      stopAllBtn.className = "btn btn-secondary btn-sm";
+      stopAllBtn.classList.toggle("hidden", !(showRuntimeControls && showStopAll));
+      stopAllBtn.disabled = !anyFleetRunning;
     }
 
     if (pauseBtn) {
-      pauseBtn.textContent = isPaused ? "Resume Fleet" : "Pause Fleet";
+      pauseBtn.textContent = isPaused ? "Resume" : "Pause";
+      pauseBtn.title = isPaused
+        ? "Resume fleet — allow solvers to claim new problems"
+        : "Pause fleet — finish current proofs and stop starting new ones";
       pauseBtn.disabled = !hasConfig && !isPaused;
     }
 
@@ -1011,6 +1966,7 @@
 
     const copyOvQuick = $("btn-copy-overseer-quick");
     if (copyOvQuick) {
+      copyOvQuick.classList.toggle("hidden", hasAutoPools && !hasManualHarnessPools(data));
       copyOvQuick.disabled = !hasConfig;
     }
   }
@@ -1025,6 +1981,41 @@
         : [];
     const hasConfig = Boolean(data.has_config);
     const initialized = Boolean(data.initialized);
+    const auditWorkers =
+      data.audit && Array.isArray(data.audit.workers) ? data.audit.workers : [];
+
+    // Always hide redundant single-pool card and fold its metadata + CLI controls into Problem Solvers
+    const { isPaused } = resolvePauseState(data);
+    const singlePool = rawPools.length === 1 ? rawPools[0] : null;
+    const hidePoolsCard = rawPools.length <= 1;
+    toggleHidden("ov-card-pools", hidePoolsCard);
+    toggleHidden("btn-ov-configure-pools", !hidePoolsCard);
+
+    const ovSolversSub = $("ov-solvers-subtitle");
+    if (singlePool) {
+      const harness = String(singlePool.harness || "generic-mcp").trim().toLowerCase();
+      const hLabel = harnessLabel(harness);
+      const model = String(singlePool.detected_model || singlePool.model || "default");
+      const effort = String(singlePool.detected_effort || singlePool.effort || "default");
+      const tier = String(singlePool.tier || "any");
+      const workerCount = countPoolWorkers(singlePool);
+      const cdObj = singlePool.cooldown && typeof singlePool.cooldown === "object" ? singlePool.cooldown : null;
+      const isCooling = Boolean(singlePool.cooling_down || cdObj);
+
+      const metaParts = [hLabel];
+      const meText = formatModelEffortSummary(model, effort);
+      if (meText) metaParts.push(meText);
+      metaParts.push(tierLabel(tier), `${workerCount} solver${workerCount === 1 ? "" : "s"}`);
+      if (isCooling) metaParts.push("cooling down");
+      if (ovSolversSub) ovSolversSub.textContent = metaParts.join(" · ");
+    } else if (ovSolversSub) {
+      ovSolversSub.textContent = "Isolated AI solver folders";
+    }
+
+    if (hidePoolsCard) {
+      poolsEl.innerHTML = "";
+      return;
+    }
 
     if (!rawPools.length) {
       poolsEl.innerHTML = `<div class="small muted">No worker pools configured yet. Complete the Setup Wizard or configure pools in Settings.</div>`;
@@ -1040,16 +2031,26 @@
         const tier = String(p.tier || "any");
         const workerCount = countPoolWorkers(p);
         const runningCount = Number(p.running_count ?? 0);
+        const poolWorkerNames = Array.isArray(p.worker_names) ? p.worker_names : [];
+        const activeWorkers = auditWorkers.filter((w) => {
+          if (!w) return false;
+          const matchesPool =
+            String(w.pool || "default") === pName || poolWorkerNames.includes(w.worker);
+          if (!matchesPool) return false;
+          return (
+            Boolean(w.active_compile_slot) ||
+            (Array.isArray(w.active_claims) && w.active_claims.length > 0) ||
+            (w.hb_age_min !== null && w.hb_age_min !== undefined && Number(w.hb_age_min) <= 15) ||
+            (w.idle_min !== null && w.idle_min !== undefined && Number(w.idle_min) <= 15)
+          );
+        }).length;
         const cdObj = p.cooldown && typeof p.cooldown === "object" ? p.cooldown : null;
         const isCooling = Boolean(p.cooling_down || cdObj);
         const activeCdCount = Number(p.active_cooldown_count || 0);
         const cdRemSec = cdObj && Number.isFinite(Number(cdObj.remaining_sec)) ? Number(cdObj.remaining_sec) : 0;
-        const budgetVal = Number(p.daily_budget_usd || 0);
-        const budgetTxt =
-          Number.isFinite(budgetVal) && budgetVal > 0
-            ? `$${budgetVal % 1 === 0 ? budgetVal.toFixed(0) : budgetVal.toFixed(2)}/day`
-            : "uncapped";
         const isCliPool = CLI_DISPATCH_HARNESSES.has(harness);
+        const canCliDispatch = isCliPool && p.binary_available !== false;
+        const allRunning = workerCount > 0 && runningCount >= workerCount;
         const busy = state.poolActionInFlight.has(pName);
 
         let statusBadge = "";
@@ -1063,31 +2064,42 @@
           statusBadge =
             runningCount > 0
               ? `<span class="badge badge-ok">Active (${esc(runningCount)}/${esc(workerCount)})</span>`
-              : `<span class="badge badge-muted">Idle (0/${esc(workerCount)})</span>`;
+              : `<span class="badge badge-muted">Stopped (0/${esc(workerCount)})</span>`;
+        } else if (!initialized) {
+          statusBadge = `<span class="badge badge-muted">Not Set Up</span>`;
+        } else if (activeWorkers > 0) {
+          statusBadge = `<span class="badge badge-ok">Working (${esc(activeWorkers)}/${esc(workerCount)})</span>`;
         } else {
-          statusBadge = initialized
-            ? `<span class="badge badge-ok">Active</span>`
-            : `<span class="badge badge-muted">Ready</span>`;
+          statusBadge = `<span class="badge badge-muted">Idle (0/${esc(workerCount)} started)</span>`;
         }
 
-        const controlsHtml = isCliPool
-          ? `<button type="button" class="btn btn-primary btn-xs js-pool-start" data-pool="${esc(pName)}"${!initialized || busy || isCooling ? " disabled" : ""}>Start</button>
-             <button type="button" class="btn ${runningCount > 0 ? "btn-danger" : "btn-secondary"} btn-xs js-pool-stop" data-pool="${esc(pName)}"${!hasConfig || busy ? " disabled" : ""}>Stop</button>`
-          : `<span class="badge badge-accent">MCP Attached</span>`;
+        const startDisabled = allRunning || !initialized || busy || isCooling;
+        const stopBtnHtml =
+          runningCount > 0
+            ? `<button type="button" class="btn btn-danger btn-xs js-pool-stop" data-pool="${esc(pName)}"${!hasConfig || busy ? " disabled" : ""}>Stop</button>`
+            : "";
+        const controlsHtml = canCliDispatch
+          ? `<button type="button" class="btn ${allRunning ? "btn-secondary" : "btn-primary"} btn-xs js-pool-start" data-pool="${esc(pName)}"${startDisabled ? " disabled" : ""}>${allRunning ? "Running ✓" : "Start"}</button>${stopBtnHtml}`
+          : isCliPool
+            ? `<span class="badge badge-muted">CLI not installed</span>`
+            : `<span class="badge badge-muted">Start in AI app</span>`;
 
+        const showModel = formatModelEffortSummary(
+          String(p.detected_model || model || "default"),
+          String(p.detected_effort || p.effort || "default")
+        );
         return `<div class="pool-card">
           <div class="pool-card-head">
             <div class="btn-row">
-              <strong class="mono">${esc(pName)}</strong>
+              <strong>${esc(pName)}</strong>
               <span class="badge badge-accent">${esc(hLabel)}</span>
             </div>
             ${statusBadge}
           </div>
           <div class="pool-card-meta">
-            <span class="mono">model: ${esc(model)}</span>
-            <span class="badge badge-muted">tier: ${esc(tier)}</span>
-            <span class="mono">${esc(workerCount)} worker(s)</span>
-            <span class="mono">budget: ${esc(budgetTxt)}</span>
+            <span>${esc(workerCount)} solver slot${workerCount === 1 ? "" : "s"}</span>
+            <span class="badge badge-muted">${esc(tierLabel(tier))}</span>
+            ${showModel ? `<span class="mono small muted">${esc(showModel)}</span>` : ""}
           </div>
           <div class="btn-row">
             ${controlsHtml}
@@ -1103,6 +2115,14 @@
     const bHealth =
       data.backend_health && typeof data.backend_health === "object" ? data.backend_health : null;
     const nodes = bHealth && Array.isArray(bHealth.nodes) ? bHealth.nodes : [];
+    const backendName = String(audit.backend || "local");
+
+    if (nodes.length <= 1 && backendName === "local") {
+      toggleHidden("ov-backend-nodes", true);
+      nodesEl.innerHTML = "";
+      return;
+    }
+    toggleHidden("ov-backend-nodes", false);
 
     if (nodes.length) {
       nodesEl.innerHTML = nodes
@@ -1115,20 +2135,18 @@
           const lat = Number(n.latency_ms);
           const latTxt = Number.isFinite(lat) ? `${Math.round(lat)}ms` : "--ms";
           const chipCls = isOk ? "node-ok" : "node-err";
-          const badgeCls = isOk ? "badge-ok" : "badge-err";
-          const badgeTxt = isOk ? "OK" : "ERR";
           const tipParts = [];
           if (n.message) tipParts.push(String(n.message));
           if (Number(n.cooldown_remaining_sec || 0) > 0) {
             tipParts.push(`cooldown ${Math.round(Number(n.cooldown_remaining_sec))}s`);
           }
           const tipAttr = tipParts.length ? ` title="${esc(tipParts.join(" — "))}"` : "";
+          const showTr = transport && transport.toLowerCase() !== String(nid).toLowerCase();
+          const latPart = Number.isFinite(lat) && lat > 0 ? ` · ${esc(latTxt)}` : "";
+          const stateTxt = isOk ? "Ready" : "Offline";
           return `<span class="node-chip ${chipCls} mono"${tipAttr}>
             <strong>${esc(nid)}</strong>
-            <span class="muted">${esc(transport)}</span>
-            <span>${esc(freeSlots)}/${esc(maxSlots)}</span>
-            <span class="muted">${esc(latTxt)}</span>
-            <span class="badge ${badgeCls}">${badgeTxt}</span>
+            <span class="muted">${showTr ? `${esc(transport)} · ` : ""}${esc(freeSlots)}/${esc(maxSlots)} slots free${latPart} · ${stateTxt}</span>
           </span>`;
         })
         .join("");
@@ -1138,17 +2156,129 @@
     if (bHealth && bHealth.backend_name) {
       const isOk = bHealth.ok !== false;
       const lat = Number(bHealth.latency_ms);
-      const latTxt = Number.isFinite(lat) ? `${Math.round(lat)}ms` : "--ms";
+      const latPart = Number.isFinite(lat) && lat > 0 ? ` · ${Math.round(lat)}ms` : "";
+      const stateTxt = isOk ? "Ready" : "Offline";
       nodesEl.innerHTML = `<span class="node-chip ${isOk ? "node-ok" : "node-err"} mono">
         <strong>${esc(bHealth.backend_name)}</strong>
-        <span>${esc(bHealth.free_slots ?? 0)}/${esc(bHealth.total_slots ?? 0)}</span>
-        <span class="muted">${esc(latTxt)}</span>
-        <span class="badge ${isOk ? "badge-ok" : "badge-err"}">${isOk ? "OK" : "ERR"}</span>
+        <span class="muted">${esc(bHealth.free_slots ?? 0)}/${esc(bHealth.total_slots ?? 0)} slots free${esc(latPart)} · ${stateTxt}</span>
       </span>`;
       return;
     }
 
     nodesEl.innerHTML = `<span class="small muted">Compute backend: <span class="mono">${esc(audit.backend || "local")}</span></span>`;
+  }
+
+  function cleanPauseReason(rawReason) {
+    let txt = String(rawReason || "").trim();
+    txt = txt.replace(/^(?:PROJECT_PAUSED|PAUSED)\.flag\s*:\s*/i, "").trim();
+    txt = txt.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z?\s*\|\s*/i, "").trim();
+    return txt;
+  }
+
+  function formatPauseBannerDetail(rawReason) {
+    const clean = cleanPauseReason(rawReason);
+    const low = clean.toLowerCase();
+    if (!clean || low === "gui_owner_pause" || low === "tray_owner_pause" || low === "owner_pause") {
+      return "Paused by you — solvers will finish current proofs and stop starting new ones until resumed.";
+    }
+    return `${clean} — solvers will finish current proofs and stop starting new ones until resumed.`;
+  }
+
+  function humanizeFleetFlag(rawFlag, { allServicesStopped, refresherStopped }) {
+    const raw = String(rawFlag || "").trim();
+    if (!raw) return null;
+    const code = raw.split(/[\s(]/, 1)[0].toUpperCase();
+    if (code === "QUEUE_STALE") {
+      return refresherStopped
+        ? { text: "Problem list needs refresh (start services)", cls: "badge-muted", raw }
+        : { text: "Problem list is out of date", cls: "badge-warn", raw };
+    }
+    if (code === "SUBMITTER_OFFLINE") {
+      return allServicesStopped ? null : { text: "Proof Submitter stopped", cls: "badge-warn", raw };
+    }
+    const map = {
+      SUBMITTER_OFFLINE_WITH_PENDING: ["Proof Submitter stopped with proofs waiting", "badge-warn"],
+      OFFLINE_SUBMITTER_UNSENT: ["Unsent proofs waiting for Proof Submitter", "badge-warn"],
+      QUEUE_CORRUPT: ["Problem list needs rebuild", "badge-err"],
+      HANDOFF_FAILURES: ["Proof verification failed", "badge-err"],
+      BACKLOG_PRESSURE: ["Upload queue backing up", "badge-warn"],
+      STALE_PROCESSING: ["Proof check stuck in queue", "badge-warn"],
+      REPEATED_SEND_FAILURES: ["Repeated upload failures", "badge-err"],
+      STALE_GIT_OR_BATCH_LOCKS: ["Stale upload lock detected", "badge-warn"],
+      OWNERLESS_CLAIM_LOCKS: ["Orphaned problem claim", "badge-warn"],
+      LOCK_COLLISION: ["Duplicate solver claim", "badge-err"],
+      UNSYSTEMATIZED_REPEAT: ["Recurring solver issue", "badge-warn"],
+      SYSTEMATIZATION_INCOMPLETE: ["Incomplete reliability fix", "badge-warn"],
+      DOWNSTREAM_LIMIT_PARITY: ["Proof file near size limit", "badge-warn"],
+      BACKEND_LOAD_ERROR: ["Compute backend error", "badge-err"],
+    };
+    if (map[code]) {
+      return { text: map[code][0], cls: map[code][1], raw };
+    }
+    const parenIdx = raw.indexOf("(");
+    const head = parenIdx >= 0 ? raw.slice(0, parenIdx).trim() : raw;
+    const suffix = parenIdx >= 0 ? " " + raw.slice(parenIdx).trim() : "";
+    const words = head.replace(/_/g, " ").toLowerCase();
+    const nice = words ? words.charAt(0).toUpperCase() + words.slice(1) : raw;
+    return { text: `${nice}${suffix}`, cls: "badge-warn", raw };
+  }
+
+  function humanizeWorkerFlag(rawFlag) {
+    const raw = String(rawFlag || "").trim();
+    if (!raw) return { text: "", raw: "" };
+    const parenIdx = raw.indexOf("(");
+    const head = (parenIdx >= 0 ? raw.slice(0, parenIdx) : raw.split(/\s+/, 1)[0]).trim();
+    const detail = parenIdx >= 0 ? raw.slice(parenIdx + 1).replace(/\)\s*$/, "").trim() : "";
+    const code = head.toUpperCase();
+    const numMatch = detail.match(/(\d+(?:\.\d+)?)/);
+    const pctMatch = detail.match(/(\d+(?:\.\d+)?)\s*%/);
+    const mMatch = detail.match(/(\d+(?:\.\d+)?)\s*m/i);
+    if (code === "MILESTONE_STALL") {
+      return { text: mMatch ? `No solve in ${Math.round(Number(mMatch[1]))}m` : "No recent solve", raw };
+    }
+    if (code === "HIGH_COMPILE_RETRY_BURN") {
+      return { text: numMatch ? `${numMatch[1]} failed checks` : "High check retries", raw };
+    }
+    if (code === "CROSS_WINDOW_RETRY_BURN") {
+      return { text: numMatch ? `${numMatch[1]} retries, no proof` : "Repeated retries", raw };
+    }
+    if (code === "META_WORK_RATIO") {
+      return { text: pctMatch ? `${Math.round(Number(pctMatch[1]))}% scratch work` : "Heavy scratch work", raw };
+    }
+    if (code === "RERUN_SERIES_BLOAT") {
+      return { text: numMatch ? `${numMatch[1]} repeat drafts` : "Repeat drafts", raw };
+    }
+    if (code === "LONG_CLAIM") {
+      return { text: mMatch ? `Claimed ${Math.round(Number(mMatch[1]))}m` : "Long claim", raw };
+    }
+    if (code === "IDLE_OR_STALLED") {
+      return { text: mMatch ? `Idle ${Math.round(Number(mMatch[1]))}m` : "Idle", raw };
+    }
+    if (code === "OVERSIZED_SCRATCH") {
+      return { text: "Large scratch file", raw };
+    }
+    if (code === "UNCONFIGURED_WORKER") {
+      return { text: "Not configured", raw };
+    }
+    const words = head.replace(/_/g, " ").toLowerCase();
+    const nice = words ? words.charAt(0).toUpperCase() + words.slice(1) : raw;
+    return { text: nice, raw };
+  }
+
+  function formatFeedAuthor(ev) {
+    const k = String((ev && ev.kind) || "");
+    const r = String((ev && ev.reason) || "").toLowerCase();
+    if (k === "pause" || k === "resume") {
+      if (r.includes("owner_pause") || r.includes("gui_") || r.includes("tray_")) return "You";
+      return "Fleet";
+    }
+    if (k === "prune_scratch" || k === "prune_artifacts" || k.startsWith("hygiene_")) {
+      return "Health Monitor";
+    }
+    const w = String((ev && ev.worker) || "");
+    if (w === "daemon_ctl") return "Services";
+    if (w === "overseer") return "Overseer";
+    return w || "Fleet";
   }
 
   function renderOverview(data) {
@@ -1160,67 +2290,224 @@
     const handoff = sub.handoff || {};
     const batch = sub.batch || {};
     const ref = audit.refresher || {};
-    const { isPaused, pauseReason, isProjectPaused } = resolvePauseState(data);
+    const { isBlockedExternal: fleetBlockedExt, isPaused, pauseReason, isProjectPaused } =
+      resolvePauseState(data);
 
-    toggleHidden("overview-setup-banner", Boolean(data.initialized));
+    const isInit = Boolean(data.initialized || (state.wizardProvisionDone && data.has_config));
+    const overviewRemoteOnly =
+      Boolean(data.has_config) &&
+      (data.uses_local_compute === false ||
+        (data.uses_local_compute === undefined &&
+          state.overview &&
+          state.overview.uses_local_compute === false));
+    if (isInit) {
+      toggleHidden("topbar-speed", overviewRemoteOnly);
+    } else if (overviewRemoteOnly) {
+      toggleHidden("topbar-speed", true);
+    }
+    toggleHidden("ov-uninit-hero", isInit);
+    toggleHidden("ov-live-content", !isInit);
+    syncOverviewWideLayout();
+    toggleHidden("settings-uninit-banner", Boolean(data.has_config));
     toggleHidden("overview-paused-banner", !isPaused);
+    const clearProjPauseBtn = $("btn-banner-clear-project-pause");
+    if (clearProjPauseBtn) clearProjPauseBtn.hidden = !isProjectPaused;
+    toggleHidden("btn-banner-clear-project-pause", !isProjectPaused);
     if (isPaused) {
       setText(
         "paused-banner-title",
         isProjectPaused ? "Fleet is Project-Paused" : "Fleet is Paused"
       );
-      setText(
-        "paused-banner-detail",
-        `${pauseReason} — Workers finish in-flight proofs and stop claiming new targets until resumed.`
-      );
+      setText("paused-banner-detail", formatPauseBannerDetail(pauseReason));
     }
 
-    // Verified Solves/Hour Hero Strip
+    // Dual Summary Cards: This Fleet (Realtime) vs. LeftToSolve.com (Attributed)
     const vel = data.verified_solves_per_hour || audit.verified_solves_per_hour || {};
     const fleetVel = vel.fleet || {};
-    const rate1h = Number(fleetVel["1h"] ?? 0);
+    const rt = data.realtime_metrics && typeof data.realtime_metrics === "object" ? data.realtime_metrics : {};
+    const rtSolves = rt.solves_per_hour || {};
+    const rtPtsRate = rt.pts_per_hour || {};
+    const rate1h = Number(rtSolves["1h"] ?? fleetVel["1h"] ?? 0);
+    const rate4h = Number(rtSolves["4h"] ?? fleetVel["4h"] ?? 0);
+    const rate24h = Number(rtSolves["24h"] ?? fleetVel["24h"] ?? 0);
+    const ptsRate1h = Number(rtPtsRate["1h"] ?? 0);
+    const pendPts = Number(rt.pending_points_total ?? 0);
+    const pendDirectPts = Number(rt.pending_points_direct ?? 0);
+    const pendStepPts = Number(rt.pending_points_step_held ?? 0);
+    const pendFallbackEst = Boolean(rt.pending_points_has_fallback_estimates);
+    const pendCatalogEst = Boolean(rt.pending_points_has_catalog_estimates);
+    const pendEst = Boolean(rt.pending_points_has_estimates || pendFallbackEst || pendCatalogEst);
+    const localTotal = Number(rt.local_verified_total ?? fleetVel.total_verified ?? 0);
+    const pendQ = Number(rt.pending_proofs_queued ?? 0);
+    const pendUp = Number(rt.pending_proofs_uploading ?? 0);
+    const pendSent = Number(rt.pending_proofs_sent ?? 0);
+    const gradN = Number(rt.graduated_proofs_total ?? 0);
+    const activeSolvers = Number(rt.active_solvers_count ?? 0);
+    const activeCliSolvers = Number(rt.active_cli_solvers_count ?? 0);
+    const activeMcpSolvers = Number(rt.active_mcp_solvers_count ?? 0);
+    const cfgWorkers = Number(rt.configured_workers_count ?? 0);
+    const activeClaims = Number(rt.active_claims_count ?? 0);
+    const localQTotal = Number(rt.local_queue_count ?? 0);
+
+    setText("ov-pending-points", pendPts > 0 && pendEst ? `~${fmtNumber(pendPts)}` : fmtNumber(pendPts));
+    setText(
+      "ov-pending-points-sub",
+      `${fmtNumber(pendDirectPts)} direct · ${fmtNumber(pendStepPts)} step-held`
+    );
+    const pendTile = $("ov-tile-pending-pts");
+    if (pendTile) pendTile.classList.toggle("hero-ok", pendPts > 0);
+
+    setText("ov-solves-total", fmtNumber(localTotal));
+    const localProofParts = [
+      `${pendQ} queued`,
+      `${pendUp} uploading`,
+      `${pendSent} sent`,
+    ];
+    if (gradN > 0) localProofParts.push(`${gradN} credited`);
+    setText("ov-local-proofs-sub", localProofParts.join(" · "));
+
     setText("ov-solves-1h", fmtRate(rate1h));
-    setText("ov-solves-4h", fmtRate(fleetVel["4h"] ?? 0));
-    setText("ov-solves-24h", fmtRate(fleetVel["24h"] ?? 0));
-    setText("ov-solves-total", String(fleetVel.total_verified ?? 0));
+    setText(
+      "ov-pts-1h",
+      `${pendEst && ptsRate1h > 0 ? "~" : ""}${ptsRate1h.toFixed(ptsRate1h % 1 === 0 ? 0 : 1)} pts/hr`
+    );
+    setText("ov-solves-4h", fmtRate(rate4h));
+    setText("ov-solves-24h", fmtRate(rate24h));
+
+    if (
+      rt.active_cli_solvers_count !== undefined &&
+      rt.active_mcp_solvers_count !== undefined &&
+      activeCliSolvers > 0 &&
+      activeMcpSolvers > 0
+    ) {
+      setText(
+        "ov-local-active",
+        `${activeSolvers} / ${cfgWorkers} active (${activeCliSolvers} CLI · ${activeMcpSolvers} MCP)`
+      );
+    } else {
+      setText("ov-local-active", `${activeSolvers} / ${cfgWorkers} active`);
+    }
+    setText(
+      "ov-local-queue-sub",
+      `${activeClaims} active claim${activeClaims === 1 ? "" : "s"} · ${localQTotal} in local queue`
+    );
+    const rtSub = $("ov-rt-sub");
+    if (rtSub) {
+      if (pendPts > 0 && pendFallbackEst && pendCatalogEst) {
+        rtSub.textContent = "Includes catalog & fallback est.";
+      } else if (pendPts > 0 && pendFallbackEst) {
+        rtSub.textContent = "Includes fallback est.";
+      } else if (pendPts > 0 && (pendCatalogEst || pendEst)) {
+        rtSub.textContent = "Includes catalog est.";
+      } else {
+        rtSub.textContent = "Local proof pipeline";
+      }
+    }
+
+    // External (Attributed on lefttosolve.com/a/<handle>)
+    const ext = data.external_profile && typeof data.external_profile === "object" ? data.external_profile : {};
+    const extStatus = String(ext.status || "unconfigured");
+    const extHandle = String(ext.handle || data.github_handle || "").trim();
+    const extLink = $("ov-ext-handle-link");
+    if (extLink) {
+      if (extHandle && ext.profile_url) {
+        extLink.textContent = `@${extHandle}`;
+        extLink.href = String(ext.profile_url);
+        extLink.classList.remove("hidden");
+      } else {
+        extLink.classList.add("hidden");
+      }
+    }
+    const extMeta = $("ov-ext-sync-meta");
+    if (extMeta) {
+      extMeta.classList.remove("hero-meta-stale");
+      if (extStatus === "unconfigured") {
+        extMeta.textContent = "Connect GitHub in Settings";
+      } else if (ext.refreshing && ext.earned_points == null) {
+        extMeta.textContent = "Syncing profile...";
+      } else if (extStatus === "stale" || ext.error) {
+        extMeta.classList.add("hero-meta-stale");
+        if (ext.age_sec != null) {
+          const ageTxt = `cached ${fmtSec(ext.age_sec)} ago`;
+          extMeta.textContent = ext.record_as_of
+            ? `As of ${ext.record_as_of} (${ageTxt})`
+            : `Sync unavailable (${ageTxt})`;
+        } else if (ext.earned_points != null) {
+          extMeta.textContent = ext.record_as_of
+            ? `As of ${ext.record_as_of} (stale)`
+            : "Sync unavailable (stale)";
+        } else {
+          extMeta.textContent = "Sync unavailable";
+        }
+      } else if (ext.record_as_of) {
+        extMeta.textContent = `As of ${ext.record_as_of}`;
+      } else if (ext.age_sec != null) {
+        extMeta.textContent = `Synced ${fmtSec(ext.age_sec)} ago`;
+      } else {
+        extMeta.textContent = "Waiting for sync";
+      }
+    }
+
+    const earnedPts = ext.earned_points;
+    setText("ov-earned-points", earnedPts != null ? fmtNumber(earnedPts) : "--");
+    if (ext.rank != null) {
+      setText(
+        "ov-earned-points-sub",
+        ext.rank_of != null
+          ? `Rank #${fmtNumber(ext.rank)} of ${fmtNumber(ext.rank_of)}`
+          : `Rank #${fmtNumber(ext.rank)}`
+      );
+    } else if (extStatus === "unconfigured") {
+      setText("ov-earned-points-sub", "No GitHub handle configured");
+    } else if (extStatus === "error") {
+      setText("ov-earned-points-sub", "Click Refresh to retry sync");
+    } else {
+      setText("ov-earned-points-sub", "Syncing from profile...");
+    }
+
+    setText(
+      "ov-credited-proofs",
+      ext.credited_proofs != null ? fmtNumber(ext.credited_proofs) : "--"
+    );
+    const credSubParts = [];
+    if (ext.open_solved != null) credSubParts.push(`${fmtNumber(ext.open_solved)} open solved`);
+    if (ext.points_on_hold_proofs != null) credSubParts.push(`${fmtNumber(ext.points_on_hold_proofs)} on hold`);
+    else if (ext.points_awarded_proofs != null) credSubParts.push(`${fmtNumber(ext.points_awarded_proofs)} awarded`);
+    setText(
+      "ov-credited-proofs-sub",
+      credSubParts.length ? credSubParts.join(" · ") : "Official profile total"
+    );
+
+    setText("ov-ext-waiting", ext.waiting_count != null ? fmtNumber(ext.waiting_count) : "--");
+    setText("ov-ext-waiting-sub", ext.waiting_detail || "sent, no verdict yet");
+
+    setText("ov-ext-leases", ext.desk_leases != null ? fmtNumber(ext.desk_leases) : "--");
+    setText("ov-ext-leases-sub", "active on server desk");
 
     const rescueCount =
       data.rescue_count !== undefined
         ? Number(data.rescue_count || 0)
         : Number(audit.rescue_count || 0);
-    setText("ov-rescue-count", String(Number.isFinite(rescueCount) ? rescueCount : 0));
 
     const sysSummary = data.systematization || audit.systematization || {};
     const unsystematized = Array.isArray(sysSummary.unsystematized_repeats)
       ? sysSummary.unsystematized_repeats
       : [];
-    const sysDebtEl = $("ov-sys-debt");
-    if (sysDebtEl) {
-      sysDebtEl.textContent = String(unsystematized.length);
-      const tile = sysDebtEl.closest(".hero-metric");
-      if (tile) {
-        tile.classList.toggle("hero-warn", unsystematized.length > 0);
-        tile.classList.toggle("hero-ok", unsystematized.length === 0);
-      }
-      sysDebtEl.title = unsystematized.length
-        ? unsystematized
-            .map((r) => `${r.category || "?"} (${r.open_nudges ?? r.nudge_count_since_fix ?? "?"})`)
-            .join(", ")
-        : "No unsystematized Rule-of-Two repeat debt";
-    }
     const solves1hEl = $("ov-solves-1h");
     if (solves1hEl) {
-      const tile = solves1hEl.closest(".hero-metric");
+      const tile = solves1hEl.closest(".hero-kv-cell");
       if (tile) tile.classList.toggle("hero-ok", Number.isFinite(rate1h) && rate1h > 0);
     }
 
-    // Card 1: Compile-Slot Gate & Compute Nodes
+    // Card 1: Resources & Proof Checker
     const ramUsed = Number(host.ram_used_gb || 0);
     const ramTotal = Number(host.ram_total_gb || 0);
     const ramAvail = Number(host.ram_avail_gb || 0);
     const ramReserve = Number(budget.ram_reserve_gb || 0);
 
-    setText("ov-mode-badge", host.aggressiveness || "balanced");
+    const modeKey = host.aggressiveness || "balanced";
+    const modeMeta = SPEED_FLAVORS[modeKey];
+    setText("ov-mode-badge", modeMeta ? `${modeMeta.title} — ${modeMeta.flavor}` : modeKey);
     setText(
       "ov-ram-text",
       `${ramUsed.toFixed(1)} / ${ramTotal.toFixed(1)} GiB (${host.ram_used_pct ?? 0}%)`
@@ -1239,7 +2526,7 @@
     setText("ov-ram-avail", `Available: ${ramAvail.toFixed(1)} GiB`);
     setText(
       "ov-ram-reserve",
-      `Reserve floor: ${budget.ram_reserve_gb ?? "--"} GiB (+${budget.admit_floor_gb ?? "--"} GiB admit floor)`
+      `Reserved for system: ${ramReserve.toFixed(1)} GiB`
     );
 
     const activeN = Number(gate.active_count || 0);
@@ -1273,7 +2560,7 @@
             ? `<span class="small muted">${esc(activeN)} remote slot(s) active on backend ${esc(audit.backend || "remote")}.</span>`
             : `<span class="small muted">Idle on remote backend (${esc(audit.backend || "remote")}).</span>`;
       } else {
-        chipsEl.innerHTML = `<span class="small muted">Idle &mdash; next Lean compile admits immediately.</span>`;
+        chipsEl.innerHTML = `<span class="small muted">Idle &mdash; ready to check proofs immediately.</span>`;
       }
     }
 
@@ -1293,16 +2580,26 @@
       }
     }
 
-    const loadTxt =
-      host.load_1m === null || host.load_1m === undefined ? "n/a" : String(host.load_1m);
-    setText("ov-cpu-text", `${host.cpus ?? "--"} cores (load ${loadTxt})`);
-    setText("ov-lean-budget", `-j ${budget.lean_threads ?? "--"} -M ${budget.lean_memory_mb ?? "--"}`);
-    setText("ov-slot-queue", `${gate.waiting_count ?? waitTickets.length} waiting`);
-    setText("ov-backend", audit.backend || "local");
+    const hasLoad = host.load_1m !== null && host.load_1m !== undefined;
+    setText("ov-cpu-text", hasLoad ? `${host.cpus ?? "--"} cores (load ${host.load_1m})` : `${host.cpus ?? "--"} cores`);
+    const leanThreads = Number(budget.lean_threads);
+    const leanMemMb = Number(budget.lean_memory_mb);
+    if (Number.isFinite(leanThreads) && leanThreads > 0 && Number.isFinite(leanMemMb) && leanMemMb > 0) {
+      setText(
+        "ov-lean-budget",
+        `${leanThreads} thread${leanThreads === 1 ? "" : "s"} · ${(leanMemMb / 1024).toFixed(1)} GiB`
+      );
+    } else {
+      setText("ov-lean-budget", "--");
+    }
+    setText("ov-slot-queue", String(gate.waiting_count ?? waitTickets.length));
     renderBackendNodes(data, audit);
 
-    // Card 2: Submitter Pipeline & Daemons
-    setText("ov-sub-mode", `mode: ${data.submission_mode || "site"}`);
+    // Card 2: Proofs & Background Services
+    const isPrMode = data.submission_mode === "pr";
+    setText("ov-sub-mode", isPrMode ? "Pull Requests" : "Fast signed upload");
+    toggleHidden("ov-tile-site-receipts", isPrMode);
+    toggleHidden("ov-tile-sent-prs", !isPrMode);
     setText("ov-ho-done", String(handoff.done || 0));
     setText("ov-ho-pending", String(handoff.pending || 0));
     setText("ov-ho-proc", String(handoff.processing || 0));
@@ -1312,45 +2609,115 @@
     setText("ov-site-receipts", String(batch.site_receipts || 0));
     setText("ov-site-rejected", String(batch.site_rejected || 0));
     setText("ov-sent-prs", String(batch.sent_prs || 0));
-    setText("ov-batch-queue", `${batch.queue || 0} q / ${batch.sending || 0} send`);
+    const batchSending = Number(batch.sending || 0);
     setText(
-      "ov-refresher-age",
-      `Tree queue: ${fmtSec(ref.tree_age_sec)} | Root: ${fmtSec(ref.root_age_sec)}`
+      "ov-batch-queue",
+      batchSending > 0
+        ? `${batch.queue || 0} queued · ${batchSending} sending`
+        : `${batch.queue || 0} queued`
     );
+    const refAgeEl = $("ov-refresher-age");
+    if (refAgeEl) {
+      const ages = [];
+      if (ref.tree_age_sec != null && Number.isFinite(Number(ref.tree_age_sec))) {
+        ages.push(Number(ref.tree_age_sec));
+      }
+      if (ref.root_age_sec != null && Number.isFinite(Number(ref.root_age_sec))) {
+        ages.push(Number(ref.root_age_sec));
+      }
+      if (ages.length) {
+        const freshAge = Math.min(...ages);
+        refAgeEl.textContent = `Problem list updated ${fmtSec(freshAge)} ago`;
+        refAgeEl.title = `tree ${fmtSec(ref.tree_age_sec)} · root ${fmtSec(ref.root_age_sec)}`;
+      } else {
+        refAgeEl.textContent = "Problem list not fetched yet";
+        refAgeEl.title = "";
+      }
+    }
+
+    const daemonsArr =
+      audit.daemons && Array.isArray(audit.daemons.daemons) ? audit.daemons.daemons : [];
+    const someRunning = daemonsArr.some((d) => d && (d.running || d.external));
+    const allServicesStopped =
+      daemonsArr.length > 0 && daemonsArr.every((d) => d && !d.running && !d.external);
+    const refDaemon = daemonsArr.find(
+      (d) => d && (d.name === "refresher" || d.kind === "refresher")
+    );
+    const refresherStopped = Boolean(refDaemon && !refDaemon.running && !refDaemon.external);
 
     renderDaemonList(
       $("ov-daemon-list"),
-      (audit.daemons && audit.daemons.daemons) || [],
+      daemonsArr,
       sub.heartbeats || {},
       {
         refresher: ref,
         hygiene: data.hygiene || null,
         initialized: Boolean(data.initialized),
+        showStartButtons: someRunning,
       }
     );
 
-    // Card 3: Worker Pools
+    // Card 3: Worker Pools (auto-hidden when single non-CLI pool)
     renderPoolsList(data);
+    const rawPools = Array.isArray(data.pools)
+      ? data.pools
+      : data.pools && Array.isArray(data.pools.pools)
+        ? data.pools.pools
+        : [];
+    const multiPool = rawPools.length > 1;
+    const runtimeByWorker = new Map();
+    rawPools.forEach((p) => {
+      if (!p || typeof p !== "object") return;
+      const pName = String(p.name || "default").trim().toLowerCase();
+      const rtWorkers = Array.isArray(p.runtime_workers)
+        ? p.runtime_workers
+        : Array.isArray(p.workers)
+          ? p.workers
+          : [];
+      rtWorkers.forEach((rw) => {
+        if (!rw || !rw.worker) return;
+        runtimeByWorker.set(String(rw.worker), {
+          running: Boolean(rw.running),
+          stale: Boolean(rw.stale),
+          pid: rw.pid || null,
+          mode: String(rw.mode || p.mode || "mcp_attached"),
+          pool: String(rw.pool || pName),
+          started_at: String(rw.started_at || ""),
+          configured_model: String(rw.configured_model || rw.model || p.model || "default"),
+          configured_effort: String(rw.configured_effort || rw.effort || p.effort || "default"),
+          detected_model: String(rw.detected_model || ""),
+          detected_effort: String(rw.detected_effort || ""),
+          effective_model: String(rw.effective_model || ""),
+          effective_effort: String(rw.effective_effort || ""),
+          model_source: String(rw.model_source || "app_default"),
+          effort_source: String(rw.effort_source || "app_default"),
+        });
+      });
+    });
 
-    // Card 4: Workers Table (6 columns, read-only Prompt jump + clickable Inbox badge, NO Nudge)
+    // Card 4: Problem Solvers
     const tbody = $("ov-workers-tbody");
     if (tbody) {
       const workers = audit.workers || [];
       if (!workers.length) {
-        tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">No workers active yet. Complete the Setup Wizard to provision isolated worktrees.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">No solvers set up yet.</td></tr>`;
       } else {
         tbody.innerHTML = workers
           .map((w) => {
             const poolName = w.pool || "default";
+            const rt = runtimeByWorker.get(String(w.worker || "")) || null;
+            const cliRunning = Boolean(rt && rt.running);
             const hLabel = harnessLabel(w.harness);
-            const idleTxt =
-              w.idle_min === null || w.idle_min === undefined ? "new" : `${w.idle_min}m`;
+            const appCellHtml = multiPool
+              ? `<span class="mono">${esc(poolName)}</span> <span class="muted">&middot; ${esc(hLabel)}</span>`
+              : `<span>${esc(hLabel)}</span>`;
+            const isCliWorker = Boolean(rt && rt.mode === "cli_dispatch");
             const claims = Array.isArray(w.active_claims) ? w.active_claims : [];
             const claimsHtml = claims.length
               ? claims
                   .map(
                     (c) =>
-                      `<span class="mono">${esc(c.problem)}</span> <span class="muted small">(${esc(c.age_min)}m)</span>`
+                      `<span class="mono">${esc(c.problem)}</span> <span class="muted small">(${esc(c.age_min)}m${isCliWorker && !cliRunning ? " · stopped" : ""})</span>`
                   )
                   .join("<br>")
               : `<span class="muted">none</span>`;
@@ -1359,59 +2726,151 @@
             const wRate1h = fmtRate(wVel["1h"] ?? 0);
             const wTotal = Number(wVel.total ?? 0);
             const st = w.window_stats || {};
-            const solvesHtml = `<div><strong class="mono">${esc(wRate1h)}</strong> <span class="muted small">(${esc(wTotal)} total)</span></div><div class="mono small muted">comp ${esc(st.compile || 0)} (fail ${esc(st.compile_fail || 0)}) &middot; ho ${esc(st.handoff || 0)}</div>`;
+            const compN = Number(st.compile || 0);
+            const failN = Number(st.compile_fail || 0);
+            const hoN = Number(st.handoff || 0);
+            const failTxt = failN > 0 ? ` (${failN} failed)` : "";
+            const activitySubHtml =
+              compN > 0 || hoN > 0 || failN > 0
+                ? `<div class="small muted">${esc(compN)} check${compN === 1 ? "" : "s"}${esc(failTxt)} &middot; ${esc(hoN)} handed off</div>`
+                : "";
+            const solvesHtml = `<div><strong class="mono">${esc(wRate1h)}</strong> <span class="muted small">(${esc(wTotal)} total)</span></div>${activitySubHtml}`;
+
+            const hasEverRun =
+              cliRunning ||
+              (w.hb_age_min !== null && w.hb_age_min !== undefined) ||
+              (w.idle_min !== null && w.idle_min !== undefined) ||
+              Boolean(w.last_action) ||
+              claims.length > 0 ||
+              Boolean(w.active_compile_slot) ||
+              wTotal > 0 ||
+              compN > 0 ||
+              hoN > 0;
+            const realFlags = (w.flags || []).filter((f) => !isClearFlag(f));
+            const isStalledFlag = realFlags.some((f) => String(f).startsWith("IDLE_OR_STALLED"));
+            const hasFreshActivity =
+              Boolean(w.active_compile_slot) ||
+              (w.idle_min !== null && w.idle_min !== undefined && Number(w.idle_min) < 2);
+            const lastActTxt = !hasEverRun
+              ? "Not started"
+              : isCliWorker && !cliRunning
+                ? w.idle_min !== null && w.idle_min !== undefined
+                  ? `Stopped · ${w.idle_min}m ago`
+                  : "Stopped"
+                : hasFreshActivity
+                  ? "Active now"
+                  : w.idle_min !== null && w.idle_min !== undefined
+                    ? `${w.idle_min}m ago`
+                    : cliRunning
+                      ? "Running (CLI)"
+                      : "Just started";
 
             const statusParts = [];
             if (w.state === "QUOTA_COOLDOWN" || w.cooldown) {
               statusParts.push(`<span class="badge badge-warn">Cooldown</span>`);
+            } else if (isCliWorker && !cliRunning) {
+              statusParts.push(
+                !hasEverRun
+                  ? `<span class="badge badge-muted">Not Started</span>`
+                  : `<span class="badge badge-muted">Stopped</span>`
+              );
+            } else if (w.state === "BLOCKED_EXTERNAL" || fleetBlockedExt) {
+              statusParts.push(`<span class="badge badge-err">Blocked</span>`);
+            } else if (w.state === "PAUSED" || isPaused) {
+              statusParts.push(`<span class="badge badge-warn">Paused</span>`);
             } else if (w.state === "COMPILING" || w.active_compile_slot) {
               statusParts.push(`<span class="badge badge-accent">Compiling</span>`);
+            } else if (claims.length > 0 && isStalledFlag) {
+              statusParts.push(`<span class="badge badge-warn">Stalled</span>`);
+            } else if (claims.length > 0) {
+              statusParts.push(`<span class="badge badge-ok">Working</span>`);
+            } else if (cliRunning) {
+              statusParts.push(`<span class="badge badge-ok">Running</span>`);
+            } else if (!hasEverRun) {
+              statusParts.push(`<span class="badge badge-muted">Not Started</span>`);
+            } else {
+              statusParts.push(`<span class="badge badge-muted">Idle</span>`);
             }
 
-            const realFlags = (w.flags || []).filter((f) => !isClearFlag(f));
             const isUnconfigured = realFlags.includes("UNCONFIGURED_WORKER");
             if (realFlags.length) {
-              realFlags.forEach((f) => {
-                statusParts.push(`<span class="badge badge-warn">${esc(f)}</span>`);
+              const humanized = realFlags.map((f) => humanizeWorkerFlag(f)).filter((h) => h.text);
+              humanized.slice(0, 2).forEach((h) => {
+                statusParts.push(`<span class="badge badge-warn" title="${esc(h.raw)}">${esc(h.text)}</span>`);
               });
-            } else {
+              if (humanized.length > 2) {
+                const restRaws = humanized.slice(2).map((h) => h.raw).join(" · ");
+                statusParts.push(`<span class="badge badge-warn" title="${esc(restRaws)}">+${humanized.length - 2} more</span>`);
+              }
+            } else if (hasEverRun) {
               statusParts.push(
-                `<span class="badge badge-ok" title="NO_AUTO_FLAGS">No Auto Flags</span>`
+                `<span class="badge badge-ok" title="No automatic flags">Healthy</span>`
               );
             }
 
+            const actionParts = [];
             const unreadCount = Number(w.unread_inbox || 0);
             if (unreadCount > 0) {
-              statusParts.push(
+              actionParts.push(
                 `<button type="button" class="badge badge-warn badge-btn js-open-inbox" data-worker="${esc(w.worker)}">${esc(unreadCount)} unread</button>`
               );
             }
 
+            if (!isUnconfigured && rt && rt.mode === "cli_dispatch") {
+              actionParts.push(
+                `<button type="button" class="btn btn-secondary btn-xs js-open-log" data-daemon="pool_${esc(rt.pool || poolName)}_${esc(w.worker)}" title="View CLI solver log">Log</button>`
+              );
+            }
+
             if (!isUnconfigured) {
-              statusParts.push(
+              actionParts.push(
                 `<button type="button" class="btn btn-secondary btn-xs js-jump-worker-prompt" data-worker="${esc(w.worker)}" title="View solver-${esc(w.worker)}.md prompt">Prompt</button>`
               );
             }
 
+            const effModel = rt && rt.effective_model ? rt.effective_model : "";
+            const effEffort = rt && rt.effective_effort ? rt.effective_effort : "";
+            const mSrc = (rt && rt.model_source) || "app_default";
+            const eSrc = (rt && rt.effort_source) || "app_default";
+            const mTip =
+              mSrc === "live"
+                ? `Live from ${hLabel} session`
+                : mSrc === "config"
+                  ? "Configured in pool settings"
+                  : `Using ${hLabel} default model`;
+            const eTip =
+              eSrc === "live"
+                ? `Live from ${hLabel} session`
+                : eSrc === "config"
+                  ? "Configured in pool settings"
+                  : `Using ${hLabel} default reasoning effort`;
+            const modelHtml = effModel
+              ? `<span class="solver-model-name mono" title="${esc(mTip)}">${esc(effModel)}</span>`
+              : `<span class="solver-model-name muted" title="${esc(mTip)}">App default</span>`;
+            const effortDisplay = effEffort ? effEffort : "App default";
+            const effortHtml = effEffort
+              ? `<span class="solver-model-effort" title="${esc(eTip)}">Effort: <strong class="mono">${esc(effortDisplay)}</strong></span>`
+              : `<span class="solver-model-effort muted" title="${esc(eTip)}">Effort: App default</span>`;
+
             return `<tr>
               <td class="mono"><strong>solver-${esc(w.worker)}</strong></td>
-              <td><span class="mono">${esc(poolName)}</span> <span class="badge badge-muted">${esc(hLabel)}</span></td>
-              <td class="mono small">${esc(idleTxt)}</td>
+              <td>${appCellHtml}</td>
+              <td class="solver-model-cell">${modelHtml}${effortHtml}</td>
               <td>${claimsHtml}</td>
+              <td class="small muted">${esc(lastActTxt)}</td>
               <td>${solvesHtml}</td>
               <td><div class="btn-row">${statusParts.join("")}</div></td>
+              <td class="col-right"><div class="btn-row">${actionParts.join("")}</div></td>
             </tr>`;
           })
           .join("");
       }
     }
 
-    // Card 5: Read-Only Active Overseer & Automated Hygiene
+    // Card 5: Health & Recent Activity
     const hygEl = $("ov-hygiene-status");
     if (hygEl) {
       const hyg = data.hygiene && typeof data.hygiene === "object" ? data.hygiene : {};
-      const daemonsArr =
-        audit.daemons && Array.isArray(audit.daemons.daemons) ? audit.daemons.daemons : [];
       const hygDaemon = daemonsArr.find(
         (d) => d && (d.name === "hygiene" || d.kind === "hygiene")
       );
@@ -1420,8 +2879,10 @@
         (hyg.enabled === false && !hyg.running) ||
         hygStatusRaw === "off" ||
         hygStatusRaw === "disabled";
+      const isStale = !isDisabled && (hygStatusRaw === "stale" || Boolean(hyg.stale));
       const isLive =
         !isDisabled &&
+        !isStale &&
         (Boolean(hyg.running) ||
           Boolean(hyg.live) ||
           Boolean(hyg.alive) ||
@@ -1431,51 +2892,102 @@
           hygStatusRaw === "running" ||
           hygStatusRaw === "up" ||
           Boolean(hygDaemon && (hygDaemon.running || hygDaemon.external)));
+      const ageVal = hyg.snapshot_age_sec ?? hyg.age_sec;
+      const agePart =
+        ageVal !== null && ageVal !== undefined && Number.isFinite(Number(ageVal))
+          ? ` (${fmtSec(ageVal)} ago)`
+          : "";
+      const errCount = Number(
+        hyg.error_count ??
+          (hyg.last_tick_errors && typeof hyg.last_tick_errors === "object"
+            ? Object.keys(hyg.last_tick_errors).length
+            : 0)
+      );
+      const alertCount = Number(hyg.alert_count || 0);
 
       if (isDisabled) {
-        hygEl.textContent = "Hygiene: Off";
+        hygEl.textContent = "Health Monitor: Off";
         hygEl.className = "badge badge-muted";
-        hygEl.title = "Deterministic hygiene daemon disabled in settings.";
-      } else if (isLive) {
-        const ageVal = hyg.snapshot_age_sec ?? hyg.age_sec;
-        const agePart =
-          ageVal !== null && ageVal !== undefined && Number.isFinite(Number(ageVal))
-            ? ` (${fmtSec(ageVal)} ago)`
-            : "";
-        hygEl.textContent = "Hygiene: Live";
-        hygEl.className = "badge badge-ok";
-        hygEl.title = `Deterministic hygiene daemon active${agePart}`;
-      } else {
-        hygEl.textContent = "Hygiene: Down";
+        hygEl.title = "Automated Health Monitor disabled in settings.";
+      } else if (isStale) {
+        hygEl.textContent = "Health Monitor: Stale";
         hygEl.className = "badge badge-warn";
-        hygEl.title = "Deterministic hygiene daemon is enabled but not currently running.";
+        const extras = [];
+        if (errCount > 0) extras.push(`${errCount} tick error(s)`);
+        if (alertCount > 0) extras.push(`${alertCount} alert(s)`);
+        hygEl.title = `Automated Health Monitor snapshot is stale${agePart}${extras.length ? " · " + extras.join(", ") : ""}`;
+      } else if (isLive) {
+        hygEl.textContent = errCount > 0 ? `Health Monitor: Degraded (${errCount})` : "Health Monitor: Live";
+        hygEl.className = errCount > 0 ? "badge badge-warn" : "badge badge-ok";
+        const extras = [];
+        if (errCount > 0) extras.push(`${errCount} tick error(s)`);
+        if (alertCount > 0) extras.push(`${alertCount} alert(s)`);
+        hygEl.title = `Automated Health Monitor active${agePart}${extras.length ? " · " + extras.join(", ") : ""}`;
+      } else {
+        hygEl.textContent = "Health Monitor: Stopped";
+        hygEl.className = "badge badge-warn";
+        hygEl.title = "Automated Health Monitor is enabled but not currently running.";
       }
     }
 
     const flagsEl = $("ov-overseer-flags") || $("ov-fleet-flags");
     if (flagsEl) {
-      const realFleetFlags = (audit.fleet_flags || []).filter((f) => !isClearFlag(f));
-      if (!realFleetFlags.length) {
-        flagsEl.innerHTML = `<span class="badge badge-ok" title="NO_AUTO_FLAGS">No Auto Flags</span>`;
+      const pills = [];
+      (audit.fleet_flags || [])
+        .filter((f) => !isClearFlag(f))
+        .forEach((f) => {
+          const nice = humanizeFleetFlag(f, { allServicesStopped, refresherStopped });
+          if (nice) {
+            pills.push(
+              `<span class="badge ${esc(nice.cls)}" title="${esc(nice.raw)}">${esc(nice.text)}</span>`
+            );
+          }
+        });
+      if (Number.isFinite(rescueCount) && rescueCount > 0) {
+        pills.push(
+          `<span class="badge badge-accent" title="Partially completed proofs saved for resume">${esc(rescueCount)} partial proof${rescueCount === 1 ? "" : "s"} ready to resume</span>`
+        );
+      }
+      if (unsystematized.length > 0) {
+        const debtTip = unsystematized
+          .map((r) => `${r.category || "?"} (${r.open_nudges ?? r.nudge_count_since_fix ?? "?"})`)
+          .join(", ");
+        pills.push(
+          `<span class="badge badge-warn" title="${esc(debtTip)}">${esc(unsystematized.length)} recurring issue${unsystematized.length === 1 ? "" : "s"}</span>`
+        );
+      }
+      if (!pills.length) {
+        flagsEl.innerHTML = allServicesStopped
+          ? `<span class="badge badge-muted">Services stopped — start services when ready</span>`
+          : `<span class="badge badge-ok" title="NO_AUTO_FLAGS">All checks healthy</span>`;
       } else {
-        flagsEl.innerHTML = realFleetFlags
-          .map((f) => `<span class="badge badge-err">${esc(f)}</span>`)
-          .join("");
+        flagsEl.innerHTML = pills.join("");
       }
     }
 
     const feedEl = $("ov-overseer-feed") || $("ov-feed-list");
     if (feedEl) {
-      const feed = data.feed || [];
+      const feed = (data.feed || []).filter((ev) => {
+        if (!ev) return false;
+        if (
+          (ev.kind === "prune_scratch" || ev.kind === "prune_artifacts") &&
+          Number(ev.files || 0) === 0 &&
+          Number(ev.reclaimed_mb || 0) === 0
+        ) {
+          return false;
+        }
+        return true;
+      });
       if (!feed.length) {
-        feedEl.innerHTML = `<div class="feed-item"><span class="muted">No recent Overseer or fleet events recorded yet.</span></div>`;
+        feedEl.innerHTML = `<div class="feed-item"><span class="muted">No recent activity yet.</span></div>`;
       } else {
         feedEl.innerHTML = feed
           .slice(0, 20)
           .map((ev) => {
             const detail = formatFeedEvent(ev);
+            const author = formatFeedAuthor(ev);
             return `<div class="feed-item">
-              <div><strong class="mono">${esc(ev.worker || "fleet")}</strong> &middot; ${esc(detail)}</div>
+              <div><strong>${esc(author)}</strong> &middot; ${esc(detail)}</div>
               <span class="feed-ts mono">${esc(fmtTimeShort(ev.ts))}</span>
             </div>`;
           })
@@ -1487,7 +2999,7 @@
     if (resEl) {
       const results = data.recent_results || [];
       if (!results.length) {
-        resEl.innerHTML = `<div class="feed-item"><span class="muted">No submitter verification or batch receipts yet.</span></div>`;
+        resEl.innerHTML = `<div class="feed-item"><span class="muted">No proofs submitted yet.</span></div>`;
       } else {
         resEl.innerHTML = results
           .slice(0, 20)
@@ -1495,22 +3007,29 @@
             const evName = String(r.event || r.kind || r.status || "submit");
             const hasRc = r.rc !== undefined && r.rc !== null;
             const rcNum = hasRc ? Number(r.rc) : 0;
-            const isFail = (hasRc && rcNum !== 0) || evName.endsWith("_fail");
+            const isFail = (hasRc && rcNum !== 0) || evName.includes("_fail");
             let label = "";
             if (evName === "send") {
               const filesPart =
                 r.files !== undefined && r.files !== null ? ` ${r.files} file(s)` : "";
-              label = `batch send (${r.submitter || "submitter"})${filesPart} rc=${hasRc ? r.rc : "?"}`;
+              const statusTxt = isFail
+                ? `Failed${hasRc ? ` (code ${r.rc})` : ""}`
+                : "OK";
+              label = `Batch upload (${r.submitter || "submitter"})${filesPart} · ${statusTxt}`;
             } else if (evName === "atomic_bundle_fail") {
-              label = `atomic_bundle_fail: ${r.failed_item || r.problem || "bundle"}${hasRc ? ` rc=${r.rc}` : ""}`;
+              label = `Bundle failed: ${r.failed_item || r.problem || "bundle"}${hasRc && rcNum !== 0 ? ` (code ${r.rc})` : ""}`;
+            } else if (evName === "submit_fail_no_transfer") {
+              label = `Upload failed (no transfer): ${r.problem || r.failed_item || "batch"}`;
             } else if (evName === "submit_fail") {
-              label = `submit_fail: ${r.problem || r.failed_item || ""}${hasRc ? ` rc=${r.rc}` : ""}`;
+              label = `Upload failed: ${r.problem || r.failed_item || ""}${hasRc && rcNum !== 0 ? ` (code ${r.rc})` : ""}`;
             } else {
               const itemTxt =
                 r.problem ||
                 r.failed_item ||
                 (Array.isArray(r.items) ? r.items.join(", ") : "");
-              label = `${evName}${itemTxt ? ": " + itemTxt : ""}${hasRc && rcNum !== 0 ? ` rc=${r.rc}` : ""}`;
+              const niceEv = evName.replace(/_/g, " ");
+              const rcTxt = hasRc && rcNum !== 0 ? ` (code ${r.rc})` : !isFail && hasRc ? " · OK" : "";
+              label = `${niceEv}${itemTxt ? ": " + itemTxt : ""}${rcTxt}`;
             }
             const badgeHtml = isFail ? `<span class="badge badge-err">FAIL</span> ` : "";
             return `<div class="feed-item">
@@ -1521,7 +3040,1013 @@
           .join("");
       }
     }
+
+    renderSideFeeds(data);
   }
+
+  const FEED_SORT_OPTIONS = ["harness", "recent", "earners", "productive", "active", "alerts"];
+
+  function normalizeFeedSort(val) {
+    const k = String(val || "harness").trim().toLowerCase();
+    return FEED_SORT_OPTIONS.includes(k) ? k : "harness";
+  }
+
+  function sortFeedEntries(items, sortMode) {
+    const arr = Array.isArray(items) ? items.slice() : [];
+    const mode = normalizeFeedSort(sortMode);
+    arr.sort((a, b) => {
+      if (mode === "recent") {
+        return Number(b.last_event_epoch || 0) - Number(a.last_event_epoch || 0)
+          || Number(b.activity_score || 0) - Number(a.activity_score || 0)
+          || String(a.label || "").localeCompare(String(b.label || ""));
+      }
+      if (mode === "earners") {
+        return Number(b.pending_points || 0) - Number(a.pending_points || 0)
+          || Number(b.total_points || 0) - Number(a.total_points || 0)
+          || Number(b.total_solves || 0) - Number(a.total_solves || 0)
+          || String(a.label || "").localeCompare(String(b.label || ""));
+      }
+      if (mode === "productive") {
+        return Number(b.solves_1h || 0) - Number(a.solves_1h || 0)
+          || Number(b.pts_1h || 0) - Number(a.pts_1h || 0)
+          || Number(b.total_solves || 0) - Number(a.total_solves || 0)
+          || String(a.label || "").localeCompare(String(b.label || ""));
+      }
+      if (mode === "active") {
+        return Number(b.activity_score || 0) - Number(a.activity_score || 0)
+          || Number(b.last_event_epoch || 0) - Number(a.last_event_epoch || 0)
+          || String(a.label || "").localeCompare(String(b.label || ""));
+      }
+      if (mode === "alerts") {
+        return Number(b.alert_count || 0) - Number(a.alert_count || 0)
+          || Number(b.compile_fails || 0) - Number(a.compile_fails || 0)
+          || Number(b.last_event_epoch || 0) - Number(a.last_event_epoch || 0)
+          || String(a.label || "").localeCompare(String(b.label || ""));
+      }
+      // Default: by harness (alphabetical harness & label)
+      const ah = String(a.harness || "");
+      const bh = String(b.harness || "");
+      if (ah !== bh) {
+        return ah.localeCompare(bh);
+      }
+      return String(a.label || "").localeCompare(String(b.label || ""));
+    });
+    return arr;
+  }
+
+  const FEED_STATE_LABELS = {
+    live: "Live",
+    active: "Active",
+    working: "Working",
+    running: "Running",
+    compiling: "Compiling",
+    ready: "Ready",
+    idle: "Idle",
+    paused: "Paused",
+    blocked_external: "Blocked",
+    stalled: "Stalled",
+    stale: "Stale",
+    cooldown: "Cooldown",
+    stopped: "Stopped",
+    not_started: "Not Started",
+  };
+
+  function humanizeFeedState(raw) {
+    const k = String(raw || "idle").trim().toLowerCase();
+    if (FEED_STATE_LABELS[k]) return FEED_STATE_LABELS[k];
+    const clean = k.replace(/_/g, " ");
+    return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : "Idle";
+  }
+
+  function feedDotClass(item, kind) {
+    if (kind === "overseer") {
+      const st = String(item.status || "idle").toLowerCase();
+      if (st === "live" || st === "active") return "dot-ok";
+      if (st === "stale" || st === "stopped") return "dot-warn";
+      if (st === "ready") return "dot-accent";
+      return "";
+    }
+    const st = String(item.state || "idle").toLowerCase();
+    if (st === "blocked_external") return "dot-err";
+    if (st === "working" || st === "running") return "dot-ok";
+    if (st === "compiling") return "dot-accent";
+    if (st === "stalled" || st === "cooldown" || st === "paused" || st === "stopped") return "dot-warn";
+    return "";
+  }
+
+  function feedMetricBadge(item, sortMode) {
+    const mode = normalizeFeedSort(sortMode);
+    if (mode === "earners") {
+      const pts = Number(item.pending_points || 0);
+      return {
+        text: `${fmtNumber(pts)} pend.`,
+        cls: pts > 0 ? "is-ok" : "",
+        title: `${fmtNumber(pts)} pending points (local)`,
+      };
+    }
+    if (mode === "productive") {
+      const r = Number(item.solves_1h || 0);
+      return {
+        text: `${r.toFixed(1)}/hr`,
+        cls: r > 0 ? "is-ok" : "",
+        title: `${r.toFixed(1)} verified proofs per hour (1h)`,
+      };
+    }
+    if (mode === "active") {
+      const sc = Number(item.activity_score || 0);
+      return {
+        text: `${sc} act`,
+        cls: "",
+        title: `${sc} recent activity actions`,
+      };
+    }
+    if (mode === "alerts") {
+      const a = Number(item.alert_count || 0);
+      return {
+        text: `${a} alert${a === 1 ? "" : "s"}`,
+        cls: a > 0 ? "is-alert" : "",
+        title: `${a} active alert${a === 1 ? "" : "s"}`,
+      };
+    }
+    if (mode === "recent") {
+      const ep = Number(item.last_event_epoch || 0);
+      if (ep <= 0) return { text: "idle", cls: "", title: "No recent events recorded" };
+      const ageSec = Math.max(0, Date.now() / 1000 - ep);
+      const txt = ageSec < 60 ? `${Math.round(ageSec)}s` : `${Math.round(ageSec / 60)}m`;
+      return {
+        text: txt,
+        cls: ageSec < 300 ? "is-ok" : "",
+        title: `Last event ${txt} ago`,
+      };
+    }
+    const a = Number(item.alert_count || 0);
+    if (a > 0) {
+      return {
+        text: `${a}!`,
+        cls: "is-alert",
+        title: `${a} active alert${a === 1 ? "" : "s"}`,
+      };
+    }
+    const pts = Number(item.pending_points || 0);
+    if (pts > 0) {
+      return {
+        text: `${fmtNumber(pts)} pend.`,
+        cls: "is-ok",
+        title: `${fmtNumber(pts)} pending points (local)`,
+      };
+    }
+    const evN = Number((item.events || []).length);
+    return {
+      text: `${evN} ev`,
+      cls: "",
+      title: `${evN} recent event${evN === 1 ? "" : "s"}`,
+    };
+  }
+
+  function harnessGroupTitle(harness, kind) {
+    return harnessLabel(harness) || (kind === "overseer" ? "Overseer" : "Solvers");
+  }
+
+  function getFeedViewMode(id) {
+    return state.feedViewMode.get(String(id || "")) === "events" ? "events" : "session";
+  }
+
+  const RAIL_MIN_W = 240;
+  const RAIL_MIN_H = 220;
+  const RAIL_DEFAULT_W = 360;
+
+  function getRailElements(side) {
+    const rail = $(side === "left" ? "ov-rail-overseers" : "ov-rail-solvers");
+    const shell = rail ? rail.querySelector(".rail-shell") : null;
+    return { rail, shell };
+  }
+
+  function getRailBounds(side) {
+    const { rail, shell } = getRailElements(side);
+    if (!rail) return { gutterW: 0, maxH: Math.max(RAIL_MIN_H, Math.floor(window.innerHeight - 130)) };
+    const rect = rail.getBoundingClientRect();
+    const gutterW = Math.floor(rect.width);
+    const maxByViewport = Math.max(RAIL_MIN_H, Math.floor(window.innerHeight - Math.max(0, rect.top) - 12));
+    const cssMaxH = shell ? parseFloat(window.getComputedStyle(shell).maxHeight) : NaN;
+    const maxH =
+      Number.isFinite(cssMaxH) && cssMaxH >= RAIL_MIN_H
+        ? Math.min(maxByViewport, Math.floor(cssMaxH))
+        : maxByViewport;
+    return { gutterW, maxH };
+  }
+
+  function applyRailGeometry(side, { width, gap, height, persist = false, skipServer = false } = {}) {
+    const isLeft = side === "left";
+    const wKey = isLeft ? "railLeftW" : "railRightW";
+    const gKey = isLeft ? "railLeftGap" : "railRightGap";
+    const hKey = isLeft ? "railLeftH" : "railRightH";
+
+    if (width !== undefined) {
+      if (width === null || width === "") {
+        state[wKey] = null;
+      } else {
+        const parsedW = Math.round(Number(width));
+        state[wKey] = Number.isFinite(parsedW) && parsedW >= RAIL_MIN_W ? parsedW : null;
+      }
+    }
+    if (gap !== undefined) {
+      const parsedG = Math.round(Number(gap));
+      state[gKey] = Number.isFinite(parsedG) && parsedG >= 0 ? parsedG : 0;
+    }
+    if (height !== undefined) {
+      if (height === null || height === "") {
+        state[hKey] = null;
+      } else {
+        const parsedH = Math.round(Number(height));
+        state[hKey] = Number.isFinite(parsedH) && parsedH >= RAIL_MIN_H ? parsedH : null;
+      }
+    }
+
+    const { shell } = getRailElements(side);
+    const { gutterW, maxH } = getRailBounds(side);
+    const hasGutter = gutterW >= RAIL_MIN_W;
+    const isAutoW = state[wKey] === null;
+    const wCap = hasGutter ? gutterW : 1600;
+    const w = isAutoW
+      ? (hasGutter ? gutterW : null)
+      : Math.max(RAIL_MIN_W, Math.min(wCap, Number(state[wKey]) || RAIL_DEFAULT_W));
+    const maxGap = !isAutoW && hasGutter ? Math.max(0, gutterW - w) : 1600;
+    const g = isAutoW ? 0 : Math.max(0, Math.min(maxGap, Number(state[gKey]) || 0));
+    const h = state[hKey] === null ? null : Math.max(RAIL_MIN_H, Math.min(maxH, Number(state[hKey])));
+
+    const rootStyle = document.documentElement.style;
+    if (isAutoW) {
+      rootStyle.removeProperty(isLeft ? "--rail-left-w" : "--rail-right-w");
+      rootStyle.setProperty(isLeft ? "--rail-left-ml" : "--rail-right-ml", "0px");
+      rootStyle.setProperty(isLeft ? "--rail-left-mr" : "--rail-right-mr", "0px");
+    } else {
+      rootStyle.setProperty(isLeft ? "--rail-left-w" : "--rail-right-w", `${w}px`);
+      if (hasGutter) {
+        if (isLeft) {
+          rootStyle.setProperty("--rail-left-mr", `${g}px`);
+          rootStyle.setProperty("--rail-left-ml", `${Math.max(0, gutterW - w - g)}px`);
+        } else {
+          rootStyle.setProperty("--rail-right-ml", `${g}px`);
+          rootStyle.setProperty("--rail-right-mr", `${Math.max(0, gutterW - w - g)}px`);
+        }
+      } else {
+        rootStyle.removeProperty(isLeft ? "--rail-left-ml" : "--rail-right-ml");
+        rootStyle.removeProperty(isLeft ? "--rail-left-mr" : "--rail-right-mr");
+      }
+    }
+
+    if (h !== null) {
+      rootStyle.setProperty(isLeft ? "--rail-left-h" : "--rail-right-h", `${h}px`);
+      if (shell) shell.classList.add("has-custom-height");
+    } else {
+      rootStyle.removeProperty(isLeft ? "--rail-left-h" : "--rail-right-h");
+      if (shell) shell.classList.remove("has-custom-height");
+    }
+
+    if (persist) {
+      const prefsPatch = {};
+      if (width !== undefined) {
+        const nextW = isAutoW ? null : w;
+        state[wKey] = nextW;
+        safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_w" : "lts_rail_right_w", isAutoW ? "" : String(nextW));
+        prefsPatch[isLeft ? "rail_left_w" : "rail_right_w"] = nextW;
+        if (isAutoW && gap === undefined) {
+          state[gKey] = 0;
+          safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_gap" : "lts_rail_right_gap", "0");
+          prefsPatch[isLeft ? "rail_left_gap" : "rail_right_gap"] = 0;
+        }
+      }
+      if (gap !== undefined) {
+        const nextG = isAutoW ? 0 : g;
+        state[gKey] = nextG;
+        safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_gap" : "lts_rail_right_gap", String(nextG));
+        prefsPatch[isLeft ? "rail_left_gap" : "rail_right_gap"] = nextG;
+      }
+      if (height !== undefined) {
+        state[hKey] = h;
+        safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_h" : "lts_rail_right_h", h === null ? "" : String(h));
+        prefsPatch[isLeft ? "rail_left_h" : "rail_right_h"] = h;
+      }
+      if (!skipServer && Object.keys(prefsPatch).length > 0) {
+        saveUiPrefsToServer(prefsPatch, { immediate: true });
+      }
+    }
+    return { width: isAutoW ? null : w, gap: isAutoW ? 0 : g, height: h };
+  }
+
+  function syncAllRailGeometry() {
+    applyRailGeometry("left", { persist: false });
+    applyRailGeometry("right", { persist: false });
+  }
+
+  function initRailResizers() {
+    syncAllRailGeometry();
+    const pointerMap = {
+      w: "ew-resize",
+      e: "ew-resize",
+      s: "ns-resize",
+      sw: "nesw-resize",
+      se: "nwse-resize",
+    };
+
+    document.querySelectorAll(".rail-resize-handle[data-rail-side][data-resize-dir]").forEach((handle) => {
+      const side = handle.getAttribute("data-rail-side") === "left" ? "left" : "right";
+      const dir = String(handle.getAttribute("data-resize-dir") || "").toLowerCase();
+      const { rail, shell } = getRailElements(side);
+      if (!rail || !shell || !pointerMap[dir]) return;
+
+      handle.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        const railRect = rail.getBoundingClientRect();
+        const shellRect = shell.getBoundingClientRect();
+        const bounds = getRailBounds(side);
+        const G = Math.max(RAIL_MIN_W, bounds.gutterW);
+        const maxH = bounds.maxH;
+        const startLeft = Math.max(0, Math.round(shellRect.left - railRect.left));
+        const startRight = Math.min(G, Math.round(shellRect.right - railRect.left));
+        const startH = Math.round(shellRect.height);
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const hKey = side === "left" ? "railLeftH" : "railRightH";
+
+        document.documentElement.style.setProperty("--rail-drag-pointer", pointerMap[dir]);
+        handle.classList.add("is-dragging");
+        document.body.classList.add("is-resizing-rail");
+        if (typeof handle.setPointerCapture === "function") {
+          try {
+            handle.setPointerCapture(ev.pointerId);
+          } catch (_e) {
+            // Ignore synthetic events without active pointer id
+          }
+        }
+
+        let didMove = false;
+        let dirtyW = false;
+        let dirtyG = false;
+        let dirtyH = false;
+        let ended = false;
+        let lastGeom = {
+          width: startRight - startLeft,
+          gap: side === "left" ? Math.max(0, G - startRight) : Math.max(0, startLeft),
+          height: state[hKey],
+        };
+
+        const onMove = (moveEv) => {
+          const dx = moveEv.clientX - startX;
+          const dy = moveEv.clientY - startY;
+          if (!didMove && dx === 0 && dy === 0) return;
+          didMove = true;
+          const update = { persist: false };
+          if (dir.includes("w") || dir.includes("e")) {
+            let newLeft = startLeft;
+            let newRight = startRight;
+            if (dir.includes("w")) {
+              newRight = startRight;
+              newLeft = Math.max(0, Math.min(startRight - RAIL_MIN_W, Math.round(startLeft + dx)));
+            } else {
+              newLeft = startLeft;
+              newRight = Math.max(startLeft + RAIL_MIN_W, Math.min(G, Math.round(startRight + dx)));
+            }
+            update.width = newRight - newLeft;
+            update.gap = side === "left" ? Math.max(0, G - newRight) : Math.max(0, newLeft);
+            dirtyW = true;
+            dirtyG = true;
+          }
+          if (dir.includes("s")) {
+            update.height = Math.max(RAIL_MIN_H, Math.min(maxH, Math.round(startH + dy)));
+            dirtyH = true;
+          }
+          lastGeom = applyRailGeometry(side, update);
+        };
+
+        const onEnd = () => {
+          if (ended) return;
+          ended = true;
+          handle.classList.remove("is-dragging");
+          document.body.classList.remove("is-resizing-rail");
+          document.documentElement.style.removeProperty("--rail-drag-pointer");
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onEnd);
+          window.removeEventListener("pointercancel", onEnd);
+          if (didMove) {
+            const persistPatch = { persist: true };
+            if (dirtyW) persistPatch.width = lastGeom.width;
+            if (dirtyG) persistPatch.gap = lastGeom.gap;
+            if (dirtyH) persistPatch.height = lastGeom.height;
+            applyRailGeometry(side, persistPatch);
+          }
+        };
+
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onEnd);
+        window.addEventListener("pointercancel", onEnd);
+      });
+
+      handle.addEventListener("dblclick", () => {
+        const { gutterW, maxH } = getRailBounds(side);
+        if (gutterW < RAIL_MIN_W) return;
+        const curW = Math.round(shell.getBoundingClientRect().width);
+        const curH = Math.round(shell.getBoundingClientRect().height);
+        const wKey = side === "left" ? "railLeftW" : "railRightW";
+        const gKey = side === "left" ? "railLeftGap" : "railRightGap";
+        const hKey = side === "left" ? "railLeftH" : "railRightH";
+        const isFullW = curW >= gutterW - 12;
+        const isFullH = state[hKey] !== null && curH >= maxH - 12;
+        if (dir === "w" || dir === "e") {
+          applyRailGeometry(side, {
+            width: isFullW ? Math.min(RAIL_DEFAULT_W, gutterW) : null,
+            gap: 0,
+            persist: true,
+          });
+        } else if (dir === "s") {
+          applyRailGeometry(side, {
+            height: isFullH ? null : maxH,
+            persist: true,
+          });
+        } else {
+          if (state[wKey] !== null || state[hKey] !== null || state[gKey] > 0) {
+            applyRailGeometry(side, {
+              width: null,
+              gap: 0,
+              height: null,
+              persist: true,
+            });
+          } else {
+            applyRailGeometry(side, {
+              width: null,
+              gap: 0,
+              height: maxH,
+              persist: true,
+            });
+          }
+        }
+      });
+
+      handle.addEventListener("keydown", (ev) => {
+        const { gutterW, maxH } = getRailBounds(side);
+        if (gutterW < RAIL_MIN_W) return;
+        if (ev.key === "Home") {
+          ev.preventDefault();
+          if (dir === "w" || dir === "e") {
+            applyRailGeometry(side, { width: null, gap: 0, persist: true });
+          } else if (dir === "s") {
+            applyRailGeometry(side, { height: null, persist: true });
+          } else {
+            applyRailGeometry(side, { width: null, gap: 0, height: null, persist: true });
+          }
+          return;
+        }
+        const step = ev.shiftKey ? 64 : 24;
+        const railRect = rail.getBoundingClientRect();
+        const shellRect = shell.getBoundingClientRect();
+        const startLeft = Math.max(0, Math.round(shellRect.left - railRect.left));
+        const startRight = Math.min(gutterW, Math.round(shellRect.right - railRect.left));
+        if ((dir === "w" || dir === "e") && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+          ev.preventDefault();
+          const dx = ev.key === "ArrowLeft" ? -step : step;
+          let newLeft = startLeft;
+          let newRight = startRight;
+          if (dir === "w") {
+            newLeft = Math.max(0, Math.min(startRight - RAIL_MIN_W, startLeft + dx));
+          } else {
+            newRight = Math.max(startLeft + RAIL_MIN_W, Math.min(gutterW, startRight + dx));
+          }
+          applyRailGeometry(side, {
+            width: newRight - newLeft,
+            gap: side === "left" ? Math.max(0, gutterW - newRight) : Math.max(0, newLeft),
+            persist: true,
+          });
+        } else if (dir === "s" && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+          ev.preventDefault();
+          const curH = Math.round(shellRect.height);
+          const dy = ev.key === "ArrowUp" ? -step : step;
+          applyRailGeometry(side, {
+            height: Math.max(RAIL_MIN_H, Math.min(maxH, curH + dy)),
+            persist: true,
+          });
+        }
+      });
+    });
+
+    let resizeRaf = 0;
+    const scheduleSync = () => {
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        syncAllRailGeometry();
+      });
+    };
+    window.addEventListener("resize", scheduleSync);
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(scheduleSync);
+      ["left", "right"].forEach((side) => {
+        const { rail } = getRailElements(side);
+        if (rail) ro.observe(rail);
+      });
+    }
+  }
+
+  function formatTxTimestamp(rawTs) {
+    if (!rawTs) return "";
+    const s = String(rawTs);
+    if (/^\d{4}-\d{2}-\d{2}T/.test(s)) return fmtTimeShort(s);
+    return s.slice(0, 12);
+  }
+
+  function shortHash(str) {
+    const s = String(str || "");
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16);
+  }
+
+  function txEntryKey(feedId, kindChar, en, seenFp) {
+    const rawSig = `${en.ts || ""}|${en.title || ""}|${en.command || ""}|${String(en.body || "").slice(0, 120)}`;
+    const base = `${feedId}:${kindChar}:${shortHash(rawSig)}`;
+    const occ = (seenFp.get(base) || 0) + 1;
+    seenFp.set(base, occ);
+    return occ === 1 ? base : `${base}#${occ}`;
+  }
+
+  function captureTxPreScrolls(rootEl) {
+    const saved = new Map();
+    if (!rootEl) return saved;
+    rootEl.querySelectorAll("details[data-tx-tool-key]").forEach((det) => {
+      const k = det.getAttribute("data-tx-tool-key");
+      if (!k) return;
+      det.querySelectorAll(".tx-tool-pre").forEach((pre, pi) => {
+        if (pre.scrollTop > 0) saved.set(`${k}:${pi}`, pre.scrollTop);
+      });
+    });
+    return saved;
+  }
+
+  function restoreTxPreScrolls(rootEl, saved) {
+    if (!rootEl || !saved || saved.size === 0) return;
+    rootEl.querySelectorAll("details[data-tx-tool-key]").forEach((det) => {
+      const k = det.getAttribute("data-tx-tool-key");
+      if (!k) return;
+      det.querySelectorAll(".tx-tool-pre").forEach((pre, pi) => {
+        const key = `${k}:${pi}`;
+        if (saved.has(key)) pre.scrollTop = saved.get(key);
+      });
+    });
+  }
+
+  function buildTxInnerHtml(feedId, cacheRec) {
+    if (!cacheRec || (cacheRec.loading && !cacheRec.data)) {
+      return `<div class="tx-empty">Loading live session transcript…</div>`;
+    }
+    if (cacheRec.error && !cacheRec.data) {
+      return `<div class="tx-empty">Could not load transcript: ${esc(cacheRec.error)}</div>`;
+    }
+    const tx = cacheRec.data || {};
+    const entries = Array.isArray(tx.entries) ? tx.entries : [];
+    if (!entries.length) {
+      return `<div class="tx-empty">${esc(tx.empty_hint || "No session transcript output yet.")}</div>`;
+    }
+    const seenFp = new Map();
+    return entries
+      .map((en) => {
+        const k = String(en.kind || "assistant");
+        const tsTxt = en.ts ? `<span class="tx-ts mono">${esc(formatTxTimestamp(en.ts))}</span>` : "";
+        if (k === "session") {
+          const metaTxt = en.meta ? ` · ${esc(en.meta)}` : "";
+          return `<div class="tx-entry tx-session"><span>${esc(en.title || "Session")}${tsTxt ? ` ${esc(formatTxTimestamp(en.ts))}` : ""}${metaTxt}</span></div>`;
+        }
+        if (k === "thinking") {
+          return `<div class="tx-entry tx-thinking">&#10022; ${esc(en.title || en.body || "")}</div>`;
+        }
+        if (k === "alert") {
+          const isErr = String(en.status || "") === "err";
+          return `<div class="tx-entry tx-alert${isErr ? " is-err" : ""}">
+            <div class="tx-alert-title">${esc(en.title || "Alert")} ${tsTxt}</div>
+            ${en.body ? `<div class="tx-body-text">${esc(en.body)}</div>` : ""}
+          </div>`;
+        }
+        if (k === "user") {
+          const tKey = txEntryKey(feedId, "u", en, seenFp);
+          const isOpen = state.openTxToolKeys.has(tKey);
+          const preview = String(en.body || "").replace(/\s+/g, " ").trim().slice(0, 64);
+          return `<div class="tx-entry tx-user">
+            <details class="tx-user-details" data-tx-tool-key="${esc(tKey)}"${isOpen ? " open" : ""}>
+              <summary class="tx-user-summary">
+                <span class="feed-chevron" aria-hidden="true">&#9656;</span>
+                <strong>${esc(en.title || "Prompt")}</strong>
+                <span class="tx-tool-cmd muted">${esc(preview)}</span>
+                ${tsTxt}
+              </summary>
+              <div class="tx-tool-body"><pre class="tx-tool-pre mono">${esc(en.body || "")}</pre></div>
+            </details>
+          </div>`;
+        }
+        if (k === "tool") {
+          const st = String(en.status || "ok").toLowerCase();
+          const stCls = st === "err" ? "is-err" : st === "warn" ? "is-warn" : st === "running" ? "is-running" : "is-ok";
+          const glyph = st === "err" ? "&#10007;" : st === "warn" ? "&#9675;" : st === "running" ? "&#9679;" : "&#10003;";
+          const titleStr = String(en.title || "exec");
+          const tKey = txEntryKey(feedId, "t", en, seenFp);
+          const isOpen = state.openTxToolKeys.has(tKey);
+          const metaBadge = en.meta ? `<span class="tx-tool-meta mono">${esc(en.meta)}</span>` : "";
+          const cmdHtml = en.command ? `<pre class="tx-tool-pre tx-tool-cmd-pre mono">${esc(en.command)}</pre>` : "";
+          const outHtml = en.output
+            ? `<pre class="tx-tool-pre mono">${esc(en.output)}</pre>`
+            : `<div class="small muted">${st === "running" ? "Running…" : st === "warn" ? "(interrupted)" : "(no output)"}</div>`;
+          return `<div class="tx-entry tx-tool">
+            <details class="tx-tool-details" data-tx-tool-key="${esc(tKey)}"${isOpen ? " open" : ""}>
+              <summary class="tx-tool-summary">
+                <span class="feed-chevron" aria-hidden="true">&#9656;</span>
+                <span class="tx-tool-status ${stCls}" aria-hidden="true">${glyph}</span>
+                <span class="tx-tool-cmd mono" title="${esc(titleStr)}">${esc(titleStr)}</span>
+                ${metaBadge}
+              </summary>
+              <div class="tx-tool-body">${cmdHtml}${outHtml}</div>
+            </details>
+          </div>`;
+        }
+        return `<div class="tx-entry tx-assistant">
+          <div class="tx-role-row"><span>${esc(en.title || "Assistant")}</span>${tsTxt}</div>
+          <div class="tx-body-text">${esc(en.body || "")}</div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  function updateTranscriptDom(feedId) {
+    const safeId = CSS.escape ? CSS.escape(feedId) : feedId;
+    const container = document.querySelector(`[data-feed-tx-container="${safeId}"]`);
+    const pill = document.querySelector(`[data-feed-src-pill="${safeId}"]`);
+    const cacheRec = state.feedTranscripts.get(feedId);
+    if (pill && cacheRec && cacheRec.data) {
+      const tx = cacheRec.data;
+      const lbl = String(tx.source_label || "Session");
+      pill.textContent = tx.live ? `Live · ${lbl}` : lbl;
+      pill.classList.toggle("is-live", Boolean(tx.live));
+      if (tx.file_name) pill.title = tx.file_name;
+    }
+    if (!container) return;
+
+    const prevTop = container.scrollTop;
+    const savedPreScrolls = captureTxPreScrolls(container);
+    const pinned = state.feedPinnedBottom.get(feedId) !== false;
+    state._renderingFeeds = true;
+    try {
+      container.innerHTML = buildTxInnerHtml(feedId, cacheRec);
+      restoreTxPreScrolls(container, savedPreScrolls);
+      if (pinned) {
+        container.scrollTop = container.scrollHeight;
+      } else {
+        container.scrollTop = prevTop;
+      }
+    } finally {
+      state._renderingFeeds = false;
+    }
+    const jumpBtn = document.querySelector(`[data-tx-jump-btn="${safeId}"]`);
+    if (jumpBtn) {
+      const dist = container.scrollHeight - container.scrollTop - container.clientHeight;
+      jumpBtn.classList.toggle("hidden", pinned || dist <= 40);
+    }
+  }
+
+  async function fetchFeedTranscript(feedId, { force = false } = {}) {
+    if (!feedId || state.sessionExpired || state.serverStopped || !authToken) return;
+    const prev = state.feedTranscripts.get(feedId);
+    if (prev && prev.inFlight) return;
+    if (!force && prev && Date.now() - Number(prev.lastFetchedMs || 0) < 1200) return;
+
+    const wsEpoch = state.workspaceEpoch;
+    const rec = prev || { data: null, sig: "", loading: true, error: "", lastFetchedMs: 0, inFlight: false };
+    rec.inFlight = true;
+    if (!rec.data) rec.loading = true;
+    state.feedTranscripts.set(feedId, rec);
+    if (!rec.data) updateTranscriptDom(feedId);
+
+    try {
+      const { ok, data } = await api(
+        "GET",
+        `/api/feeds/transcript?id=${encodeURIComponent(feedId)}&tail_kb=128&max_entries=80`
+      );
+      if (wsEpoch !== state.workspaceEpoch) return;
+      if (!ok || !data || data.ok === false) {
+        rec.error = (data && data.error) || "Transcript unavailable";
+        rec.loading = false;
+        rec.inFlight = false;
+        rec.lastFetchedMs = Date.now();
+        updateTranscriptDom(feedId);
+        return;
+      }
+      const ents = Array.isArray(data.entries) ? data.entries : [];
+      const last = ents.length ? ents[ents.length - 1] : null;
+      const sig = `${data.source}|${data.file_size}|${data.mtime_epoch}|${ents.length}|${last ? `${last.kind}:${(last.title || "").slice(0, 24)}:${(last.body || "").length}:${(last.output || "").length}:${last.status || ""}` : ""}`;
+      const changed = sig !== rec.sig || !rec.data;
+      rec.data = data;
+      rec.sig = sig;
+      rec.error = "";
+      rec.loading = false;
+      rec.inFlight = false;
+      rec.lastFetchedMs = Date.now();
+      state.feedTranscripts.set(feedId, rec);
+      if (changed || force) {
+        updateTranscriptDom(feedId);
+      }
+    } catch (err) {
+      if (wsEpoch !== state.workspaceEpoch) return;
+      rec.error = err.message || "Transcript fetch failed";
+      rec.loading = false;
+      rec.inFlight = false;
+      rec.lastFetchedMs = Date.now();
+      updateTranscriptDom(feedId);
+    }
+  }
+
+  function refreshOpenFeedTranscripts() {
+    if (!state.openFeedItems || state.openFeedItems.size === 0) return;
+    state.openFeedItems.forEach((id) => {
+      if (getFeedViewMode(id) === "session") {
+        fetchFeedTranscript(id);
+      }
+    });
+  }
+
+  function buildFeedDropdownHtml(item, kind, sortMode) {
+    const id = String(item.id || `${kind}:${item.label || ""}`);
+    const isOpen = state.openFeedItems.has(id);
+    const viewMode = getFeedViewMode(id);
+    const dotCls = feedDotClass(item, kind);
+    const badge = feedMetricBadge(item, sortMode);
+    const hTag = harnessLabel(item.harness);
+    const showInlineHarness = sortMode !== "harness";
+
+    let subText = "";
+    if (kind === "overseer") {
+      const wCount = Number(item.worker_count || 0);
+      const runW = Number(item.running_workers || 0);
+      const stTxt = humanizeFeedState(item.status || "idle");
+      const me = formatModelEffortSummary(item.effective_model, item.effective_effort);
+      const parts = [stTxt];
+      if (me) parts.push(me);
+      parts.push(`${runW}/${wCount} solver${wCount === 1 ? "" : "s"}`);
+      subText = parts.join(" · ");
+    } else {
+      const me = formatModelEffortSummary(item.effective_model, item.effective_effort);
+      if (item.current_problem) {
+        subText = item.current_problem;
+      } else if (me) {
+        subText = me;
+      } else {
+        subText = humanizeFeedState(item.state || "not_started");
+      }
+    }
+    if (showInlineHarness && hTag) {
+      subText = `${hTag} · ${subText}`;
+    }
+
+    const statsParts = [];
+    if (Number(item.pending_points || 0) > 0 || Number(item.total_points || 0) > 0) {
+      statsParts.push(`<span><strong class="mono">${esc(fmtNumber(item.pending_points || 0))}</strong> pending pts</span>`);
+    }
+    statsParts.push(`<span><strong class="mono">${esc(Number(item.solves_1h || 0).toFixed(1))}</strong>/hr</span>`);
+    if (kind === "solver") {
+      statsParts.push(`<span><strong class="mono">${esc(Number(item.compiles || 0))}</strong> checks</span>`);
+      if (Number(item.compile_fails || 0) > 0) {
+        statsParts.push(`<span class="muted">${esc(Number(item.compile_fails))} failed</span>`);
+      }
+    } else if (Number(item.alert_count || 0) > 0) {
+      statsParts.push(`<span class="feed-stat-warn">${esc(Number(item.alert_count))} alert(s)</span>`);
+    }
+
+    const actions = [];
+    if (item.log_daemon) {
+      actions.push(`<button type="button" class="btn btn-secondary btn-xs js-open-log" data-daemon="${esc(item.log_daemon)}">Raw Log</button>`);
+    }
+    if (kind === "solver" && item.worker) {
+      actions.push(`<button type="button" class="btn btn-secondary btn-xs js-jump-worker-prompt" data-worker="${esc(item.worker)}">Prompt</button>`);
+      if (Number(item.unread_inbox || 0) > 0) {
+        actions.push(`<button type="button" class="badge badge-warn badge-btn js-open-inbox" data-worker="${esc(item.worker)}">${esc(item.unread_inbox)} unread</button>`);
+      }
+    } else if (kind === "overseer") {
+      actions.push(`<button type="button" class="btn btn-secondary btn-xs js-open-overseer-prompt" data-harness="${esc(item.harness || "")}">Prompt</button>`);
+    }
+
+    const events = Array.isArray(item.events) ? item.events : [];
+    const evHtml = events.length
+      ? events
+          .map((ev) => {
+            const sev = String(ev.severity || "info");
+            const ts = ev.ts ? `<span class="feed-mini-ts mono">${esc(fmtTimeShort(ev.ts))}</span>` : "";
+            return `<div class="feed-mini-item sev-${esc(sev)}">${ts}${esc(ev.summary || ev.kind || "")}</div>`;
+          })
+          .join("")
+      : `<div class="small muted">No events recorded yet.</div>`;
+
+    const cachedTx = state.feedTranscripts.get(id);
+    const txData = cachedTx && cachedTx.data;
+    const srcPillTxt = txData
+      ? txData.live
+        ? `Live · ${txData.source_label || "Session"}`
+        : txData.source_label || "Session"
+      : "Session";
+    const srcLiveCls = txData && txData.live ? " is-live" : "";
+    const txHtml =
+      viewMode === "session"
+        ? `<div class="feed-transcript-wrap">
+            <div class="feed-transcript-stream" data-feed-tx-container="${esc(id)}" data-feed-scroll-key="tx:${esc(id)}">${buildTxInnerHtml(id, cachedTx)}</div>
+            <button type="button" class="tx-jump-latest hidden js-tx-jump-latest" data-tx-jump-btn="${esc(id)}" data-feed-id="${esc(id)}">&#8595; Latest</button>
+          </div>`
+        : `<div class="feed-mini-list" data-feed-scroll-key="${esc(id)}">${evHtml}</div>`;
+
+    return `<details class="feed-item-dropdown" data-feed-item-id="${esc(id)}"${isOpen ? " open" : ""}>
+      <summary class="feed-item-summary">
+        <div class="feed-item-row-top">
+          <span class="feed-item-name-wrap">
+            <span class="feed-chevron" aria-hidden="true">&#9656;</span>
+            <span class="feed-status-dot ${dotCls}" aria-hidden="true"></span>
+            <span class="feed-item-name">${esc(item.label || id)}</span>
+          </span>
+          <span class="feed-item-metric mono ${badge.cls}"${badge.title ? ` title="${esc(badge.title)}"` : ""}>${esc(badge.text)}</span>
+        </div>
+        <div class="feed-item-row-sub">${esc(subText)}</div>
+      </summary>
+      <div class="feed-dropdown-body">
+        <div class="feed-stats-strip">${statsParts.join("")}</div>
+        <div class="feed-mode-bar">
+          <div class="feed-mode-tabs" role="tablist" aria-label="Feed view mode">
+            <button type="button" class="feed-mode-btn${viewMode === "session" ? " active" : ""} js-feed-mode-btn" data-feed-id="${esc(id)}" data-feed-mode="session" role="tab" aria-selected="${viewMode === "session" ? "true" : "false"}">Session</button>
+            <button type="button" class="feed-mode-btn${viewMode === "events" ? " active" : ""} js-feed-mode-btn" data-feed-id="${esc(id)}" data-feed-mode="events" role="tab" aria-selected="${viewMode === "events" ? "true" : "false"}">Events (${esc(events.length)})</button>
+          </div>
+          <span class="feed-source-pill${srcLiveCls}" data-feed-src-pill="${esc(id)}"${txData && txData.file_name ? ` title="${esc(txData.file_name)}"` : ""}>${esc(srcPillTxt)}</span>
+        </div>
+        ${actions.length ? `<div class="feed-actions-row">${actions.join("")}</div>` : ""}
+        ${txHtml}
+      </div>
+    </details>`;
+  }
+
+  function computeRailRenderSig(kind, list, mode) {
+    const itemSigs = sortFeedEntries(list, mode).map((it) => {
+      const id = String(it.id || `${kind}:${it.label || ""}`);
+      const isOpen = state.openFeedItems.has(id);
+      const viewMode = getFeedViewMode(id);
+      const evs = Array.isArray(it.events) ? it.events : [];
+      const evSig = evs
+        .map((ev) => `${ev.ts || ""}:${ev.severity || ""}:${ev.kind || ""}:${ev.summary || ""}`)
+        .join("|");
+      const cachedTx = isOpen && viewMode === "session" ? state.feedTranscripts.get(id) : null;
+      const txSig = cachedTx ? `${cachedTx.sig || ""}:${cachedTx.loading ? 1 : 0}:${cachedTx.error || ""}` : "";
+      const recentBucket = mode === "recent" && Number(it.last_event_epoch || 0) > 0
+        ? Math.floor(Math.max(0, Date.now() / 1000 - Number(it.last_event_epoch || 0)) / 10)
+        : 0;
+      return [
+        id,
+        it.label || "",
+        it.harness || "",
+        it.state || "",
+        it.status || "",
+        it.current_problem || "",
+        it.effective_model || "",
+        it.effective_effort || "",
+        it.worker_count || 0,
+        it.running_workers || 0,
+        it.pending_points || 0,
+        it.total_points || 0,
+        it.solves_1h || 0,
+        it.compiles || 0,
+        it.compile_fails || 0,
+        it.alert_count || 0,
+        it.activity_score || 0,
+        it.unread_inbox || 0,
+        it.log_daemon || "",
+        recentBucket,
+        isOpen ? 1 : 0,
+        viewMode,
+        shortHash(evSig),
+        shortHash(txSig),
+      ].join("~");
+    });
+    const closedGrpSig = Array.from(state.closedFeedGroups)
+      .filter((k) => k.startsWith(`${kind}:`))
+      .sort()
+      .join(",");
+    return `${mode}::${closedGrpSig}::${itemSigs.join(";;")}`;
+  }
+
+  function renderSideFeedRail({ kind, items, sortMode, listEl, countEl, toggleBtn }) {
+    if (!listEl) return;
+    const mode = normalizeFeedSort(sortMode);
+    const list = Array.isArray(items) ? items : [];
+    if (countEl) countEl.textContent = String(list.length);
+
+    if (!list.length) {
+      railRenderSigs[kind] = "empty";
+      listEl.innerHTML = `<div class="rail-empty">No ${kind === "overseer" ? "overseers" : "solvers"} configured yet.</div>`;
+      if (toggleBtn) toggleBtn.textContent = "Expand All";
+      return;
+    }
+
+    if (toggleBtn) {
+      const allOpen = list.every((it) => state.openFeedItems.has(String(it.id || "")));
+      toggleBtn.textContent = allOpen ? "Collapse All" : "Expand All";
+    }
+
+    const nextSig = computeRailRenderSig(kind, list, mode);
+    if (nextSig === railRenderSigs[kind] && listEl.children.length > 0) {
+      return;
+    }
+
+    // Preserve scroll positions across polls (including inside expanded tool outputs)
+    const savedScrolls = new Map();
+    listEl.querySelectorAll("[data-feed-scroll-key]").forEach((el) => {
+      const k = el.getAttribute("data-feed-scroll-key");
+      savedScrolls.set(k, el.scrollTop);
+    });
+    const savedPreScrolls = captureTxPreScrolls(listEl);
+    const savedGroupsTop = listEl.scrollTop;
+
+    const sorted = sortFeedEntries(list, mode);
+    let html = "";
+    if (mode === "harness") {
+      const groups = new Map();
+      sorted.forEach((it) => {
+        const hk = String(it.harness || "generic-mcp");
+        if (!groups.has(hk)) groups.set(hk, []);
+        groups.get(hk).push(it);
+      });
+      groups.forEach((members, hk) => {
+        const gKey = `${kind}:${hk}`;
+        const gOpen = !state.closedFeedGroups.has(gKey);
+        const itemsHtml = members.map((m) => buildFeedDropdownHtml(m, kind, mode)).join("");
+        html += `<details class="feed-harness-group" data-feed-group-key="${esc(gKey)}"${gOpen ? " open" : ""}>
+          <summary class="feed-harness-summary">
+            <span class="feed-harness-summary-left"><span class="feed-chevron" aria-hidden="true">&#9656;</span><span>${esc(harnessGroupTitle(hk, kind))}</span></span>
+            <span class="rail-count mono">${esc(members.length)}</span>
+          </summary>
+          <div class="feed-harness-body">${itemsHtml}</div>
+        </details>`;
+      });
+    } else {
+      html = sorted.map((m) => buildFeedDropdownHtml(m, kind, mode)).join("");
+    }
+
+    state._renderingFeeds = true;
+    try {
+      listEl.innerHTML = html;
+      restoreTxPreScrolls(listEl, savedPreScrolls);
+      listEl.querySelectorAll("[data-feed-scroll-key]").forEach((el) => {
+        const k = el.getAttribute("data-feed-scroll-key");
+        if (k && k.startsWith("tx:")) {
+          const fid = k.slice(3);
+          if (state.feedPinnedBottom.get(fid) !== false) {
+            el.scrollTop = el.scrollHeight;
+            return;
+          }
+        }
+        if (savedScrolls.has(k)) el.scrollTop = savedScrolls.get(k);
+      });
+      listEl.scrollTop = savedGroupsTop;
+      railRenderSigs[kind] = nextSig;
+    } finally {
+      state._renderingFeeds = false;
+    }
+  }
+
+  function renderSideFeeds(data) {
+    const feeds = data && data.feeds && typeof data.feeds === "object" ? data.feeds : {};
+    const ovSortEl = $("ov-overseer-sort");
+    const svSortEl = $("ov-solver-sort");
+    if (ovSortEl && ovSortEl.value !== normalizeFeedSort(state.overseerFeedSort)) {
+      ovSortEl.value = normalizeFeedSort(state.overseerFeedSort);
+    }
+    if (svSortEl && svSortEl.value !== normalizeFeedSort(state.solverFeedSort)) {
+      svSortEl.value = normalizeFeedSort(state.solverFeedSort);
+    }
+    renderSideFeedRail({
+      kind: "overseer",
+      items: feeds.overseers || [],
+      sortMode: state.overseerFeedSort,
+      listEl: $("ov-overseer-feeds-list"),
+      countEl: $("ov-overseer-feed-count"),
+      toggleBtn: $("btn-overseer-feeds-toggle"),
+    });
+    renderSideFeedRail({
+      kind: "solver",
+      items: feeds.solvers || [],
+      sortMode: state.solverFeedSort,
+      listEl: $("ov-solver-feeds-list"),
+      countEl: $("ov-solver-feed-count"),
+      toggleBtn: $("btn-solver-feeds-toggle"),
+    });
+  }
+
+  const FIX_LEVEL_LABELS = {
+    1: "manual note",
+    2: "doc update",
+    3: "automated guard",
+    4: "built-in check",
+  };
 
   function formatFeedEvent(ev) {
     const k = ev.kind || "";
@@ -1531,28 +4056,28 @@
     if (k === "nudge_hook_fail") {
       const parts = [];
       if (ev.target_worker) parts.push(`solver-${ev.target_worker}`);
-      if (ev.rc !== undefined && ev.rc !== null) parts.push(`rc=${ev.rc}`);
+      if (ev.rc !== undefined && ev.rc !== null) parts.push(`code ${ev.rc}`);
       if (ev.reason) parts.push(String(ev.reason));
       if (ev.error) parts.push(String(ev.error));
       return `Nudge hook failed${parts.length ? ": " + parts.join(" — ") : ""}`;
     }
     if (k === "race_check") {
       const apiTxt = ev.api_ok === false ? "API error" : "API ok";
-      return `Race check (${apiTxt}): active=${ev.active || 0}, raced=${ev.raced || 0}, unverified=${ev.unverified || 0}, clean=${ev.clean || 0}`;
+      return `Online check (${apiTxt}): ${ev.active || 0} active, ${ev.raced || 0} solved elsewhere, ${ev.unverified || 0} unverified, ${ev.clean || 0} clean`;
     }
     if (k === "race_check_ownerless_lock") {
-      return `Ownerless lock: ${ev.problem || "?"}${ev.reason ? " (" + ev.reason + ")" : ""}`;
+      return `Orphaned claim lock: ${ev.problem || "?"}${ev.reason ? " (" + ev.reason + ")" : ""}`;
     }
     if (k === "hygiene_reap") {
       const what = ev.kind_reaped || ev.target || ev.reason || "stale state";
       const cnt = ev.count !== undefined && ev.count !== null ? ` (${ev.count})` : "";
-      return `Hygiene reaped ${what}${cnt}`;
+      return `Health Monitor cleared ${what}${cnt}`;
     }
     if (k === "hygiene_soundness_alert") {
       const target = ev.target_worker ? `solver-${ev.target_worker}` : "";
       const fileTxt = ev.file || ev.problem || "";
       const iss = Array.isArray(ev.issues) ? ev.issues.join("; ") : ev.issues || "";
-      return `Hygiene soundness alert${target ? " " + target : ""}${fileTxt ? " " + fileTxt : ""}${iss ? ": " + iss : ""}`;
+      return `Soundness alert${target ? " " + target : ""}${fileTxt ? " " + fileTxt : ""}${iss ? ": " + iss : ""}`;
     }
     if (k === "block_external") {
       return `External blocker active${ev.reason ? ": " + ev.reason : ""}`;
@@ -1561,29 +4086,31 @@
       return "External blocker cleared";
     }
     if (k === "sys_nudge") {
-      return `Systematization nudge (${ev.category || "?"}${ev.target_worker ? " -> solver-" + ev.target_worker : ""})`;
+      return `Repeat-issue reminder (${ev.category || "?"}${ev.target_worker ? " -> solver-" + ev.target_worker : ""})`;
     }
     if (k === "sys_fix") {
-      return `Systematization Rung ${ev.rung ?? "?"} fix (${ev.category || "?"})`;
+      const lvl = FIX_LEVEL_LABELS[Number(ev.rung)] || `level ${ev.rung ?? "?"}`;
+      return `Reliability fix (${lvl}) for ${ev.category || "?"}`;
     }
     if (k === "sys_harvest") {
       const src = ev.source_worker ? `solver-${ev.source_worker}` : "fleet";
-      return `Harvested win (Rung ${ev.rung ?? "?"}) from ${src}${ev.pattern ? ": " + ev.pattern : ""}`;
+      const lvl = FIX_LEVEL_LABELS[Number(ev.rung)] || `level ${ev.rung ?? "?"}`;
+      return `Shared solver improvement (${lvl}) from ${src}${ev.pattern ? ": " + ev.pattern : ""}`;
     }
     if (k === "throughput_asymmetry") {
-      return `Throughput asymmetry${ev.detail ? ": " + ev.detail : ""}`;
+      return `Speed imbalance${ev.detail ? ": " + ev.detail : ""}`;
     }
     if (k === "backlog_pressure") {
-      return `Submitter backlog pressure${ev.pending != null ? ` (pending=${ev.pending})` : ""}`;
+      return `Upload backlog building up${ev.pending != null ? ` (${ev.pending} waiting)` : ""}`;
     }
     if (k === "queue_exhaustion_approaching") {
-      return `Queue exhaustion approaching${ev.unclaimed != null ? ` (unclaimed=${ev.unclaimed})` : ""}`;
+      return `Problem queue running low${ev.unclaimed != null ? ` (${ev.unclaimed} unclaimed)` : ""}`;
     }
     if (k === "rescue_created") {
-      return `Rescue bundle deposited: ${ev.problem || ev.bundle_id || ""}`;
+      return `Saved partial proof to resume: ${ev.problem || ev.problem_id || ev.bundle_id || ""}`;
     }
     if (k === "rescue_claimed") {
-      return `Rescue bundle claimed: ${ev.problem || ev.bundle_id || ""}`;
+      return `Resumed partial proof: ${ev.problem || ev.problem_id || ev.bundle_id || ""}`;
     }
     if (k === "pool_cooldown") {
       const tgt = ev.target || ev.pool || ev.target_worker || "?";
@@ -1594,7 +4121,7 @@
       return `Cooldown expired (${ev.scope || "pool"}: ${tgt})`;
     }
     if (k === "bus_advisory") {
-      return `Armada bus advisory${ev.topic ? ` [${ev.topic}]` : ""}${ev.summary ? ": " + ev.summary : ""}`;
+      return `Cross-harness advisory${ev.topic ? ` [${ev.topic}]` : ""}${ev.summary ? ": " + ev.summary : ""}`;
     }
     if (k === "inline_proof") {
       return `Inlined proof ${ev.problem || ""}`;
@@ -1605,15 +4132,15 @@
     if (k === "atomic_submit_ok") {
       const items = Array.isArray(ev.items) ? ev.items.join(", ") : "";
       const cnt = ev.count ?? (Array.isArray(ev.items) ? ev.items.length : 0);
-      return `Atomic submit ok (${cnt}): ${items || "bundle"}`;
+      return `Bundle uploaded (${cnt}): ${items || "bundle"}`;
     }
     if (k === "atomic_handoff") {
       const items = Array.isArray(ev.items) ? ev.items.join(", ") : "";
       const cnt = ev.count ?? (Array.isArray(ev.items) ? ev.items.length : 0);
-      return `Atomic handoff (${cnt}): ${items || "bundle"}`;
+      return `Bundle handed off (${cnt}): ${items || "bundle"}`;
     }
     if (k === "raced_mid_flight") {
-      return `Raced mid-flight: ${ev.problem || ""}${ev.reason ? " (" + ev.reason + ")" : ""}`;
+      return `Solved elsewhere mid-flight: ${ev.problem || ""}${ev.reason ? " (" + ev.reason + ")" : ""}`;
     }
     if (k === "submit_ok") {
       const el =
@@ -1622,81 +4149,129 @@
           : "";
       return `Verified & queued ${ev.problem || ""}${el}`;
     }
+    if (k === "submit_fail_no_transfer") {
+      return `Upload failed (no transfer): ${ev.problem || ev.failed_item || "batch"}`;
+    }
     if (k === "submit_fail") {
-      const rcTxt = ev.rc !== undefined && ev.rc !== null ? ` (rc=${ev.rc})` : "";
-      return `Submit failed: ${ev.problem || ""}${rcTxt}`;
+      const rcTxt = ev.rc !== undefined && ev.rc !== null && Number(ev.rc) !== 0 ? ` (code ${ev.rc})` : "";
+      return `Upload failed: ${ev.problem || ""}${rcTxt}`;
     }
     if (k === "submit_infra_requeue") {
       const ret =
         ev.retries !== undefined && ev.retries !== null ? ` (retry #${ev.retries})` : "";
-      return `Submit infra requeue: ${ev.problem || ""}${ret}`;
+      return `Upload requeued after infra error: ${ev.problem || ""}${ret}`;
     }
     if (k === "compile_lint_fail") {
       const parts = [];
       if (ev.file) parts.push(String(ev.file));
-      if (ev.rc !== undefined && ev.rc !== null) parts.push(`rc=${ev.rc}`);
+      if (ev.rc !== undefined && ev.rc !== null) parts.push(`code ${ev.rc}`);
       if (ev.reason) parts.push(String(ev.reason));
       return `Compile lint failed: ${parts.join(" — ") || ev.problem || ""}`;
     }
     if (k === "daemon_start") {
-      return `Started daemon ${ev.daemon || ""} (pid ${ev.pid || ""})`;
+      const svcLabel = serviceDisplayMeta(ev.daemon, ev.daemon).label;
+      return `Started ${svcLabel}`;
     }
     if (k === "daemon_stop") {
-      return `Stopped daemon ${ev.daemon || ""}`;
+      const svcLabel = serviceDisplayMeta(ev.daemon, ev.daemon).label;
+      return `Stopped ${svcLabel}`;
     }
     if (k === "daemon_start_failed") {
-      return `Daemon failed to start: ${ev.daemon || ""} (rc=${ev.returncode ?? "?"})`;
+      const svcLabel = serviceDisplayMeta(ev.daemon, ev.daemon).label;
+      return `${svcLabel} failed to start (code ${ev.returncode ?? "?"})`;
     }
     if (k === "pause") {
-      return `Paused fleet (${ev.flag || "PAUSED.flag"}${ev.reason ? ": " + ev.reason : ""})`;
+      const clean = cleanPauseReason(ev.reason);
+      const low = clean.toLowerCase();
+      if (!clean || low === "gui_owner_pause" || low === "tray_owner_pause" || low === "owner_pause") {
+        return "Paused fleet";
+      }
+      return `Paused fleet (${clean})`;
     }
     if (k === "resume") return "Resumed fleet";
     if (k === "prune_scratch") {
-      return `Pruned ${ev.files || 0} scratch files (${ev.reclaimed_mb || 0} MiB)`;
+      const mb = Number(ev.reclaimed_mb || 0);
+      const n = Number(ev.files || 0);
+      return `Cleaned up ${n} old scratch file${n === 1 ? "" : "s"}${mb > 0 ? ` (${mb} MiB)` : ""}`;
     }
     if (k === "prune_artifacts") {
-      return `Pruned ${ev.files || 0} staged artifacts (${ev.reclaimed_mb || 0} MiB)`;
+      const mb = Number(ev.reclaimed_mb || 0);
+      const n = Number(ev.files || 0);
+      return `Cleaned up ${n} old staged file${n === 1 ? "" : "s"}${mb > 0 ? ` (${mb} MiB)` : ""}`;
     }
     return `${k}${ev.problem ? ": " + ev.problem : ""}`;
+  }
+
+  function serviceDisplayMeta(name, kind) {
+    const k = String(kind || name || "").toLowerCase();
+    const n = String(name || "").toLowerCase();
+    if (k === "refresher" || n === "refresher") {
+      return {
+        label: "Problem Refresher",
+        tip: "Fetches open problems & refreshes queues",
+      };
+    }
+    if (k === "submitter" || n.startsWith("submitter")) {
+      const m = n.match(/^submitter-(\d+)$/);
+      return {
+        label: m ? `Proof Submitter #${m[1]}` : "Proof Submitter",
+        tip: "Verifies & uploads finished proofs",
+      };
+    }
+    if (k === "hygiene" || n === "hygiene") {
+      return {
+        label: "Health Monitor",
+        tip: "Runs race checks, soundness audits & cleanup",
+      };
+    }
+    if (n.startsWith("overseer_")) {
+      const h = n.slice("overseer_".length);
+      return { label: `${harnessLabel(h)} Overseer`, tip: "Recurring AI fleet audit supervisor" };
+    }
+    return { label: String(name || "Service"), tip: "" };
   }
 
   function renderDaemonList(container, daemons, heartbeats, opts = {}) {
     if (!container) return;
     if (!daemons.length) {
-      container.innerHTML = `<div class="daemon-row"><span class="muted">No daemons configured yet.</span></div>`;
+      container.innerHTML = `<div class="daemon-row"><span class="muted">No background services configured yet.</span></div>`;
       return;
     }
     const ref = opts.refresher || {};
     const hyg = opts.hygiene && typeof opts.hygiene === "object" ? opts.hygiene : {};
     const initialized = Boolean(opts.initialized);
+    const showStartButtons = opts.showStartButtons !== false;
+    const anyDaemonLive = daemons.some((x) => Boolean(x && (x.running || x.external)));
     container.innerHTML = daemons
       .map((d) => {
         const hb = heartbeats[d.name];
-        const isExternal = Boolean(d.external) || (!d.running && Boolean(hb && hb.alive));
+        const isExternal = Boolean(d.external);
         const isUnconfigured = d.configured === false;
+        const meta = serviceDisplayMeta(d.name, d.kind);
         let badge = "";
         if (isExternal) {
           const extPid = d.pid || (hb && hb.pid) || "?";
-          badge = `<span class="badge badge-accent">EXTERNAL (pid ${esc(extPid)})</span>`;
+          badge = `<span class="badge badge-accent">External (pid ${esc(extPid)})</span>`;
         } else if (d.running) {
-          badge = `<span class="badge badge-ok">UP (pid ${esc(d.pid || "?")})</span>`;
+          badge = `<span class="badge badge-ok">Running</span>`;
         } else if (d.stale) {
-          badge = `<span class="badge badge-warn">STALE</span>`;
+          badge = `<span class="badge badge-muted" title="Stale PID record will clear on next health check">Stopped</span>`;
         } else {
-          badge = `<span class="badge badge-muted">DOWN</span>`;
+          badge = `<span class="badge badge-muted">Stopped</span>`;
         }
 
         const uncfgBadge =
           isUnconfigured && (d.running || isExternal || d.stale)
-            ? `<span class="badge badge-warn">UNCONFIGURED</span>`
+            ? `<span class="badge badge-warn">Unconfigured</span>`
             : "";
 
         let metaHtml = "";
+        const isLiveSvc = Boolean(d.running || isExternal);
         if (d.name === "refresher" || d.kind === "refresher") {
           const parts = [];
-          if (ref.heartbeat_age_sec !== null && ref.heartbeat_age_sec !== undefined) {
+          if (isLiveSvc && ref.heartbeat_age_sec !== null && ref.heartbeat_age_sec !== undefined) {
             parts.push(
-              `<span class="muted small mono">hb ${esc(fmtSec(ref.heartbeat_age_sec))}</span>`
+              `<span class="muted small">checked ${esc(fmtSec(ref.heartbeat_age_sec))} ago</span>`
             );
           }
           if (ref.last_error) {
@@ -1709,28 +4284,29 @@
           metaHtml = parts.join(" ");
         } else if (d.name === "hygiene" || d.kind === "hygiene") {
           const age = hyg.snapshot_age_sec ?? hyg.age_sec;
-          if (age !== null && age !== undefined && Number.isFinite(Number(age))) {
-            metaHtml = `<span class="muted small mono">snap ${esc(fmtSec(age))}</span>`;
+          if (isLiveSvc && age !== null && age !== undefined && Number.isFinite(Number(age))) {
+            metaHtml = `<span class="muted small">checked ${esc(fmtSec(age))} ago</span>`;
           }
-        } else if (hb) {
-          metaHtml = `<span class="muted small mono">${esc(hb.state || "idle")} &middot; hb ${esc(fmtSec(hb.age_sec))}</span>`;
+        } else if (isLiveSvc && hb) {
+          metaHtml = `<span class="muted small">${esc(hb.state || "idle")} &middot; checked ${esc(fmtSec(hb.age_sec))} ago</span>`;
         }
 
         const startBtnHtml =
-          !d.running && !isExternal && !isUnconfigured && initialized
-            ? `<button type="button" class="btn btn-primary btn-xs js-start-single-daemon" data-kind="${esc(d.kind || d.name)}" data-daemon="${esc(d.name)}">Start</button>`
+          showStartButtons && anyDaemonLive && !d.running && !isExternal && !isUnconfigured && initialized
+            ? `<button type="button" class="btn btn-secondary btn-xs js-start-single-daemon" data-kind="${esc(d.kind || d.name)}" data-daemon="${esc(d.name)}">Start</button>`
             : "";
 
-        return `<div class="daemon-row">
+        const tipAttr = meta.tip ? ` title="${esc(meta.tip)}"` : "";
+        return `<div class="daemon-row"${tipAttr}>
           <div class="daemon-left">
-            <strong class="mono">${esc(d.name)}</strong>
+            <strong>${esc(meta.label)}</strong>
             ${badge}
             ${uncfgBadge}
             ${metaHtml}
           </div>
           <div class="btn-row">
             ${startBtnHtml}
-            <button type="button" class="btn btn-ghost btn-xs js-open-log" data-daemon="${esc(d.name)}">Log</button>
+            <button type="button" class="btn btn-secondary btn-xs js-open-log" data-daemon="${esc(d.name)}">Log</button>
           </div>
         </div>`;
       })
@@ -1739,12 +4315,216 @@
 
   // ---------- Pool Controls ----------
 
+  async function ensureFleetUnpausedForStart() {
+    const { isPaused } = resolvePauseState(state.overview);
+    if (!isPaused) return { ok: true, unpaused: false, error: "" };
+    try {
+      const { ok, data } = await api("POST", "/api/fleet/resume", {
+        project_wide: false,
+      });
+      if (!ok || !data || !data.ok) {
+        return { ok: false, unpaused: false, error: (data && data.error) || "Could not resume fleet." };
+      }
+      if (data.project_paused_remaining) {
+        return {
+          ok: false,
+          unpaused: false,
+          error:
+            "PROJECT_PAUSED.flag is still active — use 'Clear Project-Wide Pause' in the pause banner to clear it.",
+        };
+      }
+      if (state.overview) {
+        state.overview.paused = null;
+        state.overview.paused_flag = "";
+        state.overview.project_paused = false;
+        if (state.overview.audit && typeof state.overview.audit === "object") {
+          state.overview.audit.paused = null;
+          state.overview.audit.paused_flag = "";
+          if (state.overview.audit.halt && typeof state.overview.audit.halt === "object") {
+            state.overview.audit.halt.paused = false;
+            state.overview.audit.halt.pause_reason = "";
+            state.overview.audit.halt.project_paused = false;
+          }
+        }
+      }
+      return { ok: true, unpaused: true, error: "" };
+    } catch (err) {
+      return { ok: false, unpaused: false, error: err.message || "Could not resume fleet." };
+    }
+  }
+
+  async function startAllAutoLaunchPools() {
+    const autoPools = getAutoLaunchPoolsFromOverview(state.overview);
+    let eligibleCount = 0;
+    let started = 0;
+    let already = 0;
+    let skippedCooling = 0;
+    const failedErrors = [];
+    for (const p of autoPools) {
+      const pName = String(p.name || "default");
+      const total = countPoolWorkers(p);
+      const running = Number(p.running_count || 0);
+      if (p.cooling_down || (p.cooldown && typeof p.cooldown === "object")) {
+        skippedCooling += 1;
+        continue;
+      }
+      if (total > 0 && running >= total) {
+        already += running;
+        continue;
+      }
+      eligibleCount += 1;
+      try {
+        const { ok, data } = await api("POST", "/api/pools/start", { pool: pName });
+        if (!ok || !data || data.ok === false) {
+          failedErrors.push(
+            (data && data.error) ||
+              formatPoolWorkerFailures(data && data.workers) ||
+              `pool '${pName}' failed to start`
+          );
+        } else if (Array.isArray(data.workers)) {
+          started += data.workers.filter((w) => w && w.status === "started").length;
+          already += data.workers.filter((w) => w && w.status === "already_running").length;
+        }
+      } catch (err) {
+        const msg =
+          (err.data && (err.data.error || formatPoolWorkerFailures(err.data.workers))) ||
+          err.message;
+        failedErrors.push(`pool '${pName}': ${msg}`);
+      }
+    }
+    return { eligibleCount, started, already, skippedCooling, failedErrors };
+  }
+
+  async function stopAllRunningCliPools() {
+    try {
+      const { ok, data } = await api("POST", "/api/pools/stop", { pool: "" });
+      if (!ok || !data || data.ok === false) {
+        return {
+          ok: false,
+          stopped: Number((data && data.stopped_count) || 0),
+          error:
+            (data && data.error) ||
+            formatPoolWorkerFailures(data && data.workers) ||
+            "Failed to stop running CLI solvers.",
+        };
+      }
+      return { ok: true, stopped: Number(data.stopped_count || 0), error: "" };
+    } catch (err) {
+      const msg =
+        (err.data && (err.data.error || formatPoolWorkerFailures(err.data.workers))) ||
+        err.message;
+      return { ok: false, stopped: 0, error: msg };
+    }
+  }
+
+  async function stopEntireFleet() {
+    const ovDaemons =
+      state.overview &&
+      state.overview.audit &&
+      state.overview.audit.daemons &&
+      Array.isArray(state.overview.audit.daemons.daemons)
+        ? state.overview.audit.daemons.daemons
+        : [];
+    const anyExternal = ovDaemons.some((x) => Boolean(x && x.external));
+    const anyRunning = getAnyDaemonRunning(state.overview) || anyExternal;
+    const errs = [];
+    const extWarnings = [];
+    let stoppedSolvers = 0;
+    let stoppedOverseers = 0;
+    let stoppedDaemons = 0;
+
+    // Unconditionally call all three idempotent stop endpoints so processes started
+    // from CLI, tray, or another tab since the last poll are never missed.
+    const sRes = await stopAllRunningCliPools();
+    stoppedSolvers = sRes.stopped;
+    if (!sRes.ok) errs.push(sRes.error || "failed to stop CLI solvers");
+
+    try {
+      const { ok: ovOk, data: ovData } = await api("POST", "/api/overseers/stop", { harness: "" });
+      if (ovOk && ovData && ovData.ok !== false) {
+        stoppedOverseers = Number(ovData.stopped_count || 0);
+      } else {
+        errs.push(formatOverseerFailures(ovData, "Failed to stop CLI overseers"));
+      }
+    } catch (ovStopErr) {
+      const msg =
+        (ovStopErr.data && formatOverseerFailures(ovStopErr.data, "Failed to stop CLI overseers")) ||
+        `Failed to stop CLI overseers: ${ovStopErr.message}`;
+      errs.push(msg);
+    }
+
+    try {
+      const { ok, data } = await api("POST", "/api/daemons/down", { only: "all" });
+      const ext = extractExternalRunningDaemons(data);
+      const dList = collectDaemonEntries(data);
+      stoppedDaemons = dList.filter((x) => {
+        const act = String(x.action || x.status || "").toLowerCase();
+        return act === "stopped" || act === "terminated" || act === "killed";
+      }).length;
+      if (!ok || !data || data.ok === false || ext.length > 0) {
+        const msg = formatDaemonFailure("Failed to stop one or more services", data);
+        if (ext.length > 0 && !hasHardDaemonFailure(data) && ok && data && data.ok !== false) {
+          extWarnings.push(msg);
+        } else {
+          errs.push(msg);
+        }
+      }
+    } catch (dStopErr) {
+      const msg = dStopErr.data
+        ? formatDaemonFailure("Failed to stop one or more services", dStopErr.data)
+        : `Failed to stop one or more services: ${dStopErr.message}`;
+      errs.push(msg);
+    }
+
+    if (errs.length) {
+      toast([...errs, ...extWarnings].join("; "), "err");
+    } else if (extWarnings.length) {
+      toast(extWarnings.join("; "), "warn");
+    } else {
+      const parts = [];
+      if (anyRunning || stoppedDaemons > 0) parts.push("background services");
+      if (stoppedSolvers > 0) parts.push(`${stoppedSolvers} solver${stoppedSolvers === 1 ? "" : "s"}`);
+      if (stoppedOverseers > 0) parts.push(`${stoppedOverseers} overseer${stoppedOverseers === 1 ? "" : "s"}`);
+      toast(
+        parts.length ? `Stopped fleet (${parts.join(" + ")}).` : "Fleet is already stopped.",
+        "ok"
+      );
+    }
+    return {
+      ok: errs.length === 0,
+      stoppedSolvers,
+      stoppedOverseers,
+      stoppedDaemons,
+      errors: errs,
+      warnings: extWarnings,
+    };
+  }
+
   async function startPool(poolName) {
     if (!poolName || state.poolActionInFlight.has(poolName)) return;
     state.poolActionInFlight.add(poolName);
     state.overviewReqSeq += 1;
     if (state.overview) renderPoolsList(state.overview);
     try {
+      const unp = await ensureFleetUnpausedForStart();
+      if (!unp.ok) {
+        toast(unp.error, "err");
+        return;
+      }
+      const poolsArr = (state.overview && Array.isArray(state.overview.pools)) ? state.overview.pools : [];
+      const targetPool = poolsArr.find((p) => p && String(p.name || "").toLowerCase() === String(poolName).toLowerCase());
+      const targetHarness = String((targetPool && targetPool.harness) || "").trim().toLowerCase();
+      const dInfo = (state.overview && state.overview.audit && state.overview.audit.daemons) || {};
+      if (CLI_DISPATCH_HARNESSES.has(targetHarness) && (!getAnyDaemonRunning(state.overview) || !dInfo.all_running)) {
+        try {
+          const { ok: dOk, data: dData } = await api("POST", "/api/daemons/up", { only: "all" });
+          if (!dOk || !dData || !dData.ok) {
+            toast(formatDaemonFailure("Could not start background services", dData), "warn");
+          }
+        } catch (dErr) {
+          if (!dErr.handled) toast(`Could not start background services: ${dErr.message}`, "warn");
+        }
+      }
       const { ok, data } = await api("POST", "/api/pools/start", { pool: poolName });
       if (!ok || !data || data.ok === false) {
         const errDetail =
@@ -1758,6 +4538,34 @@
           "info"
         );
       } else {
+        if (CLI_DISPATCH_HARNESSES.has(targetHarness)) {
+          try {
+            const { ok: ovOk, data: ovData } = await api("POST", "/api/overseers/start", {
+              harness: targetHarness,
+            });
+            if (!ovOk || !ovData || ovData.ok === false) {
+              toast(
+                formatOverseerFailures(ovData, `CLI Overseer (${targetHarness}) failed to start`),
+                "warn"
+              );
+            } else {
+              const partialFail = formatOverseerFailures(
+                ovData,
+                `CLI Overseer (${targetHarness}) failed to start`
+              );
+              if (partialFail) toast(partialFail, "warn");
+            }
+          } catch (ovStartErr) {
+            const msg =
+              (ovStartErr.data &&
+                formatOverseerFailures(
+                  ovStartErr.data,
+                  `CLI Overseer (${targetHarness}) failed to start`
+                )) ||
+              `CLI Overseer (${targetHarness}) failed to start: ${ovStartErr.message}`;
+            toast(msg, "warn");
+          }
+        }
         const started = Array.isArray(data.workers)
           ? data.workers.filter((w) => w.status === "started").length
           : 0;
@@ -1769,7 +4577,7 @@
           "ok"
         );
       }
-      await refreshOverview({ silent: true });
+      await refreshOverview({ silent: true, force: true });
     } catch (err) {
       if (!err.handled) {
         const errMsg =
@@ -1777,10 +4585,17 @@
           err.message;
         toast(`Start pool '${poolName}' failed: ${errMsg}`, "err");
       }
-      await refreshOverview({ silent: true });
+      await refreshOverview({ silent: true, force: true });
     } finally {
       state.poolActionInFlight.delete(poolName);
       if (state.overview) renderPoolsList(state.overview);
+      if (state.activeTab === "prompts" && state.prompts) {
+        renderPromptsRuntimeState();
+      }
+      if (state.activeTab === "wizard" && state.wizardStep === 5) {
+        renderWizardStep5State();
+        syncWizardProgressUi();
+      }
     }
   }
 
@@ -1806,7 +4621,7 @@
           "ok"
         );
       }
-      await refreshOverview({ silent: true });
+      await refreshOverview({ silent: true, force: true });
     } catch (err) {
       if (!err.handled) {
         const errMsg =
@@ -1814,10 +4629,17 @@
           err.message;
         toast(`Stop pool '${poolName}' failed: ${errMsg}`, "err");
       }
-      await refreshOverview({ silent: true });
+      await refreshOverview({ silent: true, force: true });
     } finally {
       state.poolActionInFlight.delete(poolName);
       if (state.overview) renderPoolsList(state.overview);
+      if (state.activeTab === "prompts" && state.prompts) {
+        renderPromptsRuntimeState();
+      }
+      if (state.activeTab === "wizard" && state.wizardStep === 5) {
+        renderWizardStep5State();
+        syncWizardProgressUi();
+      }
     }
   }
 
@@ -1834,6 +4656,7 @@
   }
 
   function openModal(id, initialFocusEl = null) {
+    hideHelpPopover();
     if (state.activeModalId && state.activeModalId !== id) {
       closeModal(state.activeModalId);
     }
@@ -1929,7 +4752,8 @@
 
   async function openLogModal(daemonName) {
     state.currentLogDaemon = daemonName;
-    setText("modal-log-title", `Daemon Log — ${daemonName}`);
+    const svcMeta = serviceDisplayMeta(daemonName);
+    setText("modal-log-title", `Service Log — ${svcMeta.label}`);
     setText("modal-log-path", "");
     setText("modal-log-content", "Loading...");
     openModal("modal-log", $("btn-log-refresh"));
@@ -1959,7 +4783,7 @@
         contentEl.textContent =
           data.lines && data.lines.length
             ? data.lines.join("\n")
-            : "(Log file is empty or daemon has not been started yet.)";
+            : "(Log file is empty or service has not been started yet.)";
         contentEl.scrollTop = contentEl.scrollHeight;
       }
     } catch (err) {
@@ -2034,6 +4858,12 @@
   }
 
   async function loadPrompts(regenerate = false) {
+    const regenBtn = $("btn-prompts-regenerate");
+    if (regenerate && regenBtn) {
+      if (regenBtn.disabled) return;
+      regenBtn.disabled = true;
+      regenBtn.textContent = "Regenerating...";
+    }
     const reqSeq = ++state.promptsReqSeq;
     const wsEpoch = state.workspaceEpoch;
     try {
@@ -2052,33 +4882,403 @@
     } catch (err) {
       if (reqSeq !== state.promptsReqSeq || wsEpoch !== state.workspaceEpoch) return;
       if (!err.handled) toast(`Could not load prompts: ${err.message}`, "err");
+    } finally {
+      if (regenerate && regenBtn) {
+        regenBtn.disabled = false;
+        regenBtn.textContent = "Regenerate";
+      }
     }
   }
 
+  function resolveWorkspaceRootPath() {
+    return String(
+      (state.prompts && state.prompts.workspace_root) ||
+        state.workspaceRoot ||
+        (state.overview && state.overview.workspace_root) ||
+        ""
+    ).trim();
+  }
+
+  function formatListJoin(items, conj = "and") {
+    const clean = (Array.isArray(items) ? items : []).filter(Boolean);
+    if (clean.length === 0) return "";
+    if (clean.length === 1) return clean[0];
+    if (clean.length === 2) return `${clean[0]} ${conj} ${clean[1]}`;
+    return `${clean.slice(0, -1).join(", ")}, ${conj} ${clean[clean.length - 1]}`;
+  }
+
+  function computePoolLaunchSummary() {
+    const pools =
+      (state.overview && Array.isArray(state.overview.pools) && state.overview.pools) ||
+      (state.settings && state.settings.config && Array.isArray(state.settings.config.pools)
+        ? state.settings.config.pools
+        : []);
+    const harnessesById = new Map();
+    (Array.isArray(state.harnesses) ? state.harnesses : []).forEach((h) => {
+      if (h && h.id) harnessesById.set(String(h.id).toLowerCase(), h);
+    });
+
+    const autoLaunchPools = [];
+    const manualPools = [];
+    const autoLaunchPoolNames = new Set();
+    const cliLabels = [];
+    const seenCli = new Set();
+    const manualLabels = [];
+    const seenManual = new Set();
+    const runningWorkers = new Set();
+
+    pools.forEach((p) => {
+      if (!p || typeof p !== "object") return;
+      const pName = String(p.name || "default").trim().toLowerCase();
+      const h = String(p.harness || "generic-mcp").trim().toLowerCase();
+      const hRec = harnessesById.get(h);
+      const isAuto =
+        CLI_DISPATCH_HARNESSES.has(h) &&
+        (typeof p.binary_available === "boolean"
+          ? p.binary_available
+          : Boolean(hRec && hRec.cli_binary));
+
+      const rtWorkers = Array.isArray(p.runtime_workers)
+        ? p.runtime_workers
+        : Array.isArray(p.workers)
+          ? p.workers
+          : [];
+      rtWorkers.forEach((w) => {
+        if (w && w.running && w.worker) runningWorkers.add(String(w.worker));
+      });
+
+      if (isAuto) {
+        autoLaunchPools.push(p);
+        autoLaunchPoolNames.add(pName);
+        if (!seenCli.has(h)) {
+          seenCli.add(h);
+          cliLabels.push(harnessLabel(h));
+        }
+      } else {
+        manualPools.push(p);
+        if (!seenManual.has(h)) {
+          seenManual.add(h);
+          manualLabels.push(harnessLabel(h));
+        }
+      }
+    });
+
+    const autoLaunchTotal = autoLaunchPools.reduce((sum, p) => sum + countPoolWorkers(p), 0);
+    const autoLaunchRunning = autoLaunchPools.reduce(
+      (sum, p) => sum + Number(p.running_count || 0),
+      0
+    );
+    const allAutoRunning = autoLaunchTotal > 0 && autoLaunchRunning >= autoLaunchTotal;
+    const installedCliNames = (Array.isArray(state.harnesses) ? state.harnesses : [])
+      .filter((h) => h && CLI_DISPATCH_HARNESSES.has(String(h.id || "").toLowerCase()) && h.cli_binary)
+      .map((h) => harnessLabel(h.id));
+    const isPaused = resolvePauseState(state.overview).isPaused;
+    const anyDaemonRunning = getAnyDaemonRunning(state.overview);
+    const isInit = Boolean((state.overview && state.overview.initialized) || state.wizardProvisionDone);
+    const busy = autoLaunchPools.some((p) => state.poolActionInFlight.has(String(p.name || "default")));
+
+    return {
+      pools,
+      autoLaunchPools,
+      manualPools,
+      autoLaunchPoolNames,
+      autoLaunchTotal,
+      autoLaunchRunning,
+      allAutoRunning,
+      cliLabels,
+      manualLabels,
+      installedCliNames,
+      runningWorkers,
+      isPaused,
+      anyDaemonRunning,
+      isInit,
+      busy,
+    };
+  }
+
+  function renderPromptsRuntimeState() {
+    if (!state.prompts) return;
+    const liveEl = $("prompts-live-content");
+    if (!liveEl || liveEl.classList.contains("hidden")) return;
+
+    const summary = computePoolLaunchSummary();
+    const solvers = Array.isArray(state.prompts.solvers) ? state.prompts.solvers : [];
+    const harnessOverseers = normalizeHarnessOverseers(state.prompts.overseer_by_harness);
+    const wsPath = resolveWorkspaceRootPath();
+    const aiLabel = resolveStep5HarnessLabel();
+
+    setText("prompts-workspace-path", wsPath || "(workspace folder)");
+    const copyWsBtn = $("btn-prompts-copy-ws");
+    if (copyWsBtn) copyWsBtn.disabled = !wsPath;
+
+    const hasAuto = summary.autoLaunchPools.length > 0;
+    const manualSolvers = solvers.filter((s) => {
+      const pName = String(s.pool || lookupSolverMeta(s.worker).pool || "default").toLowerCase();
+      return !summary.autoLaunchPoolNames.has(pName);
+    });
+    const hasManual = summary.pools.length === 0 ? (!hasAuto && solvers.length > 0) : manualSolvers.length > 0;
+    const allAuto = hasAuto && !hasManual && solvers.length > 0;
+    const ovCounts = getCliOverseerCounts(state.overview);
+    const cliOvRunning = ovCounts.expected > 0 && ovCounts.running >= ovCounts.expected;
+
+    if (allAuto) {
+      setText("prompts-guide-folder-title", "Workspace Folder");
+      setText(
+        "prompts-guide-folder-desc",
+        `Your ${aiLabel} solvers and Active Overseer run automatically from this folder when you click Start Fleet in the top bar (CLI pool = runs in the background without chat tabs). Open it in an AI app only if you want to run a manual chat session.`
+      );
+      toggleHidden("prompts-launch-steps", true);
+    } else {
+      setText("prompts-guide-folder-title", `1. Open this single workspace folder in ${aiLabel}`);
+      setText(
+        "prompts-guide-folder-desc",
+        "Both your Active Overseer and all manual Solvers use this same folder — do not open separate projects. MCP (Model Context Protocol, connecting your AI app directly to the fleet) is wired here and each solver is isolated inside workers/solver-<id>/ automatically."
+      );
+      toggleHidden("prompts-launch-steps", false);
+      setText(
+        "prompts-guide-overseer-title",
+        harnessOverseers.length > 1 ? "2. Active Overseer (1 chat per AI app)" : "2. Active Overseer"
+      );
+    }
+
+    const ovBadge = $("prompts-overseer-badge");
+    const copyOvBtn = $("btn-copy-overseer");
+    if (allAuto) {
+      if (ovBadge) {
+        ovBadge.textContent = cliOvRunning ? "Auto-Launched · Running" : "Auto-Launched";
+        ovBadge.className = cliOvRunning ? "badge badge-ok" : "badge badge-muted";
+      }
+      if (copyOvBtn) copyOvBtn.className = "btn btn-secondary btn-sm";
+    } else if (harnessOverseers.length > 1) {
+      if (ovBadge) {
+        ovBadge.textContent = "Combined reference";
+        ovBadge.className = "badge badge-muted";
+      }
+      if (copyOvBtn) copyOvBtn.className = "btn btn-secondary btn-sm";
+    } else {
+      if (ovBadge) {
+        ovBadge.textContent = "Start First";
+        ovBadge.className = "badge badge-accent";
+      }
+      if (copyOvBtn) copyOvBtn.className = "btn btn-primary btn-sm";
+    }
+
+    if (allAuto) {
+      setText(
+        "prompts-card-subtitle",
+        `Your configured ${aiLabel} solvers and Active Overseer launch automatically with Start Fleet in the top bar — use these prompts only if you want to inspect them or run a manual chat session.`
+      );
+    } else if (hasAuto && hasManual) {
+      setText(
+        "prompts-card-subtitle",
+        `CLI pools (background runners) launch automatically with Start Fleet in the top bar; open the workspace folder below in ${aiLabel} for any manual MCP chat sessions.`
+      );
+    } else {
+      setText(
+        "prompts-card-subtitle",
+        `Open the same workspace folder in ${aiLabel} for your Active Overseer and each Solver session.`
+      );
+    }
+
+    if (allAuto) {
+      setText(
+        "prompts-guide-overseer-text",
+        "Your Active Overseer launches automatically alongside your solvers when you click Start Fleet in the top bar. Only copy overseer.md below if you want to run an interactive chat session."
+      );
+      setText(
+        "prompts-overseer-desc",
+        "Auto-loaded by your Active Overseer on a recurring audit cycle. Copy below only if you prefer running it manually in an interactive AI chat."
+      );
+    } else if (harnessOverseers.length > 1) {
+      setText(
+        "prompts-guide-overseer-text",
+        "Open 1 Overseer chat per configured AI app inside that same folder and paste each app's overseer-<app>.md prompt below. Run each on a 15–20 min check-in using your AI app's scheduler if it supports one."
+      );
+      setText(
+        "prompts-overseer-desc",
+        "Combined reference prompt — use the per-AI-app cards below instead so each AI app's Overseer only supervises its own solvers."
+      );
+    } else {
+      setText(
+        "prompts-guide-overseer-text",
+        `Open 1 chat in ${aiLabel} inside that folder, paste overseer.md below, and run it on a 15–20 min check-in using your AI app's scheduler if it supports one so it audits finished proofs and stops stuck loops.`
+      );
+      setText(
+        "prompts-overseer-desc",
+        `Open 1 chat in ${aiLabel} inside the workspace folder above and paste this prompt first — it audits .lean files on disk, stops stuck loops & online races, and compounds fleet speed.`
+      );
+    }
+
+    if (allAuto) {
+      setText(
+        "prompts-guide-solvers-text",
+        "No manual chat sessions needed. Click Start Fleet in the top bar to launch in the background inside isolated workers/solver-<id>/ folders. Only copy a solver prompt below if you prefer interactive chat."
+      );
+    } else if (hasAuto && hasManual) {
+      setText(
+        "prompts-guide-solvers-text",
+        "CLI pools (background runners) launch automatically with Start Fleet in the top bar. For manual chat pools, open 1 separate chat tab per solver inside that same folder and paste its matching prompt below."
+      );
+    } else {
+      setText(
+        "prompts-guide-solvers-text",
+        `Open 1 separate chat tab per solver in ${aiLabel} inside that same folder and paste solver-a.md, solver-b.md, etc. (1 prompt per tab).`
+      );
+    }
+
+    toggleHidden("prompts-auto-launch-bar", !hasAuto || allAuto);
+    if (hasAuto && !allAuto) {
+      const stBadge = $("prompts-auto-status");
+      if (stBadge) {
+        if (summary.allAutoRunning) {
+          stBadge.textContent = `${summary.autoLaunchRunning}/${summary.autoLaunchTotal} running`;
+          stBadge.className = "badge badge-ok";
+        } else if (summary.autoLaunchRunning > 0) {
+          stBadge.textContent = `${summary.autoLaunchRunning}/${summary.autoLaunchTotal} running`;
+          stBadge.className = "badge badge-warn";
+        } else if (summary.isPaused) {
+          stBadge.textContent = "Fleet paused";
+          stBadge.className = "badge badge-warn";
+        } else {
+          stBadge.textContent = `Ready (${summary.autoLaunchTotal} solver${summary.autoLaunchTotal === 1 ? "" : "s"})`;
+          stBadge.className = "badge badge-accent";
+        }
+      }
+
+      const poolNamesStr = summary.autoLaunchPools.map((p) => p.name || "default").join(", ");
+      let desc = `Configured CLI pool(s) (${poolNamesStr}) — launch automatically in the background inside isolated workers/solver-<id>/ folders (no manual chat tabs needed).`;
+      if (!summary.anyDaemonRunning && !summary.allAutoRunning) {
+        desc += " Clicking Start also starts Background Services automatically.";
+      }
+      setText("prompts-auto-desc", desc);
+
+      const startBtn = $("btn-prompts-start-solvers");
+      if (startBtn) {
+        startBtn.className = summary.allAutoRunning ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm";
+        startBtn.textContent = summary.allAutoRunning
+          ? "Running ✓"
+          : summary.autoLaunchRunning > 0
+            ? "Start Remaining Solvers"
+            : summary.autoLaunchTotal === 1
+              ? "Start Solver"
+              : `Start ${summary.autoLaunchTotal} Solvers`;
+        startBtn.disabled = !summary.isInit || summary.allAutoRunning || summary.busy;
+        startBtn.title = "";
+      }
+
+      const stopBtn = $("btn-prompts-stop-solvers");
+      if (stopBtn) {
+        stopBtn.className = "btn btn-danger btn-sm";
+        toggleHidden("btn-prompts-stop-solvers", summary.autoLaunchRunning <= 0);
+        stopBtn.disabled = summary.busy;
+      }
+    }
+
+    if (allAuto) {
+      setText("prompts-solvers-heading", `Manual Solver Prompts — Optional (${solvers.length} configured)`);
+      setText(
+        "prompts-solvers-subtext",
+        "Only needed if you prefer running a solver interactively in a chat tab (open inside the same workspace folder above)."
+      );
+    } else if (hasAuto && hasManual) {
+      setText("prompts-solvers-heading", `Solver Prompts (${solvers.length} configured)`);
+      setText(
+        "prompts-solvers-subtext",
+        "Open 1 chat tab per manual solver inside the same workspace folder above (CLI pools can launch automatically above)."
+      );
+    } else {
+      setText("prompts-solvers-heading", `Solver Prompts (${solvers.length} configured)`);
+      setText(
+        "prompts-solvers-subtext",
+        "Open 1 separate chat tab per solver inside the same workspace folder above — worker ID is already filled in."
+      );
+    }
+
+    solvers.forEach((s) => {
+      const wid = String(s.worker || "");
+      const badgeEl = document.querySelector(`[data-worker-mode="${CSS.escape ? CSS.escape(wid) : wid}"]`);
+      if (!badgeEl) return;
+      const pName = String(s.pool || lookupSolverMeta(wid).pool || "default").toLowerCase();
+      if (summary.runningWorkers.has(wid)) {
+        badgeEl.textContent = "Running via CLI";
+        badgeEl.className = "badge badge-ok";
+      } else if (summary.autoLaunchPoolNames.has(pName)) {
+        badgeEl.textContent = "Auto-launch available";
+        badgeEl.className = "badge badge-muted";
+      } else {
+        badgeEl.textContent = "Manual chat tab";
+        badgeEl.className = "badge badge-muted";
+      }
+    });
+  }
+
   function renderPrompts(data) {
-    const emptyMsg = "(Not generated yet — click Regenerate Prompts.)";
+    const hasPrompts = Boolean(
+      (data && data.overseer && data.overseer.exists) ||
+        (data && Array.isArray(data.solvers) && data.solvers.some((s) => s && s.exists))
+    );
+    const isInit = Boolean(
+      hasPrompts || state.wizardProvisionDone || (state.overview && state.overview.initialized)
+    );
+    toggleHidden("prompts-uninit-card", isInit);
+    toggleHidden("prompts-live-content", !isInit);
+    if (!isInit) return;
+
+    const emptyMsg = "(Complete Setup Step 4 to generate workspace prompts.)";
     const solvers = Array.isArray(data.solvers) ? data.solvers : [];
+    const paceName = (SPEED_FLAVORS[data.aggressiveness] && SPEED_FLAVORS[data.aggressiveness].title) || data.aggressiveness || "Balanced";
     setText(
       "prompts-dir-path",
-      `${data.out_dir || ""}  (mode=${data.aggressiveness || "balanced"}, workers=${solvers.length})`
+      `Prompt files: ${data.out_dir || ""} · ${paceName} · ${solvers.length} solver${solvers.length === 1 ? "" : "s"}`
     );
     setText("overseer-prompt-preview", (data.overseer && data.overseer.content) || emptyMsg);
     const ovPreview = $("overseer-prompt-preview");
     const ovHidden = !ovPreview || ovPreview.classList.contains("hidden");
     setText("btn-toggle-overseer-preview", ovHidden ? "Preview" : "Hide");
 
-    // Per-harness Overseer prompts
+    // Preserve any currently expanded previews across re-renders
+    const openHarnessPreviews = new Set();
+    document.querySelectorAll('[id^="overseer-harness-preview-"]').forEach((el) => {
+      if (!el.classList.contains("hidden")) {
+        openHarnessPreviews.add(el.id.slice("overseer-harness-preview-".length));
+      }
+    });
+    const openSolverPreviews = new Set();
+    document.querySelectorAll('[id^="solver-preview-"]').forEach((el) => {
+      if (!el.classList.contains("hidden")) {
+        openSolverPreviews.add(el.id.slice("solver-preview-".length));
+      }
+    });
+
+    // Per-harness Overseer prompts (only show when >1 harness is configured so single-pool users don't see duplicate Overseer cards)
     const harnessOverseers = normalizeHarnessOverseers(data.overseer_by_harness);
+    const summary = computePoolLaunchSummary();
+    const isAllAuto =
+      summary.autoLaunchPools.length > 0 &&
+      summary.manualPools.length === 0 &&
+      solvers.length > 0;
+    const isSinglePool =
+      (summary.pools.length || (state.overview && Array.isArray(state.overview.pools) ? state.overview.pools.length : 1)) <= 1;
+    const perHarnessEnabled = !(
+      state.settings &&
+      state.settings.config &&
+      state.settings.config.overseer &&
+      state.settings.config.overseer.per_harness === false
+    );
+    const perHarnessNote = perHarnessEnabled
+      ? "One Overseer per AI app — each supervises only its own solvers."
+      : "Unified Overseer mode active — use overseer.md above for the single shared Overseer; per-app prompts remain available as optional templates.";
     const hoWrap = ensureHarnessOverseerContainer();
     if (hoWrap) {
-      if (!harnessOverseers.length) {
+      if (harnessOverseers.length <= 1) {
         hoWrap.innerHTML = "";
         hoWrap.classList.add("hidden");
       } else {
         hoWrap.classList.remove("hidden");
+        const copyHoCls = !isAllAuto && perHarnessEnabled ? "btn btn-primary btn-xs" : "btn btn-secondary btn-xs";
         hoWrap.innerHTML = `<div class="subhead-row">
-            <span class="metric-label">Per-Harness Overseer Prompts (${esc(harnessOverseers.length)})</span>
-            <span class="small muted">Strict provider-boundary isolation &mdash; one Overseer per configured harness.</span>
+            <span class="metric-label">Per-App Overseer Prompts (${esc(harnessOverseers.length)})</span>
+            <span class="small muted">${esc(perHarnessNote)}</span>
           </div>
           <div class="prompt-grid">
             ${harnessOverseers
@@ -2090,7 +5290,8 @@
                   : h.exists
                     ? "Ready to paste"
                     : "Pending generation";
-                return `<div class="prompt-card">
+                const isOpen = openHarnessPreviews.has(hid);
+                return `<div class="prompt-card" data-overseer-harness="${esc(hid)}">
                   <div class="prompt-card-head">
                     <div>
                       <div class="btn-row">
@@ -2100,11 +5301,11 @@
                       <div class="small muted mono mt-8">${esc(hWorkers)}</div>
                     </div>
                     <div class="btn-row">
-                      <button type="button" class="btn btn-secondary btn-xs js-preview-overseer-harness" data-harness="${esc(hid)}">Preview</button>
-                      <button type="button" class="btn btn-primary btn-xs js-copy-overseer-harness" data-harness="${esc(hid)}">Copy</button>
+                      <button type="button" class="btn btn-secondary btn-xs js-preview-overseer-harness" data-harness="${esc(hid)}">${isOpen ? "Hide" : "Preview"}</button>
+                      <button type="button" class="${copyHoCls} js-copy-overseer-harness" data-harness="${esc(hid)}">Copy Prompt</button>
                     </div>
                   </div>
-                  <pre class="code-box mono hidden mt-8" id="overseer-harness-preview-${esc(hid)}">${esc(h.content || emptyMsg)}</pre>
+                  <pre class="code-box mono${isOpen ? "" : " hidden"} mt-8" id="overseer-harness-preview-${esc(hid)}">${esc(h.content || emptyMsg)}</pre>
                 </div>`;
               })
               .join("")}
@@ -2112,49 +5313,94 @@
       }
     }
 
-    setText("prompts-solvers-heading", `Solver Prompts (${solvers.length} configured)`);
-
     const grid = $("prompts-solver-grid");
     if (!grid) return;
     if (!solvers.length) {
       grid.innerHTML = `<div class="muted">No solver prompts generated yet.</div>`;
+      renderPromptsRuntimeState();
       return;
     }
     grid.innerHTML = solvers
       .map((s) => {
-        const fallbackMeta = lookupSolverMeta(s.worker);
+        const wid = String(s.worker || "");
+        const fallbackMeta = lookupSolverMeta(wid);
         const poolName = s.pool || fallbackMeta.pool;
         const harness = s.harness || fallbackMeta.harness;
         const model = s.model || fallbackMeta.model;
         const tier = s.tier || fallbackMeta.tier;
-        return `<div class="prompt-card" data-worker-card="${esc(s.worker)}">
+        const isOpen = openSolverPreviews.has(wid);
+        const showPoolMeta = !(isSinglePool && String(poolName || "").toLowerCase() === "default");
+        const metaParts = [harnessLabel(harness), tierLabel(tier)];
+        if (showPoolMeta) metaParts.push(`pool: ${poolName}`);
+        if (model && model !== "default") metaParts.push(model);
+        return `<div class="prompt-card" data-worker-card="${esc(wid)}">
           <div class="prompt-card-head">
             <div>
-              <strong class="mono">solver-${esc(s.worker)}.md</strong>
-              <div class="small muted">${s.exists ? "Ready to paste" : "Pending generation"}</div>
+              <div class="prompt-title-row">
+                <strong>Solver ${esc(wid.toUpperCase())}</strong>
+                <span class="badge badge-muted" data-worker-mode="${esc(wid)}"></span>
+              </div>
+              <div class="small muted mono">solver-${esc(wid)}.md &middot; workers/solver-${esc(wid)}/</div>
             </div>
             <div class="btn-row">
-              <button type="button" class="btn btn-secondary btn-xs js-preview-solver" data-worker="${esc(s.worker)}">Preview</button>
-              <button type="button" class="btn btn-primary btn-xs js-copy-solver" data-worker="${esc(s.worker)}">Copy</button>
+              <button type="button" class="btn btn-secondary btn-xs js-preview-solver" data-worker="${esc(wid)}">${isOpen ? "Hide" : "Preview"}</button>
+              <button type="button" class="btn btn-secondary btn-xs js-copy-solver" data-worker="${esc(wid)}">Copy Prompt</button>
             </div>
           </div>
-          <div class="btn-row mt-8">
-            <span class="badge badge-muted mono">pool: ${esc(poolName)}</span>
-            <span class="badge badge-accent">${esc(harnessLabel(harness))}</span>
-            <span class="badge badge-muted mono">${esc(model)}</span>
-            <span class="badge badge-muted mono">tier: ${esc(tier)}</span>
-          </div>
-          <pre class="code-box mono hidden mt-8" id="solver-preview-${esc(s.worker)}">${esc(s.content || emptyMsg)}</pre>
+          <div class="small muted mt-8">${metaParts.map((m) => esc(m)).join(" &middot; ")}</div>
+          <pre class="code-box mono${isOpen ? "" : " hidden"} mt-8" id="solver-preview-${esc(wid)}">${esc(s.content || emptyMsg)}</pre>
         </div>`;
       })
       .join("");
+    renderPromptsRuntimeState();
+  }
+
+  async function jumpToOverseerPrompt(harness) {
+    switchTab("prompts");
+    if (!state.prompts) {
+      if (lastTabPromptsPromise) {
+        await lastTabPromptsPromise;
+      } else {
+        await loadPrompts(false);
+      }
+    }
+    const hid = String(harness || "").trim();
+    if (hid) {
+      const pre = $(`overseer-harness-preview-${hid}`);
+      if (pre) {
+        pre.classList.remove("hidden");
+        const card = pre.closest(".prompt-card");
+        if (card) {
+          const prevBtn = card.querySelector(".js-preview-overseer-harness");
+          if (prevBtn) prevBtn.textContent = "Hide";
+          try {
+            card.scrollIntoView({ behavior: "smooth", block: "center" });
+          } catch (_e) {
+            card.scrollIntoView();
+          }
+        }
+        return;
+      }
+    }
+    const el = $("prompt-overseer-card") || $("btn-copy-overseer");
+    if (el) {
+      try {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      } catch (_e) {
+        el.scrollIntoView();
+      }
+    }
   }
 
   async function jumpToWorkerPrompt(worker) {
     if (!worker) return;
     switchTab("prompts");
     if (!state.prompts) {
-      await loadPrompts(false);
+      if (lastTabPromptsPromise) {
+        await lastTabPromptsPromise;
+      } else {
+        await loadPrompts(false);
+      }
     }
     const pre = $(`solver-preview-${worker}`);
     if (pre) {
@@ -2176,17 +5422,16 @@
     if (!state.prompts) {
       await loadPrompts(false);
     }
-    if (!state.prompts) return;
+    if (!state.prompts) return false;
     if (key === "overseer") {
       if (!state.prompts.overseer || !state.prompts.overseer.content) {
         await loadPrompts(true);
       }
       if (state.prompts && state.prompts.overseer && state.prompts.overseer.content) {
-        await copyText(state.prompts.overseer.content, "Built-In Active Overseer prompt");
-      } else {
-        toast("Overseer prompt could not be generated yet.", "warn");
+        return await copyText(state.prompts.overseer.content, "Active Overseer prompt");
       }
-      return;
+      toast("Overseer prompt could not be generated yet.", "warn");
+      return false;
     }
     if (String(key).startsWith("overseer:")) {
       const hid = String(key).slice("overseer:".length);
@@ -2198,11 +5443,10 @@
         found = list.find((h) => h.harness === hid);
       }
       if (found && found.content) {
-        await copyText(found.content, `overseer-${hid}.md`);
-      } else {
-        toast(`Harness overseer prompt for ${hid} not found.`, "warn");
+        return await copyText(found.content, `overseer-${hid}.md`);
       }
-      return;
+      toast(`Harness overseer prompt for ${hid} not found.`, "warn");
+      return false;
     }
     let found = (state.prompts.solvers || []).find((s) => s.worker === key);
     if (!found || !found.content) {
@@ -2210,22 +5454,30 @@
       found = state.prompts && (state.prompts.solvers || []).find((s) => s.worker === key);
     }
     if (found && found.content) {
-      await copyText(found.content, `solver-${key}.md`);
-    } else {
-      toast(`Prompt for solver-${key} not found.`, "warn");
+      return await copyText(found.content, `solver-${key}.md`);
     }
+    toast(`Prompt for solver-${key} not found.`, "warn");
+    return false;
   }
 
   // ---------- Setup Wizard ----------
 
+  const WIZ_NEXT_LABELS = {
+    1: "Continue to GitHub →",
+    2: "Continue to Pace & AI Apps →",
+    3: "Continue to Set Up →",
+    4: "Continue to Start Solving →",
+    5: "Open Fleet Dashboard →",
+  };
+
   function isHostPrereqCheck(c) {
-    return c.category === "toolchain" || c.category === "backend" || c.id === "ssh_keygen";
+    return c.category === "toolchain" || c.category === "backend";
   }
 
   function guiFriendlyWorkspaceText(txt) {
     return String(txt || "").replace(
       /\brun\s+[`'"]?lts-fleet init[`'"]?/gi,
-      "complete Steps 2–4 below"
+      "complete Step 4 (Set Up Workspace)"
     );
   }
 
@@ -2245,16 +5497,2062 @@
     </div>`;
   }
 
+  function isWindowsHost() {
+    return String(state.platform || "").toLowerCase().startsWith("win");
+  }
+
+  function isMacHost() {
+    return String(state.platform || "").toLowerCase() === "darwin";
+  }
+
+  function generatePairingToken() {
+    try {
+      const bytes = new Uint8Array(18);
+      window.crypto.getRandomValues(bytes);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    } catch {
+      return `lts_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+    }
+  }
+
+  function shellQuotePosix(val) {
+    return `'${String(val ?? "").replace(/'/g, "'\\''")}'`;
+  }
+
+  function shellQuotePowerShell(val) {
+    return `'${String(val ?? "").replace(/'/g, "''")}'`;
+  }
+
+  function isRedactedTokenValue(token, hasToken = false) {
+    const raw = String(token || "").trim();
+    return raw === REDACTED_SENTINEL || (!raw && Boolean(hasToken));
+  }
+
+  function buildCompileWorkerPairCommands(token, hasToken = false) {
+    const raw = String(token || "").trim();
+    const isMasked = isRedactedTokenValue(raw, hasToken);
+    const effTok = isMasked ? "<your-saved-token>" : raw || "<shared-token>";
+    const qPosix = shellQuotePosix(effTok);
+    const qPs = shellQuotePowerShell(effTok);
+    const pairCmd = `LTS_WORKER_TOKEN=${qPosix} lts-fleet compile-worker --host 127.0.0.1 --port 8790`;
+    const pairPsCmd = `$env:LTS_WORKER_TOKEN=${qPs}; lts-fleet compile-worker --host 127.0.0.1 --port 8790`;
+    const sshTunnelCmd = `ssh -L 8790:127.0.0.1:8790 <user>@<remote-host>`;
+    const lanCmd = `LTS_WORKER_TOKEN=${qPosix} lts-fleet compile-worker --host 0.0.0.0 --port 8790`;
+    const lanPsCmd = `$env:LTS_WORKER_TOKEN=${qPs}; lts-fleet compile-worker --host 0.0.0.0 --port 8790`;
+    return {
+      isMasked,
+      pairCmd,
+      pairPsCmd,
+      sshTunnelCmd,
+      lanCmd,
+      lanPsCmd,
+    };
+  }
+
+  function makeEmptyRemoteNode(transport = "http") {
+    const tr = transport === "ssh" ? "ssh" : "http";
+    return {
+      id: "",
+      transport: tr,
+      host: "",
+      remote_fc_dir: "",
+      remote_oma_dir: "",
+      identity_file: "",
+      remote_python: "",
+      ram_gb: "32",
+      url: "",
+      token: tr === "http" ? generatePairingToken() : "",
+      has_token: false,
+      token_redacted: false,
+      token_revealed: false,
+      token_empty_saved: false,
+      raw_node: null,
+    };
+  }
+
+  function ensureWizardRemoteNodes() {
+    if (!Array.isArray(state.wizardRemoteNodes) || state.wizardRemoteNodes.length === 0) {
+      state.wizardRemoteNodes = [makeEmptyRemoteNode("http")];
+    }
+    return state.wizardRemoteNodes;
+  }
+
+  function deriveRemoteNodeId(rawNode, idx, seenIds) {
+    let base = String(rawNode.id || "").trim();
+    if (!base) {
+      if (rawNode.transport === "http") {
+        try {
+          const u = new URL(String(rawNode.url || "").trim());
+          base = u.hostname || `worker-${idx + 1}`;
+        } catch {
+          base = `worker-${idx + 1}`;
+        }
+      } else {
+        const hostRaw = String(rawNode.host || "").trim();
+        base = hostRaw.includes("@") ? hostRaw.split("@").pop() : hostRaw;
+        if (base && base.includes(":")) base = base.split(":")[0];
+      }
+    }
+    base = String(base || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (!base || base === "local") base = `machine-${idx + 1}`;
+    let cand = base;
+    let n = 2;
+    while (seenIds.has(cand)) {
+      cand = `${base}-${n++}`;
+    }
+    seenIds.add(cand);
+    return cand;
+  }
+
+  function renderWizardRemoteNodes(opts = {}) {
+    const list = $("wiz-remote-nodes-list");
+    if (!list) return;
+    const removedIdx = Number.isInteger(opts.removedIdx) ? opts.removedIdx : -1;
+    const openDetails = new Set();
+    list.querySelectorAll("details[data-rn-detail]").forEach((det) => {
+      if (!det.open) return;
+      const card = det.closest("[data-rn-card]");
+      if (!card) return;
+      let idx = Number(card.getAttribute("data-rn-card"));
+      if (!Number.isInteger(idx) || idx < 0) return;
+      if (removedIdx >= 0) {
+        if (idx === removedIdx) return;
+        if (idx > removedIdx) idx -= 1;
+      }
+      openDetails.add(`${idx}:${det.getAttribute("data-rn-detail")}`);
+    });
+    const nodes = ensureWizardRemoteNodes();
+    const canRemove = nodes.length > 1;
+    list.innerHTML = nodes
+      .map((n, idx) => {
+        const isHttp = n.transport !== "ssh";
+        const isRedacted = Boolean(n.token_redacted) || isRedactedTokenValue(n.token, n.has_token);
+        const label = n.id ? n.id : `Computer ${idx + 1}`;
+        const cmds = buildCompileWorkerPairCommands(isRedacted ? REDACTED_SENTINEL : n.token, isRedacted || n.has_token);
+        const tokenInputType = n.token_revealed ? "text" : "password";
+        const tokenInputValue = isRedacted ? "" : String(n.token || "");
+        const tokenLabelSuffix = isRedacted
+          ? ' <span class="badge badge-ok">Saved</span>'
+          : n.token_empty_saved && !String(n.token || "").trim()
+            ? " (empty — using env var)"
+            : " (auto-generated)";
+        const tokenPlaceholder = isRedacted
+          ? "Saved secret ([REDACTED]) — leave blank to keep, or enter $LTS_WORKER_TOKEN / new token"
+          : "Use $LTS_WORKER_TOKEN or enter a shared token";
+        const hasSshAdv = Boolean(
+          n.remote_oma_dir || n.identity_file || n.remote_python || (n.ram_gb && String(n.ram_gb) !== "32")
+        );
+        const lanOpen = openDetails.has(`${idx}:lan`) ? " open" : "";
+        const pairOpen = openDetails.has(`${idx}:pair`) ? " open" : "";
+        const sshAdvOpen = openDetails.has(`${idx}:ssh-adv`) || hasSshAdv ? " open" : "";
+        const bodyHtml = isHttp
+          ? `<div class="pair-guide-box">
+              <p class="small muted m-0"><strong>Remote prerequisites:</strong> The other computer needs <strong>LeftToSolve Fleet</strong>, <strong>Lean 4</strong>, and an initialized <code>formal-conjectures</code> checkout (with its Lake manifest, e.g. from <code>lts-fleet init</code>).</p>
+              <ol class="guided-steps">
+                <li>
+                  <strong>On that other computer</strong>, start the compile worker bound to loopback (pass the token via <code>LTS_WORKER_TOKEN</code> or <code>--token-file</code> — never raw <code>--token</code> on argv):
+                  <div class="fix-cmd-row mt-8"><code class="mono" data-rn-pair-cmd="${idx}">${esc(cmds.pairCmd)}</code><button type="button" class="btn btn-secondary btn-xs" data-copy-cmd="${esc(cmds.pairCmd)}">Copy Command</button></div>
+                  <div class="small muted mt-4">Windows PowerShell: <code class="mono" data-rn-pair-ps-cmd="${idx}">${esc(cmds.pairPsCmd)}</code> <button type="button" class="btn btn-ghost btn-xs" data-copy-cmd="${esc(cmds.pairPsCmd)}">Copy</button></div>
+                </li>
+                <li>
+                  <strong>On this computer</strong>, open an encrypted SSH port-forward tunnel (recommended):
+                  <div class="fix-cmd-row mt-8"><code class="mono">${esc(cmds.sshTunnelCmd)}</code><button type="button" class="btn btn-secondary btn-xs" data-copy-cmd="${esc(cmds.sshTunnelCmd)}">Copy Tunnel</button></div>
+                </li>
+                <li>
+                  <strong>Enter the worker address below</strong> (<code>http://127.0.0.1:8790</code> when using the SSH tunnel):
+                </li>
+              </ol>
+              <details class="subtle-disclosure mt-8" data-rn-detail="lan"${lanOpen}>
+                <summary>Alternative: Direct LAN / Tailscale bind (<code>--host 0.0.0.0</code> — plaintext HTTP)</summary>
+                <div class="action-card warn-card mt-8">
+                  <p class="small"><strong>Warning — Plaintext HTTP:</strong> <code>compile-worker</code> serves unencrypted <strong>plaintext HTTP</strong> carrying your auth token and proof source code. Bind <code>--host 0.0.0.0</code> <strong>only on a private LAN or encrypted VPN (Tailscale / WireGuard)</strong> — never on untrusted or public networks. Allow TCP port <code>8790</code> through the remote computer's firewall only for that private LAN/VPN interface.</p>
+                </div>
+                <div class="fix-cmd-row mt-8"><code class="mono" data-rn-lan-cmd="${idx}">${esc(cmds.lanCmd)}</code><button type="button" class="btn btn-secondary btn-xs" data-copy-cmd="${esc(cmds.lanCmd)}">Copy LAN Command</button></div>
+                <div class="small muted mt-4">Windows PowerShell: <code class="mono" data-rn-lan-ps-cmd="${idx}">${esc(cmds.lanPsCmd)}</code> <button type="button" class="btn btn-ghost btn-xs" data-copy-cmd="${esc(cmds.lanPsCmd)}">Copy</button></div>
+              </details>
+            </div>
+            <div class="form-grid-2">
+              <div class="field">
+                <label for="wiz-rn-url-${idx}">Computer Address (required)</label>
+                <input type="text" id="wiz-rn-url-${idx}" class="mono" data-rn-idx="${idx}" data-rn-field="url" value="${esc(n.url)}" placeholder="e.g. http://127.0.0.1:8790">
+                <p class="field-help">Use <code>http://127.0.0.1:8790</code> with the SSH tunnel above (recommended), or your remote machine's private LAN / Tailscale IP + <code>:8790</code>.</p>
+              </div>
+              <div class="field">
+                <label for="wiz-rn-id-${idx}">Friendly Name (optional)</label>
+                <input type="text" id="wiz-rn-id-${idx}" data-rn-idx="${idx}" data-rn-field="id" value="${esc(n.id)}" placeholder="e.g. office-pc or mac-studio">
+                <p class="field-help">Shown on your dashboard so you recognize this computer at a glance.</p>
+              </div>
+            </div>
+            <details class="subtle-disclosure" data-rn-detail="pair"${pairOpen}>
+              <summary>Pairing code &amp; optional memory settings${isRedacted ? " (saved secret preserved)" : ""}</summary>
+              <div class="form-grid-2 mt-8">
+                <div class="field">
+                  <label for="wiz-rn-token-${idx}">Pairing Code / Token${tokenLabelSuffix}</label>
+                  <div class="form-row-inline">
+                    <input type="${tokenInputType}" id="wiz-rn-token-${idx}" class="mono grow" data-rn-idx="${idx}" data-rn-field="token" value="${esc(tokenInputValue)}" placeholder="${esc(tokenPlaceholder)}" autocomplete="off" spellcheck="false">
+                    <button type="button" class="btn btn-secondary btn-xs" data-rn-toggle-token="${idx}" aria-label="${n.token_revealed ? "Hide pairing code" : "Reveal pairing code"}">${n.token_revealed ? "Hide" : "Reveal"}</button>
+                    <button type="button" class="btn btn-secondary btn-xs" data-rn-regen-token="${idx}">New Code</button>
+                  </div>
+                  <p class="field-help">Use <code>$LTS_WORKER_TOKEN</code> (reads from environment without storing a literal secret on disk) or enter a shared token. Must match <code>LTS_WORKER_TOKEN</code> on the other computer.${isRedacted ? " Leave blank to keep the existing saved token." : ""}</p>
+                </div>
+                <div class="field">
+                  <label for="wiz-rn-ram-${idx}">Computer Memory (GiB RAM)</label>
+                  <input type="number" id="wiz-rn-ram-${idx}" min="4" max="4096" data-rn-idx="${idx}" data-rn-field="ram_gb" value="${esc(n.ram_gb || "32")}">
+                </div>
+              </div>
+            </details>`
+          : `<div class="pair-guide-box">
+              <p class="small muted m-0"><strong>Linux/macOS only:</strong> Best if you already log into a Linux or macOS computer with <code>ssh</code> and it already has Python, Lean 4, and a copy of <code>formal-conjectures</code> installed. For Windows remote machines, use <strong>Paired Helper (HTTP)</strong>.</p>
+            </div>
+            <div class="form-grid-2">
+              <div class="field">
+                <label for="wiz-rn-host-${idx}">SSH Address or Alias (required)</label>
+                <input type="text" id="wiz-rn-host-${idx}" class="mono" data-rn-idx="${idx}" data-rn-field="host" value="${esc(n.host)}" placeholder="e.g. alex@workstation or my-box">
+                <p class="field-help">Same address you pass to <code>ssh</code> (uses your existing <code>~/.ssh/config</code> &amp; keys).</p>
+              </div>
+              <div class="field">
+                <label for="wiz-rn-fc-${idx}"><code>formal-conjectures</code> Folder on That Computer (required)</label>
+                <input type="text" id="wiz-rn-fc-${idx}" class="mono" data-rn-idx="${idx}" data-rn-field="remote_fc_dir" value="${esc(n.remote_fc_dir)}" placeholder="e.g. ~/lefttosolve-fleet/formal-conjectures">
+                <p class="field-help">Where the problem repository lives on that machine.</p>
+              </div>
+            </div>
+            <details class="subtle-disclosure" data-rn-detail="ssh-adv"${sshAdvOpen}>
+              <summary>Optional SSH settings (nickname, open-math-agents folder, key file, Python, RAM)</summary>
+              <div class="form-grid-2 mt-8">
+                <div class="field">
+                  <label for="wiz-rn-id-${idx}">Friendly Name (optional)</label>
+                  <input type="text" id="wiz-rn-id-${idx}" data-rn-idx="${idx}" data-rn-field="id" value="${esc(n.id)}" placeholder="e.g. workstation-1">
+                </div>
+                <div class="field">
+                  <label for="wiz-rn-oma-${idx}"><code>open-math-agents</code> Folder (optional)</label>
+                  <input type="text" id="wiz-rn-oma-${idx}" class="mono" data-rn-idx="${idx}" data-rn-field="remote_oma_dir" value="${esc(n.remote_oma_dir)}" placeholder="e.g. ~/lefttosolve-fleet/open-math-agents">
+                </div>
+              </div>
+              <div class="form-grid-3 mt-8">
+                <div class="field">
+                  <label for="wiz-rn-key-${idx}">SSH Key File (optional)</label>
+                  <input type="text" id="wiz-rn-key-${idx}" class="mono" data-rn-idx="${idx}" data-rn-field="identity_file" value="${esc(n.identity_file)}" placeholder="Default ~/.ssh key">
+                </div>
+                <div class="field">
+                  <label for="wiz-rn-py-${idx}">Python Command (optional)</label>
+                  <input type="text" id="wiz-rn-py-${idx}" class="mono" data-rn-idx="${idx}" data-rn-field="remote_python" value="${esc(n.remote_python)}" placeholder="python3 (or python)">
+                </div>
+                <div class="field">
+                  <label for="wiz-rn-ram-${idx}">Computer Memory (GiB RAM)</label>
+                  <input type="number" id="wiz-rn-ram-${idx}" min="4" max="4096" data-rn-idx="${idx}" data-rn-field="ram_gb" value="${esc(n.ram_gb || "32")}">
+                </div>
+              </div>
+            </details>`;
+
+        return `<div class="remote-node-card" data-rn-card="${idx}">
+          <div class="remote-node-head">
+            <span class="remote-node-title" data-rn-title="${idx}">${esc(label)}</span>
+            <div class="btn-row">
+              <div class="segmented" role="group" aria-label="Computer ${idx + 1} Connection Method">
+                <button type="button" class="seg-btn${isHttp ? " active" : ""}" data-rn-idx="${idx}" data-rn-transport="http">Paired Helper (HTTP · Easiest)</button>
+                <button type="button" class="seg-btn${!isHttp ? " active" : ""}" data-rn-idx="${idx}" data-rn-transport="ssh">SSH (Linux/macOS only)</button>
+              </div>
+              ${canRemove ? `<button type="button" class="btn btn-secondary btn-xs" data-rn-remove="${idx}">Remove</button>` : ""}
+            </div>
+          </div>
+          ${bodyHtml}
+        </div>`;
+      })
+      .join("");
+  }
+
+  function isCustomPluginProvider(provider) {
+    const s = String(provider || "").trim();
+    return Boolean(s && s.includes(":"));
+  }
+
+  function isWizardAlreadyConfigured() {
+    return Boolean(
+      (state.overview && state.overview.initialized) ||
+        (state.doctor && state.doctor.initialized) ||
+        state.wizardProvisionDone
+    );
+  }
+
+  function getSavedBackendModeInfo() {
+    const hasConfig = Boolean(
+      (state.doctor && state.doctor.has_config) ||
+        (state.overview && state.overview.has_config)
+    );
+    const be = state.wizardPreservedBackend;
+    if (!hasConfig || !be || typeof be !== "object") return null;
+    const provider = String(be.provider || "local").trim() || "local";
+    const low = provider.toLowerCase();
+    if (isCustomPluginProvider(provider)) {
+      return {
+        mode: "custom",
+        provider,
+        shortLabel: "Custom Plugin",
+        label: `Custom compute plugin (${provider})`,
+      };
+    }
+    if (low === "local") {
+      return {
+        mode: "local",
+        provider: "local",
+        shortLabel: "Starfighter",
+        label: "Starfighter (On this computer)",
+      };
+    }
+    const nodes = Array.isArray(be.nodes) ? be.nodes : [];
+    const hasLocalInPool =
+      low === "hybrid" &&
+      nodes.some((n) => n && String(n.transport || "").toLowerCase() === "local");
+    if (hasLocalInPool) {
+      return {
+        mode: "hybrid",
+        provider: "hybrid",
+        shortLabel: "Armada",
+        label: "Armada (This computer + others)",
+      };
+    }
+    return {
+      mode: "remote",
+      provider,
+      shortLabel: "Admiral",
+      label: "Admiral (On other computer(s))",
+    };
+  }
+
+  function compileModeLabel(mode) {
+    if (mode === "custom") {
+      const saved = getSavedBackendModeInfo();
+      return saved && saved.mode === "custom" ? saved.label : "Custom compute plugin";
+    }
+    if (mode === "hybrid") return "Armada (This computer + others)";
+    if (mode === "remote") return "Admiral (On other computer(s))";
+    return "Starfighter (On this computer)";
+  }
+
+  function isUsingPreservedCustomPlugin() {
+    return Boolean(
+      state.wizardCompileMode === "custom" &&
+        state.wizardPreservedBackend &&
+        isCustomPluginProvider(state.wizardPreservedBackend.provider)
+    );
+  }
+
+  function isStep1Switching() {
+    const saved = getSavedBackendModeInfo();
+    if (!saved) return false;
+    if (saved.mode === "custom") {
+      return state.wizardCompileMode !== "custom";
+    }
+    const remoteDirty =
+      !(saved.mode === "local" && state.wizardCompileMode === "local") &&
+      state.wizardTouched.has("remote_fields");
+    return (
+      state.wizardCompileMode !== saved.mode ||
+      remoteDirty ||
+      state.wizardTouched.has("elan_home")
+    );
+  }
+
+  function hydrateWizardRemoteNodesFromBackend(docBe) {
+    if (!docBe || typeof docBe !== "object") return false;
+    const savedProv = String(docBe.provider || "local").trim().toLowerCase();
+    const nodes = Array.isArray(docBe.nodes) ? docBe.nodes : [];
+    const remoteOnly = nodes.filter(
+      (n) => n && String(n.transport || "").toLowerCase() !== "local"
+    );
+    if (remoteOnly.length > 0) {
+      state.wizardRemoteNodes = remoteOnly.map((rn) => {
+        const tr =
+          String(rn.transport || (savedProv === "http" ? "http" : "ssh")).toLowerCase() === "http"
+            ? "http"
+            : "ssh";
+        const rawTok = String(rn.token || "");
+        const hasTok = Boolean(rn.has_token) || rawTok === REDACTED_SENTINEL;
+        const isRedacted = rawTok === REDACTED_SENTINEL || (hasTok && !rawTok.trim());
+        const rawNodeCopy = cloneJson(rn);
+        if (rawNodeCopy && typeof rawNodeCopy === "object") {
+          delete rawNodeCopy.has_token;
+        }
+        return {
+          id: String(rn.id || ""),
+          transport: tr,
+          host: String(rn.host || ""),
+          remote_fc_dir: String(rn.remote_fc_dir || ""),
+          remote_oma_dir: String(rn.remote_oma_dir || ""),
+          identity_file: String(rn.identity_file || rn.ssh_key_path || ""),
+          remote_python: String(rn.remote_python || ""),
+          ram_gb: rn.ram_gb ? String(rn.ram_gb) : "32",
+          url: String(rn.url || ""),
+          token: isRedacted ? "" : rawTok,
+          has_token: hasTok,
+          token_redacted: isRedacted,
+          token_revealed: false,
+          token_empty_saved: tr === "http" && !isRedacted && !rawTok.trim(),
+          raw_node: rawNodeCopy && typeof rawNodeCopy === "object" ? rawNodeCopy : null,
+        };
+      });
+      return true;
+    }
+    const opts = docBe.options && typeof docBe.options === "object" ? docBe.options : {};
+    if (opts.host || opts.url) {
+      const tr = savedProv === "http" || opts.url ? "http" : "ssh";
+      const rawOptTok = String(opts.token || "");
+      const hasOptTok = Boolean(opts.has_token) || rawOptTok === REDACTED_SENTINEL;
+      const isOptRedacted = rawOptTok === REDACTED_SENTINEL || (hasOptTok && !rawOptTok.trim());
+      const rawOptCopy = cloneJson(opts);
+      if (rawOptCopy && typeof rawOptCopy === "object") {
+        delete rawOptCopy.has_token;
+      }
+      state.wizardRemoteNodes = [
+        {
+          ...makeEmptyRemoteNode(tr),
+          id: String(opts.id || ""),
+          host: String(opts.host || ""),
+          remote_fc_dir: String(opts.remote_fc_dir || ""),
+          remote_oma_dir: String(opts.remote_oma_dir || ""),
+          identity_file: String(opts.identity_file || opts.ssh_key_path || ""),
+          remote_python: String(opts.remote_python || ""),
+          ram_gb: opts.ram_gb ? String(opts.ram_gb) : "32",
+          url: String(opts.url || ""),
+          token: isOptRedacted ? "" : rawOptTok,
+          has_token: hasOptTok,
+          token_redacted: isOptRedacted,
+          token_revealed: false,
+          token_empty_saved: tr === "http" && !isOptRedacted && !rawOptTok.trim(),
+          raw_node: rawOptCopy && typeof rawOptCopy === "object" ? rawOptCopy : null,
+        },
+      ];
+      return true;
+    }
+    return false;
+  }
+
+  function revertWizardStep1ToSaved() {
+    state.wizardTouched.delete("compile_mode");
+    state.wizardTouched.delete("remote_fields");
+    state.wizardTouched.delete("elan_home");
+    const saved = getSavedBackendModeInfo();
+    state.wizardCompileMode = saved ? saved.mode : "local";
+    state.wizardElanHome = String(state.wizardSavedElanHome || "");
+    state.wizardRemoteTestMsg = "";
+    state.wizardRemoteTestDetail = null;
+    if (saved && (saved.mode === "remote" || saved.mode === "hybrid")) {
+      hydrateWizardRemoteNodesFromBackend(state.wizardPreservedBackend);
+      renderWizardRemoteNodes();
+      const beCheck =
+        state.doctor && Array.isArray(state.doctor.checks)
+          ? state.doctor.checks.find((c) => c.id === "backend")
+          : null;
+      if (beCheck && beCheck.status === "ok") {
+        state.wizardRemoteTestedOk = true;
+        state.wizardRemoteTestMsg = `✓ ${beCheck.message}`;
+      } else {
+        state.wizardRemoteTestedOk = false;
+      }
+    } else {
+      state.wizardRemoteTestedOk = Boolean(saved && saved.mode === "custom");
+    }
+    renderStep1Triage();
+    if (state.wizardStep === 4) renderWizardSummary();
+  }
+
+  function renderStep1StateBanner() {
+    const banner = $("wiz-step1-state-banner");
+    if (!banner) return;
+    const saved = getSavedBackendModeInfo();
+    if (!saved) {
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+      return;
+    }
+    const mode = state.wizardCompileMode;
+    const switching = isStep1Switching();
+    const servicesRunning = getAnyDaemonRunning(state.overview);
+    const runningPools = ((state.overview && state.overview.pools) || []).filter(
+      (p) => Number(p && p.running_count || 0) > 0
+    );
+    const hasActiveWork = servicesRunning || runningPools.length > 0;
+
+    if (!switching) {
+      const svcTag = servicesRunning
+        ? `<span class="badge badge-ok">Services running</span>`
+        : `<span class="badge badge-muted">Services stopped</span>`;
+      const activeDesc =
+        saved.mode === "custom"
+          ? `Your workspace uses this custom compute plugin (<strong>${esc(saved.provider)}</strong>). Leave the 3 built-in modes below unselected unless you want to disconnect the plugin and switch. Your GitHub account, downloaded repos, and solver folders stay untouched.`
+          : `Only one proof checker runs at a time. Select another option below only if you want to switch &mdash; your GitHub account, downloaded repos, and solver folders stay untouched.`;
+      banner.classList.remove("hidden");
+      banner.innerHTML = `<div class="ready-card">
+        <div class="action-card-title">
+          <strong>✓ Active now: ${esc(saved.label)}</strong>
+          ${svcTag}
+        </div>
+        <p class="small">${activeDesc}</p>
+      </div>`;
+      return;
+    }
+
+    const activeParts = [];
+    if (servicesRunning) activeParts.push("background services");
+    if (runningPools.length > 0) {
+      activeParts.push(
+        `${runningPools.length} solver pool${runningPools.length === 1 ? "" : "s"}`
+      );
+    }
+    const activeNote = hasActiveWork
+      ? ` Active ${activeParts.join(" and ")} will restart automatically on the new proof checker when you save.`
+      : "";
+    const switchTitle =
+      saved.mode === "custom"
+        ? `Switch away from Custom Plugin (${esc(saved.provider)}) &rarr; ${esc(compileModeLabel(mode))}?`
+        : `Replacing ${esc(saved.shortLabel)} &rarr; ${esc(compileModeLabel(mode))}`;
+    const switchBody =
+      saved.mode === "custom"
+        ? `Only one proof checker runs at a time &mdash; saving disconnects ${esc(saved.label)} and switches to the built-in ${esc(compileModeLabel(mode))} mode (they will never run simultaneously or conflict). Your GitHub account, workspace repos, and solver folders stay intact.${esc(activeNote)}`
+        : `Only one proof checker runs at a time &mdash; saving replaces ${esc(saved.label)} cleanly (they will never run simultaneously or conflict). Your GitHub account, workspace repos, and solver folders stay intact.${esc(activeNote)}`;
+    banner.classList.remove("hidden");
+    banner.innerHTML = `<div class="action-card guide-card">
+      <div class="action-card-title">
+        <strong>${switchTitle}</strong>
+        <span class="badge badge-accent">Not saved yet</span>
+      </div>
+      <p class="small">${switchBody}</p>
+      <div class="btn-row">
+        <button type="button" class="btn btn-secondary btn-sm" data-wiz-keep-current="1">Keep Current (${esc(saved.shortLabel)})</button>
+      </div>
+    </div>`;
+  }
+
+  function syncStep1ControlsDisabled() {
+    const saving = Boolean(state.wizardSavingStep1);
+    document.querySelectorAll("#wiz-compile-choices .choice-card").forEach((card) => {
+      card.disabled = saving;
+    });
+    const remoteBox = $("wiz-remote-box");
+    if (remoteBox) {
+      remoteBox.querySelectorAll("input, select, textarea, button").forEach((el) => {
+        if (el.id === "btn-wiz-test-remote" && !saving) return;
+        el.disabled = saving;
+      });
+    }
+    document.querySelectorAll("[data-wiz-keep-current]").forEach((btn) => {
+      btn.disabled = saving;
+    });
+  }
+
+  async function saveWizardStep1Backend() {
+    if (state.wizardSavingStep1) return;
+    const statuses = getWizardStepStatuses();
+    if (statuses[1].blocker) {
+      toast(statuses[1].blocker, "warn");
+      return;
+    }
+    const wsEpoch = state.workspaceEpoch;
+    const prevSaved = getSavedBackendModeInfo();
+    const prevLabel = prevSaved ? prevSaved.shortLabel : "previous proof checker";
+    const draftMode = state.wizardCompileMode;
+    const draftBackend = buildWizardBackendPayload();
+    const draftElanHome = state.wizardTouched.has("elan_home")
+      ? String(state.wizardElanHome || "").trim()
+      : "";
+    const nextLabel = compileModeLabel(draftMode);
+    const usesRemote = draftMode === "remote" || draftMode === "hybrid";
+    state.wizardSavingStep1 = true;
+    syncStep1ControlsDisabled();
+    syncWizardProgressUi();
+    try {
+      const cfgExists = Boolean(
+        (state.overview && state.overview.has_config) ||
+          (state.doctor && state.doctor.has_config) ||
+          (state.settings && state.settings.has_config)
+      );
+      const cfgVersion = String(
+        (state.overview && state.overview.config_version) ||
+          (state.doctor && state.doctor.config_version) ||
+          (state.settings && state.settings.config_version) ||
+          ""
+      ).trim();
+      if (cfgExists && !cfgVersion) {
+        toast(
+          "Settings version is missing or stale — please refresh before switching proof checkers.",
+          "err"
+        );
+        return;
+      }
+
+      if (usesRemote && !state.wizardRemoteTestedOk) {
+        await testWizardRemoteBackend(draftBackend);
+        if (wsEpoch !== state.workspaceEpoch) return;
+        if (!state.wizardRemoteTestedOk) {
+          toast(
+            "Could not reach configured computer(s) — active proof checker was left untouched.",
+            "err"
+          );
+          return;
+        }
+      }
+
+      const wasServicesRunning = getAnyDaemonRunning(state.overview);
+      const wasRunningPools = ((state.overview && state.overview.pools) || [])
+        .filter((p) => Number((p && p.running_count) || 0) > 0)
+        .map((p) => String(p.name || "default"));
+      const ovRtList =
+        state.overview &&
+        state.overview.overseers_runtime &&
+        Array.isArray(state.overview.overseers_runtime.overseers)
+          ? state.overview.overseers_runtime.overseers
+          : state.overview && state.overview.feeds && Array.isArray(state.overview.feeds.overseers)
+            ? state.overview.feeds.overseers
+            : [];
+      const wasRunningCliOverseers = ovRtList
+        .filter((o) => o && o.running && o.mode === "cli_dispatch" && !o.stray)
+        .map((o) => String(o.harness || "").trim().toLowerCase())
+        .filter(Boolean);
+      const strayRunningOverseers = ovRtList
+        .filter((o) => o && o.running && Boolean(o.stray))
+        .map((o) => String(o.harness || "").trim().toLowerCase())
+        .filter(Boolean);
+
+      // Save & validate BEFORE stopping any running solvers or overseers so a failed save leaves active work untouched.
+      const payload = {
+        backend: draftBackend,
+        config_version: cfgVersion,
+      };
+      if (draftElanHome) {
+        payload.tools = { elan_home: draftElanHome };
+      }
+
+      const { ok, data } = await api("POST", "/api/settings", payload);
+      if (wsEpoch !== state.workspaceEpoch) return;
+      if (!ok || !data || !data.ok) {
+        const errs = (data && data.errors) || {};
+        const firstErr = Object.values(errs)[0] || (data && data.error) || "Could not save proof checker settings.";
+        toast(String(firstErr), "err");
+        return;
+      }
+      if (data.config && data.config.backend) {
+        state.wizardPreservedBackend = data.config.backend;
+      }
+      if (draftElanHome) {
+        state.wizardSavedElanHome = draftElanHome;
+      }
+      if (state.overview) {
+        state.overview.has_config = true;
+        if (data.config_version !== undefined) {
+          state.overview.config_version = data.config_version;
+        }
+      }
+      state.wizardTouched.delete("compile_mode");
+      state.wizardTouched.delete("remote_fields");
+      state.wizardTouched.delete("elan_home");
+      const updatedSaved = getSavedBackendModeInfo();
+      state.wizardCompileMode = updatedSaved ? updatedSaved.mode : "local";
+
+      const isPausedNow = Boolean(
+        data.paused ||
+          data.project_paused ||
+          data.blocked_external ||
+          (data.paused === undefined && resolvePauseState(state.overview).isPaused)
+      );
+      const impact = (data && data.reload_impact) || {};
+      const autoNotes = [];
+      const autoWarnings = [];
+      let needsStep4 = false;
+
+      if (impact.needs_worktree_provision) {
+        try {
+          const { ok: wtOk, data: wtData } = await api("POST", "/api/workspace/sync-worktrees", {});
+          if (wsEpoch !== state.workspaceEpoch) return;
+          if (wtOk && wtData && wtData.ok) {
+            const createdCount =
+              ((wtData.created_workers || []).length) + ((wtData.created_submitters || []).length);
+            if (createdCount > 0) autoNotes.push(`prepared ${createdCount} solver folder${createdCount === 1 ? "" : "s"}`);
+          } else if (wtData && wtData.needs_full_provision) {
+            needsStep4 = true;
+          } else {
+            needsStep4 = true;
+            autoWarnings.push((wtData && wtData.error) || "could not prepare missing solver folders");
+          }
+        } catch (wtErr) {
+          if (wsEpoch !== state.workspaceEpoch) return;
+          needsStep4 = true;
+          autoWarnings.push(wtErr.message || "could not prepare missing solver folders");
+        }
+      }
+
+      if ((wasServicesRunning || impact.needs_daemon_restart) && !needsStep4) {
+        try {
+          const { ok: rOk, data: rData } = await api("POST", "/api/daemons/restart", { only: "all" });
+          if (wsEpoch !== state.workspaceEpoch) return;
+          if (!rOk || !rData || !rData.ok) {
+            autoWarnings.push(formatDaemonFailure("service restart failed", rData));
+          } else {
+            autoNotes.push("restarted background services");
+          }
+        } catch (restartErr) {
+          if (wsEpoch !== state.workspaceEpoch) return;
+          if (!restartErr.handled) {
+            autoWarnings.push(`service restart failed (${restartErr.message})`);
+          }
+        }
+      }
+
+      // Restart ONLY previously running pools (never start pools that were intentionally stopped).
+      const affectedPools = Array.isArray(impact.affected_running_pools)
+        ? impact.affected_running_pools.map((p) => String(p || ""))
+        : [];
+      const removedPools = Array.isArray(impact.removed_running_pools)
+        ? impact.removed_running_pools.map((p) => String(p || ""))
+        : [];
+      const removedPoolSet = new Set(removedPools);
+      const poolsToStop = Array.from(new Set([...removedPools, ...affectedPools, ...wasRunningPools]));
+      const poolsToRestart = Array.from(
+        new Set(wasRunningPools.filter((p) => p && !removedPoolSet.has(p)))
+      );
+
+      if (removedPools.length > 0) {
+        for (const pName of removedPools) {
+          try {
+            const { ok: sOk, data: sData } = await api("POST", "/api/pools/stop", { pool: pName });
+            if (wsEpoch !== state.workspaceEpoch) return;
+            if (!sOk || !sData || sData.ok === false) {
+              autoWarnings.push(`failed to stop removed pool '${pName}'`);
+            }
+          } catch (sErr) {
+            if (wsEpoch !== state.workspaceEpoch) return;
+            autoWarnings.push(`failed to stop removed pool '${pName}': ${sErr.message}`);
+          }
+        }
+      }
+
+      if (poolsToRestart.length > 0 && !isPausedNow && !needsStep4) {
+        let restartedPools = 0;
+        for (const pName of poolsToRestart) {
+          try {
+            const { ok: sOk, data: sData } = await api("POST", "/api/pools/stop", { pool: pName });
+            if (wsEpoch !== state.workspaceEpoch) return;
+            if (!sOk || !sData || sData.ok === false) {
+              autoWarnings.push((sData && sData.error) || `failed to stop pool '${pName}'`);
+              continue;
+            }
+            const { ok: stOk, data: stData } = await api("POST", "/api/pools/start", { pool: pName });
+            if (wsEpoch !== state.workspaceEpoch) return;
+            if (!stOk || !stData || stData.ok === false) {
+              autoWarnings.push((stData && stData.error) || `failed to restart pool '${pName}'`);
+            } else if (stData.mode !== "mcp_attached") {
+              restartedPools += 1;
+            }
+          } catch (pErr) {
+            if (wsEpoch !== state.workspaceEpoch) return;
+            autoWarnings.push(`pool '${pName}' restart failed: ${pErr.message}`);
+          }
+        }
+        if (restartedPools > 0) {
+          autoNotes.push(`restarted ${restartedPools} previously running pool${restartedPools === 1 ? "" : "s"}`);
+        }
+      } else if (poolsToStop.length > 0 && (isPausedNow || needsStep4)) {
+        autoWarnings.push(
+          `running solver pool(s) were not restarted (${needsStep4 ? "workspace setup needed" : "fleet is paused"})`
+        );
+      }
+
+      // Stop & restart previously running CLI Overseers cleanly when backend switches.
+      const removedOvList = Array.isArray(data.removed_running_overseers)
+        ? data.removed_running_overseers.map((h) => String(h || "").trim().toLowerCase())
+        : Array.isArray(impact.removed_running_overseers)
+          ? impact.removed_running_overseers.map((h) => String(h || "").trim().toLowerCase())
+          : [];
+      const removedOvSet = new Set(removedOvList.filter(Boolean));
+      const strayOvSet = new Set(strayRunningOverseers);
+      const restartOvSet = new Set(
+        wasRunningCliOverseers.filter((h) => !removedOvSet.has(h) && !strayOvSet.has(h))
+      );
+      const ovToHandle = Array.from(
+        new Set([...removedOvSet, ...wasRunningCliOverseers, ...strayRunningOverseers])
+      );
+      if (ovToHandle.length > 0) {
+        let restartedOv = 0;
+        for (const ovH of ovToHandle) {
+          const isRemoved = removedOvSet.has(ovH);
+          const shouldRestart = !isRemoved && restartOvSet.has(ovH);
+          if (shouldRestart && (isPausedNow || needsStep4)) continue;
+          try {
+            const { ok: oStopOk, data: oStopData } = await api("POST", "/api/overseers/stop", {
+              harness: ovH,
+            });
+            if (wsEpoch !== state.workspaceEpoch) return;
+            if (!oStopOk || !oStopData || oStopData.ok === false) {
+              autoWarnings.push(formatOverseerFailures(oStopData, `failed to stop overseer '${ovH}'`));
+              continue;
+            }
+            if (shouldRestart) {
+              const { ok: oStartOk, data: oStartData } = await api("POST", "/api/overseers/start", {
+                harness: ovH,
+              });
+              if (wsEpoch !== state.workspaceEpoch) return;
+              if (!oStartOk || !oStartData || oStartData.ok === false) {
+                autoWarnings.push(formatOverseerFailures(oStartData, `failed to restart overseer '${ovH}'`));
+              } else {
+                const partialFail = formatOverseerFailures(oStartData, `failed to restart overseer '${ovH}'`);
+                if (partialFail) autoWarnings.push(partialFail);
+                else restartedOv += 1;
+              }
+            }
+          } catch (oErr) {
+            if (wsEpoch !== state.workspaceEpoch) return;
+            autoWarnings.push(`overseer '${ovH}' restart failed: ${oErr.message}`);
+          }
+        }
+        if (restartedOv > 0) {
+          autoNotes.push(`restarted ${restartedOv} active overseer${restartedOv === 1 ? "" : "s"}`);
+        }
+      }
+
+      const settingsWasDirty = Boolean(state.settingsDirty);
+      if (settingsWasDirty) {
+        showSettingsConflictBanner(
+          "Proof checker was switched in Setup Step 1. Your unsaved Settings edits were kept — reload from disk before saving so you do not revert the switch."
+        );
+      } else {
+        state.settings = null;
+      }
+      state.doctor = null;
+      state.prompts = null;
+      broadcastSync("config_saved");
+      await refreshOverview({ silent: true, force: true });
+      if (wsEpoch !== state.workspaceEpoch) return;
+      await loadWizardData();
+      if (wsEpoch !== state.workspaceEpoch) return;
+      const dirtyNote = settingsWasDirty
+        ? " Unsaved edits in Settings were kept — reload Settings before saving."
+        : "";
+      if (needsStep4) {
+        toast(`Saved ${nextLabel}. Complete Step 4 to set up local workspace files.${dirtyNote}`, settingsWasDirty ? "warn" : "info");
+        setWizardStep(4, { force: true });
+      } else if (autoWarnings.length) {
+        toast(
+          `Switched to ${nextLabel}, with warning: ${autoWarnings.join("; ")}.${dirtyNote}`,
+          "warn"
+        );
+      } else {
+        const tail = autoNotes.length ? ` — ${autoNotes.join(" and ")} automatically.` : ". GitHub & workspace settings preserved.";
+        toast(`Switched proof checker to ${nextLabel} (replaced ${prevLabel})${tail}${dirtyNote}`, settingsWasDirty ? "warn" : "ok");
+      }
+    } catch (err) {
+      if (wsEpoch !== state.workspaceEpoch) return;
+      if (!err.handled) toast(`Could not switch proof checker: ${err.message}`, "err");
+    } finally {
+      state.wizardSavingStep1 = false;
+      syncStep1ControlsDisabled();
+      renderStep1Triage();
+    }
+  }
+
+  function buildWizardBackendPayload() {
+    if (isUsingPreservedCustomPlugin()) {
+      return cloneJson(state.wizardPreservedBackend);
+    }
+    const preserved =
+      state.wizardPreservedBackend && typeof state.wizardPreservedBackend === "object"
+        ? state.wizardPreservedBackend
+        : null;
+    if (state.wizardCompileMode === "local") {
+      if (
+        !state.wizardTouched.has("compile_mode") &&
+        preserved &&
+        String(preserved.provider || "local").toLowerCase() === "local"
+      ) {
+        return cloneJson(preserved);
+      }
+      return {
+        provider: "local",
+        fallback_local: true,
+        nodes: [],
+        options: {},
+      };
+    }
+
+    const isHybrid = state.wizardCompileMode === "hybrid";
+    const savedInfo = getSavedBackendModeInfo();
+    const exactSameMode = Boolean(savedInfo && savedInfo.mode === state.wizardCompileMode);
+    const baseTop = exactSameMode && preserved ? cloneJson(preserved) : {};
+    const preservedOptions =
+      exactSameMode &&
+      preserved &&
+      preserved.options &&
+      typeof preserved.options === "object" &&
+      !Array.isArray(preserved.options)
+        ? cloneJson(preserved.options)
+        : {};
+    const preservedFallback =
+      exactSameMode && preserved && typeof preserved.fallback_local === "boolean"
+        ? preserved.fallback_local
+        : isHybrid;
+    const preservedLocalNode =
+      isHybrid && preserved && Array.isArray(preserved.nodes)
+        ? preserved.nodes.find((ln) => ln && String(ln.transport || "").toLowerCase() === "local")
+        : null;
+    const localNodeOut = preservedLocalNode
+      ? cloneJson(preservedLocalNode)
+      : { id: "local", transport: "local", tags: ["compile", "verify"] };
+    if (!localNodeOut.id) localNodeOut.id = "local";
+    localNodeOut.transport = "local";
+    if (!Array.isArray(localNodeOut.tags)) localNodeOut.tags = ["compile", "verify"];
+
+    const rawNodes = ensureWizardRemoteNodes();
+    const seenIds = new Set(isHybrid ? [String(localNodeOut.id)] : []);
+    const builtRemote = rawNodes.map((n, idx) => {
+      const nid = deriveRemoteNodeId(n, idx, seenIds);
+      const ramNum = Number(n.ram_gb || 32);
+      const ramVal = Number.isFinite(ramNum) && ramNum >= 4 ? ramNum : 32;
+      const baseNode =
+        n.raw_node && typeof n.raw_node === "object" ? cloneJson(n.raw_node) : {};
+      delete baseNode.has_token;
+      const tags = Array.isArray(baseNode.tags) ? baseNode.tags : ["compile", "verify"];
+      if (n.transport === "http") {
+        const node = {
+          ...baseNode,
+          id: nid,
+          transport: "http",
+          url: String(n.url || "").trim(),
+          ram_gb: ramVal,
+          tags,
+        };
+        delete node.host;
+        delete node.remote_fc_dir;
+        delete node.remote_oma_dir;
+        delete node.identity_file;
+        delete node.ssh_key_path;
+        delete node.remote_python;
+        const tokVal = String(n.token || "").trim();
+        if (tokVal) {
+          node.token = tokVal;
+        } else if (n.token_redacted || n.has_token) {
+          node.token = REDACTED_SENTINEL;
+        } else if (
+          n.token_empty_saved ||
+          Object.prototype.hasOwnProperty.call(baseNode, "token")
+        ) {
+          node.token = "";
+        } else {
+          delete node.token;
+        }
+        return node;
+      }
+      const node = {
+        ...baseNode,
+        id: nid,
+        transport: "ssh",
+        host: String(n.host || "").trim(),
+        ram_gb: ramVal,
+        tags,
+      };
+      delete node.url;
+      delete node.token;
+      const optStrFields = ["remote_fc_dir", "remote_oma_dir", "remote_python"];
+      for (const fk of optStrFields) {
+        const fVal = String(n[fk] || "").trim();
+        if (fVal) node[fk] = fVal;
+        else delete node[fk];
+      }
+      const idFileVal = String(n.identity_file || "").trim();
+      const origSshKey = String(baseNode.ssh_key_path || "").trim();
+      const hadIdentityFile = Object.prototype.hasOwnProperty.call(baseNode, "identity_file");
+      if (idFileVal) {
+        if (!hadIdentityFile && origSshKey && idFileVal === origSshKey) {
+          node.ssh_key_path = origSshKey;
+          delete node.identity_file;
+        } else {
+          node.identity_file = idFileVal;
+        }
+      } else {
+        delete node.identity_file;
+        if (origSshKey) delete node.ssh_key_path;
+      }
+      return node;
+    });
+
+    if (isHybrid) {
+      return {
+        ...baseTop,
+        provider: "hybrid",
+        fallback_local: preservedFallback,
+        nodes: [localNodeOut, ...builtRemote],
+        options: preservedOptions,
+      };
+    }
+
+    if (builtRemote.length === 1) {
+      return {
+        ...baseTop,
+        provider: builtRemote[0].transport === "http" ? "http" : "ssh",
+        fallback_local: preservedFallback,
+        nodes: builtRemote,
+        options: preservedOptions,
+      };
+    }
+
+    return {
+      ...baseTop,
+      provider: "hybrid",
+      fallback_local: preservedFallback,
+      nodes: builtRemote,
+      options: preservedOptions,
+    };
+  }
+
+  function getStep1HostChecks() {
+    const doc = state.doctor;
+    const allChecks = doc && Array.isArray(doc.checks) ? doc.checks : [];
+    const hostRaw = allChecks.filter(isHostPrereqCheck);
+    const hasLakeErr = hostRaw.some((c) => c.id === "lake" && c.status === "err");
+    const isRemoteOnly = state.wizardCompileMode === "remote" || state.wizardCompileMode === "custom";
+    const isInit = Boolean(doc && doc.initialized);
+
+    const blocking = [];
+    const passing = [];
+
+    for (const c of hostRaw) {
+      const cid = String(c.id || "");
+      // Exclude saved backend health checks from hard Step 1 blockers so users can always
+      // recover from an unreachable remote node or broken custom plugin by switching or editing.
+      if (cid === "backend" || cid.startsWith("backend_node_")) {
+        if (!isInit) continue;
+        if (hasLakeErr && /lake/i.test(String(c.message || ""))) continue;
+        if (c.status === "err") {
+          if (!isStep1Switching()) passing.push(c);
+          continue;
+        }
+      }
+
+      if (cid === "lake" && isRemoteOnly) {
+        passing.push({
+          id: "lake_remote_skip",
+          status: "ok",
+          message:
+            c.status === "ok"
+              ? `${c.message} (local fallback also available)`
+              : "Local Lean 4 (lake): Not required — compiling on remote machine(s)",
+        });
+        continue;
+      }
+
+      if (c.status === "err") {
+        blocking.push(c);
+      } else if (c.status === "warn" && cid === "lake" && isRemoteOnly) {
+        passing.push({
+          id: "lake_remote_skip",
+          status: "ok",
+          message: "Local Lean 4 (lake): Not required — compiling on remote machine(s)",
+        });
+      } else if (c.status === "warn") {
+        // Non-blocking host warn (e.g. git user.name) stays out of hard blockers unless user inspects details
+        passing.push(c);
+      } else {
+        passing.push(c);
+      }
+    }
+
+    return { blocking, passing };
+  }
+
+  function buildPrereqFixCard(c) {
+    const cid = String(c.id || "");
+    const win = isWindowsHost();
+    const mac = isMacHost();
+    const termName = win ? "PowerShell" : "Terminal";
+
+    let title = String(c.message || "Quick setup step needed");
+    let why = String(c.hint || "Install this tool, then click Check Again.");
+    let cmd = "";
+    let linkUrl = "";
+    let linkText = "";
+    let extraBtn = "";
+    let stepsHtml = "";
+    let cardCls = "action-card guide-card";
+    let badgeText = "Quick Setup Step";
+    let badgeCls = "badge-accent";
+
+    if (cid === "lake") {
+      title = "Install the free Lean 4 proof checker (takes ~1 minute)";
+      why =
+        "Lean 4 is the free open-source formal proof checker that verifies your AI problem solvers' proofs before submission. It installs cleanly in your user folder without admin rights.";
+      cmd = win
+        ? "irm https://elan.lean-lang.org/elan-init.ps1 | iex"
+        : "curl https://elan.lean-lang.org/elan-init.sh -sSf | sh";
+      linkUrl = "https://lean-lang.org/install/";
+      linkText = "Learn more about Lean 4 ↗";
+      stepsHtml = `<ol class="guided-steps">
+        <li><strong>Already have Lean 4 installed in a custom folder?</strong> Select it without reinstalling:
+          <div class="btn-row"><button type="button" class="btn btn-primary btn-sm" data-wiz-locate-elan="1">Locate Existing Folder…</button></div>
+        </li>
+        <li><strong>Otherwise, install it in ~1 minute:</strong> Copy this command, paste into <strong>${esc(termName)}</strong>, press <strong>Enter</strong>, and accept the defaults:
+          <div class="fix-cmd-row mt-8"><code class="mono">${esc(cmd)}</code><button type="button" class="btn btn-secondary btn-xs" data-copy-cmd="${esc(cmd)}">Copy Install Command</button></div>
+        </li>
+        <li>Click <strong>Check Again</strong> below — detected automatically without restarting this app.</li>
+      </ol>`;
+      extraBtn = "";
+    } else if (cid === "gh") {
+      const needAuth = /not logged in|auth/i.test(String(c.message || ""));
+      title = needAuth ? "Sign in to GitHub CLI (takes ~30 seconds)" : "Install GitHub CLI (takes ~1 minute)";
+      why = needAuth
+        ? "Lets LeftToSolve connect to your GitHub account safely to sync problem updates and submit verified proofs."
+        : "Required to connect your GitHub account and submit verified proofs.";
+      cmd = needAuth
+        ? "gh auth login"
+        : win
+          ? "winget install --id GitHub.cli"
+          : mac
+            ? "brew install gh && gh auth login"
+            : "sudo apt install gh && gh auth login";
+      linkUrl = "https://cli.github.com";
+      linkText = "Open cli.github.com ↗";
+      stepsHtml = needAuth
+        ? `<ol class="guided-steps">
+        <li>Copy this command and run it in <strong>${esc(termName)}</strong>:
+          <div class="fix-cmd-row mt-8"><code class="mono">${esc(cmd)}</code><button type="button" class="btn btn-primary btn-xs" data-copy-cmd="${esc(cmd)}">Copy Command</button></div>
+        </li>
+        <li>Follow the quick browser sign-in prompt, then click <strong>Check Again</strong> below.</li>
+      </ol>`
+        : win
+          ? `<ol class="guided-steps">
+        <li>Copy and run the install command in <strong>PowerShell</strong>:
+          <div class="fix-cmd-row mt-8"><code class="mono">${esc(cmd)}</code><button type="button" class="btn btn-primary btn-xs" data-copy-cmd="${esc(cmd)}">Copy Install Command</button></div>
+        </li>
+        <li><strong>Open a new PowerShell window</strong> (so PATH refreshes) and sign in:
+          <div class="fix-cmd-row mt-8"><code class="mono">gh auth login</code><button type="button" class="btn btn-secondary btn-xs" data-copy-cmd="gh auth login">Copy Sign-In Command</button></div>
+        </li>
+        <li>Follow the browser sign-in prompt, then click <strong>Check Again</strong> below.</li>
+      </ol>`
+          : `<ol class="guided-steps">
+        <li>Copy this command and run it in <strong>${esc(termName)}</strong>${mac ? "" : " (Ubuntu/Debian — use dnf/pacman/zypper on other Linux distros)"}:
+          <div class="fix-cmd-row mt-8"><code class="mono">${esc(cmd)}</code><button type="button" class="btn btn-primary btn-xs" data-copy-cmd="${esc(cmd)}">Copy Command</button></div>
+        </li>
+        <li>Follow the quick browser sign-in prompt, then click <strong>Check Again</strong> below.</li>
+      </ol>`;
+    } else if (cid === "git" || cid === "bash") {
+      title = win
+        ? "Install Git for Windows (takes ~1 minute)"
+        : `Install required tool: ${cid}`;
+      why = win
+        ? "Provides Git and Git Bash so each AI solver can work in its own isolated folder without overwriting others."
+        : mac
+          ? "Required so each AI solver can work cleanly in its own isolated folder."
+          : "Required so each AI solver can work cleanly in its own isolated folder (Ubuntu/Debian command shown; use dnf/pacman/zypper on other Linux distros).";
+      cmd = win
+        ? "winget install --id Git.Git"
+        : mac
+          ? "xcode-select --install"
+          : "sudo apt install git bash";
+      linkUrl = "https://git-scm.com/downloads";
+      linkText = "Download Git ↗";
+    } else if (
+      cid === "bash_runtime_timeout" ||
+      (cid === "bash_runtime" && /timeout|coreutils/i.test(String(c.message || "")))
+    ) {
+      title = mac
+        ? "Install macOS timeout helper (Homebrew coreutils)"
+        : "Install GNU coreutils timeout helper";
+      why = "Lets LeftToSolve cleanly stop stuck proof checks without hanging.";
+      cmd = mac
+        ? "brew install coreutils"
+        : win
+          ? "winget install --id Git.Git"
+          : "sudo apt install coreutils";
+      if (!mac && !win) {
+        why += " (Ubuntu/Debian command shown; install GNU coreutils via your distro package manager on other Linux distros.)";
+      }
+    } else if (cid === "bash_runtime_python3") {
+      title = "Install Python 3 for helper scripts";
+      why = win
+        ? "Required by the bash proof helper scripts. Install Python 3, then reopen your terminal/app and click Check Again."
+        : mac
+          ? "Required by the bash proof helper scripts."
+          : "Required by the bash proof helper scripts (Ubuntu/Debian command shown; use your distro package manager on other Linux distros).";
+      cmd = win
+        ? "winget install --id Python.Python.3.12"
+        : mac
+          ? "brew install python"
+          : "sudo apt install python3";
+      linkUrl = "https://www.python.org/downloads/";
+      linkText = "Download Python ↗";
+    } else if (cid === "ssh_keygen") {
+      title = "Install OpenSSH Client (for digital signing keys)";
+      why =
+        "Used to create your GitHub signing key for fast signed uploads (or you can choose Pull Request mode in Step 2 without it)." +
+        (!win && !mac
+          ? " (Ubuntu/Debian command shown; install openssh via dnf/pacman/zypper on other Linux distros.)"
+          : "");
+      cmd = win
+        ? "Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0"
+        : mac
+          ? "xcode-select --install"
+          : "sudo apt install openssh-client";
+    }
+
+    const cmdHtml =
+      !stepsHtml && cmd
+        ? `<div class="fix-cmd-row"><code class="mono">${esc(cmd)}</code><button type="button" class="btn btn-secondary btn-xs" data-copy-cmd="${esc(cmd)}">Copy Command</button></div>`
+        : "";
+    const linkHtml = linkUrl
+      ? `<a class="btn btn-secondary btn-sm" href="${esc(linkUrl)}" target="_blank" rel="noopener noreferrer">${esc(linkText)}</a>`
+      : "";
+
+    return `<div class="${cardCls}">
+      <div class="action-card-title">
+        <strong>${esc(title)}</strong>
+        <span class="badge ${badgeCls}">${esc(badgeText)}</span>
+      </div>
+      <p>${esc(why)}</p>
+      ${stepsHtml}
+      ${cmdHtml}
+      <div class="btn-row">
+        <button type="button" class="btn btn-secondary btn-sm" data-wiz-recheck="1">Check Again</button>
+        ${linkHtml}
+        ${extraBtn}
+      </div>
+    </div>`;
+  }
+
+  function renderStep1Triage() {
+    const mode = state.wizardCompileMode;
+    const saved = getSavedBackendModeInfo();
+    const usesRemote = mode === "remote" || mode === "hybrid";
+    const doc = state.doctor;
+    const hasLocalLake = Boolean(doc && doc.has_local_lake);
+
+    const localCard = $("wiz-choice-local");
+    const remoteCard = $("wiz-choice-remote");
+    const hybridCard = $("wiz-choice-hybrid");
+    if (localCard) {
+      localCard.classList.toggle("selected", mode === "local");
+      localCard.classList.toggle("is-active-saved", Boolean(saved && saved.mode === "local"));
+      localCard.setAttribute("aria-checked", mode === "local" ? "true" : "false");
+    }
+    if (remoteCard) {
+      remoteCard.classList.toggle("selected", mode === "remote");
+      remoteCard.classList.toggle("is-active-saved", Boolean(saved && saved.mode === "remote"));
+      remoteCard.setAttribute("aria-checked", mode === "remote" ? "true" : "false");
+    }
+    if (hybridCard) {
+      hybridCard.classList.toggle("selected", mode === "hybrid");
+      hybridCard.classList.toggle("is-active-saved", Boolean(saved && saved.mode === "hybrid"));
+      hybridCard.setAttribute("aria-checked", mode === "hybrid" ? "true" : "false");
+    }
+
+    const localBadge = $("wiz-choice-local-badge");
+    const remoteBadge = $("wiz-choice-remote-badge");
+    const hybridBadge = $("wiz-choice-hybrid-badge");
+    if (localBadge) {
+      if (saved && saved.mode === "local") {
+        localBadge.textContent = "Active now";
+        localBadge.className = "badge badge-ok";
+      } else if (saved) {
+        localBadge.textContent = doc
+          ? hasLocalLake
+            ? "Lean 4 installed"
+            : "Needs Lean 4"
+          : "Checking...";
+        localBadge.className = "badge badge-muted";
+      } else if (doc && hasLocalLake) {
+        localBadge.textContent = "Lean 4 found · Recommended";
+        localBadge.className = "badge badge-accent";
+      } else if (doc) {
+        localBadge.textContent = "Best for most people";
+        localBadge.className = "badge badge-accent";
+      } else {
+        localBadge.className = "badge badge-muted hidden";
+      }
+    }
+    if (remoteBadge) {
+      if (saved && saved.mode === "remote") {
+        remoteBadge.textContent = "Active now";
+        remoteBadge.className = "badge badge-ok";
+      } else {
+        remoteBadge.textContent = "Multi-machine";
+        remoteBadge.className = doc || saved ? "badge badge-muted" : "badge badge-muted hidden";
+      }
+    }
+    if (hybridBadge) {
+      if (saved && saved.mode === "hybrid") {
+        hybridBadge.textContent = "Active now";
+        hybridBadge.className = "badge badge-ok";
+      } else {
+        hybridBadge.textContent = "Max speed";
+        hybridBadge.className = doc || saved ? "badge badge-muted" : "badge badge-muted hidden";
+      }
+    }
+
+    renderStep1StateBanner();
+
+    const customPluginActive = isUsingPreservedCustomPlugin();
+    toggleHidden("wiz-remote-box", !usesRemote || customPluginActive);
+    if (usesRemote && !customPluginActive) {
+      const list = $("wiz-remote-nodes-list");
+      if (list && list.children.length !== ensureWizardRemoteNodes().length) {
+        renderWizardRemoteNodes();
+      }
+    }
+
+    const statusHint = $("wiz-remote-test-status");
+    if (statusHint && !state.wizardSavingStep1) {
+      if (state.wizardRemoteTestedOk) {
+        statusHint.textContent = "Compute machine(s) verified.";
+      } else if (isWizardAlreadyConfigured()) {
+        statusHint.textContent =
+          "Optional quick check — connections are also verified automatically when you save.";
+      } else {
+        statusHint.textContent =
+          "Optional quick check — fresh setup does not test connections automatically.";
+      }
+    }
+
+    const resBox = $("wiz-remote-test-result");
+    if (resBox) {
+      if (state.wizardRemoteTestMsg) {
+        resBox.classList.remove("hidden", "ok", "err");
+        resBox.classList.add(state.wizardRemoteTestedOk ? "ok" : "err");
+        const detailNodes =
+          state.wizardRemoteTestDetail && Array.isArray(state.wizardRemoteTestDetail.nodes)
+            ? state.wizardRemoteTestDetail.nodes
+            : [];
+        const chipsHtml = detailNodes.length
+          ? `<div class="wiz-node-results">${detailNodes
+              .map((nd) => {
+                const ok = Boolean(nd.ok);
+                const nid = nd.node_id || nd.id || "node";
+                const maxSlots = Number(nd.max_slots ?? nd.total_slots ?? 0);
+                const slots = maxSlots > 0 ? ` · ${nd.free_slots ?? 0}/${maxSlots} slots` : "";
+                const lat = nd.latency_ms != null ? ` · ${Number(nd.latency_ms).toFixed(0)}ms` : "";
+                return `<span class="node-chip ${ok ? "node-ok" : "node-err"}">${ok ? "✓" : "✗"} <strong>${esc(nid)}</strong>${esc(slots)}${esc(lat)}</span>`;
+              })
+              .join("")}</div>`
+          : "";
+        resBox.innerHTML = `<div>${esc(state.wizardRemoteTestMsg)}</div>${chipsHtml}`;
+      } else {
+        resBox.classList.add("hidden");
+        resBox.textContent = "";
+      }
+    }
+
+    const actionList = $("wiz-action-list");
+    const passDetails = $("wiz-pass-details");
+    const checkList = $("wiz-check-list");
+    const wsDetails = $("wiz-ws-checks-details");
+    const wsList = $("wiz-ws-check-list");
+    const wsSummary = $("wiz-ws-checks-summary");
+
+    if (!doc) {
+      setText("wiz-doc-summary", "Checking tools...");
+      if (actionList) actionList.innerHTML = "";
+      if (passDetails) passDetails.classList.add("hidden");
+      syncWizardProgressUi();
+      return;
+    }
+
+    const { blocking } = getStep1HostChecks();
+
+    if (blocking.length === 0) {
+      setText("wiz-doc-summary", "All required tools ready");
+      if (actionList) {
+        if ((state.wizardCompileMode === "local" || state.wizardCompileMode === "hybrid") && state.wizardElanHome && hasLocalLake) {
+          actionList.innerHTML = `<div class="ready-card">
+            <div class="action-card-title">
+              <strong>✓ Lean 4 proof checker ready on this computer</strong>
+              <button type="button" class="btn btn-secondary btn-xs" data-wiz-locate-elan="1">Change Folder…</button>
+            </div>
+            <p class="small">Using existing installation at <code class="mono">${esc(state.wizardElanHome)}</code>.</p>
+          </div>`;
+        } else {
+          actionList.innerHTML = "";
+        }
+      }
+    } else {
+      setText(
+        "wiz-doc-summary",
+        `${blocking.length} item${blocking.length === 1 ? "" : "s"} need${blocking.length === 1 ? "s" : ""} action`
+      );
+      if (actionList) actionList.innerHTML = blocking.map(buildPrereqFixCard).join("");
+    }
+
+    // Passing checks stay quiet — Step 1 only surfaces items that actually need action
+    if (passDetails) passDetails.classList.add("hidden");
+    if (checkList) checkList.innerHTML = "";
+
+    // Only surface workspace checks if this workspace is ALREADY initialized and has real issues
+    const wsChecks = (doc.checks || []).filter((c) => !isHostPrereqCheck(c));
+    const wsBad = wsChecks.filter((c) => c.status !== "ok");
+    if (doc.initialized && wsBad.length > 0) {
+      if (wsDetails) wsDetails.classList.remove("hidden");
+      if (wsSummary) {
+        wsSummary.textContent = `Existing workspace notices (${wsBad.length} item${wsBad.length === 1 ? "" : "s"})`;
+      }
+      if (wsList) wsList.innerHTML = wsBad.map((c) => renderCheckRow(c, true)).join("");
+    } else {
+      if (wsDetails) wsDetails.classList.add("hidden");
+      if (wsList) wsList.innerHTML = "";
+    }
+
+    const wsText = getVal("wiz-workspace").trim() || doc.workspace_root || state.workspaceRoot || "...";
+    setText("wiz-ws-preview", wsText);
+    syncStep1ControlsDisabled();
+    syncWizardProgressUi();
+  }
+
+  function setWizardCompileMode(mode, { userInitiated = true } = {}) {
+    if (userInitiated && state.wizardSavingStep1) return;
+    const next =
+      mode === "custom"
+        ? "custom"
+        : mode === "remote"
+          ? "remote"
+          : mode === "hybrid"
+            ? "hybrid"
+            : "local";
+    state.wizardCompileMode = next;
+    if (next === "remote" || next === "hybrid") ensureWizardRemoteNodes();
+    if (userInitiated) {
+      const saved = getSavedBackendModeInfo();
+      const remoteDirty = next !== "local" && state.wizardTouched.has("remote_fields");
+      if (saved && saved.mode === next && !remoteDirty && !state.wizardTouched.has("elan_home")) {
+        state.wizardTouched.delete("compile_mode");
+      } else {
+        state.wizardTouched.add("compile_mode");
+      }
+      state.wizardRemoteTestedOk = false;
+      state.wizardRemoteTestMsg = "";
+      state.wizardRemoteTestDetail = null;
+      if (next === "remote" && !state.wizardTouched.has("skip_cache")) {
+        const sc = $("wiz-skip-cache");
+        if (sc) sc.checked = true;
+      } else if (next !== "remote" && !state.wizardTouched.has("skip_cache")) {
+        const sc = $("wiz-skip-cache");
+        if (sc) sc.checked = false;
+      }
+    }
+    if (next === "remote" || next === "hybrid") renderWizardRemoteNodes();
+    renderStep1Triage();
+    if (state.wizardStep === 4) renderWizardSummary();
+  }
+
+  function validateWizardRemoteNodes() {
+    const nodes = ensureWizardRemoteNodes();
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const label = n.id ? `'${n.id}'` : `Computer ${i + 1}`;
+      if (n.transport !== "ssh") {
+        if (!String(n.url || "").trim()) {
+          return `Step 1: Enter the worker address for ${label} (e.g. http://127.0.0.1:8790 via SSH tunnel, or a private LAN/Tailscale URL).`;
+        }
+      } else {
+        if (!String(n.host || "").trim()) {
+          return `Step 1: Enter the SSH address or alias for ${label}.`;
+        }
+        if (!String(n.remote_fc_dir || "").trim()) {
+          return `Step 1: Enter the formal-conjectures folder path on ${label}.`;
+        }
+      }
+    }
+    return "";
+  }
+
+  async function testWizardRemoteBackend(backendOverride = null) {
+    const btn = $("btn-wiz-test-remote");
+    const statusEl = $("wiz-remote-test-status");
+    if (!backendOverride) {
+      const errMsg = validateWizardRemoteNodes();
+      if (errMsg) {
+        state.wizardRemoteTestedOk = false;
+        state.wizardRemoteTestMsg = errMsg.replace(/^Step 1:\s*/, "");
+        state.wizardRemoteTestDetail = null;
+        renderStep1Triage();
+        return;
+      }
+    }
+
+    const backend = backendOverride || buildWizardBackendPayload();
+    const reqSeq = ++state.wizardBackendTestReqSeq;
+    const wsEpoch = state.workspaceEpoch;
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = "Testing connections and checking Lean 4 across configured machines...";
+    try {
+      const { ok, data } = await api("POST", "/api/wizard/test-backend", { backend });
+      if (reqSeq !== state.wizardBackendTestReqSeq || wsEpoch !== state.workspaceEpoch) return;
+      const hc = (data && data.health) || {};
+      const passed = Boolean(ok && data && data.ok);
+      state.wizardRemoteTestedOk = passed;
+      state.wizardRemoteTestDetail = hc;
+      const hcMsg = String(hc.message || "").trim();
+      const lat =
+        hc.latency_ms != null && !/\b\d+\s*ms\b/i.test(hcMsg)
+          ? ` (${Number(hc.latency_ms).toFixed(0)}ms)`
+          : "";
+      const hcMaxSlots = Number(hc.max_slots ?? hc.total_slots ?? 0);
+      const slots =
+        hcMaxSlots > 0 && !/\bslots?\b/i.test(hcMsg)
+          ? ` · ${hc.free_slots ?? 0}/${hcMaxSlots} compile slot(s) free`
+          : "";
+      const nCount = ensureWizardRemoteNodes().length;
+      const scopeLabel =
+        state.wizardCompileMode === "hybrid"
+          ? `hybrid pool (this computer + ${nCount} remote computer${nCount === 1 ? "" : "s"})`
+          : `${nCount} remote computer${nCount === 1 ? "" : "s"}`;
+      state.wizardRemoteTestMsg = passed
+        ? `✓ Connected to ${scopeLabel} — ${hcMsg || "Lean 4 ready"}${slots}${lat}`
+        : `Connection failed: ${hcMsg || (data && data.error) || "could not reach configured computer(s)"}${lat}`;
+      if (statusEl) {
+        statusEl.textContent = passed
+          ? "Compute machine(s) verified."
+          : "Check machine details, SSH keys, or compile-worker status and retry.";
+      }
+      renderStep1Triage();
+    } catch (err) {
+      if (reqSeq !== state.wizardBackendTestReqSeq || wsEpoch !== state.workspaceEpoch) return;
+      state.wizardRemoteTestedOk = false;
+      state.wizardRemoteTestDetail = null;
+      state.wizardRemoteTestMsg = `Test failed: ${err.message}`;
+      if (statusEl) statusEl.textContent = "Connection test failed.";
+      renderStep1Triage();
+    } finally {
+      if (btn && reqSeq === state.wizardBackendTestReqSeq) btn.disabled = false;
+    }
+  }
+
+  async function verifyWizardGithubSsh({ silent = false } = {}) {
+    const modeEl = getWizModeEl();
+    const subMode = modeEl ? modeEl.value : "site";
+    const handle = getVal("wiz-handle").trim();
+    const keyPath = getVal("wiz-ssh-path").trim();
+
+    if (subMode === "pr" || !handle) {
+      state.wizardGhVerify = null;
+      state.wizardGhVerifyLoading = false;
+      renderStep2GuidedCard();
+      return;
+    }
+
+    const reqSeq = ++state.wizardGhVerifyReqSeq;
+    const wsEpoch = state.workspaceEpoch;
+    state.wizardGhVerifyLoading = true;
+    renderStep2GuidedCard();
+    try {
+      const { ok, data } = await api("POST", "/api/wizard/verify-github-ssh", {
+        handle,
+        key_path: keyPath,
+      });
+      if (reqSeq !== state.wizardGhVerifyReqSeq || wsEpoch !== state.workspaceEpoch) return;
+      state.wizardGhVerifyLoading = false;
+      if (ok && data && data.ok) {
+        state.wizardGhVerify = data;
+        if (data.key_present_on_disk) {
+          state.wizardSshReady = true;
+          if (data.key_path && !state.wizardTouched.has("ssh_path")) {
+            setVal("wiz-ssh-path", data.key_path);
+          }
+          if (data.public_key) {
+            setText("wiz-ssh-pub", data.public_key);
+            toggleHidden("wiz-ssh-pub-wrap", false);
+          }
+        } else {
+          state.wizardSshReady = false;
+          setText("wiz-ssh-pub", "");
+          toggleHidden("wiz-ssh-pub-wrap", true);
+        }
+        const sshBadge = $("wiz-ssh-status-badge");
+        if (sshBadge) {
+          if (data.on_github) {
+            sshBadge.textContent = "Verified on GitHub";
+            sshBadge.className = "badge badge-ok";
+          } else if (data.key_present_on_disk) {
+            sshBadge.textContent = data.offline ? "Ready on disk (offline)" : "On disk — add to GitHub";
+            sshBadge.className = "badge badge-warn";
+          } else {
+            sshBadge.textContent = "Not created yet";
+            sshBadge.className = "badge badge-warn";
+          }
+        }
+        if (!silent) {
+          toast(
+            data.on_github
+              ? `Verified SSH key on github.com/${data.handle}.keys.`
+              : data.message || "Key not found on GitHub yet.",
+            data.on_github ? "ok" : "warn"
+          );
+        }
+      }
+    } catch (err) {
+      if (reqSeq !== state.wizardGhVerifyReqSeq || wsEpoch !== state.workspaceEpoch) return;
+      state.wizardGhVerifyLoading = false;
+      state.wizardGhVerify = {
+        ok: false,
+        handle,
+        key_present_on_disk: state.wizardSshReady,
+        on_github: false,
+        offline: true,
+        message: err.message,
+      };
+      if (!silent && !err.handled) toast(`GitHub verification error: ${err.message}`, "warn");
+    } finally {
+      if (reqSeq === state.wizardGhVerifyReqSeq) {
+        state.wizardGhVerifyLoading = false;
+        renderStep2GuidedCard();
+      }
+    }
+  }
+
+  function renderStep2GuidedCard() {
+    const card = $("wiz-gh-guided-card");
+    const editDetails = $("wiz-gh-edit-details");
+    if (!card) return;
+
+    const handle = getVal("wiz-handle").trim();
+    const modeEl = getWizModeEl();
+    const subMode = modeEl ? modeEl.value : "site";
+    const keyPath = getVal("wiz-ssh-path").trim();
+    const keyName = keyPath ? keyPath.split(/[\\/]/).pop() : "oma_lefttosolve_ed25519";
+    const v = state.wizardGhVerify;
+
+    toggleHidden("wiz-ssh-box", subMode !== "site");
+
+    if (!handle) {
+      if (editDetails) editDetails.open = true;
+      card.innerHTML = `<div class="action-card warn-card">
+        <div class="action-card-title">
+          <strong>Enter your GitHub username below</strong>
+          <span class="badge badge-warn">Action Needed</span>
+        </div>
+        <p>We could not auto-detect your GitHub handle. Enter it below — we'll check it automatically.</p>
+      </div>`;
+      syncWizardProgressUi();
+      return;
+    }
+
+    if (subMode === "pr") {
+      card.innerHTML = `<div class="ready-card">
+        <strong>✓ Ready to submit via Pull Requests as @${esc(handle)}</strong>
+        <p>Pull Request mode (<code>pr</code>) does not require an SSH key. Nothing else to do here — click <strong>Continue</strong> below (or expand the section below to switch to faster signed direct uploads).</p>
+      </div>`;
+      syncWizardProgressUi();
+      return;
+    }
+
+    const sshKeygenCheck =
+      state.doctor && Array.isArray(state.doctor.checks)
+        ? state.doctor.checks.find((c) => c && c.id === "ssh_keygen" && c.status === "err")
+        : null;
+    const sshKeygenWarnHtml = sshKeygenCheck
+      ? `<div class="action-card warn-card mt-8">
+          <div class="action-card-title">
+            <strong>OpenSSH (<code>ssh-keygen</code>) not found</strong>
+            <span class="badge badge-warn">Needed for signed uploads</span>
+          </div>
+          <p class="small">${esc(sshKeygenCheck.message || "Install OpenSSH to create a signing key, or switch to Pull Request mode below (no key needed).")}</p>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary btn-sm" data-wiz-use-pr="1">Switch to Pull Request Mode instead</button>
+          </div>
+        </div>`
+      : "";
+
+    if (state.wizardGhVerifyLoading) {
+      card.innerHTML = `<div class="info-callout">
+        <strong>Checking GitHub for @${esc(handle)}...</strong>
+        <p class="small muted">Verifying whether your local SSH signing key is already published at <code>github.com/${esc(handle)}.keys</code>.</p>
+      </div>${sshKeygenWarnHtml}`;
+      syncWizardProgressUi();
+      return;
+    }
+
+    if (v && v.handle === handle && v.on_github) {
+      card.innerHTML = `<div class="ready-card">
+        <strong>✓ Ready to submit as @${esc(handle)}</strong>
+        <p>Your SSH Authentication Key (<code class="mono">${esc(keyName)}</code>) is verified live on <a href="https://github.com/${esc(handle)}.keys" target="_blank" rel="noopener noreferrer">github.com/${esc(handle)}.keys</a>. Fast signed direct uploads (<code>site</code> mode) are ready — <strong>nothing else needed on this step.</strong></p>
+      </div>`;
+      syncWizardProgressUi();
+      return;
+    }
+
+    if (v && v.handle_not_found) {
+      if (editDetails) editDetails.open = true;
+      card.innerHTML = `<div class="action-card">
+        <div class="action-card-title">
+          <strong>GitHub account "@${esc(handle)}" was not found</strong>
+          <span class="badge badge-err">Check Handle</span>
+        </div>
+        <p>Double-check your GitHub username below — we'll re-check automatically.</p>
+      </div>`;
+      syncWizardProgressUi();
+      return;
+    }
+
+    const hasLocalKey = Boolean((v && v.key_present_on_disk) || state.wizardSshReady);
+    const pubKey =
+      (v && v.public_key) ||
+      ($("wiz-ssh-pub") ? $("wiz-ssh-pub").textContent.trim() : "");
+
+    if (!hasLocalKey) {
+      card.innerHTML = `<div class="action-card guide-card">
+        <div class="action-card-title">
+          <strong>Create your digital signing key for @${esc(handle)}</strong>
+          <span class="badge badge-accent">1 Click</span>
+        </div>
+        <p>LeftToSolve signs your verified proofs with a personal SSH key on your GitHub account so credit goes straight to you — no passwords needed.</p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary btn-sm" data-wiz-create-ssh="1">Create Signing Key</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-wiz-use-pr="1">Use Pull Requests instead (no key needed)</button>
+        </div>
+      </div>${sshKeygenWarnHtml}`;
+      syncWizardProgressUi();
+      return;
+    }
+
+    if (v && v.offline) {
+      card.innerHTML = `<div class="action-card warn-card">
+        <div class="action-card-title">
+          <strong>Local SSH key found for @${esc(handle)} (could not reach GitHub)</strong>
+          <span class="badge badge-warn">Offline Check</span>
+        </div>
+        <p>${esc(v.message || "Could not reach github.com right now.")} Make sure your public key is added at <a href="https://github.com/settings/ssh/new" target="_blank" rel="noopener noreferrer">github.com/settings/ssh/new</a> as an <strong>Authentication Key</strong>, or retry when online.</p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary btn-sm" data-wiz-verify-ssh="1">Retry GitHub Verification</button>
+          ${pubKey ? `<button type="button" class="btn btn-secondary btn-sm" data-copy-cmd="${esc(pubKey)}">Copy Public Key</button>` : ""}
+        </div>
+      </div>`;
+      syncWizardProgressUi();
+      return;
+    }
+
+    // Local key exists on disk, NOT yet published on github.com/<handle>.keys
+    card.innerHTML = `<div class="action-card warn-card">
+      <div class="action-card-title">
+        <strong>Add your SSH key to GitHub (@${esc(handle)})</strong>
+        <span class="badge badge-warn">3 Quick Steps</span>
+      </div>
+      <p>Your signing key (<code class="mono">${esc(keyName)}</code>) is ready on disk, but it is not listed at <a href="https://github.com/${esc(handle)}.keys" target="_blank" rel="noopener noreferrer">github.com/${esc(handle)}.keys</a> yet.</p>
+      <ol class="guided-steps">
+        <li>
+          Copy your public key:
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" data-copy-cmd="${esc(pubKey)}">Copy Public Key</button>
+          </div>
+        </li>
+        <li>
+          Open GitHub SSH settings, choose <strong>Key type: Authentication Key</strong>, paste the key, and save:
+          <div class="btn-row">
+            <a class="btn btn-secondary btn-sm" href="https://github.com/settings/ssh/new" target="_blank" rel="noopener noreferrer">Open github.com/settings/ssh/new ↗</a>
+          </div>
+        </li>
+        <li>
+          Click below so we verify it is live on GitHub:
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" data-wiz-verify-ssh="1">Verify Key on GitHub</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-wiz-use-pr="1">Switch to PR Mode instead</button>
+          </div>
+        </li>
+      </ol>
+    </div>`;
+    syncWizardProgressUi();
+  }
+
+  function getWizardStepStatuses() {
+    const doc = state.doctor;
+    const isSetupReady = isWizardAlreadyConfigured();
+    const usesRemote = state.wizardCompileMode === "remote" || state.wizardCompileMode === "hybrid";
+    const { blocking } = getStep1HostChecks();
+
+    // Step 1 status
+    let s1 = isSetupReady ? "done" : "pending";
+    let s1Msg = "Checking host tools...";
+    let s1Blocker = "";
+    if (doc) {
+      if (blocking.length > 0) {
+        s1 = "err";
+        const hasOnlyLake = blocking.length === 1 && blocking[0].id === "lake";
+        s1Blocker = hasOnlyLake
+          ? "Step 1: Install or locate Lean 4 above (or switch to Admiral mode)."
+          : `Step 1: Complete ${blocking.length} quick setup step${blocking.length === 1 ? "" : "s"} above.`;
+        s1Msg = hasOnlyLake
+          ? "Locate or install Lean 4 above and click Check Again (or switch to Admiral)."
+          : `Complete ${blocking.length} quick setup step${blocking.length === 1 ? "" : "s"} above to continue.`;
+      } else if (isUsingPreservedCustomPlugin()) {
+        s1 = "done";
+        s1Msg = `✓ Custom compute plugin (${state.wizardPreservedBackend.provider}) active.`;
+      } else if (usesRemote) {
+        const nodeErr = validateWizardRemoteNodes();
+        if (nodeErr) {
+          s1 = "err";
+          s1Blocker = nodeErr;
+          s1Msg = nodeErr;
+        } else if (state.wizardRemoteTestedOk) {
+          const nCount = ensureWizardRemoteNodes().length;
+          s1 = "done";
+          s1Msg =
+            state.wizardCompileMode === "hybrid"
+              ? `✓ Connected (this computer + ${nCount} other computer${nCount === 1 ? "" : "s"}) — ready to continue.`
+              : `✓ Connected (${nCount} other computer${nCount === 1 ? "" : "s"}) — ready to continue.`;
+        } else {
+          s1 = "warn";
+          s1Msg = isWizardAlreadyConfigured()
+            ? "Ready — connections will be verified automatically when you save."
+            : "Ready — optional connection check above, or continue to GitHub.";
+        }
+      } else {
+        s1 = "done";
+        s1Msg = isWizardAlreadyConfigured()
+          ? "✓ Ready to switch to Starfighter (On this computer)."
+          : "✓ Proof checker ready on this computer — click Continue.";
+      }
+    }
+
+    // Step 2 status
+    const handle = getVal("wiz-handle").trim();
+    const modeEl = getWizModeEl();
+    const subMode = modeEl ? modeEl.value : "site";
+    const v = state.wizardGhVerify;
+    let s2 = "pending";
+    let s2Msg = "";
+    let s2Blocker = "";
+    if (!doc) {
+      s2 = isSetupReady ? "done" : "pending";
+      s2Blocker = "";
+      s2Msg = "Checking GitHub setup...";
+    } else if (!handle) {
+      s2 = "err";
+      s2Blocker = "Step 2: Enter your GitHub handle.";
+      s2Msg = "Enter your GitHub handle to continue.";
+    } else if (subMode === "pr") {
+      s2 = "done";
+      s2Msg = `✓ Pull Request mode ready for @${handle}.`;
+    } else if (state.wizardGhVerifyLoading) {
+      s2 = isSetupReady && state.wizardSshReady ? "done" : "pending";
+      s2Msg = `Checking github.com/${handle}.keys...`;
+    } else if (v && v.handle_not_found) {
+      s2 = "err";
+      s2Blocker = `Step 2: GitHub user '@${handle}' was not found.`;
+      s2Msg = s2Blocker;
+    } else if (v && v.handle === handle && v.on_github) {
+      s2 = "done";
+      s2Msg = `✓ Verified live on GitHub (@${handle}) — click Continue.`;
+    } else if (state.wizardSshReady || (v && v.key_present_on_disk)) {
+      s2 = isSetupReady && !v && state.wizardSshReady ? "done" : "warn";
+      s2Msg = "Add your key to GitHub & click Verify (or continue and add it before submitting).";
+    } else {
+      s2 = "warn";
+      s2Msg = "Create your SSH key above (or continue to auto-generate during setup).";
+    }
+
+    // Step 3 status — only mark green after user visits Step 3 (or workspace already initialized)
+    const isInit = Boolean((state.overview && state.overview.initialized) || state.wizardProvisionDone);
+    const wNum = Number(getVal("wiz-workers", "4") || 0);
+    const s3Valid = wNum >= 1 && wNum <= 64;
+    let s3 = !s3Valid ? "err" : (state.wizardVisitedSteps.has(3) || isInit ? "done" : "pending");
+    let s3Msg =
+      s3Valid
+        ? `✓ ${wNum} solver(s) on ${state.wizardSpeed} mode — ready to review.`
+        : "Enter between 1 and 64 parallel solvers.";
+
+    // Step 4 status
+    let s4 = isInit ? "done" : "pending";
+    let s4Msg = state.provJobId
+      ? "Setting up your workspace — live progress shown above."
+      : isInit
+        ? "✓ Workspace ready — click Continue to start solving."
+        : 'Click "Set Up Workspace" above to build your workspace and prompts.';
+
+    // Step 5 status
+    const launch = computeWizardStep5State();
+    let s5 = isInit && launch.servicesUp ? "done" : "pending";
+    let s5Msg = "";
+    if (!isInit) {
+      s5Msg = "Set up your workspace in Step 4 first.";
+    } else if (launch.active === "a") {
+      s5Msg = "Step A: Click Start Background Services above.";
+    } else if (launch.active === "b") {
+      s5Msg = launch.cliOnlyOverseer
+        ? "Step B: Click Start Overseer above (or Launch Solvers to start it automatically)."
+        : "Step B: Copy & paste your Active Overseer prompt first.";
+    } else if (launch.active === "c") {
+      if (launch.autoLaunchPools.length > 0) {
+        s5Msg = "Step C: Click Launch Solvers Automatically above.";
+      } else {
+        s5Msg = "Step C: Copy your Solver prompts above, or open the dashboard.";
+      }
+    } else {
+      s5Msg = "✓ All set — open your Fleet Dashboard to monitor live progress.";
+    }
+
+    return {
+      1: { status: s1, msg: s1Msg, blocker: s1Blocker },
+      2: { status: s2, msg: s2Msg, blocker: s2Blocker },
+      3: { status: s3, msg: s3Msg, blocker: s3 === "err" ? s3Msg : "" },
+      4: { status: s4, msg: s4Msg, blocker: "" },
+      5: { status: s5, msg: s5Msg, blocker: "" },
+    };
+  }
+
+  function getWizardMaxReachableStep(statuses) {
+    if (isWizardAlreadyConfigured()) return 5;
+    if (statuses[1].blocker) return 1;
+    if (statuses[2].blocker) return 2;
+    if (statuses[3].blocker) return 3;
+    return 4;
+  }
+
+  function syncWizardProgressUi() {
+    const statuses = getWizardStepStatuses();
+    const cur = state.wizardStep;
+    const isSetupReady = isWizardAlreadyConfigured();
+    const maxStep = getWizardMaxReachableStep(statuses);
+
+    document.querySelectorAll("#wiz-stepper .step").forEach((el) => {
+      const n = Number(el.dataset.step);
+      const rawSt = statuses[n] ? statuses[n].status : "pending";
+      const futureUnvisited = n > cur && !state.wizardVisitedSteps.has(n) && !isSetupReady;
+      const st = futureUnvisited ? "pending" : rawSt;
+      const locked = n > maxStep;
+      const jumpable = isSetupReady && n !== cur;
+      el.classList.toggle("active", n === cur);
+      el.classList.toggle("done", n !== cur && !locked && st === "done");
+      el.classList.toggle("step-warn", n !== cur && !locked && st === "warn");
+      el.classList.toggle("step-err", n !== cur && !locked && st === "err");
+      el.classList.toggle("step-locked", locked);
+      el.classList.toggle("step-jumpable", jumpable);
+      el.title = jumpable ? `Jump to Step ${n}` : "";
+      const stepItem = el.querySelector(".step-item");
+      if (stepItem) {
+        if (n === cur) stepItem.setAttribute("aria-current", "step");
+        else stepItem.removeAttribute("aria-current");
+        stepItem.setAttribute("tabindex", !locked && jumpable ? "0" : "-1");
+        stepItem.setAttribute("aria-disabled", !locked && jumpable ? "false" : "true");
+      }
+      const numEl = el.querySelector(".step-num");
+      if (numEl) {
+        if (n === cur) numEl.textContent = String(n);
+        else if (locked) numEl.textContent = String(n);
+        else if (st === "done") numEl.textContent = "✓";
+        else if (st === "err" || st === "warn") numEl.textContent = "!";
+        else numEl.textContent = String(n);
+      }
+    });
+
+    const curInfo = statuses[cur] || { status: "pending", msg: "" };
+    const hintEl = $("wiz-footer-hint");
+    const prevBtn = $("btn-wiz-prev");
+    if (prevBtn) prevBtn.disabled = cur === 1;
+    const nextBtn = $("btn-wiz-next");
+
+    if (cur === 1 && isSetupReady) {
+      const switching = isStep1Switching();
+      if (hintEl) {
+        let hText = "";
+        let hCls = "ok";
+        if (switching) {
+          if (statuses[1].blocker) {
+            hText = statuses[1].blocker;
+            hCls = "err";
+          } else {
+            hText = "Ready to switch proof checker — GitHub and workspace settings will stay intact.";
+            hCls = "ok";
+          }
+        } else {
+          hText = "✓ Already configured — pick another option above to switch, or click any step above to edit.";
+          hCls = "ok";
+        }
+        hintEl.textContent = hText;
+        hintEl.title = hText;
+        hintEl.className = `wizard-footer-status ${hCls}`;
+      }
+      if (nextBtn) {
+        nextBtn.classList.remove("hidden");
+        if (switching) {
+          nextBtn.textContent = state.wizardSavingStep1 ? "Saving..." : "Save & Switch Proof Checker";
+          nextBtn.disabled = Boolean(statuses[1].blocker) || state.wizardSavingStep1;
+          nextBtn.classList.toggle("btn-primary", !nextBtn.disabled);
+          nextBtn.classList.toggle("btn-secondary", nextBtn.disabled);
+        } else {
+          nextBtn.textContent = "Done — Open Dashboard";
+          nextBtn.disabled = false;
+          nextBtn.classList.add("btn-primary");
+          nextBtn.classList.remove("btn-secondary");
+        }
+      }
+    } else {
+      if (hintEl) {
+        hintEl.textContent = curInfo.msg || "";
+        hintEl.title = curInfo.msg || "";
+        hintEl.className = "wizard-footer-status";
+        if (curInfo.status === "done") hintEl.classList.add("ok");
+        else if (curInfo.status === "warn") hintEl.classList.add("warn");
+        else if (curInfo.status === "err") hintEl.classList.add("err");
+      }
+      if (nextBtn) {
+        const curBlockedNext = cur < 5 && cur + 1 > maxStep;
+        const deferToProvision = cur === 4 && !isSetupReady;
+        const launch = cur === 5 ? computeWizardStep5State() : null;
+        const deferStep5 =
+          cur === 5 &&
+          !(launch.servicesUp && launch.overseerDone && (launch.allSolversDone || launch.solvers.length === 0));
+        // Keep #btn-wiz-next occupying its slot on uninitialized Step 4 so #wiz-footer-hint does not jump.
+        nextBtn.classList.remove("hidden");
+        nextBtn.textContent = deferToProvision
+          ? "Set Up Workspace Above"
+          : WIZ_NEXT_LABELS[cur] || "Continue →";
+        nextBtn.disabled = deferToProvision || curBlockedNext;
+        const makePrimary = !deferToProvision && !curBlockedNext && !deferStep5;
+        nextBtn.classList.toggle("btn-primary", makePrimary);
+        nextBtn.classList.toggle("btn-secondary", !makePrimary);
+      }
+    }
+
+    // Step 4 blocker gate
+    if (cur === 4) {
+      const blockers = [];
+      if (statuses[1].blocker) blockers.push({ step: 1, text: statuses[1].blocker });
+      if (statuses[2].blocker) blockers.push({ step: 2, text: statuses[2].blocker });
+      if (statuses[3].blocker) blockers.push({ step: 3, text: statuses[3].blocker });
+      const blockerBox = $("wiz-prov-blocker");
+      const provBtn = $("btn-wiz-provision");
+      if (blockerBox) {
+        if (blockers.length > 0) {
+          blockerBox.classList.remove("hidden");
+          blockerBox.innerHTML = `<div class="action-card-title"><strong>Resolve before setting up workspace</strong><span class="badge badge-err">${blockers.length} blocker(s)</span></div>` +
+            blockers
+              .map(
+                (b) =>
+                  `<div class="btn-row"><span>${esc(b.text)}</span><button type="button" class="btn btn-secondary btn-xs" data-wiz-goto-step="${b.step}">← Go to Step ${b.step}</button></div>`
+              )
+              .join("");
+        } else {
+          blockerBox.classList.add("hidden");
+          blockerBox.innerHTML = "";
+        }
+      }
+      if (provBtn && !state.provJobId) {
+        provBtn.disabled = blockers.length > 0;
+      }
+      const isRemoteCustom =
+        isUsingPreservedCustomPlugin() && isBackendRemoteOnly(state.wizardPreservedBackend);
+      const effectiveAutoSkip =
+        (state.wizardCompileMode === "remote" || isRemoteCustom) &&
+        (!state.wizardTouched.has("skip_cache") || getChecked("wiz-skip-cache", false));
+      toggleHidden("wiz-remote-cache-note", !effectiveAutoSkip);
+    }
+  }
+
   function renderPortablePathGuidance() {
     const box = $("wiz-path-guidance");
     const pre = $("wiz-path-snippet");
     if (!box || !pre) return;
-    if (!state.portableBinDir) {
+    if (!state.portableBinDir || state.cliOnPath) {
       box.classList.add("hidden");
       pre.textContent = "";
       return;
     }
-    const isWin = String(state.platform || "").toLowerCase().startsWith("win");
+    const isWin = isWindowsHost();
     const snippet = isWin
       ? `$env:PATH = "${state.portableBinDir};" + $env:PATH`
       : `export PATH="${state.portableBinDir}:$PATH"`;
@@ -2262,21 +7560,48 @@
     box.classList.remove("hidden");
   }
 
-  function setWizardStep(step) {
+  function setWizardStep(step, { force = false } = {}) {
+    hideHelpPopover();
     const s = Math.max(1, Math.min(5, Number(step)));
+    if (!force && s > state.wizardStep) {
+      const statuses = getWizardStepStatuses();
+      const maxStep = getWizardMaxReachableStep(statuses);
+      if (s > maxStep) {
+        const reason =
+          (statuses[maxStep] && (statuses[maxStep].blocker || statuses[maxStep].msg)) ||
+          `Complete Step ${maxStep} first.`;
+        toast(reason, "warn");
+        return;
+      }
+    }
     state.wizardStep = s;
+    state.wizardVisitedSteps.add(s);
     setText("wiz-step-badge", `Step ${s} of 5`);
-    document.querySelectorAll("#wiz-stepper .step").forEach((el) => {
-      const n = Number(el.dataset.step);
-      el.classList.toggle("active", n === s);
-      el.classList.toggle("done", n < s);
-    });
     document.querySelectorAll(".wiz-pane").forEach((pane) => {
       pane.classList.toggle("active", Number(pane.dataset.wizPane) === s);
     });
+    const wizBody = $("wiz-body");
+    if (wizBody) wizBody.scrollTop = 0;
     const prevBtn = $("btn-wiz-prev");
     if (prevBtn) prevBtn.disabled = s === 1;
-    setText("btn-wiz-next", s === 5 ? "Go to Overview" : "Next");
+    if (s === 1) {
+      renderStep1Triage();
+    }
+    if (s === 2) {
+      renderStep2GuidedCard();
+      const handle = getVal("wiz-handle").trim();
+      const modeEl = getWizModeEl();
+      const subMode = modeEl ? modeEl.value : "site";
+      const keyPath = getVal("wiz-ssh-path").trim();
+      const alreadyChecked =
+        state.wizardGhVerify &&
+        state.wizardGhVerify.handle === handle &&
+        !state.wizardGhVerify.offline &&
+        (!keyPath || !state.wizardGhVerify.key_path || state.wizardGhVerify.key_path === keyPath);
+      if (subMode === "site" && handle && !alreadyChecked && !state.wizardGhVerifyLoading) {
+        verifyWizardGithubSsh({ silent: true });
+      }
+    }
     if (s === 3 && !state.harnesses.length) {
       loadWizardHarnesses();
     }
@@ -2285,6 +7610,7 @@
       checkActiveProvisionJob();
     }
     if (s === 5) loadWizardStep5();
+    syncWizardProgressUi();
   }
 
   async function loadWizardHarnesses() {
@@ -2310,57 +7636,99 @@
 
   function renderWizardHarnesses(list) {
     const wrap = $("wiz-harnesses-list");
+    const otherWrap = $("wiz-other-harnesses-list");
+    const otherDetails = $("wiz-other-harnesses-details");
+    const otherSummary = $("wiz-other-harnesses-summary");
     if (!wrap) return;
-    const existingBoxes = wrap.querySelectorAll('input[type="checkbox"][data-harness]');
+    const prevBoxes = document.querySelectorAll(
+      '#wiz-harnesses-list input[type="checkbox"][data-harness], #wiz-other-harnesses-list input[type="checkbox"][data-harness]'
+    );
     const prevChecked = new Set();
-    existingBoxes.forEach((cb) => {
+    prevBoxes.forEach((cb) => {
       if (cb.checked) prevChecked.add(cb.getAttribute("data-harness"));
     });
-    const hasPrev = existingBoxes.length > 0;
+    const hasPrev = prevBoxes.length > 0;
 
     if (!list.length) {
       wrap.innerHTML = `<div class="small muted">No harness detectors returned results.</div>`;
+      if (otherDetails) otherDetails.classList.add("hidden");
       return;
     }
 
     const selectedWizHarness = getVal("wiz-harness", "");
-    wrap.innerHTML = list
-      .map((h) => {
-        const hid = String(h.id || h.harness || "");
-        const label = String(h.display_name || harnessLabel(hid));
-        const installed = Boolean(h.installed);
-        const registered = Boolean(h.mcp_registered || h.registered);
-        const configured = Boolean(h.configured_in_fleet);
-        const checked = hasPrev
-          ? prevChecked.has(hid)
-          : installed || configured || hid === selectedWizHarness;
-        const instBadge = installed
-          ? `<span class="badge badge-ok">Installed</span>`
-          : `<span class="badge badge-muted">Not detected</span>`;
-        const scopeTxt =
-          h.registered_scope && h.registered_scope !== "none" ? ` (${h.registered_scope})` : "";
-        const regBadge = registered
-          ? `<span class="badge badge-accent">MCP Registered${esc(scopeTxt)}</span>`
-          : `<span class="badge badge-muted">Not registered</span>`;
-        const modeSpan = h.mode ? `<span class="small muted mono">${esc(h.mode)}</span>` : "";
-        return `<div class="check-row">
-          <label class="checkbox-row">
-            <input type="checkbox" data-harness="${esc(hid)}"${checked ? " checked" : ""}>
-            <strong>${esc(label)}</strong>
-            <span class="mono small muted">${esc(hid)}</span>
-            ${modeSpan}
-            ${instBadge}
-            ${regBadge}
-          </label>
-        </div>`;
-      })
-      .join("");
+    const hasConfig = Boolean(
+      (state.doctor && state.doctor.has_config) ||
+      (state.overview && state.overview.has_config)
+    );
+    const renderItem = (h) => {
+      const hid = String(h.id || h.harness || "");
+      const label = String(h.display_name || harnessLabel(hid));
+      const installed = Boolean(h.installed);
+      const registered = Boolean(h.mcp_registered || h.registered);
+      const configured = Boolean(h.configured_in_fleet);
+      const checked = hasPrev
+        ? prevChecked.has(hid)
+        : installed || configured || (hasConfig && hid === selectedWizHarness);
+      const instBadge = installed
+        ? `<span class="badge badge-ok">Detected</span>`
+        : `<span class="badge badge-muted">Not installed</span>`;
+      const scopeTxt =
+        h.registered_scope && h.registered_scope !== "none" ? ` (${h.registered_scope})` : "";
+      const regBadge = registered
+        ? `<span class="badge badge-accent">Connected${esc(scopeTxt)}</span>`
+        : "";
+      const tipAttr = h.detection_source ? ` title="${esc(h.detection_source)}"` : "";
+      return `<div class="check-row"${tipAttr}>
+        <label class="checkbox-row">
+          <input type="checkbox" data-harness="${esc(hid)}"${checked ? " checked" : ""}>
+          <strong>${esc(label)}</strong>
+          ${instBadge}
+          ${regBadge}
+        </label>
+      </div>`;
+    };
+
+    const primary = list.filter((h) => Boolean(h.installed || h.configured_in_fleet || h.mcp_registered));
+    const secondary = list.filter((h) => !primary.includes(h));
+
+    if (primary.length > 0) {
+      wrap.innerHTML = primary.map(renderItem).join("");
+      if (otherDetails && otherWrap && otherSummary) {
+        if (secondary.length > 0) {
+          otherDetails.classList.remove("hidden");
+          otherSummary.textContent = `Show ${secondary.length} other supported AI app${secondary.length === 1 ? "" : "s"} (not detected on this computer)`;
+          otherWrap.innerHTML = secondary.map(renderItem).join("");
+        } else {
+          otherDetails.classList.add("hidden");
+          otherWrap.innerHTML = "";
+        }
+      }
+    } else {
+      wrap.innerHTML = list.map(renderItem).join("");
+      if (otherDetails) otherDetails.classList.add("hidden");
+      if (otherWrap) otherWrap.innerHTML = "";
+    }
+    syncWizardDefaultHarnessFromChecked();
+    if (state.wizardStep === 5) renderWizardStep5State();
+  }
+
+  function syncWizardDefaultHarnessFromChecked() {
+    if (state.wizardTouched.has("harness")) return;
+    const hasConfig = Boolean(
+      (state.doctor && state.doctor.has_config) ||
+      (state.overview && state.overview.has_config)
+    );
+    if (hasConfig) return;
+    const checked = getSelectedWizardHarnesses();
+    setVal("wiz-harness", checked.length === 1 ? checked[0] : "generic-mcp");
   }
 
   function getSelectedWizardHarnesses() {
-    const wrap = $("wiz-harnesses-list");
-    if (!wrap) return [];
-    return Array.from(wrap.querySelectorAll('input[type="checkbox"][data-harness]:checked'))
+    return Array.from(
+      document.querySelectorAll(
+        '#wiz-harnesses-list input[type="checkbox"][data-harness]:checked, #wiz-other-harnesses-list input[type="checkbox"][data-harness]:checked'
+      )
+    )
       .map((cb) => cb.getAttribute("data-harness"))
       .filter(Boolean);
   }
@@ -2377,6 +7745,7 @@
     setText("wiz-mcp-status", `Registering MCP for ${selected.join(", ")}...`);
     const wsEpoch = state.workspaceEpoch;
     const okList = [];
+    const manualList = [];
     const errList = [];
     try {
       for (const h of selected) {
@@ -2387,12 +7756,17 @@
           });
           if (wsEpoch !== state.workspaceEpoch) return;
           if (ok && data && data.ok !== false) {
-            const suffix = data.already_registered
-              ? "already registered"
-              : data.written
-                ? "registered"
-                : "ready";
-            okList.push(`${h} (${suffix})`);
+            const isManual = Boolean(
+              data.manual_paste ||
+                data.manual_required ||
+                (!data.written && !data.already_registered)
+            );
+            if (isManual) {
+              manualList.push(data.message ? `${h}: ${data.message}` : `${h} (manual snippet required)`);
+            } else {
+              const suffix = data.already_registered ? "already registered" : "registered";
+              okList.push(`${h} (${suffix})`);
+            }
           } else {
             errList.push(`${h}: ${(data && data.error) || "failed"}`);
           }
@@ -2402,11 +7776,15 @@
         }
       }
       const parts = [];
-      if (okList.length) parts.push(`OK: ${okList.join(", ")}`);
+      if (okList.length) parts.push(`Connected: ${okList.join(", ")}`);
+      if (manualList.length) parts.push(`Manual step: ${manualList.join("; ")}`);
       if (errList.length) parts.push(`Errors: ${errList.join("; ")}`);
+      toggleHidden("wiz-mcp-status", false);
       setText("wiz-mcp-status", parts.join(" | ") || "Done.");
       if (errList.length) {
         toast(`MCP registration finished with errors: ${errList.join("; ")}`, "warn");
+      } else if (manualList.length) {
+        toast(`Manual MCP setup needed for: ${manualList.join("; ")}`, "warn");
       } else {
         toast(`Registered MCP server for ${okList.length} harness(es).`, "ok");
       }
@@ -2416,9 +7794,20 @@
     }
   }
 
-  async function loadWizardData() {
-    const recheckBtn = $("btn-wiz-recheck");
-    if (recheckBtn) recheckBtn.disabled = true;
+  async function locateExistingElanFolder() {
+    try {
+      const { ok, data } = await api("POST", "/api/workspace/browse", {
+        initial_dir: state.wizardElanHome || state.workspaceRoot || "",
+        title: "Select your existing Lean 4 (elan) folder",
+      });
+      if (!ok || !data || data.cancelled || !data.path) return;
+      await loadWizardData({ elanHomeOverride: String(data.path) });
+    } catch (err) {
+      if (!err.handled) toast(`Could not open folder picker: ${err.message}`, "err");
+    }
+  }
+
+  async function loadWizardData({ elanHomeOverride = null } = {}) {
     setText("wiz-doc-summary", "Checking...");
 
     // Instantly hydrate Step 3 hardware & profiles from cached overview while doctor probes run
@@ -2427,11 +7816,18 @@
       if (!state.wizardTouched.has("workspace")) {
         setVal("wiz-workspace", state.overview.workspace_root || "");
       }
+      if (!state.wizardTouched.has("handle") && state.overview.github_handle) {
+        setVal("wiz-handle", state.overview.github_handle);
+      }
+      const modeElInit = getWizModeEl();
+      if (!state.wizardTouched.has("sub_mode") && modeElInit && state.overview.submission_mode) {
+        modeElInit.value = state.overview.submission_mode === "pr" ? "pr" : "site";
+      }
       const hwEl = $("wiz-hw-summary");
       if (hwEl) {
         hwEl.innerHTML =
-          `<strong>Detected Host:</strong> ${esc(h.platform)} &middot; ${esc(h.cpus)} logical CPUs &middot; ` +
-          `<strong>${esc(Number(h.ram_total_gb || 0).toFixed(1))} GiB RAM</strong> (${esc(Number(h.ram_avail_gb || 0).toFixed(1))} GiB available)`;
+          `${esc(formatPlatformLabel(h.platform))} &middot; ${esc(h.cpus)} CPUs &middot; ` +
+          `<strong>${esc(Number(h.ram_total_gb || 0).toFixed(1))} GiB RAM</strong> (${esc(Number(h.ram_avail_gb || 0).toFixed(1))} GiB free)`;
       }
       if (!state.wizardTouched.has("speed")) {
         state.wizardSpeed = h.aggressiveness || "balanced";
@@ -2445,10 +7841,34 @@
 
     const reqSeq = ++state.doctorReqSeq;
     const wsEpoch = state.workspaceEpoch;
+    const effectiveElan =
+      elanHomeOverride !== null ? String(elanHomeOverride || "").trim() : String(state.wizardElanHome || "").trim();
+    const docUrl = effectiveElan
+      ? `/api/doctor?elan_home=${encodeURIComponent(effectiveElan)}`
+      : "/api/doctor";
     try {
-      const { data } = await api("GET", "/api/doctor");
+      const { data } = await api("GET", docUrl);
       if (reqSeq !== state.doctorReqSeq || wsEpoch !== state.workspaceEpoch) return;
       if (data.workspace_root) state.workspaceRoot = String(data.workspace_root);
+      if (data.elan_override_error) {
+        toast(data.elan_override_error, "warn");
+      } else if (effectiveElan && data.has_local_lake && data.elan_home) {
+        const prevElan = String(state.wizardElanHome || "").trim();
+        state.wizardElanHome = String(data.elan_home);
+        if (elanHomeOverride !== null) {
+          if (state.wizardElanHome !== prevElan) {
+            state.wizardTouched.add("elan_home");
+          }
+          toast(`Found Lean 4 at ${data.elan_home}`, "ok");
+        } else {
+          state.wizardSavedElanHome = String(data.elan_home);
+        }
+      } else if (elanHomeOverride === null) {
+        state.wizardSavedElanHome = String(data.elan_home || "");
+        if (!state.wizardTouched.has("elan_home")) {
+          state.wizardElanHome = state.wizardSavedElanHome;
+        }
+      }
       state.doctor = data;
       renderGlobalBanners(data);
       renderWizardDoctor(data);
@@ -2456,10 +7876,6 @@
       if (reqSeq !== state.doctorReqSeq || wsEpoch !== state.workspaceEpoch) return;
       setText("wiz-doc-summary", "Check failed");
       if (!err.handled) toast(`Could not load diagnostics: ${err.message}`, "err");
-    } finally {
-      if (recheckBtn && reqSeq === state.doctorReqSeq) {
-        recheckBtn.disabled = false;
-      }
     }
   }
 
@@ -2467,46 +7883,55 @@
     if (!state.wizardTouched.has("workspace")) {
       setVal("wiz-workspace", doc.workspace_root || "");
     }
-
-    const checks = Array.isArray(doc.checks) ? doc.checks : [];
-    const list = $("wiz-check-list");
-    const wsDetails = $("wiz-ws-checks-details");
-    const wsList = $("wiz-ws-check-list");
-    const wsSummary = $("wiz-ws-checks-summary");
-
-    if (!doc.initialized) {
-      const hostChecks = checks.filter(isHostPrereqCheck);
-      const wsChecks = checks.filter((c) => !isHostPrereqCheck(c));
-      const hostErrs = hostChecks.filter((c) => c.status === "err").length;
-      const hostWarns = hostChecks.filter((c) => c.status === "warn").length;
-      setText(
-        "wiz-doc-summary",
-        `${hostErrs} prerequisite error(s), ${hostWarns} warning(s)` +
-          (wsChecks.length ? ` · ${wsChecks.length} workspace check(s) pending setup` : "")
-      );
-
-      if (list) list.innerHTML = hostChecks.map((c) => renderCheckRow(c, false)).join("");
-      if (wsChecks.length) {
-        if (wsDetails) wsDetails.classList.remove("hidden");
-        if (wsSummary) {
-          wsSummary.textContent = `Workspace State (${wsChecks.length} item(s) — configured in Steps 2–4)`;
-        }
-        if (wsList) wsList.innerHTML = wsChecks.map((c) => renderCheckRow(c, true)).join("");
-      } else {
-        if (wsDetails) wsDetails.classList.add("hidden");
-        if (wsList) wsList.innerHTML = "";
-      }
-    } else {
-      setText("wiz-doc-summary", `${doc.errors} error(s), ${doc.warnings} warning(s)`);
-      if (list) list.innerHTML = checks.map((c) => renderCheckRow(c, false)).join("");
-      if (wsDetails) wsDetails.classList.add("hidden");
-      if (wsList) wsList.innerHTML = "";
-    }
+    state.cliOnPath = Boolean(doc.cli_on_path);
 
     const hasConfig =
       doc.has_config !== undefined
         ? Boolean(doc.has_config)
         : Boolean(state.overview && state.overview.has_config);
+
+    // Hydrate Step 1 compile mode & saved remote host without clobbering user edits
+    const docBe = doc.backend && typeof doc.backend === "object" ? doc.backend : null;
+    if (docBe) {
+      state.wizardPreservedBackend = docBe;
+    }
+    if (!state.wizardTouched.has("compile_mode")) {
+      const savedProvRaw = String((docBe && docBe.provider) || "local").trim();
+      const savedProv = savedProvRaw.toLowerCase();
+      if (hasConfig && isCustomPluginProvider(savedProvRaw)) {
+        state.wizardCompileMode = "custom";
+        const beCheck = (doc.checks || []).find((c) => c.id === "backend");
+        if (beCheck && beCheck.status === "ok") {
+          state.wizardRemoteTestedOk = true;
+          state.wizardRemoteTestMsg = `✓ ${beCheck.message}`;
+        }
+      } else if (hasConfig && savedProv !== "local") {
+        const nodes = Array.isArray(docBe.nodes) ? docBe.nodes : [];
+        const hasLocalInPool =
+          savedProv === "hybrid" &&
+          nodes.some((n) => n && String(n.transport || "").toLowerCase() === "local");
+        state.wizardCompileMode = hasLocalInPool ? "hybrid" : "remote";
+        if (!state.wizardTouched.has("remote_fields")) {
+          if (hydrateWizardRemoteNodesFromBackend(docBe)) {
+            renderWizardRemoteNodes();
+          }
+        }
+        const beCheck = (doc.checks || []).find((c) => c.id === "backend");
+        if (beCheck && beCheck.status === "ok") {
+          state.wizardRemoteTestedOk = true;
+          state.wizardRemoteTestMsg = `✓ ${beCheck.message}`;
+        }
+      } else {
+        // Default to 'On this computer' for fresh users so single-PC users get guided local setup first
+        state.wizardCompileMode = "local";
+      }
+      if (!state.wizardTouched.has("skip_cache")) {
+        const shouldAutoSkip =
+          state.wizardCompileMode === "remote" ||
+          (state.wizardCompileMode === "custom" && isBackendRemoteOnly(docBe));
+        setChecked("wiz-skip-cache", shouldAutoSkip);
+      }
+    }
 
     // Step 2 prefill without clobbering user edits
     if (!state.wizardTouched.has("handle")) {
@@ -2535,7 +7960,7 @@
     const sshBadge = $("wiz-ssh-status-badge");
     if (sshInfo.ok) {
       state.wizardSshReady = true;
-      if (sshBadge) {
+      if (sshBadge && !(state.wizardGhVerify && state.wizardGhVerify.on_github)) {
         sshBadge.textContent = "Key ready on disk";
         sshBadge.className = "badge badge-ok";
       }
@@ -2545,7 +7970,7 @@
       }
     } else if (!state.wizardSshReady) {
       if (sshBadge) {
-        sshBadge.textContent = "Not generated yet";
+        sshBadge.textContent = "Not created yet";
         sshBadge.className = "badge badge-warn";
       }
       setText("wiz-ssh-pub", "");
@@ -2558,8 +7983,8 @@
     const hwEl = $("wiz-hw-summary");
     if (hwEl) {
       hwEl.innerHTML =
-        `<strong>Detected Host:</strong> ${esc(h.platform)} &middot; ${esc(h.logical_cpus)} logical CPUs &middot; ` +
-        `<strong>${esc(Number(h.total_ram_gb || 0).toFixed(1))} GiB RAM</strong> (${esc(Number(h.avail_ram_gb || 0).toFixed(1))} GiB available)`;
+        `${esc(formatPlatformLabel(h.platform))} &middot; ${esc(h.logical_cpus)} CPUs &middot; ` +
+        `<strong>${esc(Number(h.total_ram_gb || 0).toFixed(1))} GiB RAM</strong> (${esc(Number(h.avail_ram_gb || 0).toFixed(1))} GiB free)`;
     }
 
     if (!state.wizardTouched.has("speed")) {
@@ -2580,7 +8005,7 @@
     const primaryPool = docPools.length ? docPools[0] : null;
 
     if (!state.wizardTouched.has("harness")) {
-      setVal("wiz-harness", doc.harness || (primaryPool && primaryPool.harness) || "antigravity");
+      setVal("wiz-harness", (hasConfig && (doc.harness || (primaryPool && primaryPool.harness))) || "generic-mcp");
     }
     if (!state.wizardTouched.has("model")) {
       setVal("wiz-model", doc.model || (primaryPool && primaryPool.model) || "default");
@@ -2604,6 +8029,7 @@
     }
     if (!state.wizardTouched.has("submitters")) {
       const savedSubs =
+        doc.submitter_count ||
         doc.submitters ||
         (doc.submission && doc.submission.submitters) ||
         (state.settings &&
@@ -2620,8 +8046,22 @@
 
     updateWizardLeaseNote();
     renderPortablePathGuidance();
+    renderStep1Triage();
+    renderStep2GuidedCard();
     if (state.wizardStep === 4) {
       renderWizardSummary();
+    }
+    // Kick off non-blocking background GitHub SSH check if handle & local key already exist
+    const curHandle = getVal("wiz-handle").trim();
+    const curMode = modeEl ? modeEl.value : "site";
+    if (
+      curMode === "site" &&
+      curHandle &&
+      state.wizardSshReady &&
+      !(state.wizardGhVerify && state.wizardGhVerify.handle === curHandle) &&
+      !state.wizardGhVerifyLoading
+    ) {
+      verifyWizardGithubSsh({ silent: true });
     }
   }
 
@@ -2630,12 +8070,20 @@
     if (!wrap) return;
     wrap.innerHTML = profiles
       .map((p) => {
-        const sel = p.mode === state.wizardSpeed ? " selected" : "";
-        return `<button type="button" class="profile-card${sel}" data-wmode="${esc(p.mode)}" data-recw="${esc(p.recommended_workers)}" data-recs="${esc(p.recommended_submitters)}">
-          <h4>${esc(p.mode)}</h4>
-          <div class="mono small">${esc(p.max_concurrent_compiles)} compile slot(s) &middot; -j ${esc(p.lean_threads)} -M ${esc(p.lean_memory_mb)}</div>
-          <div class="mono small">Reserve ${esc(p.ram_reserve_gb)} GiB &middot; Rec: ${esc(p.recommended_workers)} solver(s)</div>
-          <p>${esc(p.description)}</p>
+        const isSel = p.mode === state.wizardSpeed;
+        const sel = isSel ? " selected" : "";
+        const meta = SPEED_FLAVORS[p.mode] || {
+          title: p.mode,
+          flavor: "",
+          desc: p.description || "",
+        };
+        const recTag =
+          p.mode === "balanced" ? ` <span class="badge badge-accent">Recommended</span>` : "";
+        return `<button type="button" class="profile-card${sel}" role="radio" aria-checked="${isSel ? "true" : "false"}" data-wmode="${esc(p.mode)}" data-recw="${esc(p.recommended_workers)}" data-recs="${esc(p.recommended_submitters)}">
+          <div class="choice-card-head"><h4>${esc(meta.title)}</h4>${recTag}</div>
+          <div class="profile-flavor">${esc(meta.flavor)}</div>
+          <p class="profile-desc">${esc(meta.desc)}</p>
+          <div class="profile-specs">Suggests ${esc(p.recommended_workers)} AI solver${Number(p.recommended_workers) === 1 ? "" : "s"} &middot; Up to ${esc(p.max_concurrent_compiles)} parallel proof check${Number(p.max_concurrent_compiles) === 1 ? "" : "s"} &middot; Keeps ${esc(p.ram_reserve_gb)} GiB RAM free</div>
         </button>`;
       })
       .join("");
@@ -2646,10 +8094,52 @@
     toggleHidden("wiz-lease-cap-note", wc <= 10);
   }
 
+  function getExistingConfigPools() {
+    if (state.doctor && Array.isArray(state.doctor.pools) && state.doctor.pools.length) {
+      return cloneJson(state.doctor.pools);
+    }
+    if (
+      state.settings &&
+      state.settings.config &&
+      Array.isArray(state.settings.config.pools) &&
+      state.settings.config.pools.length
+    ) {
+      return cloneJson(state.settings.config.pools);
+    }
+    if (state.overview && Array.isArray(state.overview.pools) && state.overview.pools.length) {
+      return state.overview.pools.map((p) => {
+        if (!p || typeof p !== "object") return p;
+        const wCount = countPoolWorkers(p) || 1;
+        const clean = {
+          name: String(p.name || "default"),
+          harness: String(p.harness || "generic-mcp"),
+          model: String(p.model || "default"),
+          effort: String(p.effort || "default").toLowerCase(),
+          workers: wCount,
+          tier: String(p.tier || "any"),
+          on_quota_hit: String(p.on_quota_hit || "cooldown_and_shift"),
+          node_affinity: String(p.node_affinity || "any"),
+        };
+        if (Array.isArray(p.worker_names) && p.worker_names.length === wCount) {
+          clean.worker_names = p.worker_names.map((w) => String(w));
+        }
+        return clean;
+      });
+    }
+    return [];
+  }
+
   function renderWizardSummary(overrideParams = null) {
     const wrap = $("wiz-provision-summary");
     if (!wrap) return;
     const modeEl = getWizModeEl();
+    const hasExistingCfg = Boolean(
+      (state.doctor && state.doctor.has_config) ||
+        (state.overview && state.overview.has_config) ||
+        (state.settings && state.settings.has_config)
+    );
+    const existingPools = !overrideParams && hasExistingCfg ? getExistingConfigPools() : [];
+    const multiPoolPreserved = existingPools.length > 1;
     const ws = overrideParams
       ? overrideParams.workspace_dir || state.workspaceRoot || "(current)"
       : getVal("wiz-workspace").trim() || state.workspaceRoot || "(current)";
@@ -2667,8 +8157,8 @@
     const harness = overrideParams
       ? overrideParams.harness ||
         (Array.isArray(overrideParams.pools) && overrideParams.pools[0] && overrideParams.pools[0].harness) ||
-        "antigravity"
-      : getVal("wiz-harness", "antigravity");
+        "generic-mcp"
+      : getVal("wiz-harness", "generic-mcp");
     const model = overrideParams
       ? overrideParams.model ||
         (Array.isArray(overrideParams.pools) && overrideParams.pools[0] && overrideParams.pools[0].model) ||
@@ -2681,7 +8171,9 @@
       : getVal("wiz-tier", "any");
     const totalWorkers = overrideParams
       ? countWorkersFromPools(overrideParams.pools) || Number(overrideParams.workers || 4)
-      : Number(getVal("wiz-workers", "4") || 4);
+      : multiPoolPreserved
+        ? countWorkersFromPools(existingPools)
+        : Number(getVal("wiz-workers", "4") || 4);
     const submitters = overrideParams
       ? Number(overrideParams.submitters || 1)
       : Number(getVal("wiz-submitters", "1") || 1);
@@ -2697,39 +8189,163 @@
     let sshStatus = "";
     if (subMode === "pr") {
       sshStatus = "Not needed (PR mode)";
+    } else if (state.wizardGhVerify && state.wizardGhVerify.on_github) {
+      sshStatus = "Verified live on GitHub";
     } else if (state.wizardSshReady && sshPath) {
-      sshStatus = `Ready (${sshPath})`;
+      sshStatus = `On disk (add to GitHub)`;
     } else if (sshPath) {
       sshStatus = `Configured (${sshPath})`;
     } else {
-      sshStatus = "Auto-generate on provision";
+      sshStatus = "Auto-generate on setup";
     }
 
-    const items = [
-      ["Workspace", ws],
-      ["GitHub Handle", `@${handle || "(unset)"}`],
-      ["Submission Mode", subMode],
-      ["SSH Key", sshStatus],
-      ["Speed Mode", speed],
-      ["Pool / Harness", `${harness} (${model}, tier=${tier})`],
-      ["Solvers", `${totalWorkers} worktree(s)`],
-      ["Submitters", `${submitters} daemon(s)`],
-      ["Register MCP", regList.length ? regList.join(", ") : "none selected"],
+    let beSummary = "Starfighter (this computer)";
+    if (isUsingPreservedCustomPlugin()) {
+      beSummary = `Custom plugin (${state.wizardPreservedBackend.provider})`;
+    } else if (state.wizardCompileMode === "remote" || state.wizardCompileMode === "hybrid") {
+      const rNodes = ensureWizardRemoteNodes();
+      const labels = rNodes.map((n, i) => {
+        const target = n.transport === "http" ? n.url : n.host;
+        return n.id || target || `computer-${i + 1}`;
+      });
+      if (state.wizardCompileMode === "hybrid") {
+        beSummary = `Armada: This computer + ${rNodes.length} other${rNodes.length === 1 ? "" : "s"} (${labels.join(", ")})`;
+      } else if (rNodes.length === 1) {
+        const n0 = rNodes[0];
+        beSummary = `Admiral (${n0.transport === "http" ? "Paired Helper" : "SSH"}: ${labels[0]})`;
+      } else {
+        beSummary = `Admiral — Hybrid pool (${rNodes.length} remote computers: ${labels.join(", ")})`;
+      }
+    }
+
+    const speedMeta = SPEED_FLAVORS[speed] || { title: speed, flavor: "" };
+    const paceLabel = speedMeta.flavor ? `${speedMeta.title} — ${speedMeta.flavor}` : speed;
+    const mcpLabel = regList.length
+      ? regList.map((h) => harnessLabel(h)).join(", ")
+      : "None selected";
+    const isRemoteOnlySummary =
+      state.wizardCompileMode === "remote" ||
+      (isUsingPreservedCustomPlugin() && isBackendRemoteOnly(state.wizardPreservedBackend));
+    let skipCacheLabel = "";
+    if (overrideParams && typeof overrideParams.skip_cache === "boolean") {
+      skipCacheLabel = overrideParams.skip_cache ? "Skipped" : "Enabled";
+    } else if (state.wizardTouched.has("skip_cache")) {
+      skipCacheLabel = getChecked("wiz-skip-cache", false) ? "Skipped (custom override)" : "Enabled (custom override)";
+    } else if (isRemoteOnlySummary) {
+      skipCacheLabel = "Skipped automatically (remote-only)";
+    } else {
+      skipCacheLabel = "Enabled (downloads cache if needed)";
+    }
+
+    const renderGroup = (title, rows) =>
+      `<div class="plan-group"><div class="plan-group-title">${esc(title)}</div>${rows
+        .map(
+          ([k, v, mono]) =>
+            `<div class="plan-row"><span class="plan-row-k">${esc(k)}</span><span class="plan-row-v${mono ? " mono" : ""}">${esc(v)}</span></div>`
+        )
+        .join("")}</div>`;
+
+    const fleetRows = [
+      ["Proof Checker", beSummary, false],
+      ["Machine Pace", paceLabel, false],
+      [
+        "Fleet Size",
+        `${totalWorkers} problem solver${totalWorkers === 1 ? "" : "s"}${multiPoolPreserved ? ` across ${existingPools.length} pools` : ""} · ${submitters} background submitter${submitters === 1 ? "" : "s"}`,
+        false,
+      ],
+      ["Local Mathlib Cache", skipCacheLabel, false],
     ];
-    wrap.innerHTML = items
-      .map(
-        ([k, v]) =>
-          `<div class="summary-item"><span class="kv-k">${esc(k)}</span><span class="kv-v mono">${esc(v)}</span></div>`
-      )
+    if (multiPoolPreserved) {
+      const poolNames = existingPools.map((p) => String((p && p.name) || "default")).join(", ");
+      fleetRows.push([
+        "Worker Pools",
+        `All ${existingPools.length} pools preserved (${poolNames}) — edit in Settings`,
+        false,
+      ]);
+    } else {
+      fleetRows.push(
+        ["Default Harness", harnessLabel(harness), false],
+        ["Model", model, true],
+        ["Target Tier", tierLabel(tier), false]
+      );
+    }
+
+    wrap.innerHTML =
+      renderGroup("Proof Checking & Pace", fleetRows) +
+      renderGroup("Account & AI Apps", [
+        ["GitHub Account", `@${handle || "(unset)"} (${subMode === "site" ? "fast signed uploads" : "Pull Requests"})`, false],
+        ["Signing Key", sshStatus, false],
+        ["Connected AI Apps", mcpLabel, false],
+      ]);
+    syncWizardProgressUi();
+  }
+
+  function renderStep4McpSummary(regs) {
+    const box = $("wiz-step4-mcp-summary");
+    if (!box) return;
+    const list = Array.isArray(regs) ? regs : [];
+    if (!list.length) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML = list
+      .map((item) => {
+        const hName = String((item && item.harness) || "app");
+        const isOk = Boolean(item && item.ok);
+        const isWritten = Boolean(item && item.written);
+        const manualReq = Boolean(item && item.manual_required);
+        let badgeCls = "badge-err";
+        let badgeTxt = "Failed";
+        if (manualReq) {
+          badgeCls = "badge-warn";
+          badgeTxt = "Manual setup needed";
+        } else if (isOk && isWritten) {
+          badgeCls = "badge-ok";
+          badgeTxt = "Auto-connected";
+        } else if (isOk) {
+          badgeCls = "badge-accent";
+          badgeTxt = "Already configured";
+        }
+        const msg = String((item && (item.message || item.error)) || "").trim();
+        const pathLine = item && item.path ? `<div class="small muted">Config: <code class="mono">${esc(item.path)}</code></div>` : "";
+        let snippetStr = "";
+        if (item && item.snippet != null && item.snippet !== "") {
+          snippetStr =
+            typeof item.snippet === "string"
+              ? item.snippet
+              : JSON.stringify(item.snippet, null, 2);
+        }
+        const snippetHtml = snippetStr
+          ? `<div class="mt-8">
+              <div class="subhead-row">
+                <span class="small muted">Copy and paste into your ${esc(harnessLabel(hName))} MCP settings:</span>
+                <button type="button" class="btn btn-secondary btn-xs" data-copy-cmd="${esc(snippetStr)}">Copy Snippet</button>
+              </div>
+              <pre class="code-box mono mt-4">${esc(snippetStr)}</pre>
+            </div>`
+          : "";
+        return `<div class="action-card ${manualReq ? "warn-card" : isOk ? "ready-card" : ""} mt-8">
+          <div class="action-card-title">
+            <strong>${esc(harnessLabel(hName))}</strong>
+            <span class="badge ${badgeCls}">${esc(badgeTxt)}</span>
+          </div>
+          ${msg ? `<p class="small">${esc(msg)}</p>` : ""}
+          ${pathLine}
+          ${snippetHtml}
+        </div>`;
+      })
       .join("");
   }
 
   async function checkActiveProvisionJob(notifyAttach = false) {
     if (state.sessionExpired || state.serverStopped || !authToken) return;
+    const reqSeq = ++state.provCheckReqSeq;
     const wsEpoch = state.workspaceEpoch;
     try {
       const { data } = await api("GET", "/api/wizard/provision?since=0");
-      if (wsEpoch !== state.workspaceEpoch) return;
+      if (reqSeq !== state.provCheckReqSeq || wsEpoch !== state.workspaceEpoch) return;
       if (!data || data.status !== "running" || !data.id) return;
       if (data.workspace_root && state.workspaceRoot && data.workspace_root !== state.workspaceRoot) {
         return;
@@ -2737,13 +8353,19 @@
       if (state.provJobId === data.id && state.provTimer) return;
 
       state.provJobId = data.id;
+      state.provCancelPending = false;
       state.provPollErrors = 0;
+      state.provPollSeq += 1;
       state.provLogOffset = Number(data.total_lines || 0);
       const provBtn = $("btn-wiz-provision");
       if (provBtn) provBtn.disabled = true;
+      const cancelBtn = $("btn-wiz-provision-cancel");
+      if (cancelBtn) cancelBtn.disabled = false;
+      toggleHidden("btn-wiz-provision-cancel", false);
       const provStatus = $("wiz-prov-status");
       if (provStatus) {
-        provStatus.textContent = "Provisioning...";
+        provStatus.classList.remove("hidden");
+        provStatus.textContent = "Setting up...";
         provStatus.className = "status-pill status-warn";
       }
 
@@ -2756,9 +8378,12 @@
       }
       const logEl = $("wiz-prov-log");
       if (logEl) {
+        logEl.classList.remove("hidden");
         logEl.textContent = initialLines.join("\n");
         logEl.scrollTop = logEl.scrollHeight;
       }
+      toggleHidden("wiz-prov-log-details", false);
+      renderProvisionStages(data);
       if (notifyAttach) {
         toast("Reattached to in-progress workspace provisioning job.", "info");
       }
@@ -2775,33 +8400,62 @@
       : modeEl
         ? modeEl.value
         : "site";
-    const wizHarness = getVal("wiz-harness", "antigravity") || "antigravity";
+    const wizHarness = getVal("wiz-harness", "generic-mcp") || "generic-mcp";
     const wizModel = getVal("wiz-model", "default").trim() || "default";
     const wizTier = getVal("wiz-tier", "any") || "any";
     const wizWorkers = Number(getVal("wiz-workers", "4") || 4);
     const wizSubmitters = Number(getVal("wiz-submitters", "1") || 1);
 
+    const wizardBackend = buildWizardBackendPayload();
+    const skipCacheTouched = state.wizardTouched.has("skip_cache");
+    const hasExtraSkipCache = Boolean(
+      extraParams && Object.prototype.hasOwnProperty.call(extraParams, "skip_cache")
+    );
+
+    const hasExistingCfg = Boolean(
+      (state.doctor && state.doctor.has_config) ||
+        (state.overview && state.overview.has_config) ||
+        (state.settings && state.settings.has_config)
+    );
+    const existingPools = !extraParams && hasExistingCfg ? getExistingConfigPools() : [];
+    const singlePoolTouched =
+      state.wizardTouched.has("harness") ||
+      state.wizardTouched.has("model") ||
+      state.wizardTouched.has("tier") ||
+      state.wizardTouched.has("workers");
+    const preserveExistingPools =
+      existingPools.length > 1 || (existingPools.length === 1 && !singlePoolTouched);
+
     const payload = extraParams
       ? {
           ...extraParams,
           ssh_key_path: subMode === "pr" ? "" : String(extraParams.ssh_key_path || "").trim(),
+          ...(hasExtraSkipCache ? { skip_cache: extraParams.skip_cache } : {}),
         }
       : {
           workspace_dir: getVal("wiz-workspace").trim(),
           github_handle: getVal("wiz-handle").trim(),
           aggressiveness: state.wizardSpeed,
-          harness: wizHarness,
-          model: wizModel,
-          tier: wizTier,
-          workers: wizWorkers,
+          ...(preserveExistingPools
+            ? { pools: existingPools }
+            : {
+                harness: wizHarness,
+                model: wizModel,
+                tier: wizTier,
+                workers: wizWorkers,
+              }),
           submitters: wizSubmitters,
           submission_mode: subMode,
           ssh_key_path: subMode === "pr" ? "" : getVal("wiz-ssh-path").trim(),
+          elan_home: state.wizardElanHome || "",
+          backend: wizardBackend,
           skip_clone: getChecked("wiz-skip-clone", false),
-          skip_cache: getChecked("wiz-skip-cache", false),
+          ...(skipCacheTouched ? { skip_cache: getChecked("wiz-skip-cache", false) } : {}),
           register_harnesses: getSelectedWizardHarnesses(),
         };
 
+    toggleHidden("wiz-prov-done-banner", true);
+    renderStep4McpSummary([]);
     renderWizardSummary(extraParams ? payload : null);
 
     if (state.provTimer) {
@@ -2809,42 +8463,149 @@
       state.provTimer = null;
     }
 
+    const wsEpoch = state.workspaceEpoch;
+    const attemptSeq = ++state.provAttemptSeq;
+    state.provCancelPending = false;
+
     const btn = $("btn-wiz-provision");
     if (btn) btn.disabled = true;
+    const cancelBtn = $("btn-wiz-provision-cancel");
+    if (cancelBtn) cancelBtn.disabled = true;
+    toggleHidden("btn-wiz-provision-cancel", false);
     const provStatus = $("wiz-prov-status");
     if (provStatus) {
-      provStatus.textContent = "Provisioning...";
+      provStatus.classList.remove("hidden");
+      provStatus.textContent = "Setting up...";
       provStatus.className = "status-pill status-warn";
     }
-    setText("wiz-prov-log", "");
+    const provLogEl = $("wiz-prov-log");
+    if (provLogEl) {
+      provLogEl.classList.remove("hidden");
+      provLogEl.textContent = "";
+    }
+    toggleHidden("wiz-prov-log-details", false);
+    toggleHidden("wiz-prov-progress", true);
     state.provLogOffset = 0;
     state.provJobId = "";
     state.provPollErrors = 0;
+    state.provPollSeq += 1;
+    state.wizardOverseerCopied = false;
+    state.wizardCopiedSolvers = new Set();
 
     try {
       const { data } = await api("POST", "/api/wizard/provision", payload);
+      if (wsEpoch !== state.workspaceEpoch || attemptSeq !== state.provAttemptSeq) {
+        return;
+      }
+      if (state.provCancelPending) {
+        state.provCancelPending = false;
+        try {
+          await api("POST", "/api/wizard/provision/cancel", {});
+        } catch (_cErr) {
+          // Best-effort cancel for mid-start cancellation
+        }
+        state.provJobId = "";
+        if (btn) btn.disabled = false;
+        if (cancelBtn) cancelBtn.disabled = false;
+        toggleHidden("btn-wiz-provision-cancel", true);
+        if (provStatus) {
+          provStatus.textContent = "Cancelled";
+          provStatus.className = "status-pill status-muted";
+        }
+        syncWizardProgressUi();
+        return;
+      }
       state.provJobId = data.id || "";
+      if (cancelBtn) cancelBtn.disabled = !state.provJobId;
       if (data.workspace_root) {
         state.workspaceRoot = String(data.workspace_root);
       }
       appendProvLogs(data.logs || []);
+      renderProvisionStages(data);
       state.provLogOffset = Number(data.total_lines || 0);
+      syncWizardProgressUi();
       pollProvisionJob(PROV_POLL_MS);
     } catch (err) {
+      if (wsEpoch !== state.workspaceEpoch || attemptSeq !== state.provAttemptSeq) return;
+      state.provCancelPending = false;
       if (btn) btn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+      toggleHidden("btn-wiz-provision-cancel", true);
       if (provStatus) {
         provStatus.textContent = "Error";
         provStatus.className = "status-pill status-err";
       }
       setText("wiz-prov-log", `ERROR: ${err.message}`);
+      toggleHidden("wiz-prov-log-details", false);
+      syncWizardProgressUi();
       if (!err.handled) toast(`Provision failed: ${err.message}`, "err");
     }
+  }
+
+  function renderProvisionStages(job) {
+    const box = $("wiz-prov-progress");
+    const listEl = $("wiz-prov-stages");
+    const barEl = $("wiz-prov-bar-fill");
+    const pctEl = $("wiz-prov-pct");
+    const sumEl = $("wiz-prov-stage-summary");
+    if (!box || !listEl || !barEl || !pctEl || !sumEl) return;
+    const stages = job && Array.isArray(job.stages) ? job.stages : [];
+    if (!stages.length) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    let doneUnits = 0;
+    let activeLabel = "";
+    const rowsHtml = stages.map((st) => {
+      const status = String(st.status || "pending");
+      let icon = "○";
+      if (status === "done") {
+        doneUnits += 1;
+        icon = "✓";
+      } else if (status === "skipped") {
+        doneUnits += 1;
+        icon = "—";
+      } else if (status === "running") {
+        doneUnits += 0.5;
+        icon = "";
+        if (!activeLabel) activeLabel = String(st.detail || st.label || "Working...");
+      } else if (status === "error") {
+        doneUnits += 1;
+        icon = "✕";
+      }
+      const elTxt =
+        st.elapsed_sec != null && Number.isFinite(Number(st.elapsed_sec))
+          ? `${Number(st.elapsed_sec).toFixed(Number(st.elapsed_sec) < 10 ? 1 : 0)}s`
+          : "";
+      const detail = String(st.detail || "");
+      const detailHtml = detail
+        ? `<span class="prov-stage-detail" title="${esc(detail)}">${esc(detail)}</span>`
+        : "";
+      return `<li class="prov-stage-row is-${esc(status)}">` +
+        `<span class="prov-stage-icon" aria-hidden="true">${esc(icon)}</span>` +
+        `<span class="prov-stage-main"><span class="prov-stage-label">${esc(st.label || st.id)}</span>${detailHtml}</span>` +
+        `<span class="prov-stage-time mono">${esc(elTxt)}</span>` +
+        `</li>`;
+    });
+    listEl.innerHTML = rowsHtml.join("");
+    const pct =
+      job.status === "done"
+        ? 100
+        : Math.max(0, Math.min(99, Math.round((doneUnits / stages.length) * 100)));
+    barEl.style.width = `${pct}%`;
+    pctEl.textContent = `${pct}%`;
+    if (job.status === "done") sumEl.textContent = "Workspace setup complete";
+    else if (job.status === "cancelled") sumEl.textContent = "Setup cancelled";
+    else if (job.status === "error") sumEl.textContent = "Setup stopped with an error";
+    else sumEl.textContent = activeLabel || "Preparing workspace...";
   }
 
   function appendProvLogs(lines) {
     if (!lines || !lines.length) return;
     const el = $("wiz-prov-log");
     if (!el) return;
+    toggleHidden("wiz-prov-log-details", false);
     el.textContent += (el.textContent ? "\n" : "") + lines.join("\n");
     el.scrollTop = el.scrollHeight;
   }
@@ -2854,15 +8615,28 @@
     const expectedJobId = state.provJobId;
     const expectedWs = state.workspaceRoot;
     const wsEpoch = state.workspaceEpoch;
+    const pollSeq = state.provPollSeq;
 
     state.provTimer = setTimeout(async () => {
       state.provTimer = null;
-      if (wsEpoch !== state.workspaceEpoch || state.sessionExpired || state.serverStopped) {
+      if (
+        wsEpoch !== state.workspaceEpoch ||
+        pollSeq !== state.provPollSeq ||
+        (expectedJobId && state.provJobId !== expectedJobId) ||
+        state.sessionExpired ||
+        state.serverStopped
+      ) {
         return;
       }
       try {
         const { data } = await api("GET", `/api/wizard/provision?since=${state.provLogOffset}`);
-        if (wsEpoch !== state.workspaceEpoch) return;
+        if (
+          wsEpoch !== state.workspaceEpoch ||
+          pollSeq !== state.provPollSeq ||
+          (expectedJobId && state.provJobId !== expectedJobId)
+        ) {
+          return;
+        }
         if (data.workspace_root && expectedWs && data.workspace_root !== expectedWs) {
           return;
         }
@@ -2874,6 +8648,7 @@
           appendProvLogs([`[... ${data.dropped_lines} line(s) dropped from log buffer ...]`]);
         }
         appendProvLogs(data.logs || []);
+        renderProvisionStages(data);
         const nextTotal = Number(data.total_lines || 0);
         if (nextTotal > state.provLogOffset) {
           state.provLogOffset = nextTotal;
@@ -2886,10 +8661,24 @@
 
         const provBtn = $("btn-wiz-provision");
         if (provBtn) provBtn.disabled = false;
+        const cancelBtnDone = $("btn-wiz-provision-cancel");
+        if (cancelBtnDone) cancelBtnDone.disabled = false;
+        toggleHidden("btn-wiz-provision-cancel", true);
         state.provJobId = "";
+        state.provCancelPending = false;
         const provStatus = $("wiz-prov-status");
 
-        if (data.status === "done") {
+        if (data.status === "idle") {
+          if (provStatus) {
+            provStatus.textContent = "Server Reset";
+            provStatus.className = "status-pill status-warn";
+          }
+          syncWizardProgressUi();
+          toast(
+            "Provisioning job is no longer running on the server (it may have restarted). Check workspace status or start setup again.",
+            "warn"
+          );
+        } else if (data.status === "done") {
           const warnings =
             data.result && Array.isArray(data.result.warnings) ? data.result.warnings : [];
           if (warnings.length > 0) {
@@ -2908,15 +8697,20 @@
             }
             toast("Workspace provisioning complete!", "ok");
           }
-          toggleHidden("settings-reload-banner", true);
-          state.doctor = null;
-          state.settings = null;
+          if (!state.settingsDirty) {
+            toggleHidden("settings-reload-banner", true);
+            state.settings = null;
+          }
+          state.wizardProvisionDone = true;
           state.prompts = null;
           const autoPubKey =
             (data.result &&
               (data.result.ssh_public_key ||
                 (data.result.ssh_key && data.result.ssh_key.public_key))) ||
             "";
+          if (autoPubKey || (data.result && data.result.ssh_key)) {
+            state.wizardGhVerify = null;
+          }
           if (autoPubKey) {
             state.wizardSshReady = true;
             if (data.result && data.result.ssh_key && data.result.ssh_key.path) {
@@ -2930,19 +8724,49 @@
             setText("wiz-ssh-pub", autoPubKey);
             toggleHidden("wiz-ssh-pub-wrap", false);
           }
+          renderStep4McpSummary(
+            data.result && Array.isArray(data.result.mcp_registrations)
+              ? data.result.mcp_registrations
+              : []
+          );
+          toggleHidden("wiz-prov-done-banner", false);
+          syncWizardProgressUi();
           broadcastSync("provision_done");
-          await refreshOverview({ silent: true });
-          await loadPrompts(false);
-          await loadWizardHarnesses();
+          await Promise.all([
+            refreshOverview({ silent: true, force: true }),
+            loadWizardData(),
+            loadPrompts(false),
+          ]);
+          syncWizardProgressUi();
+        } else if (data.status === "cancelled") {
+          if (provStatus) {
+            provStatus.textContent = "Cancelled";
+            provStatus.className = "status-pill status-muted";
+          }
+          syncWizardProgressUi();
+          toast("Setup cancelled and temporary files cleaned up.", "info");
         } else if (data.status === "error") {
           if (provStatus) {
             provStatus.textContent = "Failed";
             provStatus.className = "status-pill status-err";
           }
+          syncWizardProgressUi();
           toast(`Provisioning error: ${data.error || "Unknown error"}`, "err");
+        } else {
+          if (provStatus) {
+            provStatus.textContent = String(data.status || "Stopped");
+            provStatus.className = "status-pill status-muted";
+          }
+          syncWizardProgressUi();
         }
       } catch (err) {
-        if (wsEpoch !== state.workspaceEpoch || state.sessionExpired || state.serverStopped) {
+        if (
+          wsEpoch !== state.workspaceEpoch ||
+          pollSeq !== state.provPollSeq ||
+          (expectedJobId && state.provJobId !== expectedJobId) ||
+          state.sessionExpired ||
+          state.serverStopped
+        ) {
           return;
         }
         state.provPollErrors += 1;
@@ -2951,13 +8775,19 @@
           pollProvisionJob(backoff);
           return;
         }
+        state.provJobId = "";
+        state.provCancelPending = false;
         const provBtn = $("btn-wiz-provision");
         if (provBtn) provBtn.disabled = false;
+        const cancelBtnErr = $("btn-wiz-provision-cancel");
+        if (cancelBtnErr) cancelBtnErr.disabled = false;
+        toggleHidden("btn-wiz-provision-cancel", true);
         const provStatus = $("wiz-prov-status");
         if (provStatus) {
           provStatus.textContent = "Poll Error";
           provStatus.className = "status-pill status-err";
         }
+        syncWizardProgressUi();
         if (!err.handled) {
           toast(`Provision poll error: ${err.message}`, "err");
         }
@@ -2965,9 +8795,428 @@
     }, delayMs);
   }
 
+  function computeWizardStep5State() {
+    const audit = (state.overview && state.overview.audit) || {};
+    const dInfo = audit.daemons || {};
+    const servicesUp = getAnyDaemonRunning(state.overview);
+    const runningCount = Number(dInfo.running_count || 0);
+    const expectedCount = Number(
+      dInfo.expected_count || (Array.isArray(dInfo.daemons) ? dInfo.daemons.length : 0) || 0
+    );
+    const allServicesUp = Boolean(
+      servicesUp && (dInfo.all_running || (expectedCount > 0 && runningCount >= expectedCount))
+    );
+    const solvers = (state.prompts && Array.isArray(state.prompts.solvers)) ? state.prompts.solvers : [];
+    const copiedSet = state.wizardCopiedSolvers instanceof Set ? state.wizardCopiedSolvers : new Set();
+    const copiedCount = solvers.filter((s) => copiedSet.has(String(s.worker || ""))).length;
+
+    const summary = computePoolLaunchSummary();
+    const {
+      autoLaunchPools,
+      autoLaunchTotal,
+      autoLaunchRunning,
+      allAutoRunning,
+      isPaused,
+    } = summary;
+    const autoSolvers = solvers.filter((s) => {
+      const pName = String(s.pool || lookupSolverMeta(s.worker).pool || "default").toLowerCase();
+      return summary.autoLaunchPoolNames.has(pName);
+    });
+    const manualSolvers = solvers.filter((s) => {
+      const pName = String(s.pool || lookupSolverMeta(s.worker).pool || "default").toLowerCase();
+      return !summary.autoLaunchPoolNames.has(pName);
+    });
+    const manualCopiedCount = manualSolvers.filter((s) => copiedSet.has(String(s.worker || ""))).length;
+    const ovCounts = getCliOverseerCounts(state.overview);
+    const cliOnlyOverseer = autoLaunchPools.length > 0 && manualSolvers.length === 0 && ovCounts.expected > 0;
+    const overseerDone = cliOnlyOverseer ? ovCounts.running >= ovCounts.expected : Boolean(state.wizardOverseerCopied);
+    const allSolversDone =
+      autoLaunchPools.length > 0 && manualSolvers.length > 0
+        ? allAutoRunning && manualCopiedCount >= manualSolvers.length
+        : autoLaunchPools.length > 0
+          ? allAutoRunning || (solvers.length > 0 && copiedCount >= solvers.length)
+          : solvers.length > 0 && copiedCount >= solvers.length;
+    const active = !servicesUp
+      ? "a"
+      : !cliOnlyOverseer && !overseerDone
+        ? "b"
+        : !allSolversDone
+          ? "c"
+          : !overseerDone
+            ? "b"
+            : "done";
+    return {
+      servicesUp,
+      allServicesUp,
+      runningCount,
+      expectedCount,
+      overseerDone,
+      cliOnlyOverseer,
+      ovCounts,
+      solvers,
+      autoSolvers,
+      manualSolvers,
+      copiedSet,
+      copiedCount,
+      manualCopiedCount,
+      autoLaunchPools,
+      autoLaunchTotal,
+      autoLaunchRunning,
+      allAutoRunning,
+      isPaused,
+      allSolversDone,
+      active,
+    };
+  }
+
+  function resolveStep5HarnessLabel() {
+    const names = [];
+    const seen = new Set();
+    const addName = (raw) => {
+      const h = String(raw || "").trim().toLowerCase();
+      if (!h || h === "generic-mcp" || seen.has(h)) return;
+      seen.add(h);
+      names.push(harnessLabel(h));
+    };
+    const hList = Array.isArray(state.harnesses) ? state.harnesses : [];
+    hList.forEach((h) => {
+      if (h && (h.mcp_registered || h.registered || h.configured_in_fleet)) {
+        addName(h.id || h.harness);
+      }
+    });
+    getSelectedWizardHarnesses().forEach(addName);
+    const ovPools = (state.overview && Array.isArray(state.overview.pools)) ? state.overview.pools : [];
+    ovPools.forEach((p) => { if (p && p.harness) addName(p.harness); });
+    if (state.prompts && state.prompts.overseer_by_harness) {
+      normalizeHarnessOverseers(state.prompts.overseer_by_harness).forEach((h) => addName(h.harness));
+    }
+    if (names.length === 0) return "your AI app";
+    if (names.length === 1) return names[0];
+    if (names.length === 2) return `${names[0]} or ${names[1]}`;
+    return `your AI app (${names.slice(0, -1).join(", ")}, or ${names[names.length - 1]})`;
+  }
+
+  function ensureStep5StartOverseerBtn() {
+    let startOvBtn = $("btn-wiz-start-overseer");
+    if (startOvBtn) return startOvBtn;
+    const btnB = $("btn-wiz-copy-overseer");
+    if (!btnB || !btnB.parentElement) return null;
+    startOvBtn = document.createElement("button");
+    startOvBtn.type = "button";
+    startOvBtn.id = "btn-wiz-start-overseer";
+    startOvBtn.className = "btn btn-primary btn-sm hidden";
+    startOvBtn.textContent = "Start Overseer";
+    startOvBtn.addEventListener("click", async () => {
+      if (state.wizardStartingOverseer) return;
+      const wsEpoch = state.workspaceEpoch;
+      state.wizardStartingOverseer = true;
+      startOvBtn.disabled = true;
+      startOvBtn.textContent = "Starting...";
+      try {
+        const unp = await ensureFleetUnpausedForStart();
+        if (wsEpoch !== state.workspaceEpoch) return;
+        if (!unp.ok) {
+          toast(unp.error, "err");
+          return;
+        }
+        const { ok, data } = await api("POST", "/api/overseers/start", { harness: "" });
+        if (wsEpoch !== state.workspaceEpoch) return;
+        if (!ok || !data || data.ok === false) {
+          toast(formatOverseerFailures(data, "Could not start CLI Overseer"), "err");
+        } else {
+          const partialFail = formatOverseerFailures(data, "CLI Overseer failed to start");
+          if (partialFail) toast(partialFail, "warn");
+          else toast("Active Overseer started.", "ok");
+        }
+        await loadWizardStep5();
+      } catch (err) {
+        if (wsEpoch !== state.workspaceEpoch) return;
+        if (!err.handled) {
+          toast(
+            (err.data && formatOverseerFailures(err.data, "Could not start CLI Overseer")) ||
+              `Could not start CLI Overseer: ${err.message}`,
+            "err"
+          );
+        }
+        await loadWizardStep5();
+      } finally {
+        state.wizardStartingOverseer = false;
+        renderWizardStep5State();
+        syncWizardProgressUi();
+      }
+    });
+    btnB.parentElement.appendChild(startOvBtn);
+    return startOvBtn;
+  }
+
+  function renderWizardStep5State() {
+    const st = computeWizardStep5State();
+    const isInit = Boolean((state.overview && state.overview.initialized) || state.wizardProvisionDone);
+    const wsPath = resolveWorkspaceRootPath();
+    const hideWsBar = st.cliOnlyOverseer && st.manualSolvers.length === 0;
+    toggleHidden("wiz-step5-ws-bar", !(isInit && wsPath && !hideWsBar));
+    setText("wiz-step5-ws-path", wsPath);
+    const copyWsBtn = $("btn-wiz-copy-ws-path");
+    if (copyWsBtn) copyWsBtn.disabled = !wsPath;
+
+    // Card A: Background Services
+    const cardA = $("wiz-launch-step-a");
+    const numA = $("wiz-step-a-num");
+    const statusA = $("wiz-step-a-status");
+    const btnA = $("btn-wiz-start-daemons");
+    if (cardA) {
+      cardA.classList.toggle("is-done", st.allServicesUp || (st.servicesUp && st.active !== "a"));
+      cardA.classList.toggle("is-active", st.active === "a");
+      cardA.classList.toggle("is-upcoming", false);
+    }
+    if (numA) numA.textContent = st.allServicesUp ? "✓" : "A";
+    if (statusA) {
+      if (st.allServicesUp) {
+        statusA.textContent =
+          st.runningCount > 0 || st.expectedCount > 0
+            ? `All ${st.runningCount || st.expectedCount} services running`
+            : "All background services running";
+        statusA.className = "badge badge-ok";
+      } else if (st.servicesUp) {
+        statusA.textContent =
+          st.expectedCount > 0
+            ? `${st.runningCount}/${st.expectedCount} services running — click to start all`
+            : `${st.runningCount} service(s) running — click to start all`;
+        statusA.className = "badge badge-warn";
+      } else {
+        statusA.textContent = "Not started yet";
+        statusA.className = "badge badge-muted";
+      }
+    }
+    if (btnA) {
+      const aPrimary = st.active === "a";
+      btnA.className = aPrimary ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
+      if (st.allServicesUp) {
+        btnA.classList.add("hidden");
+      } else if (st.servicesUp) {
+        btnA.classList.remove("hidden");
+        btnA.textContent = "Start Remaining Services";
+        btnA.disabled = !isInit;
+      } else {
+        btnA.classList.remove("hidden");
+        btnA.textContent = "Start Background Services";
+        btnA.disabled = !isInit;
+      }
+    }
+
+    const detSum = $("wiz-daemon-details-summary");
+    if (detSum) {
+      detSum.textContent = st.expectedCount > 0
+        ? `Inspect individual service status & logs (${st.runningCount}/${st.expectedCount} running)`
+        : "Inspect individual service status & logs";
+    }
+
+    // Card B: Active Overseer
+    const cardB = $("wiz-launch-step-b");
+    const numB = $("wiz-step-b-num");
+    const badgeB = $("wiz-step-b-badge");
+    const descB = $("wiz-step-b-desc");
+    const btnB = $("btn-wiz-copy-overseer");
+    const startOvBtn = ensureStep5StartOverseerBtn();
+    const isMixedWithCliOverseer =
+      st.autoLaunchPools.length > 0 && st.manualSolvers.length > 0 && st.ovCounts.expected > 0;
+    if (cardB) {
+      cardB.classList.toggle("is-done", st.overseerDone);
+      cardB.classList.toggle("is-active", st.active === "b");
+      cardB.classList.toggle("is-upcoming", !st.overseerDone && st.active !== "b");
+    }
+    if (numB) numB.textContent = st.overseerDone ? "✓" : "B";
+    if (badgeB) {
+      if (st.cliOnlyOverseer) {
+        if (st.overseerDone) {
+          badgeB.textContent = "✓ Running automatically";
+          badgeB.className = "badge badge-ok";
+        } else if (st.servicesUp && st.allAutoRunning) {
+          badgeB.textContent = "Stopped — start or retry";
+          badgeB.className = "badge badge-warn";
+        } else {
+          badgeB.textContent = "Auto-launches with solvers";
+          badgeB.className = "badge badge-accent";
+        }
+      } else if (st.overseerDone) {
+        badgeB.textContent = "✓ Prompt Copied";
+        badgeB.className = "badge badge-ok";
+      } else if (st.active === "b") {
+        badgeB.textContent = "Start First";
+        badgeB.className = "badge badge-accent";
+      } else {
+        badgeB.textContent = "Start First";
+        badgeB.className = "badge badge-muted";
+      }
+    }
+    if (descB) {
+      if (st.cliOnlyOverseer) {
+        descB.textContent = st.overseerDone
+          ? "Your Active Overseer is running automatically alongside your CLI solvers — no manual chat or copy-pasting needed."
+          : "Your Active Overseer launches automatically with your CLI solvers, or click Start Overseer here to launch/retry it directly.";
+      } else if (isMixedWithCliOverseer) {
+        descB.textContent =
+          "CLI Overseers launch automatically with your CLI pools. For your manual chat solvers, open 1 chat in your AI app inside the workspace folder above and paste this prompt first on a 15–20 min check-in (using your AI app's scheduler if it supports one).";
+      } else {
+        descB.textContent =
+          "Open 1 chat in your AI app inside the workspace folder above and paste this prompt first. Run it on a 15–20 min check-in (using your AI app's scheduler if it supports one) to audit finished proofs and stop stuck loops.";
+      }
+    }
+    if (btnB) {
+      btnB.classList.toggle("hidden", st.cliOnlyOverseer);
+      const bPrimary = st.active === "b";
+      btnB.className = bPrimary ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
+      if (st.cliOnlyOverseer) btnB.classList.add("hidden");
+      btnB.textContent = st.overseerDone ? "Copy Again" : "Copy Overseer Prompt";
+      btnB.disabled = !isInit;
+    }
+    if (startOvBtn) {
+      const showStartOv = st.cliOnlyOverseer && !st.overseerDone;
+      startOvBtn.classList.toggle("hidden", !showStartOv);
+      if (showStartOv) {
+        const bPrimary = st.active === "b";
+        startOvBtn.className = bPrimary ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
+        startOvBtn.textContent = state.wizardStartingOverseer
+          ? "Starting..."
+          : st.servicesUp && st.allAutoRunning
+            ? "Retry Overseer"
+            : "Start Overseer";
+        startOvBtn.disabled = !isInit || state.wizardStartingOverseer;
+      }
+    }
+
+    // Card C: Problem Solvers
+    const cardC = $("wiz-launch-step-c");
+    const numC = $("wiz-step-c-num");
+    const badgeC = $("wiz-step-c-badge");
+    const descC = $("wiz-step-c-desc");
+    const wrapC = $("wiz-solver-buttons");
+    const manualWrapC = $("wiz-manual-solver-buttons");
+    const launchBtnC = $("btn-wiz-launch-solvers");
+    const stopBtnC = $("btn-wiz-stop-solvers");
+    const hasAutoLaunch = st.autoLaunchPools.length > 0;
+    const hasManualSolvers = st.manualSolvers.length > 0;
+
+    const buildManualButtonsHtml = (solverList, allowPrimary) => {
+      if (!solverList.length) {
+        return `<span class="small muted">Set up your workspace in Step 4 first to generate ready prompts.</span>`;
+      }
+      let highlightedFirst = false;
+      return solverList
+        .map((s) => {
+          const wid = String(s.worker || "");
+          const up = wid.toUpperCase();
+          const isCopied = st.copiedSet.has(wid);
+          let cls = "btn btn-secondary btn-sm js-copy-solver";
+          if (allowPrimary && !isCopied && st.active === "c" && !highlightedFirst) {
+            cls = "btn btn-primary btn-sm js-copy-solver";
+            highlightedFirst = true;
+          }
+          const label = isCopied ? `✓ Solver ${up} Copied` : `Copy Solver ${up}`;
+          return `<button type="button" class="${cls}" data-worker="${esc(wid)}">${esc(label)}</button>`;
+        })
+        .join("");
+    };
+
+    if (cardC) {
+      cardC.classList.toggle("is-done", st.allSolversDone);
+      cardC.classList.toggle("is-active", st.active === "c");
+      cardC.classList.toggle("is-upcoming", !st.allSolversDone && st.active !== "c");
+    }
+    if (numC) numC.textContent = st.allSolversDone ? "✓" : "C";
+
+    toggleHidden("wiz-step-c-actions", !hasAutoLaunch);
+    toggleHidden("wiz-solver-buttons", !hasManualSolvers && hasAutoLaunch);
+    toggleHidden("wiz-manual-solvers-details", !hasAutoLaunch);
+
+    if (hasAutoLaunch) {
+      const cliNames = [];
+      const seenCli = new Set();
+      st.autoLaunchPools.forEach((p) => {
+        const h = String((p && p.harness) || "").trim().toLowerCase();
+        if (!h || seenCli.has(h)) return;
+        seenCli.add(h);
+        cliNames.push(harnessLabel(h));
+      });
+      const cliLabel = formatListJoin(cliNames, "&");
+
+      if (badgeC) {
+        if (st.allAutoRunning && (!hasManualSolvers || st.manualCopiedCount >= st.manualSolvers.length)) {
+          badgeC.textContent = hasManualSolvers
+            ? `✓ ${st.autoLaunchRunning}/${st.autoLaunchTotal} CLI + ${st.manualCopiedCount}/${st.manualSolvers.length} chat`
+            : `✓ ${st.autoLaunchRunning}/${st.autoLaunchTotal} running`;
+          badgeC.className = "badge badge-ok";
+        } else if (st.autoLaunchRunning > 0) {
+          badgeC.textContent = hasManualSolvers
+            ? `${st.autoLaunchRunning}/${st.autoLaunchTotal} CLI · ${st.manualCopiedCount}/${st.manualSolvers.length} chat`
+            : `${st.autoLaunchRunning}/${st.autoLaunchTotal} running`;
+          badgeC.className = "badge badge-warn";
+        } else {
+          badgeC.textContent = hasManualSolvers ? "Mixed launch" : "Ready to auto-launch";
+          badgeC.className = st.active === "c" ? "badge badge-accent" : "badge badge-muted";
+        }
+      }
+      if (descC) {
+        descC.textContent = hasManualSolvers
+          ? `Launch your configured CLI solver${st.autoLaunchTotal === 1 ? "" : "s"} automatically below, and open 1 chat tab inside the same workspace folder above for each remaining manual solver:`
+          : `Launch your configured solver${st.autoLaunchTotal === 1 ? "" : "s"} automatically in the background — no manual chats or copy-pasting needed.`;
+      }
+      if (launchBtnC) {
+        const cPrimary = st.active === "c" && !st.allAutoRunning;
+        launchBtnC.className = cPrimary ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
+        if (st.allAutoRunning) {
+          launchBtnC.classList.add("hidden");
+          launchBtnC.title = "";
+        } else if (st.autoLaunchRunning > 0) {
+          launchBtnC.classList.remove("hidden");
+          launchBtnC.textContent = "Launch Remaining Solvers";
+          launchBtnC.disabled = !isInit;
+          launchBtnC.title = "";
+        } else {
+          launchBtnC.classList.remove("hidden");
+          launchBtnC.textContent =
+            st.autoLaunchTotal === 1
+              ? "Launch Solver Automatically"
+              : `Launch ${st.autoLaunchTotal} Solvers Automatically`;
+          launchBtnC.disabled = !isInit;
+          launchBtnC.title = "";
+        }
+      }
+      if (stopBtnC) {
+        toggleHidden("btn-wiz-stop-solvers", st.autoLaunchRunning <= 0);
+      }
+      if (hasManualSolvers && wrapC) {
+        wrapC.innerHTML = buildManualButtonsHtml(st.manualSolvers, true);
+      }
+      if (manualWrapC) {
+        manualWrapC.innerHTML = buildManualButtonsHtml(st.autoSolvers.length ? st.autoSolvers : st.solvers, false);
+      }
+    } else {
+      if (badgeC) {
+        if (st.allSolversDone) {
+          badgeC.textContent = "✓ All Copied";
+          badgeC.className = "badge badge-ok";
+        } else if (st.solvers.length > 0) {
+          badgeC.textContent = `${st.copiedCount}/${st.solvers.length} copied`;
+          badgeC.className = st.active === "c" ? "badge badge-accent" : "badge badge-muted";
+        } else {
+          badgeC.textContent = "0 copied";
+          badgeC.className = "badge badge-muted";
+        }
+      }
+      if (descC) {
+        descC.textContent = "Open a separate chat tab for each solver inside the same workspace folder above and paste its prompt:";
+      }
+      if (wrapC) {
+        wrapC.innerHTML = buildManualButtonsHtml(st.solvers, true);
+      }
+    }
+  }
+
   async function loadWizardStep5() {
-    await refreshOverview({ silent: true });
-    await loadPrompts(false);
+    const tasks = [refreshOverview({ silent: true }), loadPrompts(false)];
+    if (!state.harnesses.length) tasks.push(loadWizardHarnesses());
+    await Promise.all(tasks);
     renderPortablePathGuidance();
     if (state.overview && state.overview.audit) {
       const audit = state.overview.audit;
@@ -2979,36 +9228,26 @@
           refresher: audit.refresher || {},
           hygiene: state.overview.hygiene || null,
           initialized: Boolean(state.overview.initialized),
+          showStartButtons: false,
         }
       );
-      const startBtn = $("btn-wiz-start-daemons");
-      if (startBtn) startBtn.disabled = !state.overview.initialized;
     }
-    const wrap = $("wiz-solver-buttons");
-    if (wrap) {
-      const solvers = (state.prompts && state.prompts.solvers) || [];
-      wrap.innerHTML =
-        solvers
-          .map(
-            (s) =>
-              `<button type="button" class="btn btn-secondary btn-sm js-copy-solver" data-worker="${esc(s.worker)}">Copy solver-${esc(s.worker)}.md</button>`
-          )
-          .join("") ||
-        `<span class="small muted">Provision workspace in Step 4 first to generate ready prompts.</span>`;
-    }
+    const isInit = Boolean((state.overview && state.overview.initialized) || state.wizardProvisionDone);
+    toggleHidden("wiz-launch-uninit-banner", isInit);
+    renderWizardStep5State();
+    syncWizardProgressUi();
   }
 
   // ---------- Settings Tab (schema_version: 2) ----------
 
-  function makeDefaultPool(name = "default", harness = "antigravity", workers = 4) {
+  function makeDefaultPool(name = "default", harness = "generic-mcp", workers = 4) {
     return {
       name,
       harness,
       model: "default",
+      effort: "default",
       workers,
       tier: "any",
-      max_attempt_minutes: 20,
-      daily_budget_usd: 0,
       on_quota_hit: "cooldown_and_shift",
       node_affinity: "any",
     };
@@ -3018,17 +9257,20 @@
     const base = makeDefaultPool(idx === 0 ? "default" : `pool-${idx + 1}`);
     if (!p || typeof p !== "object") return base;
     const workersNum = countPoolWorkers(p) || base.workers;
-    return {
+    const out = {
       name: String(p.name || base.name),
       harness: String(p.harness || base.harness),
       model: String(p.model || base.model),
+      effort: String(p.effort || base.effort).trim().toLowerCase() || "default",
       workers: workersNum,
       tier: String(p.tier || base.tier),
-      max_attempt_minutes: p.max_attempt_minutes ?? base.max_attempt_minutes,
-      daily_budget_usd: p.daily_budget_usd ?? base.daily_budget_usd,
       on_quota_hit: String(p.on_quota_hit || base.on_quota_hit),
       node_affinity: String(p.node_affinity || base.node_affinity),
     };
+    if (Array.isArray(p.worker_names)) {
+      out.worker_names = p.worker_names.map((w) => String(w));
+    }
+    return out;
   }
 
   function syncPoolsFromDom() {
@@ -3043,7 +9285,7 @@
         const key = el.getAttribute("data-pool-key");
         if (!key) return;
         const raw = String(el.value ?? "").trim();
-        if (key === "workers" || key === "max_attempt_minutes" || key === "daily_budget_usd") {
+        if (key === "workers") {
           item[key] = raw === "" ? "" : Number(raw);
         } else {
           item[key] = raw;
@@ -3055,84 +9297,130 @@
     return collected;
   }
 
-  function renderSettingsPools() {
+  function renderSettingsPools(opts = {}) {
+    hideHelpPopover();
     const container = $("set-pools-list");
     if (!container) return;
     if (!Array.isArray(state.settingsPools) || !state.settingsPools.length) {
       state.settingsPools = [makeDefaultPool()];
     }
+    const removedIdx = Number.isInteger(opts.removedIdx) ? opts.removedIdx : -1;
+    const openDetailsRows = new Set();
+    const savedPoolErrors = new Map();
+    container.querySelectorAll(".pool-row-card[data-pool-row]").forEach((row) => {
+      let idx = Number(row.getAttribute("data-pool-row"));
+      if (!Number.isInteger(idx) || idx < 0) return;
+      if (removedIdx >= 0) {
+        if (idx === removedIdx) return;
+        if (idx > removedIdx) idx -= 1;
+      }
+      const det = row.querySelector("details");
+      if (det && det.open) openDetailsRows.add(idx);
+      row.querySelectorAll(".field-error[data-err]").forEach((errEl) => {
+        const txt = String(errEl.textContent || "").trim();
+        if (!txt) return;
+        const rawKey = String(errEl.getAttribute("data-err") || "");
+        const m = rawKey.match(/^pools\.(\d+)\.(.+)$/);
+        if (m) savedPoolErrors.set(`pools.${idx}.${m[2]}`, txt);
+      });
+    });
+
+    const workersBounds = getPoolBounds("workers", 1, 64);
+    const validEfforts = getValidPoolEfforts();
     const canRemove = state.settingsPools.length > 1;
+    const helpTip = (title, text) =>
+      `<button type="button" class="help-tip" data-help-title="${esc(title)}" data-help="${esc(text)}" aria-label="Explain ${esc(title)}">?</button>`;
+    const labelWithHelp = (forId, labelTxt, helpTitle, helpText) =>
+      `<span class="field-label-row label-with-help"><label for="${esc(forId)}">${labelTxt}</label>${helpTip(helpTitle, helpText)}</span>`;
+
     container.innerHTML = state.settingsPools
       .map((p, idx) => {
         const harnessOptions = VALID_HARNESSES.map(
           (h) =>
-            `<option value="${esc(h)}"${p.harness === h ? " selected" : ""}>${esc(h)} (${esc(harnessLabel(h))})</option>`
+            `<option value="${esc(h)}"${p.harness === h ? " selected" : ""}>${esc(harnessLabel(h))}</option>`
         ).join("");
         const tierOptions = VALID_POOL_TIERS.map(
-          (t) => `<option value="${esc(t)}"${p.tier === t ? " selected" : ""}>${esc(t)}</option>`
+          (t) => `<option value="${esc(t)}"${p.tier === t ? " selected" : ""}>${esc(tierLabel(t))}</option>`
         ).join("");
         const quotaOptions = VALID_QUOTA_POLICIES.map(
           (q) =>
-            `<option value="${esc(q)}"${p.on_quota_hit === q ? " selected" : ""}>${esc(q)}</option>`
+            `<option value="${esc(q)}"${p.on_quota_hit === q ? " selected" : ""}>${esc(QUOTA_LABELS[q] || q)}</option>`
+        ).join("");
+        const effortUnsupported = EFFORT_UNSUPPORTED_HARNESSES.has(
+          String(p.harness || "").trim().toLowerCase()
+        );
+        const effortOptions = validEfforts.map(
+          (ef) =>
+            `<option value="${esc(ef)}"${String(p.effort || "default").toLowerCase() === ef ? " selected" : ""}>${esc(effortLabel(ef))}</option>`
         ).join("");
         const removeBtn = canRemove
           ? `<button type="button" class="btn btn-danger btn-xs js-remove-pool" data-pool-idx="${idx}">Remove Pool</button>`
           : "";
+        const detOpen = openDetailsRows.has(idx) ? " open" : "";
+        const errSpan = (field) => {
+          const key = `pools.${idx}.${field}`;
+          return `<span class="field-error" data-err="${key}">${esc(savedPoolErrors.get(key) || "")}</span>`;
+        };
         return `<div class="pool-row-card" data-pool-row="${idx}">
           <div class="subhead-row">
-            <strong class="mono">Pool #${idx + 1}: ${esc(p.name || "unnamed")}</strong>
+            <strong>Pool #${idx + 1}: <span class="mono">${esc(p.name || "unnamed")}</span></strong>
             ${removeBtn}
           </div>
-          <div class="form-grid-3">
+          <div class="form-grid-4">
             <div class="field">
-              <label>Pool Name</label>
-              <input type="text" class="mono" data-pool-idx="${idx}" data-pool-key="name" value="${esc(p.name)}" placeholder="default">
-              <span class="field-error" data-err="pools.${idx}.name"></span>
+              ${labelWithHelp(`set-pool-${idx}-name`, "Pool Name", "Pool Name", "Short label identifying this group of solvers (e.g. 'default', 'codex', 'claude'). Used in logs, prompts, and the dashboard.")}
+              <input type="text" id="set-pool-${idx}-name" class="mono" data-pool-idx="${idx}" data-pool-key="name" value="${esc(p.name)}" placeholder="default">
+              ${errSpan("name")}
             </div>
             <div class="field">
-              <label>Harness</label>
-              <select data-pool-idx="${idx}" data-pool-key="harness">${harnessOptions}</select>
-              <span class="field-error" data-err="pools.${idx}.harness"></span>
+              ${labelWithHelp(`set-pool-${idx}-harness`, "AI Harness", "AI Harness", "Which AI coding app or CLI runs solvers in this pool. CLI harnesses (Codex, Claude Code, Gemini CLI, Grok Build) can be started/stopped directly from the GUI; Antigravity and Any AI App (MCP) run in chat tabs.")}
+              <select id="set-pool-${idx}-harness" data-pool-idx="${idx}" data-pool-key="harness">${harnessOptions}</select>
+              ${errSpan("harness")}
             </div>
             <div class="field">
-              <label>Model</label>
-              <input type="text" class="mono" data-pool-idx="${idx}" data-pool-key="model" value="${esc(p.model)}" placeholder="default">
-              <span class="field-error" data-err="pools.${idx}.model"></span>
+              ${labelWithHelp(`set-pool-${idx}-workers`, `Parallel Solvers (${workersBounds.min}–${workersBounds.max})`, `Parallel Solvers (${workersBounds.min}–${workersBounds.max})`, "How many isolated solver folders to create in this pool. More solvers increase parallel attempts up to your compute and AI quota limits. Beyond 10 total solvers, extra workers run lease-free via local atomic locks.")}
+              <input type="number" id="set-pool-${idx}-workers" min="${workersBounds.min}" max="${workersBounds.max}" data-pool-idx="${idx}" data-pool-key="workers" value="${esc(p.workers)}">
+              ${errSpan("workers")}
             </div>
             <div class="field">
-              <label>Workers (1–64)</label>
-              <input type="number" min="1" max="64" data-pool-idx="${idx}" data-pool-key="workers" value="${esc(p.workers)}">
-              <span class="field-error" data-err="pools.${idx}.workers"></span>
-            </div>
-            <div class="field">
-              <label>Target Tier</label>
-              <select data-pool-idx="${idx}" data-pool-key="tier">${tierOptions}</select>
-              <span class="field-error" data-err="pools.${idx}.tier"></span>
-            </div>
-            <div class="field">
-              <label>Max Attempt (min)</label>
-              <input type="number" min="1" max="1440" data-pool-idx="${idx}" data-pool-key="max_attempt_minutes" value="${esc(p.max_attempt_minutes)}">
-              <span class="field-error" data-err="pools.${idx}.max_attempt_minutes"></span>
-            </div>
-            <div class="field">
-              <label>Daily Budget USD (0 = uncapped)</label>
-              <input type="number" min="0" step="0.5" data-pool-idx="${idx}" data-pool-key="daily_budget_usd" value="${esc(p.daily_budget_usd)}">
-              <span class="field-error" data-err="pools.${idx}.daily_budget_usd"></span>
-            </div>
-            <div class="field">
-              <label>On Quota Hit</label>
-              <select data-pool-idx="${idx}" data-pool-key="on_quota_hit">${quotaOptions}</select>
-              <span class="field-error" data-err="pools.${idx}.on_quota_hit"></span>
-            </div>
-            <div class="field">
-              <label>Node Affinity</label>
-              <input type="text" class="mono" data-pool-idx="${idx}" data-pool-key="node_affinity" value="${esc(p.node_affinity)}" placeholder="any">
-              <span class="field-error" data-err="pools.${idx}.node_affinity"></span>
+              ${labelWithHelp(`set-pool-${idx}-tier`, "Target Routing", "Target Routing", "Which open problems this pool prioritizes: 'Balanced mix' takes any open problem; 'Fast roots & leaves' focuses on quick standalone solves; 'Deep trees & rescues' works multi-step reductions; 'Rescues only' finishes partial sibling proofs.")}
+              <select id="set-pool-${idx}-tier" data-pool-idx="${idx}" data-pool-key="tier">${tierOptions}</select>
+              ${errSpan("tier")}
             </div>
           </div>
+          <details class="subtle-disclosure mt-8"${detOpen}>
+            <summary>Advanced pool options (model, effort, quota policy, machine preference)</summary>
+            <div class="form-grid-2 mt-8">
+              <div class="field">
+                ${labelWithHelp(`set-pool-${idx}-model`, "Model Label", "Model Label", "Optional model name passed to CLI launchers or shown in prompts (e.g. 'default', 'sonnet', 'o3'). Leave as 'default' to use your AI app's configured default model.")}
+                <input type="text" id="set-pool-${idx}-model" class="mono" data-pool-idx="${idx}" data-pool-key="model" value="${esc(p.model)}" placeholder="default">
+                ${errSpan("model")}
+              </div>
+              <div class="field">
+                ${labelWithHelp(`set-pool-${idx}-effort`, "Reasoning Effort", "Reasoning Effort", "Optional reasoning effort passed to CLI harnesses: Codex uses -c model_reasoning_effort=... (maps 'max' to 'xhigh'); Claude Code uses --effort ... (maps 'xhigh' to 'max'). Gemini CLI and Grok Build ignore this field entirely (unsupported in headless dispatch). Leave as 'App default' to inherit your app's default.")}
+                <select id="set-pool-${idx}-effort" data-pool-idx="${idx}" data-pool-key="effort"${effortUnsupported ? " disabled" : ""}>${effortOptions}</select>
+                <span class="field-help" data-pool-effort-note="${idx}">${effortUnsupported ? `Ignored for ${esc(harnessLabel(p.harness))} headless dispatch (unsupported).` : ""}</span>
+                ${errSpan("effort")}
+              </div>
+              <div class="field">
+                ${labelWithHelp(`set-pool-${idx}-quota`, "On Quota Hit", "On Quota Hit", "Enforced at runtime when this pool hits an AI provider rate limit or quota cap: 'Cooldown & shift targets' (cooldown_and_shift) cools down the affected worker/pool and stops live CLI workers while other pools keep working; 'Pause this pool' (pause_pool) pauses the affected pool cleanly until resumed.")}
+                <select id="set-pool-${idx}-quota" data-pool-idx="${idx}" data-pool-key="on_quota_hit">${quotaOptions}</select>
+                ${errSpan("on_quota_hit")}
+              </div>
+              <div class="field">
+                ${labelWithHelp(`set-pool-${idx}-affinity`, "Preferred Compute Machine", "Preferred Compute Machine (Node Affinity)", "Used when pooling multiple compile machines in Hybrid mode or multi-machine Admiral pools. Leave as 'any' to automatically pick the fastest healthy machine. To steer this pool's Lean checks to specific machine(s), enter a node id, tag, or transport (local, ssh, http) from Compute Nodes below.")}
+                <input type="text" id="set-pool-${idx}-affinity" class="mono" data-pool-idx="${idx}" data-pool-key="node_affinity" value="${esc(p.node_affinity)}" placeholder="any">
+                ${errSpan("node_affinity")}
+              </div>
+            </div>
+          </details>
         </div>`;
       })
       .join("");
+    if (Number.isInteger(opts.focusPoolIdx)) {
+      const focusEl = $(`set-pool-${opts.focusPoolIdx}-name`);
+      if (focusEl) focusEl.focus();
+    }
   }
 
   function addSettingsPoolRow() {
@@ -3146,8 +9434,9 @@
       n += 1;
       candidate = `pool-${n}`;
     }
-    state.settingsPools.push(makeDefaultPool(candidate, "claude-code", 2));
-    renderSettingsPools();
+    state.settingsPools.push(makeDefaultPool(candidate, "generic-mcp", 2));
+    renderSettingsPools({ focusPoolIdx: state.settingsPools.length - 1 });
+    state.settingsEditSeq += 1;
     setSettingsDirty(true);
   }
 
@@ -3156,7 +9445,8 @@
     if (state.settingsPools.length <= 1) return;
     if (idx < 0 || idx >= state.settingsPools.length) return;
     state.settingsPools.splice(idx, 1);
-    renderSettingsPools();
+    renderSettingsPools({ removedIdx: idx });
+    state.settingsEditSeq += 1;
     setSettingsDirty(true);
   }
 
@@ -3175,6 +9465,7 @@
     try {
       const { data } = await api("GET", "/api/settings");
       if (reqSeq !== state.settingsReqSeq || wsEpoch !== state.workspaceEpoch) return;
+      if (state.settingsDirty && !force) return;
       if (data.workspace_root) state.workspaceRoot = String(data.workspace_root);
       state.settings = data;
       renderGlobalBanners(data);
@@ -3189,15 +9480,65 @@
   function setBackendProviderValue(provider) {
     const sel = $("set-backend-provider");
     if (!sel) return;
+    sel.querySelectorAll("option[data-custom-provider]").forEach((opt) => opt.remove());
     const val = String(provider || "local").trim() || "local";
     const exists = Array.from(sel.options).some((o) => o.value === val);
     if (!exists) {
       const opt = document.createElement("option");
       opt.value = val;
       opt.textContent = `${val} (custom plugin)`;
+      opt.setAttribute("data-custom-provider", "1");
       sel.appendChild(opt);
     }
     sel.value = val;
+  }
+
+  function isSettingsRemoteOnly(settingsData = state.settings) {
+    const refSettings = settingsData && typeof settingsData === "object" ? settingsData : state.settings;
+    const curBe = (refSettings && refSettings.config && refSettings.config.backend) || {};
+    const provider = String(getVal("set-backend-provider", curBe.provider || "local"))
+      .trim()
+      .toLowerCase();
+    if (provider === "local") return false;
+    const fallbackLocal = getChecked("set-backend-fallback", curBe.fallback_local !== false);
+    if (fallbackLocal) return false;
+    if (hasEl("set-backend-nodes-json")) {
+      const nodesRaw = getVal("set-backend-nodes-json").trim();
+      if (!nodesRaw) return true;
+      try {
+        const parsed = JSON.parse(nodesRaw);
+        if (!Array.isArray(parsed)) {
+          return refSettings && typeof refSettings.uses_local_compute === "boolean"
+            ? !refSettings.uses_local_compute
+            : false;
+        }
+        return !parsed.some(
+          (n) =>
+            n &&
+            typeof n === "object" &&
+            String(n.transport || "").trim().toLowerCase() === "local"
+        );
+      } catch (_e) {
+        if (refSettings && typeof refSettings.uses_local_compute === "boolean") {
+          return !refSettings.uses_local_compute;
+        }
+        return isBackendRemoteOnly({ provider, nodes: curBe.nodes });
+      }
+    }
+    if (refSettings && typeof refSettings.uses_local_compute === "boolean") {
+      return !refSettings.uses_local_compute;
+    }
+    return isBackendRemoteOnly({ provider, nodes: curBe.nodes });
+  }
+
+  function syncLocalOnlyControlsVisibility(settingsData = state.settings) {
+    const remoteOnly = isSettingsRemoteOnly(settingsData);
+    toggleHidden("set-local-pace-field", remoteOnly);
+    toggleHidden("set-local-res-slots-field", remoteOnly);
+    toggleHidden("set-local-res-reserve-field", remoteOnly);
+    toggleHidden("set-local-elan-field", remoteOnly);
+    toggleHidden("set-remote-only-note", !remoteOnly);
+    return remoteOnly;
   }
 
   function populateSettingsForm(data) {
@@ -3242,12 +9583,13 @@
     setVal("set-hyg-int", hyg.interval_sec ?? 60);
     setVal("set-hyg-race-int", hyg.race_check_interval_sec ?? 90);
     setVal("set-hyg-spot-int", hyg.spot_check_interval_sec ?? 120);
-    setChecked("set-hyg-orphan-enforce", Boolean(hyg.orphan_guard_enforce));
+    setChecked("set-hyg-orphan-enabled", hyg.orphan_guard_enabled !== false);
 
     setVal("set-ov-warn", ov.claim_warn_minutes ?? 20);
     setVal("set-ov-stale", ov.claim_stale_minutes ?? 60);
     setVal("set-ov-idle", ov.idle_warn_minutes ?? 25);
-    setVal("set-ov-bytes", ov.max_proof_bytes ?? 524288);
+    setVal("set-ov-bytes", ov.max_proof_bytes ?? 1894400);
+    setChecked("set-ov-per-harness", ov.per_harness !== false);
     setVal("set-ov-argv", JSON.stringify(ov.nudge_command_argv || []));
 
     setVal("set-tool-elan", tools.elan_home || "");
@@ -3258,9 +9600,24 @@
 
     setBackendProviderValue(be.provider || "local");
     setChecked("set-backend-fallback", be.fallback_local !== false);
-    const defaultNodes = [{ id: "local", transport: "local", tags: ["default"] }];
-    const nodesVal = Array.isArray(be.nodes) && be.nodes.length ? be.nodes : defaultNodes;
-    setVal("set-backend-nodes-json", JSON.stringify(nodesVal, null, 2));
+    const rawNodesVal = Array.isArray(be.nodes) ? be.nodes : [];
+    state.settingsRedactedNodeIds = new Set();
+    const displayNodesVal = rawNodesVal.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+      const copyNode = { ...item };
+      const nid = String(copyNode.id || "").trim();
+      const hasSecret =
+        Boolean(copyNode.has_token) || String(copyNode.token || "").trim() === REDACTED_SENTINEL;
+      if (hasSecret) {
+        if (nid) state.settingsRedactedNodeIds.add(nid);
+        copyNode.token = REDACTED_SENTINEL;
+      }
+      delete copyNode.has_token;
+      return copyNode;
+    });
+    state.settingsTouchedBackendNodes = false;
+    setVal("set-backend-nodes-json", JSON.stringify(displayNodesVal, null, 2));
+    syncLocalOnlyControlsVisibility(data);
 
     clearFieldErrors();
   }
@@ -3285,8 +9642,11 @@
       }
       if (el) {
         el.textContent = el.textContent ? `${el.textContent}; ${String(msg)}` : String(msg);
-        const det = el.closest("details");
-        if (det) det.open = true;
+        let det = el.closest("details");
+        while (det) {
+          det.open = true;
+          det = det.parentElement ? det.parentElement.closest("details") : null;
+        }
         const field = el.closest(".field");
         const inp = field && field.querySelector("input, select, textarea");
         if (!firstInput && inp) firstInput = inp;
@@ -3345,7 +9705,7 @@
       argvParsed = Array.isArray(curOv.nudge_command_argv) ? curOv.nudge_command_argv : [];
     }
 
-    let nodesParsed = [{ id: "local", transport: "local", tags: ["default"] }];
+    let nodesParsed = [];
     if (hasEl("set-backend-nodes-json")) {
       const nodesRaw = getVal("set-backend-nodes-json").trim();
       if (nodesRaw) {
@@ -3359,19 +9719,43 @@
           ) {
             errors["backend.nodes"] = "Every entry in backend.nodes must be a JSON object.";
           } else {
-            nodesParsed = parsed;
+            nodesParsed = parsed.map((item) => {
+              const outNode = { ...item };
+              const nid = String(outNode.id || "").trim();
+              const hadRedacted =
+                Boolean(outNode.has_token) ||
+                (nid && state.settingsRedactedNodeIds.has(nid));
+              const rawTok = String(outNode.token || "").trim();
+              if (rawTok === REDACTED_SENTINEL) {
+                outNode.token = REDACTED_SENTINEL;
+              } else if (!rawTok && hadRedacted && !state.settingsTouchedBackendNodes) {
+                outNode.token = REDACTED_SENTINEL;
+              }
+              delete outNode.has_token;
+              return outNode;
+            });
           }
         } catch (_e) {
           errors["backend.nodes"] = "Invalid JSON array syntax for backend.nodes.";
         }
       }
     } else if (Array.isArray(curBe.nodes)) {
-      nodesParsed = curBe.nodes;
+      nodesParsed = curBe.nodes.map((item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+        const outNode = { ...item };
+        if (Boolean(outNode.has_token) && !String(outNode.token || "").trim()) {
+          outNode.token = REDACTED_SENTINEL;
+        }
+        delete outNode.has_token;
+        return outNode;
+      });
     }
 
     const rawPools = syncPoolsFromDom();
     const collectedPools = [];
     const seenPoolNames = new Set();
+    const workersBounds = getPoolBounds("workers", 1, 64);
+    let totalWorkers = 0;
     if (!rawPools.length) {
       errors["pools"] = "At least one worker pool is required.";
     } else {
@@ -3379,38 +9763,44 @@
         const name = String(p.name || "").trim().toLowerCase();
         if (!name) {
           errors[`pools.${idx}.name`] = "Pool name is required.";
+        } else if (!POOL_NAME_RE.test(name)) {
+          errors[`pools.${idx}.name`] =
+            "Pool name must match lowercase letters, digits, '-' or '_' (max 64 chars, starting with letter/digit).";
         } else if (seenPoolNames.has(name)) {
           errors[`pools.${idx}.name`] = `Duplicate pool name '${name}'.`;
         } else {
           seenPoolNames.add(name);
         }
         const workersNum = p.workers === "" ? NaN : Number(p.workers);
-        if (!Number.isInteger(workersNum) || workersNum < 1 || workersNum > 64) {
-          errors[`pools.${idx}.workers`] = "Workers must be an integer between 1 and 64.";
+        if (!Number.isInteger(workersNum) || workersNum < workersBounds.min || workersNum > workersBounds.max) {
+          errors[`pools.${idx}.workers`] = `Workers must be an integer between ${workersBounds.min} and ${workersBounds.max}.`;
+        } else {
+          totalWorkers += workersNum;
         }
-        const maxMinNum = p.max_attempt_minutes === "" ? NaN : Number(p.max_attempt_minutes);
-        if (!Number.isFinite(maxMinNum) || maxMinNum < 1) {
-          errors[`pools.${idx}.max_attempt_minutes`] = "Must be >= 1 minute.";
-        }
-        const budgetNum =
-          p.daily_budget_usd === "" || p.daily_budget_usd === null || p.daily_budget_usd === undefined
-            ? 0
-            : Number(p.daily_budget_usd);
-        if (!Number.isFinite(budgetNum) || budgetNum < 0) {
-          errors[`pools.${idx}.daily_budget_usd`] = "Must be >= 0.";
-        }
-        collectedPools.push({
+        const outPool = {
           name,
-          harness: String(p.harness || "antigravity").trim().toLowerCase(),
+          harness: String(p.harness || "generic-mcp").trim().toLowerCase(),
           model: String(p.model || "default").trim() || "default",
+          effort: String(p.effort || "default").trim().toLowerCase() || "default",
           workers: Number.isInteger(workersNum) ? workersNum : p.workers,
           tier: String(p.tier || "any").trim().toLowerCase(),
-          max_attempt_minutes: Number.isFinite(maxMinNum) ? maxMinNum : p.max_attempt_minutes,
-          daily_budget_usd: Number.isFinite(budgetNum) ? budgetNum : 0,
           on_quota_hit: String(p.on_quota_hit || "cooldown_and_shift").trim().toLowerCase(),
           node_affinity: String(p.node_affinity || "any").trim() || "any",
-        });
+        };
+        if (
+          Array.isArray(p.worker_names) &&
+          Number.isInteger(workersNum) &&
+          p.worker_names.length === workersNum
+        ) {
+          outPool.worker_names = p.worker_names.map((w) => String(w));
+        } else {
+          delete outPool.worker_names;
+        }
+        collectedPools.push(outPool);
       });
+      if (totalWorkers > workersBounds.max) {
+        errors["pools"] = `Total workers across all pools cannot exceed ${workersBounds.max} (currently ${totalWorkers}).`;
+      }
     }
 
     if (Object.keys(errors).length) {
@@ -3420,9 +9810,20 @@
       return null;
     }
 
+    const cfgExists = Boolean(
+      (state.settings && state.settings.has_config) ||
+        (state.overview && state.overview.has_config) ||
+        (state.doctor && state.doctor.has_config)
+    );
+    const cfgVersion = String((state.settings && state.settings.config_version) || "").trim();
+    if (cfgExists && !cfgVersion) {
+      toast("Settings version is missing or stale — reload Settings before saving.", "err");
+      return null;
+    }
+
     return {
       schema_version: 2,
-      config_version: (state.settings && state.settings.config_version) || "",
+      config_version: cfgVersion,
       github_handle: getVal("set-handle", curCfg.github_handle || "").trim(),
       aggressiveness: getVal("set-agg", curCfg.aggressiveness || "balanced"),
       pools: collectedPools,
@@ -3458,16 +9859,17 @@
         interval_sec: numOrRaw("set-hyg-int", curHyg.interval_sec ?? 60),
         race_check_interval_sec: numOrRaw("set-hyg-race-int", curHyg.race_check_interval_sec ?? 90),
         spot_check_interval_sec: numOrRaw("set-hyg-spot-int", curHyg.spot_check_interval_sec ?? 120),
-        orphan_guard_enforce: getChecked(
-          "set-hyg-orphan-enforce",
-          Boolean(curHyg.orphan_guard_enforce)
+        orphan_guard_enabled: getChecked(
+          "set-hyg-orphan-enabled",
+          curHyg.orphan_guard_enabled !== false
         ),
       },
       overseer: {
         claim_warn_minutes: numOrRaw("set-ov-warn", curOv.claim_warn_minutes ?? 20),
         claim_stale_minutes: numOrRaw("set-ov-stale", curOv.claim_stale_minutes ?? 60),
         idle_warn_minutes: numOrRaw("set-ov-idle", curOv.idle_warn_minutes ?? 25),
-        max_proof_bytes: numOrRaw("set-ov-bytes", curOv.max_proof_bytes ?? 524288),
+        max_proof_bytes: numOrRaw("set-ov-bytes", curOv.max_proof_bytes ?? 1894400),
+        per_harness: getChecked("set-ov-per-harness", curOv.per_harness !== false),
         nudge_command_argv: argvParsed,
       },
       backend: {
@@ -3488,44 +9890,97 @@
   async function testBackendHealth() {
     const btn = $("btn-test-backend");
     const outEl = $("set-backend-health-out");
+    const curBe = (state.settings && state.settings.config && state.settings.config.backend) || {};
+    let nodesParsed = [];
+    if (hasEl("set-backend-nodes-json")) {
+      const nodesRaw = getVal("set-backend-nodes-json").trim();
+      if (nodesRaw) {
+        try {
+          const parsed = JSON.parse(nodesRaw);
+          if (!Array.isArray(parsed) || parsed.some((it) => !it || typeof it !== "object" || Array.isArray(it))) {
+            showFieldErrors({
+              "backend.nodes": "Every entry in backend.nodes must be a JSON object inside a JSON array.",
+            });
+            if (outEl) {
+              outEl.textContent = "Fix Compute Nodes JSON before testing.";
+              outEl.title = "";
+            }
+            return;
+          }
+          nodesParsed = parsed.map((item) => {
+            const outNode = { ...item };
+            const nid = String(outNode.id || "").trim();
+            const hadRedacted =
+              Boolean(outNode.has_token) ||
+              (nid && state.settingsRedactedNodeIds.has(nid));
+            const rawTok = String(outNode.token || "").trim();
+            if (rawTok === REDACTED_SENTINEL || (!rawTok && hadRedacted && !state.settingsTouchedBackendNodes)) {
+              outNode.token = REDACTED_SENTINEL;
+            }
+            delete outNode.has_token;
+            return outNode;
+          });
+        } catch (_e) {
+          showFieldErrors({
+            "backend.nodes": "Invalid JSON array syntax for backend.nodes.",
+          });
+          if (outEl) {
+            outEl.textContent = "Fix Compute Nodes JSON before testing.";
+            outEl.title = "";
+          }
+          return;
+        }
+      }
+    } else if (Array.isArray(curBe.nodes)) {
+      nodesParsed = cloneJson(curBe.nodes);
+    }
+    const draftBackend = {
+      provider: getVal("set-backend-provider", curBe.provider || "local").trim() || "local",
+      fallback_local: getChecked("set-backend-fallback", curBe.fallback_local !== false),
+      nodes: nodesParsed,
+    };
+
     if (btn) btn.disabled = true;
     if (outEl) {
-      outEl.textContent = "Probing compute backend nodes...";
+      outEl.textContent = "Probing draft compute backend nodes...";
       outEl.title = "";
     }
     const reqSeq = ++state.backendHealthReqSeq;
     const wsEpoch = state.workspaceEpoch;
     try {
-      const { ok, data } = await api("GET", "/api/backend/health?force=1");
+      const { ok, data } = await api("POST", "/api/wizard/test-backend", { backend: draftBackend });
       if (reqSeq !== state.backendHealthReqSeq || wsEpoch !== state.workspaceEpoch) return;
       const health =
         data && data.health && typeof data.health === "object" ? data.health : data || {};
-      const isOk = Boolean(ok && health.ok !== false);
-      const bName = health.backend_name || health.provider || "local";
-      const totalSlots = health.total_slots ?? 0;
+      const isOk = Boolean(ok && (!data || data.ok !== false) && health.ok !== false);
+      const bName = health.backend_name || health.provider || draftBackend.provider || "local";
+      const totalSlots = health.max_slots ?? health.total_slots ?? 0;
       const freeSlots = health.free_slots ?? 0;
       const lat = Number(health.latency_ms);
-      const latTxt = Number.isFinite(lat) ? `${Math.round(lat)}ms` : "--ms";
+      const latPart = Number.isFinite(lat) && lat > 0 ? ` · ${Math.round(lat)}ms` : "";
       const nodes = Array.isArray(health.nodes) ? health.nodes : [];
-      const nodeSummaries = nodes.map((n) => {
-        const nOk = n.ok !== false ? "OK" : "ERR";
-        const nLat = Number.isFinite(Number(n.latency_ms))
-          ? `${Math.round(Number(n.latency_ms))}ms`
-          : "--ms";
-        return `${n.id || "node"}(${n.transport || "local"}:${nOk} ${n.free_slots ?? 0}/${n.max_slots ?? 0} ${nLat})`;
-      });
+      const multiNodeSummaries =
+        nodes.length > 1
+          ? nodes.map((n) => {
+              const nOk = n.ok !== false ? "Ready" : "Offline";
+              const nLat = Number.isFinite(Number(n.latency_ms)) && Number(n.latency_ms) > 0
+                ? ` ${Math.round(Number(n.latency_ms))}ms`
+                : "";
+              return `${n.id || n.node_id || "node"}: ${nOk} (${n.free_slots ?? 0}/${n.max_slots ?? n.total_slots ?? 0}${nLat})`;
+            })
+          : [];
       const summary =
-        `${isOk ? "OK" : "ERR"} · ${bName} · ${freeSlots}/${totalSlots} free · ${latTxt}` +
-        (nodeSummaries.length ? ` · ${nodeSummaries.join(", ")}` : "") +
-        (!nodeSummaries.length && health.message ? ` · ${health.message}` : "");
+        `${isOk ? "✓ Ready" : "✗ Offline"} · ${bName} · ${freeSlots}/${totalSlots} slots free${latPart}` +
+        (multiNodeSummaries.length ? ` · ${multiNodeSummaries.join(", ")}` : "") +
+        (!isOk && (health.message || (data && data.error)) ? ` · ${health.message || data.error}` : "");
       if (outEl) {
         outEl.textContent = summary;
         outEl.title = health.message || summary;
       }
       toast(
         isOk
-          ? `Backend '${bName}' healthy (${freeSlots}/${totalSlots} slots free).`
-          : `Backend '${bName}' check reported errors.`,
+          ? `Draft backend '${bName}' healthy (${freeSlots}/${totalSlots} slots free).`
+          : `Draft backend '${bName}' check reported errors.`,
         isOk ? "ok" : "warn"
       );
     } catch (err) {
@@ -3540,53 +9995,153 @@
     }
   }
 
-  function renderReloadImpact(impact, savedConfig) {
+  function showSettingsConflictBanner(message) {
     const banner = $("settings-reload-banner");
     const textEl = $("settings-reload-text");
     const actEl = $("settings-reload-actions");
     if (!banner || !textEl || !actEl) return;
 
-    const missingWorkers = Array.isArray(impact.missing_workers) ? impact.missing_workers : [];
-    const missingSubmitters = Array.isArray(impact.missing_submitters)
-      ? impact.missing_submitters
-      : [];
-    const provisionFirst = Boolean(
-      impact.needs_worktree_provision && missingSubmitters.length > 0
+    const msg = String(
+      message ||
+        "fleet.config.json changed elsewhere. Your unsaved edits have been kept — reload from disk before saving."
     );
-
-    const notes = [];
-    if (impact.hot_reloaded && impact.hot_reloaded.length) {
-      notes.push(`Hot-reloaded live (no restart needed): ${impact.hot_reloaded.join(", ")}.`);
-    }
-    if (impact.prompts_regenerated) {
-      notes.push("Regenerated ready prompts in prompts/ready/.");
-    }
-    if (impact.needs_worktree_provision) {
-      const miss = [...missingWorkers, ...missingSubmitters];
-      notes.push(`Missing worktrees for: ${miss.join(", ")}.`);
-    }
-    if (provisionFirst && impact.needs_daemon_restart) {
-      notes.push("Provision missing submitter worktrees first, then restart daemons.");
-    } else if (impact.needs_daemon_restart) {
-      notes.push("Restart managed daemons to apply submission/discovery/hygiene/submitter changes.");
-    }
-    if (!notes.length) {
-      notes.push("Saved fleet.config.json cleanly (backup written to fleet.config.json.bak).");
-    }
-
-    banner.className =
-      "banner " +
-      (impact.needs_daemon_restart || impact.needs_worktree_provision
-        ? "banner-warn"
-        : "banner-ok");
-    textEl.innerHTML = `<strong>Settings Saved.</strong> <span>${esc(notes.join(" "))}</span>`;
+    banner.className = "banner banner-warn";
+    textEl.innerHTML = `<strong>Configuration Conflict.</strong> <span>${esc(msg)}</span>`;
     actEl.innerHTML = "";
 
-    const makeProvisionBtn = () => {
+    const reloadBtn = document.createElement("button");
+    reloadBtn.type = "button";
+    reloadBtn.className = "btn btn-primary btn-sm";
+    reloadBtn.textContent = "Reload from Disk";
+    reloadBtn.addEventListener("click", async () => {
+      if (
+        state.settingsDirty &&
+        !window.confirm("Discard your unsaved Settings changes and reload the latest config from disk?")
+      ) {
+        return;
+      }
+      reloadBtn.disabled = true;
+      try {
+        await loadSettings(true);
+        toggleHidden("settings-reload-banner", true);
+        toast("Reloaded latest settings from disk.", "info");
+      } finally {
+        reloadBtn.disabled = false;
+      }
+    });
+    actEl.appendChild(reloadBtn);
+  }
+
+  function renderReloadImpact(impact, savedConfig, autoApply = null) {
+    const banner = $("settings-reload-banner");
+    const textEl = $("settings-reload-text");
+    const actEl = $("settings-reload-actions");
+    if (!banner || !textEl || !actEl) return;
+    const imp = impact && typeof impact === "object" ? impact : {};
+
+    const aa = autoApply || {
+      worktreesSynced: [],
+      worktreesError: "",
+      needsFullProvision: false,
+      servicesRestarted: false,
+      servicesError: "",
+      daemonRestartSkipped: false,
+      poolsRestarted: [],
+      poolsStoppedOnly: [],
+      poolsRestartSkipped: [],
+      poolsManualHandoff: [],
+      poolsRemovedStopped: [],
+      overseersRemovedStopped: [],
+      poolsError: "",
+    };
+
+    const notes = [];
+    const warnings = [];
+    if (imp.hot_reloaded && imp.hot_reloaded.length) {
+      notes.push(`Hot-reloaded live: ${imp.hot_reloaded.join(", ")}.`);
+    }
+    if (imp.will_apply_on_start && imp.will_apply_on_start.length) {
+      notes.push(`Will apply when services start: ${imp.will_apply_on_start.join(", ")}.`);
+    }
+    if (imp.prompts_regenerated) {
+      notes.push("Prompts updated automatically.");
+    }
+    if (aa.worktreesSynced && aa.worktreesSynced.length) {
+      notes.push(`Created solver folders: ${aa.worktreesSynced.join(", ")}.`);
+    }
+    if (aa.servicesRestarted) {
+      notes.push("Background services restarted automatically.");
+    }
+    if (aa.poolsRestarted && aa.poolsRestarted.length) {
+      notes.push(`Restarted active solver pool${aa.poolsRestarted.length === 1 ? "" : "s"}: ${aa.poolsRestarted.join(", ")}.`);
+    }
+    if (aa.poolsRemovedStopped && aa.poolsRemovedStopped.length) {
+      notes.push(`Stopped removed pool${aa.poolsRemovedStopped.length === 1 ? "" : "s"}: ${aa.poolsRemovedStopped.join(", ")}.`);
+    } else if (!autoApply && Array.isArray(imp.removed_running_pools) && imp.removed_running_pools.length) {
+      warnings.push(`Removed running pool(s) need stopping: ${imp.removed_running_pools.join(", ")}.`);
+    }
+    if (aa.overseersRemovedStopped && aa.overseersRemovedStopped.length) {
+      notes.push(`Stopped removed overseer${aa.overseersRemovedStopped.length === 1 ? "" : "s"}: ${aa.overseersRemovedStopped.join(", ")}.`);
+    } else if (!autoApply && Array.isArray(imp.removed_running_overseers) && imp.removed_running_overseers.length) {
+      warnings.push(`Removed running overseer(s) need stopping: ${imp.removed_running_overseers.join(", ")}.`);
+    }
+
+    if (Array.isArray(imp.warnings) && imp.warnings.length) {
+      imp.warnings.forEach((w) => {
+        if (w) warnings.push(String(w));
+      });
+    }
+    if (aa.needsFullProvision) {
+      warnings.push("Base repositories are not cloned yet — finish Setup Step 4 to create workspace folders.");
+    } else if (aa.worktreesError) {
+      warnings.push(`Could not create missing solver folders automatically: ${aa.worktreesError}`);
+    }
+    if (aa.daemonRestartSkipped) {
+      warnings.push("Background service restart was skipped until workspace folder setup completes.");
+    } else if (aa.servicesError) {
+      warnings.push(`Automatic service restart failed: ${aa.servicesError}`);
+    }
+    if (aa.poolsStoppedOnly && aa.poolsStoppedOnly.length) {
+      warnings.push(
+        `Stopped pool${aa.poolsStoppedOnly.length === 1 ? "" : "s"} without restarting: ${aa.poolsStoppedOnly.join(", ")}.`
+      );
+    }
+    if (aa.poolsRestartSkipped && aa.poolsRestartSkipped.length) {
+      warnings.push(
+        `Affected running pool${aa.poolsRestartSkipped.length === 1 ? "" : "s"} not restarted yet (fleet paused or folder setup pending): ${aa.poolsRestartSkipped.join(", ")}.`
+      );
+    }
+    if (aa.poolsManualHandoff && aa.poolsManualHandoff.length) {
+      warnings.push(
+        `Pool${aa.poolsManualHandoff.length === 1 ? "" : "s"} switched to manual chat (MCP) — open chat tab(s) using updated Prompts: ${aa.poolsManualHandoff.join(", ")}.`
+      );
+    }
+    if (aa.poolsError) {
+      warnings.push(`Could not restart affected solver pool(s): ${aa.poolsError}`);
+    }
+
+    actEl.innerHTML = "";
+    if (!warnings.length) {
+      if (!notes.length) {
+        notes.push(
+          imp.backup_written
+            ? "Saved fleet.config.json cleanly (backup written to fleet.config.json.bak)."
+            : "Saved fleet.config.json cleanly."
+        );
+      }
+      banner.className = "banner banner-ok";
+      textEl.innerHTML = `<strong>Settings Saved.</strong> <span>${esc(notes.join(" "))}</span>`;
+      return;
+    }
+
+    banner.className = "banner banner-warn";
+    textEl.innerHTML = `<strong>Settings Saved (attention needed).</strong> <span>${esc([...notes, ...warnings].join(" "))}</span>`;
+
+    if (aa.needsFullProvision || aa.worktreesError) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = provisionFirst ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
-      btn.textContent = "Provision Missing Worktrees";
+      btn.className = "btn btn-primary btn-sm";
+      btn.textContent = aa.needsFullProvision ? "Open Setup Step 4" : "Retry Folder Setup";
       btn.addEventListener("click", () => {
         const cfg = savedConfig || {};
         const sub = cfg.submission || {};
@@ -3596,70 +10151,58 @@
         const totalW = countWorkersFromPools(pools) || 4;
         switchTab("wizard");
         setWizardStep(4);
-        startWizardProvision({
-          workspace_dir: state.workspaceRoot || "",
-          github_handle: cfg.github_handle || "",
-          aggressiveness: cfg.aggressiveness || "balanced",
-          pools,
-          harness: firstPool.harness || "antigravity",
-          model: firstPool.model || "default",
-          tier: firstPool.tier || "any",
-          workers: totalW,
-          submitters: Number(sub.submitters || 1),
-          submission_mode: subMode,
-          ssh_key_path: subMode === "pr" ? "" : sub.ssh_key_path || "",
-          skip_clone: false,
-          skip_cache: true,
-          register_harnesses: [],
-        });
+        if (!aa.needsFullProvision) {
+          startWizardProvision({
+            workspace_dir: state.workspaceRoot || "",
+            github_handle: cfg.github_handle || "",
+            aggressiveness: cfg.aggressiveness || "balanced",
+            pools,
+            harness: firstPool.harness || "generic-mcp",
+            model: firstPool.model || "default",
+            tier: firstPool.tier || "any",
+            workers: totalW,
+            submitters: Number(sub.submitters || 1),
+            submission_mode: subMode,
+            ssh_key_path: subMode === "pr" ? "" : sub.ssh_key_path || "",
+            skip_clone: false,
+            register_harnesses: [],
+          });
+        }
       });
-      return btn;
-    };
+      actEl.appendChild(btn);
+    }
 
-    const makeRestartBtn = () => {
+    if (aa.servicesError) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = provisionFirst ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm";
-      btn.textContent = "Restart Daemons";
+      btn.className = "btn btn-secondary btn-sm";
+      btn.textContent = "Retry Restart";
       btn.addEventListener("click", async () => {
         btn.disabled = true;
         state.overviewReqSeq += 1;
         try {
-          const { ok, data } = await api("POST", "/api/daemons/restart", {});
+          const { ok, data } = await api("POST", "/api/daemons/restart", { only: "all" });
           if (!ok || !data || !data.ok) {
-            toast(formatDaemonFailure("Daemon restart failed", data), "err");
+            toast(formatDaemonFailure("Service restart failed", data), "err");
           } else {
-            toast("Restarted managed daemons with new config.", "ok");
-            if (!impact.needs_worktree_provision) {
-              banner.classList.add("hidden");
-            } else {
-              btn.remove();
-            }
+            toast("Restarted background services with new config.", "ok");
+            banner.classList.add("hidden");
           }
           await refreshOverview({ silent: true });
         } catch (err) {
           if (!err.handled) {
             toast(
               err.data
-                ? formatDaemonFailure("Daemon restart failed", err.data)
-                : `Daemon restart failed: ${err.message}`,
+                ? formatDaemonFailure("Service restart failed", err.data)
+                : `Service restart failed: ${err.message}`,
               "err"
             );
           }
-          await refreshOverview({ silent: true });
         } finally {
           btn.disabled = false;
         }
       });
-      return btn;
-    };
-
-    if (provisionFirst) {
-      if (impact.needs_worktree_provision) actEl.appendChild(makeProvisionBtn());
-      if (impact.needs_daemon_restart) actEl.appendChild(makeRestartBtn());
-    } else {
-      if (impact.needs_daemon_restart) actEl.appendChild(makeRestartBtn());
-      if (impact.needs_worktree_provision) actEl.appendChild(makeProvisionBtn());
+      actEl.appendChild(btn);
     }
   }
 
@@ -3669,33 +10212,190 @@
     const themeBtn = $("btn-theme-toggle");
     if (themeBtn) themeBtn.addEventListener("click", toggleTheme);
 
+    const opacitySlider = $("ui-opacity-slider");
+    if (opacitySlider) {
+      opacitySlider.addEventListener("input", () => {
+        applyUiOpacity(opacitySlider.value, { persist: true, immediate: false });
+      });
+      opacitySlider.addEventListener("change", () => {
+        applyUiOpacity(opacitySlider.value, { persist: true, immediate: true });
+      });
+    }
+
+    // Side-rail Overseer Feeds & Solvers Feeds sort / expand-collapse / open-state persistence
+    const ovSortSel = $("ov-overseer-sort");
+    if (ovSortSel) {
+      ovSortSel.addEventListener("change", () => {
+        state.overseerFeedSort = normalizeFeedSort(ovSortSel.value);
+        safeStorageSet(window.localStorage, "lts_overseer_feed_sort", state.overseerFeedSort);
+        saveUiPrefsToServer({ overseer_feed_sort: state.overseerFeedSort }, { immediate: true });
+        if (state.overview) renderSideFeeds(state.overview);
+      });
+    }
+    const svSortSel = $("ov-solver-sort");
+    if (svSortSel) {
+      svSortSel.addEventListener("change", () => {
+        state.solverFeedSort = normalizeFeedSort(svSortSel.value);
+        safeStorageSet(window.localStorage, "lts_solver_feed_sort", state.solverFeedSort);
+        saveUiPrefsToServer({ solver_feed_sort: state.solverFeedSort }, { immediate: true });
+        if (state.overview) renderSideFeeds(state.overview);
+      });
+    }
+    const ovToggleBtn = $("btn-overseer-feeds-toggle");
+    if (ovToggleBtn) {
+      ovToggleBtn.addEventListener("click", () => {
+        const items = (state.overview && state.overview.feeds && state.overview.feeds.overseers) || [];
+        const allOpen = items.length > 0 && items.every((it) => state.openFeedItems.has(String(it.id || "")));
+        if (!allOpen) {
+          Array.from(state.closedFeedGroups).forEach((k) => {
+            if (k.startsWith("overseer:")) state.closedFeedGroups.delete(k);
+          });
+        }
+        items.forEach((it) => {
+          const id = String(it.id || "");
+          if (!id) return;
+          if (allOpen) state.openFeedItems.delete(id);
+          else state.openFeedItems.add(id);
+        });
+        if (state.overview) renderSideFeeds(state.overview);
+        if (!allOpen) refreshOpenFeedTranscripts();
+      });
+    }
+    const svToggleBtn = $("btn-solver-feeds-toggle");
+    if (svToggleBtn) {
+      svToggleBtn.addEventListener("click", () => {
+        const items = (state.overview && state.overview.feeds && state.overview.feeds.solvers) || [];
+        const allOpen = items.length > 0 && items.every((it) => state.openFeedItems.has(String(it.id || "")));
+        if (!allOpen) {
+          Array.from(state.closedFeedGroups).forEach((k) => {
+            if (k.startsWith("solver:")) state.closedFeedGroups.delete(k);
+          });
+        }
+        items.forEach((it) => {
+          const id = String(it.id || "");
+          if (!id) return;
+          if (allOpen) state.openFeedItems.delete(id);
+          else state.openFeedItems.add(id);
+        });
+        if (state.overview) renderSideFeeds(state.overview);
+        if (!allOpen) refreshOpenFeedTranscripts();
+      });
+    }
+    ["ov-overseer-feeds-list", "ov-solver-feeds-list"].forEach((railId) => {
+      const el = $(railId);
+      if (!el) return;
+      el.addEventListener(
+        "toggle",
+        (ev) => {
+          if (state._renderingFeeds) return;
+          const det = ev.target;
+          if (!det || det.tagName !== "DETAILS") return;
+          const txToolKey = det.getAttribute("data-tx-tool-key");
+          if (txToolKey) {
+            if (det.open) state.openTxToolKeys.add(txToolKey);
+            else state.openTxToolKeys.delete(txToolKey);
+            return;
+          }
+          const itemId = det.getAttribute("data-feed-item-id");
+          if (itemId) {
+            if (det.open) {
+              state.openFeedItems.add(itemId);
+              if (getFeedViewMode(itemId) === "session") {
+                fetchFeedTranscript(itemId, { force: true });
+              }
+            } else {
+              state.openFeedItems.delete(itemId);
+            }
+            const btnId = railId === "ov-overseer-feeds-list" ? "btn-overseer-feeds-toggle" : "btn-solver-feeds-toggle";
+            const items = (state.overview && state.overview.feeds && (railId === "ov-overseer-feeds-list" ? state.overview.feeds.overseers : state.overview.feeds.solvers)) || [];
+            const btn = $(btnId);
+            if (btn && items.length) {
+              btn.textContent = items.every((it) => state.openFeedItems.has(String(it.id || ""))) ? "Collapse All" : "Expand All";
+            }
+            return;
+          }
+          const grpKey = det.getAttribute("data-feed-group-key");
+          if (grpKey) {
+            if (det.open) state.closedFeedGroups.delete(grpKey);
+            else state.closedFeedGroups.add(grpKey);
+          }
+        },
+        true
+      );
+      el.addEventListener("click", (ev) => {
+        const t = ev.target instanceof Element ? ev.target : null;
+        if (!t) return;
+        const modeBtn = t.closest(".js-feed-mode-btn");
+        if (modeBtn) {
+          ev.stopPropagation();
+          const fid = modeBtn.getAttribute("data-feed-id") || "";
+          const nextMode = modeBtn.getAttribute("data-feed-mode") === "events" ? "events" : "session";
+          if (!fid) return;
+          state.feedViewMode.set(fid, nextMode);
+          if (state.overview) renderSideFeeds(state.overview);
+          if (nextMode === "session") fetchFeedTranscript(fid, { force: true });
+          return;
+        }
+        const jumpBtn = t.closest(".js-tx-jump-latest");
+        if (jumpBtn) {
+          ev.stopPropagation();
+          const fid = jumpBtn.getAttribute("data-feed-id") || "";
+          const safeId = CSS.escape ? CSS.escape(fid) : fid;
+          const scroller = el.querySelector(`[data-feed-tx-container="${safeId}"]`);
+          state.feedPinnedBottom.set(fid, true);
+          if (scroller) scroller.scrollTop = scroller.scrollHeight;
+          jumpBtn.classList.add("hidden");
+        }
+      });
+      el.addEventListener(
+        "scroll",
+        (ev) => {
+          if (state._renderingFeeds) return;
+          const sc = ev.target;
+          if (!(sc instanceof Element) || !sc.hasAttribute("data-feed-tx-container")) return;
+          const fid = sc.getAttribute("data-feed-tx-container") || "";
+          if (!fid) return;
+          const dist = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+          const pinned = dist <= 36;
+          state.feedPinnedBottom.set(fid, pinned);
+          const safeId = CSS.escape ? CSS.escape(fid) : fid;
+          const jumpBtn = el.querySelector(`[data-tx-jump-btn="${safeId}"]`);
+          if (jumpBtn) jumpBtn.classList.toggle("hidden", pinned);
+        },
+        true
+      );
+    });
+
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
-    // Quit GUI Server (keeps background daemons running)
+    // Quit GUI Server (keeps background services running)
     const quitBtn = $("btn-quit-gui");
     if (quitBtn) {
       quitBtn.addEventListener("click", async () => {
-        if (
-          !window.confirm(
-            "Stop the local GUI server? Managed background daemons will keep running."
-          )
-        ) {
+        const msg = state.trayActive
+          ? "Stop the local GUI server and remove the tray icon? Background services will keep running."
+          : "Stop the local GUI server? Background services will keep running.";
+        if (!window.confirm(msg)) {
           return;
         }
         quitBtn.disabled = true;
         try {
+          await flushPendingUiPrefs();
           await api("POST", "/api/shutdown", {});
           state.serverStopped = true;
-          stopPolling();
-          if (state.provTimer) {
-            clearTimeout(state.provTimer);
-            state.provTimer = null;
-          }
+          clearPendingTimers();
+          hideHelpPopover();
           broadcastSync("server_shutdown");
+          authToken = "";
+          safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
+          safeStorageRemove(window.localStorage, SYNC_CHANNEL_NAME);
           setText("sync-indicator", "Server stopped");
-          showDisconnectBanner(SERVER_STOPPED_MSG);
+          showDisconnectBanner(SERVER_STOPPED_MSG, {
+            title: "GUI Server Stopped",
+            showRetry: false,
+          });
           toast(SERVER_STOPPED_MSG, "info");
         } catch (err) {
           quitBtn.disabled = false;
@@ -3708,21 +10408,72 @@
     const retryBtn = $("btn-reconnect-retry");
     if (retryBtn) {
       retryBtn.addEventListener("click", async () => {
-        if (state.sessionExpired) {
-          const stored = safeStorageGet(window.sessionStorage, SESSION_TOKEN_KEY);
-          if (!stored) {
+        if (retryBtn.disabled) return;
+        retryBtn.disabled = true;
+        const origLabel = retryBtn.textContent;
+        retryBtn.textContent = "Retrying...";
+        try {
+          if (!authToken && pendingBootstrapNonce) {
+            const exchanged = await exchangeBootstrapToken(pendingBootstrapNonce);
+            if (!exchanged) return;
+            await completeBootstrap();
+            if (!state.sessionExpired && !state.serverStopped) {
+              if (quitBtn) quitBtn.disabled = false;
+              hideDisconnectBanner();
+              scheduleNextPoll();
+            }
+            return;
+          }
+          if (state.sessionExpired) {
             toast(SESSION_EXPIRED_MSG, "warn");
             return;
           }
-          authToken = stored;
-          state.sessionExpired = false;
+          state.pollFailureCount = 0;
+          const ok = await refreshOverview({
+            manual: true,
+            refreshProfile: true,
+            allowWhenStopped: true,
+          });
+          if (ok) {
+            if (quitBtn) quitBtn.disabled = false;
+            scheduleNextPoll();
+          }
+        } finally {
+          retryBtn.disabled = false;
+          retryBtn.textContent = origLabel || "Retry";
         }
-        state.serverStopped = false;
-        state.pollFailureCount = 0;
-        const ok = await refreshOverview({ manual: true });
-        if (ok) {
-          if (quitBtn) quitBtn.disabled = false;
-          scheduleNextPoll();
+      });
+    }
+
+    // Global Workspace Repair / Backup Restore button (shown only on config errors)
+    const repairBtn = $("btn-repair-workspace");
+    if (repairBtn) {
+      repairBtn.addEventListener("click", async () => {
+        repairBtn.disabled = true;
+        try {
+          const { ok, data } = await api("POST", "/api/workspace/repair", {});
+          if (!ok) {
+            toast((data && data.error) || "Workspace repair failed.", "err");
+          } else {
+            const fixedN = (data && Array.isArray(data.fixed) ? data.fixed.length : 0);
+            const cleanN = (data && Array.isArray(data.cleaned) ? data.cleaned.length : 0);
+            const manN = (data && Array.isArray(data.manual_review) ? data.manual_review.length : 0);
+            if (fixedN || cleanN) {
+              toast(`Repaired workspace (${fixedN} fixed, ${cleanN} cleaned${manN ? `, ${manN} need review` : ""}).`, "ok");
+            } else if (manN) {
+              toast(`${manN} item(s) need manual review: ${data.manual_review[0]}`, "warn");
+            } else {
+              toast("Workspace checked — no broken artifacts found.", "info");
+            }
+            broadcastSync("config_saved");
+          }
+          await refreshOverview({ silent: true, force: true });
+          await loadWizardData();
+          if (state.activeTab === "settings") await loadSettings();
+        } catch (err) {
+          if (!err.handled) toast(`Repair failed: ${err.message}`, "err");
+        } finally {
+          repairBtn.disabled = false;
         }
       });
     }
@@ -3741,7 +10492,7 @@
             toast("Cleared external blocker — fleet may resume claiming targets.", "ok");
             broadcastSync("config_saved");
           }
-          await refreshOverview({ silent: true });
+          await refreshOverview({ silent: true, force: true });
         } catch (err) {
           if (!err.handled) toast(`Unblock failed: ${err.message}`, "err");
         } finally {
@@ -3754,55 +10505,100 @@
     const refreshBtn = $("btn-refresh-now");
     if (refreshBtn) {
       refreshBtn.addEventListener("click", async () => {
+        if (refreshBtn.disabled) return;
         if (state.sessionExpired) {
           toast(SESSION_EXPIRED_MSG, "warn");
           return;
         }
-        state.serverStopped = false;
-        state.pollFailureCount = 0;
-        const ok = await refreshOverview({ manual: true });
-        if (ok && quitBtn) {
-          quitBtn.disabled = false;
-        }
-        if (!state.sessionExpired && !state.serverStopped) {
-          scheduleNextPoll();
-        }
-        if (state.activeTab === "wizard") {
-          await loadWizardData();
-        } else if (state.activeTab === "prompts") {
-          await loadPrompts(false);
-        } else if (state.activeTab === "settings") {
-          if (
-            state.settingsDirty &&
-            !window.confirm("Discard unsaved Settings changes and reload from disk?")
-          ) {
-            return;
+        refreshBtn.disabled = true;
+        const origLabel = refreshBtn.textContent;
+        refreshBtn.textContent = "Refreshing...";
+        try {
+          state.pollFailureCount = 0;
+          const ok = await refreshOverview({
+            manual: true,
+            refreshProfile: true,
+            allowWhenStopped: true,
+          });
+          if (ok && quitBtn) {
+            quitBtn.disabled = false;
           }
-          await loadSettings(true);
+          if (ok && !state.sessionExpired && !state.serverStopped) {
+            scheduleNextPoll();
+          }
+          if (!ok && state.serverStopped) return;
+          if (state.activeTab === "wizard") {
+            await loadWizardData();
+          } else if (state.activeTab === "prompts") {
+            await loadPrompts(false);
+          } else if (state.activeTab === "settings") {
+            if (
+              state.settingsDirty &&
+              !window.confirm("Discard unsaved Settings changes and reload from disk?")
+            ) {
+              return;
+            }
+            await loadSettings(true);
+          }
+        } finally {
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = origLabel || "Refresh";
         }
       });
     }
 
     const gotoWizBtn = $("btn-goto-wizard");
     if (gotoWizBtn) gotoWizBtn.addEventListener("click", () => switchTab("wizard"));
+    const promptsWizBtn = $("btn-prompts-goto-wizard");
+    if (promptsWizBtn) promptsWizBtn.addEventListener("click", () => switchTab("wizard"));
+    const promptsRegenBtn = $("btn-prompts-regenerate");
+    if (promptsRegenBtn) {
+      promptsRegenBtn.addEventListener("click", () => loadPrompts(true));
+    }
+    const settingsWizBtn = $("btn-settings-goto-wizard");
+    if (settingsWizBtn) settingsWizBtn.addEventListener("click", () => switchTab("wizard"));
+    const ovSwitchWsBtn = $("btn-ov-switch-ws");
+    if (ovSwitchWsBtn) {
+      ovSwitchWsBtn.addEventListener("click", () => {
+        const swBtn = $("btn-switch-workspace");
+        if (swBtn) swBtn.click();
+      });
+    }
+
+    const decW = $("btn-wiz-workers-dec");
+    const incW = $("btn-wiz-workers-inc");
+    const adjustWorkers = (delta) => {
+      const el = $("wiz-workers");
+      if (!el) return;
+      const cur = Number(el.value || 4);
+      const next = Math.max(1, Math.min(64, (Number.isFinite(cur) ? cur : 4) + delta));
+      el.value = String(next);
+      state.wizardTouched.add("workers");
+      updateWizardLeaseNote();
+      syncWizardProgressUi();
+      if (state.wizardStep === 4) renderWizardSummary();
+    };
+    if (decW) decW.addEventListener("click", () => adjustWorkers(-1));
+    if (incW) incW.addEventListener("click", () => adjustWorkers(1));
 
     const ovPromptsBtn = $("btn-ov-prompts");
     if (ovPromptsBtn) ovPromptsBtn.addEventListener("click", () => switchTab("prompts"));
 
-    const editPoolsBtn = $("btn-ov-edit-pools");
-    if (editPoolsBtn) {
-      editPoolsBtn.addEventListener("click", () => {
-        switchTab("settings");
-        const poolsEl = $("set-pools-list");
-        if (poolsEl && typeof poolsEl.scrollIntoView === "function") {
-          try {
-            poolsEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-          } catch (_e) {
-            poolsEl.scrollIntoView();
-          }
+    const goConfigurePools = () => {
+      switchTab("settings");
+      const poolsEl = $("set-pools-list");
+      if (poolsEl && typeof poolsEl.scrollIntoView === "function") {
+        try {
+          poolsEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        } catch (_e) {
+          poolsEl.scrollIntoView();
         }
-      });
-    }
+      }
+    };
+    const editPoolsBtn = $("btn-ov-edit-pools");
+    if (editPoolsBtn) editPoolsBtn.addEventListener("click", goConfigurePools);
+    const cfgPoolsBtn = $("btn-ov-configure-pools");
+    if (cfgPoolsBtn) cfgPoolsBtn.addEventListener("click", goConfigurePools);
 
     // Quick speed mode toggle
     document.querySelectorAll("#topbar-speed .seg-btn").forEach((btn) => {
@@ -3814,9 +10610,16 @@
         });
         state.overviewReqSeq += 1;
         try {
-          const { ok, data } = await api("POST", "/api/fleet/speed", {
-            aggressiveness: speed,
-          });
+          const speedPayload = { aggressiveness: speed };
+          const knownVer = String(
+            (state.overview && state.overview.config_version) ||
+              (state.settings && state.settings.config_version) ||
+              ""
+          ).trim();
+          if (knownVer) {
+            speedPayload.expected_config_version = knownVer;
+          }
+          const { ok, data } = await api("POST", "/api/fleet/speed", speedPayload);
           if (!ok || !data || !data.ok) {
             const errTxt =
               (data && data.error) ||
@@ -3825,20 +10628,40 @@
             toast(errTxt, "err");
           } else {
             state.prompts = null;
-            if (state.settings && state.settings.config) {
-              state.settings.config.aggressiveness = speed;
-              if (data.config_version !== undefined) {
-                state.settings.config_version = data.config_version;
-              }
+            if (state.overview && data.config_version !== undefined) {
+              state.overview.config_version = data.config_version;
             }
             if (!state.settingsDirty) {
+              if (state.settings && state.settings.config) {
+                state.settings.config.aggressiveness = speed;
+              }
+              if (state.settings && data.config_version !== undefined) {
+                state.settings.config_version = data.config_version;
+              }
               if (state.settings) setVal("set-agg", speed);
             } else if (!state.settingsTouchedAgg) {
               setVal("set-agg", speed);
             }
             broadcastSync("speed_changed", { aggressiveness: speed });
-            toast(`Switched speed mode to '${speed}' (hot-reloaded live).`, "ok");
-            await refreshOverview({ silent: true });
+            const impact = (data && data.reload_impact) || {};
+            if (impact.needs_daemon_restart) {
+              try {
+                const { ok: rOk, data: rData } = await api("POST", "/api/daemons/restart", { only: "all" });
+                if (!rOk || !rData || !rData.ok) {
+                  toast(
+                    formatDaemonFailure(`Switched speed mode to '${speed}', but restart failed`, rData),
+                    "warn"
+                  );
+                } else {
+                  toast(`Switched speed mode to '${speed}' and restarted services.`, "ok");
+                }
+              } catch (rErr) {
+                toast(`Switched speed mode to '${speed}', but restart failed: ${rErr.message}`, "warn");
+              }
+            } else {
+              toast(`Switched speed mode to '${speed}' (hot-reloaded live).`, "ok");
+            }
+            await refreshOverview({ silent: true, force: true });
             if (!state.settingsDirty && state.activeTab === "settings") {
               await loadSettings(true);
             }
@@ -3851,69 +10674,209 @@
       });
     });
 
-    // Daemons Start / Stop
+    // Daemons & Fleet Start / Stop (single unified topbar lifecycle control)
     const daemonsBtn = $("btn-daemons-toggle");
-    if (daemonsBtn) {
-      daemonsBtn.addEventListener("click", async () => {
-        const anyRunning = getAnyDaemonRunning(state.overview);
-        daemonsBtn.disabled = true;
+    const stopAllBtn = $("btn-fleet-stop-all");
+    if (stopAllBtn) {
+      stopAllBtn.addEventListener("click", async () => {
+        stopAllBtn.disabled = true;
+        if (daemonsBtn) daemonsBtn.disabled = true;
         state.overviewReqSeq += 1;
         try {
-          if (anyRunning) {
-            const { ok, data } = await api("POST", "/api/daemons/down", { only: "all" });
-            if (ok && data && data.ok) {
-              toast("Stopped managed background daemons.", "ok");
-            } else {
-              toast(formatDaemonFailure("Failed to stop one or more daemons", data), "err");
-            }
-          } else {
-            const { ok, data } = await api("POST", "/api/daemons/up", { only: "all" });
-            if (ok && data && data.ok) {
-              toast("Started managed background daemons.", "ok");
-            } else {
-              toast(formatDaemonFailure("One or more daemons failed to start", data), "err");
-            }
-          }
-          await refreshOverview({ silent: true });
+          await stopEntireFleet();
+          await refreshOverview({ silent: true, force: true });
+          if (state.activeTab === "prompts" && state.prompts) renderPromptsRuntimeState();
+          if (state.activeTab === "wizard" && state.wizardStep === 5) await loadWizardStep5();
         } catch (err) {
-          if (!err.handled) {
-            toast(
-              err.data
-                ? formatDaemonFailure(
-                    anyRunning ? "Failed to stop daemons" : "Daemon start failed",
-                    err.data
-                  )
-                : err.message,
-              "err"
-            );
-          }
-          await refreshOverview({ silent: true });
+          if (!err.handled) toast(`Failed to stop fleet: ${err.message}`, "err");
+          await refreshOverview({ silent: true, force: true });
         } finally {
           syncDaemonToggleDisabled();
         }
       });
     }
 
-    // Pause / Resume
+    if (daemonsBtn) {
+      daemonsBtn.addEventListener("click", async () => {
+        const anyRunning = getAnyDaemonRunning(state.overview);
+        const hasAutoPools = getAutoLaunchPoolsFromOverview(state.overview).length > 0;
+        const action =
+          daemonsBtn.dataset.action ||
+          (hasAutoPools
+            ? "start_fleet"
+            : anyRunning
+              ? "stop_services"
+              : "start_services");
+        const isStopAction = action === "stop_fleet" || action === "stop_services";
+        daemonsBtn.disabled = true;
+        if (stopAllBtn) stopAllBtn.disabled = true;
+        state.overviewReqSeq += 1;
+        try {
+          if (action === "stop_fleet") {
+            await stopEntireFleet();
+          } else if (action === "stop_services") {
+            const { ok, data } = await api("POST", "/api/daemons/down", { only: "all" });
+            const ext = extractExternalRunningDaemons(data);
+            if (!ok || !data || !data.ok || ext.length > 0) {
+              const kind = ext.length > 0 && ok && !hasHardDaemonFailure(data) ? "warn" : "err";
+              toast(formatDaemonFailure("Failed to stop one or more services", data), kind);
+            } else {
+              toast("Stopped background services.", "ok");
+            }
+          } else if (action === "start_services") {
+            const { ok, data } = await api("POST", "/api/daemons/up", { only: "all" });
+            if (!ok || !data || !data.ok) {
+              toast(formatDaemonFailure("One or more services failed to start", data), "err");
+            } else {
+              toast("Started background services.", "ok");
+            }
+          } else {
+            const { ok, data } = await api("POST", "/api/daemons/up", { only: "all" });
+            if (!ok || !data || !data.ok) {
+              toast(formatDaemonFailure("One or more services failed to start", data), "err");
+            } else if (hasAutoPools) {
+              const unp = await ensureFleetUnpausedForStart();
+              if (!unp.ok) {
+                toast(`Started background services, but could not resume fleet: ${unp.error}`, "warn");
+              } else {
+                const pRes = await startAllAutoLaunchPools();
+                let startedOverseers = 0;
+                let ovErrMsg = "";
+                try {
+                  const { ok: ovOk, data: ovData } = await api("POST", "/api/overseers/start", { harness: "" });
+                  if (ovOk && ovData && ovData.ok !== false) {
+                    if (Array.isArray(ovData.overseers)) {
+                      startedOverseers = ovData.overseers.filter((o) => o && o.status === "started").length;
+                    }
+                    ovErrMsg = formatOverseerFailures(ovData, "CLI overseer launch failed");
+                  } else {
+                    ovErrMsg = formatOverseerFailures(ovData, "CLI overseer launch failed");
+                  }
+                } catch (ovStartErr) {
+                  ovErrMsg =
+                    (ovStartErr.data &&
+                      formatOverseerFailures(ovStartErr.data, "CLI overseer launch failed")) ||
+                    `CLI overseer launch failed: ${ovStartErr.message}`;
+                }
+                if (pRes.failedErrors.length || ovErrMsg) {
+                  const warnParts = [];
+                  if (pRes.failedErrors.length) warnParts.push(`solver launch failed: ${pRes.failedErrors.join("; ")}`);
+                  if (ovErrMsg) warnParts.push(ovErrMsg);
+                  toast(`Started background services, but ${warnParts.join("; ")}`, "err");
+                } else {
+                  const parts = ["background services"];
+                  if (pRes.started > 0) parts.push(`${pRes.started} solver${pRes.started === 1 ? "" : "s"}`);
+                  if (startedOverseers > 0) parts.push(`${startedOverseers} overseer${startedOverseers === 1 ? "" : "s"}`);
+                  if (pRes.skippedCooling > 0) {
+                    toast(`Started ${parts.join(" + ")} (CLI pool is cooling down).`, "warn");
+                  } else {
+                    toast(`Started fleet: ${parts.join(" + ")}.`, "ok");
+                  }
+                }
+              }
+            } else {
+              toast("Started background services.", "ok");
+            }
+          }
+          await refreshOverview({ silent: true, force: true });
+          if (state.activeTab === "prompts" && state.prompts) renderPromptsRuntimeState();
+          if (state.activeTab === "wizard" && state.wizardStep === 5) await loadWizardStep5();
+        } catch (err) {
+          if (!err.handled) {
+            toast(
+              err.data
+                ? formatDaemonFailure(
+                    isStopAction ? "Failed to stop fleet" : "Fleet start failed",
+                    err.data
+                  )
+                : err.message,
+              "err"
+            );
+          }
+          await refreshOverview({ silent: true, force: true });
+        } finally {
+          syncDaemonToggleDisabled();
+        }
+      });
+    }
+
+    // Pause / Resume (normal Resume never clears PROJECT_PAUSED.flag)
     const doPauseToggle = async () => {
       const pauseBtn = $("btn-pause-toggle");
-      const bannerBtn = $("btn-banner-resume");
-      if ((!pauseBtn || pauseBtn.disabled) && (!bannerBtn || bannerBtn.disabled)) return;
-      if (pauseBtn) pauseBtn.disabled = true;
-      if (bannerBtn) bannerBtn.disabled = true;
+      if (!pauseBtn || pauseBtn.disabled) return;
+      pauseBtn.disabled = true;
       state.overviewReqSeq += 1;
-      const { isPaused, isProjectPaused } = resolvePauseState(state.overview);
+      const { isPaused } = resolvePauseState(state.overview);
       try {
         if (isPaused) {
           const { ok, data } = await api("POST", "/api/fleet/resume", {
-            project_wide: isProjectPaused,
+            project_wide: false,
           });
           if (!ok || !data || !data.ok) {
             toast((data && data.error) || "Could not resume fleet.", "err");
           } else if (data.project_paused_remaining) {
-            toast("PROJECT_PAUSED.flag is still active — fleet remains paused.", "warn");
+            toast(
+              "PROJECT_PAUSED.flag is still active — use 'Clear Project-Wide Pause' in the pause banner to clear it.",
+              "warn"
+            );
           } else {
-            toast("Fleet resumed — workers may claim new targets.", "ok");
+            const hasAutoPools = getAutoLaunchPoolsFromOverview(state.overview).length > 0;
+            const servicesUp = getAnyDaemonRunning(state.overview);
+            const isInit = Boolean(state.overview && state.overview.initialized);
+            let startedServices = false;
+            if (!servicesUp && isInit) {
+              try {
+                const { ok: uOk, data: uData } = await api("POST", "/api/daemons/up", { only: "all" });
+                if (!uOk || !uData || !uData.ok) {
+                  toast(formatDaemonFailure("Fleet resumed, but background services failed to start", uData), "warn");
+                } else {
+                  startedServices = true;
+                }
+              } catch (uErr) {
+                toast(`Fleet resumed, but background services failed to start: ${uErr.message}`, "warn");
+              }
+            }
+            if (hasAutoPools && (servicesUp || startedServices)) {
+              const pRes = await startAllAutoLaunchPools();
+              let ovErrMsg = "";
+              try {
+                const { ok: ovOk, data: ovData } = await api("POST", "/api/overseers/start", { harness: "" });
+                if (!ovOk || !ovData || ovData.ok === false) {
+                  ovErrMsg = formatOverseerFailures(ovData, "CLI overseer launch failed");
+                } else {
+                  ovErrMsg = formatOverseerFailures(ovData, "CLI overseer launch failed");
+                }
+              } catch (ovStartErr) {
+                ovErrMsg =
+                  (ovStartErr.data &&
+                    formatOverseerFailures(ovStartErr.data, "CLI overseer launch failed")) ||
+                  `CLI overseer launch failed: ${ovStartErr.message}`;
+              }
+              if (pRes.failedErrors.length || ovErrMsg) {
+                const warnParts = [];
+                if (pRes.failedErrors.length) warnParts.push(`solver launch failed: ${pRes.failedErrors.join("; ")}`);
+                if (ovErrMsg) warnParts.push(ovErrMsg);
+                toast(`Fleet resumed, but ${warnParts.join("; ")}`, "err");
+              } else if (pRes.started > 0 && startedServices) {
+                toast(
+                  `Fleet resumed — started background services and launched ${pRes.started} solver${pRes.started === 1 ? "" : "s"}.`,
+                  "ok"
+                );
+              } else if (pRes.started > 0) {
+                toast(
+                  `Fleet resumed — launched ${pRes.started} solver${pRes.started === 1 ? "" : "s"}.`,
+                  "ok"
+                );
+              } else if (startedServices) {
+                toast("Fleet resumed — started background services.", "ok");
+              } else {
+                toast("Fleet resumed — workers may claim new targets.", "ok");
+              }
+            } else if (startedServices) {
+              toast("Fleet resumed — started background services.", "ok");
+            } else {
+              toast("Fleet resumed — workers may claim new targets.", "ok");
+            }
           }
         } else {
           const { ok, data } = await api("POST", "/api/fleet/pause", {
@@ -3925,20 +10888,50 @@
             toast((data && data.error) || "Could not pause fleet.", "err");
           }
         }
-        await refreshOverview({ silent: true });
+        await refreshOverview({ silent: true, force: true });
+        if (state.activeTab === "prompts" && state.prompts) renderPromptsRuntimeState();
+        if (state.activeTab === "wizard" && state.wizardStep === 5) await loadWizardStep5();
       } catch (err) {
         if (!err.handled) toast(err.message, "err");
       } finally {
         const curPause = resolvePauseState(state.overview).isPaused;
         const hasCfg = Boolean(state.overview && state.overview.has_config);
         if (pauseBtn) pauseBtn.disabled = !hasCfg && !curPause;
-        if (bannerBtn) bannerBtn.disabled = false;
       }
     };
     const pauseToggleBtn = $("btn-pause-toggle");
     if (pauseToggleBtn) pauseToggleBtn.addEventListener("click", doPauseToggle);
-    const bannerResumeBtn = $("btn-banner-resume");
-    if (bannerResumeBtn) bannerResumeBtn.addEventListener("click", doPauseToggle);
+
+    const clearProjectPauseBtn = $("btn-banner-clear-project-pause");
+    if (clearProjectPauseBtn) {
+      clearProjectPauseBtn.addEventListener("click", async () => {
+        if (clearProjectPauseBtn.disabled) return;
+        const confirmed = window.confirm(
+          "PROJECT_PAUSED.flag pauses the fleet project-wide. Clear PROJECT_PAUSED.flag and allow work to resume?"
+        );
+        if (!confirmed) return;
+        clearProjectPauseBtn.disabled = true;
+        state.overviewReqSeq += 1;
+        try {
+          const { ok, data } = await api("POST", "/api/fleet/resume", {
+            project_wide: true,
+          });
+          if (!ok || !data || !data.ok) {
+            toast((data && data.error) || "Could not clear project-wide pause.", "err");
+          } else {
+            toast("Cleared PROJECT_PAUSED.flag — fleet may resume claiming targets.", "ok");
+            broadcastSync("config_saved");
+          }
+          await refreshOverview({ silent: true, force: true });
+          if (state.activeTab === "prompts" && state.prompts) renderPromptsRuntimeState();
+          if (state.activeTab === "wizard" && state.wizardStep === 5) await loadWizardStep5();
+        } catch (err) {
+          if (!err.handled) toast(`Clear project pause failed: ${err.message}`, "err");
+        } finally {
+          clearProjectPauseBtn.disabled = false;
+        }
+      });
+    }
 
     const copyOvQuick = $("btn-copy-overseer-quick");
     if (copyOvQuick) {
@@ -3949,6 +10942,11 @@
     document.addEventListener("keydown", (ev) => {
       if (!state.activeModalId) return;
       if (ev.key === "Escape") {
+        if (isHelpPopoverOpenFn()) {
+          ev.preventDefault();
+          hideHelpPopover();
+          return;
+        }
         ev.preventDefault();
         closeModal(state.activeModalId);
         return;
@@ -4000,11 +10998,11 @@
         try {
           const { ok, data } = await api("POST", "/api/daemons/up", { only: kind });
           if (ok && data && data.ok) {
-            toast(`Started ${dname} daemon.`, "ok");
+            toast(`Started ${serviceDisplayMeta(dname, kind).label}.`, "ok");
           } else {
             toast(formatDaemonFailure(`Failed to start ${dname}`, data), "err");
           }
-          await refreshOverview({ silent: true });
+          await refreshOverview({ silent: true, force: true });
           if (state.activeTab === "wizard" && state.wizardStep === 5) {
             await loadWizardStep5();
           }
@@ -4015,7 +11013,7 @@
               "err"
             );
           }
-          await refreshOverview({ silent: true });
+          await refreshOverview({ silent: true, force: true });
         } finally {
           startDaemonBtn.disabled = false;
         }
@@ -4059,9 +11057,26 @@
         return;
       }
 
+      const ovPromptBtn = target.closest(".js-open-overseer-prompt");
+      if (ovPromptBtn) {
+        jumpToOverseerPrompt(ovPromptBtn.getAttribute("data-harness") || "");
+        return;
+      }
+
       const csBtn = target.closest(".js-copy-solver");
       if (csBtn) {
-        copyPromptByKey(csBtn.getAttribute("data-worker"));
+        const wid = String(csBtn.getAttribute("data-worker") || "");
+        const wsEpoch = state.workspaceEpoch;
+        copyPromptByKey(wid).then((ok) => {
+          if (wsEpoch !== state.workspaceEpoch) return;
+          if (ok && wid) {
+            state.wizardCopiedSolvers.add(wid);
+            if (state.wizardStep === 5) {
+              renderWizardStep5State();
+              syncWizardProgressUi();
+            }
+          }
+        });
         return;
       }
 
@@ -4101,11 +11116,14 @@
         state.wizardTouched.add("workers");
         state.wizardTouched.add("submitters");
         document.querySelectorAll(".profile-card").forEach((c) => {
-          c.classList.toggle("selected", c === pCard);
+          const isSel = c === pCard;
+          c.classList.toggle("selected", isSel);
+          c.setAttribute("aria-checked", isSel ? "true" : "false");
         });
         setVal("wiz-workers", pCard.getAttribute("data-recw") || "4");
         setVal("wiz-submitters", pCard.getAttribute("data-recs") || "1");
         updateWizardLeaseNote();
+        syncWizardProgressUi();
         if (state.wizardStep === 4) renderWizardSummary();
       }
     });
@@ -4139,12 +11157,12 @@
           await refreshOverview({ silent: true });
           if (!data.initialized) {
             switchTab("wizard");
+          } else if (state.activeTab === "wizard") {
+            switchTab("overview");
           } else if (state.activeTab === "settings") {
             await loadSettings(true);
           } else if (state.activeTab === "prompts") {
             await loadPrompts(false);
-          } else if (state.activeTab === "wizard") {
-            await loadWizardData();
           }
           await checkActiveProvisionJob();
         } catch (err) {
@@ -4157,8 +11175,108 @@
     if (logRefreshBtn) logRefreshBtn.addEventListener("click", refreshLogModal);
 
     // Prompts tab buttons
-    const regenPromptsBtn = $("btn-regen-prompts");
-    if (regenPromptsBtn) regenPromptsBtn.addEventListener("click", () => loadPrompts(true));
+    const promptsCopyWsBtn = $("btn-prompts-copy-ws");
+    if (promptsCopyWsBtn) {
+      promptsCopyWsBtn.addEventListener("click", () =>
+        copyText(resolveWorkspaceRootPath(), "workspace folder path")
+      );
+    }
+    const wizCopyWsBtn = $("btn-wiz-copy-ws-path");
+    if (wizCopyWsBtn) {
+      wizCopyWsBtn.addEventListener("click", () =>
+        copyText(resolveWorkspaceRootPath(), "workspace folder path")
+      );
+    }
+    async function launchAutoSolversWithServices() {
+      state.overviewReqSeq += 1;
+      const unp = await ensureFleetUnpausedForStart();
+      if (!unp.ok) {
+        toast(unp.error, "err");
+        return;
+      }
+      const dInfo = (state.overview && state.overview.audit && state.overview.audit.daemons) || {};
+      if (!getAnyDaemonRunning(state.overview) || !dInfo.all_running) {
+        try {
+          const { ok: dOk, data: dData } = await api("POST", "/api/daemons/up", { only: "all" });
+          if (!dOk || !dData || !dData.ok) {
+            toast(formatDaemonFailure("Could not start background services", dData), "warn");
+          }
+        } catch (dErr) {
+          if (!dErr.handled) toast(`Could not start background services: ${dErr.message}`, "warn");
+        }
+      }
+      const pRes = await startAllAutoLaunchPools();
+      let ovErrMsg = "";
+      if (pRes.started > 0 || pRes.already > 0) {
+        try {
+          const { ok: ovOk, data: ovData } = await api("POST", "/api/overseers/start", { harness: "" });
+          if (!ovOk || !ovData || ovData.ok === false) {
+            ovErrMsg = formatOverseerFailures(ovData, "CLI overseer launch failed");
+          } else {
+            ovErrMsg = formatOverseerFailures(ovData, "CLI overseer launch failed");
+          }
+        } catch (ovStartErr) {
+          ovErrMsg =
+            (ovStartErr.data &&
+              formatOverseerFailures(ovStartErr.data, "CLI overseer launch failed")) ||
+            `CLI overseer launch failed: ${ovStartErr.message}`;
+        }
+      }
+      if (pRes.failedErrors.length || ovErrMsg) {
+        const errs = [...pRes.failedErrors];
+        if (ovErrMsg) errs.push(ovErrMsg);
+        toast(errs.join("; "), "err");
+      } else if (pRes.skippedCooling > 0 && pRes.started === 0) {
+        toast("Skipped cooling-down CLI pool(s).", "warn");
+      } else if (pRes.started > 0) {
+        toast(
+          `Started ${pRes.started} solver${pRes.started === 1 ? "" : "s"}${pRes.skippedCooling > 0 ? ` (${pRes.skippedCooling} pool cooling down)` : ""}.`,
+          pRes.skippedCooling > 0 ? "warn" : "ok"
+        );
+      } else if (pRes.eligibleCount === 0 && pRes.already > 0) {
+        toast("All eligible CLI solvers are already running.", "info");
+      }
+      await refreshOverview({ silent: true, force: true });
+    }
+
+    const promptsStartBtn = $("btn-prompts-start-solvers");
+    if (promptsStartBtn) {
+      promptsStartBtn.addEventListener("click", async () => {
+        const summary = computePoolLaunchSummary();
+        if (!summary.autoLaunchPools.length) return;
+        promptsStartBtn.disabled = true;
+        try {
+          await launchAutoSolversWithServices();
+        } finally {
+          renderPromptsRuntimeState();
+        }
+      });
+    }
+    const promptsStopBtn = $("btn-prompts-stop-solvers");
+    if (promptsStopBtn) {
+      promptsStopBtn.addEventListener("click", async () => {
+        const summary = computePoolLaunchSummary();
+        if (!summary.autoLaunchPools.length) return;
+        promptsStopBtn.disabled = true;
+        state.overviewReqSeq += 1;
+        try {
+          const sRes = await stopAllRunningCliPools();
+          if (!sRes.ok) {
+            toast(sRes.error || "Failed to stop running CLI solvers.", "err");
+          } else {
+            toast(
+              sRes.stopped > 0
+                ? `Stopped ${sRes.stopped} CLI solver${sRes.stopped === 1 ? "" : "s"}.`
+                : "All CLI solvers are already stopped.",
+              "ok"
+            );
+          }
+          await refreshOverview({ silent: true, force: true });
+        } finally {
+          renderPromptsRuntimeState();
+        }
+      });
+    }
     const copyOverseerBtn = $("btn-copy-overseer");
     if (copyOverseerBtn) {
       copyOverseerBtn.addEventListener("click", () => copyPromptByKey("overseer"));
@@ -4173,10 +11291,7 @@
       });
     }
 
-    // Wizard stepper & navigation
-    document.querySelectorAll("#wiz-stepper .step-btn").forEach((btn) => {
-      btn.addEventListener("click", () => setWizardStep(Number(btn.dataset.step)));
-    });
+    // Wizard navigation
     const wizPrevBtn = $("btn-wiz-prev");
     if (wizPrevBtn) {
       wizPrevBtn.addEventListener("click", () => setWizardStep(state.wizardStep - 1));
@@ -4184,52 +11299,315 @@
     const wizNextBtn = $("btn-wiz-next");
     if (wizNextBtn) {
       wizNextBtn.addEventListener("click", () => {
-        if (state.wizardStep === 1 && state.doctor && state.doctor.prerequisites_ok === false) {
-          toast(
-            "One or more host prerequisites failed in Step 1 — review errors above before provisioning.",
-            "warn"
-          );
+        if (state.wizardStep === 1 && isWizardAlreadyConfigured()) {
+          if (isStep1Switching()) saveWizardStep1Backend();
+          else switchTab("overview");
+        } else if (state.wizardStep === 5) {
+          switchTab("overview");
+        } else {
+          setWizardStep(state.wizardStep + 1);
         }
-        if (state.wizardStep === 5) switchTab("overview");
-        else setWizardStep(state.wizardStep + 1);
+      });
+    }
+    const wizStepper = $("wiz-stepper");
+    if (wizStepper) {
+      const handleStepJump = (targetNode) => {
+        if (!isWizardAlreadyConfigured()) return;
+        const stepEl = targetNode instanceof Element ? targetNode.closest(".step[data-step]") : null;
+        if (!stepEl || stepEl.classList.contains("step-locked")) return;
+        const targetStep = Number(stepEl.getAttribute("data-step") || 0);
+        if (targetStep >= 1 && targetStep <= 5 && targetStep !== state.wizardStep) {
+          setWizardStep(targetStep, { force: true });
+        }
+      };
+      wizStepper.addEventListener("click", (ev) => {
+        handleStepJump(ev.target);
+      });
+      wizStepper.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Enter" && ev.key !== " ") return;
+        const stepEl = ev.target instanceof Element ? ev.target.closest(".step[data-step]") : null;
+        if (!stepEl || !isWizardAlreadyConfigured() || stepEl.classList.contains("step-locked")) return;
+        ev.preventDefault();
+        handleStepJump(stepEl);
       });
     }
 
-    const applyWsBtn = $("btn-wiz-apply-ws");
-    if (applyWsBtn) {
-      applyWsBtn.addEventListener("click", async () => {
-        try {
-          const { data } = await api("POST", "/api/workspace/switch", {
-            workspace_dir: getVal("wiz-workspace").trim(),
-            create_dir: true,
-          });
-          resetWorkspaceUiState();
-          state.workspaceRoot = String(data.workspace_root || "");
-          broadcastSync("workspace_switch", { workspace_root: state.workspaceRoot });
-          toast(`Workspace set to ${state.workspaceRoot}`, "ok");
-          await refreshOverview({ silent: true });
-          await loadWizardData();
-          await checkActiveProvisionJob();
-        } catch (err) {
-          if (!err.handled) toast(err.message, "err");
+    // Step 1: Compile location cards & dynamic multi-machine pool builder
+    document.querySelectorAll("#wiz-compile-choices .choice-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        setWizardCompileMode(card.dataset.compileMode || "local", { userInitiated: true });
+      });
+    });
+    const addRemoteBtn = $("btn-wiz-add-remote");
+    if (addRemoteBtn) {
+      addRemoteBtn.addEventListener("click", () => {
+        const nodes = ensureWizardRemoteNodes();
+        const lastTr = nodes.length ? nodes[nodes.length - 1].transport : "ssh";
+        nodes.push(makeEmptyRemoteNode(lastTr));
+        state.wizardTouched.add("compile_mode");
+        state.wizardTouched.add("remote_fields");
+        state.wizardRemoteTestedOk = false;
+        state.wizardRemoteTestMsg = "";
+        state.wizardRemoteTestDetail = null;
+        renderWizardRemoteNodes();
+        renderStep1Triage();
+        if (state.wizardStep === 4) renderWizardSummary();
+        const newIdx = nodes.length - 1;
+        const focusEl = $(lastTr === "http" ? `wiz-rn-url-${newIdx}` : `wiz-rn-host-${newIdx}`);
+        if (focusEl) focusEl.focus();
+      });
+    }
+    const remoteNodesList = $("wiz-remote-nodes-list");
+    if (remoteNodesList) {
+      remoteNodesList.addEventListener("input", (ev) => {
+        const el = ev.target;
+        if (!(el instanceof HTMLInputElement)) return;
+        const idx = Number(el.dataset.rnIdx);
+        const field = el.dataset.rnField;
+        const nodes = ensureWizardRemoteNodes();
+        if (!Number.isInteger(idx) || idx < 0 || idx >= nodes.length || !field) return;
+        nodes[idx][field] = el.value;
+        if (field === "id") {
+          const titleEl = remoteNodesList.querySelector(`[data-rn-title="${idx}"]`);
+          if (titleEl) titleEl.textContent = el.value.trim() || `Computer ${idx + 1}`;
+        }
+        if (field === "token") {
+          const typedVal = el.value.trim();
+          if (typedVal) {
+            nodes[idx].token_redacted = false;
+            nodes[idx].token_empty_saved = false;
+          } else if (nodes[idx].has_token) {
+            nodes[idx].token_redacted = true;
+          } else {
+            nodes[idx].token_empty_saved = true;
+          }
+          const cmds = buildCompileWorkerPairCommands(
+            nodes[idx].token_redacted ? REDACTED_SENTINEL : el.value,
+            nodes[idx].token_redacted || nodes[idx].has_token
+          );
+          const syncCmd = (sel, txt) => {
+            const cmdEl = remoteNodesList.querySelector(sel);
+            if (!cmdEl) return;
+            cmdEl.textContent = txt;
+            const copyBtn = cmdEl.parentElement && cmdEl.parentElement.querySelector("[data-copy-cmd]");
+            if (copyBtn) copyBtn.setAttribute("data-copy-cmd", txt);
+          };
+          syncCmd(`[data-rn-pair-cmd="${idx}"]`, cmds.pairCmd);
+          syncCmd(`[data-rn-pair-ps-cmd="${idx}"]`, cmds.pairPsCmd);
+          syncCmd(`[data-rn-lan-cmd="${idx}"]`, cmds.lanCmd);
+          syncCmd(`[data-rn-lan-ps-cmd="${idx}"]`, cmds.lanPsCmd);
+        }
+        state.wizardTouched.add("compile_mode");
+        state.wizardTouched.add("remote_fields");
+        state.wizardRemoteTestedOk = false;
+        state.wizardRemoteTestMsg = "";
+        state.wizardRemoteTestDetail = null;
+        renderStep1Triage();
+        if (state.wizardStep === 4) renderWizardSummary();
+      });
+      remoteNodesList.addEventListener("click", (ev) => {
+        const t = ev.target instanceof Element ? ev.target : null;
+        if (!t) return;
+        const toggleTokBtn = t.closest("[data-rn-toggle-token]");
+        if (toggleTokBtn) {
+          const idx = Number(toggleTokBtn.getAttribute("data-rn-toggle-token"));
+          const nodes = ensureWizardRemoteNodes();
+          if (Number.isInteger(idx) && idx >= 0 && idx < nodes.length) {
+            nodes[idx].token_revealed = !nodes[idx].token_revealed;
+            const tokInput = $(`wiz-rn-token-${idx}`);
+            if (tokInput) {
+              tokInput.type = nodes[idx].token_revealed ? "text" : "password";
+            }
+            toggleTokBtn.textContent = nodes[idx].token_revealed ? "Hide" : "Reveal";
+            toggleTokBtn.setAttribute(
+              "aria-label",
+              nodes[idx].token_revealed ? "Hide pairing code" : "Reveal pairing code"
+            );
+          }
+          return;
+        }
+        const regenBtn = t.closest("[data-rn-regen-token]");
+        if (regenBtn) {
+          const idx = Number(regenBtn.getAttribute("data-rn-regen-token"));
+          const nodes = ensureWizardRemoteNodes();
+          if (Number.isInteger(idx) && idx >= 0 && idx < nodes.length) {
+            nodes[idx].token = generatePairingToken();
+            nodes[idx].has_token = false;
+            nodes[idx].token_redacted = false;
+            nodes[idx].token_empty_saved = false;
+            state.wizardTouched.add("compile_mode");
+            state.wizardTouched.add("remote_fields");
+            state.wizardRemoteTestedOk = false;
+            state.wizardRemoteTestMsg = "";
+            state.wizardRemoteTestDetail = null;
+            renderWizardRemoteNodes();
+            renderStep1Triage();
+          }
+          return;
+        }
+        const trBtn = t.closest("[data-rn-transport]");
+        if (trBtn) {
+          const idx = Number(trBtn.getAttribute("data-rn-idx"));
+          const nextTr = trBtn.getAttribute("data-rn-transport") === "ssh" ? "ssh" : "http";
+          const nodes = ensureWizardRemoteNodes();
+          if (Number.isInteger(idx) && idx >= 0 && idx < nodes.length && nodes[idx].transport !== nextTr) {
+            nodes[idx].transport = nextTr;
+            if (
+              nextTr === "http" &&
+              !nodes[idx].token_redacted &&
+              !nodes[idx].has_token &&
+              !nodes[idx].token_empty_saved &&
+              !String(nodes[idx].token || "").trim()
+            ) {
+              nodes[idx].token = generatePairingToken();
+            }
+            state.wizardTouched.add("compile_mode");
+            state.wizardTouched.add("remote_fields");
+            state.wizardRemoteTestedOk = false;
+            state.wizardRemoteTestMsg = "";
+            state.wizardRemoteTestDetail = null;
+            renderWizardRemoteNodes();
+            renderStep1Triage();
+            if (state.wizardStep === 4) renderWizardSummary();
+          }
+          return;
+        }
+        const rmBtn = t.closest("[data-rn-remove]");
+        if (rmBtn) {
+          const idx = Number(rmBtn.getAttribute("data-rn-remove"));
+          const nodes = ensureWizardRemoteNodes();
+          if (nodes.length > 1 && Number.isInteger(idx) && idx >= 0 && idx < nodes.length) {
+            nodes.splice(idx, 1);
+            state.wizardTouched.add("compile_mode");
+            state.wizardTouched.add("remote_fields");
+            state.wizardRemoteTestedOk = false;
+            state.wizardRemoteTestMsg = "";
+            state.wizardRemoteTestDetail = null;
+            renderWizardRemoteNodes({ removedIdx: idx });
+            renderStep1Triage();
+            if (state.wizardStep === 4) renderWizardSummary();
+          }
         }
       });
     }
-    const wizRecheckBtn = $("btn-wiz-recheck");
-    if (wizRecheckBtn) wizRecheckBtn.addEventListener("click", loadWizardData);
+    const testRemoteBtn = $("btn-wiz-test-remote");
+    if (testRemoteBtn) testRemoteBtn.addEventListener("click", () => testWizardRemoteBackend());
+
+    const wizSkipCacheEl = $("wiz-skip-cache");
+    if (wizSkipCacheEl) {
+      wizSkipCacheEl.addEventListener("change", () => {
+        state.wizardTouched.add("skip_cache");
+      });
+    }
+
+    // Delegated clicks inside wizard dynamic cards (Copy command, Switch to Remote, Re-check, Verify SSH, Create SSH, PR mode, Step jump)
+    const wizardPanel = $("panel-wizard");
+    if (wizardPanel) {
+      wizardPanel.addEventListener("click", (ev) => {
+        const t = ev.target instanceof Element ? ev.target : null;
+        if (!t) return;
+        const copyBtn = t.closest("[data-copy-cmd]");
+        if (copyBtn) {
+          copyText(copyBtn.getAttribute("data-copy-cmd") || "", "Command / key");
+          return;
+        }
+        if (t.closest("[data-wiz-keep-current]")) {
+          revertWizardStep1ToSaved();
+          return;
+        }
+        if (t.closest("[data-wiz-locate-elan]")) {
+          locateExistingElanFolder();
+          return;
+        }
+        if (t.closest("[data-wiz-recheck]")) {
+          loadWizardData();
+          return;
+        }
+        if (t.closest("[data-wiz-verify-ssh]")) {
+          verifyWizardGithubSsh({ silent: false });
+          return;
+        }
+        const createSshBtn = t.closest("[data-wiz-create-ssh]");
+        if (createSshBtn) {
+          createWizardSshKey(createSshBtn);
+          return;
+        }
+        if (t.closest("[data-wiz-use-pr]")) {
+          const mEl = getWizModeEl();
+          if (mEl) {
+            mEl.value = "pr";
+            state.wizardTouched.add("sub_mode");
+            renderStep2GuidedCard();
+          }
+          return;
+        }
+        const jumpBtn = t.closest("[data-wiz-goto-step]");
+        if (jumpBtn) {
+          setWizardStep(Number(jumpBtn.getAttribute("data-wiz-goto-step") || 1));
+        }
+      });
+    }
+
+    const browseForInput = async (inputId, btnEl) => {
+      const inp = $(inputId);
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const { ok, data } = await api("POST", "/api/workspace/browse", {
+          initial_dir: inp ? inp.value.trim() : state.workspaceRoot || "",
+        });
+        if (!ok || !data || data.ok === false) {
+          toast((data && data.error) || "Folder picker unavailable on this host.", "warn");
+          return;
+        }
+        if (!data.cancelled && data.path && inp) {
+          inp.value = String(data.path);
+          inp.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      } catch (err) {
+        if (!err.handled) toast(`Could not open folder picker: ${err.message}`, "warn");
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    };
+    const wizBrowseBtn = $("btn-wiz-ws-browse");
+    if (wizBrowseBtn) {
+      wizBrowseBtn.addEventListener("click", () => browseForInput("wiz-workspace", wizBrowseBtn));
+    }
+    const wsModalBrowseBtn = $("btn-ws-browse");
+    if (wsModalBrowseBtn) {
+      wsModalBrowseBtn.addEventListener("click", () => browseForInput("ws-switch-path", wsModalBrowseBtn));
+    }
 
     // Wizard touched-field listeners & live Step 4 summary sync
     const wizWsEl = $("wiz-workspace");
     if (wizWsEl) {
       wizWsEl.addEventListener("input", () => {
         state.wizardTouched.add("workspace");
+        setText("wiz-ws-preview", wizWsEl.value.trim() || "...");
         if (state.wizardStep === 4) renderWizardSummary();
       });
     }
+    const scheduleWizardGhVerify = () => {
+      if (state.wizardGhVerifyTimer) {
+        clearTimeout(state.wizardGhVerifyTimer);
+        state.wizardGhVerifyTimer = null;
+      }
+      const modeElNow = getWizModeEl();
+      const subModeNow = modeElNow ? modeElNow.value : "site";
+      const hNow = getVal("wiz-handle").trim();
+      if (subModeNow !== "site" || !hNow) return;
+      state.wizardGhVerifyTimer = setTimeout(() => {
+        state.wizardGhVerifyTimer = null;
+        verifyWizardGithubSsh({ silent: true });
+      }, 650);
+    };
     const wizHandleEl = $("wiz-handle");
     if (wizHandleEl) {
       wizHandleEl.addEventListener("input", () => {
         state.wizardTouched.add("handle");
+        state.wizardGhVerify = null;
+        renderStep2GuidedCard();
+        scheduleWizardGhVerify();
         if (state.wizardStep === 4) renderWizardSummary();
       });
     }
@@ -4238,6 +11616,10 @@
       modeEl.addEventListener("change", () => {
         state.wizardTouched.add("sub_mode");
         toggleHidden("wiz-ssh-box", modeEl.value !== "site");
+        renderStep2GuidedCard();
+        if (modeEl.value === "site" && getVal("wiz-handle").trim()) {
+          verifyWizardGithubSsh({ silent: true });
+        }
         if (state.wizardStep === 4) renderWizardSummary();
       });
     }
@@ -4245,6 +11627,7 @@
     if (wizSshPathEl) {
       wizSshPathEl.addEventListener("input", () => {
         state.wizardTouched.add("ssh_path");
+        state.wizardGhVerify = null;
         const docSsh = state.doctor && state.doctor.ssh_key_info;
         const curPath = wizSshPathEl.value.trim();
         const matchesDocReady = Boolean(docSsh && docSsh.ok && docSsh.path === curPath);
@@ -4254,6 +11637,8 @@
           sshBadge.textContent = matchesDocReady ? "Key ready on disk" : "Not verified yet";
           sshBadge.className = matchesDocReady ? "badge badge-ok" : "badge badge-warn";
         }
+        renderStep2GuidedCard();
+        scheduleWizardGhVerify();
         if (state.wizardStep === 4) renderWizardSummary();
       });
     }
@@ -4262,6 +11647,7 @@
       wizWorkersEl.addEventListener("input", () => {
         state.wizardTouched.add("workers");
         updateWizardLeaseNote();
+        syncWizardProgressUi();
         if (state.wizardStep === 4) renderWizardSummary();
       });
     }
@@ -4279,6 +11665,18 @@
         if (state.wizardStep === 4) renderWizardSummary();
       });
     }
+    ["wiz-harnesses-list", "wiz-other-harnesses-list"].forEach((id) => {
+      const listEl = $(id);
+      if (listEl) {
+        listEl.addEventListener("change", (ev) => {
+          if (ev.target && ev.target.matches('input[type="checkbox"][data-harness]')) {
+            syncWizardDefaultHarnessFromChecked();
+            if (state.wizardStep === 4) renderWizardSummary();
+            if (state.wizardStep === 5) renderWizardStep5State();
+          }
+        });
+      }
+    });
     const wizModelEl = $("wiz-model");
     if (wizModelEl) {
       wizModelEl.addEventListener("input", () => {
@@ -4297,42 +11695,42 @@
     const regMcpBtn = $("btn-wiz-register-mcp");
     if (regMcpBtn) regMcpBtn.addEventListener("click", registerCheckedHarnessesMcp);
 
-    const genSshBtn = $("btn-wiz-gen-ssh");
-    if (genSshBtn) {
-      genSshBtn.addEventListener("click", async () => {
-        genSshBtn.disabled = true;
-        try {
-          const { ok, data } = await api("POST", "/api/wizard/ssh-key", {
-            handle: getVal("wiz-handle").trim(),
-            key_path: getVal("wiz-ssh-path").trim(),
-          });
-          if (!ok || !data || !data.ok) {
-            toast((data && data.error) || "Could not generate SSH key.", "err");
-            return;
-          }
-          setVal("wiz-ssh-path", data.path);
-          state.wizardTouched.add("ssh_path");
-          state.wizardSshReady = true;
-          const sshBadge = $("wiz-ssh-status-badge");
-          if (sshBadge) {
-            sshBadge.textContent = "Key ready on disk";
-            sshBadge.className = "badge badge-ok";
-          }
-          if (data.public_key) {
-            setText("wiz-ssh-pub", data.public_key);
-            toggleHidden("wiz-ssh-pub-wrap", false);
-          }
-          if (state.wizardStep === 4) renderWizardSummary();
-          toast(
-            data.created ? "Generated new Ed25519 SSH key." : "Loaded existing SSH key.",
-            "ok"
-          );
-        } catch (err) {
-          if (!err.handled) toast(err.message, "err");
-        } finally {
-          genSshBtn.disabled = false;
+    async function createWizardSshKey(triggerBtn = null) {
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        const { ok, data } = await api("POST", "/api/wizard/ssh-key", {
+          handle: getVal("wiz-handle").trim(),
+          key_path: getVal("wiz-ssh-path").trim(),
+        });
+        if (!ok || !data || !data.ok) {
+          toast((data && data.error) || "Could not generate SSH key.", "err");
+          return;
         }
-      });
+        setVal("wiz-ssh-path", data.path);
+        state.wizardTouched.add("ssh_path");
+        state.wizardSshReady = true;
+        const sshBadge = $("wiz-ssh-status-badge");
+        if (sshBadge) {
+          sshBadge.textContent = "Key ready on disk";
+          sshBadge.className = "badge badge-ok";
+        }
+        if (data.public_key) {
+          setText("wiz-ssh-pub", data.public_key);
+          toggleHidden("wiz-ssh-pub-wrap", false);
+        }
+        state.wizardGhVerify = null;
+        renderStep2GuidedCard();
+        if (state.wizardStep === 4) renderWizardSummary();
+        toast(
+          data.created ? "Generated new Ed25519 SSH key." : "Loaded existing SSH key.",
+          "ok"
+        );
+        verifyWizardGithubSsh({ silent: true });
+      } catch (err) {
+        if (!err.handled) toast(err.message, "err");
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
     }
     const copyPubBtn = $("btn-wiz-copy-pub");
     if (copyPubBtn) {
@@ -4343,6 +11741,48 @@
     }
     const provBtn = $("btn-wiz-provision");
     if (provBtn) provBtn.addEventListener("click", () => startWizardProvision(null));
+    const provCancelBtn = $("btn-wiz-provision-cancel");
+    if (provCancelBtn) {
+      provCancelBtn.addEventListener("click", async () => {
+        const wsEpoch = state.workspaceEpoch;
+        state.provPollSeq += 1;
+        if (!state.provJobId) {
+          state.provCancelPending = true;
+          provCancelBtn.disabled = true;
+          return;
+        }
+        provCancelBtn.disabled = true;
+        if (state.provTimer) {
+          clearTimeout(state.provTimer);
+          state.provTimer = null;
+        }
+        try {
+          await api("POST", "/api/wizard/provision/cancel", {});
+          if (wsEpoch !== state.workspaceEpoch) return;
+          state.provJobId = "";
+          state.provCancelPending = false;
+          toggleHidden("btn-wiz-provision-cancel", true);
+          const pBtn = $("btn-wiz-provision");
+          if (pBtn) pBtn.disabled = false;
+          const provStatus = $("wiz-prov-status");
+          if (provStatus) {
+            provStatus.textContent = "Cancelled";
+            provStatus.className = "status-pill status-muted";
+          }
+          appendProvLogs(["[wizard] Setup cancelled by user — cleaned up temporary files."]);
+          syncWizardProgressUi();
+          toast("Setup cancelled and temporary files cleaned up.", "info");
+        } catch (err) {
+          if (wsEpoch !== state.workspaceEpoch) return;
+          if (!err.handled) toast(`Cancel failed: ${err.message}`, "err");
+          if (state.provJobId && !state.sessionExpired && !state.serverStopped) {
+            pollProvisionJob(PROV_POLL_MS);
+          }
+        } finally {
+          if (wsEpoch === state.workspaceEpoch) provCancelBtn.disabled = false;
+        }
+      });
+    }
 
     const startDaemonsWizBtn = $("btn-wiz-start-daemons");
     if (startDaemonsWizBtn) {
@@ -4350,23 +11790,72 @@
         startDaemonsWizBtn.disabled = true;
         state.overviewReqSeq += 1;
         try {
+          const unp = await ensureFleetUnpausedForStart();
+          if (!unp.ok) {
+            toast(unp.error, "err");
+            return;
+          }
           const { ok, data } = await api("POST", "/api/daemons/up", { only: "all" });
           if (ok && data && data.ok) {
-            toast("Background daemons started.", "ok");
+            toast("Background services started.", "ok");
           } else {
-            toast(formatDaemonFailure("Check daemon logs for startup errors", data), "err");
+            toast(formatDaemonFailure("Check service logs for startup errors", data), "err");
           }
           await loadWizardStep5();
         } catch (err) {
           if (!err.handled) {
             toast(
-              err.data ? formatDaemonFailure("Daemon start failed", err.data) : err.message,
+              err.data ? formatDaemonFailure("Service start failed", err.data) : err.message,
               "err"
             );
           }
           await loadWizardStep5();
         } finally {
-          startDaemonsWizBtn.disabled = !(state.overview && state.overview.initialized);
+          renderWizardStep5State();
+          syncWizardProgressUi();
+        }
+      });
+    }
+
+    const launchSolversWizBtn = $("btn-wiz-launch-solvers");
+    if (launchSolversWizBtn) {
+      launchSolversWizBtn.addEventListener("click", async () => {
+        const st = computeWizardStep5State();
+        if (!st.autoLaunchPools.length) return;
+        launchSolversWizBtn.disabled = true;
+        try {
+          await launchAutoSolversWithServices();
+        } finally {
+          renderWizardStep5State();
+          syncWizardProgressUi();
+        }
+      });
+    }
+
+    const stopSolversWizBtn = $("btn-wiz-stop-solvers");
+    if (stopSolversWizBtn) {
+      stopSolversWizBtn.addEventListener("click", async () => {
+        const st = computeWizardStep5State();
+        if (!st.autoLaunchPools.length) return;
+        stopSolversWizBtn.disabled = true;
+        state.overviewReqSeq += 1;
+        try {
+          const sRes = await stopAllRunningCliPools();
+          if (!sRes.ok) {
+            toast(sRes.error || "Failed to stop running CLI solvers.", "err");
+          } else {
+            toast(
+              sRes.stopped > 0
+                ? `Stopped ${sRes.stopped} CLI solver${sRes.stopped === 1 ? "" : "s"}.`
+                : "All CLI solvers are already stopped.",
+              "ok"
+            );
+          }
+          await refreshOverview({ silent: true, force: true });
+        } finally {
+          stopSolversWizBtn.disabled = false;
+          renderWizardStep5State();
+          syncWizardProgressUi();
         }
       });
     }
@@ -4391,7 +11880,7 @@
           if (detailsEl) {
             if (badChecks.length) {
               detailsEl.classList.remove("hidden");
-              detailsEl.innerHTML = badChecks.map((c) => renderCheckRow(c, false)).join("");
+              detailsEl.innerHTML = badChecks.map((c) => renderCheckRow(c, true)).join("");
             } else {
               detailsEl.classList.add("hidden");
               detailsEl.innerHTML = "";
@@ -4418,11 +11907,16 @@
     }
     const copyOvWizBtn = $("btn-wiz-copy-overseer");
     if (copyOvWizBtn) {
-      copyOvWizBtn.addEventListener("click", () => copyPromptByKey("overseer"));
-    }
-    const gotoPromptsWizBtn = $("btn-wiz-goto-prompts");
-    if (gotoPromptsWizBtn) {
-      gotoPromptsWizBtn.addEventListener("click", () => switchTab("prompts"));
+      copyOvWizBtn.addEventListener("click", async () => {
+        const wsEpoch = state.workspaceEpoch;
+        const ok = await copyPromptByKey("overseer");
+        if (wsEpoch !== state.workspaceEpoch) return;
+        if (ok) {
+          state.wizardOverseerCopied = true;
+          renderWizardStep5State();
+          syncWizardProgressUi();
+        }
+      });
     }
 
     // Settings form, pools editor, and backend health test
@@ -4435,24 +11929,47 @@
     const settingsForm = $("settings-form");
     if (settingsForm) {
       const markSettingsDirty = (ev) => {
+        state.settingsEditSeq += 1;
         setSettingsDirty(true);
         if (ev.target && ev.target.id === "set-agg") {
           state.settingsTouchedAgg = true;
+        }
+        if (ev.target && ev.target.id === "set-backend-nodes-json") {
+          state.settingsTouchedBackendNodes = true;
+        }
+        if (
+          ev.target &&
+          (ev.target.id === "set-backend-provider" ||
+            ev.target.id === "set-backend-fallback" ||
+            ev.target.id === "set-backend-nodes-json")
+        ) {
+          syncLocalOnlyControlsVisibility();
         }
         if (ev.target instanceof Element && ev.target.hasAttribute("data-pool-key")) {
           const idx = Number(ev.target.getAttribute("data-pool-idx"));
           const key = ev.target.getAttribute("data-pool-key");
           if (Number.isInteger(idx) && state.settingsPools[idx] && key) {
             const raw = String(ev.target.value ?? "").trim();
-            if (key === "workers" || key === "max_attempt_minutes" || key === "daily_budget_usd") {
+            if (key === "workers") {
               state.settingsPools[idx][key] = raw === "" ? "" : Number(raw);
             } else {
               state.settingsPools[idx][key] = raw;
             }
             if (key === "name") {
               const row = ev.target.closest(".pool-row-card");
-              const heading = row && row.querySelector(".subhead-row strong");
-              if (heading) heading.textContent = `Pool #${idx + 1}: ${raw || "unnamed"}`;
+              const monoSpan = row && row.querySelector(".subhead-row strong .mono");
+              if (monoSpan) monoSpan.textContent = raw || "unnamed";
+            } else if (key === "harness") {
+              const row = ev.target.closest(".pool-row-card");
+              const unsupported = EFFORT_UNSUPPORTED_HARNESSES.has(raw.toLowerCase());
+              const effortSel = row && row.querySelector('select[data-pool-key="effort"]');
+              if (effortSel) effortSel.disabled = unsupported;
+              const effortNote = row && row.querySelector(`[data-pool-effort-note="${idx}"]`);
+              if (effortNote) {
+                effortNote.textContent = unsupported
+                  ? `Ignored for ${harnessLabel(raw)} headless dispatch (unsupported).`
+                  : "";
+              }
             }
           }
         }
@@ -4464,10 +11981,18 @@
         ev.preventDefault();
         const payload = readSettingsFormPayload();
         if (!payload) return;
+        const wsEpoch = state.workspaceEpoch;
+        const reqSeq = ++state.settingsReqSeq;
+        const editSeqAtSubmit = state.settingsEditSeq;
         const btn = $("btn-settings-save");
-        if (btn) btn.disabled = true;
+        const origLabel = btn ? btn.textContent : "Save Settings";
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Saving...";
+        }
         try {
           const { ok, data } = await api("POST", "/api/settings", payload);
+          if (wsEpoch !== state.workspaceEpoch || reqSeq !== state.settingsReqSeq) return;
           if (!ok || !data || !data.ok) {
             toggleHidden("settings-reload-banner", true);
             const res = showFieldErrors((data && data.errors) || {});
@@ -4480,24 +12005,203 @@
             return;
           }
           clearFieldErrors();
-          setSettingsDirty(false);
           if (!state.settings) state.settings = {};
           state.settings.config = data.config;
           if (data.config_version !== undefined) {
             state.settings.config_version = data.config_version;
           }
-          populateSettingsForm(state.settings);
-          renderReloadImpact(data.reload_impact || {}, data.config);
-          toast("Saved fleet.config.json.", "ok");
+          const editedMidSave = state.settingsEditSeq !== editSeqAtSubmit;
+          if (!editedMidSave) {
+            setSettingsDirty(false);
+            populateSettingsForm(state.settings);
+          }
+
+          const impact = (data && data.reload_impact) || {};
+          const isPausedNow = Boolean(
+            data.paused ||
+              data.project_paused ||
+              data.blocked_external ||
+              (data.paused === undefined && resolvePauseState(state.overview).isPaused)
+          );
+          const autoApply = {
+            worktreesSynced: [],
+            worktreesError: "",
+            needsFullProvision: false,
+            servicesRestarted: false,
+            servicesError: "",
+            daemonRestartSkipped: false,
+            poolsRestarted: [],
+            poolsStoppedOnly: [],
+            poolsRestartSkipped: [],
+            poolsManualHandoff: [],
+            poolsRemovedStopped: [],
+            overseersRemovedStopped: [],
+            poolsError: "",
+          };
+
+          if (impact.needs_worktree_provision) {
+            if (btn) btn.textContent = "Preparing folders...";
+            try {
+              const { ok: wtOk, data: wtData } = await api("POST", "/api/workspace/sync-worktrees", {});
+              if (wsEpoch !== state.workspaceEpoch) return;
+              if (wtOk && wtData && wtData.ok) {
+                autoApply.worktreesSynced = [
+                  ...(wtData.created_workers || []),
+                  ...(wtData.created_submitters || []),
+                ];
+              } else if (wtData && wtData.needs_full_provision) {
+                autoApply.needsFullProvision = true;
+              } else {
+                autoApply.worktreesError = (wtData && wtData.error) || "Failed to create missing solver folders.";
+              }
+            } catch (wtErr) {
+              if (wsEpoch !== state.workspaceEpoch) return;
+              autoApply.worktreesError = wtErr.message || "Failed to create missing solver folders.";
+            }
+          }
+
+          if (impact.needs_daemon_restart) {
+            if (autoApply.needsFullProvision || autoApply.worktreesError) {
+              autoApply.daemonRestartSkipped = true;
+            } else {
+              if (btn) btn.textContent = "Restarting services...";
+              state.overviewReqSeq += 1;
+              try {
+                const { ok: rOk, data: rData } = await api("POST", "/api/daemons/restart", { only: "all" });
+                if (wsEpoch !== state.workspaceEpoch) return;
+                if (!rOk || !rData || !rData.ok) {
+                  autoApply.servicesError = formatDaemonFailure("Service restart failed", rData);
+                } else {
+                  autoApply.servicesRestarted = true;
+                }
+              } catch (rErr) {
+                if (wsEpoch !== state.workspaceEpoch) return;
+                autoApply.servicesError = rErr.data
+                  ? formatDaemonFailure("Service restart failed", rErr.data)
+                  : rErr.message || "Service restart failed.";
+              }
+            }
+          }
+
+          const pErrs = [];
+          const removedOverseers = Array.isArray(data.removed_running_overseers)
+            ? data.removed_running_overseers
+            : Array.isArray(impact.removed_running_overseers)
+              ? impact.removed_running_overseers
+              : [];
+          for (const ovH of removedOverseers) {
+            try {
+              const { ok: oOk, data: oData } = await api("POST", "/api/overseers/stop", { harness: ovH });
+              if (wsEpoch !== state.workspaceEpoch) return;
+              if (!oOk || !oData || oData.ok === false) {
+                pErrs.push(formatOverseerFailures(oData, `stop overseer '${ovH}' failed`));
+              } else {
+                autoApply.overseersRemovedStopped.push(ovH);
+              }
+            } catch (oErr) {
+              if (wsEpoch !== state.workspaceEpoch) return;
+              pErrs.push(`stop overseer '${ovH}': ${oErr.message}`);
+            }
+          }
+
+          const affectedPools = Array.isArray(impact.affected_running_pools)
+            ? impact.affected_running_pools
+            : [];
+          const removedPools = Array.isArray(impact.removed_running_pools)
+            ? impact.removed_running_pools
+            : [];
+          if (removedPools.length > 0) {
+            if (btn) btn.textContent = "Stopping removed pools...";
+            for (const pName of removedPools) {
+              try {
+                const { ok: sOk, data: sData } = await api("POST", "/api/pools/stop", { pool: pName });
+                if (wsEpoch !== state.workspaceEpoch) return;
+                if (!sOk || !sData || sData.ok === false) {
+                  pErrs.push((sData && sData.error) || `stop '${pName}' failed`);
+                } else {
+                  autoApply.poolsRemovedStopped.push(pName);
+                }
+              } catch (sErr) {
+                if (wsEpoch !== state.workspaceEpoch) return;
+                pErrs.push(`stop '${pName}': ${sErr.message}`);
+              }
+            }
+          }
+          if (affectedPools.length > 0) {
+            if (isPausedNow || autoApply.needsFullProvision || autoApply.worktreesError) {
+              autoApply.poolsRestartSkipped.push(...affectedPools);
+            } else {
+              if (btn) btn.textContent = "Restarting solvers...";
+              for (const pName of affectedPools) {
+                try {
+                  const { ok: sOk, data: sData } = await api("POST", "/api/pools/stop", { pool: pName });
+                  if (wsEpoch !== state.workspaceEpoch) return;
+                  if (!sOk || !sData || sData.ok === false) {
+                    pErrs.push((sData && sData.error) || `stop '${pName}' failed`);
+                    continue;
+                  }
+                  const { ok: stOk, data: stData } = await api("POST", "/api/pools/start", { pool: pName });
+                  if (wsEpoch !== state.workspaceEpoch) return;
+                  if (!stOk || !stData || stData.ok === false) {
+                    autoApply.poolsStoppedOnly.push(pName);
+                    pErrs.push((stData && stData.error) || `start '${pName}' failed`);
+                  } else if (stData.mode === "mcp_attached") {
+                    autoApply.poolsManualHandoff.push(pName);
+                  } else {
+                    autoApply.poolsRestarted.push(pName);
+                  }
+                } catch (pErr) {
+                  if (wsEpoch !== state.workspaceEpoch) return;
+                  pErrs.push(`restart '${pName}': ${pErr.message}`);
+                }
+              }
+            }
+          }
+          if (pErrs.length) autoApply.poolsError = pErrs.join("; ");
+
+          renderReloadImpact(impact, data.config, autoApply);
+          const hasAutoErr = Boolean(
+            editedMidSave ||
+              (Array.isArray(impact.warnings) && impact.warnings.length) ||
+              autoApply.needsFullProvision ||
+              autoApply.worktreesError ||
+              autoApply.daemonRestartSkipped ||
+              autoApply.servicesError ||
+              autoApply.poolsStoppedOnly.length ||
+              autoApply.poolsRestartSkipped.length ||
+              autoApply.poolsManualHandoff.length ||
+              autoApply.poolsError
+          );
+          if (editedMidSave) {
+            toast("Saved previous snapshot — newer edits made during save were kept unsaved.", "warn");
+          } else if (hasAutoErr) {
+            toast("Saved fleet.config.json — review the banner above for details.", "warn");
+          } else if (
+            autoApply.servicesRestarted ||
+            autoApply.poolsRestarted.length ||
+            autoApply.worktreesSynced.length ||
+            autoApply.poolsRemovedStopped.length ||
+            autoApply.overseersRemovedStopped.length
+          ) {
+            toast("Settings saved and applied automatically.", "ok");
+          } else {
+            toast("Saved fleet.config.json.", "ok");
+          }
           state.prompts = null;
           state.doctor = null;
           broadcastSync("config_saved");
-          await refreshOverview({ silent: true });
+          await refreshOverview({ silent: true, force: true });
         } catch (err) {
-          toggleHidden("settings-reload-banner", true);
+          if (wsEpoch !== state.workspaceEpoch || reqSeq !== state.settingsReqSeq) return;
+          if (!(err && err.code === "config_conflict" && state.settingsDirty)) {
+            toggleHidden("settings-reload-banner", true);
+          }
           if (!err.handled) toast(`Save failed: ${err.message}`, "err");
         } finally {
-          if (btn) btn.disabled = false;
+          if (btn && reqSeq === state.settingsReqSeq) {
+            btn.disabled = false;
+            btn.textContent = origLabel;
+          }
         }
       });
     }
@@ -4522,37 +12226,335 @@
     }
   }
 
+  // ---------- Contextual Help Popovers (hover + click + focus) ----------
+
+  function initHelpPopovers() {
+    const pop = $("lts-help-popover");
+    const titleEl = $("lts-help-title");
+    const bodyEl = $("lts-help-body");
+    if (!pop || !titleEl || !bodyEl) return;
+
+    const HOVER_DELAY_MS = 250;
+    let pinnedBtn = null;
+    let activeBtn = null;
+    let pendingBtn = null;
+    let showTimer = null;
+    let hideTimer = null;
+
+    function clearShowTimer() {
+      if (showTimer) {
+        clearTimeout(showTimer);
+        showTimer = null;
+      }
+      pendingBtn = null;
+    }
+
+    function clearHideTimer() {
+      if (hideTimer) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+    }
+
+    function clearAria(btn) {
+      if (!btn) return;
+      btn.setAttribute("aria-expanded", "false");
+      if (btn.getAttribute("aria-describedby") === "lts-help-popover") {
+        btn.removeAttribute("aria-describedby");
+      }
+    }
+
+    function hideAll() {
+      clearShowTimer();
+      clearHideTimer();
+      if (activeBtn) {
+        activeBtn.classList.remove("open");
+        clearAria(activeBtn);
+      }
+      activeBtn = null;
+      pinnedBtn = null;
+      pop.classList.add("hidden");
+    }
+
+    function isClippedByScrollAncestor(btn, rect) {
+      let node = btn.parentElement;
+      while (node && node !== document.body && node !== document.documentElement) {
+        const cs = window.getComputedStyle(node);
+        const oy = cs ? String(cs.overflowY || "") : "";
+        const ox = cs ? String(cs.overflowX || "") : "";
+        const clipsY = oy === "auto" || oy === "scroll" || oy === "hidden" || oy === "clip";
+        const clipsX = ox === "auto" || ox === "scroll" || ox === "hidden" || ox === "clip";
+        if (clipsY || clipsX) {
+          const pr = node.getBoundingClientRect();
+          if (clipsY && (rect.bottom < pr.top + 2 || rect.top > pr.bottom - 2)) return true;
+          if (clipsX && (rect.right < pr.left + 2 || rect.left > pr.right - 2)) return true;
+        }
+        node = node.parentElement;
+      }
+      return false;
+    }
+
+    function positionPopover(btn) {
+      if (!btn || !btn.isConnected) {
+        hideAll();
+        return;
+      }
+      const rect = btn.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        hideAll();
+        return;
+      }
+      if (
+        rect.bottom < 0 ||
+        rect.top > window.innerHeight ||
+        rect.right < 0 ||
+        rect.left > window.innerWidth ||
+        isClippedByScrollAncestor(btn, rect)
+      ) {
+        hideAll();
+        return;
+      }
+      pop.classList.remove("hidden");
+      const pw = pop.offsetWidth || 320;
+      const ph = pop.offsetHeight || 100;
+      let left = rect.left + rect.width / 2 - pw / 2;
+      left = Math.max(12, Math.min(window.innerWidth - pw - 12, left));
+      let top = rect.bottom + 8;
+      if (top + ph > window.innerHeight - 12 && rect.top - ph - 8 >= 12) {
+        top = rect.top - ph - 8;
+      }
+      top = Math.max(12, Math.min(window.innerHeight - ph - 12, top));
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    }
+
+    function showFor(btn, pin = false) {
+      clearShowTimer();
+      clearHideTimer();
+      if (!btn || !btn.isConnected) {
+        hideAll();
+        return;
+      }
+      if (activeBtn && activeBtn !== btn) {
+        activeBtn.classList.remove("open");
+        clearAria(activeBtn);
+      }
+      activeBtn = btn;
+      if (pin) pinnedBtn = btn;
+      btn.classList.add("open");
+      btn.setAttribute("aria-expanded", "true");
+      btn.setAttribute("aria-describedby", "lts-help-popover");
+      titleEl.textContent = btn.getAttribute("data-help-title") || "Help";
+      bodyEl.textContent = btn.getAttribute("data-help") || "";
+      positionPopover(btn);
+    }
+
+    function scheduleHide() {
+      clearHideTimer();
+      hideTimer = setTimeout(() => {
+        hideTimer = null;
+        if (!pinnedBtn) hideAll();
+      }, 140);
+    }
+
+    hideHelpPopoverFn = hideAll;
+    isHelpPopoverOpenFn = () => !pop.classList.contains("hidden") && Boolean(activeBtn);
+
+    document.addEventListener("mouseover", (ev) => {
+      const t = ev.target instanceof Element ? ev.target : null;
+      if (t && t.closest("#lts-help-popover")) {
+        clearHideTimer();
+        return;
+      }
+      const btn = t ? t.closest(".help-tip") : null;
+      if (!btn || pinnedBtn) return;
+      if (activeBtn === btn) {
+        clearHideTimer();
+        return;
+      }
+      // Switch immediately when moving from an already-open popover to another help tip
+      if (activeBtn && activeBtn !== btn) {
+        showFor(btn, false);
+        return;
+      }
+      if (pendingBtn === btn) return;
+      clearShowTimer();
+      clearHideTimer();
+      pendingBtn = btn;
+      showTimer = setTimeout(() => {
+        showTimer = null;
+        pendingBtn = null;
+        if (!pinnedBtn && btn.isConnected) showFor(btn, false);
+      }, HOVER_DELAY_MS);
+    });
+    document.addEventListener("mouseout", (ev) => {
+      const t = ev.target instanceof Element ? ev.target : null;
+      const related = ev.relatedTarget instanceof Element ? ev.relatedTarget : null;
+      const btn = t ? t.closest(".help-tip") : null;
+      if (btn) {
+        if (related && btn.contains(related)) return;
+        if (pendingBtn === btn) clearShowTimer();
+        if (!pinnedBtn && activeBtn && !(related && related.closest("#lts-help-popover"))) {
+          scheduleHide();
+        }
+        return;
+      }
+      if (t && t.closest("#lts-help-popover")) {
+        if (related && pop.contains(related)) return;
+        if (!pinnedBtn && !(related && activeBtn && activeBtn.contains(related))) {
+          scheduleHide();
+        }
+      }
+    });
+    document.addEventListener("focusin", (ev) => {
+      const t = ev.target instanceof Element ? ev.target : null;
+      const btn = t ? t.closest(".help-tip") : null;
+      if (!btn || pinnedBtn) return;
+      showFor(btn, false);
+    });
+    document.addEventListener("focusout", (ev) => {
+      const t = ev.target instanceof Element ? ev.target : null;
+      const btn = t ? t.closest(".help-tip") : null;
+      if (!btn || pinnedBtn) return;
+      const related = ev.relatedTarget instanceof Element ? ev.relatedTarget : null;
+      if (related && (related.closest("#lts-help-popover") || related.closest(".help-tip"))) return;
+      if (activeBtn === btn) hideAll();
+    });
+    document.addEventListener("click", (ev) => {
+      const t = ev.target instanceof Element ? ev.target : null;
+      const btn = t ? t.closest(".help-tip") : null;
+      if (btn) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (pinnedBtn === btn) hideAll();
+        else showFor(btn, true);
+        return;
+      }
+      if (t && t.closest("#lts-help-popover")) return;
+      if (pinnedBtn || activeBtn) hideAll();
+    });
+    document.addEventListener(
+      "toggle",
+      (ev) => {
+        const det = ev.target;
+        if (det && det.tagName === "DETAILS" && !det.open && activeBtn && det.contains(activeBtn)) {
+          hideAll();
+        }
+      },
+      true
+    );
+    document.addEventListener(
+      "keydown",
+      (ev) => {
+        if (ev.key === "Escape" && (pinnedBtn || activeBtn)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          hideAll();
+        }
+      },
+      true
+    );
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (activeBtn && !pop.classList.contains("hidden")) positionPopover(activeBtn);
+      },
+      true
+    );
+    window.addEventListener("resize", () => {
+      if (activeBtn && !pop.classList.contains("hidden")) positionPopover(activeBtn);
+    });
+    window.addEventListener("blur", hideAll);
+    if (typeof MutationObserver === "function" && document.body) {
+      const detachObserver = new MutationObserver(() => {
+        if (activeBtn && !activeBtn.isConnected) {
+          hideAll();
+        }
+      });
+      detachObserver.observe(document.body, { childList: true, subtree: true });
+    }
+  }
+
   // ---------- Bootstrap ----------
+
+  async function completeBootstrap({ skipInitialOverview = false } = {}) {
+    if (bootstrapInFlight || state.bootstrapped || !authToken || state.sessionExpired || state.serverStopped) {
+      return false;
+    }
+    bootstrapInFlight = true;
+    try {
+      const { data: boot } = await api("GET", "/api/bootstrap");
+      state.trayActive = Boolean(boot && boot.tray_active);
+      setText(
+        "footer-bg-note",
+        state.trayActive
+          ? "Closing this window keeps the app in the system tray and background services running."
+          : "Closing this window keeps background services running."
+      );
+      const quitBtnInit = $("btn-quit-gui");
+      if (quitBtnInit) {
+        quitBtnInit.title = state.trayActive
+          ? "Stop local GUI server and remove system tray icon (keeps background services running)"
+          : "Stop local GUI server (keeps background services running)";
+      }
+      if (boot && boot.ui_prefs) {
+        applyServerUiPrefs(boot.ui_prefs, { respectLocalDirty: true });
+      }
+      if (Object.keys(pendingUiPrefs).length > 0) {
+        flushPendingUiPrefs();
+      }
+      if (boot && boot.workspace_root) state.workspaceRoot = String(boot.workspace_root);
+      renderGlobalBanners(boot);
+      state.bootstrapped = true;
+      if (!skipInitialOverview) {
+        await refreshOverview({ silent: true, force: true });
+      }
+      if (boot && !boot.initialized) {
+        switchTab("wizard");
+      }
+      await checkActiveProvisionJob(true);
+      return true;
+    } catch (err) {
+      if (state.sessionExpired) return false;
+      if (!skipInitialOverview) {
+        state.disconnected = true;
+        state.pollFailureCount = 1;
+        setText("sync-indicator", "Disconnected");
+        showDisconnectBanner(
+          "Could not reach the local GUI server (background services continue running). Retrying automatically...",
+          { title: "GUI Server Disconnected", showRetry: true }
+        );
+        if (!err.handled) toast(`Bootstrap failed: ${err.message}`, "err");
+      }
+      return false;
+    } finally {
+      bootstrapInFlight = false;
+    }
+  }
 
   async function init() {
     initTheme();
+    initUiOpacity();
+    initRailResizers();
     bindEvents();
+    initHelpPopovers();
     initCrossTabSync();
 
-    const bootstrapNonce = consumeBootstrapHash();
-    if (bootstrapNonce) {
-      try {
-        const { ok, data } = await api("POST", "/api/auth/exchange", {
-          bootstrap_token: bootstrapNonce,
-        });
-        if (ok && data && data.token) {
-          authToken = String(data.token);
-          safeStorageSet(window.sessionStorage, SESSION_TOKEN_KEY, authToken);
-        } else {
-          handleSessionExpired();
-          return;
-        }
-      } catch (err) {
-        if (err.status === 401 || state.sessionExpired) {
-          handleSessionExpired();
-          return;
-        }
-        showDisconnectBanner(
-          "Could not exchange session bootstrap token with the local GUI server."
-        );
-        toast(`Session exchange failed: ${err.message}`, "err");
-        return;
+    window.addEventListener("pagehide", () => {
+      flushPendingUiPrefs({ keepalive: true });
+    });
+    window.addEventListener("beforeunload", (ev) => {
+      flushPendingUiPrefs({ keepalive: true });
+      if (state.settingsDirty && !state.serverStopped) {
+        ev.preventDefault();
+        ev.returnValue = "";
       }
+    });
+
+    pendingBootstrapNonce = consumeBootstrapHash();
+    if (pendingBootstrapNonce) {
+      const ok = await exchangeBootstrapToken(pendingBootstrapNonce);
+      if (!ok) return;
     } else {
       authToken = safeStorageGet(window.sessionStorage, SESSION_TOKEN_KEY);
       if (!authToken) {
@@ -4561,27 +12563,38 @@
       }
     }
 
-    try {
-      const { data: boot } = await api("GET", "/api/bootstrap");
-      if (boot.workspace_root) state.workspaceRoot = String(boot.workspace_root);
-      renderGlobalBanners(boot);
-      await refreshOverview({ silent: true });
-      if (!boot.initialized) {
-        switchTab("wizard");
-      }
-      await checkActiveProvisionJob(true);
-    } catch (err) {
-      if (state.sessionExpired) return;
-      state.disconnected = true;
-      state.pollFailureCount = 1;
-      setText("sync-indicator", "Disconnected");
-      showDisconnectBanner(
-        "Could not reach the local GUI server (background daemons continue running). Retrying automatically..."
-      );
-      if (!err.handled) toast(`Bootstrap failed: ${err.message}`, "err");
-    }
-
+    await completeBootstrap();
     scheduleNextPoll();
+  }
+
+  if (typeof globalThis !== "undefined" && globalThis.__LTS_NODE_TEST_HARNESS__ === true) {
+    globalThis.__LTS_TEST_EXPORTS__ = {
+      state,
+      applyRailGeometry,
+      readSettingsFormPayload,
+      normalizePoolForEditor,
+      isSettingsRemoteOnly,
+      syncLocalOnlyControlsVisibility,
+      saveWizardStep1Backend,
+      buildWizardBackendPayload,
+      renderReloadImpact,
+      renderWizardDoctor,
+      renderWizardSummary,
+      stopEntireFleet,
+      ensureFleetUnpausedForStart,
+      consumeBootstrapHash,
+      pollProvisionJob,
+      renderOverview,
+      formatFeedEvent,
+      initHelpPopovers,
+      resetWorkspaceUiState,
+      saveUiPrefsToServer,
+      applyServerUiPrefs,
+      getCliOverseerCounts,
+      resolvePauseState,
+      resolveBlockedExternal,
+    };
+    return;
   }
 
   document.addEventListener("DOMContentLoaded", init);

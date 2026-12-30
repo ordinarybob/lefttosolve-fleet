@@ -5,17 +5,43 @@ import json
 import math
 import os
 import re
+import secrets
+import stat
 import subprocess
 import sys
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import FleetConfig, atomic_write_text, is_valid_github_handle, normalize_worker_id
-from .events import append_jsonl, log_event, surface_unread_notices, utc_now_iso
+from .config import (
+    FleetConfig,
+    acquire_reapable_lock,
+    atomic_write_text,
+    ensure_contained_path,
+    file_lock,
+    is_link_or_junction,
+    is_non_claim_lock_name,
+    is_valid_github_handle,
+    normalize_worker_id,
+    redact_text_secrets,
+    reject_json_constant,
+    release_reapable_lock,
+    validate_problem_id,
+)
+from .resources import (
+    hidden_subprocess_kwargs,
+    host_boot_id,
+    lock_owner_is_alive,
+    process_start_id,
+)
+from .events import log_event, surface_unread_notices, utc_now_iso
 from .http_util import (
+    SITE_BASE,
+    _read_api_backoff_until,
+    check_reported_solved_elsewhere,
     fetch_problem_meta,
     query_desk_taken,
     query_pending_earliest_status,
@@ -44,6 +70,22 @@ FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = (
     "poincareconjecture",
     "millennium",
     "fermatlast",
+    "euclidnumbers",
+    "almostperfectnumbers",
+    "pierpontprime",
+    "openquantumproblem",
+    "artinprimitiveroots",
+    "grimm",
+    "brocard",
+    "oppermann",
+    "legendre_conjecture",
+    "andrica",
+    "skewes",
+    "vojta",
+    "fourcolor",
+    "keplerconjecture",
+    "weilconjectures",
+    "mordellconjecture",
 )
 
 NON_MATH_KEYWORDS: tuple[str, ...] = (
@@ -98,11 +140,100 @@ _CONCRETE_MATH_SKIP_RE = re.compile(
     re.I,
 )
 _DEAD_TREE_REASON_RE = re.compile(r"dead\s+tree|open\s+core|open_research_core|unsolved\s+open", re.I)
+_SORRY_AX_REASON_RE = re.compile(
+    r"(?:sorryAx_tainted|(?:carries|pulls|depends\s+on|contains)\s+sorryAx)",
+    re.I,
+)
 _REDUCTION_ID_RE = re.compile(r"\.R\d+$")
+_REDUCTION_DEPTH_RE = re.compile(r"\.R\d+")
+_REDUCTION_PREFIX_RE = re.compile(r"^(.+\.R\d+)(?:\.H\d+)?$")
+_LEAF_ID_RE = re.compile(r"^(.+\.R\d+)\.(H\d+)$")
+_ANCESTOR_LEAF_RE = re.compile(r"^(.+)\.R\d+\.H\d+$")
+_STRIP_REDUCTION_SUFFIX_RE = re.compile(r"\.R\d+.*$")
+_PARENT_BRANCH_RE = re.compile(r"^(.+)\.(R\d+)(?:\.H\d+)?$")
+_ALL_BRANCH_RED_RE = re.compile(r"^(.+)\.(R\d+)$")
+_ALL_BRANCH_LEAF_RE = re.compile(r"^(.+)\.(R\d+)\.H\d+$")
+_PERMANENT_RACED_REASON_RE = re.compile(r"already (?:solved|merged|refuted|settled|proved)|marked blocked", re.I)
+_SOLVED_RESCUE_REASON_RE = re.compile(r"already (?:solved|merged|proved)|on main", re.I)
+_LEASE_FALSE_RE = re.compile(r"false|cex|counterexample|mis-?stated|sorryAx", re.I)
+_LEASE_HARD_RE = re.compile(r"time|budget|timeout|oom|infeasible|too_hard|open", re.I)
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _VALID_POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 _HANDOFF_NAME_RE = re.compile(r"^(?:.+?__)?\d+(?:_\d+_[0-9a-f]+)?_solver-[^_]+_(.+)\.json$")
+_SKELETON_DRAFT_RE = re.compile(
+    rb"import \S+\r?\nimport Mathlib\r?\n\r?\ntheorem OMA\.solution : type_of% @\S+ := by\r?\n  sorry\r?\n"
+)
+_SOLUTION_OR_DISPROOF_BYTES_RE = re.compile(rb"OMA\.(solution|disproof)\b")
 _RACED_COMPACT_BYTES = 256 * 1024
+_MAX_EXTERNAL_BLOCKER_BYTES = 512
+_CLAIM_PRUNE_THROTTLE_SEC = 20.0
+_HYGIENE_FRESH_SEC = 120.0
+_UPSTREAM_REF_CACHE_TTL_SEC = 10.0
+_UPSTREAM_REF_NON_HEAD_CANDIDATES: tuple[str, ...] = (
+    "refs/oma/upstream/lefttosolve2/open-math-agents",
+    "refs/remotes/upstream/main",
+    "refs/oma/lint-main",
+)
+_UPSTREAM_REF_CANDIDATES: tuple[str, ...] = (*_UPSTREAM_REF_NON_HEAD_CANDIDATES, "HEAD")
+_UPSTREAM_REF_CACHE_LOCK = threading.Lock()
+_UPSTREAM_REF_CACHE: dict[tuple[str, str, Any], tuple[float, str, str]] = {}
+_RACED_META_LOCK = threading.Lock()
+_RACED_LAST_COMPACT_BYTES: dict[str, int] = {}
+_CLAIM_PRUNE_LOCK = threading.Lock()
+_LAST_CLAIM_PRUNE_MONO: dict[str, float] = {}
+
+
+def _safe_finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        return None
+    try:
+        fv = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _append_jsonl_unlocked(path: Path, records: list[dict[str, Any]]) -> None:
+    """Append strict UTF-8 JSON lines while caller already holds the sidecar `.lock`."""
+    if not records:
+        return
+    if is_link_or_junction(path):
+        raise ValueError(f"Refusing to append to symlink/junction: {path}")
+    payload = "".join(
+        json.dumps(rec, separators=(",", ":"), allow_nan=False) + "\n"
+        for rec in records
+    ).encode("utf-8")
+    with path.open("a+b") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        prefix = b""
+        if size > 0:
+            f.seek(size - 1, os.SEEK_SET)
+            if f.read(1) != b"\n":
+                prefix = b"\n"
+            f.seek(0, os.SEEK_END)
+        f.write(prefix + payload)
+        f.flush()
+
+
+def _try_resolve_rescue(
+    cfg: FleetConfig,
+    problem_id: str,
+    *,
+    status: str = "abandoned",
+    worker: str = "",
+) -> None:
+    """Best-effort auto-resolution for a matching rescue bundle (swallows missing/unmatched bundles)."""
+    try:
+        clean = clean_problem_id(problem_id)
+        if not clean:
+            return
+        from .rescue import resolve_rescue_bundle
+
+        resolve_rescue_bundle(cfg, clean, status=status, worker=worker)
+    except Exception:
+        pass
 
 
 @dataclass
@@ -117,8 +248,19 @@ def clean_problem_id(problem_id: str) -> str:
     return (problem_id or "").strip().removesuffix(".lean")
 
 
+def _claim_lock_path(cfg: FleetConfig, problem_id: str) -> tuple[str, Path]:
+    """Validate `problem_id` and return `(pid, contained_lock_path)` strictly inside `claims_dir`."""
+    pid = validate_problem_id(problem_id)
+    lock_path = ensure_contained_path(
+        cfg.paths.claims_dir / f"{pid}.lock",
+        cfg.paths.claims_dir,
+        allow_missing=True,
+    )
+    return pid, lock_path
+
+
 def reduction_depth(problem_id: str) -> int:
-    return len(re.findall(r"\.R\d+", problem_id))
+    return len(_REDUCTION_DEPTH_RE.findall(problem_id))
 
 
 def is_reduction_id(pid: str) -> bool:
@@ -129,7 +271,7 @@ def is_reduction_id(pid: str) -> bool:
 def reduction_prefix_of(pid: str) -> str | None:
     """Return reduction prefix `P.Rm` for `P.Rm` or `P.Rm.Hk` (including nested reductions), else None."""
     clean = clean_problem_id(pid)
-    m = re.match(r"^(.+\.R\d+)(?:\.H\d+)?$", clean)
+    m = _REDUCTION_PREFIX_RE.match(clean)
     return m.group(1) if m else None
 
 
@@ -140,9 +282,10 @@ def is_filtered_target_name(pid: str) -> bool:
 
 def lease_target_id(problem_id: str) -> str:
     """Return the upstream desk lease target ID (for reduction `P.R<n>`, upstream leases `P`)."""
-    pid = clean_problem_id(problem_id)
-    m = re.match(r"^(.+)\.R\d+$", pid)
-    return m.group(1) if m else pid
+    pid = validate_problem_id(problem_id)
+    m = _ALL_BRANCH_RED_RE.match(pid)
+    target = m.group(1) if m else pid
+    return validate_problem_id(target)
 
 
 def ancestor_ids(problem_id: str) -> list[str]:
@@ -155,20 +298,19 @@ def ancestor_ids(problem_id: str) -> list[str]:
         return []
     ids = [pid]
     cur = pid
-    # Strip trailing .R<n> first if this is a reduction ID
-    mr = re.match(r"^(.+)\.R\d+$", cur)
+    mr = _ALL_BRANCH_RED_RE.match(cur)
     if mr:
         cur = mr.group(1)
         if cur not in ids:
             ids.append(cur)
     while True:
-        m = re.match(r"^(.+)\.R\d+\.H\d+$", cur)
+        m = _ANCESTOR_LEAF_RE.match(cur)
         if not m:
             break
         cur = m.group(1)
         if cur not in ids:
             ids.append(cur)
-    root = re.sub(r"\.R\d+.*$", "", pid)
+    root = _STRIP_REDUCTION_SUFFIX_RE.sub("", pid)
     if root and root not in ids:
         ids.append(root)
     return ids
@@ -177,7 +319,7 @@ def ancestor_ids(problem_id: str) -> list[str]:
 def parent_and_branch(problem_id: str) -> tuple[str, str] | None:
     """If problem_id is `P.Rm.Hj` (or `P.Rm`), return `(P, 'Rm')`; else None."""
     pid = clean_problem_id(problem_id)
-    m = re.match(r"^(.+)\.(R\d+)(?:\.H\d+)?$", pid)
+    m = _PARENT_BRANCH_RE.match(pid)
     if m:
         return m.group(1), m.group(2)
     return None
@@ -188,12 +330,12 @@ def all_parent_branches(problem_id: str) -> list[tuple[str, str]]:
     pid = clean_problem_id(problem_id)
     pairs: list[tuple[str, str]] = []
     cur = pid
-    mr = re.match(r"^(.+)\.(R\d+)$", cur)
+    mr = _ALL_BRANCH_RED_RE.match(cur)
     if mr:
         pairs.append((mr.group(1), mr.group(2)))
         cur = mr.group(1)
     while True:
-        m = re.match(r"^(.+)\.(R\d+)\.H\d+$", cur)
+        m = _ALL_BRANCH_LEAF_RE.match(cur)
         if not m:
             break
         pairs.append((m.group(1), m.group(2)))
@@ -218,10 +360,19 @@ def read_external_blocker(cfg: FleetConfig) -> str | None:
 
 
 def block_external(cfg: FleetConfig, reason: str, *, worker: str = "fleet") -> Path:
-    """Atomically write a 1-line external blocker flag and log `block_external`."""
-    summary = " ".join((reason or "").splitlines()).strip() or "external_blocker"
+    """Atomically write a redacted, bounded 1-line external blocker flag and log `block_external`."""
     flag = cfg.paths.blocked_external_flag
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(flag):
+        raise ValueError(f"Refusing symlink/junction for {flag}")
+    raw_summary = " ".join((reason or "").splitlines()).strip() or "external_blocker"
+    redacted = " ".join(redact_text_secrets(raw_summary).splitlines()).strip()
+    enc = redacted.encode("utf-8", errors="replace")
+    if len(enc) > _MAX_EXTERNAL_BLOCKER_BYTES:
+        redacted = enc[:_MAX_EXTERNAL_BLOCKER_BYTES].decode("utf-8", errors="ignore").rstrip()
+    summary = redacted or "external_blocker"
     cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(flag):
+        raise ValueError(f"Refusing symlink/junction for {flag}")
     atomic_write_text(flag, f"{summary}\n")
     log_event(cfg, worker or "fleet", "block_external", touch_hb=False, flag=flag.name, reason=summary)
     return flag
@@ -230,6 +381,8 @@ def block_external(cfg: FleetConfig, reason: str, *, worker: str = "fleet") -> P
 def unblock_external(cfg: FleetConfig, *, worker: str = "fleet") -> bool:
     """Remove `claims/BLOCKED_EXTERNAL.flag` if present and log `unblock_external`."""
     flag = cfg.paths.blocked_external_flag
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(flag):
+        raise ValueError(f"Refusing symlink/junction for {flag}")
     if not flag.is_file():
         return False
     flag.unlink(missing_ok=True)
@@ -240,9 +393,15 @@ def unblock_external(cfg: FleetConfig, *, worker: str = "fleet") -> bool:
 def pause_reason(cfg: FleetConfig) -> str | None:
     """Return active pause flag reason (`PROJECT_PAUSED.flag` or `PAUSED.flag`), or None."""
     for flag in (cfg.paths.project_paused_flag, cfg.paths.paused_flag):
-        if flag.is_file():
+        try:
+            if not flag.is_file():
+                continue
             reason = flag.read_text(encoding="utf-8", errors="replace").strip() or flag.name
-            return f"{flag.name}: {reason}"
+        except FileNotFoundError:
+            continue
+        except OSError:
+            reason = flag.name
+        return f"{flag.name}: {reason}"
     return None
 
 
@@ -276,8 +435,13 @@ def load_twins_map(oma_root: Path) -> dict[str, set[str]]:
     if not twins_path.is_file():
         return out
     try:
-        obj = json.loads(twins_path.read_text(encoding="utf-8"))
-        for pair in obj.get("pairs", []):
+        obj = json.loads(twins_path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+        if not isinstance(obj, dict):
+            return out
+        pairs = obj.get("pairs", [])
+        if not isinstance(pairs, list):
+            return out
+        for pair in pairs:
             if isinstance(pair, list) and len(pair) >= 2:
                 a, b = str(pair[0]), str(pair[1])
                 out.setdefault(a, set()).add(b)
@@ -290,9 +454,16 @@ def load_twins_map(oma_root: Path) -> dict[str, set[str]]:
 def expand_with_twins(ids: list[str], oma_root: Path, *, twins_map: dict[str, set[str]] | None = None) -> list[str]:
     twins = twins_map if twins_map is not None else load_twins_map(oma_root)
     expanded = list(dict.fromkeys(ids))
-    for pid in list(expanded):
+    if not twins:
+        return expanded
+    seen = set(expanded)
+    idx = 0
+    while idx < len(expanded):
+        pid = expanded[idx]
+        idx += 1
         for t in sorted(twins.get(pid, ())):
-            if t not in expanded:
+            if t not in seen:
+                seen.add(t)
                 expanded.append(t)
     return expanded
 
@@ -322,62 +493,168 @@ def is_solved_by_ancestors(
     return False
 
 
-def resolve_newest_upstream_ref(oma_root: Path, git_bin: str = "git") -> str:
-    """Resolve the newest upstream commit ref among oma.sh's refs/oma/*, upstream/main, and HEAD."""
-    if not (oma_root / ".git").exists():
-        return ""
-    candidates = (
-        "refs/oma/upstream/lefttosolve2/open-math-agents",
-        "refs/remotes/upstream/main",
-        "refs/oma/lint-main",
-        "HEAD",
-    )
-    best_ref = ""
-    best_ts = -1
-    for ref in candidates:
-        try:
-            res = subprocess.run(
-                [git_bin, "-C", str(oma_root), "log", "-1", "--format=%ct", ref],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout.strip().isdigit():
-                ts = int(res.stdout.strip())
-                if ts > best_ts:
-                    best_ts = ts
-                    best_ref = ref
-        except Exception:
-            continue
-    return best_ref
+def _stat_sig_or_none(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
 
 
-def resolve_upstream_sha(oma_root: Path, git_bin: str = "git") -> str:
-    ref = resolve_newest_upstream_ref(oma_root, git_bin=git_bin)
-    if not ref:
-        return ""
+def _upstream_ref_stat_sig(oma_root: Path) -> tuple[str, tuple[Any, ...]] | None:
+    git_entry = oma_root / ".git"
+    if not git_entry.exists():
+        return None
+    if git_entry.is_file():
+        return "", ("gitfile", _stat_sig_or_none(git_entry))
+    head_path = git_entry / "HEAD"
+    head_sym_ref = ""
+    try:
+        head_txt = head_path.read_text(encoding="utf-8", errors="replace").strip()
+        if head_txt.startswith("ref:"):
+            cand = head_txt[4:].strip()
+            if cand.startswith("refs/") and ".." not in cand and not any(ch.isspace() for ch in cand):
+                head_sym_ref = cand
+    except OSError:
+        head_sym_ref = ""
+    stats: list[Any] = [
+        _stat_sig_or_none(head_path),
+        _stat_sig_or_none(git_entry / "packed-refs"),
+        *(_stat_sig_or_none(git_entry / ref) for ref in _UPSTREAM_REF_NON_HEAD_CANDIDATES),
+    ]
+    if head_sym_ref:
+        stats.append(_stat_sig_or_none(git_entry / head_sym_ref))
+    return head_sym_ref, tuple(stats)
+
+
+def resolve_upstream_ref_and_sha(oma_root: Path, git_bin: str = "git") -> tuple[str, str]:
+    """Resolve `(ref, sha)` for the newest upstream commit with short-TTL stat-keyed caching."""
+    sig_info = _upstream_ref_stat_sig(oma_root)
+    if sig_info is None:
+        return "", ""
+    head_sym_ref, stat_sig = sig_info
+    try:
+        root_key = str(oma_root.resolve())
+    except OSError:
+        root_key = str(oma_root)
+    git_key = Path(git_bin).stem.lower() if git_bin else "git"
+    cache_key = (root_key, git_key, (head_sym_ref, stat_sig))
+    now_mono = time.monotonic()
+    with _UPSTREAM_REF_CACHE_LOCK:
+        cached = _UPSTREAM_REF_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < _UPSTREAM_REF_CACHE_TTL_SEC:
+            return cached[1], cached[2]
+
+    refs_to_query: list[str] = list(_UPSTREAM_REF_NON_HEAD_CANDIDATES)
+    if head_sym_ref and head_sym_ref not in refs_to_query:
+        refs_to_query.append(head_sym_ref)
+
+    found: dict[str, tuple[int, str]] = {}
     try:
         res = subprocess.run(
-            [git_bin, "-C", str(oma_root), "rev-parse", ref],
+            [
+                git_bin,
+                "-C",
+                str(oma_root),
+                "for-each-ref",
+                "--format=%(committerdate:unix) %(refname) %(objectname)",
+                *refs_to_query,
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
             check=False,
+            **hidden_subprocess_kwargs(),
         )
-        sha = res.stdout.strip()
-        if res.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", sha):
-            return sha
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.strip().split()
+                if len(parts) != 3 or not parts[0].isascii() or not parts[0].isdigit():
+                    continue
+                ts = int(parts[0])
+                refname, sha = parts[1], parts[2]
+                if _SHA40_RE.fullmatch(sha):
+                    if refname in _UPSTREAM_REF_NON_HEAD_CANDIDATES:
+                        found[refname] = (ts, sha)
+                    if head_sym_ref and refname == head_sym_ref:
+                        found["HEAD"] = (ts, sha)
     except Exception:
         pass
-    return ""
+
+    if "HEAD" not in found:
+        try:
+            res_head = subprocess.run(
+                [git_bin, "-C", str(oma_root), "log", "-1", "--format=%ct %H", "HEAD"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if res_head.returncode == 0:
+                parts = res_head.stdout.strip().split()
+                if len(parts) == 2 and parts[0].isascii() and parts[0].isdigit() and _SHA40_RE.fullmatch(parts[1]):
+                    found["HEAD"] = (int(parts[0]), parts[1])
+        except Exception:
+            pass
+
+    best_ref = ""
+    best_sha = ""
+    best_ts = -1
+    for ref in _UPSTREAM_REF_CANDIDATES:
+        entry = found.get(ref)
+        if entry is None:
+            continue
+        ts, sha = entry
+        if ts > best_ts:
+            best_ts = ts
+            best_ref = ref
+            best_sha = sha
+
+    if best_ref:
+        with _UPSTREAM_REF_CACHE_LOCK:
+            if len(_UPSTREAM_REF_CACHE) >= 64:
+                expired = [k for k, (cts, _, _) in _UPSTREAM_REF_CACHE.items() if (now_mono - cts) >= _UPSTREAM_REF_CACHE_TTL_SEC]
+                for ek in expired:
+                    _UPSTREAM_REF_CACHE.pop(ek, None)
+                if len(_UPSTREAM_REF_CACHE) >= 64:
+                    _UPSTREAM_REF_CACHE.clear()
+            _UPSTREAM_REF_CACHE[cache_key] = (now_mono, best_ref, best_sha)
+    return best_ref, best_sha
+
+
+def resolve_newest_upstream_ref(oma_root: Path, git_bin: str = "git") -> str:
+    """Resolve the newest upstream commit ref among oma.sh's refs/oma/*, upstream/main, and HEAD."""
+    ref, _ = resolve_upstream_ref_and_sha(oma_root, git_bin=git_bin)
+    return ref
+
+
+def resolve_upstream_sha(oma_root: Path, git_bin: str = "git") -> str:
+    _, sha = resolve_upstream_ref_and_sha(oma_root, git_bin=git_bin)
+    return sha
 
 
 # ---------- Bulk snapshot loaders (O(1) hot-path lookups for discover.py) ----------
+
+
+class _SkipIndexTuple(tuple):
+    """2-tuple `(exact, propagated)` carrying a pre-indexed `by_red_prefix` lookup map."""
+
+    by_red_prefix: dict[str, dict[str, dict[str, Any]]]
+
+    def __new__(
+        cls,
+        exact: dict[str, dict[str, Any]],
+        propagated: dict[str, dict[str, Any]],
+        by_red_prefix: dict[str, dict[str, dict[str, Any]]],
+    ) -> _SkipIndexTuple:
+        inst = super().__new__(cls, (exact, propagated))
+        inst.by_red_prefix = by_red_prefix
+        return inst
 
 
 def load_skip_index(cfg: FleetConfig) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -390,23 +667,37 @@ def load_skip_index(cfg: FleetConfig) -> tuple[dict[str, dict[str, Any]], dict[s
     """
     exact: dict[str, dict[str, Any]] = {}
     propagated: dict[str, dict[str, Any]] = {}
+    by_red_prefix: dict[str, dict[str, dict[str, Any]]] = {}
     p = cfg.paths.skip_file
     if not p.is_file():
-        return exact, propagated
+        return _SkipIndexTuple(exact, propagated, by_red_prefix)
     try:
         for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.strip():
                 continue
             try:
-                obj = json.loads(line)
-            except Exception:
+                obj = json.loads(line, parse_constant=reject_json_constant)
+            except (ValueError, TypeError):
                 continue
-            prob = clean_problem_id(str(obj.get("problem", "")))
+            if not isinstance(obj, dict):
+                continue
+            raw_prob = obj.get("problem")
+            if not isinstance(raw_prob, str):
+                continue
+            prob = clean_problem_id(raw_prob)
             if not prob:
                 continue
+            raw_reason = obj.get("reason")
+            reason = raw_reason if isinstance(raw_reason, str) else ("" if raw_reason is None else str(raw_reason))
             exact[prob] = obj
-            reason = str(obj.get("reason", ""))
-            if re.search(r"sorryAx_tainted|carries sorryAx|pulls sorryAx", reason):
+            lm = _LEAF_ID_RE.match(prob)
+            if lm:
+                prefix_map = by_red_prefix.setdefault(lm.group(1), {})
+                if _DEAD_TREE_REASON_RE.search(reason):
+                    prefix_map.pop(prob, None)
+                else:
+                    prefix_map[prob] = obj
+            if _SORRY_AX_REASON_RE.search(reason):
                 propagated[prob] = obj
             if _DEAD_TREE_REASON_RE.search(reason):
                 red_prefix = reduction_prefix_of(prob)
@@ -414,7 +705,7 @@ def load_skip_index(cfg: FleetConfig) -> tuple[dict[str, dict[str, Any]], dict[s
                     propagated[red_prefix] = obj
     except OSError:
         pass
-    return exact, propagated
+    return _SkipIndexTuple(exact, propagated, by_red_prefix)
 
 
 def find_fleet_skip(
@@ -425,18 +716,23 @@ def find_fleet_skip(
     twins_map: dict[str, set[str]] | None = None,
 ) -> dict[str, Any] | None:
     pid = clean_problem_id(problem_id)
+    if not pid:
+        return None
     exact, propagated = skip_index if skip_index is not None else load_skip_index(cfg)
     if not exact and not propagated:
         return None
-    for cid in expand_with_twins([pid], cfg.paths.oma_root, twins_map=twins_map):
-        if cid in exact:
+    lin = lineage_ids(cfg, pid, twins_map=twins_map)
+    for cid in lin:
+        if cid in exact and (cid == pid or not is_reduction_id(cid)):
             return exact[cid]
-    for prefix, obj in propagated.items():
-        if _REDUCTION_ID_RE.search(prefix):
-            if pid == prefix or pid.startswith(f"{prefix}."):
-                return obj
-        elif re.match(rf"^{re.escape(prefix)}\.R\d+(?:\.|$)", pid):
-            return obj
+    if propagated:
+        for cid in lin:
+            if cid in propagated:
+                return propagated[cid]
+        for anc, br in all_parent_branches(pid):
+            red_key = f"{anc}.{br}"
+            if red_key in propagated:
+                return propagated[red_key]
     return None
 
 
@@ -447,7 +743,7 @@ def is_problem_skipped(
     skip_index: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
     twins_map: dict[str, set[str]] | None = None,
 ) -> dict[str, Any] | None:
-    """Return matching fleet skip entry (exact, twin, sorryAx-propagated, or dead-tree-propagated), else None."""
+    """Return matching fleet skip entry (exact, twin, ancestor, sorryAx-propagated, or dead-tree-propagated), else None."""
     return find_fleet_skip(cfg, problem_id, skip_index=skip_index, twins_map=twins_map)
 
 
@@ -459,18 +755,27 @@ def find_skipped_siblings(
 ) -> list[dict[str, Any]]:
     """Return non-dead-tree skipped sibling leaves `P.Rm.Hk` (k != j) for leaf `P.Rm.Hj`."""
     pid = clean_problem_id(problem_id)
-    m = re.match(r"^(.+\.R\d+)\.(H\d+)$", pid)
+    m = _LEAF_ID_RE.match(pid)
     if not m:
         return []
     prefix = m.group(1)
-    exact, _ = skip_index if skip_index is not None else load_skip_index(cfg)
+    idx = skip_index if skip_index is not None else load_skip_index(cfg)
+    by_red = getattr(idx, "by_red_prefix", None)
+    if isinstance(by_red, dict):
+        bucket = by_red.get(prefix)
+        if not bucket:
+            return []
+        return [bucket[s_pid] for s_pid in sorted(bucket) if s_pid != pid]
+
+    exact, _ = idx
     hits: list[dict[str, Any]] = []
-    for s_pid, s_obj in sorted(exact.items()):
+    for s_pid in sorted(exact):
         if s_pid == pid:
             continue
-        sm = re.match(r"^(.+\.R\d+)\.(H\d+)$", s_pid)
+        sm = _LEAF_ID_RE.match(s_pid)
         if not sm or sm.group(1) != prefix:
             continue
+        s_obj = exact[s_pid]
         if _DEAD_TREE_REASON_RE.search(str(s_obj.get("reason", ""))):
             continue
         hits.append(s_obj)
@@ -534,7 +839,7 @@ def add_fleet_skip(
     *,
     allow_transient: bool = False,
 ) -> bool:
-    """Append problem_id to claims/skip_targets.jsonl, rejecting transient infra/quota/lease failures by default."""
+    """Append problem_id to claims/skip_targets.jsonl under lock, supporting dead-tree and sorryAx_tainted upgrades."""
     pid = clean_problem_id(problem_id)
     reason = (reason or "").strip()
     if not allow_transient:
@@ -548,29 +853,48 @@ def add_fleet_skip(
             )
             return False
 
-    existing = find_fleet_skip(cfg, pid)
-    if existing:
-        upgrade_to_dead_tree = bool(
-            _DEAD_TREE_REASON_RE.search(reason)
-            and not _DEAD_TREE_REASON_RE.search(str(existing.get("reason", "")))
-        )
-        if not upgrade_to_dead_tree:
-            return False
+    skip_path = cfg.paths.skip_file
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(skip_path):
+        return False
+    lock_path = skip_path.with_name(skip_path.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return False
 
+    norm_worker = normalize_worker_id(worker) or "unknown"
+    is_dead_tree = bool(_DEAD_TREE_REASON_RE.search(reason))
+    is_sorry_ax = bool(_SORRY_AX_REASON_RE.search(reason))
     cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
-    rec = {
-        "problem": pid,
-        "solver": normalize_worker_id(worker) or "unknown",
-        "reason": reason or "marked skip",
-        "ts": utc_now_iso(),
-    }
-    append_jsonl(cfg.paths.skip_file, rec)
-    return True
+    wrote = False
+    try:
+        with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+            if not have_lock or is_link_or_junction(skip_path):
+                return False
+            existing = find_fleet_skip(cfg, pid)
+            if existing:
+                existing_reason = str(existing.get("reason", ""))
+                upgrade_to_dead_tree = bool(is_dead_tree and not _DEAD_TREE_REASON_RE.search(existing_reason))
+                upgrade_to_sorry_ax = bool(is_sorry_ax and not _SORRY_AX_REASON_RE.search(existing_reason))
+                if not (upgrade_to_dead_tree or upgrade_to_sorry_ax):
+                    return False
+            rec = {
+                "problem": pid,
+                "solver": norm_worker,
+                "reason": reason or "marked skip",
+                "ts": utc_now_iso(),
+            }
+            _append_jsonl_unlocked(skip_path, [rec])
+            wrote = True
+    except (OSError, ValueError):
+        return False
+
+    if wrote and (is_dead_tree or is_sorry_ax):
+        _try_resolve_rescue(cfg, pid, status="abandoned", worker=norm_worker)
+    return wrote
 
 
-def load_raced_index(cfg: FleetConfig, ttl_sec: int = 5400) -> dict[str, str]:
-    """Return active `{problem_id: reason}` map in one single file read."""
-    out: dict[str, str] = {}
+def _load_raced_entries(cfg: FleetConfig, ttl_sec: int = 5400) -> dict[str, tuple[str, bool]]:
+    """Return active `{problem_id: (reason, is_permanent)}` map in one single file read."""
+    out: dict[str, tuple[str, bool]] = {}
     p = cfg.paths.raced_cache_file
     if not p.is_file():
         return out
@@ -580,54 +904,207 @@ def load_raced_index(cfg: FleetConfig, ttl_sec: int = 5400) -> dict[str, str]:
             if not line.strip():
                 continue
             try:
-                obj = json.loads(line)
-            except Exception:
+                obj = json.loads(line, parse_constant=reject_json_constant)
+            except (ValueError, TypeError):
                 continue
-            prob = clean_problem_id(str(obj.get("problem", "")))
+            if not isinstance(obj, dict):
+                continue
+            raw_prob = obj.get("problem")
+            if not isinstance(raw_prob, str):
+                continue
+            prob = clean_problem_id(raw_prob)
             if not prob:
                 continue
-            if obj.get("permanent") is True or (now - float(obj.get("ts_epoch", 0))) <= ttl_sec:
-                out[prob] = str(obj.get("reason") or "raced")
+            is_perm = obj.get("permanent") is True
+            ts_val = _safe_finite_float(obj.get("ts_epoch"))
+            if is_perm or (ts_val is not None and (now - ts_val) <= ttl_sec):
+                raw_reason = obj.get("reason")
+                reason = (
+                    raw_reason
+                    if isinstance(raw_reason, str) and raw_reason
+                    else (str(raw_reason) if raw_reason not in (None, "") else "raced")
+                )
+                prev = out.get(prob)
+                if prev is None or is_perm or not prev[1]:
+                    out[prob] = (reason, is_perm or (prev[1] if prev is not None else False))
     except OSError:
         pass
     return out
 
 
-def compact_raced_cache(cfg: FleetConfig, ttl_sec: int = 5400) -> int:
-    """Atomically compact raced_cache.jsonl, retaining only latest live/permanent entry per problem."""
+def load_raced_index(cfg: FleetConfig, ttl_sec: int = 5400) -> dict[str, str]:
+    """Return active `{problem_id: reason}` map in one single file read."""
+    return {prob: reason for prob, (reason, _) in _load_raced_entries(cfg, ttl_sec=ttl_sec).items()}
+
+
+def append_done_index_ids(
+    cfg: FleetConfig,
+    problem_ids: list[str],
+    *,
+    timeout_sec: float = 10.0,
+) -> tuple[bool, int]:
+    """Atomically append deduplicated problem IDs to `handoff/done_index.txt` under one canonical lock."""
+    unique_new: list[str] = []
+    seen_in: set[str] = set()
+    for raw in problem_ids:
+        s = str(raw or "").strip()
+        if not s or "\n" in s or "\r" in s:
+            continue
+        cid = clean_problem_id(s)
+        if cid and cid not in seen_in:
+            seen_in.add(cid)
+            unique_new.append(cid)
+    if not unique_new:
+        return True, 0
+    idx_path = cfg.paths.handoff_done_index
+    if (
+        (cfg.paths.handoff_dir.exists() and is_link_or_junction(cfg.paths.handoff_dir))
+        or is_link_or_junction(idx_path)
+    ):
+        return False, 0
+    lock_path = idx_path.with_name(idx_path.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return False, 0
+    try:
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        if is_link_or_junction(idx_path.parent) or is_link_or_junction(lock_path):
+            return False, 0
+        with file_lock(lock_path, timeout_sec=timeout_sec) as have_lock:
+            if not have_lock or is_link_or_junction(idx_path):
+                return False, 0
+            existing: set[str] = set()
+            lines: list[str] = []
+            if idx_path.is_file():
+                for ln in idx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    cid = clean_problem_id(ln)
+                    if cid and cid not in existing:
+                        existing.add(cid)
+                        lines.append(cid)
+            added = 0
+            for cid in unique_new:
+                if cid not in existing:
+                    existing.add(cid)
+                    lines.append(cid)
+                    added += 1
+            if added or not idx_path.is_file():
+                atomic_write_text(idx_path, ("\n".join(lines) + "\n") if lines else "")
+            return True, added
+    except OSError:
+        return False, 0
+
+
+def _raced_meta_path(raced_path: Path) -> Path:
+    return raced_path.parent / ".raced_cache_meta.json"
+
+
+def _load_raced_last_compact_bytes(raced_path: Path) -> int:
+    key = str(raced_path)
+    with _RACED_META_LOCK:
+        mem = _RACED_LAST_COMPACT_BYTES.get(key)
+    if mem is not None and mem > 0:
+        return mem
+    meta_path = _raced_meta_path(raced_path)
+    if is_link_or_junction(meta_path) or not meta_path.is_file():
+        return 0
+    try:
+        obj = json.loads(meta_path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+        if isinstance(obj, dict):
+            raw = obj.get("last_compacted_bytes")
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                with _RACED_META_LOCK:
+                    _RACED_LAST_COMPACT_BYTES[key] = raw
+                return raw
+    except (OSError, ValueError, TypeError):
+        pass
+    return 0
+
+
+def _save_raced_last_compact_bytes(raced_path: Path, nbytes: int) -> None:
+    if nbytes <= 0:
+        return
+    key = str(raced_path)
+    with _RACED_META_LOCK:
+        _RACED_LAST_COMPACT_BYTES[key] = nbytes
+    meta_path = _raced_meta_path(raced_path)
+    if is_link_or_junction(meta_path):
+        return
+    try:
+        atomic_write_text(
+            meta_path,
+            json.dumps({"last_compacted_bytes": int(nbytes)}, separators=(",", ":"), allow_nan=False) + "\n",
+        )
+    except OSError:
+        pass
+
+
+def _compact_raced_cache_locked(cfg: FleetConfig, ttl_sec: int = 5400) -> int:
+    """Compact raced_cache.jsonl while caller already holds `raced_cache.jsonl.lock`."""
     p = cfg.paths.raced_cache_file
-    if not p.is_file():
+    if is_link_or_junction(p) or not p.is_file():
         return 0
     now = time.time()
     latest: dict[str, dict[str, Any]] = {}
     total_lines = 0
-    try:
-        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
-            total_lines += 1
-            try:
-                obj = json.loads(line)
-            except Exception:
-                continue
-            prob = clean_problem_id(str(obj.get("problem", "")))
-            if not prob:
-                continue
-            if obj.get("permanent") is True or (now - float(obj.get("ts_epoch", 0))) <= ttl_sec:
-                prev = latest.get(prob)
-                if prev is None or obj.get("permanent") is True or not prev.get("permanent"):
-                    obj["problem"] = prob
-                    latest[prob] = obj
-    except OSError:
-        return 0
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        total_lines += 1
+        try:
+            obj = json.loads(line, parse_constant=reject_json_constant)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        raw_prob = obj.get("problem")
+        if not isinstance(raw_prob, str):
+            continue
+        prob = clean_problem_id(raw_prob)
+        if not prob:
+            continue
+        is_perm = obj.get("permanent") is True
+        ts_val = _safe_finite_float(obj.get("ts_epoch"))
+        if is_perm or (ts_val is not None and (now - ts_val) <= ttl_sec):
+            prev = latest.get(prob)
+            if prev is None or is_perm or not prev.get("permanent"):
+                clean_obj = dict(obj)
+                clean_obj["problem"] = prob
+                clean_obj["permanent"] = is_perm
+                if ts_val is not None:
+                    clean_obj["ts_epoch"] = ts_val
+                else:
+                    clean_obj["ts_epoch"] = round(now, 3)
+                latest[prob] = clean_obj
     dropped = max(0, total_lines - len(latest))
     if dropped > 0:
-        text = "".join(json.dumps(v, separators=(",", ":")) + "\n" for v in latest.values())
+        text = "".join(json.dumps(v, separators=(",", ":"), allow_nan=False) + "\n" for v in latest.values())
+        atomic_write_text(p, text)
+        new_size = len(text.encode("utf-8"))
+        _save_raced_last_compact_bytes(p, new_size)
+    else:
         try:
-            atomic_write_text(p, text)
+            cur_size = p.stat().st_size
+            if cur_size > _RACED_COMPACT_BYTES:
+                _save_raced_last_compact_bytes(p, cur_size)
         except OSError:
             pass
     return dropped
+
+
+def compact_raced_cache(cfg: FleetConfig, ttl_sec: int = 5400) -> int:
+    """Atomically compact raced_cache.jsonl, retaining only latest live/permanent entry per problem."""
+    p = cfg.paths.raced_cache_file
+    if is_link_or_junction(p) or not p.is_file():
+        return 0
+    lock_path = p.with_name(p.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return 0
+    try:
+        with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+            if not have_lock or is_link_or_junction(p) or not p.is_file():
+                return 0
+            return _compact_raced_cache_locked(cfg, ttl_sec=ttl_sec)
+    except (OSError, ValueError):
+        return 0
 
 
 def find_raced_cache(
@@ -647,30 +1124,81 @@ def find_raced_cache(
     return None
 
 
-def add_raced_cache(cfg: FleetConfig, problem_id: str, reason: str, permanent: bool | None = None) -> None:
-    pid = clean_problem_id(problem_id)
+def add_raced_cache_batch(
+    cfg: FleetConfig,
+    entries: list[tuple[str, str, bool | None]],
+    *,
+    ttl_sec: int = 5400,
+) -> int:
+    """Atomically deduplicate and append raced_cache.jsonl entries under one lock acquisition."""
+    if not entries:
+        return 0
+    p = cfg.paths.raced_cache_file
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(p):
+        return 0
+    lock_path = p.with_name(p.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return 0
+
+    dedup: dict[str, tuple[str, bool]] = {}
+    for raw_pid, raw_reason, perm_opt in entries:
+        pid = clean_problem_id(raw_pid)
+        if not pid:
+            continue
+        reason = str(raw_reason or "raced")
+        is_perm = perm_opt if perm_opt is not None else bool(_PERMANENT_RACED_REASON_RE.search(reason))
+        prev = dedup.get(pid)
+        if prev is None or (is_perm and not prev[1]):
+            dedup[pid] = (reason, bool(is_perm))
+    if not dedup:
+        return 0
+
     cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
-    is_perm = (
-        permanent
-        if permanent is not None
-        else bool(re.search(r"already (?:solved|merged|refuted|settled|proved)|marked blocked", reason, re.I))
-    )
-    # Deduplicate against active entries to avoid unbounded append bloat
-    existing = load_raced_index(cfg)
-    if pid in existing and not is_perm:
-        return
-    rec = {
-        "problem": pid,
-        "reason": reason,
-        "ts_epoch": int(time.time()),
-        "permanent": is_perm,
-    }
-    append_jsonl(cfg.paths.raced_cache_file, rec)
+    to_append: list[dict[str, Any]] = []
+    perm_added: list[tuple[str, str]] = []
     try:
-        if cfg.paths.raced_cache_file.stat().st_size > _RACED_COMPACT_BYTES:
-            compact_raced_cache(cfg)
-    except OSError:
-        pass
+        with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+            if not have_lock or is_link_or_junction(p):
+                return 0
+            existing = _load_raced_entries(cfg, ttl_sec=ttl_sec)
+            ts_now = round(time.time(), 3)
+            for pid, (reason, is_perm) in dedup.items():
+                prev_ent = existing.get(pid)
+                if prev_ent is not None:
+                    _, prev_perm = prev_ent
+                    if prev_perm or not is_perm:
+                        continue
+                to_append.append(
+                    {
+                        "problem": pid,
+                        "reason": reason,
+                        "ts_epoch": ts_now,
+                        "permanent": is_perm,
+                    }
+                )
+                existing[pid] = (reason, is_perm)
+                if is_perm:
+                    perm_added.append((pid, reason))
+            if to_append:
+                _append_jsonl_unlocked(p, to_append)
+                try:
+                    cur_size = p.stat().st_size
+                    last_bytes = _load_raced_last_compact_bytes(p)
+                    if cur_size > max(_RACED_COMPACT_BYTES, 2 * last_bytes):
+                        _compact_raced_cache_locked(cfg, ttl_sec=ttl_sec)
+                except OSError:
+                    pass
+    except (OSError, ValueError):
+        return 0
+
+    for pid, reason in perm_added:
+        r_status = "solved" if _SOLVED_RESCUE_REASON_RE.search(reason) else "abandoned"
+        _try_resolve_rescue(cfg, pid, status=r_status)
+    return len(to_append)
+
+
+def add_raced_cache(cfg: FleetConfig, problem_id: str, reason: str, permanent: bool | None = None) -> None:
+    add_raced_cache_batch(cfg, [(problem_id, reason, permanent)])
 
 
 # ---------- Shared .oma/batch TSV & handoff parsers ----------
@@ -719,7 +1247,7 @@ def parse_batch_tsv_entries(path: Path, *, is_site_tsv: bool = False) -> tuple[l
 def extract_handoff_problem_ids(json_path: Path, *, include_reductions: bool = True) -> list[str]:
     """Read exact problem ID(s) from a handoff bundle JSON (supporting single and atomic_multi bundles)."""
     try:
-        meta = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
+        meta = json.loads(json_path.read_text(encoding="utf-8", errors="replace"), parse_constant=reject_json_constant)
         if isinstance(meta, dict):
             if meta.get("bundle_type") == "atomic_multi" and isinstance(meta.get("items"), list):
                 out: list[str] = []
@@ -762,13 +1290,44 @@ class SiblingBatchIndex:
     proof_hits: dict[str, str]          # problem_id -> source description
     inflight_reds: dict[str, tuple[str, str]]  # reduction_id (P.Rm) -> (parent P, source)
     handoff_hits: dict[str, str]        # problem_id -> handoff description
+    inflight_reds_by_parent: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
 
 
-def load_sibling_batch_index(cfg: FleetConfig, *, active_only: bool = False) -> SiblingBatchIndex:
+def load_sibling_batch_index(
+    cfg: FleetConfig,
+    *,
+    active_only: bool = False,
+    skip_index: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
+    twins_map: dict[str, set[str]] | None = None,
+) -> SiblingBatchIndex:
     """Build an O(1) snapshot across all `.oma/batch/*.tsv` and `handoff/` directories."""
     proof_hits: dict[str, str] = {}
     inflight_reds: dict[str, tuple[str, str]] = {}
+    inflight_reds_by_parent: dict[str, list[tuple[str, str]]] = {}
     handoff_hits: dict[str, str] = {}
+
+    eff_skip_idx = skip_index
+    skip_loaded = skip_index is not None
+    eff_twins = twins_map
+
+    def _add_reduction(rid: str, src_desc: str, *, allow_dead_tree_skip: bool) -> None:
+        nonlocal eff_skip_idx, skip_loaded, eff_twins
+        pb = parent_and_branch(rid)
+        if not pb:
+            return
+        if rid in inflight_reds:
+            return
+        if allow_dead_tree_skip:
+            if not skip_loaded:
+                eff_skip_idx = load_skip_index(cfg)
+                skip_loaded = True
+            if eff_twins is None:
+                eff_twins = load_twins_map(cfg.paths.oma_root)
+            hit = find_fleet_skip(cfg, rid, skip_index=eff_skip_idx, twins_map=eff_twins)
+            if hit and _DEAD_TREE_REASON_RE.search(str(hit.get("reason", ""))):
+                return
+        inflight_reds[rid] = (pb[0], src_desc)
+        inflight_reds_by_parent.setdefault(pb[0], []).append((rid, src_desc))
 
     batch_files = ("queue.tsv", "sending.tsv") if active_only else ("queue.tsv", "sending.tsv", "sent.tsv", "site.tsv")
     for oma_repo in cfg.paths.all_oma_repos():
@@ -779,50 +1338,116 @@ def load_sibling_batch_index(cfg: FleetConfig, *, active_only: bool = False) -> 
             if not fp.is_file():
                 continue
             rels, _ = parse_batch_tsv_entries(fp, is_site_tsv=(bf == "site.tsv"))
+            is_completed_batch = bf in ("sent.tsv", "site.tsv")
             for rp in rels:
                 if rp.startswith("proofs/") and rp.endswith(".lean"):
                     pid = rp[len("proofs/") : -5]
                     proof_hits.setdefault(pid, f"{who} ({bf}: {rp})")
-                elif rp.startswith("reductions/") and rp.endswith(".lean") and bf in ("queue.tsv", "sending.tsv"):
+                elif rp.startswith("reductions/") and rp.endswith(".lean"):
                     rid = rp[len("reductions/") : -5]
-                    pb = parent_and_branch(rid)
-                    if pb:
-                        inflight_reds.setdefault(rid, (pb[0], f"{who} ({bf}: {rp})"))
+                    _add_reduction(rid, f"{who} ({bf}: {rp})", allow_dead_tree_skip=is_completed_batch)
 
-    # Check compact done_index.txt if present (O(1) scale for multi-week fleets)
-    if not active_only and cfg.paths.handoff_done_index.is_file():
-        try:
-            for line in cfg.paths.handoff_done_index.read_text(encoding="utf-8", errors="replace").splitlines():
-                pid = clean_problem_id(line)
-                if pid:
-                    handoff_hits.setdefault(pid, "submitter (handoff/done_index)")
-        except OSError:
-            pass
+    # Trust compact done_index.txt only when non-empty (or explicitly seeded empty) with sibling marker,
+    # so 0-byte or unseeded legacy handoff/done/*.json is backfilled once while steady-state stays O(1).
+    done_idx_path = cfg.paths.handoff_done_index
+    seeded_marker = done_idx_path.with_name(".done_index_seeded")
+    idx_read_ok = False
+    idx_has_entries = False
+    trust_done_index = False
+    if (
+        (not active_only)
+        and not is_link_or_junction(cfg.paths.handoff_dir)
+        and not is_link_or_junction(done_idx_path)
+    ):
+        idx_read_ok = True
+        if done_idx_path.is_file():
+            try:
+                for line in done_idx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    pid = clean_problem_id(line)
+                    if not pid:
+                        continue
+                    idx_has_entries = True
+                    src_desc = "submitter (handoff/done_index)"
+                    handoff_hits.setdefault(pid, src_desc)
+                    if is_reduction_id(pid):
+                        _add_reduction(pid, src_desc, allow_dead_tree_skip=True)
+            except OSError:
+                idx_read_ok = False
+        has_seeded_marker = seeded_marker.is_file() and not is_link_or_junction(seeded_marker)
+        marker_is_empty_seed = False
+        if has_seeded_marker:
+            try:
+                marker_is_empty_seed = (
+                    seeded_marker.read_text(encoding="utf-8", errors="replace").strip() == "empty"
+                )
+            except OSError:
+                has_seeded_marker = False
+        trust_done_index = idx_read_ok and has_seeded_marker and (idx_has_entries or marker_is_empty_seed)
 
-    hdirs = (
-        [("pending", cfg.paths.handoff_pending), ("processing", cfg.paths.handoff_processing)]
-        if active_only
-        else [
+    if active_only or trust_done_index:
+        hdirs = [("pending", cfg.paths.handoff_pending), ("processing", cfg.paths.handoff_processing)]
+    else:
+        hdirs = [
             ("pending", cfg.paths.handoff_pending),
             ("processing", cfg.paths.handoff_processing),
             ("done", cfg.paths.handoff_done),
         ]
-    )
+    backfill_done_ids: list[str] = []
+    seen_backfill_ids: set[str] = set()
+    done_scan_ok = False
     for sub_name, hdir in hdirs:
         if not hdir.is_dir():
+            if sub_name == "done":
+                done_scan_ok = True
             continue
+        is_done_dir = sub_name == "done"
+        if is_done_dir and is_link_or_junction(hdir):
+            continue
+        if is_done_dir:
+            done_scan_ok = True
         for jf in hdir.glob("*.json"):
             src_desc = f"submitter (handoff/{sub_name}: {jf.name})"
             for pid in extract_handoff_problem_ids(jf):
                 if not pid:
                     continue
                 handoff_hits.setdefault(pid, src_desc)
-                if sub_name in ("pending", "processing") and is_reduction_id(pid):
-                    pb = parent_and_branch(pid)
-                    if pb:
-                        inflight_reds.setdefault(pid, (pb[0], src_desc))
+                if is_reduction_id(pid):
+                    _add_reduction(pid, src_desc, allow_dead_tree_skip=is_done_dir)
+                if is_done_dir and pid not in seen_backfill_ids:
+                    seen_backfill_ids.add(pid)
+                    backfill_done_ids.append(pid)
 
-    return SiblingBatchIndex(proof_hits=proof_hits, inflight_reds=inflight_reds, handoff_hits=handoff_hits)
+    if (
+        (not active_only)
+        and (not trust_done_index)
+        and idx_read_ok
+        and done_scan_ok
+        and cfg.paths.handoff_dir.is_dir()
+        and not is_link_or_junction(cfg.paths.handoff_dir)
+        and not is_link_or_junction(done_idx_path)
+        and not is_link_or_junction(seeded_marker)
+    ):
+        marker_val = ""
+        if backfill_done_ids:
+            backfill_ok, _ = append_done_index_ids(cfg, backfill_done_ids, timeout_sec=10.0)
+            if backfill_ok:
+                marker_val = "seeded\n"
+        elif idx_has_entries:
+            marker_val = "seeded\n"
+        else:
+            marker_val = "empty\n"
+        if marker_val:
+            try:
+                atomic_write_text(seeded_marker, marker_val)
+            except OSError:
+                pass
+
+    return SiblingBatchIndex(
+        proof_hits=proof_hits,
+        inflight_reds=inflight_reds,
+        handoff_hits=handoff_hits,
+        inflight_reds_by_parent=inflight_reds_by_parent,
+    )
 
 
 def find_sibling_batch_hit(
@@ -832,15 +1457,19 @@ def find_sibling_batch_hit(
     batch_index: SiblingBatchIndex | None = None,
     twins_map: dict[str, set[str]] | None = None,
     active_only: bool = False,
+    exact_or_proof_only: bool = False,
 ) -> str | None:
     """Check sibling `.oma/batch/*.tsv` and submitter handoff queues with twin/ancestor awareness.
 
-    Crucially: a queued/sent reduction `P.R1` blocks claiming `P` or competing branch `P.R2.H1`,
-    but NEVER blocks claiming its own child leaves `P.R1.H1..H4`!
+    Crucially: a queued/sent/done reduction `P.R1` blocks claiming `P`, twin roots/branches,
+    or competing branch `P.R2.H1`, but NEVER blocks claiming its own child leaves `P.R1.H1..H4`!
+    When `exact_or_proof_only=True`, only exact matches and ancestor/twin proofs match;
+    in-flight child reductions and competing reduction branches are ignored.
     """
     pid = clean_problem_id(problem_id)
     idx = batch_index if batch_index is not None else load_sibling_batch_index(cfg, active_only=active_only)
-    check_ids = lineage_ids(cfg, pid, twins_map=twins_map)
+    twins = twins_map if twins_map is not None else load_twins_map(cfg.paths.oma_root)
+    check_ids = lineage_ids(cfg, pid, twins_map=twins)
     my_branches = dict(all_parent_branches(pid))
 
     for cid in check_ids:
@@ -852,16 +1481,40 @@ def find_sibling_batch_hit(
             if not is_reduction_id(cid):
                 return f"{idx.handoff_hits[cid]} (ancestor/twin {cid})"
 
-    # In-flight reduction collision: block exact reduction duplicate, direct root `P`, or competing branch `P.Rm` (m != my_branch)
-    for rid, (r_parent, src_desc) in idx.inflight_reds.items():
-        if rid == pid:
-            return src_desc
-        if r_parent == pid:
-            return f"{src_desc} (in-flight reduction of {pid})"
-        if r_parent in my_branches:
-            r_pb = parent_and_branch(rid)
-            if r_pb and r_pb[1] != my_branches[r_parent]:
-                return f"{src_desc} (competing reduction branch {r_pb[1]} of {r_parent})"
+    if pid in idx.inflight_reds:
+        return idx.inflight_reds[pid][1]
+    if exact_or_proof_only or not idx.inflight_reds:
+        return None
+
+    by_parent = idx.inflight_reds_by_parent
+    if not by_parent:
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        for rid, (r_parent, src_desc) in idx.inflight_reds.items():
+            grouped.setdefault(r_parent, []).append((rid, src_desc))
+        by_parent = grouped
+
+    for cid in expand_with_twins([pid], cfg.paths.oma_root, twins_map=twins):
+        entries = by_parent.get(cid)
+        if entries:
+            rid, src_desc = entries[0]
+            if cid == pid:
+                return f"{src_desc} (in-flight reduction of {pid})"
+            return f"{src_desc} (in-flight reduction {rid} of twin {cid})"
+
+    for mp, mb in my_branches.items():
+        entries = by_parent.get(mp)
+        if entries:
+            for rid, src_desc in entries:
+                r_pb = parent_and_branch(rid)
+                if r_pb and r_pb[1] != mb:
+                    return f"{src_desc} (competing reduction branch {r_pb[1]} of {mp})"
+        for tp in expand_with_twins([mp], cfg.paths.oma_root, twins_map=twins):
+            if tp == mp:
+                continue
+            t_entries = by_parent.get(tp)
+            if t_entries:
+                rid, src_desc = t_entries[0]
+                return f"{src_desc} (in-flight twin reduction {rid} of {tp})"
     return None
 
 
@@ -872,7 +1525,7 @@ def read_lock_meta(lock_path: Path) -> dict[str, Any]:
     raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
     if raw.startswith("{"):
         try:
-            obj = json.loads(raw)
+            obj = json.loads(raw, parse_constant=reject_json_constant)
             if isinstance(obj, dict):
                 return obj
         except Exception:
@@ -883,6 +1536,32 @@ def read_lock_meta(lock_path: Path) -> dict[str, Any]:
             k, v = tok.split("=", 1)
             out[k] = v
     return out
+
+
+def _safe_read_lock_owner(lock_path: Path) -> tuple[str, str, str]:
+    """Read lock owner safely, returning `(status, normalized_owner, raw_owner)`.
+
+    `status` is one of `"ok"`, `"ownerless"`, `"corrupt"`, `"missing"`, or `"unreadable"`.
+    """
+    try:
+        meta = read_lock_meta(lock_path)
+    except FileNotFoundError:
+        return "missing", "", ""
+    except OSError:
+        return "unreadable", "", ""
+    raw_val = meta.get("solver", "")
+    if raw_val is None:
+        return "ownerless", "", ""
+    owner_raw = str(raw_val).strip()
+    if not owner_raw:
+        return "ownerless", "", ""
+    try:
+        owner = normalize_worker_id(owner_raw)
+    except ValueError:
+        return "corrupt", "", owner_raw
+    if not owner:
+        return "ownerless", "", ""
+    return "ok", owner, owner_raw
 
 
 def _parse_iso_epoch(ts_str: str) -> float | None:
@@ -897,13 +1576,56 @@ def _parse_iso_epoch(ts_str: str) -> float | None:
         return None
 
 
+def _parse_claimed_ns(meta: dict[str, Any], claimed_utc: str, fallback_mtime_ns: int) -> int:
+    raw = meta.get("claimed_ns")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isascii() and s.isdigit():
+            val = int(s)
+            if val > 0:
+                return val
+    parsed_utc = _parse_iso_epoch(claimed_utc)
+    if parsed_utc is not None:
+        return int(parsed_utc * 1_000_000_000)
+    return fallback_mtime_ns
+
+
+def _fsync_dir_posix(directory: Path) -> None:
+    if sys.platform == "win32":
+        return
+    dir_fd: int | None = None
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("Short write (0 bytes written) to lock file.")
+        written += n
+
+
 def list_active_locks(cfg: FleetConfig) -> list[dict[str, Any]]:
     if not cfg.paths.claims_dir.is_dir():
         return []
     now = time.time()
     out: list[dict[str, Any]] = []
     for lp in sorted(cfg.paths.claims_dir.glob("*.lock")):
-        if lp.name in ("send.lock", ".prune.lock"):
+        if is_non_claim_lock_name(lp.name) or is_link_or_junction(lp):
             continue
         try:
             st = lp.stat()
@@ -915,6 +1637,7 @@ def list_active_locks(cfg: FleetConfig) -> list[dict[str, Any]]:
                 solver = ""
             claimed_utc = str(meta.get("claimed_utc", ""))
             claimed_epoch = _parse_iso_epoch(claimed_utc) or st.st_mtime
+            claimed_ns = _parse_claimed_ns(meta, claimed_utc, st.st_mtime_ns)
             wall_age_min = round(max(0.0, (now - claimed_epoch) / 60.0), 1)
             hb_age_min = round(max(0.0, (now - st.st_mtime) / 60.0), 1)
             out.append(
@@ -922,7 +1645,10 @@ def list_active_locks(cfg: FleetConfig) -> list[dict[str, Any]]:
                     "problem": lp.name[:-5],
                     "solver": solver,
                     "claimed_utc": claimed_utc,
+                    "claimed_ns": claimed_ns,
+                    "nonce": str(meta.get("nonce") or ""),
                     "pid": meta.get("pid", 0),
+                    "ino": st.st_ino,
                     "age_min": wall_age_min,
                     "heartbeat_age_min": hb_age_min,
                     "mtime_ns": st.st_mtime_ns,
@@ -934,80 +1660,348 @@ def list_active_locks(cfg: FleetConfig) -> list[dict[str, Any]]:
     return out
 
 
-def _acquire_short_lock(lock_file: Path, stale_sec: float = 15.0) -> bool:
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    if lock_file.is_file():
+def _probe_kernel_lock_held(lock_file: Path) -> bool:
+    """Return True if another open file descriptor currently holds an advisory lock on `lock_file`."""
+    flags = os.O_RDWR
+    if sys.platform != "win32":
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+    else:
+        flags |= getattr(os, "O_BINARY", 0)
+    try:
+        st = os.lstat(lock_file)
+        if sys.platform == "win32" and st.st_size == 0:
+            return False
+        fd = os.open(str(lock_file), flags)
+    except OSError:
+        return True
+    try:
         try:
-            if (time.time() - lock_file.stat().st_mtime) > stale_sec:
-                lock_file.unlink(missing_ok=True)
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except OSError:
+            return True
+    finally:
+        try:
+            os.close(fd)
         except OSError:
             pass
+
+
+def _is_short_lock_stale(lock_file: Path, stale_sec: float) -> bool:
     try:
-        fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
-        finally:
-            os.close(fd)
-        return True
-    except FileExistsError:
+        st = os.lstat(lock_file)
+    except OSError:
         return False
+    if (time.time() - st.st_mtime) <= stale_sec:
+        return False
+    if _probe_kernel_lock_held(lock_file):
+        return False
+    if st.st_size == 0:
+        return True
+    try:
+        meta = read_lock_meta(lock_file)
+    except OSError:
+        return False
+    if meta.get("pid") is not None:
+        if lock_owner_is_alive(meta):
+            return False
+    else:
+        try:
+            raw = lock_file.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.isascii() and raw.isdigit() and int(raw) > 0:
+                if lock_owner_is_alive({"pid": int(raw)}):
+                    return False
+        except OSError:
+            return False
+    return True
 
 
-def prune_stale(cfg: FleetConfig, stale_minutes: int | None = None) -> tuple[int, int]:
-    """Prune heartbeat-stale, 0-byte/ownerless (>15s), or already-handed-off claim locks & expired leases safely."""
+def _try_acquire_short_lock_handle(
+    lock_file: Path,
+    stale_sec: float = 15.0,
+) -> tuple[str, int | None] | None:
+    """Acquire a short-lived reapable lock safely under `.guard`, returning `(token, ino)` or `None`."""
+    token = secrets.token_hex(12)
+    payload_obj: dict[str, Any] = {
+        "pid": os.getpid(),
+        "token": token,
+        "ts_epoch": time.time(),
+    }
+    boot_id = host_boot_id()
+    if boot_id:
+        payload_obj["boot_id"] = boot_id
+    proc_start = process_start_id(os.getpid())
+    if proc_start:
+        payload_obj["proc_start"] = proc_start
+    payload = json.dumps(payload_obj, separators=(",", ":")) + "\n"
+    try:
+        fd = acquire_reapable_lock(
+            lock_file,
+            payload=payload,
+            is_stale_fn=lambda lp: _is_short_lock_stale(lp, stale_sec),
+            timeout_sec=0.0,
+        )
+    except (OSError, ValueError):
+        return None
+    if fd is None:
+        return None
+    try:
+        try:
+            ino: int | None = os.fstat(fd).st_ino
+        except OSError:
+            ino = None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return token, ino
+
+
+def _acquire_short_lock(lock_file: Path, stale_sec: float = 15.0) -> bool:
+    return _try_acquire_short_lock_handle(lock_file, stale_sec=stale_sec) is not None
+
+
+def _add_protected_lease_target(protected: set[str], raw_id: str) -> None:
+    clean = clean_problem_id(raw_id)
+    if not clean:
+        return
+    protected.add(clean)
+    try:
+        protected.add(lease_target_id(clean))
+    except ValueError:
+        pass
+    for anc in ancestor_ids(clean):
+        protected.add(anc)
+
+
+def _prune_stale_inner(
+    cfg: FleetConfig,
+    mins: int,
+    now: float,
+    *,
+    skip_index: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
+) -> tuple[int, int, dict[str, set[str]] | None, SiblingBatchIndex | None, list[dict[str, Any]] | None]:
+    paused_why = is_paused(cfg)
+    cutoff = now - mins * 60.0
+    pruned_locks = 0
+    twins: dict[str, set[str]] | None = None
+    batch_idx: SiblingBatchIndex | None = None
+    surviving_locks: list[dict[str, Any]] | None = None
+    if cfg.paths.claims_dir.is_dir():
+        twins = load_twins_map(cfg.paths.oma_root)
+        batch_idx = load_sibling_batch_index(cfg, skip_index=skip_index, twins_map=twins)
+        for lp in list(cfg.paths.claims_dir.glob("*.lock")):
+            if is_non_claim_lock_name(lp.name) or is_link_or_junction(lp):
+                continue
+            try:
+                st = os.lstat(lp)
+                pid_name = lp.name[:-5]
+                meta = read_lock_meta(lp)
+                owner = str(meta.get("solver", "")).strip()
+                is_stale = (not paused_why) and (st.st_mtime < cutoff)
+                is_empty_orphan = (st.st_size == 0 or not owner) and (now - st.st_mtime) > 15.0
+                is_already_submitted = bool(
+                    find_sibling_batch_hit(
+                        cfg,
+                        pid_name,
+                        batch_index=batch_idx,
+                        twins_map=twins,
+                        exact_or_proof_only=True,
+                    )
+                )
+                if is_stale or is_empty_orphan or is_already_submitted:
+                    # Re-stat inode, mtime_ns, and size right before unlink to avoid racing with heartbeat/re-acquisition
+                    st2 = os.lstat(lp)
+                    if (
+                        not is_link_or_junction(lp)
+                        and st2.st_ino == st.st_ino
+                        and st2.st_mtime_ns == st.st_mtime_ns
+                        and st2.st_size == st.st_size
+                    ):
+                        lp.unlink(missing_ok=True)
+                        pruned_locks += 1
+            except OSError:
+                pass
+
+    if paused_why:
+        return pruned_locks, 0, twins, batch_idx, None
+
+    protected_targets: set[str] = set()
+    surviving_locks = list_active_locks(cfg)
+    for item in surviving_locks:
+        _add_protected_lease_target(protected_targets, str(item.get("problem") or ""))
+
+    active_batch_idx = load_sibling_batch_index(cfg, active_only=True)
+    for h_pid in active_batch_idx.handoff_hits:
+        _add_protected_lease_target(protected_targets, h_pid)
+
+    oma_repos = cfg.paths.all_oma_repos()
+    for oma_repo in oma_repos:
+        bdir = oma_repo / ".oma" / "batch"
+        for bf in ("queue.tsv", "sending.tsv"):
+            rels, _ = parse_batch_tsv_entries(bdir / bf, is_site_tsv=False)
+            for rp in rels:
+                if rp.endswith(".lean"):
+                    raw_id = rp.split("/", 1)[1][:-5] if "/" in rp else rp[:-5]
+                    _add_protected_lease_target(protected_targets, raw_id)
+
+    lease_cutoff = now - max(3600.0, mins * 60.0)
+    pruned_leases = 0
+    for oma_repo in oma_repos:
+        ldir = oma_repo / ".oma" / "leases"
+        if not ldir.is_dir():
+            continue
+        for lf in ldir.iterdir():
+            if not lf.is_file() or is_link_or_junction(lf):
+                continue
+            try:
+                if lf.name in protected_targets or clean_problem_id(lf.name) in protected_targets:
+                    continue
+                st = os.lstat(lf)
+                if st.st_mtime >= lease_cutoff:
+                    continue
+                tok = lf.read_text(encoding="utf-8", errors="replace").strip()
+                if tok and not release_desk_lease(tok, reason="other", cfg=cfg):
+                    continue
+                st2 = os.lstat(lf)
+                if (
+                    not is_link_or_junction(lf)
+                    and st2.st_ino == st.st_ino
+                    and st2.st_mtime_ns == st.st_mtime_ns
+                    and st2.st_size == st.st_size
+                ):
+                    lf.unlink(missing_ok=True)
+                    pruned_leases += 1
+            except OSError:
+                pass
+    return pruned_locks, pruned_leases, twins, batch_idx, surviving_locks
+
+
+def _prune_stale_with_snapshots(
+    cfg: FleetConfig,
+    stale_minutes: int | None = None,
+    *,
+    skip_index: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
+) -> tuple[int, int, dict[str, set[str]] | None, SiblingBatchIndex | None, list[dict[str, Any]] | None]:
     mins = int(
         stale_minutes
         if stale_minutes is not None
         else cfg.data.get("overseer", {}).get("claim_stale_minutes", 60)
     )
     now = time.time()
-    cutoff = now - mins * 60.0
-    pruned_locks = 0
     if cfg.paths.claims_dir.is_dir():
         prune_lock = cfg.paths.claims_dir / ".prune.lock"
-        have_lock = _acquire_short_lock(prune_lock)
+        lock_handle = _try_acquire_short_lock_handle(prune_lock)
+        if lock_handle is None:
+            return 0, 0, None, None, None
+        tok, ino = lock_handle
         try:
-            batch_idx = load_sibling_batch_index(cfg)
-            twins = load_twins_map(cfg.paths.oma_root)
-            for lp in list(cfg.paths.claims_dir.glob("*.lock")):
-                if lp.name in ("send.lock", ".prune.lock"):
-                    continue
-                try:
-                    st = lp.stat()
-                    pid_name = lp.name[:-5]
-                    meta = read_lock_meta(lp)
-                    owner = str(meta.get("solver", "")).strip()
-                    is_stale = st.st_mtime < cutoff
-                    is_empty_orphan = (st.st_size == 0 or not owner) and (now - st.st_mtime) > 15.0
-                    is_already_submitted = bool(find_sibling_batch_hit(cfg, pid_name, batch_index=batch_idx, twins_map=twins))
-                    if is_stale or is_empty_orphan or is_already_submitted:
-                        # Re-stat right before unlink to avoid racing with concurrent heartbeat/re-acquisition
-                        st2 = lp.stat()
-                        if st2.st_mtime_ns == st.st_mtime_ns:
-                            lp.unlink(missing_ok=True)
-                            pruned_locks += 1
-                except OSError:
-                    pass
+            return _prune_stale_inner(cfg, mins, now, skip_index=skip_index)
         finally:
-            if have_lock:
-                prune_lock.unlink(missing_ok=True)
+            release_reapable_lock(
+                prune_lock,
+                expected_token=tok,
+                expected_ino=ino,
+                owner_pid=os.getpid(),
+            )
+    return _prune_stale_inner(cfg, mins, now, skip_index=skip_index)
 
-    lease_cutoff = now - 3600.0
-    pruned_leases = 0
-    for oma_repo in cfg.paths.all_oma_repos():
-        ldir = oma_repo / ".oma" / "leases"
-        if not ldir.is_dir():
-            continue
-        for lf in ldir.iterdir():
-            if not lf.is_file():
-                continue
-            try:
-                if lf.stat().st_mtime < lease_cutoff:
-                    lf.unlink(missing_ok=True)
-                    pruned_leases += 1
-            except OSError:
-                pass
+
+def prune_stale(cfg: FleetConfig, stale_minutes: int | None = None) -> tuple[int, int]:
+    """Prune heartbeat-stale, 0-byte/ownerless (>15s), or already-handed-off claim locks & expired leases safely."""
+    pruned_locks, pruned_leases, _, _, _ = _prune_stale_with_snapshots(cfg, stale_minutes=stale_minutes)
     return pruned_locks, pruned_leases
+
+
+def _hygiene_heartbeat_is_fresh(cfg: FleetConfig) -> bool:
+    state_p = cfg.paths.claims_dir / ".hygiene_state.json"
+    try:
+        st = os.stat(state_p)
+        return (time.time() - st.st_mtime) < _HYGIENE_FRESH_SEC
+    except OSError:
+        return False
+
+
+def check_local_upstream_merged_many(
+    cfg: FleetConfig,
+    problem_ids: list[str],
+    *,
+    ref: str = "",
+    twins_map: dict[str, set[str]] | None = None,
+) -> dict[str, str]:
+    """Batched zero-network check against newest local upstream ref using chunked `git ls-tree`."""
+    oma_root = cfg.paths.oma_root
+    if not (oma_root / ".git").exists():
+        return {}
+    clean_pids = list(dict.fromkeys(clean_problem_id(p) for p in problem_ids if clean_problem_id(p)))
+    if not clean_pids:
+        return {}
+    git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
+    resolved_ref = ref or resolve_newest_upstream_ref(oma_root, git_bin=git_bin)
+    if not resolved_ref:
+        return {}
+    twins = twins_map if twins_map is not None else load_twins_map(oma_root)
+    pid_to_check_ids: dict[str, list[str]] = {}
+    all_paths_set: set[str] = set()
+    for pid in clean_pids:
+        cids = lineage_ids(cfg, pid, twins_map=twins)
+        pid_to_check_ids[pid] = cids
+        for cid in cids:
+            all_paths_set.add(f"proofs/{cid}.lean")
+            if is_reduction_id(cid):
+                all_paths_set.add(f"reductions/{cid}.lean")
+
+    all_paths = sorted(all_paths_set)
+    present_paths: set[str] = set()
+    chunk_size = 200
+    for i in range(0, len(all_paths), chunk_size):
+        chunk = all_paths[i : i + chunk_size]
+        try:
+            res = subprocess.run(
+                [git_bin, "-C", str(oma_root), "ls-tree", "--name-only", resolved_ref, "--", *chunk],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    hit = line.strip()
+                    if hit:
+                        present_paths.add(hit)
+        except Exception:
+            continue
+
+    if not present_paths:
+        return {}
+    out: dict[str, str] = {}
+    for pid in clean_pids:
+        for cid in pid_to_check_ids[pid]:
+            cands = (f"proofs/{cid}.lean", f"reductions/{cid}.lean") if is_reduction_id(cid) else (f"proofs/{cid}.lean",)
+            found = next((rp for rp in cands if rp in present_paths), "")
+            if found:
+                if found in (f"proofs/{pid}.lean", f"reductions/{pid}.lean"):
+                    out[pid] = f"already merged on local {resolved_ref} ({found})"
+                else:
+                    out[pid] = f"ancestor/twin already merged on local {resolved_ref} ({found})"
+                break
+    return out
 
 
 def check_local_upstream_merged(
@@ -1016,36 +2010,11 @@ def check_local_upstream_merged(
     *,
     twins_map: dict[str, set[str]] | None = None,
 ) -> str | None:
-    """Instant (0.05s, zero-network) check against newest local upstream ref (`refs/oma/*` or `upstream/main`)."""
-    oma_root = cfg.paths.oma_root
-    if not (oma_root / ".git").exists():
-        return None
-    git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
-    ref = resolve_newest_upstream_ref(oma_root, git_bin=git_bin)
-    if not ref:
-        return None
+    """Instant (zero-network) check against newest local upstream ref (`refs/oma/*` or `upstream/main`)."""
     pid = clean_problem_id(problem_id)
-    check_ids = lineage_ids(cfg, pid, twins_map=twins_map)
-    paths = [f"proofs/{cid}.lean" for cid in check_ids]
-    try:
-        res = subprocess.run(
-            [git_bin, "-C", str(oma_root), "ls-tree", "--name-only", ref, "--", *paths],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-        if res.returncode == 0:
-            hits = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-            if hits:
-                first = hits[0]
-                if first == f"proofs/{pid}.lean":
-                    return f"already merged on local {ref} ({first})"
-                return f"ancestor/twin already merged on local {ref} ({first})"
-    except Exception:
-        pass
-    return None
+    if not pid:
+        return None
+    return check_local_upstream_merged_many(cfg, [pid], twins_map=twins_map).get(pid)
 
 
 def _is_external_author(who_raw: str, own_handle: str) -> bool:
@@ -1069,12 +2038,13 @@ def check_live_race_status(
     include_desk_taken: bool = True,
     update_cache: bool = True,
     use_cache: bool = True,
+    twins_map: dict[str, set[str]] | None = None,
 ) -> tuple[dict[str, str], bool, str]:
     """Shared live race checker expanding ancestors & twins across `/api/pending` and `/api/desk/taken`.
 
     Returns `({problem_id: reason}, api_ok, error_msg)`.
     """
-    twins = load_twins_map(cfg.paths.oma_root)
+    twins = twins_map if twins_map is not None else load_twins_map(cfg.paths.oma_root)
     handle = cfg.github_handle
     clean_pids = [clean_problem_id(p) for p in problem_ids if clean_problem_id(p)]
     if not clean_pids:
@@ -1089,7 +2059,7 @@ def check_live_race_status(
         for c in cids:
             all_ids.append(c)
             all_rel_paths.append(f"proofs/{c}.lean")
-            if re.search(r"\.R\d+$", c):
+            if is_reduction_id(c):
                 all_rel_paths.append(f"reductions/{c}.lean")
 
     earliest, ok_pend, err_pend = query_pending_earliest_status(
@@ -1109,9 +2079,11 @@ def check_live_race_status(
             github_handle=handle,
             timeout=timeout,
             cfg=cfg,
+            use_cache=use_cache,
         )
 
     raced: dict[str, str] = {}
+    cache_updates: list[tuple[str, str, bool | None]] = []
     for pid in clean_pids:
         cids = pid_to_check_ids[pid]
         reason = ""
@@ -1126,37 +2098,51 @@ def check_live_race_status(
                     pr = f"PR #{hit['pr']}" if hit.get("pr") else "pending site/batch queue"
                     reason = f"@{who} already has {rp} pending ({pr})"
                     if update_cache:
-                        add_raced_cache(cfg, pid, reason, permanent=False)
+                        cache_updates.append((pid, reason, False))
                     break
             if reason:
                 break
             thit = taken_map.get(cid)
             if isinstance(thit, dict):
                 who_raw = str(thit.get("by") or thit.get("handle") or "")
-                kind = str(thit.get("kind") or thit.get("status") or "taken")
-                if kind == "on_main":
+                kind = str(thit.get("kind") or thit.get("status") or thit.get("state") or "taken")
+                is_on_main = any(
+                    str(thit.get(k) or "").strip().lower() == "on_main"
+                    for k in ("kind", "status", "state")
+                )
+                if is_on_main:
                     reason = f"{cid} already on main (desk/taken)"
                     if update_cache:
-                        add_raced_cache(cfg, pid, reason, permanent=True)
+                        cache_updates.append((cid, reason, True))
+                        if pid != cid:
+                            cache_updates.append((pid, reason, True))
                     break
                 if _is_external_author(who_raw, handle):
                     who = who_raw or "another agent"
                     reason = f"@{who} holds {cid} ({kind} via /api/desk/taken)"
                     if update_cache:
-                        add_raced_cache(cfg, pid, reason, permanent=False)
+                        cache_updates.append((pid, reason, False))
                     break
         if reason:
             raced[pid] = reason
 
-    api_ok = ok_pend or (include_desk_taken and ok_taken)
+    if update_cache and cache_updates:
+        add_raced_cache_batch(cfg, cache_updates)
+
+    api_ok = bool(ok_pend and (not include_desk_taken or ok_taken))
     err_msg = "; ".join(e for e in (err_pend, err_taken) if e)
     return raced, api_ok, err_msg
 
 
-def check_remote_taken(cfg: FleetConfig, problem_id: str) -> str | None:
+def check_remote_taken(
+    cfg: FleetConfig,
+    problem_id: str,
+    *,
+    twins_map: dict[str, set[str]] | None = None,
+) -> str | None:
     """Check local upstream ref, raced cache, live /api/pending + /api/desk/taken, and /api/problems (with twins)."""
     pid = clean_problem_id(problem_id)
-    twins = load_twins_map(cfg.paths.oma_root)
+    twins = twins_map if twins_map is not None else load_twins_map(cfg.paths.oma_root)
     local_hit = check_local_upstream_merged(cfg, pid, twins_map=twins)
     if local_hit:
         return local_hit
@@ -1165,34 +2151,86 @@ def check_remote_taken(cfg: FleetConfig, problem_id: str) -> str | None:
     if cached:
         return f"cached race ({cached})"
 
-    raced, _, _ = check_live_race_status(cfg, [pid], timeout=8, include_desk_taken=True, update_cache=True)
+    if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
+        print(
+            f"[warn] live race check unavailable for {pid} (shared API rate-limit backoff active) — proceeding unverified",
+            file=sys.stderr,
+        )
+        return None
+
+    raced, api_ok, api_err = check_live_race_status(
+        cfg,
+        [pid],
+        timeout=8,
+        include_desk_taken=True,
+        update_cache=True,
+        twins_map=twins,
+    )
+    if not api_ok:
+        print(
+            f"[warn] live race check unavailable for {pid} ({api_err or 'API error'}) — proceeding unverified",
+            file=sys.stderr,
+        )
     if pid in raced:
         return raced[pid]
+    if not api_ok and time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
+        return None
 
-    # Check /api/problems for target + root + twins
-    meta_ids = list(dict.fromkeys([pid, *expand_with_twins([ancestor_ids(pid)[-1]], cfg.paths.oma_root, twins_map=twins)]))
-    for mid in meta_ids[:4]:
-        meta = fetch_problem_meta(mid, timeout=6, cfg=cfg)
+    # Check /api/problems for target + ancestors + root + twins
+    disc_cfg = cfg.data.get("discovery") if isinstance(cfg.data, dict) else {}
+    allow_rse = bool(disc_cfg.get("allow_reported_solved_elsewhere", False)) if isinstance(disc_cfg, dict) else False
+    anc_ids = ancestor_ids(pid)
+    root_id = anc_ids[-1]
+    red_prefixes = [rp for aid in anc_ids if (rp := reduction_prefix_of(aid))]
+    meta_ids = list(
+        dict.fromkeys([*anc_ids, *red_prefixes, *expand_with_twins([root_id], cfg.paths.oma_root, twins_map=twins)])
+    )
+    for mid in meta_ids[:6]:
+        meta = fetch_problem_meta(mid, timeout=6, cfg=cfg, use_cache=True)
         if meta:
             if meta.get("solved") is True:
                 reason = f"{mid} already solved on lefttosolve.com"
-                add_raced_cache(cfg, pid, reason, permanent=True)
+                add_raced_cache(cfg, mid, reason, permanent=True)
                 return reason
             if meta.get("refuted") is True:
                 reason = f"{mid} already refuted on lefttosolve.com"
-                add_raced_cache(cfg, pid, reason, permanent=True)
+                add_raced_cache(cfg, mid, reason, permanent=True)
                 return reason
             if meta.get("blocked") is True:
                 reason = f"{mid} marked blocked on lefttosolve.com"
-                add_raced_cache(cfg, pid, reason, permanent=True)
+                add_raced_cache(cfg, mid, reason, permanent=True)
                 return reason
+            if meta.get("unregistered") is not None:
+                u = meta["unregistered"]
+                red = f" ({u.get('reduction')})" if isinstance(u, dict) and u.get("reduction") else ""
+                reason = f"{mid} is an unregistered 4th+ split on lefttosolve.com (0 pts){red}"
+                add_raced_cache(cfg, mid, reason, permanent=True)
+                return reason
+            state = str(meta.get("state") or "").lower()
+            if state in ("flagged", "refuted"):
+                reason = f"{mid} is {state} on lefttosolve.com"
+                add_raced_cache(cfg, mid, reason, permanent=True)
+                return reason
+            if state == "reported" and not allow_rse:
+                reason = f"{mid} is reported solved elsewhere on lefttosolve.com"
+                add_raced_cache(cfg, mid, reason, permanent=False)
+                return reason
+
+    if not allow_rse:
+        rse_ids = expand_with_twins([root_id], cfg.paths.oma_root, twins_map=twins)[:4]
+        for rid in rse_ids:
+            rse_reason = check_reported_solved_elsewhere(rid, timeout=4, cfg=cfg, use_cache=True)
+            if rse_reason:
+                add_raced_cache(cfg, rid, rse_reason, permanent=False)
+                return rse_reason
     return None
 
 
 def _release_worker_desk_lease(cfg: FleetConfig, worker: str, problem_id: str, reason: str = "") -> None:
     w_oma = cfg.paths.worker_oma(worker)
     target = lease_target_id(problem_id)
-    lease_path = w_oma / ".oma" / "leases" / target
+    leases_dir = w_oma / ".oma" / "leases"
+    lease_path = ensure_contained_path(leases_dir / target, leases_dir, allow_missing=True)
     if not lease_path.is_file():
         return
     tok = lease_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -1202,13 +2240,60 @@ def _release_worker_desk_lease(cfg: FleetConfig, worker: str, problem_id: str, r
     if find_sibling_batch_hit(cfg, problem_id):
         return
     oma_reason = "other"
-    if re.search(r"false|cex|counterexample|mis-?stated|sorryAx", reason, re.I):
+    if _LEASE_FALSE_RE.search(reason):
         oma_reason = "statement_seems_false"
-    elif re.search(r"time|budget|timeout|oom|infeasible|too_hard|open", reason, re.I):
+    elif _LEASE_HARD_RE.search(reason):
         oma_reason = "too_hard"
     # Always attempt server release (oma.sh beat keeps >20m leases alive!); unlink ONLY when confirmed
     if release_desk_lease(tok, reason=oma_reason, cfg=cfg):
         lease_path.unlink(missing_ok=True)
+
+
+def _unlink_own_claim_lock(
+    lock_path: Path,
+    *,
+    expected_ino: int | None,
+    expected_nonce: str,
+    expected_mtime_ns: int | None = None,
+    expected_solver: str = "",
+) -> bool:
+    """Unlink a claim lock only if inode, creation nonce/mtime, and solver still match."""
+    try:
+        st = os.lstat(lock_path)
+    except OSError:
+        return False
+    if is_link_or_junction(lock_path):
+        return False
+    if expected_ino is not None and st.st_ino != expected_ino:
+        return False
+    if expected_mtime_ns is not None and not expected_nonce and st.st_mtime_ns != expected_mtime_ns:
+        return False
+    if expected_nonce or expected_solver:
+        try:
+            meta = read_lock_meta(lock_path)
+            st_post = os.lstat(lock_path)
+        except OSError:
+            return False
+        if is_link_or_junction(lock_path) or st_post.st_ino != st.st_ino:
+            return False
+        if expected_mtime_ns is not None and not expected_nonce and st_post.st_mtime_ns != expected_mtime_ns:
+            return False
+        if expected_nonce and str(meta.get("nonce") or "") != expected_nonce:
+            return False
+        if expected_solver:
+            cur_raw = str(meta.get("solver") or "").strip()
+            try:
+                cur_solver = normalize_worker_id(cur_raw) if cur_raw else ""
+            except ValueError:
+                return False
+            if cur_solver != expected_solver:
+                return False
+    try:
+        lock_path.unlink()
+        _fsync_dir_posix(lock_path.parent)
+        return True
+    except (FileNotFoundError, OSError):
+        return False
 
 
 def _check_active_lock_conflicts(
@@ -1220,9 +2305,24 @@ def _check_active_lock_conflicts(
     allow_overlap: bool,
     twins_map: dict[str, set[str]],
     self_mtime_ns: int | None = None,
+    self_claimed_ns: int | None = None,
 ) -> ClaimResult | None:
     """Validate max-claims, ancestor/descendant overlap, twin overlap, and nested parallel branches."""
-    my_locks = [a for a in active if a["solver"] == w and a["problem"] != pid]
+    self_tie_ns = self_claimed_ns if self_claimed_ns is not None else self_mtime_ns
+
+    def _is_newer_than_self(entry: dict[str, Any]) -> bool:
+        if self_tie_ns is None:
+            return False
+        other_ns = entry.get("claimed_ns")
+        if not isinstance(other_ns, int) or isinstance(other_ns, bool):
+            other_ns = entry.get("mtime_ns", 0)
+        return (other_ns, entry["problem"]) > (self_tie_ns, pid)
+
+    my_locks = [
+        a
+        for a in active
+        if a["solver"] == w and a["problem"] != pid and not _is_newer_than_self(a)
+    ]
     max_claims = 2 if allow_overlap else 1
     if len(my_locks) >= max_claims:
         held = ", ".join(a["problem"] for a in my_locks)
@@ -1234,6 +2334,11 @@ def _check_active_lock_conflicts(
 
     my_lineage = set(lineage_ids(cfg, pid, twins_map=twins_map))
     my_branches = dict(all_parent_branches(pid))
+    my_branch_twins: dict[str, set[str]] = {}
+    for mp, mb in my_branches.items():
+        for tp in expand_with_twins([mp], cfg.paths.oma_root, twins_map=twins_map):
+            if tp != mp:
+                my_branch_twins.setdefault(tp, set()).add(mb)
 
     for a in active:
         other_pid = a["problem"]
@@ -1241,33 +2346,32 @@ def _check_active_lock_conflicts(
             continue
         if a["solver"] == w:
             continue
-        # Deterministic tie-breaker during post-lock TOCTOU checks: earlier (mtime_ns, problem) wins
-        if self_mtime_ns is not None and (a["mtime_ns"], other_pid) > (self_mtime_ns, pid):
+        # Deterministic tie-breaker during post-lock TOCTOU checks: earlier immutable (claimed_ns, problem) wins
+        if _is_newer_than_self(a):
             continue
 
         other_lineage = set(lineage_ids(cfg, other_pid, twins_map=twins_map))
-        if pid in other_lineage or other_pid in my_lineage or (my_lineage & other_lineage and (pid in other_lineage or other_pid in my_lineage)):
+        if pid in other_lineage or other_pid in my_lineage:
             return ClaimResult(
                 False,
                 RC_ALREADY_CLAIMED,
                 f"ALREADY_CLAIMED: worker '{a['solver']}' holds overlapping ancestor/descendant/twin {other_pid}.",
             )
-        # Check direct twin overlap on roots or steps
-        my_twins = set(expand_with_twins([pid], cfg.paths.oma_root, twins_map=twins_map)) - {pid}
-        if other_pid in my_twins:
-            return ClaimResult(
-                False,
-                RC_ALREADY_CLAIMED,
-                f"ALREADY_CLAIMED: worker '{a['solver']}' holds twin problem {other_pid} of {pid}.",
-            )
-        # Nested parallel-branch competition check across all ancestor prefixes
+        # Parallel-branch competition and twin-root reduction collision checks across all ancestor prefixes
         for o_parent, o_branch in all_parent_branches(other_pid):
-            if o_parent in my_branches and my_branches[o_parent] != o_branch:
+            if o_parent in my_branches:
+                if my_branches[o_parent] != o_branch:
+                    return ClaimResult(
+                        False,
+                        RC_PARALLEL_SIBLING,
+                        f"PARALLEL_SIBLING_CLAIM: worker '{a['solver']}' already holds {other_pid} "
+                        f"on parallel branch {o_branch} of {o_parent}. Collaborate on {o_branch} instead of competing!",
+                    )
+            elif o_parent in my_branch_twins:
                 return ClaimResult(
                     False,
-                    RC_PARALLEL_SIBLING,
-                    f"PARALLEL_SIBLING_CLAIM: worker '{a['solver']}' already holds {other_pid} "
-                    f"on parallel branch {o_branch} of {o_parent}. Collaborate on {o_branch} instead of competing!",
+                    RC_ALREADY_CLAIMED,
+                    f"ALREADY_CLAIMED: worker '{a['solver']}' holds overlapping twin reduction target {other_pid}.",
                 )
     return None
 
@@ -1284,12 +2388,12 @@ def claim_problem(
     skip_remote_check: bool = False,
 ) -> ClaimResult:
     """Atomically acquire a workspace-wide claim lock with full pre- and post-lock safety guards."""
-    cfg.paths.ensure_runtime_dirs()
     w = normalize_worker_id(worker, allow_empty=False)
-    pid = clean_problem_id(problem_id)
+    pid, lock_path = _claim_lock_path(cfg, problem_id)
+    cfg.paths.ensure_runtime_dirs()
     surface_unread_notices(cfg, w)
 
-    # 1. Pause & external blocker flag checks
+    # 1. Pause, external blocker, and cooldown checks
     p_reason = pause_reason(cfg)
     if p_reason:
         return ClaimResult(False, RC_PAUSED, f"PAUSED: {p_reason}. Do not claim new work while paused.")
@@ -1300,10 +2404,36 @@ def claim_problem(
             RC_PAUSED,
             f"BLOCKED_EXTERNAL: {ext_blocker}. Do not claim new work while external blocker is active.",
         )
+    cd = is_worker_cooling_down(cfg, w)
+    if cd:
+        return ClaimResult(
+            False,
+            RC_PAUSED,
+            f"COOLDOWN: worker '{w}' is cooling down until {cd.get('until_utc') or cd.get('until_epoch')} "
+            f"({cd.get('reason') or 'quota'}).",
+        )
 
-    prune_stale(cfg)
-    twins = load_twins_map(cfg.paths.oma_root)
     skip_index = load_skip_index(cfg)
+    try:
+        prune_scope = str(cfg.paths.claims_dir.resolve())
+    except OSError:
+        prune_scope = str(cfg.paths.claims_dir)
+    now_mono = time.monotonic()
+    should_prune = True
+    if _hygiene_heartbeat_is_fresh(cfg):
+        with _CLAIM_PRUNE_LOCK:
+            last_mono = _LAST_CLAIM_PRUNE_MONO.get(prune_scope)
+            if last_mono is not None and (now_mono - last_mono) < _CLAIM_PRUNE_THROTTLE_SEC:
+                should_prune = False
+    twins: dict[str, set[str]] | None = None
+    batch_idx: SiblingBatchIndex | None = None
+    active: list[dict[str, Any]] | None = None
+    if should_prune:
+        _, _, twins, batch_idx, active = _prune_stale_with_snapshots(cfg, skip_index=skip_index)
+        with _CLAIM_PRUNE_LOCK:
+            _LAST_CLAIM_PRUNE_MONO[prune_scope] = now_mono
+    if twins is None:
+        twins = load_twins_map(cfg.paths.oma_root)
 
     # 2. Fleet skip list
     if not force_skip:
@@ -1345,66 +2475,117 @@ def claim_problem(
         )
 
     # 4. Pre-lock active-lock collision checks
-    active = list_active_locks(cfg)
+    if active is None:
+        active = list_active_locks(cfg)
     conflict = _check_active_lock_conflicts(cfg, w, pid, active, allow_overlap=allow_overlap, twins_map=twins)
     if conflict is not None:
         return conflict
 
-    # 5. Pre-lock sibling batch/handoff check
-    sib_hit = find_sibling_batch_hit(cfg, pid, twins_map=twins)
+    # 5. Pre-lock sibling batch/handoff check (reusing snapshot from prune when available)
+    if batch_idx is None:
+        batch_idx = load_sibling_batch_index(cfg, skip_index=skip_index, twins_map=twins)
+    sib_hit = find_sibling_batch_hit(cfg, pid, batch_index=batch_idx, twins_map=twins)
     if sib_hit:
         return ClaimResult(False, RC_SIBLING_DUPLICATE, f"SIBLING_DUPLICATE: {pid} already in {sib_hit}.")
 
     # 6. Remote / local upstream check
     if not skip_remote_check:
-        taken = check_remote_taken(cfg, pid)
+        taken = check_remote_taken(cfg, pid, twins_map=twins)
         if taken:
             return ClaimResult(False, RC_ALREADY_TAKEN_REMOTE, f"ALREADY_TAKEN: {pid} — {taken}.")
 
-    # 7. Atomic OS-level O_CREAT | O_EXCL lock acquisition with fsync
-    lock_path = cfg.paths.claims_dir / f"{pid}.lock"
+    # 7. Atomic OS-level O_CREAT | O_EXCL lock acquisition with immutable claimed_ns, nonce, and fsync
+    _, lock_path = _claim_lock_path(cfg, pid)
+    my_claimed_ns = time.time_ns()
+    my_nonce = secrets.token_hex(8)
     payload = (
         json.dumps(
             {
                 "problem": pid,
                 "solver": w,
                 "claimed_utc": utc_now_iso(),
+                "claimed_ns": my_claimed_ns,
+                "nonce": my_nonce,
                 "pid": os.getpid(),
             },
             separators=(",", ":"),
         )
         + "\n"
     )
+    my_ino: int | None = None
 
     try:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         try:
-            os.write(fd, payload.encode("utf-8"))
+            try:
+                my_ino = os.fstat(fd).st_ino
+            except OSError:
+                my_ino = None
+            _write_all_fd(fd, payload.encode("utf-8"))
             try:
                 os.fsync(fd)
             except OSError:
                 pass
-        finally:
+            _fsync_dir_posix(lock_path.parent)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            _unlink_own_claim_lock(lock_path, expected_ino=my_ino, expected_nonce="")
+            raise
+        else:
             os.close(fd)
     except FileExistsError:
-        meta = read_lock_meta(lock_path) if lock_path.is_file() else {}
-        owner = normalize_worker_id(str(meta.get("solver", ""))) if meta.get("solver") else ""
-        if owner == w:
-            os.utime(lock_path, None)
+        owner_status, owner, _ = _safe_read_lock_owner(lock_path)
+        if owner_status == "ok" and owner == w:
+            try:
+                os.utime(lock_path, None)
+            except FileNotFoundError:
+                return ClaimResult(
+                    False,
+                    RC_ALREADY_CLAIMED,
+                    f"LOCK_VANISHED: {pid} lock disappeared during renewal. Retry.",
+                )
+            except OSError:
+                return ClaimResult(
+                    False,
+                    RC_ALREADY_CLAIMED,
+                    f"LOCK_ERROR: {pid} lock could not be renewed. Retry.",
+                )
             log_event(cfg, w, "claim_renew", problem=pid)
             _warn_skipped_siblings(cfg, pid, skip_index=skip_index)
             return ClaimResult(True, RC_OK, f"RENEWED: {pid} (already held by worker '{w}')", lock_path)
+        label = owner if owner_status == "ok" else (owner_status if owner_status in ("corrupt", "missing") else "unknown")
         return ClaimResult(
             False,
             RC_ALREADY_CLAIMED,
-            f"ALREADY_CLAIMED: {pid} is locked by worker '{owner or 'unknown'}'. Pick another target.",
+            f"ALREADY_CLAIMED: {pid} is locked by worker '{label}'. Pick another target.",
         )
 
-    # 8. Post-lock TOCTOU validation against concurrent active locks and sibling batches
-    try:
-        my_mtime_ns = lock_path.stat().st_mtime_ns
-    except OSError:
-        my_mtime_ns = None
+    # 8. Post-lock TOCTOU validation (pause/cooldown flags, concurrent active locks, and active sibling batches)
+    post_pause = pause_reason(cfg)
+    if post_pause:
+        _unlink_own_claim_lock(lock_path, expected_ino=my_ino, expected_nonce=my_nonce)
+        return ClaimResult(False, RC_PAUSED, f"PAUSED: {post_pause}. Do not claim new work while paused.")
+    post_ext = read_external_blocker(cfg)
+    if post_ext:
+        _unlink_own_claim_lock(lock_path, expected_ino=my_ino, expected_nonce=my_nonce)
+        return ClaimResult(
+            False,
+            RC_PAUSED,
+            f"BLOCKED_EXTERNAL: {post_ext}. Do not claim new work while external blocker is active.",
+        )
+    post_cd = is_worker_cooling_down(cfg, w)
+    if post_cd:
+        _unlink_own_claim_lock(lock_path, expected_ino=my_ino, expected_nonce=my_nonce)
+        return ClaimResult(
+            False,
+            RC_PAUSED,
+            f"COOLDOWN: worker '{w}' is cooling down until {post_cd.get('until_utc') or post_cd.get('until_epoch')} "
+            f"({post_cd.get('reason') or 'quota'}).",
+        )
+
     post_conflict = _check_active_lock_conflicts(
         cfg,
         w,
@@ -1412,15 +2593,15 @@ def claim_problem(
         list_active_locks(cfg),
         allow_overlap=allow_overlap,
         twins_map=twins,
-        self_mtime_ns=my_mtime_ns,
+        self_claimed_ns=my_claimed_ns,
     )
     if post_conflict is not None:
-        lock_path.unlink(missing_ok=True)
+        _unlink_own_claim_lock(lock_path, expected_ino=my_ino, expected_nonce=my_nonce)
         return post_conflict
 
     sib_after = find_sibling_batch_hit(cfg, pid, twins_map=twins, active_only=True)
     if sib_after:
-        lock_path.unlink(missing_ok=True)
+        _unlink_own_claim_lock(lock_path, expected_ino=my_ino, expected_nonce=my_nonce)
         return ClaimResult(False, RC_SIBLING_DUPLICATE, f"SIBLING_DUPLICATE (TOCTOU guard): {pid} in {sib_after}.")
 
     log_event(cfg, w, "claim", problem=pid, depth=depth)
@@ -1430,20 +2611,38 @@ def claim_problem(
 
 def renew_problem(cfg: FleetConfig, worker: str, problem_id: str, *, force: bool = False) -> ClaimResult:
     w = normalize_worker_id(worker, allow_empty=False)
-    pid = clean_problem_id(problem_id)
+    pid, lock_path = _claim_lock_path(cfg, problem_id)
     surface_unread_notices(cfg, w)
-    lock_path = cfg.paths.claims_dir / f"{pid}.lock"
     if not lock_path.is_file():
         return ClaimResult(False, 1, f"NOT_FOUND: no active lock for {pid}")
-    meta = read_lock_meta(lock_path)
-    owner = normalize_worker_id(str(meta.get("solver", ""))) if meta.get("solver") else ""
-    if owner and owner != w and not force and w != "overseer":
-        return ClaimResult(
-            False,
-            RC_ALREADY_CLAIMED,
-            f"OWNERSHIP_ERROR: {pid} is owned by worker '{owner}', not '{w}' (pass --force to override).",
-        )
-    os.utime(lock_path, None)
+    if not force:
+        owner_status, owner, owner_raw = _safe_read_lock_owner(lock_path)
+        if owner_status == "missing":
+            return ClaimResult(False, 1, f"NOT_FOUND: no active lock for {pid}")
+        if owner_status == "corrupt":
+            return ClaimResult(
+                False,
+                RC_ALREADY_CLAIMED,
+                f"OWNERSHIP_ERROR: {pid} has corrupt lock owner {owner_raw!r} (pass --force to override).",
+            )
+        if owner_status == "unreadable":
+            return ClaimResult(
+                False,
+                RC_ALREADY_CLAIMED,
+                f"OWNERSHIP_ERROR: {pid} lock metadata is unreadable (pass --force to override).",
+            )
+        if owner_status == "ok" and owner != w:
+            return ClaimResult(
+                False,
+                RC_ALREADY_CLAIMED,
+                f"OWNERSHIP_ERROR: {pid} is owned by worker '{owner}', not '{w}' (pass --force to override).",
+            )
+    try:
+        os.utime(lock_path, None)
+    except FileNotFoundError:
+        return ClaimResult(False, 1, f"NOT_FOUND: no active lock for {pid}")
+    except OSError as exc:
+        return ClaimResult(False, RC_ALREADY_CLAIMED, f"LOCK_ERROR: failed to renew {pid}: {exc}")
     log_event(cfg, w, "claim_renew", problem=pid)
     return ClaimResult(True, RC_OK, f"RENEWED: {pid} by worker '{w}'", lock_path)
 
@@ -1462,6 +2661,136 @@ def heartbeat_worker_locks(cfg: FleetConfig, worker: str) -> int:
     return touched
 
 
+def _archive_released_proof_draft(cfg: FleetConfig, worker: str, pid: str) -> Path | None:
+    """Move an untracked skeleton or open-rescue checkpoint draft out of `proofs/` into worker `scratch/`."""
+    w = normalize_worker_id(worker, allow_empty=False)
+    clean_pid = validate_problem_id(pid)
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return None
+    try:
+        lock_path = ensure_contained_path(claims_dir / f"{clean_pid}.lock", claims_dir, allow_missing=True)
+    except ValueError:
+        return None
+    if lock_path.exists() or is_link_or_junction(lock_path):
+        return None
+
+    w_base = cfg.paths.worker_base(w)
+    w_oma = cfg.paths.worker_oma(w)
+    proofs_dir = w_oma / "proofs"
+    if (
+        is_link_or_junction(w_base)
+        or is_link_or_junction(w_oma)
+        or is_link_or_junction(proofs_dir)
+        or not proofs_dir.is_dir()
+    ):
+        return None
+    try:
+        draft = ensure_contained_path(proofs_dir / f"{clean_pid}.lean", proofs_dir, allow_missing=True)
+    except ValueError:
+        return None
+    if is_link_or_junction(draft):
+        return None
+    try:
+        st = os.lstat(draft)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    try:
+        draft = ensure_contained_path(draft, proofs_dir, require_file=True)
+    except ValueError:
+        return None
+
+    git_bin = cfg.tool_bin("git_bin", ("git",))
+    if not git_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [git_bin, "status", "--porcelain=v1", "--untracked-files=all", "--", f"proofs/{clean_pid}.lean"],
+            cwd=w_oma,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0 or res.stdout.strip() != f"?? proofs/{clean_pid}.lean":
+        return None
+
+    try:
+        data = draft.read_bytes()
+    except OSError:
+        return None
+
+    if _SKELETON_DRAFT_RE.fullmatch(data):
+        kind = "skeleton"
+    elif data and not _SOLUTION_OR_DISPROOF_BYTES_RE.search(data):
+        rescue_dir = cfg.paths.rescue_dir
+        if is_link_or_junction(rescue_dir) or not rescue_dir.is_dir():
+            return None
+        try:
+            rescue_json = ensure_contained_path(rescue_dir / f"{clean_pid}.json", rescue_dir, allow_missing=True)
+            rescue_lean = ensure_contained_path(rescue_dir / f"{clean_pid}.lean", rescue_dir, allow_missing=True)
+        except ValueError:
+            return None
+        if is_link_or_junction(rescue_json) or is_link_or_junction(rescue_lean):
+            return None
+        try:
+            rj_st = os.lstat(rescue_json)
+            rl_st = os.lstat(rescue_lean)
+        except OSError:
+            return None
+        if not (stat.S_ISREG(rj_st.st_mode) and stat.S_ISREG(rl_st.st_mode)):
+            return None
+        try:
+            r_obj = json.loads(rescue_json.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+            r_bytes = rescue_lean.read_bytes()
+        except (OSError, UnicodeDecodeError, ValueError, TypeError):
+            return None
+        if (
+            isinstance(r_obj, dict)
+            and (r_obj.get("status"), r_obj.get("source_worker"), r_obj.get("problem_id")) == ("open", w, clean_pid)
+            and r_bytes.startswith(data)
+        ):
+            kind = "checkpoint"
+        else:
+            return None
+    else:
+        return None
+
+    scratch_dir = cfg.paths.worker_scratch(w)
+    if is_link_or_junction(scratch_dir):
+        return None
+    try:
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    if is_link_or_junction(scratch_dir):
+        return None
+    try:
+        dest = ensure_contained_path(scratch_dir / f"{clean_pid}.{kind}.txt", scratch_dir, allow_missing=True)
+    except ValueError:
+        return None
+    if dest.exists() or is_link_or_junction(dest):
+        return None
+    if lock_path.exists() or is_link_or_junction(lock_path):
+        return None
+    if is_link_or_junction(draft):
+        return None
+    try:
+        if not stat.S_ISREG(os.lstat(draft).st_mode) or draft.read_bytes() != data:
+            return None
+        draft.rename(dest)
+        return dest
+    except OSError:
+        return None
+
+
 def release_problem(
     cfg: FleetConfig,
     worker: str,
@@ -1469,34 +2798,79 @@ def release_problem(
     reason: str = "",
     *,
     force: bool = False,
+    allow_transient: bool = False,
 ) -> ClaimResult:
     w = normalize_worker_id(worker, allow_empty=False)
-    pid = clean_problem_id(problem_id)
+    pid, lock_path = _claim_lock_path(cfg, problem_id)
     surface_unread_notices(cfg, w)
-    lock_path = cfg.paths.claims_dir / f"{pid}.lock"
 
-    # Verify lock ownership before unlinking another worker's active lock
-    if lock_path.is_file():
-        meta = read_lock_meta(lock_path)
-        owner = normalize_worker_id(str(meta.get("solver", ""))) if meta.get("solver") else ""
-        if owner and owner != w and not force and w != "overseer":
-            return ClaimResult(
-                False,
-                RC_ALREADY_CLAIMED,
-                f"OWNERSHIP_ERROR: refusing to release {pid} owned by worker '{owner}' (caller='{w}'; pass --force to override).",
-            )
+    # Verify lock ownership before adding skips or unlinking another worker's active or fresh ownerless lock
+    owner_st: os.stat_result | None = None
+    if lock_path.is_file() and not force:
+        try:
+            owner_st = os.lstat(lock_path)
+        except OSError:
+            owner_st = None
+        if owner_st is not None:
+            owner_status, owner, owner_raw = _safe_read_lock_owner(lock_path)
+            if owner_status == "corrupt":
+                return ClaimResult(
+                    False,
+                    RC_ALREADY_CLAIMED,
+                    f"OWNERSHIP_ERROR: refusing to release {pid} with corrupt lock owner {owner_raw!r} (caller='{w}'; pass --force to override).",
+                )
+            if owner_status == "ok" and owner != w:
+                return ClaimResult(
+                    False,
+                    RC_ALREADY_CLAIMED,
+                    f"OWNERSHIP_ERROR: refusing to release {pid} owned by worker '{owner}' (caller='{w}'; pass --force to override).",
+                )
+            if owner_status in ("ownerless", "unreadable") and w != "overseer" and (time.time() - owner_st.st_mtime) <= 15.0:
+                return ClaimResult(
+                    False,
+                    RC_ALREADY_CLAIMED,
+                    f"OWNERSHIP_ERROR: refusing to release fresh ownerless lock {pid} (caller='{w}'; pass --force to override).",
+                )
 
     # Persist skip reason BEFORE unlinking lock or running network lease release (crash-safe!)
     skip_added = False
     skip_transient_pat: str | None = None
     if reason:
-        skip_transient_pat = match_transient_skip_reason(cfg, reason)
-        skip_added = add_fleet_skip(cfg, pid, w, reason)
+        skip_transient_pat = None if allow_transient else match_transient_skip_reason(cfg, reason)
+        skip_added = add_fleet_skip(cfg, pid, w, reason, allow_transient=allow_transient)
 
     removed = False
-    if lock_path.is_file():
-        lock_path.unlink(missing_ok=True)
-        removed = True
+    if lock_path.is_file() and not is_link_or_junction(lock_path):
+        can_unlink = force
+        if not can_unlink:
+            try:
+                cur_st = os.lstat(lock_path)
+                if is_link_or_junction(lock_path):
+                    can_unlink = False
+                elif owner_st is not None and cur_st.st_ino != owner_st.st_ino:
+                    can_unlink = False
+                else:
+                    cur_status, cur_owner, _ = _safe_read_lock_owner(lock_path)
+                    if cur_status == "ok":
+                        can_unlink = cur_owner == w
+                    elif cur_status == "ownerless":
+                        can_unlink = (w == "overseer") or ((time.time() - cur_st.st_mtime) > 15.0)
+                    else:
+                        can_unlink = False
+            except OSError:
+                can_unlink = False
+        if can_unlink:
+            try:
+                lock_path.unlink(missing_ok=True)
+                _fsync_dir_posix(lock_path.parent)
+                removed = True
+            except OSError:
+                removed = False
+
+    try:
+        _archive_released_proof_draft(cfg, w, pid)
+    except Exception:
+        pass
 
     _release_worker_desk_lease(cfg, w, pid, reason=reason)
     log_event(cfg, w, "claim_release", problem=pid, reason=reason)
@@ -1523,15 +2897,12 @@ def _read_cooldown_record(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"), parse_constant=reject_json_constant)
     except Exception:
         return None
     if not isinstance(obj, dict):
         return None
-    until_raw = obj.get("until_epoch")
-    until_epoch: float | None = None
-    if isinstance(until_raw, (int, float)) and not isinstance(until_raw, bool) and math.isfinite(float(until_raw)):
-        until_epoch = float(until_raw)
+    until_epoch = _safe_finite_float(obj.get("until_epoch"))
     if until_epoch is None:
         until_epoch = _parse_iso_epoch(str(obj.get("until_utc", "")))
     if until_epoch is None or not math.isfinite(until_epoch):
@@ -1577,7 +2948,11 @@ def set_worker_cooldown(
     cfg.paths.cooldowns_dir.mkdir(parents=True, exist_ok=True)
     scope = "worker" if w else "pool"
     target = w or p
-    cd_path = cfg.paths.cooldowns_dir / (f"worker_{w}.json" if w else f"pool_{p}.json")
+    cd_path = ensure_contained_path(
+        cfg.paths.cooldowns_dir / (f"worker_{w}.json" if w else f"pool_{p}.json"),
+        cfg.paths.cooldowns_dir,
+        allow_missing=True,
+    )
 
     rec: dict[str, Any] = {
         "scope": scope,
@@ -1610,10 +2985,25 @@ def set_worker_cooldown(
                 continue
             lock_pid = str(item.get("problem", ""))
             lock_path = item.get("lock_path")
-            if isinstance(lock_path, Path):
-                lock_path.unlink(missing_ok=True)
+            if not isinstance(lock_path, Path):
+                continue
+            expected_ino_raw = item.get("ino")
+            expected_ino = expected_ino_raw if isinstance(expected_ino_raw, int) and not isinstance(expected_ino_raw, bool) else None
+            expected_mtime_raw = item.get("mtime_ns")
+            expected_mtime_ns = (
+                expected_mtime_raw if isinstance(expected_mtime_raw, int) and not isinstance(expected_mtime_raw, bool) else None
+            )
+            expected_nonce = str(item.get("nonce") or "")
+            if not _unlink_own_claim_lock(
+                lock_path,
+                expected_ino=expected_ino,
+                expected_nonce=expected_nonce,
+                expected_mtime_ns=expected_mtime_ns,
+                expected_solver=lock_solver,
+            ):
+                continue
             try:
-                _release_worker_desk_lease(cfg, lock_solver, lock_pid, reason="too_hard")
+                _release_worker_desk_lease(cfg, lock_solver, lock_pid, reason="other")
             except Exception:
                 pass
             log_event(
@@ -1723,6 +3113,12 @@ def get_active_cooldowns(cfg: FleetConfig, *, prune_expired: bool = False) -> di
         else:
             continue
 
+        try:
+            st_pre = os.lstat(fp)
+        except OSError:
+            continue
+        if is_link_or_junction(fp):
+            continue
         rec = _read_cooldown_record(fp)
         if rec is None:
             continue
@@ -1730,23 +3126,43 @@ def get_active_cooldowns(cfg: FleetConfig, *, prune_expired: bool = False) -> di
 
         if until_epoch <= now:
             if prune_expired:
-                fp.unlink(missing_ok=True)
-                expired_cleared += 1
-                target = str(rec.get("target") or raw_target)
+                unlinked = False
                 try:
-                    log_w = normalize_worker_id(target, allow_empty=False) if scope == "worker" else "fleet"
-                except ValueError:
-                    log_w = "fleet"
-                log_event(
-                    cfg,
-                    log_w,
-                    "pool_cooldown_expired",
-                    touch_hb=False,
-                    scope=scope,
-                    target=target,
-                    reason=str(rec.get("reason", "")),
-                )
-            continue
+                    st_post = os.lstat(fp)
+                    if (
+                        not is_link_or_junction(fp)
+                        and st_post.st_ino == st_pre.st_ino
+                        and st_post.st_mtime_ns == st_pre.st_mtime_ns
+                    ):
+                        fp.unlink(missing_ok=True)
+                        unlinked = True
+                except OSError:
+                    unlinked = False
+                if unlinked:
+                    expired_cleared += 1
+                    target = str(rec.get("target") or raw_target)
+                    try:
+                        log_w = normalize_worker_id(target, allow_empty=False) if scope == "worker" else "fleet"
+                    except ValueError:
+                        log_w = "fleet"
+                    log_event(
+                        cfg,
+                        log_w,
+                        "pool_cooldown_expired",
+                        touch_hb=False,
+                        scope=scope,
+                        target=target,
+                        reason=str(rec.get("reason", "")),
+                    )
+                    continue
+                fresh = _read_cooldown_record(fp)
+                if fresh is not None and float(fresh["until_epoch"]) > now:
+                    rec = fresh
+                    until_epoch = float(rec["until_epoch"])
+                else:
+                    continue
+            else:
+                continue
 
         entry = dict(rec)
         entry["remaining_sec"] = round(max(0.0, until_epoch - now), 1)

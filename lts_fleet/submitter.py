@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
+import io
 import json
 import math
 import os
@@ -15,39 +17,74 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .backend import VerifyRequest, VerifyResult, load_backend
+from .resources import hidden_subprocess_kwargs
 from .backends import inject_transfer_batch_blobs
 from .claims import (
     add_raced_cache,
+    all_parent_branches,
     ancestor_ids,
+    append_done_index_ids,
     check_live_race_status,
     check_local_upstream_merged,
     clean_problem_id,
+    expand_with_twins,
     find_sibling_batch_hit,
     heartbeat_worker_locks,
     is_paused,
     is_reduction_id,
     lease_target_id,
+    lineage_ids,
     list_active_locks,
     load_sibling_batch_index,
+    load_twins_map,
+    parse_batch_tsv_entries,
     read_external_blocker,
     reduction_prefix_of,
     release_problem,
+    resolve_upstream_sha,
 )
 from .config import (
+    DEFAULT_MAX_PROOF_BYTES,
+    RESERVED_WORKER_IDS,
     FleetConfig,
+    acquire_reapable_lock,
     atomic_write_bytes,
     atomic_write_text,
+    clean_stale_batch_locks,
+    clean_stale_git_locks,
+    ensure_contained_path,
+    file_lock,
+    is_link_or_junction,
+    is_reserved_worker_id,
+    is_unc_or_network_path,
+    is_valid_github_handle,
     normalize_worker_id,
+    redact_text_secrets,
+    reject_json_constant,
+    release_reapable_lock,
+    replace_with_retry,
+    resolve_git_dir_confined,
+    validate_problem_id,
     worker_dir_name,
 )
-from .events import append_jsonl, log_event, surface_unread_notices, utc_now_iso
-from .http_util import release_desk_lease, sync_github_fork_upstream
+from .events import append_jsonl_locked, log_event, surface_unread_notices, utc_now_iso
+from .http_util import (
+    _read_api_backoff_until,
+    release_desk_lease,
+    resolve_github_git_env,
+    sync_github_fork_upstream,
+)
 from .lean_ops import (
+    _FC_IMPORT_RE,
+    _bounded_int_setting,
+    _module_to_rel_path,
     check_max_proof_bytes,
+    checkout_sync_lock_path,
     index_track_upstream_statement,
     lean_mod_name,
     prerequisite_chain,
@@ -55,6 +92,7 @@ from .lean_ops import (
     strip_lean_comments,
 )
 from .resources import (
+    boot_id_matches,
     host_boot_id,
     lock_owner_is_alive,
     pid_is_alive,
@@ -63,18 +101,35 @@ from .resources import (
 )
 
 _RESULTS_ROTATE_BYTES = 10 * 1024 * 1024
+_DAEMON_LOG_ROTATE_BYTES = 5 * 1024 * 1024
 _ORPHAN_STAGE_GRACE_SEC = 600.0
 _MAX_TRANSIENT_RETRIES = 4
 _MAX_INPLACE_VERIFY_RETRIES = 3
-VERIFY_CACHE_TTL_SEC = 7200
+_MAX_REMOTE_UNAVAILABLE_RETRIES = 12
+_REMOTE_UNAVAILABLE_BASE_BACKOFF_SEC = 15.0
+_REMOTE_UNAVAILABLE_CAP_BACKOFF_SEC = 600.0
+_REMOTE_UNAVAILABLE_EVENT_MIN_INTERVAL_SEC = 60.0
+_UPSTREAM_FETCH_COALESCE_SEC = 20.0
+_DEFAULT_UPSTREAM_TARGET_REF = "refs/remotes/upstream/main"
+_UPSTREAM_FETCH_LAST_MONO: dict[tuple[str, str, str], float] = {}
+_UPSTREAM_FETCH_LOCK = threading.Lock()
+_FORK_SYNC_COOLDOWN_SEC = 300.0
+_FORK_SYNC_LAST_MONO: dict[str, float] = {}
+_FORK_SYNC_LOCK = threading.Lock()
+VERIFY_CACHE_TTL_SEC = 28800
 
 _HEX_BLOB_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _TICKET_NAME_RE = re.compile(r"^(\d+)_(\d+)_([0-9a-zA-Z]+)\.ticket$")
-_FC_IMPORT_RE = re.compile(
-    r"^[ \t]*(?:(?:public|meta|private)[ \t]+)?import[ \t]+(?:all[ \t]+)?"
-    r"(FormalConjectures(?:\.(?:«[^«»\r\n.]+»|[A-Za-z0-9_']+))+)",
-    re.M,
-)
+
+
+def _github_git_env(cfg: FleetConfig) -> dict[str, str]:
+    """Return GitHub auth git env with Git trace/curl-verbose vars stripped to avoid header leaks."""
+    env = dict(resolve_github_git_env(cfg))
+    for k in list(env):
+        ku = k.upper()
+        if ku == "GIT_CURL_VERBOSE" or ku.startswith("GIT_TRACE"):
+            env.pop(k, None)
+    return env
 _TRANSIENT_VERIFY_ERROR_RE = re.compile(
     r"Fatal glibc error|"
     r"__pthread_mutex_cond_lock|"
@@ -84,6 +139,13 @@ _TRANSIENT_VERIFY_ERROR_RE = re.compile(
     r"too many requests|"
     r"could not verify .* on upstream main|"
     r"could not read .*fork|"
+    r"could not write the batch|"
+    r"GitHub is busy\s*\(HTTP 429\)|"
+    r"expected flush after ref listing|"
+    r"index\.lock|"
+    r"cannot lock ref|"
+    r"paging file is too small|"
+    r"FAULT:|"
     r"failed to read file|"
     r"std::bad_alloc|"
     r"try again|"
@@ -95,6 +157,10 @@ _TRANSIENT_VERIFY_ERROR_RE = re.compile(
     r"502 Bad Gateway|"
     r"503 Service Unavailable|"
     r"504 Gateway Timeout",
+    re.I,
+)
+_NO_TRANSFER_OK_RE = re.compile(
+    r"already sent|already on upstream main|receipted|already has it waiting in #\d+",
     re.I,
 )
 _SITE_CAP_OR_PR_FALLBACK_RE = re.compile(
@@ -111,9 +177,11 @@ _SITE_CAP_OR_PR_FALLBACK_RE = re.compile(
 _FORK_STALE_RETRY_RE = re.compile(r"could not read .*fork|fork.*behind|non-fast-forward", re.I)
 _PROOF_RACED_RE = re.compile(r"is already on upstream main|already solved on main|already proved:", re.I)
 _INFRA_REQUEUE_RE = re.compile(
-    r"cannot read a complete|another tools/oma\.sh in this clone is using the batch|SLOT_WAIT_TIMEOUT",
+    r"cannot read a complete|another tools/oma\.sh in this clone is using the batch|"
+    r"SLOT_WAIT_TIMEOUT|TRANSFER_BATCH_INJECT_FAILED",
     re.I,
 )
+_LOCK_WRITE_GRACE_SEC = 15.0
 
 
 class _ShutdownSignal(BaseException):
@@ -128,20 +196,179 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _oma_batch_lock_is_live(lock_dir: Path) -> bool:
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
+
+
+def _oma_batch_lock_within_grace(lock_dir: Path, grace_sec: float) -> bool:
+    try:
+        now = time.time()
+        mtime = lock_dir.stat().st_mtime
+        pid_path = lock_dir / "pid"
+        if pid_path.is_file() and not is_link_or_junction(pid_path):
+            mtime = max(mtime, pid_path.stat().st_mtime)
+        return (now - mtime) < grace_sec
+    except OSError:
+        return False
+
+
+def _read_oma_batch_lock_meta(lock_dir: Path) -> tuple[bool, dict[str, Any] | None]:
+    """Return `(is_link, meta)` for a `.oma/batch/{lock,send.lock}` directory."""
+    if is_link_or_junction(lock_dir):
+        return True, None
+    pid_f = lock_dir / "pid"
+    if is_link_or_junction(pid_f):
+        return True, None
+    if not pid_f.is_file():
+        return False, None
+    try:
+        raw = pid_f.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False, None
+    if not raw:
+        return False, None
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return False, None
+        return (False, parsed) if isinstance(parsed, dict) else (False, None)
+    if not _ASCII_DIGITS_RE.fullmatch(raw):
+        return False, None
+    pid = int(raw)
+    if pid <= 0:
+        return False, None
+    meta: dict[str, Any] = {"pid": pid}
+    for key in ("boot_id", "proc_start"):
+        aux_f = lock_dir / key
+        if aux_f.is_file() and not is_link_or_junction(aux_f):
+            try:
+                aux_val = aux_f.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                aux_val = ""
+            if aux_val:
+                meta[key] = aux_val
+    return False, meta
+
+
+def _oma_batch_lock_is_live(lock_dir: Path, *, grace_sec: float = 30.0) -> bool:
+    """Return True if `.oma/batch/lock` is a link, owned by a live process, or within mid-write grace."""
+    if is_link_or_junction(lock_dir):
+        return True
     if not lock_dir.is_dir():
         return False
-    pid_f = lock_dir / "pid"
-    if not pid_f.is_file():
-        try:
-            return (time.time() - lock_dir.stat().st_mtime) < 30.0
-        except OSError:
-            return False
-    try:
-        pid = int(pid_f.read_text(encoding="utf-8", errors="replace").strip())
-        return pid_is_alive(pid, treat_permission_error_alive=(sys.platform == "win32"))
-    except Exception:
+    is_link, meta = _read_oma_batch_lock_meta(lock_dir)
+    if is_link:
+        return True
+    if meta is None:
+        return _oma_batch_lock_within_grace(lock_dir, grace_sec)
+    return lock_owner_is_alive(meta)
+
+
+def _stop_sentinel_matches_self(stop_path: Path, *, my_pid: int, my_boot: str, my_start: str) -> bool:
+    """Return True if `claims/daemons/<name>.stop` is a non-link JSON sentinel matching this process."""
+    if is_link_or_junction(stop_path) or is_link_or_junction(stop_path.parent):
         return False
+    if not stop_path.is_file():
+        return False
+    try:
+        meta = json.loads(stop_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    raw_pid = meta.get("pid")
+    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid != my_pid:
+        return False
+    rec_boot = str(meta.get("boot_id") or "").strip()
+    if rec_boot and my_boot and not boot_id_matches(rec_boot, my_boot):
+        return False
+    if my_boot and not rec_boot:
+        return False
+    rec_start = str(meta.get("proc_start") or "").strip()
+    if rec_start and my_start and rec_start != my_start:
+        return False
+    if my_start and not rec_start:
+        return False
+    return True
+
+
+def _resolve_safe_git_dir(repo_dir: Path) -> Path | None:
+    """Resolve `.git` directory (including linked worktree `gitdir:` file) with symlink/junction checks."""
+    return resolve_git_dir_confined(repo_dir)
+
+
+def _resolve_git_common_dir(repo_dir: Path) -> Path | None:
+    """Resolve the effective Git common directory for a repo or linked worktree."""
+    dot_git = repo_dir / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+            if not lines:
+                return None
+            first = lines[0].strip()
+            if not first.lower().startswith("gitdir:"):
+                return None
+            raw_gd = first.split(":", 1)[1].strip()
+            gd = Path(raw_gd)
+            git_dir = gd if gd.is_absolute() else (repo_dir / gd).resolve()
+            commondir_f = git_dir / "commondir"
+            if commondir_f.is_file():
+                raw_cd = commondir_f.read_text(encoding="utf-8", errors="replace").strip()
+                if raw_cd:
+                    cd = Path(raw_cd)
+                    return cd if cd.is_absolute() else (git_dir / cd).resolve()
+            return git_dir if git_dir.is_dir() else None
+        except OSError:
+            return None
+    return None
+
+
+def _queue_row_dedup_key(row: str) -> tuple[str, str, str] | None:
+    """Return canonical `(rel_path, blob_sha, problem_id)` dedup key ignoring epoch timestamp."""
+    s = (row or "").rstrip("\r\n")
+    if not s:
+        return None
+    cols = s.split("\t")
+    if len(cols) >= 4 and cols[0].strip().isdigit():
+        rel = cols[1].strip().replace("\\", "/")
+        sha = cols[2].strip().lower()
+        target = cols[3].strip()
+        if rel:
+            return (rel, sha, target)
+    if len(cols) >= 2 and cols[0].strip().isdigit():
+        rel = cols[1].strip().replace("\\", "/")
+        if rel:
+            stem = Path(rel).stem
+            return (rel, "", lease_target_id(stem) if stem else "")
+    rel = cols[0].strip().replace("\\", "/")
+    if not rel:
+        return None
+    stem = Path(rel).stem
+    return (rel, "", stem)
+
+
+def _dedup_queue_tsv_lines(lines: list[str]) -> list[str]:
+    """Deduplicate `queue.tsv` lines by `(rel_path, blob_sha, problem_id)`, keeping the latest row."""
+    last_idx_by_key: dict[tuple[str, str, str], int] = {}
+    cleaned: list[str] = []
+    keys: list[tuple[str, str, str] | None] = []
+    for raw in lines:
+        s = (raw or "").rstrip("\r\n")
+        if not s:
+            continue
+        key = _queue_row_dedup_key(s)
+        idx = len(cleaned)
+        cleaned.append(s)
+        keys.append(key)
+        if key is not None:
+            last_idx_by_key[key] = idx
+    out: list[str] = []
+    for idx, (s, key) in enumerate(zip(cleaned, keys)):
+        if key is None or last_idx_by_key[key] == idx:
+            out.append(s)
+    return out
 
 
 def normalize_batch_tsv_crlf(batch_dir: Path) -> list[str]:
@@ -179,6 +406,20 @@ def _count_tsv_rows(path: Path) -> int:
         return sum(1 for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip())
     except OSError:
         return 0
+
+
+def _batch_contains_rel_path(sub_oma: Path, rel_path: str) -> bool:
+    """Return True if `rel_path` appears in `.oma/batch/{queue,sending,sent,site}.tsv` (accepted rows)."""
+    norm = str(rel_path).replace("\\", "/")
+    bdir = sub_oma / ".oma" / "batch"
+    for bf in ("queue.tsv", "sending.tsv", "sent.tsv", "site.tsv"):
+        fp = bdir / bf
+        if not fp.is_file():
+            continue
+        rels, _ = parse_batch_tsv_entries(fp, is_site_tsv=(bf == "site.tsv"))
+        if norm in rels:
+            return True
+    return False
 
 
 def _batch_state_digest(batch_dir: Path) -> str:
@@ -224,26 +465,99 @@ def _copy_prebuilt_module(src_fc: Path, dst_fc: Path, lib: str, mod: str) -> Non
                         pass
 
 
+def _sanitize_lease_token(raw: Any) -> str:
+    """Strip tabs, CR/LF, and ASCII control characters from a desk lease token."""
+    if raw is None or isinstance(raw, (bool, dict, list, tuple, set)):
+        return ""
+    s = raw if isinstance(raw, str) else str(raw)
+    cleaned = "".join(ch for ch in s if ord(ch) >= 32 and ord(ch) != 127)
+    return cleaned.strip()
+
+
+def _read_queue_tsv_keys(q_path: Path) -> set[tuple[str, str, str]]:
+    """Read canonical `(rel_path, blob_sha, problem_id)` keys currently in `.oma/batch/queue.tsv`."""
+    keys: set[tuple[str, str, str]] = set()
+    if not q_path.is_file() or is_link_or_junction(q_path):
+        return keys
+    try:
+        for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            key = _queue_row_dedup_key(ln)
+            if key is not None:
+                keys.add(key)
+    except OSError:
+        pass
+    return keys
+
+
+def _transfer_batch_row_keys(vres: Any) -> set[tuple[str, str, str]]:
+    """Extract canonical dedup keys from `VerifyResult.transfer_batch` queue rows."""
+    keys: set[tuple[str, str, str]] = set()
+    tb = getattr(vres, "transfer_batch", None)
+    if not isinstance(tb, dict):
+        return keys
+    raw_rows = tb.get("queue_rows") if tb.get("queue_rows") is not None else tb.get("queue_lines")
+    if not isinstance(raw_rows, list):
+        return keys
+    for row in raw_rows:
+        if isinstance(row, str):
+            key = _queue_row_dedup_key(row)
+            if key is not None:
+                keys.add(key)
+    return keys
+
+
+def _retry_backoff_sec(retries: int, *, base_sec: float = 30.0, cap_sec: float = 300.0) -> float:
+    """Compute bounded exponential backoff delay (seconds) for deferred handoff requeues."""
+    exp = max(0, int(retries) - 1)
+    return round(min(cap_sec, base_sec * (2 ** min(10, exp))), 1)
+
+
+def _read_queue_tsv_rels(q_path: Path) -> set[str]:
+    """Read normalized relative paths currently present in a `.oma/batch/queue.tsv` file."""
+    rels: set[str] = set()
+    if not q_path.is_file() or is_link_or_junction(q_path):
+        return rels
+    try:
+        for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.rstrip("\r\n")
+            if not s:
+                continue
+            cols = s.split("\t")
+            rel = cols[1].strip() if len(cols) >= 2 and cols[0].strip().isdigit() else cols[0].strip()
+            if rel:
+                rels.add(rel.replace("\\", "/"))
+    except OSError:
+        pass
+    return rels
+
+
 def _sync_prereqs_to_submitters(
     cfg: FleetConfig,
     worker: str,
     problem_id: str,
     *,
     exclude_reductions: set[str] | None = None,
-) -> None:
+    target_sub_oma: Path | None = None,
+    holds_checkout_lock: bool = False,
+    lock_timeout_sec: float = 10.0,
+) -> bool:
+    pid = validate_problem_id(problem_id)
     w_oma = cfg.paths.worker_oma(worker)
     w_fc = cfg.paths.worker_fc(worker)
-    sub_dirs = sorted(
-        p for p in cfg.paths.workers_dir.glob("submitter*") if p.is_dir() and (p / "open-math-agents").is_dir()
-    )
+    if target_sub_oma is not None:
+        sub_dirs = [target_sub_oma.parent] if target_sub_oma.is_dir() else []
+    else:
+        sub_dirs = sorted(
+            p for p in cfg.paths.workers_dir.glob("submitter*") if p.is_dir() and (p / "open-math-agents").is_dir()
+        )
     if not sub_dirs:
-        return
-    root_id, reds = prerequisite_chain(problem_id)
+        return True
+    root_id, reds = prerequisite_chain(pid)
     skip_reds = exclude_reductions or set()
+    all_ok = True
 
-    for st in sub_dirs:
-        t_oma = st / "open-math-agents"
-        t_fc = st / "formal-conjectures"
+    def _sync_one(t_oma: Path, t_fc: Path) -> bool:
+        ok = True
         for rid in reds:
             if rid not in skip_reds:
                 src_r = w_oma / "reductions" / f"{rid}.lean"
@@ -252,7 +566,7 @@ def _sync_prereqs_to_submitters(
                     try:
                         _atomic_copy_if_changed(src_r, dst_r)
                     except OSError:
-                        pass
+                        ok = False
             _copy_prebuilt_module(w_fc, t_fc, "OMAReductions", lean_mod_name("R_", rid))
 
         src_s = w_oma / "statements" / f"{root_id}.lean"
@@ -260,9 +574,10 @@ def _sync_prereqs_to_submitters(
         if src_s.is_file():
             try:
                 _atomic_copy_if_changed(src_s, dst_s)
-                index_track_upstream_statement(cfg, t_oma, root_id)
+                if not index_track_upstream_statement(cfg, t_oma, root_id, _holds_checkout_lock=True):
+                    ok = False
             except OSError:
-                pass
+                ok = False
         _copy_prebuilt_module(w_fc, t_fc, "OMAStatements", lean_mod_name("S_", root_id))
 
         for rel_json in (
@@ -275,8 +590,43 @@ def _sync_prereqs_to_submitters(
                     try:
                         _atomic_copy_if_changed(cand, t_oma / rel_json)
                     except OSError:
-                        pass
+                        ok = False
                     break
+
+        for rel_sync in (Path("data/catalog.json"), Path("tools/lint.py")):
+            dst_sync = t_oma / rel_sync
+            if is_link_or_junction(dst_sync):
+                continue
+            for base_src in (cfg.paths.oma_root, w_oma):
+                cand = base_src / rel_sync
+                if is_link_or_junction(cand):
+                    continue
+                if cand.is_file() and cand.stat().st_size > 0:
+                    try:
+                        _atomic_copy_if_changed(cand, dst_sync)
+                    except OSError:
+                        ok = False
+                    break
+        return ok
+
+    for st in sub_dirs:
+        t_oma = target_sub_oma if target_sub_oma is not None else (st / "open-math-agents")
+        t_fc = (t_oma.parent / "formal-conjectures") if target_sub_oma is not None else (st / "formal-conjectures")
+        if holds_checkout_lock:
+            if not _sync_one(t_oma, t_fc):
+                all_ok = False
+            continue
+        with file_lock(checkout_sync_lock_path(cfg, t_oma), timeout_sec=lock_timeout_sec) as have_lock:
+            if not have_lock:
+                print(
+                    f"[warn] Checkout sync lock busy for {t_oma}; deferring prerequisite sync for {pid}",
+                    file=sys.stderr,
+                )
+                all_ok = False
+                continue
+            if not _sync_one(t_oma, t_fc):
+                all_ok = False
+    return all_ok
 
 
 def read_submitter_heartbeats(cfg: FleetConfig) -> dict[str, dict[str, Any]]:
@@ -318,12 +668,19 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
     cfg.paths.ensure_runtime_dirs()
     w = normalize_worker_id(worker, allow_empty=False)
     w_dir = worker_dir_name(w)
-    pid = clean_problem_id(problem_id)
+    pid = validate_problem_id(problem_id)
     surface_unread_notices(cfg, w)
 
     w_oma = cfg.paths.worker_oma(w)
-    src_proof = w_oma / "proofs" / f"{pid}.lean"
-    if not src_proof.is_file():
+    src_proof = ensure_contained_path(
+        w_oma / "proofs" / f"{pid}.lean",
+        w_oma / "proofs",
+        allow_missing=True,
+    )
+    if is_link_or_junction(src_proof):
+        print(f"HANDOFF_REFUSED: symlink/junction refused for proof file: {src_proof}", file=sys.stderr)
+        return 2
+    if src_proof.suffix.lower() != ".lean" or not src_proof.is_file():
         print(f"ERROR: Proof file not found: {src_proof}", file=sys.stderr)
         return 2
 
@@ -332,6 +689,13 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
     if not ok_sz:
         print(f"HANDOFF_REFUSED: {pid} — {sz_msg}.", file=sys.stderr)
         return 2
+
+    # 0b. Foreign-claim guard (refuse handing off a target or ancestor locked by another worker)
+    foreign = _find_foreign_claim_conflicts(cfg, w, [pid])
+    if foreign:
+        details = "; ".join(f"{it_id} (lock on {anc} held by worker '{owner}')" for it_id, anc, owner in foreign)
+        print(f"HANDOFF_REFUSED: foreign claim conflict for worker '{w}' — {details}.", file=sys.stderr)
+        return 3
 
     # 1. Local upstream/main & full sibling batch/handoff dedup guards
     if not allow_shorter:
@@ -348,7 +712,7 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
             return 3
 
     # 2. 0.3s upstream lint.py gate
-    lrc, lout = run_upstream_lint(cfg, w_oma, src_proof)
+    lrc, lout = _call_run_upstream_lint(cfg, w_oma, src_proof)
     if lrc != 0:
         if lout:
             print(lout)
@@ -356,7 +720,12 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
         return lrc
 
     # 3. Sync prerequisites & prebuilt .oleans atomically to submitter checkouts
-    _sync_prereqs_to_submitters(cfg, w, pid)
+    if not _sync_prereqs_to_submitters(cfg, w, pid):
+        print(
+            f"HANDOFF_DEFERRED: {pid} — prerequisite sync/index-track failed (checkout lock busy or git error). Retry shortly.",
+            file=sys.stderr,
+        )
+        return 75
 
     # 4. Stage atomic handoff bundle (.lean atomically first, compute SHA-256 of staged file, commit JSON, THEN unlink lease!)
     epoch = int(time.time())
@@ -368,7 +737,7 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
     lease_file = w_oma / ".oma" / "leases" / lease_target_id(pid)
     lease_uuid = ""
     if lease_file.is_file():
-        lease_uuid = lease_file.read_text(encoding="utf-8", errors="replace").strip()
+        lease_uuid = _sanitize_lease_token(lease_file.read_text(encoding="utf-8", errors="replace"))
 
     meta = {
         "bundle_type": "single",
@@ -401,56 +770,194 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
         daemon_status = "daemon=offline (start `lts-fleet submitter`)"
 
     log_event(cfg, w, "handoff", problem=pid, sha256=sha[:12], bytes=meta["proof_bytes"])
+    _try_resolve_rescue(cfg, pid, status="solved", worker=w)
     print(f"HANDED_OFF: {pid} (sha256={sha[:12]}..., {meta['proof_bytes']} B) -> submitter [{daemon_status}]")
     print("Move immediately to your next target!")
     return 0
 
 
 def _append_result(cfg: FleetConfig, obj: dict[str, Any]) -> None:
-    p = cfg.paths.handoff_results
+    append_jsonl_locked(
+        cfg.paths.handoff_results,
+        obj,
+        max_bytes=_RESULTS_ROTATE_BYTES,
+        backups=1,
+    )
+
+
+def _maybe_rotate_daemon_log(
+    cfg: FleetConfig,
+    safe_sub: str,
+    *,
+    max_bytes: int = _DAEMON_LOG_ROTATE_BYTES,
+) -> bool:
+    """Copy-truncate an oversized live submitter daemon log safely without breaking open handles."""
+    if max_bytes <= 0:
+        return False
+    if is_link_or_junction(cfg.paths.logs_dir) or is_link_or_junction(cfg.paths.daemon_logs_dir):
+        return False
+    log_path = cfg.paths.daemon_logs_dir / f"{safe_sub}.log"
+    backup_path = log_path.with_name(f"{log_path.name}.1")
+    if is_link_or_junction(log_path) or is_link_or_junction(backup_path):
+        return False
     try:
-        if p.is_file() and p.stat().st_size >= _RESULTS_ROTATE_BYTES:
-            bak = p.with_name(f"{p.name}.1")
-            bak.unlink(missing_ok=True)
-            p.replace(bak)
+        if not log_path.is_file() or log_path.stat().st_size <= max_bytes:
+            return False
+    except OSError:
+        return False
+
+    lock_path = log_path.with_name(f"{log_path.name}.rotate.lock")
+    with file_lock(lock_path, timeout_sec=1.0, nonblocking=True) as have_lock:
+        if not have_lock:
+            return False
+        if is_link_or_junction(log_path) or is_link_or_junction(backup_path):
+            return False
+        tmp_path = log_path.with_name(f"{log_path.name}.1.{os.getpid()}.tmp")
+        try:
+            st = log_path.stat()
+            if st.st_size <= max_bytes:
+                return False
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            with log_path.open("rb") as src, tmp_path.open("wb") as dst:
+                for chunk in iter(lambda: src.read(65536), b""):
+                    dst.write(chunk)
+                dst.flush()
+                try:
+                    os.fsync(dst.fileno())
+                except OSError:
+                    pass
+            replace_with_retry(tmp_path, backup_path)
+            with log_path.open("r+b") as fh:
+                fh.truncate(0)
+                fh.seek(0)
+                fh.flush()
+                if sys.platform == "win32":
+                    for stream in (sys.stdout, sys.stderr):
+                        try:
+                            sfd = stream.fileno()
+                            if os.path.sameopenfile(fh.fileno(), sfd):
+                                os.lseek(sfd, 0, os.SEEK_SET)
+                        except (AttributeError, OSError, io.UnsupportedOperation, ValueError):
+                            continue
+            return True
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+
+def _try_resolve_rescue(
+    cfg: FleetConfig,
+    problem_id: str,
+    *,
+    status: str = "solved",
+    worker: str = "",
+) -> None:
+    """Best-effort, non-fatal transition of an open/claimed rescue bundle."""
+    try:
+        from .rescue import resolve_rescue_bundle
+
+        clean_pid = clean_problem_id(problem_id)
+        if not clean_pid:
+            return
+        norm_w = ""
+        if worker:
+            try:
+                norm_w = normalize_worker_id(worker, allow_empty=True)
+            except ValueError:
+                norm_w = ""
+        resolve_rescue_bundle(cfg, clean_pid, status=status, worker=norm_w)
+    except Exception:
+        pass
+
+
+def _resolve_lint_base(cfg: FleetConfig, oma_dir: Path) -> str:
+    git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
+    return (
+        resolve_upstream_sha(cfg.paths.oma_root, git_bin=git_bin)
+        or resolve_upstream_sha(oma_dir, git_bin=git_bin)
+    )
+
+
+def _call_run_upstream_lint(
+    cfg: FleetConfig,
+    oma_dir: Path,
+    target_file: Path,
+    *,
+    lint_base: str | None = None,
+) -> tuple[int, str]:
+    """Call `run_upstream_lint`, forwarding `lint_base` when supported by its signature."""
+    if lint_base is not None:
+        try:
+            params = inspect.signature(run_upstream_lint).parameters
+            if "lint_base" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                return run_upstream_lint(cfg, oma_dir, target_file, lint_base=lint_base)
+        except (TypeError, ValueError):
+            pass
+    return run_upstream_lint(cfg, oma_dir, target_file)
+
+
+def _record_done_index_many(cfg: FleetConfig, problem_ids: list[str]) -> None:
+    valid_ids: list[str] = []
+    seen: set[str] = set()
+    for raw in problem_ids:
+        try:
+            safe_pid = validate_problem_id(raw)
+        except ValueError:
+            continue
+        if safe_pid not in seen:
+            seen.add(safe_pid)
+            valid_ids.append(safe_pid)
+    if not valid_ids:
+        return
+    try:
+        append_done_index_ids(cfg, valid_ids, timeout_sec=10.0)
     except OSError:
         pass
-    append_jsonl(p, obj)
 
 
 def _record_done_index(cfg: FleetConfig, problem_id: str) -> None:
-    try:
-        cfg.paths.handoff_done_index.parent.mkdir(parents=True, exist_ok=True)
-        with cfg.paths.handoff_done_index.open("a", encoding="utf-8", newline="\n") as f:
-            f.write(f"{clean_problem_id(problem_id)}\n")
-    except OSError:
-        pass
+    _record_done_index_many(cfg, [problem_id])
 
 
 def _acquire_send_lock(cfg: FleetConfig, sub_name: str, stale_sec: int = 720) -> str | None:
-    """Acquire `claims/send.lock` with PID+boot+start liveness check; returns ownership token or None."""
+    """Acquire `claims/send.lock` with serialized stale reaping; never steals from a live PID."""
+    del stale_sec  # Live owners are never forcibly evicted solely on age.
     sl = cfg.paths.send_lock
     sl.parent.mkdir(parents=True, exist_ok=True)
-    if sl.is_file():
+
+    def _is_stale(lp: Path) -> bool:
         try:
-            st = sl.stat()
-            raw = sl.read_text(encoding="utf-8", errors="replace").strip()
-            try:
-                meta = json.loads(raw) if raw.startswith("{") else {}
-                if not isinstance(meta, dict):
-                    meta = {}
-            except (json.JSONDecodeError, ValueError, TypeError):
-                meta = None
-            age = time.time() - st.st_mtime
-            dead = (
-                (meta is None and age > 1.0)
-                or (isinstance(meta, dict) and bool(meta.get("pid")) and not lock_owner_is_alive(meta))
-                or (age > stale_sec)
-            )
-            if dead:
-                sl.unlink(missing_ok=True)
+            st = lp.stat()
+            raw = lp.read_text(encoding="utf-8", errors="replace").strip()
+        except FileNotFoundError:
+            return True
         except OSError:
-            pass
+            return False
+        age = time.time() - st.st_mtime
+        if not raw or not raw.startswith("{"):
+            return age > _LOCK_WRITE_GRACE_SEC
+        try:
+            meta = json.loads(raw)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return age > _LOCK_WRITE_GRACE_SEC
+        if not isinstance(meta, dict):
+            return age > _LOCK_WRITE_GRACE_SEC
+        if meta.get("pid"):
+            return not lock_owner_is_alive(meta)
+        return age > _LOCK_WRITE_GRACE_SEC
+
     token = uuid.uuid4().hex
     payload = (
         json.dumps(
@@ -465,90 +972,53 @@ def _acquire_send_lock(cfg: FleetConfig, sub_name: str, stale_sec: int = 720) ->
         )
         + "\n"
     )
-    try:
-        fd = os.open(str(sl), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            os.write(fd, payload.encode("utf-8"))
-        finally:
-            os.close(fd)
-        return token
-    except FileExistsError:
+    fd = acquire_reapable_lock(
+        sl,
+        payload=payload,
+        is_stale_fn=_is_stale,
+        timeout_sec=0.0,
+    )
+    if fd is None:
         return None
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return token
 
 
 def _release_send_lock(cfg: FleetConfig, token: str | None) -> None:
     if not token:
         return
-    sl = cfg.paths.send_lock
-    try:
-        if sl.is_file():
-            meta = json.loads(sl.read_text(encoding="utf-8", errors="replace"))
-            if meta.get("token") == token:
-                sl.unlink(missing_ok=True)
-    except Exception:
-        pass
+    release_reapable_lock(
+        cfg.paths.send_lock,
+        expected_token=token,
+        owner_pid=os.getpid(),
+    )
 
 
 def _cleanup_dead_batch_locks(sub_oma: Path, *, after_kill: bool = False) -> list[str]:
     """Remove dead-PID (or post-kill) `.oma/batch/lock` and `.oma/batch/send.lock` directories immediately."""
-    cleaned: list[str] = []
-    bdir = sub_oma / ".oma" / "batch"
-    if not bdir.is_dir():
-        return cleaned
-    now = time.time()
-    for lname in ("lock", "send.lock"):
-        ldir = bdir / lname
-        if not ldir.is_dir():
-            continue
-        pid_f = ldir / "pid"
-        should_remove = False
-        if pid_f.is_file():
-            try:
-                raw_pid = pid_f.read_text(encoding="utf-8", errors="replace").strip()
-                pid = int(raw_pid)
-                if pid > 0:
-                    if not pid_is_alive(pid, treat_permission_error_alive=(sys.platform == "win32")):
-                        should_remove = True
-                else:
-                    should_remove = after_kill or (now - ldir.stat().st_mtime) > 30.0
-            except Exception:
-                try:
-                    should_remove = after_kill or (now - ldir.stat().st_mtime) > 30.0
-                except OSError:
-                    should_remove = after_kill
-        else:
-            try:
-                should_remove = after_kill or (now - ldir.stat().st_mtime) > 30.0
-            except OSError:
-                should_remove = after_kill
-
-        if should_remove:
-            shutil.rmtree(ldir, ignore_errors=True)
-            if not ldir.exists():
-                cleaned.append(f".oma/batch/{lname}")
-    return cleaned
+    return clean_stale_batch_locks(sub_oma, stale_sec=0.0 if after_kill else 30.0)
 
 
 def _cleanup_stale_git_and_batch_locks(cfg: FleetConfig, sub_oma: Path) -> list[str]:
     """Remove leftover Git ref locks and dead-PID `.oma/batch/{lock,send.lock}` dirs on recovery."""
     cleaned = _cleanup_dead_batch_locks(sub_oma, after_kill=False)
-
-    # Clean stale ref locks > 60s old inside shared git common dir when called under claims/send.lock
-    git_dirs: list[Path] = []
-    if (cfg.paths.oma_root / ".git").is_dir():
-        git_dirs.append(cfg.paths.oma_root / ".git")
-    if (sub_oma / ".git").is_dir():
-        git_dirs.append(sub_oma / ".git")
-    now = time.time()
-    for gdir in git_dirs:
-        for pat in ("refs/remotes/upstream/*.lock", "refs/oma/**/*.lock", "index.lock"):
-            for lf in gdir.glob(pat):
-                try:
-                    if lf.is_file() and (now - lf.stat().st_mtime) > 60.0:
-                        lf.unlink(missing_ok=True)
-                        cleaned.append(str(lf.relative_to(gdir)))
-                except OSError:
-                    pass
+    seen_repos: set[Path] = set()
+    for repo in (cfg.paths.oma_root, sub_oma):
+        if is_link_or_junction(repo) or not repo.is_dir():
+            continue
+        try:
+            repo_res = repo.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if repo_res in seen_repos:
+            continue
+        seen_repos.add(repo_res)
+        for rel in clean_stale_git_locks(repo, boundary_root=cfg.paths.root, stale_sec=60.0):
+            if rel not in cleaned:
+                cleaned.append(rel)
     return cleaned
 
 
@@ -598,20 +1068,142 @@ def _verify_with_inplace_retries(
         return vres
 
 
-def _maybe_inject_transfer_batch(cfg: FleetConfig, sub_oma: Path, vres: Any) -> tuple[bool, str]:
+def _transfer_batch_already_injected(oma_dir: Path, tb: dict[str, Any]) -> bool:
+    """Return True when every blob and queue row in `tb` is already materialized locally."""
+    blobs = tb.get("blobs")
+    raw_rows = tb.get("queue_rows") if tb.get("queue_rows") is not None else tb.get("queue_lines")
+    if not isinstance(blobs, dict) and not isinstance(raw_rows, list):
+        return False
+    blob_items = blobs.items() if isinstance(blobs, dict) else []
+    row_items = raw_rows if isinstance(raw_rows, list) else []
+    if not blob_items and not row_items:
+        return False
+
+    batch_dir = oma_dir / ".oma" / "batch"
+    files_dir = batch_dir / "files"
+    git_common = _resolve_git_common_dir(oma_dir) if (oma_dir / ".git").exists() else None
+
+    for sha_key, b64_val in blob_items:
+        sha = str(sha_key).strip().lower()
+        if not _HEX_BLOB_RE.fullmatch(sha) or not isinstance(b64_val, str):
+            return False
+        bf = files_dir / sha
+        if not bf.is_file():
+            return False
+        try:
+            raw_b = bf.read_bytes()
+        except OSError:
+            return False
+        if len(sha) == 40 and _git_blob_sha1(raw_b) != sha:
+            return False
+        if git_common is not None:
+            obj_p = git_common / "objects" / sha[:2] / sha[2:]
+            if not obj_p.is_file():
+                return False
+
+    if row_items:
+        q_path = batch_dir / "queue.tsv"
+        if not q_path.is_file():
+            return False
+        try:
+            existing_keys = {
+                _queue_row_dedup_key(ln)
+                for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip()
+            }
+        except OSError:
+            return False
+        for row in row_items:
+            if not isinstance(row, str):
+                return False
+            key = _queue_row_dedup_key(row)
+            if key is None or key not in existing_keys:
+                return False
+    return True
+
+
+def _maybe_inject_transfer_batch(
+    cfg: FleetConfig,
+    sub_oma: Path,
+    vres: Any,
+    *,
+    expected_problem_id: str = "",
+    allowed_rel_paths: set[str] | None = None,
+    validate_only: bool = False,
+) -> tuple[bool, str]:
     """Inject remote offload `VerifyResult.transfer_batch` blobs into the local warm git object store."""
     tb = getattr(vres, "transfer_batch", None)
     if not isinstance(tb, dict) or not tb:
         return True, ""
     git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
     try:
-        inject_transfer_batch_blobs(sub_oma, tb, git_bin=git_bin)
+        eff_problem_id = validate_problem_id(expected_problem_id) if expected_problem_id else ""
+        eff_allowed: set[str] | None = None
+        if allowed_rel_paths is not None:
+            eff_allowed = {str(p).replace("\\", "/") for p in allowed_rel_paths if str(p).strip()}
+        elif eff_problem_id:
+            eff_allowed = {f"proofs/{eff_problem_id}.lean", f"reductions/{eff_problem_id}.lean"}
+
+        # Defense-in-depth row validation before invoking inject_transfer_batch_blobs
+        raw_rows = tb.get("queue_rows") if tb.get("queue_rows") is not None else tb.get("queue_lines")
+        if raw_rows is not None:
+            if not isinstance(raw_rows, list):
+                raise ValueError(f"transfer_batch['queue_rows'] must be a list, got {type(raw_rows).__name__}")
+            if eff_allowed is not None:
+                for idx, row in enumerate(raw_rows):
+                    if not isinstance(row, str) or "\r" in row or "\n" in row or "\x00" in row:
+                        raise ValueError(f"transfer_batch queue_rows[{idx}] is invalid.")
+                    cols = row.split("\t")
+                    if len(cols) != 5:
+                        raise ValueError(
+                            f"transfer_batch queue_rows[{idx}] must have exactly 5 columns (got {len(cols)})."
+                        )
+                    rel_path = cols[1].replace("\\", "/")
+                    if rel_path not in eff_allowed:
+                        raise ValueError(
+                            f"transfer_batch queue_rows[{idx}] path {rel_path!r} is not in allowed paths {sorted(eff_allowed)}."
+                        )
+
+        if validate_only or tb.get("_injected") is True:
+            return True, ""
+
+        batch_dir = sub_oma / ".oma" / "batch"
+        guard_path = batch_dir / "lock.guard"
+        with file_lock(guard_path, timeout_sec=10.0) as have_lock:
+            if not have_lock:
+                return False, "Timed out waiting for .oma/batch/lock.guard"
+            if _oma_batch_lock_is_live(batch_dir / "lock"):
+                return False, "another tools/oma.sh in this clone is using the batch"
+            if _transfer_batch_already_injected(sub_oma, tb):
+                return True, ""
+
+            inject_transfer_batch_blobs(
+                sub_oma,
+                tb,
+                git_bin=git_bin,
+                expected_problem_id=eff_problem_id,
+                allowed_rel_paths=eff_allowed,
+            )
+
+            q_path = batch_dir / "queue.tsv"
+            if q_path.is_file():
+                try:
+                    raw_lines = [
+                        ln.rstrip("\r\n")
+                        for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if ln.strip()
+                    ]
+                    deduped = _dedup_queue_tsv_lines(raw_lines)
+                    if deduped != raw_lines:
+                        atomic_write_bytes(q_path, ("\n".join(deduped) + "\n").encode("utf-8"))
+                except OSError:
+                    pass
         return True, ""
     except Exception as exc:
         return False, str(exc)
 
 
-# ---------- 2-hour exact-SHA256 verification cache (live atomic_multi + --verify-only) ----------
+# ---------- 8-hour exact-SHA256 verification cache (live atomic_multi + --verify-only) ----------
 
 
 def _git_blob_sha1(data: bytes) -> str:
@@ -637,16 +1229,10 @@ def _normalize_hash_spec(val: Any) -> Any:
 
 def _fc_module_to_rel_path(module_name: str) -> Path | None:
     """Map a `FormalConjectures.*` Lean module name to a safe relative `.lean` path."""
-    parts: list[str] = []
-    for seg in (module_name or "").strip().split("."):
-        cleaned = seg.replace("«", "").replace("»", "").strip()
-        if not cleaned or cleaned in (".", "..") or "/" in cleaned or "\\" in cleaned:
-            return None
-        parts.append(cleaned)
-    if len(parts) < 2 or parts[0] != "FormalConjectures":
+    rel = _module_to_rel_path(module_name, ".lean")
+    if len(rel.parts) < 2 or rel.parts[0] != "FormalConjectures":
         return None
-    parts[-1] = f"{parts[-1]}.lean"
-    return Path(*parts)
+    return rel
 
 
 def _resolve_git_head_sha(repo_dir: Path, *, git_bin: str = "git") -> str:
@@ -699,23 +1285,156 @@ def _resolve_git_head_sha(repo_dir: Path, *, git_bin: str = "git") -> str:
         return ""
 
 
+def _verify_cache_backend_scope(cfg: FleetConfig, backend: Any) -> tuple[str, str]:
+    """Return `(backend_name, scope_digest)` so verify cache entries never cross incompatible backends/toolchains."""
+    b_name = str(getattr(backend, "name", "") or "").strip().lower()
+    cfg_data = getattr(cfg, "data", None)
+    b_cfg = cfg_data.get("backend") if isinstance(cfg_data, dict) else None
+    sub_cfg = cfg_data.get("submission") if isinstance(cfg_data, dict) else None
+    oma_sandbox = (
+        str(sub_cfg.get("oma_sandbox") or "").strip().lower() or "auto"
+        if isinstance(sub_cfg, dict)
+        else "auto"
+    )
+    max_proof_bytes = _bounded_int_setting(cfg, "overseer", "max_proof_bytes", DEFAULT_MAX_PROOF_BYTES)
+    scope_obj: dict[str, Any] = {
+        "name": b_name,
+        "config": b_cfg if isinstance(b_cfg, dict) else {},
+        "oma_sandbox": oma_sandbox,
+        "max_proof_bytes": max_proof_bytes,
+    }
+    for attr in (
+        "toolchain",
+        "remote_toolchain",
+        "toolchain_sha256",
+        "node_id",
+        "remote_fc_dir",
+        "remote_oma_dir",
+        "remote_oma_sandbox",
+        "remote_checkout_sha",
+        "remote_env_hash",
+        "base_url",
+        "host",
+    ):
+        val = getattr(backend, attr, None)
+        if isinstance(val, str) and val.strip():
+            scope_obj[attr] = val.strip()
+    node_cfg = getattr(backend, "node_cfg", None)
+    if isinstance(node_cfg, dict):
+        safe_node_meta = {
+            k: str(node_cfg[k]).strip()
+            for k in (
+                "id",
+                "host",
+                "port",
+                "user",
+                "url",
+                "base_url",
+                "remote_fc_dir",
+                "remote_oma_dir",
+                "remote_oma_sandbox",
+                "toolchain",
+                "toolchain_sha256",
+                "env_hash",
+            )
+            if node_cfg.get(k) not in (None, "")
+        }
+        if safe_node_meta:
+            scope_obj["node_meta"] = safe_node_meta
+    digest = hashlib.sha256(
+        json.dumps(scope_obj, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return b_name, digest
+
+
+def _effective_earlier_item_sha(
+    file_sha: str,
+    earlier_hashes: list[tuple[str, str]] | tuple[tuple[str, str], ...],
+) -> str:
+    """Fold an earlier item's relevant dependency hashes into its effective hash."""
+    if not earlier_hashes:
+        return str(file_sha)
+    payload = json.dumps(
+        {
+            "file_sha256": str(file_sha),
+            "earlier_hashes": _normalize_hash_spec(earlier_hashes),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _relevant_earlier_hashes(
+    item_id: str,
+    item_bytes: bytes,
+    earlier_items: list[
+        tuple[str, str, str, str]
+        | tuple[str, str, str, str, list[tuple[str, str]] | tuple[tuple[str, str], ...]]
+    ],
+) -> list[tuple[str, str]]:
+    """Filter earlier bundle items strictly to genuine prerequisites/imports of `item_id`.
+
+    Propagates transitive earlier-bundle dependency hashes when entries include a 5th element
+    containing that item's own `earlier_hashes` (or when callers pass an effective 4th element).
+    """
+    if not earlier_items:
+        return []
+    clean_pid = clean_problem_id(item_id)
+    _, reds = prerequisite_chain(clean_pid)
+    reds_set = set(reds) - {clean_pid}
+    stripped_txt = strip_lean_comments(item_bytes.decode("utf-8", errors="replace"))
+    relevant: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in earlier_items:
+        e_pid, e_kind, e_rel, e_sha = entry[:4]
+        e_deps = entry[4] if len(entry) >= 5 and entry[4] else ()
+        clean_e = clean_problem_id(e_pid)
+        if not clean_e or clean_e == clean_pid:
+            continue
+        is_prereq = e_kind == "reduction" and (clean_e in reds_set or clean_pid.startswith(f"{clean_e}."))
+        if not is_prereq:
+            rmod = lean_mod_name("R_", clean_e)
+            smod = lean_mod_name("S_", clean_e)
+            if re.search(
+                rf"\b(?:OMAReductions\.{re.escape(rmod)}|OMAStatements\.{re.escape(smod)})\b",
+                stripped_txt,
+            ):
+                is_prereq = True
+        if is_prereq:
+            eff_sha = _effective_earlier_item_sha(str(e_sha), e_deps)
+            rec = (str(e_rel).replace("\\", "/"), eff_sha)
+            if rec not in seen:
+                seen.add(rec)
+                relevant.append(rec)
+    relevant.sort()
+    return relevant
+
+
 def _atomic_item_cache_key(
     item_id: str,
     rel_path: str,
     file_bytes: bytes,
     prereq_hashes: Any,
     earlier_hashes: Any,
+    *,
+    backend_name: str = "",
+    backend_scope: str = "",
 ) -> str:
     """Compute a deterministic SHA-256 verification cache key for an atomic batch item."""
     file_sha = hashlib.sha256(file_bytes).hexdigest()
-    payload = {
-        "v": 3,
+    payload: dict[str, Any] = {
+        "v": 4,
         "item_id": clean_problem_id(str(item_id)),
         "rel_path": str(rel_path).replace("\\", "/"),
         "file_sha256": file_sha,
         "prereq_hashes": _normalize_hash_spec(prereq_hashes),
         "earlier_hashes": _normalize_hash_spec(earlier_hashes),
     }
+    if backend_name:
+        payload["backend_name"] = str(backend_name).strip().lower()
+    if backend_scope:
+        payload["backend_scope"] = str(backend_scope).strip()
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
@@ -727,24 +1446,59 @@ def _collect_item_prereq_hashes(
     fc_dir: Path | None = None,
     file_bytes: bytes | None = None,
     git_bin: str = "git",
+    cache_ctx: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Hash statement, ancestor reductions, toolchain, lint, catalog, problem metadata, and FormalConjectures deps."""
-    pid = clean_problem_id(item_id)
+    pid = validate_problem_id(item_id)
     root_id, reds = prerequisite_chain(pid)
     hashes: dict[str, str] = {}
-
-    def _hash_if_file(key: str, path: Path) -> None:
-        if path.is_file():
-            try:
-                hashes[key] = _sha256_file(path)
-            except OSError:
-                pass
 
     eff_fc = fc_dir
     if eff_fc is None:
         sib_fc = oma_dir.parent / "formal-conjectures"
         if sib_fc.is_dir():
             eff_fc = sib_fc
+
+    ctx_bucket: dict[str, Any] | None = None
+    if cache_ctx is not None:
+        bucket_key = (
+            os.path.normcase(os.path.abspath(str(oma_dir))),
+            os.path.normcase(os.path.abspath(str(eff_fc))) if eff_fc is not None else "",
+            str(git_bin),
+        )
+        ctx_bucket = cache_ctx.setdefault(bucket_key, {})
+
+    file_hash_cache: dict[str, str | None] = (
+        ctx_bucket.setdefault("file_hashes", {}) if ctx_bucket is not None else {}
+    )
+    fc_imports_cache: dict[str, list[Path]] = (
+        ctx_bucket.setdefault("fc_imports", {}) if ctx_bucket is not None else {}
+    )
+
+    def _hash_if_file(key: str, path: Path, *, use_cache: bool = False) -> None:
+        if use_cache and ctx_bucket is not None:
+            ck = os.path.normcase(os.path.abspath(str(path)))
+            if ck in file_hash_cache:
+                cached_h = file_hash_cache[ck]
+                if cached_h is not None:
+                    hashes[key] = cached_h
+                return
+            if is_link_or_junction(path) or not path.is_file():
+                file_hash_cache[ck] = None
+                return
+            try:
+                digest = _sha256_file(path)
+                file_hash_cache[ck] = digest
+                hashes[key] = digest
+            except OSError:
+                file_hash_cache[ck] = None
+            return
+        if is_link_or_junction(path) or not path.is_file():
+            return
+        try:
+            hashes[key] = _sha256_file(path)
+        except OSError:
+            pass
 
     lean_texts: list[str] = []
     if file_bytes is not None:
@@ -778,10 +1532,19 @@ def _collect_item_prereq_hashes(
                 pass
 
     if eff_fc is not None:
-        _hash_if_file("fc/lean-toolchain", eff_fc / "lean-toolchain")
-    _hash_if_file("oma/lean-toolchain", oma_dir / "lean-toolchain")
-    _hash_if_file("tools/lint.py", oma_dir / "tools" / "lint.py")
-    _hash_if_file("data/catalog.json", oma_dir / "data" / "catalog.json")
+        _hash_if_file("fc/lean-toolchain", eff_fc / "lean-toolchain", use_cache=True)
+        _hash_if_file("fc/lakefile.lean", eff_fc / "lakefile.lean", use_cache=True)
+        _hash_if_file("fc/lakefile.toml", eff_fc / "lakefile.toml", use_cache=True)
+        _hash_if_file("fc/lake-manifest.json", eff_fc / "lake-manifest.json", use_cache=True)
+    _hash_if_file("oma/lean-toolchain", oma_dir / "lean-toolchain", use_cache=True)
+    oma_git_dir = _resolve_safe_git_dir(oma_dir)
+    if oma_git_dir is not None:
+        _hash_if_file("oma/.git/HEAD", oma_git_dir / "HEAD", use_cache=True)
+    _hash_if_file("tools/lint.py", oma_dir / "tools" / "lint.py", use_cache=True)
+    _hash_if_file("tools/check.sh", oma_dir / "tools" / "check.sh", use_cache=True)
+    _hash_if_file("tools/oma.sh", oma_dir / "tools" / "oma.sh", use_cache=True)
+    _hash_if_file("tools/large_proofs.txt", oma_dir / "tools" / "large_proofs.txt", use_cache=True)
+    _hash_if_file("data/catalog.json", oma_dir / "data" / "catalog.json", use_cache=True)
     _hash_if_file(f"content/proposals/{root_id}.json", oma_dir / "content" / "proposals" / f"{root_id}.json")
     _hash_if_file(
         f"content/physics/problems/{root_id}.json",
@@ -789,55 +1552,104 @@ def _collect_item_prereq_hashes(
     )
 
     if eff_fc is not None and eff_fc.is_dir():
-        fc_head = _resolve_git_head_sha(eff_fc, git_bin=git_bin)
+        if ctx_bucket is not None and "fc_head" in ctx_bucket:
+            fc_head = str(ctx_bucket["fc_head"])
+        else:
+            fc_head = _resolve_git_head_sha(eff_fc, git_bin=git_bin)
+            if ctx_bucket is not None:
+                ctx_bucket["fc_head"] = fc_head
         if fc_head:
             hashes["fc/.git/HEAD"] = fc_head
 
         pending_rels: list[Path] = []
         seen_rels: set[Path] = set()
 
-        def _enqueue_fc_imports(raw_txt: str) -> None:
+        def _extract_fc_import_rels(raw_txt: str) -> list[Path]:
+            out_rels: list[Path] = []
             stripped = strip_lean_comments(raw_txt)
             for m in _FC_IMPORT_RE.finditer(stripped):
                 rel = _fc_module_to_rel_path(m.group(1))
-                if rel is not None and rel not in seen_rels:
-                    seen_rels.add(rel)
-                    pending_rels.append(rel)
+                if rel is not None:
+                    out_rels.append(rel)
+            return out_rels
+
+        def _enqueue_rel(rel: Path) -> None:
+            if rel not in seen_rels:
+                seen_rels.add(rel)
+                pending_rels.append(rel)
 
         for txt in lean_texts:
-            _enqueue_fc_imports(txt)
+            for rel in _extract_fc_import_rels(txt):
+                _enqueue_rel(rel)
 
-        cat_path = oma_dir / "data" / "catalog.json"
-        if cat_path.is_file():
-            try:
-                raw_cat = json.loads(cat_path.read_text(encoding="utf-8", errors="replace"))
-                cat_items = raw_cat if isinstance(raw_cat, list) else raw_cat.get("problems", [])
-                if isinstance(cat_items, list):
-                    for entry in cat_items:
-                        if isinstance(entry, dict) and str(entry.get("id", "")) == root_id:
-                            mod_name = str(entry.get("module") or "").strip()
-                            if mod_name.startswith("FormalConjectures."):
-                                rel = _fc_module_to_rel_path(mod_name)
-                                if rel is not None and rel not in seen_rels:
-                                    seen_rels.add(rel)
-                                    pending_rels.append(rel)
-                            break
-            except Exception:
-                pass
+        cat_modules: dict[str, str]
+        if ctx_bucket is not None and "catalog_modules" in ctx_bucket:
+            cat_modules = ctx_bucket["catalog_modules"]
+        else:
+            cat_modules = {}
+            cat_path = oma_dir / "data" / "catalog.json"
+            if cat_path.is_file():
+                try:
+                    raw_cat = json.loads(cat_path.read_text(encoding="utf-8", errors="replace"))
+                    cat_items = raw_cat if isinstance(raw_cat, list) else raw_cat.get("problems", [])
+                    if isinstance(cat_items, list):
+                        for entry in cat_items:
+                            if isinstance(entry, dict) and entry.get("id") is not None:
+                                eid = str(entry.get("id", ""))
+                                mod_name = str(entry.get("module") or "").strip()
+                                if eid and mod_name.startswith("FormalConjectures."):
+                                    cat_modules.setdefault(eid, mod_name)
+                except Exception:
+                    pass
+            if ctx_bucket is not None:
+                ctx_bucket["catalog_modules"] = cat_modules
 
-        max_fc_files = 64
+        cat_mod_name = cat_modules.get(root_id, "")
+        if cat_mod_name:
+            rel = _fc_module_to_rel_path(cat_mod_name)
+            if rel is not None:
+                _enqueue_rel(rel)
+
+        if ctx_bucket is not None and "eff_fc_resolved" in ctx_bucket:
+            eff_fc_resolved = ctx_bucket["eff_fc_resolved"]
+        else:
+            eff_fc_resolved = eff_fc.resolve()
+            if ctx_bucket is not None:
+                ctx_bucket["eff_fc_resolved"] = eff_fc_resolved
+
         idx = 0
-        while idx < len(pending_rels) and idx < max_fc_files:
+        while idx < len(pending_rels):
             rel = pending_rels[idx]
             idx += 1
             fc_file = eff_fc / rel
-            if fc_file.is_file():
-                _hash_if_file(f"fc/{rel.as_posix()}", fc_file)
-                if len(pending_rels) < max_fc_files:
-                    try:
-                        _enqueue_fc_imports(fc_file.read_text(encoding="utf-8", errors="replace"))
-                    except OSError:
-                        pass
+            fc_ck = os.path.normcase(os.path.abspath(str(fc_file)))
+            if ctx_bucket is not None and fc_ck in fc_imports_cache:
+                _hash_if_file(f"fc/{rel.as_posix()}", fc_file, use_cache=True)
+                for dep_rel in fc_imports_cache[fc_ck]:
+                    _enqueue_rel(dep_rel)
+                continue
+            if is_link_or_junction(fc_file) or not fc_file.is_file():
+                if ctx_bucket is not None:
+                    file_hash_cache[fc_ck] = None
+                    fc_imports_cache[fc_ck] = []
+                continue
+            try:
+                if not fc_file.resolve().is_relative_to(eff_fc_resolved):
+                    if ctx_bucket is not None:
+                        file_hash_cache[fc_ck] = None
+                        fc_imports_cache[fc_ck] = []
+                    continue
+            except (OSError, RuntimeError):
+                continue
+            _hash_if_file(f"fc/{rel.as_posix()}", fc_file, use_cache=True)
+            try:
+                dep_rels = _extract_fc_import_rels(fc_file.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                dep_rels = []
+            if ctx_bucket is not None:
+                fc_imports_cache[fc_ck] = dep_rels
+            for dep_rel in dep_rels:
+                _enqueue_rel(dep_rel)
 
     return hashes
 
@@ -851,6 +1663,8 @@ def _load_verify_cache_entry(
 ) -> dict[str, Any] | None:
     """Load a fresh (`<= ttl_sec`) verification cache record from `claims/verify_cache/<sha256>.json`."""
     cpath = cfg.paths.verify_cache_dir / f"{cache_key}.json"
+    if is_link_or_junction(cfg.paths.verify_cache_dir) or is_link_or_junction(cpath):
+        return None
     if not cpath.is_file():
         return None
     try:
@@ -859,20 +1673,36 @@ def _load_verify_cache_entry(
         return None
     if not isinstance(rec, dict):
         return None
+    raw_ts = rec.get("ts_epoch", 0.0)
+    if isinstance(raw_ts, bool):
+        return None
     try:
-        ts_epoch = float(rec.get("ts_epoch", 0.0))
+        ts_epoch = float(raw_ts)
     except (TypeError, ValueError):
         return None
     now = time.time()
-    if ts_epoch <= 0.0 or (now - ts_epoch) > float(ttl_sec):
-        cpath.unlink(missing_ok=True)
+    if (
+        not math.isfinite(ts_epoch)
+        or ts_epoch <= 0.0
+        or ts_epoch > (now + 60.0)
+        or (now - ts_epoch) > float(ttl_sec)
+    ):
+        try:
+            cpath.unlink(missing_ok=True)
+        except OSError:
+            pass
         return None
 
-    item_id = clean_problem_id(str(rec.get("item_id") or ""))
+    try:
+        item_id = validate_problem_id(rec.get("item_id"))
+    except ValueError:
+        return None
     rel_path = str(rec.get("rel_path") or "").replace("\\", "/")
+    if rel_path not in (f"proofs/{item_id}.lean", f"reductions/{item_id}.lean"):
+        return None
     blob_b64 = rec.get("blob_b64")
     blob_sha = str(rec.get("blob_sha") or "").strip().lower()
-    if not item_id or not rel_path or not isinstance(blob_b64, str) or not blob_b64:
+    if not isinstance(blob_b64, str) or not blob_b64:
         return None
     try:
         raw_blob = base64.b64decode(blob_b64.encode("ascii"), validate=True)
@@ -904,7 +1734,7 @@ def _save_verify_cache_entry(
     if not _HEX_BLOB_RE.fullmatch(clean_sha):
         clean_sha = _git_blob_sha1(blob_bytes)
     clean_rel = str(rel_path).replace("\\", "/")
-    clean_id = clean_problem_id(item_id)
+    clean_id = validate_problem_id(item_id)
     row_str = (queue_row or "").rstrip("\r\n")
     if not row_str:
         row_str = f"{int(now)}\t{clean_rel}\t{clean_sha}\t{lease_target_id(clean_id)}\tnone"
@@ -959,23 +1789,24 @@ def _extract_queued_row_and_blob(
                     blob_bytes = file_bytes
             return matched_row, blob_sha, blob_bytes
 
+    clean_id = validate_problem_id(item_id)
     blob_sha = _git_blob_sha1(file_bytes)
-    eff_lease = re.sub(r"[\t\r\n]+", "", (lease_token or "").strip()) or "none"
-    synth_row = f"{int(time.time())}\t{clean_rel}\t{blob_sha}\t{lease_target_id(item_id)}\t{eff_lease}"
+    eff_lease = _sanitize_lease_token(lease_token) or "none"
+    synth_row = f"{int(time.time())}\t{clean_rel}\t{blob_sha}\t{lease_target_id(clean_id)}\t{eff_lease}"
     return synth_row, blob_sha, blob_bytes
 
 
-def _materialize_cached_batch_item(
+def _prepare_batch_item_blob(
     cfg: FleetConfig,
     oma_dir: Path,
     entry: dict[str, Any],
     *,
     lease_token: str = "",
-) -> str:
-    """Materialize a cached verified item directly into `.oma/batch/` with refreshed epoch and active lease."""
+) -> tuple[str, str, str, str]:
+    """Write a verified blob to git object store + `.oma/batch/files/` without modifying `queue.tsv`."""
     blob_bytes = base64.b64decode(str(entry["blob_b64"]).encode("ascii"), validate=True)
     rel_path = str(entry["rel_path"]).replace("\\", "/")
-    item_id = clean_problem_id(str(entry["item_id"]))
+    item_id = validate_problem_id(entry.get("item_id"))
     blob_sha = str(entry.get("blob_sha") or "").strip().lower()
 
     git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
@@ -987,6 +1818,7 @@ def _materialize_cached_batch_item(
             stderr=subprocess.PIPE,
             timeout=20,
             check=False,
+            **hidden_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             err = (
@@ -1011,37 +1843,66 @@ def _materialize_cached_batch_item(
         atomic_write_bytes(bf, blob_bytes)
 
     now_epoch = str(int(time.time()))
-    eff_lease = re.sub(r"[\t\r\n]+", "", (lease_token or "").strip()) or "none"
+    eff_lease = _sanitize_lease_token(lease_token) or "none"
     raw_row = str(entry.get("queue_row") or "").rstrip("\r\n")
     cols = raw_row.split("\t") if raw_row else []
     if len(cols) == 5:
-        target_col = cols[3].strip() or lease_target_id(item_id)
+        target_col = _sanitize_lease_token(cols[3]) or lease_target_id(item_id)
         refreshed_row = "\t".join([now_epoch, rel_path, blob_sha, target_col, eff_lease])
     else:
         refreshed_row = "\t".join([now_epoch, rel_path, blob_sha, lease_target_id(item_id), eff_lease])
+    return refreshed_row, rel_path, blob_sha, eff_lease
 
-    q_path = batch_dir / "queue.tsv"
-    existing_lines: list[str] = []
-    if q_path.is_file():
-        try:
-            for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                s = ln.rstrip("\r\n")
-                if not s:
-                    continue
-                row_cols = s.split("\t")
-                row_rel = row_cols[1] if len(row_cols) >= 2 and row_cols[0].isdigit() else row_cols[0]
-                if row_rel == rel_path:
-                    continue
-                existing_lines.append(s)
-        except OSError:
-            existing_lines = []
-    existing_lines.append(refreshed_row)
-    atomic_write_bytes(q_path, ("\n".join(existing_lines) + "\n").encode("utf-8"))
 
-    if eff_lease != "none" and _is_safe_lease_filename(eff_lease):
-        beats_dir = batch_dir / "beats"
-        beats_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(beats_dir / eff_lease, now_epoch + "\n")
+def _materialize_cached_batch_item(
+    cfg: FleetConfig,
+    oma_dir: Path,
+    entry: dict[str, Any],
+    *,
+    lease_token: str = "",
+) -> str:
+    """Materialize a cached verified item directly into `.oma/batch/` under the batch lock guard."""
+    refreshed_row, rel_path, _blob_sha, eff_lease = _prepare_batch_item_blob(
+        cfg,
+        oma_dir,
+        entry,
+        lease_token=lease_token,
+    )
+    batch_dir = oma_dir / ".oma" / "batch"
+    guard_path = batch_dir / "lock.guard"
+    now_epoch = refreshed_row.split("\t", 1)[0]
+    with file_lock(guard_path, timeout_sec=10.0) as have_lock:
+        if not have_lock:
+            raise TimeoutError(f"Timed out waiting for batch lock guard in {batch_dir}")
+        if _oma_batch_lock_is_live(batch_dir / "lock"):
+            raise TimeoutError("another tools/oma.sh in this clone is using the batch")
+        q_path = batch_dir / "queue.tsv"
+        existing_lines: list[str] = []
+        if q_path.is_file():
+            try:
+                for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    s = ln.rstrip("\r\n")
+                    if not s:
+                        continue
+                    row_cols = s.split("\t")
+                    row_rel = (
+                        row_cols[1].replace("\\", "/")
+                        if len(row_cols) >= 2 and row_cols[0].isdigit()
+                        else row_cols[0].replace("\\", "/")
+                    )
+                    if row_rel == rel_path:
+                        continue
+                    existing_lines.append(s)
+            except OSError:
+                existing_lines = []
+        existing_lines.append(refreshed_row)
+        merged = _dedup_queue_tsv_lines(existing_lines)
+        atomic_write_bytes(q_path, ("\n".join(merged) + "\n").encode("utf-8"))
+
+        if eff_lease != "none" and _is_safe_lease_filename(eff_lease):
+            beats_dir = batch_dir / "beats"
+            beats_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(beats_dir / eff_lease, now_epoch + "\n")
     return refreshed_row
 
 
@@ -1068,6 +1929,169 @@ def _collect_tsv_leases(raw_bytes: bytes | None) -> set[str]:
 # ---------- 2-phase upstream-conflict guard, foreign-claim guard, & lock heartbeating ----------
 
 
+def _repo_is_shallow(repo_dir: Path) -> bool:
+    """Return True if `repo_dir` (or its linked worktree common dir) is a shallow git clone."""
+    dot_git = repo_dir / ".git"
+    gdir: Path | None = None
+    if dot_git.is_dir():
+        gdir = dot_git
+    elif dot_git.is_file():
+        try:
+            first_gd = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first_gd.lower().startswith("gitdir:"):
+                raw_gd = first_gd.split(":", 1)[1].strip()
+                gd_p = Path(raw_gd)
+                gdir = gd_p if gd_p.is_absolute() else (repo_dir / gd_p).resolve()
+        except (OSError, IndexError):
+            gdir = None
+    if gdir is not None and gdir.is_dir():
+        if (gdir / "shallow").is_file():
+            return True
+        if (gdir / "commondir").is_file():
+            try:
+                raw_cd = (gdir / "commondir").read_text(encoding="utf-8", errors="replace").strip()
+                if raw_cd:
+                    cd_p = Path(raw_cd)
+                    if not cd_p.is_absolute():
+                        cd_p = (gdir / cd_p).resolve()
+                    return (cd_p / "shallow").is_file()
+            except OSError:
+                return False
+    return False
+
+
+def _resolve_git_remote_url(repo_dir: Path, remote: str = "upstream", *, git_bin: str = "git") -> str:
+    """Return configured URL for `remote` in `repo_dir`, or empty string if unavailable."""
+    try:
+        rem = run_managed_subprocess(
+            [git_bin, "-C", str(repo_dir), "remote", "get-url", remote],
+            timeout=5,
+        )
+        if rem.returncode == 0:
+            return rem.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _git_ref_exists(repo_dir: Path, target_ref: str) -> bool:
+    """Return True if `target_ref` exists as a non-empty loose ref or packed-refs entry."""
+    ref = str(target_ref or "").strip().lstrip("/")
+    if not ref or "\\" in ref or ref.startswith(".") or ".." in ref.split("/"):
+        return False
+    git_dir = _resolve_safe_git_dir(repo_dir)
+    if git_dir is None:
+        return False
+    search_dirs: list[Path] = [git_dir]
+    commondir_f = git_dir / "commondir"
+    if commondir_f.is_file() and not is_link_or_junction(commondir_f):
+        try:
+            raw_cd = commondir_f.read_text(encoding="utf-8", errors="replace").strip()
+            if raw_cd:
+                cd = Path(raw_cd)
+                cand_cd = cd if cd.is_absolute() else (git_dir / cd)
+                if not is_link_or_junction(cand_cd):
+                    res_cd = cand_cd.resolve()
+                    if not is_link_or_junction(res_cd) and res_cd.is_dir() and res_cd not in search_dirs:
+                        search_dirs.append(res_cd)
+        except OSError:
+            pass
+    for base in search_dirs:
+        ref_path = base / Path(*ref.split("/"))
+        if ref_path.is_file() and not is_link_or_junction(ref_path):
+            try:
+                if ref_path.read_text(encoding="utf-8", errors="replace").strip():
+                    return True
+            except OSError:
+                pass
+    for base in search_dirs:
+        packed = base / "packed-refs"
+        if packed.is_file() and not is_link_or_junction(packed):
+            try:
+                for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                    s = line.strip()
+                    if not s or s.startswith("#") or s.startswith("^"):
+                        continue
+                    parts = s.split()
+                    if len(parts) >= 2 and parts[1] == ref and parts[0]:
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def _upstream_fetch_cache_key(
+    repo_dir: Path,
+    *,
+    remote_url: str = "",
+    target_ref: str = _DEFAULT_UPSTREAM_TARGET_REF,
+) -> tuple[str, str, str]:
+    gdir = _resolve_git_common_dir(repo_dir)
+    base = gdir if gdir is not None else repo_dir
+    cd_key = os.path.normcase(os.path.abspath(str(base)))
+    rem_key = str(remote_url or "").strip()
+    ref_key = str(target_ref or _DEFAULT_UPSTREAM_TARGET_REF).strip()
+    return (cd_key, rem_key, ref_key)
+
+
+def _should_skip_coalesced_fetch(
+    repo_dir: Path,
+    *,
+    min_interval_sec: float = _UPSTREAM_FETCH_COALESCE_SEC,
+    remote_url: str | None = None,
+    target_ref: str = _DEFAULT_UPSTREAM_TARGET_REF,
+    git_bin: str = "git",
+) -> bool:
+    if min_interval_sec <= 0.0:
+        return False
+    if not _git_ref_exists(repo_dir, target_ref):
+        return False
+    eff_remote_url = (
+        _resolve_git_remote_url(repo_dir, "upstream", git_bin=git_bin)
+        if remote_url is None
+        else remote_url
+    )
+    key = _upstream_fetch_cache_key(repo_dir, remote_url=eff_remote_url, target_ref=target_ref)
+    now_m = time.monotonic()
+    with _UPSTREAM_FETCH_LOCK:
+        last_m = _UPSTREAM_FETCH_LAST_MONO.get(key)
+        return last_m is not None and (now_m - last_m) < min_interval_sec
+
+
+def _record_upstream_fetch_ok(
+    repo_dir: Path,
+    *,
+    remote_url: str | None = None,
+    target_ref: str = _DEFAULT_UPSTREAM_TARGET_REF,
+    git_bin: str = "git",
+) -> None:
+    eff_remote_url = (
+        _resolve_git_remote_url(repo_dir, "upstream", git_bin=git_bin)
+        if remote_url is None
+        else remote_url
+    )
+    key = _upstream_fetch_cache_key(repo_dir, remote_url=eff_remote_url, target_ref=target_ref)
+    with _UPSTREAM_FETCH_LOCK:
+        _UPSTREAM_FETCH_LAST_MONO[key] = time.monotonic()
+
+
+def _invalidate_upstream_fetch_cache(
+    repo_dir: Path,
+    *,
+    remote_url: str | None = None,
+    target_ref: str = _DEFAULT_UPSTREAM_TARGET_REF,
+    git_bin: str = "git",
+) -> None:
+    eff_remote_url = (
+        _resolve_git_remote_url(repo_dir, "upstream", git_bin=git_bin)
+        if remote_url is None
+        else remote_url
+    )
+    key = _upstream_fetch_cache_key(repo_dir, remote_url=eff_remote_url, target_ref=target_ref)
+    with _UPSTREAM_FETCH_LOCK:
+        _UPSTREAM_FETCH_LAST_MONO.pop(key, None)
+
+
 def _check_upstream_conflicts(
     cfg: FleetConfig,
     oma_dir: Path,
@@ -1075,8 +2099,15 @@ def _check_upstream_conflicts(
     *,
     fetch: bool = True,
     timeout_sec: int = 25,
+    holds_send_lock: bool = False,
+    fetch_status: dict[str, Any] | None = None,
+    coalesce_sec: float = _UPSTREAM_FETCH_COALESCE_SEC,
 ) -> list[str]:
-    """Run shallow blobless fetch + `git ls-tree --name-only upstream/main -- <rel_paths>` (bounded, non-fatal)."""
+    """Run shallow-aware blobless fetch (coalesced, under `claims/send.lock`) + `git ls-tree` on `upstream/main`."""
+    status = fetch_status if fetch_status is not None else {}
+    status.clear()
+    status.update({"attempted": False, "ok": True, "reason": "", "rc": None})
+
     clean_paths = list(
         dict.fromkeys(str(p).replace("\\", "/").lstrip("/") for p in rel_paths if str(p).strip())
     )
@@ -1091,47 +2122,113 @@ def _check_upstream_conflicts(
         return []
 
     git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
+    target_ref = _DEFAULT_UPSTREAM_TARGET_REF
+    rem_url: str | None = None
     if fetch:
-        try:
-            rem = run_managed_subprocess(
-                [git_bin, "-C", str(repo_dir), "remote", "get-url", "upstream"],
-                timeout=5,
-            )
-            if rem.returncode == 0 and rem.stdout.strip():
-                fres = run_managed_subprocess(
-                    [
-                        git_bin,
-                        "-C",
-                        str(repo_dir),
-                        "fetch",
-                        "--depth=1",
-                        "--filter=blob:none",
-                        "--no-tags",
-                        "upstream",
-                        "+refs/heads/main:refs/remotes/upstream/main",
-                    ],
-                    timeout=timeout_sec,
-                )
-                if fres.returncode != 0 and re.search(
-                    r"filter|uploadpack\.allowFilter|does not support",
-                    f"{fres.stderr}\n{fres.stdout}",
-                    re.I,
-                ):
-                    run_managed_subprocess(
-                        [
-                            git_bin,
-                            "-C",
-                            str(repo_dir),
-                            "fetch",
-                            "--depth=1",
-                            "--no-tags",
-                            "upstream",
-                            "+refs/heads/main:refs/remotes/upstream/main",
-                        ],
-                        timeout=timeout_sec,
+        rem_url = _resolve_git_remote_url(repo_dir, "upstream", git_bin=git_bin)
+        if rem_url and _should_skip_coalesced_fetch(
+            repo_dir,
+            min_interval_sec=coalesce_sec,
+            remote_url=rem_url,
+            target_ref=target_ref,
+            git_bin=git_bin,
+        ):
+            status.update({"attempted": False, "ok": True, "reason": "coalesced", "rc": 0})
+        elif rem_url:
+            try:
+                lock_tok: str | None = None
+                can_fetch = holds_send_lock
+                if not can_fetch:
+                    lock_tok = _acquire_send_lock(cfg, "conflict-check")
+                    can_fetch = lock_tok is not None
+                if not can_fetch:
+                    status.update({"attempted": False, "ok": False, "reason": "send_lock_busy", "rc": None})
+                    print(
+                        "[warn] upstream conflict fetch skipped: claims/send.lock is busy; "
+                        "checking cached upstream/main ref",
+                        file=sys.stderr,
+                        flush=True,
                     )
-        except Exception:
-            pass
+                else:
+                    try:
+                        status["attempted"] = True
+                        git_env = _github_git_env(cfg)
+                        is_shallow = _repo_is_shallow(repo_dir)
+                        fetch_flags = (
+                            ["--depth=1", "--filter=blob:none", "--no-tags"]
+                            if is_shallow
+                            else ["--filter=blob:none", "--no-tags"]
+                        )
+                        fallback_flags = ["--depth=1", "--no-tags"] if is_shallow else ["--no-tags"]
+                        fres = run_managed_subprocess(
+                            [
+                                git_bin,
+                                "-C",
+                                str(repo_dir),
+                                "fetch",
+                                *fetch_flags,
+                                "upstream",
+                                "+refs/heads/main:refs/remotes/upstream/main",
+                            ],
+                            env=git_env,
+                            timeout=timeout_sec,
+                        )
+                        if fres.returncode != 0 and re.search(
+                            r"filter|uploadpack\.allowFilter|does not support",
+                            f"{fres.stderr}\n{fres.stdout}",
+                            re.I,
+                        ):
+                            fres = run_managed_subprocess(
+                                [
+                                    git_bin,
+                                    "-C",
+                                    str(repo_dir),
+                                    "fetch",
+                                    *fallback_flags,
+                                    "upstream",
+                                    "+refs/heads/main:refs/remotes/upstream/main",
+                                ],
+                                env=git_env,
+                                timeout=timeout_sec,
+                            )
+                        status["rc"] = fres.returncode
+                        if fres.returncode == 0:
+                            _record_upstream_fetch_ok(
+                                repo_dir,
+                                remote_url=rem_url,
+                                target_ref=target_ref,
+                                git_bin=git_bin,
+                            )
+                        else:
+                            _invalidate_upstream_fetch_cache(
+                                repo_dir,
+                                remote_url=rem_url,
+                                target_ref=target_ref,
+                                git_bin=git_bin,
+                            )
+                            err_note = redact_text_secrets((fres.stderr or fres.stdout).strip())[:240]
+                            status.update({"ok": False, "reason": err_note or f"rc={fres.returncode}"})
+                            print(
+                                f"[warn] upstream conflict git fetch failed (rc={fres.returncode}): {err_note}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                    finally:
+                        if lock_tok:
+                            _release_send_lock(cfg, lock_tok)
+            except Exception as exc:
+                _invalidate_upstream_fetch_cache(
+                    repo_dir,
+                    remote_url=rem_url,
+                    target_ref=target_ref,
+                    git_bin=git_bin,
+                )
+                status.update({"attempted": True, "ok": False, "reason": str(exc)})
+                print(
+                    f"[warn] upstream conflict git fetch raised error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     try:
         ls_res = run_managed_subprocess(
@@ -1139,6 +2236,20 @@ def _check_upstream_conflicts(
             timeout=min(15, timeout_sec),
         )
         if ls_res.returncode != 0:
+            _invalidate_upstream_fetch_cache(
+                repo_dir,
+                remote_url=rem_url,
+                target_ref=target_ref,
+                git_bin=git_bin,
+            )
+            err_note = (ls_res.stderr or ls_res.stdout).strip()[:240]
+            if status.get("ok", True):
+                status.update({"ok": False, "reason": err_note or f"ls-tree rc={ls_res.returncode}"})
+            print(
+                f"[warn] upstream conflict git ls-tree failed (rc={ls_res.returncode}): {err_note}",
+                file=sys.stderr,
+                flush=True,
+            )
             return []
         hits: list[str] = []
         seen: set[str] = set()
@@ -1148,7 +2259,20 @@ def _check_upstream_conflicts(
                 seen.add(p)
                 hits.append(p)
         return hits
-    except Exception:
+    except Exception as exc:
+        _invalidate_upstream_fetch_cache(
+            repo_dir,
+            remote_url=rem_url,
+            target_ref=target_ref,
+            git_bin=git_bin,
+        )
+        if status.get("ok", True):
+            status.update({"ok": False, "reason": str(exc)})
+        print(
+            f"[warn] upstream conflict git ls-tree raised error: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
         return []
 
 
@@ -1218,7 +2342,12 @@ def _find_foreign_claim_conflicts(
     worker: str,
     item_ids: list[str],
 ) -> list[tuple[str, str, str]]:
-    """Return `[(item_id, locked_id, foreign_solver), ...]` if any item/ancestor/descendant is locked by another worker."""
+    """Return `[(item_id, locked_id, foreign_solver), ...]` aligned with reduction-branch and twin semantics.
+
+    Conflicts on exact submitted item IDs, twinned roots/targets, non-reduction ancestor proofs,
+    descendants under a non-reduction proof being submitted, and competing reduction branches
+    (including leaf-only bundles), while permitting disjoint sibling leaves on the same branch.
+    """
     try:
         w = normalize_worker_id(worker, allow_empty=True)
     except ValueError:
@@ -1233,39 +2362,74 @@ def _find_foreign_claim_conflicts(
     if not foreign_by_prob:
         return []
 
+    twins_map = load_twins_map(cfg.paths.oma_root)
+    foreign_branches: dict[str, dict[str, str]] = {
+        fp: dict(all_parent_branches(fp)) for fp in foreign_by_prob
+    }
+    foreign_roots: dict[str, str] = {
+        fp: ancestor_ids(fp)[-1] for fp in foreign_by_prob
+    }
     conflicts: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
     top_parents = _compute_top_level_parents(item_ids)
+
+    def _add(it_id: str, locked_id: str, owner: str) -> None:
+        rec = (it_id, locked_id, owner)
+        if rec not in seen:
+            seen.add(rec)
+            conflicts.append(rec)
+
     for pid, chain in _item_and_ancestor_lock_ids(item_ids):
+        pid_twins = set(expand_with_twins([pid], cfg.paths.oma_root, twins_map=twins_map))
+        pid_root = ancestor_ids(pid)[-1]
+        pid_root_twins = (
+            set(expand_with_twins([pid_root], cfg.paths.oma_root, twins_map=twins_map))
+            if twins_map
+            else {pid_root}
+        )
+        # 1. Exact submitted item ID or direct twin
+        for tid in pid_twins:
+            if tid in foreign_by_prob:
+                _add(pid, tid, foreign_by_prob[tid])
+        # 2. Non-reduction ancestor proof (with twin expansion)
+        for anc in lineage_ids(cfg, pid, twins_map=twins_map):
+            if anc != pid and not is_reduction_id(anc):
+                owner = foreign_by_prob.get(anc)
+                if owner:
+                    _add(pid, anc, owner)
         for anc in chain:
-            owner = foreign_by_prob.get(anc)
-            if owner:
-                rec = (pid, anc, owner)
-                if rec not in seen:
-                    seen.add(rec)
-                    conflicts.append(rec)
-        # Descendant conflict: another solver holds a child inside an item we are submitting
-        pref = f"{pid}."
+            if anc != pid and not is_reduction_id(anc):
+                owner = foreign_by_prob.get(anc)
+                if owner:
+                    _add(pid, anc, owner)
+        # 3. Descendant under a non-reduction proof we are submitting
+        if not is_reduction_id(pid):
+            pref = f"{pid}."
+            for f_prob, f_owner in foreign_by_prob.items():
+                if f_prob.startswith(pref):
+                    _add(pid, f_prob, f_owner)
+        # 4. Twin-root collision (distinct roots linked via twins.json) and competing reduction branches
+        pid_branches = dict(all_parent_branches(pid))
         for f_prob, f_owner in foreign_by_prob.items():
-            if f_prob.startswith(pref):
-                rec = (pid, f_prob, f_owner)
-                if rec not in seen:
-                    seen.add(rec)
-                    conflicts.append(rec)
+            f_root = foreign_roots[f_prob]
+            if f_root != pid_root and f_root in pid_root_twins:
+                _add(pid, f_prob, f_owner)
+                continue
+            if pid_branches:
+                f_br = foreign_branches[f_prob]
+                if any(par in f_br and f_br[par] != br for par, br in pid_branches.items()):
+                    _add(pid, f_prob, f_owner)
+
     for tp in top_parents:
-        tp_owner = foreign_by_prob.get(tp)
-        if tp_owner:
-            rec = (tp, tp, tp_owner)
-            if rec not in seen:
-                seen.add(rec)
-                conflicts.append(rec)
-        tp_pref = f"{tp}."
-        for f_prob, f_owner in foreign_by_prob.items():
-            if f_prob.startswith(tp_pref):
-                rec = (tp, f_prob, f_owner)
-                if rec not in seen:
-                    seen.add(rec)
-                    conflicts.append(rec)
+        tp_twins = (
+            expand_with_twins([tp], cfg.paths.oma_root, twins_map=twins_map)
+            if twins_map
+            else [tp]
+        )
+        for tid in tp_twins:
+            tp_owner = foreign_by_prob.get(tid)
+            if tp_owner:
+                _add(tp, tid, tp_owner)
     return conflicts
 
 
@@ -1281,15 +2445,19 @@ def _ensure_atomic_parent_locks(
         return True, [], ""
     cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
     auto_created: list[str] = []
+    auto_created_meta: list[tuple[str, int | None, str]] = []
     for tp in top_parents:
         lp = cfg.paths.claims_dir / f"{tp}.lock"
+        nonce = uuid.uuid4().hex
         payload = (
             json.dumps(
                 {
                     "problem": tp,
                     "solver": w,
                     "claimed_utc": utc_now_iso(),
+                    "claimed_ns": time.time_ns(),
                     "pid": os.getpid(),
+                    "nonce": nonce,
                     "source": "atomic_submit",
                 },
                 separators=(",", ":"),
@@ -1298,15 +2466,28 @@ def _ensure_atomic_parent_locks(
         )
         try:
             fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            st_ino: int | None = None
+            write_ok = False
             try:
                 os.write(fd, payload.encode("utf-8"))
                 try:
                     os.fsync(fd)
                 except OSError:
                     pass
+                try:
+                    st_ino = os.fstat(fd).st_ino
+                except OSError:
+                    st_ino = None
+                write_ok = True
             finally:
                 os.close(fd)
+                if not write_ok:
+                    try:
+                        lp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             auto_created.append(tp)
+            auto_created_meta.append((tp, st_ino, nonce))
         except FileExistsError:
             try:
                 meta = json.loads(lp.read_text(encoding="utf-8", errors="replace"))
@@ -1319,8 +2500,13 @@ def _ensure_atomic_parent_locks(
                 except OSError:
                     pass
                 continue
-            for created_tp in auto_created:
-                (cfg.paths.claims_dir / f"{created_tp}.lock").unlink(missing_ok=True)
+            for created_tp, created_ino, created_nonce in auto_created_meta:
+                release_reapable_lock(
+                    cfg.paths.claims_dir / f"{created_tp}.lock",
+                    expected_token=f'"nonce":"{created_nonce}"',
+                    expected_ino=created_ino,
+                    owner_pid=os.getpid(),
+                )
             return False, [], f"FOREIGN_CLAIM_ABORT: top-level parent {tp} is already claimed by worker '{owner or 'unknown'}'"
     return True, auto_created, ""
 
@@ -1387,15 +2573,18 @@ def _atomic_ticket_owner_is_alive(ticket_path: Path) -> bool:
         meta = None
 
     if meta is not None and meta.get("pid") is not None:
+        raw_pid = meta["pid"]
+        if isinstance(raw_pid, bool):
+            return False
         try:
-            pid = int(meta["pid"])
+            pid = int(raw_pid)
         except (TypeError, ValueError):
             pid = 0
         if pid <= 0:
             return False
         rec_boot = str(meta.get("boot_id") or "")
         cur_boot = host_boot_id()
-        if rec_boot and cur_boot and rec_boot != cur_boot:
+        if rec_boot and cur_boot and not boot_id_matches(rec_boot, cur_boot):
             return False
         if not pid_is_alive(pid, treat_permission_error_alive=allow_perm):
             return False
@@ -1430,6 +2619,8 @@ def _acquire_atomic_fifo_ticket(
     timeout_sec: float = 900.0,
     *,
     poll_sec: float = 0.1,
+    heartbeat_fn: Callable[[], None] | None = None,
+    heartbeat_interval_sec: float = 300.0,
 ) -> Path:
     """Acquire a strict nanosecond FIFO verification ticket in `cfg.paths.atomic_tickets_dir`."""
     tdir = cfg.paths.atomic_tickets_dir
@@ -1475,7 +2666,10 @@ def _acquire_atomic_fifo_ticket(
     if my_ticket is None:
         raise RuntimeError(f"Could not allocate atomic FIFO ticket in {tdir}")
 
-    deadline = time.monotonic() + max(0.05, float(timeout_sec))
+    wait_start = time.monotonic()
+    last_hb = wait_start
+    hb_interval = max(0.01, float(heartbeat_interval_sec))
+    deadline = wait_start + max(0.05, float(timeout_sec))
     try:
         while True:
             tickets = sorted(tdir.glob("*.ticket"), key=_ticket_sort_key)
@@ -1494,11 +2688,27 @@ def _acquire_atomic_fifo_ticket(
                 break
             if not blocked:
                 return my_ticket
-            remaining = deadline - time.monotonic()
+            now_m = time.monotonic()
+            remaining = deadline - now_m
             if remaining <= 0:
                 raise TimeoutError(
                     f"Timed out after {timeout_sec:.0f}s waiting for atomic FIFO ticket ({label})"
                 )
+            if (now_m - last_hb) >= hb_interval:
+                live_list = [tp for tp in tickets if tp == my_ticket or _atomic_ticket_owner_is_alive(tp)]
+                pos = (live_list.index(my_ticket) + 1) if my_ticket in live_list else 1
+                elapsed = int(now_m - wait_start)
+                print(
+                    f"[atomic-queue] waiting in FIFO pos={pos}/{max(1, len(live_list))} "
+                    f"elapsed={elapsed}s ({label}) - NOT hung",
+                    flush=True,
+                )
+                if callable(heartbeat_fn):
+                    try:
+                        heartbeat_fn()
+                    except Exception:
+                        pass
+                last_hb = now_m
             time.sleep(min(max(0.01, float(poll_sec)), remaining))
     except BaseException:
         _release_atomic_fifo_ticket(my_ticket)
@@ -1519,11 +2729,41 @@ def _has_site_wait_rows(batch_dir: Path) -> bool:
     return _count_tsv_rows(batch_dir / "site-wait.tsv") > 0
 
 
-def _try_sync_fork_upstream(cfg: FleetConfig, reason: str) -> dict[str, Any] | None:
-    """Best-effort fork `main` sync when `submission.fork_sync_enabled` is enabled."""
+def _try_sync_fork_upstream(
+    cfg: FleetConfig,
+    reason: str,
+    *,
+    cooldown_sec: float | None = None,
+) -> dict[str, Any] | None:
+    """Best-effort fork `main` sync with cooldown and `api.github.com` backoff gating."""
     sub_cfg = cfg.data.get("submission", {}) if isinstance(cfg.data, dict) else {}
     if isinstance(sub_cfg, dict) and not bool(sub_cfg.get("fork_sync_enabled", True)):
         return None
+    if cooldown_sec is None:
+        raw_cd = sub_cfg.get("fork_sync_cooldown_sec", _FORK_SYNC_COOLDOWN_SEC) if isinstance(sub_cfg, dict) else _FORK_SYNC_COOLDOWN_SEC
+        try:
+            eff_cd = float(raw_cd)
+            if not math.isfinite(eff_cd) or eff_cd < 0.0:
+                eff_cd = _FORK_SYNC_COOLDOWN_SEC
+        except (TypeError, ValueError):
+            eff_cd = _FORK_SYNC_COOLDOWN_SEC
+    else:
+        eff_cd = max(0.0, float(cooldown_sec))
+
+    try:
+        if time.time() < _read_api_backoff_until(cfg, host="api.github.com"):
+            return {"ok": False, "skipped": True, "status": "backoff", "message": "api.github.com backoff active"}
+    except Exception:
+        pass
+
+    cd_key = os.path.normcase(os.path.abspath(str(cfg.paths.api_backoff_file)))
+    now_m = time.monotonic()
+    with _FORK_SYNC_LOCK:
+        last_m = _FORK_SYNC_LAST_MONO.get(cd_key)
+        if eff_cd > 0.0 and last_m is not None and (now_m - last_m) < eff_cd:
+            return {"ok": False, "skipped": True, "status": "cooldown", "message": "fork sync cooldown active"}
+        _FORK_SYNC_LAST_MONO[cd_key] = now_m
+
     try:
         res = sync_github_fork_upstream(cfg)
         if not res.get("ok") and not res.get("skipped"):
@@ -1546,6 +2786,7 @@ def _run_oma_send(
     watchdog_sec: int,
     *,
     sync_fork: bool = False,
+    skip_pre_fetch: bool = False,
 ) -> tuple[int, str]:
     """Run upstream `oma.sh send` with process-tree timeout cleanup, dual lockdir cleanup, fork sync, and CRLF fix."""
     reload_fn = getattr(cfg, "reload_if_changed", None)
@@ -1572,23 +2813,65 @@ def _run_oma_send(
         _try_sync_fork_upstream(cfg, reason=("pr_mode" if submit_mode == "pr" else "pre_send_fallback"))
         fork_synced = True
 
-    # Non-shallow blobless pre-sync of upstream/main (caught timeout, logs errors)
-    fres = run_managed_subprocess(
-        [
-            git_bin,
-            "-C",
-            str(sub_oma),
-            "fetch",
-            "--filter=blob:none",
-            "--no-tags",
-            "upstream",
-            "+refs/heads/main:refs/remotes/upstream/main",
-        ],
-        timeout=30,
-    )
-    if fres.returncode != 0:
-        err_note = (fres.stderr or fres.stdout).strip()[:200]
-        print(f"[warn] pre-send git fetch upstream failed (rc={fres.returncode}): {err_note}", file=sys.stderr, flush=True)
+    # Shallow-aware blobless pre-sync of upstream/main (coalesced across back-to-back checks)
+    if not skip_pre_fetch:
+        pre_target_ref = _DEFAULT_UPSTREAM_TARGET_REF
+        pre_rem_url = _resolve_git_remote_url(sub_oma, "upstream", git_bin=git_bin)
+        if not _should_skip_coalesced_fetch(
+            sub_oma,
+            remote_url=pre_rem_url,
+            target_ref=pre_target_ref,
+            git_bin=git_bin,
+        ):
+            sub_is_shallow = _repo_is_shallow(sub_oma)
+            git_env = _github_git_env(cfg)
+            pre_fetch_flags = (
+                ["--depth=1", "--filter=blob:none", "--no-tags"]
+                if sub_is_shallow
+                else ["--filter=blob:none", "--no-tags"]
+            )
+            fallback_flags = ["--depth=1", "--no-tags"] if sub_is_shallow else ["--no-tags"]
+            fres = run_managed_subprocess(
+                [
+                    git_bin,
+                    "-C",
+                    str(sub_oma),
+                    "fetch",
+                    *pre_fetch_flags,
+                    "upstream",
+                    "+refs/heads/main:refs/remotes/upstream/main",
+                ],
+                env=git_env,
+                timeout=30,
+            )
+            if fres.returncode != 0 and re.search(
+                r"filter|uploadpack\.allowFilter|does not support",
+                f"{fres.stderr}\n{fres.stdout}",
+                re.I,
+            ):
+                fres = run_managed_subprocess(
+                    [
+                        git_bin,
+                        "-C",
+                        str(sub_oma),
+                        "fetch",
+                        *fallback_flags,
+                        "upstream",
+                        "+refs/heads/main:refs/remotes/upstream/main",
+                    ],
+                    env=git_env,
+                    timeout=30,
+                )
+            if fres.returncode == 0:
+                _record_upstream_fetch_ok(
+                    sub_oma,
+                    remote_url=pre_rem_url,
+                    target_ref=pre_target_ref,
+                    git_bin=git_bin,
+                )
+            else:
+                err_note = redact_text_secrets((fres.stderr or fres.stdout).strip())[:200]
+                print(f"[warn] pre-send git fetch upstream failed (rc={fres.returncode}): {err_note}", file=sys.stderr, flush=True)
 
     env = cfg.resolve_oma_env(sub_fc, bash_bin=bash, disable_auto_send=False)
     oma_sh = sub_oma / "tools" / "oma.sh"
@@ -1602,7 +2885,8 @@ def _run_oma_send(
     except (TypeError, ValueError):
         backoff_unit = 15.0
     transient_send_re = re.compile(
-        r"http\s*429|too many requests|rate limit|temporarily unavailable|connection reset|50[234]\b",
+        r"http\s*429|too many requests|rate limit|temporarily unavailable|connection reset|"
+        r"could not write the batch|expected flush after ref listing|Operation too slow|50[234]\b",
         re.I,
     )
 
@@ -1652,20 +2936,36 @@ def _run_oma_send(
 
 
 def _acquire_daemon_singleton_lock(cfg: FleetConfig, sub_name: str) -> tuple[Path | None, str]:
+    if is_link_or_junction(cfg.paths.handoff_dir):
+        return None, f"Refusing to use symlink/junction handoff directory: {cfg.paths.handoff_dir}"
     lock_p = cfg.paths.handoff_dir / f"daemon_{sub_name}.lock"
+    if is_link_or_junction(lock_p):
+        return None, f"Refusing to use symlink/junction daemon lock: {lock_p}"
     lock_p.parent.mkdir(parents=True, exist_ok=True)
-    if lock_p.is_file():
+    if is_link_or_junction(lock_p):
+        return None, f"Refusing to use symlink/junction daemon lock: {lock_p}"
+
+    def _is_stale(lp: Path) -> bool:
         try:
-            meta = json.loads(lock_p.read_text(encoding="utf-8", errors="replace"))
-            if lock_owner_is_alive(meta):
-                return None, f"Submitter '{sub_name}' is already running (pid={meta.get('pid')})."
-            lock_p.unlink(missing_ok=True)
-        except Exception:
-            try:
-                if (time.time() - lock_p.stat().st_mtime) > 15.0:
-                    lock_p.unlink(missing_ok=True)
-            except OSError:
-                pass
+            st = lp.stat()
+            raw = lp.read_text(encoding="utf-8", errors="replace").strip()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        age = time.time() - st.st_mtime
+        if not raw or not raw.startswith("{"):
+            return age > _LOCK_WRITE_GRACE_SEC
+        try:
+            meta = json.loads(raw, parse_constant=reject_json_constant)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return age > _LOCK_WRITE_GRACE_SEC
+        if not isinstance(meta, dict):
+            return age > _LOCK_WRITE_GRACE_SEC
+        if meta.get("pid"):
+            return not lock_owner_is_alive(meta)
+        return age > _LOCK_WRITE_GRACE_SEC
+
     token = uuid.uuid4().hex
     payload = (
         json.dumps(
@@ -1680,15 +2980,25 @@ def _acquire_daemon_singleton_lock(cfg: FleetConfig, sub_name: str) -> tuple[Pat
         )
         + "\n"
     )
-    try:
-        fd = os.open(str(lock_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    fd = acquire_reapable_lock(
+        lock_p,
+        payload=payload,
+        is_stale_fn=_is_stale,
+        timeout_sec=0.0,
+    )
+    if fd is None:
         try:
-            os.write(fd, payload.encode("utf-8"))
-        finally:
-            os.close(fd)
-        return lock_p, token
-    except FileExistsError:
+            meta = json.loads(lock_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(meta, dict) and meta.get("pid"):
+                return None, f"Submitter '{sub_name}' is already running (pid={meta.get('pid')})."
+        except Exception:
+            pass
         return None, f"Submitter '{sub_name}' lock held concurrently."
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return lock_p, token
 
 
 def _daemon_owner_is_dead(cfg: FleetConfig, owner_name: str) -> bool:
@@ -1703,42 +3013,411 @@ def _daemon_owner_is_dead(cfg: FleetConfig, owner_name: str) -> bool:
         except OSError:
             return True
     try:
-        meta = json.loads(lp.read_text(encoding="utf-8", errors="replace"))
+        raw = lp.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            return (time.time() - lp.stat().st_mtime) > _LOCK_WRITE_GRACE_SEC
+        meta = json.loads(raw)
+        if not isinstance(meta, dict) or not meta.get("pid"):
+            return (time.time() - lp.stat().st_mtime) > _LOCK_WRITE_GRACE_SEC
         return not lock_owner_is_alive(meta)
+    except FileNotFoundError:
+        hb = cfg.paths.handoff_dir / f"daemon_{owner_name}.heartbeat"
+        if not hb.is_file():
+            return True
+        try:
+            return (time.time() - hb.stat().st_mtime) > 300.0
+        except OSError:
+            return True
     except Exception:
-        return True
+        try:
+            return (time.time() - lp.stat().st_mtime) > _LOCK_WRITE_GRACE_SEC
+        except OSError:
+            return False
 
 
-def _resolve_stage_path(cfg: FleetConfig, raw_stage: str, fallback_dir: Path) -> Path:
-    p = Path(raw_stage)
-    if not p.is_absolute():
-        cand = fallback_dir / p.name
-        if cand.is_file():
-            return cand
-        return cfg.paths.handoff_pending / p.name
-    if p.is_file():
-        return p
-    # Cross-OS fallback (e.g., Windows path read from WSL2)
-    cand = cfg.paths.handoff_pending / p.name
-    return cand
+def _resolve_stage_path(cfg: FleetConfig, raw_stage: str, fallback_dir: Path) -> Path | None:
+    """Resolve a staged `.lean` file strictly inside `fallback_dir` or `handoff/pending/`.
+
+    Rejects external absolute paths, path traversal (`..`), multi-segment relative paths,
+    UNC/network paths, symlinks, NTFS junctions, and non-regular files by returning `None`.
+    """
+    if not isinstance(raw_stage, str):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_stage):
+        return None
+    raw_s = raw_stage.strip()
+    if not raw_s or "\x00" in raw_s or is_unc_or_network_path(raw_s):
+        return None
+
+    parts_norm = [seg for seg in raw_s.replace("\\", "/").split("/") if seg]
+    if not parts_norm or any(seg == ".." for seg in parts_norm):
+        return None
+
+    allowed_bases: list[Path] = []
+    seen_bases: set[Path] = set()
+    for base in (fallback_dir, cfg.paths.handoff_pending):
+        if base is None or is_link_or_junction(base) or not base.is_dir():
+            continue
+        try:
+            b_res = base.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if b_res not in seen_bases:
+            seen_bases.add(b_res)
+            allowed_bases.append(b_res)
+    if not allowed_bases:
+        return None
+
+    # Normal case: single-segment bare filename inside fallback_dir or handoff/pending
+    if "/" not in raw_s and "\\" not in raw_s and ":" not in raw_s and raw_s not in (".", ".."):
+        for base in allowed_bases:
+            cand = base / raw_s
+            if is_link_or_junction(cand):
+                return None
+            try:
+                resolved = ensure_contained_path(cand, base, allow_missing=False, require_file=True)
+            except ValueError:
+                continue
+            if resolved.parent == base:
+                return resolved
+        return None
+
+    # Absolute path: ONLY accept if it ALREADY resolves directly inside fallback_dir or handoff/pending
+    p = Path(raw_s)
+    if p.is_absolute():
+        if is_link_or_junction(p):
+            return None
+        for base in allowed_bases:
+            try:
+                resolved = ensure_contained_path(p, base, allow_missing=False, require_file=True)
+            except ValueError:
+                continue
+            if resolved.parent == base:
+                return resolved
+    return None
 
 
 def _cleanup_lease_on_drop(cfg: FleetConfig, sub_oma: Path, prob: str, lease_uuid: str, reason: str = "other") -> None:
-    if lease_uuid:
-        release_desk_lease(lease_uuid, reason=reason, cfg=cfg)
-    lf = sub_oma / ".oma" / "leases" / lease_target_id(prob)
-    lf.unlink(missing_ok=True)
+    clean_lease = _sanitize_lease_token(lease_uuid)
+    if clean_lease:
+        release_desk_lease(clean_lease, reason=reason, cfg=cfg)
+    try:
+        safe_prob = validate_problem_id(prob)
+    except ValueError:
+        return
+    leases_dir = sub_oma / ".oma" / "leases"
+    if leases_dir.is_dir() and not is_link_or_junction(leases_dir):
+        lf = leases_dir / lease_target_id(safe_prob)
+        if not is_link_or_junction(lf):
+            lf.unlink(missing_ok=True)
 
 
-def _rollback_queue_rows(batch_dir: Path, pre_bytes: bytes | None) -> None:
-    q_path = batch_dir / "queue.tsv"
-    if pre_bytes is None:
-        q_path.unlink(missing_ok=True)
-    else:
+def _rollback_queue_rows(
+    batch_dir: Path,
+    *,
+    drop_rels: set[str] | None = None,
+    drop_keys: set[tuple[str, str, str]] | None = None,
+) -> None:
+    norm_rels = {r.replace("\\", "/") for r in (drop_rels or set()) if r}
+    norm_keys = set(drop_keys or set())
+    if not norm_rels and not norm_keys:
+        return
+    guard_path = batch_dir / "lock.guard"
+    with file_lock(guard_path, timeout_sec=10.0) as have_lock:
+        if not have_lock or _oma_batch_lock_is_live(batch_dir / "lock"):
+            return
+        q_path = batch_dir / "queue.tsv"
+        if not q_path.is_file() or is_link_or_junction(q_path):
+            return
         try:
-            atomic_write_bytes(q_path, pre_bytes)
+            lines = [
+                ln.rstrip("\r\n")
+                for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip()
+            ]
         except OSError:
+            return
+        kept: list[str] = []
+        for ln in lines:
+            if norm_keys and _queue_row_dedup_key(ln) in norm_keys:
+                continue
+            if norm_rels:
+                cols = ln.split("\t")
+                rel = (
+                    cols[1].strip()
+                    if len(cols) >= 2 and cols[0].strip().isdigit()
+                    else cols[0].strip()
+                ).replace("\\", "/")
+                if rel in norm_rels:
+                    continue
+            kept.append(ln)
+        if kept != lines:
+            if not kept:
+                q_path.unlink(missing_ok=True)
+            else:
+                try:
+                    atomic_write_bytes(q_path, ("\n".join(kept) + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+
+
+def _atomic_journals_dir(sub_oma: Path) -> Path:
+    return sub_oma / ".oma" / "batch" / "journals"
+
+
+def _atomic_journal_path(sub_oma: Path, orig_name: str) -> Path:
+    digest = hashlib.sha256(str(orig_name).encode("utf-8", errors="replace")).hexdigest()[:24]
+    return _atomic_journals_dir(sub_oma) / f"{digest}.json"
+
+
+def _write_atomic_journal(sub_oma: Path, orig_name: str, data: dict[str, Any]) -> Path:
+    jp = _atomic_journal_path(sub_oma, orig_name)
+    jp.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(jp, json.dumps(data, separators=(",", ":")) + "\n")
+    return jp
+
+
+def _load_oma_checkout_rel_paths(oma_dir: Path) -> tuple[set[str], set[str], set[tuple[str, str, str]], set[str]]:
+    """Return `(active_rels, all_rels, row_keys, site_rels)` for one submitter checkout."""
+    active_rels: set[str] = set()
+    all_rels: set[str] = set()
+    row_keys: set[tuple[str, str, str]] = set()
+    site_rels: set[str] = set()
+    bdir = oma_dir / ".oma" / "batch"
+    for bf in ("queue.tsv", "sending.tsv", "sent.tsv", "site.tsv"):
+        fp = bdir / bf
+        if not fp.is_file():
+            continue
+        is_site = bf == "site.tsv"
+        rels, _ = parse_batch_tsv_entries(fp, is_site_tsv=is_site)
+        all_rels.update(rels)
+        if bf in ("queue.tsv", "sending.tsv"):
+            active_rels.update(rels)
+        if is_site:
+            site_rels.update(rels)
+        else:
+            try:
+                for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                    key = _queue_row_dedup_key(ln)
+                    if key is not None:
+                        row_keys.add(key)
+            except OSError:
+                pass
+    return active_rels, all_rels, row_keys, site_rels
+
+
+def _recover_atomic_journals(cfg: FleetConfig, owner_oma: Path, *, safe_sub: str) -> list[str]:
+    """Recover or clean up durable atomic-bundle journals after a crash or hard kill."""
+    jdir = _atomic_journals_dir(owner_oma)
+    if not jdir.is_dir() or is_link_or_junction(jdir):
+        return []
+    recovered: list[str] = []
+    batch_dir = owner_oma / ".oma" / "batch"
+    for jf in sorted(jdir.glob("*.json")):
+        if is_link_or_junction(jf):
+            continue
+        try:
+            jdata = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            try:
+                if (time.time() - jf.stat().st_mtime) > 30.0:
+                    jf.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        if not isinstance(jdata, dict):
+            jf.unlink(missing_ok=True)
+            continue
+        owner = str(jdata.get("owner") or "")
+        if owner and owner != safe_sub and not _daemon_owner_is_dead(cfg, owner):
+            continue
+        orig = str(jdata.get("bundle") or "")
+        if orig and (cfg.paths.handoff_done / orig).is_file():
+            jf.unlink(missing_ok=True)
+            continue
+
+        phase = str(jdata.get("phase") or "staging")
+        row_keys: list[tuple[str, str, str]] = []
+        for rk in jdata.get("bundle_row_keys") or []:
+            if isinstance(rk, list) and len(rk) == 3 and all(isinstance(v, str) for v in rk):
+                row_keys.append((rk[0].replace("\\", "/"), rk[1].lower(), rk[2]))
+
+        if phase == "committing" and row_keys:
+            _active, _all, existing_keys, site_rels = _load_oma_checkout_rel_paths(owner_oma)
+            if all((rk in existing_keys) or (rk[0] in site_rels) for rk in row_keys):
+                jf.unlink(missing_ok=True)
+                continue
+
+        if row_keys:
+            drop_keys = set(row_keys)
+            with file_lock(batch_dir / "lock.guard", timeout_sec=10.0) as have_lock:
+                if not have_lock or _oma_batch_lock_is_live(batch_dir / "lock"):
+                    continue
+                q_path = batch_dir / "queue.tsv"
+                if q_path.is_file():
+                    try:
+                        lines = [
+                            ln.rstrip("\r\n")
+                            for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                            if ln.strip()
+                        ]
+                        kept = [ln for ln in lines if _queue_row_dedup_key(ln) not in drop_keys]
+                        if kept != lines:
+                            if not kept:
+                                q_path.unlink(missing_ok=True)
+                            else:
+                                atomic_write_bytes(q_path, ("\n".join(kept) + "\n").encode("utf-8"))
+                    except OSError:
+                        continue
+
+        for section in ("worktree_backups", "lease_backups"):
+            for entry in jdata.get(section) or []:
+                if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                    continue
+                try:
+                    target = ensure_contained_path(
+                        Path(entry["path"]),
+                        owner_oma,
+                        allow_missing=True,
+                    )
+                except ValueError:
+                    continue
+                prev_b64 = entry.get("prev_b64")
+                if prev_b64 is None:
+                    target.unlink(missing_ok=True)
+                elif isinstance(prev_b64, str):
+                    try:
+                        atomic_write_bytes(target, base64.b64decode(prev_b64.encode("ascii"), validate=True))
+                    except Exception:
+                        pass
+
+        beats_dir = batch_dir / "beats"
+        if beats_dir.is_dir():
+            protected_leases: set[str] = set()
+            for name in ("queue.tsv", "sending.tsv"):
+                fp = batch_dir / name
+                if fp.is_file():
+                    try:
+                        protected_leases.update(_collect_tsv_leases(fp.read_bytes()))
+                    except OSError:
+                        pass
+            for bname in jdata.get("beat_names") or []:
+                if isinstance(bname, str) and _is_safe_lease_filename(bname) and bname not in protected_leases:
+                    (beats_dir / bname).unlink(missing_ok=True)
+
+        jf.unlink(missing_ok=True)
+        recovered.append(orig or jf.name)
+    return recovered
+
+
+def _collect_meta_stages_and_leases(
+    cfg: FleetConfig,
+    meta: dict[str, Any] | None,
+    existing_staged: list[Path] | None = None,
+) -> tuple[list[Path], list[tuple[str, str]]]:
+    all_staged: list[Path] = list(existing_staged or [])
+    seen_staged: set[Path] = set(all_staged)
+    lease_targets: list[tuple[str, str]] = []
+    if not isinstance(meta, dict):
+        return all_staged, lease_targets
+    if meta.get("bundle_type") == "atomic_multi" or isinstance(meta.get("items"), list):
+        for it in meta.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            raw_st = it.get("stage_file")
+            if raw_st:
+                sp = _resolve_stage_path(cfg, str(raw_st), cfg.paths.handoff_pending)
+                if sp is not None and sp not in seen_staged:
+                    seen_staged.add(sp)
+                    all_staged.append(sp)
+            raw_p = it.get("problem")
+            if raw_p:
+                lease_targets.append((str(raw_p), _sanitize_lease_token(it.get("lease"))))
+    else:
+        raw_st = meta.get("proof_stage")
+        if raw_st:
+            sp = _resolve_stage_path(cfg, str(raw_st), cfg.paths.handoff_pending)
+            if sp is not None and sp not in seen_staged:
+                seen_staged.add(sp)
+                all_staged.append(sp)
+        raw_p = meta.get("problem")
+        if raw_p:
+            lease_targets.append((str(raw_p), _sanitize_lease_token(meta.get("lease"))))
+    return all_staged, lease_targets
+
+
+def _quarantine_bundle_on_error(
+    cfg: FleetConfig,
+    sub_oma: Path,
+    *,
+    sub_name: str,
+    claimed_json: Path | None,
+    orig_name: str,
+    exc: BaseException,
+    meta: dict[str, Any] | None = None,
+    staged_paths: list[Path] | None = None,
+    event_name: str = "submit_fail",
+    reason: str = "UNEXPECTED_ERROR",
+) -> None:
+    """Move a failed/unexpected-error bundle and its staged files to `handoff/failed/` and release desk leases."""
+    eff_meta = meta if isinstance(meta, dict) else None
+    if eff_meta is None and claimed_json is not None and claimed_json.is_file() and not is_link_or_junction(claimed_json):
+        try:
+            parsed = json.loads(claimed_json.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                eff_meta = parsed
+        except Exception:
+            eff_meta = None
+
+    worker_tag = str((eff_meta or {}).get("worker", "fleet") or "fleet")
+    all_staged, lease_targets = _collect_meta_stages_and_leases(cfg, eff_meta, staged_paths)
+    seen_leases: set[str] = set()
+    for raw_p, lease_u in lease_targets:
+        eff_l = lease_u if (lease_u and lease_u not in seen_leases) else ""
+        if eff_l:
+            seen_leases.add(eff_l)
+        try:
+            _cleanup_lease_on_drop(cfg, sub_oma, raw_p, eff_l)
+        except Exception:
             pass
+
+    if claimed_json is not None and claimed_json.is_file():
+        _move_atomic_bundle_to_dir(
+            cfg.paths.handoff_failed,
+            all_staged,
+            claimed_json,
+            orig_name,
+            f"{reason}: {exc}\n",
+        )
+    else:
+        cfg.paths.handoff_failed.mkdir(parents=True, exist_ok=True)
+        for sp in all_staged:
+            if not is_link_or_junction(sp) and sp.is_file():
+                try:
+                    replace_with_retry(sp, cfg.paths.handoff_failed / sp.name)
+                except OSError:
+                    pass
+    _append_result(
+        cfg,
+        {
+            "ts": utc_now_iso(),
+            "event": event_name,
+            "submitter": sub_name,
+            "worker": worker_tag,
+            "bundle": orig_name,
+            "reason": reason,
+            "error": str(exc)[:200],
+        },
+    )
+    log_event(
+        cfg,
+        worker_tag,
+        "submit_fail",
+        touch_hb=False,
+        bundle=orig_name,
+        reason=reason,
+        error=str(exc)[:200],
+    )
 
 
 def _move_atomic_bundle_to_dir(
@@ -1749,14 +3428,14 @@ def _move_atomic_bundle_to_dir(
     log_text: str = "",
 ) -> None:
     dst_dir.mkdir(parents=True, exist_ok=True)
+    if not is_link_or_junction(claimed_json) and claimed_json.is_file():
+        replace_with_retry(claimed_json, dst_dir / orig_name)
     for sp in staged_paths:
-        if sp.is_file():
+        if not is_link_or_junction(sp) and sp.is_file():
             try:
-                sp.replace(dst_dir / sp.name)
+                replace_with_retry(sp, dst_dir / sp.name)
             except OSError:
                 pass
-    if claimed_json.is_file():
-        claimed_json.replace(dst_dir / orig_name)
     if log_text:
         atomic_write_text(dst_dir / f"{Path(orig_name).stem}.log", log_text)
 
@@ -1773,7 +3452,7 @@ def _process_atomic_multi_bundle(
     *,
     out_state: dict[str, Any] | None = None,
 ) -> tuple[bool, bool]:
-    """Process a queued atomic multi-file reduction+leaves bundle with 2h cache, FIFO ticket, and 2-phase conflict guards.
+    """Process a queued atomic multi-file reduction+leaves bundle with transactional commit and journaled recovery.
 
     Returns `(succeeded, need_flush)`.
     """
@@ -1786,18 +3465,23 @@ def _process_atomic_multi_bundle(
         solver_w = ""
     batch_dir = sub_oma / ".oma" / "batch"
     q_path = batch_dir / "queue.tsv"
-    pre_queue = q_path.read_bytes() if q_path.is_file() else None
     staged_paths: list[Path] = []
     validated_items: list[tuple[str, str, Path, str, bytes]] = []
-    staged_worktree_files: list[Path] = []
-    staged_lease_files: list[Path] = []
-    staged_beat_files: list[Path] = []
+    pre_worktree_bytes: dict[Path, bytes | None] = {}
+    pre_lease_bytes: dict[Path, bytes | None] = {}
+    pending_batch_rows: list[tuple[str, str, str, str]] = []
+    committed_row_keys: list[tuple[str, str, str]] = []
+    replaced_old_rows: list[str] = []
+    queue_committed = False
+    journal_path: Path | None = None
     beats_dir = batch_dir / "beats"
     pre_beat_files: set[Path] = (
         {p for p in beats_dir.iterdir() if p.is_file()} if beats_dir.is_dir() else set()
     )
     ticket_path: Path | None = None
+    checkout_lock_stack = ExitStack()
     rolled_back = False
+    committed = False
 
     def _release_bundle_desk_leases() -> None:
         seen_leases: set[str] = set()
@@ -1808,26 +3492,63 @@ def _process_atomic_multi_bundle(
             _cleanup_lease_on_drop(cfg, sub_oma, p2, eff_l2)
 
     def _rollback_atomic_stage(*, release_desk: bool = False) -> None:
-        nonlocal rolled_back
+        nonlocal rolled_back, queue_committed
+        if committed:
+            return
         if rolled_back and not release_desk:
             return
-        _rollback_queue_rows(batch_dir, pre_queue)
-        for wf in staged_worktree_files:
-            wf.unlink(missing_ok=True)
-        for lf in staged_lease_files:
-            lf.unlink(missing_ok=True)
+        if queue_committed and committed_row_keys:
+            drop_keys = set(committed_row_keys)
+            with file_lock(batch_dir / "lock.guard", timeout_sec=10.0) as have_lock:
+                if have_lock and not _oma_batch_lock_is_live(batch_dir / "lock"):
+                    lines: list[str] = []
+                    if q_path.is_file():
+                        try:
+                            lines = [
+                                ln.rstrip("\r\n")
+                                for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                                if ln.strip()
+                            ]
+                        except OSError:
+                            lines = []
+                    kept = [ln for ln in lines if _queue_row_dedup_key(ln) not in drop_keys]
+                    if replaced_old_rows:
+                        kept.extend(replaced_old_rows)
+                    merged = _dedup_queue_tsv_lines(kept)
+                    if not merged:
+                        q_path.unlink(missing_ok=True)
+                    else:
+                        try:
+                            atomic_write_bytes(q_path, ("\n".join(merged) + "\n").encode("utf-8"))
+                        except OSError:
+                            pass
+                    queue_committed = False
 
-        protected_leases = _collect_tsv_leases(pre_queue)
-        sending_path = batch_dir / "sending.tsv"
-        if sending_path.is_file():
-            try:
-                protected_leases.update(_collect_tsv_leases(sending_path.read_bytes()))
-            except OSError:
-                pass
+        for wf, prev_b in pre_worktree_bytes.items():
+            if prev_b is None:
+                wf.unlink(missing_ok=True)
+            else:
+                try:
+                    atomic_write_bytes(wf, prev_b)
+                except OSError:
+                    pass
+        for lf, prev_b in pre_lease_bytes.items():
+            if prev_b is None:
+                lf.unlink(missing_ok=True)
+            else:
+                try:
+                    atomic_write_bytes(lf, prev_b)
+                except OSError:
+                    pass
 
-        for bf in staged_beat_files:
-            if bf.name not in protected_leases:
-                bf.unlink(missing_ok=True)
+        protected_leases: set[str] = set()
+        for name in ("queue.tsv", "sending.tsv"):
+            fp = batch_dir / name
+            if fp.is_file():
+                try:
+                    protected_leases.update(_collect_tsv_leases(fp.read_bytes()))
+                except OSError:
+                    pass
         if beats_dir.is_dir():
             try:
                 for cur_bf in list(beats_dir.iterdir()):
@@ -1836,31 +3557,130 @@ def _process_atomic_multi_bundle(
             except OSError:
                 pass
 
+        if journal_path is not None and not queue_committed:
+            try:
+                journal_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
         if release_desk:
             _release_bundle_desk_leases()
         rolled_back = True
 
+    def _requeue_atomic_infra(pid_label: str, reason: str, *, release_on_exhaust: bool = False) -> tuple[bool, bool]:
+        retries = int(meta.get("_retries", 0)) + 1
+        _rollback_atomic_stage(release_desk=(release_on_exhaust and retries > _MAX_TRANSIENT_RETRIES))
+        if retries <= _MAX_TRANSIENT_RETRIES:
+            meta["_retries"] = retries
+            atomic_write_text(
+                cfg.paths.handoff_pending / orig_name,
+                json.dumps(meta, indent=2) + "\n",
+            )
+            claimed_json.unlink(missing_ok=True)
+            log_event(
+                cfg,
+                "fleet",
+                "submit_infra_requeue",
+                touch_hb=False,
+                problem=pid_label,
+                retries=retries,
+                reason=reason[:160],
+            )
+            print(
+                f"[{utc_now_iso()}] [{sub_name}] REQUEUED atomic bundle {orig_name} "
+                f"(infra/lock retry {retries}/{_MAX_TRANSIENT_RETRIES}): {reason[:160]}",
+                flush=True,
+            )
+            return False, False
+        is_inject_err = "TRANSFER_BATCH_INJECT_FAILED" in (reason or "")
+        preserve_lease = not release_on_exhaust
+        log_body = f"{reason}\n"
+        if is_inject_err and preserve_lease:
+            log_body = (
+                f"QUARANTINE_NEEDS_ATTENTION (TRANSFER_BATCH_INJECT_FAILED): "
+                f"exhausted {_MAX_TRANSIENT_RETRIES} requeue retries; verified proof and lease preserved.\n"
+                f"{reason}\n"
+            )
+            meta["_retries"] = retries
+            meta["_status"] = "quarantine_needs_attention"
+            meta["_reason"] = "TRANSFER_BATCH_INJECT_FAILED"
+            meta["_lease_preserved"] = True
+        _move_atomic_bundle_to_dir(
+            cfg.paths.handoff_failed,
+            staged_paths,
+            claimed_json,
+            orig_name,
+            log_body,
+        )
+        if is_inject_err and preserve_lease:
+            atomic_write_text(cfg.paths.handoff_failed / orig_name, json.dumps(meta, indent=2) + "\n")
+        res_entry: dict[str, Any] = {
+            "ts": utc_now_iso(),
+            "event": "atomic_bundle_fail",
+            "submitter": sub_name,
+            "failed_item": pid_label,
+            "rc": 1,
+            "tail": reason[-600:],
+        }
+        ev_kwargs: dict[str, Any] = {"touch_hb": False, "problem": pid_label, "rc": 1}
+        if is_inject_err and preserve_lease:
+            res_entry["status"] = "quarantine_needs_attention"
+            res_entry["reason"] = "TRANSFER_BATCH_INJECT_FAILED"
+            res_entry["lease_preserved"] = True
+            ev_kwargs["status"] = "quarantine_needs_attention"
+            ev_kwargs["reason"] = "TRANSFER_BATCH_INJECT_FAILED"
+            ev_kwargs["lease_preserved"] = True
+        _append_result(cfg, res_entry)
+        log_event(cfg, worker_tag, "submit_fail", **ev_kwargs)
+        return False, False
+
     try:
-        # 1. Validate all staged files + SHA-256 checksums BEFORE writing anything into sub_oma
-        for it in items:
-            pid = clean_problem_id(str(it["problem"]))
-            kind = str(it.get("kind", "proof"))
-            st_p = _resolve_stage_path(cfg, str(it["stage_file"]), cfg.paths.handoff_pending)
-            staged_paths.append(st_p)
-            if not st_p.is_file():
-                raise ValueError(f"missing staged file for atomic item {pid}: {st_p.name}")
-            if it.get("sha256") and _sha256_file(st_p) != str(it["sha256"]):
-                raise ValueError(f"SHA-256 mismatch on staged atomic item {pid}")
-            file_bytes = st_p.read_bytes()
-            dst = sub_oma / ("reductions" if kind == "reduction" else "proofs") / f"{pid}.lean"
-            lease_u = re.sub(r"[\t\r\n]+", "", str(it.get("lease") or "").strip())
-            validated_items.append((pid, kind, dst, lease_u, file_bytes))
+        # 1. Validate all staged files, problem_ids, and SHA-256 checksums BEFORE writing anything into sub_oma
+        if not isinstance(items, list) or not items:
+            raise ValueError("atomic bundle items must be a non-empty list")
+        try:
+            for it in items:
+                if not isinstance(it, dict):
+                    raise ValueError("atomic bundle item must be a JSON object")
+                pid = validate_problem_id(it.get("problem"))
+                kind = str(it.get("kind", "proof"))
+                if kind not in ("proof", "reduction"):
+                    raise ValueError(f"invalid kind {kind!r} for atomic item {pid}")
+                raw_stage = it.get("stage_file")
+                st_p = _resolve_stage_path(cfg, str(raw_stage or ""), cfg.paths.handoff_pending)
+                if st_p is None:
+                    raise ValueError(f"invalid or missing staged file for atomic item {pid}: {raw_stage!r}")
+                staged_paths.append(st_p)
+                if it.get("sha256") and _sha256_file(st_p) != str(it["sha256"]):
+                    raise ValueError(f"SHA-256 mismatch on staged atomic item {pid}")
+                file_bytes = st_p.read_bytes()
+                dst = ensure_contained_path(
+                    sub_oma / ("reductions" if kind == "reduction" else "proofs") / f"{pid}.lean",
+                    sub_oma,
+                    allow_missing=True,
+                )
+                lease_u = _sanitize_lease_token(it.get("lease"))
+                validated_items.append((pid, kind, dst, lease_u, file_bytes))
+        except ValueError as exc:
+            _quarantine_bundle_on_error(
+                cfg,
+                sub_oma,
+                sub_name=sub_name,
+                claimed_json=claimed_json,
+                orig_name=orig_name,
+                exc=exc,
+                meta=meta,
+                staged_paths=staged_paths,
+                event_name="atomic_bundle_fail",
+                reason="INVALID_ATOMIC_BUNDLE",
+            )
+            return False, False
 
         item_ids = [p for p, _, _, _, _ in validated_items]
         bundle_root = str(meta.get("root") or (ancestor_ids(item_ids[0])[-1] if item_ids else "atomic"))
         conflict_paths = _atomic_conflict_rel_paths([(p, k) for p, k, _, _, _ in validated_items])
 
-        # 2. Foreign-claim guard (abort before touching sub_oma if another worker holds any target or ancestor lock)
+        # 2. Foreign-claim guard (abort before touching sub_oma if another worker holds a conflicting lock)
         if solver_w:
             foreign = _find_foreign_claim_conflicts(cfg, solver_w, item_ids)
             if foreign:
@@ -1884,10 +3704,25 @@ def _process_atomic_multi_bundle(
                         "detail": msg,
                     },
                 )
+                log_event(
+                    cfg,
+                    worker_tag,
+                    "submit_raced",
+                    touch_hb=False,
+                    problem=bundle_root,
+                    phase="foreign_claim",
+                    reason=msg[:200],
+                )
                 return False, False
 
         # 3. Phase 1 upstream-conflict guard (pre-verify, before touching sub_oma)
-        pre_conflicts = _check_upstream_conflicts(cfg, sub_oma, conflict_paths)
+        pre_fetch_status: dict[str, Any] = {}
+        pre_conflicts = _check_upstream_conflicts(
+            cfg,
+            sub_oma,
+            conflict_paths,
+            fetch_status=pre_fetch_status,
+        )
         if pre_conflicts:
             detail = f"UPSTREAM_CONFLICT (pre-verify): {', '.join(pre_conflicts)}"
             print(f"[{utc_now_iso()}] [{sub_name}] ABORTED {orig_name} — {detail}", flush=True)
@@ -1896,6 +3731,7 @@ def _process_atomic_multi_bundle(
                 c_stem = Path(cp).stem
                 if c_stem:
                     add_raced_cache(cfg, c_stem, detail, permanent=True)
+                    _try_resolve_rescue(cfg, c_stem, status="abandoned", worker=solver_w)
             _move_atomic_bundle_to_dir(
                 cfg.paths.handoff_raced,
                 staged_paths,
@@ -1914,33 +3750,118 @@ def _process_atomic_multi_bundle(
                     "conflicts": pre_conflicts,
                 },
             )
+            log_event(
+                cfg,
+                worker_tag,
+                "submit_raced",
+                touch_hb=False,
+                problem=bundle_root,
+                phase="pre_verify",
+                conflicts=pre_conflicts,
+            )
             return False, False
+        if not pre_fetch_status.get("ok", True):
+            log_event(
+                cfg,
+                "fleet",
+                "upstream_conflict_fetch_warn",
+                touch_hb=False,
+                phase="pre_verify",
+                submitter=sub_name,
+                reason=str(pre_fetch_status.get("reason") or "")[:200],
+            )
 
-        # 4. Acquire strict nanosecond FIFO verification ticket + auto-heartbeat locks, THEN stage into sub_oma
-        ticket_path = _acquire_atomic_fifo_ticket(cfg, f"atomic:{sub_name}:{bundle_root}")
-        _heartbeat_atomic_batch_locks(cfg, solver_w, item_ids)
+        # 4. Acquire strict nanosecond FIFO verification ticket + checkout sync lock + journal backups, THEN stage
+        ticket_path = _acquire_atomic_fifo_ticket(
+            cfg,
+            f"atomic:{sub_name}:{bundle_root}",
+        )
+
+        have_checkout_lock = checkout_lock_stack.enter_context(
+            file_lock(checkout_sync_lock_path(cfg, sub_oma), timeout_sec=30.0)
+        )
+        if not have_checkout_lock:
+            return _requeue_atomic_infra(
+                item_ids[0],
+                f"CHECKOUT_SYNC_LOCK_BUSY: timed out acquiring checkout lock for {sub_oma}",
+                release_on_exhaust=False,
+            )
+
+        if solver_w and cfg.paths.worker_oma(solver_w).is_dir():
+            bundle_red_ids = {p for p, k, _, _, _ in validated_items if k == "reduction"}
+            synced_chains: set[tuple[str, tuple[str, ...]]] = set()
+            for pid, _k, _d, _l, _b in validated_items:
+                p_root, p_reds = prerequisite_chain(pid)
+                chain_key = (p_root, tuple(r for r in p_reds if r not in bundle_red_ids))
+                if chain_key not in synced_chains:
+                    synced_chains.add(chain_key)
+                    if not _sync_prereqs_to_submitters(
+                        cfg,
+                        solver_w,
+                        pid,
+                        exclude_reductions=bundle_red_ids,
+                        target_sub_oma=sub_oma,
+                        holds_checkout_lock=True,
+                    ):
+                        return _requeue_atomic_infra(
+                            pid,
+                            f"PREREQ_SYNC_FAILED: could not sync/index-track prerequisites for {pid} in {sub_oma}",
+                            release_on_exhaust=False,
+                        )
+
+        ldir = sub_oma / ".oma" / "leases"
+        wt_backup_records: list[dict[str, Any]] = []
+        lease_backup_records: list[dict[str, Any]] = []
+        beat_names: list[str] = []
+        for pid, _kind, dst, lease_u, _file_bytes in validated_items:
+            if dst not in pre_worktree_bytes:
+                prev_wt = dst.read_bytes() if dst.is_file() else None
+                pre_worktree_bytes[dst] = prev_wt
+                wt_backup_records.append(
+                    {
+                        "path": str(dst),
+                        "prev_b64": base64.b64encode(prev_wt).decode("ascii") if prev_wt is not None else None,
+                    }
+                )
+            if lease_u:
+                lf = ldir / lease_target_id(pid)
+                if lf not in pre_lease_bytes:
+                    prev_lf = lf.read_bytes() if lf.is_file() else None
+                    pre_lease_bytes[lf] = prev_lf
+                    lease_backup_records.append(
+                        {
+                            "path": str(lf),
+                            "prev_b64": base64.b64encode(prev_lf).decode("ascii") if prev_lf is not None else None,
+                        }
+                    )
+                if _is_safe_lease_filename(lease_u) and lease_u not in beat_names:
+                    beat_names.append(lease_u)
+
+        journal_data: dict[str, Any] = {
+            "bundle": orig_name,
+            "owner": sub_name,
+            "phase": "staging",
+            "worktree_backups": wt_backup_records,
+            "lease_backups": lease_backup_records,
+            "beat_names": beat_names,
+            "bundle_row_keys": [],
+            "ts_epoch": round(time.time(), 3),
+        }
+        journal_path = _write_atomic_journal(sub_oma, orig_name, journal_data)
 
         for pid, _kind, dst, lease_u, file_bytes in validated_items:
             atomic_write_bytes(dst, file_bytes)
-            if dst not in staged_worktree_files:
-                staged_worktree_files.append(dst)
             if lease_u:
-                ldir = sub_oma / ".oma" / "leases"
                 ldir.mkdir(parents=True, exist_ok=True)
-                lf = ldir / lease_target_id(pid)
-                atomic_write_text(lf, lease_u + "\n")
-                if lf not in staged_lease_files:
-                    staged_lease_files.append(lf)
-                if _is_safe_lease_filename(lease_u):
-                    bf = beats_dir / lease_u
-                    if bf not in staged_beat_files:
-                        staged_beat_files.append(bf)
+                atomic_write_text(ldir / lease_target_id(pid), lease_u + "\n")
 
-        # 5. Verify & queue each item parent-before-children with 2h SHA-256 cache & in-place transient retries
+        # 5. Verify each item parent-before-children (deferring queue.tsv & beats/ writes until Step 7 commit!)
         normalize_batch_tsv_crlf(batch_dir)
-        earlier_hashes: list[tuple[str, str]] = []
+        earlier_items: list[tuple[str, str, str, str, tuple[tuple[str, str], ...]]] = []
+        cache_backend_name, cache_backend_scope = _verify_cache_backend_scope(cfg, backend)
         cache_hits = 0
         git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
+        prereq_cache_ctx: dict[str, Any] = {}
 
         for pid, kind, dst, lease_u, file_bytes in validated_items:
             rel_path = f"{'reductions' if kind == 'reduction' else 'proofs'}/{pid}.lean"
@@ -1950,18 +3871,27 @@ def _process_atomic_multi_bundle(
                 fc_dir=sub_fc,
                 file_bytes=file_bytes,
                 git_bin=git_bin,
+                cache_ctx=prereq_cache_ctx,
             )
-            cache_key = _atomic_item_cache_key(pid, rel_path, file_bytes, prereq_hashes, earlier_hashes)
+            earlier_hashes = _relevant_earlier_hashes(pid, file_bytes, earlier_items)
+            cache_key = _atomic_item_cache_key(
+                pid,
+                rel_path,
+                file_bytes,
+                prereq_hashes,
+                earlier_hashes,
+                backend_name=cache_backend_name,
+                backend_scope=cache_backend_scope,
+            )
             cached_entry = _load_verify_cache_entry(cfg, cache_key, expected_bytes=file_bytes)
 
-            materialized_from_cache = False
+            prepared_row: tuple[str, str, str, str] | None = None
             if cached_entry is not None:
                 try:
-                    _materialize_cached_batch_item(cfg, sub_oma, cached_entry, lease_token=lease_u)
+                    prepared_row = _prepare_batch_item_blob(cfg, sub_oma, cached_entry, lease_token=lease_u)
                     cache_hits += 1
-                    materialized_from_cache = True
                     print(
-                        f"[{utc_now_iso()}] [{sub_name}] [cache-hit] {pid} materialized into .oma/batch/ (<2h exact SHA-256)",
+                        f"[{utc_now_iso()}] [{sub_name}] [cache-hit] {pid} verified blob staged (<8h exact SHA-256)",
                         flush=True,
                     )
                 except Exception as exc:
@@ -1971,7 +3901,7 @@ def _process_atomic_multi_bundle(
                         flush=True,
                     )
 
-            if not materialized_from_cache:
+            if prepared_row is None:
                 def _log_retry(att: int, mx: int, delay: float, vr: VerifyResult, _p: str = pid) -> None:
                     print(
                         f"[{utc_now_iso()}] [{sub_name}] RETRYING atomic item {_p} in-place "
@@ -1979,6 +3909,8 @@ def _process_atomic_multi_bundle(
                         flush=True,
                     )
 
+                # Use side-effect-free `oma.sh check` (zero per-item GitHub ls-remote calls) and
+                # commit all verified 5-col queue.tsv rows atomically in Step 7 below.
                 vres = _verify_with_inplace_retries(
                     backend,
                     VerifyRequest(
@@ -1987,76 +3919,111 @@ def _process_atomic_multi_bundle(
                         proof_path=dst,
                         oma_dir=sub_oma,
                         fc_dir=sub_fc,
-                        check_only=False,
+                        check_only=True,
                     ),
                     batch_dir=batch_dir,
                     sub_oma=sub_oma,
                     on_retry=_log_retry,
                 )
 
-                # Remote outage: requeue bundle cleanly back to pending/ (never failed/), keeping 2h cache & leases!
+                # Remote outage: bounded exponential backoff requeue (never drop server leases pre-exhaustion!)
                 if _is_remote_unavailable(vres.exit_code, vres.output):
                     _rollback_atomic_stage(release_desk=False)
+                    remote_retries = int(meta.get("_remote_retries", 0)) + 1
+                    meta["_remote_retries"] = remote_retries
                     if out_state is not None:
                         out_state["remote_unavailable"] = True
-                    claimed_json.replace(cfg.paths.handoff_pending / orig_name)
-                    log_event(
-                        cfg,
-                        "fleet",
-                        "submit_remote_unavailable_requeue",
-                        touch_hb=False,
-                        problem=pid,
-                        rc=vres.exit_code,
-                    )
-                    print(
-                        f"[{utc_now_iso()}] [{sub_name}] REMOTE_UNAVAILABLE on atomic item {pid} "
-                        f"(rc={vres.exit_code}); requeued {orig_name} to pending/",
-                        flush=True,
-                    )
-                    return False, False
-
-                if vres.exit_code != 0 and _INFRA_REQUEUE_RE.search(vres.output):
-                    retries = int(meta.get("_retries", 0)) + 1
-                    if retries <= _MAX_TRANSIENT_RETRIES:
-                        _rollback_atomic_stage(release_desk=False)
-                        meta["_retries"] = retries
+                        out_state["remote_unavailable_problem"] = pid
+                        out_state["remote_unavailable_rc"] = vres.exit_code
+                        out_state["remote_unavailable_retries"] = remote_retries
+                    if remote_retries <= _MAX_REMOTE_UNAVAILABLE_RETRIES:
+                        backoff_sec = _retry_backoff_sec(
+                            remote_retries,
+                            base_sec=_REMOTE_UNAVAILABLE_BASE_BACKOFF_SEC,
+                            cap_sec=_REMOTE_UNAVAILABLE_CAP_BACKOFF_SEC,
+                        )
+                        meta["_next_retry_epoch"] = round(time.time() + backoff_sec, 2)
                         atomic_write_text(
                             cfg.paths.handoff_pending / orig_name,
                             json.dumps(meta, indent=2) + "\n",
                         )
                         claimed_json.unlink(missing_ok=True)
-                        log_event(
-                            cfg,
-                            "fleet",
-                            "submit_infra_requeue",
-                            touch_hb=False,
-                            problem=pid,
-                            retries=retries,
-                        )
+                        if out_state is None or not out_state.get("suppress_remote_event"):
+                            log_event(
+                                cfg,
+                                "fleet",
+                                "submit_remote_unavailable_requeue",
+                                touch_hb=False,
+                                problem=pid,
+                                rc=vres.exit_code,
+                                retries=remote_retries,
+                                backoff_sec=backoff_sec,
+                            )
                         print(
-                            f"[{utc_now_iso()}] [{sub_name}] REQUEUED atomic bundle {orig_name} "
-                            f"(infra/lock retry {retries}/{_MAX_TRANSIENT_RETRIES})",
+                            f"[{utc_now_iso()}] [{sub_name}] REMOTE_UNAVAILABLE on atomic item {pid} "
+                            f"(rc={vres.exit_code}, retry {remote_retries}/{_MAX_REMOTE_UNAVAILABLE_RETRIES}, backoff={backoff_sec:.0f}s); "
+                            f"requeued {orig_name} to pending/",
                             flush=True,
                         )
-                        return False, False
-
-                if vres.exit_code == 0:
-                    inj_ok, inj_err = _maybe_inject_transfer_batch(cfg, sub_oma, vres)
-                    if not inj_ok:
-                        vres = VerifyResult(
-                            exit_code=1,
-                            elapsed_sec=vres.elapsed_sec,
-                            wait_sec=vres.wait_sec,
-                            output=f"TRANSFER_BATCH_INJECT_FAILED: {inj_err}\n{vres.output}".strip(),
-                            backend_name=vres.backend_name,
-                            node_id=getattr(vres, "node_id", "local"),
-                            transfer_batch=getattr(vres, "transfer_batch", None),
+                    else:
+                        meta["_status"] = "quarantine_needs_attention"
+                        meta["_reason"] = "REMOTE_UNAVAILABLE"
+                        meta["_lease_preserved"] = True
+                        meta.pop("_next_retry_epoch", None)
+                        _move_atomic_bundle_to_dir(
+                            cfg.paths.handoff_failed,
+                            staged_paths,
+                            claimed_json,
+                            orig_name,
+                            (
+                                f"QUARANTINE_NEEDS_ATTENTION (REMOTE_UNAVAILABLE): "
+                                f"exhausted {_MAX_REMOTE_UNAVAILABLE_RETRIES} remote outage retries; verified bundle and leases preserved.\n"
+                                f"{vres.output}\n"
+                            ),
                         )
+                        atomic_write_text(cfg.paths.handoff_failed / orig_name, json.dumps(meta, indent=2) + "\n")
+                        _append_result(
+                            cfg,
+                            {
+                                "ts": utc_now_iso(),
+                                "event": "atomic_bundle_fail",
+                                "submitter": sub_name,
+                                "failed_item": pid,
+                                "rc": vres.exit_code,
+                                "status": "quarantine_needs_attention",
+                                "reason": "REMOTE_UNAVAILABLE",
+                                "lease_preserved": True,
+                                "tail": vres.output[-600:],
+                            },
+                        )
+                        log_event(
+                            cfg,
+                            worker_tag,
+                            "submit_fail",
+                            touch_hb=False,
+                            problem=pid,
+                            rc=vres.exit_code,
+                            status="quarantine_needs_attention",
+                            reason="REMOTE_UNAVAILABLE",
+                            lease_preserved=True,
+                        )
+                        if out_state is not None:
+                            out_state["remote_unavailable_quarantined"] = True
+                        print(
+                            f"[{utc_now_iso()}] [{sub_name}] QUARANTINED {orig_name} on {pid} "
+                            f"(REMOTE_UNAVAILABLE exhausted {_MAX_REMOTE_UNAVAILABLE_RETRIES} retries; leases preserved)",
+                            flush=True,
+                        )
+                    return False, False
+
+                if vres.exit_code != 0 and _INFRA_REQUEUE_RE.search(vres.output):
+                    return _requeue_atomic_infra(pid, vres.output, release_on_exhaust=False)
 
                 if vres.exit_code != 0:
                     _rollback_atomic_stage(release_desk=True)
                     if _PROOF_RACED_RE.search(vres.output):
                         add_raced_cache(cfg, pid, vres.output[-200:], permanent=True)
+                        _try_resolve_rescue(cfg, pid, status="abandoned", worker=solver_w)
                         _move_atomic_bundle_to_dir(
                             cfg.paths.handoff_raced,
                             staged_paths,
@@ -2075,6 +4042,16 @@ def _process_atomic_multi_bundle(
                                 "rc": vres.exit_code,
                                 "tail": vres.output[-600:],
                             },
+                        )
+                        log_event(
+                            cfg,
+                            worker_tag,
+                            "submit_raced",
+                            touch_hb=False,
+                            problem=pid,
+                            phase="verify",
+                            rc=vres.exit_code,
+                            reason=vres.output[-200:],
                         )
                         return False, False
 
@@ -2099,23 +4076,81 @@ def _process_atomic_multi_bundle(
                     log_event(cfg, worker_tag, "submit_fail", touch_hb=False, problem=pid, rc=vres.exit_code)
                     return False, False
 
-                # Populate 2h exact-SHA256 verification cache atomically on fresh verified miss
-                q_row, b_sha, b_bytes = _extract_queued_row_and_blob(sub_oma, pid, rel_path, file_bytes, lease_u)
-                _save_verify_cache_entry(
-                    cfg,
-                    cache_key,
-                    item_id=pid,
-                    rel_path=rel_path,
-                    queue_row=q_row,
-                    blob_bytes=b_bytes,
-                    blob_sha=b_sha,
-                )
+                # Reject any unexpected remote transfer_batch rows without mutating queue.tsv mid-bundle
+                if getattr(vres, "transfer_batch", None):
+                    inj_ok, inj_err = _maybe_inject_transfer_batch(
+                        cfg,
+                        sub_oma,
+                        vres,
+                        expected_problem_id=pid,
+                        allowed_rel_paths={rel_path},
+                        validate_only=True,
+                    )
+                    if not inj_ok:
+                        return _requeue_atomic_infra(
+                            pid,
+                            f"TRANSFER_BATCH_INJECT_FAILED: {inj_err}\n{vres.output}".strip(),
+                            release_on_exhaust=False,
+                        )
 
-            earlier_hashes.append((rel_path, hashlib.sha256(file_bytes).hexdigest()))
-            _heartbeat_atomic_batch_locks(cfg, solver_w, item_ids)
+                # Populate 8h exact-SHA256 verification cache (only when backend/node matches scope) & write blob!
+                blob_sha = _git_blob_sha1(file_bytes)
+                eff_lease = _sanitize_lease_token(lease_u) or "none"
+                q_row = f"{int(time.time())}\t{rel_path}\t{blob_sha}\t{lease_target_id(pid)}\t{eff_lease}"
+                vres_backend = str(getattr(vres, "backend_name", "") or "").strip().lower()
+                vres_node = str(getattr(vres, "node_id", "") or "").strip()
+                expected_node = str(getattr(backend, "node_id", "") or "").strip()
+                if (
+                    (not cache_backend_name or not vres_backend or vres_backend == cache_backend_name)
+                    and (not expected_node or not vres_node or vres_node == expected_node)
+                ):
+                    _save_verify_cache_entry(
+                        cfg,
+                        cache_key,
+                        item_id=pid,
+                        rel_path=rel_path,
+                        queue_row=q_row,
+                        blob_bytes=file_bytes,
+                        blob_sha=blob_sha,
+                    )
+                saved_entry = {
+                    "item_id": pid,
+                    "rel_path": rel_path,
+                    "queue_row": q_row,
+                    "blob_sha": blob_sha,
+                    "blob_b64": base64.b64encode(file_bytes).decode("ascii"),
+                }
+                try:
+                    prepared_row = _prepare_batch_item_blob(cfg, sub_oma, saved_entry, lease_token=lease_u)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    return _requeue_atomic_infra(
+                        pid,
+                        f"TRANSFER_BATCH_INJECT_FAILED: {exc}",
+                        release_on_exhaust=False,
+                    )
 
-        # 6. Phase 2 upstream-conflict guard (pre-send — right before committing bundle & flushing!)
-        post_conflicts = _check_upstream_conflicts(cfg, sub_oma, conflict_paths)
+            pending_batch_rows.append(prepared_row)
+            earlier_items.append((pid, kind, rel_path, hashlib.sha256(file_bytes).hexdigest(), tuple(earlier_hashes)))
+
+        # 6. Phase 2 upstream-conflict guard (pre-send — right before single atomic queue.tsv commit!)
+        # Release checkout_sync_lock around the upstream fetch so claims/send.lock is never acquired inside it.
+        checkout_lock_stack.close()
+        post_fetch_status: dict[str, Any] = {}
+        post_conflicts = _check_upstream_conflicts(
+            cfg,
+            sub_oma,
+            conflict_paths,
+            fetch_status=post_fetch_status,
+        )
+        have_checkout_lock = checkout_lock_stack.enter_context(
+            file_lock(checkout_sync_lock_path(cfg, sub_oma), timeout_sec=30.0)
+        )
+        if not have_checkout_lock:
+            return _requeue_atomic_infra(
+                item_ids[0],
+                f"CHECKOUT_SYNC_LOCK_BUSY: timed out re-acquiring checkout lock for {sub_oma}",
+                release_on_exhaust=False,
+            )
         if post_conflicts:
             detail = f"UPSTREAM_CONFLICT (pre-send): {', '.join(post_conflicts)}"
             print(f"[{utc_now_iso()}] [{sub_name}] ABORTED {orig_name} — {detail}", flush=True)
@@ -2124,6 +4159,7 @@ def _process_atomic_multi_bundle(
                 c_stem = Path(cp).stem
                 if c_stem:
                     add_raced_cache(cfg, c_stem, detail, permanent=True)
+                    _try_resolve_rescue(cfg, c_stem, status="abandoned", worker=solver_w)
             _move_atomic_bundle_to_dir(
                 cfg.paths.handoff_raced,
                 staged_paths,
@@ -2142,15 +4178,99 @@ def _process_atomic_multi_bundle(
                     "conflicts": post_conflicts,
                 },
             )
+            log_event(
+                cfg,
+                worker_tag,
+                "submit_raced",
+                touch_hb=False,
+                problem=bundle_root,
+                phase="pre_send",
+                conflicts=post_conflicts,
+            )
             return False, False
+        if not post_fetch_status.get("ok", True):
+            log_event(
+                cfg,
+                "fleet",
+                "upstream_conflict_fetch_warn",
+                touch_hb=False,
+                phase="pre_send",
+                submitter=sub_name,
+                reason=str(post_fetch_status.get("reason") or "")[:200],
+            )
 
-        # All items verified and queued cleanly — move staged files first, then bundle JSON!
+        # 7. Transactional single-rewrite commit into queue.tsv under batch lock guard
+        row_keys_list: list[list[str]] = []
+        new_rows: list[str] = []
+        new_rels: set[str] = set()
+        now_epoch = str(int(time.time()))
+        for refreshed_row, rel_path, _blob_sha, _eff_lease in pending_batch_rows:
+            cols = refreshed_row.split("\t")
+            cols[0] = now_epoch
+            final_row = "\t".join(cols)
+            new_rows.append(final_row)
+            new_rels.add(rel_path)
+            dk = _queue_row_dedup_key(final_row)
+            if dk is not None:
+                committed_row_keys.append(dk)
+                row_keys_list.append(list(dk))
+
+        journal_data["phase"] = "committing"
+        journal_data["bundle_row_keys"] = row_keys_list
+        journal_path = _write_atomic_journal(sub_oma, orig_name, journal_data)
+
+        try:
+            with file_lock(batch_dir / "lock.guard", timeout_sec=10.0) as have_lock:
+                if not have_lock:
+                    raise TimeoutError(f"Timed out waiting for batch lock guard in {batch_dir}")
+                if _oma_batch_lock_is_live(batch_dir / "lock"):
+                    raise TimeoutError("another tools/oma.sh in this clone is using the batch")
+                existing_lines: list[str] = []
+                if q_path.is_file():
+                    try:
+                        for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                            s = ln.rstrip("\r\n")
+                            if not s:
+                                continue
+                            row_cols = s.split("\t")
+                            row_rel = (
+                                row_cols[1].replace("\\", "/")
+                                if len(row_cols) >= 2 and row_cols[0].isdigit()
+                                else row_cols[0].replace("\\", "/")
+                            )
+                            if row_rel in new_rels:
+                                replaced_old_rows.append(s)
+                                continue
+                            existing_lines.append(s)
+                    except OSError:
+                        existing_lines = []
+                existing_lines.extend(new_rows)
+                merged = _dedup_queue_tsv_lines(existing_lines)
+                atomic_write_bytes(q_path, ("\n".join(merged) + "\n").encode("utf-8"))
+                queue_committed = True
+
+                for _refreshed_row, _rel_path, _blob_sha, eff_lease in pending_batch_rows:
+                    if eff_lease != "none" and _is_safe_lease_filename(eff_lease):
+                        beats_dir.mkdir(parents=True, exist_ok=True)
+                        atomic_write_text(beats_dir / eff_lease, now_epoch + "\n")
+        except (TimeoutError, OSError) as exc:
+            return _requeue_atomic_infra(item_ids[0], f"BATCH_COMMIT_DEFERRED: {exc}", release_on_exhaust=False)
+
+        # Commit durable done/ JSON BEFORE unlinking staged .lean files or removing the journal!
+        replace_with_retry(claimed_json, cfg.paths.handoff_done / orig_name)
+        committed = True
         for sp in staged_paths:
             if sp.is_file():
-                sp.unlink(missing_ok=True)
-        claimed_json.replace(cfg.paths.handoff_done / orig_name)
-        for pid in item_ids:
-            _record_done_index(cfg, pid)
+                try:
+                    sp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if journal_path is not None:
+            try:
+                journal_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _record_done_index_many(cfg, item_ids)
         _append_result(
             cfg,
             {
@@ -2171,36 +4291,94 @@ def _process_atomic_multi_bundle(
             items=item_ids,
             cache_hits=cache_hits,
         )
+        for pid in item_ids:
+            _try_resolve_rescue(cfg, pid, status="solved", worker=solver_w)
         return True, True
+    except (TimeoutError, OSError):
+        if not committed:
+            _rollback_atomic_stage(release_desk=False)
+        raise
+    except Exception as exc:
+        if not committed:
+            _rollback_atomic_stage(release_desk=False)
+            _quarantine_bundle_on_error(
+                cfg,
+                sub_oma,
+                sub_name=sub_name,
+                claimed_json=claimed_json,
+                orig_name=orig_name,
+                exc=exc,
+                meta=meta,
+                staged_paths=staged_paths,
+                event_name="atomic_bundle_fail",
+                reason="UNEXPECTED_ERROR",
+            )
+            return False, False
+        raise
     except BaseException:
-        _rollback_atomic_stage(release_desk=False)
+        if not committed:
+            _rollback_atomic_stage(release_desk=False)
         raise
     finally:
+        checkout_lock_stack.close()
         _release_atomic_fifo_ticket(ticket_path)
 
 
-def _referenced_pending_stage_names(cfg: FleetConfig) -> set[str]:
-    """Collect every stage `.lean` filename referenced by live JSON bundles in `pending/` or `processing/`."""
+def _scan_stage_names_in_dir(hdir: Path) -> set[str]:
     names: set[str] = set()
-    for hdir in (cfg.paths.handoff_pending, cfg.paths.handoff_processing):
-        if not hdir.is_dir():
+    if not hdir.is_dir() or is_link_or_junction(hdir):
+        return names
+    for jf in hdir.glob("*.json"):
+        if is_link_or_junction(jf):
             continue
-        for jf in hdir.glob("*.json"):
-            try:
-                meta = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
-                if not isinstance(meta, dict):
-                    continue
-                ps = meta.get("proof_stage")
-                if isinstance(ps, str) and ps.strip():
-                    names.add(Path(ps).name)
-                raw_items = meta.get("items")
-                if isinstance(raw_items, list):
-                    for it in raw_items:
-                        if isinstance(it, dict) and isinstance(it.get("stage_file"), str):
-                            names.add(Path(it["stage_file"]).name)
-            except Exception:
+        try:
+            meta = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(meta, dict):
                 continue
+            ps = meta.get("proof_stage")
+            if isinstance(ps, str) and ps.strip():
+                names.add(Path(ps).name)
+            raw_items = meta.get("items")
+            if isinstance(raw_items, list):
+                for it in raw_items:
+                    if isinstance(it, dict) and isinstance(it.get("stage_file"), str):
+                        names.add(Path(it["stage_file"]).name)
+        except Exception:
+            continue
     return names
+
+
+def _referenced_pending_stage_names(cfg: FleetConfig) -> set[str]:
+    """Collect every stage `.lean` filename referenced by live JSON bundles in `pending/` or `processing/`.
+
+    Scans `pending/` -> `processing/` -> `pending/` and returns the union so bundles moving in either
+    direction mid-sweep are never missed.
+    """
+    names: set[str] = set()
+    names.update(_scan_stage_names_in_dir(cfg.paths.handoff_pending))
+    names.update(_scan_stage_names_in_dir(cfg.paths.handoff_processing))
+    names.update(_scan_stage_names_in_dir(cfg.paths.handoff_pending))
+    return names
+
+
+def _live_handoff_stems(cfg: FleetConfig) -> set[str]:
+    """Collect live bundle stems across `pending/` and `processing/` (union across two pending passes)."""
+    stems: set[str] = set()
+
+    def _collect(hdir: Path, *, strip_owner: bool) -> None:
+        if not hdir.is_dir() or is_link_or_junction(hdir):
+            return
+        for jf in hdir.glob("*.json"):
+            if is_link_or_junction(jf):
+                continue
+            stems.add(jf.stem)
+            if strip_owner and "__" in jf.stem:
+                stems.add(jf.stem.split("__", 1)[1])
+
+    _collect(cfg.paths.handoff_pending, strip_owner=False)
+    _collect(cfg.paths.handoff_processing, strip_owner=True)
+    _collect(cfg.paths.handoff_pending, strip_owner=False)
+    return stems
 
 
 def _recover_orphaned_processing(
@@ -2210,7 +4388,7 @@ def _recover_orphaned_processing(
     *,
     watchdog_sec: int = 300,
 ) -> dict[str, Any]:
-    """Recover dead batch locks, orphaned `handoff/processing/` items, and stale pending debris on startup."""
+    """Recover dead batch locks, atomic journals, orphaned `handoff/processing/` items, and stale pending debris."""
     batch_dir = sub_oma / ".oma" / "batch"
     cleaned: list[str] = _cleanup_dead_batch_locks(sub_oma, after_kill=False)
     normalize_batch_tsv_crlf(batch_dir)
@@ -2228,87 +4406,169 @@ def _recover_orphaned_processing(
     if cleaned:
         print(f"[{utc_now_iso()}] [{safe_sub}] Cleaned stale locks: {cleaned}", flush=True)
 
+    journals_recovered = _recover_atomic_journals(cfg, sub_oma, safe_sub=safe_sub)
+    if journals_recovered:
+        print(f"[{utc_now_iso()}] [{safe_sub}] Recovered uncommitted atomic journal(s): {journals_recovered}", flush=True)
+
     prefix = f"{safe_sub}__"
-    batch_idx = load_sibling_batch_index(cfg)
+    batch_idx: Any = None
+    owner_rel_cache: dict[Path, set[str]] = {}
     promoted: list[str] = []
     recovered: list[str] = []
 
-    for p in list(cfg.paths.handoff_processing.glob("*.json")):
-        adopt = False
-        orig = p.name
-        if p.name.startswith(prefix):
-            adopt = True
-            orig = p.name[len(prefix) :]
-        elif "__" in p.name:
-            owner_name, rest = p.name.split("__", 1)
-            if _daemon_owner_is_dead(cfg, owner_name):
-                adopt = True
-                orig = rest
-        elif safe_sub == "submitter":
-            # Only adopt unprefixed legacy items (never steal custom-named live daemons!)
-            adopt = True
+    def _get_batch_idx() -> Any:
+        nonlocal batch_idx
+        if batch_idx is None:
+            batch_idx = load_sibling_batch_index(cfg)
+        return batch_idx
+
+    def _get_owner_all_rels(owner_oma: Path) -> set[str]:
+        if owner_oma not in owner_rel_cache:
+            _act, all_r, _keys, _site = _load_oma_checkout_rel_paths(owner_oma)
+            owner_rel_cache[owner_oma] = all_r
+        return owner_rel_cache[owner_oma]
+
+    if cfg.paths.handoff_processing.is_dir() and not is_link_or_junction(cfg.paths.handoff_processing):
+        for p in list(cfg.paths.handoff_processing.glob("*.json")):
+            if is_link_or_junction(p):
+                continue
+            adopt = False
             orig = p.name
-        if not adopt:
-            continue
+            owner_oma = sub_oma
+            if p.name.startswith(prefix):
+                adopt = True
+                orig = p.name[len(prefix) :]
+            elif "__" in p.name:
+                owner_name, rest = p.name.split("__", 1)
+                if _daemon_owner_is_dead(cfg, owner_name):
+                    adopt = True
+                    orig = rest
+                    try:
+                        cand_oma = cfg.paths.submitter_oma(owner_name)
+                        if cand_oma.is_dir():
+                            owner_oma = cand_oma
+                            owner_recovered = _recover_atomic_journals(cfg, owner_oma, safe_sub=safe_sub)
+                            if owner_recovered:
+                                journals_recovered.extend(owner_recovered)
+                                print(
+                                    f"[{utc_now_iso()}] [{safe_sub}] Recovered uncommitted atomic journal(s) for {owner_name}: {owner_recovered}",
+                                    flush=True,
+                                )
+                                batch_idx = None
+                                owner_rel_cache.pop(owner_oma, None)
+                    except ValueError:
+                        pass
+            elif safe_sub == "submitter":
+                # Only adopt unprefixed legacy items (never steal custom-named live daemons!)
+                adopt = True
+                orig = p.name
+            if not adopt:
+                continue
 
-        # If already queued/sent in any .oma/batch/*.tsv, promote straight to done/ to avoid duplicate submit!
-        prob = ""
-        promote_ids: list[str] = []
-        try:
-            m = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(m, dict) and m.get("bundle_type") == "atomic_multi" and isinstance(m.get("items"), list):
-                proof_items = [
-                    clean_problem_id(str(it.get("problem", "")))
-                    for it in m["items"]
-                    if isinstance(it, dict) and str(it.get("kind", "proof")) != "reduction" and it.get("problem")
-                ]
-                if proof_items and all(pid in batch_idx.proof_hits for pid in proof_items):
-                    promote_ids = [
-                        clean_problem_id(str(it.get("problem", "")))
-                        for it in m["items"]
-                        if isinstance(it, dict) and it.get("problem")
-                    ]
-            elif isinstance(m, dict):
-                prob = clean_problem_id(str(m.get("problem", "")))
-                if prob and prob in batch_idx.proof_hits:
-                    promote_ids = [prob]
-        except Exception:
-            promote_ids = []
+            # Only auto-promote non-allow_shorter items whose full item set (including reductions) is present.
+            prob = ""
+            promote_ids: list[str] = []
+            try:
+                m = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(m, dict) and bool(m.get("allow_shorter", False)):
+                    promote_ids = []
+                elif isinstance(m, dict) and m.get("bundle_type") == "atomic_multi" and isinstance(m.get("items"), list):
+                    expected_items: list[tuple[str, str]] = []
+                    valid_bundle = len(m["items"]) > 0
+                    for it in m["items"]:
+                        if not isinstance(it, dict) or bool(it.get("allow_shorter", False)):
+                            valid_bundle = False
+                            break
+                        it_pid = clean_problem_id(str(it.get("problem", "")))
+                        it_kind = str(it.get("kind", "proof"))
+                        if not it_pid or it_kind not in ("proof", "reduction"):
+                            valid_bundle = False
+                            break
+                        rel = f"{'reductions' if it_kind == 'reduction' else 'proofs'}/{it_pid}.lean"
+                        expected_items.append((it_pid, rel))
+                    if valid_bundle and expected_items:
+                        owner_all_rels = _get_owner_all_rels(owner_oma)
+                        if all(rel in owner_all_rels for _, rel in expected_items):
+                            promote_ids = [it_pid for it_pid, _ in expected_items]
+                elif isinstance(m, dict):
+                    prob = clean_problem_id(str(m.get("problem", "")))
+                    if prob and prob in _get_batch_idx().proof_hits:
+                        promote_ids = [prob]
+            except Exception:
+                promote_ids = []
 
-        if promote_ids:
-            print(f"[{utc_now_iso()}] [{safe_sub}] PROMOTING already-queued item to done: {orig}", flush=True)
-            p.replace(cfg.paths.handoff_done / orig)
-            for pid in promote_ids:
-                _record_done_index(cfg, pid)
-            promoted.append(orig)
-        else:
-            print(f"[{utc_now_iso()}] [{safe_sub}] RECOVERING interrupted item back to pending: {orig}", flush=True)
-            p.replace(cfg.paths.handoff_pending / orig)
-            recovered.append(orig)
+            if promote_ids:
+                print(f"[{utc_now_iso()}] [{safe_sub}] PROMOTING already-queued item to done: {orig}", flush=True)
+                replace_with_retry(p, cfg.paths.handoff_done / orig)
+                _record_done_index_many(cfg, promote_ids)
+                promoted.append(orig)
+            else:
+                print(f"[{utc_now_iso()}] [{safe_sub}] RECOVERING interrupted item back to pending: {orig}", flush=True)
+                replace_with_retry(p, cfg.paths.handoff_pending / orig)
+                recovered.append(orig)
 
-    # Sweep aged orphan .lean / .json.tmp debris in pending/ with no matching live JSON bundle
-    now_t = time.time()
-    live_stems = {j.stem for j in cfg.paths.handoff_pending.glob("*.json")}
-    live_stage_names = _referenced_pending_stage_names(cfg)
-    for orphan in list(cfg.paths.handoff_pending.glob("*.lean")) + list(cfg.paths.handoff_pending.glob("*.tmp")):
-        try:
-            if (
-                (now_t - orphan.stat().st_mtime) > _ORPHAN_STAGE_GRACE_SEC
-                and orphan.stem not in live_stems
-                and orphan.name not in live_stage_names
-            ):
-                orphan.unlink(missing_ok=True)
-        except OSError:
-            pass
+    # Sweep aged orphan .lean / .json.tmp debris in pending/ with double-check across pending/ and processing/
+    if cfg.paths.handoff_pending.is_dir() and not is_link_or_junction(cfg.paths.handoff_pending):
+        now_t = time.time()
+        live_stems = _live_handoff_stems(cfg)
+        live_stage_names = _referenced_pending_stage_names(cfg)
+        orphan_candidates: list[Path] = []
+        for orphan in list(cfg.paths.handoff_pending.glob("*.lean")) + list(cfg.paths.handoff_pending.glob("*.tmp")):
+            if is_link_or_junction(orphan):
+                continue
+            try:
+                if (
+                    (now_t - orphan.stat().st_mtime) > _ORPHAN_STAGE_GRACE_SEC
+                    and orphan.stem not in live_stems
+                    and orphan.name not in live_stage_names
+                ):
+                    orphan_candidates.append(orphan)
+            except OSError:
+                continue
+        if orphan_candidates:
+            recheck_stems = live_stems | _live_handoff_stems(cfg)
+            recheck_stage_names = live_stage_names | _referenced_pending_stage_names(cfg)
+            for orphan in orphan_candidates:
+                if is_link_or_junction(orphan):
+                    continue
+                try:
+                    if (
+                        (time.time() - orphan.stat().st_mtime) > _ORPHAN_STAGE_GRACE_SEC
+                        and orphan.stem not in recheck_stems
+                        and orphan.name not in recheck_stage_names
+                    ):
+                        orphan.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-    return {"cleaned_locks": cleaned, "promoted": promoted, "recovered": recovered}
+    return {
+        "cleaned_locks": cleaned,
+        "journals_recovered": journals_recovered,
+        "promoted": promoted,
+        "recovered": recovered,
+    }
 
 
-def _prune_conflicted_atomic_rows_before_send(cfg: FleetConfig, sub_oma: Path) -> list[str]:
+def _prune_conflicted_atomic_rows_before_send(
+    cfg: FleetConfig,
+    sub_oma: Path,
+    *,
+    sub_name: str = "",
+    dropped_out: list[str] | None = None,
+) -> list[str]:
     """Pre-send guard: drop any `queue.tsv` proof/reduction rows (and dependent children) conflicted on upstream/main."""
+    if dropped_out is not None:
+        dropped_out.clear()
     batch_dir = sub_oma / ".oma" / "batch"
     q_path = batch_dir / "queue.tsv"
     if not q_path.is_file():
+        return []
+    if _oma_batch_lock_is_live(batch_dir / "lock"):
+        print(
+            "[warn] skipping pre-send conflict pruning: .oma/batch/lock is live",
+            file=sys.stderr,
+            flush=True,
+        )
         return []
     try:
         rows = [ln.rstrip("\r\n") for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
@@ -2317,7 +4577,6 @@ def _prune_conflicted_atomic_rows_before_send(cfg: FleetConfig, sub_oma: Path) -
     if not rows:
         return []
 
-    parsed_rows: list[tuple[str, str, str]] = []
     check_items: list[tuple[str, str]] = []
     for row in rows:
         cols = row.split("\t")
@@ -2327,12 +4586,6 @@ def _prune_conflicted_atomic_rows_before_send(cfg: FleetConfig, sub_oma: Path) -
             if c.startswith(("proofs/", "reductions/", "statements/")) and c.endswith(".lean"):
                 rel = c
                 break
-        row_lease = ""
-        if len(cols) >= 5:
-            cand_lease = cols[4].strip()
-            if cand_lease and cand_lease.lower() != "none":
-                row_lease = cand_lease
-        parsed_rows.append((row, rel, row_lease))
         if rel.startswith("reductions/") and rel.endswith(".lean"):
             rid = rel[len("reductions/") : -5]
             check_items.append((rid, "reduction"))
@@ -2344,7 +4597,23 @@ def _prune_conflicted_atomic_rows_before_send(cfg: FleetConfig, sub_oma: Path) -
         return []
 
     check_paths = _atomic_conflict_rel_paths(check_items)
-    conflicts = _check_upstream_conflicts(cfg, sub_oma, check_paths)
+    fetch_status: dict[str, Any] = {}
+    conflicts = _check_upstream_conflicts(
+        cfg,
+        sub_oma,
+        check_paths,
+        holds_send_lock=True,
+        fetch_status=fetch_status,
+    )
+    if not fetch_status.get("ok", True):
+        log_event(
+            cfg,
+            "fleet",
+            "upstream_conflict_fetch_warn",
+            touch_hb=False,
+            phase="pre_send_prune",
+            reason=str(fetch_status.get("reason") or "")[:200],
+        )
     if not conflicts:
         return []
 
@@ -2359,81 +4628,200 @@ def _prune_conflicted_atomic_rows_before_send(cfg: FleetConfig, sub_oma: Path) -
 
     kept_parsed: list[tuple[str, str, str]] = []
     dropped_parsed: list[tuple[str, str, str]] = []
-    for row, rel, row_lease in parsed_rows:
-        drop = False
-        if rel in conflict_set:
-            drop = True
-        elif rel.startswith(("proofs/", "reductions/")) and rel.endswith(".lean"):
-            stem = Path(rel).stem
-            if any(stem == bp or stem.startswith(f"{bp}.") for bp in bad_prefixes):
+    live_leases: set[str] = set()
+    live_targets: set[str] = set()
+    with file_lock(batch_dir / "lock.guard", timeout_sec=10.0) as have_lock:
+        if not have_lock:
+            print(
+                "[warn] skipping pre-send conflict pruning: timed out waiting for .oma/batch/lock.guard",
+                file=sys.stderr,
+                flush=True,
+            )
+            return []
+        if _oma_batch_lock_is_live(batch_dir / "lock"):
+            print(
+                "[warn] skipping pre-send conflict pruning: .oma/batch/lock is live",
+                file=sys.stderr,
+                flush=True,
+            )
+            return []
+        if not q_path.is_file():
+            return []
+        try:
+            cur_rows = [
+                ln.rstrip("\r\n")
+                for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip()
+            ]
+        except OSError:
+            return []
+
+        for row in cur_rows:
+            cols = row.split("\t")
+            rel = ""
+            for col in cols:
+                c = col.strip().replace("\\", "/")
+                if c.startswith(("proofs/", "reductions/", "statements/")) and c.endswith(".lean"):
+                    rel = c
+                    break
+            row_lease = ""
+            if len(cols) >= 5:
+                cand_lease = cols[4].strip()
+                if cand_lease and cand_lease.lower() != "none":
+                    row_lease = cand_lease
+            drop = False
+            if rel in conflict_set:
                 drop = True
-            elif any(anc in bad_proofs for anc in ancestor_ids(stem)):
-                drop = True
-        if drop:
-            dropped_parsed.append((row, rel, row_lease))
-        else:
-            kept_parsed.append((row, rel, row_lease))
+            elif rel.startswith(("proofs/", "reductions/")) and rel.endswith(".lean"):
+                stem = Path(rel).stem
+                if any(stem == bp or stem.startswith(f"{bp}.") for bp in bad_prefixes):
+                    drop = True
+                elif any(anc in bad_proofs for anc in ancestor_ids(stem)):
+                    drop = True
+            if drop:
+                dropped_parsed.append((row, rel, row_lease))
+            else:
+                kept_parsed.append((row, rel, row_lease))
 
-    if dropped_parsed:
-        kept_rows = [r for r, _, _ in kept_parsed]
-        if not kept_rows:
-            q_path.unlink(missing_ok=True)
-        else:
-            atomic_write_bytes(q_path, ("\n".join(kept_rows) + "\n").encode("utf-8"))
+        if dropped_parsed:
+            kept_rows = _dedup_queue_tsv_lines([r for r, _, _ in kept_parsed])
+            if not kept_rows:
+                q_path.unlink(missing_ok=True)
+            else:
+                atomic_write_bytes(q_path, ("\n".join(kept_rows) + "\n").encode("utf-8"))
 
-        # Preserve leases/beats still referenced by remaining queue.tsv or sending.tsv rows
-        live_leases: set[str] = {rl for _, _, rl in kept_parsed if rl}
-        live_targets: set[str] = set()
-        for _, rel, _ in kept_parsed:
-            if rel.startswith(("proofs/", "reductions/")) and rel.endswith(".lean"):
-                live_targets.add(lease_target_id(Path(rel).stem))
+            live_leases = {rl for _, _, rl in kept_parsed if rl}
+            for _, rel, _ in kept_parsed:
+                if rel.startswith(("proofs/", "reductions/")) and rel.endswith(".lean"):
+                    live_targets.add(lease_target_id(Path(rel).stem))
 
-        sending_path = batch_dir / "sending.tsv"
-        if sending_path.is_file():
-            try:
-                sending_bytes = sending_path.read_bytes()
-                live_leases.update(_collect_tsv_leases(sending_bytes))
-                for ln in sending_bytes.decode("utf-8", errors="replace").splitlines():
-                    for sc in ln.split("\t"):
-                        c = sc.strip().replace("\\", "/")
-                        if c.startswith(("proofs/", "reductions/")) and c.endswith(".lean"):
-                            live_targets.add(lease_target_id(Path(c).stem))
-                            break
-            except OSError:
-                pass
+            sending_path = batch_dir / "sending.tsv"
+            if sending_path.is_file():
+                try:
+                    sending_bytes = sending_path.read_bytes()
+                    live_leases.update(_collect_tsv_leases(sending_bytes))
+                    for ln in sending_bytes.decode("utf-8", errors="replace").splitlines():
+                        for sc in ln.split("\t"):
+                            c = sc.strip().replace("\\", "/")
+                            if c.startswith(("proofs/", "reductions/")) and c.endswith(".lean"):
+                                live_targets.add(lease_target_id(Path(c).stem))
+                                break
+                except OSError:
+                    pass
 
-        beats_dir = batch_dir / "beats"
-        leases_dir = sub_oma / ".oma" / "leases"
-        released_leases: set[str] = set()
-        for _, rel, row_lease in dropped_parsed:
-            stem = Path(rel).stem if rel.endswith(".lean") else ""
-            target_id = lease_target_id(stem) if stem else ""
-            cand_leases: list[str] = []
-            if row_lease:
-                cand_leases.append(row_lease)
-            if target_id and target_id not in live_targets:
-                lf = leases_dir / target_id
-                if lf.is_file():
-                    try:
-                        file_lease = lf.read_text(encoding="utf-8", errors="replace").strip()
-                        if file_lease and file_lease.lower() != "none" and file_lease not in cand_leases:
-                            cand_leases.append(file_lease)
-                    except OSError:
-                        pass
-                    lf.unlink(missing_ok=True)
-            for lu in cand_leases:
+            beats_dir = batch_dir / "beats"
+            leases_dir = sub_oma / ".oma" / "leases"
+            local_cand_leases: list[str] = []
+            for _, rel, row_lease in dropped_parsed:
+                stem = Path(rel).stem if rel.endswith(".lean") else ""
+                target_id = lease_target_id(stem) if stem else ""
+                if row_lease and row_lease not in local_cand_leases:
+                    local_cand_leases.append(row_lease)
+                if target_id and target_id not in live_targets:
+                    lf = leases_dir / target_id
+                    if lf.is_file():
+                        try:
+                            file_lease = lf.read_text(encoding="utf-8", errors="replace").strip()
+                            if file_lease and file_lease.lower() != "none" and file_lease not in local_cand_leases:
+                                local_cand_leases.append(file_lease)
+                        except OSError:
+                            pass
+                        lf.unlink(missing_ok=True)
+            for lu in local_cand_leases:
                 if lu in live_leases:
                     continue
                 if beats_dir.is_dir() and _is_safe_lease_filename(lu):
                     (beats_dir / lu).unlink(missing_ok=True)
-                if lu not in released_leases:
-                    released_leases.add(lu)
-                    release_desk_lease(lu, reason="other", cfg=cfg)
 
+    if dropped_parsed:
+        released_leases: set[str] = set()
+        for _, _rel, row_lease in dropped_parsed:
+            if row_lease and row_lease not in live_leases and row_lease not in released_leases:
+                released_leases.add(row_lease)
+                release_desk_lease(row_lease, reason="other", cfg=cfg)
         for cp in sorted(conflict_set):
             c_stem = Path(cp).stem
             if c_stem:
                 add_raced_cache(cfg, c_stem, f"UPSTREAM_CONFLICT (pre-send): {cp}", permanent=True)
+                _try_resolve_rescue(cfg, c_stem, status="abandoned")
+
+        dropped_rels = list(dict.fromkeys(rel for _, rel, _ in dropped_parsed if rel))
+        dropped_ids = [Path(rel).stem for rel in dropped_rels if rel]
+        child_dropped = [rel for rel in dropped_rels if rel not in conflict_set]
+        if dropped_out is not None:
+            dropped_out.clear()
+            dropped_out.extend(dropped_rels)
+        if child_dropped:
+            ts_tag = int(time.time())
+            nonce = uuid.uuid4().hex[:6]
+            cfg.paths.handoff_raced.mkdir(parents=True, exist_ok=True)
+            for rel in child_dropped:
+                c_stem = Path(rel).stem
+                if not c_stem:
+                    continue
+                rec = {
+                    "bundle_type": "pruned_child",
+                    "event": "pre_send_upstream_conflict_child_dropped",
+                    "problem": c_stem,
+                    "rel_path": rel,
+                    "conflicts": sorted(conflict_set),
+                    "reason": f"dependent child dropped because upstream conflicted on {', '.join(sorted(conflict_set))}",
+                    "ts": utc_now_iso(),
+                }
+                try:
+                    atomic_write_text(
+                        cfg.paths.handoff_raced / f"{ts_tag}_pruned_{nonce}_{c_stem}.json",
+                        json.dumps(rec, indent=2) + "\n",
+                    )
+                except OSError:
+                    pass
+        _append_result(
+            cfg,
+            {
+                "ts": utc_now_iso(),
+                "event": "pre_send_upstream_conflict",
+                "submitter": sub_name or sub_oma.parent.name,
+                "conflicts": conflicts,
+                "dropped_rels": dropped_rels,
+                "dropped_ids": dropped_ids,
+                "dropped_children": child_dropped,
+            },
+        )
+        log_event(
+            cfg,
+            "fleet",
+            "pre_send_upstream_conflict",
+            touch_hb=False,
+            submitter=sub_name or sub_oma.parent.name,
+            conflicts=conflicts,
+            dropped_rels=dropped_rels,
+            dropped_ids=dropped_ids,
+            dropped_children=child_dropped,
+        )
+    elif conflicts:
+        _append_result(
+            cfg,
+            {
+                "ts": utc_now_iso(),
+                "event": "pre_send_upstream_conflict",
+                "submitter": sub_name or sub_oma.parent.name,
+                "conflicts": conflicts,
+                "dropped_rels": [],
+                "dropped_ids": [],
+                "dropped_children": [],
+            },
+        )
+        log_event(
+            cfg,
+            "fleet",
+            "pre_send_upstream_conflict",
+            touch_hb=False,
+            submitter=sub_name or sub_oma.parent.name,
+            conflicts=conflicts,
+            dropped_rels=[],
+            dropped_ids=[],
+            dropped_children=[],
+        )
 
     return conflicts
 
@@ -2450,6 +4838,16 @@ def run_submitter_daemon(
     """Dedicated background submitter loop draining `handoff/pending` and flushing batches cleanly."""
     cfg.paths.ensure_runtime_dirs()
     safe_sub = normalize_worker_id(sub_name, allow_empty=False)
+    if (
+        safe_sub in RESERVED_WORKER_IDS
+        or safe_sub.startswith(("pool_", "overseer_"))
+        or (is_reserved_worker_id(safe_sub) and not safe_sub.startswith("submitter"))
+    ):
+        print(
+            f"ERROR: Submitter name {safe_sub!r} collides with a reserved daemon/prefix namespace.",
+            file=sys.stderr,
+        )
+        return 2
     sub_oma = cfg.paths.submitter_oma(safe_sub)
     sub_fc = cfg.paths.submitter_fc(safe_sub)
     if not sub_oma.is_dir():
@@ -2489,36 +4887,45 @@ def run_submitter_daemon(
     f_min, f_idle, watchdog_sec = _reload_submit_cfg()
     sub_cfg = cfg.data.get("submission", {}) or {}
 
-    # Shared state for 30s background heartbeat thread
+    # Shared state for 30s background heartbeat thread (throttles redundant identical-state writes)
     hb_file = cfg.paths.handoff_dir / f"daemon_{safe_sub}.heartbeat"
     hb_state = {"state": "starting"}
+    hb_lock = threading.Lock()
+    hb_meta = {"state": "", "mono": 0.0}
     hb_stop = threading.Event()
 
-    def _write_hb() -> None:
-        ext_blk = read_external_blocker(cfg)
-        payload: dict[str, Any] = {
-            "sub": safe_sub,
-            "pid": os.getpid(),
-            "boot_id": host_boot_id(),
-            "proc_start": process_start_id(os.getpid()),
-            "ts": utc_now_iso(),
-            "ts_epoch": round(time.time(), 2),
-            "state": hb_state["state"],
-        }
-        if ext_blk:
-            payload["blocked_external"] = ext_blk
-        elif is_paused(cfg):
-            payload["paused"] = True
-        try:
-            atomic_write_text(hb_file, json.dumps(payload, separators=(",", ":")) + "\n")
-        except OSError:
-            pass
+    def _write_hb(*, force: bool = False) -> None:
+        with hb_lock:
+            cur_state = hb_state["state"]
+            now_m = time.monotonic()
+            if not force and hb_meta["state"] == cur_state and (now_m - hb_meta["mono"]) < 25.0:
+                return
+            ext_blk = read_external_blocker(cfg)
+            payload: dict[str, Any] = {
+                "sub": safe_sub,
+                "pid": os.getpid(),
+                "boot_id": host_boot_id(),
+                "proc_start": process_start_id(os.getpid()),
+                "ts": utc_now_iso(),
+                "ts_epoch": round(time.time(), 2),
+                "state": cur_state,
+            }
+            if ext_blk:
+                payload["blocked_external"] = ext_blk
+            elif is_paused(cfg):
+                payload["paused"] = True
+            try:
+                atomic_write_text(hb_file, json.dumps(payload, separators=(",", ":")) + "\n")
+                hb_meta["state"] = cur_state
+                hb_meta["mono"] = now_m
+            except OSError:
+                pass
 
     def _hb_loop() -> None:
         while not hb_stop.wait(30.0):
             _write_hb()
 
-    _write_hb()
+    _write_hb(force=True)
     hb_thread = threading.Thread(target=_hb_loop, daemon=True)
     hb_thread.start()
 
@@ -2540,7 +4947,9 @@ def run_submitter_daemon(
             installed_sigterm = False
 
     try:
-        # 2. Startup recovery: dual dead batch lock cleanup, CRLF fix, stale ref locks, dead-submitter adoption
+        # 2. Startup log rotation & recovery: dual dead batch lock cleanup, CRLF fix, stale ref locks, dead-submitter adoption
+        _maybe_rotate_daemon_log(cfg, safe_sub)
+        last_log_rotate = time.monotonic()
         batch_dir = sub_oma / ".oma" / "batch"
         _recover_orphaned_processing(cfg, safe_sub, sub_oma, watchdog_sec=watchdog_sec)
 
@@ -2550,6 +4959,10 @@ def run_submitter_daemon(
         # Initialize negative so freshly booted hosts and `--once` flush immediately!
         last_send_attempt = time.monotonic() - send_cooldown - 1.0
         send_consec_fails = 0
+        site_hold_active = False
+        remote_unavail_streak = 0
+        remote_unavail_until_mono = 0.0
+        last_remote_unavail_event_mono = -1e9
         last_unsent_digest = ""
         force_flush_next = False
         need_fork_sync = False
@@ -2560,29 +4973,72 @@ def run_submitter_daemon(
             flush=True,
         )
 
+        stop_file = cfg.paths.daemons_dir / f"{safe_sub}.stop"
+        my_pid = os.getpid()
+        my_boot = host_boot_id()
+        my_start = process_start_id(my_pid)
+
+        def _stop_requested() -> bool:
+            return _stop_sentinel_matches_self(stop_file, my_pid=my_pid, my_boot=my_boot, my_start=my_start)
+
+        def _sleep_interruptible(seconds: float) -> bool:
+            deadline = time.monotonic() + max(0.0, float(seconds))
+            while True:
+                if _stop_requested():
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                time.sleep(min(0.2, remaining))
+
         while True:
+            if _stop_requested():
+                raise _ShutdownSignal("Stop sentinel requested shutdown")
             claimed_json: Path | None = None
+            meta: dict[str, Any] | None = None
             orig_name = ""
             saw_remote_unavailable = False
+            had_send_failure = False
             try:
                 f_min, f_idle, watchdog_sec = _reload_submit_cfg()
+                if (time.monotonic() - last_log_rotate) >= 60.0:
+                    _maybe_rotate_daemon_log(cfg, safe_sub)
+                    last_log_rotate = time.monotonic()
                 hb_state["state"] = "idle"
                 _write_hb()
 
-                # Atomically claim shallowest pending proof first (prioritize tree closures!)
-                candidates = sorted(
-                    cfg.paths.handoff_pending.glob("*.json"),
-                    key=lambda p: (len(re.findall(r"\.R\d+", p.name)), p.name),
-                )
-                for cand in candidates:
-                    dst = cfg.paths.handoff_processing / f"{safe_sub}__{cand.name}"
-                    try:
-                        cand.replace(dst)
-                        claimed_json = dst
-                        orig_name = cand.name
-                        break
-                    except OSError:
-                        continue
+                # Atomically claim shallowest pending proof first (prioritize tree closures!),
+                # skipping new claims while per-daemon REMOTE_UNAVAILABLE backoff is active.
+                now_mono_loop = time.monotonic()
+                if now_mono_loop >= remote_unavail_until_mono:
+                    candidates = sorted(
+                        (
+                            p
+                            for p in cfg.paths.handoff_pending.glob("*.json")
+                            if not is_link_or_junction(p)
+                        ),
+                        key=lambda p: (len(re.findall(r"\.R\d+", p.name)), p.name),
+                    )
+                    now_epoch = time.time()
+                    for cand in candidates:
+                        try:
+                            raw_meta = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(raw_meta, dict):
+                                next_retry = float(raw_meta.get("_next_retry_epoch") or 0.0)
+                                if math.isfinite(next_retry) and next_retry > now_epoch:
+                                    continue
+                        except FileNotFoundError:
+                            continue
+                        except (OSError, ValueError, TypeError):
+                            pass
+                        dst = cfg.paths.handoff_processing / f"{safe_sub}__{cand.name}"
+                        try:
+                            cand.replace(dst)
+                            claimed_json = dst
+                            orig_name = cand.name
+                            break
+                        except OSError:
+                            continue
 
                 if claimed_json is not None:
                     hb_state["state"] = "verifying"
@@ -2596,11 +5052,34 @@ def run_submitter_daemon(
                             # Poison-pill quarantine: corrupt JSON goes straight to failed/
                             claimed_json.replace(cfg.paths.handoff_failed / orig_name)
                             atomic_write_text(cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log", f"CORRUPT_JSON: {exc}\n")
+                            _append_result(
+                                cfg,
+                                {
+                                    "ts": utc_now_iso(),
+                                    "event": "submit_fail",
+                                    "submitter": safe_sub,
+                                    "bundle": orig_name,
+                                    "reason": "CORRUPT_JSON",
+                                    "error": str(exc)[:200],
+                                },
+                            )
+                            log_event(
+                                cfg,
+                                "fleet",
+                                "submit_fail",
+                                touch_hb=False,
+                                bundle=orig_name,
+                                reason="CORRUPT_JSON",
+                                error=str(exc)[:200],
+                            )
                             claimed_json = None
                             continue
 
                         if meta.get("bundle_type") == "atomic_multi":
-                            bundle_state: dict[str, Any] = {}
+                            suppress_ev = (
+                                time.monotonic() - last_remote_unavail_event_mono
+                            ) < _REMOTE_UNAVAILABLE_EVENT_MIN_INTERVAL_SEC
+                            bundle_state: dict[str, Any] = {"suppress_remote_event": suppress_ev}
                             ok_b, need_f = _process_atomic_multi_bundle(
                                 cfg,
                                 backend,
@@ -2615,37 +5094,115 @@ def run_submitter_daemon(
                             claimed_json = None
                             if bundle_state.get("remote_unavailable"):
                                 saw_remote_unavailable = True
+                                if not suppress_ev:
+                                    last_remote_unavail_event_mono = time.monotonic()
+                            else:
+                                remote_unavail_streak = 0
+                                remote_unavail_until_mono = 0.0
                             if ok_b:
                                 last_queue_activity = time.monotonic()
-                                if need_f:
+                                if need_f and send_consec_fails == 0 and not site_hold_active:
                                     force_flush_next = True
                                     send_cooldown = 0.0
                         else:
-                            prob = clean_problem_id(str(meta["problem"]))
-                            stage_lean = _resolve_stage_path(cfg, str(meta["proof_stage"]), cfg.paths.handoff_pending)
-                            worker_tag = str(meta.get("worker", "unknown"))
-                            allow_shorter = bool(meta.get("allow_shorter", False))
-                            lease_uuid = str(meta.get("lease") or "")
-                            expected_sha = str(meta.get("sha256") or "")
-
-                            if not stage_lean.is_file():
+                            try:
+                                prob = validate_problem_id(meta.get("problem"))
+                            except ValueError as exc:
+                                w_bad = str(meta.get("worker", "unknown"))
                                 claimed_json.replace(cfg.paths.handoff_failed / orig_name)
                                 atomic_write_text(
                                     cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log",
-                                    f"MISSING_STAGE_FILE: {stage_lean}\n",
+                                    f"INVALID_PROBLEM_ID: {exc}\n",
+                                )
+                                _append_result(
+                                    cfg,
+                                    {
+                                        "ts": utc_now_iso(),
+                                        "event": "submit_fail",
+                                        "submitter": safe_sub,
+                                        "worker": w_bad,
+                                        "bundle": orig_name,
+                                        "reason": "INVALID_PROBLEM_ID",
+                                        "error": str(exc)[:200],
+                                    },
+                                )
+                                log_event(
+                                    cfg,
+                                    w_bad,
+                                    "submit_fail",
+                                    touch_hb=False,
+                                    bundle=orig_name,
+                                    reason="INVALID_PROBLEM_ID",
+                                    error=str(exc)[:200],
+                                )
+                                claimed_json = None
+                                continue
+
+                            raw_stage = meta.get("proof_stage")
+                            stage_lean = _resolve_stage_path(
+                                cfg, str(raw_stage or ""), cfg.paths.handoff_pending
+                            )
+                            worker_tag = str(meta.get("worker", "unknown"))
+                            allow_shorter = bool(meta.get("allow_shorter", False))
+                            lease_uuid = _sanitize_lease_token(meta.get("lease"))
+                            expected_sha = str(meta.get("sha256") or "")
+
+                            if stage_lean is None:
+                                claimed_json.replace(cfg.paths.handoff_failed / orig_name)
+                                atomic_write_text(
+                                    cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log",
+                                    f"INVALID_OR_MISSING_STAGE_FILE: {raw_stage!r}\n",
                                 )
                                 _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
+                                _append_result(
+                                    cfg,
+                                    {
+                                        "ts": utc_now_iso(),
+                                        "event": "submit_fail",
+                                        "submitter": safe_sub,
+                                        "problem": prob,
+                                        "worker": worker_tag,
+                                        "reason": "INVALID_OR_MISSING_STAGE_FILE",
+                                    },
+                                )
+                                log_event(
+                                    cfg,
+                                    worker_tag,
+                                    "submit_fail",
+                                    touch_hb=False,
+                                    problem=prob,
+                                    reason="INVALID_OR_MISSING_STAGE_FILE",
+                                )
                                 claimed_json = None
                                 continue
 
                             if expected_sha and _sha256_file(stage_lean) != expected_sha:
-                                stage_lean.replace(cfg.paths.handoff_failed / stage_lean.name)
-                                claimed_json.replace(cfg.paths.handoff_failed / orig_name)
+                                replace_with_retry(claimed_json, cfg.paths.handoff_failed / orig_name)
+                                replace_with_retry(stage_lean, cfg.paths.handoff_failed / stage_lean.name)
                                 atomic_write_text(
                                     cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log",
                                     f"SHA256_MISMATCH: expected {expected_sha}\n",
                                 )
                                 _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
+                                _append_result(
+                                    cfg,
+                                    {
+                                        "ts": utc_now_iso(),
+                                        "event": "submit_fail",
+                                        "submitter": safe_sub,
+                                        "problem": prob,
+                                        "worker": worker_tag,
+                                        "reason": "SHA256_MISMATCH",
+                                    },
+                                )
+                                log_event(
+                                    cfg,
+                                    worker_tag,
+                                    "submit_fail",
+                                    touch_hb=False,
+                                    problem=prob,
+                                    reason="SHA256_MISMATCH",
+                                )
                                 claimed_json = None
                                 continue
 
@@ -2657,29 +5214,72 @@ def run_submitter_daemon(
                             # Pre-check live race with lineage + twins (skipped when allow_shorter=True!)
                             pre_raced_msg = ""
                             if not allow_shorter:
-                                raced_map, _, _ = check_live_race_status(
-                                    cfg, [prob], timeout=5, include_desk_taken=False, update_cache=True
+                                raced_map, race_api_ok, race_err = check_live_race_status(
+                                    cfg,
+                                    [prob],
+                                    timeout=5,
+                                    include_desk_taken=is_valid_github_handle(getattr(cfg, "github_handle", "")),
+                                    update_cache=True,
                                 )
+                                if not race_api_ok:
+                                    err_txt = str(race_err or "API unavailable").strip()[:200]
+                                    print(
+                                        f"[{utc_now_iso()}] [{safe_sub}] [warn] live race check unavailable for {prob} "
+                                        f"({err_txt}); proceeding unverified",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                    log_event(
+                                        cfg,
+                                        "fleet",
+                                        "submit_race_check_unverified",
+                                        touch_hb=False,
+                                        problem=prob,
+                                        submitter=safe_sub,
+                                        reason=err_txt,
+                                    )
                                 pre_raced_msg = raced_map.get(prob, "")
 
                             if pre_raced_msg:
                                 print(f"[{utc_now_iso()}] [{safe_sub}] RACED {prob}: {pre_raced_msg}", flush=True)
                                 _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
+                                replace_with_retry(claimed_json, cfg.paths.handoff_raced / orig_name)
                                 if stage_lean.is_file():
-                                    stage_lean.replace(cfg.paths.handoff_raced / stage_lean.name)
-                                claimed_json.replace(cfg.paths.handoff_raced / orig_name)
+                                    replace_with_retry(stage_lean, cfg.paths.handoff_raced / stage_lean.name)
                                 _append_result(
                                     cfg,
                                     {"ts": utc_now_iso(), "event": "submit_raced_pr", "submitter": safe_sub, "problem": prob, "tail": pre_raced_msg},
                                 )
+                                log_event(
+                                    cfg,
+                                    worker_tag,
+                                    "submit_raced",
+                                    touch_hb=False,
+                                    problem=prob,
+                                    phase="pre_verify",
+                                    reason=pre_raced_msg[:200],
+                                )
+                                if re.search(
+                                    r"already (?:solved|merged|refuted|settled|proved|on (?:upstream )?main)|on_main",
+                                    pre_raced_msg,
+                                    re.I,
+                                ):
+                                    _try_resolve_rescue(cfg, prob, status="abandoned", worker=str(meta.get("solver") or worker_tag or ""))
                                 claimed_json = None
                             else:
-                                dst_proof = sub_oma / "proofs" / f"{prob}.lean"
-                                atomic_write_bytes(dst_proof, stage_lean.read_bytes())
-                                if lease_uuid:
-                                    ldir = sub_oma / ".oma" / "leases"
-                                    ldir.mkdir(parents=True, exist_ok=True)
-                                    atomic_write_text(ldir / lease_target_id(prob), lease_uuid + "\n")
+                                dst_proof = ensure_contained_path(
+                                    sub_oma / "proofs" / f"{prob}.lean",
+                                    sub_oma,
+                                    allow_missing=True,
+                                )
+                                solver_raw = str(meta.get("solver") or worker_tag or "")
+                                try:
+                                    solver_w = normalize_worker_id(solver_raw, allow_empty=True)
+                                except ValueError:
+                                    solver_w = ""
+                                q_tsv_path = batch_dir / "queue.tsv"
+                                expected_rel = f"proofs/{prob}.lean"
+                                inject_res: tuple[bool, str, list[str], set[tuple[str, str, str]]] | None = None
 
                                 def _log_single_retry(att: int, mx: int, delay: float, vr: VerifyResult, _p: str = prob) -> None:
                                     print(
@@ -2688,42 +5288,281 @@ def run_submitter_daemon(
                                         flush=True,
                                     )
 
-                                vres = _verify_with_inplace_retries(
-                                    backend,
-                                    VerifyRequest(
-                                        submitter_name=safe_sub,
-                                        problem_id=prob,
-                                        proof_path=dst_proof,
-                                        oma_dir=sub_oma,
-                                        fc_dir=sub_fc,
-                                        check_only=False,
-                                    ),
-                                    batch_dir=batch_dir,
-                                    sub_oma=sub_oma,
-                                    on_retry=_log_single_retry,
-                                )
+                                with file_lock(checkout_sync_lock_path(cfg, sub_oma), timeout_sec=30.0) as have_sync_lock:
+                                    if not have_sync_lock:
+                                        raise TimeoutError(f"Timed out waiting for checkout sync lock on {sub_oma}")
+                                    if solver_w and cfg.paths.worker_oma(solver_w).is_dir():
+                                        if not _sync_prereqs_to_submitters(
+                                            cfg,
+                                            solver_w,
+                                            prob,
+                                            target_sub_oma=sub_oma,
+                                            holds_checkout_lock=True,
+                                        ):
+                                            retries = int(meta.get("_retries", 0)) + 1
+                                            if retries <= _MAX_TRANSIENT_RETRIES:
+                                                backoff_sec = _retry_backoff_sec(retries)
+                                                meta["_retries"] = retries
+                                                meta["_next_retry_epoch"] = round(time.time() + backoff_sec, 2)
+                                                atomic_write_text(
+                                                    cfg.paths.handoff_pending / orig_name,
+                                                    json.dumps(meta, indent=2) + "\n",
+                                                )
+                                                claimed_json.unlink(missing_ok=True)
+                                                claimed_json = None
+                                                log_event(
+                                                    cfg,
+                                                    "fleet",
+                                                    "submit_infra_requeue",
+                                                    touch_hb=False,
+                                                    problem=prob,
+                                                    retries=retries,
+                                                    reason="PREREQ_SYNC_FAILED",
+                                                )
+                                                print(
+                                                    f"[{utc_now_iso()}] [{safe_sub}] REQUEUED {prob} "
+                                                    f"(PREREQ_SYNC_FAILED retry {retries}/{_MAX_TRANSIENT_RETRIES}, backoff={backoff_sec:.0f}s)",
+                                                    flush=True,
+                                                )
+                                            else:
+                                                meta["_retries"] = retries
+                                                meta["_status"] = "quarantine_needs_attention"
+                                                meta["_reason"] = "PREREQ_SYNC_FAILED"
+                                                meta["_lease_preserved"] = True
+                                                meta.pop("_next_retry_epoch", None)
+                                                atomic_write_text(
+                                                    cfg.paths.handoff_failed / orig_name,
+                                                    json.dumps(meta, indent=2) + "\n",
+                                                )
+                                                claimed_json.unlink(missing_ok=True)
+                                                if stage_lean.is_file():
+                                                    replace_with_retry(stage_lean, cfg.paths.handoff_failed / stage_lean.name)
+                                                atomic_write_text(
+                                                    cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log",
+                                                    f"PREREQ_SYNC_FAILED: could not sync/index-track prerequisites for {prob} in {sub_oma} after {_MAX_TRANSIENT_RETRIES} retries; lease preserved.\n",
+                                                )
+                                                _append_result(
+                                                    cfg,
+                                                    {
+                                                        "ts": utc_now_iso(),
+                                                        "event": "submit_fail",
+                                                        "submitter": safe_sub,
+                                                        "problem": prob,
+                                                        "worker": worker_tag,
+                                                        "rc": 75,
+                                                        "status": "quarantine_needs_attention",
+                                                        "reason": "PREREQ_SYNC_FAILED",
+                                                        "lease_preserved": True,
+                                                    },
+                                                )
+                                                log_event(
+                                                    cfg,
+                                                    worker_tag,
+                                                    "submit_fail",
+                                                    touch_hb=False,
+                                                    problem=prob,
+                                                    rc=75,
+                                                    status="quarantine_needs_attention",
+                                                    reason="PREREQ_SYNC_FAILED",
+                                                    lease_preserved=True,
+                                                )
+                                                claimed_json = None
+                                            continue
+                                    prev_dst_bytes = dst_proof.read_bytes() if dst_proof.is_file() else None
+                                    local_lease_file = sub_oma / ".oma" / "leases" / lease_target_id(prob)
+                                    prev_lease_bytes = (
+                                        local_lease_file.read_bytes()
+                                        if lease_uuid and local_lease_file.is_file()
+                                        else None
+                                    )
+                                    wrote_dst = False
+                                    wrote_lease = False
+                                    single_committed = False
+                                    single_restored = False
 
-                                # Remote outage: requeue cleanly back to pending/ (never failed!) and STILL flush local queue.tsv!
+                                    def _restore_single_stage() -> None:
+                                        nonlocal single_restored
+                                        if single_restored:
+                                            return
+                                        single_restored = True
+                                        if wrote_dst:
+                                            try:
+                                                if prev_dst_bytes is None:
+                                                    dst_proof.unlink(missing_ok=True)
+                                                else:
+                                                    atomic_write_bytes(dst_proof, prev_dst_bytes)
+                                            except OSError:
+                                                pass
+                                        if lease_uuid and wrote_lease:
+                                            try:
+                                                if prev_lease_bytes is None:
+                                                    local_lease_file.unlink(missing_ok=True)
+                                                else:
+                                                    atomic_write_bytes(local_lease_file, prev_lease_bytes)
+                                            except OSError:
+                                                pass
+
+                                    try:
+                                        stage_bytes = stage_lean.read_bytes()
+                                        wrote_dst = True
+                                        atomic_write_bytes(dst_proof, stage_bytes)
+                                        if lease_uuid:
+                                            ldir = sub_oma / ".oma" / "leases"
+                                            ldir.mkdir(parents=True, exist_ok=True)
+                                            wrote_lease = True
+                                            atomic_write_text(local_lease_file, lease_uuid + "\n")
+
+                                        pre_queue_keys = _read_queue_tsv_keys(q_tsv_path)
+                                        pre_queue_rels = {k[0] for k in pre_queue_keys}
+
+                                        vres = _verify_with_inplace_retries(
+                                            backend,
+                                            VerifyRequest(
+                                                submitter_name=safe_sub,
+                                                problem_id=prob,
+                                                proof_path=dst_proof,
+                                                oma_dir=sub_oma,
+                                                fc_dir=sub_fc,
+                                                check_only=False,
+                                            ),
+                                            batch_dir=batch_dir,
+                                            sub_oma=sub_oma,
+                                            on_retry=_log_single_retry,
+                                        )
+                                        if vres.exit_code == 0 and not _is_remote_unavailable(vres.exit_code, vres.output):
+                                            unexpected_rels: list[str] = []
+                                            inj_ok, inj_err = _maybe_inject_transfer_batch(
+                                                cfg,
+                                                sub_oma,
+                                                vres,
+                                                expected_problem_id=prob,
+                                                allowed_rel_paths={expected_rel},
+                                            )
+                                            if inj_ok and vres.backend_name != "local":
+                                                post_queue_rels = _read_queue_tsv_rels(q_tsv_path)
+                                                unexpected_rels = sorted(
+                                                    r for r in (post_queue_rels - pre_queue_rels) if r != expected_rel
+                                                )
+                                                if unexpected_rels:
+                                                    inj_ok = False
+                                                    inj_err = (
+                                                        f"unexpected queue.tsv row(s) {unexpected_rels} "
+                                                        f"for single-proof verify of {expected_rel!r}"
+                                                    )
+                                            if not inj_ok:
+                                                drop_keys = _transfer_batch_row_keys(vres) - pre_queue_keys
+                                                _rollback_queue_rows(
+                                                    batch_dir,
+                                                    drop_rels=set(unexpected_rels),
+                                                    drop_keys=drop_keys,
+                                                )
+                                                inject_res = (False, inj_err, unexpected_rels, drop_keys)
+                                            else:
+                                                inject_res = (True, "", [], set())
+                                                single_committed = True
+                                    except BaseException:
+                                        if not single_committed:
+                                            _restore_single_stage()
+                                        raise
+                                    if not single_committed:
+                                        _restore_single_stage()
+
+                                # Remote outage: local dst_proof/lease already restored under checkout_sync_lock;
+                                # apply exponential backoff + retry cap, and flush local queue.tsv!
                                 if _is_remote_unavailable(vres.exit_code, vres.output):
-                                    claimed_json.replace(cfg.paths.handoff_pending / orig_name)
-                                    claimed_json = None
+                                    remote_retries = int(meta.get("_remote_retries", 0)) + 1
+                                    meta["_remote_retries"] = remote_retries
                                     saw_remote_unavailable = True
-                                    log_event(
-                                        cfg,
-                                        "fleet",
-                                        "submit_remote_unavailable_requeue",
-                                        touch_hb=False,
-                                        problem=prob,
-                                        rc=vres.exit_code,
-                                    )
-                                    print(
-                                        f"[{utc_now_iso()}] [{safe_sub}] REMOTE_UNAVAILABLE on {prob} "
-                                        f"(rc={vres.exit_code}); requeued to pending/ (continuing local batch flush)",
-                                        flush=True,
-                                    )
+                                    if remote_retries <= _MAX_REMOTE_UNAVAILABLE_RETRIES:
+                                        backoff_sec = _retry_backoff_sec(
+                                            remote_retries,
+                                            base_sec=_REMOTE_UNAVAILABLE_BASE_BACKOFF_SEC,
+                                            cap_sec=_REMOTE_UNAVAILABLE_CAP_BACKOFF_SEC,
+                                        )
+                                        meta["_next_retry_epoch"] = round(time.time() + backoff_sec, 2)
+                                        atomic_write_text(
+                                            cfg.paths.handoff_pending / orig_name,
+                                            json.dumps(meta, indent=2) + "\n",
+                                        )
+                                        claimed_json.unlink(missing_ok=True)
+                                        now_ev_m = time.monotonic()
+                                        if (now_ev_m - last_remote_unavail_event_mono) >= _REMOTE_UNAVAILABLE_EVENT_MIN_INTERVAL_SEC:
+                                            last_remote_unavail_event_mono = now_ev_m
+                                            log_event(
+                                                cfg,
+                                                "fleet",
+                                                "submit_remote_unavailable_requeue",
+                                                touch_hb=False,
+                                                problem=prob,
+                                                rc=vres.exit_code,
+                                                retries=remote_retries,
+                                                backoff_sec=backoff_sec,
+                                            )
+                                        print(
+                                            f"[{utc_now_iso()}] [{safe_sub}] REMOTE_UNAVAILABLE on {prob} "
+                                            f"(rc={vres.exit_code}, retry {remote_retries}/{_MAX_REMOTE_UNAVAILABLE_RETRIES}, backoff={backoff_sec:.0f}s); "
+                                            f"requeued to pending/ (continuing local batch flush)",
+                                            flush=True,
+                                        )
+                                    else:
+                                        meta["_status"] = "quarantine_needs_attention"
+                                        meta["_reason"] = "REMOTE_UNAVAILABLE"
+                                        meta["_lease_preserved"] = True
+                                        meta.pop("_next_retry_epoch", None)
+                                        atomic_write_text(
+                                            cfg.paths.handoff_failed / orig_name,
+                                            json.dumps(meta, indent=2) + "\n",
+                                        )
+                                        claimed_json.unlink(missing_ok=True)
+                                        if stage_lean.is_file():
+                                            replace_with_retry(stage_lean, cfg.paths.handoff_failed / stage_lean.name)
+                                        atomic_write_text(
+                                            cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log",
+                                            (
+                                                f"QUARANTINE_NEEDS_ATTENTION (REMOTE_UNAVAILABLE): "
+                                                f"exhausted {_MAX_REMOTE_UNAVAILABLE_RETRIES} remote outage retries; verified proof and lease preserved.\n"
+                                                f"{vres.output}\n"
+                                            ),
+                                        )
+                                        _append_result(
+                                            cfg,
+                                            {
+                                                "ts": utc_now_iso(),
+                                                "event": "submit_fail",
+                                                "submitter": safe_sub,
+                                                "problem": prob,
+                                                "worker": worker_tag,
+                                                "rc": vres.exit_code,
+                                                "status": "quarantine_needs_attention",
+                                                "reason": "REMOTE_UNAVAILABLE",
+                                                "lease_preserved": True,
+                                                "elapsed_s": vres.elapsed_sec,
+                                                "tail": vres.output[-600:],
+                                            },
+                                        )
+                                        log_event(
+                                            cfg,
+                                            worker_tag,
+                                            "submit_fail",
+                                            touch_hb=False,
+                                            problem=prob,
+                                            rc=vres.exit_code,
+                                            status="quarantine_needs_attention",
+                                            reason="REMOTE_UNAVAILABLE",
+                                            lease_preserved=True,
+                                        )
+                                        print(
+                                            f"[{utc_now_iso()}] [{safe_sub}] QUARANTINED {prob} "
+                                            f"(REMOTE_UNAVAILABLE exhausted {_MAX_REMOTE_UNAVAILABLE_RETRIES} retries; lease preserved)",
+                                            flush=True,
+                                        )
+                                    claimed_json = None
                                 # Infrastructure / batch-manifest errors must requeue cleanly, NOT dump valid proofs to failed/!
                                 elif vres.exit_code != 0 and _INFRA_REQUEUE_RE.search(vres.output):
+                                    remote_unavail_streak = 0
+                                    remote_unavail_until_mono = 0.0
                                     retries = int(meta.get("_retries", 0)) + 1
+                                    is_inject_err = "TRANSFER_BATCH_INJECT_FAILED" in (vres.output or "")
                                     if retries <= _MAX_TRANSIENT_RETRIES:
                                         meta["_retries"] = retries
                                         atomic_write_text(cfg.paths.handoff_pending / orig_name, json.dumps(meta, indent=2) + "\n")
@@ -2731,33 +5570,92 @@ def run_submitter_daemon(
                                         claimed_json = None
                                         log_event(cfg, "fleet", "submit_infra_requeue", touch_hb=False, problem=prob, retries=retries)
                                         print(f"[{utc_now_iso()}] [{safe_sub}] REQUEUED {prob} (infra/lock retry {retries}/{_MAX_TRANSIENT_RETRIES})", flush=True)
-                                        time.sleep(5)
+                                        if once:
+                                            return 0
+                                        if _sleep_interruptible(5):
+                                            raise _ShutdownSignal("Stop sentinel requested shutdown")
                                         continue
                                     else:
-                                        _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
+                                        if not is_inject_err:
+                                            _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
+                                            replace_with_retry(claimed_json, cfg.paths.handoff_failed / orig_name)
+                                            log_body = vres.output
+                                            res_entry = {"ts": utc_now_iso(), "event": "submit_fail", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "rc": vres.exit_code, "elapsed_s": vres.elapsed_sec, "tail": vres.output[-600:]}
+                                            ev_kwargs = {"touch_hb": False, "problem": prob, "rc": vres.exit_code}
+                                        else:
+                                            print(f"[{utc_now_iso()}] [{safe_sub}] QUARANTINED {prob} (TRANSFER_BATCH_INJECT_FAILED exhausted {_MAX_TRANSIENT_RETRIES} retries; lease preserved)", flush=True)
+                                            meta["_retries"] = retries
+                                            meta["_status"] = "quarantine_needs_attention"
+                                            meta["_reason"] = "TRANSFER_BATCH_INJECT_FAILED"
+                                            meta["_lease_preserved"] = True
+                                            atomic_write_text(cfg.paths.handoff_failed / orig_name, json.dumps(meta, indent=2) + "\n")
+                                            claimed_json.unlink(missing_ok=True)
+                                            log_body = (
+                                                f"QUARANTINE_NEEDS_ATTENTION (TRANSFER_BATCH_INJECT_FAILED): "
+                                                f"exhausted {_MAX_TRANSIENT_RETRIES} requeue retries; verified proof and lease preserved.\n"
+                                                f"{vres.output}"
+                                            ).strip() + "\n"
+                                            res_entry = {"ts": utc_now_iso(), "event": "submit_fail", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "rc": vres.exit_code, "status": "quarantine_needs_attention", "reason": "TRANSFER_BATCH_INJECT_FAILED", "lease_preserved": True, "elapsed_s": vres.elapsed_sec, "tail": vres.output[-600:]}
+                                            ev_kwargs = {"touch_hb": False, "problem": prob, "rc": vres.exit_code, "status": "quarantine_needs_attention", "reason": "TRANSFER_BATCH_INJECT_FAILED", "lease_preserved": True}
                                         if stage_lean.is_file():
-                                            stage_lean.replace(cfg.paths.handoff_failed / stage_lean.name)
-                                        claimed_json.replace(cfg.paths.handoff_failed / orig_name)
-                                        atomic_write_text(cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log", vres.output)
-                                        _append_result(
-                                            cfg,
-                                            {"ts": utc_now_iso(), "event": "submit_fail", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "rc": vres.exit_code, "elapsed_s": vres.elapsed_sec, "tail": vres.output[-600:]},
-                                        )
-                                        log_event(cfg, worker_tag, "submit_fail", touch_hb=False, problem=prob, rc=vres.exit_code)
+                                            replace_with_retry(stage_lean, cfg.paths.handoff_failed / stage_lean.name)
+                                        atomic_write_text(cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log", log_body)
+                                        _append_result(cfg, res_entry)
+                                        log_event(cfg, worker_tag, "submit_fail", **ev_kwargs)
                                         claimed_json = None
                                 else:
+                                    remote_unavail_streak = 0
+                                    remote_unavail_until_mono = 0.0
+                                    inject_requeued = False
                                     if vres.exit_code == 0:
-                                        inj_ok, inj_err = _maybe_inject_transfer_batch(cfg, sub_oma, vres)
+                                        if inject_res is not None:
+                                            inj_ok, inj_err, _unexpected_rels, _drop_keys = inject_res
+                                        else:
+                                            inj_ok, inj_err = True, ""
                                         if not inj_ok:
-                                            vres = VerifyResult(
-                                                exit_code=1,
-                                                elapsed_sec=vres.elapsed_sec,
-                                                wait_sec=vres.wait_sec,
-                                                output=f"TRANSFER_BATCH_INJECT_FAILED: {inj_err}\n{vres.output}".strip(),
-                                                backend_name=vres.backend_name,
-                                                node_id=getattr(vres, "node_id", "local"),
-                                                transfer_batch=getattr(vres, "transfer_batch", None),
-                                            )
+                                            inj_out = f"TRANSFER_BATCH_INJECT_FAILED: {inj_err}\n{vres.output}".strip()
+                                            retries = int(meta.get("_retries", 0)) + 1
+                                            if retries <= _MAX_TRANSIENT_RETRIES:
+                                                meta["_retries"] = retries
+                                                atomic_write_text(
+                                                    cfg.paths.handoff_pending / orig_name,
+                                                    json.dumps(meta, indent=2) + "\n",
+                                                )
+                                                claimed_json.unlink(missing_ok=True)
+                                                claimed_json = None
+                                                log_event(
+                                                    cfg,
+                                                    "fleet",
+                                                    "submit_infra_requeue",
+                                                    touch_hb=False,
+                                                    problem=prob,
+                                                    retries=retries,
+                                                    reason="TRANSFER_BATCH_INJECT_FAILED",
+                                                )
+                                                print(
+                                                    f"[{utc_now_iso()}] [{safe_sub}] REQUEUED {prob} "
+                                                    f"(TRANSFER_BATCH_INJECT_FAILED retry {retries}/{_MAX_TRANSIENT_RETRIES})",
+                                                    flush=True,
+                                                )
+                                                inject_requeued = True
+                                                if once:
+                                                    return 0
+                                            else:
+                                                meta["_retries"] = retries
+                                                vres = VerifyResult(
+                                                    exit_code=1,
+                                                    elapsed_sec=vres.elapsed_sec,
+                                                    wait_sec=vres.wait_sec,
+                                                    output=inj_out,
+                                                    backend_name=vres.backend_name,
+                                                    node_id=getattr(vres, "node_id", "local"),
+                                                    transfer_batch=getattr(vres, "transfer_batch", None),
+                                                )
+
+                                    if inject_requeued:
+                                        if _sleep_interruptible(5):
+                                            raise _ShutdownSignal("Stop sentinel requested shutdown")
+                                        continue
 
                                     tail = vres.output[-600:] if len(vres.output) > 600 else vres.output
                                     proof_raced_re = re.compile(
@@ -2768,50 +5666,146 @@ def run_submitter_daemon(
                                     if vres.exit_code == 0 and re.search(r"already has it waiting in #\d+", vres.output):
                                         add_raced_cache(cfg, prob, tail[-200:], permanent=False)
                                         _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
+                                        replace_with_retry(claimed_json, cfg.paths.handoff_raced / orig_name)
                                         if stage_lean.is_file():
-                                            stage_lean.replace(cfg.paths.handoff_raced / stage_lean.name)
-                                        claimed_json.replace(cfg.paths.handoff_raced / orig_name)
+                                            replace_with_retry(stage_lean, cfg.paths.handoff_raced / stage_lean.name)
                                         _append_result(
                                             cfg,
                                             {"ts": utc_now_iso(), "event": "submit_raced_pr", "submitter": safe_sub, "problem": prob, "elapsed_s": vres.elapsed_sec, "tail": tail},
                                         )
+                                        log_event(
+                                            cfg,
+                                            worker_tag,
+                                            "submit_raced",
+                                            touch_hb=False,
+                                            problem=prob,
+                                            phase="verify_pr_waiting",
+                                            reason=tail[-200:],
+                                        )
+                                    elif (
+                                        vres.exit_code == 0
+                                        and vres.backend_name != "local"
+                                        and not _batch_contains_rel_path(sub_oma, f"proofs/{prob}.lean")
+                                        and not _NO_TRANSFER_OK_RE.search(vres.output or "")
+                                    ):
+                                        already_q_msg = bool(re.search(r"already queued", vres.output or "", re.I))
+                                        retries = int(meta.get("_retries", 0)) + 1
+                                        if already_q_msg and retries <= _MAX_TRANSIENT_RETRIES:
+                                            backoff_sec = _retry_backoff_sec(retries)
+                                            next_retry_epoch = round(time.time() + backoff_sec, 2)
+                                            meta["_retries"] = retries
+                                            meta["_next_retry_epoch"] = next_retry_epoch
+                                            atomic_write_text(
+                                                cfg.paths.handoff_pending / orig_name,
+                                                json.dumps(meta, indent=2) + "\n",
+                                            )
+                                            claimed_json.unlink(missing_ok=True)
+                                            print(
+                                                f"[{utc_now_iso()}] [{safe_sub}] REQUEUED {prob} "
+                                                f"(remote already queued without local batch row, retry {retries}/{_MAX_TRANSIENT_RETRIES}, backoff={backoff_sec:.0f}s)",
+                                                flush=True,
+                                            )
+                                            _append_result(
+                                                cfg,
+                                                {"ts": utc_now_iso(), "event": "submit_no_transfer_requeue", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "rc": 0, "retries": retries, "backoff_sec": backoff_sec, "next_retry_epoch": next_retry_epoch, "elapsed_s": vres.elapsed_sec, "tail": tail},
+                                            )
+                                            log_event(cfg, worker_tag, "submit_no_transfer_requeue", touch_hb=False, problem=prob, rc=0, retries=retries, backoff_sec=backoff_sec, next_retry_epoch=next_retry_epoch)
+                                        elif already_q_msg:
+                                            print(f"[{utc_now_iso()}] [{safe_sub}] QUARANTINED {prob} (REMOTE_ALREADY_QUEUED_WITHOUT_TRANSFER exhausted {_MAX_TRANSIENT_RETRIES} retries; lease preserved)", flush=True)
+                                            meta["_retries"] = retries
+                                            meta["_status"] = "quarantine_needs_attention"
+                                            meta["_reason"] = "REMOTE_ALREADY_QUEUED_WITHOUT_TRANSFER"
+                                            meta["_lease_preserved"] = True
+                                            meta.pop("_next_retry_epoch", None)
+                                            atomic_write_text(cfg.paths.handoff_failed / orig_name, json.dumps(meta, indent=2) + "\n")
+                                            claimed_json.unlink(missing_ok=True)
+                                            if stage_lean.is_file():
+                                                replace_with_retry(stage_lean, cfg.paths.handoff_failed / stage_lean.name)
+                                            q_note = (
+                                                f"QUARANTINE_NEEDS_ATTENTION (REMOTE_ALREADY_QUEUED_WITHOUT_TRANSFER): "
+                                                f"exhausted {_MAX_TRANSIENT_RETRIES} requeue retries; verified proof and lease preserved.\n"
+                                                f"{vres.output}"
+                                            ).strip() + "\n"
+                                            atomic_write_text(cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log", q_note)
+                                            _append_result(
+                                                cfg,
+                                                {"ts": utc_now_iso(), "event": "submit_fail_no_transfer", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "rc": 0, "status": "quarantine_needs_attention", "reason": "REMOTE_ALREADY_QUEUED_WITHOUT_TRANSFER", "lease_preserved": True, "elapsed_s": vres.elapsed_sec, "tail": tail},
+                                            )
+                                            log_event(cfg, worker_tag, "submit_fail_no_transfer", touch_hb=False, problem=prob, rc=0, status="quarantine_needs_attention", reason="REMOTE_ALREADY_QUEUED_WITHOUT_TRANSFER", lease_preserved=True)
+                                        else:
+                                            print(f"[{utc_now_iso()}] [{safe_sub}] FAILED (remote rc=0 without batch transfer!) {prob} ({vres.elapsed_sec:.1f}s)", flush=True)
+                                            _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
+                                            replace_with_retry(claimed_json, cfg.paths.handoff_failed / orig_name)
+                                            if stage_lean.is_file():
+                                                replace_with_retry(stage_lean, cfg.paths.handoff_failed / stage_lean.name)
+                                            atomic_write_text(cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log", vres.output)
+                                            _append_result(
+                                                cfg,
+                                                {"ts": utc_now_iso(), "event": "submit_fail_no_transfer", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "rc": 0, "elapsed_s": vres.elapsed_sec, "tail": tail},
+                                            )
+                                            log_event(cfg, worker_tag, "submit_fail_no_transfer", touch_hb=False, problem=prob, rc=0)
                                     elif vres.exit_code == 0:
                                         print(f"[{utc_now_iso()}] [{safe_sub}] ACCEPTED {prob} in {vres.elapsed_sec:.1f}s [{vres.backend_name}]", flush=True)
-                                        # Drop redundant staged .lean copy once sub_oma/proofs/ and .oma/batch/ hold it
+                                        # Commit durable done/ JSON BEFORE unlinking staged .lean copy!
+                                        replace_with_retry(claimed_json, cfg.paths.handoff_done / orig_name)
                                         stage_lean.unlink(missing_ok=True)
-                                        claimed_json.replace(cfg.paths.handoff_done / orig_name)
                                         _record_done_index(cfg, prob)
                                         _append_result(
                                             cfg,
                                             {"ts": utc_now_iso(), "event": "submit_ok", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "sha256": meta.get("sha256"), "elapsed_s": vres.elapsed_sec},
                                         )
                                         log_event(cfg, worker_tag, "submit_ok", touch_hb=False, problem=prob, elapsed_sec=vres.elapsed_sec)
+                                        _try_resolve_rescue(cfg, prob, status="solved", worker=solver_w)
                                         last_queue_activity = time.monotonic()
-                                        # New item arrived: reset any long site.later wait cooldown!
-                                        if send_cooldown > 30.0 and send_consec_fails == 0:
-                                            send_cooldown = 30.0
                                     elif proof_raced_re.search(vres.output):
                                         add_raced_cache(cfg, prob, tail[-200:], permanent=True)
+                                        _try_resolve_rescue(cfg, prob, status="abandoned", worker=solver_w)
                                         _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
+                                        replace_with_retry(claimed_json, cfg.paths.handoff_raced / orig_name)
                                         if stage_lean.is_file():
-                                            stage_lean.replace(cfg.paths.handoff_raced / stage_lean.name)
-                                        claimed_json.replace(cfg.paths.handoff_raced / orig_name)
+                                            replace_with_retry(stage_lean, cfg.paths.handoff_raced / stage_lean.name)
                                         _append_result(
                                             cfg,
                                             {"ts": utc_now_iso(), "event": "submit_raced", "submitter": safe_sub, "problem": prob, "elapsed_s": vres.elapsed_sec, "tail": tail},
                                         )
-                                    else:
-                                        print(f"[{utc_now_iso()}] [{safe_sub}] FAILED {prob} (rc={vres.exit_code}, {vres.elapsed_sec:.1f}s)", flush=True)
-                                        _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
-                                        if stage_lean.is_file():
-                                            stage_lean.replace(cfg.paths.handoff_failed / stage_lean.name)
-                                        claimed_json.replace(cfg.paths.handoff_failed / orig_name)
-                                        atomic_write_text(cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log", vres.output)
-                                        _append_result(
+                                        log_event(
                                             cfg,
-                                            {"ts": utc_now_iso(), "event": "submit_fail", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "rc": vres.exit_code, "elapsed_s": vres.elapsed_sec, "tail": tail},
+                                            worker_tag,
+                                            "submit_raced",
+                                            touch_hb=False,
+                                            problem=prob,
+                                            phase="verify",
+                                            rc=vres.exit_code,
+                                            reason=tail[-200:],
                                         )
-                                        log_event(cfg, worker_tag, "submit_fail", touch_hb=False, problem=prob, rc=vres.exit_code)
+                                    else:
+                                        is_inject_err = "TRANSFER_BATCH_INJECT_FAILED" in (vres.output or "")
+                                        if not is_inject_err:
+                                            print(f"[{utc_now_iso()}] [{safe_sub}] FAILED {prob} (rc={vres.exit_code}, {vres.elapsed_sec:.1f}s)", flush=True)
+                                            _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
+                                            replace_with_retry(claimed_json, cfg.paths.handoff_failed / orig_name)
+                                            log_body = vres.output
+                                            res_entry = {"ts": utc_now_iso(), "event": "submit_fail", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "rc": vres.exit_code, "elapsed_s": vres.elapsed_sec, "tail": tail}
+                                            ev_kwargs = {"touch_hb": False, "problem": prob, "rc": vres.exit_code}
+                                        else:
+                                            print(f"[{utc_now_iso()}] [{safe_sub}] QUARANTINED {prob} (TRANSFER_BATCH_INJECT_FAILED exhausted {_MAX_TRANSIENT_RETRIES} retries; lease preserved)", flush=True)
+                                            meta["_status"] = "quarantine_needs_attention"
+                                            meta["_reason"] = "TRANSFER_BATCH_INJECT_FAILED"
+                                            meta["_lease_preserved"] = True
+                                            atomic_write_text(cfg.paths.handoff_failed / orig_name, json.dumps(meta, indent=2) + "\n")
+                                            claimed_json.unlink(missing_ok=True)
+                                            log_body = (
+                                                f"QUARANTINE_NEEDS_ATTENTION (TRANSFER_BATCH_INJECT_FAILED): "
+                                                f"exhausted {_MAX_TRANSIENT_RETRIES} requeue retries; verified proof and lease preserved.\n"
+                                                f"{vres.output}"
+                                            ).strip() + "\n"
+                                            res_entry = {"ts": utc_now_iso(), "event": "submit_fail", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "rc": vres.exit_code, "status": "quarantine_needs_attention", "reason": "TRANSFER_BATCH_INJECT_FAILED", "lease_preserved": True, "elapsed_s": vres.elapsed_sec, "tail": tail}
+                                            ev_kwargs = {"touch_hb": False, "problem": prob, "rc": vres.exit_code, "status": "quarantine_needs_attention", "reason": "TRANSFER_BATCH_INJECT_FAILED", "lease_preserved": True}
+                                        if stage_lean.is_file():
+                                            replace_with_retry(stage_lean, cfg.paths.handoff_failed / stage_lean.name)
+                                        atomic_write_text(cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log", log_body)
+                                        _append_result(cfg, res_entry)
+                                        log_event(cfg, worker_tag, "submit_fail", **ev_kwargs)
                                     claimed_json = None
                     except (TimeoutError, OSError) as exc:
                         # Requeue transient failure back to pending/ so proof is NEVER stranded in processing/!
@@ -2820,14 +5814,32 @@ def run_submitter_daemon(
                             claimed_json = None
                         print(f"[{utc_now_iso()}] [{safe_sub}] REQUEUED {orig_name} after transient error: {exc}", file=sys.stderr, flush=True)
                     except Exception as exc:
-                        # Quarantine unexpected poison-pill bundle to failed/
+                        # Quarantine unexpected poison-pill bundle (including staged files & desk leases) to failed/
                         if claimed_json is not None and claimed_json.is_file():
-                            claimed_json.replace(cfg.paths.handoff_failed / orig_name)
-                            atomic_write_text(cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log", f"UNEXPECTED_ERROR: {exc}\n")
+                            _quarantine_bundle_on_error(
+                                cfg,
+                                sub_oma,
+                                sub_name=safe_sub,
+                                claimed_json=claimed_json,
+                                orig_name=orig_name,
+                                exc=exc,
+                                meta=meta,
+                            )
                             claimed_json = None
                         print(f"[{utc_now_iso()}] [{safe_sub}] QUARANTINED {orig_name}: {exc}", file=sys.stderr, flush=True)
 
+                if saw_remote_unavailable:
+                    remote_unavail_streak += 1
+                    remote_sleep_sec = _retry_backoff_sec(
+                        remote_unavail_streak,
+                        base_sec=_REMOTE_UNAVAILABLE_BASE_BACKOFF_SEC,
+                        cap_sec=_REMOTE_UNAVAILABLE_CAP_BACKOFF_SEC,
+                    )
+                    remote_unavail_until_mono = time.monotonic() + remote_sleep_sec
+
                 # 3. Batch flush decision (with site.later/held stagnation backoff & jittered failure backoff)
+                if _stop_requested():
+                    raise _ShutdownSignal("Stop sentinel requested shutdown")
                 f_min, f_idle, watchdog_sec = _reload_submit_cfg()
                 q_cnt = _count_tsv_rows(batch_dir / "queue.tsv")
                 s_cnt = _count_tsv_rows(batch_dir / "sending.tsv")
@@ -2835,7 +5847,13 @@ def run_submitter_daemon(
                 pending_cnt = sum(1 for _ in cfg.paths.handoff_pending.glob("*.json"))
                 now_m = time.monotonic()
                 cur_digest = _batch_state_digest(batch_dir) if unsent > 0 else ""
-                if cur_digest and cur_digest != last_unsent_digest and send_consec_fails == 0 and send_cooldown > 30.0:
+                if (
+                    cur_digest
+                    and cur_digest != last_unsent_digest
+                    and send_consec_fails == 0
+                    and not site_hold_active
+                    and send_cooldown > 30.0
+                ):
                     send_cooldown = 30.0
 
                 should_flush = unsent >= 1 and (
@@ -2848,6 +5866,7 @@ def run_submitter_daemon(
                             or unsent >= f_min
                             or (saw_remote_unavailable and unsent >= 1)
                             or (pending_cnt == 0 and (now_m - last_queue_activity) >= f_idle)
+                            or (pending_cnt > 0 and (now_m - last_queue_activity) >= max(f_idle * 2, 180))
                         )
                     )
                 )
@@ -2855,81 +5874,100 @@ def run_submitter_daemon(
                     lock_tok = _acquire_send_lock(cfg, safe_sub, stale_sec=max(600, watchdog_sec * 2 + 120))
                     if lock_tok:
                         try:
-                            f_min, f_idle, watchdog_sec = _reload_submit_cfg()
-                            # Pre-send upstream-conflict guard for any queued atomic reduction trees
-                            pre_send_conflicts = _prune_conflicted_atomic_rows_before_send(cfg, sub_oma)
-                            if pre_send_conflicts:
-                                print(
-                                    f"[{utc_now_iso()}] [{safe_sub}] PRE_SEND_UPSTREAM_CONFLICT dropped conflicted rows: "
-                                    f"{', '.join(pre_send_conflicts)}",
-                                    flush=True,
-                                )
-                                _append_result(
-                                    cfg,
-                                    {
-                                        "ts": utc_now_iso(),
-                                        "event": "pre_send_upstream_conflict",
-                                        "submitter": safe_sub,
-                                        "conflicts": pre_send_conflicts,
-                                    },
-                                )
-                                q_cnt = _count_tsv_rows(batch_dir / "queue.tsv")
-                                s_cnt = _count_tsv_rows(batch_dir / "sending.tsv")
-                                unsent = q_cnt + s_cnt
-                                if unsent == 0:
-                                    force_flush_next = False
-                                    last_unsent_digest = ""
-
-                            if unsent >= 1:
-                                hb_state["state"] = "sending"
-                                _write_hb()
-                                force_flush_next = False
-                                pre_digest = _batch_state_digest(batch_dir)
-                                print(f"[{utc_now_iso()}] [{safe_sub}] FLUSHING {unsent} file(s) (queue={q_cnt}, sending={s_cnt})...", flush=True)
-                                t0 = time.monotonic()
-                                if need_fork_sync:
-                                    src_rc, send_out = _run_oma_send(
-                                        cfg, sub_oma, sub_fc, watchdog_sec, sync_fork=True
+                            with file_lock(checkout_sync_lock_path(cfg, sub_oma), timeout_sec=30.0) as have_send_sync_lock:
+                                if not have_send_sync_lock:
+                                    print(
+                                        f"[{utc_now_iso()}] [{safe_sub}] Checkout sync lock busy; deferring batch flush",
+                                        flush=True,
                                     )
-                                else:
-                                    src_rc, send_out = _run_oma_send(cfg, sub_oma, sub_fc, watchdog_sec)
-                                el = round(time.monotonic() - t0, 1)
-                                post_digest = _batch_state_digest(batch_dir)
-                                post_unsent = _count_tsv_rows(batch_dir / "queue.tsv") + _count_tsv_rows(batch_dir / "sending.tsv")
-                                last_unsent_digest = post_digest if post_unsent > 0 else ""
-
-                                need_fork_sync = bool(_SITE_CAP_OR_PR_FALLBACK_RE.search(send_out))
-                                if src_rc == 0:
-                                    send_consec_fails = 0
-                                    # Detect site.later / held rows with zero forward progress -> avoid 14-day 30-90s busy loop!
-                                    if post_unsent > 0 and (
-                                        post_digest == pre_digest
-                                        or re.search(r"waits until|wait for another author|identical_to_a_queued_receipt", send_out, re.I)
-                                    ):
-                                        send_cooldown = min(3600.0, max(900.0, send_cooldown * 2.0))
-                                    else:
-                                        send_cooldown = 30.0
-                                else:
-                                    send_consec_fails += 1
-                                    base_cd = min(1800.0, 30.0 * (2 ** min(6, send_consec_fails)))
-                                    send_cooldown = round(base_cd * random.uniform(0.85, 1.15), 1)
-                                summary = re.sub(r"\r?\n", " | ", send_out)[:240]
-                                print(f"[{utc_now_iso()}] [{safe_sub}] SEND rc={src_rc} ({el}s, next_cooldown={int(send_cooldown)}s): {summary}", flush=True)
-                                _append_result(
+                                    last_send_attempt = time.monotonic()
+                                    continue
+                                f_min, f_idle, watchdog_sec = _reload_submit_cfg()
+                                # Pre-send upstream-conflict guard for any queued atomic reduction trees
+                                pre_send_dropped: list[str] = []
+                                pre_send_conflicts = _prune_conflicted_atomic_rows_before_send(
                                     cfg,
-                                    {"ts": utc_now_iso(), "event": "send", "submitter": safe_sub, "files": unsent, "rc": src_rc, "elapsed_s": el, "output": send_out[:500]},
+                                    sub_oma,
+                                    sub_name=safe_sub,
+                                    dropped_out=pre_send_dropped,
                                 )
-                                last_queue_activity = time.monotonic()
-                                last_send_attempt = time.monotonic()
+                                if pre_send_conflicts:
+                                    child_dropped = [
+                                        r for r in pre_send_dropped if r not in set(pre_send_conflicts)
+                                    ]
+                                    print(
+                                        f"[{utc_now_iso()}] [{safe_sub}] PRE_SEND_UPSTREAM_CONFLICT dropped conflicted rows: "
+                                        f"{', '.join(pre_send_conflicts)}"
+                                        + (
+                                            f" (dependent children dropped: {', '.join(child_dropped)})"
+                                            if child_dropped
+                                            else ""
+                                        ),
+                                        flush=True,
+                                    )
+                                    q_cnt = _count_tsv_rows(batch_dir / "queue.tsv")
+                                    s_cnt = _count_tsv_rows(batch_dir / "sending.tsv")
+                                    unsent = q_cnt + s_cnt
+                                    if unsent == 0:
+                                        force_flush_next = False
+                                        last_unsent_digest = ""
+
+                                if unsent >= 1:
+                                    hb_state["state"] = "sending"
+                                    _write_hb()
+                                    force_flush_next = False
+                                    pre_digest = _batch_state_digest(batch_dir)
+                                    print(f"[{utc_now_iso()}] [{safe_sub}] FLUSHING {unsent} file(s) (queue={q_cnt}, sending={s_cnt})...", flush=True)
+                                    t0 = time.monotonic()
+                                    if need_fork_sync:
+                                        src_rc, send_out = _run_oma_send(
+                                            cfg, sub_oma, sub_fc, watchdog_sec, sync_fork=True
+                                        )
+                                    else:
+                                        src_rc, send_out = _run_oma_send(cfg, sub_oma, sub_fc, watchdog_sec)
+                                    el = round(time.monotonic() - t0, 1)
+                                    post_digest = _batch_state_digest(batch_dir)
+                                    post_unsent = _count_tsv_rows(batch_dir / "queue.tsv") + _count_tsv_rows(batch_dir / "sending.tsv")
+                                    last_unsent_digest = post_digest if post_unsent > 0 else ""
+
+                                    need_fork_sync = bool(_SITE_CAP_OR_PR_FALLBACK_RE.search(send_out))
+                                    if src_rc == 0:
+                                        send_consec_fails = 0
+                                        # Detect site.later / held rows with zero forward progress -> avoid 14-day 30-90s busy loop!
+                                        if post_unsent > 0 and (
+                                            post_digest == pre_digest
+                                            or re.search(r"waits until|wait for another author|identical_to_a_queued_receipt", send_out, re.I)
+                                        ):
+                                            site_hold_active = True
+                                            send_cooldown = min(3600.0, max(900.0, send_cooldown * 2.0))
+                                        else:
+                                            site_hold_active = False
+                                            send_cooldown = 30.0
+                                    else:
+                                        had_send_failure = True
+                                        send_consec_fails += 1
+                                        base_cd = min(1800.0, 30.0 * (2 ** min(6, send_consec_fails)))
+                                        send_cooldown = round(base_cd * random.uniform(0.85, 1.15), 1)
+                                    summary = re.sub(r"\r?\n", " | ", send_out)[:240]
+                                    print(f"[{utc_now_iso()}] [{safe_sub}] SEND rc={src_rc} ({el}s, next_cooldown={int(send_cooldown)}s): {summary}", flush=True)
+                                    _append_result(
+                                        cfg,
+                                        {"ts": utc_now_iso(), "event": "send", "submitter": safe_sub, "files": unsent, "rc": src_rc, "elapsed_s": el, "output": send_out[:500]},
+                                    )
+                                    last_queue_activity = time.monotonic()
+                                    last_send_attempt = time.monotonic()
                         finally:
                             _release_send_lock(cfg, lock_tok)
 
                 if once:
-                    return 0
+                    return 1 if had_send_failure else 0
                 if saw_remote_unavailable:
-                    time.sleep(max(poll_sec, 10))
+                    rem_backoff = max(float(poll_sec), remote_unavail_until_mono - time.monotonic())
+                    if _sleep_interruptible(rem_backoff):
+                        raise _ShutdownSignal("Stop sentinel requested shutdown")
                 elif claimed_json is None:
-                    time.sleep(poll_sec)
+                    if _sleep_interruptible(poll_sec):
+                        raise _ShutdownSignal("Stop sentinel requested shutdown")
             except (KeyboardInterrupt, _ShutdownSignal):
                 if claimed_json is not None and claimed_json.is_file():
                     try:
@@ -2947,19 +5985,18 @@ def run_submitter_daemon(
                 print(f"[{utc_now_iso()}] [{safe_sub}] LOOP ERROR (recovering): {exc}", file=sys.stderr, flush=True)
                 if once:
                     return 1
-                time.sleep(5)
+                if _sleep_interruptible(5):
+                    raise _ShutdownSignal("Stop sentinel requested shutdown")
     except (KeyboardInterrupt, _ShutdownSignal):
         print(f"\n[{utc_now_iso()}] Submitter '{safe_sub}' stopped cleanly.", flush=True)
         return 0
     finally:
         hb_stop.set()
-        if daemon_lock_path.is_file():
-            try:
-                m = json.loads(daemon_lock_path.read_text(encoding="utf-8", errors="replace"))
-                if m.get("token") == daemon_token:
-                    daemon_lock_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+        release_reapable_lock(
+            daemon_lock_path,
+            expected_token=daemon_token,
+            owner_pid=os.getpid(),
+        )
         if installed_sigterm and hasattr(signal, "SIGTERM"):
             try:
                 signal.signal(signal.SIGTERM, prev_sigterm)
@@ -2982,9 +6019,9 @@ def run_atomic_submit(
     Behavior:
       - Enforces the foreign-claim guard (exit 3) and pre-verify upstream-conflict guard (exit 4).
       - `--verify-only` runs side-effect-free `oma.sh check` under the FIFO ticket queue with the shared
-        2-hour exact-SHA256 verification cache (`claims/verify_cache/`, never mutating `queue.tsv`).
+        8-hour exact-SHA256 verification cache (`claims/verify_cache/`, never mutating `queue.tsv`).
       - Live mode stages an atomic multi-file bundle into `handoff/pending/` so solvers stay non-blocking
-        while the background submitter verifies with the 2h cache, auto-heartbeats locks, and enforces
+        while the background submitter verifies with the 8h cache, auto-heartbeats locks, and enforces
         both pre-verify and pre-send upstream-conflict guards.
     """
     cfg.paths.ensure_runtime_dirs()
@@ -2994,17 +6031,20 @@ def run_atomic_submit(
     w_oma = cfg.paths.worker_oma(w)
     w_fc = cfg.paths.worker_fc(w)
 
+    # Validate every problem_id strictly before checking claims or filesystem paths
+    validated_raw_items = [validate_problem_id(raw) for raw in items]
+
     # 0. Foreign-Claim Guard: abort cleanly (exit 3) if ANY target item or its ancestor is locked by another worker
-    foreign = _find_foreign_claim_conflicts(cfg, w, items)
+    foreign = _find_foreign_claim_conflicts(cfg, w, validated_raw_items)
     if foreign:
         details = "; ".join(f"{it_id} (lock on {anc} held by worker '{owner}')" for it_id, anc, owner in foreign)
         print(f"FOREIGN_CLAIM_ABORT: refusing atomic-submit for worker '{w}' — {details}.", file=sys.stderr)
         return 3
 
-    # 1. Resolve files, enforce max_proof_bytes cap, and run 0.3s lint.py on every item
+    # 1. Resolve files, enforce max_proof_bytes cap, and run 0.3s lint.py on every item (hoisting lint_base once)
     resolved: list[tuple[str, str, Path]] = []
-    for raw in items:
-        pid = clean_problem_id(raw)
+    lint_base_cached: str | None = None
+    for pid in validated_raw_items:
         p_red = w_oma / "reductions" / f"{pid}.lean"
         p_proof = w_oma / "proofs" / f"{pid}.lean"
         if p_red.is_file():
@@ -3018,7 +6058,9 @@ def run_atomic_submit(
         if not ok_sz:
             print(f"ERROR: {fpath.name}: {sz_msg}", file=sys.stderr)
             return 2
-        lrc, lout = run_upstream_lint(cfg, w_oma, fpath)
+        if lint_base_cached is None:
+            lint_base_cached = _resolve_lint_base(cfg, w_oma)
+        lrc, lout = _call_run_upstream_lint(cfg, w_oma, fpath, lint_base=lint_base_cached)
         if lrc != 0:
             print(f"LINT FAILED on {fpath.name}:\n{lout}", file=sys.stderr)
             return lrc
@@ -3027,9 +6069,9 @@ def run_atomic_submit(
     item_ids = [pid for pid, _, _ in resolved]
     _heartbeat_atomic_batch_locks(cfg, w, item_ids)
 
-    # 2. Pre-verify upstream-conflict guard (exit 4 if any submitted reduction/target or root proof already merged!)
+    # 2. Pre-verify upstream-conflict guard using cached upstream/main ref (avoids send.lock contention from solvers)
     conflict_paths = _atomic_conflict_rel_paths([(pid, kind) for pid, kind, _ in resolved])
-    conflicts = _check_upstream_conflicts(cfg, w_oma, conflict_paths)
+    conflicts = _check_upstream_conflicts(cfg, w_oma, conflict_paths, fetch=False)
     if conflicts:
         detail = f"UPSTREAM_CONFLICT_ABORT (pre-verify): already merged on upstream/main: {', '.join(conflicts)}"
         print(detail, file=sys.stderr)
@@ -3037,6 +6079,7 @@ def run_atomic_submit(
             c_stem = Path(cp).stem
             if c_stem:
                 add_raced_cache(cfg, c_stem, detail, permanent=True)
+                _try_resolve_rescue(cfg, c_stem, status="abandoned", worker=w)
         return 4
 
     # 2b. Auto-ensure top-level reduction parent claim locks so in-flight atomic verification is visible to siblings
@@ -3045,28 +6088,105 @@ def run_atomic_submit(
         print(pl_err, file=sys.stderr)
         return 3
 
-    # 3. If `--verify-only`, run check_only=True under FIFO ticket queue with the 2h exact-SHA256 cache (no queue.tsv writes)
+    # 3. If `--verify-only`, run check_only=True in a self-contained submitter checkout (preserves OMA_SANDBOX parity)
     if verify_only:
-        backend = load_backend(cfg)
-        ticket_path = _acquire_atomic_fifo_ticket(cfg, f"verify-only:{w}")
+        ticket_path: Path | None = None
+        checkout_stack = ExitStack()
+        pre_worktree_bytes: dict[Path, bytes | None] = {}
         try:
-            earlier_hashes: list[tuple[str, str]] = []
+            sub_candidates = [
+                (sname, cfg.paths.submitter_oma(sname), cfg.paths.submitter_fc(sname))
+                for sname in cfg.submitter_names
+                if cfg.paths.submitter_oma(sname).is_dir() and cfg.paths.submitter_fc(sname).is_dir()
+            ]
+            if not sub_candidates:
+                print(
+                    "ERROR: No provisioned submitter checkout found for --verify-only. Run `lts-fleet init` first.",
+                    file=sys.stderr,
+                )
+                return 2
+
+            backend = load_backend(cfg)
+            ticket_path = _acquire_atomic_fifo_ticket(
+                cfg,
+                f"verify-only:{w}",
+                heartbeat_fn=lambda: _heartbeat_atomic_batch_locks(cfg, w, item_ids),
+            )
+            verify_sub_name = ""
+            verify_sub_oma = sub_candidates[0][1]
+            verify_sub_fc = sub_candidates[0][2]
+            for sname, s_oma, s_fc in sub_candidates:
+                tmp_stack = ExitStack()
+                if tmp_stack.enter_context(file_lock(checkout_sync_lock_path(cfg, s_oma), nonblocking=True)):
+                    checkout_stack = tmp_stack
+                    verify_sub_name, verify_sub_oma, verify_sub_fc = sname, s_oma, s_fc
+                    break
+                tmp_stack.close()
+            if not verify_sub_name:
+                sname, s_oma, s_fc = sub_candidates[0]
+                if not checkout_stack.enter_context(file_lock(checkout_sync_lock_path(cfg, s_oma), timeout_sec=30.0)):
+                    print(
+                        f"ERROR: Timed out waiting for submitter checkout lock on {s_oma}",
+                        file=sys.stderr,
+                    )
+                    return 75
+                verify_sub_name, verify_sub_oma, verify_sub_fc = sname, s_oma, s_fc
+
+            bundle_reduction_ids = {pid for pid, kind, _ in resolved if kind == "reduction"}
+            synced_chains: set[tuple[str, tuple[str, ...]]] = set()
+            for pid, _kind, _fpath in resolved:
+                p_root, p_reds = prerequisite_chain(pid)
+                chain_key = (p_root, tuple(r for r in p_reds if r not in bundle_reduction_ids))
+                if chain_key not in synced_chains:
+                    synced_chains.add(chain_key)
+                    if not _sync_prereqs_to_submitters(
+                        cfg,
+                        w,
+                        pid,
+                        exclude_reductions=bundle_reduction_ids,
+                        target_sub_oma=verify_sub_oma,
+                        holds_checkout_lock=True,
+                    ):
+                        print(
+                            f"ERROR: Could not sync/index-track prerequisites for {pid} into {verify_sub_oma}",
+                            file=sys.stderr,
+                        )
+                        return 75
+
+            earlier_items: list[tuple[str, str, str, str, tuple[tuple[str, str], ...]]] = []
+            cache_backend_name, cache_backend_scope = _verify_cache_backend_scope(cfg, backend)
             git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
+            verify_prereq_cache_ctx: dict[str, Any] = {}
             for pid, kind, fpath in resolved:
                 rel_path = f"{'reductions' if kind == 'reduction' else 'proofs'}/{pid}.lean"
                 file_bytes = fpath.read_bytes()
+                verify_dst = ensure_contained_path(verify_sub_oma / rel_path, verify_sub_oma, allow_missing=True)
+                if verify_dst not in pre_worktree_bytes:
+                    pre_worktree_bytes[verify_dst] = verify_dst.read_bytes() if verify_dst.is_file() else None
+                atomic_write_bytes(verify_dst, file_bytes)
+
                 prereq_hashes = _collect_item_prereq_hashes(
-                    w_oma,
+                    verify_sub_oma,
                     pid,
-                    fc_dir=w_fc,
+                    fc_dir=verify_sub_fc,
                     file_bytes=file_bytes,
                     git_bin=git_bin,
+                    cache_ctx=verify_prereq_cache_ctx,
                 )
-                cache_key = _atomic_item_cache_key(pid, rel_path, file_bytes, prereq_hashes, earlier_hashes)
+                earlier_hashes = _relevant_earlier_hashes(pid, file_bytes, earlier_items)
+                cache_key = _atomic_item_cache_key(
+                    pid,
+                    rel_path,
+                    file_bytes,
+                    prereq_hashes,
+                    earlier_hashes,
+                    backend_name=cache_backend_name,
+                    backend_scope=cache_backend_scope,
+                )
                 cached = _load_verify_cache_entry(cfg, cache_key, expected_bytes=file_bytes)
                 if cached is not None:
-                    print(f"[cached] {pid} already verified (<2h ago, exact SHA-256 unchanged)")
-                    earlier_hashes.append((rel_path, hashlib.sha256(file_bytes).hexdigest()))
+                    print(f"[cached] {pid} already verified (<8h ago, exact SHA-256 unchanged)")
+                    earlier_items.append((pid, kind, rel_path, hashlib.sha256(file_bytes).hexdigest(), tuple(earlier_hashes)))
                     _heartbeat_atomic_batch_locks(cfg, w, item_ids)
                     continue
 
@@ -3074,11 +6194,11 @@ def run_atomic_submit(
                 vres = _verify_with_inplace_retries(
                     backend,
                     VerifyRequest(
-                        submitter_name=f"atomic-{w}",
+                        submitter_name=verify_sub_name,
                         problem_id=pid,
-                        proof_path=fpath,
-                        oma_dir=w_oma,
-                        fc_dir=w_fc,
+                        proof_path=verify_dst,
+                        oma_dir=verify_sub_oma,
+                        fc_dir=verify_sub_fc,
                         check_only=True,
                     ),
                 )
@@ -3089,19 +6209,35 @@ def run_atomic_submit(
 
                 blob_sha = _git_blob_sha1(file_bytes)
                 q_row = f"{int(time.time())}\t{rel_path}\t{blob_sha}\t{lease_target_id(pid)}\tnone"
-                _save_verify_cache_entry(
-                    cfg,
-                    cache_key,
-                    item_id=pid,
-                    rel_path=rel_path,
-                    queue_row=q_row,
-                    blob_bytes=file_bytes,
-                    blob_sha=blob_sha,
-                )
-                earlier_hashes.append((rel_path, hashlib.sha256(file_bytes).hexdigest()))
+                vres_backend = str(getattr(vres, "backend_name", "") or "").strip().lower()
+                vres_node = str(getattr(vres, "node_id", "") or "").strip()
+                expected_node = str(getattr(backend, "node_id", "") or "").strip()
+                if (
+                    (not cache_backend_name or not vres_backend or vres_backend == cache_backend_name)
+                    and (not expected_node or not vres_node or vres_node == expected_node)
+                ):
+                    _save_verify_cache_entry(
+                        cfg,
+                        cache_key,
+                        item_id=pid,
+                        rel_path=rel_path,
+                        queue_row=q_row,
+                        blob_bytes=file_bytes,
+                        blob_sha=blob_sha,
+                    )
+                earlier_items.append((pid, kind, rel_path, hashlib.sha256(file_bytes).hexdigest(), tuple(earlier_hashes)))
                 _heartbeat_atomic_batch_locks(cfg, w, item_ids)
                 print(f"[ok] {pid} checked in {vres.elapsed_sec:.1f}s")
         finally:
+            for wf, prev_b in pre_worktree_bytes.items():
+                if prev_b is None:
+                    wf.unlink(missing_ok=True)
+                else:
+                    try:
+                        atomic_write_bytes(wf, prev_b)
+                    except OSError:
+                        pass
+            checkout_stack.close()
             _release_atomic_fifo_ticket(ticket_path)
             for tp in auto_created_parents:
                 release_problem(cfg, w, tp)
@@ -3110,49 +6246,76 @@ def run_atomic_submit(
         return 0
 
     # 4. Live mode: queue one atomic multi-file bundle into handoff/pending/ for the background submitter daemon!
-    epoch = int(time.time())
-    nonce = uuid.uuid4().hex[:6]
-    bundle_root = ancestor_ids(resolved[0][0])[-1] if resolved else "atomic"
-    bundle_tag = f"{epoch}_{os.getpid()}_{nonce}_{w_dir}_{bundle_root}__atomic"
+    staged_live_paths: list[Path] = []
+    bundle_committed = False
+    try:
+        epoch = int(time.time())
+        nonce = uuid.uuid4().hex[:6]
+        bundle_root = ancestor_ids(resolved[0][0])[-1] if resolved else "atomic"
+        bundle_tag = f"{epoch}_{os.getpid()}_{nonce}_{w_dir}_{bundle_root}__atomic"
 
-    bundle_items: list[dict[str, Any]] = []
-    leases_to_unlink: list[Path] = []
-    bundle_reduction_ids = {pid for pid, kind, _ in resolved if kind == "reduction"}
-    for idx, (pid, kind, fpath) in enumerate(resolved):
-        _sync_prereqs_to_submitters(cfg, w, pid, exclude_reductions=bundle_reduction_ids)
-        stage_name = f"{bundle_tag}_{idx:02d}_{pid}.lean"
-        dst_stage = cfg.paths.handoff_pending / stage_name
-        atomic_write_bytes(dst_stage, fpath.read_bytes())
-        sha = _sha256_file(dst_stage)
+        bundle_items: list[dict[str, Any]] = []
+        leases_to_unlink: list[Path] = []
+        bundle_reduction_ids = {pid for pid, kind, _ in resolved if kind == "reduction"}
+        synced_chains_live: set[tuple[str, tuple[str, ...]]] = set()
+        for idx, (pid, kind, fpath) in enumerate(resolved):
+            p_root, p_reds = prerequisite_chain(pid)
+            chain_key = (p_root, tuple(r for r in p_reds if r not in bundle_reduction_ids))
+            if chain_key not in synced_chains_live:
+                synced_chains_live.add(chain_key)
+                if not _sync_prereqs_to_submitters(cfg, w, pid, exclude_reductions=bundle_reduction_ids):
+                    print(
+                        f"ERROR: Could not sync/index-track prerequisites for {pid} to submitter checkout(s)",
+                        file=sys.stderr,
+                    )
+                    return 75
+            stage_name = f"{bundle_tag}_{idx:02d}_{pid}.lean"
+            dst_stage = cfg.paths.handoff_pending / stage_name
+            atomic_write_bytes(dst_stage, fpath.read_bytes())
+            staged_live_paths.append(dst_stage)
+            sha = _sha256_file(dst_stage)
 
-        lf = w_oma / ".oma" / "leases" / lease_target_id(pid)
-        lease_u = ""
-        if lf.is_file():
-            lease_u = lf.read_text(encoding="utf-8", errors="replace").strip()
-            leases_to_unlink.append(lf)
+            lf = w_oma / ".oma" / "leases" / lease_target_id(pid)
+            lease_u = ""
+            if lf.is_file():
+                lease_u = _sanitize_lease_token(lf.read_text(encoding="utf-8", errors="replace"))
+                leases_to_unlink.append(lf)
 
-        bundle_items.append(
-            {
-                "problem": pid,
-                "kind": kind,
-                "stage_file": stage_name,
-                "sha256": sha,
-                "bytes": dst_stage.stat().st_size,
-                "lease": lease_u,
-            }
-        )
+            bundle_items.append(
+                {
+                    "problem": pid,
+                    "kind": kind,
+                    "stage_file": stage_name,
+                    "sha256": sha,
+                    "bytes": dst_stage.stat().st_size,
+                    "lease": lease_u,
+                }
+            )
 
-    meta = {
-        "bundle_type": "atomic_multi",
-        "problem": resolved[0][0],
-        "root": bundle_root,
-        "worker": w_dir,
-        "solver": w,
-        "handoff_utc": utc_now_iso(),
-        "items": bundle_items,
-    }
-    final_json = cfg.paths.handoff_pending / f"{bundle_tag}.json"
-    atomic_write_text(final_json, json.dumps(meta, indent=2) + "\n")
+        meta = {
+            "bundle_type": "atomic_multi",
+            "problem": resolved[0][0],
+            "root": bundle_root,
+            "worker": w_dir,
+            "solver": w,
+            "handoff_utc": utc_now_iso(),
+            "items": bundle_items,
+        }
+        final_json = cfg.paths.handoff_pending / f"{bundle_tag}.json"
+        atomic_write_text(final_json, json.dumps(meta, indent=2) + "\n")
+        bundle_committed = True
+    finally:
+        if not bundle_committed:
+            for sp in staged_live_paths:
+                try:
+                    sp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for tp in auto_created_parents:
+                try:
+                    release_problem(cfg, w, tp)
+                except Exception:
+                    pass
 
     for lf in leases_to_unlink:
         lf.unlink(missing_ok=True)

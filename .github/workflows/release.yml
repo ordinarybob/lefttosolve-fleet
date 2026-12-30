@@ -23,41 +23,76 @@ jobs:
     name: Build Wheel & Sdist
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version-check.outputs.version }}
+      artifacts_json: ${{ steps.version-check.outputs.artifacts_json }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Run full offline test suite (-W default)
-        run: python -W default -m unittest discover -s tests -v
+      - name: Run full offline test suite (-W error)
+        run: python -W error -m unittest discover -s tests -v
       - name: Build wheel and source distribution
         run: |
-          python -m pip install --upgrade pip build
+          python -m pip install "build==1.2.2.post1"
           python -m build --outdir release-dist
-      - name: Verify tag, package, and wheel METADATA versions
+      - name: Verify PEP 440 tag, package, wheel METADATA, and release manifest
+        id: version-check
         shell: python
         env:
           GITHUB_REF: ${{ github.ref }}
         run: |
-          import email.parser, os, pathlib, sys, zipfile
+          import email.parser, json, os, pathlib, re, sys, zipfile
           sys.path.insert(0, os.getcwd())
           import lts_fleet
 
+          PEP440_RE = re.compile(
+              r"^(?:[1-9]\d*!)?(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))*(?:(?:a|b|rc)(?:0|[1-9]\d*))?(?:\.post(?:0|[1-9]\d*))?(?:\.dev(?:0|[1-9]\d*))?$",
+              re.IGNORECASE,
+          )
+
           pkg_ver = lts_fleet.__version__
           print("Package __version__:", pkg_ver)
+          if "-" in pkg_ver or not PEP440_RE.match(pkg_ver):
+              raise SystemExit(
+                  f"ERROR: Package __version__ {pkg_ver!r} is not a valid PEP 440 version "
+                  "(use forms like 0.4.2, 0.4.2a1, 0.4.2b1, 0.4.2rc1, or 0.4.2.dev1)."
+              )
 
           ref = os.environ.get("GITHUB_REF", "")
           if ref.startswith("refs/tags/v"):
               tag_ver = ref[len("refs/tags/v"):]
+              if "-" in tag_ver or not PEP440_RE.match(tag_ver):
+                  raise SystemExit(
+                      f"ERROR: Tag version {tag_ver!r} is not a valid PEP 440 version. "
+                      "Hyphenated prerelease tags (e.g. v0.4.2-rc1) are rejected; "
+                      "use PEP 440 tags such as v0.4.2, v0.4.2a1, v0.4.2b1, v0.4.2rc1, or v0.4.2.dev1."
+                  )
               assert pkg_ver == tag_ver, f"Tag version {tag_ver!r} != lts_fleet.__version__ {pkg_ver!r}"
               notes_file = pathlib.Path(f"docs/releases/v{tag_ver}.md")
               if not notes_file.is_file() or not notes_file.read_text(encoding="utf-8").strip():
                   raise SystemExit(f"ERROR: Missing curated release notes at {notes_file.as_posix()}")
               print("Verified curated release notes:", notes_file.as_posix())
 
+          # Single source of truth for the 6 exact release artifact filenames
+          artifacts = [
+              f"lefttosolve_fleet-{pkg_ver}-py3-none-any.whl",
+              f"lefttosolve_fleet-{pkg_ver}.tar.gz",
+              f"lefttosolve-fleet-v{pkg_ver}-windows-x64.zip",
+              f"lefttosolve-fleet-v{pkg_ver}-linux-x64.tar.gz",
+              f"lefttosolve-fleet-v{pkg_ver}-macos-arm64.tar.gz",
+              f"lefttosolve-fleet-v{pkg_ver}-macos-x64.tar.gz",
+          ]
+
           dist = pathlib.Path("release-dist")
           wheels = list(dist.glob("*.whl"))
+          sdists = list(dist.glob("*.tar.gz"))
           assert len(wheels) == 1, f"Expected 1 wheel in release-dist, found {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist in release-dist, found {sdists}"
+          assert wheels[0].name == artifacts[0], f"Unexpected wheel filename: {wheels[0].name!r} != {artifacts[0]!r}"
+          assert sdists[0].name == artifacts[1], f"Unexpected sdist filename: {sdists[0].name!r} != {artifacts[1]!r}"
+
           with zipfile.ZipFile(wheels[0], "r") as zf:
               meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
               assert len(meta_names) == 1, f"Expected 1 METADATA entry in {wheels[0].name}, found {meta_names}"
@@ -66,8 +101,14 @@ jobs:
           wheel_ver = (msg.get("Version") or "").strip()
           assert wheel_ver == pkg_ver, f"Wheel METADATA Version {wheel_ver!r} != lts_fleet.__version__ {pkg_ver!r}"
           print("Verified wheel METADATA Version:", wheel_ver)
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"version={pkg_ver}\n")
+                  fh.write(f"artifacts_json={json.dumps(artifacts)}\n")
       - name: Upload wheel & sdist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: python-dist
           path: release-dist/*
@@ -80,15 +121,71 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
-        python-version: ["3.10", "3.12"]
+        os: [ubuntu-latest, macos-15, macos-15-intel, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        exclude:
+          - os: macos-15
+            python-version: "3.11"
+          - os: macos-15-intel
+            python-version: "3.11"
+          - os: macos-15-intel
+            python-version: "3.13"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run offline unit & orchestration test suite (-W default)
-        run: python -W default -m unittest discover -s tests -v
+      - name: Run offline unit & orchestration test suite (-W error)
+        run: python -W error -m unittest discover -s tests -v
+
+  package-smoke:
+    name: Wheel, Sdist & GUI Smoke (${{ matrix.os }})
+    needs: build-python-dist
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, macos-15-intel, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Syntax-check all GUI JavaScript files
+        shell: python
+        run: |
+          import pathlib, subprocess
+
+          js_files = sorted(pathlib.Path("lts_fleet/web").glob("*.js"))
+          assert js_files, "Expected at least one JavaScript file in lts_fleet/web/"
+          for js in js_files:
+              print(f"Checking {js.as_posix()}...")
+              subprocess.run(["node", "--check", str(js)], check=True)
+      - name: Run GUI JavaScript unit tests
+        run: node --test tests/test_web_ui_phase6b.mjs
+      - name: Syntax-check Windows orphan guard PowerShell script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          $path = Join-Path (Get-Location) "extras/windows/local_orphan_guard.ps1"
+          [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            foreach ($err in $errors) {
+              Write-Error ("{0}:{1}:{2}: {3}" -f $err.Extent.File, $err.Extent.StartLineNumber, $err.Extent.StartColumnNumber, $err.Message)
+            }
+            exit 1
+          }
+          Write-Host "PowerShell syntax OK: $path"
+      - name: Download built wheel & sdist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: python-dist
+          path: dist
+      - name: Smoke-test wheel, sdist, CLI, prompts, MCP, and local GUI API
+        run: python scripts/smoke_test_dist.py --mode installed
 
   build-portable-bundles:
     name: Portable Bundle (${{ matrix.target }})
@@ -108,22 +205,22 @@ jobs:
           - os: ubuntu-latest
             target: linux-x64
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: false
       - name: Download built wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: python-dist
           path: release-dist
       - name: Build & smoke-test portable bundle (${{ matrix.target }})
         run: python scripts/build_release_bundle.py --target "${{ matrix.target }}" --use-uv-python --out-dir release-dist --smoke-test
       - name: Upload portable bundle (${{ matrix.target }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bundle-${{ matrix.target }}
           path: |
@@ -133,23 +230,23 @@ jobs:
 
   publish-release:
     name: Checksums & GitHub Release
-    needs: [build-python-dist, test-matrix, build-portable-bundles]
+    needs: [build-python-dist, test-matrix, package-smoke, build-portable-bundles]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Download Python wheel & sdist
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: python-dist
           path: staging
       - name: Download portable OS bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: bundle-*
           path: staging
@@ -158,35 +255,36 @@ jobs:
         shell: python
         env:
           GITHUB_REF: ${{ github.ref }}
+          RELEASE_VERSION: ${{ needs.build-python-dist.outputs.version }}
+          EXPECTED_ARTIFACTS_JSON: ${{ needs.build-python-dist.outputs.artifacts_json }}
         run: |
-          import os, pathlib, subprocess, sys
+          import json, os, pathlib, subprocess, sys
           sys.path.insert(0, os.getcwd())
           import lts_fleet
 
-          ver = lts_fleet.__version__
+          ver = os.environ["RELEASE_VERSION"]
+          assert ver == lts_fleet.__version__, f"Output version {ver!r} != lts_fleet.__version__ {lts_fleet.__version__!r}"
           ref = os.environ.get("GITHUB_REF", "")
           if ref.startswith("refs/tags/v"):
               tag_ver = ref[len("refs/tags/v"):]
-              assert ver == tag_ver, f"Tag version {tag_ver!r} != lts_fleet.__version__ {ver!r}"
+              assert ver == tag_ver, f"Tag version {tag_ver!r} != release version {ver!r}"
 
+          expected_list = json.loads(os.environ["EXPECTED_ARTIFACTS_JSON"])
+          assert len(expected_list) == 6, f"Expected 6 manifest artifacts, got {expected_list!r}"
+          expected = set(expected_list)
           staging = pathlib.Path("staging")
-          expected = {
-              f"lefttosolve_fleet-{ver}-py3-none-any.whl",
-              f"lefttosolve_fleet-{ver}.tar.gz",
-              f"lefttosolve-fleet-v{ver}-windows-x64.zip",
-              f"lefttosolve-fleet-v{ver}-macos-arm64.tar.gz",
-              f"lefttosolve-fleet-v{ver}-macos-x64.tar.gz",
-              f"lefttosolve-fleet-v{ver}-linux-x64.tar.gz",
-          }
           entries = {p.name: p for p in staging.iterdir()}
           missing = sorted(expected - set(entries))
           extra = sorted(set(entries) - expected)
           assert not missing, f"Missing expected release artifacts: {missing}"
           assert not extra, f"Unexpected extra files in staging: {extra}"
-          for name in sorted(expected):
+          for name in expected_list:
               p = entries[name]
               assert p.is_file() and p.stat().st_size > 0, f"Artifact {name} is missing or empty"
               print(f"Verified {name}: {p.stat().st_size} bytes")
+
+          manifest_path = pathlib.Path("release-artifacts.txt")
+          manifest_path.write_text("".join(f"staging/{name}\n" for name in expected_list), encoding="utf-8")
 
           subprocess.run(
               [sys.executable, "scripts/build_release_bundle.py", "--out-dir", "staging", "--checksums-only"],
@@ -198,27 +296,24 @@ jobs:
           subprocess.run(["sha256sum", "-c", "SHA256SUMS.txt"], cwd=str(staging), check=True)
       - name: Publish GitHub Release (tag push only)
         if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF#refs/tags/}"
-          VER="${TAG#v}"
           NOTES_FILE="docs/releases/${TAG}.md"
           if [[ ! -s "$NOTES_FILE" ]] || ! grep -q '[^[:space:]]' "$NOTES_FILE"; then
             echo "ERROR: Missing curated release notes at docs/releases/${TAG}.md" >&2
             exit 1
           fi
-          ARCHIVES=(
-            "staging/lefttosolve_fleet-${VER}-py3-none-any.whl"
-            "staging/lefttosolve_fleet-${VER}.tar.gz"
-            "staging/lefttosolve-fleet-v${VER}-windows-x64.zip"
-            "staging/lefttosolve-fleet-v${VER}-macos-arm64.tar.gz"
-            "staging/lefttosolve-fleet-v${VER}-macos-x64.tar.gz"
-            "staging/lefttosolve-fleet-v${VER}-linux-x64.tar.gz"
-          )
+          mapfile -t ARCHIVES < release-artifacts.txt
+          if [[ "${#ARCHIVES[@]}" -ne 6 ]]; then
+            echo "ERROR: Expected 6 archives in release-artifacts.txt, found ${#ARCHIVES[@]}" >&2
+            exit 1
+          fi
           PRERELEASE_FLAG=()
-          if [[ "$TAG" == *-* ]]; then
+          if [[ "$TAG" =~ (a|b|rc|\.dev)[0-9] ]] || [[ "$TAG" == *-* ]]; then
             PRERELEASE_FLAG+=(--prerelease)
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -241,7 +336,7 @@ jobs:
             gh release edit "$TAG" --draft=false "${PRERELEASE_FLAG[@]}"
           fi
       - name: Upload combined release bundle + checksums
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-all-artifacts
           path: staging/*

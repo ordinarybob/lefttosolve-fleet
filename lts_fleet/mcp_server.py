@@ -5,29 +5,33 @@ Gemini CLI, Grok Build, and any generic MCP client over:
   - Stdio transport (`run_mcp_stdio`): newline-delimited JSON-RPC 2.0 (with automatic
     tolerance for `Content-Length:` LSP-style header framing on input).
   - Optional loopback-only HTTP transport (`run_mcp_http`): `POST /mcp` and `GET /health`
-    bound strictly to `127.0.0.1` / `localhost` / `::1` with Host/Origin validation,
-    optional `X-LTS-Token` authentication, bounded 4 MiB request bodies, and
+    bound strictly to `127.0.0.1` / `localhost` / `::1` with strict Host/Origin/Content-Type
+    validation, mandatory `X-LTS-Token` / `Authorization: Bearer` authentication
+    (auto-generated CSPRNG token when omitted), bounded 4 MiB request bodies, and
     `SO_EXCLUSIVEADDRUSE` on Windows.
 """
 from __future__ import annotations
 
 import contextlib
 import copy
+import ctypes
 import importlib
 import inspect
 import io
 import json
 import math
 import os
+import queue
 import re
 import secrets
 import signal
 import socket
 import socketserver
+import subprocess
 import sys
-import tempfile
 import threading
 import time
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,11 +40,14 @@ from urllib.parse import urlparse
 
 from . import __version__
 from .claims import (
+    RC_ALREADY_CLAIMED,
+    RC_PAUSED,
+    RC_SKIP_LISTED,
     add_fleet_skip,
     block_external,
     claim_problem,
-    clean_problem_id,
     clear_worker_cooldown,
+    find_fleet_skip,
     find_raced_cache,
     get_active_cooldowns,
     halt_state,
@@ -52,10 +59,20 @@ from .claims import (
     unblock_external,
 )
 from .config import (
+    DEFAULT_MAX_PROOF_BYTES,
+    SERVER_LEASE_CAP,
     FleetConfig,
     atomic_write_bytes,
+    atomic_write_text,
+    ensure_contained_path,
     is_link_or_junction,
+    is_reserved_worker_id,
+    is_unc_or_network_path,
     normalize_worker_id,
+    redact_mapping,
+    redact_text_secrets,
+    redact_url_userinfo,
+    validate_problem_id,
 )
 from .discover import next_targets
 from .events import (
@@ -64,13 +81,25 @@ from .events import (
     publish_bus_event,
     read_bus_events,
     read_inbox,
+    surface_unread_notices,
     utc_now_iso,
 )
 from .inliner import DEFAULT_MAX_INLINED_BYTES, inline_root_proof
-from .lean_ops import compile_lean_file, stage_target
+from .lean_ops import (
+    compile_lean_file,
+    effective_proof_limit_bytes,
+    run_upstream_lint,
+    stage_target,
+)
 from .overseer import run_audit, run_spot_check
 from .rescue import create_rescue_bundle, list_rescue_bundles
-from .setup_init import _resolve_bundled_asset_root, generate_ready_prompts
+from .resources import (
+    hidden_subprocess_kwargs,
+    is_protected_pid,
+    process_start_id,
+    terminate_process_tree,
+)
+from .setup_init import _resolve_bundled_asset_root
 from .submitter import handoff_proof, run_atomic_submit
 from .systematize import (
     log_sys_fix,
@@ -92,23 +121,107 @@ ERR_INTERNAL = -32603
 ERR_RESOURCE_NOT_FOUND = -32002
 
 _MAX_MESSAGE_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap for stdio and HTTP
+_MAX_DRAIN_BYTES = 16 * 1024 * 1024  # Max rejected framed body bytes drained for stream recovery
+_MAX_CONTENT_LENGTH_DIGITS = 10
+_MAX_HEADER_COUNT = 32
+_MAX_HEADER_LINE_BYTES = 8 * 1024
+_MAX_HEADER_BYTES = 16 * 1024
+_MAX_BATCH_SIZE = 32
+_MAX_STDIO_WORKERS = 8
+_MAX_CANCELLED_IDS = 1024
+_MAX_ERROR_BYTES = 16 * 1024
+_MAX_CAPTURED_STDIO_BYTES = 32 * 1024
+_MAX_BUS_SUMMARY_BYTES = 1024
+_MAX_BUS_PAYLOAD_BYTES = 12 * 1024
+_MAX_BUS_META_BYTES = 64
+_MAX_BLOCK_REASON_BYTES = 512
+_DEFAULT_MAX_PROOF_BYTES = DEFAULT_MAX_PROOF_BYTES
 _MAX_HTTP_CONNECTIONS = 32
 _HTTP_HANDLER_TIMEOUT_SEC = 30.0
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+VALID_MCP_ROLES: frozenset[str] = frozenset({"all", "solver", "overseer"})
+_SOLVER_DENIED_TOOLS: frozenset[str] = frozenset(
+    {"fleet_block_external", "fleet_unblock_external"}
+)
+_FORBIDDEN_INLINE_PATH_PARTS: frozenset[str] = frozenset(
+    {"claims", ".git", ".lake", "tools", "plugins"}
+)
+_SLOW_STDIO_TOOLS: frozenset[str] = frozenset(
+    {
+        "fleet_compile",
+        "fleet_stage",
+        "fleet_atomic_submit",
+        "fleet_overseer_spot_check",
+        "fleet_hygiene_snapshot",
+        "fleet_next_targets",
+    }
+)
 
-_HEADER_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*\s*:")
-_SAFE_PROBLEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
+_HEADER_START_RE = re.compile(r"^(?:content-length|content-type)\s*:", re.I)
 _SAFE_PROMPT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,95}$")
 _SECRET_KEY_RE = re.compile(
-    r"(?:secret|token|password|passwd|api_?key|private|auth|cookie|credential|ssh_key|identity_?file|ssh_options|bearer)",
+    r"(?:^|[_-])(?:secret|token|password|passwd|passphrase|ssh_?pass|proxy_?pass|pwd|"
+    r"api_?key|apikey|access_?key|client_?key|signing_?key|encryption_?key|"
+    r"private(?:_?key)?|auth(?:_?header|orization|_?token|_?key)?|cookie|credential|"
+    r"ssh_?key|ssh_?identity|identity_?file|ssh_?options|ssh_?args|webhook_?url|"
+    r"dsn|key_?file|cert_?file|jwt|bearer)(?:$|[_-])",
     re.I,
 )
-_URL_USERINFO_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#\"'<>]+)@(?=[^\s/?#\"'<>])"
+_SECRET_KEY_CAMEL_RE = re.compile(
+    r"(?:apiKey|accessKey|clientKey|signingKey|encryptionKey|privateKey|sshPass|proxyPass|"
+    r"sshKey|sshIdentity|identityFile|sshOptions|sshArgs|webhookUrl|keyFile|certFile|authToken|authHeader)",
+)
+_URL_SECRET_QUERY_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"token|sig|signature|auth|secret|password|passwd|jwt|credential|client[_-]?secret|key)=)"
+    r"([^&#\s\"'<>]+)"
+)
+_BARE_BEARER_RE = re.compile(
+    r"(?i)(\bbearer[ \t]+)(?!(?:token|auth|header|scheme|realm)\b)([A-Za-z0-9._~+/=-]{3,})"
+)
+_CLI_EXTRA_SECRET_FLAG_RE = re.compile(
+    r"(?i)(--(?:api[-_]key|password|passwd|secret|auth[-_]token|token)(?:=|[ \t]+))"
+    r"(?:\"[^\n\"]*\"|'[^\n']*'|[^\s\"',}\]]+)"
 )
 
-# Serialize stdout/stderr redirection across threads so engine prints never leak to stdio.
+
+class _ThreadLocalTextMux:
+    """Multiplex stdout/stderr captures per thread without holding a global lock across tool runs."""
+
+    def __init__(self, fallback: Any, tls: threading.local, attr: str):
+        self._fallback = fallback
+        self._tls = tls
+        self._attr = attr
+
+    def _target(self) -> Any:
+        buf = getattr(self._tls, self._attr, None)
+        return buf if buf is not None else self._fallback
+
+    def write(self, s: str) -> int:
+        return self._target().write(s)
+
+    def writelines(self, lines: Any) -> None:
+        self._target().writelines(lines)
+
+    def flush(self) -> None:
+        t = self._target()
+        flush_fn = getattr(t, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
+
+    def isatty(self) -> bool:
+        return False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target(), name)
+
+
+# Reference-counted per-thread stdout/stderr multiplexing so slow calls never block fast ones.
 _STDIO_CAPTURE_LOCK = threading.Lock()
+_STDIO_CAPTURE_REFCOUNT = 0
+_STDIO_ORIG_OUT: Any = None
+_STDIO_ORIG_ERR: Any = None
+_STDIO_CAPTURE_TLS = threading.local()
 
 _DOC_RESOURCES: dict[str, tuple[str, str, str]] = {
     "lts://docs/sop": (
@@ -286,21 +399,231 @@ def _opt_str_list(args: dict[str, Any], key: str, *, required: bool = False, non
     return cleaned
 
 
-def _validate_problem_id(raw: str) -> str:
-    pid = clean_problem_id(raw)
-    if (
-        not pid
-        or "/" in pid
-        or "\\" in pid
-        or ".." in pid
-        or "\x00" in pid
-        or pid.endswith(".")
-        or not _SAFE_PROBLEM_RE.fullmatch(pid)
-    ):
+_validate_problem_id = validate_problem_id
+_redact_url_userinfo = redact_url_userinfo
+_redact_mapping = redact_mapping
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int, suffix: str = "...[truncated]") -> str:
+    """Truncate UTF-8 text cleanly on character boundaries to fit within `max_bytes`."""
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    suf_b = suffix.encode("utf-8")
+    if len(suf_b) >= max_bytes:
+        return suf_b[:max_bytes].decode("utf-8", errors="ignore")
+    budget = max_bytes - len(suf_b)
+    head = encoded[:budget].decode("utf-8", errors="ignore")
+    return head + suffix
+
+
+def _is_secret_key_name(key: str) -> bool:
+    low = key.lower()
+    if low.startswith("has_") or low.endswith("_configured"):
+        return False
+    if low in ("author", "authors", "authoritative"):
+        return False
+    return bool(_SECRET_KEY_RE.search(key) or _SECRET_KEY_CAMEL_RE.search(key))
+
+
+def _redact_text_mcp(text: str, *, max_bytes: int | None = None) -> str:
+    """Redact credentials, URL query tokens, bearer values, and CLI secret flags; optionally cap UTF-8 bytes."""
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    if not text:
+        return ""
+    out = redact_text_secrets(text)
+    out = _URL_SECRET_QUERY_RE.sub(r"\1[REDACTED]", out)
+    out = _BARE_BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = _CLI_EXTRA_SECRET_FLAG_RE.sub(
+        lambda m: (
+            f'{m.group(1)}"[REDACTED]"'
+            if m.group(0).rstrip().endswith('"')
+            else (
+                f"{m.group(1)}'[REDACTED]'"
+                if m.group(0).rstrip().endswith("'")
+                else f"{m.group(1)}[REDACTED]"
+            )
+        ),
+        out,
+    )
+    if max_bytes is not None:
+        out = _truncate_utf8_bytes(out, max_bytes)
+    return out
+
+
+def _redact_mapping_mcp(obj: Any) -> Any:
+    """Recursively redact sensitive keys and string values across mappings and sequences."""
+    base = redact_mapping(obj)
+
+    def _walk(val: Any) -> Any:
+        if isinstance(val, dict):
+            out: dict[str, Any] = {}
+            for k, v in val.items():
+                ks = str(k)
+                if _is_secret_key_name(ks):
+                    non_empty = bool(v.strip()) if isinstance(v, str) else bool(v)
+                    out[ks] = "[REDACTED]" if non_empty else ""
+                else:
+                    out[ks] = _walk(v)
+            return out
+        if isinstance(val, list):
+            return [_walk(item) for item in val]
+        if isinstance(val, tuple):
+            return tuple(_walk(item) for item in val)
+        if isinstance(val, str):
+            return _redact_text_mcp(val)
+        return val
+
+    return _walk(base)
+
+
+def _effective_proof_limit_bytes(cfg: FleetConfig, oma_dir: Path, dst_path: Path) -> int:
+    """Compute proof byte limit honoring `overseer.max_proof_bytes` and exact `tools/large_proofs.txt` paths."""
+    return effective_proof_limit_bytes(
+        dst_path,
+        _DEFAULT_MAX_PROOF_BYTES,
+        oma_dir=oma_dir,
+        cfg=cfg,
+    )
+
+
+def _check_claim_lock_owner(
+    cfg: FleetConfig,
+    problem_id: str,
+    caller_worker: str,
+) -> tuple[bool, str, bool]:
+    """Inspect `claims/<problem_id>.lock` returning `(is_foreign_or_bad, owner_or_error, caller_owns)`."""
+    lock_path = cfg.paths.claims_dir / f"{problem_id}.lock"
+    if is_link_or_junction(lock_path):
+        return True, f"SYMLINK_ERROR: refusing symlink/junction lock {lock_path}", False
+    if not lock_path.is_file():
+        return False, "", False
+    try:
+        meta = read_lock_meta(lock_path)
+    except FileNotFoundError:
+        return False, "", False
+    except (OSError, ValueError) as exc:
+        return True, f"LOCK_READ_ERROR: could not read claim lock for {problem_id}: {exc}", False
+    if not isinstance(meta, dict):
+        return True, f"corrupt lock metadata for {problem_id}", False
+    owner_raw = str(meta.get("solver", "")).strip()
+    if not owner_raw:
+        return False, "", False
+    try:
+        owner = normalize_worker_id(owner_raw)
+    except ValueError:
+        return True, f"corrupt lock owner {owner_raw!r}", False
+    if owner == caller_worker:
+        return False, owner, True
+    return True, owner, False
+
+
+def _normalize_mcp_role(role: str) -> str:
+    if not isinstance(role, str):
         raise ValueError(
-            f"Invalid problem_id {raw!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]*$ with no path separators or '..'."
+            f"Invalid MCP role {role!r}: expected one of 'all', 'solver', 'overseer'."
         )
-    return pid
+    clean = role.strip().lower()
+    if clean not in VALID_MCP_ROLES:
+        raise ValueError(
+            f"Invalid MCP role {role!r}: expected one of 'all', 'solver', 'overseer'."
+        )
+    return clean
+
+
+def _validate_worker(
+    cfg: FleetConfig,
+    raw_worker: str,
+    *,
+    allow_fleet: bool = False,
+    allow_overseer: bool = False,
+) -> str:
+    """Normalize and validate a worker ID against configured workers and reserved IDs."""
+    w = normalize_worker_id(raw_worker, allow_empty=False)
+    if w == "fleet" and allow_fleet:
+        return w
+    if w == "overseer" and allow_overseer:
+        return w
+    if w == "submitter" or w.startswith("submitter-") or is_reserved_worker_id(w):
+        raise ValueError(f"Reserved worker ID {w!r} is not allowed.")
+    configured = cfg.worker_names
+    if w not in configured:
+        raise ValueError(
+            f"Unknown worker ID {w!r} (configured workers: {', '.join(configured)})."
+        )
+    return w
+
+
+def _is_lean_filename(path: Path) -> bool:
+    return path.name.lower().endswith(".lean") and path.suffix.lower() == ".lean"
+
+
+def _allowed_inline_roots(cfg: FleetConfig, *, for_write: bool, worker: str = "") -> list[Path]:
+    roots: list[Path] = []
+    worker_list = [worker] if worker else cfg.worker_names
+    for w in worker_list:
+        w_base = cfg.paths.worker_base(w).resolve()
+        w_oma = cfg.paths.worker_oma(w).resolve()
+        w_scratch = cfg.paths.worker_scratch(w).resolve()
+        roots.extend(
+            [
+                w_oma / "proofs",
+                w_oma / "reductions",
+                w_base / "proofs",
+                w_base / "reductions",
+                w_scratch,
+            ]
+        )
+        if not for_write:
+            roots.append(w_oma / "statements")
+    if not for_write:
+        oma_root = cfg.paths.oma_root.resolve()
+        roots.extend(
+            [
+                oma_root / "proofs",
+                oma_root / "reductions",
+                oma_root / "statements",
+            ]
+        )
+    return roots
+
+
+def _validate_inline_path(
+    cfg: FleetConfig,
+    resolved: Path,
+    *,
+    raw_path: str,
+    for_write: bool,
+    worker: str = "",
+) -> None:
+    if not _is_lean_filename(resolved):
+        raise ValueError(f"fleet_inline requires a .lean file path: {raw_path!r}")
+    ws_root = cfg.paths.root.resolve()
+    try:
+        rel_parts = resolved.relative_to(ws_root).parts
+    except ValueError as exc:
+        raise ValueError(f"Path escapes fleet workspace root: {raw_path!r}") from exc
+    for part in rel_parts:
+        if part.lower() in _FORBIDDEN_INLINE_PATH_PARTS:
+            raise ValueError(
+                f"fleet_inline rejects path inside forbidden directory {part!r}: {raw_path!r}"
+            )
+    allowed_roots = _allowed_inline_roots(cfg, for_write=for_write, worker=worker)
+    if not any(resolved.is_relative_to(root) and resolved != root for root in allowed_roots):
+        kind = "out_path" if for_write else "input path"
+        scope_desc = f"worker '{worker}'" if worker else "a configured worker"
+        allowed_desc = (
+            "open-math-agents/{proofs,reductions} or scratch/"
+            if for_write
+            else "{proofs,reductions,scratch} or open-math-agents/{proofs,reductions,statements}"
+        )
+        raise ValueError(
+            f"fleet_inline {kind} must be a .lean file under {scope_desc}'s "
+            f"{allowed_desc} directory: {raw_path!r}"
+        )
 
 
 def _has_any_link_from(base: Path, rel: Path) -> bool:
@@ -361,20 +684,34 @@ def _resolve_workspace_path(
     worker: str = "",
     for_write: bool = False,
 ) -> Path:
-    s = (raw_path or "").strip()
+    if not isinstance(raw_path, str):
+        raise ValueError(f"Invalid path: {raw_path!r}")
+    s = raw_path.strip()
     if not s or "\x00" in s:
         raise ValueError(f"Invalid path: {raw_path!r}")
-    ws_root = cfg.paths.root.resolve()
+    if is_unc_or_network_path(raw_path) or is_unc_or_network_path(s):
+        raise ValueError(f"UNC/network paths are not allowed in MCP file paths: {raw_path!r}")
+    if base_dir is not None and is_unc_or_network_path(base_dir):
+        raise ValueError(f"UNC/network base_dir is not allowed in MCP file paths: {base_dir!r}")
+    if is_unc_or_network_path(cfg.paths.root):
+        raise ValueError(f"UNC/network workspace root is not allowed in MCP file paths: {cfg.paths.root!r}")
     raw_p = Path(s).expanduser()
+    if is_unc_or_network_path(raw_p) or raw_p.drive.startswith("\\\\"):
+        raise ValueError(f"UNC/network paths are not allowed in MCP file paths: {raw_path!r}")
 
     # Reject Windows drive-relative (C:foo) and root-relative (\foo) non-absolute paths.
     if not raw_p.is_absolute() and (raw_p.drive or raw_p.root):
         raise ValueError(f"Path escapes fleet workspace root: {raw_path!r}")
 
+    ws_root_abs = Path(os.path.abspath(str(cfg.paths.root)))
+    ws_root = cfg.paths.root.resolve()
+
     if raw_p.is_absolute():
         cand = raw_p
     elif base_dir is not None:
         anchor = Path(base_dir).expanduser()
+        if is_unc_or_network_path(anchor) or anchor.drive.startswith("\\\\"):
+            raise ValueError(f"UNC/network base_dir is not allowed in MCP file paths: {base_dir!r}")
         if not anchor.is_absolute():
             anchor = ws_root / anchor
         cand = anchor / raw_p
@@ -389,15 +726,22 @@ def _resolve_workspace_path(
         cand_found: Path | None = None
         for base in search_bases:
             joined = base / raw_p
+            norm_joined = Path(os.path.normpath(str(joined)))
+            if not (norm_joined.is_relative_to(ws_root) or norm_joined.is_relative_to(ws_root_abs)):
+                continue
             if joined.exists() or is_link_or_junction(joined) or _has_any_link_from(base, raw_p):
                 cand_found = joined
                 break
         cand = cand_found if cand_found is not None else (ws_root / raw_p)
 
+    # Check lexical containment before calling lstat() or resolve() so external/network paths are never touched.
+    norm_cand = Path(os.path.normpath(str(cand)))
+    if not (norm_cand.is_relative_to(ws_root) or norm_cand.is_relative_to(ws_root_abs)):
+        raise ValueError(f"Path escapes fleet workspace root: {raw_path!r}")
+
     # Walk un-resolved components AND lexically-normalized components so neither `link/..`
     # nor `nonexistent/../link` can bypass symlink/junction detection.
     _check_no_links_in_path(cand, ws_root, raw_path)
-    norm_cand = Path(os.path.normpath(str(cand)))
     if norm_cand != cand:
         _check_no_links_in_path(norm_cand, ws_root, raw_path)
 
@@ -414,35 +758,13 @@ def _resolve_workspace_path(
     return resolved
 
 
-def _redact_url_userinfo(val: str) -> str:
-    return _URL_USERINFO_RE.sub(r"\1<redacted>@", val)
-
-
-def _redact_mapping(obj: Any) -> Any:
-    """Recursively redact sensitive credential keys and URL userinfo before exposing config metadata."""
-    if isinstance(obj, dict):
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            ks = str(k)
-            if _SECRET_KEY_RE.search(ks):
-                out[ks] = "[REDACTED]" if v else ""
-            else:
-                out[ks] = _redact_mapping(v)
-        return out
-    if isinstance(obj, list):
-        return [_redact_mapping(item) for item in obj]
-    if isinstance(obj, str):
-        return _redact_url_userinfo(obj)
-    return obj
-
-
 def _node_has_auth(node: dict[str, Any]) -> bool:
     for k, v in node.items():
         if not v:
             continue
-        if _SECRET_KEY_RE.search(str(k)):
+        if _is_secret_key_name(str(k)):
             return True
-        if isinstance(v, str) and _URL_USERINFO_RE.search(v):
+        if isinstance(v, str) and _redact_text_mcp(v) != v:
             return True
     return False
 
@@ -465,11 +787,10 @@ def _sanitized_config_summary(cfg: FleetConfig) -> dict[str, Any]:
                 "name": str(p.get("name") or "default"),
                 "harness": str(p.get("harness") or "generic-mcp"),
                 "model": str(p.get("model") or "default"),
+                "effort": str(p.get("effort") or "default"),
                 "workers": int(p.get("workers") or len(p.get("worker_names", []))),
                 "worker_names": list(p.get("worker_names", [])),
                 "tier": str(p.get("tier") or "any"),
-                "max_attempt_minutes": p.get("max_attempt_minutes", 20),
-                "daily_budget_usd": p.get("daily_budget_usd", 0.0),
                 "on_quota_hit": str(p.get("on_quota_hit") or "cooldown_and_shift"),
                 "node_affinity": str(p.get("node_affinity") or "any"),
             }
@@ -499,7 +820,7 @@ def _sanitized_config_summary(cfg: FleetConfig) -> dict[str, Any]:
         eb = dict(raw_overseer["external_blocker"])
         eb["probe_cmd_configured"] = bool(str(eb.pop("probe_cmd", "") or "").strip())
         raw_overseer["external_blocker"] = eb
-    safe_overseer = _redact_mapping(raw_overseer)
+    safe_overseer = _redact_mapping_mcp(raw_overseer)
 
     return {
         "schema_version": data.get("schema_version", 2),
@@ -515,7 +836,7 @@ def _sanitized_config_summary(cfg: FleetConfig) -> dict[str, Any]:
             "provider": str(be.get("provider") or "local"),
             "fallback_local": bool(be.get("fallback_local", True)),
             "nodes": safe_nodes,
-            "options": _redact_mapping(be.get("options") if isinstance(be.get("options"), dict) else {}),
+            "options": _redact_mapping_mcp(be.get("options") if isinstance(be.get("options"), dict) else {}),
         },
         "submission": {
             "mode": str(sub.get("mode") or "site"),
@@ -528,8 +849,8 @@ def _sanitized_config_summary(cfg: FleetConfig) -> dict[str, Any]:
             "fork_sync_enabled": bool(sub.get("fork_sync_enabled", True)),
             "ssh_key_configured": bool(str(sub.get("ssh_key_path") or "").strip()),
         },
-        "discovery": _redact_mapping(disc),
-        "hygiene": _redact_mapping(hyg),
+        "discovery": _redact_mapping_mcp(disc),
+        "hygiene": _redact_mapping_mcp(hyg),
         "overseer": safe_overseer,
         "halt_state": halt_state(cfg),
     }
@@ -553,6 +874,33 @@ def _call_with_supported_kwargs(fn: Callable[..., Any], *pos_args: Any, **kwargs
     return fn(*pos_args, **filtered)
 
 
+def _redact_hygiene_snapshot_cmdlines(snap: dict[str, Any]) -> dict[str, Any]:
+    """Redact credentials in any orphan-guard process command lines exposed via hygiene snapshots."""
+    hyg = snap.get("hygiene")
+    if isinstance(hyg, dict):
+        og = hyg.get("orphan_guard")
+        if isinstance(og, dict):
+            og_copy = dict(og)
+            for key in ("flagged", "reaped"):
+                entries = og_copy.get(key)
+                if isinstance(entries, list):
+                    cleaned_entries: list[Any] = []
+                    for item in entries:
+                        if isinstance(item, dict) and isinstance(item.get("cmdline"), str):
+                            ic = dict(item)
+                            ic["cmdline"] = _redact_text_mcp(ic["cmdline"], max_bytes=240)
+                            cleaned_entries.append(ic)
+                        else:
+                            cleaned_entries.append(item)
+                    og_copy[key] = cleaned_entries
+            hyg_copy = dict(hyg)
+            hyg_copy["orphan_guard"] = og_copy
+            out = dict(snap)
+            out["hygiene"] = hyg_copy
+            return out
+    return snap
+
+
 def _read_hygiene_snapshot_safe(
     cfg: FleetConfig,
     *,
@@ -561,73 +909,98 @@ def _read_hygiene_snapshot_safe(
 ) -> dict[str, Any]:
     """Read hygiene snapshot via `lts_fleet.hygiene` when present, else snapshot file or read-only audit fallback."""
     hygiene_mod = _load_hygiene_module()
+    halt = halt_state(cfg)
+
+    def _read_existing() -> dict[str, Any] | None:
+        if hygiene_mod is not None:
+            read_fn = getattr(hygiene_mod, "read_hygiene_snapshot", None)
+            if callable(read_fn):
+                call_kwargs: dict[str, Any] = {}
+                if max_age_sec is not None:
+                    call_kwargs["max_age_sec"] = max_age_sec
+                snap = _call_with_supported_kwargs(read_fn, cfg, **call_kwargs)
+                if isinstance(snap, dict):
+                    out = _redact_hygiene_snapshot_cmdlines(dict(snap))
+                    out.setdefault("ok", True)
+                    return out
+                return None
+        snap_file = cfg.paths.hygiene_snapshot_file
+        if not is_link_or_junction(snap_file) and snap_file.is_file():
+            try:
+                parsed = json.loads(
+                    snap_file.read_text(encoding="utf-8"),
+                    parse_constant=_reject_json_constant,
+                )
+                if isinstance(parsed, dict):
+                    now = time.time()
+                    ts_raw = parsed.get("ts_epoch")
+                    ts_ep = (
+                        float(ts_raw)
+                        if isinstance(ts_raw, (int, float))
+                        and not isinstance(ts_raw, bool)
+                        and math.isfinite(float(ts_raw))
+                        else snap_file.stat().st_mtime
+                    )
+                    if ts_ep - now <= 60.0:
+                        age_sec = max(0.0, now - ts_ep)
+                        if max_age_sec is None or age_sec <= max_age_sec:
+                            out = _redact_hygiene_snapshot_cmdlines(dict(parsed))
+                            out.setdefault("ok", True)
+                            out.setdefault("source", "snapshot_file")
+                            out["age_sec"] = round(age_sec, 1)
+                            return out
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+        return None
+
+    def _live_audit_fallback(source: str, **extra: Any) -> dict[str, Any]:
+        audit = run_audit(cfg, read_only=True)
+        return {
+            "ok": True,
+            "ts": utc_now_iso(),
+            "ts_epoch": round(time.time(), 2),
+            "source": source,
+            "halt_state": halt,
+            "cooldowns": get_active_cooldowns(cfg),
+            "systematization": summarize_ledger(cfg),
+            "open_rescues": len(list_rescue_bundles(cfg, include_claimed=False)),
+            "audit": audit,
+            **extra,
+        }
+
+    if not refresh:
+        existing = _read_existing()
+        if existing is not None:
+            return existing
+        return _live_audit_fallback("live_audit_fallback")
+
+    # Avoid side-effecting maintenance or nudges while the fleet is paused.
+    if halt.get("paused"):
+        return _live_audit_fallback("live_audit_paused_readonly", busy=False, paused=True)
 
     if hygiene_mod is not None:
-        did_tick = False
-        if refresh:
-            for tick_name in ("run_hygiene_tick", "refresh_hygiene_snapshot", "run_once"):
-                tick_fn = getattr(hygiene_mod, tick_name, None)
-                if callable(tick_fn):
-                    tick_snap = _call_with_supported_kwargs(tick_fn, cfg, write_snapshot=True)
-                    did_tick = True
-                    if isinstance(tick_snap, dict):
-                        out = dict(tick_snap)
-                        out.setdefault("ok", True)
-                        return out
-                    break
-
-        read_fn = getattr(hygiene_mod, "read_hygiene_snapshot", None)
-        if callable(read_fn):
-            call_kwargs: dict[str, Any] = {}
-            if max_age_sec is not None:
-                call_kwargs["max_age_sec"] = max_age_sec
-            if refresh and not did_tick:
-                call_kwargs["refresh"] = True
-                call_kwargs["refresh_if_stale"] = True
-            snap = _call_with_supported_kwargs(read_fn, cfg, **call_kwargs)
-            if isinstance(snap, dict):
-                out = dict(snap)
+        refresh_fn = getattr(hygiene_mod, "refresh_hygiene_snapshot", None)
+        if callable(refresh_fn):
+            refreshed = _call_with_supported_kwargs(refresh_fn, cfg)
+            if isinstance(refreshed, dict):
+                out = _redact_hygiene_snapshot_cmdlines(dict(refreshed))
                 out.setdefault("ok", True)
                 return out
 
-    # Fallback 1: cached claims/hygiene_snapshot.json when fresh and not explicitly refreshing
-    snap_file = cfg.paths.hygiene_snapshot_file
-    if not refresh and not is_link_or_junction(snap_file) and snap_file.is_file():
-        try:
-            parsed = json.loads(
-                snap_file.read_text(encoding="utf-8"),
-                parse_constant=_reject_json_constant,
-            )
-            if isinstance(parsed, dict):
-                ts_raw = parsed.get("ts_epoch")
-                ts_ep = (
-                    float(ts_raw)
-                    if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool) and math.isfinite(float(ts_raw))
-                    else snap_file.stat().st_mtime
-                )
-                age_sec = max(0.0, time.time() - ts_ep)
-                if max_age_sec is None or age_sec <= max_age_sec:
-                    out = dict(parsed)
-                    out.setdefault("ok", True)
-                    out.setdefault("source", "snapshot_file")
-                    out["age_sec"] = round(age_sec, 1)
-                    return out
-        except (OSError, ValueError, json.JSONDecodeError):
-            pass
+        tick_fn = getattr(hygiene_mod, "run_hygiene_tick", None)
+        if callable(tick_fn):
+            # Delegate singleton locking and canonical .hygiene_state.json persistence to hygiene.py.
+            tick_snap = _call_with_supported_kwargs(tick_fn, cfg, state=None)
+            if isinstance(tick_snap, dict):
+                out = _redact_hygiene_snapshot_cmdlines(dict(tick_snap))
+                out.setdefault("ok", True)
+                return out
 
-    # Fallback 2: live read-only telemetry audit snapshot
-    audit = run_audit(cfg, read_only=True)
-    return {
-        "ok": True,
-        "ts": utc_now_iso(),
-        "ts_epoch": round(time.time(), 2),
-        "source": "live_audit_fallback",
-        "halt_state": halt_state(cfg),
-        "cooldowns": get_active_cooldowns(cfg),
-        "systematization": summarize_ledger(cfg),
-        "open_rescues": len(list_rescue_bundles(cfg, include_claimed=False)),
-        "audit": audit,
-    }
+            existing = _read_existing()
+            if existing is not None:
+                return existing
+
+    return _live_audit_fallback("live_audit_fallback")
 
 
 def _read_doc_resource(cfg: FleetConfig, filename: str) -> str | None:
@@ -652,8 +1025,8 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "fleet_next_targets",
             "description": (
-                "Return uncontested, sharded next targets for a solver worker from the pre-refreshed "
-                "tree, root, or rescue queues."
+                "Return uncontested, sharded next targets for a solver worker. Check 'tree' "
+                "(nearly-finished trees and open rescues) first, then 'root' as fallback."
             ),
             "inputSchema": {
                 "type": "object",
@@ -668,9 +1041,20 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "kind": {
                         "type": "string",
                         "enum": ["tree", "root", "all", "rescue"],
-                        "description": "Target queue kind: 'tree', 'root', 'all', or 'rescue' (default 'tree').",
+                        "description": (
+                            "Target queue kind: check 'tree' (nearly-finished trees & open rescues) first, "
+                            "then 'root' fallback; also accepts 'all' or 'rescue' (default 'tree')."
+                        ),
                     },
-                    "tier": {"type": "string", "description": "Optional tier filter (default 'all')."},
+                    "tier": {
+                        "type": "string",
+                        "description": (
+                            "Optional tier filter (default 'all'). For 'tree', prefix-matches tiers such as "
+                            "'P0_own_partial', 'P1_curated_catalog', 'P2_fresh_sweep', 'P3_untouched_gems' "
+                            "(or prefixes 'P1', 'P2', 'P3'), or 'rescue'. For 'root', exact-matches root pool "
+                            "names such as 'known' or 'community'."
+                        ),
+                    },
                     "unsharded": {
                         "type": "boolean",
                         "description": "If true, ignore deterministic worker sharding (default false).",
@@ -694,12 +1078,6 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "worker": {"type": "string", "description": "Solver worker ID."},
                     "problem_id": {"type": "string", "description": "Target problem or reduction step ID."},
-                    "ttl_minutes": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 1440,
-                        "description": "Optional advisory claim TTL in minutes.",
-                    },
                     "ignore_race": {
                         "type": "boolean",
                         "description": "If true, skip remote race lookup (default false).",
@@ -796,24 +1174,42 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "name": "fleet_inline",
             "description": (
                 "Deterministically inline verified helper proofs H1..Hk and a root reduction/combining file "
-                "into one standalone <=480 KiB proof file, rejecting soundness/namespace collisions."
+                "into one standalone <=1,600 KiB proof file, rejecting soundness/namespace collisions."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "worker": {
+                        "type": "string",
+                        "description": (
+                            "Optional solver worker ID for resolving worker-relative paths and scoping "
+                            "out_path inside that worker directory; when omitted, relative paths resolve "
+                            "against the workspace root."
+                        ),
+                    },
                     "root_id": {"type": "string", "description": "Root problem ID."},
                     "root_reduction_path": {
                         "type": "string",
-                        "description": "Path to the root reduction or combining .lean file.",
+                        "description": (
+                            "Path to the root reduction or combining .lean file (absolute, relative to the "
+                            "worker directory when 'worker' is provided, or relative to the workspace root)."
+                        ),
                     },
                     "helper_proof_paths": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Ordered list of verified helper proof .lean file paths.",
+                        "description": (
+                            "Ordered list of verified helper proof .lean file paths (absolute, relative to "
+                            "the worker directory when 'worker' is provided, or relative to the workspace root)."
+                        ),
                     },
                     "out_path": {
                         "type": "string",
-                        "description": "Optional destination path to write the assembled proof atomically.",
+                        "description": (
+                            "Optional destination .lean path to write the assembled proof atomically "
+                            "(absolute, relative to the worker directory when 'worker' is provided, or "
+                            "relative to the workspace root)."
+                        ),
                     },
                     "max_bytes": {
                         "type": "integer",
@@ -958,12 +1354,25 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "worker": {"type": "string", "description": "Worker ID (mutually exclusive with pool for 'set')."},
-                    "pool": {"type": "string", "description": "Pool name (mutually exclusive with worker for 'set')."},
+                    "worker": {
+                        "type": "string",
+                        "description": "Worker ID (mutually exclusive with pool for 'set' and 'clear').",
+                    },
+                    "pool": {
+                        "type": "string",
+                        "description": "Pool name (mutually exclusive with worker for 'set' and 'clear').",
+                    },
                     "action": {
                         "type": "string",
                         "enum": ["set", "clear", "status"],
                         "description": "Cooldown operation: 'set', 'clear', or 'status'.",
+                    },
+                    "clear_all": {
+                        "type": "boolean",
+                        "description": (
+                            "Explicit opt-in required to clear all worker and pool cooldowns fleet-wide "
+                            "when action='clear' and neither 'worker' nor 'pool' is specified (default false)."
+                        ),
                     },
                     "seconds": {
                         "type": "integer",
@@ -1066,7 +1475,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "severity": {
                         "type": "string",
                         "enum": ["info", "warn", "urgent"],
-                        "description": "Advisory severity level (default 'info').",
+                        "description": "Advisory severity level (default 'warn'; 'warning' is accepted as 'warn').",
                     },
                 },
                 "required": ["worker", "message"],
@@ -1082,17 +1491,17 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "category": {"type": "string", "description": "Normalized failure/friction category key."},
-                    "worker": {"type": "string", "description": "Worker ID that received the nudge."},
-                    "summary": {"type": "string", "description": "Concise description of the recurring friction."},
+                    "worker": {"type": "string", "description": "Optional worker ID that received the nudge (may be empty)."},
+                    "summary": {"type": "string", "description": "Optional concise description of the recurring friction."},
                 },
-                "required": ["category", "worker", "summary"],
+                "required": ["category"],
             },
         },
         {
             "name": "fleet_sys_fix",
             "description": (
-                "Record a Rung 2/3/4 systematization fix closing a failure category (Rung 3/4 requires "
-                "non-empty smoke_test verification evidence)."
+                "Record a Rung 2/3/4 systematization fix closing a failure category (requires non-empty "
+                "files; Rung 3/4 also requires non-empty smoke_test verification evidence)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1106,15 +1515,17 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "files": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Modified file paths implementing the fix.",
+                        "minItems": 1,
+                        "description": "Non-empty list of modified file paths implementing the fix.",
                     },
                     "smoke_test": {
                         "type": "string",
-                        "description": "Smoke-test command and verified result (required for Rung 3/4).",
+                        "description": "Smoke-test command and verified result (required for rung 3/4; optional for rung 2).",
                     },
                     "kind": {
                         "type": "string",
-                        "description": "Fix kind, e.g. 'guardrail', 'cache_fix', 'skip_fix', 'filter_fix'.",
+                        "enum": ["guardrail", "cache_fix", "skip_fix", "filter_fix"],
+                        "description": "Fix kind (default 'guardrail').",
                     },
                     "purged_poisoned_state": {
                         "type": "boolean",
@@ -1126,18 +1537,28 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "summary": {"type": "string", "description": "Optional summary of the systematization fix."},
                 },
-                "required": ["category", "rung", "files", "smoke_test"],
+                "required": ["category", "rung", "files"],
+                "allOf": [
+                    {
+                        "if": {"properties": {"rung": {"enum": [3, 4]}}},
+                        "then": {"required": ["smoke_test"]},
+                    }
+                ],
             },
         },
         {
             "name": "fleet_sys_harvest",
             "description": (
-                "Record a harvested top-worker proof technique or tooling breakthrough codified at Rung 2/3/4."
+                "Record a harvested top-worker proof technique or tooling breakthrough codified at Rung 2/3/4 "
+                "(requires non-empty files; Rung 3/4 also requires non-empty smoke_test evidence)."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "source_worker": {"type": "string", "description": "Worker ID whose breakthrough was harvested."},
+                    "source_worker": {
+                        "type": "string",
+                        "description": "Optional worker ID whose breakthrough was harvested (may be empty).",
+                    },
                     "pattern": {"type": "string", "description": "Name or short label of the harvested pattern."},
                     "rung": {
                         "type": "integer",
@@ -1147,11 +1568,12 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "files": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Files updated to codify and propagate the pattern.",
+                        "minItems": 1,
+                        "description": "Non-empty list of files updated to codify and propagate the pattern.",
                     },
                     "smoke_test": {
                         "type": "string",
-                        "description": "Smoke-test verification evidence (required for Rung 3/4).",
+                        "description": "Smoke-test verification evidence (required for rung 3/4; optional for rung 2).",
                     },
                     "propagated": {
                         "type": "boolean",
@@ -1163,7 +1585,13 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "summary": {"type": "string", "description": "Optional summary of the harvested pattern."},
                 },
-                "required": ["source_worker", "pattern", "rung", "files"],
+                "required": ["pattern", "rung", "files"],
+                "allOf": [
+                    {
+                        "if": {"properties": {"rung": {"enum": [3, 4]}}},
+                        "then": {"required": ["smoke_test"]},
+                    }
+                ],
             },
         },
         {
@@ -1238,19 +1666,22 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "source_harness": {
                         "type": "string",
-                        "description": "Originating harness name (e.g. 'antigravity', 'claude-code', 'codex').",
+                        "description": "Originating harness name (e.g. 'antigravity', 'claude-code', 'codex'; max 64 bytes).",
                     },
                     "event_type": {
                         "type": "string",
-                        "description": "Uppercase event category (e.g. 'STRUCTURAL_OBSTRUCTION', 'HARVEST', 'ADVISORY').",
+                        "description": "Uppercase event category (e.g. 'STRUCTURAL_OBSTRUCTION', 'HARVEST', 'ADVISORY'; max 64 bytes).",
                     },
-                    "summary": {"type": "string", "description": "Concise human- and machine-readable advisory summary."},
+                    "summary": {
+                        "type": "string",
+                        "description": "Optional concise human- and machine-readable advisory summary (max 1024 bytes).",
+                    },
                     "payload": {
                         "type": "object",
-                        "description": "Optional structured JSON metadata payload.",
+                        "description": "Optional structured JSON metadata payload (max 12 KiB serialized).",
                     },
                 },
-                "required": ["source_harness", "event_type", "summary"],
+                "required": ["source_harness", "event_type"],
             },
         },
     ]
@@ -1259,10 +1690,21 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
 class FleetMcpDispatcher:
     """Stateless JSON-RPC 2.0 MCP request dispatcher backed directly by `lts_fleet` engine modules."""
 
-    def __init__(self, cfg: FleetConfig, *, capture_stdio: bool = True):
+    def __init__(
+        self,
+        cfg: FleetConfig,
+        *,
+        capture_stdio: bool = True,
+        role: str = "all",
+    ):
         self.cfg = cfg
         self.capture_stdio = bool(capture_stdio)
+        self.role = _normalize_mcp_role(role)
         self._cfg_lock = threading.Lock()
+        self._tls = threading.local()
+        self._cancel_lock = threading.Lock()
+        self._in_flight: dict[tuple[type, Any], threading.Event] = {}
+        self._cancelled_ids: dict[tuple[type, Any], float] = {}
         self._initialized = False
         self._tool_defs = _build_tool_definitions()
         self._tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -1301,39 +1743,135 @@ class FleetMcpDispatcher:
             except Exception:
                 pass
 
-    def _snapshot_cfg(self) -> FleetConfig:
-        """Return an isolated FleetConfig copy so per-call overrides never mutate shared `self.cfg.data`."""
+    def _snapshot_cfg(self, *, reload: bool = False) -> FleetConfig:
+        """Return an isolated FleetConfig copy so concurrent requests and overrides never share mutable state."""
         with self._cfg_lock:
+            if reload:
+                reload_fn = getattr(self.cfg, "reload_if_changed", None)
+                if callable(reload_fn):
+                    try:
+                        reload_fn()
+                    except Exception:
+                        pass
             data_copy = copy.deepcopy(self.cfg.data)
             cfg_path = self.cfg.config_path
         return FleetConfig(data_copy, cfg_path)
+
+    def _active_cfg(self) -> FleetConfig:
+        cur = getattr(self._tls, "cfg", None)
+        return cur if cur is not None else self._snapshot_cfg()
+
+    @contextlib.contextmanager
+    def _with_cfg_snapshot(self, *, reload: bool = True) -> Any:
+        prev = getattr(self._tls, "cfg", None)
+        local_cfg = self._snapshot_cfg(reload=reload)
+        self._tls.cfg = local_cfg
+        try:
+            yield local_cfg
+        finally:
+            self._tls.cfg = prev
+
+    def _cancel_key(self, req_id: Any) -> tuple[type, Any]:
+        return (type(req_id), req_id)
+
+    def register_in_flight(self, req_id: Any) -> threading.Event:
+        """Track an active request ID so `notifications/cancelled` can suppress or abort it."""
+        key = self._cancel_key(req_id)
+        ev = threading.Event()
+        with self._cancel_lock:
+            if key in self._cancelled_ids:
+                ev.set()
+            self._in_flight[key] = ev
+        return ev
+
+    def finish_in_flight(self, req_id: Any) -> bool:
+        """Remove an active request ID and return True if it was cancelled while running."""
+        key = self._cancel_key(req_id)
+        with self._cancel_lock:
+            ev = self._in_flight.pop(key, None)
+            cancelled = bool(ev.is_set()) if ev is not None else (key in self._cancelled_ids)
+            if key in self._cancelled_ids:
+                self._cancelled_ids.pop(key, None)
+        return cancelled
+
+    def cancel_request(self, req_id: Any) -> bool:
+        """Record cancellation for `req_id` and signal any active in-flight event."""
+        if not _is_valid_rpc_id(req_id) or req_id is None:
+            return False
+        key = self._cancel_key(req_id)
+        with self._cancel_lock:
+            self._cancelled_ids[key] = time.monotonic()
+            while len(self._cancelled_ids) > _MAX_CANCELLED_IDS:
+                oldest = next(iter(self._cancelled_ids))
+                self._cancelled_ids.pop(oldest, None)
+            ev = self._in_flight.get(key)
+            if ev is not None:
+                ev.set()
+                return True
+        return False
+
+    def cancel_all_in_flight(self) -> int:
+        with self._cancel_lock:
+            count = 0
+            for ev in self._in_flight.values():
+                if not ev.is_set():
+                    ev.set()
+                    count += 1
+            return count
 
     @contextlib.contextmanager
     def _maybe_capture_stdio(self) -> Any:
         out_buf = io.StringIO()
         err_buf = io.StringIO()
         if self.capture_stdio:
+            global _STDIO_CAPTURE_REFCOUNT, _STDIO_ORIG_OUT, _STDIO_ORIG_ERR
             with _STDIO_CAPTURE_LOCK:
-                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-                    yield out_buf, err_buf
+                if _STDIO_CAPTURE_REFCOUNT == 0:
+                    _STDIO_ORIG_OUT = sys.stdout
+                    _STDIO_ORIG_ERR = sys.stderr
+                    sys.stdout = _ThreadLocalTextMux(_STDIO_ORIG_OUT, _STDIO_CAPTURE_TLS, "out")  # type: ignore[assignment]
+                    sys.stderr = _ThreadLocalTextMux(_STDIO_ORIG_ERR, _STDIO_CAPTURE_TLS, "err")  # type: ignore[assignment]
+                _STDIO_CAPTURE_REFCOUNT += 1
+            prev_out = getattr(_STDIO_CAPTURE_TLS, "out", None)
+            prev_err = getattr(_STDIO_CAPTURE_TLS, "err", None)
+            _STDIO_CAPTURE_TLS.out = out_buf
+            _STDIO_CAPTURE_TLS.err = err_buf
+            try:
+                yield out_buf, err_buf
+            finally:
+                _STDIO_CAPTURE_TLS.out = prev_out
+                _STDIO_CAPTURE_TLS.err = prev_err
+                with _STDIO_CAPTURE_LOCK:
+                    _STDIO_CAPTURE_REFCOUNT = max(0, _STDIO_CAPTURE_REFCOUNT - 1)
+                    if _STDIO_CAPTURE_REFCOUNT == 0:
+                        sys.stdout = _STDIO_ORIG_OUT
+                        sys.stderr = _STDIO_ORIG_ERR
+                        _STDIO_ORIG_OUT = None
+                        _STDIO_ORIG_ERR = None
         else:
             yield out_buf, err_buf
 
     def tool_definitions(self) -> list[dict[str, Any]]:
+        if self.role == "solver":
+            return [
+                copy.deepcopy(t)
+                for t in self._tool_defs
+                if t["name"] not in _SOLVER_DENIED_TOOLS
+            ]
         return copy.deepcopy(self._tool_defs)
 
-    def prompt_definitions(self) -> list[dict[str, Any]]:
-        self._reload_cfg()
+    def prompt_definitions(self, cfg: FleetConfig | None = None) -> list[dict[str, Any]]:
+        local_cfg = cfg if cfg is not None else self._snapshot_cfg(reload=True)
         prompts: list[dict[str, Any]] = [
             {
                 "name": "overseer",
                 "description": (
-                    f"Built-in Active Fleet Overseer prompt (workers: {', '.join(self.cfg.worker_names)})."
+                    f"Built-in Active Fleet Overseer prompt (workers: {', '.join(local_cfg.worker_names)})."
                 ),
                 "arguments": [],
             }
         ]
-        for harness in self.cfg.active_harnesses():
+        for harness in local_cfg.active_harnesses():
             prompts.append(
                 {
                     "name": f"overseer-{harness}",
@@ -1341,11 +1879,11 @@ class FleetMcpDispatcher:
                     "arguments": [],
                 }
             )
-        for w in self.cfg.worker_names:
-            pool = self.cfg.worker_pool(w) or {}
+        for w in local_cfg.worker_names:
+            pool = local_cfg.worker_pool(w) or {}
             pool_name = str(pool.get("name") or "default")
-            harness = str(pool.get("harness") or self.cfg.worker_harness(w))
-            tier = str(pool.get("tier") or self.cfg.worker_tier(w))
+            harness = str(pool.get("harness") or local_cfg.worker_harness(w))
+            tier = str(pool.get("tier") or local_cfg.worker_tier(w))
             prompts.append(
                 {
                     "name": f"solver-{w}",
@@ -1359,10 +1897,16 @@ class FleetMcpDispatcher:
         return [dict(item) for item in _RESOURCE_DEFINITIONS]
 
     def handle_payload(self, payload: Any) -> dict[str, Any] | list[dict[str, Any]] | None:
-        """Handle a parsed JSON-RPC 2.0 single request object or batch array."""
+        """Handle a parsed JSON-RPC 2.0 single request object or bounded batch array."""
         if isinstance(payload, list):
             if not payload:
                 return _rpc_error(None, ERR_INVALID_REQUEST, "Invalid Request: empty JSON-RPC batch.")
+            if len(payload) > _MAX_BATCH_SIZE:
+                return _rpc_error(
+                    None,
+                    ERR_INVALID_REQUEST,
+                    f"Invalid Request: batch size {len(payload)} exceeds limit ({_MAX_BATCH_SIZE}).",
+                )
             responses: list[dict[str, Any]] = []
             for item in payload:
                 resp = self.handle_request(item) if isinstance(item, dict) else _rpc_error(
@@ -1404,6 +1948,10 @@ class FleetMcpDispatcher:
             self._initialized = True
             return None
 
+        if method == "notifications/cancelled":
+            self.cancel_request(params.get("requestId"))
+            return None
+
         # Any JSON-RPC notification (no "id" key) returns None per JSON-RPC 2.0.
         if not has_id:
             return None
@@ -1427,7 +1975,8 @@ class FleetMcpDispatcher:
                 return self._handle_resources_read(req_id, params)
             return _rpc_error(req_id, ERR_METHOD_NOT_FOUND, f"Method not found: {method}")
         except Exception as exc:
-            return _rpc_error(req_id, ERR_INTERNAL, f"Internal error: {exc}")
+            safe_msg = _redact_text_mcp(f"Internal error: {exc}", max_bytes=_MAX_ERROR_BYTES)
+            return _rpc_error(req_id, ERR_INTERNAL, safe_msg)
 
     # ---------- Core MCP methods ----------
 
@@ -1467,27 +2016,43 @@ class FleetMcpDispatcher:
         else:
             return _rpc_error(req_id, ERR_INVALID_PARAMS, "Invalid params: 'arguments' must be a JSON object.")
 
-        self._reload_cfg()
         is_error = False
         result: dict[str, Any]
 
-        with self._maybe_capture_stdio() as (out_buf, err_buf):
+        with self._with_cfg_snapshot(reload=True), self._maybe_capture_stdio() as (out_buf, err_buf):
             try:
+                if self.role == "solver" and tool_name in _SOLVER_DENIED_TOOLS:
+                    raise ValueError(
+                        f"Tool '{tool_name}' is not permitted when MCP server runs with role='solver'."
+                    )
                 result = handler(arguments)
                 is_error = not bool(result.get("ok", True))
             except (ValueError, TypeError, KeyError, OSError, FileNotFoundError) as exc:
-                result = {"ok": False, "error": str(exc)}
+                result = {"ok": False, "error": _redact_text_mcp(str(exc), max_bytes=_MAX_ERROR_BYTES)}
                 is_error = True
             except Exception as exc:
-                result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                result = {
+                    "ok": False,
+                    "error": _redact_text_mcp(f"{type(exc).__name__}: {exc}", max_bytes=_MAX_ERROR_BYTES),
+                }
                 is_error = True
+
+        if isinstance(result.get("error"), str):
+            result = dict(result)
+            result["error"] = _redact_text_mcp(result["error"], max_bytes=_MAX_ERROR_BYTES)
+        if isinstance(result.get("stdout"), str):
+            result = dict(result)
+            result["stdout"] = _redact_text_mcp(result["stdout"], max_bytes=_MAX_CAPTURED_STDIO_BYTES)
+        if isinstance(result.get("stderr"), str):
+            result = dict(result)
+            result["stderr"] = _redact_text_mcp(result["stderr"], max_bytes=_MAX_CAPTURED_STDIO_BYTES)
 
         captured_out = out_buf.getvalue().strip()
         captured_err = err_buf.getvalue().strip()
         if captured_out and "output" not in result and "stdout" not in result:
-            result["stdout"] = captured_out
+            result["stdout"] = _redact_text_mcp(captured_out, max_bytes=_MAX_CAPTURED_STDIO_BYTES)
         if captured_err and "stderr" not in result:
-            result["stderr"] = captured_err
+            result["stderr"] = _redact_text_mcp(captured_err, max_bytes=_MAX_CAPTURED_STDIO_BYTES)
 
         return _rpc_result(
             req_id,
@@ -1502,14 +2067,15 @@ class FleetMcpDispatcher:
             },
         )
 
-    def _fallback_prompt_text(self, name: str) -> str:
-        workers = ", ".join(self.cfg.worker_names)
-        harnesses = ", ".join(self.cfg.active_harnesses())
+    def _fallback_prompt_text(self, name: str, cfg: FleetConfig | None = None) -> str:
+        local_cfg = cfg if cfg is not None else self._active_cfg()
+        workers = ", ".join(local_cfg.worker_names)
+        harnesses = ", ".join(local_cfg.active_harnesses())
         if name == "overseer":
             return (
                 "# LeftToSolve Fleet Overseer Prompt\n\n"
-                f"> Workspace: `{self.cfg.paths.root}` | Workers: `{workers}` | "
-                f"Harnesses: `{harnesses}` | Mode: `{self.cfg.aggressiveness}`\n\n"
+                f"> Workspace: `{local_cfg.paths.root}` | Workers: `{workers}` | "
+                f"Harnesses: `{harnesses}` | Mode: `{local_cfg.aggressiveness}`\n\n"
                 "Operate as the Built-In Active Fleet Overseer using attached `lts-fleet` MCP tools "
                 "(`fleet_hygiene_snapshot`, `fleet_overseer_spot_check`, `fleet_overseer_post_advisory`, "
                 "`fleet_sys_status`, `fleet_sys_nudge`, `fleet_sys_fix`, `fleet_sys_harvest`, `fleet_bus_read`, "
@@ -1519,53 +2085,184 @@ class FleetMcpDispatcher:
             harness = name[len("overseer-") :]
             h_workers = [
                 w
-                for p in self.cfg.pools
+                for p in local_cfg.pools
                 if str(p.get("harness") or "").strip().lower() == harness
                 for w in p.get("worker_names", [])
             ]
             return (
                 f"# LeftToSolve Fleet Harness Overseer (`{harness}`)\n\n"
-                f"> Workspace: `{self.cfg.paths.root}` | Harness: `{harness}` | "
-                f"Owned Workers: `{', '.join(h_workers)}` | Mode: `{self.cfg.aggressiveness}`\n\n"
+                f"> Workspace: `{local_cfg.paths.root}` | Harness: `{harness}` | "
+                f"Owned Workers: `{', '.join(h_workers)}` | Mode: `{local_cfg.aggressiveness}`\n\n"
                 f"Operate strictly inside the `{harness}` provider boundary. Direct advisories apply only to "
                 f"`{harness}` workers via neutral Maildir (`fleet_overseer_post_advisory`); coordinate across "
                 "harnesses exclusively through `fleet_bus_publish` / `fleet_bus_read` and shared `claims/` state.\n"
             )
         worker_id = name[len("solver-") :]
-        pool = self.cfg.worker_pool(worker_id) or {}
+        pool = local_cfg.worker_pool(worker_id) or {}
+        ov_cfg = local_cfg.data.get("overseer") if isinstance(local_cfg.data.get("overseer"), dict) else {}
+        claim_warn = ov_cfg.get("claim_warn_minutes", 20)
         return (
             f"# LeftToSolve Solver Agent Prompt (`{worker_id}`)\n\n"
             f"> Worker: `{worker_id}` | Pool: `{pool.get('name', 'default')}` | "
-            f"Harness: `{pool.get('harness', self.cfg.worker_harness(worker_id))}` | "
-            f"Model: `{pool.get('model', 'default')}` | Tier: `{pool.get('tier', self.cfg.worker_tier(worker_id))}` | "
-            f"Max attempt: `{pool.get('max_attempt_minutes', 20)}m` | Workspace: `{self.cfg.paths.root}`\n\n"
-            "Use attached `lts-fleet` MCP tools (`fleet_inbox_read`, `fleet_next_targets`, `fleet_claim`, "
-            "`fleet_stage`, `fleet_compile`, `fleet_inline`, `fleet_handoff`, `fleet_atomic_submit`, "
-            "`fleet_release`) and respect pause/external-blocker flags.\n"
+            f"Harness: `{pool.get('harness', local_cfg.worker_harness(worker_id))}` | "
+            f"Model: `{pool.get('model', 'default')}` | Tier: `{pool.get('tier', local_cfg.worker_tier(worker_id))}` | "
+            f"Claim warn: `{claim_warn}m` | Workspace: `{local_cfg.paths.root}`\n\n"
+            "Use attached `lts-fleet` MCP tools (`fleet_inbox_read`, `fleet_next_targets` "
+            "(check `kind='tree'` for nearly-finished trees & open rescues first, then `kind='root'` fallback), "
+            "`fleet_claim`, `fleet_stage`, `fleet_compile`, `fleet_inline`, `fleet_handoff`, "
+            "`fleet_atomic_submit`, `fleet_release`) and respect pause/external-blocker flags.\n"
         )
 
-    def _render_prompt_in_memory(self, name: str) -> str:
+    @staticmethod
+    def _insert_after_h1_inline(template: str, header: str) -> str:
+        if template.startswith("# "):
+            first_nl = template.find("\n")
+            if first_nl != -1:
+                return template[: first_nl + 1] + "\n" + header + template[first_nl + 1 :].lstrip("\n")
+            return template + "\n\n" + header
+        return header + "\n" + template
+
+    def _render_prompt_template_inline(self, name: str, local_cfg: FleetConfig) -> str | None:
+        local_prompts = local_cfg.paths.root / "prompts"
+        bundled_root = _resolve_bundled_asset_root()
+        bundled_prompts = (bundled_root / "prompts") if bundled_root is not None else None
+
+        def _load_tpl(filename: str) -> str:
+            for base in (local_prompts, bundled_prompts):
+                if base is not None:
+                    cand = base / filename
+                    if not is_link_or_junction(cand) and cand.is_file():
+                        return cand.read_text(encoding="utf-8", errors="replace")
+            raise FileNotFoundError(filename)
+
+        workers = list(local_cfg.worker_names)
+        active_harnesses = list(local_cfg.active_harnesses())
+        pools = list(local_cfg.pools)
+        if name.startswith("solver-"):
+            w = name[len("solver-") :]
+            if w not in workers:
+                return None
+            solver_tpl = _load_tpl("SOLVER_PROMPT.md")
+            pool = local_cfg.worker_pool(w) or {}
+            pool_name = str(pool.get("name") or "default")
+            harness = str(pool.get("harness") or local_cfg.worker_harness(w) or "generic-mcp")
+            model = str(pool.get("model") or "default")
+            tier = str(pool.get("tier") or local_cfg.worker_tier(w) or "any")
+            ov_cfg = local_cfg.data.get("overseer") if isinstance(local_cfg.data.get("overseer"), dict) else {}
+            claim_warn = ov_cfg.get("claim_warn_minutes", 20)
+            lease_note = (
+                f"\n> **Fleet note ({len(workers)} configured workers):** LeftToSolve.com caps active server desk "
+                f"leases at {SERVER_LEASE_CAP} per GitHub handle. If `--lease` reports lease-cap contention, "
+                "proceed lease-free — your local `lts-fleet claim` lock and live race checks still protect your work "
+                "and `/api/submit` awards full realized points.\n"
+                if len(workers) > SERVER_LEASE_CAP
+                else ""
+            )
+            rendered = solver_tpl.replace(
+                " (replace `<WORKER_ID>` with your assigned letter, e.g. `a`, `b`, `c`, `d`)",
+                "",
+            ).replace("<WORKER_ID>", w)
+            header = (
+                f"<!-- Generated by `lts-fleet prompts` for worker `{w}` (pool `{pool_name}`, harness `{harness}`) -->\n"
+                f"> **Ready-to-paste prompt for Solver `{w}`** | Workspace: `{local_cfg.paths.root}` | "
+                f"Mode: `{local_cfg.aggressiveness}` | Fleet: `{len(workers)}` worker(s)\n"
+                f"> **Pool Assignment:** Pool `{pool_name}` | Harness: `{harness}` | Model: `{model}` | "
+                f"Tier: `{tier}` | Claim warn: `{claim_warn}m`\n"
+                f"> **MCP Workflow:** Prefer attached `lts-fleet` MCP tools (`lts-fleet mcp`: "
+                f"`fleet_next_targets` (check `kind='tree'` for nearly-finished trees & open rescues first, "
+                f"then `kind='root'` fallback), `fleet_claim`, `fleet_stage`, `fleet_compile`, `fleet_handoff`, "
+                f"`fleet_release` (with `rescue=True`), `fleet_inline`) in `{harness}` when available, or run the equivalent "
+                f"`lts-fleet` CLI commands directly."
+                f"{lease_note}\n"
+            )
+            return self._insert_after_h1_inline(rendered, header)
+
+        if name == "overseer":
+            overseer_tpl = _load_tpl("OVERSEER_PROMPT.md")
+            pools_summary = ", ".join(
+                f"`{p.get('name', 'default')}` ({p.get('harness', 'generic-mcp')}/{p.get('model', 'default')}, "
+                f"tier=`{p.get('tier', 'any')}`, workers=`{','.join(p.get('worker_names', []))}`)"
+                for p in pools
+            )
+            header = (
+                "<!-- Generated by `lts-fleet prompts` for the required Built-In Active Overseer -->\n"
+                f"> **Ready-to-paste prompt for the Built-In Active Overseer (Core Pillar)** | "
+                f"Workspace: `{local_cfg.paths.root}` | Workers (`{len(workers)}`): `{', '.join(workers)}` | "
+                f"Submitters: `{', '.join(local_cfg.submitter_names)}` | Mode: `{local_cfg.aggressiveness}`\n"
+                f"> **Pools & Harnesses ({len(active_harnesses)}):** {pools_summary}\n"
+                f"> **Per-Harness Prompts:** {', '.join(f'`overseer-{h}.md`' for h in active_harnesses)} "
+                "(use one overseer per configured harness for strict provider-boundary isolation).\n\n"
+            )
+            return self._insert_after_h1_inline(overseer_tpl, header)
+
+        if name.startswith("overseer-"):
+            harness = name[len("overseer-") :]
+            if harness not in active_harnesses:
+                return None
+            overseer_tpl = _load_tpl("OVERSEER_PROMPT.md")
+            h_pools = [p for p in pools if str(p.get("harness") or "generic-mcp").strip().lower() == harness]
+            h_workers = [w for p in h_pools for w in p.get("worker_names", [])]
+            other_harnesses = [oh for oh in active_harnesses if oh != harness]
+            h_pools_desc = ", ".join(
+                f"`{p.get('name', 'default')}` (model=`{p.get('model', 'default')}`, "
+                f"tier=`{p.get('tier', 'any')}`, workers=`{','.join(p.get('worker_names', []))}`)"
+                for p in h_pools
+            )
+            other_clause = f" (other active harnesses: `{', '.join(other_harnesses)}`)" if other_harnesses else ""
+            header = (
+                f"<!-- Generated by `lts-fleet prompts` for Harness Overseer `{harness}` -->\n"
+                f"> **Harness Overseer (`{harness}` — Core Pillar)** | Workspace: `{local_cfg.paths.root}` | "
+                f"Mode: `{local_cfg.aggressiveness}` | Submitters: `{', '.join(local_cfg.submitter_names)}`\n"
+                f"> **Owned Pools & Workers (`{len(h_workers)}`):** {h_pools_desc}\n"
+                f"> **Harness-Local Standing Authority:** You hold full standing authority across all phases to audit, "
+                f"spot-check primary `.lean` artifacts, systematize recurring friction (`claims/systematization_ledger.jsonl`, "
+                f"`docs/FLEET_SOP.md`, `claims/skip_targets.jsonl`), and directly nudge or redirect workers in your `{harness}` "
+                f"pools (`{', '.join(h_workers)}`) without stopping to ask permission.\n"
+                f"> **Strict Provider-Boundary Isolation:** Operate strictly inside the `{harness}` provider boundary"
+                f"{other_clause}. Direct nudges, session interventions, and worker lifecycle actions apply ONLY to "
+                f"`{harness}` workers (`{', '.join(h_workers)}`). NEVER directly nudge, command, spawn, kill, or modify "
+                f"sessions belonging to another harness. Coordinate cross-harness exclusively via shared filesystem state "
+                f"(`claims/`, `claims/armada_bus.jsonl`, `claims/rescue/`, `claims/skip_targets.jsonl`, "
+                f"`claims/raced_cache.jsonl`, `claims/pool_state.json`).\n"
+                f"> **MCP & Blocker Discipline:** Prefer attached `lts-fleet` MCP overseer tools (`lts-fleet mcp`) scoped to "
+                f"harness `{harness}` when available, and spot-verify `claims/BLOCKED_EXTERNAL.flag` alongside "
+                f"`claims/PAUSED.flag` / `claims/PROJECT_PAUSED.flag` before accepting any external halt.\n\n"
+            )
+            return self._insert_after_h1_inline(overseer_tpl, header)
+        return None
+
+    def _render_prompt_in_memory(self, name: str, cfg: FleetConfig | None = None) -> str:
+        local_cfg = cfg if cfg is not None else self._active_cfg()
         # 1. Read pre-generated prompts/ready/<name>.md if present and safe.
-        ready_path = self.cfg.paths.ready_prompts_dir / f"{name}.md"
+        ready_path = local_cfg.paths.ready_prompts_dir / f"{name}.md"
         if not is_link_or_junction(ready_path) and ready_path.is_file():
             try:
                 return ready_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 pass
 
-        # 2. Lazily hydrate via canonical generate_ready_prompts into an ephemeral temp dir.
+        # 2. Prefer pure in-memory renderer from setup_init when available (zero temp dirs / fsyncs).
         try:
-            with tempfile.TemporaryDirectory(prefix="lts_mcp_prompt_") as tmp_dir:
-                with self._maybe_capture_stdio():
-                    generate_ready_prompts(self.cfg, out_dir=Path(tmp_dir))
-                gen_file = Path(tmp_dir) / f"{name}.md"
-                if gen_file.is_file():
-                    return gen_file.read_text(encoding="utf-8", errors="replace")
+            from . import setup_init as _setup_init
+
+            render_fn = getattr(_setup_init, "render_prompt_text", None)
+            if callable(render_fn):
+                rendered = render_fn(local_cfg, name)
+                if isinstance(rendered, str) and rendered:
+                    return rendered
         except Exception:
             pass
 
-        # 3. Deterministic inline hydrated fallback.
-        return self._fallback_prompt_text(name)
+        # 3. Direct in-memory template render (zero temp dirs / fsyncs).
+        try:
+            rendered = self._render_prompt_template_inline(name, local_cfg)
+            if isinstance(rendered, str) and rendered:
+                return rendered
+        except Exception:
+            pass
+
+        # 4. Deterministic inline hydrated fallback.
+        return self._fallback_prompt_text(name, local_cfg)
 
     def _handle_prompts_get(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         name = params.get("name")
@@ -1584,12 +2281,12 @@ class FleetMcpDispatcher:
         ):
             return _rpc_error(req_id, ERR_INVALID_PARAMS, f"Invalid prompt name: {name!r}")
 
-        prompts_by_name = {p["name"]: p for p in self.prompt_definitions()}
-        meta = prompts_by_name.get(clean_name)
-        if meta is None:
-            return _rpc_error(req_id, ERR_INVALID_PARAMS, f"Unknown prompt: {clean_name}")
-
-        prompt_text = self._render_prompt_in_memory(clean_name)
+        with self._with_cfg_snapshot(reload=True) as local_cfg:
+            prompts_by_name = {p["name"]: p for p in self.prompt_definitions(local_cfg)}
+            meta = prompts_by_name.get(clean_name)
+            if meta is None:
+                return _rpc_error(req_id, ERR_INVALID_PARAMS, f"Unknown prompt: {clean_name}")
+            prompt_text = self._render_prompt_in_memory(clean_name, local_cfg)
         return _rpc_result(
             req_id,
             {
@@ -1611,29 +2308,28 @@ class FleetMcpDispatcher:
         if not isinstance(uri, str) or not uri.strip():
             return _rpc_error(req_id, ERR_INVALID_PARAMS, "Invalid params: 'uri' must be a non-empty string.")
         clean_uri = uri.strip()
-        self._reload_cfg()
 
-        with self._maybe_capture_stdio():
+        with self._with_cfg_snapshot(reload=True) as local_cfg, self._maybe_capture_stdio():
             if clean_uri in _DOC_RESOURCES:
                 fname, _, _ = _DOC_RESOURCES[clean_uri]
-                text = _read_doc_resource(self.cfg, fname)
+                text = _read_doc_resource(local_cfg, fname)
                 if text is None:
                     return _rpc_error(req_id, ERR_RESOURCE_NOT_FOUND, f"Document not found for {clean_uri}: docs/{fname}")
                 mime = "text/markdown"
             elif clean_uri == "lts://state/hygiene-snapshot":
-                snap = _read_hygiene_snapshot_safe(self.cfg, refresh=False)
+                snap = _read_hygiene_snapshot_safe(local_cfg, refresh=False)
                 text = _json_dumps(snap, indent=2)
                 mime = "application/json"
             elif clean_uri == "lts://state/config-summary":
-                text = _json_dumps(_sanitized_config_summary(self._snapshot_cfg()), indent=2)
+                text = _json_dumps(_sanitized_config_summary(local_cfg), indent=2)
                 mime = "application/json"
             elif clean_uri == "lts://state/rescue-queue":
-                bundles = list_rescue_bundles(self.cfg, include_claimed=False)
+                bundles = list_rescue_bundles(local_cfg, include_claimed=False)
                 payload = {"ts": utc_now_iso(), "count": len(bundles), "bundles": bundles}
                 text = _json_dumps(payload, indent=2)
                 mime = "application/json"
             elif clean_uri == "lts://state/bus":
-                events = read_bus_events(self.cfg, limit=50)
+                events = read_bus_events(local_cfg, limit=50)
                 payload = {"ts": utc_now_iso(), "count": len(events), "events": events}
                 text = _json_dumps(payload, indent=2)
                 mime = "application/json"
@@ -1655,8 +2351,106 @@ class FleetMcpDispatcher:
 
     # ---------- Solver Tool Implementations (12) ----------
 
+    def _collect_extra_roots_for_all(
+        self,
+        cfg: FleetConfig,
+        worker: str,
+        *,
+        tier: str,
+        limit: int,
+        exclude_ids: set[str],
+        unsharded: bool,
+        live_pending_check: bool,
+    ) -> list[dict[str, Any]]:
+        """Pull eligible direct root targets from `root_queue` without re-calling `next_targets` or duplicating notices."""
+        if limit <= 0:
+            return []
+        from . import claims as _claims
+        from . import discover as _discover
+
+        root_data = _discover._read_queue_json_if_present(cfg.paths.root_queue)
+        if not root_data or not isinstance(root_data.get("items"), list):
+            return []
+        active_locks = {a["problem"] for a in _claims.list_active_locks(cfg)}
+        twins_map = _claims.load_twins_map(cfg.paths.oma_root)
+        skip_idx = _claims.load_skip_index(cfg)
+        raced_idx = _claims.load_raced_index(cfg)
+        batch_idx = _claims.load_sibling_batch_index(cfg)
+        cd_info = _claims.get_active_cooldowns(cfg)
+        cooling_ids = {
+            normalize_worker_id(str(wid))
+            for wid in cd_info.get("cooling_worker_ids", [])
+            if str(wid).strip()
+        }
+        active_queue_workers = _discover._active_shard_workers(
+            cfg, exclude_rescue_only=True, cooling_ids=cooling_ids
+        )
+        audit_cache: dict[str, dict[str, Any] | None] = {}
+        cands: list[dict[str, Any]] = []
+        max_scan = max(limit * 4, 20)
+        for item in root_data.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            if tier != "all" and item.get("pool") != tier:
+                continue
+            tid = str(item.get("id", "")).strip()
+            if not tid or tid in exclude_ids or tid in active_locks:
+                continue
+            if not unsharded and worker and not _discover._worker_shard_match(tid, worker, active_queue_workers):
+                continue
+            if _discover.is_famous_or_filtered_target(tid):
+                continue
+            if _claims.is_problem_skipped(cfg, tid, skip_index=skip_idx, twins_map=twins_map):
+                continue
+            if _claims.find_raced_cache(cfg, tid, raced_index=raced_idx, twins_map=twins_map):
+                continue
+            if _claims.find_sibling_batch_hit(cfg, tid, batch_index=batch_idx, twins_map=twins_map):
+                continue
+            audit_res = _discover._audit_statement_for_root(cfg, tid, audit_cache=audit_cache)
+            if _discover._is_audit_blocked(audit_res):
+                continue
+            cands.append(
+                {
+                    "target": tid,
+                    "tier": f"ROOT_{str(item.get('pool', 'known')).upper()}",
+                    "depth": 0,
+                    "open_leaves": 1,
+                    "total_leaves": 1,
+                    "kind": item.get("kind"),
+                    "source": "root",
+                    "root_family": item.get("root_family") or _discover.extract_root_family(tid),
+                    "tractability_score": float(item.get("tractability_score") or 0.0),
+                }
+            )
+            if len(cands) >= max_scan:
+                break
+
+        if live_pending_check and cands:
+            filtered: list[dict[str, Any]] = []
+            chunk_sz = max(limit * 2, 15)
+            for offset in range(0, len(cands), chunk_sz):
+                chunk = cands[offset : offset + chunk_sz]
+                raced_map, api_ok, _ = _claims.check_live_race_status(
+                    cfg,
+                    [c["target"] for c in chunk],
+                    timeout=6,
+                    include_desk_taken=False,
+                    update_cache=True,
+                )
+                for c in chunk:
+                    if c["target"] in raced_map:
+                        continue
+                    filtered.append(c)
+                    if len(filtered) >= limit:
+                        break
+                if len(filtered) >= limit or not api_ok:
+                    break
+            return filtered
+        return cands[:limit]
+
     def _tool_next_targets(self, args: dict[str, Any]) -> dict[str, Any]:
-        w = normalize_worker_id(_req_str(args, "worker"), allow_empty=False)
+        cfg = self._active_cfg()
+        w = _validate_worker(cfg, _req_str(args, "worker"))
         limit = _opt_int(args, "limit", 10, min_val=1, max_val=100)
         kind = _opt_str(args, "kind", "tree").strip().lower() or "tree"
         if kind not in ("tree", "root", "all", "rescue"):
@@ -1665,87 +2459,107 @@ class FleetMcpDispatcher:
         unsharded = _opt_bool(args, "unsharded", False)
         live_pending_check = _opt_bool(args, "live_pending_check", True)
 
-        pause_msg = is_paused(self.cfg)
-        if pause_msg:
+        pool_tier = cfg.worker_tier(w)
+        halt = halt_state(cfg)
+        if halt["paused"] or halt["blocked_external"]:
             return {
                 "ok": True,
                 "worker": w,
                 "kind": kind,
-                "paused": True,
-                "pause_reason": pause_msg,
+                "pool_tier": pool_tier,
+                **halt,
+                "cooling_down": False,
+                "count": 0,
+                "targets": [],
+            }
+
+        cd = is_worker_cooling_down(cfg, w)
+        if cd:
+            surface_unread_notices(cfg, w)
+            return {
+                "ok": True,
+                "worker": w,
+                "kind": kind,
+                "pool_tier": pool_tier,
+                **halt,
+                "cooling_down": True,
+                "cooldown": cd,
                 "count": 0,
                 "targets": [],
             }
 
         if kind == "rescue":
-            bundles = list_rescue_bundles(self.cfg, include_claimed=False)[:limit]
-            targets = [
-                {
-                    "target": b.get("problem_id", ""),
-                    "tier": "RESCUE",
-                    "source_worker": b.get("source_worker", ""),
-                    "source_pool": b.get("source_pool", ""),
-                    "proven_helpers": (b.get("analysis") or {}).get("proven_helper_count", 0),
-                    "sorry_count": (b.get("analysis") or {}).get("sorry_count", 0),
-                    "reason": b.get("reason", ""),
-                }
-                for b in bundles
-            ]
-        elif kind == "all":
-            roots = _call_with_supported_kwargs(
+            raw_targets = _call_with_supported_kwargs(
                 next_targets,
-                self.cfg,
-                worker=w,
-                mode="root",
-                tier=tier,
-                top=limit,
-                live_pending_check=live_pending_check,
-                unsharded=unsharded,
-            )
-            trees = _call_with_supported_kwargs(
-                next_targets,
-                self.cfg,
+                cfg,
                 worker=w,
                 mode="tree",
-                tier=tier,
+                tier="rescue",
                 top=limit,
                 live_pending_check=live_pending_check,
                 unsharded=unsharded,
             )
-            seen: set[str] = set()
-            targets = []
-            for item in [*roots, *trees]:
-                tid = str(item.get("target") or "")
-                if tid and tid not in seen:
-                    seen.add(tid)
-                    targets.append(item)
-                if len(targets) >= limit:
-                    break
+            targets = [
+                t
+                for t in raw_targets
+                if isinstance(t, dict)
+                and (t.get("source") == "rescue" or str(t.get("tier", "")).upper() == "RESCUE")
+            ][:limit]
+        elif kind == "all":
+            targets = list(
+                _call_with_supported_kwargs(
+                    next_targets,
+                    cfg,
+                    worker=w,
+                    mode="tree",
+                    tier=tier,
+                    top=limit,
+                    live_pending_check=live_pending_check,
+                    unsharded=unsharded,
+                )
+            )
+            if pool_tier == "any" and not tier.lower().startswith("rescue") and len(targets) < limit:
+                seen = {str(item.get("target") or "") for item in targets if isinstance(item, dict)}
+                extra_roots = self._collect_extra_roots_for_all(
+                    cfg,
+                    w,
+                    tier=tier,
+                    limit=limit - len(targets),
+                    exclude_ids=seen,
+                    unsharded=unsharded,
+                    live_pending_check=live_pending_check,
+                )
+                targets.extend(extra_roots)
+            targets = targets[:limit]
         else:
-            targets = _call_with_supported_kwargs(
-                next_targets,
-                self.cfg,
-                worker=w,
-                mode=kind,
-                tier=tier,
-                top=limit,
-                live_pending_check=live_pending_check,
-                unsharded=unsharded,
-            )
+            targets = list(
+                _call_with_supported_kwargs(
+                    next_targets,
+                    cfg,
+                    worker=w,
+                    mode=kind,
+                    tier=tier,
+                    top=limit,
+                    live_pending_check=live_pending_check,
+                    unsharded=unsharded,
+                )
+            )[:limit]
 
         return {
             "ok": True,
             "worker": w,
             "kind": kind,
-            "paused": False,
+            "pool_tier": pool_tier,
+            **halt,
+            "cooling_down": False,
             "count": len(targets),
             "targets": targets,
         }
 
     def _tool_claim(self, args: dict[str, Any]) -> dict[str, Any]:
-        w = normalize_worker_id(_req_str(args, "worker"), allow_empty=False)
+        cfg = self._active_cfg()
+        w = _validate_worker(cfg, _req_str(args, "worker"))
         pid = _validate_problem_id(_req_str(args, "problem_id"))
-        ttl_minutes = _opt_int(args, "ttl_minutes", 0, min_val=1, max_val=1440) if args.get("ttl_minutes") is not None else None
         ignore_race = _opt_bool(args, "ignore_race", False)
         allow_overlap = _opt_bool(args, "allow_overlap", False)
         allow_tier3 = _opt_bool(args, "allow_tier3", False)
@@ -1759,11 +2573,8 @@ class FleetMcpDispatcher:
             "force_skip": force_skip,
             "skip_remote_check": ignore_race,
         }
-        if ttl_minutes is not None:
-            call_kwargs["ttl_minutes"] = ttl_minutes
-
-        res = _call_with_supported_kwargs(claim_problem, self.cfg, w, pid, **call_kwargs)
-        out: dict[str, Any] = {
+        res = _call_with_supported_kwargs(claim_problem, cfg, w, pid, **call_kwargs)
+        return {
             "ok": bool(res.ok),
             "exit_code": int(res.exit_code),
             "message": str(res.message),
@@ -1771,20 +2582,68 @@ class FleetMcpDispatcher:
             "problem_id": pid,
             "lock_path": str(res.lock_path) if res.lock_path else "",
         }
-        if ttl_minutes is not None:
-            out["ttl_minutes"] = ttl_minutes
-        return out
 
     def _tool_stage(self, args: dict[str, Any]) -> dict[str, Any]:
-        w = normalize_worker_id(_req_str(args, "worker"), allow_empty=False)
+        cfg = self._active_cfg()
+        w = _validate_worker(cfg, _req_str(args, "worker"))
         pid = _validate_problem_id(_req_str(args, "problem_id"))
         lease = _opt_bool(args, "lease", False)
         ignore_race = _opt_bool(args, "ignore_race", False)
         compile_oleans = _opt_bool(args, "compile_oleans", True)
         fetch_brief = _opt_bool(args, "fetch_brief", True)
 
+        is_foreign, owner_info, owns_lock = _check_claim_lock_owner(cfg, pid, w)
+        if is_foreign:
+            return {
+                "ok": False,
+                "exit_code": RC_ALREADY_CLAIMED,
+                "worker": w,
+                "problem_id": pid,
+                "error": f"CLAIMED_BY_OTHER: refusing to stage {pid} ({owner_info}).",
+            }
+
+        pause_msg = is_paused(cfg)
+        if pause_msg:
+            return {
+                "ok": False,
+                "exit_code": RC_PAUSED,
+                "worker": w,
+                "problem_id": pid,
+                "error": f"PAUSED: {pause_msg}. Refusing to stage target while halted.",
+            }
+
+        cd = is_worker_cooling_down(cfg, w)
+        if cd:
+            return {
+                "ok": False,
+                "exit_code": RC_PAUSED,
+                "worker": w,
+                "problem_id": pid,
+                "cooldown": cd,
+                "error": f"COOLDOWN: worker '{w}' is currently cooling down; refusing to stage {pid}.",
+            }
+
+        skip_hit = find_fleet_skip(cfg, pid)
+        if skip_hit:
+            return {
+                "ok": False,
+                "exit_code": RC_SKIP_LISTED,
+                "worker": w,
+                "problem_id": pid,
+                "error": f"SKIP_LISTED: {pid} is in skip_targets.jsonl ({skip_hit.get('reason', '')}).",
+            }
+
+        if lease and not owns_lock:
+            return {
+                "ok": False,
+                "exit_code": RC_ALREADY_CLAIMED,
+                "worker": w,
+                "problem_id": pid,
+                "error": f"CLAIM_REQUIRED: claim {pid} for worker '{w}' via fleet_claim before requesting lease=true.",
+            }
+
         if not ignore_race:
-            cached = find_raced_cache(self.cfg, pid)
+            cached = find_raced_cache(cfg, pid)
             if cached:
                 return {
                     "ok": False,
@@ -1797,7 +2656,7 @@ class FleetMcpDispatcher:
         rc = int(
             _call_with_supported_kwargs(
                 stage_target,
-                self.cfg,
+                cfg,
                 w,
                 pid,
                 compile_oleans=compile_oleans,
@@ -1815,7 +2674,8 @@ class FleetMcpDispatcher:
         }
 
     def _tool_compile(self, args: dict[str, Any]) -> dict[str, Any]:
-        w = normalize_worker_id(_req_str(args, "worker"), allow_empty=False)
+        local_cfg = self._active_cfg()
+        w = _validate_worker(local_cfg, _req_str(args, "worker"))
         file_path_raw = _req_str(args, "file_path").strip()
         if "\x00" in file_path_raw:
             raise ValueError("Invalid file_path containing NUL byte.")
@@ -1828,8 +2688,15 @@ class FleetMcpDispatcher:
         ignore_race = _opt_bool(args, "ignore_race", False)
         skip_lint = _opt_bool(args, "skip_lint", False)
 
-        local_cfg = self._snapshot_cfg()
         resolved_file = _resolve_workspace_path(local_cfg, file_path_raw, worker=w)
+        if not _is_lean_filename(resolved_file):
+            raise ValueError(f"fleet_compile requires a .lean file path: {file_path_raw!r}")
+        worker_root = local_cfg.paths.worker_base(w).resolve()
+        if not resolved_file.is_relative_to(worker_root) or resolved_file == worker_root:
+            raise ValueError(
+                f"fleet_compile file_path must reside under worker '{w}' directory: {file_path_raw!r}"
+            )
+        ensure_contained_path(resolved_file, worker_root, allow_missing=True)
 
         if timeout_sec is not None:
             res_sec = local_cfg.data.get("resources")
@@ -1859,16 +2726,39 @@ class FleetMcpDispatcher:
         }
 
     def _tool_inline(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._active_cfg()
+        raw_worker = _opt_str(args, "worker", "").strip()
+        if self.role == "solver" and not raw_worker:
+            raise ValueError(
+                "Argument 'worker' is required on fleet_inline when MCP server runs with role='solver'."
+            )
+        w = _validate_worker(cfg, raw_worker) if raw_worker else ""
         root_id = _validate_problem_id(_req_str(args, "root_id"))
         root_red_raw = _req_str(args, "root_reduction_path")
         helper_raws = _opt_str_list(args, "helper_proof_paths", required=True)
         out_raw = _opt_str(args, "out_path", "").strip()
-        max_bytes = _opt_int(args, "max_bytes", DEFAULT_MAX_INLINED_BYTES, min_val=1)
+        max_bytes = _opt_int(
+            args, "max_bytes", DEFAULT_MAX_INLINED_BYTES, min_val=1, max_val=_MAX_MESSAGE_BYTES
+        )
         required_import = _opt_str(args, "required_import", "")
 
-        root_red_path = _resolve_workspace_path(self.cfg, root_red_raw)
-        helper_paths = [_resolve_workspace_path(self.cfg, hp) for hp in helper_raws]
-        out_path = _resolve_workspace_path(self.cfg, out_raw, for_write=True) if out_raw else None
+        root_red_path = _resolve_workspace_path(cfg, root_red_raw, worker=w)
+        _validate_inline_path(cfg, root_red_path, raw_path=root_red_raw, for_write=False, worker=w)
+
+        helper_paths: list[Path] = []
+        for hp in helper_raws:
+            resolved_hp = _resolve_workspace_path(cfg, hp, worker=w)
+            _validate_inline_path(cfg, resolved_hp, raw_path=hp, for_write=False, worker=w)
+            helper_paths.append(resolved_hp)
+
+        out_path: Path | None = None
+        if out_raw:
+            out_p_in = Path(out_raw).expanduser()
+            if w and not out_p_in.is_absolute() and not out_p_in.drive and not out_p_in.root:
+                out_path = _resolve_workspace_path(cfg, out_raw, base_dir=cfg.paths.worker_oma(w), worker=w, for_write=True)
+            else:
+                out_path = _resolve_workspace_path(cfg, out_raw, for_write=True)
+            _validate_inline_path(cfg, out_path, raw_path=out_raw, for_write=True, worker=w)
 
         res = inline_root_proof(
             root_id,
@@ -1881,26 +2771,85 @@ class FleetMcpDispatcher:
         return dict(res)
 
     def _tool_handoff(self, args: dict[str, Any]) -> dict[str, Any]:
-        w = normalize_worker_id(_req_str(args, "worker"), allow_empty=False)
+        cfg = self._active_cfg()
+        w = _validate_worker(cfg, _req_str(args, "worker"))
         pid = _validate_problem_id(_req_str(args, "problem_id"))
         proof_raw = _opt_str(args, "proof_path", "").strip()
         allow_shorter = _opt_bool(args, "allow_shorter", False)
 
+        # Pre-check foreign claim conflict before reading or copying any bytes.
+        is_foreign, owner_info, _ = _check_claim_lock_owner(cfg, pid, w)
+        if is_foreign:
+            return {
+                "ok": False,
+                "exit_code": RC_ALREADY_CLAIMED,
+                "worker": w,
+                "problem_id": pid,
+                "error": f"CLAIMED_BY_OTHER: refusing handoff for {pid} ({owner_info}).",
+            }
+
         if proof_raw:
-            src = _resolve_workspace_path(self.cfg, proof_raw, worker=w)
-            if not src.is_file():
-                raise FileNotFoundError(f"Proof file not found: {src}")
-            w_oma = self.cfg.paths.worker_oma(w)
+            src = _resolve_workspace_path(cfg, proof_raw, worker=w)
+            w_base = cfg.paths.worker_base(w)
+            if not _is_lean_filename(src):
+                raise ValueError(f"fleet_handoff proof_path must be a .lean file: {proof_raw!r}")
+            src = ensure_contained_path(src, w_base, require_file=True)
+            w_oma = cfg.paths.worker_oma(w)
             if not w_oma.is_dir():
                 raise FileNotFoundError(f"Worker '{w}' worktree missing ({w_oma}).")
-            dst = _resolve_workspace_path(self.cfg, str(w_oma / "proofs" / f"{pid}.lean"), for_write=True)
+            proofs_dir = ensure_contained_path(w_oma / "proofs", w_oma, allow_missing=True)
+            dst = ensure_contained_path(proofs_dir / f"{pid}.lean", proofs_dir, allow_missing=True)
+            if is_link_or_junction(dst):
+                raise ValueError(f"Refusing to overwrite symlink/junction destination: {dst}")
+
+            limit_bytes = _effective_proof_limit_bytes(cfg, w_oma, dst)
+            st_size = src.stat().st_size
+            if st_size > limit_bytes:
+                return {
+                    "ok": False,
+                    "exit_code": 2,
+                    "worker": w,
+                    "problem_id": pid,
+                    "error": (
+                        f"HANDOFF_REFUSED: {pid} — OVER_MAX_BYTES "
+                        f"({st_size / 1024:.1f} KiB > {limit_bytes / 1024:.0f} KiB)."
+                    ),
+                }
+
+            # Run lint pre-check before copying bytes so failing drafts never clobber dst.
+            lrc, lout = run_upstream_lint(cfg, w_oma, src)
+            if lrc != 0:
+                return {
+                    "ok": False,
+                    "exit_code": int(lrc),
+                    "worker": w,
+                    "problem_id": pid,
+                    "error": _redact_text_mcp(
+                        f"HANDOFF_REFUSED: tools/lint.py failed for {pid} (exit {lrc}). {lout}".strip(),
+                        max_bytes=_MAX_ERROR_BYTES,
+                    ),
+                }
+
             if src != dst:
-                atomic_write_bytes(dst, src.read_bytes())
+                with src.open("rb") as f:
+                    raw_bytes = f.read(limit_bytes + 1)
+                if len(raw_bytes) > limit_bytes:
+                    return {
+                        "ok": False,
+                        "exit_code": 2,
+                        "worker": w,
+                        "problem_id": pid,
+                        "error": (
+                            f"HANDOFF_REFUSED: {pid} — OVER_MAX_BYTES "
+                            f"(exceeds {limit_bytes / 1024:.0f} KiB)."
+                        ),
+                    }
+                atomic_write_bytes(dst, raw_bytes)
 
         rc = int(
             _call_with_supported_kwargs(
                 handoff_proof,
-                self.cfg,
+                cfg,
                 w,
                 pid,
                 allow_shorter=allow_shorter,
@@ -1914,12 +2863,13 @@ class FleetMcpDispatcher:
         }
 
     def _tool_atomic_submit(self, args: dict[str, Any]) -> dict[str, Any]:
-        w = normalize_worker_id(_req_str(args, "worker"), allow_empty=False)
+        cfg = self._active_cfg()
+        w = _validate_worker(cfg, _req_str(args, "worker"))
         raw_items = _opt_str_list(args, "items", required=True, non_empty=True)
         items = [_validate_problem_id(item) for item in raw_items]
         verify_only = _opt_bool(args, "verify_only", False)
 
-        rc = int(run_atomic_submit(self.cfg, w, items, verify_only=verify_only))
+        rc = int(run_atomic_submit(cfg, w, items, verify_only=verify_only))
         return {
             "ok": rc == 0,
             "exit_code": rc,
@@ -1929,7 +2879,8 @@ class FleetMcpDispatcher:
         }
 
     def _tool_release(self, args: dict[str, Any]) -> dict[str, Any]:
-        w = normalize_worker_id(_req_str(args, "worker"), allow_empty=False)
+        cfg = self._active_cfg()
+        w = _validate_worker(cfg, _req_str(args, "worker"))
         pid = _validate_problem_id(_req_str(args, "problem_id"))
         reason = _opt_str(args, "reason", "").strip()
         rescue = _opt_bool(args, "rescue", False)
@@ -1937,6 +2888,11 @@ class FleetMcpDispatcher:
         attempted_notes = _opt_str(args, "attempted_notes", "")
         allow_transient = _opt_bool(args, "allow_transient", False)
         force = _opt_bool(args, "force", False)
+
+        if force and self.role == "solver":
+            raise ValueError(
+                "Argument 'force=true' on fleet_release is not permitted when MCP server runs with role='solver'."
+            )
 
         raw_diag = args.get("diagnostics")
         if raw_diag is None:
@@ -1948,25 +2904,41 @@ class FleetMcpDispatcher:
         else:
             raise ValueError("Argument 'diagnostics' must be a string or an array of strings.")
 
-        resolved_proof_arg: Path | None = (
-            _resolve_workspace_path(self.cfg, proof_raw, worker=w) if proof_raw else None
-        )
+        resolved_proof_arg: Path | None = None
+        if proof_raw:
+            cand_proof = _resolve_workspace_path(cfg, proof_raw, worker=w)
+            if not _is_lean_filename(cand_proof):
+                raise ValueError(f"fleet_release proof_path must be a .lean file: {proof_raw!r}")
+            resolved_proof_arg = ensure_contained_path(
+                cand_proof,
+                cfg.paths.worker_base(w),
+                allow_missing=not rescue,
+                require_file=rescue,
+            )
 
-        # Pre-check lock ownership before creating a rescue bundle or recording a skip entry.
-        lock_path = self.cfg.paths.claims_dir / f"{pid}.lock"
-        if lock_path.is_file():
-            meta = read_lock_meta(lock_path)
-            owner_raw = str(meta.get("solver", "")).strip()
-            owner = normalize_worker_id(owner_raw) if owner_raw else ""
-            if owner and owner != w and not force and w != "overseer":
+        # Pre-check lock symlink and ownership before creating a rescue bundle or recording a skip entry.
+        lock_path = cfg.paths.claims_dir / f"{pid}.lock"
+        if is_link_or_junction(lock_path):
+            return {
+                "ok": False,
+                "exit_code": RC_ALREADY_CLAIMED,
+                "worker": w,
+                "problem_id": pid,
+                "released": False,
+                "message": f"SYMLINK_ERROR: refusing symlink/junction lock {lock_path}.",
+            }
+        if not force:
+            is_foreign, owner_info, _ = _check_claim_lock_owner(cfg, pid, w)
+            if is_foreign:
                 return {
                     "ok": False,
-                    "exit_code": 2,
+                    "exit_code": RC_ALREADY_CLAIMED,
                     "worker": w,
                     "problem_id": pid,
+                    "released": False,
                     "message": (
-                        f"OWNERSHIP_ERROR: refusing to release {pid} owned by worker '{owner}' "
-                        f"(caller='{w}'; pass force=true to override)."
+                        f"OWNERSHIP_ERROR: refusing to release {pid} ({owner_info}; "
+                        f"caller='{w}'; pass force=true to override)."
                     ),
                 }
 
@@ -1976,13 +2948,17 @@ class FleetMcpDispatcher:
                 proof_file = resolved_proof_arg
             else:
                 area = "reductions" if re.search(r"\.R\d+$", pid) else "proofs"
-                proof_file = _resolve_workspace_path(
-                    self.cfg,
-                    str(self.cfg.paths.worker_oma(w) / area / f"{pid}.lean"),
-                    worker=w,
+                proof_file = ensure_contained_path(
+                    _resolve_workspace_path(
+                        cfg,
+                        str(cfg.paths.worker_oma(w) / area / f"{pid}.lean"),
+                        worker=w,
+                    ),
+                    cfg.paths.worker_base(w),
+                    allow_missing=True,
                 )
             rescue_res = create_rescue_bundle(
-                self.cfg,
+                cfg,
                 w,
                 pid,
                 proof_file,
@@ -1991,25 +2967,27 @@ class FleetMcpDispatcher:
                 reason=reason or "timeout",
                 force=force,
             )
-            if not rescue_res.get("ok") and rescue_res.get("reason") in (
-                "proof_not_found",
-                "symlink_not_allowed",
-                "proof_unreadable",
-            ):
+            if not rescue_res.get("ok"):
+                err_reason = str(rescue_res.get("reason") or "rescue_failed")
+                detail = f"caller reason: {reason}" if reason else ""
+                err_msg = f"Rescue deposit failed ({err_reason}); claim lock preserved."
+                if detail:
+                    err_msg = f"{err_msg} ({detail})"
                 return {
                     "ok": False,
-                    "exit_code": 2,
+                    "exit_code": RC_ALREADY_CLAIMED,
                     "worker": w,
                     "problem_id": pid,
+                    "reason": reason,
                     "released": False,
                     "rescue": rescue_res,
-                    "error": f"Rescue deposit failed ({rescue_res.get('reason')}); claim lock preserved.",
+                    "error": err_msg,
                 }
             # Release without adding to skip_targets.jsonl so rescue pools can claim it.
-            rel = release_problem(self.cfg, w, pid, reason="", force=force)
+            rel = release_problem(cfg, w, pid, reason="", force=force)
             return {
                 "ok": bool(rel.ok and rescue_res.get("ok")),
-                "exit_code": int(rel.exit_code),
+                "exit_code": 0 if (rel.ok and rescue_res.get("ok")) else (int(rel.exit_code) or RC_ALREADY_CLAIMED),
                 "worker": w,
                 "problem_id": pid,
                 "released": bool(rel.ok),
@@ -2019,10 +2997,18 @@ class FleetMcpDispatcher:
 
         skip_added: bool | None = None
         if allow_transient and reason:
-            skip_added = add_fleet_skip(self.cfg, pid, w, reason, allow_transient=True)
-            rel = release_problem(self.cfg, w, pid, reason="", force=force)
+            rel_params = inspect.signature(release_problem).parameters
+            if "allow_transient" in rel_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in rel_params.values()
+            ):
+                rel = release_problem(cfg, w, pid, reason=reason, force=force, allow_transient=True)
+            else:
+                # Release first so a failed ownership check cannot poison skip_targets.jsonl.
+                rel = release_problem(cfg, w, pid, reason="", force=force)
+                if rel.ok:
+                    skip_added = add_fleet_skip(cfg, pid, w, reason, allow_transient=True)
         else:
-            rel = release_problem(self.cfg, w, pid, reason=reason, force=force)
+            rel = release_problem(cfg, w, pid, reason=reason, force=force)
 
         out: dict[str, Any] = {
             "ok": bool(rel.ok),
@@ -2032,14 +3018,17 @@ class FleetMcpDispatcher:
             "released": bool(rel.ok),
             "message": str(rel.message),
         }
+        if reason:
+            out["reason"] = reason
         if skip_added is not None:
             out["skip_added"] = skip_added
         return out
 
     def _tool_inbox_read(self, args: dict[str, Any]) -> dict[str, Any]:
-        w = normalize_worker_id(_req_str(args, "worker"), allow_empty=False)
+        cfg = self._active_cfg()
+        w = _validate_worker(cfg, _req_str(args, "worker"))
         unread_only = _opt_bool(args, "unread_only", True)
-        msgs = read_inbox(self.cfg, w, unread_only=unread_only)
+        msgs = read_inbox(cfg, w, unread_only=unread_only)
         return {
             "ok": True,
             "worker": w,
@@ -2049,9 +3038,10 @@ class FleetMcpDispatcher:
         }
 
     def _tool_inbox_ack(self, args: dict[str, Any]) -> dict[str, Any]:
-        w = normalize_worker_id(_req_str(args, "worker"), allow_empty=False)
+        cfg = self._active_cfg()
+        w = _validate_worker(cfg, _req_str(args, "worker"))
         msg_ids = _opt_str_list(args, "message_ids") if args.get("message_ids") is not None else None
-        acked = ack_inbox(self.cfg, w, msg_ids=msg_ids)
+        acked = ack_inbox(cfg, w, msg_ids=msg_ids)
         return {
             "ok": True,
             "worker": w,
@@ -2059,19 +3049,26 @@ class FleetMcpDispatcher:
         }
 
     def _tool_worker_cooldown(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._active_cfg()
         action = _req_str(args, "action").strip().lower()
         if action not in ("set", "clear", "status"):
             raise ValueError(f"Invalid action {action!r}: expected 'set', 'clear', or 'status'.")
-        worker = _opt_str(args, "worker", "").strip()
+        raw_worker = _opt_str(args, "worker", "").strip()
+        worker = _validate_worker(cfg, raw_worker) if raw_worker else ""
         pool = _opt_str(args, "pool", "").strip()
+        clear_all = _opt_bool(args, "clear_all", False)
 
         if action == "set":
+            if clear_all:
+                raise ValueError("Argument 'clear_all' is only valid for action='clear'.")
+            if bool(worker) == bool(pool):
+                raise ValueError("Specify exactly one of 'worker' or 'pool' for action='set'.")
             seconds = _opt_int(args, "seconds", 3600, min_val=1, max_val=604800)
             until_utc = _opt_str(args, "until_utc", "").strip()
             reason = _opt_str(args, "reason", "quota").strip() or "quota"
             release_locks = _opt_bool(args, "release_locks", True)
             rec = set_worker_cooldown(
-                self.cfg,
+                cfg,
                 worker=worker,
                 pool=pool,
                 seconds=seconds,
@@ -2082,24 +3079,34 @@ class FleetMcpDispatcher:
             return {"ok": True, "action": "set", "cooldown": rec}
 
         if action == "clear":
-            cleared = clear_worker_cooldown(self.cfg, worker=worker, pool=pool)
-            return {"ok": True, "action": "clear", "cleared": int(cleared)}
+            if worker and pool:
+                raise ValueError("Specify only one of 'worker' or 'pool' for action='clear'.")
+            if clear_all and (worker or pool):
+                raise ValueError("Cannot combine 'clear_all=true' with 'worker' or 'pool'.")
+            if not worker and not pool and not clear_all:
+                raise ValueError(
+                    "Refusing fleet-wide cooldown clear without 'worker', 'pool', or explicit clear_all=true."
+                )
+            cleared = clear_worker_cooldown(cfg, worker=worker, pool=pool)
+            return {"ok": True, "action": "clear", "clear_all": bool(clear_all), "cleared": int(cleared)}
 
+        if clear_all:
+            raise ValueError("Argument 'clear_all' is only valid for action='clear'.")
         prune_expired = _opt_bool(args, "prune_expired", False)
-        status = get_active_cooldowns(self.cfg, prune_expired=prune_expired)
+        status = get_active_cooldowns(cfg, prune_expired=prune_expired)
         out: dict[str, Any] = {"ok": True, "action": "status", **status}
         if worker:
-            w = normalize_worker_id(worker, allow_empty=False)
-            out["worker_cooldown"] = is_worker_cooling_down(self.cfg, w)
+            out["worker_cooldown"] = is_worker_cooling_down(cfg, worker)
         if pool:
             out["pool_cooldown"] = status["pools"].get(pool.lower())
         return out
 
     def _tool_rescue_list(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._active_cfg()
         include_claimed = _opt_bool(args, "include_claimed", False)
         include_closed = _opt_bool(args, "include_closed", False)
         bundles = list_rescue_bundles(
-            self.cfg,
+            cfg,
             include_claimed=include_claimed,
             include_closed=include_closed,
         )
@@ -2112,31 +3119,33 @@ class FleetMcpDispatcher:
     # ---------- Harness-Local Overseer & Neutral Bus Implementations (11) ----------
 
     def _tool_hygiene_snapshot(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._active_cfg()
         max_age_sec = (
             _opt_float(args, "max_age_sec", 0.0, min_val=0.0)
             if args.get("max_age_sec") is not None
             else None
         )
         refresh = _opt_bool(args, "refresh", False)
-        return _read_hygiene_snapshot_safe(self.cfg, max_age_sec=max_age_sec, refresh=refresh)
+        return _read_hygiene_snapshot_safe(cfg, max_age_sec=max_age_sec, refresh=refresh)
 
     def _tool_overseer_spot_check(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._active_cfg()
         raw_worker = _opt_str(args, "worker", "").strip()
-        w = normalize_worker_id(raw_worker, allow_empty=False) if raw_worker else ""
+        w = _validate_worker(cfg, raw_worker) if raw_worker else ""
         recent_minutes = _opt_int(args, "recent_minutes", 45, min_val=1, max_val=10080)
-        report = run_spot_check(self.cfg, recent_minutes=recent_minutes, worker=w)
+        report = run_spot_check(cfg, recent_minutes=recent_minutes, worker=w)
         return {"ok": True, **report}
 
     def _tool_overseer_post_advisory(self, args: dict[str, Any]) -> dict[str, Any]:
-        w = normalize_worker_id(_req_str(args, "worker"), allow_empty=False)
+        local_cfg = self._active_cfg()
+        w = _validate_worker(local_cfg, _req_str(args, "worker"))
         message = _req_str(args, "message").strip()
-        severity = _opt_str(args, "severity", "info").strip().lower() or "info"
+        severity = _opt_str(args, "severity", "warn").strip().lower() or "warn"
         if severity == "warning":
             severity = "warn"
         if severity not in ("info", "warn", "urgent"):
             raise ValueError(f"Invalid severity {severity!r}: expected 'info', 'warn', or 'urgent'.")
         # Strictly write to neutral Maildir inbox — never invoke external wake hooks across provider walls.
-        local_cfg = self._snapshot_cfg()
         ov = local_cfg.data.get("overseer")
         if not isinstance(ov, dict):
             ov = {}
@@ -2147,23 +3156,30 @@ class FleetMcpDispatcher:
         return {"ok": True, "advisory": rec}
 
     def _tool_sys_nudge(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._active_cfg()
         category = _req_str(args, "category")
-        worker = _req_str(args, "worker", allow_empty=True)
-        summary = _req_str(args, "summary", allow_empty=True)
-        rec = log_sys_nudge(self.cfg, category, worker, summary)
+        raw_worker = _opt_str(args, "worker", "").strip()
+        worker = (
+            _validate_worker(cfg, raw_worker, allow_fleet=True, allow_overseer=True)
+            if raw_worker
+            else ""
+        )
+        summary = _opt_str(args, "summary", "")
+        rec = log_sys_nudge(cfg, category, worker, summary)
         return {"ok": True, "entry": rec}
 
     def _tool_sys_fix(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._active_cfg()
         category = _req_str(args, "category")
         rung = _req_int(args, "rung", min_val=2, max_val=4)
-        files = _opt_str_list(args, "files", required=True)
-        smoke_test = _req_str(args, "smoke_test", allow_empty=(rung < 3))
+        files = _opt_str_list(args, "files", required=True, non_empty=True)
+        smoke_test = _req_str(args, "smoke_test", allow_empty=True) if rung < 3 else _req_str(args, "smoke_test")
         kind = _opt_str(args, "kind", "guardrail").strip() or "guardrail"
         purged = _opt_bool(args, "purged_poisoned_state", False)
         propagated = _opt_bool(args, "propagated", False)
         summary = _opt_str(args, "summary", "")
         rec = log_sys_fix(
-            self.cfg,
+            cfg,
             category,
             rung,
             files,
@@ -2176,16 +3192,26 @@ class FleetMcpDispatcher:
         return {"ok": True, "entry": rec}
 
     def _tool_sys_harvest(self, args: dict[str, Any]) -> dict[str, Any]:
-        source_worker = _req_str(args, "source_worker", allow_empty=True)
+        cfg = self._active_cfg()
+        raw_source_worker = _opt_str(args, "source_worker", "").strip()
+        source_worker = (
+            _validate_worker(cfg, raw_source_worker, allow_fleet=True, allow_overseer=True)
+            if raw_source_worker
+            else ""
+        )
         pattern = _req_str(args, "pattern")
         rung = _req_int(args, "rung", min_val=2, max_val=4)
-        files = _opt_str_list(args, "files", required=True)
+        files = _opt_str_list(args, "files", required=True, non_empty=True)
         smoke_test = _opt_str(args, "smoke_test", "")
+        if rung >= 3 and not smoke_test.strip():
+            raise ValueError(
+                "Rung 3/4 systematization harvests require a non-empty smoke_test verification command/result."
+            )
         propagated = _opt_bool(args, "propagated", False)
         impact = _opt_str(args, "impact_solves_per_hr", "")
         summary = _opt_str(args, "summary", "")
         rec = log_sys_harvest(
-            self.cfg,
+            cfg,
             source_worker,
             pattern,
             rung,
@@ -2198,36 +3224,57 @@ class FleetMcpDispatcher:
         return {"ok": True, "entry": rec}
 
     def _tool_sys_status(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, **summarize_ledger(self.cfg)}
+        cfg = self._active_cfg()
+        return {"ok": True, **summarize_ledger(cfg)}
 
     def _tool_block_external(self, args: dict[str, Any]) -> dict[str, Any]:
-        reason = _req_str(args, "reason").strip()
+        if self.role == "solver":
+            raise ValueError(
+                "Tool 'fleet_block_external' is not permitted when MCP server runs with role='solver'."
+            )
+        cfg = self._active_cfg()
+        raw_reason = _req_str(args, "reason")
+        clean_reason = " ".join(raw_reason.splitlines()).strip()
+        if not clean_reason:
+            raise ValueError("Argument 'reason' cannot be empty.")
+        clean_reason_bytes = len(clean_reason.encode("utf-8"))
+        if clean_reason_bytes > _MAX_BLOCK_REASON_BYTES:
+            raise ValueError(
+                f"Argument 'reason' exceeds {_MAX_BLOCK_REASON_BYTES} byte limit ({clean_reason_bytes} bytes)."
+            )
+        safe_reason = _redact_text_mcp(clean_reason, max_bytes=_MAX_BLOCK_REASON_BYTES)
         raw_worker = _opt_str(args, "worker", "fleet").strip() or "fleet"
-        w = normalize_worker_id(raw_worker, allow_empty=False)
-        flag_path = block_external(self.cfg, reason, worker=w)
+        w = _validate_worker(cfg, raw_worker, allow_fleet=True, allow_overseer=True)
+        flag_path = block_external(cfg, safe_reason, worker=w)
         return {
             "ok": True,
             "flag_path": str(flag_path),
-            "halt_state": halt_state(self.cfg),
+            "halt_state": halt_state(cfg),
         }
 
     def _tool_unblock_external(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self.role == "solver":
+            raise ValueError(
+                "Tool 'fleet_unblock_external' is not permitted when MCP server runs with role='solver'."
+            )
+        cfg = self._active_cfg()
         raw_worker = _opt_str(args, "worker", "fleet").strip() or "fleet"
-        w = normalize_worker_id(raw_worker, allow_empty=False)
-        removed = unblock_external(self.cfg, worker=w)
+        w = _validate_worker(cfg, raw_worker, allow_fleet=True, allow_overseer=True)
+        removed = unblock_external(cfg, worker=w)
         return {
             "ok": True,
             "removed": bool(removed),
-            "halt_state": halt_state(self.cfg),
+            "halt_state": halt_state(cfg),
         }
 
     def _tool_bus_read(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._active_cfg()
         since_epoch = _opt_float(args, "since_epoch", 0.0, min_val=0.0)
         limit = _opt_int(args, "limit", 50, min_val=1, max_val=500)
         raw_types = _opt_str_list(args, "event_types") if args.get("event_types") is not None else []
         event_types = {t.upper() for t in raw_types} if raw_types else None
         events = read_bus_events(
-            self.cfg,
+            cfg,
             since_epoch=since_epoch,
             event_types=event_types,
             limit=limit,
@@ -2239,21 +3286,39 @@ class FleetMcpDispatcher:
         }
 
     def _tool_bus_publish(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._active_cfg()
         source_harness = _req_str(args, "source_harness").strip().lower()
         event_type = _req_str(args, "event_type").strip().upper()
-        summary = _req_str(args, "summary", allow_empty=True)
+        summary = _opt_str(args, "summary", "").strip()
+        if len(source_harness.encode("utf-8")) > _MAX_BUS_META_BYTES:
+            raise ValueError(f"Argument 'source_harness' exceeds {_MAX_BUS_META_BYTES} byte limit.")
+        if len(event_type.encode("utf-8")) > _MAX_BUS_META_BYTES:
+            raise ValueError(f"Argument 'event_type' exceeds {_MAX_BUS_META_BYTES} byte limit.")
+        if len(summary.encode("utf-8")) > _MAX_BUS_SUMMARY_BYTES:
+            raise ValueError(f"Argument 'summary' exceeds {_MAX_BUS_SUMMARY_BYTES} byte limit.")
         raw_payload = args.get("payload")
         if raw_payload is None:
             payload: dict[str, Any] | None = None
         elif isinstance(raw_payload, dict):
-            payload = raw_payload
+            try:
+                encoded_raw = _json_dumps(raw_payload).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Argument 'payload' must be valid finite JSON: {exc}") from exc
+            if len(encoded_raw) > _MAX_BUS_PAYLOAD_BYTES:
+                raise ValueError(
+                    f"Argument 'payload' exceeds {_MAX_BUS_PAYLOAD_BYTES} byte limit ({len(encoded_raw)} bytes)."
+                )
+            payload = _redact_mapping_mcp(raw_payload)
         else:
             raise ValueError("Argument 'payload' must be a JSON object.")
+        safe_source = _redact_text_mcp(source_harness, max_bytes=_MAX_BUS_META_BYTES)
+        safe_type = _redact_text_mcp(event_type, max_bytes=_MAX_BUS_META_BYTES)
+        safe_summary = _redact_text_mcp(summary, max_bytes=_MAX_BUS_SUMMARY_BYTES)
         rec = publish_bus_event(
-            self.cfg,
-            source_harness,
-            event_type,
-            summary=summary,
+            cfg,
+            safe_source,
+            safe_type,
+            summary=safe_summary,
             payload=payload,
         )
         return {"ok": True, "event": rec}
@@ -2262,46 +3327,114 @@ class FleetMcpDispatcher:
 # ---------- Stdio Transport ----------
 
 
-def _read_exact_utf8_bytes_from_text(stream: Any, byte_len: int) -> str | None:
-    """Read `byte_len` UTF-8 bytes from a text stream without over-reading into subsequent messages."""
+def _readline_bounded(stream: Any, limit: int) -> tuple[Any, bool]:
+    """Read a line up to `limit` bytes/chars, draining any overflow tail to newline."""
+    try:
+        chunk = stream.readline(limit + 1)
+    except TypeError:
+        chunk = stream.readline()
+    if chunk == "" or chunk == b"":
+        return chunk, False
+    is_bytes = isinstance(chunk, (bytes, bytearray))
+    nl = b"\n" if is_bytes else "\n"
+    cur_len = len(chunk) if is_bytes else len(str(chunk).encode("utf-8", errors="replace"))
+    overflow = cur_len > limit
+    ends_nl = chunk.endswith(nl) if is_bytes else str(chunk).endswith("\n")
+    if overflow and not ends_nl:
+        # Drain the remainder of the oversized line so the next read starts cleanly on a boundary.
+        while True:
+            try:
+                more = stream.readline(65536)
+            except TypeError:
+                more = stream.readline()
+            if more == "" or more == b"":
+                break
+            if (more.endswith(b"\n") if isinstance(more, (bytes, bytearray)) else str(more).endswith("\n")):
+                break
+    return chunk, overflow
+
+
+def _drain_exact_bytes(stream: Any, byte_len: int) -> bool:
+    """Drain `byte_len` bytes from a binary stream in bounded chunks; return False on early EOF."""
+    remaining = max(0, int(byte_len))
+    while remaining > 0:
+        chunk = stream.read(min(65536, remaining))
+        if not chunk:
+            return False
+        remaining -= len(chunk)
+    return True
+
+
+def _read_exact_utf8_bytes_from_text(stream: Any, byte_len: int) -> tuple[str, str | None]:
+    """Read `byte_len` UTF-8 bytes from a text stream, detecting overshoot from multibyte/CRLF chars."""
     chunks: list[str] = []
     read_bytes = 0
     while read_bytes < byte_len:
         rem = byte_len - read_bytes
-        # Any UTF-8 character is at most 4 bytes, so rem // 4 never overshoots byte_len.
         step = max(1, rem // 4)
         chunk = stream.read(step)
         if not chunk:
-            return None
+            return ("eof", None)
         chunks.append(chunk)
         read_bytes += len(chunk.encode("utf-8"))
-    return "".join(chunks)
+        if read_bytes > byte_len:
+            return (
+                "error",
+                "Content-Length framing byte overshoot on text stream; use binary stdio buffering.",
+            )
+    return ("msg", "".join(chunks))
 
 
 def _read_exact_bytes(stream: Any, byte_len: int) -> bytes | None:
     buf = bytearray()
     while len(buf) < byte_len:
-        chunk = stream.read(byte_len - len(buf))
+        chunk = stream.read(min(65536, byte_len - len(buf)))
         if not chunk:
             return None
         buf.extend(chunk)
     return bytes(buf)
 
 
+def _drain_headers_to_blank(stream: Any) -> bool:
+    """Consume remaining header lines until a blank line or EOF."""
+    for _ in range(_MAX_HEADER_COUNT * 4):
+        nxt, _ = _readline_bounded(stream, _MAX_HEADER_LINE_BYTES)
+        if nxt == "" or nxt == b"":
+            return False
+        text = nxt.decode("utf-8", errors="replace").strip() if isinstance(nxt, (bytes, bytearray)) else str(nxt).strip()
+        if not text:
+            return True
+    return True
+
+
+def _parse_content_length_value(raw_cl: str) -> tuple[int | None, str | None]:
+    """Validate `Content-Length` strictly before `int()` to avoid digit-limit DoS and non-ASCII digits."""
+    if not raw_cl:
+        return None, "Invalid or missing Content-Length header."
+    if not raw_cl.isascii() or not raw_cl.isdigit():
+        return None, f"Invalid Content-Length header: {raw_cl[:64]!r}"
+    if len(raw_cl) > _MAX_CONTENT_LENGTH_DIGITS:
+        return None, f"Invalid Content-Length header: exceeds {_MAX_CONTENT_LENGTH_DIGITS} digits."
+    value = int(raw_cl)
+    if value <= 0 or value > _MAX_MESSAGE_BYTES:
+        return value, f"Content-Length {value} out of allowed bounds (1..{_MAX_MESSAGE_BYTES})."
+    return value, None
+
+
 def _read_stdio_message(stream: Any) -> tuple[str, str | None]:
-    """Read one NDJSON or `Content-Length:`-framed message from a text or binary stream.
+    """Read one NDJSON or `Content-Length:`-framed message from a binary (preferred) or text stream.
 
     Returns `("eof", None)`, `("msg", text)`, or `("error", reason)`.
     """
     while True:
-        raw_line = stream.readline()
+        raw_line, overflow = _readline_bounded(stream, _MAX_MESSAGE_BYTES)
         if raw_line == "" or raw_line == b"":
             return ("eof", None)
+        if overflow:
+            return ("error", f"Message line exceeds {_MAX_MESSAGE_BYTES} byte limit.")
 
         is_bytes = isinstance(raw_line, (bytes, bytearray))
         if is_bytes:
-            if len(raw_line) > _MAX_MESSAGE_BYTES:
-                return ("error", f"Message line exceeds {_MAX_MESSAGE_BYTES} byte limit.")
             try:
                 line = raw_line.decode("utf-8")
             except UnicodeDecodeError as exc:
@@ -2315,32 +3448,75 @@ def _read_stdio_message(stream: Any) -> tuple[str, str | None]:
         if not stripped:
             continue
 
-        # Automatically tolerate LSP-style `Content-Length:` header framing.
-        if not stripped.startswith(("{", "[")) and _HEADER_LINE_RE.match(stripped):
+        # Only enter LSP-style header framing on Content-Length / Content-Type lines.
+        if not stripped.startswith(("{", "[")) and _HEADER_START_RE.match(stripped):
             headers: dict[str, str] = {}
+            header_count = 0
+            header_bytes = 0
+            dup_cl = False
+            has_te = False
             cur_line = stripped
+            cur_len = len(raw_line) if is_bytes else len(line.encode("utf-8"))
+            if cur_len > _MAX_HEADER_LINE_BYTES:
+                _drain_headers_to_blank(stream)
+                return ("error", f"Header line exceeds {_MAX_HEADER_LINE_BYTES} byte limit.")
+
             while cur_line:
+                header_count += 1
+                header_bytes += cur_len
+                if header_count > _MAX_HEADER_COUNT:
+                    _drain_headers_to_blank(stream)
+                    return ("error", f"Header count exceeds {_MAX_HEADER_COUNT} limit.")
+                if header_bytes > _MAX_HEADER_BYTES:
+                    _drain_headers_to_blank(stream)
+                    return ("error", f"Total header size exceeds {_MAX_HEADER_BYTES} byte limit.")
                 if ":" in cur_line:
                     hk, hv = cur_line.split(":", 1)
-                    headers[hk.strip().lower()] = hv.strip()
-                nxt = stream.readline()
+                    hkey = hk.strip().lower()
+                    hval = hv.strip()
+                    if hkey == "content-length" and hkey in headers:
+                        dup_cl = True
+                    elif hkey == "transfer-encoding":
+                        has_te = True
+                    headers[hkey] = hval
+
+                nxt, h_overflow = _readline_bounded(stream, _MAX_HEADER_LINE_BYTES)
                 if nxt == "" or nxt == b"":
                     return ("eof", None)
+                if h_overflow:
+                    _drain_headers_to_blank(stream)
+                    return ("error", f"Header line exceeds {_MAX_HEADER_LINE_BYTES} byte limit.")
                 if isinstance(nxt, (bytes, bytearray)):
+                    cur_len = len(nxt)
                     try:
                         cur_line = nxt.decode("utf-8").strip()
                     except UnicodeDecodeError as exc:
+                        _drain_headers_to_blank(stream)
                         return ("error", f"Invalid UTF-8 header: {exc}")
                 else:
-                    cur_line = str(nxt).strip()
+                    nxt_s = str(nxt)
+                    cur_len = len(nxt_s.encode("utf-8", errors="replace"))
+                    cur_line = nxt_s.strip()
+
+            if dup_cl:
+                return ("error", "Duplicate Content-Length header.")
+            if has_te:
+                return ("error", "Transfer-Encoding header is not supported.")
 
             raw_cl = headers.get("content-length", "")
-            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
-                return ("error", f"Invalid or missing Content-Length header: {raw_cl!r}")
-            content_length = int(raw_cl)
-            if content_length <= 0 or content_length > _MAX_MESSAGE_BYTES:
-                return ("error", f"Content-Length {content_length} out of allowed bounds (1..{_MAX_MESSAGE_BYTES}).")
+            content_length, cl_err = _parse_content_length_value(raw_cl)
+            if cl_err is not None:
+                # Drain bounded oversized framed bodies so subsequent messages stay aligned.
+                if (
+                    is_bytes
+                    and content_length is not None
+                    and _MAX_MESSAGE_BYTES < content_length <= _MAX_DRAIN_BYTES
+                ):
+                    if not _drain_exact_bytes(stream, content_length):
+                        return ("eof", None)
+                return ("error", cl_err)
 
+            assert content_length is not None
             if is_bytes:
                 body_b = _read_exact_bytes(stream, content_length)
                 if body_b is None:
@@ -2349,30 +3525,171 @@ def _read_stdio_message(stream: Any) -> tuple[str, str | None]:
                     return ("msg", body_b.decode("utf-8"))
                 except UnicodeDecodeError as exc:
                     return ("error", f"Invalid UTF-8 framed body: {exc}")
-            body_s = _read_exact_utf8_bytes_from_text(stream, content_length)
-            if body_s is None:
-                return ("eof", None)
-            return ("msg", body_s)
+            kind_t, val_t = _read_exact_utf8_bytes_from_text(stream, content_length)
+            return (kind_t, val_t)
 
         return ("msg", stripped)
 
 
-def _write_stdio_response(stream: Any, payload: Any) -> None:
+def _write_stdio_response(stream: Any, payload: Any, write_lock: threading.Lock | None = None) -> None:
     encoded_str = _json_dumps(payload) + "\n"
-    if isinstance(stream, (io.RawIOBase, io.BufferedIOBase)):
-        stream.write(encoded_str.encode("utf-8"))
-    else:
-        try:
-            stream.write(encoded_str)
-        except TypeError:
+    def _do_write() -> None:
+        if isinstance(stream, (io.RawIOBase, io.BufferedIOBase)):
             stream.write(encoded_str.encode("utf-8"))
-    flush_fn = getattr(stream, "flush", None)
-    if callable(flush_fn):
-        flush_fn()
+        else:
+            try:
+                stream.write(encoded_str)
+            except TypeError:
+                stream.write(encoded_str.encode("utf-8"))
+        flush_fn = getattr(stream, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
+
+    if write_lock is not None:
+        with write_lock:
+            _do_write()
+    else:
+        _do_write()
 
 
-def run_mcp_stdio(cfg: FleetConfig, *, stdin: Any = None, stdout: Any = None) -> int:
-    """Run the MCP JSON-RPC 2.0 server over stdio (NDJSON with automatic Content-Length tolerance)."""
+def _find_own_child_pids() -> list[int]:
+    """Return direct child PIDs strictly whose parent PID equals `os.getpid()`."""
+    my_pid = os.getpid()
+    children: list[int] = []
+    if sys.platform.startswith("linux") and Path("/proc").is_dir():
+        try:
+            with os.scandir("/proc") as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.isdigit():
+                        continue
+                    cpid = int(name)
+                    if cpid == my_pid or is_protected_pid(cpid):
+                        continue
+                    try:
+                        stat_txt = Path(f"/proc/{name}/stat").read_text(encoding="utf-8", errors="replace")
+                        rparen = stat_txt.rfind(")")
+                        if rparen <= 0:
+                            continue
+                        fields = stat_txt[rparen + 2 :].split()
+                        if len(fields) > 1 and int(fields[1]) == my_pid:
+                            children.append(cpid)
+                    except (OSError, ValueError, IndexError):
+                        continue
+        except OSError:
+            pass
+        return children
+
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["ps", "-axo", "pid=,ppid="],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            for ln in (proc.stdout or "").splitlines():
+                parts = ln.split()
+                if len(parts) != 2:
+                    continue
+                try:
+                    cpid, ppid = int(parts[0]), int(parts[1])
+                except ValueError:
+                    continue
+                if ppid == my_pid and cpid != my_pid and not is_protected_pid(cpid):
+                    children.append(cpid)
+        except Exception:
+            pass
+        return children
+
+    if sys.platform == "win32":
+        try:
+            from ctypes import wintypes
+
+            TH32CS_SNAPPROCESS = 0x00000002
+
+            class _PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32FirstW.restype = wintypes.BOOL
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32NextW.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+
+            snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            invalid_handle = ctypes.c_void_p(-1).value
+            if not snap or snap == invalid_handle:
+                return children
+            try:
+                pe = _PROCESSENTRY32W()
+                pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+                while ok:
+                    cpid = int(pe.th32ProcessID)
+                    ppid = int(pe.th32ParentProcessID)
+                    if ppid == my_pid and cpid != my_pid and not is_protected_pid(cpid):
+                        children.append(cpid)
+                    ok = k32.Process32NextW(snap, ctypes.byref(pe))
+            finally:
+                k32.CloseHandle(snap)
+        except Exception:
+            pass
+    return children
+
+
+def _terminate_own_children() -> None:
+    """Terminate verified direct child process trees of this MCP server process (outside signal handlers)."""
+    for cpid in _find_own_child_pids():
+        try:
+            start_id = process_start_id(cpid)
+            terminate_process_tree(cpid, expected_start_id=start_id)
+        except Exception:
+            continue
+
+
+def _should_dispatch_async(parsed: Any) -> bool:
+    def _is_slow_dict(item: Any) -> bool:
+        if not isinstance(item, dict) or item.get("method") != "tools/call":
+            return False
+        params = item.get("params")
+        tname = params.get("name") if isinstance(params, dict) else ""
+        return isinstance(tname, str) and tname in _SLOW_STDIO_TOOLS
+
+    if isinstance(parsed, dict):
+        return _is_slow_dict(parsed)
+    if isinstance(parsed, list) and 0 < len(parsed) <= _MAX_BATCH_SIZE:
+        return any(_is_slow_dict(item) for item in parsed)
+    return False
+
+
+def run_mcp_stdio(
+    cfg: FleetConfig,
+    *,
+    stdin: Any = None,
+    stdout: Any = None,
+    role: str = "all",
+) -> int:
+    """Run the MCP JSON-RPC 2.0 server over stdio (binary Content-Length and NDJSON framing)."""
+    dispatcher = FleetMcpDispatcher(cfg, capture_stdio=True, role=role)
+
     if stdin is None:
         raw_in = getattr(sys.stdin, "buffer", None)
         if raw_in is not None:
@@ -2403,28 +3720,183 @@ def run_mcp_stdio(cfg: FleetConfig, *, stdin: Any = None, stdout: Any = None) ->
     else:
         out_stream = stdout
 
-    dispatcher = FleetMcpDispatcher(cfg, capture_stdio=True)
+    stop_event = threading.Event()
+    stop_sig: list[int] = []
+    prev_handlers: dict[int, Any] = {}
+    is_main = threading.current_thread() is threading.main_thread()
 
+    if is_main:
+        # Flag-only signal handler; child teardown runs strictly on the main loop.
+        def _on_stop_signal(signum: int, _frame: Any) -> None:
+            if not stop_sig:
+                stop_sig.append(signum)
+            stop_event.set()
+
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig_obj = getattr(signal, sig_name, None)
+            if sig_obj is None:
+                continue
+            try:
+                prev_handlers[sig_obj] = signal.signal(sig_obj, _on_stop_signal)
+            except (OSError, ValueError):
+                pass
+
+    msg_q: queue.Queue[tuple[str, str | None]] = queue.Queue(maxsize=64)
+    write_lock = threading.Lock()
+    worker_sem = threading.BoundedSemaphore(_MAX_STDIO_WORKERS)
+    workers_lock = threading.Lock()
+    active_threads: set[threading.Thread] = set()
+    pipe_broken = threading.Event()
+
+    def _safe_write(payload: Any) -> None:
+        try:
+            _write_stdio_response(out_stream, payload, write_lock=write_lock)
+        except BrokenPipeError:
+            pipe_broken.set()
+            stop_event.set()
+
+    def _reader() -> None:
+        try:
+            while not stop_event.is_set():
+                item = _read_stdio_message(in_stream)
+                while not stop_event.is_set():
+                    try:
+                        msg_q.put(item, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                if item[0] == "eof":
+                    return
+        except Exception as exc:
+            try:
+                msg_q.put(("error", _redact_text_mcp(str(exc), max_bytes=512)), timeout=0.1)
+            except queue.Full:
+                pass
+            try:
+                msg_q.put(("eof", None), timeout=0.1)
+            except queue.Full:
+                pass
+
+    reader_thread = threading.Thread(target=_reader, name="lts-mcp-stdio-reader", daemon=True)
+    reader_thread.start()
+
+    def _run_async(parsed_obj: Any) -> None:
+        req_ids: list[Any] = []
+        if isinstance(parsed_obj, dict) and "id" in parsed_obj and _is_valid_rpc_id(parsed_obj.get("id")):
+            req_ids.append(parsed_obj["id"])
+            dispatcher.register_in_flight(parsed_obj["id"])
+        elif isinstance(parsed_obj, list):
+            for item in parsed_obj:
+                if isinstance(item, dict) and "id" in item and _is_valid_rpc_id(item.get("id")):
+                    req_ids.append(item["id"])
+                    dispatcher.register_in_flight(item["id"])
+        try:
+            resp = dispatcher.handle_payload(parsed_obj)
+            cancelled = False
+            for rid in req_ids:
+                if dispatcher.finish_in_flight(rid):
+                    cancelled = True
+            if resp is not None and not cancelled and not stop_event.is_set() and not pipe_broken.is_set():
+                _safe_write(resp)
+        except Exception as exc:
+            for rid in req_ids:
+                dispatcher.finish_in_flight(rid)
+            if req_ids and not stop_event.is_set() and not pipe_broken.is_set():
+                _safe_write(
+                    _rpc_error(
+                        req_ids[0],
+                        ERR_INTERNAL,
+                        _redact_text_mcp(f"Internal error: {exc}", max_bytes=_MAX_ERROR_BYTES),
+                    )
+                )
+        finally:
+            cur_t = threading.current_thread()
+            with workers_lock:
+                active_threads.discard(cur_t)
+            worker_sem.release()
+
+    exit_code = 0
+    saw_eof = False
     try:
-        while True:
-            kind, data = _read_stdio_message(in_stream)
+        while not stop_event.is_set():
+            try:
+                kind, data = msg_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
             if kind == "eof":
-                return 0
+                saw_eof = True
+                break
             if kind == "error":
-                _write_stdio_response(out_stream, _rpc_error(None, ERR_PARSE, f"Parse error: {data}"))
+                _safe_write(_rpc_error(None, ERR_PARSE, f"Parse error: {data}"))
                 continue
             assert data is not None
             try:
+                _check_json_nesting_depth(data)
                 parsed = json.loads(data, parse_constant=_reject_json_constant)
-            except (json.JSONDecodeError, ValueError) as exc:
-                _write_stdio_response(out_stream, _rpc_error(None, ERR_PARSE, f"Parse error: {exc}"))
+            except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                _safe_write(_rpc_error(None, ERR_PARSE, f"Parse error: {exc}"))
+                continue
+
+            if _should_dispatch_async(parsed):
+                if not worker_sem.acquire(blocking=False):
+                    rid = parsed.get("id") if isinstance(parsed, dict) and _is_valid_rpc_id(parsed.get("id")) else None
+                    _safe_write(_rpc_error(rid, ERR_INTERNAL, "Server busy: too many concurrent stdio tool calls."))
+                    continue
+                t = threading.Thread(
+                    target=_run_async,
+                    args=(parsed,),
+                    name="lts-mcp-stdio-worker",
+                    daemon=True,
+                )
+                with workers_lock:
+                    active_threads.add(t)
+                t.start()
                 continue
 
             resp = dispatcher.handle_payload(parsed)
             if resp is not None:
-                _write_stdio_response(out_stream, resp)
+                _safe_write(resp)
+
+        if stop_event.is_set():
+            dispatcher.cancel_all_in_flight()
+            _terminate_own_children()
+            with workers_lock:
+                pending = list(active_threads)
+            for t in pending:
+                t.join(timeout=1.0)
+            if pipe_broken.is_set():
+                exit_code = 0
+            elif stop_sig:
+                sig_num = stop_sig[0]
+                sig_int = getattr(signal, "SIGINT", None)
+                exit_code = 130 if sig_num == sig_int else 143
+            else:
+                exit_code = 0
+        elif saw_eof:
+            with workers_lock:
+                pending = list(active_threads)
+            for t in pending:
+                while t.is_alive() and not stop_event.is_set():
+                    t.join(timeout=0.1)
+            if stop_event.is_set():
+                dispatcher.cancel_all_in_flight()
+                _terminate_own_children()
+                exit_code = 143
+            else:
+                exit_code = 0
     except (KeyboardInterrupt, BrokenPipeError):
-        return 0
+        dispatcher.cancel_all_in_flight()
+        _terminate_own_children()
+        exit_code = 0
+    finally:
+        if is_main:
+            for sig_obj, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig_obj, prev)
+                except (OSError, ValueError):
+                    pass
+    return exit_code
 
 
 # ---------- Optional Loopback-Only HTTP JSON-RPC Transport ----------
@@ -2461,6 +3933,7 @@ class FleetMcpHttpServer(ThreadingHTTPServer):
         cfg: FleetConfig,
         *,
         token: str = "",
+        role: str = "all",
         verbose: bool = False,
     ):
         raw_host, raw_port = server_address
@@ -2469,11 +3942,24 @@ class FleetMcpHttpServer(ThreadingHTTPServer):
         if port_int < 0 or port_int > 65535:
             raise ValueError(f"Invalid port {port_int}: must be 0..65535.")
 
+        if token is None:
+            provided_token = ""
+        elif isinstance(token, str):
+            provided_token = token.strip()
+        else:
+            raise ValueError("MCP HTTP token must be a string.")
+
         self._requested_host = clean_host
         self.address_family = socket.AF_INET6 if ":" in clean_host else socket.AF_INET
         self.cfg = cfg
-        self.dispatcher = FleetMcpDispatcher(cfg, capture_stdio=False)
-        self.auth_token = (token or "").strip()
+        self.dispatcher = FleetMcpDispatcher(cfg, capture_stdio=False, role=role)
+        self.role = self.dispatcher.role
+        if provided_token:
+            self.auth_token = provided_token
+            self.token_was_generated = False
+        else:
+            self.auth_token = secrets.token_urlsafe(32)
+            self.token_was_generated = True
         self.verbose = verbose
         self._conn_sem = threading.BoundedSemaphore(_MAX_HTTP_CONNECTIONS)
         super().__init__((clean_host, port_int), _FleetMcpHttpHandler)
@@ -2557,6 +4043,35 @@ class FleetMcpHttpServer(ThreadingHTTPServer):
             raise
 
 
+_MAX_JSON_DEPTH = 128
+_MAX_EARLY_DRAIN_BYTES = 65536
+
+
+def _check_json_nesting_depth(text: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    """Reject deeply nested JSON payloads iteratively before calling json.loads()."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{" or ch == "[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds limit ({max_depth})")
+        elif ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+
+
 class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
     server: FleetMcpHttpServer  # type: ignore[assignment]
     protocol_version = "HTTP/1.1"
@@ -2565,6 +4080,32 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         if getattr(self.server, "verbose", False):
             super().log_message(format, *args)
+
+    def _drain_small_body_if_safe(self) -> None:
+        headers_obj = getattr(self, "headers", None)
+        if headers_obj is None:
+            return
+        if headers_obj.get_all("Transfer-Encoding"):
+            return
+        cl_vals = headers_obj.get_all("Content-Length") or []
+        if len(cl_vals) != 1:
+            return
+        raw_len = (cl_vals[0] or "").strip()
+        if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
+            return
+        if len(raw_len) > _MAX_CONTENT_LENGTH_DIGITS:
+            return
+        length = int(raw_len)
+        if 0 < length <= _MAX_EARLY_DRAIN_BYTES:
+            try:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 16384))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
 
     def _send_json(
         self,
@@ -2610,28 +4151,73 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
         headers_obj = getattr(self, "headers", None)
         if headers_obj is None:
             return False
-        host = (headers_obj.get("Host") or "").strip().lower()
+        hosts = headers_obj.get_all("Host") or []
+        if len(hosts) != 1:
+            return False
+        host = (hosts[0] or "").strip().lower()
         return host in self.server.allowed_hosts()
 
     def _check_origin(self) -> bool:
-        origin = (self.headers.get("Origin") or "").strip().lower()
-        if not origin:
+        headers_obj = getattr(self, "headers", None)
+        if headers_obj is None:
+            return False
+        origins = headers_obj.get_all("Origin") or []
+        if len(origins) > 1:
+            return False
+        if not origins:
             return True
+        origin = (origins[0] or "").strip().lower()
+        if not origin:
+            return False
         return origin in self.server.allowed_origins()
 
     def _check_auth(self) -> bool:
-        expected = self.server.auth_token
-        if not expected:
-            return True
-        hdr_tok = (self.headers.get("X-LTS-Token") or "").strip()
-        if hdr_tok and secrets.compare_digest(hdr_tok, expected):
-            return True
-        auth = (self.headers.get("Authorization") or "").strip()
-        if auth.lower().startswith("bearer "):
-            bearer = auth[7:].strip()
-            if bearer and secrets.compare_digest(bearer, expected):
+        expected = getattr(self.server, "auth_token", "")
+        if not isinstance(expected, str) or not expected:
+            return False
+        headers_obj = getattr(self, "headers", None)
+        if headers_obj is None:
+            return False
+        tok_vals = headers_obj.get_all("X-LTS-Token") or []
+        if len(tok_vals) == 1:
+            hdr_tok = (tok_vals[0] or "").strip()
+            if hdr_tok and secrets.compare_digest(hdr_tok, expected):
                 return True
+        auth_vals = headers_obj.get_all("Authorization") or []
+        if len(auth_vals) == 1:
+            auth = (auth_vals[0] or "").strip()
+            if auth.lower().startswith("bearer "):
+                bearer = auth[7:].strip()
+                if bearer and secrets.compare_digest(bearer, expected):
+                    return True
         return False
+
+    def _check_content_type(self) -> bool:
+        headers_obj = getattr(self, "headers", None)
+        if headers_obj is None:
+            return False
+        ct_vals = headers_obj.get_all("Content-Type") or []
+        if len(ct_vals) != 1:
+            return False
+        raw_ct = (ct_vals[0] or "").strip()
+        if not raw_ct:
+            return False
+        parts = raw_ct.split(";")
+        media_type = parts[0].strip().lower()
+        if media_type != "application/json":
+            return False
+        for param in parts[1:]:
+            param = param.strip()
+            if not param:
+                continue
+            if "=" not in param:
+                return False
+            k, v = param.split("=", 1)
+            if k.strip().lower() == "charset":
+                cs = v.strip().strip('"').strip("'").lower()
+                if cs not in ("utf-8", "utf8"):
+                    return False
+        return True
 
     def _read_bounded_json(self) -> Any:
         if self.headers.get_all("Transfer-Encoding"):
@@ -2648,6 +4234,11 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
         raw_len = cl_vals[0].strip()
         if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
             raise _HttpFramingError(HTTPStatus.BAD_REQUEST, "Invalid Content-Length header.")
+        if len(raw_len) > _MAX_CONTENT_LENGTH_DIGITS:
+            raise _HttpFramingError(
+                HTTPStatus.BAD_REQUEST,
+                f"Invalid Content-Length header: exceeds {_MAX_CONTENT_LENGTH_DIGITS} digits.",
+            )
         length = int(raw_len)
         if length > _MAX_MESSAGE_BYTES:
             raise _HttpFramingError(
@@ -2665,8 +4256,10 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
         if len(raw) != length:
             raise _HttpFramingError(HTTPStatus.BAD_REQUEST, "Truncated request body.")
         try:
-            return json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
-        except Exception as exc:
+            text = raw.decode("utf-8")
+            _check_json_nesting_depth(text)
+            return json.loads(text, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise _HttpFramingError(
                 HTTPStatus.BAD_REQUEST,
                 f"Parse error: {exc}",
@@ -2725,9 +4318,11 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if not self._check_host():
+            self._drain_small_body_if_safe()
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid Host header."}, close_connection=True)
             return
         if not self._check_origin():
+            self._drain_small_body_if_safe()
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {"ok": False, "error": "Cross-origin POST rejected."},
@@ -2737,6 +4332,7 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
 
         path = urlparse(self.path).path
         if path == "/health":
+            self._drain_small_body_if_safe()
             self._send_json(
                 HTTPStatus.METHOD_NOT_ALLOWED,
                 {"ok": False, "error": "Use GET for /health."},
@@ -2745,13 +4341,34 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
             )
             return
         if path != "/mcp":
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
+            self._drain_small_body_if_safe()
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."}, close_connection=True)
             return
 
         if not self._check_auth():
+            self._drain_small_body_if_safe()
             self._send_json(
                 HTTPStatus.UNAUTHORIZED,
-                {"ok": False, "error": "Unauthorized: missing or invalid X-LTS-Token header."},
+                {
+                    "ok": False,
+                    "error": (
+                        "Unauthorized: missing or invalid authentication token "
+                        "(supply X-LTS-Token or Authorization: Bearer)."
+                    ),
+                },
+                extra_headers={"WWW-Authenticate": 'Bearer realm="lefttosolve-fleet"'},
+                close_connection=True,
+            )
+            return
+
+        if not self._check_content_type():
+            self._drain_small_body_if_safe()
+            self._send_json(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                {
+                    "ok": False,
+                    "error": "Unsupported Media Type: Content-Type must be application/json.",
+                },
                 close_connection=True,
             )
             return
@@ -2778,19 +4395,40 @@ def run_mcp_http(
     host: str = "127.0.0.1",
     port: int = 8766,
     token: str = "",
+    role: str = "all",
 ) -> int:
     """Serve the MCP JSON-RPC 2.0 endpoint over loopback HTTP (`POST /mcp`, `GET /health`)."""
-    server = FleetMcpHttpServer((host, port), cfg, token=token)
+    server = FleetMcpHttpServer((host, port), cfg, token=token, role=role)
+    if server.token_was_generated:
+        print(
+            f"LeftToSolve Fleet MCP HTTP listening on {server.base_url}/mcp (role={server.role})",
+            flush=True,
+        )
+        print(
+            f"Generated ephemeral auth token (X-LTS-Token / Authorization: Bearer): {server.auth_token}",
+            flush=True,
+        )
     prev_sigterm: Any = None
     installed_sigterm = False
     stop_flag = threading.Event()
+    done_flag = threading.Event()
+    stop_thread: threading.Thread | None = None
 
     if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
-        def _on_sigterm(_signum: int, _frame: Any) -> None:
-            if not stop_flag.is_set():
-                stop_flag.set()
-                threading.Thread(target=server.shutdown, name="lts-mcp-http-stop", daemon=True).start()
+        def _shutdown_watcher() -> None:
+            stop_flag.wait()
+            if not done_flag.is_set():
+                server.shutdown()
 
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            stop_flag.set()
+
+        stop_thread = threading.Thread(
+            target=_shutdown_watcher,
+            name="lts-mcp-http-stop",
+            daemon=True,
+        )
+        stop_thread.start()
         try:
             prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
             installed_sigterm = True
@@ -2802,6 +4440,10 @@ def run_mcp_http(
     except KeyboardInterrupt:
         pass
     finally:
+        done_flag.set()
+        stop_flag.set()
+        if stop_thread is not None:
+            stop_thread.join(timeout=1.0)
         server.server_close()
         if installed_sigterm and hasattr(signal, "SIGTERM"):
             try:

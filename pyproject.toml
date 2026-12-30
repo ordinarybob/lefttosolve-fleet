@@ -26,19 +26,12 @@ include = ["lts_fleet*"]
 lts_fleet = ["web/*"]
 
 [tool.setuptools.data-files]
-"share/lefttosolve-fleet" = ["fleet.config.example.json"]
-"share/lefttosolve-fleet/prompts" = [
-  "prompts/SOLVER_PROMPT.md",
-  "prompts/OVERSEER_PROMPT.md",
-  "prompts/AGENT_INSTRUCTIONS.md",
+"share/lefttosolve-fleet" = [
+  "fleet.config.example.json",
+  "AGENTS.md",
+  "CLAUDE.md",
 ]
-"share/lefttosolve-fleet/docs" = [
-  "docs/GETTING_STARTED.md",
-  "docs/FLEET_SOP.md",
-  "docs/LEAN4_PATTERNS.md",
-  "docs/RESOURCE_TUNING.md",
-  "docs/BACKEND_PLUGINS.md",
-]
-"share/lefttosolve-fleet/extras/windows" = [
-  "extras/windows/local_orphan_guard.ps1",
-]
+"share/lefttosolve-fleet/prompts" = ["prompts/*.md"]
+"share/lefttosolve-fleet/docs" = ["docs/*.md"]
+"share/lefttosolve-fleet/docs/releases" = ["docs/releases/*.md"]
+"share/lefttosolve-fleet/extras/windows" = ["extras/windows/*"]

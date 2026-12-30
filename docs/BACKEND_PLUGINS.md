@@ -1,21 +1,21 @@
-# Compute Backend & Remote Compile-Offload (`v0.4.0`)
+# Compute Backend & Remote Compile-Offload (`v0.4.0+` / Schema v2)
 
-> **Who this guide is for:** By default, `lefttosolve-fleet` runs everything locally on one computer (`"provider": "local"`) with zero extra setup. Use this guide when you want to offload heavy Lean 4 compilation to remote Linux build hosts (over SSH, HTTP, or a hybrid pool) or plug in a custom `ComputeBackend` while keeping credentials and submissions safely on your local coordinator machine.
+> **Who this guide is for:** By default, `lefttosolve-fleet` runs everything locally on one computer (`"provider": "local"`) with zero extra setup. Use this guide when you want to offload heavy Lean 4 compilation to remote build hosts (cross-platform HTTP `compile-worker` on Windows/macOS/Linux, POSIX/Linux & macOS SSH offload, or a hybrid pool) or plug in a custom `ComputeBackend` while keeping credentials and submissions safely on your local coordinator machine.
 
-`lefttosolve-fleet` `v0.4.0` isolates **Lean 4 compilation** (`lts-fleet compile` and prerequisite `.olean` builds from `lts-fleet stage`), queue refreshes, and optional verification behind the `ComputeBackend` protocol in [`lts_fleet/backend.py`](../lts_fleet/backend.py).
+Introduced in `v0.4.0` (`schema_version: 2`), `lefttosolve-fleet` isolates **Lean 4 compilation** (`lts-fleet compile` and prerequisite `.olean` builds from `lts-fleet stage`), queue refreshes, and optional verification behind the `ComputeBackend` protocol in [`lts_fleet/backend.py`](../lts_fleet/backend.py). *(Setup Wizard mapping: **Starfighter** = `"local"`, **Admiral** = remote `"ssh"`/`"http"`, **Armada** = `"hybrid"`.)*
 
 ---
 
-## Built-In `v0.4.0` Backend Providers
+## Built-In Backend Providers (`v0.4.0+`)
 
 Configure `"backend.provider"` in `fleet.config.json`:
 
 | Provider Value | Implementation Class | Transport & Use Case |
 | :--- | :--- | :--- |
-| **`"local"`** *(default)* | `LocalBackend` (`lts_fleet.backend`) | Single-system execution gated by `CompileSlotGate` (closed-loop RAM/CPU admission). |
-| **`"ssh"`** | `SSHCompileBackend` (`lts_fleet.backends.ssh_offload`) | Agentless stdin-bundle compile offload to a Linux build host over SSH with automatic fallback. |
-| **`"http"`** | `HTTPCompileBackend` (`lts_fleet.backends.http_worker`) | Persistent HTTP/JSON compile worker client paired with `lts-fleet compile-worker` running on a Linux build server (directly or over an SSH tunnel). |
-| **`"hybrid"`** | `HybridBackend` (`lts_fleet.backends.hybrid`) | Multi-node capability/affinity router across `backend.nodes[]` (mixing `"local"`, `"ssh"`, and `"http"` nodes) with optional `fallback_local`. |
+| **`"local"`** *(default — Starfighter)* | `LocalBackend` (`lts_fleet.backend`) | Single-system execution gated by `CompileSlotGate` (closed-loop RAM/CPU admission). |
+| **`"ssh"`** *(Admiral)* | `SSHCompileBackend` (`lts_fleet.backends.ssh_offload`) | Agentless stdin-bundle compile offload to POSIX/Linux (and macOS) build hosts over SSH (uses `/proc` RSS capping on Linux, `os.killpg`, `fcntl` locking, and a `16.0` GiB RAM probe fallback) with automatic fallback. |
+| **`"http"`** *(Admiral)* | `HTTPCompileBackend` (`lts_fleet.backends.http_worker`) | Cross-platform persistent HTTP/JSON compile worker client paired with `lts-fleet compile-worker` running on Windows, macOS, or Linux (directly or over an SSH tunnel; default port `8790`). |
+| **`"hybrid"`** *(Armada)* | `HybridBackend` (`lts_fleet.backends.hybrid`) | Multi-node capability/affinity router across `backend.nodes[]` (mixing `"local"`, `"ssh"`, and `"http"` nodes) with optional `fallback_local`. |
 | **`"package.module:ClassName"`** | Custom plugin class | Dynamically imported user class implementing `ComputeBackend`. |
 
 ### Example: `hybrid` Config with `backend.nodes[]` and `fallback_local`
@@ -30,13 +30,15 @@ Configure `"backend.provider"` in `fleet.config.json`:
         "id": "linux-build-01",
         "transport": "ssh",
         "host": "builder.example.net",
-        "remote_root": "/opt/lefttosolve",
+        "remote_fc_dir": "/opt/lefttosolve/formal-conjectures",
+        "remote_oma_dir": "/opt/lefttosolve/open-math-agents",
         "tags": ["compile", "verify", "search"]
       },
       {
         "id": "http-pool-02",
         "transport": "http",
-        "url": "http://127.0.0.1:8787",
+        "url": "http://127.0.0.1:8790",
+        "token": "$LTS_WORKER_TOKEN",
         "tags": ["compile"]
       },
       {
@@ -52,13 +54,25 @@ Configure `"backend.provider"` in `fleet.config.json`:
 }
 ```
 
-On a remote Linux host, start the persistent HTTP compile worker via:
+*(For SSH nodes, `"remote_fc_dir"` is required and `"remote_oma_dir"` is optional when offloading `verify`.)*
+
+On a remote Windows, macOS, or Linux host, start the persistent HTTP compile worker bound to loopback (`127.0.0.1:8790`) and supply the shared secret via `LTS_WORKER_TOKEN` or `--token-file` (avoid passing `--token` on command-line `argv`, which exposes secrets in process listings and shell history):
 
 ```bash
-lts-fleet compile-worker --host 127.0.0.1 --port 8787
+# Recommended: pass token via environment variable (or --token-file <mode-0600-path>)
+export LTS_WORKER_TOKEN="<shared-secret>"
+lts-fleet compile-worker --host 127.0.0.1 --port 8790
+# Alternative:
+# lts-fleet compile-worker --host 127.0.0.1 --port 8790 --token-file ~/.lts-fleet/worker.token
 ```
 
-*(Bind to `127.0.0.1` and expose over an SSH port-forward or private authenticated tunnel — never expose an unauthenticated compile worker to the public internet.)*
+Then forward the loopback port from your coordinator machine over an SSH tunnel (or connect over an encrypted private VPN such as Tailscale or WireGuard):
+
+```bash
+ssh -N -L 127.0.0.1:8790:127.0.0.1:8790 builder@builder.example.net
+```
+
+*(On loopback binds, omitting `LTS_WORKER_TOKEN`/`--token-file` generates and prints an ephemeral token for that session. Non-loopback binds such as `--host 0.0.0.0` require `LTS_WORKER_TOKEN` or `--token-file` and serve **plaintext HTTP** — never expose a compile worker on untrusted networks or the public internet.)*
 
 ---
 
@@ -67,10 +81,12 @@ lts-fleet compile-worker --host 127.0.0.1 --port 8787
 - **Remote/offloadable operations:**
   - `compile(req: CompileRequest) -> CompileResult`: compiles solver `.lean` files (`lts-fleet compile`) and prerequisite upstream `.olean`s (`lts-fleet stage`), receiving ordered `req.prerequisites` paths.
   - `refresh_queues(req: QueueRefreshRequest) -> QueueRefreshResult`: refreshes shared discovery queues.
-  - Optional remote verification returning a serialized `transfer_batch` (`__TRANSFER_BATCH__`) payload (`rows` + blobs) so the coordinator can inject objects locally with `git hash-object -w`.
+  - Optional remote verification returning a serialized `transfer_batch` payload (`queue_rows` + blobs) inside the `__LTS_REMOTE_RESULT__` JSON result line so the coordinator can inject objects locally with `git hash-object -w`.
 - **Strictly local on the coordinator host:**
   - SSH submission keys, GitHub (`gh`) tokens, `submit.env`, desk leases, and `handoff/` state **never** leave the coordinating machine.
   - `.oma/batch/` queues (`queue.tsv` / `sending.tsv`) and final `oma.sh send` batch flushes remain strictly local on the coordinator.
+- **Dedicated unprivileged OS user / container on remote workers:**
+  - Because Lean 4 elaboration (`#eval`, `elab`, `macro`) can execute arbitrary OS commands during compilation, run remote `lts-fleet compile-worker` / SSH build hosts under a **dedicated unprivileged OS user or isolated container** with **no** GitHub SSH keys, **no** `gh` CLI credentials, and **no** sensitive personal or cloud secrets in its home directory or environment. Remote `compile` and `verify` (`check_only=True`) subprocesses also strip worker tokens (`LTS_WORKER_TOKEN`), `OMA_SSH_KEY`, and GitHub/API credential environment variables automatically.
 
 ---
 
@@ -81,8 +97,10 @@ lts-fleet compile-worker --host 127.0.0.1 --port 8787
 2. **Per-Problem-Root `oma_lake_build_<root>.lock` + Zero Hold-and-Wait + `.olean`/`.trace` Parity:**
    - Fast `compile`, `stage`, single-proof verification, and atomic batch verification lock per problem root (`oma_lake_build_<root>.lock`, unifying `OMAStatements.S_<X>` and `OMAReductions.R_<X>_R*`, plus `oma_lake_build_fc.lock` for `FormalConjectures.*`) so disjoint problem families build prerequisites in parallel via `lake build` without colliding or triggering duplicate rebuild storms.
    - All prerequisite builds use zero hold-and-wait scheduling (acquire the per-root lock first, attempt a non-blocking compile slot, and release the root lock before sleeping if busy), pair with per-worker interactive compile serialization and shipping-lane slot priority so exploratory compiles never starve proof verification, and check **both** non-empty `.olean` and non-empty `.trace` files with guillemet (`«`/`»`) stripping and mtime-preserving atomic writes (`write_if_changed`).
-3. **Explicit `-j` / `-M` & Disconnect Cleanup:**
+3. **Explicit `-j` / `-M`, Single Memory Cap & Local-Only Speed Mode:**
    - Always pass explicit `-j <threads>` and `-M <mb>` on `lean` invocations and terminate remote process groups promptly if the caller disconnects.
+   - `aggressiveness` (`quiet` | `balanced` | `max`) applies **only to local PC checking** and never throttles remote `"ssh"` or `"http"` compile nodes (remote nodes honor their own `lean_threads`, `lean_memory_mb`, and `max_slots` settings or probed host capacity).
+   - A single `resources.lean_memory_mb` cap auto-derives compile, verify, and orphan-guard RSS caps (checked against the hardcoded `16384` MB CI ceiling, with `< 12 GB` peak verification RSS as a manual headroom target), while `hygiene.orphan_guard_enabled` is the single orphan-cleanup switch. Proof files are capped at `1,850 KiB` (`512 KiB` for `reductions/` and `statements/`), and solvers share 26 Lean 4 kernel patterns via `docs/LEAN4_PATTERNS.md`.
 
 ---
 
@@ -135,3 +153,45 @@ class MyCompileOffloadBackend:
 ```
 
 Activate a custom plugin in `fleet.config.json` with `"provider": "package.module:ClassName"`, then run `lts-fleet doctor` to verify import, protocol conformance, and `health_check()` / `status()` reporting.
+
+---
+
+## Workspace Plugin Directory (`<workspace>/plugins/`)
+
+Portable bundles invoke Python with `-I` and omit `pip`/`ensurepip` inside the embedded runtime, so plugins installed into `app/runtime` are replaced whenever you upgrade the app bundle. To keep custom plugins across upgrades, install them into `<workspace>/plugins/` using a separate host Python installation or `uv`:
+
+```bash
+# Using a separate host Python (3.10+):
+python3 -m pip install --target /path/to/workspace/plugins /path/to/my_plugin.whl
+# Or with uv:
+uv pip install --target /path/to/workspace/plugins /path/to/my_plugin.whl
+```
+
+- When `load_backend(cfg)` loads a custom `"package.module:ClassName"` provider, workspace plugin loading is gated behind explicit user trust (`LTS_FLEET_ALLOW_PLUGINS=1`, `allow_plugins=True`, or user-global trust via `trust_workspace_plugins(workspace_root)` outside the workspace) so inspecting an untrusted workspace never executes arbitrary code. Once trusted, it adds `<workspace>/plugins/` to `sys.path` and prepends `<workspace>/plugins/bin` and `<workspace>/plugins/Scripts` (when present) to `PATH` across CLI, GUI, MCP server, and background services.
+- For safety, symlinked or junctioned `plugins/` (and `plugins/bin`, `plugins/Scripts`) directories are ignored.
+- Plugin-owned subdirectories under `claims/` (for example `claims/<plugin>_slots/`) are left untouched by hygiene and cleanup sweeps.
+- **Tip for plugin authors under `-I`:** when spawning a child Python process from a plugin installed via `--target`, invoke `[sys.executable, "-I", str(Path(__file__).resolve()), ...]` rather than `-m <module>`, and look up bundled helper executables in `Path(__file__).resolve().parent / "bin"`, `PATH`, and `sysconfig.get_path("scripts")`. Finding a pip console script in `plugins/bin` is not enough on its own: when spawned as a new process it cannot import its own package from `<workspace>/plugins/` unless the plugin passes the plugins folder in `PYTHONPATH`.
+
+---
+
+## Stable `SSHCompileBackend` Reusable Transport Contract
+
+Custom plugins with their own transport can reuse `lts_fleet.backends.ssh_offload.SSHCompileBackend(cfg, options)` directly instead of reimplementing remote Lean compilation and prerequisite staging.
+
+### Stable `options` Keys
+
+`id`, `host`, `user`, `port`, `ssh_bin`, `identity_file`, `retries`, `fallback_local`, `ram_gb`, `max_slots`, `lean_threads`, `lean_memory_mb`, `remote_fc_dir`, `remote_oma_dir`, `remote_python`, `connect_timeout_sec`, `ssh_options`.
+
+### `ssh_bin` Invocation & Wire Protocol
+
+- **Command line (`argv`):**
+  ```text
+  [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=<connect_timeout_sec>",
+   "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+   ("-p", "<port>")?, ("-i", "<identity_file>")?, ("-o", "<opt>")*,
+   "--", "<target>", "<remote_python>", "-"]
+  ```
+- **Environment inheritance:** `ssh_bin` is started with the calling process's environment (`subprocess.run(..., env=None)`), so custom plugins may pass variables such as `PYTHONPATH` through to their `ssh_bin` helper.
+- **Stdin / stdout:** The UTF-8 Python driver payload (`PAYLOAD_JSON = ...`) is passed on standard input. The remote command prints a final JSON result line prefixed by `__LTS_REMOTE_RESULT__` on stdout.
+- **Transient transport exit codes:** When `ssh_bin` exits with `64`, `70`, `75`, or `255` (after `retries` attempts) and `fallback_local` is `False`, `compile()` returns `CompileResult(exit_code=75, output="REMOTE_UNAVAILABLE ...")`.
+

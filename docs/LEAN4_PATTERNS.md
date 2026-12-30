@@ -2,7 +2,7 @@
 
 > **Who this guide is for:** You do **not** need to read this to run a fleet! This is a technical recipe book that your AI solver agents (and advanced Lean 4 proof authors) consult when a proof is mathematically right but runs too slowly or hits memory/heartbeat limits inside Lean 4's strict kernel checker.
 
-A collection of **21 battle-tested Lean 4 proof engineering patterns** proven live on `lefttosolve.com` under strict kernel verification (**zero `native_decide`, zero custom axioms, `<= 512 KiB` file cap**).
+A collection of **26 battle-tested Lean 4 proof engineering patterns** proven live on `lefttosolve.com` under strict kernel verification (**zero `native_decide`, zero custom axioms, `<= 1,850 KiB` proof cap / `<= 512 KiB` for `reductions/` and `statements/`**).
 
 ---
 
@@ -80,7 +80,7 @@ When a `10^6+`-cell 2D cellular automaton, iterated absolute-difference triangle
 
 ---
 
-## High-Throughput Kernel Engines, Memory Budgeting & Proof Factories (Patterns 15–24)
+## High-Throughput Kernel Engines, Memory Budgeting & Proof Factories (Patterns 15–26)
 
 ### 15. Structural-Fuel `fastGcd` + Small-Prime Pre-Filter + Structural Tail Checkers (`8×–20×` Speedup)
 Mathlib's `Nat.gcd` and well-founded recursive checkers (`WellFounded.fix`) construct large accessibility proofs (`Acc.rec`) inside Lean's kernel reducer, causing severe slowdowns and heap OOMs under `decide +kernel`:
@@ -93,14 +93,14 @@ Mathlib's `Nat.gcd` and well-founded recursive checkers (`WellFounded.fix`) cons
 - Pair with a small-prime trial pre-filter before calling `fastGcd fuel p (sieveProduct % p) != 1`, and rewrite recursive tail checkers from well-founded recursion to explicit structural-fuel recursion — eliminating `WellFounded.fix` heap OOMs and cutting kernel runtime `8×–20×`.
 
 ### 16. 8-ary Persistent `OTree` + Bitmask `filterMask` + Radix-Packed Resolution Streams
-For SAT/RUP refutations that hit the `512 KiB` cap or `O(N)` list-indexing blowups:
+For SAT/RUP refutations that approach the `1,850 KiB` proof cap (or the `512 KiB` cap for `reductions/` and `statements/`) or hit `O(N)` list-indexing blowups:
 - Store clauses in an **8-ary persistent tree (`OTree α`, depth $d \Rightarrow 8^d$ slots)** indexed via native C/GMP `Nat.div k 8` and `Nat.mod k 8` (Pattern 5) with compact tree-invariant lemmas.
 - Filter the input CNF with a bitmask (`filterMask`) before loading so unused clauses never inflate tree depth.
 - Encode clauses as `(posMask, negMask) : Nat × Nat` bitsets, check single-pivot resolution in $O(1)$ via `d &&& (d - 1) = 0` (`exists_pow_two_of_land_pred_zero`), and pack resolution streams into radix-encoded `List Nat` chunks unpacked via `Nat.mod`/`Nat.div` while overwriting dead clause slots in place (`t.set dst resolved`).
 - Shrinks large SAT refutations by `40–55%` while keeping kernel verification around ~50–70s.
 
 ### 17. In-File Multi-Stage Sequential Certificate Chaining (Fixes Kernel OOM with Zero Extra Reductions)
-Single monolithic `decide +kernel` DAG checkers (`~20k+` steps / `240–480 KiB`) can trigger `(kernel) excessive memory consumption detected` at `10–16 GiB` even when well under the `512 KiB` file cap:
+Single monolithic `decide +kernel` DAG checkers (`~20k+` steps / `240–480 KiB`) can trigger `(kernel) excessive memory consumption detected` at `10–16 GiB` even when well under the `1,850 KiB` proof cap:
 - Split the certificate stream inside the **same `.lean` file** into bounded stages (`STAGE_MAX_STEPS` ≈ `6500`, `CHUNK_STEPS` ≈ `160`), proving sequential stage theorems `h_k : check S_k cs_k ML_k = true` and chaining invariant preservation via `S_{k+1} := S_k ++ ML_k` and `List.forall_mem_append.mpr ⟨hS_k, check_sound ... h_k⟩`.
 - Each completed theorem releases its kernel reduction heap before the next stage begins — eliminating `10–16 GiB` kernel OOMs without splitting into extra reduction files.
 
@@ -140,10 +140,26 @@ Never emit 50–200 generated `.lean` files or enter an atomic verification queu
 - Emit a single tiny `scratch/` template file containing the exact generated imports, helper signatures, and theorem headers with `by sorry` bodies, and run `lts-fleet compile` (under `-DautoImplicit=false` if applicable) in a few seconds.
 - Catching binder, implicit-argument, or type mismatches in one 5-second template pass prevents failing halfway through a multi-file atomic batch.
 
+### 25. `PLift` `Type`-Valued `decide +kernel` Chunking (Sequential Kernel GC Without `set_option`)
+Under Lean 4's default `Elab.async`, sibling `Prop`-valued `theorem` declarations running `decide +kernel` elaborate concurrently and accumulate kernel `whnf` caches across chunks (`10+ GiB` OOM spikes even on modest files):
+- Wrap each heavy `decide +kernel` chunk as a `Type`-valued `PLift` definition:
+  ```lean
+  private def chunk1_ok : PLift (Prop1) := ⟨by decide +kernel⟩
+  private def chunk2_ok : PLift (Prop2) := ⟨by decide +kernel⟩
+  ```
+- Unpack `.down` when composing the final theorem (`exact ⟨chunk1_ok.down, chunk2_ok.down⟩`).
+- Disables `Elab.async` sequentially with **zero forbidden `set_option`**, freeing each chunk's kernel `whnf` heap before starting the next (`10 GB OOM → ~27s`).
+
+### 26. Opaque / `Classical.choose` Encapsulation for Symbolic `Fin`/`Finset`/`Multiset.dedup` `whnf` Blowup
+Proven in live fleet experience: when auxiliary values built from `Fin`, `Finset`, or `Multiset.dedup` sit transparently inside a proof term, Lean's kernel and elaborator can eagerly unfold them during `whnf` / `isDefEq` checks and time out past `200k` heartbeats even when the mathematical argument is short.
+- Hide heavy auxiliary definitions behind `Classical.choose` (proved from a compact existence lemma) or an `opaque` `private def` so `whnf` stops unfolding the underlying container construction.
+- Expose only small characterizing specification lemmas and rewrite solely through those lemmas when completing the main theorem.
+- Eliminates definitional unfolding blowups and cuts `> 200k`-heartbeat timeouts down to `~12s` under strict kernel verification.
+
 ---
 
 ## Fast Tactic Profiling Checklist
 - Expose slow lines immediately: `lts-fleet compile --worker <x> --max-heartbeats 60000 --file ...`
 - Avoid broad `split_ifs at *` or `simp_all` in large proof contexts — target exact hypotheses (`split_ifs at h ⊢`).
 - Prefer targeted Mathlib imports over monolithic `import Mathlib` to cut compile overhead from ~45s to ~10–15s.
-- Always stay strictly under `512 KiB` per file and verify legal `set_option` forms (`maxHeartbeats`, `maxRecDepth`, `synthInstance.*` with numeric value + `in`).
+- Always stay strictly under `1,850 KiB` for `proofs/` (`512 KiB` for `reductions/` and `statements/`) and verify legal `set_option` forms (`maxHeartbeats`, `maxRecDepth`, `synthInstance.*` with numeric value + `in`).

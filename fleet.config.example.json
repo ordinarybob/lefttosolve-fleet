@@ -8,10 +8,9 @@
       "name": "default",
       "harness": "antigravity",
       "model": "default",
+      "effort": "default",
       "workers": 4,
       "tier": "any",
-      "max_attempt_minutes": 20,
-      "daily_budget_usd": 0,
       "on_quota_hit": "cooldown_and_shift",
       "node_affinity": "any"
     }
@@ -21,6 +20,7 @@
     "lean_threads": "auto",
     "lean_memory_mb": "auto",
     "ram_reserve_gb": "auto",
+    "max_commit_pct": 87.0,
     "compile_timeout_sec": 600,
     "slot_wait_timeout_sec": 900,
     "poll_interval_sec": 2.0
@@ -39,7 +39,8 @@
     "refresh_interval_sec": 480,
     "max_depth": 2,
     "block_depth_gte": 4,
-    "statement_auditor": true
+    "statement_auditor": true,
+    "allow_reported_solved_elsewhere": false
   },
   "hygiene": {
     "enabled": true,
@@ -49,20 +50,16 @@
     "auto_nudge_races": true,
     "auto_nudge_soundness": true,
     "orphan_guard_enabled": true,
-    "orphan_guard_enforce": false,
-    "max_worker_rss_mb": 14336,
     "scratch_prune_hours": 24,
     "artifact_prune_hours": 48
   },
   "overseer": {
     "per_harness": true,
     "review_interval_minutes": 15,
-    "north_star_metric": "verified_solves_per_hour",
     "claim_warn_minutes": 20,
     "claim_stale_minutes": 60,
     "idle_warn_minutes": 25,
-    "max_proof_bytes": 524288,
-    "ci_memory_ceiling_mb": 16384,
+    "max_proof_bytes": 1894400,
     "backlog_warn_count": 15,
     "backlog_warn_oldest_min": 20,
     "asymmetry_harvest_ratio": 2.0,
@@ -70,11 +67,14 @@
     "step_back_every_n_solves": 20,
     "max_meta_write_ratio": 0.7,
     "max_rerun_series": 4,
+    "cross_window_retry_threshold": 6,
+    "milestone_stall_minutes": 90.0,
     "transient_skip_reason_patterns": [],
     "external_blocker": {
       "probe_cmd": "",
       "watch_files": [],
-      "max_blocked_hours_before_recheck": 4.0
+      "max_blocked_hours_before_recheck": 4.0,
+      "probe_interval_sec": 300.0
     },
     "nudge_command_argv": []
   },

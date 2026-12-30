@@ -3,25 +3,32 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import inspect
 import io
 import json
 import math
 import os
+import re
 import signal
 import sys
+import tempfile
 import threading
 import time
+import traceback
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from . import __version__
+from . import auditor as _auditor_mod
 from .auditor import audit_statement_file
 from .backend import QueueRefreshRequest, load_backend
 from .backends.http_worker import run_compile_worker_server
 from .claims import (
     RC_ALREADY_CLAIMED,
+    RC_SKIP_TRANSIENT,
     add_fleet_skip,
     block_external,
     claim_problem,
@@ -31,6 +38,7 @@ from .claims import (
     halt_state,
     is_reduction_id,
     list_active_locks,
+    match_transient_skip_reason,
     prune_stale,
     read_lock_meta,
     release_problem,
@@ -39,14 +47,27 @@ from .claims import (
     unblock_external,
 )
 from .config import (
+    CONFIG_FIELD_BOUNDS,
+    DEFAULT_COMPILE_WORKER_PORT,
+    MAX_WORKERS,
     VALID_HARNESSES,
     VALID_POOL_TIERS,
     FleetConfig,
+    acquire_reapable_lock,
+    atomic_write_bytes,
     atomic_write_text,
+    ensure_contained_path,
+    ensure_portable_path_in_env,
     find_config_path,
+    is_link_or_junction,
+    is_v1_config_dict,
+    migrate_v1_config_dict,
     normalize_worker_id,
+    release_reapable_lock,
+    validate_pool_model,
+    validate_problem_id,
 )
-from .daemon_ctl import daemon_status, down_fleet, up_fleet
+from .daemon_ctl import daemon_status, down_fleet, extended_daemon_status, should_stop_daemon, up_fleet
 from .discover import next_targets
 from .events import (
     ack_inbox,
@@ -60,16 +81,19 @@ from .events import (
 from .gui_server import run_gui_server
 from .harnesses import (
     detect_installed_harnesses,
+    overseer_runtime_status,
     pool_runtime_status,
     register_all_configured_harnesses,
     register_harness_mcp,
+    start_harness_overseer,
     start_pool_workers,
+    stop_harness_overseer,
     stop_pool_workers,
 )
 from .hygiene import read_hygiene_snapshot, run_hygiene_loop
 from .inliner import DEFAULT_MAX_INLINED_BYTES, inline_root_proof
 from .lean_ops import compile_lean_file, stage_target
-from .mcp_server import run_mcp_http, run_mcp_stdio
+from .mcp_server import FleetMcpHttpServer, run_mcp_http, run_mcp_stdio
 from .overseer import (
     ack_step_back,
     pause_fleet,
@@ -97,7 +121,14 @@ from .resources import (
     probe_host,
     process_start_id,
 )
-from .setup_init import generate_ready_prompts, run_doctor, run_init
+from .setup_init import (
+    _materialize_workspace_assets,
+    collect_doctor_report,
+    generate_ready_prompts,
+    recover_interrupted_workspace,
+    run_doctor,
+    run_init,
+)
 from .submitter import handoff_proof, run_atomic_submit, run_submitter_daemon
 from .systematize import (
     log_sys_fix,
@@ -109,6 +140,59 @@ from .systematize import (
 
 class _RefresherStop(BaseException):
     """Raised on SIGTERM so active refresh subprocesses and singleton locks unwind cleanly."""
+
+
+class _ForegroundStop(BaseException):
+    """Raised on SIGTERM so foreground compile, stage, and atomic-submit clean up safely."""
+
+
+class _SingleConfigAction(argparse.Action):
+    """Accept `--config` at most once per option destination."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        seen_attr = f"_seen_{self.dest}"
+        if getattr(namespace, seen_attr, False):
+            parser.error(f"duplicate {option_string or '--config'} option is not allowed")
+        setattr(namespace, seen_attr, True)
+        setattr(namespace, self.dest, values)
+
+
+@contextlib.contextmanager
+def _foreground_sigterm_guard() -> Iterator[None]:
+    """Install a main-thread flag-guarded SIGTERM handler that unwinds outside signal context."""
+    if not hasattr(signal, "SIGTERM") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prev_handler: Any = None
+    installed = False
+    terminating = False
+
+    def _on_sigterm(signum: int, _frame: Any) -> None:
+        nonlocal terminating
+        if terminating:
+            return
+        terminating = True
+        raise _ForegroundStop(f"Received SIGTERM ({signum})")
+
+    try:
+        prev_handler = signal.signal(signal.SIGTERM, _on_sigterm)
+        installed = True
+    except (OSError, ValueError):
+        installed = False
+    try:
+        yield
+    finally:
+        if installed:
+            try:
+                signal.signal(signal.SIGTERM, prev_handler)
+            except (OSError, ValueError):
+                pass
 
 
 def _print_json(obj: Any) -> None:
@@ -129,6 +213,81 @@ def _validate_known_worker(cfg: FleetConfig, raw_worker: str) -> str | None:
         )
         return None
     return w
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True only for canonical loopback bind hosts (`127.0.0.1`, `::1`, `localhost`)."""
+    h = (host or "").strip().lower().strip("[]")
+    return h in ("127.0.0.1", "::1", "localhost")
+
+
+def _validate_cli_problem_and_lock(cfg: FleetConfig, raw_problem: str) -> tuple[str, Path]:
+    """Validate `--problem` via `validate_problem_id` and contain `<claims_dir>/<pid>.lock`."""
+    pid = validate_problem_id(raw_problem)
+    claims_dir = cfg.paths.claims_dir.resolve()
+    lock_path = ensure_contained_path(
+        claims_dir / f"{pid}.lock",
+        claims_dir,
+        allow_missing=True,
+    )
+    return pid, lock_path
+
+
+def _resolve_cli_secret_token(
+    *,
+    token_file: str = "",
+    token_stdin: bool = False,
+    env_var: str = "",
+    argv_token: str | None = None,
+) -> tuple[str | None, str]:
+    """Resolve a bearer secret with priority: `--token-file` > `--token-stdin` > env var > `--token`."""
+    raw_argv = "" if argv_token is None else str(argv_token)
+    if raw_argv.strip():
+        alt = f"{env_var} or --token-file" if env_var else "--token-file"
+        print(
+            f"WARNING: passing --token on the command line exposes secrets in process listings "
+            f"and shell history; prefer {alt} instead.",
+            file=sys.stderr,
+        )
+
+    tf = (token_file or "").strip()
+    if tf:
+        try:
+            content = Path(tf).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"Could not read --token-file {tf!r}: {exc}") from exc
+        tok = content.strip()
+        if not tok:
+            raise ValueError(f"--token-file {tf!r} is empty.")
+        if any(ord(c) < 32 or ord(c) == 127 for c in tok):
+            raise ValueError(f"--token-file {tf!r} contains invalid control characters or newlines.")
+        return tok, "token-file"
+
+    if token_stdin:
+        line = sys.stdin.readline()
+        tok = line.strip()
+        if not tok:
+            raise ValueError("--token-stdin received an empty token.")
+        if any(ord(c) < 32 or ord(c) == 127 for c in tok):
+            raise ValueError("--token-stdin contains invalid control characters.")
+        return tok, "token-stdin"
+
+    if env_var:
+        raw_env = os.environ.get(env_var, "")
+        tok = raw_env.strip()
+        if tok:
+            if any(ord(c) < 32 or ord(c) == 127 for c in tok):
+                raise ValueError(f"{env_var} contains invalid control characters.")
+            return tok, env_var
+
+    if argv_token is not None:
+        tok = raw_argv.strip()
+        if tok:
+            if any(ord(c) < 32 or ord(c) == 127 for c in tok):
+                raise ValueError("--token contains invalid control characters.")
+            return tok, "argv"
+
+    return None, ""
 
 
 def _cmd_resources(cfg: FleetConfig, args: argparse.Namespace) -> int:
@@ -177,8 +336,8 @@ def _cmd_discover(cfg: FleetConfig, args: argparse.Namespace) -> int:
             if args.max_depth is not None
             else int(disc_cfg.get("max_depth", 2))
         )
-        if max_depth < 0:
-            print(f"ERROR: --max-depth must be >= 0 (got {max_depth}).", file=sys.stderr)
+        if max_depth < 0 or max_depth > 10:
+            print(f"ERROR: --max-depth must be between 0 and 10 (got {max_depth}).", file=sys.stderr)
             return 2
         backend = load_backend(cfg)
         kinds = ("tree", "root") if args.mode == "all" else (args.mode,)
@@ -201,15 +360,68 @@ def _cmd_discover(cfg: FleetConfig, args: argparse.Namespace) -> int:
         print(f"Refreshed queues in {res.elapsed_sec:.2f}s [{res.backend_name}]: tree={res.tree_counts} root={res.root_counts}")
         return 0
 
-    items = next_targets(
-        cfg,
-        worker=args.worker,
-        mode="root" if args.mode == "root" else "tree",
-        tier=args.tier,
-        top=args.top,
-        live_pending_check=not args.no_live_check,
-        unsharded=args.unsharded,
-    )
+    if args.top < 1 or args.top > 100:
+        print(f"ERROR: --top must be between 1 and 100 (got {args.top}).", file=sys.stderr)
+        return 2
+
+    if args.mode == "all":
+        err1 = io.StringIO()
+        with contextlib.redirect_stderr(err1):
+            root_items = next_targets(
+                cfg,
+                worker=args.worker,
+                mode="root",
+                tier=args.tier,
+                top=args.top,
+                live_pending_check=not args.no_live_check,
+                unsharded=args.unsharded,
+            )
+        err1_text = err1.getvalue()
+        if err1_text:
+            sys.stderr.write(err1_text)
+        err1_lines = {ln for ln in err1_text.splitlines() if ln.strip()}
+        if any(ln.startswith(("PAUSED:", "COOLDOWN:")) for ln in err1_lines):
+            items: list[dict[str, Any]] = []
+        else:
+            err2 = io.StringIO()
+            with contextlib.redirect_stderr(err2):
+                tree_items = next_targets(
+                    cfg,
+                    worker=args.worker,
+                    mode="tree",
+                    tier=args.tier,
+                    top=args.top,
+                    live_pending_check=not args.no_live_check,
+                    unsharded=args.unsharded,
+                )
+            for ln in err2.getvalue().splitlines(keepends=True):
+                if ln.strip() and ln.strip() not in err1_lines:
+                    sys.stderr.write(ln)
+            seen_targets: set[str] = set()
+            items = []
+            max_len = max(len(root_items), len(tree_items))
+            for idx in range(max_len):
+                for bucket in (root_items, tree_items):
+                    if idx < len(bucket):
+                        cand = bucket[idx]
+                        tid = clean_problem_id(str(cand.get("target") or ""))
+                        if tid and tid not in seen_targets:
+                            seen_targets.add(tid)
+                            items.append(cand)
+                            if len(items) >= args.top:
+                                break
+                if len(items) >= args.top:
+                    break
+    else:
+        items = next_targets(
+            cfg,
+            worker=args.worker,
+            mode=args.mode,
+            tier=args.tier,
+            top=args.top,
+            live_pending_check=not args.no_live_check,
+            unsharded=args.unsharded,
+        )
     if args.json:
         _print_json(items)
         return 0
@@ -226,8 +438,23 @@ def _cmd_discover(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
 
 def _cmd_init(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    if args.workers != 0 and (args.workers < 1 or args.workers > MAX_WORKERS):
+        print(f"ERROR: --workers must be between 1 and {MAX_WORKERS} (got {args.workers}).", file=sys.stderr)
+        return 2
+    if args.submitters != 0 and (args.submitters < 1 or args.submitters > 4):
+        print(f"ERROR: --submitters must be between 1 and 4 (got {args.submitters}).", file=sys.stderr)
+        return 2
     harness = (getattr(args, "harness", "") or "").strip().lower()
-    model = (getattr(args, "model", "") or "").strip()
+    raw_model = getattr(args, "model", "")
+    model = ""
+    if raw_model is not None and str(raw_model) != "":
+        try:
+            validated_model = validate_pool_model(raw_model)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if str(raw_model).strip():
+            model = validated_model
     tier = (getattr(args, "tier", "") or "").strip().lower()
     mode = (getattr(args, "mode", "") or "").strip().lower()
 
@@ -236,7 +463,28 @@ def _cmd_init(cfg: FleetConfig, args: argparse.Namespace) -> int:
             cfg.data["submission"] = {}
         cfg.data["submission"]["mode"] = mode
 
-    if (model or tier) and isinstance(cfg.data.get("pools"), list) and cfg.data["pools"]:
+    preserve_multi_pools = len(cfg.pools) > 1
+    if preserve_multi_pools:
+        pool_override_flags: list[str] = []
+        if harness:
+            pool_override_flags.append("--harness")
+        if model:
+            pool_override_flags.append("--model")
+        if tier:
+            pool_override_flags.append("--tier")
+        if args.workers and int(args.workers) != cfg.worker_count:
+            pool_override_flags.append("--workers")
+        if pool_override_flags:
+            pool_names = ", ".join(str(p.get("name") or "?") for p in cfg.pools)
+            print(
+                f"ERROR: Refusing single-pool flag(s) {', '.join(pool_override_flags)} on multi-pool config "
+                f"({len(cfg.pools)} pools: {pool_names}) to avoid collapsing pools. "
+                "Edit `pools` in fleet.config.json or use the GUI Settings panel.",
+                file=sys.stderr,
+            )
+            return 2
+
+    if (not preserve_multi_pools) and (model or tier) and isinstance(cfg.data.get("pools"), list) and cfg.data["pools"]:
         if isinstance(cfg.data["pools"][0], dict):
             if model:
                 cfg.data["pools"][0]["model"] = model
@@ -261,6 +509,8 @@ def _cmd_init(cfg: FleetConfig, args: argparse.Namespace) -> int:
         params = {}
         has_var_kw = False
 
+    if preserve_multi_pools and ("pools" in params or has_var_kw):
+        init_kwargs["pools"] = copy.deepcopy(cfg.pools)
     if "harness" in params or has_var_kw:
         init_kwargs["harness"] = harness
     if model and ("model" in params or has_var_kw):
@@ -295,10 +545,11 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
         print("ERROR: --worker is required for release.", file=sys.stderr)
         return 2
 
-    w = normalize_worker_id(args.worker, allow_empty=False)
-    pid = clean_problem_id(args.problem)
-    if not pid:
-        print("ERROR: --problem cannot be empty.", file=sys.stderr)
+    try:
+        w = normalize_worker_id(args.worker, allow_empty=False)
+        pid, lock_path = _validate_cli_problem_and_lock(cfg, args.problem)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
     force = bool(getattr(args, "force", False))
@@ -306,25 +557,72 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
     want_rescue = bool(getattr(args, "rescue", False))
     allow_transient = bool(getattr(args, "allow_transient", False))
 
-    # Pre-check lock ownership before creating a rescue bundle or recording a skip entry.
-    lock_path = cfg.paths.claims_dir / f"{pid}.lock"
-    if lock_path.is_file():
-        meta = read_lock_meta(lock_path)
+    # Pre-check symlink/junction and lock ownership before creating a rescue bundle or recording a skip entry.
+    if is_link_or_junction(lock_path):
+        msg = f"ERROR: refusing to operate on symlink/junction claim lock: {lock_path}"
+        if args.json:
+            _print_json({"ok": False, "exit_code": 2, "released": False, "message": msg})
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+    if not force and lock_path.is_file():
+        try:
+            meta = read_lock_meta(lock_path)
+        except FileNotFoundError:
+            meta = {}
+        except (OSError, ValueError) as exc:
+            msg = f"LOCK_READ_ERROR: could not read claim lock for {pid}: {exc}"
+            if args.json:
+                _print_json({"ok": False, "exit_code": 1, "released": False, "message": msg})
+            else:
+                print(msg, file=sys.stderr)
+            return 1
+        if not isinstance(meta, dict):
+            msg = f"LOCK_READ_ERROR: corrupt claim lock metadata for {pid}."
+            if args.json:
+                _print_json({"ok": False, "exit_code": 1, "released": False, "message": msg})
+            else:
+                print(msg, file=sys.stderr)
+            return 1
         owner_raw = str(meta.get("solver", "")).strip()
-        owner = normalize_worker_id(owner_raw) if owner_raw else ""
-        if owner and owner != w and not force and w != "overseer":
+        try:
+            owner = normalize_worker_id(owner_raw) if owner_raw else ""
+        except ValueError:
+            owner = owner_raw
+        if owner and owner != w:
             msg = (
                 f"OWNERSHIP_ERROR: refusing to release {pid} owned by worker '{owner}' "
                 f"(caller='{w}'; pass --force to override)."
             )
             if args.json:
-                _print_json({"ok": False, "exit_code": RC_ALREADY_CLAIMED, "message": msg})
+                _print_json({"ok": False, "exit_code": RC_ALREADY_CLAIMED, "released": False, "message": msg})
             else:
                 print(msg)
             return RC_ALREADY_CLAIMED
 
     if want_rescue:
         proof_file = _resolve_release_proof_path(cfg, w, pid, str(getattr(args, "proof_path", "") or ""))
+        if proof_file.suffix.lower() != ".lean":
+            err_msg = (
+                f"RESCUE_FAILED (invalid_extension): {pid} ({proof_file}) must be a .lean file; "
+                "claim lock preserved."
+            )
+            if reason:
+                err_msg += f" (reason={reason})"
+            if args.json:
+                _print_json(
+                    {
+                        "ok": False,
+                        "exit_code": 2,
+                        "released": False,
+                        "reason": reason,
+                        "message": err_msg,
+                        "rescue": {"ok": False, "reason": "invalid_extension"},
+                    }
+                )
+            else:
+                print(err_msg, file=sys.stderr)
+            return 2
         rescue_res = create_rescue_bundle(
             cfg,
             w,
@@ -337,14 +635,17 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
         )
         rescue_ok = bool(rescue_res.get("ok"))
         rescue_reason = str(rescue_res.get("reason") or "")
-        if not rescue_ok and rescue_reason in ("proof_not_found", "symlink_not_allowed", "proof_unreadable"):
-            err_msg = f"RESCUE_FAILED ({rescue_reason}): {pid} ({proof_file}); claim lock preserved."
+        if not rescue_ok:
+            err_msg = f"RESCUE_FAILED ({rescue_reason or 'not_created'}): {pid} ({proof_file}); claim lock preserved."
+            if reason:
+                err_msg += f" (reason={reason})"
             if args.json:
                 _print_json(
                     {
                         "ok": False,
                         "exit_code": 2,
                         "released": False,
+                        "reason": reason,
                         "message": err_msg,
                         "rescue": rescue_res,
                     }
@@ -360,36 +661,61 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 {
                     "ok": res.ok,
                     "exit_code": res.exit_code,
+                    "released": res.ok,
                     "message": res.message,
                     "rescue": rescue_res,
                 }
             )
         else:
-            if rescue_ok:
-                bundle = rescue_res.get("bundle") or {}
-                analysis = bundle.get("analysis") or {}
-                print(
-                    f"RESCUE_CREATED: {pid} "
-                    f"(helpers={analysis.get('proven_helper_count', 0)}, "
-                    f"sorries={analysis.get('sorry_count', 0)}, "
-                    f"path={bundle.get('lean_path', '')})"
-                )
-            else:
-                print(f"RESCUE_SKIPPED ({rescue_reason or 'not_created'}): {pid}")
+            bundle = rescue_res.get("bundle") or {}
+            analysis = bundle.get("analysis") or {}
+            print(
+                f"RESCUE_CREATED: {pid} "
+                f"(helpers={analysis.get('proven_helper_count', 0)}, "
+                f"sorries={analysis.get('sorry_count', 0)}, "
+                f"path={bundle.get('lean_path', '')})"
+            )
             print(res.message)
         return res.exit_code
 
     skip_added: bool | None = None
+    try:
+        rel_params = inspect.signature(release_problem).parameters
+        rel_supports_transient = "allow_transient" in rel_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in rel_params.values()
+        )
+    except (TypeError, ValueError):
+        rel_supports_transient = False
+
     if allow_transient and reason:
-        skip_added = add_fleet_skip(cfg, pid, w, reason, allow_transient=True)
-        res = release_problem(cfg, w, pid, reason="", force=force)
-        msg = res.message + (f" [logged skip: {reason}]" if skip_added else "")
+        if rel_supports_transient:
+            res = release_problem(cfg, w, pid, reason=reason, force=force, allow_transient=True)
+            msg = res.message
+            if res.ok:
+                skip_added = f"[logged skip: {reason}]" in msg
+        else:
+            # Verify ownership and forward reason inside release_problem before logging any transient skip.
+            res = release_problem(cfg, w, pid, reason=reason, force=force)
+            msg = res.message
+            if res.ok:
+                skip_added = add_fleet_skip(cfg, pid, w, reason, allow_transient=True)
+                transient_note = f" [transient reason not added to skip list: {reason}]"
+                if skip_added:
+                    if transient_note in msg:
+                        msg = msg.replace(transient_note, f" [logged skip: {reason}]")
+                    elif f"[logged skip: {reason}]" not in msg:
+                        msg += f" [logged skip: {reason}]"
     else:
         res = release_problem(cfg, w, pid, reason=reason, force=force)
         msg = res.message
 
     if args.json:
-        payload: dict[str, Any] = {"ok": res.ok, "exit_code": res.exit_code, "message": msg}
+        payload: dict[str, Any] = {
+            "ok": res.ok,
+            "exit_code": res.exit_code,
+            "released": res.ok,
+            "message": msg,
+        }
         if skip_added is not None:
             payload["skip_added"] = skip_added
         _print_json(payload)
@@ -413,6 +739,12 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "prune":
+        if args.stale_minutes is not None and (args.stale_minutes < 1 or args.stale_minutes > 10080):
+            print(
+                f"ERROR: --stale-minutes must be between 1 and 10080 (got {args.stale_minutes}).",
+                file=sys.stderr,
+            )
+            return 2
         pl, ple = prune_stale(cfg, stale_minutes=args.stale_minutes)
         if args.json:
             _print_json({"pruned_locks": pl, "pruned_leases": ple})
@@ -425,19 +757,48 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 2
 
     if args.action == "skip":
+        try:
+            pid = validate_problem_id(args.problem)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         if args.worker:
             surface_unread_notices(cfg, args.worker)
+        reason = (args.reason or "marked skip").strip() or "marked skip"
+        allow_transient = bool(getattr(args, "allow_transient", False))
+        if not allow_transient:
+            matched_pat = match_transient_skip_reason(cfg, reason)
+            if matched_pat is not None:
+                msg = (
+                    f"SKIP_REFUSED_TRANSIENT: {pid} reason matched transient error pattern "
+                    f"{matched_pat!r} without a concrete mathematical blocker "
+                    "(retry after recovery, pass --allow-transient, or supply a concrete mathematical reason)."
+                )
+                if args.json:
+                    _print_json(
+                        {
+                            "problem": pid,
+                            "added": False,
+                            "refused_transient": True,
+                            "matched_pattern": matched_pat,
+                            "exit_code": RC_SKIP_TRANSIENT,
+                            "message": msg,
+                        }
+                    )
+                else:
+                    print(msg, file=sys.stderr)
+                return RC_SKIP_TRANSIENT
         added = add_fleet_skip(
             cfg,
-            args.problem,
+            pid,
             args.worker or "fleet",
-            args.reason or "marked skip",
-            allow_transient=bool(getattr(args, "allow_transient", False)),
+            reason,
+            allow_transient=allow_transient,
         )
         if args.json:
-            _print_json({"problem": args.problem, "added": added})
+            _print_json({"problem": pid, "added": added})
             return 0
-        print(f"{'SKIPPED' if added else 'SKIP_UNCHANGED'}: {args.problem}")
+        print(f"{'SKIPPED' if added else 'SKIP_UNCHANGED'}: {pid}")
         return 0
 
     if not args.worker:
@@ -447,11 +808,17 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if args.action == "release":
         return _execute_release(cfg, args)
 
+    try:
+        pid, _lock_path = _validate_cli_problem_and_lock(cfg, args.problem)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     if args.action == "claim":
         res = claim_problem(
             cfg,
             args.worker,
-            args.problem,
+            pid,
             allow_overlap=args.allow_overlap,
             allow_tier3=args.allow_tier3,
             allow_deep=args.allow_deep,
@@ -459,7 +826,7 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
             skip_remote_check=args.skip_remote_check,
         )
     elif args.action == "renew":
-        res = renew_problem(cfg, args.worker, args.problem, force=args.force)
+        res = renew_problem(cfg, args.worker, pid, force=args.force)
     else:
         return 2
 
@@ -499,18 +866,6 @@ def _acquire_refresher_singleton_lock(cfg: FleetConfig) -> tuple[Path | None, st
     """Acquire atomic PID-verified singleton lock `claims/heartbeats/refresher.lock`."""
     lock_p = cfg.paths.heartbeats_dir / "refresher.lock"
     lock_p.parent.mkdir(parents=True, exist_ok=True)
-    if lock_p.is_file():
-        try:
-            meta = json.loads(lock_p.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(meta, dict) and lock_owner_is_alive(meta):
-                return None, f"Refresher is already running (pid={meta.get('pid')})."
-            lock_p.unlink(missing_ok=True)
-        except Exception:
-            try:
-                if (time.time() - lock_p.stat().st_mtime) > 15.0:
-                    lock_p.unlink(missing_ok=True)
-            except OSError:
-                pass
     token = uuid.uuid4().hex
     payload = (
         json.dumps(
@@ -525,26 +880,44 @@ def _acquire_refresher_singleton_lock(cfg: FleetConfig) -> tuple[Path | None, st
         )
         + "\n"
     )
-    try:
-        fd = os.open(str(lock_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+
+    def _is_stale(lp: Path) -> bool:
         try:
-            os.write(fd, payload.encode("utf-8"))
-        finally:
-            os.close(fd)
-        return lock_p, token
-    except FileExistsError:
+            meta = json.loads(lp.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(meta, dict):
+                return not lock_owner_is_alive(meta)
+        except Exception:
+            pass
+        try:
+            return (time.time() - lp.stat().st_mtime) > 15.0
+        except OSError:
+            return False
+
+    fd = acquire_reapable_lock(
+        lock_p,
+        payload=payload,
+        is_stale_fn=_is_stale,
+        timeout_sec=0.0,
+    )
+    if fd is None:
+        try:
+            meta = json.loads(lock_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(meta, dict) and lock_owner_is_alive(meta):
+                return None, f"Refresher is already running (pid={meta.get('pid')})."
+        except Exception:
+            pass
         return None, "Refresher lock held concurrently."
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return lock_p, token
 
 
 def _release_refresher_singleton_lock(lock_p: Path | None, token: str) -> None:
-    if lock_p is None or not lock_p.is_file():
+    if lock_p is None or not token:
         return
-    try:
-        meta = json.loads(lock_p.read_text(encoding="utf-8", errors="replace"))
-        if isinstance(meta, dict) and meta.get("token") == token:
-            lock_p.unlink(missing_ok=True)
-    except Exception:
-        pass
+    release_reapable_lock(lock_p, expected_token=token, owner_pid=os.getpid())
 
 
 def _resolve_refresher_params(
@@ -612,6 +985,8 @@ def _cmd_refresher(cfg: FleetConfig, args: argparse.Namespace) -> int:
         backend = load_backend(cfg)
         print(f"Queue refresher started (interval={interval}s, max_depth={max_depth}, backend={backend.name})", flush=True)
         while True:
+            if not args.once and should_stop_daemon(cfg, "refresher"):
+                return 0
             reload_fn = getattr(cfg, "reload_if_changed", None)
             if callable(reload_fn):
                 try:
@@ -639,8 +1014,10 @@ def _cmd_refresher(cfg: FleetConfig, args: argparse.Namespace) -> int:
                     root_counts=res.root_counts,
                 )
                 print(f"[refresh] {res.elapsed_sec:.1f}s | tree={res.tree_counts} | root={res.root_counts}", flush=True)
-            except (KeyboardInterrupt, _RefresherStop):
-                return 0
+            except KeyboardInterrupt:
+                return 130
+            except _RefresherStop:
+                return 143
             except Exception as exc:
                 had_error = True
                 _write_refresher_heartbeat(cfg, backend_name=backend.name, last_error=str(exc))
@@ -648,11 +1025,22 @@ def _cmd_refresher(cfg: FleetConfig, args: argparse.Namespace) -> int:
             if args.once:
                 return 1 if had_error else 0
             try:
-                time.sleep(interval)
-            except (KeyboardInterrupt, _RefresherStop):
-                return 0
-    except (KeyboardInterrupt, _RefresherStop):
-        return 0
+                sleep_deadline = time.monotonic() + interval
+                while True:
+                    if should_stop_daemon(cfg, "refresher"):
+                        return 0
+                    remaining = sleep_deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    time.sleep(min(0.5, remaining))
+            except KeyboardInterrupt:
+                return 130
+            except _RefresherStop:
+                return 143
+    except KeyboardInterrupt:
+        return 130
+    except _RefresherStop:
+        return 143
     finally:
         _release_refresher_singleton_lock(lock_path, lock_token)
         if installed_sigterm and hasattr(signal, "SIGTERM"):
@@ -687,16 +1075,99 @@ def _cmd_hygiene(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
 
 def _cmd_mcp(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    role = (getattr(args, "role", "all") or "all").strip().lower()
+    raw_argv_token = getattr(args, "token", "") or ""
+    raw_token_file = getattr(args, "token_file", "") or ""
+
     if args.transport == "stdio":
-        return run_mcp_stdio(cfg)
+        if raw_argv_token.strip():
+            print(
+                "WARNING: passing --token on the command line exposes secrets in process listings "
+                "and shell history; prefer LTS_MCP_TOKEN or --token-file instead.",
+                file=sys.stderr,
+            )
+        return run_mcp_stdio(cfg, role=role)
+
     if args.port < 0 or args.port > 65535:
         print(f"ERROR: --port must be between 0 and 65535 (got {args.port}).", file=sys.stderr)
         return 2
+
     try:
-        return run_mcp_http(cfg, host=args.host, port=args.port, token=args.token)
-    except OSError as exc:
+        resolved_token, _token_src = _resolve_cli_secret_token(
+            token_file=raw_token_file,
+            env_var="LTS_MCP_TOKEN",
+            argv_token=raw_argv_token if raw_argv_token else None,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if not resolved_token and not _is_loopback_host(args.host):
+        print(
+            f"ERROR: refusing to start MCP HTTP server on non-loopback host {args.host!r} without an explicit token "
+            "(provide LTS_MCP_TOKEN or --token-file).",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        server = FleetMcpHttpServer((args.host, args.port), cfg, token=resolved_token or "", role=role)
+    except (OSError, ValueError) as exc:
         print(f"ERROR: Could not start MCP HTTP server on {args.host}:{args.port}: {exc}", file=sys.stderr)
         return 2
+
+    print(f"MCP HTTP server listening: {server.base_url}/mcp (role={role})", flush=True)
+    if not resolved_token and getattr(server, "auth_token", ""):
+        print(
+            f"MCP HTTP ephemeral token (X-LTS-Token / Authorization: Bearer): {server.auth_token}",
+            flush=True,
+        )
+
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    stop_flag = threading.Event()
+    done_flag = threading.Event()
+    stop_watcher: threading.Thread | None = None
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _watch_stop() -> None:
+            stop_flag.wait()
+            if not done_flag.is_set():
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
+
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            stop_flag.set()
+
+        stop_watcher = threading.Thread(target=_watch_stop, name="lts-mcp-http-stop", daemon=True)
+        stop_watcher.start()
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+            installed_sigterm = True
+        except (OSError, ValueError):
+            installed_sigterm = False
+            done_flag.set()
+            stop_flag.set()
+            stop_watcher.join(timeout=1.0)
+            stop_watcher = None
+
+    try:
+        server.serve_forever(poll_interval=0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        done_flag.set()
+        stop_flag.set()
+        if stop_watcher is not None:
+            stop_watcher.join(timeout=1.0)
+        server.server_close()
+        if installed_sigterm and hasattr(signal, "SIGTERM"):
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (OSError, ValueError):
+                pass
+    return 0
 
 
 def _cmd_inline(_cfg: FleetConfig, args: argparse.Namespace) -> int:
@@ -733,8 +1204,105 @@ def _cmd_inline(_cfg: FleetConfig, args: argparse.Namespace) -> int:
     return 1
 
 
-def _cmd_audit_statement(_cfg: FleetConfig, args: argparse.Namespace) -> int:
-    res = audit_statement_file(args.problem_id, Path(args.file_path))
+def _read_json_dict_optional(path: Path) -> dict[str, Any] | None:
+    if not path.is_file() or is_link_or_junction(path):
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _load_cli_statement_metadata(
+    cfg: FleetConfig,
+    problem_id: str,
+    metadata_path: str = "",
+) -> dict[str, Any] | None:
+    """Load explicit `--metadata` JSON or merge catalog/proposal/physics metadata for `problem_id`."""
+    explicit = (metadata_path or "").strip()
+    if explicit:
+        mp = Path(explicit).expanduser()
+        if is_link_or_junction(mp):
+            raise ValueError(f"Refusing symlink/junction metadata file: {explicit}")
+        if not mp.is_file():
+            raise ValueError(f"Metadata file not found: {explicit}")
+        try:
+            parsed = json.loads(mp.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"Could not read metadata JSON {explicit}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Metadata JSON {explicit} must be an object.")
+        return parsed
+
+    oma_root = cfg.paths.oma_root
+    shared_loader = getattr(_auditor_mod, "load_statement_metadata", None)
+    if callable(shared_loader):
+        loaded = shared_loader(problem_id, oma_root=oma_root)
+        if isinstance(loaded, dict):
+            return loaded or None
+        return None
+
+    pid = str(problem_id or "").strip()
+    root_id = re.split(r"\.R\d+", pid, maxsplit=1)[0]
+    merged: dict[str, Any] = {}
+
+    cat_path = oma_root / "data" / "catalog.json"
+    if cat_path.is_file() and not is_link_or_junction(cat_path):
+        try:
+            raw_cat = json.loads(cat_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            raw_cat = None
+        if isinstance(raw_cat, list):
+            for it in raw_cat:
+                if isinstance(it, dict) and str(it.get("id") or "") in (root_id, pid):
+                    merged.update(it)
+                    if str(it.get("id") or "") == pid:
+                        break
+        elif isinstance(raw_cat, dict):
+            probs = raw_cat.get("problems")
+            if isinstance(probs, list):
+                for it in probs:
+                    if isinstance(it, dict) and str(it.get("id") or "") in (root_id, pid):
+                        merged.update(it)
+                        if str(it.get("id") or "") == pid:
+                            break
+            else:
+                for key in (root_id, pid):
+                    entry = raw_cat.get(key)
+                    if isinstance(entry, dict):
+                        merged.update(entry)
+
+    try:
+        safe_root = validate_problem_id(root_id)
+    except ValueError:
+        safe_root = ""
+    if safe_root:
+        for rel in (
+            Path("content") / "proposals" / f"{safe_root}.json",
+            Path("content") / "physics" / "problems" / f"{safe_root}.json",
+        ):
+            meta_part = _read_json_dict_optional(oma_root / rel)
+            if meta_part is not None:
+                merged.update(meta_part)
+
+    return merged or None
+
+
+def _cmd_audit_statement(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    try:
+        meta = _load_cli_statement_metadata(
+            cfg,
+            args.problem_id,
+            str(getattr(args, "metadata", "") or ""),
+        )
+    except ValueError as exc:
+        if args.json:
+            _print_json({"ok": False, "problem_id": args.problem_id, "error": str(exc)})
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    res = audit_statement_file(args.problem_id, Path(args.file_path), metadata=meta)
     if args.json:
         _print_json(res)
         return 0 if res.get("ok") else 1
@@ -867,8 +1435,11 @@ def _cmd_unblock(cfg: FleetConfig, args: argparse.Namespace) -> int:
 def _cmd_worker(cfg: FleetConfig, args: argparse.Namespace) -> int:
     action = args.worker_action
     if action == "cooldown":
-        if not (args.until or "").strip() and args.seconds <= 0:
-            print("ERROR: --seconds must be strictly greater than 0 when --until is not set.", file=sys.stderr)
+        if not (args.until or "").strip() and (args.seconds <= 0 or args.seconds > 604800):
+            print(
+                f"ERROR: --seconds must be between 1 and 604800 when --until is not set (got {args.seconds}).",
+                file=sys.stderr,
+            )
             return 2
         rec = set_worker_cooldown(
             cfg,
@@ -951,12 +1522,38 @@ def _cmd_harness(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0
 
     if action == "register":
-        target_harness = (args.harness or "").strip()
-        if bool(target_harness) == bool(args.all):
-            print("ERROR: specify either a HARNESS name or --all (not both).", file=sys.stderr)
+        raw_harness = getattr(args, "harness", None)
+        if raw_harness is not None and not str(raw_harness).strip():
+            print("ERROR: HARNESS name cannot be empty.", file=sys.stderr)
+            return 2
+        target_harness = str(raw_harness or "").strip()
+        role = (getattr(args, "role", "") or "").strip().lower()
+        if not target_harness and not args.all:
+            print("ERROR: specify either a HARNESS name or --all.", file=sys.stderr)
+            return 2
+        if target_harness and args.all:
+            print("ERROR: specify either a HARNESS name or --all, not both.", file=sys.stderr)
             return 2
         if args.all:
-            results = register_all_configured_harnesses(cfg, scope=args.scope, dry_run=args.dry_run)
+            if role:
+                try:
+                    all_params = inspect.signature(register_all_configured_harnesses).parameters
+                    supports_role = "role" in all_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in all_params.values()
+                    )
+                except (TypeError, ValueError):
+                    supports_role = False
+                if supports_role:
+                    results = register_all_configured_harnesses(
+                        cfg, scope=args.scope, dry_run=args.dry_run, role=role
+                    )
+                else:
+                    results = [
+                        register_harness_mcp(cfg, h, scope=args.scope, dry_run=args.dry_run, role=role)
+                        for h in cfg.active_harnesses()
+                    ]
+            else:
+                results = register_all_configured_harnesses(cfg, scope=args.scope, dry_run=args.dry_run)
             if args.json:
                 _print_json(results)
                 return 0 if all(r.get("ok") for r in results) else 1
@@ -969,9 +1566,14 @@ def _cmd_harness(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 print(f"  [{tag:18s}] {r['harness']:12s} | path={r.get('config_path') or '(manual)'}")
                 if r.get("message"):
                     print(f"    {r['message']}")
+                if r.get("manual_paste") or not r.get("config_path"):
+                    preview = str(r.get("preview") or "").rstrip()
+                    if preview:
+                        for ln in preview.splitlines():
+                            print(f"    {ln}")
             return 0 if all(r.get("ok") for r in results) else 1
 
-        res = register_harness_mcp(cfg, target_harness, scope=args.scope, dry_run=args.dry_run)
+        res = register_harness_mcp(cfg, target_harness, scope=args.scope, dry_run=args.dry_run, role=role)
         if args.json:
             _print_json(res)
             return 0 if res.get("ok") else 1
@@ -985,7 +1587,7 @@ def _cmd_harness(cfg: FleetConfig, args: argparse.Namespace) -> int:
             print(f"  backup: {res['backup_path']}")
         if res.get("message"):
             print(f"  {res['message']}")
-        if res.get("dry_run") or not res.get("config_path"):
+        if res.get("dry_run") or res.get("manual_paste") or not res.get("config_path"):
             preview = str(res.get("preview") or "").rstrip()
             if preview:
                 print(preview)
@@ -998,11 +1600,35 @@ def _cmd_pool(cfg: FleetConfig, args: argparse.Namespace) -> int:
     action = args.pool_action
     if action == "status":
         rep = pool_runtime_status(cfg, pool_name=args.pool)
+        cli_running = 0
+        cli_total = 0
+        mcp_total = 0
+        for p in rep.get("pools", []):
+            p_mode = p.get("mode")
+            for w in p.get("workers", []):
+                w_mode = w.get("mode") or p_mode
+                if w_mode == "mcp_attached":
+                    mcp_total += 1
+                else:
+                    cli_total += 1
+                    if w.get("running"):
+                        cli_running += 1
+        if isinstance(rep.get("cli_workers"), int) and not isinstance(rep.get("cli_workers"), bool):
+            cli_total = rep["cli_workers"]
+        if isinstance(rep.get("cli_running_workers"), int) and not isinstance(rep.get("cli_running_workers"), bool):
+            cli_running = rep["cli_running_workers"]
+        if isinstance(rep.get("mcp_attached_workers"), int) and not isinstance(rep.get("mcp_attached_workers"), bool):
+            mcp_total = rep["mcp_attached_workers"]
         if args.json:
-            _print_json(rep)
+            payload = dict(rep)
+            payload.setdefault("cli_workers", cli_total)
+            payload.setdefault("cli_running_workers", cli_running)
+            payload.setdefault("mcp_attached_workers", mcp_total)
+            _print_json(payload)
             return 0
+        mcp_part = f" (MCP-attached: {mcp_total})" if mcp_total else ""
         print(
-            f"Pools: {rep['total_pools']} | Running CLI workers: {rep['running_workers']}/{rep['total_workers']}"
+            f"Pools: {rep['total_pools']} | Running CLI workers: {cli_running}/{cli_total}{mcp_part}"
             + (f" | Cooling pools: {', '.join(rep['cooling_pools'])}" if rep.get("cooling_pools") else "")
         )
         for p in rep.get("pools", []):
@@ -1072,22 +1698,192 @@ def _cmd_compile_worker(cfg: FleetConfig, args: argparse.Namespace) -> int:
         print(f"ERROR: --port must be between 0 and 65535 (got {args.port}).", file=sys.stderr)
         return 2
     try:
+        resolved_token, _token_src = _resolve_cli_secret_token(
+            token_file=getattr(args, "token_file", "") or "",
+            token_stdin=bool(getattr(args, "token_stdin", False)),
+            env_var="LTS_WORKER_TOKEN",
+            argv_token=args.token,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if not resolved_token and not _is_loopback_host(args.host):
+        print(
+            f"ERROR: refusing to bind compile-worker on non-loopback host {args.host!r} without an auth token. "
+            "Supply a non-empty token via --token-file, --token-stdin, or LTS_WORKER_TOKEN "
+            "(or bind to 127.0.0.1 over an SSH tunnel).",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.max_slots is not None and (args.max_slots < 1 or args.max_slots > MAX_WORKERS):
+        print(f"ERROR: --max-slots must be between 1 and {MAX_WORKERS} (got {args.max_slots}).", file=sys.stderr)
+        return 2
+    res_bounds = CONFIG_FIELD_BOUNDS["resources"]
+    threads_min = int(res_bounds["lean_threads"]["min"])
+    threads_max = int(res_bounds["lean_threads"]["max"])
+    mem_min_mb = int(res_bounds["lean_memory_mb"]["min"])
+    mem_max_mb = int(res_bounds["lean_memory_mb"]["max"])
+    if args.lean_threads is not None and (args.lean_threads < threads_min or args.lean_threads > threads_max):
+        print(
+            f"ERROR: --lean-threads must be between {threads_min} and {threads_max} (got {args.lean_threads}).",
+            file=sys.stderr,
+        )
+        return 2
+    if args.lean_memory_mb is not None and (args.lean_memory_mb < mem_min_mb or args.lean_memory_mb > mem_max_mb):
+        print(
+            f"ERROR: --lean-memory-mb must be between {mem_min_mb} and {mem_max_mb} (got {args.lean_memory_mb}).",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        fc_dir = (
+            Path(_validate_explicit_path_flag("--fc-dir", args.fc_dir)).expanduser().resolve()
+            if args.fc_dir is not None
+            else None
+        )
+        oma_dir = (
+            Path(_validate_explicit_path_flag("--oma-dir", args.oma_dir)).expanduser().resolve()
+            if args.oma_dir is not None
+            else None
+        )
+        if fc_dir is not None and not fc_dir.is_dir():
+            raise ValueError(f"--fc-dir does not exist or is not a directory: {fc_dir}")
+        if oma_dir is not None and not oma_dir.is_dir():
+            raise ValueError(f"--oma-dir does not exist or is not a directory: {oma_dir}")
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    try:
         return run_compile_worker_server(
             cfg,
             host=args.host,
             port=args.port,
-            token=args.token,
+            token=resolved_token,
             node_id=args.node_id,
+            fc_dir=fc_dir,
+            oma_dir=oma_dir,
             max_slots=args.max_slots,
+            lean_threads=args.lean_threads,
+            lean_memory_mb=args.lean_memory_mb,
             verbose=args.verbose,
         )
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(f"ERROR: Could not start compile worker on {args.host}:{args.port}: {exc}", file=sys.stderr)
         return 2
 
 
 def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    if args.action in ("up", "start"):
+        raw_harness = getattr(args, "harness", "") or ""
+        if raw_harness and not raw_harness.strip():
+            print("ERROR: --harness cannot be blank.", file=sys.stderr)
+            return 2
+        if args.interval is not None:
+            interval_sec = int(args.interval)
+            if interval_sec < 60 or interval_sec > 7200:
+                print(
+                    f"ERROR: --interval must be between 60 and 7200 seconds (got {interval_sec}).",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            ov_cfg = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
+            try:
+                rev_min = float(ov_cfg.get("review_interval_minutes", 15))
+            except (TypeError, ValueError):
+                rev_min = 15.0
+            if not math.isfinite(rev_min) or rev_min <= 0.0:
+                rev_min = 15.0
+            interval_sec = max(60, min(7200, int(round(rev_min * 60.0))))
+        rep = start_harness_overseer(
+            cfg,
+            harness=raw_harness.strip(),
+            interval_sec=interval_sec,
+            dry_run=bool(args.dry_run),
+        )
+        if args.json:
+            _print_json(rep)
+            return 0 if rep.get("ok") else 1
+        if not rep.get("ok") and rep.get("error"):
+            print(f"ERROR: {rep['error']}", file=sys.stderr)
+        overseers = rep.get("overseers") or []
+        if not overseers and rep.get("message"):
+            print(rep["message"])
+        for o in overseers:
+            st = str(o.get("status") or "").upper()
+            pid_note = f" pid={o['pid']}" if o.get("pid") else ""
+            detail = o.get("error") or o.get("message") or ""
+            detail_note = f" {detail}" if detail else ""
+            stream = sys.stdout if o.get("ok", True) else sys.stderr
+            print(f"  [{st:15s}] {o.get('harness', '?')}{pid_note}{detail_note}", file=stream)
+        return 0 if rep.get("ok") else 1
+
+    if args.action in ("down", "stop"):
+        if not math.isfinite(args.timeout) or args.timeout <= 0.0:
+            print("ERROR: --timeout must be a finite number strictly greater than 0.", file=sys.stderr)
+            return 2
+        raw_harness = getattr(args, "harness", "") or ""
+        if raw_harness and not raw_harness.strip():
+            print("ERROR: --harness cannot be blank.", file=sys.stderr)
+            return 2
+        rep = stop_harness_overseer(
+            cfg,
+            harness=raw_harness.strip(),
+            timeout_sec=args.timeout,
+        )
+        if args.json:
+            _print_json(rep)
+            return 0 if rep.get("ok") else 1
+        if not rep.get("ok") and rep.get("error"):
+            print(f"ERROR: {rep['error']}", file=sys.stderr)
+        overseers = rep.get("overseers") or []
+        if not overseers:
+            print("No running CLI overseers found.")
+            return 0 if rep.get("ok") else 1
+        for o in overseers:
+            st = str(o.get("status") or "").upper()
+            pid_note = f" pid={o['pid']}" if o.get("pid") else ""
+            stale_note = " (reaped stale record)" if o.get("reaped_stale") else ""
+            err_note = f" {o['error']}" if o.get("error") else ""
+            stream = sys.stdout if o.get("ok", True) else sys.stderr
+            print(f"  [{st:15s}] {o.get('harness', '?')}{pid_note}{stale_note}{err_note}", file=stream)
+        return 0 if rep.get("ok") else 1
+
+    if args.action == "status":
+        raw_harness = getattr(args, "harness", "") or ""
+        if raw_harness and not raw_harness.strip():
+            print("ERROR: --harness cannot be blank.", file=sys.stderr)
+            return 2
+        rep = overseer_runtime_status(cfg, harness=raw_harness.strip())
+        if args.json:
+            _print_json(rep)
+            return 0
+        print(f"Overseers: {rep.get('running_overseers', 0)}/{rep.get('configured_overseers', 0)} running")
+        for o in rep.get("overseers", []):
+            if o.get("running"):
+                st = f"UP (pid={o.get('pid')})"
+            elif o.get("stale"):
+                st = "STALE"
+            elif o.get("mode") == "mcp_attached":
+                st = "MCP_ATTACHED"
+            else:
+                st = "DOWN"
+            print(
+                f"  {o.get('harness', '?'):12s} | {st:18s} | mode={o.get('mode', '?')} "
+                f"model={o.get('model', 'default')} effort={o.get('effort', 'default')} | "
+                f"log={o.get('log_path', '')}"
+            )
+        return 0
+
     if args.action == "audit":
+        if args.window_minutes < 1 or args.window_minutes > 10080:
+            print(
+                f"ERROR: --window-minutes must be between 1 and 10080 (got {args.window_minutes}).",
+                file=sys.stderr,
+            )
+            return 2
         rep = run_audit(
             cfg,
             window_minutes=args.window_minutes,
@@ -1290,8 +2086,8 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
             if not math.isfinite(args.since_epoch) or args.since_epoch < 0.0:
                 print("ERROR: --since-epoch must be a finite number >= 0.", file=sys.stderr)
                 return 2
-            if args.limit <= 0:
-                print("ERROR: --limit must be strictly greater than 0.", file=sys.stderr)
+            if args.limit < 1 or args.limit > 500:
+                print(f"ERROR: --limit must be between 1 and 500 (got {args.limit}).", file=sys.stderr)
                 return 2
             ev_types = {t.strip().upper() for t in args.event_types if t.strip()} if args.event_types else None
             events = read_bus_events(
@@ -1313,6 +2109,14 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 )
             return 0
         if ba == "publish":
+            source_harness = (args.source_harness or "").strip()
+            event_type = (args.event_type or "").strip()
+            if not source_harness:
+                print("ERROR: --source-harness cannot be empty or blank.", file=sys.stderr)
+                return 2
+            if not event_type:
+                print("ERROR: --type cannot be empty or blank.", file=sys.stderr)
+                return 2
             payload_dict: dict[str, Any] | None = None
             if args.payload:
                 try:
@@ -1326,8 +2130,8 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 payload_dict = parsed
             rec = publish_bus_event(
                 cfg,
-                args.source_harness,
-                args.event_type,
+                source_harness,
+                event_type,
                 summary=args.summary,
                 payload=payload_dict,
             )
@@ -1342,6 +2146,12 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 2
 
     if args.action == "spot-check":
+        if args.recent_minutes < 1 or args.recent_minutes > 10080:
+            print(
+                f"ERROR: --recent-minutes must be between 1 and 10080 (got {args.recent_minutes}).",
+                file=sys.stderr,
+            )
+            return 2
         target_worker = ""
         if args.worker:
             validated = _validate_known_worker(cfg, args.worker)
@@ -1389,13 +2199,14 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "nudge":
-        if not args.worker or not args.message:
-            print("ERROR: --worker and --message are required for `overseer nudge`.", file=sys.stderr)
+        message = (args.message or "").strip()
+        if not args.worker or not message:
+            print("ERROR: --worker and non-blank --message are required for `overseer nudge`.", file=sys.stderr)
             return 2
         validated = _validate_known_worker(cfg, args.worker)
         if validated is None:
             return 2
-        rec = post_inbox_message(cfg, validated, args.message, severity=args.severity)
+        rec = post_inbox_message(cfg, validated, message, severity=args.severity)
         if args.json:
             _print_json(rec)
             return 0
@@ -1470,6 +2281,13 @@ def _cmd_inbox(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
 def _cmd_prompts(cfg: FleetConfig, args: argparse.Namespace) -> int:
     try:
+        refresh_errors: list[str] = []
+        if getattr(args, "refresh_assets", False):
+            _materialize_workspace_assets(cfg, force_refresh=True, errors_out=refresh_errors)
+            if refresh_errors:
+                for err in refresh_errors:
+                    print(f"ERROR: {err}", file=sys.stderr)
+                return 1
         res = generate_ready_prompts(cfg, out_dir=args.out_dir or None)
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -1477,28 +2295,57 @@ def _cmd_prompts(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if args.json:
         _print_json(res)
         return 0
+    ov_files = list(res.get("overseer_files") or [])
+    ov_summary = (
+        f"overseer.md + {len(ov_files)} overseer-<harness>.md file(s)"
+        if ov_files
+        else "overseer.md"
+    )
     print(
-        f"Generated {len(res['solver_files'])} ready solver prompt(s) + overseer.md in {res['out_dir']} "
+        f"Generated {len(res['solver_files'])} ready solver prompt(s) + {ov_summary} in {res['out_dir']} "
         f"(workers: {', '.join(res['workers'])})."
     )
     if res["pruned_stale"]:
         print(f"  Pruned stale prompt file(s): {', '.join(res['pruned_stale'])}")
-    print("  Solver prompts:  solver-<id>.md  (paste one per solver chat)")
-    print("  Overseer prompt: overseer.md     (required core pillar — run on a 15-20m schedule)")
+    print("  Solver prompts:   solver-<id>.md  (paste one per solver chat)")
+    print("  Overseer prompts: overseer.md / overseer-<harness>.md  (required core pillar — run on a 15-20m schedule)")
     return 0
 
 
 def _cmd_up(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if args.status:
-        rep = daemon_status(cfg, only=args.only)
+        rep = extended_daemon_status(cfg, only=args.only)
+        hyg_cfg = cfg.data.get("hygiene")
+        hygiene_disabled = (
+            args.only == "hygiene"
+            and rep.get("expected_count", 0) == 0
+            and isinstance(hyg_cfg, dict)
+            and not bool(hyg_cfg.get("enabled", True))
+        )
         if args.json:
+            if hygiene_disabled:
+                rep = {**rep, "hygiene_disabled": True}
             _print_json(rep)
-            return 0 if rep["all_running"] else 1
-        print(f"Managed daemons ({rep['running_count']}/{rep['expected_count']} running):")
+            return 0 if (rep["all_running"] or hygiene_disabled) else 1
+        if hygiene_disabled:
+            print("Managed daemons (0/0 running): hygiene daemon is disabled (hygiene.enabled=false).")
+        else:
+            print(f"Managed daemons ({rep['running_count']}/{rep['expected_count']} running):")
         for d in rep["daemons"]:
             st = f"UP (pid={d['pid']})" if d["running"] else ("STALE" if d["stale"] else "DOWN")
-            print(f"  {d['name']:14s} | {st:18s} | log={d['log_path']}")
-        return 0 if rep["all_running"] else 1
+            tags: list[str] = []
+            if d.get("external"):
+                tags.append("external")
+            if not d.get("configured", True):
+                tags.append("unconfigured")
+            tag_suffix = f" ({', '.join(tags)})" if tags else ""
+            log_part = f" | log={d['log_path']}" if d.get("log_path") else ""
+            print(f"  {d['name']:14s} | {st:18s}{tag_suffix}{log_part}")
+        aux_pools = int(rep.get("pool_running_count") or 0)
+        aux_ov = int(rep.get("overseer_running_count") or 0)
+        if aux_pools or aux_ov:
+            print(f"  Auxiliary running: {aux_pools} pool worker(s), {aux_ov} CLI overseer(s) (manage with `lts-fleet pool`).")
+        return 0 if (rep["all_running"] or hygiene_disabled) else 1
 
     rep = up_fleet(cfg, only=args.only)
     if args.json:
@@ -1507,11 +2354,15 @@ def _cmd_up(cfg: FleetConfig, args: argparse.Namespace) -> int:
     for d in rep["daemons"]:
         if d["ok"]:
             tag = "ALREADY_RUNNING" if d["status"] == "already_running" else "STARTED"
-            print(f"  [{tag:15s}] {d['name']:12s} pid={d['pid']} log={d['log_path']}")
+            ext_note = " (external)" if d.get("external") else ""
+            log_part = f" log={d['log_path']}" if d.get("log_path") and not d.get("external") else ""
+            print(f"  [{tag:15s}] {d['name']:12s} pid={d['pid']}{ext_note}{log_part}")
         else:
             print(f"  [FAILED         ] {d['name']:12s} {d.get('error', '')} (log={d['log_path']})", file=sys.stderr)
             for ln in d.get("log_tail", [])[-5:]:
                 print(f"    | {ln}", file=sys.stderr)
+    for warn in rep.get("warnings") or []:
+        print(f"  [WARN] {warn}", file=sys.stderr)
     return 0 if rep["ok"] else 1
 
 
@@ -1539,7 +2390,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="lts-fleet",
         description="Self-improving, self-tuning Lean 4 solver-fleet orchestration engine for lefttosolve.com",
     )
-    p.add_argument("--config", default=None, help="Path to fleet.config.json (auto-discovered by default)")
+    p.add_argument(
+        "--config",
+        action=_SingleConfigAction,
+        default=None,
+        help="Path to fleet.config.json (auto-discovered by default)",
+    )
     p.add_argument("--version", action="version", version=f"lefttosolve-fleet {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -1559,11 +2415,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--generate-ssh-key", action="store_true")
 
     # doctor
-    sub.add_parser("doctor", help="Preflight health check for OS, toolchain, repos, and config")
+    p_doc = sub.add_parser("doctor", help="Preflight health check for OS, toolchain, repos, and config")
+    p_doc.add_argument("--fix", action="store_true", help="Apply safe automatic workspace repairs while checking")
+
+    # repair
+    p_rep = sub.add_parser("repair", help="Safely fix or clean up partial, interrupted, or broken workspace state")
+    p_rep.add_argument("--dry-run", action="store_true", help="Report what would be fixed or cleaned without modifying files")
+    p_rep.add_argument("--json", action="store_true")
 
     # prompts
-    p_pr = sub.add_parser("prompts", help="Generate ready-to-paste per-worker solver prompts and overseer.md")
+    p_pr = sub.add_parser(
+        "prompts",
+        help="Generate ready-to-paste per-worker solver prompts, overseer.md, and overseer-<harness>.md",
+    )
     p_pr.add_argument("--out-dir", default="", help="Override output directory (default: prompts/ready/)")
+    p_pr.add_argument(
+        "--refresh-assets",
+        action="store_true",
+        help="Refresh bundled prompts/, docs/, and extras/ in the workspace before generating prompts",
+    )
     p_pr.add_argument("--json", action="store_true")
 
     # up / down (detached daemon lifecycle)
@@ -1573,7 +2443,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--status", action="store_true", help="Inspect managed daemon status without starting")
     p_up.add_argument("--json", action="store_true")
 
-    p_dn = sub.add_parser("down", help="Stop managed background daemon(s) using strict PID-identity verification")
+    p_dn = sub.add_parser(
+        "down",
+        help="Stop managed background daemon(s) (use `lts-fleet pool down` for CLI pool/overseer workers)",
+    )
     p_dn.add_argument("--only", choices=("all", "refresher", "submitter", "hygiene"), default="all")
     p_dn.add_argument("--timeout", type=float, default=5.0, help="Graceful shutdown wait seconds before kill")
     p_dn.add_argument("--json", action="store_true")
@@ -1659,6 +2532,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud = sub.add_parser("audit-statement", help="Zero-cost pre-flight static formalization audit on a Lean statement file")
     p_aud.add_argument("problem_id", help="Problem ID (selects family-calibrated risk threshold)")
     p_aud.add_argument("file_path", help="Path to the .lean statement file")
+    p_aud.add_argument("--metadata", default="", help="Optional path to a JSON metadata file for statement checks")
     p_aud.add_argument("--json", action="store_true")
 
     # rescue
@@ -1711,15 +2585,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--transport", choices=("stdio", "http"), default="stdio", help="MCP transport mode (default: stdio)")
     p_mcp.add_argument("--host", default="127.0.0.1", help="Loopback host for HTTP transport (default: 127.0.0.1)")
     p_mcp.add_argument("--port", type=int, default=8766, help="Loopback port for HTTP transport (default: 8766)")
-    p_mcp.add_argument("--token", default="", help="Optional X-LTS-Token secret for HTTP transport")
+    p_mcp.add_argument(
+        "--token",
+        default="",
+        help="Optional X-LTS-Token secret for HTTP transport (prefer LTS_MCP_TOKEN or --token-file to avoid argv exposure)",
+    )
+    p_mcp.add_argument(
+        "--token-file",
+        default="",
+        help="Read MCP HTTP auth token from a file (takes priority over LTS_MCP_TOKEN and --token)",
+    )
+    p_mcp.add_argument(
+        "--role",
+        choices=("all", "solver", "overseer"),
+        default="all",
+        help="Optional MCP tool role scope (default: all)",
+    )
 
     # compile-worker server
     p_cw = sub.add_parser("compile-worker", help="Run persistent HTTP+JSON remote Lean compile worker daemon")
     p_cw.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    p_cw.add_argument("--port", type=int, default=8790, help="Bind port (default: 8790)")
-    p_cw.add_argument("--token", default=None, help="Shared X-LTS-Worker-Token secret (auto-generated if omitted)")
+    p_cw.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_COMPILE_WORKER_PORT,
+        help=f"Bind port (default: {DEFAULT_COMPILE_WORKER_PORT})",
+    )
+    p_cw.add_argument(
+        "--token",
+        default=None,
+        help="Shared X-LTS-Worker-Token secret (prefer --token-file, --token-stdin, or LTS_WORKER_TOKEN to avoid argv exposure)",
+    )
+    p_cw.add_argument(
+        "--token-file",
+        default="",
+        help="Read X-LTS-Worker-Token secret from a file (highest priority)",
+    )
+    p_cw.add_argument(
+        "--token-stdin",
+        action="store_true",
+        help="Read X-LTS-Worker-Token secret as a single line from stdin",
+    )
     p_cw.add_argument("--node-id", default=None, help="Optional worker node identifier")
+    p_cw.add_argument("--fc-dir", default=None, help="Override formal-conjectures checkout directory")
+    p_cw.add_argument("--oma-dir", default=None, help="Override open-math-agents checkout directory")
     p_cw.add_argument("--max-slots", type=int, default=None, help="Override concurrent compile slot cap")
+    p_cw.add_argument("--lean-threads", type=int, default=None, help="Override per-compile Lean thread count (-j)")
+    p_cw.add_argument("--lean-memory-mb", type=int, default=None, help="Override per-compile Lean memory limit in MB (-M)")
     p_cw.add_argument("--verbose", action="store_true", help="Log HTTP worker requests to stderr")
 
     # worker cooldowns
@@ -1755,9 +2667,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_hd.add_argument("--json", action="store_true")
 
     p_hr = har_sub.add_parser("register", help="Register lefttosolve-fleet MCP server for a harness or --all configured harnesses")
-    p_hr.add_argument("harness", nargs="?", default="", help=f"Harness ID ({', '.join(VALID_HARNESSES)})")
+    p_hr.add_argument("harness", nargs="?", default=None, help=f"Harness ID ({', '.join(VALID_HARNESSES)})")
     p_hr.add_argument("--all", action="store_true", help="Register every harness configured in fleet.config.json pools")
     p_hr.add_argument("--scope", choices=("workspace", "user"), default="workspace", help="Config scope (default: workspace)")
+    p_hr.add_argument(
+        "--role",
+        choices=("", "all", "solver", "overseer"),
+        default="",
+        help="Optional MCP role scoping (default: unscoped/all)",
+    )
     p_hr.add_argument("--dry-run", action="store_true", help="Preview changes without writing files")
     p_hr.add_argument("--json", action="store_true")
 
@@ -1782,9 +2700,32 @@ def build_parser() -> argparse.ArgumentParser:
     # overseer
     p_ov = sub.add_parser(
         "overseer",
-        help="Built-in active fleet overseer (audit, spot-check, race-check, nudge, check-config, ack-step-back, sys, bus)",
+        help="Built-in active fleet overseer (up|down|status, audit, spot-check, race-check, nudge, check-config, ack-step-back, sys, bus)",
     )
     ov_sub = p_ov.add_subparsers(dest="action", required=True)
+
+    p_ov_up = ov_sub.add_parser(
+        "up",
+        aliases=("start",),
+        help="Start detached recurring CLI Overseer supervisor(s)",
+    )
+    p_ov_up.add_argument("--harness", default="", help="Optional harness ID filter")
+    p_ov_up.add_argument("--interval", type=int, default=None, help="Audit interval in seconds (60..7200)")
+    p_ov_up.add_argument("--dry-run", action="store_true", help="Preview launch plan without spawning processes")
+    p_ov_up.add_argument("--json", action="store_true")
+
+    p_ov_dn = ov_sub.add_parser(
+        "down",
+        aliases=("stop",),
+        help="Stop verified running CLI Overseer supervisor(s)",
+    )
+    p_ov_dn.add_argument("--harness", default="", help="Optional harness ID filter")
+    p_ov_dn.add_argument("--timeout", type=float, default=10.0, help="Graceful shutdown timeout in seconds (default: 10.0)")
+    p_ov_dn.add_argument("--json", action="store_true")
+
+    p_ov_st = ov_sub.add_parser("status", help="Inspect runtime status of configured harness Overseers")
+    p_ov_st.add_argument("--harness", default="", help="Optional harness ID filter")
+    p_ov_st.add_argument("--json", action="store_true")
 
     p_ov_aud = ov_sub.add_parser("audit", help="Run full fleet telemetry, velocity, and systematization audit")
     p_ov_aud.add_argument("--window-minutes", type=int, default=20)
@@ -1909,34 +2850,66 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ui (local web GUI & graphical setup wizard)
     p_ui = sub.add_parser("ui", help="Launch the local desktop GUI, setup wizard, and fleet monitor (127.0.0.1)")
-    p_ui.add_argument("--config", dest="ui_config", default=None, help="Path to fleet.config.json (auto-discovered by default)")
+    p_ui.add_argument(
+        "--config",
+        dest="ui_config",
+        action=_SingleConfigAction,
+        default=None,
+        help="Path to fleet.config.json (auto-discovered by default)",
+    )
     p_ui.add_argument("--version", action="version", version=f"lefttosolve-fleet {__version__}")
-    p_ui.add_argument("--workspace", default="", help="Workspace directory containing (or to receive) fleet.config.json")
+    p_ui.add_argument("--workspace", default=None, help="Workspace directory containing (or to receive) fleet.config.json")
     p_ui.add_argument(
         "--default-workspace",
-        default="",
+        default=None,
         help="Fallback workspace directory used only when --config, --workspace, LTS_FLEET_CONFIG, and ancestor discovery are absent",
     )
     p_ui.add_argument("--host", default="127.0.0.1", help="Loopback host to bind (default: 127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=0, help="Loopback port (default: 0 = auto-select free port)")
     p_ui.add_argument("--no-browser", action="store_true", help="Do not auto-open browser/app window")
     p_ui.add_argument("--browser", action="store_true", help="Open in a normal browser tab instead of app window mode")
+    p_ui.add_argument("--no-tray", action="store_true", help="Disable the Windows system tray icon")
+    p_ui.add_argument(
+        "--allow-multiple",
+        action="store_true",
+        help="Allow starting another GUI server for an already-managed workspace",
+    )
     p_ui.add_argument("--verbose", action="store_true", help="Log HTTP requests to stderr")
 
     return p
 
 
+def _validate_explicit_path_flag(flag_name: str, raw: str | None) -> str:
+    if raw is None:
+        return ""
+    if "\x00" in raw:
+        raise ValueError(f"Invalid {flag_name} path containing NUL byte.")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(f"{flag_name} path cannot be empty.")
+    return cleaned
+
+
 def _resolve_ui_config_path(args: argparse.Namespace) -> Path:
     """Resolve `fleet.config.json` for `ui` with explicit flags > env > ancestor discovery > --default-workspace > CWD."""
-    explicit_cfg = str(args.config or getattr(args, "ui_config", None) or "").strip()
-    workspace_arg = str(getattr(args, "workspace", "") or "").strip()
+    top_cfg_raw = getattr(args, "config", None)
+    ui_cfg_raw = getattr(args, "ui_config", None)
+    if top_cfg_raw is not None and ui_cfg_raw is not None:
+        raise ValueError("Duplicate --config option is not allowed.")
+
+    explicit_cfg = _validate_explicit_path_flag(
+        "--config",
+        top_cfg_raw if top_cfg_raw is not None else ui_cfg_raw,
+    )
+    workspace_arg = _validate_explicit_path_flag("--workspace", getattr(args, "workspace", None))
+    default_ws = _validate_explicit_path_flag(
+        "--default-workspace", getattr(args, "default_workspace", None)
+    )
 
     if explicit_cfg and workspace_arg:
         raise ValueError("Cannot specify both --config and --workspace.")
 
     if workspace_arg:
-        if "\x00" in workspace_arg:
-            raise ValueError("Invalid --workspace path containing NUL byte.")
         ws_p = Path(workspace_arg).expanduser().resolve()
         if ws_p.is_file():
             if ws_p.name != "fleet.config.json":
@@ -1946,12 +2919,15 @@ def _resolve_ui_config_path(args: argparse.Namespace) -> Path:
             return ws_p
         if ws_p.exists() and not ws_p.is_dir():
             raise ValueError(f"--workspace must be a directory or a fleet.config.json file: {ws_p}")
+        if not ws_p.exists() and ws_p.name == "fleet.config.json":
+            return ws_p
         return ws_p / "fleet.config.json"
 
     if explicit_cfg:
-        if "\x00" in explicit_cfg:
-            raise ValueError("Invalid --config path containing NUL byte.")
-        return Path(explicit_cfg).expanduser().resolve()
+        cfg_p = Path(explicit_cfg).expanduser().resolve()
+        if cfg_p.exists() and cfg_p.is_dir():
+            raise ValueError(f"--config must be a file path, not a directory: {cfg_p}")
+        return cfg_p
 
     if os.environ.get("LTS_FLEET_CONFIG", "").strip():
         return find_config_path()
@@ -1962,41 +2938,283 @@ def _resolve_ui_config_path(args: argparse.Namespace) -> Path:
         if cand_file.is_file():
             return cand_file
 
-    default_ws = str(getattr(args, "default_workspace", "") or "").strip()
     if default_ws:
-        if "\x00" in default_ws:
-            raise ValueError("Invalid --default-workspace path containing NUL byte.")
         return Path(default_ws).expanduser().resolve() / "fleet.config.json"
 
     return cwd / "fleet.config.json"
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    allow_corrupt = args.command in ("init", "doctor", "ui") or (
-        args.command == "overseer" and getattr(args, "action", "") == "check-config"
-    )
-    cfg_arg: str | Path | None = args.config
-    if args.command == "ui":
-        try:
-            cfg_arg = _resolve_ui_config_path(args)
-        except (ValueError, OSError) as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
-    try:
-        cfg = FleetConfig.load(explicit_path=cfg_arg, allow_corrupt=allow_corrupt)
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
-    if cfg.load_error:
-        print(f"[warn] {cfg.load_error}", file=sys.stderr)
+def _validate_explicit_config_path(raw_cfg: str | None, *, require_exists: bool) -> Path | None:
+    if raw_cfg is None:
+        return None
+    cleaned = _validate_explicit_path_flag("--config", raw_cfg)
+    cfg_p = Path(cleaned).expanduser().resolve()
+    if cfg_p.exists() and cfg_p.is_dir():
+        raise ValueError(f"--config must be a file path, not a directory: {cfg_p}")
+    if require_exists and not cfg_p.is_file():
+        raise ValueError(f"Config file not found: {cfg_p}")
+    return cfg_p
 
+
+def _is_gui_argv(raw_argv: list[str]) -> bool:
+    skip_next = False
+    for tok in raw_argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--config":
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        return tok == "ui"
+    return False
+
+
+def _is_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def _append_gui_error_log(text: str) -> Path | None:
+    """Append fatal GUI startup diagnostics to gui.log under %LOCALAPPDATA% (or tempdir fallback)."""
+    candidates: list[Path] = []
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        candidates.append(Path(local_appdata) / "LeftToSolve-Fleet" / "gui.log")
+    tmp_dir = Path(tempfile.gettempdir())
+    candidates.append(tmp_dir / "LeftToSolve-Fleet" / "gui.log")
+    candidates.append(tmp_dir / "gui.log")
+    entry = f"\n[{utc_now_iso()}] {text.rstrip()}\n"
+    raw_entry = entry.encode("utf-8", errors="replace")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    for cand in candidates:
+        try:
+            if is_link_or_junction(cand.parent) or is_link_or_junction(cand):
+                continue
+            cand.parent.mkdir(parents=True, exist_ok=True)
+            if is_link_or_junction(cand.parent) or is_link_or_junction(cand):
+                continue
+            try:
+                if cand.is_file() and cand.stat().st_size > 2 * 1024 * 1024:
+                    backup = cand.with_name(cand.name + ".1")
+                    if not is_link_or_junction(backup):
+                        os.replace(cand, backup)
+            except OSError:
+                pass
+            fd = os.open(str(cand), flags, 0o600)
+            try:
+                os.write(fd, raw_entry)
+            finally:
+                os.close(fd)
+            return cand
+        except OSError:
+            continue
+    return None
+
+
+def _show_gui_error_dialog(message: str, *, log_path: Path | None = None) -> None:
+    """Show a Win32 MessageBoxW error dialog when running on Windows unless disabled."""
+    if sys.platform != "win32" or _is_truthy_env("LTS_NO_GUI_DIALOG"):
+        return
+    body = message.strip()
+    if log_path is not None:
+        body = f"{body}\n\nDetails were logged to:\n{log_path}"
+    if len(body) > 2000:
+        body = body[:1997] + "..."
     try:
+        import ctypes
+
+        mb_ok = 0x0
+        mb_icon_error = 0x10
+        ctypes.windll.user32.MessageBoxW(None, body, "LeftToSolve Fleet", mb_ok | mb_icon_error)
+    except Exception:
+        pass
+
+
+def _report_fatal_gui_error(message: str, *, exc_tb: str = "", show_dialog: bool = True) -> None:
+    """Report fatal GUI startup errors to stderr, or to gui.log + Win32 dialog under pythonw.exe."""
+    if sys.stderr is None:
+        full = f"{message}\n{exc_tb.rstrip()}" if exc_tb else message
+        log_path = _append_gui_error_log(full)
+        if show_dialog:
+            _show_gui_error_dialog(message, log_path=log_path)
+    else:
+        print(f"ERROR: {message}", file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ensure_portable_path_in_env(include_runtime=True)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    is_gui_launch = _is_gui_argv(raw_argv)
+    stderr_missing = sys.stderr is None
+    exit_logged = False
+    try:
+        parser = build_parser()
+        err_buf: io.StringIO | None = io.StringIO() if stderr_missing else None
+        parse_ctx: contextlib.AbstractContextManager[Any] = (
+            contextlib.redirect_stderr(err_buf) if err_buf is not None else contextlib.nullcontext()
+        )
+        try:
+            with parse_ctx:
+                args = parser.parse_args(argv)
+        except SystemExit as exc:
+            if stderr_missing:
+                code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+                detail = (err_buf.getvalue() if err_buf is not None else "").strip()
+                if code != 0 or detail:
+                    msg = detail or (
+                        str(exc.code) if isinstance(exc.code, str) else f"Exited with status {exc.code!r}."
+                    )
+                    log_path = _append_gui_error_log(f"FATAL (exit {code}): {msg}")
+                    if is_gui_launch and code != 0:
+                        _show_gui_error_dialog(msg, log_path=log_path)
+                exit_logged = True
+            raise
+        if args.command == "ui":
+            is_gui_launch = True
+        allow_corrupt = (
+            args.command in (
+                "init",
+                "doctor",
+                "repair",
+                "ui",
+                "down",
+                "pause",
+                "unblock",
+                "inline",
+                "audit-statement",
+            )
+            or (args.command == "pool" and getattr(args, "pool_action", "") == "down")
+            or (args.command == "overseer" and getattr(args, "action", "") in ("down", "stop"))
+            or (args.command == "overseer" and getattr(args, "action", "") == "check-config")
+        )
+        cfg_arg: str | Path | None = args.config
+        if args.command == "ui":
+            try:
+                cfg_arg = _resolve_ui_config_path(args)
+            except (ValueError, OSError) as exc:
+                _report_fatal_gui_error(str(exc), exc_tb=traceback.format_exc(), show_dialog=True)
+                return 2
+        elif args.config is not None:
+            try:
+                cfg_arg = _validate_explicit_config_path(
+                    args.config,
+                    require_exists=(args.command != "init"),
+                )
+            except (ValueError, OSError) as exc:
+                _report_fatal_gui_error(str(exc), exc_tb=traceback.format_exc(), show_dialog=is_gui_launch)
+                return 2
+        cfg: FleetConfig | None = None
+        if args.command == "init":
+            resolved_cfg_path = find_config_path(cfg_arg)
+            if resolved_cfg_path.is_file() and not is_link_or_junction(resolved_cfg_path):
+                try:
+                    raw_bytes = resolved_cfg_path.read_bytes()
+                    parsed_raw = json.loads(raw_bytes.decode("utf-8-sig"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    parsed_raw = None
+                    raw_bytes = b""
+                if isinstance(parsed_raw, dict) and is_v1_config_dict(parsed_raw):
+                    bak_v1 = resolved_cfg_path.with_name(f"{resolved_cfg_path.name}.v1.bak")
+                    if not is_link_or_junction(bak_v1) and not bak_v1.exists():
+                        try:
+                            atomic_write_bytes(bak_v1, raw_bytes, mode=0o600)
+                        except OSError as exc:
+                            print(f"ERROR: Could not write legacy v1 backup {bak_v1}: {exc}", file=sys.stderr)
+                            return 2
+                    try:
+                        migrated = migrate_v1_config_dict(parsed_raw)
+                    except (ValueError, TypeError, OverflowError) as exc:
+                        print(
+                            f"ERROR: Could not migrate legacy v1 config {resolved_cfg_path}: {exc}. "
+                            f"Raw backup preserved at {bak_v1.name}.",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    cfg = FleetConfig(migrated, resolved_cfg_path)
+                    print(
+                        f"[info] Migrated legacy v1 {resolved_cfg_path.name} to schema_version 2 "
+                        f"(raw backup: {bak_v1.name}).",
+                        file=sys.stderr,
+                    )
+
+        if cfg is None:
+            try:
+                cfg = FleetConfig.load(explicit_path=cfg_arg, allow_corrupt=allow_corrupt)
+            except ValueError as exc:
+                _report_fatal_gui_error(str(exc), exc_tb=traceback.format_exc(), show_dialog=is_gui_launch)
+                return 2
+        if cfg.load_error:
+            if stderr_missing:
+                _append_gui_error_log(f"WARN: {cfg.load_error}")
+            else:
+                print(f"[warn] {cfg.load_error}", file=sys.stderr)
+
         if args.command == "init":
             return _cmd_init(cfg, args)
         if args.command == "doctor":
-            return run_doctor(cfg)
+            fix_mode = bool(getattr(args, "fix", False))
+            try:
+                doc_sig = inspect.signature(run_doctor)
+                doc_params = doc_sig.parameters
+                doc_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in doc_params.values())
+            except (TypeError, ValueError):
+                doc_params = {}
+                doc_has_varkw = False
+            if "auto_heal" in doc_params or doc_has_varkw:
+                return run_doctor(cfg, auto_heal=fix_mode)
+            if fix_mode:
+                return run_doctor(cfg)
+            rep = collect_doctor_report(cfg, auto_heal=False)
+            h = rep["host"]
+            b = rep["budget"]
+            print("=== LeftToSolve Fleet Doctor ===")
+            print(
+                f"Host: {h['platform']} | {h['logical_cpus']} logical CPUs | "
+                f"RAM {h['avail_ram_gb']:.1f} / {h['total_ram_gb']:.1f} GiB free ({h['ram_used_pct']}% used)"
+            )
+            print(
+                f"Aggressiveness: '{b['aggressiveness']}' -> max_concurrent_compiles={b['max_concurrent_compiles']}, "
+                f"lean -j {b['lean_threads']} -M {b['lean_memory_mb']}, ram_reserve={b['ram_reserve_gb']} GiB, "
+                f"recommended_workers={b['recommended_workers']}, submitters={rep['submitter_count']}"
+            )
+            tag_map = {"ok": "OK", "warn": "WARN", "err": "ERR"}
+            for chk in rep["checks"]:
+                tag = tag_map.get(chk["status"], "INFO")
+                bracket = f"[{tag}]"
+                msg = chk["message"]
+                print(f"  {bracket:<6s} {msg}")
+                hint = (chk.get("hint") or "").strip()
+                if hint and hint not in msg:
+                    print(f"    hint: {hint}")
+            print(f"\nDoctor summary: {rep['errors']} error(s), {rep['warnings']} warning(s).")
+            return 1 if rep["errors"] > 0 else 0
+        if args.command == "repair":
+            rep = recover_interrupted_workspace(
+                cfg,
+                repair_corrupt_config=True,
+                include_broken_repos=True,
+                dry_run=bool(args.dry_run),
+            )
+            if args.json:
+                _print_json(rep)
+                return 0 if rep.get("ok") else 1
+            if rep.get("skipped"):
+                print(f"Skipped repair ({rep.get('reason')}).")
+                return 0
+            label = "Would fix" if args.dry_run else "Fixed"
+            cl_label = "Would clean" if args.dry_run else "Cleaned"
+            for item in rep.get("fixed") or []:
+                print(f"  [{label}] {item}")
+            for item in rep.get("cleaned") or []:
+                print(f"  [{cl_label}] {item}")
+            for item in rep.get("manual_review") or []:
+                print(f"  [Manual review] {item}")
+            for item in rep.get("errors") or []:
+                print(f"  [ERROR] {item}", file=sys.stderr)
+            if not (rep.get("fixed") or rep.get("cleaned") or rep.get("manual_review") or rep.get("errors")):
+                print("Workspace is clean — no interrupted or broken artifacts found.")
+            return 0 if rep.get("ok") else 1
         if args.command == "prompts":
             return _cmd_prompts(cfg, args)
         if args.command == "up":
@@ -2012,23 +3230,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "release":
             return _execute_release(cfg, args)
         if args.command == "stage":
-            return stage_target(
-                cfg,
-                args.worker,
-                args.target,
-                compile_oleans=not args.no_compile,
-                fetch_brief=not args.no_brief,
-                acquire_lease=args.lease,
-            )
+            with _foreground_sigterm_guard():
+                return stage_target(
+                    cfg,
+                    args.worker,
+                    args.target,
+                    compile_oleans=not args.no_compile,
+                    fetch_brief=not args.no_brief,
+                    acquire_lease=args.lease,
+                )
         if args.command == "compile":
-            return compile_lean_file(
-                cfg,
-                args.worker,
-                args.file,
-                max_heartbeats=args.max_heartbeats,
-                skip_lint=args.skip_lint,
-                ignore_race=args.ignore_race,
-            )
+            if args.max_heartbeats < 0:
+                print(f"ERROR: --max-heartbeats must be >= 0 (got {args.max_heartbeats}).", file=sys.stderr)
+                return 2
+            with _foreground_sigterm_guard():
+                return compile_lean_file(
+                    cfg,
+                    args.worker,
+                    args.file,
+                    max_heartbeats=args.max_heartbeats,
+                    skip_lint=args.skip_lint,
+                    ignore_race=args.ignore_race,
+                )
         if args.command == "inline":
             return _cmd_inline(cfg, args)
         if args.command == "audit-statement":
@@ -2038,8 +3261,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "handoff":
             return handoff_proof(cfg, args.worker, args.problem, allow_shorter=args.allow_shorter)
         if args.command == "atomic-submit":
-            return run_atomic_submit(cfg, args.worker, args.items, verify_only=args.verify_only)
+            with _foreground_sigterm_guard():
+                return run_atomic_submit(cfg, args.worker, args.items, verify_only=args.verify_only)
         if args.command == "submitter":
+            if args.poll_sec < 1 or args.poll_sec > 3600:
+                print(f"ERROR: --poll-sec must be between 1 and 3600 (got {args.poll_sec}).", file=sys.stderr)
+                return 2
+            if args.flush_min is not None and (args.flush_min < 1 or args.flush_min > 100):
+                print(f"ERROR: --flush-min must be between 1 and 100 (got {args.flush_min}).", file=sys.stderr)
+                return 2
+            if args.flush_idle is not None and (args.flush_idle < 1 or args.flush_idle > 3600):
+                print(f"ERROR: --flush-idle must be between 1 and 3600 (got {args.flush_idle}).", file=sys.stderr)
+                return 2
             return run_submitter_daemon(
                 cfg,
                 sub_name=args.name,
@@ -2076,10 +3309,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "resume":
             rem = resume_fleet(cfg, project_wide=args.project)
-            if not args.project and cfg.paths.project_paused_flag.is_file():
+            still_active: list[str] = []
+            proj_still_active = not args.project and cfg.paths.project_paused_flag.is_file()
+            if proj_still_active:
+                still_active.append(
+                    "PROJECT_PAUSED.flag is still active (use `lts-fleet resume --project` to clear)"
+                )
+            if cfg.paths.blocked_external_flag.is_file():
+                still_active.append(
+                    "BLOCKED_EXTERNAL.flag is still active (use `lts-fleet unblock` to clear)"
+                )
+            if still_active:
+                label = "RESUMED_LOCAL" if proj_still_active else "RESUMED"
                 print(
-                    f"RESUMED_LOCAL: removed {rem or ['(none)']}, "
-                    "but PROJECT_PAUSED.flag is still active (use `lts-fleet resume --project` to clear)."
+                    f"{label}: removed {rem or ['(none)']}, WARNING: {'; '.join(still_active)}."
                 )
             else:
                 print(f"RESUMED: removed {rem or ['(none)']}")
@@ -2088,6 +3331,12 @@ def main(argv: list[str] | None = None) -> int:
             args.action = "audit"
             return _cmd_overseer(cfg, args)
         if args.command == "ui":
+            if args.port < 0 or args.port > 65535:
+                _report_fatal_gui_error(
+                    f"--port must be between 0 and 65535 (got {args.port}).",
+                    show_dialog=True,
+                )
+                return 2
             gui_kwargs: dict[str, Any] = {
                 "config_path": cfg.config_path,
                 "host": args.host,
@@ -2098,21 +3347,57 @@ def main(argv: list[str] | None = None) -> int:
             }
             try:
                 sig = inspect.signature(run_gui_server)
-                if "reuse_existing" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    gui_kwargs["reuse_existing"] = bool(not args.no_browser and int(args.port) == 0)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if "reuse_existing" in sig.parameters or has_var_kw:
+                    gui_kwargs["reuse_existing"] = bool(
+                        not args.allow_multiple and not args.no_browser and int(args.port) == 0
+                    )
+                if "allow_multiple" in sig.parameters or has_var_kw:
+                    gui_kwargs["allow_multiple"] = bool(args.allow_multiple)
+                if "enable_tray" in sig.parameters or has_var_kw:
+                    gui_kwargs["enable_tray"] = False if args.no_tray else None
             except (TypeError, ValueError):
                 pass
             try:
                 return run_gui_server(**gui_kwargs)
             except OSError as exc:
-                print(f"ERROR: Could not start GUI server on {args.host}:{args.port}: {exc}", file=sys.stderr)
+                _report_fatal_gui_error(
+                    f"Could not start GUI server on {args.host}:{args.port}: {exc}",
+                    exc_tb=traceback.format_exc(),
+                    show_dialog=True,
+                )
                 return 2
         return 2
+    except _ForegroundStop:
+        return 143
+    except KeyboardInterrupt:
+        if not stderr_missing:
+            print("Interrupted.", file=sys.stderr)
+        return 130
     except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        _report_fatal_gui_error(str(exc), exc_tb=traceback.format_exc(), show_dialog=is_gui_launch)
         return 2
+    except SystemExit as exc:
+        if stderr_missing and not exit_logged:
+            code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+            if code != 0:
+                msg = str(exc.code) if isinstance(exc.code, str) else f"Exited with status {exc.code!r}."
+                log_path = _append_gui_error_log(f"FATAL (exit {code}): {msg}")
+                if is_gui_launch:
+                    _show_gui_error_dialog(msg, log_path=log_path)
+        raise
+    except Exception as exc:
+        if stderr_missing:
+            msg = (
+                f"Unexpected error starting LeftToSolve Fleet: {exc}"
+                if is_gui_launch
+                else f"Unexpected error: {exc}"
+            )
+            log_path = _append_gui_error_log(f"{msg}\n{traceback.format_exc().rstrip()}")
+            if is_gui_launch:
+                _show_gui_error_dialog(msg, log_path=log_path)
+            return 1
+        raise
 
 
 def gui_main(argv: list[str] | None = None) -> int:

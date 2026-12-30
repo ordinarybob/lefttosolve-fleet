@@ -5,12 +5,14 @@ Performs periodic mechanical maintenance without consuming LLM tokens:
   - Monitors external blocker recovery probes, watched file changes, and recheck deadlines
   - Runs live race checks with optional automatic worker nudges
   - Runs incremental mtime-cached primary-artifact soundness checks with deduplicated URGENT alerts
-  - Runs workspace-scoped orphan & runaway-RSS process guard (report-only by default)
+  - Runs workspace-scoped orphan & runaway-RSS process guard (enforced by default when enabled)
   - Performs periodic scratch, merged-artifact, raced-cache, and stale-rescue pruning
   - Publishes an atomic `claims/hygiene_snapshot.json` snapshot for fast read-only consumers.
 """
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import math
 import os
@@ -18,6 +20,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -27,9 +30,34 @@ from pathlib import Path
 from typing import Any
 
 from . import claims, rescue
-from .config import FleetConfig, atomic_write_text, is_link_or_junction
+from .config import (
+    CONFIG_FIELD_BOUNDS,
+    DEFAULT_MAX_PROOF_BYTES,
+    FleetConfig,
+    acquire_reapable_lock,
+    atomic_write_text,
+    clean_stale_batch_locks,
+    cleanup_stale_git_and_batch_locks,
+    derive_rss_cap_mb,
+    file_lock,
+    is_link_or_junction,
+    is_workspace_trusted_for_plugins,
+    redact_mapping,
+    redact_text_secrets,
+    release_reapable_lock,
+    replace_with_retry,
+)
+from .daemon_ctl import should_stop_daemon
 from .events import log_event, post_inbox_message, publish_bus_event, read_inbox, utc_now_iso
-from .resources import host_boot_id, lock_owner_is_alive, pid_is_alive, process_start_id
+from .resources import (
+    compute_budget,
+    hidden_subprocess_kwargs,
+    host_boot_id,
+    lock_owner_is_alive,
+    pid_is_alive,
+    process_start_id,
+    run_managed_subprocess,
+)
 
 _HARD_SOUNDNESS_PREFIXES: tuple[str, ...] = (
     "OVER_MAX_BYTES",
@@ -38,17 +66,110 @@ _HARD_SOUNDNESS_PREFIXES: tuple[str, ...] = (
     "FORBIDDEN_ADMIT",
     "FORBIDDEN_SORRYAX",
     "ILLEGAL_SET_OPTION",
-    "PROOF_HAS_SORRY",
+    "BANNED_META",
+    "INVALID_UTF8",
+    "NUL_BYTE",
+    "DOUBLE_QUOTE",
+    "FORBIDDEN_CMD",
 )
 
 _SOUNDNESS_ALERT_COOLDOWN_SEC = 900.0
 _ORPHAN_GUARD_INTERVAL_SEC = 180.0
 _MAINTENANCE_INTERVAL_SEC = 1800.0
-_DEFAULT_MAX_WORKER_RSS_MB = 14336.0
+_DEFAULT_PROBE_INTERVAL_SEC = 300.0
+_DEFAULT_VERIFY_CACHE_TTL_SEC = 28800.0
+_MIN_HANDOFF_META_RETENTION_HOURS = 336.0
+_MAX_HYGIENE_LOG_BYTES = 5 * 1024 * 1024
+_HYGIENE_LOG_BACKUPS = 1
+_HYGIENE_STATE_FILENAME = ".hygiene_state.json"
+_EXTERNAL_BLOCKER_RECHECK_EVENT = "EXTERNAL_BLOCKER_RECHECK_DUE"
+_PERSISTED_STATE_KEYS: tuple[str, ...] = (
+    "last_race_check_epoch",
+    "last_spot_check_epoch",
+    "last_orphan_guard_epoch",
+    "last_prune_epoch",
+    "last_probe_epoch",
+    "blocker_flag_mtime_ns",
+    "blocker_notified",
+    "spot_mtime_cache",
+    "last_soundness_alert",
+)
+_URL_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|apikey|token|access[_-]?token|sig|signature|secret|auth|password|passwd)=)([^&#\s\"']+)"
+)
+_CLI_SECRET_FLAG_RE = re.compile(
+    r"(?i)(\"?--(?:api[-_]?key|password|secret|access[-_]?token)\"?(?:=|[ \t]+))(?:\"[^\n\"]*\"|'[^\n']*'|[^\s\"',}\]]+)"
+)
 _WIN_DRIVE_BACKSLASH_RE = re.compile(r"[A-Za-z]:\\")
+_PYTHON_VERSIONED_EXE_RE = re.compile(r"^pythonw?3(?:\.\d+)?(?:\.exe)?$")
+_ALLOWED_WORKER_EXECUTABLES: frozenset[str] = frozenset(
+    {
+        "lean",
+        "lake",
+        "python",
+        "python3",
+        "python.exe",
+        "pythonw.exe",
+        "bash",
+        "sh",
+        "node",
+        "codex",
+        "claude",
+        "gemini",
+        "grok",
+        "oma.sh",
+        "lts-fleet",
+    }
+)
+_PYTHON_VALUE_FLAGS: frozenset[str] = frozenset({"-X", "-W", "-Q", "--check-hash-based-pycs"})
+_SHELL_VALUE_FLAGS: frozenset[str] = frozenset({"-o", "+o"})
+_NODE_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--conditions",
+        "-C",
+        "--env-file",
+        "--max-old-space-size",
+    }
+)
+_LEAN_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-j",
+        "--threads",
+        "-M",
+        "--memory",
+        "-T",
+        "--timeout",
+        "-o",
+        "--olean",
+        "-i",
+        "--ilean",
+        "-c",
+        "--c",
+        "-b",
+        "--bc",
+        "-D",
+        "--plugin",
+        "--load-dynlib",
+        "--setup",
+    }
+)
+_LAKE_DIR_FLAGS: frozenset[str] = frozenset({"-d", "--dir"})
+_LAKE_VALUE_FLAGS: frozenset[str] = frozenset({"-f", "--file", "-K", "--packages"})
+_CLI_DIR_FLAGS: frozenset[str] = frozenset({"-C", "--cd", "--cwd", "--workspace"})
 
 
-def _finite_float(val: Any, default: float, *, min_value: float | None = None) -> float:
+def _finite_float(
+    val: Any,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
     if isinstance(val, bool) or val is None:
         return default
     try:
@@ -59,7 +180,19 @@ def _finite_float(val: Any, default: float, *, min_value: float | None = None) -
         return default
     if min_value is not None and fv < min_value:
         return default
+    if max_value is not None and fv > max_value:
+        return default
     return fv
+
+
+def _hygiene_bounded_float(hyg: dict[str, Any], field: str) -> float:
+    spec = CONFIG_FIELD_BOUNDS["hygiene"][field]
+    return _finite_float(
+        hyg.get(field),
+        float(spec["default"]),
+        min_value=float(spec["min"]),
+        max_value=float(spec["max"]),
+    )
 
 
 def _hygiene_cfg(cfg: FleetConfig) -> dict[str, Any]:
@@ -77,17 +210,238 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def read_hygiene_snapshot(cfg: FleetConfig, *, max_age_sec: float = 120.0) -> dict[str, Any] | None:
-    """Strictly read-only loader for `claims/hygiene_snapshot.json`; returns None if missing, corrupt, or stale."""
+def _redact_text(text: str) -> str:
+    """Redact credentials, tokens, URL userinfo, and secret query parameters from free-form text."""
+    out = redact_text_secrets(text)
+    if not out:
+        return ""
+    out = _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = _CLI_SECRET_FLAG_RE.sub(
+        lambda m: (
+            f'{m.group(1)}"[REDACTED]"'
+            if m.group(0).rstrip().endswith('"')
+            else (
+                f"{m.group(1)}'[REDACTED]'"
+                if m.group(0).rstrip().endswith("'")
+                else f"{m.group(1)}[REDACTED]"
+            )
+        ),
+        out,
+    )
+    return out
+
+
+def _config_version_hash(cfg: FleetConfig) -> str:
+    """Return SHA-256 hex digest of `cfg.config_path` bytes, or `'none'` if missing."""
+    try:
+        cp = cfg.config_path
+        if is_link_or_junction(cp) or not cp.is_file():
+            return "none"
+        return hashlib.sha256(cp.read_bytes()).hexdigest()
+    except OSError:
+        return "none"
+
+
+def _config_mtime_ns(cfg: FleetConfig) -> int:
+    try:
+        cp = cfg.config_path
+        if is_link_or_junction(cp) or not cp.is_file():
+            return 0
+        return int(cp.stat().st_mtime_ns)
+    except OSError:
+        return 0
+
+
+def _halt_digest(halt: dict[str, Any]) -> str:
+    try:
+        compact = {
+            "paused": bool(halt.get("paused")),
+            "project_paused": bool(halt.get("project_paused")),
+            "blocked_external": bool(halt.get("blocked_external")),
+            "pause_reason": str(halt.get("pause_reason") or ""),
+            "blocked_reason": str(halt.get("blocked_reason") or ""),
+        }
+        raw = json.dumps(compact, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    except Exception:
+        return ""
+
+
+def _cooldowns_digest(cfg: FleetConfig) -> str:
+    try:
+        cd = claims.get_active_cooldowns(cfg, prune_expired=False)
+        compact: dict[str, Any] = {}
+        for scope in ("pools", "workers"):
+            src = cd.get(scope)
+            if isinstance(src, dict):
+                compact[scope] = {
+                    str(k): round(float(v.get("until_epoch") or 0.0), 1)
+                    for k, v in sorted(src.items())
+                    if isinstance(v, dict)
+                }
+            elif isinstance(src, list):
+                compact[scope] = sorted(
+                    (str(it.get("target") or it.get("pool") or it.get("worker") or ""), round(float(it.get("until_epoch") or 0.0), 1))
+                    for it in src
+                    if isinstance(it, dict)
+                )
+        raw = json.dumps(compact, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    except Exception:
+        return ""
+
+
+def _actor_kwargs(fn: Any, actor: str = "hygiene") -> dict[str, str]:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "actor" in params:
+        return {"actor": actor}
+    if "sender" in params:
+        return {"sender": actor}
+    return {}
+
+
+def _record_tick_error(
+    tick_errors: dict[str, str],
+    warnings: list[str],
+    step: str,
+    exc: BaseException | str,
+    *,
+    is_warning: bool = False,
+) -> None:
+    msg = _redact_text(str(exc)).strip()[:240]
+    if isinstance(exc, BaseException):
+        msg = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    if not msg:
+        return
+    if is_warning:
+        warnings.append(f"{step}: {msg}")
+        print(f"[hygiene] WARN {step}: {msg}", file=sys.stderr, flush=True)
+    else:
+        tick_errors[step] = msg
+        print(f"[hygiene] ERROR {step}: {msg}", file=sys.stderr, flush=True)
+
+
+def _hygiene_state_path(cfg: FleetConfig) -> Path:
+    return cfg.paths.claims_dir / _HYGIENE_STATE_FILENAME
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(v) for v in val]
+    return val
+
+
+def _load_persisted_state(cfg: FleetConfig, *, tick_errors: dict[str, str], warnings: list[str]) -> dict[str, Any]:
+    if is_link_or_junction(cfg.paths.claims_dir):
+        _record_tick_error(tick_errors, warnings, "state_load", f"claims_dir is a symlink/junction: {cfg.paths.claims_dir}")
+        return {}
+    state_path = _hygiene_state_path(cfg)
+    if is_link_or_junction(state_path):
+        _record_tick_error(tick_errors, warnings, "state_load", f"state file is a symlink/junction: {state_path}")
+        return {}
+    if not state_path.is_file():
+        return {}
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        _record_tick_error(tick_errors, warnings, "state_load", exc, is_warning=True)
+        return {}
+    if not isinstance(raw, dict):
+        _record_tick_error(tick_errors, warnings, "state_load", "persisted hygiene state is not a JSON object", is_warning=True)
+        return {}
+    loaded: dict[str, Any] = {}
+    for key in _PERSISTED_STATE_KEYS:
+        if key not in raw:
+            continue
+        val = raw[key]
+        if key in ("blocker_notified", "spot_mtime_cache", "last_soundness_alert"):
+            if isinstance(val, dict):
+                loaded[key] = dict(val)
+        elif key == "blocker_flag_mtime_ns":
+            if isinstance(val, int) and not isinstance(val, bool):
+                loaded[key] = val
+        else:
+            fv = _finite_float(val, -1.0, min_value=0.0)
+            if fv >= 0.0:
+                loaded[key] = fv
+    return loaded
+
+
+def _save_persisted_state(
+    cfg: FleetConfig,
+    state: dict[str, Any],
+    *,
+    tick_errors: dict[str, str],
+    warnings: list[str],
+) -> None:
+    if is_link_or_junction(cfg.paths.claims_dir):
+        _record_tick_error(tick_errors, warnings, "state_save", f"claims_dir is a symlink/junction: {cfg.paths.claims_dir}")
+        return
+    state_path = _hygiene_state_path(cfg)
+    if is_link_or_junction(state_path):
+        _record_tick_error(tick_errors, warnings, "state_save", f"state file is a symlink/junction: {state_path}")
+        return
+    payload: dict[str, Any] = {}
+    for key in _PERSISTED_STATE_KEYS:
+        if key in state:
+            payload[key] = _sanitize_json_value(state[key])
+    try:
+        atomic_write_text(state_path, json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
+    except (OSError, ValueError, TypeError) as exc:
+        _record_tick_error(tick_errors, warnings, "state_save", exc)
+
+
+def _maildir_has_link(cfg: FleetConfig, worker: str) -> bool:
+    base = cfg.paths.inbox_dir / worker
+    for cand in (cfg.paths.claims_dir, cfg.paths.inbox_dir, base, base / "new", base / "acked", base / "quarantine", base / "tmp"):
+        if is_link_or_junction(cand):
+            return True
+    return False
+
+
+def read_hygiene_snapshot(
+    cfg: FleetConfig,
+    *,
+    max_age_sec: float = 120.0,
+    expected_window_minutes: int | None = None,
+    allow_future_skew_sec: float = 60.0,
+) -> dict[str, Any] | None:
+    """Strictly read-only loader for `claims/hygiene_snapshot.json` validating freshness, skew, and schema."""
     if isinstance(max_age_sec, bool) or not isinstance(max_age_sec, (int, float)):
         return None
     limit = float(max_age_sec)
     if not math.isfinite(limit) or limit < 0.0:
         return None
 
+    if isinstance(allow_future_skew_sec, bool) or not isinstance(allow_future_skew_sec, (int, float)):
+        return None
+    future_skew = float(allow_future_skew_sec)
+    if not math.isfinite(future_skew) or future_skew < 0.0:
+        return None
+
+    if expected_window_minutes is not None:
+        if isinstance(expected_window_minutes, bool) or not isinstance(expected_window_minutes, int) or expected_window_minutes <= 0:
+            return None
+
     snap_path = cfg.paths.hygiene_snapshot_file
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(snap_path) or not snap_path.is_file():
+        return None
+    try:
+        st_mtime = snap_path.stat().st_mtime
+    except OSError:
+        return None
     data = _read_json_dict(snap_path)
     if data is None:
+        return None
+
+    if not isinstance(data.get("hygiene"), dict) and not ("workers" in data and "fleet_flags" in data):
         return None
 
     raw_ts = data.get("ts_epoch")
@@ -97,9 +451,69 @@ def read_hygiene_snapshot(cfg: FleetConfig, *, max_age_sec: float = 120.0) -> di
     if not math.isfinite(ts_epoch) or ts_epoch <= 0.0:
         return None
 
-    age = time.time() - ts_epoch
+    now = time.time()
+    if ts_epoch > now + future_skew or st_mtime > now + future_skew:
+        return None
+
+    age = max(now - ts_epoch, now - st_mtime)
     if age > limit:
         return None
+
+    if expected_window_minutes is not None:
+        raw_win = data.get("window_minutes")
+        if isinstance(raw_win, bool) or raw_win != expected_window_minutes:
+            return None
+
+    hyg_meta = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
+
+    snap_cfg_ver = data.get("config_version")
+    if not isinstance(snap_cfg_ver, str) or not snap_cfg_ver:
+        snap_cfg_ver = hyg_meta.get("config_version")
+    if isinstance(snap_cfg_ver, str) and snap_cfg_ver:
+        cur_cfg_ver = _config_version_hash(cfg)
+        if cur_cfg_ver and snap_cfg_ver != cur_cfg_ver:
+            return None
+
+    snap_cfg_mtime = data.get("config_mtime_ns")
+    if snap_cfg_mtime is None:
+        snap_cfg_mtime = hyg_meta.get("config_mtime_ns")
+    if isinstance(snap_cfg_mtime, int) and not isinstance(snap_cfg_mtime, bool) and snap_cfg_mtime > 0:
+        cur_cfg_mtime = _config_mtime_ns(cfg)
+        if cur_cfg_mtime > 0 and cur_cfg_mtime != snap_cfg_mtime:
+            return None
+
+    cur_halt: dict[str, Any] | None = None
+    snap_halt_digest = data.get("halt_digest")
+    if not isinstance(snap_halt_digest, str) or not snap_halt_digest:
+        snap_halt_digest = hyg_meta.get("halt_digest")
+    if isinstance(snap_halt_digest, str) and snap_halt_digest:
+        try:
+            cur_halt = claims.halt_state(cfg)
+        except Exception:
+            cur_halt = None
+        if cur_halt is not None and _halt_digest(cur_halt) != snap_halt_digest:
+            return None
+    elif isinstance(hyg_meta.get("halt"), dict):
+        try:
+            cur_halt = claims.halt_state(cfg)
+        except Exception:
+            cur_halt = None
+        if cur_halt is not None:
+            snap_h = hyg_meta["halt"]
+            if (
+                bool(snap_h.get("paused")) != bool(cur_halt.get("paused"))
+                or bool(snap_h.get("blocked_external")) != bool(cur_halt.get("blocked_external"))
+                or bool(snap_h.get("project_paused")) != bool(cur_halt.get("project_paused"))
+            ):
+                return None
+
+    snap_cd_digest = data.get("cooldowns_digest")
+    if not isinstance(snap_cd_digest, str) or not snap_cd_digest:
+        snap_cd_digest = hyg_meta.get("cooldowns_digest")
+    if isinstance(snap_cd_digest, str) and snap_cd_digest:
+        cur_cd_digest = _cooldowns_digest(cfg)
+        if cur_cd_digest and snap_cd_digest != cur_cd_digest:
+            return None
     return data
 
 
@@ -133,16 +547,200 @@ def _worker_boundary_prefixes(cfg: FleetConfig) -> tuple[Path, tuple[str, ...]]:
     return resolved, tuple(prefixes)
 
 
-def _cmdline_in_workers_boundary(cmdline: str, prefixes: tuple[str, ...]) -> bool:
-    """Return True iff `cmdline` references a token starting at the resolved `<workspace>/workers/` boundary."""
-    if not cmdline or not prefixes:
+def _tokenize_cmdline(cmdline: str) -> list[str]:
+    text = str(cmdline or "").strip()
+    if not text:
+        return []
+    use_non_posix = sys.platform == "win32" or bool(_WIN_DRIVE_BACKSLASH_RE.search(text))
+    try:
+        raw_tokens = shlex.split(text, posix=not use_non_posix)
+    except ValueError:
+        raw_tokens = text.split()
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
+        if tok:
+            tokens.append(tok)
+    return tokens
+
+
+def _normalized_exe_name(token: str) -> str:
+    tok = str(token or "").strip().strip('"').strip("'").replace("\\", "/")
+    if not tok:
+        return ""
+    return tok.rsplit("/", 1)[-1].lower()
+
+
+def _is_allowed_worker_executable(token: str) -> bool:
+    """Return True iff `token` names an allowlisted worker/compiler executable."""
+    base = _normalized_exe_name(token)
+    if not base:
         return False
-    norm_cmd = cmdline.replace("\\", "/")
-    flags = re.IGNORECASE if sys.platform == "win32" else 0
-    for pref in prefixes:
-        if re.search(rf"""(?:^|[\s"'=]){re.escape(pref)}""", norm_cmd, flags):
+    if base in _ALLOWED_WORKER_EXECUTABLES or _PYTHON_VERSIONED_EXE_RE.fullmatch(base):
+        return True
+    for ext in (".exe", ".cmd", ".bat"):
+        if base.endswith(ext) and base[: -len(ext)] in _ALLOWED_WORKER_EXECUTABLES:
             return True
     return False
+
+
+def _token_in_boundary_prefixes(token: str, prefixes: tuple[str, ...]) -> bool:
+    raw = str(token or "").strip().strip('"').strip("'")
+    if not raw or not prefixes:
+        return False
+    norm = raw.replace("\\", "/")
+    if sys.platform == "win32" and norm.startswith("//?/"):
+        norm = norm[4:]
+    norm = os.path.normpath(norm).replace("\\", "/")
+    if sys.platform == "win32":
+        norm = norm.lower()
+    return any(norm.startswith(pref) for pref in prefixes)
+
+
+def _tokens_match_workers_boundary(tokens: list[str], prefixes: tuple[str, ...]) -> bool:
+    """Inspect parsed executable and entrypoint/script tokens against resolved `<workspace>/workers/`."""
+    if not tokens or not prefixes:
+        return False
+    exe = tokens[0]
+    if not _is_allowed_worker_executable(exe):
+        return False
+    if _token_in_boundary_prefixes(exe, prefixes):
+        return True
+
+    base = _normalized_exe_name(exe)
+    stem = base
+    for ext in (".exe", ".cmd", ".bat"):
+        if stem.endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+
+    args = tokens[1:]
+    if stem in ("python", "python3", "pythonw") or _PYTHON_VERSIONED_EXE_RE.fullmatch(base):
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                return (i + 1) < len(args) and _token_in_boundary_prefixes(args[i + 1], prefixes)
+            if tok in ("-c", "-m") or tok.startswith("-c") or tok.startswith("-m"):
+                return False
+            if tok in _PYTHON_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return _token_in_boundary_prefixes(tok, prefixes)
+        return False
+
+    if stem in ("bash", "sh"):
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                return (i + 1) < len(args) and _token_in_boundary_prefixes(args[i + 1], prefixes)
+            if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+                return False
+            if tok in _SHELL_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith(("-", "+")):
+                i += 1
+                continue
+            return _token_in_boundary_prefixes(tok, prefixes)
+        return False
+
+    if stem == "node":
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                return (i + 1) < len(args) and _token_in_boundary_prefixes(args[i + 1], prefixes)
+            if tok in ("-e", "--eval", "-p", "--print"):
+                return False
+            if tok in _NODE_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return _token_in_boundary_prefixes(tok, prefixes)
+        return False
+
+    if stem == "lean":
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                return (i + 1) < len(args) and _token_in_boundary_prefixes(args[i + 1], prefixes)
+            if tok in ("-R", "--root"):
+                if (i + 1) < len(args) and _token_in_boundary_prefixes(args[i + 1], prefixes):
+                    return True
+                i += 2
+                continue
+            if tok.startswith("--root="):
+                if _token_in_boundary_prefixes(tok.split("=", 1)[1], prefixes):
+                    return True
+                i += 1
+                continue
+            if tok in _LEAN_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return _token_in_boundary_prefixes(tok, prefixes)
+        return False
+
+    if stem == "lake":
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok in _LAKE_DIR_FLAGS:
+                if (i + 1) < len(args) and _token_in_boundary_prefixes(args[i + 1], prefixes):
+                    return True
+                i += 2
+                continue
+            if tok.startswith("--dir="):
+                if _token_in_boundary_prefixes(tok.split("=", 1)[1], prefixes):
+                    return True
+                i += 1
+                continue
+            if tok in _LAKE_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if tok == "env" and (i + 1) < len(args):
+                return _tokens_match_workers_boundary(args[i + 1 :], prefixes)
+            return _token_in_boundary_prefixes(tok, prefixes)
+        return False
+
+    # CLI agents / wrappers (codex, claude, gemini, grok, oma.sh, lts-fleet)
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in _CLI_DIR_FLAGS:
+            if (i + 1) < len(args) and _token_in_boundary_prefixes(args[i + 1], prefixes):
+                return True
+            i += 2
+            continue
+        for pref_flag in ("--cd=", "--cwd=", "--workspace="):
+            if tok.startswith(pref_flag):
+                if _token_in_boundary_prefixes(tok.split("=", 1)[1], prefixes):
+                    return True
+                break
+        i += 1
+    return False
+
+
+def _cmdline_in_workers_boundary(cmdline: str, prefixes: tuple[str, ...]) -> bool:
+    """Return True iff `cmdline` invokes an allowlisted worker/compiler executable targeting `<workspace>/workers/`."""
+    if not cmdline or not prefixes:
+        return False
+    tokens = _tokenize_cmdline(cmdline)
+    return _tokens_match_workers_boundary(tokens, prefixes)
 
 
 def _known_live_compile_slot_pids(cfg: FleetConfig) -> set[int]:
@@ -155,8 +753,38 @@ def _known_live_compile_slot_pids(cfg: FleetConfig) -> set[int]:
         meta = _read_json_dict(path)
         if meta is None:
             continue
+        raw_pid = meta.get("pid")
+        if isinstance(raw_pid, bool):
+            continue
         try:
-            pid = int(meta.get("pid") or 0)
+            pid = int(raw_pid or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0 and lock_owner_is_alive(meta):
+            pids.add(pid)
+    return pids
+
+
+def _known_live_ticket_and_interactive_pids(cfg: FleetConfig) -> set[int]:
+    """Collect PIDs of live owners of `worker_interactive_*.lock`, `wait_*.ticket`, and `atomic_tickets/*.ticket`."""
+    pids: set[int] = set()
+    candidates: list[Path] = []
+    slots_dir = cfg.paths.slots_dir
+    if slots_dir.is_dir() and not is_link_or_junction(slots_dir):
+        candidates.extend(sorted(slots_dir.glob("worker_interactive_*.lock")))
+        candidates.extend(sorted(slots_dir.glob("wait_*.ticket")))
+    tdir = cfg.paths.atomic_tickets_dir
+    if tdir.is_dir() and not is_link_or_junction(tdir):
+        candidates.extend(sorted(tdir.glob("*.ticket")))
+    for path in candidates:
+        meta = _read_json_dict(path)
+        if meta is None:
+            continue
+        raw_pid = meta.get("pid")
+        if isinstance(raw_pid, bool):
+            continue
+        try:
+            pid = int(raw_pid or 0)
         except (TypeError, ValueError):
             continue
         if pid > 0 and lock_owner_is_alive(meta):
@@ -183,14 +811,129 @@ def _known_live_daemon_pids(cfg: FleetConfig) -> set[int]:
         meta = _read_json_dict(path)
         if meta is None:
             continue
+        raw_pid = meta.get("pid")
+        if isinstance(raw_pid, bool):
+            continue
         try:
-            pid = int(meta.get("pid") or 0)
+            pid = int(raw_pid or 0)
         except (TypeError, ValueError):
             continue
         if pid > 0 and lock_owner_is_alive(meta):
             pids.add(pid)
 
     return pids
+
+
+def _build_children_map(procs: list[dict[str, Any]]) -> dict[int, list[int]]:
+    children: dict[int, list[int]] = {}
+    for proc in procs:
+        try:
+            pid = int(proc.get("pid") or 0)
+            ppid = int(proc.get("ppid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0 and ppid > 0 and pid != ppid:
+            children.setdefault(ppid, []).append(pid)
+    return children
+
+
+def _expand_descendant_pids(roots: set[int], children_by_ppid: dict[int, list[int]]) -> set[int]:
+    """Return `roots` plus all live child/grandchild PIDs reachable through `children_by_ppid`."""
+    protected: set[int] = set()
+    stack = [p for p in roots if isinstance(p, int) and not isinstance(p, bool) and p > 0]
+    while stack:
+        cur = stack.pop()
+        if cur in protected:
+            continue
+        protected.add(cur)
+        for child in children_by_ppid.get(cur, ()):
+            if child not in protected:
+                stack.append(child)
+    return protected
+
+
+def _os_descendant_pids(roots: set[int]) -> set[int]:
+    """Query live OS parent-child map to capture freshly spawned descendants of `roots` before kill."""
+    valid_roots = {p for p in roots if isinstance(p, int) and not isinstance(p, bool) and p > 0}
+    if not valid_roots:
+        return set()
+    children: dict[int, list[int]] = {}
+    if sys.platform.startswith("linux") and Path("/proc").is_dir():
+        try:
+            for pd in os.listdir("/proc"):
+                if not pd.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pd}/status", encoding="utf-8", errors="replace") as f:
+                        for ln in f:
+                            if ln.startswith("PPid:"):
+                                pp = int(ln.split()[1])
+                                cp = int(pd)
+                                if cp > 0 and pp > 0 and cp != pp:
+                                    children.setdefault(pp, []).append(cp)
+                                break
+                except (OSError, ValueError, IndexError):
+                    continue
+        except OSError:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["ps", "-axo", "pid=,ppid="],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if res.returncode == 0:
+                for ln in res.stdout.splitlines():
+                    parts = ln.split()
+                    if len(parts) >= 2:
+                        try:
+                            cp, pp = int(parts[0]), int(parts[1])
+                            if cp > 0 and pp > 0 and cp != pp:
+                                children.setdefault(pp, []).append(cp)
+                        except ValueError:
+                            continue
+        except Exception:
+            pass
+    elif sys.platform == "win32":
+        ps_bin = shutil.which("powershell") or shutil.which("pwsh") or "powershell"
+        ps_cmd = (
+            "$ErrorActionPreference='Stop'; "
+            "@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId) | "
+            "ConvertTo-Json -Compress"
+        )
+        try:
+            res = subprocess.run(
+                [ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if res.returncode == 0 and (res.stdout or "").strip():
+                parsed = json.loads(res.stdout)
+                items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        cp = int(item.get("ProcessId") or 0)
+                        pp = int(item.get("ParentProcessId") or 0)
+                        if cp > 0 and pp > 0 and cp != pp:
+                            children.setdefault(pp, []).append(cp)
+                    except (TypeError, ValueError):
+                        continue
+        except Exception:
+            pass
+    return _expand_descendant_pids(valid_roots, children)
 
 
 def _enumerate_processes_linux() -> tuple[list[dict[str, Any]], str]:
@@ -243,7 +986,6 @@ def _enumerate_processes_linux() -> tuple[list[dict[str, Any]], str]:
                 "ppid": ppid,
                 "rss_mb": rss_mb,
                 "cmdline": cmdline,
-                "proc_start": process_start_id(pid),
             }
         )
     return procs, ""
@@ -259,6 +1001,7 @@ def _enumerate_processes_macos() -> tuple[list[dict[str, Any]], str]:
             errors="replace",
             timeout=10,
             check=False,
+            **hidden_subprocess_kwargs(),
         )
     except Exception as exc:
         return [], f"macos_ps_failed: {exc}"
@@ -284,7 +1027,6 @@ def _enumerate_processes_macos() -> tuple[list[dict[str, Any]], str]:
                 "ppid": ppid,
                 "rss_mb": round(max(0, rss_kb) / 1024.0, 2),
                 "cmdline": cmdline,
-                "proc_start": process_start_id(pid),
             }
         )
     return procs, ""
@@ -306,8 +1048,7 @@ def _enumerate_processes_windows() -> tuple[list[dict[str, Any]], str]:
         "timeout": 15,
         "check": False,
     }
-    if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    kwargs.update(hidden_subprocess_kwargs())
 
     try:
         res = subprocess.run(
@@ -352,7 +1093,6 @@ def _enumerate_processes_windows() -> tuple[list[dict[str, Any]], str]:
                 "ppid": ppid,
                 "rss_mb": rss_mb,
                 "cmdline": cmdline,
-                "proc_start": process_start_id(pid),
             }
         )
     return procs, ""
@@ -389,7 +1129,7 @@ def _terminate_verified_pid(pid: int, *, expected_start: str = "") -> bool:
                 capture_output=True,
                 timeout=10,
                 check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                **hidden_subprocess_kwargs(),
             )
             return res.returncode == 0 or not pid_is_alive(pid, treat_permission_error_alive=False)
         except Exception:
@@ -434,8 +1174,12 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
         terminating strictly verified PIDs and logs `hygiene_reap` (`touch_hb=False`) when
         `enforce=True`.
     """
-    hyg = _hygiene_cfg(cfg)
-    max_rss_mb = _finite_float(hyg.get("max_worker_rss_mb"), _DEFAULT_MAX_WORKER_RSS_MB, min_value=256.0)
+    max_rss_mb = float(
+        derive_rss_cap_mb(
+            compute_budget(cfg.aggressiveness, overrides=cfg.data.get("resources")).lean_memory_mb,
+            verify=False,
+        )
+    )
     resolved_workers, prefixes = _worker_boundary_prefixes(cfg)
     procs, enum_err = _enumerate_processes()
 
@@ -455,7 +1199,13 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
 
     own_pid = os.getpid()
     own_ppid = os.getppid() if hasattr(os, "getppid") else 0
-    protected_pids = _known_live_daemon_pids(cfg) | _known_live_compile_slot_pids(cfg)
+    children_by_ppid = _build_children_map(procs)
+    tree_roots = (
+        _known_live_daemon_pids(cfg)
+        | _known_live_compile_slot_pids(cfg)
+        | _known_live_ticket_and_interactive_pids(cfg)
+    )
+    protected_pids = _expand_descendant_pids(tree_roots, children_by_ppid)
     protected_pids.add(own_pid)
     if own_ppid > 1:
         protected_pids.add(own_ppid)
@@ -476,13 +1226,11 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
 
         if pid <= 1 or pid in protected_pids:
             continue
-        if not _cmdline_in_workers_boundary(cmdline, prefixes):
+        tokens = _tokenize_cmdline(cmdline)
+        if not tokens or not _is_allowed_worker_executable(tokens[0]):
             continue
-
-        if "proc_start" in proc:
-            captured_start = str(proc.get("proc_start") or "").strip()
-        else:
-            captured_start = process_start_id(pid).strip()
+        if not _tokens_match_workers_boundary(tokens, prefixes):
+            continue
 
         matched_count += 1
         reasons: list[str] = []
@@ -505,19 +1253,35 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
             continue
 
         reason_str = "; ".join(reasons)
+        safe_cmdline = _redact_text(cmdline)
         entry = {
             "pid": pid,
             "ppid": ppid,
             "rss_mb": round(rss_mb, 2),
             "reason": reason_str,
             "reasons": reasons,
-            "cmdline": cmdline[:240],
+            "cmdline": safe_cmdline[:240],
         }
         flagged.append(entry)
 
         if enforce:
-            # Re-verify PID is not protected and proc_start matches captured snapshot immediately before kill
-            if pid <= 1 or pid == os.getpid() or pid in protected_pids:
+            if "proc_start" in proc:
+                captured_start = str(proc.get("proc_start") or "").strip()
+            else:
+                captured_start = process_start_id(pid).strip()
+            # Re-verify PID is not protected (including freshly acquired locks/descendants) and proc_start matches
+            fresh_roots = (
+                _known_live_daemon_pids(cfg)
+                | _known_live_compile_slot_pids(cfg)
+                | _known_live_ticket_and_interactive_pids(cfg)
+            )
+            fresh_protected = _expand_descendant_pids(fresh_roots, children_by_ppid)
+            if fresh_roots:
+                fresh_protected |= _os_descendant_pids(fresh_roots)
+            fresh_protected.add(own_pid)
+            if own_ppid > 1:
+                fresh_protected.add(own_ppid)
+            if pid <= 1 or pid == os.getpid() or pid in fresh_protected:
                 continue
             if not captured_start:
                 continue
@@ -526,17 +1290,20 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
                 continue
             if _terminate_verified_pid(pid, expected_start=captured_start):
                 reaped.append(entry)
-                log_event(
-                    cfg,
-                    "hygiene",
-                    "hygiene_reap",
-                    touch_hb=False,
-                    pid=pid,
-                    ppid=ppid,
-                    rss_mb=round(rss_mb, 2),
-                    reason=reason_str,
-                    cmdline=cmdline[:200],
-                )
+                try:
+                    log_event(
+                        cfg,
+                        "hygiene",
+                        "hygiene_reap",
+                        touch_hb=False,
+                        pid=pid,
+                        ppid=ppid,
+                        rss_mb=round(rss_mb, 2),
+                        reason=reason_str,
+                        cmdline=safe_cmdline[:200],
+                    )
+                except Exception as exc:
+                    print(f"[hygiene] WARN orphan_reap_log: {_redact_text(str(exc))[:200]}", file=sys.stderr, flush=True)
 
     return {
         "ts": utc_now_iso(),
@@ -552,22 +1319,75 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
     }
 
 
+def _split_windows_argv(text: str) -> list[str]:
+    """Parse a Windows command line preserving backslashes and unquoting embedded paired quotes."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    token_started = False
+    for ch in text:
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            else:
+                buf.append(ch)
+            token_started = True
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+                token_started = True
+            elif ch.isspace():
+                if token_started:
+                    tok = "".join(buf)
+                    if not tok.strip():
+                        raise ValueError("probe_cmd entries must be non-empty.")
+                    tokens.append(tok)
+                    buf = []
+                    token_started = False
+            else:
+                buf.append(ch)
+                token_started = True
+    if in_quote is not None:
+        raise ValueError("No closing quotation")
+    if token_started:
+        tok = "".join(buf)
+        if not tok.strip():
+            raise ValueError("probe_cmd entries must be non-empty.")
+        tokens.append(tok)
+    return tokens
+
+
+def _validate_argv_list(raw: Any, *, name: str) -> list[str]:
+    if not isinstance(raw, list):
+        raise ValueError(f"{name} must be a list of non-empty strings.")
+    cleaned: list[str] = []
+    for idx, tok in enumerate(raw):
+        if not isinstance(tok, str):
+            raise ValueError(f"{name}[{idx}] must be a string.")
+        if "\x00" in tok:
+            raise ValueError(f"{name}[{idx}] must not contain NUL bytes.")
+        if not tok.strip():
+            raise ValueError(f"{name}[{idx}] must be non-empty.")
+        cleaned.append(tok)
+    return cleaned
+
+
 def _split_probe_argv(probe_cmd: Any) -> list[str]:
+    if probe_cmd is None:
+        return []
     if isinstance(probe_cmd, list):
-        return [str(tok) for tok in probe_cmd if str(tok).strip()]
-    text = str(probe_cmd or "").strip()
+        return _validate_argv_list(probe_cmd, name="probe_cmd")
+    if not isinstance(probe_cmd, str):
+        raise ValueError("probe_cmd must be a string or list of strings.")
+    if "\x00" in probe_cmd:
+        raise ValueError("probe_cmd must not contain NUL bytes.")
+    text = probe_cmd.strip()
     if not text:
         return []
-    if sys.platform == "win32" and _WIN_DRIVE_BACKSLASH_RE.search(text):
-        raw_tokens = shlex.split(text, posix=False)
-        cleaned: list[str] = []
-        for tok in raw_tokens:
-            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
-                cleaned.append(tok[1:-1])
-            else:
-                cleaned.append(tok)
-        return cleaned
-    return shlex.split(text)
+    if sys.platform == "win32" or _WIN_DRIVE_BACKSLASH_RE.search(text):
+        return _split_windows_argv(text)
+    tokens = shlex.split(text)
+    return _validate_argv_list(tokens, name="probe_cmd")
 
 
 def check_external_blocker_recovery(cfg: FleetConfig, *, state: dict[str, Any]) -> dict[str, Any]:
@@ -576,9 +1396,10 @@ def check_external_blocker_recovery(cfg: FleetConfig, *, state: dict[str, Any]) 
     Publishes deduplicated neutral advisories via `publish_bus_event(cfg, "hygiene", event_type, ...)`.
     """
     flag = cfg.paths.blocked_external_flag
-    if is_link_or_junction(flag) or not flag.is_file():
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(flag) or not flag.is_file():
         state.pop("blocker_flag_mtime_ns", None)
         state.pop("blocker_notified", None)
+        state.pop("last_probe_epoch", None)
         return {"active": False, "signals": [], "published": []}
 
     try:
@@ -593,6 +1414,7 @@ def check_external_blocker_recovery(cfg: FleetConfig, *, state: dict[str, Any]) 
     if state.get("blocker_flag_mtime_ns") != flag_mtime_ns:
         state["blocker_flag_mtime_ns"] = flag_mtime_ns
         state["blocker_notified"] = {}
+        state.pop("last_probe_epoch", None)
     notified: dict[str, float] = state.setdefault("blocker_notified", {})
 
     ov_cfg = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
@@ -600,49 +1422,71 @@ def check_external_blocker_recovery(cfg: FleetConfig, *, state: dict[str, Any]) 
     probe_cmd_raw = ext_cfg.get("probe_cmd", "")
     watch_files_raw = ext_cfg.get("watch_files", [])
     max_hours = _finite_float(ext_cfg.get("max_blocked_hours_before_recheck"), 4.0, min_value=0.001)
+    probe_interval_sec = _finite_float(
+        ext_cfg.get("probe_interval_sec"),
+        _DEFAULT_PROBE_INTERVAL_SEC,
+        min_value=0.0,
+    )
 
+    now = time.time()
     signals_to_emit: list[tuple[str, str, str, dict[str, Any]]] = []
     probe_rc: int | None = None
     probe_error = ""
+    probe_throttled = False
+    publish_errors: list[str] = []
 
-    # 1. Optional recovery probe command (shell=False, 15s timeout)
+    # 1. Optional recovery probe command (shell=False, 15s managed tree-kill timeout, throttled)
     try:
         probe_argv = _split_probe_argv(probe_cmd_raw)
     except ValueError as exc:
         probe_argv = []
-        probe_error = f"invalid_probe_cmd: {exc}"
+        probe_error = f"invalid_probe_cmd: {_redact_text(str(exc))[:180]}"
 
     if probe_argv:
-        run_kwargs: dict[str, Any] = {
-            "cwd": str(cfg.paths.root) if cfg.paths.root.is_dir() else None,
-            "shell": False,
-            "timeout": 15,
-            "capture_output": True,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "check": False,
-        }
-        if sys.platform == "win32":
-            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        try:
-            proc = subprocess.run(probe_argv, **run_kwargs)
-            probe_rc = int(proc.returncode)
-            if probe_rc == 0:
-                signals_to_emit.append(
-                    (
-                        "EXTERNAL_BLOCKER_RECOVERED",
-                        "EXTERNAL_BLOCKER_RECOVERED",
-                        f"External blocker recovery probe succeeded (rc=0) for: {blocker_reason}",
-                        {
-                            "reason": blocker_reason,
-                            "probe_rc": 0,
-                            "probe_stdout": (proc.stdout or "").strip()[:200],
-                        },
-                    )
+        last_probe = _finite_float(state.get("last_probe_epoch"), 0.0, min_value=0.0)
+        if last_probe > 0.0 and now >= last_probe and (now - last_probe) < probe_interval_sec:
+            probe_throttled = True
+        elif not is_workspace_trusted_for_plugins(cfg.paths.root):
+            probe_error = "untrusted_workspace: skipped overseer.external_blocker.probe_cmd"
+            print(
+                f"[warn] Skipping overseer.external_blocker.probe_cmd in untrusted workspace "
+                f"({cfg.paths.root}); trust workspace plugins to enable workspace hooks.",
+                file=sys.stderr,
+            )
+            try:
+                log_event(
+                    cfg,
+                    "hygiene",
+                    "probe_cmd_skipped_untrusted",
+                    touch_hb=False,
+                    reason=probe_error,
                 )
-        except Exception as exc:
-            probe_error = str(exc)[:200]
+            except Exception as exc:
+                publish_errors.append(f"probe_skip_log: {_redact_text(str(exc))[:160]}")
+        else:
+            state["last_probe_epoch"] = now
+            cwd = cfg.paths.root if cfg.paths.root.is_dir() else None
+            try:
+                proc = run_managed_subprocess(probe_argv, cwd=cwd, timeout=15.0)
+                if proc.timed_out:
+                    probe_error = "probe_cmd timed out after 15s"
+                else:
+                    probe_rc = int(proc.returncode)
+                    if probe_rc == 0:
+                        signals_to_emit.append(
+                            (
+                                "EXTERNAL_BLOCKER_RECOVERED",
+                                "EXTERNAL_BLOCKER_RECOVERED",
+                                f"External blocker recovery probe succeeded (rc=0) for: {blocker_reason}",
+                                {
+                                    "reason": blocker_reason,
+                                    "probe_rc": 0,
+                                    "probe_stdout": _redact_text((proc.stdout or "").strip())[:200],
+                                },
+                            )
+                        )
+            except Exception as exc:
+                probe_error = _redact_text(str(exc))[:200]
 
     # 2. Watched dependency file mtime changes since blocker creation
     if isinstance(watch_files_raw, list):
@@ -654,7 +1498,7 @@ def check_external_blocker_recovery(cfg: FleetConfig, *, state: dict[str, Any]) 
             if not cand.is_absolute():
                 cand = cfg.paths.root / cand
             try:
-                if not cand.exists():
+                if is_link_or_junction(cand) or not cand.exists():
                     continue
                 wf_st = cand.stat()
             except OSError:
@@ -676,14 +1520,13 @@ def check_external_blocker_recovery(cfg: FleetConfig, *, state: dict[str, Any]) 
                 )
 
     # 3. Blocker age >= max_blocked_hours_before_recheck
-    now = time.time()
     blocked_hours = max(0.0, (now - flag_mtime) / 3600.0)
     if blocked_hours >= max_hours:
         bucket = max(1, int(blocked_hours // max_hours))
-        dedup_key = f"BLOCKER_RECHECK_DUE:{bucket}"
+        dedup_key = f"{_EXTERNAL_BLOCKER_RECHECK_EVENT}:{bucket}"
         signals_to_emit.append(
             (
-                "BLOCKER_RECHECK_DUE",
+                _EXTERNAL_BLOCKER_RECHECK_EVENT,
                 dedup_key,
                 f"External blocker active for {blocked_hours:.2f}h (>= {max_hours:.2f}h): recheck due ({blocker_reason})",
                 {
@@ -704,7 +1547,10 @@ def check_external_blocker_recovery(cfg: FleetConfig, *, state: dict[str, Any]) 
             publish_bus_event(cfg, "hygiene", event_type, summary=summary, payload=payload)
             notified[dedup_key] = now
             published.append(event_type)
-        except Exception:
+        except Exception as exc:
+            err_msg = f"publish_bus_event({event_type}): {_redact_text(str(exc))[:160]}"
+            publish_errors.append(err_msg)
+            print(f"[hygiene] ERROR blocker_recovery: {err_msg}", file=sys.stderr, flush=True)
             continue
 
     result: dict[str, Any] = {
@@ -712,18 +1558,20 @@ def check_external_blocker_recovery(cfg: FleetConfig, *, state: dict[str, Any]) 
         "reason": blocker_reason,
         "blocked_hours": round(blocked_hours, 2),
         "probe_rc": probe_rc,
+        "probe_throttled": probe_throttled,
+        "probe_interval_sec": probe_interval_sec,
         "signals": fired_types,
         "published": published,
     }
     if probe_error:
         result["probe_error"] = probe_error
+    if publish_errors:
+        result["publish_errors"] = publish_errors
     return result
 
 
 def _clean_stranded_submitter_batch_locks(cfg: FleetConfig) -> list[str]:
     """Remove dead-PID stranded `.oma/batch/{lock,send.lock}` directories in submitter checkouts."""
-    from .submitter import _oma_batch_lock_is_live
-
     repos: list[Path] = []
     seen_resolved: set[Path] = set()
 
@@ -747,48 +1595,48 @@ def _clean_stranded_submitter_batch_locks(cfg: FleetConfig) -> list[str]:
                 _add_repo(child / "open-math-agents")
 
     cleaned: list[str] = []
-    now = time.time()
     for sub_oma in repos:
-        bdir = sub_oma / ".oma" / "batch"
-        if is_link_or_junction(bdir) or not bdir.is_dir():
+        if is_link_or_junction(sub_oma.parent):
             continue
-        for lname in ("lock", "send.lock"):
-            ldir = bdir / lname
-            if is_link_or_junction(ldir) or not ldir.is_dir():
-                continue
-            if _oma_batch_lock_is_live(ldir):
-                continue
-            try:
-                has_pid_file = (ldir / "pid").is_file()
-                age = now - ldir.stat().st_mtime
-            except OSError:
-                continue
-            if not has_pid_file and age <= 30.0:
-                continue
-            shutil.rmtree(ldir, ignore_errors=True)
-            if not ldir.exists():
-                cleaned.append(f"{sub_oma.parent.name}/.oma/batch/{lname}")
+        for rel in clean_stale_batch_locks(sub_oma, stale_sec=30.0):
+            cleaned.append(f"{sub_oma.parent.name}/{rel}")
 
     if cleaned:
-        log_event(
-            cfg,
-            "hygiene",
-            "hygiene_reap",
-            touch_hb=False,
-            target="stranded_batch_lock",
-            cleaned=cleaned,
-        )
+        try:
+            log_event(
+                cfg,
+                "hygiene",
+                "hygiene_reap",
+                touch_hb=False,
+                target="stranded_batch_lock",
+                cleaned=cleaned,
+            )
+        except Exception as exc:
+            print(f"[hygiene] WARN batch_lock_log: {_redact_text(str(exc))[:200]}", file=sys.stderr, flush=True)
     return cleaned
 
 
-def _has_unread_soundness_alert(cfg: FleetConfig, worker: str, rel_file: str) -> bool:
+def _has_unread_soundness_alert(
+    cfg: FleetConfig,
+    worker: str,
+    rel_file: str,
+    *,
+    errors: list[str] | None = None,
+) -> bool:
+    if _maildir_has_link(cfg, worker):
+        if errors is not None:
+            errors.append(f"inbox_link_rejected({worker})")
+        return False
     try:
         for msg in read_inbox(cfg, worker, unread_only=True):
             text = str(msg.get("message") or "")
             if rel_file in text and "Soundness" in text:
                 return True
-    except Exception:
-        pass
+    except Exception as exc:
+        err_msg = f"read_inbox({worker}): {type(exc).__name__}: {_redact_text(str(exc))[:160]}"
+        if errors is not None:
+            errors.append(err_msg)
+        print(f"[hygiene] WARN {err_msg}", file=sys.stderr, flush=True)
     return False
 
 
@@ -800,24 +1648,48 @@ def _run_incremental_soundness_check(
     force_all: bool,
     now: float,
 ) -> dict[str, Any]:
-    """Incremental mtime-cached soundness check across worker `proofs/` and `reductions/`."""
+    """Incremental mtime/size/config-cached soundness check across worker `proofs/` and `reductions/`."""
     from . import overseer
+    from .setup_init import _is_provision_lock_live, auto_heal_workspace, recover_interrupted_workspace
 
     ov_cfg = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
-    max_bytes = int(_finite_float(ov_cfg.get("max_proof_bytes"), 524288.0, min_value=1024.0))
+    max_bytes = int(
+        _finite_float(
+            ov_cfg.get("max_proof_bytes"),
+            float(DEFAULT_MAX_PROOF_BYTES),
+            min_value=1024.0,
+        )
+    )
 
-    spot_cache: dict[str, int] = state.setdefault("spot_mtime_cache", {})
+    spot_cache: dict[str, Any] = state.setdefault("spot_mtime_cache", {})
     last_alert: dict[str, float] = state.setdefault("last_soundness_alert", {})
 
     seen_keys: set[str] = set()
     checked = 0
     cached_skips = 0
     alerts: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    if is_link_or_junction(cfg.paths.workers_dir):
+        return {
+            "ran": True,
+            "checked": 0,
+            "cached_skips": 0,
+            "alerts": [],
+            "errors": [f"workers_dir is a symlink/junction: {cfg.paths.workers_dir}"],
+        }
 
     for w in cfg.worker_names:
         w_oma = cfg.paths.worker_oma(w)
         if is_link_or_junction(w_oma) or not w_oma.is_dir():
             continue
+        allowlist_path = w_oma / "tools" / "large_proofs.txt"
+        allowlist_mtime_ns = 0
+        if not is_link_or_junction(allowlist_path) and allowlist_path.is_file():
+            try:
+                allowlist_mtime_ns = int(allowlist_path.stat().st_mtime_ns)
+            except OSError as exc:
+                errors.append(f"allowlist_stat({w}): {type(exc).__name__}: {_redact_text(str(exc))[:140]}")
         for area in ("proofs", "reductions"):
             adir = w_oma / area
             if is_link_or_junction(adir) or not adir.is_dir():
@@ -826,13 +1698,15 @@ def _run_incremental_soundness_check(
                 if is_link_or_junction(fp) or not fp.is_file():
                     continue
                 try:
-                    mtime_ns = fp.stat().st_mtime_ns
-                except OSError:
+                    st_info = fp.stat()
+                    sig = [int(st_info.st_mtime_ns), int(st_info.st_size), int(max_bytes), allowlist_mtime_ns]
+                except OSError as exc:
+                    errors.append(f"stat({w}:{area}/{fp.name}): {type(exc).__name__}: {_redact_text(str(exc))[:120]}")
                     continue
 
                 cache_key = str(fp)
                 seen_keys.add(cache_key)
-                if not force_all and spot_cache.get(cache_key) == mtime_ns:
+                if not force_all and spot_cache.get(cache_key) == sig:
                     cached_skips += 1
                     continue
 
@@ -844,17 +1718,14 @@ def _run_incremental_soundness_check(
                         cfg=cfg,
                         is_scratch=False,
                     )
-                except OSError:
+                except OSError as exc:
+                    errors.append(f"inspect({w}:{area}/{fp.name}): {type(exc).__name__}: {_redact_text(str(exc))[:120]}")
                     continue
 
                 checked += 1
-                spot_cache[cache_key] = mtime_ns
+                spot_cache[cache_key] = sig
 
                 issues = list(info.get("issues") or [])
-                sorry_n = int(info.get("sorry") or 0)
-                if sorry_n > 0 and not any(iss.startswith("PROOF_HAS_SORRY") for iss in issues):
-                    issues.append(f"PROOF_HAS_SORRY ({sorry_n})")
-
                 hard_issues = [
                     iss for iss in issues if any(iss.startswith(pref) for pref in _HARD_SOUNDNESS_PREFIXES)
                 ]
@@ -867,29 +1738,40 @@ def _run_incremental_soundness_check(
 
                 nudged = False
                 if auto_nudge:
-                    prev_ts = float(last_alert.get(alert_key, 0.0))
+                    prev_ts = _finite_float(last_alert.get(alert_key), 0.0, min_value=0.0)
                     if (now - prev_ts) >= _SOUNDNESS_ALERT_COOLDOWN_SEC and not _has_unread_soundness_alert(
-                        cfg, w, rel_file
+                        cfg, w, rel_file, errors=errors
                     ):
-                        msg = (
-                            f"URGENT (Soundness Violation): {rel_file} has {', '.join(hard_issues)}. "
-                            "Fix immediately before compiling or handing off."
-                        )
-                        try:
-                            post_inbox_message(cfg, w, msg, sender="hygiene", severity="urgent")
-                            log_event(
-                                cfg,
-                                "hygiene",
-                                "hygiene_soundness_alert",
-                                touch_hb=False,
-                                target_worker=w,
-                                file=rel_file,
-                                issues=hard_issues,
+                        if _maildir_has_link(cfg, w):
+                            errors.append(f"soundness_nudge_skipped_link({w}:{rel_file})")
+                        else:
+                            msg = (
+                                f"URGENT (Soundness Violation): {rel_file} has {', '.join(hard_issues)}. "
+                                "Fix immediately before compiling or handing off."
                             )
-                            last_alert[alert_key] = now
-                            nudged = True
-                        except Exception:
-                            pass
+                            try:
+                                post_inbox_message(cfg, w, msg, sender="hygiene", severity="urgent")
+                                nudged = True
+                                last_alert[alert_key] = now
+                            except Exception as exc:
+                                err_msg = f"post_inbox_message({w}:{rel_file}): {type(exc).__name__}: {_redact_text(str(exc))[:140]}"
+                                errors.append(err_msg)
+                                print(f"[hygiene] ERROR {err_msg}", file=sys.stderr, flush=True)
+                            if nudged:
+                                try:
+                                    log_event(
+                                        cfg,
+                                        "hygiene",
+                                        "hygiene_soundness_alert",
+                                        touch_hb=False,
+                                        target_worker=w,
+                                        file=rel_file,
+                                        issues=hard_issues,
+                                    )
+                                except Exception as exc:
+                                    err_msg = f"log_event(hygiene_soundness_alert:{w}:{rel_file}): {type(exc).__name__}: {_redact_text(str(exc))[:120]}"
+                                    errors.append(err_msg)
+                                    print(f"[hygiene] ERROR {err_msg}", file=sys.stderr, flush=True)
 
                 alerts.append(
                     {
@@ -908,6 +1790,329 @@ def _run_incremental_soundness_check(
         "checked": checked,
         "cached_skips": cached_skips,
         "alerts": alerts,
+        "errors": errors,
+    }
+
+
+def _is_send_lock_live(cfg: FleetConfig) -> bool:
+    """Return True if `claims/send.lock` appears live or is a fresh mid-write file."""
+    sl = cfg.paths.send_lock
+    if is_link_or_junction(sl):
+        return False
+    try:
+        st = sl.stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    meta = _read_json_dict(sl)
+    if meta is not None:
+        raw_pid = meta.get("pid")
+        if not isinstance(raw_pid, bool) and raw_pid:
+            return lock_owner_is_alive(meta)
+    return (time.time() - st.st_mtime) <= 15.0
+
+
+def _has_live_compile_slots(cfg: FleetConfig) -> bool:
+    """Return True if any compile slot lock is live or freshly opened/mid-write."""
+    if _known_live_compile_slot_pids(cfg):
+        return True
+    slots_dir = cfg.paths.slots_dir
+    if not slots_dir.is_dir() or is_link_or_junction(slots_dir):
+        return False
+    now = time.time()
+    for path in sorted(slots_dir.glob("slot_*.lock")):
+        if is_link_or_junction(path):
+            continue
+        meta = _read_json_dict(path)
+        if meta is not None:
+            raw_pid = meta.get("pid")
+            if not isinstance(raw_pid, bool) and raw_pid:
+                if lock_owner_is_alive(meta):
+                    return True
+                continue
+        try:
+            if (now - path.stat().st_mtime) <= 15.0:
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+def _prune_verify_cache(cfg: FleetConfig) -> dict[str, Any]:
+    """Sweep expired `claims/verify_cache/*.json` entries by `ts_epoch` or file mtime."""
+    from . import submitter
+
+    ttl_sec = _finite_float(
+        getattr(submitter, "VERIFY_CACHE_TTL_SEC", _DEFAULT_VERIFY_CACHE_TTL_SEC),
+        _DEFAULT_VERIFY_CACHE_TTL_SEC,
+        min_value=1.0,
+    )
+    delegated = getattr(submitter, "prune_verify_cache", None)
+    if callable(delegated):
+        return dict(delegated(cfg, ttl_sec=ttl_sec))
+
+    vdir = cfg.paths.verify_cache_dir
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(vdir) or not vdir.is_dir():
+        return {"files": 0, "reclaimed_mb": 0.0, "ttl_sec": ttl_sec}
+
+    now = time.time()
+    removed = 0
+    reclaimed_bytes = 0
+    for fp in sorted(vdir.glob("*.json")):
+        if is_link_or_junction(fp):
+            continue
+        try:
+            st_info = fp.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st_info.st_mode):
+            continue
+        entry_ts = 0.0
+        rec = _read_json_dict(fp)
+        if rec is not None:
+            entry_ts = _finite_float(rec.get("ts_epoch"), 0.0, min_value=0.0)
+        if entry_ts <= 0.0:
+            entry_ts = st_info.st_mtime
+        if (now - entry_ts) > ttl_sec:
+            try:
+                fp.unlink(missing_ok=True)
+                removed += 1
+                reclaimed_bytes += st_info.st_size
+            except OSError:
+                continue
+
+    reclaimed_mb = round(reclaimed_bytes / (1024.0 * 1024.0), 2)
+    if removed:
+        try:
+            log_event(
+                cfg,
+                "hygiene",
+                "hygiene_reap",
+                touch_hb=False,
+                target="verify_cache",
+                files=removed,
+                reclaimed_mb=reclaimed_mb,
+                ttl_sec=ttl_sec,
+            )
+        except Exception as exc:
+            print(f"[hygiene] WARN verify_cache_log: {_redact_text(str(exc))[:160]}", file=sys.stderr, flush=True)
+    return {"files": removed, "reclaimed_mb": reclaimed_mb, "ttl_sec": ttl_sec}
+
+
+def _active_referenced_handoff_ids(cfg: FleetConfig) -> set[str]:
+    refs: set[str] = set()
+    claims_dir = cfg.paths.claims_dir
+    if claims_dir.is_dir() and not is_link_or_junction(claims_dir):
+        for lp in claims_dir.glob("*.lock"):
+            if is_link_or_junction(lp):
+                continue
+            stem = lp.stem.strip()
+            if stem:
+                refs.add(stem)
+    for d in (cfg.paths.handoff_pending, cfg.paths.handoff_processing):
+        if is_link_or_junction(cfg.paths.handoff_dir) or is_link_or_junction(d) or not d.is_dir():
+            continue
+        for fp in d.iterdir():
+            if is_link_or_junction(fp):
+                continue
+            for pid in claims.extract_handoff_problem_ids(fp):
+                if pid:
+                    refs.add(pid)
+    return refs
+
+
+def _record_done_index_ids(cfg: FleetConfig, problem_ids: list[str]) -> tuple[bool, int]:
+    return claims.append_done_index_ids(cfg, problem_ids, timeout_sec=10.0)
+
+
+def _prune_aged_handoff_records(cfg: FleetConfig, *, older_than_hours: float) -> dict[str, Any]:
+    """Prune aged `handoff/{done,raced,failed}/` metadata/logs and `failed/*.lean` while preserving active IDs."""
+    meta_hours = max(float(older_than_hours), _MIN_HANDOFF_META_RETENTION_HOURS)
+    if is_link_or_junction(cfg.paths.handoff_dir) or not cfg.paths.handoff_dir.is_dir():
+        return {"files": 0, "reclaimed_mb": 0.0, "older_than_hours": meta_hours, "indexed_ids": 0}
+
+    cutoff = time.time() - meta_hours * 3600.0
+    referenced_ids = _active_referenced_handoff_ids(cfg)
+
+    done_candidates: list[tuple[Path, int]] = []
+    other_candidates: list[tuple[Path, int]] = []
+    done_ids: list[str] = []
+
+    targets: tuple[tuple[Path, tuple[str, ...], bool], ...] = (
+        (cfg.paths.handoff_done, (".json", ".log"), True),
+        (cfg.paths.handoff_raced, (".json", ".log"), False),
+        (cfg.paths.handoff_failed, (".json", ".log", ".lean"), False),
+    )
+
+    for folder, suffixes, is_done in targets:
+        if is_link_or_junction(folder) or not folder.is_dir():
+            continue
+        for fp in sorted(folder.iterdir()):
+            if is_link_or_junction(fp):
+                continue
+            if fp.suffix.lower() not in suffixes:
+                continue
+            try:
+                st_info = fp.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st_info.st_mode) or st_info.st_mtime >= cutoff:
+                continue
+            pids = claims.extract_handoff_problem_ids(fp)
+            if pids and any(pid in referenced_ids for pid in pids):
+                continue
+            if is_done and fp.suffix.lower() == ".json":
+                done_candidates.append((fp, st_info.st_size))
+                done_ids.extend(pids)
+            else:
+                other_candidates.append((fp, st_info.st_size))
+
+    indexed_ok, added_count = _record_done_index_ids(cfg, done_ids)
+    removed = 0
+    reclaimed_bytes = 0
+
+    for fp, sz in other_candidates:
+        if is_link_or_junction(fp):
+            continue
+        try:
+            fp.unlink(missing_ok=True)
+            removed += 1
+            reclaimed_bytes += sz
+        except OSError:
+            continue
+
+    if indexed_ok:
+        for fp, sz in done_candidates:
+            if is_link_or_junction(fp):
+                continue
+            try:
+                fp.unlink(missing_ok=True)
+                removed += 1
+                reclaimed_bytes += sz
+            except OSError:
+                continue
+
+    reclaimed_mb = round(reclaimed_bytes / (1024.0 * 1024.0), 2)
+    if removed:
+        try:
+            log_event(
+                cfg,
+                "hygiene",
+                "hygiene_reap",
+                touch_hb=False,
+                target="aged_handoff_records",
+                files=removed,
+                reclaimed_mb=reclaimed_mb,
+                older_than_hours=meta_hours,
+                indexed_ids=added_count,
+            )
+        except Exception as exc:
+            print(f"[hygiene] WARN handoff_prune_log: {_redact_text(str(exc))[:160]}", file=sys.stderr, flush=True)
+    result: dict[str, Any] = {
+        "files": removed,
+        "reclaimed_mb": reclaimed_mb,
+        "older_than_hours": meta_hours,
+        "indexed_ids": added_count,
+    }
+    if done_candidates and not indexed_ok:
+        result["warning"] = "skipped_done_json_unlink_due_to_done_index_failure"
+    return result
+
+
+def _rotate_hygiene_log_if_needed(
+    cfg: FleetConfig,
+    *,
+    max_bytes: int = _MAX_HYGIENE_LOG_BYTES,
+    backups: int = _HYGIENE_LOG_BACKUPS,
+) -> bool:
+    """Copytruncate-rotate `logs/daemons/hygiene.log` safely while a live daemon may hold it open."""
+    if max_bytes <= 0 or backups < 1:
+        return False
+    if is_link_or_junction(cfg.paths.logs_dir) or is_link_or_junction(cfg.paths.daemon_logs_dir):
+        return False
+    log_path = cfg.paths.daemon_logs_dir / "hygiene.log"
+    if is_link_or_junction(log_path) or not log_path.is_file():
+        return False
+    try:
+        if log_path.stat().st_size <= max_bytes:
+            return False
+    except OSError:
+        return False
+
+    lock_path = log_path.with_name(log_path.name + ".lock")
+    with file_lock(lock_path, timeout_sec=2.0) as have_lock:
+        if not have_lock or is_link_or_junction(log_path) or not log_path.is_file():
+            return False
+        if log_path.stat().st_size <= max_bytes:
+            return False
+        for idx in range(backups, 1, -1):
+            src = log_path.with_name(f"{log_path.name}.{idx - 1}")
+            dst = log_path.with_name(f"{log_path.name}.{idx}")
+            if is_link_or_junction(src) or is_link_or_junction(dst):
+                return False
+            if src.is_file():
+                replace_with_retry(src, dst)
+        backup = log_path.with_name(f"{log_path.name}.1")
+        if is_link_or_junction(backup):
+            return False
+        tmp_backup = log_path.with_name(f".{log_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.rot")
+        try:
+            shutil.copyfile(log_path, tmp_backup)
+            replace_with_retry(tmp_backup, backup)
+            if is_link_or_junction(log_path):
+                return False
+            with log_path.open("r+b") as fh:
+                fh.truncate(0)
+                fh.flush()
+            return True
+        finally:
+            try:
+                tmp_backup.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+_ACTIVE_LOOP_LOCKS_LOCAL = threading.local()
+
+
+def _loop_lock_set() -> set[str]:
+    cur = getattr(_ACTIVE_LOOP_LOCKS_LOCAL, "paths", None)
+    if cur is None:
+        cur = set()
+        _ACTIVE_LOOP_LOCKS_LOCAL.paths = cur
+    return cur
+
+
+def _busy_snapshot_response(cfg: FleetConfig, reason: str) -> dict[str, Any]:
+    existing = _read_json_dict(cfg.paths.hygiene_snapshot_file) if not is_link_or_junction(cfg.paths.claims_dir) else None
+    safe_reason = _redact_text(reason)[:240]
+    if existing is not None:
+        out = dict(redact_mapping(existing))
+        hyg_meta = dict(out.get("hygiene")) if isinstance(out.get("hygiene"), dict) else {}
+        hyg_meta["busy"] = True
+        hyg_meta["skipped"] = True
+        hyg_meta["reason"] = safe_reason
+        out["hygiene"] = hyg_meta
+        out["busy"] = True
+        return out
+    now_ep = round(time.time(), 2)
+    return {
+        "ts_epoch": now_ep,
+        "busy": True,
+        "hygiene": {
+            "tick_ts": utc_now_iso(),
+            "ts_epoch": now_ep,
+            "pid": os.getpid(),
+            "busy": True,
+            "skipped": True,
+            "reason": safe_reason,
+            "tick_errors": {},
+            "errors": [],
+            "warnings": [],
+        },
     }
 
 
@@ -917,190 +2122,396 @@ def run_hygiene_tick(
     state: dict[str, Any] | None = None,
     force_all: bool = False,
 ) -> dict[str, Any]:
-    """Execute one deterministic hygiene daemon tick and atomically publish `claims/hygiene_snapshot.json`."""
+    """Execute one lock-guarded deterministic hygiene tick and publish `claims/hygiene_snapshot.json`."""
     from . import overseer
+    from .setup_init import _is_provision_lock_live, auto_heal_workspace, recover_interrupted_workspace
 
-    cfg.paths.ensure_runtime_dirs()
-    st: dict[str, Any] = state if state is not None else {}
-    now = time.time()
+    if is_link_or_junction(cfg.paths.claims_dir):
+        raise OSError(f"Refusing to run hygiene tick with symlink/junction claims_dir: {cfg.paths.claims_dir}")
 
-    # Step 1: Hot-reload config and inspect halt state
+    lock_key = str(cfg.paths.heartbeats_dir / "hygiene.lock")
     try:
-        cfg.reload_if_changed()
-    except Exception:
+        lock_key = str((cfg.paths.heartbeats_dir / "hygiene.lock").resolve())
+    except OSError:
         pass
-    halt = claims.halt_state(cfg)
-    hyg = _hygiene_cfg(cfg)
+    loop_holds_lock = lock_key in _loop_lock_set()
+    acquired_lock_path: Path | None = None
+    acquired_lock_token = ""
 
-    # Step 2: Reap stale claim locks, expired cooldowns, and dead-PID stranded batch locks
-    reaped_locks = 0
-    reaped_leases = 0
+    if not loop_holds_lock:
+        acquired_lock_path, acquired_lock_token = _acquire_hygiene_singleton_lock(cfg)
+        if acquired_lock_path is None:
+            return _busy_snapshot_response(cfg, acquired_lock_token)
+
     try:
-        reaped_locks, reaped_leases = claims.prune_stale(cfg)
-    except Exception:
-        pass
+        cfg.paths.ensure_runtime_dirs()
+        tick_errors: dict[str, str] = {}
+        warnings: list[str] = []
 
-    expired_cooldowns = 0
+        persisted = _load_persisted_state(cfg, tick_errors=tick_errors, warnings=warnings)
+        if state is None:
+            st: dict[str, Any] = persisted
+        else:
+            for key, val in persisted.items():
+                if key not in state:
+                    state[key] = val
+                elif key in ("blocker_notified", "spot_mtime_cache", "last_soundness_alert"):
+                    if isinstance(val, dict) and isinstance(state[key], dict):
+                        merged = dict(val)
+                        merged.update(state[key])
+                        state[key] = merged
+            st = state
+
+        now = time.time()
+
+        # Step 1: Hot-reload config and inspect halt/activity state
+        try:
+            cfg.reload_if_changed()
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "config_reload", exc)
+        halt = claims.halt_state(cfg)
+        hyg = _hygiene_cfg(cfg)
+        ov_cfg = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
+        is_halted = bool(halt.get("paused") or halt.get("blocked_external"))
+
+        nudge_argv_raw = ov_cfg.get("nudge_command_argv")
+        if nudge_argv_raw:
+            try:
+                _validate_argv_list(nudge_argv_raw, name="overseer.nudge_command_argv")
+            except ValueError as exc:
+                _record_tick_error(tick_errors, warnings, "nudge_command_argv", exc, is_warning=True)
+
+        try:
+            prov_live = bool(_is_provision_lock_live(cfg)[0])
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "provision_lock_check", exc)
+            prov_live = True
+        try:
+            send_live = _is_send_lock_live(cfg)
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "send_lock_check", exc)
+            send_live = True
+        try:
+            slots_live = _has_live_compile_slots(cfg)
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "compile_slots_check", exc)
+            slots_live = True
+
+        # Step 2: Reap stale claim locks, expired cooldowns, and dead-PID stranded batch locks
+        reaped_locks = 0
+        reaped_leases = 0
+        if not prov_live and not is_halted:
+            try:
+                reaped_locks, reaped_leases = claims.prune_stale(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "prune_stale", exc)
+
+        expired_cooldowns = 0
+        try:
+            cd_info = claims.get_active_cooldowns(cfg, prune_expired=True)
+            expired_cooldowns = int(cd_info.get("expired_cleared", 0))
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "cooldowns_prune", exc)
+
+        cleaned_batch_locks: list[str] = []
+        try:
+            cleaned_batch_locks = _clean_stranded_submitter_batch_locks(cfg)
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "batch_locks_cleanup", exc)
+
+        last_prune_pre = _finite_float(st.get("last_prune_epoch"), 0.0, min_value=0.0)
+        run_slow_maint = bool(force_all or (now - last_prune_pre) >= _MAINTENANCE_INTERVAL_SEC)
+        cleaned_git_locks: list[str] = []
+        interrupted_recovery: dict[str, Any] = {}
+        if not prov_live and not send_live and not slots_live:
+            if run_slow_maint:
+                try:
+                    lock_clean = cleanup_stale_git_and_batch_locks(cfg, stale_sec=120.0)
+                    cleaned_git_locks = list(lock_clean.get("git_locks") or [])
+                    for bl in lock_clean.get("batch_locks") or []:
+                        lbl_norm = bl.replace(":", "/", 1)
+                        if lbl_norm not in cleaned_batch_locks:
+                            cleaned_batch_locks.append(lbl_norm)
+                except Exception as exc:
+                    _record_tick_error(tick_errors, warnings, "git_locks_cleanup", exc)
+                try:
+                    if cfg.config_path.is_file():
+                        params = inspect.signature(auto_heal_workspace).parameters
+                        supports_allow_network = "allow_network" in params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                        )
+                        if supports_allow_network:
+                            healed_list = auto_heal_workspace(cfg, allow_network=False)
+                            if healed_list:
+                                interrupted_recovery = {"healed": len(healed_list), "items": healed_list[:5]}
+                        else:
+                            interrupted_recovery = {"skipped": True, "reason": "allow_network_unsupported"}
+                    else:
+                        rec_rep = recover_interrupted_workspace(
+                            cfg,
+                            repair_corrupt_config=False,
+                            include_broken_repos=False,
+                        )
+                        if rec_rep.get("cleaned") or rec_rep.get("fixed"):
+                            interrupted_recovery = {
+                                "cleaned": len(rec_rep.get("cleaned") or []),
+                                "fixed": len(rec_rep.get("fixed") or []),
+                            }
+                except Exception as exc:
+                    _record_tick_error(tick_errors, warnings, "auto_heal", exc)
+        else:
+            skip_reasons: list[str] = []
+            if prov_live:
+                skip_reasons.append("provision_lock_live")
+            if send_live:
+                skip_reasons.append("send_lock_live")
+            if slots_live:
+                skip_reasons.append("compile_slots_live")
+            interrupted_recovery = {"skipped": True, "reason": ",".join(skip_reasons)}
+
+        # Step 3: External blocker recovery monitoring (throttled via probe_interval_sec)
+        if halt.get("blocked_external"):
+            try:
+                blocker_recovery = check_external_blocker_recovery(cfg, state=st)
+                if blocker_recovery.get("probe_error"):
+                    _record_tick_error(
+                        tick_errors,
+                        warnings,
+                        "blocker_probe",
+                        str(blocker_recovery["probe_error"]),
+                        is_warning=str(blocker_recovery["probe_error"]).startswith("untrusted_workspace"),
+                    )
+                for pub_err in blocker_recovery.get("publish_errors") or []:
+                    _record_tick_error(tick_errors, warnings, "blocker_publish", str(pub_err))
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "blocker_recovery", exc)
+                blocker_recovery = {
+                    "active": True,
+                    "signals": [],
+                    "published": [],
+                    "error": _redact_text(str(exc))[:200],
+                }
+        else:
+            st.pop("blocker_flag_mtime_ns", None)
+            st.pop("blocker_notified", None)
+            st.pop("last_probe_epoch", None)
+            blocker_recovery = {"active": False, "signals": [], "published": []}
+
+        # Step 4: Live race check (skipped while paused or externally blocked)
+        race_interval = _hygiene_bounded_float(hyg, "race_check_interval_sec")
+        last_race = _finite_float(st.get("last_race_check_epoch"), 0.0, min_value=0.0)
+        race_summary: dict[str, Any] = {"ran": False}
+        if not is_halted and (force_all or (now - last_race) >= race_interval):
+            try:
+                rc_rep = overseer.run_race_check(
+                    cfg,
+                    auto_nudge=bool(hyg.get("auto_nudge_races", True)),
+                    **_actor_kwargs(overseer.run_race_check, "hygiene"),
+                )
+                race_summary = {
+                    "ran": True,
+                    "active_locks": int(rc_rep.get("active_locks", 0)),
+                    "raced": len(rc_rep.get("raced", [])),
+                    "unverified": len(rc_rep.get("unverified", [])),
+                    "api_ok": bool(rc_rep.get("api_ok", True)),
+                }
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "race_check", exc)
+                race_summary = {"ran": True, "error": _redact_text(str(exc))[:200]}
+            st["last_race_check_epoch"] = now
+
+        # Step 5: Incremental mtime/size/config-cached soundness check (nudges suppressed while halted)
+        spot_interval = _hygiene_bounded_float(hyg, "spot_check_interval_sec")
+        last_spot = _finite_float(st.get("last_spot_check_epoch"), 0.0, min_value=0.0)
+        soundness_alerts: list[dict[str, Any]] = []
+        soundness_checked = 0
+        if force_all or (now - last_spot) >= spot_interval:
+            try:
+                spot_res = _run_incremental_soundness_check(
+                    cfg,
+                    state=st,
+                    auto_nudge=bool(hyg.get("auto_nudge_soundness", True)) and not is_halted,
+                    force_all=force_all,
+                    now=now,
+                )
+                soundness_alerts = list(spot_res.get("alerts", []))
+                soundness_checked = int(spot_res.get("checked", 0))
+                spot_errs = list(spot_res.get("errors") or [])
+                if spot_errs:
+                    _record_tick_error(tick_errors, warnings, "soundness_check", "; ".join(spot_errs[:3]))
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "soundness_check", exc)
+            st["last_spot_check_epoch"] = now
+
+        # Step 6: Scoped worker orphan & runaway-RSS guard
+        orphan_enabled = bool(hyg.get("orphan_guard_enabled", True))
+        last_orphan = _finite_float(st.get("last_orphan_guard_epoch"), 0.0, min_value=0.0)
+        orphan_guard: dict[str, Any] = {
+            "ran": False,
+            "enabled": orphan_enabled,
+            "enforce": orphan_enabled,
+            "flagged": [],
+            "reaped": [],
+        }
+        if orphan_enabled and (force_all or (now - last_orphan) >= _ORPHAN_GUARD_INTERVAL_SEC):
+            try:
+                orphan_guard = sweep_worker_orphans(cfg, enforce=True)
+                orphan_guard["enabled"] = True
+                if orphan_guard.get("error"):
+                    _record_tick_error(tick_errors, warnings, "orphan_guard", str(orphan_guard["error"]))
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "orphan_guard", exc)
+                orphan_guard = {
+                    "ran": True,
+                    "enabled": True,
+                    "enforce": True,
+                    "flagged": [],
+                    "reaped": [],
+                    "error": _redact_text(str(exc))[:200],
+                }
+            st["last_orphan_guard_epoch"] = now
+
+        # Step 7: Periodic maintenance (every 1800s or force_all)
+        last_prune = _finite_float(st.get("last_prune_epoch"), 0.0, min_value=0.0)
+        maintenance: dict[str, Any] = {"ran": False}
+        if force_all or (now - last_prune) >= _MAINTENANCE_INTERVAL_SEC:
+            scratch_hours = _hygiene_bounded_float(hyg, "scratch_prune_hours")
+            artifact_hours = _hygiene_bounded_float(hyg, "artifact_prune_hours")
+            maint_out: dict[str, Any] = {"ran": True}
+            try:
+                maint_out["scratch"] = overseer.prune_scratch(
+                    cfg,
+                    older_than_hours=scratch_hours,
+                    **_actor_kwargs(overseer.prune_scratch, "hygiene"),
+                )
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_scratch", exc)
+                maint_out["scratch_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["artifacts"] = overseer.prune_merged_artifacts(
+                    cfg,
+                    older_than_hours=artifact_hours,
+                    **_actor_kwargs(overseer.prune_merged_artifacts, "hygiene"),
+                )
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_artifacts", exc)
+                maint_out["artifacts_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["verify_cache"] = _prune_verify_cache(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_verify_cache", exc)
+                maint_out["verify_cache_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["handoff_records"] = _prune_aged_handoff_records(cfg, older_than_hours=artifact_hours)
+                if maint_out["handoff_records"].get("warning"):
+                    _record_tick_error(
+                        tick_errors,
+                        warnings,
+                        "maintenance_handoff_records",
+                        str(maint_out["handoff_records"]["warning"]),
+                        is_warning=True,
+                    )
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_handoff_records", exc)
+                maint_out["handoff_records_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["raced_cache_dropped"] = claims.compact_raced_cache(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_raced_cache", exc)
+                maint_out["raced_cache_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["stale_rescues_pruned"] = rescue.prune_stale_rescues(cfg, max_age_hours=72.0)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_stale_rescues", exc)
+                maint_out["stale_rescues_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["log_rotated"] = _rotate_hygiene_log_if_needed(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_log_rotate", exc)
+                maint_out["log_rotate_error"] = _redact_text(str(exc))[:200]
+            maintenance = maint_out
+            st["last_prune_epoch"] = now
+
+        # Persist dedup/interval state before potentially slow audit or exit
+        _save_persisted_state(cfg, st, tick_errors=tick_errors, warnings=warnings)
+
+        # Step 8: Run full audit (updates overseer_state.json) and atomically write hygiene_snapshot.json
+        audit_report = overseer.run_audit(cfg, read_only=False)
+        tick_epoch = round(time.time(), 2)
+        tick_ts = utc_now_iso()
+        cfg_version = _config_version_hash(cfg)
+        cfg_mtime_ns = _config_mtime_ns(cfg)
+        halt_dig = _halt_digest(halt)
+        cd_dig = _cooldowns_digest(cfg)
+
+        snapshot = dict(audit_report)
+        snapshot["ts_epoch"] = tick_epoch
+        snapshot["window_minutes"] = int(audit_report.get("window_minutes", 20))
+        snapshot["config_version"] = cfg_version
+        snapshot["config_mtime_ns"] = cfg_mtime_ns
+        snapshot["halt_digest"] = halt_dig
+        snapshot["cooldowns_digest"] = cd_dig
+        snapshot["hygiene"] = {
+            "tick_ts": tick_ts,
+            "ts_epoch": tick_epoch,
+            "config_version": cfg_version,
+            "config_mtime_ns": cfg_mtime_ns,
+            "halt_digest": halt_dig,
+            "cooldowns_digest": cd_dig,
+            "pid": os.getpid(),
+            "halt": halt,
+            "reaped_locks": reaped_locks,
+            "reaped_leases": reaped_leases,
+            "cleaned_batch_locks": cleaned_batch_locks,
+            "cleaned_git_locks": cleaned_git_locks,
+            "expired_cooldowns": expired_cooldowns,
+            **({"interrupted_recovery": interrupted_recovery} if interrupted_recovery else {}),
+            "race_check": race_summary,
+            "soundness_checked": soundness_checked,
+            "soundness_alerts": soundness_alerts,
+            "orphan_guard": orphan_guard,
+            "blocker_recovery": blocker_recovery,
+            "maintenance": maintenance,
+            "tick_errors": tick_errors,
+            "errors": [{"step": k, "error": v} for k, v in tick_errors.items()],
+            "warnings": warnings,
+        }
+
+        snapshot = redact_mapping(snapshot)
+        snap_path = cfg.paths.hygiene_snapshot_file
+        if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(snap_path):
+            raise OSError(f"Refusing to write hygiene snapshot through symlink/junction: {snap_path}")
+        atomic_write_text(snap_path, json.dumps(snapshot, indent=2, allow_nan=False) + "\n")
+        return snapshot
+    finally:
+        if acquired_lock_path is not None:
+            _release_hygiene_singleton_lock(acquired_lock_path, acquired_lock_token)
+
+
+_HYGIENE_LOCK_INOS_LOCK = threading.Lock()
+_HYGIENE_LOCK_INOS: dict[tuple[str, str], int | None] = {}
+
+
+def _hygiene_lock_is_stale(lock_p: Path) -> bool:
+    meta = _read_json_dict(lock_p)
+    if meta is not None:
+        raw_pid = meta.get("pid")
+        if not isinstance(raw_pid, bool) and raw_pid:
+            return not lock_owner_is_alive(meta)
     try:
-        cd_info = claims.get_active_cooldowns(cfg, prune_expired=True)
-        expired_cooldowns = int(cd_info.get("expired_cleared", 0))
-    except Exception:
-        pass
-
-    cleaned_batch_locks: list[str] = []
-    try:
-        cleaned_batch_locks = _clean_stranded_submitter_batch_locks(cfg)
-    except Exception:
-        pass
-
-    # Step 3: External blocker recovery monitoring
-    if halt.get("blocked_external"):
-        try:
-            blocker_recovery = check_external_blocker_recovery(cfg, state=st)
-        except Exception as exc:
-            blocker_recovery = {"active": True, "signals": [], "published": [], "error": str(exc)[:200]}
-    else:
-        st.pop("blocker_flag_mtime_ns", None)
-        st.pop("blocker_notified", None)
-        blocker_recovery = {"active": False, "signals": [], "published": []}
-
-    # Step 4: Live race check (skipped while paused or externally blocked)
-    race_interval = _finite_float(hyg.get("race_check_interval_sec"), 90.0, min_value=5.0)
-    last_race = _finite_float(st.get("last_race_check_epoch"), 0.0, min_value=0.0)
-    race_summary: dict[str, Any] = {"ran": False}
-    if not halt.get("paused") and not halt.get("blocked_external") and (force_all or (now - last_race) >= race_interval):
-        try:
-            rc_rep = overseer.run_race_check(cfg, auto_nudge=bool(hyg.get("auto_nudge_races", True)))
-            race_summary = {
-                "ran": True,
-                "active_locks": int(rc_rep.get("active_locks", 0)),
-                "raced": len(rc_rep.get("raced", [])),
-                "unverified": len(rc_rep.get("unverified", [])),
-                "api_ok": bool(rc_rep.get("api_ok", True)),
-            }
-        except Exception as exc:
-            race_summary = {"ran": True, "error": str(exc)[:200]}
-        st["last_race_check_epoch"] = now
-
-    # Step 5: Incremental mtime-cached soundness check across worker proofs/ & reductions/
-    spot_interval = _finite_float(hyg.get("spot_check_interval_sec"), 120.0, min_value=5.0)
-    last_spot = _finite_float(st.get("last_spot_check_epoch"), 0.0, min_value=0.0)
-    soundness_alerts: list[dict[str, Any]] = []
-    soundness_checked = 0
-    if force_all or (now - last_spot) >= spot_interval:
-        try:
-            spot_res = _run_incremental_soundness_check(
-                cfg,
-                state=st,
-                auto_nudge=bool(hyg.get("auto_nudge_soundness", True)),
-                force_all=force_all,
-                now=now,
-            )
-            soundness_alerts = list(spot_res.get("alerts", []))
-            soundness_checked = int(spot_res.get("checked", 0))
-        except Exception:
-            pass
-        st["last_spot_check_epoch"] = now
-
-    # Step 6: Scoped worker orphan & runaway-RSS guard
-    orphan_enabled = bool(hyg.get("orphan_guard_enabled", True))
-    orphan_enforce = bool(hyg.get("orphan_guard_enforce", False))
-    last_orphan = _finite_float(st.get("last_orphan_guard_epoch"), 0.0, min_value=0.0)
-    orphan_guard: dict[str, Any] = {
-        "ran": False,
-        "enabled": orphan_enabled,
-        "enforce": orphan_enforce,
-        "flagged": [],
-        "reaped": [],
-    }
-    if orphan_enabled and (force_all or (now - last_orphan) >= _ORPHAN_GUARD_INTERVAL_SEC):
-        try:
-            orphan_guard = sweep_worker_orphans(cfg, enforce=orphan_enforce)
-            orphan_guard["enabled"] = True
-        except Exception as exc:
-            orphan_guard = {
-                "ran": True,
-                "enabled": True,
-                "enforce": orphan_enforce,
-                "flagged": [],
-                "reaped": [],
-                "error": str(exc)[:200],
-            }
-        st["last_orphan_guard_epoch"] = now
-
-    # Step 7: Periodic maintenance (every 1800s or force_all)
-    last_prune = _finite_float(st.get("last_prune_epoch"), 0.0, min_value=0.0)
-    maintenance: dict[str, Any] = {"ran": False}
-    if force_all or (now - last_prune) >= _MAINTENANCE_INTERVAL_SEC:
-        scratch_hours = _finite_float(hyg.get("scratch_prune_hours"), 24.0, min_value=0.1)
-        artifact_hours = _finite_float(hyg.get("artifact_prune_hours"), 48.0, min_value=0.1)
-        maint_out: dict[str, Any] = {"ran": True}
-        try:
-            maint_out["scratch"] = overseer.prune_scratch(cfg, older_than_hours=scratch_hours)
-        except Exception as exc:
-            maint_out["scratch_error"] = str(exc)[:200]
-        try:
-            maint_out["artifacts"] = overseer.prune_merged_artifacts(cfg, older_than_hours=artifact_hours)
-        except Exception as exc:
-            maint_out["artifacts_error"] = str(exc)[:200]
-        try:
-            maint_out["raced_cache_dropped"] = claims.compact_raced_cache(cfg)
-        except Exception as exc:
-            maint_out["raced_cache_error"] = str(exc)[:200]
-        try:
-            maint_out["stale_rescues_pruned"] = rescue.prune_stale_rescues(cfg, max_age_hours=72.0)
-        except Exception as exc:
-            maint_out["stale_rescues_error"] = str(exc)[:200]
-        maintenance = maint_out
-        st["last_prune_epoch"] = now
-
-    # Step 8: Run full audit (updates overseer_state.json) and atomically write hygiene_snapshot.json
-    audit_report = overseer.run_audit(cfg, read_only=False)
-    tick_epoch = round(time.time(), 2)
-    tick_ts = utc_now_iso()
-
-    snapshot = dict(audit_report)
-    snapshot["ts_epoch"] = tick_epoch
-    snapshot["hygiene"] = {
-        "tick_ts": tick_ts,
-        "ts_epoch": tick_epoch,
-        "pid": os.getpid(),
-        "halt": halt,
-        "reaped_locks": reaped_locks,
-        "reaped_leases": reaped_leases,
-        "cleaned_batch_locks": cleaned_batch_locks,
-        "expired_cooldowns": expired_cooldowns,
-        "race_check": race_summary,
-        "soundness_checked": soundness_checked,
-        "soundness_alerts": soundness_alerts,
-        "orphan_guard": orphan_guard,
-        "blocker_recovery": blocker_recovery,
-        "maintenance": maintenance,
-    }
-
-    snap_path = cfg.paths.hygiene_snapshot_file
-    if is_link_or_junction(snap_path):
-        raise OSError(f"Refusing to write hygiene snapshot through symlink/junction: {snap_path}")
-    atomic_write_text(snap_path, json.dumps(snapshot, indent=2, allow_nan=False) + "\n")
-    return snapshot
+        return (time.time() - lock_p.stat().st_mtime) > 15.0
+    except OSError:
+        return False
 
 
 def _acquire_hygiene_singleton_lock(cfg: FleetConfig) -> tuple[Path | None, str]:
     """Acquire atomic PID-verified singleton lock `claims/heartbeats/hygiene.lock`."""
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(cfg.paths.heartbeats_dir):
+        return None, f"Refusing to use symlink/junction lock directory: {cfg.paths.heartbeats_dir}"
     lock_p = cfg.paths.heartbeats_dir / "hygiene.lock"
     lock_p.parent.mkdir(parents=True, exist_ok=True)
     if is_link_or_junction(lock_p):
         return None, f"Refusing to use symlink/junction lock file: {lock_p}"
-
-    if lock_p.is_file():
-        meta = _read_json_dict(lock_p)
-        if meta is not None and lock_owner_is_alive(meta):
-            return None, f"Hygiene daemon is already running (pid={meta.get('pid')})."
-        try:
-            if meta is not None or (time.time() - lock_p.stat().st_mtime) > 15.0:
-                lock_p.unlink(missing_ok=True)
-        except OSError:
-            pass
 
     token = uuid.uuid4().hex
     payload = (
@@ -1118,29 +2529,55 @@ def _acquire_hygiene_singleton_lock(cfg: FleetConfig) -> tuple[Path | None, str]
         + "\n"
     )
     try:
-        fd = os.open(str(lock_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            os.write(fd, payload.encode("utf-8"))
-            try:
-                os.fsync(fd)
-            except OSError:
-                pass
-        finally:
-            os.close(fd)
-        return lock_p, token
-    except FileExistsError:
+        fd = acquire_reapable_lock(
+            lock_p,
+            payload=payload,
+            is_stale_fn=_hygiene_lock_is_stale,
+            timeout_sec=0.0,
+        )
+    except ValueError as exc:
+        return None, str(exc)
+
+    if fd is None:
+        meta = _read_json_dict(lock_p)
+        if meta is not None and lock_owner_is_alive(meta):
+            return None, f"Hygiene daemon is already running (pid={meta.get('pid')})."
         return None, "Hygiene daemon lock held concurrently."
 
-
-def _release_hygiene_singleton_lock(lock_p: Path | None, token: str) -> None:
-    if lock_p is None or is_link_or_junction(lock_p) or not lock_p.is_file():
-        return
-    meta = _read_json_dict(lock_p)
-    if meta is None or meta.get("token") == token:
+    lock_ino: int | None = None
+    try:
         try:
-            lock_p.unlink(missing_ok=True)
+            lock_ino = os.fstat(fd).st_ino
+        except OSError:
+            lock_ino = None
+    finally:
+        try:
+            os.close(fd)
         except OSError:
             pass
+    with _HYGIENE_LOCK_INOS_LOCK:
+        _HYGIENE_LOCK_INOS[(str(lock_p), token)] = lock_ino
+    return lock_p, token
+
+
+def _release_hygiene_singleton_lock(
+    lock_p: Path | None,
+    token: str,
+    *,
+    expected_ino: int | None = None,
+) -> None:
+    if lock_p is None or not token:
+        return
+    key = (str(lock_p), token)
+    with _HYGIENE_LOCK_INOS_LOCK:
+        stored_ino = _HYGIENE_LOCK_INOS.pop(key, None)
+    use_ino = expected_ino if expected_ino is not None else stored_ino
+    release_reapable_lock(
+        lock_p,
+        expected_token=token,
+        expected_ino=use_ino,
+        owner_pid=os.getpid(),
+    )
 
 
 def run_hygiene_loop(
@@ -1185,25 +2622,37 @@ def run_hygiene_loop(
                 pass
 
     state: dict[str, Any] = {}
+    loop_lock_key = str(lock_path)
+    try:
+        loop_lock_key = str(lock_path.resolve())
+    except OSError:
+        pass
+    _loop_lock_set().add(loop_lock_key)
     try:
         while not stop_event.is_set():
+            if not once and should_stop_daemon(cfg, "hygiene"):
+                stop_event.set()
+                return 0
             had_error = False
             try:
                 snap = run_hygiene_tick(cfg, state=state, force_all=bool(once))
                 hyg_meta = snap.get("hygiene", {}) if isinstance(snap, dict) else {}
+                err_count = len(hyg_meta.get("tick_errors") or {})
+                err_suffix = f" errors={err_count}" if err_count else ""
                 print(
                     f"[hygiene] {hyg_meta.get('tick_ts', utc_now_iso())} | "
                     f"reaped_locks={hyg_meta.get('reaped_locks', 0)} "
                     f"expired_cd={hyg_meta.get('expired_cooldowns', 0)} "
                     f"soundness_alerts={len(hyg_meta.get('soundness_alerts', []))} "
-                    f"orphans_flagged={len((hyg_meta.get('orphan_guard') or {}).get('flagged', []))}",
+                    f"orphans_flagged={len((hyg_meta.get('orphan_guard') or {}).get('flagged', []))}"
+                    f"{err_suffix}",
                     flush=True,
                 )
             except KeyboardInterrupt:
                 return 0
             except Exception as exc:
                 had_error = True
-                print(f"[hygiene] ERROR: {exc}", file=sys.stderr, flush=True)
+                print(f"[hygiene] ERROR: {_redact_text(str(exc))}", file=sys.stderr, flush=True)
 
             if once:
                 return 1 if had_error else 0
@@ -1211,15 +2660,18 @@ def run_hygiene_loop(
             cur_interval = (
                 fixed_interval
                 if fixed_interval is not None
-                else _finite_float(_hygiene_cfg(cfg).get("interval_sec"), 60.0, min_value=1.0)
+                else _hygiene_bounded_float(_hygiene_cfg(cfg), "interval_sec")
             )
             deadline = time.monotonic() + cur_interval
             while not stop_event.is_set():
+                if should_stop_daemon(cfg, "hygiene"):
+                    stop_event.set()
+                    return 0
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     break
                 try:
-                    stop_event.wait(timeout=min(1.0, remaining))
+                    stop_event.wait(timeout=min(0.5, remaining))
                 except KeyboardInterrupt:
                     stop_event.set()
                     return 0
@@ -1227,6 +2679,7 @@ def run_hygiene_loop(
     except KeyboardInterrupt:
         return 0
     finally:
+        _loop_lock_set().discard(loop_lock_key)
         _release_hygiene_singleton_lock(lock_path, lock_token)
         for sig, prev in prev_handlers.items():
             try:

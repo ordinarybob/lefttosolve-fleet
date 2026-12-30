@@ -27,10 +27,6 @@ logs/
 scratch/
 prompts/ready/
 
-# Local harness instruction drop-ins
-CLAUDE.md
-AGENTS.md
-
 # Python packaging / caches / OS clutter
 __pycache__/
 *.py[cod]

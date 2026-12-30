@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -16,93 +16,196 @@
           <img src="/static/favicon.svg" alt="" class="brand-logo" width="28" height="28">
           <div class="brand-text">
             <span class="brand-title">LeftToSolve Fleet</span>
-            <span class="badge badge-muted" id="app-version">v0.4.1</span>
+            <span class="brand-version mono" id="app-version">v—</span>
           </div>
         </div>
         <button class="workspace-pill" id="btn-switch-workspace" type="button" title="Switch workspace folder">
-          <span class="pill-label">Workspace</span>
           <span class="mono truncate" id="topbar-workspace">...</span>
         </button>
       </div>
 
       <div class="topbar-right">
-        <span class="status-pill status-muted" id="topbar-status">Loading...</span>
+        <span class="status-pill status-muted" id="topbar-status" title="Fleet status">Loading...</span>
+        <span class="toolbar-sep toolbar-sep-rt" aria-hidden="true"></span>
 
         <div class="segmented" role="group" aria-label="Speed Mode" id="topbar-speed">
-          <button type="button" class="seg-btn" data-speed="quiet" title="Passive background mode">Quiet</button>
-          <button type="button" class="seg-btn" data-speed="balanced" title="Everyday balanced mode">Balanced</button>
-          <button type="button" class="seg-btn" data-speed="max" title="Dedicated machine mode">Max</button>
+          <button type="button" class="seg-btn" data-speed="quiet" title="Passive background mode (keeps >=35% RAM free)">Quiet</button>
+          <button type="button" class="seg-btn" data-speed="balanced" title="Daily driver mode (smooth desktop + high throughput)">Balanced</button>
+          <button type="button" class="seg-btn" data-speed="max" title="Dedicated machine mode (saturates cores & RAM safely)">Max</button>
         </div>
 
-        <button type="button" class="btn btn-primary btn-sm" id="btn-daemons-toggle">Start Daemons</button>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-pause-toggle">Pause Fleet</button>
+        <span class="toolbar-sep toolbar-sep-rt" aria-hidden="true"></span>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-daemons-toggle">Start Services</button>
+        <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-fleet-stop-all" title="Stop all background services, CLI solvers, and CLI overseers">Stop All</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-pause-toggle" title="Pause fleet — finish current proofs and stop starting new ones">Pause</button>
+        <span class="toolbar-sep toolbar-sep-rt" aria-hidden="true"></span>
         <button type="button" class="btn btn-ghost btn-sm" id="btn-theme-toggle" title="Toggle light/dark theme">Theme</button>
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-quit-gui" title="Stop local GUI server (keeps background daemons running)">Quit GUI</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-quit-gui" title="Stop local GUI server (keeps background services running)">Quit</button>
       </div>
     </header>
 
-    <!-- 4-Tab Navigation -->
-    <nav class="tabbar" aria-label="Primary sections">
+    <!-- 4-Tab Navigation (hidden during initial first-run setup so only Setup is shown) -->
+    <nav class="tabbar" id="main-tabbar" aria-label="Primary sections">
       <div class="tabbar-tabs">
         <button type="button" class="tab-btn active" data-tab="overview">Overview</button>
         <button type="button" class="tab-btn" data-tab="wizard">
-          Setup Wizard
-          <span class="tab-dot hidden" id="wizard-needed-dot" title="Setup recommended"></span>
+          Setup
+          <span class="tab-dot hidden" id="wizard-needed-dot" title="Setup incomplete"></span>
         </button>
         <button type="button" class="tab-btn" data-tab="prompts">Prompts</button>
         <button type="button" class="tab-btn" data-tab="settings">Settings</button>
       </div>
       <div class="tabbar-meta">
+        <label class="opacity-control" for="ui-opacity-slider" title="Adjust panel and side-feed translucency while keeping metrics and text readable">
+          <span class="opacity-lbl">Opacity</span>
+          <input type="range" id="ui-opacity-slider" class="opacity-slider" min="15" max="100" step="1" value="40" aria-label="Panel and feed opacity">
+          <span class="opacity-val mono" id="ui-opacity-val">40%</span>
+        </label>
+        <span class="toolbar-sep" aria-hidden="true"></span>
         <span class="sync-indicator" id="sync-indicator">Live</span>
         <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-now">Refresh</button>
       </div>
     </nav>
 
-    <!-- Toast Stack -->
-    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
-
     <!-- Main Content -->
     <main class="main-content">
-      <div class="banner banner-err hidden" id="disconnect-banner"><div><strong>GUI Server Disconnected</strong> <span id="disconnect-banner-text"></span></div><button type="button" class="btn btn-secondary btn-sm" id="btn-reconnect-retry">Retry</button></div>
-      <div class="banner banner-err hidden" id="config-error-banner"><div><strong>Configuration Error</strong> <span id="config-error-text"></span></div></div>
+      <div class="banner banner-err hidden" id="disconnect-banner"><div><strong id="disconnect-banner-title">GUI Server Disconnected</strong> <span id="disconnect-banner-text"></span></div><button type="button" class="btn btn-secondary btn-sm" id="btn-reconnect-retry">Retry</button></div>
+      <div class="banner banner-err hidden" id="config-error-banner"><div><strong>Configuration Error</strong> <span id="config-error-text"></span></div><button type="button" class="btn btn-secondary btn-xs" id="btn-repair-workspace">Restore Backup / Repair</button></div>
       <div class="banner banner-warn hidden" id="env-override-banner"><div><strong>Environment Override Active</strong> <span id="env-override-text"></span></div></div>
       <div class="banner banner-warn hidden" id="blocked-external-banner"><div><strong>External Blocker Active</strong> <span id="blocked-external-text"></span></div><button type="button" class="btn btn-secondary btn-xs" id="btn-unblock-external">Clear External Blocker</button></div>
 
       <!-- ==================== TAB 1: OVERVIEW ==================== -->
       <section class="tab-panel active" id="panel-overview">
-        <div class="banner banner-info hidden" id="overview-setup-banner">
-          <div>
-            <strong>Workspace not initialized yet.</strong>
-            <span>Run the guided Setup Wizard to verify prerequisites, configure GitHub SSH/submission, and provision worker worktrees.</span>
+        <!-- Clean First-Run Empty State (shown instead of fake zeros & DOWN rows before setup) -->
+        <div class="uninit-hero hidden" id="ov-uninit-hero">
+          <div class="uninit-hero-head">
+            <img src="/static/favicon.svg" alt="" class="brand-logo" width="44" height="44">
+            <div>
+              <h2>Welcome to LeftToSolve Fleet</h2>
+              <p>Complete the 5-step Guided Setup Wizard once to launch your live fleet control deck.</p>
+            </div>
           </div>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-goto-wizard">Open Setup Wizard</button>
+          <ol class="uninit-steps-list">
+            <li>
+              <strong>1. Pick Compute Machines</strong>
+              Compile Lean 4 proofs on this computer, offload to one or more remote machines (Linux, macOS, or Windows), or pool them together.
+            </li>
+            <li>
+              <strong>2. Connect GitHub &amp; Size Fleet</strong>
+              Verify your GitHub signing key live, choose your machine pace, and connect your installed AI tools via MCP.
+            </li>
+            <li>
+              <strong>3. Launch &amp; Monitor Live</strong>
+              Start background services and monitor solves/hour, compile slots, and Active Overseer health here.
+            </li>
+          </ol>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary" id="btn-goto-wizard">Continue Setup →</button>
+            <button type="button" class="btn btn-secondary" id="btn-ov-switch-ws">Open Existing Workspace</button>
+          </div>
         </div>
 
-        <div class="solves-hero-strip" aria-label="Fleet throughput summary">
-          <div class="hero-metric">
-            <span class="hero-val mono" id="ov-solves-1h">--</span>
-            <span class="hero-lbl">Solves / Hr (1h)</span>
-          </div>
-          <div class="hero-metric">
-            <span class="hero-val mono" id="ov-solves-4h">--</span>
-            <span class="hero-lbl">Solves / Hr (4h)</span>
-          </div>
-          <div class="hero-metric">
-            <span class="hero-val mono" id="ov-solves-24h">--</span>
-            <span class="hero-lbl">Solves / Hr (24h)</span>
-          </div>
-          <div class="hero-metric">
-            <span class="hero-val mono" id="ov-solves-total">0</span>
-            <span class="hero-lbl">Verified Solves</span>
-          </div>
-          <div class="hero-metric">
-            <span class="hero-val mono" id="ov-rescue-count">0</span>
-            <span class="hero-lbl">Open Rescues</span>
-          </div>
-          <div class="hero-metric">
-            <span class="hero-val mono" id="ov-sys-debt">0</span>
-            <span class="hero-lbl">Rule-of-Two Debt</span>
-          </div>
+        <div id="ov-live-content" class="ov-live-wrap">
+        <div class="ov-shell-grid">
+          <!-- Left Side Rail: Overseer Feeds -->
+          <aside class="feed-rail feed-rail-left" id="ov-rail-overseers" aria-label="Overseer Feeds">
+            <div class="rail-shell">
+              <div class="rail-resize-handle rail-resize-edge rail-resize-w" id="rail-resize-left" data-rail-side="left" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Overseer Feeds left edge" tabindex="0" title="Drag left edge to resize (double-click to expand or reset)"></div>
+              <div class="rail-resize-handle rail-resize-edge rail-resize-e" data-rail-side="left" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Overseer Feeds right edge" tabindex="0" title="Drag right edge to resize (double-click to expand or reset)"></div>
+              <div class="rail-resize-handle rail-resize-edge rail-resize-s" data-rail-side="left" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Overseer Feeds height" tabindex="0" title="Drag bottom edge to resize height (double-click to expand or reset)"></div>
+              <div class="rail-resize-handle rail-resize-corner rail-resize-sw" data-rail-side="left" data-resize-dir="sw" role="separator" aria-label="Resize Overseer Feeds bottom-left corner" tabindex="0" title="Drag bottom-left corner to resize width and height (double-click to expand or reset)"></div>
+              <div class="rail-resize-handle rail-resize-corner rail-resize-se" data-rail-side="left" data-resize-dir="se" role="separator" aria-label="Resize Overseer Feeds bottom-right corner" tabindex="0" title="Drag bottom-right corner to resize width and height (double-click to expand or reset)"></div>
+              <div class="rail-head">
+                <div class="rail-title-row">
+                  <h2 class="rail-title">Overseer Feeds</h2>
+                  <span class="rail-count mono" id="ov-overseer-feed-count">0</span>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-overseer-feeds-toggle" title="Expand or collapse all overseer dropdowns">Expand All</button>
+              </div>
+              <div class="rail-controls">
+                <label class="sr-only" for="ov-overseer-sort">Sort overseer feeds</label>
+                <select id="ov-overseer-sort" class="rail-sort-select" aria-label="Sort overseer feeds">
+                  <option value="harness">By Harness (Default)</option>
+                  <option value="recent">Most Recent</option>
+                  <option value="earners">Highest Pending Points</option>
+                  <option value="productive">Most Productive (/hr)</option>
+                  <option value="active">Most Active</option>
+                  <option value="alerts">Needs Attention</option>
+                </select>
+              </div>
+              <div class="rail-groups" id="ov-overseer-feeds-list"></div>
+            </div>
+          </aside>
+
+          <!-- Center Column: Main Overview Dashboard -->
+          <div class="ov-center-col flex-col-gap">
+        <div class="overview-dual-hero grid-2" aria-label="Fleet realtime vs attributed summary">
+          <!-- Left Card: Internal (Realtime from this fleet) -->
+          <article class="card hero-summary-card hero-card-realtime" id="ov-hero-internal">
+            <div class="hero-card-head">
+              <div class="hero-card-title-row">
+                <h2 class="card-title">This Fleet</h2>
+                <span class="scope-pill scope-live">Realtime</span>
+              </div>
+              <span class="small muted" id="ov-rt-sub">Local proof pipeline</span>
+            </div>
+            <div class="hero-kv-grid">
+              <div class="hero-kv-cell" id="ov-tile-pending-pts">
+                <span class="hero-lbl label-with-help">Pending Points<button type="button" class="help-tip" data-help-title="Pending Points (This Fleet, Realtime)" data-help="Sum of direct and step-held points for proofs verified locally by Lean in this fleet (before credit appears on lefttosolve.com). Values prefixed with ~ are fallback/catalog estimates until exact API point values load. Step-held reduction steps pay out once their full root tree closes; brief overlap with Earned Points can occur during sync lag." aria-label="Explain Pending Points">?</button></span>
+                <span class="hero-val mono" id="ov-pending-points">0</span>
+                <span class="hero-kv-sub" id="ov-pending-points-sub">0 direct · 0 step-held</span>
+              </div>
+              <div class="hero-kv-cell">
+                <span class="hero-lbl label-with-help">Verified Proofs<button type="button" class="help-tip" data-help-title="Verified Proofs (This Fleet)" data-help="Total proofs verified locally by Lean in this fleet across all pipeline stages: to verify, uploading, sent, and credited." aria-label="Explain Verified Proofs">?</button></span>
+                <span class="hero-val mono" id="ov-solves-total">0</span>
+                <span class="hero-kv-sub" id="ov-local-proofs-sub">0 to verify · 0 uploading · 0 sent</span>
+              </div>
+              <div class="hero-kv-cell">
+                <span class="hero-lbl label-with-help">Throughput (1h)<button type="button" class="help-tip" data-help-title="Realtime Throughput (This Fleet)" data-help="Locally verified proofs and pending points per active hour across this fleet (starts counting once Lean verifies a proof locally). Point rates include direct, step-held, and credited points (~ marks estimated values) and clamp active hours to at least 0.05 hr so a single early solve can read high until more time elapses." aria-label="Explain Throughput">?</button></span>
+                <span class="hero-val mono hero-val-pair"><span id="ov-solves-1h">--</span><span class="hero-val-secondary" id="ov-pts-1h">0 pts/hr</span></span>
+                <span class="hero-kv-sub">4h: <span class="mono" id="ov-solves-4h">--</span> &middot; 24h: <span class="mono" id="ov-solves-24h">--</span></span>
+              </div>
+              <div class="hero-kv-cell">
+                <span class="hero-lbl label-with-help">Local Queue &amp; Active<button type="button" class="help-tip" data-help-title="Local Queue & Active (This Fleet)" data-help="Active solvers running in this fleet (CLI worker processes and/or MCP-connected solvers with live claims or compile slots) out of total configured slots, plus proofs waiting in the local pipeline." aria-label="Explain Local Queue and Active">?</button></span>
+                <span class="hero-val mono" id="ov-local-active">0 / 0</span>
+                <span class="hero-kv-sub" id="ov-local-queue-sub">0 active claims · 0 in local queue</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- Right Card: External (Attributed on lefttosolve.com) -->
+          <article class="card hero-summary-card hero-card-external" id="ov-hero-external">
+            <div class="hero-card-head">
+              <div class="hero-card-title-row">
+                <h2 class="card-title">LeftToSolve.com</h2>
+                <span class="scope-pill scope-ext">Attributed</span>
+                <a id="ov-ext-handle-link" class="mono small ext-profile-link hidden" target="_blank" rel="noopener noreferrer"></a>
+              </div>
+              <span class="small muted" id="ov-ext-sync-meta">Not synced yet</span>
+            </div>
+            <div class="hero-kv-grid">
+              <div class="hero-kv-cell">
+                <span class="hero-lbl label-with-help">Earned Points<button type="button" class="help-tip" data-help-title="Earned Points (Attributed, Account-Wide)" data-help="Official points credited to your GitHub account on lefttosolve.com/a/&lt;handle&gt; across all machines using this handle. Updates when the site processes and credits merged proofs." aria-label="Explain Earned Points">?</button></span>
+                <span class="hero-val mono" id="ov-earned-points">--</span>
+                <span class="hero-kv-sub" id="ov-earned-points-sub">Waiting for sync</span>
+              </div>
+              <div class="hero-kv-cell">
+                <span class="hero-lbl label-with-help">Credited Proofs<button type="button" class="help-tip" data-help-title="Credited Proofs (Account-Wide)" data-help="Official total number of proofs credited to your GitHub handle on lefttosolve.com across all machines." aria-label="Explain Credited Proofs">?</button></span>
+                <span class="hero-val mono" id="ov-credited-proofs">--</span>
+                <span class="hero-kv-sub" id="ov-credited-proofs-sub">Official profile total</span>
+              </div>
+              <div class="hero-kv-cell">
+                <span class="hero-lbl label-with-help">Waiting on Site<button type="button" class="help-tip" data-help-title="Waiting on Site (Account-Wide)" data-help="Submissions across all your machines waiting for a verdict on lefttosolve.com. Shown as a count only (separate from this fleet's Pending Points)." aria-label="Explain Waiting on Site">?</button></span>
+                <span class="hero-val mono" id="ov-ext-waiting">--</span>
+                <span class="hero-kv-sub" id="ov-ext-waiting-sub">sent, no verdict yet</span>
+              </div>
+              <div class="hero-kv-cell">
+                <span class="hero-lbl label-with-help">Desk Leases<button type="button" class="help-tip" data-help-title="Desk Leases (Account-Wide)" data-help="Active problem leases held on the lefttosolve.com server desk for your GitHub handle (capped at 10 account-wide). Solvers beyond 10 continue lease-free using local atomic claim locks." aria-label="Explain Desk Leases">?</button></span>
+                <span class="hero-val mono" id="ov-ext-leases">--</span>
+                <span class="hero-kv-sub" id="ov-ext-leases-sub">active on server desk</span>
+              </div>
+            </div>
+          </article>
         </div>
 
         <div class="banner banner-warn hidden" id="overview-paused-banner">
@@ -110,18 +213,17 @@
             <strong id="paused-banner-title">Fleet is Paused</strong>
             <span id="paused-banner-detail">Workers finish in-flight proofs and stop claiming new targets until resumed.</span>
           </div>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-banner-resume">Resume Fleet</button>
+          <button type="button" class="btn btn-secondary btn-xs hidden" id="btn-banner-clear-project-pause" hidden>Clear Project-Wide Pause</button>
         </div>
 
         <div class="grid-2">
-          <!-- Card 1: Self-Tuning Compile-Slot Gate & Compute Nodes (Pillar #2) -->
+          <!-- Card 1: Resources & Proof Checker -->
           <article class="card">
             <div class="card-head">
               <div>
-                <h2 class="card-title">Self-Tuning Compile-Slot Gate &amp; Compute Nodes</h2>
-                <p class="card-subtitle">Core Pillar #2 &middot; Closed-loop RAM, CPU &amp; node admission</p>
+                <h2 class="card-title label-with-help">Resources &amp; Proof Checker<button type="button" class="help-tip" data-help-title="Resources & Proof Checker" data-help="Watches live RAM headroom and paces concurrent Lean 4 proof checks so your machine stays responsive and never runs out of memory." aria-label="Explain Resources & Proof Checker">?</button></h2>
+                <p class="card-subtitle">Live RAM headroom &amp; Lean 4 compile capacity &middot; <span id="ov-mode-badge">Balanced</span></p>
               </div>
-              <span class="badge badge-accent" id="ov-mode-badge">balanced</span>
             </div>
 
             <div class="metric-block">
@@ -131,11 +233,11 @@
               </div>
               <div class="ram-bar-wrap">
                 <div class="ram-bar-fill" id="ov-ram-fill"></div>
-                <div class="ram-reserve-marker" id="ov-ram-reserve-marker" title="RAM reserve floor"></div>
+                <div class="ram-reserve-marker" id="ov-ram-reserve-marker" title="Memory reserved for your system"></div>
               </div>
               <div class="metric-subrow">
                 <span id="ov-ram-avail">Avail: -- GiB</span>
-                <span id="ov-ram-reserve">Reserve floor: -- GiB</span>
+                <span id="ov-ram-reserve">Reserved for system: -- GiB</span>
               </div>
             </div>
 
@@ -149,45 +251,43 @@
               <div class="slot-chips hidden" id="ov-slot-wait-chips"></div>
             </div>
 
-            <div class="kv-strip">
-              <div><span class="kv-k">CPUs / Load</span><span class="kv-v mono" id="ov-cpu-text">--</span></div>
-              <div><span class="kv-k">Lean Budget</span><span class="kv-v mono" id="ov-lean-budget">-j -- -M --</span></div>
-              <div><span class="kv-k">Wait Queue</span><span class="kv-v mono" id="ov-slot-queue">0 waiting</span></div>
-              <div><span class="kv-k">Backend</span><span class="kv-v mono" id="ov-backend">local</span></div>
+            <div class="kv-strip kv-strip-3">
+              <div><span class="kv-k">CPU</span><span class="kv-v mono" id="ov-cpu-text">--</span></div>
+              <div><span class="kv-k">Per-Check Limit</span><span class="kv-v mono" id="ov-lean-budget">--</span></div>
+              <div><span class="kv-k">Waiting</span><span class="kv-v mono" id="ov-slot-queue">0</span></div>
             </div>
 
-            <div class="nodes-list mt-8" id="ov-backend-nodes"></div>
+            <div class="nodes-list mt-8 hidden" id="ov-backend-nodes"></div>
           </article>
 
-          <!-- Card 2: Proof Throughput, Submitter Pipeline & Daemons -->
+          <!-- Card 2: Proofs & Background Services -->
           <article class="card">
             <div class="card-head">
               <div>
-                <h2 class="card-title">Proof Throughput &amp; Submitter Pipeline</h2>
-                <p class="card-subtitle">&lt;1s handoff &middot; Verification &amp; batch receipts</p>
+                <h2 class="card-title label-with-help">Proofs &amp; Background Services<button type="button" class="help-tip" data-help-title="Proofs & Background Services" data-help="Pipeline flow: Local Handoff → To Verify → Ready to Send → Uploads Accepted / Submitted. Finished proofs are verified locally and uploaded automatically by the background services below." aria-label="Explain Proofs & Background Services">?</button></h2>
+                <p class="card-subtitle">Local verified proofs, uploads &amp; background tasks &middot; <span id="ov-sub-mode">Fast signed upload</span></p>
               </div>
-              <span class="badge badge-muted" id="ov-sub-mode">mode: site</span>
             </div>
 
             <div class="stat-grid-5">
-              <div class="stat-tile"><span class="stat-num" id="ov-ho-done">0</span><span class="stat-lbl">Done</span></div>
-              <div class="stat-tile"><span class="stat-num" id="ov-ho-pending">0</span><span class="stat-lbl">Pending</span></div>
-              <div class="stat-tile"><span class="stat-num" id="ov-ho-proc">0</span><span class="stat-lbl">Verifying</span></div>
-              <div class="stat-tile"><span class="stat-num" id="ov-ho-raced">0</span><span class="stat-lbl">Raced</span></div>
+              <div class="stat-tile"><span class="stat-num" id="ov-ho-done">0</span><span class="stat-lbl">Submitted</span></div>
+              <div class="stat-tile"><span class="stat-num" id="ov-ho-pending">0</span><span class="stat-lbl">To Verify</span></div>
+              <div class="stat-tile"><span class="stat-num" id="ov-ho-proc">0</span><span class="stat-lbl">Checking</span></div>
+              <div class="stat-tile"><span class="stat-num" id="ov-ho-raced">0</span><span class="stat-lbl">Solved Elsewhere</span></div>
               <div class="stat-tile"><span class="stat-num" id="ov-ho-failed">0</span><span class="stat-lbl">Failed</span></div>
             </div>
 
-            <div class="kv-strip">
-              <div><span class="kv-k">Site Receipts</span><span class="kv-v mono" id="ov-site-receipts">0</span></div>
+            <div class="kv-strip kv-strip-3">
+              <div id="ov-tile-site-receipts"><span class="kv-k">Uploads Accepted</span><span class="kv-v mono" id="ov-site-receipts">0</span></div>
+              <div id="ov-tile-sent-prs" class="hidden"><span class="kv-k">PRs Sent</span><span class="kv-v mono" id="ov-sent-prs">0</span></div>
               <div><span class="kv-k">Rejected</span><span class="kv-v mono" id="ov-site-rejected">0</span></div>
-              <div><span class="kv-k">PRs Sent</span><span class="kv-v mono" id="ov-sent-prs">0</span></div>
-              <div><span class="kv-k">Batch Queue</span><span class="kv-v mono" id="ov-batch-queue">0 / 0</span></div>
+              <div><span class="kv-k">Ready to Send</span><span class="kv-v mono" id="ov-batch-queue">0 queued</span></div>
             </div>
 
             <div class="daemon-section">
               <div class="subhead-row">
-                <span class="metric-label">Managed Background Daemons</span>
-                <span class="muted small" id="ov-refresher-age">Queues: --</span>
+                <span class="metric-label">Background Services</span>
+                <span class="muted small" id="ov-refresher-age">Problem list not fetched yet</span>
               </div>
               <div class="daemon-list" id="ov-daemon-list"></div>
             </div>
@@ -195,59 +295,61 @@
         </div>
 
         <!-- Card 3: Worker Pools -->
-        <article class="card">
+        <article class="card" id="ov-card-pools">
           <div class="card-head">
             <div>
-              <h2 class="card-title">Worker Pools</h2>
-              <p class="card-subtitle">Harness, model, tier &amp; quota allocations</p>
+              <h2 class="card-title label-with-help">Worker Pools<button type="button" class="help-tip" data-help-title="Worker Pools" data-help="Groups of solver agents sharing a harness (Antigravity, Claude Code, Codex, etc.), model, and problem routing tier." aria-label="Explain Worker Pools">?</button></h2>
+              <p class="card-subtitle">AI harnesses, solver capacity &amp; problem routing</p>
             </div>
             <div class="btn-row">
-              <button type="button" class="btn btn-ghost btn-xs" id="btn-ov-edit-pools">Configure Pools</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-ov-edit-pools">Configure Pools</button>
             </div>
           </div>
           <div class="pools-grid" id="ov-pools-list"></div>
         </article>
 
-        <!-- Card 4: Workers & Active Claims -->
+        <!-- Card 4: Problem Solvers -->
         <article class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">Workers &amp; Active Claims</h2>
-              <p class="card-subtitle">Isolated worktrees &middot; Last 20 min window</p>
+              <h2 class="card-title">Problem Solvers</h2>
+              <p class="card-subtitle" id="ov-solvers-subtitle">Isolated AI solver folders</p>
             </div>
-            <div class="btn-row">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-ov-prompts">View All Prompts</button>
+            <div class="btn-row" id="ov-solvers-actions">
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-ov-configure-pools">Configure</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-ov-prompts">Prompts</button>
             </div>
           </div>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>Worker</th>
-                  <th>Pool / Harness</th>
-                  <th>Idle</th>
-                  <th>Active Claim</th>
-                  <th>Solves / 20m</th>
+                  <th>Solver</th>
+                  <th>AI App</th>
+                  <th>Model &amp; Effort</th>
+                  <th>Current Problem</th>
+                  <th>Last Activity</th>
+                  <th>Solved</th>
                   <th>Status</th>
+                  <th class="col-right">Action</th>
                 </tr>
               </thead>
               <tbody id="ov-workers-tbody">
-                <tr><td colspan="6" class="empty-cell">No workers loaded yet.</td></tr>
+                <tr><td colspan="8" class="empty-cell">No solvers set up yet.</td></tr>
               </tbody>
             </table>
           </div>
         </article>
 
-        <!-- Card 5: Active Overseer & Automated Hygiene (Read-Only Observability) -->
+        <!-- Card 5: Health & Recent Activity -->
         <article class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">Active Overseer &amp; Automated Hygiene</h2>
-              <p class="card-subtitle">Read-only observability &middot; Hygiene Daemon &amp; Harness-Local Overseer actions</p>
+              <h2 class="card-title label-with-help">Health &amp; Recent Activity<button type="button" class="help-tip" data-help-title="Health & Recent Activity" data-help="Shows fleet alerts, automated background events, and recent proof uploads. Copy the Overseer prompt when you want an AI supervisor checking proofs and stuck loops." aria-label="Explain Health & Recent Activity">?</button></h2>
+              <p class="card-subtitle">Fleet alerts, background events &amp; recent uploads &middot; <span class="badge badge-muted" id="ov-hygiene-status">Health Monitor: --</span></p>
             </div>
             <div class="btn-row">
-              <span class="badge badge-muted" id="ov-hygiene-status">Hygiene: --</span>
-              <button type="button" class="btn btn-primary btn-sm" id="btn-copy-overseer-quick">Copy Overseer Prompt</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-overseer-quick">Copy Overseer Prompt</button>
             </div>
           </div>
 
@@ -256,18 +358,51 @@
           <div class="grid-2 compact-gap">
             <div>
               <div class="subhead-row">
-                <span class="metric-label">Recent Fleet &amp; Overseer Feed</span>
+                <span class="metric-label">Recent Activity</span>
               </div>
               <div class="feed-list" id="ov-feed-list"></div>
             </div>
             <div>
               <div class="subhead-row">
-                <span class="metric-label">Recent Submitter Receipts &amp; Events</span>
+                <span class="metric-label">Recent Uploads</span>
               </div>
               <div class="feed-list" id="ov-results-list"></div>
             </div>
           </div>
         </article>
+          </div>
+
+          <!-- Right Side Rail: Solvers Feeds -->
+          <aside class="feed-rail feed-rail-right" id="ov-rail-solvers" aria-label="Solvers Feeds">
+            <div class="rail-shell">
+              <div class="rail-resize-handle rail-resize-edge rail-resize-w" data-rail-side="right" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Solvers Feeds left edge" tabindex="0" title="Drag left edge to resize (double-click to expand or reset)"></div>
+              <div class="rail-resize-handle rail-resize-edge rail-resize-e" id="rail-resize-right" data-rail-side="right" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Solvers Feeds right edge" tabindex="0" title="Drag right edge to resize (double-click to expand or reset)"></div>
+              <div class="rail-resize-handle rail-resize-edge rail-resize-s" data-rail-side="right" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Solvers Feeds height" tabindex="0" title="Drag bottom edge to resize height (double-click to expand or reset)"></div>
+              <div class="rail-resize-handle rail-resize-corner rail-resize-sw" data-rail-side="right" data-resize-dir="sw" role="separator" aria-label="Resize Solvers Feeds bottom-left corner" tabindex="0" title="Drag bottom-left corner to resize width and height (double-click to expand or reset)"></div>
+              <div class="rail-resize-handle rail-resize-corner rail-resize-se" data-rail-side="right" data-resize-dir="se" role="separator" aria-label="Resize Solvers Feeds bottom-right corner" tabindex="0" title="Drag bottom-right corner to resize width and height (double-click to expand or reset)"></div>
+              <div class="rail-head">
+                <div class="rail-title-row">
+                  <h2 class="rail-title">Solvers Feeds</h2>
+                  <span class="rail-count mono" id="ov-solver-feed-count">0</span>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-solver-feeds-toggle" title="Expand or collapse all solver dropdowns">Expand All</button>
+              </div>
+              <div class="rail-controls">
+                <label class="sr-only" for="ov-solver-sort">Sort solver feeds</label>
+                <select id="ov-solver-sort" class="rail-sort-select" aria-label="Sort solver feeds">
+                  <option value="harness">By Harness (Default)</option>
+                  <option value="recent">Most Recent</option>
+                  <option value="earners">Highest Pending Points</option>
+                  <option value="productive">Most Productive (/hr)</option>
+                  <option value="active">Most Active</option>
+                  <option value="alerts">Needs Attention</option>
+                </select>
+              </div>
+              <div class="rail-groups" id="ov-solver-feeds-list"></div>
+            </div>
+          </aside>
+        </div>
+        </div>
       </section>
 
       <!-- ==================== TAB 2: SETUP WIZARD ==================== -->
@@ -275,220 +410,405 @@
         <article class="card wizard-shell">
           <div class="card-head">
             <div>
-              <h2 class="card-title">Guided Setup Wizard</h2>
-              <p class="card-subtitle">Configure prerequisites, GitHub submission, hardware sizing, worktrees, and ready AI agent prompts</p>
+              <h2 class="card-title">Set Up LeftToSolve Fleet</h2>
+              <p class="card-subtitle">Follow these 5 quick steps to connect your proof checker, GitHub account, and AI apps</p>
             </div>
             <span class="badge badge-muted" id="wiz-step-badge">Step 1 of 5</span>
           </div>
 
-          <ol class="stepper" id="wiz-stepper">
-            <li class="step active" data-step="1"><button type="button" class="step-btn" data-step="1"><span class="step-num">1</span><span class="step-txt">Prerequisites</span></button></li>
-            <li class="step" data-step="2"><button type="button" class="step-btn" data-step="2"><span class="step-num">2</span><span class="step-txt">GitHub &amp; SSH</span></button></li>
-            <li class="step" data-step="3"><button type="button" class="step-btn" data-step="3"><span class="step-num">3</span><span class="step-txt">Hardware &amp; Size</span></button></li>
-            <li class="step" data-step="4"><button type="button" class="step-btn" data-step="4"><span class="step-num">4</span><span class="step-txt">Provision</span></button></li>
-            <li class="step" data-step="5"><button type="button" class="step-btn" data-step="5"><span class="step-num">5</span><span class="step-txt">Launch &amp; Prompts</span></button></li>
+          <ol class="stepper" id="wiz-stepper" aria-label="Setup progress">
+            <li class="step active" data-step="1"><div class="step-item" role="button" tabindex="0" aria-label="Step 1: Proof Checker"><span class="step-num" data-step-num="1">1</span><span class="step-txt">Proof Checker</span></div></li>
+            <li class="step" data-step="2"><div class="step-item" role="button" tabindex="0" aria-label="Step 2: GitHub"><span class="step-num" data-step-num="2">2</span><span class="step-txt">GitHub</span></div></li>
+            <li class="step" data-step="3"><div class="step-item" role="button" tabindex="0" aria-label="Step 3: Pace &amp; AI Apps"><span class="step-num" data-step-num="3">3</span><span class="step-txt">Pace &amp; AI Apps</span></div></li>
+            <li class="step" data-step="4"><div class="step-item" role="button" tabindex="0" aria-label="Step 4: Set Up"><span class="step-num" data-step-num="4">4</span><span class="step-txt">Set Up</span></div></li>
+            <li class="step" data-step="5"><div class="step-item" role="button" tabindex="0" aria-label="Step 5: Start Solving"><span class="step-num" data-step-num="5">5</span><span class="step-txt">Start Solving</span></div></li>
           </ol>
 
-          <!-- Step 1: Workspace & Prerequisites -->
+          <div class="wizard-body" id="wiz-body">
+          <!-- Step 1: Plain-English Proof Checker Setup -->
           <div class="wiz-pane active" data-wiz-pane="1">
-            <div class="form-row-inline">
-              <div class="field grow">
-                <label for="wiz-workspace">Workspace Folder</label>
-                <input type="text" id="wiz-workspace" class="mono" placeholder="e.g. C:\lefttosolve-fleet or ~/lefttosolve-fleet">
-                <p class="field-help">Holds <code>fleet.config.json</code>, cloned repos, shared Mathlib cache, worker worktrees, and ready prompts.</p>
+            <div class="wiz-step-intro">
+              <h3>Where should proofs be checked?</h3>
+              <p>Your AI problem solvers write formal proofs, and a free proof checker (<strong>Lean 4</strong>) automatically verifies every proof before it can be submitted. Only one proof checker runs at a time, and you can switch later without losing your workspace setup.</p>
+            </div>
+
+            <div id="wiz-step1-state-banner" class="hidden mb-12"></div>
+
+            <div class="choice-grid choice-grid-3" id="wiz-compile-choices" role="radiogroup" aria-label="Where proofs are checked">
+              <button type="button" class="choice-card selected" id="wiz-choice-local" data-compile-mode="local" role="radio" aria-checked="true">
+                <div class="choice-card-head">
+                  <strong>Starfighter</strong>
+                  <span class="badge badge-accent hidden" id="wiz-choice-local-badge">Best for most people</span>
+                </div>
+                <div class="choice-card-lead">On this computer</div>
+                <p>AI problem solvers and proof checking both run right here. Simple, self-contained, no other computers to connect.</p>
+              </button>
+              <button type="button" class="choice-card" id="wiz-choice-remote" data-compile-mode="remote" role="radio" aria-checked="false">
+                <div class="choice-card-head">
+                  <strong>Admiral</strong>
+                  <span class="badge badge-muted hidden" id="wiz-choice-remote-badge">Multi-machine</span>
+                </div>
+                <div class="choice-card-lead">On other computer(s)</div>
+                <p>Command from this computer while 1 or more other Windows, Mac, or Linux machines handle the heavy proof checking.</p>
+              </button>
+              <button type="button" class="choice-card" id="wiz-choice-hybrid" data-compile-mode="hybrid" role="radio" aria-checked="false">
+                <div class="choice-card-head">
+                  <strong>Armada</strong>
+                  <span class="badge badge-muted hidden" id="wiz-choice-hybrid-badge">Max speed</span>
+                </div>
+                <div class="choice-card-lead">This computer + others</div>
+                <p>Pool this computer together with one or more other machines so maximum proofs can be checked in parallel.</p>
+              </button>
+            </div>
+
+            <!-- Guided Multi-Machine Pairing Box (shown for Remote or Hybrid modes) -->
+            <div class="sub-box wiz-remote-box hidden" id="wiz-remote-box">
+              <div class="subhead-row">
+                <div>
+                  <strong class="label-with-help">Connect Your Other Computer(s)<button type="button" class="help-tip" data-help-title="How Multi-Machine Proof Checking Works" data-help="Use any other Windows, Mac, or Linux machine(s) with Lean 4 and an initialized formal-conjectures checkout. 'Paired Helper (HTTP)' works on Windows, macOS, and Linux and runs compile-worker on loopback (127.0.0.1:8790) over an encrypted SSH tunnel (or a private LAN/Tailscale VPN). 'SSH' offload is Linux/macOS only — for Windows remote machines, use Paired Helper (HTTP)." aria-label="Explain connecting other computers">?</button></strong>
+                  <p class="small muted">Use <strong>Paired Helper (HTTP)</strong> over an SSH tunnel (recommended — Windows, macOS, or Linux), or <strong>SSH</strong> directly (<strong>Linux/macOS only</strong>; use <strong>Paired Helper (HTTP)</strong> for Windows remote machines).</p>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-add-remote">+ Add Another Computer</button>
               </div>
-              <div class="field-actions">
-                <button type="button" class="btn btn-secondary" id="btn-wiz-apply-ws">Use Folder</button>
-                <button type="button" class="btn btn-secondary" id="btn-wiz-recheck">Re-check</button>
+
+              <div class="remote-nodes-list mt-12" id="wiz-remote-nodes-list"></div>
+
+              <div class="btn-row mt-12">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-test-remote">Test Connections</button>
+                <span class="small muted" id="wiz-remote-test-status">Optional quick check before saving or setup.</span>
               </div>
+              <div class="wiz-inline-result hidden mt-8" id="wiz-remote-test-result"></div>
+            </div>
+
+            <!-- Actionable Fix Cards ONLY appear if a required tool is missing/broken (passing tools stay quiet!) -->
+            <div class="wiz-action-list mt-12" id="wiz-action-list"></div>
+            <div class="hidden" id="wiz-doc-summary"></div>
+            <details class="hidden" id="wiz-pass-details"><summary id="wiz-pass-summary"></summary><div id="wiz-check-list"></div></details>
+            <details class="subtle-disclosure mt-12 hidden" id="wiz-ws-checks-details">
+              <summary id="wiz-ws-checks-summary">Existing workspace notices</summary>
+              <div class="check-list mt-8" id="wiz-ws-check-list"></div>
+            </details>
+          </div>
+
+          <!-- Step 2: GitHub Account & Digital Signing Key -->
+          <div class="wiz-pane" data-wiz-pane="2">
+            <div class="wiz-step-intro">
+              <h3>Connect your GitHub account</h3>
+              <p>Verified proofs are credited to your GitHub username on lefttosolve.com.</p>
+            </div>
+
+            <!-- Primary Guided Status Card -->
+            <div id="wiz-gh-guided-card"></div>
+
+            <!-- Subtle Override Disclosure (collapsed unless needed or clicked) -->
+            <details class="subtle-disclosure mt-16" id="wiz-gh-edit-details">
+              <summary id="wiz-gh-edit-summary">Use a different GitHub account, SSH key, or Pull Request mode</summary>
+              <div class="mt-12">
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="wiz-handle">GitHub Handle (required)</label>
+                    <input type="text" id="wiz-handle" placeholder="your-github-username">
+                    <p class="field-help">Used on lefttosolve.com and to connect <code>origin</code> to your fork of <code>open-math-agents</code>.</p>
+                  </div>
+                  <div class="field">
+                    <label for="wiz-sub-mode">Submission Mode</label>
+                    <select id="wiz-sub-mode">
+                      <option value="site">Fast direct signed upload (site — Recommended)</option>
+                      <option value="pr">GitHub Pull Request upload (pr — no SSH key needed)</option>
+                    </select>
+                    <p class="field-help">Fast direct upload (<code>site</code>) signs submissions with an SSH Authentication Key published on your GitHub profile.</p>
+                  </div>
+                </div>
+
+                <div class="sub-box mt-12" id="wiz-ssh-box">
+                  <div class="subhead-row">
+                    <div class="btn-row">
+                      <strong>SSH Authentication Key</strong>
+                      <span class="badge badge-muted" id="wiz-ssh-status-badge">Checking...</span>
+                    </div>
+                  </div>
+                  <div class="field mt-8">
+                    <label for="wiz-ssh-path">SSH Private Key Path</label>
+                    <input type="text" id="wiz-ssh-path" class="mono" placeholder="~/.ssh/oma_lefttosolve_ed25519">
+                  </div>
+                  <div class="ssh-pub-box hidden" id="wiz-ssh-pub-wrap">
+                    <div class="subhead-row">
+                      <span class="small">Public key for <a href="https://github.com/settings/ssh/new" target="_blank" rel="noopener noreferrer">github.com/settings/ssh/new</a> (Key Type: <strong>Authentication Key</strong>):</span>
+                      <button type="button" class="btn btn-primary btn-xs" id="btn-wiz-copy-pub">Copy Public Key</button>
+                    </div>
+                    <pre class="code-box mono" id="wiz-ssh-pub"></pre>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- Step 3: Machine Pace & Detected AI Apps -->
+          <div class="wiz-pane" data-wiz-pane="3">
+            <div class="wiz-step-intro">
+              <h3>Choose machine pace &amp; AI apps</h3>
+              <p>Pick how hard this computer should work, and confirm which AI apps you want connected automatically.</p>
             </div>
 
             <div class="subhead-row">
-              <span class="metric-label">Host Prerequisites &amp; Doctor Preflight</span>
-              <span class="muted small" id="wiz-doc-summary">Checking...</span>
+              <span class="metric-label label-with-help">Machine Pace<button type="button" class="help-tip" data-help-title="Machine Pace (Self-Tuning Resource Control)" data-help="Controls how much RAM and CPU LeftToSolve uses while checking proofs. It watches live free memory and automatically pauses extra checks so your computer stays smooth and never freezes. You can switch pace live anytime." aria-label="Explain Machine Pace">?</button></span>
+              <span class="small muted" id="wiz-hw-summary">Detecting host RAM &amp; CPUs...</span>
             </div>
-            <div class="check-list" id="wiz-check-list"></div>
-            <details class="settings-advanced mt-12 hidden" id="wiz-ws-checks-details"><summary id="wiz-ws-checks-summary">Workspace State (configured in Steps 2–4)</summary><div class="check-list mt-8" id="wiz-ws-check-list"></div></details>
+            <div class="profile-cards mt-8" id="wiz-profile-cards" role="radiogroup" aria-label="Machine Pace"></div>
 
-            <div class="info-callout" id="wiz-os-hints">
-              <strong>Real prerequisites:</strong> Git, authenticated GitHub CLI (<code>gh auth login</code>), Lean 4 (<code>elan</code>/<code>lake</code>), <code>bash</code> (Git for Windows on Windows), and on macOS <code>brew install coreutils</code> for <code>gtimeout</code>.
-            </div>
-          </div>
-
-          <!-- Step 2: GitHub & Submission -->
-          <div class="wiz-pane" data-wiz-pane="2">
-            <div class="form-grid-2">
-              <div class="field">
-                <label for="wiz-handle">GitHub Handle (required)</label>
-                <input type="text" id="wiz-handle" placeholder="your-github-username">
-                <p class="field-help">Used on lefttosolve.com and to connect <code>origin</code> to your fork of <code>open-math-agents</code>.</p>
-              </div>
-              <div class="field">
-                <label for="wiz-sub-mode">Submission Mode</label>
-                <select id="wiz-sub-mode">
-                  <option value="site">site — Fast direct signed upload (Recommended)</option>
-                  <option value="pr">pr — Slower GitHub Pull Request upload</option>
-                </select>
-                <p class="field-help">Default <code>site</code> mode signs uploads with an SSH Authentication Key published on your GitHub account.</p>
-              </div>
-            </div>
-
-            <div class="sub-box" id="wiz-ssh-box">
-              <div class="subhead-row">
-                <div class="btn-row">
-                  <strong>GitHub SSH Authentication Key (required for <code>site</code> mode)</strong>
-                  <span class="badge badge-muted" id="wiz-ssh-status-badge">Checking...</span>
-                </div>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-gen-ssh">Generate / Load SSH Key</button>
-              </div>
-              <div class="field">
-                <label for="wiz-ssh-path">SSH Private Key Path</label>
-                <input type="text" id="wiz-ssh-path" class="mono" placeholder="~/.ssh/oma_lefttosolve_ed25519">
-              </div>
-              <div class="ssh-pub-box hidden" id="wiz-ssh-pub-wrap">
-                <div class="subhead-row">
-                  <span class="small">Public key to add at <a href="https://github.com/settings/ssh/new" target="_blank" rel="noopener noreferrer">github.com/settings/ssh/new</a> (Key Type: <strong>Authentication Key</strong>):</span>
-                  <button type="button" class="btn btn-primary btn-xs" id="btn-wiz-copy-pub">Copy Public Key</button>
-                </div>
-                <pre class="code-box mono" id="wiz-ssh-pub"></pre>
-              </div>
-            </div>
-          </div>
-
-          <!-- Step 3: Hardware Detection & Fleet Sizing -->
-          <div class="wiz-pane" data-wiz-pane="3">
-            <div class="info-callout" id="wiz-hw-summary">Detecting host RAM &amp; CPUs...</div>
-
-            <div class="metric-label mb-8">Choose Speed Mode (Self-Tuning Compile-Slot Gate — Pillar #2)</div>
-            <div class="profile-cards" id="wiz-profile-cards"></div>
-
-            <div class="form-grid-2 mt-16">
-              <div class="field">
-                <label for="wiz-workers">Parallel Solver Worktrees (1–64)</label>
-                <input type="number" id="wiz-workers" min="1" max="64" value="4">
-                <p class="field-help" id="wiz-workers-help">Each AI agent gets its own isolated worktree sharing one Mathlib cache.</p>
-              </div>
-              <div class="field">
-                <label for="wiz-submitters">Background Submitters (1–4)</label>
-                <input type="number" id="wiz-submitters" min="1" max="4" value="1">
-                <p class="field-help">Handles full proof verification and batched uploads while solvers move on in &lt;1s.</p>
-              </div>
-            </div>
-            <div class="banner banner-info hidden" id="wiz-lease-cap-note">
-              <span><strong>&gt;10 Workers Configured:</strong> LeftToSolve.com caps active server desk leases at 10 per GitHub handle. Workers beyond 10 solve and submit cleanly lease-free using local atomic claim locks and live race checks.</span>
-            </div>
-
-            <div class="form-grid-3 mt-12">
-              <div class="field">
-                <label for="wiz-harness">Default Agent Harness</label>
-                <select id="wiz-harness">
-                  <option value="antigravity">antigravity</option>
-                  <option value="claude-code">claude-code</option>
-                  <option value="codex">codex</option>
-                  <option value="gemini-cli">gemini-cli</option>
-                  <option value="grok-build">grok-build</option>
-                  <option value="generic-mcp">generic-mcp</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="wiz-model">Default Model</label>
-                <input type="text" id="wiz-model" value="default">
-              </div>
-              <div class="field">
-                <label for="wiz-tier">Target Tier</label>
-                <select id="wiz-tier">
-                  <option value="any">any</option>
-                  <option value="roots_and_leaves">roots_and_leaves</option>
-                  <option value="deep_and_rescue">deep_and_rescue</option>
-                  <option value="rescue_only">rescue_only</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="harness-reg-box mt-12">
-              <div class="subhead-row">
-                <span class="metric-label">Detected Harnesses &amp; MCP Registration</span>
-              </div>
-              <div id="wiz-harnesses-list" class="check-list"></div>
-              <div class="btn-row">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-register-mcp">Register MCP for Selected Harnesses</button>
-                <span class="small muted" id="wiz-mcp-status"></span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Step 4: Provision Workspace -->
-          <div class="wiz-pane" data-wiz-pane="4">
-            <div class="summary-grid" id="wiz-provision-summary"></div>
-
-            <div class="check-options">
-              <label class="checkbox-row">
-                <input type="checkbox" id="wiz-skip-clone">
-                <span>Skip repository clone (advanced / offline test only)</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="wiz-skip-cache">
-                <span>Skip Mathlib <code>lake exe cache get</code> (if cache is already warm)</span>
-              </label>
-            </div>
-
-            <div class="btn-row mt-12">
-              <button type="button" class="btn btn-primary" id="btn-wiz-provision">Provision Workspace</button>
-              <span class="status-pill status-muted" id="wiz-prov-status">Ready</span>
-            </div>
-
-            <pre class="log-box mono mt-12" id="wiz-prov-log">Click "Provision Workspace" to write fleet.config.json, clone pinned repositories, warm the shared Mathlib cache, create worktrees, and generate ready prompts.</pre>
-          </div>
-
-          <!-- Step 5: Launch & Ready Prompts -->
-          <div class="wiz-pane" data-wiz-pane="5">
-            <div class="grid-2">
-              <div class="sub-box">
-                <div class="subhead-row">
-                  <strong>1. Background Daemons</strong>
-                  <button type="button" class="btn btn-primary btn-sm" id="btn-wiz-start-daemons">Start Daemons Now</button>
-                </div>
-                <p class="small muted">Starts the managed queue refresher and submitter daemon(s) in detached mode. Closing this GUI keeps them running.</p>
-                <div class="daemon-list mt-8" id="wiz-daemon-summary"></div>
-              </div>
-
-              <div class="sub-box">
-                <div class="subhead-row">
-                  <strong>2. Final Preflight Check</strong>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-final-doctor">Run Doctor</button>
-                </div>
-                <p class="small muted" id="wiz-final-doctor-summary">Verify 0 errors locally after uploading your SSH Authentication Key to GitHub (GitHub .keys upload is checked manually).</p>
-                <div class="check-list mt-8 hidden" id="wiz-final-doctor-details"></div>
-              </div>
-            </div>
-
-            <div class="sub-box mt-12 hidden" id="wiz-path-guidance"><div class="subhead-row"><strong>Add <code>lts-fleet</code> to Your Shell PATH (Portable Bundle)</strong><button type="button" class="btn btn-secondary btn-xs" id="btn-wiz-copy-path">Copy Command</button></div><p class="small muted">Run this (or add the <code>bin</code> directory to your User PATH) so AI agent terminals can invoke <code>lts-fleet</code> directly:</p><pre class="code-box mono mt-8" id="wiz-path-snippet"></pre></div>
-
-            <div class="sub-box pillar-box mt-16">
+            <div class="sub-box mt-16">
               <div class="subhead-row">
                 <div>
-                  <strong>3. Built-In Active Overseer Prompt</strong>
-                  <span class="badge badge-accent">Required Core Pillar #1</span>
+                  <strong class="label-with-help">Your AI Apps<button type="button" class="help-tip" data-help-title="Connecting AI Apps (MCP)" data-help="Writes workspace MCP config automatically for supported AI apps during Step 4 setup. Apps that require manual user-settings pasting (such as generic-mcp or Antigravity user settings) show a copyable JSON snippet in Step 4." aria-label="Explain AI App Connection">?</button></strong>
+                  <p class="small muted">Keep the AI apps you plan to use checked — supported apps are configured automatically in Step 4, and manual snippets are shown if an app needs a quick paste.</p>
                 </div>
-                <button type="button" class="btn btn-primary btn-sm" id="btn-wiz-copy-overseer">Copy Overseer Prompt</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-register-mcp">Connect Selected AI Apps</button>
               </div>
-              <p class="small muted">Open one dedicated AI agent session on a 15–20 minute cadence so it independently audits `.lean` files on disk, catches online races, and compounds fleet lessons.</p>
+              <div id="wiz-harnesses-list" class="check-list mt-8"></div>
+              <details class="subtle-disclosure mt-8 hidden" id="wiz-other-harnesses-details">
+                <summary id="wiz-other-harnesses-summary">Show other supported AI apps</summary>
+                <div id="wiz-other-harnesses-list" class="check-list mt-8"></div>
+              </details>
+              <div class="small muted mt-8 hidden" id="wiz-mcp-status"></div>
             </div>
 
-            <div class="sub-box mt-12">
-              <div class="subhead-row">
-                <strong>4. Solver Agent Prompts</strong>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-goto-prompts">Open Prompts Tab</button>
+            <details class="subtle-disclosure mt-12">
+              <summary>Customize solver count &amp; advanced pool options</summary>
+              <div class="sub-box mt-8">
+                <div class="subhead-row">
+                  <span class="field-label-row label-with-help"><label for="wiz-workers"><strong>Parallel AI Solvers (1–64)</strong></label><button type="button" class="help-tip" data-help-title="Parallel AI Solvers" data-help="Each solver runs inside its own isolated solver folder so parallel agents never overwrite each other's files. Pre-filled to match your selected pace (~2x compile slots)." aria-label="Explain Parallel AI Solvers">?</button></span>
+                </div>
+                <div class="stepper-input-row mt-8">
+                  <div class="num-stepper">
+                    <button type="button" id="btn-wiz-workers-dec" aria-label="Decrease solvers">−</button>
+                    <input type="number" id="wiz-workers" min="1" max="64" value="4">
+                    <button type="button" id="btn-wiz-workers-inc" aria-label="Increase solvers">+</button>
+                  </div>
+                  <span class="small muted" id="wiz-workers-help">Pre-filled automatically when you pick a pace above.</span>
+                </div>
+                <div class="banner banner-info hidden mt-8" id="wiz-lease-cap-note">
+                  <span><strong>&gt;10 Workers Configured:</strong> LeftToSolve.com caps active server desk leases at 10 per GitHub handle. Workers beyond 10 solve cleanly lease-free using local atomic claim locks.</span>
+                </div>
+
+                <div class="form-grid-2 mt-12">
+                  <div class="field">
+                    <span class="field-label-row label-with-help"><label for="wiz-submitters">Background Submitters (1–4)</label><button type="button" class="help-tip" data-help-title="Background Submitters" data-help="Background workers that verify and upload finished proofs so solvers move to the next problem in under 1 second." aria-label="Explain Background Submitters">?</button></span>
+                    <input type="number" id="wiz-submitters" min="1" max="4" value="1">
+                  </div>
+                  <div class="field">
+                    <span class="field-label-row label-with-help"><label for="wiz-harness">Default Agent Harness</label><button type="button" class="help-tip" data-help-title="Default Agent Harness" data-help="Which AI tool this initial solver pool targets. You can add additional pools to mix harnesses in Settings anytime." aria-label="Explain Default Agent Harness">?</button></span>
+                    <select id="wiz-harness">
+                      <option value="generic-mcp" selected>Auto / Any connected AI app (MCP)</option>
+                      <option value="antigravity">Antigravity (agy)</option>
+                      <option value="claude-code">Claude Code</option>
+                      <option value="codex">Codex (Desktop App / CLI)</option>
+                      <option value="gemini-cli">Gemini CLI (standalone)</option>
+                      <option value="grok-build">Grok Build</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-grid-2 mt-8">
+                  <div class="field">
+                    <span class="field-label-row label-with-help"><label for="wiz-model">Model Label</label><button type="button" class="help-tip" data-help-title="Model Label" data-help="Optional tag identifying which LLM powers this pool (e.g. 'default', 'sonnet', 'o3'). Leave as 'default' to use your app's default model." aria-label="Explain Model Label">?</button></span>
+                    <input type="text" id="wiz-model" value="default">
+                  </div>
+                  <div class="field">
+                    <span class="field-label-row label-with-help"><label for="wiz-tier">Target Tier</label><button type="button" class="help-tip" data-help-title="Target Tier (Problem Routing)" data-help="Controls which problems this pool prioritizes: 'Balanced mix' takes any open problem; 'Fast roots & leaves' focuses on quick standalone solves; 'Deep trees & rescues' tackles multi-step reduction trees; 'Rescues only' finishes timed-out sibling work." aria-label="Explain Target Tier">?</button></span>
+                    <select id="wiz-tier">
+                      <option value="any">Balanced mix — all open targets (Recommended)</option>
+                      <option value="roots_and_leaves">Fast roots &amp; leaves — quick standalone targets</option>
+                      <option value="deep_and_rescue">Deep trees &amp; rescues — multi-step reductions</option>
+                      <option value="rescue_only">Rescues only — finish partial sibling proofs</option>
+                    </select>
+                  </div>
+                </div>
               </div>
-              <p class="small muted">Open one AI agent session per solver (Claude Code, Codex, Antigravity, Gemini CLI, Grok Build, etc.) and paste its ready prompt:</p>
-              <div class="chip-grid mt-8" id="wiz-solver-buttons"></div>
+            </details>
+          </div>
+
+          <!-- Step 4: Review & Create Workspace -->
+          <div class="wiz-pane" data-wiz-pane="4">
+            <div class="wiz-step-intro">
+              <h3>Review &amp; create your workspace</h3>
+              <p>Pick where to save your fleet files, check your choices below, and click <strong>Set Up Workspace</strong>.</p>
             </div>
+
+            <div class="action-card hidden mb-12" id="wiz-prov-blocker"></div>
+
+            <div class="sub-box mb-12">
+              <div class="field">
+                <label for="wiz-workspace">Workspace Folder</label>
+                <div class="form-row-inline">
+                  <input type="text" id="wiz-workspace" class="mono grow" placeholder="e.g. ~/lefttosolve-fleet or D:\lefttosolve-fleet">
+                  <button type="button" class="btn btn-secondary" id="btn-wiz-ws-browse">Browse…</button>
+                </div>
+                <p class="field-help">Stores problem lists, isolated solver folders, and ready-to-paste AI prompts.</p>
+              </div>
+            </div>
+
+            <div class="plan-columns" id="wiz-provision-summary"></div>
+
+            <div class="info-callout hidden mt-12" id="wiz-remote-cache-note">
+              <strong>Remote-only compile offload active:</strong> Local Mathlib cache download is skipped automatically because Lean 4 compiles on your remote machine(s).
+            </div>
+
+            <details class="subtle-disclosure mt-12">
+              <summary>Advanced setup options</summary>
+              <div class="check-options mt-8">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="wiz-skip-clone">
+                  <span>Skip repository clone (advanced / offline test only)</span>
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="wiz-skip-cache">
+                  <span>Skip local Mathlib <code>lake exe cache get</code> (already warm or remote offload)</span>
+                </label>
+              </div>
+            </details>
+
+            <div class="btn-row mt-16">
+              <button type="button" class="btn btn-primary" id="btn-wiz-provision">Set Up Workspace</button>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-wiz-provision-cancel">Cancel</button>
+              <span class="status-pill status-muted hidden" id="wiz-prov-status">Ready</span>
+            </div>
+
+            <div class="prov-progress hidden mt-12" id="wiz-prov-progress">
+              <div class="prov-progress-head">
+                <span class="prov-stage-summary" id="wiz-prov-stage-summary">Preparing workspace...</span>
+                <span class="mono small muted" id="wiz-prov-pct">0%</span>
+              </div>
+              <div class="prov-bar-track"><div class="prov-bar-fill" id="wiz-prov-bar-fill"></div></div>
+              <ol class="prov-stages" id="wiz-prov-stages"></ol>
+            </div>
+
+            <div class="ready-card hidden mt-12" id="wiz-prov-done-banner">
+              <strong>✓ Workspace setup complete!</strong>
+              <p class="small">Your config, solver folders, and ready-to-paste AI prompts are ready. Click <strong>Continue to Start Solving →</strong> below.</p>
+              <div id="wiz-step4-mcp-summary" class="mt-8 hidden"></div>
+            </div>
+
+            <details class="subtle-disclosure hidden mt-12" id="wiz-prov-log-details" open>
+              <summary>Live setup log</summary>
+              <pre class="log-box mono mt-8" id="wiz-prov-log"></pre>
+            </details>
+          </div>
+
+          <!-- Step 5: Launch Your Fleet -->
+          <div class="wiz-pane" data-wiz-pane="5">
+            <div class="wiz-step-intro">
+              <h3>Start solving open problems</h3>
+              <p>Follow these three steps in order to bring your fleet online.</p>
+            </div>
+
+            <div class="action-card warn-card hidden mb-12" id="wiz-launch-uninit-banner">
+              <div class="action-card-title">
+                <strong>Set up your workspace in Step 4 first</strong>
+                <button type="button" class="btn btn-secondary btn-xs" data-wiz-goto-step="4">← Go to Step 4</button>
+              </div>
+              <p>Click <strong>Set Up Workspace</strong> in Step 4 first so LeftToSolve can create your config, solver folders, and prompts.</p>
+            </div>
+
+            <div class="launch-folder-bar mb-12" id="wiz-step5-ws-bar">
+              <div class="launch-folder-bar-copy">
+                <strong>Open this single workspace folder in your AI app</strong>
+                <p class="small muted">Use the same folder for your Active Overseer and any manual Solver chats — do not create separate workspaces. Each solver works inside its own isolated <code>workers/solver-&lt;id&gt;/</code> subfolder automatically.</p>
+              </div>
+              <div class="launch-folder-path-row">
+                <code class="launch-folder-path mono" id="wiz-step5-ws-path"></code>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-wiz-copy-ws-path">Copy Folder Path</button>
+              </div>
+            </div>
+
+            <div class="launch-steps">
+              <div class="sub-box launch-step-card is-active" id="wiz-launch-step-a">
+                <div class="subhead-row">
+                  <div class="launch-step-lead">
+                    <span class="launch-step-num" id="wiz-step-a-num">A</span>
+                    <div>
+                      <div class="btn-row">
+                        <strong class="label-with-help">Start Background Services<button type="button" class="help-tip" data-help-title="What Background Services Do" data-help="Starts your configured background services: Problem Refresher (keeps open problems up to date), Proof Submitter worker(s) (verify and upload finished proofs), and Health Monitor when enabled (checks for online races, soundness issues, and stale files). They keep running even after you close this window." aria-label="Explain background services">?</button></strong>
+                        <span class="badge badge-muted" id="wiz-step-a-status">Not started yet</span>
+                      </div>
+                      <p class="small muted">Fetches open problems, double-checks finished proofs, and submits them automatically — even after you close this window.</p>
+                    </div>
+                  </div>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-wiz-start-daemons">Start Background Services</button>
+                </div>
+                <details class="subtle-disclosure mt-10" id="wiz-daemon-details">
+                  <summary id="wiz-daemon-details-summary">Inspect individual service status &amp; logs</summary>
+                  <div class="daemon-list mt-8" id="wiz-daemon-summary"></div>
+                </details>
+              </div>
+
+              <div class="sub-box launch-step-card is-upcoming" id="wiz-launch-step-b">
+                <div class="subhead-row">
+                  <div class="launch-step-lead">
+                    <span class="launch-step-num" id="wiz-step-b-num">B</span>
+                    <div>
+                      <div class="btn-row">
+                        <strong class="label-with-help">Start Your Active Overseer<button type="button" class="help-tip" data-help-title="Why Start the Active Overseer First?" data-help="The Active Overseer is your dedicated AI supervisor. It checks finished proofs on disk, catches online races so you don't waste effort, stops stuck loops, and turns recurring errors into lasting fixes." aria-label="Explain Active Overseer">?</button></strong>
+                        <span class="badge badge-muted" id="wiz-step-b-badge">Start First</span>
+                      </div>
+                      <p class="small muted" id="wiz-step-b-desc">Open one chat in your AI app and paste this prompt first. It checks finished proofs on disk, stops stuck loops, and keeps the fleet moving fast.</p>
+                    </div>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-copy-overseer">Copy Overseer Prompt</button>
+                </div>
+              </div>
+
+              <div class="sub-box launch-step-card is-upcoming" id="wiz-launch-step-c">
+                <div class="subhead-row">
+                  <div class="launch-step-lead">
+                    <span class="launch-step-num" id="wiz-step-c-num">C</span>
+                    <div>
+                      <div class="btn-row">
+                        <strong class="label-with-help">Start Your Problem Solvers<button type="button" class="help-tip" data-help-title="How Parallel Problem Solvers Work" data-help="Each problem solver works in its own isolated folder with your connected AI tools already wired up via MCP, so multiple solvers can work in parallel without overwriting each other's files." aria-label="Explain parallel problem solvers">?</button></strong>
+                        <span class="badge badge-muted" id="wiz-step-c-badge">0 copied</span>
+                      </div>
+                      <p class="small muted" id="wiz-step-c-desc">Open a separate chat for each solver in your AI app and paste its prompt:</p>
+                    </div>
+                  </div>
+                  <div class="btn-row hidden" id="wiz-step-c-actions">
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-wiz-launch-solvers">Launch Solvers Automatically</button>
+                    <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-wiz-stop-solvers">Stop Solvers</button>
+                  </div>
+                </div>
+                <div class="chip-grid mt-8" id="wiz-solver-buttons"></div>
+                <details class="subtle-disclosure mt-10 hidden" id="wiz-manual-solvers-details">
+                  <summary>Or copy solver prompts manually (for interactive chat)</summary>
+                  <p class="small muted mt-8">Optional: open 1 chat tab per solver inside the same workspace folder above and paste its prompt.</p>
+                  <div class="chip-grid mt-8" id="wiz-manual-solver-buttons"></div>
+                </details>
+              </div>
+            </div>
+
+            <div class="sub-box mt-12 hidden" id="wiz-path-guidance">
+              <div class="subhead-row">
+                <strong>Add <code>lts-fleet</code> to Your Shell PATH (Portable Bundle)</strong>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-wiz-copy-path">Copy Command</button>
+              </div>
+              <p class="small muted">Run this (or add the <code>bin</code> directory to your User PATH) so AI agent terminals can invoke <code>lts-fleet</code> directly:</p>
+              <pre class="code-box mono mt-8" id="wiz-path-snippet"></pre>
+            </div>
+
+            <details class="subtle-disclosure mt-12">
+              <summary>Optional: Run workspace health check</summary>
+              <div class="mt-8">
+                <div class="btn-row">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-wiz-final-doctor">Run Health Check</button>
+                  <span class="small muted" id="wiz-final-doctor-summary">Run a full diagnostic check anytime to confirm zero local errors.</span>
+                </div>
+                <div class="check-list mt-8 hidden" id="wiz-final-doctor-details"></div>
+              </div>
+            </details>
+          </div>
           </div>
 
           <div class="wizard-footer">
-            <button type="button" class="btn btn-secondary" id="btn-wiz-prev">Back</button>
-            <div class="btn-row">
-              <button type="button" class="btn btn-primary" id="btn-wiz-next">Next</button>
+            <button type="button" class="btn btn-secondary" id="btn-wiz-prev" disabled>Back</button>
+            <div class="wizard-footer-right">
+              <span class="wizard-footer-status" id="wiz-footer-hint"></span>
+              <button type="button" class="btn btn-primary" id="btn-wiz-next">Continue →</button>
             </div>
           </div>
         </article>
@@ -496,27 +816,64 @@
 
       <!-- ==================== TAB 3: PROMPTS ==================== -->
       <section class="tab-panel" id="panel-prompts">
-        <article class="card">
-          <div class="card-head">
+        <div class="uninit-hero hidden" id="prompts-uninit-card">
+          <div class="uninit-hero-head">
+            <img src="/static/favicon.svg" alt="" class="brand-logo" width="40" height="40">
             <div>
-              <h2 class="card-title">Ready-to-Paste AI Agent Prompts</h2>
-              <p class="card-subtitle">Works with Claude Code, Codex, Antigravity, Gemini CLI, Grok Build, or any AI agent with terminal access</p>
-            </div>
-            <div class="btn-row">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-regen-prompts">Regenerate Prompts</button>
+              <h2>Prompts are generated during Workspace Setup</h2>
+              <p>Finish the Setup Wizard so we can generate tailored Active Overseer and Solver prompts with your workspace paths and solver IDs pre-filled.</p>
             </div>
           </div>
-          <p class="small muted mono mb-12" id="prompts-dir-path">prompts/ready/</p>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary" id="btn-prompts-goto-wizard">Continue Setup →</button>
+          </div>
+        </div>
+
+        <article class="card" id="prompts-live-content">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">AI Agent Prompts</h2>
+              <p class="card-subtitle" id="prompts-card-subtitle">Open the same workspace folder in your AI app for your Active Overseer and any manual Solver sessions.</p>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-prompts-regenerate" title="Rebuild ready prompts from the latest templates and fleet settings">Regenerate</button>
+            </div>
+          </div>
+
+          <div class="launch-guide-box" id="prompts-launch-guide">
+            <div class="launch-guide-folder">
+              <div class="launch-guide-folder-copy">
+                <strong id="prompts-guide-folder-title">1. Open this single workspace folder in your AI app</strong>
+                <p class="small muted" id="prompts-guide-folder-desc">Both your Active Overseer and manual chat Solvers use this same folder — do not open separate projects. MCP tools connect chat AI apps to fleet commands, while CLI pools launch automatically in the background; each solver stays isolated inside <code>workers/solver-&lt;id&gt;/</code>.</p>
+              </div>
+              <div class="launch-folder-path-row">
+                <code class="launch-folder-path mono" id="prompts-workspace-path"></code>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-prompts-copy-ws">Copy Folder Path</button>
+              </div>
+            </div>
+            <div class="launch-guide-steps" id="prompts-launch-steps">
+              <div class="launch-guide-col">
+                <strong id="prompts-guide-overseer-title">2. Active Overseer</strong>
+                <p class="small muted" id="prompts-guide-overseer-text">Open 1 chat inside that folder, paste <code>overseer.md</code> below, and run it on a 15–20 min check-in using your AI app's scheduler or recurring timer if it supports one.</p>
+              </div>
+              <div class="launch-guide-col">
+                <strong>3. Problem Solvers</strong>
+                <p class="small muted" id="prompts-guide-solvers-text">Open 1 separate chat tab per solver inside that same folder and paste its matching prompt below.</p>
+              </div>
+            </div>
+            <div class="launch-guide-foot small muted mono" id="prompts-dir-path">Prompt files: prompts/ready/</div>
+          </div>
 
           <!-- Required Pillar #1: Active Overseer -->
           <div class="prompt-card pillar-box" id="prompt-overseer-card">
             <div class="prompt-card-head">
               <div>
                 <div class="prompt-title-row">
-                  <h3>Built-In Active Overseer (<span class="mono">overseer.md</span>)</h3>
-                  <span class="badge badge-accent">Required Core Pillar #1</span>
+                  <h3>Built-In Active Overseer</h3>
+                  <span class="badge badge-accent" id="prompts-overseer-badge">Start First</span>
+                  <span class="small muted mono">overseer.md</span>
                 </div>
-                <p class="small muted">Run in one dedicated AI agent session on a 15–20 minute cadence to spot-check `.lean` files, stop sunk-cost loops &amp; online races, and compound fleet performance.</p>
+                <p class="small muted" id="prompts-overseer-desc">Open one dedicated AI agent session inside the workspace folder above and paste this prompt — it audits <code>.lean</code> files on disk, stops stuck loops &amp; online races, and compounds fleet speed.</p>
               </div>
               <div class="btn-row">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-overseer-preview">Preview</button>
@@ -526,9 +883,25 @@
             <pre class="code-box mono hidden mt-12" id="overseer-prompt-preview"></pre>
           </div>
 
+          <div class="sub-box mt-16 hidden" id="prompts-auto-launch-bar">
+            <div class="prompt-card-head">
+              <div>
+                <div class="prompt-title-row">
+                  <strong>Automatic CLI Solvers</strong>
+                  <span class="badge badge-muted" id="prompts-auto-status">Ready</span>
+                </div>
+                <p class="small muted mt-4" id="prompts-auto-desc"></p>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-prompts-start-solvers">Start Solvers</button>
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-prompts-stop-solvers">Stop Solvers</button>
+              </div>
+            </div>
+          </div>
+
           <div class="subhead-row mt-16">
             <span class="metric-label" id="prompts-solvers-heading">Solver Prompts</span>
-            <span class="small muted">Paste one file per AI agent session — worker ID is already filled in.</span>
+            <span class="small muted" id="prompts-solvers-subtext">Open one chat tab per solver inside the same workspace folder above — worker ID is already filled in.</span>
           </div>
           <div class="prompt-grid" id="prompts-solver-grid"></div>
         </article>
@@ -536,12 +909,19 @@
 
       <!-- ==================== TAB 4: SETTINGS ==================== -->
       <section class="tab-panel" id="panel-settings">
+        <div class="banner banner-info hidden" id="settings-uninit-banner">
+          <div>
+            <strong>Workspace not set up yet.</strong>
+            <span>Run the Guided Setup Wizard first to create <code>fleet.config.json</code> and provision your repositories cleanly.</span>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-settings-goto-wizard">Continue Setup →</button>
+        </div>
         <form id="settings-form" novalidate>
           <article class="card">
             <div class="card-head">
               <div>
                 <h2 class="card-title">Fleet Settings (<span class="mono">fleet.config.json</span>)</h2>
-                <p class="card-subtitle">Validated configuration editor with atomic backup (.json.bak) and safe reload guidance</p>
+                <p class="card-subtitle">Validated configuration editor with atomic backup (.json.bak) and automatic live apply</p>
               </div>
               <div class="btn-row">
                 <span class="badge badge-warn hidden" id="settings-unsaved-badge">Unsaved changes</span>
@@ -559,275 +939,309 @@
               </div>
             </div>
 
-            <!-- Section 1: Fleet & Speed Mode -->
+            <!-- Section 1: Account, Pace & Submission (Primary Everyday Controls) -->
             <div class="settings-section">
-              <h3 class="section-title">Fleet &amp; Speed Mode</h3>
+              <h3 class="section-title">Account, Pace &amp; Submission</h3>
               <div class="form-grid-2">
                 <div class="field">
-                  <label for="set-handle">GitHub Handle</label>
+                  <span class="field-label-row label-with-help"><label for="set-handle">GitHub Handle</label><button type="button" class="help-tip" data-help-title="GitHub Handle" data-help="Your GitHub username. Credited on lefttosolve.com for accepted proofs and used to sync your fork of open-math-agents." aria-label="Explain GitHub Handle">?</button></span>
                   <input type="text" id="set-handle" data-field="github_handle" placeholder="your-github-username">
                   <span class="field-error" data-err="github_handle"></span>
                 </div>
-                <div class="field">
-                  <label for="set-agg">Speed Mode (Hot-Reloads Live)</label>
+                <div class="field" id="set-local-pace-field">
+                  <span class="field-label-row label-with-help"><label for="set-agg">Machine Pace (Hot-Reloads Live)</label><button type="button" class="help-tip" data-help-title="Machine Pace" data-help="Adjusts live RAM reserve and max concurrent Lean 4 compiles immediately without restarting background services." aria-label="Explain Machine Pace">?</button></span>
                   <select id="set-agg" data-field="aggressiveness">
-                    <option value="quiet">quiet — Passive background (&ge;35% RAM free)</option>
-                    <option value="balanced">balanced — Everyday default (&ge;20% RAM free)</option>
-                    <option value="max">max — Dedicated box / overnight (&ge;10% RAM free)</option>
+                    <option value="quiet">Quiet — Passive Background (&ge;35% RAM free)</option>
+                    <option value="balanced">Balanced — Daily Driver (&ge;20% RAM free)</option>
+                    <option value="max">Max — Dedicated Machine (&ge;10% RAM free)</option>
                   </select>
                   <span class="field-error" data-err="aggressiveness"></span>
+                </div>
+              </div>
+              <p class="small muted hidden mt-8" id="set-remote-only-note">Running a remote-only proof checker: local workstation pace, compile slot limit, RAM reserve, and local Lean path controls are hidden.</p>
+              <div class="form-grid-3 mt-12">
+                <div class="field">
+                  <span class="field-label-row label-with-help"><label for="set-sub-mode">Submission Mode</label><button type="button" class="help-tip" data-help-title="Submission Mode" data-help="Fast 'site' mode signs direct batched uploads using your GitHub SSH Authentication Key. 'pr' mode opens standard GitHub Pull Requests without an SSH key." aria-label="Explain Submission Mode">?</button></span>
+                  <select id="set-sub-mode" data-field="submission.mode">
+                    <option value="site">Fast direct signed upload (site)</option>
+                    <option value="pr">GitHub Pull Requests (pr)</option>
+                  </select>
+                  <span class="field-error" data-err="submission.mode"></span>
+                </div>
+                <div class="field">
+                  <span class="field-label-row label-with-help"><label for="set-sub-ssh">SSH Signing Key Path</label><button type="button" class="help-tip" data-help-title="SSH Signing Key Path" data-help="Private Ed25519 key used to sign fast site submissions. Its matching .pub key must be listed as an Authentication Key on your GitHub account." aria-label="Explain SSH Key Path">?</button></span>
+                  <input type="text" id="set-sub-ssh" data-field="submission.ssh_key_path" class="mono" placeholder="~/.ssh/oma_lefttosolve_ed25519">
+                  <span class="field-error" data-err="submission.ssh_key_path"></span>
+                </div>
+                <div class="field">
+                  <span class="field-label-row label-with-help"><label for="set-sub-count">Background Submitters (1–4)</label><button type="button" class="help-tip" data-help-title="Background Submitters" data-help="Number of parallel background services verifying and uploading finished proofs. 1–2 is optimal for most fleets." aria-label="Explain Background Submitters">?</button></span>
+                  <input type="number" id="set-sub-count" data-field="submission.submitters" min="1" max="4">
+                  <span class="field-error" data-err="submission.submitters"></span>
                 </div>
               </div>
             </div>
 
             <!-- Section 2: Worker Pools -->
             <div class="settings-section">
-              <h3 class="section-title">Worker Pools (<span class="mono">pools</span>)</h3>
-              <p class="small muted mb-8">Configure worker pools by harness, model, target tier, and budget. Workers &gt;10 run cleanly lease-free beyond LeftToSolve's 10-lease server cap.</p>
-              <div class="pools-editor-list" id="set-pools-list"></div>
-              <button type="button" class="btn btn-secondary btn-sm mt-8" id="btn-add-pool">+ Add Pool</button>
+              <div class="subhead-row">
+                <div>
+                  <h3 class="section-title label-with-help">Worker Pools<button type="button" class="help-tip" data-help-title="Worker Pools" data-help="Configure one or more pools to mix AI harnesses (Antigravity, Claude Code, Codex, etc.), models, and problem routing tiers. Beyond 10 total workers, extra solvers run cleanly lease-free." aria-label="Explain Worker Pools">?</button></h3>
+                  <p class="small muted">Group AI solvers by app/CLI harness, model, and target routing.</p>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-add-pool">+ Add Pool</button>
+              </div>
+              <div class="pools-editor-list mt-8" id="set-pools-list"></div>
               <span class="field-error" data-err="pools"></span>
             </div>
 
-            <!-- Section 2: Compile-Slot Gate Resources -->
+            <!-- Section 3: Compile Backend -->
             <div class="settings-section">
-              <h3 class="section-title">Self-Tuning Compile-Slot Gate (<span class="mono">resources</span> &mdash; Hot-Reloads Live)</h3>
-              <p class="small muted mb-12">Use <code>auto</code> to let the closed-loop controller adapt dynamically to host RAM/CPUs, or enter an explicit numeric override.</p>
-              <div class="form-grid-4">
+              <h3 class="section-title label-with-help">Compile Backend<button type="button" class="help-tip" data-help-title="Compile Backend" data-help="Choose whether Lean 4 compilation runs locally on this computer, offloads to remote machine(s) over HTTP compile-worker (Paired Helper: Windows, macOS, or Linux) or SSH (Linux/macOS only), or pools them together in Hybrid mode." aria-label="Explain Compile Backend">?</button></h3>
+              <div class="form-grid-2 mt-8">
                 <div class="field">
-                  <label for="set-res-slots">Max Concurrent Compiles</label>
+                  <span class="field-label-row label-with-help"><label for="set-backend-provider">Compile Provider</label><button type="button" class="help-tip" data-help-title="Compile Provider" data-help="Where Lean 4 proof checks run: 'Local' checks on this computer; 'SSH' or 'HTTP' offloads to remote machine(s); 'Hybrid' pools multiple machines together; custom plugins (module:Class) load from workspace/plugins/." aria-label="Explain Compile Provider">?</button></span>
+                  <select id="set-backend-provider" data-field="backend.provider">
+                    <option value="local">Local — Compile on this computer only</option>
+                    <option value="ssh">SSH — Offload to remote Linux/macOS machine(s) (use HTTP Paired Helper for Windows)</option>
+                    <option value="http">HTTP — Offload to remote compile-worker machine(s)</option>
+                    <option value="hybrid">Hybrid — Pool multiple machines (local and/or remote)</option>
+                  </select>
+                  <span class="field-error" data-err="backend.provider"></span>
+                </div>
+                <div class="field field-end">
+                  <div class="btn-row">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-test-backend">Test Compute Nodes</button>
+                    <span class="small muted" id="set-backend-health-out"></span>
+                  </div>
+                </div>
+              </div>
+              <div class="check-options mt-8">
+                <div class="checkbox-with-help">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-backend-fallback" data-field="backend.fallback_local">
+                    <span>Fall back to local Lean compile if remote machines are unreachable</span>
+                  </label>
+                  <button type="button" class="help-tip" data-help-title="Fallback to Local Lean" data-help="If enabled and all remote compile machines go offline, proof checks automatically fall back to local Lean 4 on this computer instead of failing." aria-label="Explain Fallback to Local Lean">?</button>
+                </div>
+                <span class="field-error" data-err="backend.fallback_local"></span>
+              </div>
+              <details class="subtle-disclosure mt-8">
+                <summary>Edit compute nodes configuration (<code>backend.nodes</code> JSON)</summary>
+                <div class="field mt-8">
+                  <span class="field-label-row label-with-help"><label for="set-backend-nodes-json">Compute Nodes JSON</label><button type="button" class="help-tip" data-help-title="Compute Nodes JSON (backend.nodes)" data-help="JSON array defining compile machines for SSH, HTTP, or Hybrid backends (each with id, transport, host/url, ram_gb, and optional tags used by Preferred Compute Machine). Saved tokens appear as [REDACTED] and are preserved automatically if left unchanged; prefer $LTS_WORKER_TOKEN env references." aria-label="Explain Compute Nodes JSON">?</button></span>
+                  <textarea id="set-backend-nodes-json" data-field="backend.nodes" rows="4" class="mono" placeholder='[{"id": "local", "transport": "local", "tags": ["default"]}]'></textarea>
+                  <p class="field-help">Config key: <code>backend.nodes</code>. Saved secrets appear as <code>[REDACTED]</code> and are preserved automatically if left unchanged. Prefer environment references like <code>"$LTS_WORKER_TOKEN"</code> instead of storing raw secrets.</p>
+                  <span class="field-error" data-err="backend.nodes"></span>
+                </div>
+              </details>
+            </div>
+
+            <!-- Collapsed Advanced Tuning Sections (keeps 95% everyday Settings crystal clean!) -->
+            <details class="settings-advanced mt-12">
+              <summary>Advanced: Compile-Slot Gate Overrides (slots, <code>-j</code>, <code>-M</code>, RAM reserve, timeouts)</summary>
+              <p class="small muted mt-8 mb-12">Leave as <code>auto</code> to let the self-tuning controller adapt to live host RAM &amp; CPUs automatically.</p>
+              <div class="form-grid-4">
+                <div class="field" id="set-local-res-slots-field">
+                  <span class="field-label-row label-with-help"><label for="set-res-slots">Max Concurrent Compiles</label><button type="button" class="help-tip" data-help-title="Max Concurrent Compiles" data-help="Maximum Lean 4 proof checks allowed at once on this machine. Leave as 'auto' to follow Machine Pace, or enter an integer (e.g. 2) to hard-cap concurrency." aria-label="Explain Max Concurrent Compiles">?</button></span>
                   <input type="text" id="set-res-slots" data-field="resources.max_concurrent_compiles" class="mono" placeholder="auto">
                   <span class="field-error" data-err="resources.max_concurrent_compiles"></span>
                 </div>
                 <div class="field">
-                  <label for="set-res-threads">Lean Threads (<code>-j</code>)</label>
+                  <span class="field-label-row label-with-help"><label for="set-res-threads">Lean Threads (<code>-j</code>)</label><button type="button" class="help-tip" data-help-title="Lean Threads (-j)" data-help="CPU threads given to each Lean 4 proof check (-j). Leave as 'auto' to match Machine Pace and core count; lower values reduce CPU spikes." aria-label="Explain Lean Threads">?</button></span>
                   <input type="text" id="set-res-threads" data-field="resources.lean_threads" class="mono" placeholder="auto">
                   <span class="field-error" data-err="resources.lean_threads"></span>
                 </div>
                 <div class="field">
-                  <label for="set-res-mem">Lean Memory MB (<code>-M</code>)</label>
+                  <span class="field-label-row label-with-help"><label for="set-res-mem">Lean Memory MB (<code>-M</code>)</label><button type="button" class="help-tip" data-help-title="Lean Memory MB (-M)" data-help="Hard per-process memory cap in megabytes passed to Lean (-M), e.g. 6144 = 6 GiB. Leave as 'auto' to size automatically from host RAM." aria-label="Explain Lean Memory MB">?</button></span>
                   <input type="text" id="set-res-mem" data-field="resources.lean_memory_mb" class="mono" placeholder="auto">
                   <span class="field-error" data-err="resources.lean_memory_mb"></span>
                 </div>
-                <div class="field">
-                  <label for="set-res-reserve">RAM Reserve (GiB)</label>
+                <div class="field" id="set-local-res-reserve-field">
+                  <span class="field-label-row label-with-help"><label for="set-res-reserve">RAM Reserve (GiB)</label><button type="button" class="help-tip" data-help-title="RAM Reserve (GiB)" data-help="Minimum free host RAM (in GiB) kept untouched for your OS and desktop apps. New local compiles wait in queue if free RAM drops below this floor. Leave as 'auto' to follow Machine Pace." aria-label="Explain RAM Reserve">?</button></span>
                   <input type="text" id="set-res-reserve" data-field="resources.ram_reserve_gb" class="mono" placeholder="auto">
                   <span class="field-error" data-err="resources.ram_reserve_gb"></span>
                 </div>
               </div>
               <div class="form-grid-3 mt-8">
                 <div class="field">
-                  <label for="set-res-ct">Compile Timeout (sec)</label>
+                  <span class="field-label-row label-with-help"><label for="set-res-ct">Compile Timeout (sec)</label><button type="button" class="help-tip" data-help-title="Compile Timeout (sec)" data-help="Maximum seconds a single Lean 4 proof check may run before being stopped (default: 600s). Prevents stuck tactics from holding a compile slot forever." aria-label="Explain Compile Timeout">?</button></span>
                   <input type="number" id="set-res-ct" data-field="resources.compile_timeout_sec" min="30" max="7200">
                   <span class="field-error" data-err="resources.compile_timeout_sec"></span>
                 </div>
                 <div class="field">
-                  <label for="set-res-swt">Slot Wait Timeout (sec)</label>
+                  <span class="field-label-row label-with-help"><label for="set-res-swt">Slot Wait Timeout (sec)</label><button type="button" class="help-tip" data-help-title="Slot Wait Timeout (sec)" data-help="Maximum seconds a solver waits in the compile queue for a free slot or RAM headroom before timing out (default: 900s)." aria-label="Explain Slot Wait Timeout">?</button></span>
                   <input type="number" id="set-res-swt" data-field="resources.slot_wait_timeout_sec" min="10" max="7200">
                   <span class="field-error" data-err="resources.slot_wait_timeout_sec"></span>
                 </div>
                 <div class="field">
-                  <label for="set-res-poll">Slot Poll Interval (sec)</label>
-                  <input type="number" id="set-res-poll" data-field="resources.poll_interval_sec" min="0.2" max="60" step="0.1">
+                  <span class="field-label-row label-with-help"><label for="set-res-poll">Slot Poll Interval (sec)</label><button type="button" class="help-tip" data-help-title="Slot Poll Interval (sec)" data-help="How often (in seconds) queued proof checks re-check for a free compile slot and available RAM (default: 2.0s)." aria-label="Explain Slot Poll Interval">?</button></span>
+                  <input type="number" id="set-res-poll" data-field="resources.poll_interval_sec" min="0.1" max="60" step="0.1">
                   <span class="field-error" data-err="resources.poll_interval_sec"></span>
                 </div>
               </div>
-            </div>
+            </details>
 
-            <!-- Section 3: Submission & Discovery -->
-            <div class="settings-section">
-              <h3 class="section-title">Submission &amp; Discovery (Daemon Reload on Change)</h3>
-              <div class="form-grid-3">
+            <details class="settings-advanced mt-8">
+              <summary>Advanced: Batching, Discovery &amp; Health Monitor Intervals</summary>
+              <div class="form-grid-3 mt-12">
                 <div class="field">
-                  <label for="set-sub-mode">Submission Mode</label>
-                  <select id="set-sub-mode" data-field="submission.mode">
-                    <option value="site">site (SSH signed direct upload)</option>
-                    <option value="pr">pr (GitHub Pull Request)</option>
-                  </select>
-                  <span class="field-error" data-err="submission.mode"></span>
-                </div>
-                <div class="field">
-                  <label for="set-sub-sandbox">Linux Bubblewrap Sandbox</label>
+                  <span class="field-label-row label-with-help"><label for="set-sub-sandbox">Linux Verification Sandbox</label><button type="button" class="help-tip" data-help-title="Linux Verification Sandbox (bubblewrap)" data-help="Linux/WSL2 only: runs open-math-agents verification inside a filesystem sandbox (bubblewrap) when available. Ignored on native Windows/macOS. Leave as 'Auto'." aria-label="Explain Linux Verification Sandbox">?</button></span>
                   <select id="set-sub-sandbox" data-field="submission.oma_sandbox">
-                    <option value="auto">auto</option>
-                    <option value="on">on</option>
-                    <option value="off">off</option>
+                    <option value="auto">Auto (use if installed on Linux)</option>
+                    <option value="on">Require Linux sandbox (bubblewrap)</option>
+                    <option value="off">Off</option>
                   </select>
                   <span class="field-error" data-err="submission.oma_sandbox"></span>
                 </div>
                 <div class="field">
-                  <label for="set-sub-ssh">SSH Key Path</label>
-                  <input type="text" id="set-sub-ssh" data-field="submission.ssh_key_path" class="mono" placeholder="~/.ssh/oma_lefttosolve_ed25519">
-                  <span class="field-error" data-err="submission.ssh_key_path"></span>
-                </div>
-                <div class="field">
-                  <label for="set-sub-count">Background Submitters (1–4)</label>
-                  <input type="number" id="set-sub-count" data-field="submission.submitters" min="1" max="4">
-                  <span class="field-error" data-err="submission.submitters"></span>
-                </div>
-                <div class="field">
-                  <label for="set-sub-fmin">Batch Flush Min Files</label>
+                  <span class="field-label-row label-with-help"><label for="set-sub-fmin">Batch Flush Min Files</label><button type="button" class="help-tip" data-help-title="Batch Flush Min Files" data-help="Minimum verified proofs queued before the Proof Submitter immediately sends a batch upload (default: 5). Smaller batches still upload once Batch Flush Idle expires." aria-label="Explain Batch Flush Min Files">?</button></span>
                   <input type="number" id="set-sub-fmin" data-field="submission.flush_min_files" min="1" max="100">
                   <span class="field-error" data-err="submission.flush_min_files"></span>
                 </div>
                 <div class="field">
-                  <label for="set-sub-fidle">Batch Flush Idle (sec)</label>
+                  <span class="field-label-row label-with-help"><label for="set-sub-fidle">Batch Flush Idle (sec)</label><button type="button" class="help-tip" data-help-title="Batch Flush Idle (sec)" data-help="Maximum seconds a verified proof waits in the upload queue before being sent even if fewer than Batch Flush Min Files are ready (default: 90s)." aria-label="Explain Batch Flush Idle">?</button></span>
                   <input type="number" id="set-sub-fidle" data-field="submission.flush_idle_sec" min="5" max="3600">
                   <span class="field-error" data-err="submission.flush_idle_sec"></span>
                 </div>
                 <div class="field">
-                  <label for="set-sub-wd">Send Watchdog (sec)</label>
+                  <span class="field-label-row label-with-help"><label for="set-sub-wd">Send Watchdog (sec)</label><button type="button" class="help-tip" data-help-title="Send Watchdog (sec)" data-help="Hard timeout (in seconds) for a single proof upload attempt before aborting and retrying safely (default: 300s)." aria-label="Explain Send Watchdog">?</button></span>
                   <input type="number" id="set-sub-wd" data-field="submission.send_watchdog_sec" min="30" max="3600">
                   <span class="field-error" data-err="submission.send_watchdog_sec"></span>
                 </div>
                 <div class="field">
-                  <label for="set-disc-int">Queue Refresh Interval (sec)</label>
-                  <input type="number" id="set-disc-int" data-field="discovery.refresh_interval_sec" min="30" max="86400">
+                  <span class="field-label-row label-with-help"><label for="set-disc-int">Queue Refresh Interval (sec)</label><button type="button" class="help-tip" data-help-title="Queue Refresh Interval (sec)" data-help="How often the Problem Refresher fetches newly opened and solved problems from upstream (default: 480s = 8 min)." aria-label="Explain Queue Refresh Interval">?</button></span>
+                  <input type="number" id="set-disc-int" data-field="discovery.refresh_interval_sec" min="10" max="86400">
                   <span class="field-error" data-err="discovery.refresh_interval_sec"></span>
                 </div>
                 <div class="field">
-                  <label for="set-disc-maxd">Discovery Max Depth</label>
+                  <span class="field-label-row label-with-help"><label for="set-disc-maxd">Discovery Max Depth</label><button type="button" class="help-tip" data-help-title="Discovery Max Depth" data-help="Maximum reduction-tree depth included in the problem queue (default: 2). Deeper sub-problems are further from root conjectures." aria-label="Explain Discovery Max Depth">?</button></span>
                   <input type="number" id="set-disc-maxd" data-field="discovery.max_depth" min="0" max="10">
                   <span class="field-error" data-err="discovery.max_depth"></span>
                 </div>
                 <div class="field">
-                  <label for="set-disc-block">Block Claim Depth (&ge;)</label>
+                  <span class="field-label-row label-with-help"><label for="set-disc-block">Block Claim Depth (&ge;)</label><button type="button" class="help-tip" data-help-title="Block Claim Depth (>=)" data-help="Hard guardrail refusing claims at or beyond this reduction depth (default: 4; must be strictly greater than Discovery Max Depth) so solvers don't chase runaway reduction chains." aria-label="Explain Block Claim Depth">?</button></span>
                   <input type="number" id="set-disc-block" data-field="discovery.block_depth_gte" min="1" max="20">
                   <span class="field-error" data-err="discovery.block_depth_gte"></span>
                 </div>
-              </div>
-              <div class="check-options mt-8">
-                <label class="checkbox-row">
-                  <input type="checkbox" id="set-sub-fork-sync" data-field="submission.fork_sync_enabled">
-                  <span>Auto-sync fork <code>main</code> before PR / site-cap fallback</span>
-                </label>
-                <span class="field-error" data-err="submission.fork_sync_enabled"></span>
-              </div>
-            </div>
-
-            <!-- Section 4: Hygiene Daemon -->
-            <div class="settings-section">
-              <h3 class="section-title">Hygiene Daemon (<span class="mono">hygiene</span>)</h3>
-              <div class="check-options mb-8">
-                <label class="checkbox-row">
-                  <input type="checkbox" id="set-hyg-enabled" data-field="hygiene.enabled">
-                  <span>Enable automated background Hygiene Daemon</span>
-                </label>
-                <span class="field-error" data-err="hygiene.enabled"></span>
-              </div>
-              <div class="form-grid-3">
                 <div class="field">
-                  <label for="set-hyg-int">Sweep Interval (sec)</label>
+                  <span class="field-label-row label-with-help"><label for="set-hyg-int">Health Monitor Interval (sec)</label><button type="button" class="help-tip" data-help-title="Health Monitor Interval (sec)" data-help="How often the background Health Monitor runs its main sweep for stale locks, race/spot-check scheduling, and dashboard snapshots (default: 60s). Maintenance cleanup runs on a separate 30-minute cadence." aria-label="Explain Health Monitor Interval">?</button></span>
                   <input type="number" id="set-hyg-int" data-field="hygiene.interval_sec" min="5" max="3600">
                   <span class="field-error" data-err="hygiene.interval_sec"></span>
                 </div>
                 <div class="field">
-                  <label for="set-hyg-race-int">Race-Check Interval (sec)</label>
+                  <span class="field-label-row label-with-help"><label for="set-hyg-race-int">Race-Check Interval (sec)</label><button type="button" class="help-tip" data-help-title="Race-Check Interval (sec)" data-help="How often the Health Monitor checks lefttosolve.com to see if another user already solved a problem your solvers are working on (default: 90s)." aria-label="Explain Race-Check Interval">?</button></span>
                   <input type="number" id="set-hyg-race-int" data-field="hygiene.race_check_interval_sec" min="10" max="3600">
                   <span class="field-error" data-err="hygiene.race_check_interval_sec"></span>
                 </div>
                 <div class="field">
-                  <label for="set-hyg-spot-int">Spot-Check Interval (sec)</label>
+                  <span class="field-label-row label-with-help"><label for="set-hyg-spot-int">Spot-Check Interval (sec)</label><button type="button" class="help-tip" data-help-title="Spot-Check Interval (sec)" data-help="How often the Health Monitor audits in-progress solver .lean files on disk for hard soundness violations: OVER_MAX_BYTES, CUSTOM_AXIOM, NATIVE_DECIDE, FORBIDDEN_ADMIT, FORBIDDEN_SORRYAX, and ILLEGAL_SET_OPTION (default: 120s)." aria-label="Explain Spot-Check Interval">?</button></span>
                   <input type="number" id="set-hyg-spot-int" data-field="hygiene.spot_check_interval_sec" min="10" max="3600">
                   <span class="field-error" data-err="hygiene.spot_check_interval_sec"></span>
                 </div>
               </div>
               <div class="check-options mt-8">
-                <label class="checkbox-row">
-                  <input type="checkbox" id="set-hyg-orphan-enforce" data-field="hygiene.orphan_guard_enforce">
-                  <span>Enforce orphan process guard (reap stray orphaned Lean processes)</span>
-                </label>
-                <span class="field-error" data-err="hygiene.orphan_guard_enforce"></span>
+                <div class="checkbox-with-help">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-sub-fork-sync" data-field="submission.fork_sync_enabled">
+                    <span>Auto-sync fork <code>main</code> before PR / site-cap fallback</span>
+                  </label>
+                  <button type="button" class="help-tip" data-help-title="Auto-Sync Fork Main" data-help="Automatically fast-forwards your GitHub fork's main branch with upstream before opening Pull Requests so PRs stay conflict-free." aria-label="Explain Auto-Sync Fork Main">?</button>
+                </div>
+                <span class="field-error" data-err="submission.fork_sync_enabled"></span>
+                <div class="checkbox-with-help">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-hyg-enabled" data-field="hygiene.enabled">
+                    <span>Enable automated background Health Monitor</span>
+                  </label>
+                  <button type="button" class="help-tip" data-help-title="Automated Health Monitor" data-help="Enables the background Health Monitor service that detects online races, audits proof soundness on disk, and reaps stale locks automatically." aria-label="Explain Automated Health Monitor">?</button>
+                </div>
+                <span class="field-error" data-err="hygiene.enabled"></span>
+                <div class="checkbox-with-help">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-hyg-orphan-enabled" data-field="hygiene.orphan_guard_enabled">
+                    <span>Auto-clean stuck orphaned Lean processes</span>
+                  </label>
+                  <button type="button" class="help-tip" data-help-title="Orphan Process Guard" data-help="On by default. Automatically cleans up stuck orphaned Lean processes left behind by crashed solvers. Uncheck to report them without terminating." aria-label="Explain Orphan Process Guard">?</button>
+                </div>
+                <span class="field-error" data-err="hygiene.orphan_guard_enabled"></span>
               </div>
-            </div>
+            </details>
 
-            <!-- Section 4: Active Overseer -->
-            <div class="settings-section">
-              <h3 class="section-title">Built-In Active Overseer Thresholds</h3>
-              <div class="form-grid-4">
+            <details class="settings-advanced mt-8">
+              <summary>Advanced: Active Overseer Mode, Thresholds &amp; External Nudge Hook</summary>
+              <div class="form-grid-4 mt-12">
                 <div class="field">
-                  <label for="set-ov-warn">Claim Warn (min)</label>
+                  <span class="field-label-row label-with-help"><label for="set-ov-warn">Claim Warn (min)</label><button type="button" class="help-tip" data-help-title="Claim Warn (min)" data-help="Minutes a solver may hold a single problem before Active Overseer flags it as running long (default: 20 min)." aria-label="Explain Claim Warn">?</button></span>
                   <input type="number" id="set-ov-warn" data-field="overseer.claim_warn_minutes" min="1" max="1440">
                   <span class="field-error" data-err="overseer.claim_warn_minutes"></span>
                 </div>
                 <div class="field">
-                  <label for="set-ov-stale">Claim Stale (min)</label>
+                  <span class="field-label-row label-with-help"><label for="set-ov-stale">Claim Stale (min)</label><button type="button" class="help-tip" data-help-title="Claim Stale (min)" data-help="Minutes of inactivity on a claimed problem before it is treated as abandoned/stale and eligible for reclaim (default: 60 min)." aria-label="Explain Claim Stale">?</button></span>
                   <input type="number" id="set-ov-stale" data-field="overseer.claim_stale_minutes" min="5" max="10080">
                   <span class="field-error" data-err="overseer.claim_stale_minutes"></span>
                 </div>
                 <div class="field">
-                  <label for="set-ov-idle">Idle Warn (min)</label>
+                  <span class="field-label-row label-with-help"><label for="set-ov-idle">Idle Warn (min)</label><button type="button" class="help-tip" data-help-title="Idle Warn (min)" data-help="Minutes without solver activity before Active Overseer flags the solver as idle (default: 25 min)." aria-label="Explain Idle Warn">?</button></span>
                   <input type="number" id="set-ov-idle" data-field="overseer.idle_warn_minutes" min="1" max="1440">
                   <span class="field-error" data-err="overseer.idle_warn_minutes"></span>
                 </div>
                 <div class="field">
-                  <label for="set-ov-bytes">Max Proof Size (bytes)</label>
+                  <span class="field-label-row label-with-help"><label for="set-ov-bytes">Max Proof Size (bytes)</label><button type="button" class="help-tip" data-help-title="Max Proof Size (bytes)" data-help="Maximum allowed size in bytes of a single submitted .lean proof file (default: 1894400 = 1,850 KiB), matching upstream site limits. Files in reductions/ and statements/ remain capped at 512 KiB." aria-label="Explain Max Proof Size">?</button></span>
                   <input type="number" id="set-ov-bytes" data-field="overseer.max_proof_bytes" min="1024" max="16777216">
                   <span class="field-error" data-err="overseer.max_proof_bytes"></span>
                 </div>
               </div>
+              <div class="check-options mt-8">
+                <div class="checkbox-with-help">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-ov-per-harness" data-field="overseer.per_harness">
+                    <span>Per-harness Overseer isolation (<code>overseer.per_harness</code>)</span>
+                  </label>
+                  <button type="button" class="help-tip" data-help-title="Per-Harness Overseer Isolation" data-help="When enabled (default), each configured AI harness gets its own isolated Overseer instance and prompt (overseer-&lt;harness&gt;.md) restricted to that harness's pools. When disabled, runs a single unified Overseer across all configured harnesses using overseer.md." aria-label="Explain Per-Harness Overseer Isolation">?</button>
+                </div>
+                <span class="field-error" data-err="overseer.per_harness"></span>
+              </div>
               <div class="field mt-8">
-                <label for="set-ov-argv">Optional External Nudge Hook (<code>nudge_command_argv</code>, JSON string array, <code>shell=False</code>)</label>
+                <span class="field-label-row label-with-help"><label for="set-ov-argv">Optional External Nudge Hook</label><button type="button" class="help-tip" data-help-title="External Nudge Hook" data-help="Optional command (JSON string array, executed directly without a shell) triggered whenever Active Overseer nudges a worker, e.g. to send a desktop or webhook alert. Leave as [] if unused." aria-label="Explain External Nudge Hook">?</button></span>
                 <input type="text" id="set-ov-argv" data-field="overseer.nudge_command_argv" class="mono" placeholder='[]  e.g. ["python3", "notify.py"]'>
+                <p class="field-help">Config key: <code>overseer.nudge_command_argv</code> — JSON string array executed without a shell.</p>
                 <span class="field-error" data-err="overseer.nudge_command_argv"></span>
               </div>
-            </div>
+            </details>
 
-            <!-- Section 6: Collapsible Advanced Toolchain & Compute Backend -->
-            <details class="settings-advanced">
-              <summary>Advanced Paths, Toolchain &amp; Compute Backend</summary>
+            <details class="settings-advanced mt-8">
+              <summary>Advanced: Local Tool Paths (Lean, Git, GitHub CLI, curl, Bash)</summary>
               <div class="form-grid-3 mt-12">
-                <div class="field">
-                  <label for="set-tool-elan"><code>elan_home</code></label>
+                <div class="field" id="set-local-elan-field">
+                  <span class="field-label-row label-with-help"><label for="set-tool-elan">Lean / Elan Folder</label><button type="button" class="help-tip" data-help-title="Lean / Elan Folder (elan_home)" data-help="Custom folder containing your Lean 4 / elan installation (bin/lake). Leave blank to auto-detect (~/.elan or PATH)." aria-label="Explain Lean / Elan Folder">?</button></span>
                   <input type="text" id="set-tool-elan" data-field="tools.elan_home" class="mono" placeholder="auto (~/.elan)">
+                  <p class="field-help">Config key: <code>tools.elan_home</code></p>
                   <span class="field-error" data-err="tools.elan_home"></span>
                 </div>
                 <div class="field">
-                  <label for="set-tool-git"><code>git_bin</code></label>
+                  <span class="field-label-row label-with-help"><label for="set-tool-git">Git Command</label><button type="button" class="help-tip" data-help-title="Git Command (git_bin)" data-help="Path or command name for Git. Leave as 'git' to auto-detect from PATH." aria-label="Explain Git Command">?</button></span>
                   <input type="text" id="set-tool-git" data-field="tools.git_bin" class="mono" placeholder="git">
+                  <p class="field-help">Config key: <code>tools.git_bin</code></p>
                   <span class="field-error" data-err="tools.git_bin"></span>
                 </div>
                 <div class="field">
-                  <label for="set-tool-gh"><code>gh_bin</code></label>
+                  <span class="field-label-row label-with-help"><label for="set-tool-gh">GitHub CLI Command</label><button type="button" class="help-tip" data-help-title="GitHub CLI Command (gh_bin)" data-help="Path or command name for GitHub CLI (gh). Leave as 'gh' to auto-detect from PATH." aria-label="Explain GitHub CLI Command">?</button></span>
                   <input type="text" id="set-tool-gh" data-field="tools.gh_bin" class="mono" placeholder="gh">
+                  <p class="field-help">Config key: <code>tools.gh_bin</code></p>
                   <span class="field-error" data-err="tools.gh_bin"></span>
                 </div>
                 <div class="field">
-                  <label for="set-tool-curl"><code>curl_bin</code></label>
+                  <span class="field-label-row label-with-help"><label for="set-tool-curl">curl Command</label><button type="button" class="help-tip" data-help-title="curl Command (curl_bin)" data-help="Path or command name for curl. Leave as 'curl' to auto-detect from PATH." aria-label="Explain curl Command">?</button></span>
                   <input type="text" id="set-tool-curl" data-field="tools.curl_bin" class="mono" placeholder="curl">
+                  <p class="field-help">Config key: <code>tools.curl_bin</code></p>
                   <span class="field-error" data-err="tools.curl_bin"></span>
                 </div>
                 <div class="field">
-                  <label for="set-tool-bash"><code>bash_bin</code></label>
+                  <span class="field-label-row label-with-help"><label for="set-tool-bash">GNU Bash Path</label><button type="button" class="help-tip" data-help-title="GNU Bash Path (bash_bin)" data-help="Path to GNU Bash (on Windows, Git Bash). Leave blank to auto-detect." aria-label="Explain GNU Bash Path">?</button></span>
                   <input type="text" id="set-tool-bash" data-field="tools.bash_bin" class="mono" placeholder="auto">
+                  <p class="field-help">Config key: <code>tools.bash_bin</code></p>
                   <span class="field-error" data-err="tools.bash_bin"></span>
                 </div>
-                <div class="field">
-                  <label for="set-backend-provider">Compute Backend Provider</label>
-                  <select id="set-backend-provider" data-field="backend.provider">
-                    <option value="local">local</option>
-                    <option value="ssh">ssh</option>
-                    <option value="http">http</option>
-                    <option value="hybrid">hybrid</option>
-                  </select>
-                  <span class="field-error" data-err="backend.provider"></span>
-                </div>
-              </div>
-              <div class="check-options mt-8">
-                <label class="checkbox-row">
-                  <input type="checkbox" id="set-backend-fallback" data-field="backend.fallback_local">
-                  <span>Fallback to local Lean compile if remote compute nodes are unreachable</span>
-                </label>
-                <span class="field-error" data-err="backend.fallback_local"></span>
-              </div>
-              <div class="field mt-8">
-                <label for="set-backend-nodes-json">Compute Nodes JSON (<code>backend.nodes</code>)</label>
-                <textarea id="set-backend-nodes-json" data-field="backend.nodes" rows="4" class="mono" placeholder='[{"id": "local", "transport": "local", "tags": ["default"]}]'></textarea>
-                <span class="field-error" data-err="backend.nodes"></span>
-              </div>
-              <div class="btn-row mt-8">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-test-backend">Test Compute Nodes</button>
-                <span class="small muted" id="set-backend-health-out"></span>
               </div>
             </details>
           </article>
@@ -836,7 +1250,7 @@
     </main>
 
     <footer class="app-footer">
-      <span>Closing this window keeps managed background fleet daemons running.</span>
+      <span id="footer-bg-note">Closing this window keeps background services running.</span>
       <span class="mono" id="footer-config-path">fleet.config.json</span>
     </footer>
   </div>
@@ -845,7 +1259,7 @@
   <div class="modal-backdrop hidden" id="modal-log" role="dialog" aria-modal="true" aria-labelledby="modal-log-title">
     <div class="modal modal-wide">
       <div class="modal-head">
-        <h3 id="modal-log-title">Daemon Log</h3>
+        <h3 id="modal-log-title">Service Log</h3>
         <div class="btn-row">
           <button type="button" class="btn btn-secondary btn-xs" id="btn-log-refresh">Refresh</button>
           <button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-log">Close</button>
@@ -866,8 +1280,11 @@
       <form id="form-workspace">
         <div class="field">
           <label for="ws-switch-path">Workspace Directory Path</label>
-          <input type="text" id="ws-switch-path" class="mono" placeholder="e.g. C:\lefttosolve-fleet or ~/lefttosolve-fleet">
-          <p class="field-help">Points the GUI at another fleet workspace (or an empty folder for the Setup Wizard).</p>
+          <div class="form-row-inline">
+            <input type="text" id="ws-switch-path" class="mono grow" placeholder="e.g. ~/lefttosolve-fleet or D:\lefttosolve-fleet">
+            <button type="button" class="btn btn-secondary" id="btn-ws-browse">Browse…</button>
+          </div>
+          <p class="field-help">Pick an existing fleet workspace folder (or an empty folder to run Setup).</p>
         </div>
         <label class="checkbox-row mt-8">
           <input type="checkbox" id="ws-switch-create">
@@ -883,6 +1300,15 @@
 
   <!-- Modal: Worker Inbox -->
   <div class="modal-backdrop hidden" id="modal-inbox" role="dialog" aria-modal="true" aria-labelledby="modal-inbox-title"><div class="modal modal-wide"><div class="modal-head"><h3 id="modal-inbox-title">Worker Inbox</h3><button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-inbox">Close</button></div><div class="feed-list" id="modal-inbox-list"></div></div></div>
+
+  <!-- Toast Stack (direct child of body so z-index sits above modals) -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <!-- Shared Floating Contextual Help Popover (hover + click accessible) -->
+  <div class="help-popover hidden" id="lts-help-popover" role="tooltip">
+    <div class="help-popover-title" id="lts-help-title"></div>
+    <div class="help-popover-body" id="lts-help-body"></div>
+  </div>
 
   <script src="/static/app.js"></script>
 </body>

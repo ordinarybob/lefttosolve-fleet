@@ -327,7 +327,7 @@ class FleetOrchestrationTests(unittest.TestCase):
     def test_setup_init_non_interactive_and_doctor_backend_checks(self) -> None:
         ws2 = self.ws / "init_ws"
         ws2.mkdir()
-        cfg2 = FleetConfig({"workspace_dir": str(ws2), "github_handle": ""}, ws2 / "fleet.config.json")
+        cfg2 = FleetConfig({"schema_version": 2, "workspace_dir": str(ws2), "github_handle": ""}, ws2 / "fleet.config.json")
         # Non-interactive without valid handle must fail
         out = io.StringIO()
         with mock.patch("lts_fleet.setup_init.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)), \
@@ -345,14 +345,23 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue((ws2 / "submit.env").is_file())
         self.assertNotIn("OMA_SUBMIT_KEY", (ws2 / "submit.env").read_text(encoding="utf-8"))
 
-        # Doctor fails on invalid backend.provider and reports stale locks
+        # Doctor skips untrusted custom plugin backend and fails on malformed non-plugin provider
         self.cfg.data["backend"] = {"provider": "bad.mod:Missing"}
         doc_out = io.StringIO()
         with mock.patch("lts_fleet.setup_init.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)), \
              contextlib.redirect_stdout(doc_out):
             rc_doc = run_doctor(self.cfg)
         self.assertEqual(rc_doc, 1)
-        self.assertIn("failed to load", doc_out.getvalue())
+        self.assertIn("skipped during passive doctor check", doc_out.getvalue())
+        self.assertIn("Refusing to load untrusted workspace plugin", doc_out.getvalue())
+
+        self.cfg.data["backend"] = {"provider": "invalid_provider_no_colon"}
+        doc_bad_out = io.StringIO()
+        with mock.patch("lts_fleet.setup_init.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)), \
+             contextlib.redirect_stdout(doc_bad_out):
+            rc_doc_bad = run_doctor(self.cfg)
+        self.assertEqual(rc_doc_bad, 1)
+        self.assertIn("failed to load", doc_bad_out.getvalue())
 
     # ---------- HTTP util & overseer race-check ----------
 
@@ -506,7 +515,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         with mock.patch("lts_fleet.lean_ops.load_backend", return_value=stub), \
              mock.patch("lts_fleet.lean_ops.download_file", side_effect=_fake_dl), \
              mock.patch("lts_fleet.lean_ops.http_get_text", return_value=(200, "Agent brief for p1.R1.H1\n")), \
-             mock.patch("lts_fleet.lean_ops.index_track_upstream_statement", return_value=False), \
+             mock.patch("lts_fleet.lean_ops.index_track_upstream_statement", return_value=True), \
              contextlib.redirect_stdout(io.StringIO()):
             rc = stage_target(self.cfg, "a", "p1.R1.H1", compile_oleans=True, fetch_brief=True)
         self.assertEqual(rc, 0)
@@ -532,10 +541,10 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.assertEqual(rc_sc, 0)
             self.assertIn("Nat : Type", out_s.getvalue())
 
-            # Production file exceeding overseer.max_proof_bytes rejected cleanly
-            self.cfg.data["overseer"]["max_proof_bytes"] = 20
+            # Production file exceeding overseer.max_proof_bytes (schema min 1024) rejected cleanly
+            self.cfg.data["overseer"]["max_proof_bytes"] = 1024
             big_p = w_oma / "proofs" / "p1.R1.H1.lean"
-            big_p.write_text("theorem OMA.solution : True := trivial -- padded over 20 bytes\n", encoding="utf-8")
+            big_p.write_text("theorem OMA.solution : True := trivial -- " + ("x" * 1050) + "\n", encoding="utf-8")
             with mock.patch("lts_fleet.lean_ops.load_backend", return_value=stub), \
                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 rc_big = compile_lean_file(self.cfg, "a", "workers/solver-a/open-math-agents/proofs/p1.R1.H1.lean", ignore_race=True)
@@ -762,7 +771,16 @@ class FleetOrchestrationTests(unittest.TestCase):
         with mock.patch("lts_fleet.cli.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)), \
              mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)), \
              mock.patch("lts_fleet.setup_init.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)):
-            # 1. resources --json includes backend
+            # 1a. Untrusted custom backend plugin is refused by default
+            rc_untrusted, out_untrusted, _ = _run_cli(["resources", "--json"])
+            self.assertEqual(rc_untrusted, 0)
+            self.assertIn("Refusing to load untrusted workspace plugin", json.loads(out_untrusted)["backend"])
+
+        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}), \
+             mock.patch("lts_fleet.cli.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)), \
+             mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)), \
+             mock.patch("lts_fleet.setup_init.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)):
+            # 1b. resources --json includes backend when workspace plugins are trusted
             rc, out, _ = _run_cli(["resources", "--json"])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["backend"], "stub-remote")
@@ -893,10 +911,10 @@ class FleetOrchestrationTests(unittest.TestCase):
         for lbl in names_max:
             self.assertEqual(normalize_worker_id(lbl), lbl)
 
-        # >64 GiB workstations auto-scale past 10 workers cleanly
+        # >64 GiB workstations auto-scale past 10 workers cleanly (-j 1-first fills all 16 slots)
         host_128 = HostSnapshot("linux", 32, 128.0, 110.0, 18.0, 14.1)
         b128 = compute_budget("max", host=host_128)
-        self.assertEqual(b128.max_concurrent_compiles, 10)
+        self.assertEqual(b128.max_concurrent_compiles, 16)
         self.assertGreater(b128.recommended_workers, 10)
         self.assertEqual(b128.recommended_submitters, 3)
 
@@ -908,7 +926,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         # init --workers 14 --submitters 3 provisions 14 names, prints lease-free info, and generates ready prompts
         ws14 = self.ws / "ws14"
         ws14.mkdir()
-        cfg14 = FleetConfig({"workspace_dir": str(ws14), "github_handle": ""}, ws14 / "fleet.config.json")
+        cfg14 = FleetConfig({"schema_version": 2, "workspace_dir": str(ws14), "github_handle": ""}, ws14 / "fleet.config.json")
         buf = io.StringIO()
         with mock.patch("lts_fleet.setup_init.probe_host", return_value=host_128), \
              contextlib.redirect_stdout(buf):
@@ -1234,7 +1252,8 @@ class FleetOrchestrationTests(unittest.TestCase):
     def test_bwrap_submitter_conversion_guard_and_state_preservation(self) -> None:
         # Verify platform/bwrap detection helper directly
         with mock.patch("lts_fleet.setup_init.sys.platform", "linux"), \
-             mock.patch("lts_fleet.setup_init.shutil.which", return_value="/usr/bin/bwrap"):
+             mock.patch("lts_fleet.setup_init.shutil.which", return_value="/usr/bin/bwrap"), \
+             mock.patch("lts_fleet.setup_init._bwrap_is_usable", return_value=(True, "")):
             self.assertTrue(_needs_self_contained_bwrap_checkout(self.cfg))
             self.cfg.data["submission"]["oma_sandbox"] = "off"
             self.assertFalse(_needs_self_contained_bwrap_checkout(self.cfg))
@@ -1390,7 +1409,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         # 3. run_init prints non-fatal toolchain warnings to stderr while keeping --non-interactive --skip-clone exit 0 offline
         ws_init = self.ws / "init_offline_warn"
         ws_init.mkdir()
-        cfg_init = FleetConfig({"workspace_dir": str(ws_init), "github_handle": ""}, ws_init / "fleet.config.json")
+        cfg_init = FleetConfig({"schema_version": 2, "workspace_dir": str(ws_init), "github_handle": ""}, ws_init / "fleet.config.json")
         out_init, err_init = io.StringIO(), io.StringIO()
         with mock.patch("lts_fleet.setup_init.probe_host", return_value=host), \
              mock.patch("lts_fleet.setup_init._doctor_probe_run", return_value=ok_probe), \
@@ -1554,7 +1573,7 @@ class FleetOrchestrationTests(unittest.TestCase):
     def test_materialize_workspace_assets_copies_extras_repairs_empty_preserves_custom(self) -> None:
         ws_ext = self.ws / "external_assets_ws"
         ws_ext.mkdir()
-        cfg_ext = FleetConfig({"workspace_dir": str(ws_ext), "github_handle": "testuser"}, ws_ext / "fleet.config.json")
+        cfg_ext = FleetConfig({"schema_version": 2, "workspace_dir": str(ws_ext), "github_handle": "testuser"}, ws_ext / "fleet.config.json")
 
         src_guard = REPO_ROOT / "extras" / "windows" / "local_orphan_guard.ps1"
         self.assertTrue(src_guard.is_file())
@@ -1987,14 +2006,181 @@ class FleetOrchestrationTests(unittest.TestCase):
         l1_sharded = next_targets(cfg_p, worker="l1", mode="tree", live_pending_check=False, unsharded=False)
         self.assertEqual({x["target"] for x in l1_sharded}, {"root-known", "leaf-gem.R1.H1", "deep-tree.R1.H1.R1.H1"})
 
-    # ---------- v0.4.0: submitter 2h live cache, conflict guards, FIFO tickets & retries ----------
+    def test_remote_taken_unregistered_states_and_release_auto_archives_to_scratch(self) -> None:
+        from lts_fleet.claims import check_remote_taken, release_problem
+        from lts_fleet.rescue import create_rescue_bundle
+
+        # 1. check_remote_taken blocks unregistered != None (4th+ splits) and flagged/refuted/reported states
+        meta_cases = [
+            ("unreg-root.R1.H1.R1.H1.R1.H1.R1.H1", {"unregistered": "4th split requires registration"}, True),
+            ("state-flagged.R1.H1", {"state": "flagged"}, True),
+            ("state-refuted.R1.H1", {"state": "refuted"}, True),
+            ("state-reported.R1.H1", {"state": "reported"}, True),
+            ("state-open.R1.H1", {"unregistered": None, "state": "open"}, False),
+        ]
+        for pid, meta_payload, should_block in meta_cases:
+            with self.subTest(pid=pid, meta=meta_payload), \
+                 mock.patch("lts_fleet.claims.check_local_upstream_merged", return_value=None), \
+                 mock.patch("lts_fleet.claims.find_raced_cache", return_value=None), \
+                 mock.patch("lts_fleet.claims.check_live_race_status", return_value=({}, True, "")), \
+                 mock.patch("lts_fleet.claims.check_reported_solved_elsewhere", return_value=None), \
+                 mock.patch("lts_fleet.claims.fetch_problem_meta", return_value=meta_payload):
+                hit = check_remote_taken(self.cfg, pid)
+                if should_block:
+                    self.assertIsNotNone(hit, f"expected {pid} with {meta_payload} to be blocked")
+                else:
+                    self.assertIsNone(hit, f"expected {pid} with {meta_payload} to stay open, got {hit}")
+
+        # 2. release_problem auto-archives untracked starter skeletons & preserved helper checkpoints into scratch/
+        w_oma = self.cfg.paths.worker_oma("a")
+        proofs_dir = w_oma / "proofs"
+        proofs_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init"], cwd=w_oma, check=True, capture_output=True)
+
+        skel_path = proofs_dir / "rel-skel.R1.H1.lean"
+        skel_text = (
+            "import OMAStatements.S_rel_skel\n"
+            "import Mathlib\n\n"
+            "theorem OMA.solution : type_of% @OMA.S_rel_skel.main := by\n"
+            "  sorry\n"
+        )
+        skel_path.write_text(skel_text, encoding="utf-8")
+
+        hlp_path = proofs_dir / "rel-hlp.R1.H1.lean"
+        hlp_text = (
+            "import Mathlib\n\n"
+            "lemma helper_kept : True := trivial\n"
+        )
+        hlp_path.write_text(hlp_text, encoding="utf-8")
+
+        indep_path = proofs_dir / "independent-edit.lean"
+        indep_text = "theorem OMA.solution : True := trivial\n"
+        indep_path.write_text(indep_text, encoding="utf-8")
+
+        self.assertTrue(claim_problem(self.cfg, "a", "rel-skel.R1.H1", skip_remote_check=True).ok)
+        self.assertTrue(release_problem(self.cfg, "a", "rel-skel.R1.H1", reason="pivot").ok)
+
+        self.assertTrue(claim_problem(self.cfg, "a", "rel-hlp.R1.H1", skip_remote_check=True).ok)
+        resc_res = create_rescue_bundle(self.cfg, "a", "rel-hlp.R1.H1", hlp_path, reason="timeout")
+        self.assertTrue(resc_res["ok"], resc_res)
+        self.assertTrue(release_problem(self.cfg, "a", "rel-hlp.R1.H1", reason="timeout").ok)
+
+        scratch_files = [p for p in self.cfg.paths.worker_scratch("a").rglob("*.txt") if p.is_file()]
+        self.assertFalse(skel_path.exists(), "starter skeleton should be archived out of proofs/")
+        self.assertTrue(
+            any("rel-skel.R1.H1" in p.name and "OMA.S_rel_skel.main" in p.read_text(encoding="utf-8") for p in scratch_files),
+            f"starter skeleton missing from scratch/: {[str(p) for p in scratch_files]}",
+        )
+        self.assertFalse(hlp_path.exists(), "preserved helper checkpoint should be archived out of proofs/")
+        self.assertTrue(
+            any("rel-hlp.R1.H1" in p.name and "helper_kept" in p.read_text(encoding="utf-8") for p in scratch_files),
+            f"helper checkpoint missing from scratch/: {[str(p) for p in scratch_files]}",
+        )
+        self.assertTrue(indep_path.is_file(), "independent edit must not be moved or deleted")
+        self.assertEqual(indep_path.read_text(encoding="utf-8"), indep_text)
+
+    def test_discover_true_last_leaf_and_root_priority_for_any_tier(self) -> None:
+        from lts_fleet.rescue import create_rescue_bundle
+
+        oma = self.cfg.paths.oma_root
+        for sub in ("proofs", "reductions", "statements", "data", "data/settled_elsewhere"):
+            (oma / sub).mkdir(parents=True, exist_ok=True)
+        (oma / "data" / "catalog.json").write_text(
+            json.dumps(
+                {
+                    "problems": [
+                        {"id": "warm-root", "kind": "warmup", "difficulty": 10},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        (oma / "data" / "settled_elsewhere" / "settled.json").write_text(
+            json.dumps({"entries": {"settled-root": {"status": "settled"}}}),
+            encoding="utf-8",
+        )
+        for sid in ("warm-root", "settled-root", "comm-root"):
+            (oma / "statements" / f"{sid}.lean").write_text(
+                f"import Mathlib\ntheorem stmt_{sid.replace('-', '_')} (n : Nat) : n + 0 = n := by sorry\n",
+                encoding="utf-8",
+            )
+
+        # True last leaf: 2 hyps, H1 proved, H2 unreduced and open
+        (oma / "reductions" / "lastleaf.R1.lean").write_text(
+            "def H1 : Prop := True\ndef H2 : Prop := ∃ n ≤ 10, n = 4\n",
+            encoding="utf-8",
+        )
+        (oma / "proofs" / "lastleaf.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+
+        # Not a true last leaf: H2 already has a child reduction
+        (oma / "reductions" / "redleaf.R1.lean").write_text(
+            "def H1 : Prop := True\ndef H2 : Prop := ∃ n ≤ 10, n = 5\n",
+            encoding="utf-8",
+        )
+        (oma / "proofs" / "redleaf.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        (oma / "reductions" / "redleaf.R1.H2.R1.lean").write_text(
+            "def H1 : Prop := True\ndef H2 : Prop := True\n",
+            encoding="utf-8",
+        )
+
+        # Not a true last leaf: 2 hypotheses remain open
+        (oma / "reductions" / "twoopen.R1.lean").write_text(
+            "def H1 : Prop := True\ndef H2 : Prop := ∃ n ≤ 8, n = 1\ndef H3 : Prop := ∃ n ≤ 8, n = 2\n",
+            encoding="utf-8",
+        )
+        (oma / "proofs" / "twoopen.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+
+        refresh_queues_coordinated(self.cfg, kinds=("tree", "root"), max_depth=2, fetch_upstream=False)
+        tq = json.loads(self.cfg.paths.tree_queue.read_text(encoding="utf-8"))
+        rq = json.loads(self.cfg.paths.root_queue.read_text(encoding="utf-8"))
+        t_by_rid = {it["rid"]: it for it in tq["items"]}
+
+        self.assertIs(t_by_rid["lastleaf.R1"].get("true_last_leaf"), True)
+        self.assertIs(t_by_rid["redleaf.R1"].get("true_last_leaf"), False)
+        self.assertIs(t_by_rid["twoopen.R1"].get("true_last_leaf"), False)
+
+        r_order = [it["id"] for it in rq["items"]]
+        self.assertLess(r_order.index("warm-root"), r_order.index("comm-root"))
+        self.assertLess(r_order.index("settled-root"), r_order.index("comm-root"))
+
+        # In pool_tier == "any", rescues and true_last_leaf closers come ahead of regular open items
+        partial_p = self.ws / "any_tier_rescue.lean"
+        partial_p.write_text(
+            "import Mathlib\nlemma helper_ok : True := trivial\ntheorem OMA.solution : True := by sorry\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(create_rescue_bundle(self.cfg, "a", "any-resc.R1.H1", partial_p, reason="timeout")["ok"])
+        out_any = next_targets(self.cfg, worker="a", mode="tree", live_pending_check=False, unsharded=True)
+        out_ids = [x["target"] for x in out_any]
+        self.assertEqual(out_ids[0], "any-resc.R1.H1")
+        self.assertLess(out_ids.index("lastleaf.R1.H2"), out_ids.index("twoopen.R1.H2"))
+
+    def test_hygiene_orphan_guard_enabled_runs_enforce_true(self) -> None:
+        host = HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)
+        self.cfg.data["hygiene"]["orphan_guard_enabled"] = True
+        with mock.patch("lts_fleet.overseer.probe_host", return_value=host), \
+             mock.patch("lts_fleet.overseer.check_live_race_status", return_value=({}, True, "")), \
+             mock.patch("lts_fleet.hygiene.sweep_worker_orphans", return_value={"ran": True, "enforce": True, "flagged": [], "reaped": []}) as m_sweep:
+            run_hygiene_tick(self.cfg, state={}, force_all=True)
+        m_sweep.assert_called_once()
+        self.assertIs(m_sweep.call_args.kwargs.get("enforce"), True)
+
+        self.cfg.data["hygiene"]["orphan_guard_enabled"] = False
+        with mock.patch("lts_fleet.overseer.probe_host", return_value=host), \
+             mock.patch("lts_fleet.overseer.check_live_race_status", return_value=({}, True, "")), \
+             mock.patch("lts_fleet.hygiene.sweep_worker_orphans") as m_sweep_off:
+            run_hygiene_tick(self.cfg, state={}, force_all=True)
+        m_sweep_off.assert_not_called()
+
+    # ---------- v0.4.0: submitter 8h (28800s) live cache, conflict guards, FIFO tickets & retries ----------
 
     def test_submitter_v2_live_sha256_cache_conflict_guards_fifo_and_retries(self) -> None:
         stub = _StubBackend(self.cfg)
         w_oma = self.cfg.paths.worker_oma("a")
         sub_oma = self.cfg.paths.submitter_oma("submitter")
 
-        # 1. Live 2-hour exact-SHA256 verification cache hit & TTL expiry
+        # 1. Live 8-hour (28800s) exact-SHA256 verification cache hit & TTL expiry
+        self.assertEqual(VERIFY_CACHE_TTL_SEC, 28800)
         (w_oma / "reductions" / "cachep.R1.lean").write_text("def H1 : Prop := True\n", encoding="utf-8")
         (w_oma / "proofs" / "cachep.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
         with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
@@ -2007,7 +2193,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         cache_files = list(self.cfg.paths.verify_cache_dir.glob("*.json"))
         self.assertEqual(len(cache_files), 2)
 
-        # Second identical live atomic bundle hits 2h cache -> ZERO new backend.verify calls!
+        # Second identical live atomic bundle hits 8h (28800s) cache -> ZERO new backend.verify calls!
         stub.verify_reqs.clear()
         (sub_oma / ".oma" / "batch" / "queue.tsv").unlink(missing_ok=True)
         with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
@@ -2030,7 +2216,7 @@ class FleetOrchestrationTests(unittest.TestCase):
             2,
         )
 
-        # Expiry > 2 hours unlinks stale cache entry and returns None
+        # Expiry > 8 hours (28800s) unlinks stale cache entry and returns None
         cf = cache_files[0]
         rec = json.loads(cf.read_text(encoding="utf-8"))
         rec["ts_epoch"] = time.time() - (VERIFY_CACHE_TTL_SEC + 30)
@@ -2180,12 +2366,12 @@ class FleetOrchestrationTests(unittest.TestCase):
         run_audit(self.cfg, host=host, read_only=False)
         st_path = self.cfg.paths.overseer_state_file
         st_obj = json.loads(st_path.read_text(encoding="utf-8"))
-        st_obj["last_tick_epoch"] = time.time() - 600.0
+        st_obj["last_tick_epoch"] = time.time() - 240.0
         st_obj["fleet_active_seconds_since_solve"] = 0.0
         st_path.write_text(json.dumps(st_obj), encoding="utf-8")
         unblk_rep = run_audit(self.cfg, host=host, read_only=False)
         active_before = float(unblk_rep["active_seconds_since_solve"])
-        self.assertGreater(active_before, 500.0)
+        self.assertGreater(active_before, 200.0)
 
         block_external(self.cfg, "remote compile cluster offline")
         st_obj = json.loads(st_path.read_text(encoding="utf-8"))
@@ -2201,12 +2387,19 @@ class FleetOrchestrationTests(unittest.TestCase):
         now = time.time()
         site_tsv = self.cfg.paths.submitter_oma("submitter") / ".oma" / "batch" / "site.tsv"
         site_lines = [
-            f"{int(now - 900)}\tsubmitter\tproofs/vel-a1.lean\treceipt 101",
-            f"{int(now - 800)}\tsubmitter\tproofs/vel-a2.lean\treceipt 102",
-            f"{int(now - 700)}\tsubmitter\tproofs/vel-rej.lean\trejected: identical_to_a_queued_receipt",
+            *[f"{int(now - 900 + idx * 50)}\tsubmitter\tproofs/vel-a{idx}.lean\treceipt {100 + idx}" for idx in range(1, 7)],
+            f"{int(now - 500)}\tsubmitter\tproofs/vel-b1.lean\treceipt 107",
+            f"{int(now - 450)}\tsubmitter\tproofs/vel-c1.lean\treceipt 108",
+            f"{int(now - 400)}\tsubmitter\tproofs/vel-rej.lean\trejected: identical_to_a_queued_receipt",
         ]
         site_tsv.write_text("\n".join(site_lines) + "\n", encoding="utf-8")
-        # 6 solves for worker-a (vel-a1 & vel-a2 deduplicate with site.tsv!), 1 for worker-b, 1 for worker-c
+        res_lines = [
+            *[json.dumps({"event": "submit_ok", "worker": "a", "problem": f"vel-a{idx}"}) for idx in range(1, 7)],
+            json.dumps({"event": "submit_ok", "worker": "b", "problem": "vel-b1"}),
+            json.dumps({"event": "submit_ok", "worker": "c", "problem": "vel-c1"}),
+        ]
+        self.cfg.paths.handoff_results.write_text("\n".join(res_lines) + "\n", encoding="utf-8")
+        # Duplicate submit_ok events must still deduplicate with accepted site.tsv rows
         for idx in range(1, 7):
             log_event(self.cfg, "a", "submit_ok", touch_hb=False, problem=f"vel-a{idx}")
         log_event(self.cfg, "b", "submit_ok", touch_hb=False, problem="vel-b1")
@@ -2248,7 +2441,11 @@ class FleetOrchestrationTests(unittest.TestCase):
         wb1 = next(w for w in r_w1["workers"] if w["worker"] == "b")
         self.assertEqual(wb1["retry_burn_count"], 2)
 
-        # Window 2: 2 more compile failures without editing burn.lean -> CROSS_WINDOW_RETRY_BURN fires!
+        # Window 2: advance past the 20m bucket and log 2 more compile failures without editing burn.lean
+        st_obj = json.loads(st_path.read_text(encoding="utf-8"))
+        if "b" in st_obj.get("workers", {}):
+            st_obj["workers"]["b"]["last_win_fail_epoch"] = time.time() - 1500.0
+            st_path.write_text(json.dumps(st_obj), encoding="utf-8")
         time.sleep(0.02)
         log_event(self.cfg, "b", "compile", touch_hb=False, rc=1, file="burn.lean")
         log_event(self.cfg, "b", "compile", touch_hb=False, rc=1, file="burn.lean")
@@ -2284,7 +2481,6 @@ class FleetOrchestrationTests(unittest.TestCase):
 
         bad_cfg = FleetConfig(self.cfg.data, self.cfg_path)
         bad_cfg.data["resources"]["lean_memory_mb"] = 32768
-        bad_cfg.data["overseer"]["ci_memory_ceiling_mb"] = 16384
         bad_cfg.data["overseer"]["claim_warn_minutes"] = 25
         bad_cfg.data["overseer"]["claim_stale_minutes"] = 10
         bad_cfg.data["overseer"]["asymmetry_harvest_ratio"] = 0.8
@@ -2301,9 +2497,18 @@ class FleetOrchestrationTests(unittest.TestCase):
     def test_hygiene_daemon_tick_snapshot_soundness_orphan_guard_and_blocker_recovery(self) -> None:
         host = HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)
 
-        # Plant a production soundness violation & a dead-PID stranded batch lock
+        # Plant a production soundness violation, an in-progress staged sorry draft (must NOT alert), & a dead-PID stranded batch lock
         bad_proof = self.cfg.paths.worker_oma("a") / "proofs" / "bad_ax.lean"
         bad_proof.write_text("axiom fake : False\ntheorem OMA.solution : False := fake\n", encoding="utf-8")
+        draft_sorry = self.cfg.paths.worker_oma("a") / "proofs" / "draft_sorry.lean"
+        draft_sorry.write_text("theorem OMA.solution : True := by sorry\n", encoding="utf-8")
+        stmt_dir = self.cfg.paths.worker_oma("a") / "statements"
+        stmt_dir.mkdir(parents=True, exist_ok=True)
+        stmt_file = stmt_dir / "upstream_stmt.lean"
+        stmt_file.write_text("theorem stmt_goal : True := by sorry\n", encoding="utf-8")
+        tools_dir = self.cfg.paths.worker_oma("a") / "tools"
+        tools_dir.mkdir(parents=True, exist_ok=True)
+        (tools_dir / "lint.py").write_text("print('stub')\n", encoding="utf-8")
         stranded_lock = self.cfg.paths.submitter_oma("submitter") / ".oma" / "batch" / "send.lock"
         stranded_lock.mkdir(parents=True, exist_ok=True)
         (stranded_lock / "pid").write_text("99999999\n", encoding="utf-8")
@@ -2318,12 +2523,22 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue(self.cfg.paths.hygiene_snapshot_file.is_file())
         self.assertIn("submitter/.oma/batch/send.lock", snap["hygiene"]["cleaned_batch_locks"])
         self.assertEqual(len(snap["hygiene"]["soundness_alerts"]), 1)
+        self.assertEqual(snap["hygiene"]["soundness_alerts"][0]["file"], "proofs/bad_ax.lean")
         self.assertTrue(snap["hygiene"]["soundness_alerts"][0]["nudged"])
         self.assertEqual(len(read_inbox(self.cfg, "a", unread_only=True)), 1)
 
+        # run_spot_check must NOT run upstream lint.py on read-only statements/*.lean
+        from lts_fleet.overseer import run_spot_check
+
+        lint_called_on: list[str] = []
+        with mock.patch("lts_fleet.overseer.run_upstream_lint", side_effect=lambda _c, _o, fp: (lint_called_on.append(fp.name) or 0, "")):
+            run_spot_check(self.cfg, recent_minutes=45, worker="a")
+        self.assertNotIn("upstream_stmt.lean", lint_called_on)
+        self.assertIn("bad_ax.lean", lint_called_on)
+
         loaded = read_hygiene_snapshot(self.cfg, max_age_sec=120.0)
         self.assertIsNotNone(loaded)
-        self.assertEqual(loaded["hygiene"]["soundness_checked"], 1)
+        self.assertEqual(loaded["hygiene"]["soundness_checked"], 2)
         self.assertIsNone(read_hygiene_snapshot(self.cfg, max_age_sec=-1.0))
 
         # run_audit(from_snapshot=True) returns fresh hygiene snapshot directly
@@ -2384,19 +2599,25 @@ class FleetOrchestrationTests(unittest.TestCase):
         new_dep_t = time.time() + 1.0
         os.utime(dep_file, (new_dep_t, new_dep_t))
 
+        rec_untrusted = check_external_blocker_recovery(self.cfg, state={})
+        self.assertTrue(rec_untrusted["active"])
+        self.assertIsNone(rec_untrusted["probe_rc"])
+
         blk_state: dict = {}
-        rec1 = check_external_blocker_recovery(self.cfg, state=blk_state)
+        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+            rec1 = check_external_blocker_recovery(self.cfg, state=blk_state)
         self.assertTrue(rec1["active"])
         self.assertEqual(rec1["probe_rc"], 0)
         self.assertEqual(
             set(rec1["published"]),
-            {"EXTERNAL_BLOCKER_RECOVERED", "EXTERNAL_DEPENDENCY_CHANGED", "BLOCKER_RECHECK_DUE"},
+            {"EXTERNAL_BLOCKER_RECOVERED", "EXTERNAL_DEPENDENCY_CHANGED", "EXTERNAL_BLOCKER_RECHECK_DUE"},
         )
         bus_evs = read_bus_events(self.cfg, limit=20)
-        self.assertTrue({"EXTERNAL_BLOCKER_RECOVERED", "EXTERNAL_DEPENDENCY_CHANGED", "BLOCKER_RECHECK_DUE"}.issubset({e["event_type"] for e in bus_evs}))
+        self.assertTrue({"EXTERNAL_BLOCKER_RECOVERED", "EXTERNAL_DEPENDENCY_CHANGED", "EXTERNAL_BLOCKER_RECHECK_DUE"}.issubset({e["event_type"] for e in bus_evs}))
 
         # Immediate re-check deduplicates already-published advisories
-        rec2 = check_external_blocker_recovery(self.cfg, state=blk_state)
+        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+            rec2 = check_external_blocker_recovery(self.cfg, state=blk_state)
         self.assertEqual(rec2["published"], [])
         unblock_external(self.cfg)
         self.assertFalse(check_external_blocker_recovery(self.cfg, state=blk_state)["active"])
@@ -2535,8 +2756,10 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertFalse(_call_tool("fleet_unblock_external", {})[0])
         self.assertFalse(self.cfg.paths.blocked_external_flag.exists())
 
-        red_p = self.ws / "inl_root.lean"
-        hlp_p = self.ws / "inl_h1.lean"
+        inl_dir = self.cfg.paths.worker_scratch("a")
+        inl_dir.mkdir(parents=True, exist_ok=True)
+        red_p = inl_dir / "inl_root.lean"
+        hlp_p = inl_dir / "inl_h1.lean"
         red_p.write_text("import Mathlib\ntheorem OMA.solution : True := helper_h1\n", encoding="utf-8")
         hlp_p.write_text("import Mathlib\nlemma helper_h1 : True := trivial\n", encoding="utf-8")
         is_err, inl_out = _call_tool("fleet_inline", {"root_id": "demo-r", "root_reduction_path": str(red_p), "helper_proof_paths": [str(hlp_p)]})
@@ -2657,6 +2880,25 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue(by_id["claude-code"]["installed"])
         self.assertFalse(by_id["claude-code"]["configured_in_fleet"])
         self.assertTrue(by_id["antigravity"]["configured_in_fleet"])
+
+        # 1b. Detect agy CLI + config-backed Codex (~/.codex/config.toml) without false-positiving gemini-cli
+        fake_home = Path(self._tmp.name) / "fake_home"
+        (fake_home / ".gemini" / "antigravity").mkdir(parents=True)
+        (fake_home / ".codex").mkdir(parents=True)
+        (fake_home / ".codex" / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+        with (
+            mock.patch("lts_fleet.harnesses.registry.Path.home", return_value=fake_home),
+            mock.patch(
+                "lts_fleet.harnesses.registry.shutil.which",
+                side_effect=lambda name: "/usr/local/bin/agy" if name == "agy" else None,
+            ),
+            mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_home / "empty_local"), "APPDATA": str(fake_home / "empty_roam")}),
+        ):
+            det2 = {d["id"]: d for d in detect_installed_harnesses(self.cfg)}
+        self.assertTrue(det2["antigravity"]["installed"])
+        self.assertEqual(det2["antigravity"]["cli_binary"], "/usr/local/bin/agy")
+        self.assertTrue(det2["codex"]["installed"])
+        self.assertFalse(det2["gemini-cli"]["installed"])
 
         # 2. Idempotent JSON MCP registration preserving unrelated keys
         mcp_json = self.ws / ".mcp.json"
@@ -3056,14 +3298,21 @@ class FleetOrchestrationTests(unittest.TestCase):
         items = ["mo-50.R1", "mo-50.R1.H1", "mo-50.R1.H1.R1", "mo-50.R1.H1.R1.H1"]
         self.assertEqual(_compute_top_level_parents(items), ["mo-50"])
 
-        # Foreign solver 'b' holds descendant mo-50.R1.H2 -> blocks 'a' submitting mo-50.R1, NOT mo-50.R1.H1.R1
+        # Foreign solver 'b' holds disjoint sibling leaf mo-50.R1.H2 on the same branch -> must NOT abort 'a'
         res_cl = claim_problem(self.cfg, "b", "mo-50.R1.H2", skip_remote_check=True)
         self.assertTrue(res_cl.ok)
-        self.assertTrue(_find_foreign_claim_conflicts(self.cfg, "a", ["mo-50.R1", "mo-50.R1.H1"]))
+        self.assertEqual(
+            _find_foreign_claim_conflicts(self.cfg, "a", ["mo-50.R1", "mo-50.R1.H1"]),
+            [],
+        )
         self.assertEqual(
             _find_foreign_claim_conflicts(self.cfg, "a", ["mo-50.R1.H1.R1", "mo-50.R1.H1.R1.H1"]),
             [],
         )
+        # Competing reduction branch mo-50c.R2.H1 held by 'c' MUST conflict with 'a' submitting mo-50c.R1
+        res_cl2 = claim_problem(self.cfg, "c", "mo-50c.R2.H1", skip_remote_check=True)
+        self.assertTrue(res_cl2.ok, res_cl2.message)
+        self.assertTrue(_find_foreign_claim_conflicts(self.cfg, "a", ["mo-50c.R1", "mo-50c.R1.H1"]))
 
         # Auto-creating parent lock works for disjoint mo-51 and blocks if owned by another solver
         ok_p, created_p, err_p = _ensure_atomic_parent_locks(self.cfg, "a", ["mo-51.R1", "mo-51.R1.H1"])
@@ -3106,6 +3355,1601 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(src_rc, 0, src_out)
         self.assertEqual(calls["n"], 3)
         self.assertEqual(calls["saw_cr"], [False, False, False])
+
+    def test_github_upfront_git_auth_env_and_atomic_clone_429_retry(self) -> None:
+        """Upfront GitHub HTTPS auth via GIT_CONFIG_* env and bounded retry on HTTP 429 clones."""
+        import base64
+        from lts_fleet.http_util import resolve_github_git_env
+        from lts_fleet.setup_init import _atomic_clone
+
+        # 1) Preserves pre-existing GIT_CONFIG_* entries and scopes header strictly to https://github.com/
+        base = {
+            "GH_TOKEN": "sample-unit-token-123",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.longpaths",
+            "GIT_CONFIG_VALUE_0": "true",
+        }
+        env = resolve_github_git_env(self.cfg, base_env=base)
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(env["GIT_HTTP_LOW_SPEED_LIMIT"], "1")
+        self.assertEqual(env["GIT_HTTP_LOW_SPEED_TIME"], "60")
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "core.longpaths")
+        self.assertEqual(env["GIT_CONFIG_KEY_1"], "http.https://github.com/.extraHeader")
+        expected_b64 = base64.b64encode(b"x-access-token:sample-unit-token-123").decode("ascii")
+        self.assertEqual(env["GIT_CONFIG_VALUE_1"], f"Authorization: Basic {expected_b64}")
+
+        # Idempotent if already set
+        env2 = resolve_github_git_env(self.cfg, base_env=env)
+        self.assertEqual(env2["GIT_CONFIG_COUNT"], "2")
+
+        # 2) _atomic_clone retries transient HTTP 429 and succeeds on attempt 2
+        dst = self.ws / "cloned_repo"
+        seen: list[dict] = []
+        logs: list[str] = []
+
+        def _fake_streamed(cmd, *, env=None, **_kw):
+            seen.append({"cmd": list(cmd), "env": dict(env or {})})
+            if len(seen) == 1:
+                raise subprocess.CalledProcessError(
+                    128,
+                    cmd,
+                    output="error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429",
+                )
+            tmp_dir = Path(cmd[-1])
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            (tmp_dir / ".git").mkdir(exist_ok=True)
+            return 0
+
+        with mock.patch("lts_fleet.setup_init._run_maybe_streamed", side_effect=_fake_streamed), \
+             mock.patch("lts_fleet.setup_init._configure_git_repo_win"), \
+             mock.patch("lts_fleet.setup_init.time.sleep") as m_sleep:
+            _atomic_clone(
+                "git",
+                ["--filter=blob:none", "https://github.com/lefttosolve2/open-math-agents.git"],
+                dst,
+                env=env,
+                log_cb=logs.append,
+            )
+        self.assertEqual(len(seen), 2)
+        self.assertTrue((dst / ".git").is_dir())
+        m_sleep.assert_called_once_with(20.0)
+        self.assertTrue(any("retrying" in ln.lower() for ln in logs))
+        self.assertEqual(seen[0]["env"].get("GIT_CONFIG_KEY_1"), "http.https://github.com/.extraHeader")
+
+        # 2b) Transient stall/network error uses shorter network backoff (3.0s)
+        dst_stall = self.ws / "cloned_stall"
+        seen_stall: list[int] = []
+
+        def _fake_stall(cmd, **_kw):
+            seen_stall.append(1)
+            if len(seen_stall) == 1:
+                raise subprocess.CalledProcessError(
+                    128,
+                    cmd,
+                    output="error: RPC failed; curl 28 Operation too slow. Less than 1 bytes/sec transferred",
+                )
+            tmp_dir = Path(cmd[-1])
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            (tmp_dir / ".git").mkdir(exist_ok=True)
+            return 0
+
+        with mock.patch("lts_fleet.setup_init._run_maybe_streamed", side_effect=_fake_stall), \
+             mock.patch("lts_fleet.setup_init._configure_git_repo_win"), \
+             mock.patch("lts_fleet.setup_init.time.sleep") as m_sleep_net:
+            _atomic_clone("git", ["https://github.com/example/stall.git"], dst_stall, env=env)
+        self.assertEqual(len(seen_stall), 2)
+        m_sleep_net.assert_called_once_with(3.0)
+
+        # 3) Non-transient clone error fails immediately without sleeping
+        dst2 = self.ws / "bad_repo"
+
+        def _fail_perm(cmd, **_kw):
+            raise subprocess.CalledProcessError(128, cmd, output="fatal: repository not found")
+
+        with mock.patch("lts_fleet.setup_init._run_maybe_streamed", side_effect=_fail_perm), \
+             mock.patch("lts_fleet.setup_init.time.sleep") as m_sleep2:
+            with self.assertRaises(subprocess.CalledProcessError):
+                _atomic_clone("git", ["https://github.com/example/missing.git"], dst2, env=env)
+        m_sleep2.assert_not_called()
+
+    def test_recover_interrupted_workspace_and_repair_cli(self) -> None:
+        """Passive recovery, live lock respect, lossless config/repo repair, user-work protection, and repair CLI."""
+        from lts_fleet.setup_init import _create_dir_link, _rmtree_safe, recover_interrupted_workspace
+
+        self.cfg.save()
+        bak_path = self.cfg.config_path.with_suffix(".json.bak")
+        bak_bytes = self.cfg.config_path.read_bytes()
+        bak_path.write_bytes(bak_bytes)
+
+        # (a) Passive sweep cleans dead lock, orphaned temp/staging dirs, stale git lock, and dangling link
+        pid = os.getpid()
+        lock_file = self.cfg.paths.claims_dir / ".provision.lock"
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_file.write_text(
+            json.dumps({"pid": pid, "boot_id": "dead-boot-never-match", "proc_start": "dead-start"}),
+            encoding="utf-8",
+        )
+        old_ts = time.time() - 2400.0
+        dead_pid = 9999999
+        root_tmp = self.ws / f".open-math-agents.clone.{dead_pid}.tmp"
+        staging_tmp = self.cfg.paths.workers_dir / f"_staging_solver-a.{dead_pid}"
+        bwrap_tmp = self.cfg.paths.workers_dir / "a" / f".open-math-agents.bwrap.{dead_pid}.tmp"
+        pkg_tmp = self.cfg.paths.fc_root / ".lake" / f".packages.{dead_pid}.tmp"
+        for td in (root_tmp, staging_tmp, bwrap_tmp, pkg_tmp):
+            td.mkdir(parents=True, exist_ok=True)
+            (td / "leftover.txt").write_text("partial", encoding="utf-8")
+            os.utime(td, (old_ts, old_ts))
+
+        oma_git = self.cfg.paths.oma_root / ".git"
+        oma_git.mkdir(parents=True, exist_ok=True)
+        stale_idx_lock = oma_git / "index.lock"
+        stale_idx_lock.write_text("", encoding="utf-8")
+        os.utime(stale_idx_lock, (old_ts, old_ts))
+
+        shared_mathlib = self.cfg.paths.fc_root / ".lake" / "packages" / "mathlib"
+        shared_mathlib.mkdir(parents=True, exist_ok=True)
+        dead_link_target = self.ws / "_dead_pkg_target"
+        dead_link_target.mkdir(parents=True, exist_ok=True)
+        worker_pkgs = self.cfg.paths.workers_dir / "a" / "formal-conjectures" / ".lake" / "packages"
+        worker_pkgs.parent.mkdir(parents=True, exist_ok=True)
+        _create_dir_link(worker_pkgs, dead_link_target)
+        _rmtree_safe(dead_link_target)
+
+        # (b) Live provision lock causes passive sweep to skip without touching anything
+        live_lock = self.cfg.paths.claims_dir / ".provision.lock"
+        live_payload = {
+            "pid": pid,
+            "boot_id": host_boot_id(),
+            "proc_start": process_start_id(pid),
+        }
+        live_lock.write_text(json.dumps(live_payload), encoding="utf-8")
+        rep_live = recover_interrupted_workspace(self.cfg)
+        self.assertTrue(rep_live["skipped"])
+        self.assertEqual(rep_live["reason"], "provision_in_progress")
+        self.assertTrue(root_tmp.exists())
+        self.assertTrue(stale_idx_lock.exists())
+
+        # Replace with dead lock and verify passive sweep cleans & fixes everything
+        live_lock.write_text(
+            json.dumps({"pid": pid, "boot_id": "dead-boot-never-match", "proc_start": "dead-start"}),
+            encoding="utf-8",
+        )
+        rep_passive = recover_interrupted_workspace(self.cfg)
+        self.assertTrue(rep_passive["ok"], rep_passive)
+        self.assertFalse(rep_passive["skipped"])
+        self.assertFalse(lock_file.exists())
+        self.assertFalse(root_tmp.exists())
+        self.assertFalse(staging_tmp.exists())
+        self.assertFalse(bwrap_tmp.exists())
+        self.assertFalse(pkg_tmp.exists())
+        self.assertFalse(stale_idx_lock.exists())
+        self.assertTrue((worker_pkgs / "mathlib").is_dir())
+
+        # (c) Explicit repair: lossless corrupt config restore, in-place git repair, empty broken dir removal,
+        # and preservation of broken open-math-agents holding user work (proof or queue.tsv)
+        self.cfg.config_path.write_text("{corrupt-json", encoding="utf-8")
+
+        # Build a real minimal git repo for root open-math-agents, commit tools/oma.sh, then delete it
+        oma_real = self.cfg.paths.oma_root
+        _rmtree_safe(oma_real)
+        oma_real.mkdir(parents=True, exist_ok=True)
+        git_bin = self.cfg.tool_bin("git_bin", ("git",))
+        self.assertIsNotNone(git_bin)
+        env_git = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+        subprocess.run([git_bin, "-C", str(oma_real), "init", "-q"], check=True, env=env_git)
+        (oma_real / "tools").mkdir(parents=True, exist_ok=True)
+        (oma_real / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        subprocess.run([git_bin, "-C", str(oma_real), "add", "tools/oma.sh"], check=True, env=env_git)
+        subprocess.run([git_bin, "-C", str(oma_real), "commit", "-q", "-m", "init"], check=True, env=env_git)
+        (oma_real / "tools" / "oma.sh").unlink()
+
+        # Unfixable empty broken formal-conjectures dir (broken .git marker only) -> removed
+        fc_broken = self.cfg.paths.fc_root
+        _rmtree_safe(fc_broken)
+        (fc_broken / ".git").mkdir(parents=True, exist_ok=True)
+
+        # Broken worker OMA dirs containing local proof / queued batch -> MUST be preserved in manual_review
+        wb_oma = self.cfg.paths.workers_dir / "b" / "open-math-agents"
+        (wb_oma / "proofs").mkdir(parents=True, exist_ok=True)
+        (wb_oma / "proofs" / "p1.lean").write_text("theorem p1 : True := trivial\n", encoding="utf-8")
+        wc_oma = self.cfg.paths.workers_dir / "c" / "open-math-agents"
+        (wc_oma / ".oma" / "batch").mkdir(parents=True, exist_ok=True)
+        (wc_oma / ".oma" / "batch" / "queue.tsv").write_text("proofs/p2.lean\tabc123\n", encoding="utf-8")
+
+        rep_full = recover_interrupted_workspace(
+            self.cfg,
+            repair_corrupt_config=True,
+            include_broken_repos=True,
+        )
+        self.assertTrue(rep_full["ok"], rep_full)
+        self.assertEqual(self.cfg.config_path.read_bytes(), bak_bytes)
+        self.assertTrue(list(self.ws.glob("fleet.config.json.corrupt.*")))
+        self.assertTrue((oma_real / "tools" / "oma.sh").is_file())
+        self.assertFalse(fc_broken.exists())
+        self.assertTrue((wb_oma / "proofs" / "p1.lean").is_file())
+        self.assertTrue((wc_oma / ".oma" / "batch" / "queue.tsv").is_file())
+        review_blob = "\n".join(rep_full["manual_review"])
+        self.assertIn("workers/b/open-math-agents", review_blob)
+        self.assertIn("workers/c/open-math-agents", review_blob)
+
+        # Non-git formal-conjectures dir holding user files -> MUST be preserved in manual_review
+        fc_broken.mkdir(parents=True, exist_ok=True)
+        (fc_broken / "user_notes.txt").write_text("keep me", encoding="utf-8")
+        rep_fc_user = recover_interrupted_workspace(self.cfg, include_broken_repos=True)
+        self.assertTrue(rep_fc_user["ok"], rep_fc_user)
+        self.assertTrue((fc_broken / "user_notes.txt").is_file())
+        self.assertIn("formal-conjectures", "\n".join(rep_fc_user["manual_review"]))
+
+        # (d) CLI smoke test: `lts-fleet --config <cfg> repair --dry-run --json`
+        dry_tmp = self.ws / f".formal-conjectures.clone.{dead_pid}.tmp"
+        dry_tmp.mkdir(parents=True, exist_ok=True)
+        os.utime(dry_tmp, (old_ts, old_ts))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli_main(["--config", str(self.cfg.config_path), "repair", "--dry-run", "--json"])
+        self.assertEqual(rc, 0)
+        cli_rep = json.loads(out.getvalue())
+        self.assertTrue(cli_rep["ok"])
+        self.assertTrue(cli_rep["dry_run"])
+        self.assertTrue(any(dry_tmp.name in item for item in cli_rep["cleaned"]))
+        self.assertTrue(dry_tmp.exists())
+
+    def test_lightweight_clone_sparse_retry_pack_cleanup_and_seed_ref(self) -> None:
+        """Verify shallow blobless clones, streamed/retried sparse-checkout without statements/reductions, tmp_pack_* cleanup, and ref seeding."""
+        from lts_fleet.setup_init import (
+            _configure_sparse_oma,
+            _ensure_oma_remotes_and_upstream,
+            _rmtree_safe,
+            provision_workspace,
+            recover_interrupted_workspace,
+        )
+
+        # 1) _configure_sparse_oma defaults to tools/data, adds content only when include_root_content=True,
+        # passes auth env + cancel_event + proc_hook, and retries transient errors (Operation too slow + HTTP 429)
+        fake_repo = self.ws / "sparse_repo"
+        fake_repo.mkdir(parents=True, exist_ok=True)
+        seen_calls: list[dict] = []
+        cancel_ev = threading.Event()
+        hook_fn = lambda _p: None
+
+        def _fake_sparse_run(cmd, *, env=None, cancel_event=None, proc_hook=None, **_kw):
+            seen_calls.append(
+                {
+                    "cmd": list(cmd),
+                    "env": dict(env or {}),
+                    "cancel_event": cancel_event,
+                    "proc_hook": proc_hook,
+                }
+            )
+            if len(seen_calls) == 1:
+                raise subprocess.CalledProcessError(128, cmd, output="curl 28 Operation too slow")
+            if len(seen_calls) == 2:
+                raise subprocess.CalledProcessError(128, cmd, output="error: RPC failed; HTTP 429")
+            return 0
+
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "sample-sparse-tok-456"}), \
+             mock.patch("lts_fleet.setup_init._run_maybe_streamed", side_effect=_fake_sparse_run), \
+             mock.patch.object(cancel_ev, "wait", return_value=False) as m_wait:
+            _configure_sparse_oma(
+                "git",
+                fake_repo,
+                do_checkout=False,
+                cfg=self.cfg,
+                cancel_event=cancel_ev,
+                proc_hook=hook_fn,
+            )
+            _configure_sparse_oma(
+                "git",
+                fake_repo,
+                include_root_content=True,
+                do_checkout=True,
+                cfg=self.cfg,
+                cancel_event=cancel_ev,
+                proc_hook=hook_fn,
+            )
+
+        self.assertEqual(len(seen_calls), 5)
+        cmd1 = seen_calls[0]["cmd"]
+        cmd4 = seen_calls[3]["cmd"]
+        cmd5 = seen_calls[4]["cmd"]
+        self.assertIn("--no-cone", cmd1)
+        self.assertIn("/tools/", cmd1)
+        self.assertIn("/data/catalog.json", cmd1)
+        self.assertNotIn("/content/open_review.json", cmd1)
+        self.assertIn("/content/open_review.json", cmd4)
+        self.assertIn("/data/settled_elsewhere/", cmd4)
+        self.assertEqual(cmd5[-4:], ["checkout", "--progress", "--force", "HEAD"])
+        for c in seen_calls:
+            self.assertNotIn("/statements/", c["cmd"])
+            self.assertNotIn("/reductions/", c["cmd"])
+            self.assertNotIn("/data/statements.json", c["cmd"])
+            self.assertNotIn("/data/fc_files.json.gz", c["cmd"])
+            self.assertNotIn("/content/community_review.json", c["cmd"])
+            self.assertEqual(c["env"].get("GIT_HTTP_LOW_SPEED_LIMIT"), "1")
+            self.assertEqual(c["env"].get("GIT_HTTP_LOW_SPEED_TIME"), "60")
+            self.assertIn("http.https://github.com/.extraHeader", c["env"].values())
+            self.assertIs(c["cancel_event"], cancel_ev)
+            self.assertIs(c["proc_hook"], hook_fn)
+        self.assertEqual([c.kwargs.get("timeout") for c in m_wait.call_args_list], [3.0, 45.0])
+
+        # 2) recover_interrupted_workspace removes orphaned tmp_pack_* files and runs _configure_sparse_oma BEFORE checkout --force HEAD
+        oma_dir = self.cfg.paths.oma_root
+        _rmtree_safe(oma_dir)
+        oma_dir.mkdir(parents=True, exist_ok=True)
+        git_bin = self.cfg.tool_bin("git_bin", ("git",))
+        self.assertIsNotNone(git_bin)
+        env_git = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+        subprocess.run([git_bin, "-C", str(oma_dir), "init", "-q"], check=True, env=env_git)
+        (oma_dir / "tools").mkdir(parents=True, exist_ok=True)
+        (oma_dir / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        subprocess.run([git_bin, "-C", str(oma_dir), "add", "tools/oma.sh"], check=True, env=env_git)
+        subprocess.run([git_bin, "-C", str(oma_dir), "commit", "-q", "-m", "init"], check=True, env=env_git)
+        (oma_dir / "tools" / "oma.sh").unlink()
+        pack_dir = oma_dir / ".git" / "objects" / "pack"
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        tmp_pack = pack_dir / "tmp_pack_ITLojE"
+        tmp_pack.write_bytes(b"")
+        import stat
+        old_pack_ts = time.time() - 2400.0
+        os.utime(tmp_pack, (old_pack_ts, old_pack_ts))
+        os.chmod(str(tmp_pack), stat.S_IREAD)
+
+        order_log: list[tuple[str, list[str]]] = []
+
+        def _track_sparse(_gb, _repo, **kw):
+            order_log.append((
+                "sparse",
+                [
+                    str(kw.get("include_content_dirs")),
+                    str(kw.get("include_root_content")),
+                    str(kw.get("do_checkout")),
+                ],
+            ))
+            (oma_dir / "tools").mkdir(parents=True, exist_ok=True)
+            (oma_dir / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+        with mock.patch("lts_fleet.setup_init._configure_sparse_oma", side_effect=_track_sparse):
+            rep = recover_interrupted_workspace(self.cfg, include_broken_repos=True)
+        self.assertTrue(rep["ok"], rep)
+        self.assertFalse(tmp_pack.exists())
+        self.assertEqual(order_log, [("sparse", ["False", "True", "True"])])
+
+        # 3) _ensure_oma_remotes_and_upstream(..., skip_fetch_if_seeded=True) seeds refs/remotes/upstream/main from HEAD without network fetch
+        head_sha = subprocess.check_output(
+            [git_bin, "-C", str(oma_dir), "rev-parse", "HEAD"], text=True, encoding="utf-8"
+        ).strip()
+        with mock.patch("lts_fleet.setup_init._fetch_upstream_main_locked", side_effect=AssertionError("must not fetch")):
+            _ensure_oma_remotes_and_upstream(
+                git_bin,
+                oma_dir,
+                "lefttosolve2",
+                None,
+                cfg=self.cfg,
+                skip_fetch_if_seeded=True,
+                log_cb=lambda _m: None,
+            )
+        seeded_sha = subprocess.check_output(
+            [git_bin, "-C", str(oma_dir), "rev-parse", "refs/remotes/upstream/main"], text=True, encoding="utf-8"
+        ).strip()
+        self.assertEqual(seeded_sha, head_sha)
+
+        # 4) provision_workspace uses shallow blobless clones and does NOT pass statements/reductions to _configure_sparse_oma
+        ws_prov = self.ws / "prov_light_ws"
+        ws_prov.mkdir(parents=True, exist_ok=True)
+        cfg_prov = FleetConfig(
+            {
+                "schema_version": 2,
+                "github_handle": "alice",
+                "workspace_dir": str(ws_prov),
+                "pools": [{"name": "default", "harness": "antigravity", "workers": 1, "worker_names": ["a"]}],
+                "submission": {"mode": "pr", "submitters": 1},
+            },
+            ws_prov / "fleet.config.json",
+        )
+        clone_calls: list[tuple[str, list[str]]] = []
+        sparse_calls: list[dict] = []
+        seed_flags: list[bool] = []
+
+        def _fake_atomic(_gb, args, dst, **_kw):
+            clone_calls.append((Path(dst).name, list(args)))
+            Path(dst).mkdir(parents=True, exist_ok=True)
+            (Path(dst) / ".git").mkdir(exist_ok=True)
+            if Path(dst).name == "open-math-agents":
+                (Path(dst) / "tools").mkdir(exist_ok=True)
+                (Path(dst) / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            else:
+                (Path(dst) / "lakefile.toml").write_text("name = 'fc'\n", encoding="utf-8")
+                (Path(dst) / "lean-toolchain").write_text("leanprover/lean4:v4.20.0\n", encoding="utf-8")
+
+        def _fake_sparse_prov(_gb, _repo, **kw):
+            sparse_calls.append(dict(kw))
+
+        def _fake_remotes(*_a, **kw):
+            seed_flags.append(bool(kw.get("skip_fetch_if_seeded")))
+
+        with mock.patch("lts_fleet.setup_init._atomic_clone", side_effect=_fake_atomic), \
+             mock.patch("lts_fleet.setup_init._configure_sparse_oma", side_effect=_fake_sparse_prov), \
+             mock.patch("lts_fleet.setup_init._ensure_oma_remotes_and_upstream", side_effect=_fake_remotes), \
+             mock.patch("lts_fleet.setup_init._provision_worktree"), \
+             mock.patch("lts_fleet.setup_init._read_pinned_fc_commit", return_value=""):
+            res = provision_workspace(cfg_prov, skip_clone=False, skip_cache=True, log_cb=lambda _m: None)
+
+        self.assertTrue(res["ok"], res)
+        oma_clone = next(args for name, args in clone_calls if name == "open-math-agents")
+        fc_clone = next(args for name, args in clone_calls if name == "formal-conjectures")
+        self.assertEqual(
+            oma_clone[:10],
+            ["--depth", "1", "--filter=blob:none", "--no-checkout", "--single-branch", "--branch", "main", "--no-tags", "--progress", oma_clone[9]],
+        )
+        self.assertEqual(
+            fc_clone[:7],
+            ["--depth", "1", "--filter=blob:none", "--no-checkout", "--single-branch", "--no-tags", "--progress"],
+        )
+        self.assertEqual(len(sparse_calls), 1)
+        self.assertFalse(sparse_calls[0].get("include_content_dirs"))
+        self.assertTrue(sparse_calls[0].get("include_root_content"))
+        self.assertEqual(seed_flags, [True])
+
+    def test_parallel_lake_manifest_prefetch_cache_stamp_and_429_fork_fallback(self) -> None:
+        """Verify parallel shallow lake-manifest prefetch, cache commit stamp, 429 fork fallback, and partial pkg cleanup."""
+        from lts_fleet.setup_init import (
+            _atomic_clone,
+            _mathlib_cache_is_warm,
+            _prefetch_lake_manifest_packages,
+            recover_interrupted_workspace,
+        )
+
+        git_bin = self.cfg.tool_bin("git_bin", ("git",))
+        self.assertIsNotNone(git_bin)
+        env_git = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+
+        def _make_pkg_repo(repo_name: str) -> tuple[str, str]:
+            rdir = self.ws / f"_src_{repo_name}"
+            rdir.mkdir(parents=True, exist_ok=True)
+            subprocess.run([git_bin, "-C", str(rdir), "init", "-q"], check=True, env=env_git)
+            subprocess.run([git_bin, "-C", str(rdir), "config", "uploadpack.allowReachableSHA1InWant", "true"], check=True, env=env_git)
+            (rdir / "README.md").write_text(f"# {repo_name}\n", encoding="utf-8")
+            subprocess.run([git_bin, "-C", str(rdir), "add", "README.md"], check=True, env=env_git)
+            subprocess.run([git_bin, "-C", str(rdir), "commit", "-q", "-m", "init"], check=True, env=env_git)
+            sha = subprocess.check_output(
+                [git_bin, "-C", str(rdir), "rev-parse", "HEAD"], text=True, encoding="utf-8"
+            ).strip()
+            return rdir.resolve().as_uri(), sha
+
+        url_a, rev_a = _make_pkg_repo("pkg_a")
+        url_b, rev_b = _make_pkg_repo("pkg_b")
+        https_a = "https://example.invalid/pkg_a.git"
+        https_b = "https://example.invalid/pkg_b.git"
+        url_map = {https_a: url_a, https_b: url_b}
+
+        fc_root = self.cfg.paths.fc_root
+        fc_root.mkdir(parents=True, exist_ok=True)
+        (fc_root / ".git").mkdir(parents=True, exist_ok=True)
+        (fc_root / "lakefile.toml").write_text('name = "fc"\n', encoding="utf-8")
+        (fc_root / "lake-manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": "1.2.0",
+                    "packagesDir": ".lake/packages",
+                    "packages": [
+                        {"type": "git", "name": "pkg_a", "url": https_a, "rev": rev_a, "inputRev": "main"},
+                        {"type": "git", "name": "pkg_b", "url": https_b, "rev": rev_b, "inputRev": "main"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Plant an aborted 0-byte mathlib clone (only .git inside) + .pkg.*.tmp dir -> recover cleans both
+        aborted_mathlib = fc_root / ".lake" / "packages" / "mathlib"
+        (aborted_mathlib / ".git").mkdir(parents=True, exist_ok=True)
+        stale_pkg_tmp = fc_root / ".lake" / "packages" / ".pkg.stale.123.tmp"
+        stale_pkg_tmp.mkdir(parents=True, exist_ok=True)
+        rep = recover_interrupted_workspace(self.cfg, include_broken_repos=True)
+        self.assertTrue(rep["ok"], rep)
+        self.assertFalse(aborted_mathlib.exists())
+        self.assertFalse(stale_pkg_tmp.exists())
+
+        # Parallel prefetch clones both packages at depth 1 to exact pinned rev, enforcing HTTPS-only protocol flags
+        real_sub_run = subprocess.run
+        real_popen = subprocess.Popen
+        observed_fetch_checks: list[tuple[list[str], str]] = []
+
+        def _rewrite_cmd_and_env(cmd, kwargs):
+            if not isinstance(cmd, (list, tuple)):
+                return cmd
+            if "fetch" in cmd:
+                env_arg = kwargs.get("env") or {}
+                observed_fetch_checks.append((list(cmd), str(env_arg.get("GIT_ALLOW_PROTOCOL", ""))))
+                self.assertEqual(env_arg.get("GIT_ALLOW_PROTOCOL"), "https")
+                self.assertIn("protocol.ext.allow=never", cmd)
+                self.assertIn("protocol.file.allow=never", cmd)
+                new_env = dict(env_arg)
+                new_env["GIT_ALLOW_PROTOCOL"] = "file"
+                kwargs["env"] = new_env
+                return [
+                    "protocol.file.allow=always" if c == "protocol.file.allow=never" else url_map.get(c, c)
+                    for c in cmd
+                ]
+            return [url_map.get(c, c) for c in cmd]
+
+        def _rewrite_run(cmd, *args, **kwargs):
+            return real_sub_run(_rewrite_cmd_and_env(cmd, kwargs), *args, **kwargs)
+
+        def _rewrite_popen(cmd, *args, **kwargs):
+            return real_popen(_rewrite_cmd_and_env(cmd, kwargs), *args, **kwargs)
+
+        stage_events: list[tuple[str, str, str]] = []
+        with mock.patch("lts_fleet.setup_init.subprocess.run", side_effect=_rewrite_run), \
+             mock.patch("lts_fleet.setup_init.subprocess.Popen", side_effect=_rewrite_popen):
+            res1 = _prefetch_lake_manifest_packages(
+                self.cfg,
+                fc_root,
+                git_bin,
+                max_workers=2,
+                log_cb=lambda _m: None,
+                stage_cb=lambda sid, st, det, _el: stage_events.append((sid, st, det)),
+            )
+        self.assertGreaterEqual(len(observed_fetch_checks), 2)
+        self.assertTrue(res1["ok"], res1)
+        self.assertEqual(res1["fetched"], 2)
+        self.assertEqual(res1["skipped"], 0)
+        self.assertTrue(stage_events)
+        for nm, rev in (("pkg_a", rev_a), ("pkg_b", rev_b)):
+            pdir = fc_root / ".lake" / "packages" / nm
+            head = subprocess.check_output(
+                [git_bin, "-C", str(pdir), "rev-parse", "HEAD"], text=True, encoding="utf-8"
+            ).strip()
+            self.assertEqual(head, rev)
+            self.assertTrue((pdir / "README.md").is_file())
+
+        # Second call fast-skips both ready packages
+        with mock.patch("lts_fleet.setup_init.subprocess.run", side_effect=_rewrite_run), \
+             mock.patch("lts_fleet.setup_init.subprocess.Popen", side_effect=_rewrite_popen):
+            res2 = _prefetch_lake_manifest_packages(self.cfg, fc_root, git_bin, max_workers=2, log_cb=lambda _m: None)
+        self.assertEqual(res2["fetched"], 0)
+        self.assertEqual(res2["skipped"], 2)
+
+        # Cache commit stamp check
+        self.assertFalse(_mathlib_cache_is_warm(fc_root, rev_a))
+        stamp = fc_root / ".lake" / ".lts_cache_commit"
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(rev_a + "\n", encoding="utf-8")
+        self.assertFalse(_mathlib_cache_is_warm(fc_root, rev_a))  # no .olean yet
+        olean = fc_root / ".lake" / "packages" / "mathlib" / ".lake" / "build" / "lib" / "lean" / "Mathlib.olean"
+        olean.parent.mkdir(parents=True, exist_ok=True)
+        olean.write_bytes(b"olean")
+        self.assertTrue(_mathlib_cache_is_warm(fc_root, rev_a))
+        self.assertFalse(_mathlib_cache_is_warm(fc_root, "0" * 40))
+
+        # _atomic_clone rotates to fallback URL on HTTP 429, drops missing fallback immediately, and retries primary
+        dst_fb = self.ws / "cloned_fb"
+        seen_urls: list[str] = []
+        sync_called: list[str] = []
+
+        def _fake_fb_clone(cmd, **_kw):
+            url = cmd[-2]
+            seen_urls.append(url)
+            if len(seen_urls) == 1:
+                raise subprocess.CalledProcessError(128, cmd, output="error: RPC failed; HTTP 429")
+            if url.endswith("/fork.git"):
+                raise subprocess.CalledProcessError(128, cmd, output="fatal: repository not found")
+            tmp_dir = Path(cmd[-1])
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            (tmp_dir / ".git").mkdir(exist_ok=True)
+            return 0
+
+        with mock.patch("lts_fleet.setup_init._run_maybe_streamed", side_effect=_fake_fb_clone), \
+             mock.patch("lts_fleet.setup_init._configure_git_repo_win"), \
+             mock.patch("lts_fleet.setup_init.time.sleep") as m_sleep_fb:
+            _atomic_clone(
+                "git",
+                ["--depth", "1", "https://github.com/upstream/oma.git"],
+                dst_fb,
+                env={"GIT_TERMINAL_PROMPT": "0"},
+                fallback_urls=("https://github.com/user/fork.git",),
+                on_rate_limit_fallback=sync_called.append,
+            )
+        self.assertEqual(
+            seen_urls,
+            [
+                "https://github.com/upstream/oma.git",
+                "https://github.com/user/fork.git",
+                "https://github.com/upstream/oma.git",
+            ],
+        )
+        self.assertEqual(sync_called, ["https://github.com/user/fork.git"])
+        m_sleep_fb.assert_not_called()
+        self.assertTrue((dst_fb / ".git").is_dir())
+
+    def test_sparse_lock_cleanup_nondestructive_repair_and_429_five_attempts(self) -> None:
+        """Verify sparse-checkout/config lock detection, non-destructive repo repair, and 5-attempt 429 budget."""
+        from lts_fleet.setup_init import (
+            _atomic_clone,
+            _clear_stale_git_locks,
+            _find_stale_git_locks,
+            _rmtree_safe,
+            recover_interrupted_workspace,
+        )
+
+        # 1) _find_stale_git_locks & _clear_stale_git_locks detect and remove stale sparse-checkout.lock & config.lock
+        oma_dir = self.cfg.paths.oma_root
+        _rmtree_safe(oma_dir)
+        oma_dir.mkdir(parents=True, exist_ok=True)
+        git_bin = self.cfg.tool_bin("git_bin", ("git",))
+        self.assertIsNotNone(git_bin)
+        env_git = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+        subprocess.run([git_bin, "-C", str(oma_dir), "init", "-q"], check=True, env=env_git)
+        (oma_dir / "tools").mkdir(parents=True, exist_ok=True)
+        (oma_dir / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        subprocess.run([git_bin, "-C", str(oma_dir), "add", "tools/oma.sh"], check=True, env=env_git)
+        subprocess.run([git_bin, "-C", str(oma_dir), "commit", "-q", "-m", "init"], check=True, env=env_git)
+        (oma_dir / "tools" / "oma.sh").unlink()
+
+        sparse_lock = oma_dir / ".git" / "info" / "sparse-checkout.lock"
+        config_lock = oma_dir / ".git" / "config.lock"
+        sparse_lock.parent.mkdir(parents=True, exist_ok=True)
+        sparse_lock.write_text("", encoding="utf-8")
+        config_lock.write_text("", encoding="utf-8")
+        old_ts = time.time() - 120.0
+        os.utime(sparse_lock, (old_ts, old_ts))
+        os.utime(config_lock, (old_ts, old_ts))
+
+        found_names = {p.name for p in _find_stale_git_locks(oma_dir, max_age_sec=60.0)}
+        self.assertIn("sparse-checkout.lock", found_names)
+        self.assertIn("config.lock", found_names)
+        cleared = _clear_stale_git_locks(oma_dir, max_age_sec=60.0)
+        self.assertTrue(any("sparse-checkout.lock" in c for c in cleared), cleared)
+        self.assertTrue(any("config.lock" in c for c in cleared), cleared)
+        self.assertFalse(sparse_lock.exists())
+        self.assertFalse(config_lock.exists())
+
+        # 2) Valid .git repo MUST be preserved (never deleted) when _configure_sparse_oma raises during repair
+        with mock.patch(
+            "lts_fleet.setup_init._configure_sparse_oma",
+            side_effect=subprocess.CalledProcessError(128, ["git"], output="sparse-checkout.lock: File exists"),
+        ):
+            rep = recover_interrupted_workspace(self.cfg, include_broken_repos=True)
+        self.assertFalse(rep["ok"])
+        self.assertTrue((oma_dir / ".git").is_dir(), "Valid .git repo must NEVER be deleted on repair failure")
+        self.assertTrue(any("In-place repair failed" in e for e in rep["errors"]), rep["errors"])
+        self.assertTrue(any("Kept valid" in m for m in rep["manual_review"]), rep["manual_review"])
+
+        # 3) _atomic_clone survives 3 consecutive HTTP 429s and succeeds on attempt 4 with [20, 45, 60] backoffs
+        dst_429 = self.ws / "cloned_429_four"
+        seen_429 = {"n": 0}
+
+        def _fake_429(cmd, **_kw):
+            seen_429["n"] += 1
+            if seen_429["n"] <= 3:
+                raise subprocess.CalledProcessError(128, cmd, output="error: RPC failed; HTTP 429 curl 22")
+            tmp_dir = Path(cmd[-1])
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            (tmp_dir / ".git").mkdir(exist_ok=True)
+            return 0
+
+        with mock.patch("lts_fleet.setup_init._run_maybe_streamed", side_effect=_fake_429), \
+             mock.patch("lts_fleet.setup_init._configure_git_repo_win"), \
+             mock.patch("lts_fleet.setup_init.time.sleep") as m_sleep_429:
+            _atomic_clone("git", ["https://github.com/example/rate.git"], dst_429, env={"GIT_TERMINAL_PROMPT": "0"})
+        self.assertEqual(seen_429["n"], 4)
+        self.assertTrue((dst_429 / ".git").is_dir())
+        self.assertEqual([c.args[0] for c in m_sleep_429.call_args_list], [20.0, 45.0, 60.0])
+
+        # 3b) Non-rate-limit transient network errors still cap at max_attempts=3
+        dst_net = self.ws / "cloned_net_cap"
+        seen_net = {"n": 0}
+
+        def _fake_net_fail(cmd, **_kw):
+            seen_net["n"] += 1
+            raise subprocess.CalledProcessError(128, cmd, output="error: RPC failed; curl 28 Operation too slow")
+
+        with mock.patch("lts_fleet.setup_init._run_maybe_streamed", side_effect=_fake_net_fail), \
+             mock.patch("lts_fleet.setup_init.time.sleep") as m_sleep_net:
+            with self.assertRaises(subprocess.CalledProcessError):
+                _atomic_clone("git", ["https://github.com/example/net.git"], dst_net, env={"GIT_TERMINAL_PROMPT": "0"})
+        self.assertEqual(seen_net["n"], 3)
+        self.assertEqual([c.args[0] for c in m_sleep_net.call_args_list], [3.0, 8.0])
+
+    def test_shallow_fetch_guards_timeout_doctor_and_worktree_commondir(self) -> None:
+        """Verify shallow --depth=1 fetch guards, hard subprocess timeouts, HEAD seeding, and doctor oma_shallow=ok."""
+        from lts_fleet.discover import _sync_upstream_and_metadata
+        from lts_fleet.setup_init import (
+            _ensure_oma_remotes_and_upstream,
+            _fetch_upstream_main_locked,
+            _repo_is_shallow,
+            _rmtree_safe,
+            _run_maybe_streamed,
+            collect_doctor_report,
+        )
+        from lts_fleet.submitter import _run_oma_send
+
+        # 1) _run_maybe_streamed enforces timeout_sec: check=False -> 124, check=True -> TimeoutExpired
+        sleep_cmd = [sys.executable, "-c", "import time; time.sleep(10)"]
+        logs_to: list[str] = []
+        t0 = time.monotonic()
+        rc_to = _run_maybe_streamed(sleep_cmd, check=False, log_cb=logs_to.append, timeout_sec=0.25)
+        self.assertEqual(rc_to, 124)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertTrue(any("[timeout]" in ln for ln in logs_to), logs_to)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _run_maybe_streamed(sleep_cmd, check=True, timeout_sec=0.25)
+
+        # stall_timeout_sec kills silent hangs but allows active periodic output past the stall window
+        stall_logs: list[str] = []
+        rc_stall = _run_maybe_streamed(sleep_cmd, check=False, log_cb=stall_logs.append, stall_timeout_sec=0.25, timeout_sec=10.0)
+        self.assertEqual(rc_stall, 124)
+        self.assertTrue(any("No output" in ln for ln in stall_logs), stall_logs)
+        alive_cmd = [
+            sys.executable,
+            "-c",
+            "import time\nfor i in range(5):\n print(f'tick {i}', flush=True)\n time.sleep(0.1)\n",
+        ]
+        rc_alive = _run_maybe_streamed(alive_cmd, check=False, log_cb=lambda _m: None, stall_timeout_sec=0.35, timeout_sec=10.0)
+        self.assertEqual(rc_alive, 0)
+
+        # Build a tiny local shallow-marked git repo and a linked worktree pointing at its commondir
+        git_bin = self.cfg.tool_bin("git_bin", ("git",))
+        self.assertIsNotNone(git_bin)
+        env_git = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+        oma_dir = self.cfg.paths.oma_root
+        _rmtree_safe(oma_dir)
+        oma_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run([git_bin, "-C", str(oma_dir), "init", "-q"], check=True, env=env_git)
+        (oma_dir / "tools").mkdir(parents=True, exist_ok=True)
+        (oma_dir / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        subprocess.run([git_bin, "-C", str(oma_dir), "add", "tools/oma.sh"], check=True, env=env_git)
+        subprocess.run([git_bin, "-C", str(oma_dir), "commit", "-q", "-m", "init"], check=True, env=env_git)
+        head_sha = subprocess.check_output(
+            [git_bin, "-C", str(oma_dir), "rev-parse", "HEAD"], text=True, encoding="utf-8"
+        ).strip()
+        (oma_dir / ".git" / "shallow").write_text(head_sha + "\n", encoding="utf-8")
+        self.assertTrue(_repo_is_shallow(oma_dir))
+
+        wt_dir = self.ws / "wt_shallow_sub" / "open-math-agents"
+        wt_dir.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([git_bin, "-C", str(oma_dir), "worktree", "add", "--detach", str(wt_dir), "HEAD"], check=True, env=env_git)
+        self.assertTrue(_repo_is_shallow(wt_dir))
+
+        # 2) _fetch_upstream_main_locked passes --depth=1 + --filter=blob:none + timeout_sec,
+        #    and NEVER falls back to a non-shallow fetch on a shallow repo.
+        seen_cmds: list[dict] = []
+
+        def _fake_shallow_err(cmd, **kw):
+            seen_cmds.append({"cmd": list(cmd), "timeout_sec": kw.get("timeout_sec"), "hb": kw.get("heartbeat_cb")})
+            cb = kw.get("log_cb")
+            if cb:
+                cb("fatal: shallow file has changed / depth not supported")
+            return 128
+
+        warns: list[str] = []
+        with mock.patch("lts_fleet.setup_init._run_maybe_streamed", side_effect=_fake_shallow_err):
+            ok_f = _fetch_upstream_main_locked(
+                git_bin, oma_dir, cfg=self.cfg, timeout_sec=42.0, log_cb=lambda _m: None, warnings=warns
+            )
+        self.assertFalse(ok_f)
+        self.assertEqual(len(seen_cmds), 1, f"Must not retry non-shallow on shallow repo: {seen_cmds}")
+        self.assertIn("--depth=1", seen_cmds[0]["cmd"])
+        self.assertIn("--filter=blob:none", seen_cmds[0]["cmd"])
+        self.assertEqual(seen_cmds[0]["timeout_sec"], 42.0)
+        self.assertIsNotNone(seen_cmds[0]["hb"])
+
+        # Timeout path returns False when upstream/main is absent and records timeout warning
+        warns_to: list[str] = []
+        with mock.patch("lts_fleet.setup_init._run_maybe_streamed", return_value=124):
+            ok_to = _fetch_upstream_main_locked(
+                git_bin, oma_dir, cfg=self.cfg, timeout_sec=33.0, log_cb=lambda _m: None, warnings=warns_to
+            )
+        self.assertFalse(ok_to)
+        self.assertTrue(any("timed out after 33s" in w for w in warns_to), warns_to)
+
+        # 3) _ensure_oma_remotes_and_upstream(skip_fetch_if_seeded=False) seeds from HEAD when missing & fetch fails
+        warns_seed: list[str] = []
+        with mock.patch("lts_fleet.setup_init._fetch_upstream_main_locked", return_value=False) as m_fetch_miss:
+            _ensure_oma_remotes_and_upstream(
+                git_bin, oma_dir, "lefttosolve2", None, cfg=self.cfg, skip_fetch_if_seeded=False, warnings=warns_seed, log_cb=lambda _m: None
+            )
+        m_fetch_miss.assert_called_once()
+        self.assertEqual(m_fetch_miss.call_args.kwargs.get("timeout_sec"), 60.0)
+        seeded_sha = subprocess.check_output(
+            [git_bin, "-C", str(oma_dir), "rev-parse", "refs/remotes/upstream/main"], text=True, encoding="utf-8"
+        ).strip()
+        self.assertEqual(seeded_sha, head_sha)
+        self.assertTrue(any("Seeded refs/remotes/upstream/main from local HEAD" in w for w in warns_seed), warns_seed)
+
+        # Once refs/remotes/upstream/main exists, skip_fetch_if_seeded=False skips network fetch completely
+        with mock.patch("lts_fleet.setup_init._fetch_upstream_main_locked", side_effect=AssertionError("must skip fetch")):
+            _ensure_oma_remotes_and_upstream(
+                git_bin, oma_dir, "lefttosolve2", None, cfg=self.cfg, skip_fetch_if_seeded=False, log_cb=lambda _m: None
+            )
+
+        # 4) discover._sync_upstream_and_metadata passes --depth=1 on shallow repo (and falls back to --depth=1 without --filter)
+        disc_cmds: list[list[str]] = []
+
+        def _fake_disc_run(cmd, **_kw):
+            disc_cmds.append(list(cmd))
+            if "--filter=blob:none" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, "", "fatal: uploadpack.allowFilter not supported")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("lts_fleet.discover.subprocess.run", side_effect=_fake_disc_run):
+            _sync_upstream_and_metadata(self.cfg)
+        fetch_disc = [c for c in disc_cmds if "fetch" in c]
+        self.assertEqual(len(fetch_disc), 2, fetch_disc)
+        self.assertIn("--depth=1", fetch_disc[0])
+        self.assertIn("--filter=blob:none", fetch_disc[0])
+        self.assertIn("--depth=1", fetch_disc[1])
+        self.assertNotIn("--filter=blob:none", fetch_disc[1])
+
+        # 5) submitter._run_oma_send passes --depth=1 on a shallow-commondir linked worktree
+        sub_wt_oma = self.cfg.paths.submitter_oma("submitter")
+        sub_wt_fc = self.cfg.paths.submitter_fc("submitter")
+        _rmtree_safe(sub_wt_oma)
+        sub_wt_oma.parent.mkdir(parents=True, exist_ok=True)
+        sub_wt_fc.mkdir(parents=True, exist_ok=True)
+        subprocess.run([git_bin, "-C", str(oma_dir), "worktree", "add", "--detach", str(sub_wt_oma), "HEAD"], check=True, env=env_git)
+        (sub_wt_oma / ".oma" / "batch").mkdir(parents=True, exist_ok=True)
+        sub_cmds: list[list[str]] = []
+
+        def _fake_sub_proc(cmd, **_kw):
+            sub_cmds.append(list(cmd))
+            return mock.Mock(returncode=0, stdout="ok", stderr="", timed_out=False)
+
+        with mock.patch("lts_fleet.submitter.run_managed_subprocess", side_effect=_fake_sub_proc), \
+             mock.patch("lts_fleet.submitter._try_sync_fork_upstream"), \
+             mock.patch.object(self.cfg, "resolve_bash", return_value="bash"):
+            rc_s, _out_s = _run_oma_send(self.cfg, sub_wt_oma, sub_wt_fc, 30)
+        self.assertEqual(rc_s, 0)
+        sub_fetches = [c for c in sub_cmds if "fetch" in c]
+        self.assertEqual(len(sub_fetches), 1, sub_fetches)
+        self.assertIn("--depth=1", sub_fetches[0])
+        self.assertIn("--filter=blob:none", sub_fetches[0])
+
+        # 6) collect_doctor_report emits oma_shallow as "ok" (not "warn")
+        doc = collect_doctor_report(self.cfg)
+        shallow_chk = next((c for c in doc["checks"] if c["id"] == "oma_shallow"), None)
+        self.assertIsNotNone(shallow_chk, doc["checks"])
+        self.assertEqual(shallow_chk["status"], "ok", shallow_chk)
+
+    def test_windowsapps_codex_binary_discovery_and_dispatch_flags(self) -> None:
+        from lts_fleet.harnesses.dispatch import _resolve_cli_binary, build_worker_launch_bundle, pool_runtime_status
+        from lts_fleet.harnesses.registry import _resolve_first_binary
+
+        fake_pf = Path(self._tmp.name) / "ProgramFiles"
+        fake_codex = fake_pf / "WindowsApps" / "OpenAI.Codex_26.1218.6710.0_x64__test" / "app" / "resources" / "codex.exe"
+        fake_codex.parent.mkdir(parents=True)
+        fake_codex.write_bytes(b"MZ")
+        fake_home = Path(self._tmp.name) / "empty_home"
+        fake_home.mkdir()
+
+        self.cfg.data["pools"] = [
+            {
+                "name": "cx",
+                "harness": "codex",
+                "model": "default",
+                "workers": 1,
+                "worker_names": ["a"],
+                "tier": "any",
+            }
+        ]
+        self.cfg.save()
+
+        with (
+            mock.patch("lts_fleet.harnesses.registry.sys.platform", "win32"),
+            mock.patch("lts_fleet.harnesses.registry.Path.home", return_value=fake_home),
+            mock.patch("lts_fleet.harnesses.registry.shutil.which", return_value=None),
+            mock.patch("lts_fleet.harnesses.dispatch.shutil.which", return_value=None),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "ProgramFiles": str(fake_pf),
+                    "LOCALAPPDATA": str(fake_home / "empty_local"),
+                    "APPDATA": str(fake_home / "empty_roam"),
+                },
+            ),
+        ):
+            self.assertEqual(_resolve_first_binary(("codex",)), str(fake_codex))
+            self.assertEqual(_resolve_cli_binary("codex"), str(fake_codex))
+
+            bundle = build_worker_launch_bundle(self.cfg, "a")
+            self.assertEqual(bundle["mode"], "cli_dispatch")
+            self.assertTrue(bundle["binary_available"])
+            cmd = bundle["command"]
+            self.assertEqual(cmd[0], str(fake_codex))
+            self.assertEqual(cmd[1:5], ["exec", "--skip-git-repo-check", "-s", "workspace-write"])
+            self.assertIn("-C", cmd)
+            self.assertEqual(cmd[cmd.index("-C") + 1], str(self.cfg.paths.root))
+            self.assertIn("--add-dir", cmd)
+            self.assertEqual(cmd[cmd.index("--add-dir") + 1], str(self.cfg.paths.worker_base("a")))
+            self.assertIn(str(self.cfg.paths.root / "prompts" / "ready" / "solver-a.md"), cmd[-1])
+
+            ps = pool_runtime_status(self.cfg)
+            self.assertEqual(len(ps["pools"]), 1)
+            self.assertTrue(ps["pools"][0]["binary_available"])
+
+    def test_doctor_auto_heals_workspace_issues_and_remote_lake_ok(self) -> None:
+        from lts_fleet.setup_init import collect_doctor_report
+
+        git_bin = self.cfg.tool_bin("git_bin", ("git",))
+        self.assertIsNotNone(git_bin)
+        env_git = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+        self.cfg.data["github_handle"] = "healuser"
+        self.cfg.data["backend"] = {"provider": "ssh", "fallback_local": False, "nodes": [], "options": {}}
+        self.cfg.save()
+        self.cfg.save()
+        bak_bytes = self.cfg.config_path.read_bytes()
+        # 1) Corrupt fleet.config.json with valid .json.bak
+        self.cfg.config_path.write_text("{corrupt", encoding="utf-8")
+
+        # 2) Build shared formal-conjectures with 2 commits + mathlib cache dir
+        fc_root = self.cfg.paths.fc_root
+        fc_root.mkdir(parents=True, exist_ok=True)
+        subprocess.run([git_bin, "-C", str(fc_root), "init", "-q"], check=True, env=env_git)
+        (fc_root / "README.md").write_text("v1\n", encoding="utf-8", newline="\n")
+        subprocess.run([git_bin, "-c", "core.autocrlf=false", "-C", str(fc_root), "add", "README.md"], check=True, env=env_git)
+        subprocess.run([git_bin, "-c", "core.autocrlf=false", "-C", str(fc_root), "commit", "-q", "-m", "v1"], check=True, env=env_git)
+        old_sha = subprocess.check_output([git_bin, "-C", str(fc_root), "rev-parse", "HEAD"], text=True).strip()
+        (fc_root / "README.md").write_text("v2\n", encoding="utf-8", newline="\n")
+        subprocess.run([git_bin, "-c", "core.autocrlf=false", "-C", str(fc_root), "add", "README.md"], check=True, env=env_git)
+        subprocess.run([git_bin, "-c", "core.autocrlf=false", "-C", str(fc_root), "commit", "-q", "-m", "v2"], check=True, env=env_git)
+        want_sha = subprocess.check_output([git_bin, "-C", str(fc_root), "rev-parse", "HEAD"], text=True).strip()
+        (fc_root / ".lake" / "packages" / "mathlib").mkdir(parents=True, exist_ok=True)
+
+        # 3) Build open-math-agents pointing origin to read-only upstream, missing refs/remotes/upstream/main, pinned to want_sha
+        oma_root = self.cfg.paths.oma_root
+        oma_root.mkdir(parents=True, exist_ok=True)
+        subprocess.run([git_bin, "-C", str(oma_root), "init", "-q"], check=True, env=env_git)
+        (oma_root / "tools").mkdir(parents=True, exist_ok=True)
+        (oma_root / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
+        (oma_root / "data").mkdir(parents=True, exist_ok=True)
+        (oma_root / "data" / "catalog.json").write_text(json.dumps({"meta": {"upstreamCommit": want_sha}}), encoding="utf-8", newline="\n")
+        subprocess.run([git_bin, "-c", "core.autocrlf=false", "-C", str(oma_root), "add", "-A"], check=True, env=env_git)
+        subprocess.run([git_bin, "-c", "core.autocrlf=false", "-C", str(oma_root), "commit", "-q", "-m", "init"], check=True, env=env_git)
+        subprocess.run(
+            [git_bin, "-C", str(oma_root), "remote", "add", "origin", "https://github.com/lefttosolve2/open-math-agents.git"],
+            check=True,
+        )
+
+        # 4) Stale git ref lockfile (>60s old) + leftover temp clone dir
+        stale_lock = oma_root / ".git" / "refs" / "remotes" / "upstream" / "main.lock"
+        stale_lock.parent.mkdir(parents=True, exist_ok=True)
+        stale_lock.write_text("", encoding="utf-8")
+        old_ts = time.time() - 2400.0
+        os.utime(stale_lock, (old_ts, old_ts))
+        tmp_clone = self.ws / ".open-math-agents.clone.9999999.tmp"
+        tmp_clone.mkdir(parents=True, exist_ok=True)
+        os.utime(tmp_clone, (old_ts, old_ts))
+
+        # 5) Drifted worker-a formal-conjectures checkout + missing submitter .lake/packages link
+        wa_fc = self.cfg.paths.worker_fc("a")
+        subprocess.run([git_bin, "-c", "core.autocrlf=false", "clone", "-q", str(fc_root), str(wa_fc)], check=True)
+        subprocess.run([git_bin, "-c", "core.autocrlf=false", "-C", str(wa_fc), "checkout", "-q", old_sha], check=True)
+        sub_fc = self.cfg.paths.submitter_fc("submitter")
+        subprocess.run([git_bin, "-c", "core.autocrlf=false", "clone", "-q", str(fc_root), str(sub_fc)], check=True)
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        (sub_oma / "tools").mkdir(parents=True, exist_ok=True)
+        (sub_oma / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (sub_oma / ".git").mkdir(parents=True, exist_ok=True)
+
+        corrupt_cfg = FleetConfig.load(explicit_path=self.cfg.config_path, allow_corrupt=True)
+        with mock.patch.object(FleetConfig, "resolve_lake", return_value=None):
+            rep_ro = collect_doctor_report(corrupt_cfg)
+            self.assertEqual(rep_ro["healed"], [])
+            rep = collect_doctor_report(corrupt_cfg, auto_heal=True)
+
+        by_id = {c["id"]: c for c in rep["checks"]}
+        self.assertTrue(rep["healed"], rep)
+        self.assertFalse(tmp_clone.exists())
+        self.assertFalse(stale_lock.exists())
+        self.assertEqual(self.cfg.config_path.read_bytes(), bak_bytes)
+        self.assertNotIn("config_parse", by_id)
+        self.assertNotIn("git_ref_locks", by_id)
+        self.assertEqual(rep["interrupted_artifacts"], [])
+        self.assertEqual(by_id["oma_upstream"]["status"], "ok", by_id["oma_upstream"])
+        self.assertEqual(by_id["oma_origin"]["status"], "warn", by_id["oma_origin"])
+        self.assertNotIn("worker_a_fc_pin", by_id)
+        wa_head = subprocess.check_output([git_bin, "-C", str(wa_fc), "rev-parse", "HEAD"], text=True).strip()
+        self.assertEqual(wa_head, want_sha)
+        self.assertNotIn("submitter_submitter_mathlib", by_id)
+        self.assertTrue((sub_fc / ".lake" / "packages" / "mathlib").is_dir())
+        self.assertEqual(by_id["lake"]["status"], "ok", by_id["lake"])
+
+        # With allow_network=True and gh confirming the writable fork exists, auto-heal updates origin.
+        from lts_fleet.setup_init import _doctor_probe_run as _real_doctor_probe_run
+
+        fake_gh = str(self.ws / "fake_gh")
+        real_tool_bin = FleetConfig.tool_bin
+
+        def _fake_tool_bin(self_cfg, key, *args, **kwargs):
+            if key == "gh_bin":
+                return fake_gh
+            return real_tool_bin(self_cfg, key, *args, **kwargs)
+
+        def _fake_probe_run(cmd, *args, **kwargs):
+            if cmd and list(cmd[:4]) == [fake_gh, "repo", "view", "healuser/open-math-agents"]:
+                return subprocess.CompletedProcess(list(cmd), 0, "healuser/open-math-agents\n", ""), ""
+            if cmd and cmd[0] == fake_gh and list(cmd[1:3]) == ["auth", "status"]:
+                return subprocess.CompletedProcess(list(cmd), 0, "", ""), ""
+            return _real_doctor_probe_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(FleetConfig, "resolve_lake", return_value=None), \
+             mock.patch.object(FleetConfig, "tool_bin", _fake_tool_bin), \
+             mock.patch("lts_fleet.setup_init._doctor_probe_run", side_effect=_fake_probe_run):
+            rep_net = collect_doctor_report(corrupt_cfg, auto_heal=True, allow_network=True)
+
+        by_id_net = {c["id"]: c for c in rep_net["checks"]}
+        self.assertEqual(by_id_net["oma_origin"]["status"], "ok", by_id_net["oma_origin"])
+        self.assertIn("healuser/open-math-agents.git", by_id_net["oma_origin"]["message"])
+
+    def test_claude_dispatch_flags_and_portable_bin_on_child_path(self) -> None:
+        from lts_fleet.harnesses.dispatch import _build_cli_command, _spawn_pool_worker
+
+        ws_mcp = self.cfg.paths.root / ".mcp.json"
+        ws_mcp.write_text('{"mcpServers":{}}\n', encoding="utf-8")
+        cmd = _build_cli_command(
+            self.cfg,
+            harness="claude-code",
+            model="default",
+            workdir=self.cfg.paths.worker_base("a"),
+            bootstrap_instruction="run solver",
+            resolved_bin="claude",
+        )
+        self.assertEqual(cmd[:3], ["claude", "-p", "run solver"])
+        self.assertIn("--add-dir", cmd)
+        self.assertEqual(cmd[cmd.index("--add-dir") + 1], str(self.cfg.paths.root))
+        self.assertIn("--permission-mode", cmd)
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "acceptEdits")
+        self.assertIn("--mcp-config", cmd)
+
+        fake_root = Path(self._tmp.name) / "portable_app"
+        fake_rt = fake_root / "runtime"
+        fake_bin = fake_root / "bin"
+        fake_rt.mkdir(parents=True)
+        fake_bin.mkdir(parents=True)
+        fake_py = fake_rt / "python.exe"
+        fake_py.write_bytes(b"MZ")
+        (fake_bin / "lts-fleet.cmd").write_text("@echo off\n", encoding="utf-8")
+
+        captured_env: dict[str, str] = {}
+
+        def _fake_popen(_cmd, **kwargs):
+            captured_env.update(kwargs.get("env") or {})
+            return mock.MagicMock(pid=12345)
+
+        log_p = self.cfg.paths.daemon_logs_dir / "pool_test_a.log"
+        with (
+            mock.patch("lts_fleet.harnesses.dispatch.sys.executable", str(fake_py)),
+            mock.patch("lts_fleet.harnesses.dispatch.subprocess.Popen", side_effect=_fake_popen),
+        ):
+            _spawn_pool_worker(
+                ["echo", "hi"],
+                cwd=self.cfg.paths.worker_base("a"),
+                log_path=log_p,
+                bundle_env={"LTS_WORKER_ID": "a"},
+            )
+        norm_parts = set()
+        for p in captured_env.get("PATH", "").split(os.pathsep):
+            if not p:
+                continue
+            norm_parts.add(os.path.normcase(os.path.normpath(p)))
+            try:
+                norm_parts.add(os.path.normcase(os.path.normpath(str(Path(p).resolve()))))
+            except OSError:
+                pass
+        self.assertIn(os.path.normcase(os.path.normpath(str(fake_bin.resolve()))), norm_parts)
+
+    def test_auto_heal_reaps_dead_daemon_records_preserves_live_and_pool_records(self) -> None:
+        from lts_fleet.resources import host_boot_id, process_start_id
+        from lts_fleet.setup_init import auto_heal_workspace
+
+        daemons_dir = self.cfg.paths.daemons_dir
+        daemons_dir.mkdir(parents=True, exist_ok=True)
+        dead_rec = daemons_dir / "refresher.json"
+        live_rec = daemons_dir / "hygiene.json"
+        pool_rec = daemons_dir / "pool_default_a.json"
+        live_pool_rec = daemons_dir / "pool_default_b.json"
+
+        dead_rec.write_text(
+            json.dumps({"name": "refresher", "pid": 99999999, "boot_id": "stale-boot"}),
+            encoding="utf-8",
+        )
+        live_rec.write_text(
+            json.dumps(
+                {
+                    "name": "hygiene",
+                    "pid": os.getpid(),
+                    "boot_id": host_boot_id(),
+                    "proc_start": process_start_id(os.getpid()),
+                }
+            ),
+            encoding="utf-8",
+        )
+        pool_rec.write_text(
+            json.dumps({"name": "pool_default_a", "pid": 99999998, "boot_id": "stale-boot"}),
+            encoding="utf-8",
+        )
+        live_pool_rec.write_text(
+            json.dumps(
+                {
+                    "name": "pool_default_b",
+                    "pid": os.getpid(),
+                    "boot_id": host_boot_id(),
+                    "proc_start": process_start_id(os.getpid()),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        healed = auto_heal_workspace(self.cfg)
+        self.assertFalse(dead_rec.exists())
+        self.assertTrue(live_rec.exists())
+        self.assertFalse(pool_rec.exists())
+        self.assertTrue(live_pool_rec.exists())
+        self.assertTrue(any("Cleared stale daemon record: refresher.json" in h for h in healed), healed)
+        self.assertTrue(any("Cleared stale daemon record: pool_default_a.json" in h for h in healed), healed)
+
+    def test_harvested_atomic_check_verdict_no_transfer_and_fifo_heartbeat(self) -> None:
+        from lts_fleet.backend import _validate_oma_check_verdict
+        from lts_fleet.submitter import _TRANSIENT_VERIFY_ERROR_RE
+
+        # 1. 8-hour cache TTL + expanded transient error patterns
+        self.assertEqual(VERIFY_CACHE_TTL_SEC, 28800)
+        for sample in (
+            "could not write the batch",
+            "GitHub is busy (HTTP 429)",
+            "expected flush after ref listing",
+            "paging file is too small",
+            "fatal: Unable to create 'index.lock'",
+            "cannot lock ref 'refs/heads/main'",
+            "FAULT: transient read error",
+        ):
+            self.assertIsNotNone(_TRANSIENT_VERIFY_ERROR_RE.search(sample), f"Missing transient match for: {sample}")
+
+        # 2. _validate_oma_check_verdict strict contract
+        oma_dir = self.cfg.paths.submitter_oma("submitter")
+        oma_sh = oma_dir / "tools" / "oma.sh"
+        oma_sh.parent.mkdir(parents=True, exist_ok=True)
+        proof_p = oma_dir / "proofs" / "vtest.lean"
+        proof_p.parent.mkdir(parents=True, exist_ok=True)
+        proof_p.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        verdict_p = oma_dir / ".oma" / "verdict.json"
+        verdict_p.parent.mkdir(parents=True, exist_ok=True)
+
+        # Mock oma.sh without verdict.json support passes cleanly
+        oma_sh.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        verdict_p.unlink(missing_ok=True)
+        self.assertEqual(_validate_oma_check_verdict(oma_dir, oma_sh, proof_p), (True, ""))
+
+        # Real-like oma.sh referencing verdict.json fails closed when missing, mismatched, or rejected
+        oma_sh.write_text("#!/usr/bin/env bash\n# writes .oma/verdict.json\nexit 0\n", encoding="utf-8")
+        ok_m, err_m = _validate_oma_check_verdict(oma_dir, oma_sh, proof_p)
+        self.assertFalse(ok_m)
+        self.assertIn("VERDICT_MISSING", err_m)
+
+        verdict_p.write_text(json.dumps({"file": "proofs/other.lean", "verdict": "accepted"}), encoding="utf-8")
+        self.assertFalse(_validate_oma_check_verdict(oma_dir, oma_sh, proof_p)[0])
+
+        verdict_p.write_text(json.dumps({"file": "proofs/vtest.lean", "verdict": "rejected"}), encoding="utf-8")
+        self.assertFalse(_validate_oma_check_verdict(oma_dir, oma_sh, proof_p)[0])
+
+        verdict_p.write_text(json.dumps({"file": "proofs/vtest.lean", "verdict": "accepted"}), encoding="utf-8")
+        self.assertEqual(_validate_oma_check_verdict(oma_dir, oma_sh, proof_p), (True, ""))
+
+        # 3. _process_atomic_multi_bundle calls check_only=True (zero per-item oma.sh submit) and stages 5-col queue.tsv
+        w_oma = self.cfg.paths.worker_oma("a")
+        (w_oma / "reductions" / "chkonly.R1.lean").write_text("def H1 : Prop := True\n", encoding="utf-8")
+        (w_oma / "proofs" / "chkonly.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        stub = _StubBackend(self.cfg)
+        q_path = oma_dir / ".oma" / "batch" / "queue.tsv"
+        q_path.unlink(missing_ok=True)
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
+             mock.patch("lts_fleet.submitter._run_oma_send", return_value=(0, "sent ok")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_atomic_submit(self.cfg, "a", ["chkonly.R1", "chkonly.R1.H1"], verify_only=False), 0)
+            self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=True), 0)
+        self.assertEqual(len(stub.verify_reqs), 2)
+        self.assertTrue(all(r.check_only is True for r in stub.verify_reqs))
+        rows = [ln for ln in q_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            cols = row.split("\t")
+            self.assertEqual(len(cols), 5)
+            self.assertTrue((oma_dir / ".oma" / "batch" / "files" / cols[2]).is_file())
+
+        # 4. submit_fail_no_transfer guard catches remote rc=0 without batch transfer
+        p_nt = w_oma / "proofs" / "notransfer.lean"
+        p_nt.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        p_aq = w_oma / "proofs" / "alreadyq_msg.lean"
+        p_aq.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(handoff_proof(self.cfg, "a", "notransfer"), 0)
+            self.assertEqual(handoff_proof(self.cfg, "a", "alreadyq_msg"), 0)
+
+        def _remote_no_transfer(req: VerifyRequest) -> VerifyResult:
+            if req.problem_id == "alreadyq_msg":
+                return VerifyResult(0, 0.01, 0.0, "proof already queued", "stub-remote")
+            return VerifyResult(0, 0.01, 0.0, "ok (no row written)", "stub-remote")
+
+        stub.verify_handler = _remote_no_transfer
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter.check_live_race_status", return_value=({}, True, "")), \
+             mock.patch("lts_fleet.submitter._run_oma_send", return_value=(0, "sent ok")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=True), 0)
+            self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=True), 0)
+        self.assertTrue(any("notransfer" in p.name for p in self.cfg.paths.handoff_failed.glob("*.json")))
+        self.assertFalse(any("notransfer" in p.name for p in self.cfg.paths.handoff_done.glob("*.json")))
+        # Remote "already queued" without transferred queue_rows must NOT be falsely promoted to handoff_done
+        self.assertFalse(any("alreadyq_msg" in p.name for p in self.cfg.paths.handoff_done.glob("*.json")))
+        res_rows = [
+            json.loads(ln)
+            for ln in self.cfg.paths.handoff_results.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        self.assertTrue(any(r.get("event") == "submit_fail_no_transfer" and r.get("problem") == "notransfer" for r in res_rows))
+
+        # 5. _acquire_atomic_fifo_ticket invokes heartbeat_fn while blocked
+        holder = _acquire_atomic_fifo_ticket(self.cfg, "holder", timeout_sec=5.0, poll_sec=0.01)
+        hb_calls: list[int] = []
+        done_ev = threading.Event()
+
+        def _waiter() -> None:
+            tk = _acquire_atomic_fifo_ticket(
+                self.cfg,
+                "waiter",
+                timeout_sec=5.0,
+                poll_sec=0.01,
+                heartbeat_fn=lambda: hb_calls.append(1),
+                heartbeat_interval_sec=0.02,
+            )
+            _release_atomic_fifo_ticket(tk)
+            done_ev.set()
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            th = threading.Thread(target=_waiter, daemon=True)
+            th.start()
+            time.sleep(0.1)
+            _release_atomic_fifo_ticket(holder)
+            self.assertTrue(done_ev.wait(timeout=3.0))
+            th.join(timeout=2.0)
+        self.assertGreaterEqual(len(hb_calls), 1)
+        self.assertIn("[atomic-queue] waiting in FIFO", buf.getvalue())
+
+    def test_submitter_materialize_cached_batch_item_real_git_repo(self) -> None:
+        import base64
+        import hashlib
+        import shutil
+        from lts_fleet.submitter import _materialize_cached_batch_item
+
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin, "git binary required for git hash-object -w test")
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        subprocess.run([git_bin, "init", str(sub_oma)], check=True, capture_output=True)
+        blob_bytes = b"theorem OMA.solution : True := trivial\n"
+        blob_sha = hashlib.sha1(f"blob {len(blob_bytes)}\0".encode("ascii") + blob_bytes).hexdigest()
+        entry = {
+            "item_id": "gitmat",
+            "rel_path": "proofs/gitmat.lean",
+            "blob_sha": blob_sha,
+            "blob_b64": base64.b64encode(blob_bytes).decode("ascii"),
+            "queue_row": f"1000\tproofs/gitmat.lean\t{blob_sha}\tgitmat\tnone",
+        }
+        row = _materialize_cached_batch_item(self.cfg, sub_oma, entry, lease_token="lease-git-1")
+        cols = row.split("\t")
+        self.assertEqual(len(cols), 5)
+        self.assertEqual(cols[1], "proofs/gitmat.lean")
+        self.assertEqual(cols[2], blob_sha)
+        self.assertEqual(cols[4], "lease-git-1")
+        self.assertEqual((sub_oma / ".oma" / "batch" / "files" / blob_sha).read_bytes(), blob_bytes)
+        self.assertTrue((sub_oma / ".oma" / "batch" / "beats" / "lease-git-1").is_file())
+        self.assertIn(f"proofs/gitmat.lean\t{blob_sha}", (sub_oma / ".oma" / "batch" / "queue.tsv").read_text(encoding="utf-8"))
+        cat_res = subprocess.run(
+            [git_bin, "-C", str(sub_oma), "cat-file", "-t", blob_sha],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cat_res.stdout.strip(), "blob")
+
+        # Tampered blob_sha must fail loudly rather than writing a mismatched object
+        bad_entry = dict(entry, blob_sha="0" * 40)
+        with self.assertRaises(ValueError):
+            _materialize_cached_batch_item(self.cfg, sub_oma, bad_entry)
+
+    def test_submitter_send_lock_contention_and_release(self) -> None:
+        from lts_fleet.submitter import _acquire_send_lock, _release_send_lock
+
+        tok1 = _acquire_send_lock(self.cfg, "submitter")
+        self.assertIsNotNone(tok1)
+        # Second concurrent acquirer must be blocked while tok1 holds send.lock
+        self.assertIsNone(_acquire_send_lock(self.cfg, "submitter-2"))
+        # Wrong token must not release tok1
+        _release_send_lock(self.cfg, "wrong-token")
+        self.assertIsNone(_acquire_send_lock(self.cfg, "submitter-2"))
+        _release_send_lock(self.cfg, tok1)
+
+        tok2 = _acquire_send_lock(self.cfg, "submitter-2")
+        self.assertIsNotNone(tok2)
+        _release_send_lock(self.cfg, tok2)
+
+        # Dead-PID send.lock with mismatched boot_id is reaped safely without calling os.kill
+        self.cfg.paths.send_lock.write_text(
+            json.dumps({"sub": "dead", "pid": 99999999, "boot_id": "dead-boot", "proc_start": "dead", "token": "old"}),
+            encoding="utf-8",
+        )
+        tok3 = _acquire_send_lock(self.cfg, "submitter")
+        self.assertIsNotNone(tok3)
+        _release_send_lock(self.cfg, tok3)
+
+    def test_submitter_prune_conflicted_atomic_rows_before_send(self) -> None:
+        from lts_fleet.submitter import _prune_conflicted_atomic_rows_before_send
+
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        bdir = sub_oma / ".oma" / "batch"
+        beats_dir = bdir / "beats"
+        leases_dir = sub_oma / ".oma" / "leases"
+        beats_dir.mkdir(parents=True, exist_ok=True)
+        leases_dir.mkdir(parents=True, exist_ok=True)
+        (bdir / "queue.tsv").write_text(
+            "\n".join(
+                [
+                    "1000\treductions/prunep.R1.lean\t" + ("a" * 40) + "\tprunep.R1\tlease-r1",
+                    "1001\tproofs/prunep.R1.H1.lean\t" + ("b" * 40) + "\tprunep.R1.H1\tlease-h1",
+                    "1002\tproofs/keepok.lean\t" + ("c" * 40) + "\tkeepok\tlease-keep",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        for lk in ("lease-r1", "lease-h1", "lease-keep"):
+            (beats_dir / lk).write_text("1000\n", encoding="utf-8")
+        (leases_dir / "prunep.R1").write_text("lease-r1\n", encoding="utf-8")
+        (leases_dir / "prunep.R1.H1").write_text("lease-h1\n", encoding="utf-8")
+        (leases_dir / "keepok").write_text("lease-keep\n", encoding="utf-8")
+
+        dropped_out: list[str] = []
+        with mock.patch(
+            "lts_fleet.submitter._check_upstream_conflicts",
+            return_value=["reductions/prunep.R1.lean"],
+        ), mock.patch("lts_fleet.submitter.release_desk_lease") as m_rel:
+            conflicts = _prune_conflicted_atomic_rows_before_send(
+                self.cfg,
+                sub_oma,
+                sub_name="submitter",
+                dropped_out=dropped_out,
+            )
+        self.assertEqual(conflicts, ["reductions/prunep.R1.lean"])
+        self.assertEqual(set(dropped_out), {"reductions/prunep.R1.lean", "proofs/prunep.R1.H1.lean"})
+        remaining = (bdir / "queue.tsv").read_text(encoding="utf-8")
+        self.assertIn("proofs/keepok.lean", remaining)
+        self.assertNotIn("prunep.R1", remaining)
+        self.assertTrue((beats_dir / "lease-keep").is_file())
+        self.assertFalse((beats_dir / "lease-r1").exists())
+        self.assertFalse((beats_dir / "lease-h1").exists())
+        self.assertTrue(any("prunep.R1.H1" in p.name for p in self.cfg.paths.handoff_raced.glob("*.json")))
+        released_tokens = {c.args[0] for c in m_rel.call_args_list}
+        self.assertEqual(released_tokens, {"lease-r1", "lease-h1"})
+
+    def test_submitter_recover_orphaned_processing_atomic_multi_and_orphan_grace(self) -> None:
+        from lts_fleet.submitter import _ORPHAN_STAGE_GRACE_SEC, _recover_orphaned_processing
+
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        bdir = sub_oma / ".oma" / "batch"
+        (bdir / "queue.tsv").write_text(
+            "\n".join(
+                [
+                    "1000\treductions/amdone.R1.lean\t" + ("a" * 40) + "\tamdone.R1\tnone",
+                    "1001\tproofs/amdone.R1.H1.lean\t" + ("b" * 40) + "\tamdone.R1.H1\tnone",
+                    "1002\treductions/ampart.R1.lean\t" + ("c" * 40) + "\tampart.R1\tnone",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # Complete atomic_multi already queued -> promoted to done/
+        full_name = "100_1_full_a_amdone.json"
+        (self.cfg.paths.handoff_processing / f"submitter__{full_name}").write_text(
+            json.dumps(
+                {
+                    "bundle_type": "atomic_multi",
+                    "items": [
+                        {"problem": "amdone.R1", "kind": "reduction"},
+                        {"problem": "amdone.R1.H1", "kind": "proof"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Incomplete atomic_multi (missing proof row) -> recovered to pending/
+        part_name = "101_1_part_a_ampart.json"
+        (self.cfg.paths.handoff_processing / f"submitter__{part_name}").write_text(
+            json.dumps(
+                {
+                    "bundle_type": "atomic_multi",
+                    "items": [
+                        {"problem": "ampart.R1", "kind": "reduction"},
+                        {"problem": "ampart.R1.H1", "kind": "proof"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Pending orphan files: fresh unreferenced kept, aged referenced kept, aged unreferenced deleted
+        fresh_orphan = self.cfg.paths.handoff_pending / "fresh_orphan.lean"
+        fresh_orphan.write_text("-- fresh", encoding="utf-8")
+        aged_ref = self.cfg.paths.handoff_pending / "aged_ref.lean"
+        aged_ref.write_text("-- referenced", encoding="utf-8")
+        aged_ref_json = self.cfg.paths.handoff_pending / "aged_ref_holder.json"
+        aged_ref_json.write_text(json.dumps({"problem": "refp", "proof_stage": "aged_ref.lean"}), encoding="utf-8")
+        aged_lean = self.cfg.paths.handoff_pending / "aged_unreferenced.lean"
+        aged_lean.write_text("-- old", encoding="utf-8")
+        aged_tmp = self.cfg.paths.handoff_pending / "aged_unreferenced.json.tmp"
+        aged_tmp.write_text("{", encoding="utf-8")
+        old_ts = time.time() - (_ORPHAN_STAGE_GRACE_SEC + 60.0)
+        for fp in (aged_ref, aged_lean, aged_tmp):
+            os.utime(fp, (old_ts, old_ts))
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rec = _recover_orphaned_processing(self.cfg, "submitter", sub_oma)
+        self.assertEqual(rec["promoted"], [full_name])
+        self.assertEqual(rec["recovered"], [part_name])
+        self.assertTrue((self.cfg.paths.handoff_done / full_name).is_file())
+        self.assertTrue((self.cfg.paths.handoff_pending / part_name).is_file())
+        self.assertTrue(fresh_orphan.is_file())
+        self.assertTrue(aged_ref.is_file())
+        self.assertFalse(aged_lean.exists())
+        self.assertFalse(aged_tmp.exists())
+
+    def test_submitter_infra_requeue_waiting_pr_inject_failed_cooldown_and_sha_mismatch(self) -> None:
+        import re
+        from lts_fleet.submitter import _INFRA_REQUEUE_RE, _MAX_TRANSIENT_RETRIES
+
+        for msg in (
+            "cannot read a complete batch",
+            "another tools/oma.sh in this clone is using the batch",
+            "SLOT_WAIT_TIMEOUT: busy",
+            "TRANSFER_BATCH_INJECT_FAILED: invalid row",
+        ):
+            self.assertIsNotNone(_INFRA_REQUEUE_RE.search(msg), msg)
+
+        stub = _StubBackend(self.cfg)
+        w_oma = self.cfg.paths.worker_oma("a")
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+
+        # 1) Single-proof SHA256 mismatch -> quarantined in failed/ with SHA256_MISMATCH
+        p_sha = w_oma / "proofs" / "shabad.lean"
+        p_sha.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(handoff_proof(self.cfg, "a", "shabad"), 0)
+        staged_sha = next(self.cfg.paths.handoff_pending.glob("*shabad*.lean"))
+        staged_sha.write_text("theorem OMA.solution : True := by trivial\n", encoding="utf-8")
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter.check_live_race_status", return_value=({}, True, "")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=True), 0)
+        sha_logs = list(self.cfg.paths.handoff_failed.glob("*shabad*.log"))
+        self.assertEqual(len(sha_logs), 1)
+        self.assertIn("SHA256_MISMATCH", sha_logs[0].read_text(encoding="utf-8"))
+
+        # 2) "already has it waiting in #<n>" -> moved to raced/ with submit_raced_pr
+        p_wait = w_oma / "proofs" / "waitpr.lean"
+        p_wait.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(handoff_proof(self.cfg, "a", "waitpr"), 0)
+        stub.verify_handler = lambda _req: VerifyResult(0, 0.01, 0.0, "already has it waiting in #42", "stub-remote")
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter.check_live_race_status", return_value=({}, True, "")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=True), 0)
+        self.assertTrue(any("waitpr" in p.name for p in self.cfg.paths.handoff_raced.glob("*.json")))
+        self.assertFalse(any("waitpr" in p.name for p in self.cfg.paths.handoff_done.glob("*.json")))
+        res_rows = [
+            json.loads(ln)
+            for ln in self.cfg.paths.handoff_results.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        self.assertTrue(any(r.get("event") == "submit_raced_pr" and r.get("problem") == "waitpr" for r in res_rows))
+
+        # 3) TRANSFER_BATCH_INJECT_FAILED requeues up to _MAX_TRANSIENT_RETRIES, then quarantines preserving lease
+        p_inj = w_oma / "proofs" / "injfail.lean"
+        p_inj.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        lease_dir = w_oma / ".oma" / "leases"
+        lease_dir.mkdir(parents=True, exist_ok=True)
+        (lease_dir / "injfail").write_text("lease-inj-1\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(handoff_proof(self.cfg, "a", "injfail"), 0)
+        stub.verify_handler = lambda _req: VerifyResult(1, 0.01, 0.0, "TRANSFER_BATCH_INJECT_FAILED: bad row", "stub-remote")
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter.check_live_race_status", return_value=({}, True, "")), \
+             mock.patch("lts_fleet.submitter.release_desk_lease") as m_inj_rel, \
+             contextlib.redirect_stdout(io.StringIO()):
+            for attempt in range(_MAX_TRANSIENT_RETRIES):
+                self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=True), 0)
+                pend_jsons = list(self.cfg.paths.handoff_pending.glob("*injfail*.json"))
+                self.assertEqual(len(pend_jsons), 1)
+                self.assertEqual(json.loads(pend_jsons[0].read_text(encoding="utf-8"))["_retries"], attempt + 1)
+            # Final attempt exhausts retries -> quarantine_needs_attention with lease preserved
+            self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=True), 0)
+        m_inj_rel.assert_not_called()
+        fail_json = next(self.cfg.paths.handoff_failed.glob("*injfail*.json"))
+        fail_meta = json.loads(fail_json.read_text(encoding="utf-8"))
+        self.assertEqual(fail_meta["_status"], "quarantine_needs_attention")
+        self.assertEqual(fail_meta["_reason"], "TRANSFER_BATCH_INJECT_FAILED")
+        self.assertTrue(fail_meta["_lease_preserved"])
+
+        # 4) Adaptive send_cooldown backoff (send failure exponential backoff + site hold >= 900s)
+        q_path = sub_oma / ".oma" / "batch" / "queue.tsv"
+        q_path.write_text("1000\tproofs/cdtest.lean\t" + ("d" * 40) + "\tcdtest\tnone\n", encoding="utf-8")
+        clock = [1000.0]
+        send_calls = {"n": 0}
+        stop_file = self.cfg.paths.daemons_dir / "submitter.stop"
+        my_stop_payload = json.dumps(
+            {"pid": os.getpid(), "boot_id": host_boot_id(), "proc_start": process_start_id(os.getpid())}
+        )
+
+        def _fake_sleep(sec: float) -> None:
+            clock[0] += max(0.01, float(sec))
+
+        def _fake_send(*_a, **_kw) -> tuple[int, str]:
+            send_calls["n"] += 1
+            if send_calls["n"] == 1:
+                return 1, "transient network error"
+            if send_calls["n"] == 2:
+                return 1, "still failing"
+            stop_file.write_text(my_stop_payload, encoding="utf-8")
+            return 0, "waits until tomorrow"
+
+        buf = io.StringIO()
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter._run_oma_send", side_effect=_fake_send), \
+             mock.patch("lts_fleet.submitter._prune_conflicted_atomic_rows_before_send", return_value=[]), \
+             mock.patch("lts_fleet.submitter.time.monotonic", side_effect=lambda: clock[0]), \
+             mock.patch("lts_fleet.submitter.time.sleep", side_effect=_fake_sleep), \
+             mock.patch("lts_fleet.submitter.random.uniform", return_value=1.0), \
+             contextlib.redirect_stdout(buf):
+            self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=False), 0)
+        stop_file.unlink(missing_ok=True)
+        cooldowns = [int(m.group(1)) for m in re.finditer(r"next_cooldown=(\d+)s", buf.getvalue())]
+        self.assertEqual(cooldowns[:3], [60, 120, 900], buf.getvalue())
 
 
 if __name__ == "__main__":

@@ -3,41 +3,106 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import re
 import sys
+import threading
 import time
+import urllib.parse
+import uuid
 from pathlib import Path
 
 from typing import Any
 
 from .backend import CompileRequest, load_backend
 from .claims import (
+    RC_ALREADY_CLAIMED,
+    RC_ALREADY_TAKEN_REMOTE,
+    RC_PAUSED,
+    RC_SKIP_LISTED,
     add_raced_cache,
     check_live_race_status,
     clean_problem_id,
+    find_fleet_skip,
     find_raced_cache,
     heartbeat_worker_locks,
+    is_paused,
+    is_worker_cooling_down,
     list_active_locks,
+    read_lock_meta,
     resolve_upstream_sha,
 )
-from .config import FleetConfig, atomic_write_bytes, atomic_write_text, normalize_worker_id
+from .config import (
+    CONFIG_FIELD_BOUNDS,
+    DEFAULT_MAX_NON_PROOF_BYTES,
+    DEFAULT_MAX_PROOF_BYTES,
+    FleetConfig,
+    acquire_reapable_lock,
+    atomic_write_bytes,
+    atomic_write_text,
+    backend_uses_local_compute,
+    derive_rss_cap_mb,
+    ensure_contained_path,
+    file_lock,
+    is_link_or_junction,
+    is_unc_or_network_path,
+    normalize_worker_id,
+    reject_json_constant,
+    release_reapable_lock,
+    validate_problem_id,
+)
 from .events import log_event, surface_unread_notices
-from .http_util import RAW_BASE, SITE_BASE, download_file, http_get_text
-from .resources import CompileSlotGate, compute_budget, run_managed_subprocess
+from .http_util import (
+    RAW_BASE,
+    SITE_BASE,
+    check_reported_solved_elsewhere,
+    download_file,
+    http_get_text,
+)
+from .lean_syntax import (
+    extract_lean_imports,
+    match_lean_char_literal,
+    match_lean_raw_string,
+    strip_lean_comments,
+)
+from .resources import (
+    CompileSlotGate,
+    compute_budget,
+    host_boot_id,
+    lock_owner_is_alive,
+    process_start_id,
+    run_managed_subprocess,
+)
 
+_LAKE_BUILD_LOCK_MIN_STALE_SEC = 4200.0
 _FC_IMPORT_RE = re.compile(
-    r"^[ \t]*import[ \t]+(FormalConjectures(?:\.(?:«[^«»\r\n.]+»|[A-Za-z0-9_']+))+)",
+    r"^[ \t]*(?:(?:public|meta|private)\s+)*import\s+(?:all\s+)?"
+    r"(FormalConjectures(?:\.(?:«[^«»\r\n./\\:]+»|[A-Za-z0-9_']+))+)",
     re.M,
 )
+_COMPANION_404_TTL_SEC = 300.0
+_AGENT_BRIEF_CACHE_TTL_SEC = 300.0
+_SCRATCH_DESK_CHECK_TTL_SEC = 60.0
+_CATALOG_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, dict[str, Any]]]] = {}
+_CATALOG_CACHE_LOCK = threading.Lock()
+_COMPANION_404_CACHE: dict[tuple[str, str], float] = {}
+_COMPANION_404_LOCK = threading.Lock()
+_LINT_BASE_CACHE: dict[tuple[str, str, tuple[tuple[str, int, int], ...]], tuple[float, str]] = {}
+_LINT_BASE_CACHE_TTL_SEC = 10.0
+_LINT_BASE_CACHE_LOCK = threading.Lock()
+_SCRATCH_DESK_CHECK_AT: dict[tuple[str, str], float] = {}
+_SCRATCH_DESK_CHECK_LOCK = threading.Lock()
+_ORIG_RESOLVE_UPSTREAM_SHA = resolve_upstream_sha
 _LARGE_PROOF_MAX_BYTES = 4096 * 1024
-_LEAN_CHAR_LIT_RE = re.compile(
-    r"'(?:\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|u\{[0-9A-Fa-f]{1,6}\}|[^\r\n])|[^'\\\r\n])'"
-)
-_LEAN_GUILLEMET_RE = re.compile(r"«[^«»\r\n]+»")
 _STARTER_PROOF_RE = re.compile(
     r"^theorem\s+OMA\.(?:solution|disproof)\b[\s\S]{0,240}:=\s*(?:by\s+)?sorry$",
     re.S,
 )
+
+# Backward-compatible private aliases for callers such as overseer.py.
+_match_lean_raw_string = match_lean_raw_string
+_match_lean_char_literal = match_lean_char_literal
 
 
 def lean_mod_name(prefix: str, item_id: str) -> str:
@@ -52,231 +117,379 @@ def _strip_lean_guillemets(segment: str) -> str:
 def _module_to_rel_path(module_name: str, suffix: str = ".lean") -> Path:
     """Map a Lean module name to a relative filesystem path, stripping `«»` from path segments.
 
-    For example, `FormalConjectures.ErdosProblems.«1182»` resolves to
-    `FormalConjectures/ErdosProblems/1182.lean` (or `.olean` when `suffix=".olean"`).
+    Rejects path separators, drive colons, null bytes, and traversal segments.
     """
-    parts = [
-        cleaned
-        for seg in (module_name or "").strip().split(".")
-        if (cleaned := _strip_lean_guillemets(seg).strip())
-    ]
+    parts: list[str] = []
+    for seg in (module_name or "").strip().split("."):
+        cleaned = _strip_lean_guillemets(seg).strip()
+        if (
+            not cleaned
+            or cleaned in (".", "..")
+            or "/" in cleaned
+            or "\\" in cleaned
+            or ":" in cleaned
+            or "\x00" in cleaned
+        ):
+            return Path()
+        parts.append(cleaned)
     if not parts:
         return Path()
     ext = ""
     if suffix:
         ext = suffix if suffix.startswith(".") else f".{suffix}"
     parts[-1] = f"{parts[-1]}{ext}"
-    return Path(*parts)
+    rel = Path(*parts)
+    if rel.is_absolute() or rel.drive or rel.root:
+        return Path()
+    return rel
 
 
-def _is_lean_ident_prefix_char(ch: str) -> bool:
-    return ch.isalnum() or ch in ("_", "'", "»")
-
-
-def _match_lean_raw_string(text: str, pos: int) -> int:
-    """Return end index (> pos) if a Lean 4 raw string `r#*"..."#*` starts at `pos`, else -1."""
-    n = len(text)
-    if pos >= n or text[pos] != "r":
-        return -1
-    if pos > 0 and _is_lean_ident_prefix_char(text[pos - 1]):
-        return -1
-    j = pos + 1
-    while j < n and text[j] == "#":
-        j += 1
-    if j >= n or text[j] != '"':
-        return -1
-    hashes = j - (pos + 1)
-    closing = '"' + ("#" * hashes)
-    close_idx = text.find(closing, j + 1)
-    return n if close_idx == -1 else close_idx + len(closing)
-
-
-def _match_lean_char_literal(text: str, pos: int) -> int:
-    """Return end index (> pos) if a Lean 4 character literal starts at `pos`, else -1."""
-    if pos >= len(text) or text[pos] != "'":
-        return -1
-    if pos > 0 and _is_lean_ident_prefix_char(text[pos - 1]):
-        return -1
-    m = _LEAN_CHAR_LIT_RE.match(text, pos)
-    return m.end() if m is not None else -1
-
-
-def strip_lean_comments(txt: str) -> str:
-    """Strip Lean `--` line comments and nested `/- ... -/` block comments while preserving literals.
-
-    Uses a strict two-state scanner:
-      - Outside block comments (`depth == 0`): preserves double-quoted strings (`"..."`),
-        Lean 4 raw strings (`r#*"..."#*`), single-character literals (`'"'`, `'\\''`, `'\\x22'`,
-        `'\\u0022'`), and guillemeted identifiers (`«...»`), while stripping `-- ...` and entering `/-`.
-      - Inside block comments (`depth > 0`): scans strictly for nested `/-`, `-/`, and newlines
-        (preserving line numbers) so `--` or `"` inside a block comment can never swallow `-/`.
-    """
-    n = len(txt)
-    out: list[str] = []
-    i = 0
-    depth = 0
-    block_had_newline = False
-
-    while i < n:
-        ch = txt[i]
-        if depth == 0:
-            if ch == "r":
-                raw_end = _match_lean_raw_string(txt, i)
-                if raw_end > i:
-                    out.append(txt[i:raw_end])
-                    i = raw_end
-                    continue
-
-            if ch == '"':
-                start = i
-                i += 1
-                while i < n:
-                    c = txt[i]
-                    if c == "\\":
-                        i = min(n, i + 2)
-                        continue
-                    i += 1
-                    if c == '"':
-                        break
-                out.append(txt[start:i])
-                continue
-
-            if ch == "'":
-                char_end = _match_lean_char_literal(txt, i)
-                if char_end > i:
-                    out.append(txt[i:char_end])
-                    i = char_end
-                    continue
-
-            if ch == "«":
-                gm = _LEAN_GUILLEMET_RE.match(txt, i)
-                if gm is not None:
-                    out.append(txt[i : gm.end()])
-                    i = gm.end()
-                    continue
-
-            if ch == "-" and i + 1 < n and txt[i + 1] == "-":
-                i += 2
-                while i < n and txt[i] not in ("\n", "\r"):
-                    i += 1
-                continue
-
-            if ch == "/" and i + 1 < n and txt[i + 1] == "-":
-                depth = 1
-                block_had_newline = False
-                i += 2
-                continue
-
-            out.append(ch)
-            i += 1
-        else:
-            if ch == "/" and i + 1 < n and txt[i + 1] == "-":
-                depth += 1
-                i += 2
-            elif ch == "-" and i + 1 < n and txt[i + 1] == "/":
-                depth -= 1
-                i += 2
-                if depth == 0 and not block_had_newline:
-                    out.append(" ")
-            elif ch == "\n":
-                block_had_newline = True
-                out.append("\n")
-                i += 1
-            else:
-                i += 1
-
-    return "".join(out)
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def _safe_fc_olean_path(fc_dir: Path, mod: str) -> Path | None:
+    """Resolve `mod`'s `.olean` strictly inside `fc_dir/.lake/build/lib/lean`."""
+    rel_ol = _module_to_rel_path(mod, ".olean")
+    if not rel_ol.parts:
+        return None
+    lib_root = fc_dir / ".lake" / "build" / "lib" / "lean"
+    cand = lib_root / rel_ol
+    try:
+        if not cand.resolve().is_relative_to(lib_root.resolve()):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return cand
 
 
 def _copy_if_changed(src: Path, dst: Path) -> bool:
-    """Atomically copy `src` -> `dst` if missing or content differs (always refreshing `dst` mtime on change)."""
-    if dst.is_file() and _sha256_file(src) == _sha256_file(dst):
-        return False
-    atomic_write_bytes(dst, src.read_bytes())
-    return True
+    """Atomically copy `src` -> `dst` if missing or content differs (preserving mtime when unchanged)."""
+    from .backends import write_if_changed
+
+    return write_if_changed(dst, src.read_bytes())
 
 
 def _load_large_proof_allowlist(oma_dir: Path) -> set[str]:
     lp = oma_dir / "tools" / "large_proofs.txt"
     out: set[str] = set()
-    if not lp.is_file():
+    if not lp.is_file() or is_link_or_junction(oma_dir / "tools") or is_link_or_junction(lp):
         return out
     try:
         for line in lp.read_text(encoding="utf-8", errors="replace").splitlines():
             s = line.split("#", 1)[0].strip()
             if s:
-                out.add(s.replace("\\", "/"))
+                norm = s.replace("\\", "/")
+                while norm.startswith("./"):
+                    norm = norm[2:]
+                if norm:
+                    out.add(norm)
     except OSError:
         pass
     return out
 
 
+def _safe_positive_int(raw: Any, default: int) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    val: int | None = None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, float):
+        try:
+            if math.isfinite(raw) and raw.is_integer():
+                val = int(raw)
+        except (ValueError, TypeError, OverflowError):
+            val = None
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            try:
+                val = int(s)
+            except (ValueError, TypeError, OverflowError):
+                try:
+                    fv = float(s)
+                    if math.isfinite(fv) and fv.is_integer():
+                        val = int(fv)
+                except (ValueError, TypeError, OverflowError):
+                    val = None
+    if val is None or val <= 0:
+        return default
+    return val
+
+
+def _bounded_int_setting(cfg: FleetConfig, section: str, field: str, default: int) -> int:
+    """Read a validated, bounded integer setting from `cfg.data[section][field]`."""
+    spec = CONFIG_FIELD_BOUNDS.get(section, {}).get(field, {})
+    lo_raw = spec.get("min")
+    hi_raw = spec.get("max")
+    lo = (
+        int(lo_raw)
+        if isinstance(lo_raw, (int, float)) and not isinstance(lo_raw, bool) and math.isfinite(lo_raw)
+        else None
+    )
+    hi = (
+        int(hi_raw)
+        if isinstance(hi_raw, (int, float)) and not isinstance(hi_raw, bool) and math.isfinite(hi_raw)
+        else None
+    )
+    sec = cfg.data.get(section) if isinstance(getattr(cfg, "data", None), dict) else None
+    raw = sec.get(field) if isinstance(sec, dict) else None
+    val: int | None = None
+    if not isinstance(raw, bool) and raw is not None:
+        if spec.get("type") == "int":
+            if isinstance(raw, int):
+                val = raw
+            elif isinstance(raw, str):
+                try:
+                    val = int(raw.strip())
+                except (ValueError, TypeError, OverflowError):
+                    val = None
+        else:
+            if isinstance(raw, int):
+                val = raw
+            elif isinstance(raw, float):
+                try:
+                    if math.isfinite(raw):
+                        val = int(raw)
+                except (ValueError, TypeError, OverflowError):
+                    val = None
+            elif isinstance(raw, str):
+                try:
+                    fv = float(raw.strip())
+                    if math.isfinite(fv):
+                        val = int(fv)
+                except (ValueError, TypeError, OverflowError):
+                    val = None
+    if val is None:
+        val = int(default)
+    if lo is not None and val < lo:
+        return lo
+    if hi is not None and val > hi:
+        return hi
+    return val
+
+
+def effective_proof_limit_bytes(
+    path: Path,
+    max_bytes: int = DEFAULT_MAX_PROOF_BYTES,
+    *,
+    oma_dir: Path | None = None,
+    cfg: FleetConfig | None = None,
+    allowlist: set[str] | None = None,
+) -> int:
+    """Resolve the effective max proof byte limit for `path`, matching exact normalized relative paths in `tools/large_proofs.txt`."""
+    base_max = _safe_positive_int(max_bytes, DEFAULT_MAX_PROOF_BYTES)
+    if cfg is not None:
+        ov = cfg.data.get("overseer") if isinstance(getattr(cfg, "data", None), dict) else None
+        if isinstance(ov, dict) and "max_proof_bytes" in ov:
+            base_max = _bounded_int_setting(cfg, "overseer", "max_proof_bytes", base_max)
+    rel = path.name
+    rel_from_oma = False
+    if oma_dir is not None:
+        try:
+            rel = path.resolve().relative_to(oma_dir.resolve()).as_posix()
+            rel_from_oma = True
+        except (OSError, RuntimeError, ValueError):
+            rel = path.name
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if rel_from_oma:
+        top = rel.split("/", 1)[0] if "/" in rel else ""
+        is_non_proof = top in ("reductions", "statements")
+    else:
+        is_non_proof = path.parent.name in ("reductions", "statements")
+    if is_non_proof:
+        eff_max = max(1, min(base_max, DEFAULT_MAX_NON_PROOF_BYTES))
+    else:
+        eff_max = max(1, base_max)
+    if oma_dir is not None:
+        allowed = allowlist if allowlist is not None else _load_large_proof_allowlist(oma_dir)
+        if allowed and rel in allowed:
+            eff_max = max(eff_max, _LARGE_PROOF_MAX_BYTES)
+    return eff_max
+
+
 def check_max_proof_bytes(cfg: FleetConfig, oma_dir: Path, path: Path) -> tuple[bool, str]:
     """Enforce `overseer.max_proof_bytes` consistently while honoring upstream `tools/large_proofs.txt`."""
-    max_bytes = int(cfg.data.get("overseer", {}).get("max_proof_bytes", 524288))
+    max_bytes = _bounded_int_setting(cfg, "overseer", "max_proof_bytes", DEFAULT_MAX_PROOF_BYTES)
     sz = path.stat().st_size
-    allow = _load_large_proof_allowlist(oma_dir)
-    try:
-        rel = path.resolve().relative_to(oma_dir.resolve()).as_posix()
-    except ValueError:
-        rel = path.name
-    limit = _LARGE_PROOF_MAX_BYTES if rel in allow else max_bytes
+    limit = effective_proof_limit_bytes(path, max_bytes, oma_dir=oma_dir)
     if sz > limit:
         return False, f"OVER_MAX_BYTES ({sz / 1024:.1f} KiB > {limit / 1024:.0f} KiB)"
     return True, ""
 
 
-def index_track_upstream_statement(cfg: FleetConfig, oma_dir: Path, root_id: str) -> None:
+def checkout_sync_lock_path(cfg: FleetConfig, oma_dir: Path) -> Path:
+    """Return the per-checkout advisory lock path under `claims/` shared by sync, git-add, and submitter ops."""
+    key = os.path.normcase(os.path.abspath(str(oma_dir)))
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return cfg.paths.claims_dir / f".checkout_sync_{digest}.lock"
+
+
+def index_track_upstream_statement(
+    cfg: FleetConfig,
+    oma_dir: Path,
+    root_id: str,
+    *,
+    _holds_checkout_lock: bool = False,
+) -> bool:
     """Register a materialized already-merged `statements/<root_id>.lean` in the detached worktree's git index.
 
     Prevents upstream `tools/oma.sh:pending_statement()` from mistaking an untracked post-init statement
-    for a brand-new statement submission and discarding `proofs/<root_id>.lean` as `submit_raced`!
+    for a brand-new statement submission and discarding `proofs/<root_id>.lean` as `submit_raced`.
+    Returns True when tracked cleanly (or git tracking is inapplicable), False on lock/git failure or timeout.
     """
+    safe_root = validate_problem_id(root_id)
     if not (oma_dir / ".git").exists():
-        return
-    rel = f"statements/{root_id}.lean"
-    if not (oma_dir / rel).is_file():
-        return
+        return True
+    stmt_dir = oma_dir / "statements"
+    stmt_path = ensure_contained_path(stmt_dir / f"{safe_root}.lean", stmt_dir, allow_missing=True)
+    if not stmt_path.is_file():
+        return True
+    rel = f"statements/{safe_root}.lean"
     git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
-    run_managed_subprocess([git_bin, "-C", str(oma_dir), "add", "--", rel], timeout=10)
+
+    def _run_index_track() -> bool:
+        ls_res = run_managed_subprocess(
+            [git_bin, "-C", str(oma_dir), "ls-files", "--error-unmatch", "--", rel],
+            timeout=10,
+        )
+        if ls_res.returncode == 0:
+            return True
+        if ls_res.timed_out:
+            msg = f"GIT_LS_FILES_TIMEOUT: timed out checking tracked state of {rel} in {oma_dir}"
+            print(f"[warn] {msg}", file=sys.stderr)
+            log_event(cfg, "fleet", "git_index_track_failed", touch_hb=False, root=safe_root, rc=124, timed_out=True)
+            return False
+
+        last_res = None
+        for attempt, delay in enumerate((0.2, 0.5, 0.0)):
+            res = run_managed_subprocess(
+                [git_bin, "-C", str(oma_dir), "add", "--", rel],
+                timeout=10,
+            )
+            last_res = res
+            if res.returncode == 0:
+                return True
+            out_txt = (res.stdout + "\n" + res.stderr).strip()
+            is_lock_busy = (not res.timed_out) and bool(re.search(r"index\.lock|cannot lock", out_txt, re.I))
+            if is_lock_busy and attempt < 2 and delay > 0.0:
+                time.sleep(delay)
+                continue
+            break
+
+        assert last_res is not None
+        out_txt = (last_res.stdout + "\n" + last_res.stderr).strip()[:300]
+        if last_res.timed_out:
+            print(
+                f"[warn] GIT_ADD_TIMEOUT: `git add -- {rel}` timed out in {oma_dir}"
+                + (f": {out_txt}" if out_txt else ""),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[warn] `git add -- {rel}` failed in {oma_dir} (exit {last_res.returncode})"
+                + (f": {out_txt}" if out_txt else ""),
+                file=sys.stderr,
+            )
+        log_event(
+            cfg,
+            "fleet",
+            "git_index_track_failed",
+            touch_hb=False,
+            root=safe_root,
+            rc=last_res.returncode,
+            timed_out=bool(last_res.timed_out),
+        )
+        return False
+
+    if _holds_checkout_lock:
+        return _run_index_track()
+
+    with file_lock(checkout_sync_lock_path(cfg, oma_dir), timeout_sec=10.0) as have_lock:
+        if not have_lock:
+            print(
+                f"[warn] Could not acquire checkout sync lock for {oma_dir} while indexing {rel}",
+                file=sys.stderr,
+            )
+            log_event(
+                cfg,
+                "fleet",
+                "git_index_track_failed",
+                touch_hb=False,
+                root=safe_root,
+                rc=75,
+                reason="checkout_sync_lock_busy",
+            )
+            return False
+        return _run_index_track()
 
 
 def _is_valid_json_file(path: Path) -> bool:
     if not path.is_file() or path.stat().st_size == 0:
         return False
     try:
-        json.loads(path.read_text(encoding="utf-8"))
+        json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
         return True
     except Exception:
         return False
 
 
+def _companion_404_cached(cfg: FleetConfig, url: str) -> bool:
+    key = (os.path.normcase(os.path.abspath(str(cfg.paths.root))), url)
+    now = time.monotonic()
+    with _COMPANION_404_LOCK:
+        exp = _COMPANION_404_CACHE.get(key)
+        if exp is None:
+            return False
+        if now >= exp:
+            _COMPANION_404_CACHE.pop(key, None)
+            return False
+        return True
+
+
+def _record_companion_404(cfg: FleetConfig, url: str) -> None:
+    key = (os.path.normcase(os.path.abspath(str(cfg.paths.root))), url)
+    with _COMPANION_404_LOCK:
+        if len(_COMPANION_404_CACHE) > 2048:
+            now = time.monotonic()
+            for k, exp in list(_COMPANION_404_CACHE.items()):
+                if now >= exp:
+                    _COMPANION_404_CACHE.pop(k, None)
+        _COMPANION_404_CACHE[key] = time.monotonic() + _COMPANION_404_TTL_SEC
+
+
 def _load_catalog_entry(oma_dir: Path, root_id: str) -> dict | None:
     cat_path = oma_dir / "data" / "catalog.json"
-    if not cat_path.is_file():
-        return None
+    cache_key = os.path.normcase(os.path.abspath(str(cat_path)))
     try:
-        raw = json.loads(cat_path.read_text(encoding="utf-8"))
+        st = cat_path.stat()
+    except OSError:
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE.pop(cache_key, None)
+        return None
+    stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    with _CATALOG_CACHE_LOCK:
+        cached = _CATALOG_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stat_key:
+            return cached[1].get(root_id)
+    try:
+        raw = json.loads(cat_path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
         items = raw if isinstance(raw, list) else raw.get("problems", [])
-        for it in items:
-            if isinstance(it, dict) and str(it.get("id", "")) == root_id:
-                return it
+        index: dict[str, dict[str, Any]] = {}
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict):
+                    item_id = str(it.get("id", ""))
+                    if item_id and item_id not in index:
+                        index[item_id] = it
     except Exception:
-        pass
-    return None
+        return None
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE[cache_key] = (stat_key, index)
+    return index.get(root_id)
 
 
 def prerequisite_chain(target_id: str) -> tuple[str, list[str]]:
     """Return `(root_id, [ordered_reduction_ids])` for a target step or reduction."""
-    cur = clean_problem_id(target_id)
+    cur = validate_problem_id(target_id)
     m = re.match(r"^(.+\.R\d+)\.H\d+$", cur)
     if m:
         cur = m.group(1)
@@ -285,12 +498,12 @@ def prerequisite_chain(target_id: str) -> tuple[str, list[str]]:
         mr = re.match(r"^(.+)\.R\d+$", cur)
         if not mr:
             break
-        reds.append(cur)
+        reds.append(validate_problem_id(cur))
         parent = mr.group(1)
         mp = re.match(r"^(.+\.R\d+)\.H\d+$", parent)
         cur = mp.group(1) if mp else parent
     reds.reverse()
-    return cur, reds
+    return validate_problem_id(cur), reds
 
 
 def _extract_fc_modules(files: list[Path], extra_module: str = "") -> list[str]:
@@ -313,12 +526,184 @@ def _extract_fc_modules(files: list[Path], extra_module: str = "") -> list[str]:
         if not fp.is_file():
             continue
         try:
-            txt = strip_lean_comments(fp.read_text(encoding="utf-8", errors="replace"))
+            txt = fp.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for m in _FC_IMPORT_RE.finditer(txt):
-            _add(m.group(1))
+        for mod in extract_lean_imports(txt):
+            _add(mod)
     return mods
+
+
+def _fc_toolchains_match(dir_a: Path, dir_b: Path) -> bool:
+    tc_a = dir_a / "lean-toolchain"
+    tc_b = dir_b / "lean-toolchain"
+    if not tc_a.is_file() or not tc_b.is_file():
+        return False
+    try:
+        return tc_a.read_text(encoding="utf-8", errors="replace").strip() == tc_b.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+
+
+def _has_lakefile(fc_dir: Path) -> bool:
+    return (fc_dir / "lakefile.lean").is_file() or (fc_dir / "lakefile.toml").is_file()
+
+
+def _copy_fc_module_artifacts(src_fc: Path, dst_fc: Path, mod: str) -> bool:
+    """Copy a built `FormalConjectures.*` module's `.olean` and sibling artifacts if missing/changed."""
+    rel_ol = _module_to_rel_path(mod, ".olean")
+    if not rel_ol.parts:
+        return False
+    src_ol = _safe_fc_olean_path(src_fc, mod)
+    dst_ol = _safe_fc_olean_path(dst_fc, mod)
+    if src_ol is None or dst_ol is None or not src_ol.is_file():
+        return False
+    try:
+        if src_ol.stat().st_size == 0:
+            return False
+    except OSError:
+        return False
+    stem = src_ol.stem
+    copied_any = False
+    for sub_root in (Path(".lake/build/lib/lean"), Path(".lake/build/ir")):
+        sdir = src_fc / sub_root / rel_ol.parent
+        ddir = dst_fc / sub_root / rel_ol.parent
+        if not sdir.is_dir():
+            continue
+        for src_f in sdir.glob(f"{stem}.*"):
+            if not src_f.is_file() or is_link_or_junction(src_f):
+                continue
+            try:
+                if src_f.stat().st_size == 0:
+                    continue
+                if _copy_if_changed(src_f, ddir / src_f.name):
+                    copied_any = True
+            except OSError:
+                continue
+    return copied_any
+
+
+def _sync_fc_modules_from_shared(src_fc: Path, dst_fc: Path, mods: list[str]) -> None:
+    """Copy missing `FormalConjectures.*` `.olean`s and transitive FC deps from `src_fc` to `dst_fc`."""
+    queue = list(mods)
+    seen: set[Path] = set()
+    max_modules = 256
+    while queue and len(seen) < max_modules:
+        mod = queue.pop(0)
+        rel_lean = _module_to_rel_path(mod, ".lean")
+        if not rel_lean.parts or rel_lean in seen:
+            continue
+        seen.add(rel_lean)
+        dst_ol = _safe_fc_olean_path(dst_fc, mod)
+        src_ol = _safe_fc_olean_path(src_fc, mod)
+        if src_ol is not None and src_ol.is_file() and (dst_ol is None or not dst_ol.is_file() or dst_ol.stat().st_size == 0):
+            _copy_fc_module_artifacts(src_fc, dst_fc, mod)
+        lean_cand = src_fc / rel_lean
+        if not lean_cand.is_file():
+            lean_cand = dst_fc / rel_lean
+        if lean_cand.is_file():
+            try:
+                if lean_cand.resolve().is_relative_to(src_fc.resolve()) or lean_cand.resolve().is_relative_to(dst_fc.resolve()):
+                    txt = lean_cand.read_text(encoding="utf-8", errors="replace")
+                    for mod_name in extract_lean_imports(txt):
+                        if mod_name.startswith("FormalConjectures."):
+                            queue.append(mod_name)
+            except OSError:
+                pass
+
+
+def _snapshot_fc_oleans(fc_dir: Path) -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {}
+    root = fc_dir / ".lake" / "build" / "lib" / "lean" / "FormalConjectures"
+    if not root.is_dir():
+        return snap
+    base = fc_dir / ".lake" / "build" / "lib" / "lean"
+    try:
+        for p in root.rglob("*.olean"):
+            if not p.is_file() or is_link_or_junction(p):
+                continue
+            try:
+                st = p.stat()
+                if st.st_size > 0:
+                    snap[p.relative_to(base).as_posix()] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return snap
+
+
+def _missing_fc_modules(fc_dir: Path, mods: list[str]) -> list[str]:
+    missing: list[str] = []
+    for mod in mods:
+        ol = _safe_fc_olean_path(fc_dir, mod)
+        if ol is None:
+            continue
+        try:
+            if not ol.is_file() or ol.stat().st_size == 0:
+                missing.append(mod)
+        except OSError:
+            missing.append(mod)
+    return missing
+
+
+def _acquire_fc_lake_lock(lock_path: Path, *, timeout_sec: float, stale_sec: float) -> str | None:
+    eff_stale = max(_LAKE_BUILD_LOCK_MIN_STALE_SEC, float(stale_sec))
+    token = uuid.uuid4().hex
+    payload = (
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "boot_id": host_boot_id(),
+                "proc_start": process_start_id(os.getpid()),
+                "token": token,
+                "ts": round(time.time(), 3),
+                "stale_sec": round(eff_stale, 1),
+            }
+        )
+        + "\n"
+    )
+
+    def _is_stale(path: Path) -> bool:
+        try:
+            st = path.stat()
+            age = time.time() - st.st_mtime
+            raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return False
+        if not raw:
+            return age > 15.0
+        if raw.startswith("{"):
+            try:
+                meta = json.loads(raw, parse_constant=reject_json_constant)
+                if isinstance(meta, dict):
+                    owner_limit = eff_stale
+                    raw_owner_stale = meta.get("stale_sec")
+                    if (
+                        isinstance(raw_owner_stale, (int, float))
+                        and not isinstance(raw_owner_stale, bool)
+                        and math.isfinite(raw_owner_stale)
+                    ):
+                        owner_limit = max(owner_limit, float(raw_owner_stale))
+                    return (not lock_owner_is_alive(meta)) or age > owner_limit
+            except Exception:
+                return age > 15.0
+        return age > 15.0
+
+    fd = acquire_reapable_lock(
+        lock_path,
+        payload=payload,
+        is_stale_fn=_is_stale,
+        timeout_sec=max(1.0, float(timeout_sec)),
+        poll_sec=0.25,
+    )
+    if fd is None:
+        return None
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return token
 
 
 def ensure_fc_imports_built(
@@ -329,53 +714,138 @@ def ensure_fc_imports_built(
     *,
     catalog_module: str = "",
 ) -> int:
-    """Build any missing `FormalConjectures.<Mod>` `.olean`s inside `fc_dir` under CompileSlotGate."""
+    """Build any missing `FormalConjectures.<Mod>` `.olean`s under `oma_lake_build_fc.lock` and per-worker slot gate."""
     mods = _extract_fc_modules(lean_files, extra_module=catalog_module)
-    missing: list[str] = []
-    for mod in mods:
-        rel_ol = _module_to_rel_path(mod, ".olean")
-        if not rel_ol.parts:
-            continue
-        ol = fc_dir / ".lake" / "build" / "lib" / "lean" / rel_ol
-        if not ol.is_file() or ol.stat().st_size == 0:
-            missing.append(mod)
+    if not mods or not fc_dir.is_dir():
+        return 0
+    missing = _missing_fc_modules(fc_dir, mods)
     if not missing:
         return 0
-    if not fc_dir.is_dir():
-        return 0
+
+    shared_fc = cfg.paths.fc_root
+    use_shared_cache = False
+    try:
+        if shared_fc.is_dir() and shared_fc.resolve() != fc_dir.resolve():
+            use_shared_cache = _fc_toolchains_match(shared_fc, fc_dir)
+    except (OSError, RuntimeError):
+        use_shared_cache = False
+
+    if use_shared_cache:
+        _sync_fc_modules_from_shared(shared_fc, fc_dir, missing)
+        missing = _missing_fc_modules(fc_dir, mods)
+        if not missing:
+            return 0
 
     budget = compute_budget(cfg.aggressiveness, overrides=cfg.data.get("resources"))
     env = cfg.resolve_elan_env()
+    env["LEAN_NUM_THREADS"] = str(budget.lean_threads)
     lake_bin = cfg.resolve_lake(env)
     if not lake_bin:
         print("ERROR: `lake` binary not found to build FormalConjectures prerequisites. Run `lts-fleet doctor`.", file=sys.stderr)
         return 127
 
-    gate = CompileSlotGate(cfg, budget=budget, label=f"fc-build:{worker}")
-    try:
-        gate.acquire()
-    except TimeoutError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    timeout = _bounded_int_setting(cfg, "resources", "compile_timeout_sec", 600)
+    wait_timeout = _bounded_int_setting(cfg, "resources", "slot_wait_timeout_sec", 900)
+    lock_root = shared_fc if shared_fc.is_dir() else fc_dir
+    lock_path = lock_root / ".lake" / "oma_lake_build_fc.lock"
+    norm_w = normalize_worker_id(worker, allow_empty=True)
+
+    mem_max = int(CONFIG_FIELD_BOUNDS["resources"]["lean_memory_mb"]["max"])
+    rss_cap_mb = derive_rss_cap_mb(min(budget.lean_memory_mb, mem_max), verify=False)
+
+    lake_tok = _acquire_fc_lake_lock(
+        lock_path,
+        timeout_sec=float(wait_timeout),
+        stale_sec=max(_LAKE_BUILD_LOCK_MIN_STALE_SEC, float(timeout) + 300.0),
+    )
+    if lake_tok is None:
+        print(f"ERROR: Timed out waiting for {lock_path.name} after {wait_timeout}s", file=sys.stderr)
         return 124
+
     try:
-        timeout = int(cfg.data.get("resources", {}).get("compile_timeout_sec", 600))
-        for mod in missing:
+        if use_shared_cache:
+            _sync_fc_modules_from_shared(shared_fc, fc_dir, missing)
+        still_missing = _missing_fc_modules(fc_dir, mods)
+        if not still_missing:
+            return 0
+
+        gate = CompileSlotGate(
+            cfg,
+            budget=budget,
+            label=f"fc-build:{norm_w or worker}",
+            priority="interactive",
+            worker=norm_w,
+        )
+        try:
+            gate.acquire()
+        except TimeoutError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 124
+        try:
+            if use_shared_cache:
+                _sync_fc_modules_from_shared(shared_fc, fc_dir, still_missing)
+            still_missing = _missing_fc_modules(fc_dir, mods)
+            if not still_missing:
+                return 0
+
+            can_build_shared = (
+                use_shared_cache
+                and _has_lakefile(shared_fc)
+                and all(
+                    (rel := _module_to_rel_path(m, ".lean")).parts and (shared_fc / rel).is_file()
+                    for m in still_missing
+                )
+            )
+            build_dir = shared_fc if can_build_shared else fc_dir
+            pre_snap = _snapshot_fc_oleans(shared_fc) if can_build_shared else {}
+
             t0 = time.monotonic()
-            print(f"[lake-build] Building prerequisite {mod}...")
+            joined = " ".join(still_missing)
+            print(f"[lake-build] Building prerequisite(s) {joined} in {build_dir}...")
             res = run_managed_subprocess(
-                [lake_bin, "build", mod],
-                cwd=fc_dir,
+                [lake_bin, "build", *still_missing],
+                cwd=build_dir,
                 env=env,
                 timeout=timeout,
                 budget=budget,
+                rss_cap_mb=rss_cap_mb,
             )
+            detail = (res.stdout + "\n" + res.stderr).strip()[:2000]
+            if res.timed_out:
+                print(
+                    f"ERROR: BUILD_TIMEOUT: `lake build {joined}` exceeded {timeout}s",
+                    file=sys.stderr,
+                )
+                if detail:
+                    print(detail, file=sys.stderr)
+                return 124
             if res.returncode != 0:
-                print(f"ERROR: `lake build {mod}` failed (exit {res.returncode}):", file=sys.stderr)
-                print((res.stdout + "\n" + res.stderr).strip()[:2000], file=sys.stderr)
+                print(f"ERROR: `lake build {joined}` failed (exit {res.returncode}):", file=sys.stderr)
+                if detail:
+                    print(detail, file=sys.stderr)
                 return res.returncode
-            print(f"[ok] Built {mod} in {time.monotonic() - t0:.1f}s")
+
+            if can_build_shared:
+                post_snap = _snapshot_fc_oleans(shared_fc)
+                shared_lib = shared_fc / ".lake" / "build" / "lib" / "lean"
+                dst_lib = fc_dir / ".lake" / "build" / "lib" / "lean"
+                for rel_posix, meta in post_snap.items():
+                    if pre_snap.get(rel_posix) != meta:
+                        src_ol = shared_lib / rel_posix
+                        dst_ol = dst_lib / rel_posix
+                        try:
+                            if src_ol.resolve().is_relative_to(shared_lib.resolve()) and dst_ol.resolve().is_relative_to(dst_lib.resolve()):
+                                mod_guess = ".".join(Path(rel_posix).with_suffix("").parts)
+                                _copy_fc_module_artifacts(shared_fc, fc_dir, mod_guess)
+                        except (OSError, RuntimeError):
+                            continue
+                _sync_fc_modules_from_shared(shared_fc, fc_dir, still_missing)
+
+            print(f"[ok] Built {joined} in {time.monotonic() - t0:.1f}s")
+        finally:
+            gate.release()
     finally:
-        gate.release()
+        release_reapable_lock(lock_path, expected_token=lake_tok, owner_pid=os.getpid())
     return 0
 
 
@@ -392,6 +862,8 @@ def _run_merged_lint(oma_dir: Path, fc_dir: Path, mod_label: str) -> tuple[int, 
         timeout=120,
     )
     out = (res.stdout + "\n" + res.stderr).strip()
+    if res.timed_out:
+        return 124, f"LINT_TIMEOUT: tools/lint.py --merged exceeded 120s for {mod_label}\n{out}".strip()
     return res.returncode, out
 
 
@@ -403,13 +875,17 @@ def _generate_proof_skeleton(
     cat_entry: dict | None,
 ) -> Path | None:
     """Materialize a starter `proofs/<target_id>.lean` skeleton if absent."""
-    pid = clean_problem_id(target_id)
+    pid = validate_problem_id(target_id)
+    safe_root = validate_problem_id(root_id)
     if re.search(r"\.R\d+$", pid):
         return None  # Reductions are authored into reductions/, not proofs/
-    dst = oma_dir / "proofs" / f"{pid}.lean"
+    proofs_dir = oma_dir / "proofs"
+    dst = ensure_contained_path(proofs_dir / f"{pid}.lean", proofs_dir, allow_missing=True)
     if dst.is_file():
         return dst
 
+    stmt_dir = oma_dir / "statements"
+    stmt_file = ensure_contained_path(stmt_dir / f"{safe_root}.lean", stmt_dir, allow_missing=True)
     m_step = re.match(r"^(.+\.R\d+)\.(H\d+)$", pid)
     if m_step:
         rid, hyp = m_step.group(1), m_step.group(2)
@@ -419,8 +895,8 @@ def _generate_proof_skeleton(
     elif cat_entry and cat_entry.get("module") and (cat_entry.get("theorem") or cat_entry.get("decl")):
         imp = str(cat_entry["module"])
         target_sym = str(cat_entry.get("theorem") or cat_entry.get("decl"))
-    elif (oma_dir / "statements" / f"{root_id}.lean").is_file():
-        smod = lean_mod_name("S_", root_id)
+    elif stmt_file.is_file():
+        smod = lean_mod_name("S_", safe_root)
         imp = f"OMAStatements.{smod}"
         target_sym = f"OMA.{smod}.main"
     else:
@@ -459,18 +935,22 @@ def _is_starter_proof_draft(path: Path) -> bool:
 
 
 def _resolve_rescue_lean_path(cfg: FleetConfig, raw_path: Any) -> Path | None:
-    s = str(raw_path or "").strip()
-    if not s:
+    if raw_path is None:
         return None
-    cand = Path(s).expanduser()
-    candidates = [cand] if cand.is_absolute() else [cand, cfg.paths.root / cand, cfg.paths.rescue_dir / cand]
-    for p in candidates:
-        try:
-            if p.is_file() and p.stat().st_size > 0:
-                return p.resolve()
-        except OSError:
-            continue
-    return None
+    s = str(raw_path).strip()
+    if not s or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return None
+    cand = Path(s)
+    try:
+        resolved = ensure_contained_path(cand, cfg.paths.rescue_dir, require_file=True)
+    except ValueError:
+        return None
+    try:
+        if resolved.stat().st_size <= 0:
+            return None
+    except OSError:
+        return None
+    return resolved
 
 
 def _count_bundle_metric(bundle: dict[str, Any], keys: tuple[str, ...]) -> int:
@@ -486,19 +966,37 @@ def _count_bundle_metric(bundle: dict[str, Any], keys: tuple[str, ...]) -> int:
             if isinstance(val, list):
                 return len(val)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
-                return max(0, int(val))
+                if isinstance(val, float) and not math.isfinite(val):
+                    continue
+                try:
+                    return max(0, int(val))
+                except (ValueError, TypeError, OverflowError):
+                    continue
     return 0
 
 
 def _try_hydrate_rescue_bundle(cfg: FleetConfig, worker: str, oma: Path, target_id: str) -> Path | None:
-    """Lazily check `rescue.py` for an open partial-work rescue bundle and hydrate `proofs/<pid>.lean`."""
+    """Lazily check `rescue.py` for an open partial-work rescue bundle, claim atomically, and hydrate."""
+    w_norm = normalize_worker_id(worker, allow_empty=False)
+    pid = validate_problem_id(target_id)
+    lock_path = ensure_contained_path(
+        cfg.paths.claims_dir / f"{pid}.lock",
+        cfg.paths.claims_dir,
+        allow_missing=True,
+    )
+    if is_link_or_junction(lock_path) or not lock_path.is_file():
+        return None
+    try:
+        lock_meta = read_lock_meta(lock_path)
+        lock_owner = normalize_worker_id(str(lock_meta.get("solver", "")).strip())
+    except (OSError, ValueError):
+        return None
+    if lock_owner != w_norm:
+        return None
+
     try:
         from . import rescue as rescue_mod
     except ImportError:
-        return None
-
-    pid = clean_problem_id(target_id)
-    if not pid:
         return None
 
     try:
@@ -512,26 +1010,48 @@ def _try_hydrate_rescue_bundle(cfg: FleetConfig, worker: str, oma: Path, target_
     if str(bundle.get("status") or "").strip().lower() != "open":
         return None
 
-    rescue_lean = _resolve_rescue_lean_path(cfg, bundle.get("lean_path"))
-    if rescue_lean is None:
-        return None
-
     area = "reductions" if re.search(r"\.R\d+$", pid) else "proofs"
-    dst = oma / area / f"{pid}.lean"
+    area_dir = oma / area
+    dst = ensure_contained_path(area_dir / f"{pid}.lean", area_dir, allow_missing=True)
     if not _is_starter_proof_draft(dst):
         print(f"[rescue] Open rescue bundle exists for {pid}, preserving existing non-starter draft at {dst}")
         return None
 
-    atomic_write_bytes(dst, rescue_lean.read_bytes())
-    claimed_bundle: dict[str, Any] | None = None
     try:
-        res = rescue_mod.claim_rescue_bundle(cfg, worker, pid)
-        if isinstance(res, dict):
-            claimed_bundle = res
+        claimed_bundle = rescue_mod.claim_rescue_bundle(cfg, w_norm, pid)
     except Exception as exc:
-        print(f"[warn] Rescue draft copied to {dst}, but claim_rescue_bundle failed: {exc}", file=sys.stderr)
+        print(f"[warn] Could not claim rescue bundle for {pid}: {exc}", file=sys.stderr)
+        return None
+    if not isinstance(claimed_bundle, dict):
+        return None
 
-    meta = claimed_bundle or bundle
+    def _revert_claim() -> None:
+        try:
+            rescue_mod.release_rescue_claim(cfg, pid, worker=w_norm)
+        except Exception as revert_exc:
+            print(f"[warn] Could not revert rescue claim for {pid}: {revert_exc}", file=sys.stderr)
+
+    hydrated = False
+    try:
+        if not _is_starter_proof_draft(dst):
+            print(f"[rescue] Non-starter draft appeared for {pid}; preserving {dst} and releasing rescue claim.")
+            return None
+        rescue_lean = _resolve_rescue_lean_path(cfg, claimed_bundle.get("lean_path"))
+        if rescue_lean is None:
+            print(f"[warn] Rescue bundle for {pid} has invalid or uncontained lean_path; aborting hydration.", file=sys.stderr)
+            return None
+
+        try:
+            atomic_write_bytes(dst, rescue_lean.read_bytes())
+        except OSError as exc:
+            print(f"[warn] Could not hydrate rescue draft from {rescue_lean} to {dst}: {exc}", file=sys.stderr)
+            return None
+        hydrated = True
+    finally:
+        if not hydrated:
+            _revert_claim()
+
+    meta = claimed_bundle
     src_worker = str(
         meta.get("source_worker")
         or meta.get("worker")
@@ -541,10 +1061,10 @@ def _try_hydrate_rescue_bundle(cfg: FleetConfig, worker: str, oma: Path, target_
         or "unknown"
     )
     proven_count = _count_bundle_metric(meta, ("proven_helper_count", "proven_helpers", "proven_count", "proven_lemmas"))
-    if proven_count == 0 and meta is not bundle:
+    if proven_count == 0:
         proven_count = _count_bundle_metric(bundle, ("proven_helper_count", "proven_helpers", "proven_count", "proven_lemmas"))
     sorry_count = _count_bundle_metric(meta, ("sorry_count", "sorries_remaining", "sorries"))
-    if sorry_count == 0 and meta is not bundle:
+    if sorry_count == 0:
         sorry_count = _count_bundle_metric(bundle, ("sorry_count", "sorries_remaining", "sorries"))
 
     print(
@@ -588,34 +1108,78 @@ def _try_hydrate_rescue_bundle(cfg: FleetConfig, worker: str, oma: Path, target_
     return dst
 
 
-def _fetch_agent_brief(cfg: FleetConfig, w: str, target_id: str) -> Path | None:
-    pid = clean_problem_id(target_id)
-    code, body = http_get_text(f"{SITE_BASE}/p/{pid}/agent.txt", timeout=8, cfg=cfg)
+def _fetch_agent_brief(
+    cfg: FleetConfig,
+    w: str,
+    target_id: str,
+    *,
+    use_cache: bool = True,
+) -> Path | None:
+    w_norm = normalize_worker_id(w, allow_empty=False)
+    pid = validate_problem_id(target_id)
+    scratch_dir = cfg.paths.worker_scratch(w_norm)
+    brief_path = ensure_contained_path(scratch_dir / f"{pid}.brief.txt", scratch_dir, allow_missing=True)
+    if use_cache and brief_path.is_file() and not is_link_or_junction(brief_path):
+        try:
+            st = brief_path.stat()
+            if st.st_size > 0 and 0.0 <= (time.time() - st.st_mtime) < _AGENT_BRIEF_CACHE_TTL_SEC:
+                return brief_path
+        except OSError:
+            pass
+    encoded_pid = urllib.parse.quote(pid, safe="")
+    code, body = http_get_text(
+        f"{SITE_BASE}/p/{encoded_pid}/agent.txt",
+        timeout=8,
+        cfg=cfg,
+        respect_backoff=True,
+    )
     if code == 200 and body.strip():
-        brief_path = cfg.paths.worker_scratch(w) / f"{pid}.brief.txt"
         atomic_write_text(brief_path, body)
         return brief_path
     return None
 
 
 def _acquire_target_lease(cfg: FleetConfig, oma_dir: Path, fc_dir: Path, target_id: str) -> None:
-    """Optionally call `tools/oma.sh next --problem <id>` with clean lease-free fallback on reported_solved_elsewhere."""
+    """Optionally call `tools/oma.sh next --problem <id>`, verifying any reported_solved_elsewhere banner."""
+    pid = validate_problem_id(target_id)
     bash = cfg.resolve_bash()
     oma_sh = oma_dir / "tools" / "oma.sh"
     if not bash or not oma_sh.is_file():
         return
     env = cfg.resolve_oma_env(fc_dir, bash_bin=bash)
     res = run_managed_subprocess(
-        [bash, str(oma_sh), "next", "--problem", clean_problem_id(target_id)],
+        [bash, str(oma_sh), "next", "--problem", pid],
         cwd=oma_dir,
         env=env,
         timeout=25,
     )
     out = (res.stdout + "\n" + res.stderr).strip()
     if res.returncode == 0:
-        print(f"[lease] Acquired desk lease for {target_id}")
+        print(f"[lease] Acquired desk lease for {pid}")
     elif "reported_solved_elsewhere" in out.lower():
-        print(f"[lease] Desk reports 'reported_solved_elsewhere' for {target_id} — proceeding lease-free (full points eligible).")
+        root_id, _ = prerequisite_chain(pid)
+        disc = cfg.data.get("discovery") if isinstance(getattr(cfg, "data", None), dict) else {}
+        allow_rse = bool(disc.get("allow_reported_solved_elsewhere", False)) if isinstance(disc, dict) else False
+        try:
+            rse_banner = check_reported_solved_elsewhere(root_id, cfg=cfg, use_cache=True)
+        except Exception:
+            rse_banner = None
+        if rse_banner and not allow_rse:
+            print(
+                f"[lease][warn] Active REPORTED SOLVED ELSEWHERE banner for {root_id}: {rse_banner}. "
+                "Release this claim and pivot to another target instead of continuing.",
+                file=sys.stderr,
+            )
+        elif rse_banner:
+            print(
+                f"[lease] Active REPORTED SOLVED ELSEWHERE banner for {root_id} ({rse_banner}) — "
+                "proceeding lease-free because discovery.allow_reported_solved_elsewhere=true."
+            )
+        else:
+            print(
+                f"[lease] Desk reports 'reported_solved_elsewhere' for {pid} — "
+                "proceeding lease-free (full points eligible)."
+            )
     else:
         print(f"[lease] Desk lease unavailable (rc={res.returncode}): {out[:200]}")
 
@@ -628,10 +1192,83 @@ def stage_target(
     compile_oleans: bool = True,
     fetch_brief: bool = True,
     acquire_lease: bool = False,
+    ignore_race: bool = False,
 ) -> int:
     """Download prerequisites, run merged lint, build `.olean`s via backend, fetch brief, and create skeleton."""
     w = normalize_worker_id(worker, allow_empty=False)
+    pid = validate_problem_id(target_id)
     surface_unread_notices(cfg, w)
+
+    lock_path = ensure_contained_path(
+        cfg.paths.claims_dir / f"{pid}.lock",
+        cfg.paths.claims_dir,
+        allow_missing=True,
+    )
+    caller_owns_lock = False
+    if is_link_or_junction(lock_path):
+        print(f"STAGE_REFUSED: symlink/junction claim lock refused: {lock_path}", file=sys.stderr)
+        return RC_ALREADY_CLAIMED
+    if lock_path.is_file():
+        try:
+            meta = read_lock_meta(lock_path)
+        except FileNotFoundError:
+            meta = {}
+        except OSError:
+            print(f"STAGE_REFUSED: unable to read claim lock for {pid}.", file=sys.stderr)
+            return RC_ALREADY_CLAIMED
+        owner_raw = str(meta.get("solver", "")).strip()
+        if owner_raw:
+            try:
+                owner = normalize_worker_id(owner_raw)
+            except ValueError:
+                print(f"STAGE_REFUSED: corrupt claim lock owner for {pid}: {owner_raw!r}", file=sys.stderr)
+                return RC_ALREADY_CLAIMED
+            if owner and owner != w:
+                print(
+                    f"STAGE_REFUSED: {pid} is locked by worker '{owner}' (caller='{w}').",
+                    file=sys.stderr,
+                )
+                return RC_ALREADY_CLAIMED
+            if owner == w:
+                caller_owns_lock = True
+
+    p_reason = is_paused(cfg)
+    if p_reason:
+        print(f"STAGE_REFUSED: {p_reason}. Do not stage work while paused or blocked.", file=sys.stderr)
+        return RC_PAUSED
+
+    cd_rec = is_worker_cooling_down(cfg, w)
+    if cd_rec is not None:
+        print(
+            f"STAGE_REFUSED: worker '{w}' is cooling down ({cd_rec.get('reason', 'quota')}, "
+            f"{cd_rec.get('remaining_sec', 0)}s remaining).",
+            file=sys.stderr,
+        )
+        return RC_PAUSED
+
+    if not caller_owns_lock:
+        skip_hit = find_fleet_skip(cfg, pid)
+        if skip_hit:
+            src_prob = clean_problem_id(str(skip_hit.get("problem", "")))
+            via = f" (propagated from {src_prob})" if src_prob and src_prob != pid else ""
+            print(
+                f"STAGE_REFUSED: {pid}{via} is in skip_targets.jsonl ({skip_hit.get('reason', 'skipped')}).",
+                file=sys.stderr,
+            )
+            return RC_SKIP_LISTED
+        if acquire_lease:
+            print(
+                f"STAGE_REFUSED: refusing acquire_lease=True for {pid} because worker '{w}' does not own {pid}.lock.",
+                file=sys.stderr,
+            )
+            return RC_ALREADY_CLAIMED
+
+    if not ignore_race:
+        cached_race = find_raced_cache(cfg, pid)
+        if cached_race:
+            print(f"STAGE_REFUSED (RACED cached): {pid} — {cached_race}", file=sys.stderr)
+            return RC_ALREADY_TAKEN_REMOTE
+
     oma = cfg.paths.worker_oma(w)
     fc = cfg.paths.worker_fc(w)
     backend = load_backend(cfg)
@@ -640,84 +1277,137 @@ def stage_target(
         print(f"ERROR: Worker '{w}' is not provisioned ({oma}). Run `lts-fleet init` first.", file=sys.stderr)
         return 2
 
-    root_id, reds = prerequisite_chain(target_id)
+    root_id, reds = prerequisite_chain(pid)
+    encoded_root = urllib.parse.quote(root_id, safe="")
     cat_entry = _load_catalog_entry(oma, root_id) or _load_catalog_entry(cfg.paths.oma_root, root_id)
     in_catalog = cat_entry is not None
     to_compile: list[tuple[str, Path, Path, bool]] = []
     staged_sources: list[Path] = []
 
     # 1. Statement file (skip guaranteed-404 fetch when root_id is already a FormalConjectures catalog problem)
-    stmt_local = oma / "statements" / f"{root_id}.lean"
+    stmt_local = ensure_contained_path(oma / "statements" / f"{root_id}.lean", oma / "statements", allow_missing=True)
     if (not stmt_local.is_file() or stmt_local.stat().st_size == 0) and not in_catalog:
-        root_stmt = cfg.paths.oma_root / "statements" / f"{root_id}.lean"
+        root_stmt = ensure_contained_path(
+            cfg.paths.oma_root / "statements" / f"{root_id}.lean",
+            cfg.paths.oma_root / "statements",
+            allow_missing=True,
+        )
         if root_stmt.is_file() and root_stmt.stat().st_size > 0:
             _copy_if_changed(root_stmt, stmt_local)
-            index_track_upstream_statement(cfg, oma, root_id)
-        elif download_file(f"{RAW_BASE}/statements/{root_id}.lean", stmt_local, cfg=cfg):
-            index_track_upstream_statement(cfg, oma, root_id)
+        elif download_file(f"{RAW_BASE}/statements/{encoded_root}.lean", stmt_local, cfg=cfg):
             print(f"[fetch] Materialized statements/{root_id}.lean")
 
     if stmt_local.is_file() and stmt_local.stat().st_size > 0:
-        index_track_upstream_statement(cfg, oma, root_id)
+        if not index_track_upstream_statement(cfg, oma, root_id):
+            print(
+                f"ERROR: Could not index-track statements/{root_id}.lean in {oma}; aborting staging.",
+                file=sys.stderr,
+            )
+            return 2
         smod = lean_mod_name("S_", root_id)
-        dst_src = fc / "OMAStatements" / f"{smod}.lean"
-        dst_olean = fc / ".lake" / "build" / "lib" / "lean" / "OMAStatements" / f"{smod}.olean"
+        dst_src = ensure_contained_path(fc / "OMAStatements" / f"{smod}.lean", fc / "OMAStatements", allow_missing=True)
+        dst_olean = ensure_contained_path(
+            fc / ".lake" / "build" / "lib" / "lean" / "OMAStatements" / f"{smod}.olean",
+            fc / ".lake" / "build" / "lib" / "lean" / "OMAStatements",
+            allow_missing=True,
+        )
         changed = _copy_if_changed(stmt_local, dst_src)
         staged_sources.append(dst_src)
         to_compile.append((f"OMAStatements.{smod}", dst_src, dst_olean, changed))
 
         # Auto-fetch content/proposals/<root>.json OR content/physics/problems/<root>.json for non-catalog statements
         if not in_catalog:
-            prop_local = oma / "content" / "proposals" / f"{root_id}.json"
-            phys_local = oma / "content" / "physics" / "problems" / f"{root_id}.json"
+            prop_local = ensure_contained_path(
+                oma / "content" / "proposals" / f"{root_id}.json",
+                oma / "content" / "proposals",
+                allow_missing=True,
+            )
+            phys_local = ensure_contained_path(
+                oma / "content" / "physics" / "problems" / f"{root_id}.json",
+                oma / "content" / "physics" / "problems",
+                allow_missing=True,
+            )
             if not _is_valid_json_file(prop_local) and not _is_valid_json_file(phys_local):
-                root_prop = cfg.paths.oma_root / "content" / "proposals" / f"{root_id}.json"
-                root_phys = cfg.paths.oma_root / "content" / "physics" / "problems" / f"{root_id}.json"
+                root_prop = ensure_contained_path(
+                    cfg.paths.oma_root / "content" / "proposals" / f"{root_id}.json",
+                    cfg.paths.oma_root / "content" / "proposals",
+                    allow_missing=True,
+                )
+                root_phys = ensure_contained_path(
+                    cfg.paths.oma_root / "content" / "physics" / "problems" / f"{root_id}.json",
+                    cfg.paths.oma_root / "content" / "physics" / "problems",
+                    allow_missing=True,
+                )
+                prop_url = f"{RAW_BASE}/content/proposals/{encoded_root}.json"
+                phys_url = f"{RAW_BASE}/content/physics/problems/{encoded_root}.json"
                 if _is_valid_json_file(root_prop):
                     _copy_if_changed(root_prop, prop_local)
                 elif _is_valid_json_file(root_phys):
                     _copy_if_changed(root_phys, phys_local)
-                elif download_file(f"{RAW_BASE}/content/proposals/{root_id}.json", prop_local, cfg=cfg):
+                elif not _companion_404_cached(cfg, prop_url) and download_file(prop_url, prop_local, cfg=cfg):
                     print(f"[fetch] Materialized content/proposals/{root_id}.json")
-                elif download_file(f"{RAW_BASE}/content/physics/problems/{root_id}.json", phys_local, cfg=cfg):
-                    print(f"[fetch] Materialized content/physics/problems/{root_id}.json")
+                else:
+                    if not prop_local.is_file():
+                        _record_companion_404(cfg, prop_url)
+                    if not _companion_404_cached(cfg, phys_url) and download_file(phys_url, phys_local, cfg=cfg):
+                        print(f"[fetch] Materialized content/physics/problems/{root_id}.json")
+                    elif not phys_local.is_file():
+                        _record_companion_404(cfg, phys_url)
 
     # 2. Reduction files in dependency order
     for rid in reds:
-        red_local = oma / "reductions" / f"{rid}.lean"
+        safe_rid = validate_problem_id(rid)
+        encoded_rid = urllib.parse.quote(safe_rid, safe="")
+        red_local = ensure_contained_path(
+            oma / "reductions" / f"{safe_rid}.lean",
+            oma / "reductions",
+            allow_missing=True,
+        )
         if not red_local.is_file() or red_local.stat().st_size == 0:
-            root_red = cfg.paths.oma_root / "reductions" / f"{rid}.lean"
+            root_red = ensure_contained_path(
+                cfg.paths.oma_root / "reductions" / f"{safe_rid}.lean",
+                cfg.paths.oma_root / "reductions",
+                allow_missing=True,
+            )
             if root_red.is_file() and root_red.stat().st_size > 0:
                 _copy_if_changed(root_red, red_local)
-            elif download_file(f"{RAW_BASE}/reductions/{rid}.lean", red_local, cfg=cfg):
-                print(f"[fetch] Materialized reductions/{rid}.lean")
+            elif download_file(f"{RAW_BASE}/reductions/{encoded_rid}.lean", red_local, cfg=cfg):
+                print(f"[fetch] Materialized reductions/{safe_rid}.lean")
             else:
-                print(f"ERROR: Could not fetch reductions/{rid}.lean", file=sys.stderr)
+                print(f"ERROR: Could not fetch reductions/{safe_rid}.lean", file=sys.stderr)
                 return 2
-        rmod = lean_mod_name("R_", rid)
-        dst_src = fc / "OMAReductions" / f"{rmod}.lean"
-        dst_olean = fc / ".lake" / "build" / "lib" / "lean" / "OMAReductions" / f"{rmod}.olean"
+        rmod = lean_mod_name("R_", safe_rid)
+        dst_src = ensure_contained_path(
+            fc / "OMAReductions" / f"{rmod}.lean",
+            fc / "OMAReductions",
+            allow_missing=True,
+        )
+        dst_olean = ensure_contained_path(
+            fc / ".lake" / "build" / "lib" / "lean" / "OMAReductions" / f"{rmod}.olean",
+            fc / ".lake" / "build" / "lib" / "lean" / "OMAReductions",
+            allow_missing=True,
+        )
         changed = _copy_if_changed(red_local, dst_src)
         staged_sources.append(dst_src)
         to_compile.append((f"OMAReductions.{rmod}", dst_src, dst_olean, changed))
 
-    # 2b. Hydrate open partial-work rescue bundle if available (before starter skeleton generation)
-    hydrated_draft = _try_hydrate_rescue_bundle(cfg, w, oma, target_id)
+    # 2b. Hydrate open partial-work rescue bundle if caller owns the claim lock (before skeleton generation)
+    hydrated_draft = _try_hydrate_rescue_bundle(cfg, w, oma, pid) if caller_owns_lock else None
 
     # 3. Fetch agent brief, create starter proofs/<id>.lean skeleton, and optionally acquire desk lease
     if fetch_brief:
-        brief_p = _fetch_agent_brief(cfg, w, target_id)
+        brief_p = _fetch_agent_brief(cfg, w, pid)
         if brief_p is not None:
             print(f"[brief] Saved agent brief to {brief_p}")
-        skel = _generate_proof_skeleton(oma, target_id, root_id, reds, cat_entry)
+        skel = _generate_proof_skeleton(oma, pid, root_id, reds, cat_entry)
         if skel is not None and hydrated_draft is None:
             print(f"[skeleton] Ready at {skel}")
     if acquire_lease:
-        _acquire_target_lease(cfg, oma, fc, target_id)
+        _acquire_target_lease(cfg, oma, fc, pid)
 
-    # 4. Build any missing FormalConjectures.* prerequisites on local backend
+    # 4. Build any missing FormalConjectures.* prerequisites when local compute may run
     cat_mod = str(cat_entry.get("module") or "") if cat_entry else ""
-    if compile_oleans and backend.name == "local":
+    if compile_oleans and backend_uses_local_compute(cfg) and fc.is_dir():
         fc_scan_files = list(staged_sources)
         if hydrated_draft is not None:
             fc_scan_files.append(hydrated_draft)
@@ -732,11 +1422,44 @@ def stage_target(
         print(f"[ok] Staged {len(to_compile)} prerequisite source file(s) for {target_id}.")
         return 0
 
-    # 5. Cascade staleness across ordered prerequisites (treat 0-byte .oleans and changed sources as stale!)
+    # 5. Cascade staleness across ordered prerequisites (check 0-byte .oleans, source, toolchain, and FC .olean mtimes)
+    toolchain_path = fc / "lean-toolchain"
+    toolchain_mtime_ns = toolchain_path.stat().st_mtime_ns if toolchain_path.is_file() else 0
+    prior_by_label: dict[str, tuple[Path, ...]] = {
+        lbl: tuple(staged_sources[:idx]) for idx, (lbl, _src, _ol, _chg) in enumerate(to_compile)
+    }
     stale: list[tuple[str, Path, Path]] = []
     upstream_dirty = False
     for lbl, src, ol, changed in to_compile:
-        ol_bad = (not ol.is_file()) or (ol.stat().st_size == 0) or (ol.stat().st_mtime < src.stat().st_mtime)
+        ol_bad = True
+        if ol.is_file():
+            try:
+                ol_st = ol.stat()
+                src_st = src.stat()
+                ol_bad = (
+                    ol_st.st_size == 0
+                    or ol_st.st_mtime_ns < src_st.st_mtime_ns
+                    or (toolchain_mtime_ns > 0 and ol_st.st_mtime_ns < toolchain_mtime_ns)
+                )
+                if not ol_bad and ol.with_suffix(".trace").is_file():
+                    from .backends import is_oma_tree_fresh
+
+                    try:
+                        rel_src = src.relative_to(fc)
+                    except ValueError:
+                        rel_src = Path()
+                    if rel_src.parts and not is_oma_tree_fresh(fc, rel_src):
+                        ol_bad = True
+                if not ol_bad:
+                    extra_mod = cat_mod if lbl.startswith("OMAStatements.") else ""
+                    for fc_mod in _extract_fc_modules([src], extra_module=extra_mod):
+                        fc_ol = _safe_fc_olean_path(fc, fc_mod)
+                        if fc_ol is not None and fc_ol.is_file():
+                            if ol_st.st_mtime_ns < fc_ol.stat().st_mtime_ns:
+                                ol_bad = True
+                                break
+            except OSError:
+                ol_bad = True
         if upstream_dirty or changed or ol_bad:
             upstream_dirty = True
             stale.append((lbl, src, ol))
@@ -745,8 +1468,8 @@ def stage_target(
         print(f"[cached] All {len(to_compile)} prerequisite .olean(s) up to date for {target_id}.")
         return 0
 
-    # 6. Lint merged modules before unsandboxed compilation and compile via ComputeBackend
-    timeout_sec = int(cfg.data.get("resources", {}).get("compile_timeout_sec", 600))
+    # 6. Lint merged modules before unsandboxed compilation and compile via ComputeBackend (strictly ordered prereqs)
+    timeout_sec = _bounded_int_setting(cfg, "resources", "compile_timeout_sec", 600)
     for lbl, src, ol in stale:
         mrc, mout = _run_merged_lint(oma, fc, lbl)
         if mrc != 0:
@@ -762,7 +1485,7 @@ def stage_target(
                 timeout_sec=timeout_sec,
                 olean_out=ol,
                 extra_args=("-DautoImplicit=true", "-DrelaxedAutoImplicit=true"),
-                prerequisites=tuple(staged_sources),
+                prerequisites=prior_by_label[lbl],
             )
         )
         if cres.exit_code != 0:
@@ -772,11 +1495,71 @@ def stage_target(
             return cres.exit_code
         print(f"[ok] {lbl} built in {cres.elapsed_sec:.1f}s")
 
-    log_event(cfg, w, "stage", target=target_id, built=len(stale))
+    log_event(cfg, w, "stage", target=pid, built=len(stale))
     return 0
 
 
-def run_upstream_lint(cfg: FleetConfig, oma_dir: Path, target_file: Path) -> tuple[int, str]:
+def _git_ref_sig(repo: Path) -> tuple[tuple[str, int, int], ...] | None:
+    git_dir = repo / ".git"
+    if not git_dir.is_dir():
+        return None
+    rel_files = [
+        "HEAD",
+        "packed-refs",
+        "refs/oma/upstream/lefttosolve2/open-math-agents",
+        "refs/remotes/upstream/main",
+        "refs/oma/lint-main",
+    ]
+    try:
+        head_txt = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+        if head_txt.startswith("ref: "):
+            sym_ref = head_txt[5:].strip()
+            if sym_ref and not sym_ref.startswith("/") and ".." not in sym_ref:
+                rel_files.append(sym_ref)
+    except OSError:
+        pass
+    sig: list[tuple[str, int, int]] = []
+    for rel in rel_files:
+        fp = git_dir / rel
+        try:
+            st = fp.stat()
+            sig.append((rel, st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append((rel, -1, -1))
+    return tuple(sig)
+
+
+def _resolve_lint_base_cached(repo: Path, git_bin: str) -> str:
+    if resolve_upstream_sha is not _ORIG_RESOLVE_UPSTREAM_SHA:
+        return resolve_upstream_sha(repo, git_bin=git_bin)
+    sig = _git_ref_sig(repo)
+    if sig is None:
+        return resolve_upstream_sha(repo, git_bin=git_bin)
+    cache_key = (os.path.normcase(os.path.abspath(str(repo))), git_bin, sig)
+    now_mono = time.monotonic()
+    with _LINT_BASE_CACHE_LOCK:
+        cached = _LINT_BASE_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < _LINT_BASE_CACHE_TTL_SEC:
+            return cached[1]
+    sha = resolve_upstream_sha(repo, git_bin=git_bin)
+    with _LINT_BASE_CACHE_LOCK:
+        if len(_LINT_BASE_CACHE) >= 256:
+            expired = [k for k, (cts, _) in _LINT_BASE_CACHE.items() if (now_mono - cts) >= _LINT_BASE_CACHE_TTL_SEC]
+            for ek in expired:
+                _LINT_BASE_CACHE.pop(ek, None)
+            if len(_LINT_BASE_CACHE) >= 256:
+                _LINT_BASE_CACHE.pop(next(iter(_LINT_BASE_CACHE)))
+        _LINT_BASE_CACHE[cache_key] = (now_mono, sha)
+    return sha
+
+
+def run_upstream_lint(
+    cfg: FleetConfig,
+    oma_dir: Path,
+    target_file: Path,
+    *,
+    lint_base: str | None = None,
+) -> tuple[int, str]:
     """Run upstream `tools/lint.py` in ~0.3s with POSIX path, `OMA_LINT_BASE`, fail-closed check, and 120s timeout."""
     lint_py = oma_dir / "tools" / "lint.py"
     cat_json = oma_dir / "data" / "catalog.json"
@@ -796,10 +1579,15 @@ def run_upstream_lint(cfg: FleetConfig, oma_dir: Path, target_file: Path) -> tup
         rel = target_file.resolve().as_posix()
 
     env = cfg.resolve_elan_env()
-    git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
-    lint_base = resolve_upstream_sha(cfg.paths.oma_root, git_bin=git_bin) or resolve_upstream_sha(oma_dir, git_bin=git_bin)
-    if lint_base:
-        env["OMA_LINT_BASE"] = lint_base
+    if lint_base is None:
+        git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
+        resolved_base = _resolve_lint_base_cached(cfg.paths.oma_root, git_bin) or _resolve_lint_base_cached(
+            oma_dir, git_bin
+        )
+    else:
+        resolved_base = str(lint_base).strip()
+    if resolved_base:
+        env["OMA_LINT_BASE"] = resolved_base
 
     args = [sys.executable, "-I", "-X", "utf8", str(lint_py), rel, str(cat_json)]
     proc = run_managed_subprocess(args, cwd=oma_dir, env=env, timeout=120)
@@ -809,15 +1597,115 @@ def run_upstream_lint(cfg: FleetConfig, oma_dir: Path, target_file: Path) -> tup
     return proc.returncode, out
 
 
-def _production_area(oma_dir: Path, abs_file: Path) -> str:
-    """Return `'proofs' | 'reductions' | 'statements'` if `abs_file` is directly inside a production subdir of `oma_dir`, else `''`."""
+def _candidate_oma_dirs(oma_dir: Path, cfg: FleetConfig | None = None) -> list[Path]:
+    """Return `oma_dir` plus every other worker/root `open-math-agents/` directory."""
+    dirs: list[Path] = [oma_dir]
+    seen: set[str] = {os.path.normcase(os.path.abspath(str(oma_dir)))}
+
+    def _add(p: Path) -> None:
+        key = os.path.normcase(os.path.abspath(str(p)))
+        if key not in seen:
+            seen.add(key)
+            dirs.append(p)
+
+    if cfg is not None:
+        for repo in cfg.paths.all_oma_repos():
+            _add(repo)
+    else:
+        oma_abs = Path(os.path.abspath(str(oma_dir)))
+        if oma_abs.name == "open-math-agents" and oma_abs.parent.parent.name == "workers":
+            workers_dir = oma_abs.parent.parent
+            root_oma = workers_dir.parent / "open-math-agents"
+            if root_oma.is_dir():
+                _add(root_oma)
+            if workers_dir.is_dir():
+                try:
+                    for child in sorted(workers_dir.iterdir()):
+                        cand_oma = child / "open-math-agents"
+                        if cand_oma.is_dir():
+                            _add(cand_oma)
+                except OSError:
+                    pass
+    return dirs
+
+
+def _match_production_area_in_oma(oma_root: Path, file_path: Path) -> str:
+    """Detect whether `file_path` targets `proofs/`, `reductions/`, or `statements/` under `oma_root`.
+
+    Refuses symlinks/junctions at or inside production subdirectories under `oma_root`.
+    """
+    file_abs = Path(os.path.abspath(str(file_path)))
+    oma_abs = Path(os.path.abspath(str(oma_root)))
     try:
-        rel_parts = abs_file.resolve().relative_to(oma_dir.resolve()).parts
-    except ValueError:
+        rel_parts = file_abs.relative_to(oma_abs).parts
+        if len(rel_parts) >= 2 and rel_parts[0] in ("proofs", "reductions", "statements"):
+            if is_link_or_junction(oma_abs):
+                raise ValueError(f"Symlink/junction open-math-agents directory refused: {oma_root}")
+            cur = oma_abs
+            for part in rel_parts:
+                cur = cur / part
+                if is_link_or_junction(cur):
+                    raise ValueError(f"Symlink/junction refused in production area '{rel_parts[0]}': {cur}")
+            return rel_parts[0]
+    except ValueError as exc:
+        if "Symlink/junction" in str(exc):
+            raise
+
+    if is_link_or_junction(oma_root):
         return ""
-    if len(rel_parts) == 2 and rel_parts[0] in ("proofs", "reductions", "statements"):
-        return rel_parts[0]
+    try:
+        oma_res = oma_root.resolve()
+    except (OSError, RuntimeError):
+        return ""
+
+    # Check lexical path against resolved oma_root (handles OS ancestor symlinks like /var -> /private/var)
+    try:
+        rel_parts = file_abs.relative_to(oma_res).parts
+        if len(rel_parts) >= 2 and rel_parts[0] in ("proofs", "reductions", "statements"):
+            cur = oma_res
+            for part in rel_parts:
+                cur = cur / part
+                if is_link_or_junction(cur):
+                    raise ValueError(f"Symlink/junction refused in production area '{rel_parts[0]}': {cur}")
+            return rel_parts[0]
+    except ValueError as exc:
+        if "Symlink/junction" in str(exc):
+            raise
+
+    # Check resolved target only when contained inside oma_res (catches scratch symlinks pointing into proofs/)
+    try:
+        file_res = file_path.resolve()
+        rel_parts = file_res.relative_to(oma_res).parts
+        if len(rel_parts) >= 2 and rel_parts[0] in ("proofs", "reductions", "statements"):
+            if is_link_or_junction(file_path):
+                raise ValueError(f"Symlink/junction targeting production area '{rel_parts[0]}' refused: {file_path}")
+            return rel_parts[0]
+    except ValueError as exc:
+        if "Symlink/junction" in str(exc):
+            raise
+    except (OSError, RuntimeError):
+        pass
     return ""
+
+
+def _production_area_with_oma(
+    oma_dir: Path,
+    abs_file: Path,
+    *,
+    cfg: FleetConfig | None = None,
+) -> tuple[str, Path | None]:
+    """Return `(area, owning_oma_dir)` across `oma_dir` and all worker/root `open-math-agents/` dirs."""
+    for cand_oma in _candidate_oma_dirs(oma_dir, cfg=cfg):
+        area = _match_production_area_in_oma(cand_oma, abs_file)
+        if area:
+            return area, cand_oma
+    return "", None
+
+
+def _production_area(oma_dir: Path, abs_file: Path, *, cfg: FleetConfig | None = None) -> str:
+    """Return `'proofs' | 'reductions' | 'statements'` if `abs_file` targets a production subdir of any worker `open-math-agents/`."""
+    area, _ = _production_area_with_oma(oma_dir, abs_file, cfg=cfg)
+    return area
 
 
 def _is_scratch_file(cfg: FleetConfig, worker: str, abs_file: Path) -> bool:
@@ -856,26 +1744,62 @@ def compile_lean_file(
         print(f"ERROR: Worker '{w}' worktree missing ({oma} / {fc}). Run `lts-fleet init` first.", file=sys.stderr)
         return 2
 
-    cand = Path(file_arg).expanduser()
+    raw_arg = str(file_arg or "")
+    if not raw_arg.strip() or "\x00" in raw_arg or is_unc_or_network_path(raw_arg):
+        print(f"ERROR: Invalid compile file path: {file_arg!r}", file=sys.stderr)
+        return 2
+
+    cand = Path(raw_arg).expanduser()
     if cand.is_file():
-        abs_file = cand.resolve()
-    elif (oma / file_arg).is_file():
-        abs_file = (oma / file_arg).resolve()
-    elif (cfg.paths.worker_base(w) / file_arg).is_file():
-        abs_file = (cfg.paths.worker_base(w) / file_arg).resolve()
-    elif (cfg.paths.root / file_arg).is_file():
-        abs_file = (cfg.paths.root / file_arg).resolve()
+        raw_file = Path(os.path.abspath(str(cand)))
+    elif (oma / raw_arg).is_file():
+        raw_file = Path(os.path.abspath(str(oma / raw_arg)))
+    elif (cfg.paths.worker_base(w) / raw_arg).is_file():
+        raw_file = Path(os.path.abspath(str(cfg.paths.worker_base(w) / raw_arg)))
+    elif (cfg.paths.root / raw_arg).is_file():
+        raw_file = Path(os.path.abspath(str(cfg.paths.root / raw_arg)))
     else:
         print(f"ERROR: File not found: {file_arg}", file=sys.stderr)
         return 2
 
+    # Refuse symlinks/junctions that escape the worker directory (or inside production areas)
+    w_base = cfg.paths.worker_base(w)
+    w_base_abs = Path(os.path.abspath(str(w_base)))
+    in_worker_lexically = raw_file.is_relative_to(w_base_abs)
+    if not in_worker_lexically and not is_link_or_junction(w_base):
+        try:
+            in_worker_lexically = raw_file.is_relative_to(w_base.resolve())
+        except (OSError, RuntimeError):
+            in_worker_lexically = False
+    if in_worker_lexically:
+        try:
+            abs_file = ensure_contained_path(raw_file, w_base, require_file=True)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    else:
+        if is_link_or_junction(raw_file):
+            print(f"ERROR: Symlinks/junctions are not allowed for compile targets: {file_arg!r}", file=sys.stderr)
+            return 2
+        abs_file = raw_file.resolve()
+
     # Auto-heartbeat worker's active claim locks (preserves immutable claimed_utc for age_min!)
     heartbeat_worker_locks(cfg, w)
 
-    prod_area = _production_area(oma, abs_file)
+    try:
+        prod_area, prod_oma = _production_area_with_oma(oma, raw_file, cfg=cfg)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     if prod_area:
+        lint_oma = prod_oma if prod_oma is not None else oma
+        try:
+            abs_file = ensure_contained_path(raw_file, lint_oma, require_file=True)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         # Enforce max_proof_bytes & upstream lint on ALL production proofs/, reductions/, statements/
-        ok_sz, sz_msg = check_max_proof_bytes(cfg, oma, abs_file)
+        ok_sz, sz_msg = check_max_proof_bytes(cfg, lint_oma, abs_file)
         if not ok_sz:
             log_event(cfg, w, "compile_lint_fail", file=abs_file.name, rc=2, reason=sz_msg)
             print(f"LINT FAILED ({sz_msg}) — split or compact {abs_file.name} before compiling.", file=sys.stderr)
@@ -884,7 +1808,7 @@ def compile_lean_file(
             print(f"[guard] Ignoring --skip-lint on production {prod_area}/ file.")
             skip_lint = False
         print(f"=== 1. LINT CHECK (worker={w}, area={prod_area}) ===")
-        lrc, lout = run_upstream_lint(cfg, oma, abs_file)
+        lrc, lout = run_upstream_lint(cfg, lint_oma, abs_file)
         if lout:
             print(lout)
         if lrc != 0:
@@ -920,13 +1844,49 @@ def compile_lean_file(
                     print("STOP & PIVOT NOW (release claim & pick next target).")
                     print("=" * 72)
                     return 4
-            raced, _, _ = check_live_race_status(
+            use_desk_taken = True
+            if not prod_area:
+                root_key = os.path.normcase(os.path.abspath(str(cfg.paths.root)))
+                now_mono = time.monotonic()
+                with _SCRATCH_DESK_CHECK_LOCK:
+                    if all(
+                        (now_mono - _SCRATCH_DESK_CHECK_AT.get((root_key, pid), -_SCRATCH_DESK_CHECK_TTL_SEC))
+                        < _SCRATCH_DESK_CHECK_TTL_SEC
+                        for pid in race_targets
+                    ):
+                        use_desk_taken = False
+            raced, api_ok, api_err = check_live_race_status(
                 cfg,
                 race_targets,
                 timeout=4,
-                include_desk_taken=True,
+                include_desk_taken=use_desk_taken,
                 update_cache=True,
+                use_cache=True,
             )
+            if not api_ok:
+                err_detail = str(api_err or "unknown error").strip()
+                print(
+                    f"[warn] live race check unavailable for {', '.join(race_targets)} "
+                    f"({err_detail}); proceeding unverified.",
+                    file=sys.stderr,
+                )
+                log_event(
+                    cfg,
+                    w,
+                    "race_check_unverified",
+                    targets=race_targets,
+                    error=err_detail[:200],
+                )
+            elif use_desk_taken and not prod_area:
+                root_key = os.path.normcase(os.path.abspath(str(cfg.paths.root)))
+                now_mono = time.monotonic()
+                with _SCRATCH_DESK_CHECK_LOCK:
+                    if len(_SCRATCH_DESK_CHECK_AT) > 2048:
+                        for k, ts_val in list(_SCRATCH_DESK_CHECK_AT.items()):
+                            if (now_mono - ts_val) >= _SCRATCH_DESK_CHECK_TTL_SEC:
+                                _SCRATCH_DESK_CHECK_AT.pop(k, None)
+                    for pid in race_targets:
+                        _SCRATCH_DESK_CHECK_AT[(root_key, pid)] = now_mono
             for prob_id in race_targets:
                 if prob_id in raced:
                     reason = raced[prob_id]
@@ -938,8 +1898,8 @@ def compile_lean_file(
                     print("=" * 72)
                     return 4
 
-    # Auto-build missing FormalConjectures.* imports if `stage` was skipped on a catalog target
-    if backend.name == "local":
+    # Auto-build missing FormalConjectures.* imports if `stage` was skipped or local fallback may run
+    if backend_uses_local_compute(cfg) and fc.is_dir():
         fc_rc = ensure_fc_imports_built(cfg, w, fc, [abs_file])
         if fc_rc != 0:
             return fc_rc
@@ -952,7 +1912,7 @@ def compile_lean_file(
             fc_dir=fc,
             oma_dir=oma,
             max_heartbeats=max_heartbeats,
-            timeout_sec=int(cfg.data.get("resources", {}).get("compile_timeout_sec", 600)),
+            timeout_sec=_bounded_int_setting(cfg, "resources", "compile_timeout_sec", 600),
         )
     )
     from .backends import format_lean_diagnostics

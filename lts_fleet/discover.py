@@ -14,15 +14,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any
 
 from . import auditor, claims, http_util, rescue
+from .resources import hidden_subprocess_kwargs, host_boot_id, lock_owner_is_alive, process_start_id
 from .claims import (
     FAMOUS_OPEN_KEYWORDS as _BASE_FAMOUS_OPEN_KEYWORDS,
     NON_MATH_KEYWORDS,
@@ -48,17 +52,43 @@ from .claims import (
     resolve_newest_upstream_ref,
     resolve_upstream_sha,
 )
-from .config import FleetConfig, atomic_write_text, normalize_worker_id
+from .config import (
+    FleetConfig,
+    acquire_reapable_lock,
+    atomic_write_text,
+    ensure_contained_path,
+    file_lock,
+    is_link_or_junction,
+    normalize_worker_id,
+    reject_json_constant,
+    release_reapable_lock,
+    validate_problem_id,
+)
 from .events import log_event, surface_unread_notices, utc_now_iso
 from .http_util import RAW_BASE, download_file
-from .lean_ops import strip_lean_comments
+from .lean_syntax import mask_lean_string_literals, strip_lean_comments
 
 COMPACT_MIN_BYTES = 220
 COMPACT_MAX_BYTES = 32768  # 32 KiB
 P3_COMPACT_BODY_MAX_CHARS = 320
 P3_HIGH_TRACTABILITY_THRESHOLD = 30.0
+_MAX_STMT_READ_BYTES = int(getattr(auditor, "MAX_STATEMENT_BYTES", 262144))
+_MAX_META_READ_BYTES = 262144
+_STMT_AUDIT_CACHE_VERSION = 1
+_STMT_AUDIT_CACHE_MAX_ENTRIES = 20000
+_RED_BODY_CACHE_VERSION = 1
+_RED_BODY_CACHE_MAX_ENTRIES = 10000
+_RED_BODY_CACHE_MAX_ENTRY_BYTES = 65536
+_LAZY_FETCH_MAX_ATTEMPTS = 25
+_LAZY_FETCH_MAX_CONSEC_FAILURES = 3
+_LAZY_FETCH_NEG_CACHE_TTL_SEC = 900.0
+_LAZY_FETCH_NEG_CACHE_MAX_ENTRIES = 2000
+_HIGH_SPLIT_RID_RE = re.compile(r"\.R([4-9]|\d{2,})\b")
+_UNREGISTERED_RIDS_CACHE_NAME = ".unregistered_rids_cache.json"
+_UNREGISTERED_TRUE_TTL_SEC = 7.0 * 86400.0
+_UNREGISTERED_FALSE_TTL_SEC = 6.0 * 3600.0
 
-EXTRA_FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = (
+_DEFAULT_EXTRA_FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = (
     "euclidnumbers",
     "almostperfectnumbers",
     "pierpontprime",
@@ -77,6 +107,10 @@ EXTRA_FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = (
     "mordellconjecture",
 )
 
+EXTRA_FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = tuple(
+    getattr(claims, "EXTRA_FAMOUS_OPEN_KEYWORDS", _DEFAULT_EXTRA_FAMOUS_OPEN_KEYWORDS)
+)
+
 FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = tuple(
     dict.fromkeys((*_BASE_FAMOUS_OPEN_KEYWORDS, *EXTRA_FAMOUS_OPEN_KEYWORDS))
 )
@@ -89,7 +123,20 @@ OPEN_CONJ_DOC_RE = re.compile(
     r"not known whether this sequence is infinite",
     re.I,
 )
-_HYP_DEF_RE = re.compile(r"^(?:noncomputable\s+)?def\s+(H[1-4])\s*:\s*Prop\s*:=", re.M)
+_HYP_DEF_RE = re.compile(
+    r"^[ \t]*(?:@\[[^\]]*\]\s*)*"
+    r"(?:(?:private|protected|noncomputable|local|scoped)\s+)*"
+    r"(?:def|abbrev)\s+(H[1-9]\d*)\s*:\s*Prop\s*:=",
+    re.M,
+)
+_ANY_HYP_DECL_RE = re.compile(
+    r"^[ \t]*"
+    r"(?:@\[[^\]]*\]\s*"
+    r"|(?:set_option\s+\S+\s+(?:\"[^\"]*\"|[^\s\"]+)\s+in|private|protected|public|meta|noncomputable|local|scoped|partial|unsafe)\s+)*"
+    r"(?:def|abbrev|theorem|lemma|axiom|opaque|inductive|structure|class|coinductive)\s+(H\d+)(?![A-Za-z0-9_'])",
+    re.M,
+)
+_INT_STR_RE = re.compile(r"^-?\d+$")
 _TOP_DECL_BOUNDARY_RE = re.compile(
     r"^(?:@\[[^\]]*\]\s*)*"
     r"(?:(?:private|protected|noncomputable|partial|unsafe|scoped|local)\s+)*"
@@ -153,26 +200,95 @@ def extract_root_family(problem_id: str) -> str:
     return head or "catalog"
 
 
-def _scan_lean_dir(dir_path: Path) -> dict[str, tuple[Path, int]]:
-    """Single-pass `os.scandir()` collecting `{stem: (Path, size_bytes)}` for `.lean` files."""
+def _safe_oma_lean_path(oma_root: Path, subdir: str, raw_id: str) -> tuple[str, Path] | None:
+    """Validate `raw_id` and return `(validated_id, contained_path)` under `oma_root / subdir`, or None."""
+    try:
+        safe_id = validate_problem_id(raw_id)
+    except ValueError:
+        return None
+    base_dir = oma_root / subdir
+    try:
+        contained = ensure_contained_path(
+            base_dir / f"{safe_id}.lean",
+            base_dir,
+            allow_missing=True,
+        )
+    except ValueError:
+        return None
+    return safe_id, contained
+
+
+def _loads_strict_json(text: str) -> Any:
+    return json.loads(text, parse_constant=reject_json_constant)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    if isinstance(val, str):
+        s = val.strip()
+        if s and _INT_STR_RE.fullmatch(s):
+            try:
+                return int(s)
+            except ValueError:
+                return default
+    return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        try:
+            fv = float(val)
+        except (OverflowError, ValueError, TypeError):
+            return default
+        return fv if math.isfinite(fv) else default
+    if isinstance(val, str):
+        try:
+            fv = float(val.strip())
+        except ValueError:
+            return default
+        return fv if math.isfinite(fv) else default
+    return default
+
+
+def _scan_lean_dir_with_mtime(dir_path: Path) -> tuple[dict[str, tuple[Path, int]], dict[str, int]]:
+    """Single-pass `os.scandir()` collecting `{stem: (Path, size_bytes)}` and `{stem: mtime_ns}`."""
     out: dict[str, tuple[Path, int]] = {}
-    if not dir_path.is_dir():
-        return out
+    mtimes: dict[str, int] = {}
+    if not dir_path.is_dir() or is_link_or_junction(dir_path):
+        return out, mtimes
     try:
         with os.scandir(dir_path) as it:
             for entry in it:
                 name = entry.name
                 if not name.endswith(".lean"):
                     continue
+                entry_path = Path(entry.path)
+                if is_link_or_junction(entry_path):
+                    continue
                 try:
-                    if not entry.is_file():
+                    if not entry.is_file(follow_symlinks=False):
                         continue
-                    size = int(entry.stat().st_size)
+                    st = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                out[name[:-5]] = (Path(entry.path), size)
+                stem = name[:-5]
+                out[stem] = (entry_path, int(st.st_size))
+                mtimes[stem] = int(st.st_mtime_ns)
     except OSError:
         pass
+    return out, mtimes
+
+
+def _scan_lean_dir(dir_path: Path) -> dict[str, tuple[Path, int]]:
+    """Single-pass `os.scandir()` collecting `{stem: (Path, size_bytes)}` for `.lean` files."""
+    out, _ = _scan_lean_dir_with_mtime(dir_path)
     return out
 
 
@@ -195,12 +311,13 @@ def _file_size_tractability_bonus(size_bytes: int | None) -> float:
     return -20.0
 
 
-def _git_ls_tree_names(oma_root: Path, subdir: str, git_bin: str = "git", ref: str = "") -> list[str]:
+def _git_ls_tree_names(oma_root: Path, subdir: str, git_bin: str = "git", ref: str = "") -> list[str] | None:
+    """List immediate `.lean` stems in `<ref>:<subdir>/`, returning `None` on git errors or timeouts."""
     if not (oma_root / ".git").exists():
         return []
     use_ref = ref or resolve_newest_upstream_ref(oma_root, git_bin=git_bin)
     if not use_ref:
-        return []
+        return None
     try:
         res = subprocess.run(
             [git_bin, "-C", str(oma_root), "ls-tree", "--name-only", use_ref, f"{subdir}/"],
@@ -209,18 +326,72 @@ def _git_ls_tree_names(oma_root: Path, subdir: str, git_bin: str = "git", ref: s
             encoding="utf-8",
             errors="replace",
             timeout=20,
+            **hidden_subprocess_kwargs(),
         )
-        if res.returncode == 0 and res.stdout.strip():
-            out: list[str] = []
-            prefix = f"{subdir}/"
-            for line in res.stdout.splitlines():
-                s = line.strip()
-                if s.startswith(prefix) and s.endswith(".lean"):
-                    out.append(s[len(prefix) : -5])
-            return out
+        if res.returncode != 0:
+            return None
+        out: list[str] = []
+        prefix = f"{subdir}/"
+        for line in res.stdout.splitlines():
+            s = line.strip()
+            if s.startswith(prefix) and s.endswith(".lean"):
+                out.append(s[len(prefix) : -5])
+        return out
     except Exception:
-        pass
-    return []
+        return None
+
+
+_DEFAULT_GIT_LS_TREE_NAMES = _git_ls_tree_names
+
+
+def _git_ls_tree_names_many(
+    oma_root: Path,
+    subdirs: tuple[str, ...],
+    git_bin: str = "git",
+    ref: str = "",
+) -> dict[str, list[str]] | None:
+    """Batch-list immediate `.lean` stems across multiple subdirectories in one `git ls-tree` call."""
+    if not subdirs:
+        return {}
+    if _git_ls_tree_names is not _DEFAULT_GIT_LS_TREE_NAMES:
+        out_patched: dict[str, list[str]] = {}
+        for sub in subdirs:
+            names = _git_ls_tree_names(oma_root, sub, git_bin=git_bin, ref=ref)
+            if names is None:
+                return None
+            out_patched[sub] = list(names)
+        return out_patched
+
+    if not (oma_root / ".git").exists():
+        return None
+    use_ref = ref or resolve_newest_upstream_ref(oma_root, git_bin=git_bin)
+    if not use_ref:
+        return None
+    try:
+        res = subprocess.run(
+            [git_bin, "-C", str(oma_root), "ls-tree", "--name-only", use_ref, "--", *(f"{s}/" for s in subdirs)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            **hidden_subprocess_kwargs(),
+        )
+        if res.returncode != 0:
+            return None
+        out: dict[str, list[str]] = {s: [] for s in subdirs}
+        prefixes = tuple((s, f"{s}/") for s in subdirs)
+        for line in res.stdout.splitlines():
+            s = line.strip()
+            if not s.endswith(".lean"):
+                continue
+            for sub, prefix in prefixes:
+                if s.startswith(prefix):
+                    out[sub].append(s[len(prefix) : -5])
+                    break
+        return out
+    except Exception:
+        return None
 
 
 def maybe_write_multi_pack_index(
@@ -245,8 +416,8 @@ def maybe_write_multi_pack_index(
 
         if interval > 0 and stamp_path.is_file():
             try:
-                stamp = json.loads(stamp_path.read_text(encoding="utf-8", errors="replace"))
-                last_ts = float(stamp.get("ts_epoch", 0.0)) if isinstance(stamp, dict) else 0.0
+                stamp = _loads_strict_json(stamp_path.read_text(encoding="utf-8", errors="replace"))
+                last_ts = _safe_float(stamp.get("ts_epoch"), 0.0) if isinstance(stamp, dict) else 0.0
                 if last_ts > 0.0 and (now - last_ts) < interval:
                     return False
             except Exception:
@@ -262,6 +433,7 @@ def maybe_write_multi_pack_index(
             errors="replace",
             timeout=60,
             check=False,
+            **hidden_subprocess_kwargs(),
         )
         if res.returncode == 0:
             try:
@@ -278,27 +450,46 @@ def maybe_write_multi_pack_index(
         return False
 
 
-def _load_catalog_sources(oma_root: Path) -> dict[str, dict[str, Any]]:
-    """Map root problem id -> catalog metadata applying upstream `lint.py` erdosState promotion."""
+def _load_catalog_sources_checked(oma_root: Path) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Load `data/catalog.json` with upstream `lint.py` erdosState promotion, surfacing parse/schema errors."""
     out: dict[str, dict[str, Any]] = {}
     cat_path = oma_root / "data" / "catalog.json"
-    if cat_path.is_file():
-        try:
-            raw = json.loads(cat_path.read_text(encoding="utf-8"))
-            items = raw if isinstance(raw, list) else raw.get("problems", [])
-            for it in items:
-                if not isinstance(it, dict) or not it.get("id"):
-                    continue
-                pid = str(it["id"])
-                rec = dict(it)
-                kind = str(rec.get("kind") or "")
-                erdos_state = str(rec.get("erdosState") or "")
-                # Mirror upstream tools/lint.py erdosState promotion for non-variants
-                if kind == "open" and ".variants." not in pid and _ERDOS_SOLVED_RE.search(erdos_state):
-                    rec["kind"] = "known"
-                out[pid] = rec
-        except Exception:
-            pass
+    if not cat_path.is_file():
+        return out, None
+    try:
+        raw = _loads_strict_json(cat_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return out, f"catalog.json: {exc}"
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        probs = raw.get("problems")
+        if not isinstance(probs, list):
+            return out, "catalog.json: expected list or dict with list 'problems'"
+        items = probs
+    else:
+        return out, f"catalog.json: expected list or dict, got {type(raw).__name__}"
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        raw_id = it.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        pid = raw_id.strip()
+        rec = dict(it)
+        kind = rec.get("kind") if isinstance(rec.get("kind"), str) else ""
+        erdos_state = rec.get("erdosState") if isinstance(rec.get("erdosState"), str) else ""
+        if kind == "open" and ".variants." not in pid and _ERDOS_SOLVED_RE.search(erdos_state):
+            rec["kind"] = "known"
+        out[pid] = rec
+    return out, None
+
+
+def _load_catalog_sources(oma_root: Path) -> dict[str, dict[str, Any]]:
+    """Map root problem id -> catalog metadata applying upstream `lint.py` erdosState promotion."""
+    out, err = _load_catalog_sources_checked(oma_root)
+    if err:
+        print(f"[warn] {err}", file=sys.stderr)
     return out
 
 
@@ -314,64 +505,82 @@ def _entry_is_zfc_undecidable(val: Any, *, depth: int = 0) -> bool:
     return False
 
 
-def _load_settled_elsewhere_sets(oma_root: Path) -> tuple[set[str], set[str]]:
-    """Return `(settled_known_ids, zfc_undecidable_ids)` from `data/settled_elsewhere*`."""
+def _load_settled_elsewhere_sets_checked(oma_root: Path) -> tuple[set[str], set[str], list[str]]:
+    """Return `(settled_known_ids, zfc_undecidable_ids, errors)` from `data/settled_elsewhere*`."""
     known: set[str] = set()
     zfc_excluded: set[str] = set()
+    errors: list[str] = []
     files: list[Path] = []
     top_file = oma_root / "data" / "settled_elsewhere.json"
     if top_file.is_file():
         files.append(top_file)
     se_dir = oma_root / "data" / "settled_elsewhere"
     if se_dir.is_dir():
-        for jf in se_dir.rglob("*.json"):
+        for jf in sorted(se_dir.rglob("*.json")):
             if "not_handed_out" in jf.parts:
                 continue
             files.append(jf)
     for jf in files:
         try:
-            raw = json.loads(jf.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                entries = raw.get("entries")
-                if isinstance(entries, dict):
-                    for k, v in entries.items():
-                        pid = str(k)
-                        if _entry_is_zfc_undecidable(v):
-                            zfc_excluded.add(pid)
-                        else:
-                            known.add(pid)
-                elif isinstance(entries, list):
-                    for item in entries:
-                        if isinstance(item, str):
-                            known.add(item)
-                        elif isinstance(item, dict) and item.get("id"):
-                            pid = str(item["id"])
-                            if _entry_is_zfc_undecidable(item):
-                                zfc_excluded.add(pid)
-                            else:
-                                known.add(pid)
-                else:
-                    for k, v in raw.items():
-                        if k in ("about", "entries", "meta", "updated", "description"):
-                            continue
-                        pid = str(k)
-                        if _entry_is_zfc_undecidable(v):
-                            zfc_excluded.add(pid)
-                        else:
-                            known.add(pid)
-            elif isinstance(raw, list):
-                for item in raw:
-                    if isinstance(item, str):
-                        known.add(item)
-                    elif isinstance(item, dict) and item.get("id"):
-                        pid = str(item["id"])
+            raw = _loads_strict_json(jf.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"{jf.name}: {exc}")
+            continue
+        if isinstance(raw, dict):
+            entries = raw.get("entries")
+            if isinstance(entries, dict):
+                for k, v in entries.items():
+                    if not isinstance(k, str) or not k.strip():
+                        continue
+                    pid = k.strip()
+                    if _entry_is_zfc_undecidable(v):
+                        zfc_excluded.add(pid)
+                    else:
+                        known.add(pid)
+            elif isinstance(entries, list):
+                for item in entries:
+                    if isinstance(item, str) and item.strip():
+                        known.add(item.strip())
+                    elif isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                        pid = item["id"].strip()
                         if _entry_is_zfc_undecidable(item):
                             zfc_excluded.add(pid)
                         else:
                             known.add(pid)
-        except Exception:
-            continue
+            elif entries is not None:
+                errors.append(f"{jf.name}: invalid 'entries' type {type(entries).__name__}")
+            else:
+                for k, v in raw.items():
+                    if k in ("about", "entries", "meta", "updated", "description"):
+                        continue
+                    if not isinstance(k, str) or not k.strip():
+                        continue
+                    pid = k.strip()
+                    if _entry_is_zfc_undecidable(v):
+                        zfc_excluded.add(pid)
+                    else:
+                        known.add(pid)
+        elif isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    known.add(item.strip())
+                elif isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                    pid = item["id"].strip()
+                    if _entry_is_zfc_undecidable(item):
+                        zfc_excluded.add(pid)
+                    else:
+                        known.add(pid)
+        else:
+            errors.append(f"{jf.name}: expected dict or list, got {type(raw).__name__}")
     known.difference_update(zfc_excluded)
+    return known, zfc_excluded, errors
+
+
+def _load_settled_elsewhere_sets(oma_root: Path) -> tuple[set[str], set[str]]:
+    """Return `(settled_known_ids, zfc_undecidable_ids)` from `data/settled_elsewhere*`."""
+    known, zfc_excluded, errors = _load_settled_elsewhere_sets_checked(oma_root)
+    for err in errors:
+        print(f"[warn] {err}", file=sys.stderr)
     return known, zfc_excluded
 
 
@@ -381,33 +590,113 @@ def _load_settled_known_ids(oma_root: Path) -> set[str]:
     return known
 
 
-def _load_open_review(oma_root: Path) -> dict[str, set[str]]:
-    """Load `content/open_review.json` into `{'confirmed': set, 'flagged': set, 'known': set}`."""
+def _load_open_review_checked(oma_root: Path) -> tuple[dict[str, set[str]], str | None]:
+    """Load `content/open_review.json` into `({'confirmed', 'flagged', 'known'}, error_or_none)`."""
     out: dict[str, set[str]] = {"confirmed": set(), "flagged": set(), "known": set()}
     or_path = oma_root / "content" / "open_review.json"
     if not or_path.is_file():
-        return out
+        return out, None
     try:
-        raw = json.loads(or_path.read_text(encoding="utf-8", errors="replace"))
-    except Exception:
-        return out
+        raw = _loads_strict_json(or_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception as exc:
+        return out, f"open_review.json: {exc}"
     if not isinstance(raw, dict):
-        return out
+        return out, f"open_review.json: expected dict, got {type(raw).__name__}"
     for bucket in ("confirmed", "flagged", "known"):
         val = raw.get(bucket)
         if isinstance(val, dict):
-            out[bucket].update(clean_problem_id(str(k)) for k in val.keys() if clean_problem_id(str(k)))
+            for k in val.keys():
+                if not isinstance(k, str):
+                    continue
+                cid = clean_problem_id(k)
+                if cid:
+                    out[bucket].add(cid)
         elif isinstance(val, list):
             for item in val:
                 if isinstance(item, str):
                     cid = clean_problem_id(item)
                     if cid:
                         out[bucket].add(cid)
-                elif isinstance(item, dict) and item.get("id"):
-                    cid = clean_problem_id(str(item["id"]))
+                elif isinstance(item, dict) and isinstance(item.get("id"), str):
+                    cid = clean_problem_id(item["id"])
                     if cid:
                         out[bucket].add(cid)
+    return out, None
+
+
+def _load_open_review(oma_root: Path) -> dict[str, set[str]]:
+    """Load `content/open_review.json` into `{'confirmed': set, 'flagged': set, 'known': set}`."""
+    out, err = _load_open_review_checked(oma_root)
+    if err:
+        print(f"[warn] {err}", file=sys.stderr)
     return out
+
+
+def _meta_signature(metadata: dict[str, Any] | None, *, auditor_enabled: bool) -> str:
+    if not auditor_enabled:
+        return "__no_audit__"
+    if not metadata:
+        return ""
+    try:
+        encoded = json.dumps(metadata, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        return ""
+    return hashlib.sha256(encoded.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _load_statement_metadata(
+    oma_root: Path,
+    root_id: str,
+    *,
+    catalog: dict[str, dict[str, Any]] | None = None,
+    open_review: dict[str, set[str]] | None = None,
+) -> dict[str, Any] | None:
+    """Load statement metadata from catalog, proposals, physics problems, and open_review."""
+    clean_root = re.sub(r"\.R\d+.*$", "", clean_problem_id(root_id))
+    if not clean_root:
+        return None
+    try:
+        safe_root = validate_problem_id(clean_root)
+    except ValueError:
+        return None
+
+    meta: dict[str, Any] | None = None
+    if catalog is not None and safe_root in catalog:
+        entry = catalog.get(safe_root)
+        if isinstance(entry, dict) and entry:
+            meta = dict(entry)
+    else:
+        for rel_dir in (("content", "proposals"), ("content", "physics", "problems")):
+            base_dir = oma_root.joinpath(*rel_dir)
+            if not base_dir.is_dir() or is_link_or_junction(base_dir):
+                continue
+            try:
+                jp = ensure_contained_path(base_dir / f"{safe_root}.json", base_dir, allow_missing=True)
+            except ValueError:
+                continue
+            if not jp.is_file() or is_link_or_junction(jp):
+                continue
+            try:
+                if jp.stat().st_size > _MAX_META_READ_BYTES:
+                    continue
+                raw = _loads_strict_json(jp.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            if isinstance(raw, dict) and raw:
+                meta = dict(raw)
+                break
+
+    if open_review is not None:
+        flagged = open_review.get("flagged", set())
+        confirmed = open_review.get("confirmed", set())
+        if safe_root in flagged:
+            meta = dict(meta) if meta is not None else {}
+            meta["open_review"] = "flagged"
+        elif safe_root in confirmed and (meta is None or "open_review" not in meta):
+            meta = dict(meta) if meta is not None else {}
+            meta["open_review"] = "confirmed"
+
+    return meta if meta else None
 
 
 def _ours_done_problems(cfg: FleetConfig) -> set[str]:
@@ -423,15 +712,56 @@ def _ours_done_problems(cfg: FleetConfig) -> set[str]:
                     pid = rp[len("proofs/") : -5]
                     if pid and not is_reduction_id(pid):
                         ours.add(pid)
-    if cfg.paths.handoff_done_index.is_file():
+    done_idx_path = cfg.paths.handoff_done_index
+    seeded_marker = done_idx_path.with_name(".done_index_seeded")
+    done_dir = cfg.paths.handoff_done
+    has_done_index = done_idx_path.is_file()
+    done_index_read_ok = True
+    if has_done_index:
         try:
-            for line in cfg.paths.handoff_done_index.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in done_idx_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 pid = clean_problem_id(line)
                 if pid and not is_reduction_id(pid):
                     ours.add(pid)
         except OSError:
-            pass
-    for hdir in (cfg.paths.handoff_pending, cfg.paths.handoff_processing, cfg.paths.handoff_done):
+            done_index_read_ok = False
+            has_done_index = False
+
+    handoff_safe = (
+        not (cfg.paths.handoff_dir.exists() and is_link_or_junction(cfg.paths.handoff_dir))
+        and not is_link_or_junction(seeded_marker)
+    )
+    needs_backfill = (not done_index_read_ok) or (not seeded_marker.is_file())
+    if needs_backfill:
+        backfill_ids: list[str] = []
+        done_json_count = 0
+        scan_ok = True
+        if done_dir.is_dir() and not is_link_or_junction(done_dir):
+            try:
+                for jf in done_dir.glob("*.json"):
+                    done_json_count += 1
+                    for pid in extract_handoff_problem_ids(jf, include_reductions=True):
+                        if pid:
+                            backfill_ids.append(pid)
+                            if not is_reduction_id(pid):
+                                ours.add(pid)
+            except OSError:
+                scan_ok = False
+        if scan_ok and handoff_safe and done_index_read_ok and cfg.paths.handoff_dir.is_dir():
+            if done_json_count == 0 or not backfill_ids:
+                try:
+                    atomic_write_text(seeded_marker, f"{utc_now_iso()}\n")
+                except OSError:
+                    pass
+            else:
+                ok, _ = claims.append_done_index_ids(cfg, backfill_ids)
+                if ok:
+                    try:
+                        atomic_write_text(seeded_marker, f"{utc_now_iso()}\n")
+                    except OSError:
+                        pass
+
+    for hdir in (cfg.paths.handoff_pending, cfg.paths.handoff_processing):
         if not hdir.is_dir():
             continue
         for jf in hdir.glob("*.json"):
@@ -441,12 +771,14 @@ def _ours_done_problems(cfg: FleetConfig) -> set[str]:
     return ours
 
 
-def _extract_hypothesis_bodies_from_text(raw: str) -> dict[str, str]:
-    """Extract `{Hk: prop_body}` for top-level `def H1..H4 : Prop :=` declarations after stripping comments."""
-    stripped = strip_lean_comments(raw.replace("\r\n", "\n").replace("\r", "\n"))
+def _extract_hypothesis_bodies_with_status(raw: str) -> tuple[dict[str, str], bool]:
+    """Extract `{Hk: prop_body}` and whether all `H\\d+` declarations form a clean contiguous `H1..Hk` (`k >= 2`)."""
+    stripped = mask_lean_string_literals(
+        strip_lean_comments(raw.replace("\r\n", "\n").replace("\r", "\n"))
+    )
     hyp_matches = list(_HYP_DEF_RE.finditer(stripped))
     if not hyp_matches:
-        return {}
+        return {}, False
     decl_starts = [m.start() for m in _TOP_DECL_BOUNDARY_RE.finditer(stripped)]
     bodies: dict[str, str] = {}
     for hm in hyp_matches:
@@ -458,29 +790,43 @@ def _extract_hypothesis_bodies_from_text(raw: str) -> dict[str, str]:
                 body_end = ds
                 break
         bodies[hname] = stripped[body_start:body_end].strip()
+
+    decl_scan = stripped.replace(";", "\n").replace("«", "").replace("»", "")
+    all_decl_names = {m.group(1) for m in _ANY_HYP_DECL_RE.finditer(decl_scan)}
+    unparsed = all_decl_names - set(bodies.keys())
+    found = sorted(bodies.keys(), key=lambda s: int(s[1:]))
+    expected = [f"H{i}" for i in range(1, len(found) + 1)]
+    syntax_clean = (not unparsed) and len(found) >= 2 and found == expected
+    return bodies, syntax_clean
+
+
+def _extract_hypothesis_bodies_from_text(raw: str) -> dict[str, str]:
+    """Extract `{Hk: prop_body}` for top-level `def`/`abbrev Hk : Prop :=` declarations after stripping comments."""
+    bodies, _ = _extract_hypothesis_bodies_with_status(raw)
     return bodies
 
 
-def _extract_hypothesis_bodies(path: Path) -> dict[str, str]:
+def _extract_hypothesis_bodies_and_status(path: Path) -> tuple[dict[str, str], bool]:
     if not path.is_file():
-        return {}
+        return {}, False
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return {}
-    return _extract_hypothesis_bodies_from_text(raw)
+        return {}, False
+    return _extract_hypothesis_bodies_with_status(raw)
+
+
+def _extract_hypothesis_bodies(path: Path) -> dict[str, str]:
+    bodies, _ = _extract_hypothesis_bodies_and_status(path)
+    return bodies
 
 
 def _count_hypotheses_in_file(path: Path) -> list[str]:
-    """Extract contiguous top-level `def H1..Hk : Prop :=` (2 <= k <= 4) after stripping Lean comments."""
-    bodies = _extract_hypothesis_bodies(path)
-    if not bodies:
+    """Extract contiguous top-level `def`/`abbrev H1..Hk : Prop :=` (`k >= 2`) after stripping Lean comments."""
+    bodies, syntax_clean = _extract_hypothesis_bodies_and_status(path)
+    if not bodies or not syntax_clean:
         return []
-    found = sorted(bodies.keys(), key=lambda s: int(s[1:]))
-    expected = [f"H{i}" for i in range(1, len(found) + 1)]
-    if found == expected and 2 <= len(found) <= 4:
-        return found
-    return found
+    return sorted(bodies.keys(), key=lambda s: int(s[1:]))
 
 
 def score_hypothesis_tractability(
@@ -537,8 +883,22 @@ def score_hypothesis_tractability(
     return round(score, 2)
 
 
-def _score_statement_text(
-    raw: str | None,
+def _extract_statement_features(raw_txt: str, *, stripped_text: str | None = None) -> dict[str, Any]:
+    """Compute statement scoring features and open-conjecture marker with at most one comment strip."""
+    stripped = stripped_text if stripped_text is not None else strip_lean_comments(raw_txt)
+    compact = " ".join(stripped.split())
+    return {
+        "has_raw": bool(raw_txt),
+        "open_conj": bool(OPEN_CONJ_DOC_RE.search(raw_txt)),
+        "compact_len": len(compact),
+        "bounded": any(pat.search(compact) for pat in _BOUNDED_RANGE_PATTERNS),
+        "existential": bool(_EXISTENTIAL_RE.search(compact)),
+        "nontrivial_num": any(n not in ("0", "1") for n in _NUMERIC_CONST_RE.findall(compact)),
+    }
+
+
+def _score_from_statement_features(
+    features: dict[str, Any] | None,
     *,
     file_size: int | None = None,
     difficulty: int = 50,
@@ -546,8 +906,7 @@ def _score_statement_text(
     is_confirmed_open: bool = False,
     audit_result: dict[str, Any] | None = None,
 ) -> float:
-    """Compute tractability score for a depth-0 root statement candidate."""
-    diff_clamped = max(0, min(100, int(difficulty)))
+    diff_clamped = max(0, min(100, _safe_int(difficulty, 50)))
     score = (100 - diff_clamped) * 0.35 + _file_size_tractability_bonus(file_size)
 
     if kind == "warmup":
@@ -557,26 +916,50 @@ def _score_statement_text(
     if is_confirmed_open:
         score += 15.0
 
-    if raw:
-        stripped = strip_lean_comments(raw)
-        compact = " ".join(stripped.split())
-        if len(compact) <= 400:
+    if isinstance(features, dict) and features.get("has_raw"):
+        clen = _safe_int(features.get("compact_len"), 0)
+        if clen <= 400:
             score += 10.0
-        elif len(compact) <= 1000:
+        elif clen <= 1000:
             score += 4.0
-        elif len(compact) > 3000:
+        elif clen > 3000:
             score -= 8.0
-        if any(pat.search(compact) for pat in _BOUNDED_RANGE_PATTERNS):
+        if features.get("bounded"):
             score += 12.0
-        if _EXISTENTIAL_RE.search(compact):
+        if features.get("existential"):
             score += 8.0
-        if any(n not in ("0", "1") for n in _NUMERIC_CONST_RE.findall(compact)):
+        if features.get("nontrivial_num"):
             score += 6.0
 
-    if audit_result and str(audit_result.get("severity", "")).lower() == "warn":
-        score -= 10.0 * float(audit_result.get("score") or 0.5)
+    if isinstance(audit_result, dict) and str(audit_result.get("severity", "")).lower() == "warn":
+        score -= 10.0 * _safe_float(audit_result.get("score"), 0.5)
 
     return round(score, 2)
+
+
+def _score_statement_text(
+    raw: str | None,
+    *,
+    file_size: int | None = None,
+    difficulty: int = 50,
+    kind: str = "community",
+    is_confirmed_open: bool = False,
+    audit_result: dict[str, Any] | None = None,
+    stripped_text: str | None = None,
+    features: dict[str, Any] | None = None,
+) -> float:
+    """Compute tractability score for a depth-0 root statement candidate."""
+    eff_features = features
+    if eff_features is None and raw:
+        eff_features = _extract_statement_features(raw, stripped_text=stripped_text)
+    return _score_from_statement_features(
+        eff_features,
+        file_size=file_size,
+        difficulty=difficulty,
+        kind=kind,
+        is_confirmed_open=is_confirmed_open,
+        audit_result=audit_result,
+    )
 
 
 def compute_transitively_closed_nodes(
@@ -679,6 +1062,318 @@ def _statement_auditor_enabled(cfg: FleetConfig) -> bool:
     return True
 
 
+def _stmt_audit_cache_path(cfg: FleetConfig) -> Path:
+    return cfg.paths.claims_dir / "statement_audit_cache.json"
+
+
+def _red_body_cache_path(cfg: FleetConfig) -> Path:
+    return cfg.paths.claims_dir / "reduction_body_cache.json"
+
+
+def _neg_fetch_cache_path(cfg: FleetConfig) -> Path:
+    return cfg.paths.claims_dir / ".reduction_fetch_neg_cache.json"
+
+
+def _load_stmt_audit_cache(cfg: FleetConfig) -> dict[str, dict[str, Any]]:
+    path = _stmt_audit_cache_path(cfg)
+    if not path.is_file():
+        return {}
+    try:
+        raw = _loads_strict_json(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict) or raw.get("version") != _STMT_AUDIT_CACHE_VERSION:
+        return {}
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in entries.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        if not isinstance(v.get("mtime_ns"), int) or isinstance(v.get("mtime_ns"), bool):
+            continue
+        if not isinstance(v.get("size"), int) or isinstance(v.get("size"), bool):
+            continue
+        meta_sig = v.get("meta_sig")
+        if not isinstance(meta_sig, str):
+            continue
+        res = v.get("result")
+        if res is not None and not isinstance(res, dict):
+            continue
+        feats = v.get("features")
+        if feats is not None and not isinstance(feats, dict):
+            continue
+        out[k] = v
+    return out
+
+
+def _save_stmt_audit_cache(cfg: FleetConfig, cache: dict[str, dict[str, Any]]) -> None:
+    try:
+        cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        items = cache
+        if len(items) > _STMT_AUDIT_CACHE_MAX_ENTRIES:
+            keys = sorted(items.keys())[-_STMT_AUDIT_CACHE_MAX_ENTRIES:]
+            items = {k: items[k] for k in keys}
+        payload = {"version": _STMT_AUDIT_CACHE_VERSION, "entries": items}
+        atomic_write_text(
+            _stmt_audit_cache_path(cfg),
+            json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n",
+        )
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _load_red_body_cache(cfg: FleetConfig) -> dict[str, dict[str, Any]]:
+    path = _red_body_cache_path(cfg)
+    if not path.is_file():
+        return {}
+    try:
+        raw = _loads_strict_json(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict) or raw.get("version") != _RED_BODY_CACHE_VERSION:
+        return {}
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in entries.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        if not isinstance(v.get("mtime_ns"), int) or isinstance(v.get("mtime_ns"), bool):
+            continue
+        if not isinstance(v.get("size"), int) or isinstance(v.get("size"), bool):
+            continue
+        bodies = v.get("bodies")
+        if not isinstance(bodies, dict) or not all(isinstance(bk, str) and isinstance(bv, str) for bk, bv in bodies.items()):
+            continue
+        if not isinstance(v.get("syntax_clean"), bool):
+            continue
+        out[k] = v
+    return out
+
+
+def _save_red_body_cache(cfg: FleetConfig, cache: dict[str, dict[str, Any]]) -> None:
+    try:
+        cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        items = cache
+        if len(items) > _RED_BODY_CACHE_MAX_ENTRIES:
+            keys = sorted(items.keys())[-_RED_BODY_CACHE_MAX_ENTRIES:]
+            items = {k: items[k] for k in keys}
+        payload = {"version": _RED_BODY_CACHE_VERSION, "entries": items}
+        atomic_write_text(
+            _red_body_cache_path(cfg),
+            json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n",
+        )
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _load_neg_fetch_cache(cfg: FleetConfig, *, now: float | None = None) -> dict[str, float]:
+    path = _neg_fetch_cache_path(cfg)
+    if not path.is_file():
+        return {}
+    ts_now = time.time() if now is None else now
+    try:
+        raw = _loads_strict_json(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str):
+            continue
+        ts = _safe_float(v, 0.0)
+        if ts > 0.0 and (ts_now - ts) <= _LAZY_FETCH_NEG_CACHE_TTL_SEC and ts <= ts_now + 60.0:
+            out[k] = ts
+    return out
+
+
+def _save_neg_fetch_cache(cfg: FleetConfig, cache: dict[str, float]) -> None:
+    try:
+        cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        items = cache
+        if len(items) > _LAZY_FETCH_NEG_CACHE_MAX_ENTRIES:
+            items = dict(sorted(items.items(), key=lambda kv: kv[1], reverse=True)[:_LAZY_FETCH_NEG_CACHE_MAX_ENTRIES])
+        atomic_write_text(
+            _neg_fetch_cache_path(cfg),
+            json.dumps(items, separators=(",", ":"), allow_nan=False) + "\n",
+        )
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _read_statement_bounded(path: Path) -> tuple[str | None, int | None, int | None]:
+    """Read up to `MAX_STATEMENT_BYTES + 1024` bytes from a statement file, returning `(text, mtime_ns, size)`."""
+    try:
+        st = path.stat()
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+    except OSError:
+        return None, None, None
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(_MAX_STMT_READ_BYTES + 1024)
+    except OSError:
+        return None, mtime_ns, size
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return text, mtime_ns, size
+
+
+def _run_auditor_on_text(
+    clean_root: str,
+    raw_text: str,
+    file_size: int,
+    metadata: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    try:
+        if metadata:
+            try:
+                res = auditor.audit_statement_text(clean_root, raw_text, metadata=metadata)
+            except TypeError:
+                res = auditor.audit_statement_text(clean_root, raw_text)
+        else:
+            res = auditor.audit_statement_text(clean_root, raw_text)
+    except Exception:
+        return None
+    if isinstance(res, dict) and file_size > _MAX_STMT_READ_BYTES:
+        flags = res.get("flags")
+        reasons = res.get("reasons")
+        if isinstance(flags, list) and "excessive_bytes" not in flags:
+            flags.append("excessive_bytes")
+            if isinstance(reasons, list):
+                reasons.append(
+                    f"Raw statement file size ({file_size} bytes) exceeds {_MAX_STMT_READ_BYTES}-byte limit."
+                )
+        res["severity"] = "block"
+        res["ok"] = False
+        res["score"] = 1.0
+    return res if isinstance(res, dict) else None
+
+
+def _audit_and_extract_root_info(
+    cfg: FleetConfig,
+    root: str,
+    *,
+    stmt_path: Path | None = None,
+    stmt_mtime_ns: int | None = None,
+    stmt_size: int | None = None,
+    metadata: dict[str, Any] | None = None,
+    need_features: bool = False,
+    audit_cache: dict[str, dict[str, Any] | None] | None = None,
+    persisted_cache: dict[str, dict[str, Any]] | None = None,
+    persisted_dirty: list[bool] | None = None,
+    load_metadata_if_none: bool = False,
+    catalog: dict[str, dict[str, Any]] | None = None,
+    open_review: dict[str, set[str]] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int | None, int | None]:
+    """Single-pass cached statement audit and optional feature extraction.
+
+    Returns `(audit_result, score_features, mtime_ns, size)`.
+    """
+    auditor_on = _statement_auditor_enabled(cfg)
+    if not auditor_on and not need_features:
+        return None, None, stmt_mtime_ns, stmt_size
+
+    clean_root = re.sub(r"\.R\d+.*$", "", clean_problem_id(root))
+    if not clean_root:
+        return None, None, None, None
+
+    if not need_features and audit_cache is not None and clean_root in audit_cache:
+        return audit_cache[clean_root], None, stmt_mtime_ns, stmt_size
+
+    stmts_dir = cfg.paths.oma_root / "statements"
+    sp: Path | None
+    if stmt_path is not None:
+        try:
+            sp = ensure_contained_path(stmt_path, stmts_dir, require_file=True)
+        except ValueError:
+            if audit_cache is not None:
+                audit_cache[clean_root] = None
+            return None, None, None, None
+    else:
+        safe_pair = _safe_oma_lean_path(cfg.paths.oma_root, "statements", clean_root)
+        if safe_pair is None:
+            if audit_cache is not None:
+                audit_cache[clean_root] = None
+            return None, None, None, None
+        _, sp = safe_pair
+
+    cur_mtime_ns = stmt_mtime_ns
+    cur_size = stmt_size
+    if cur_mtime_ns is None or cur_size is None:
+        if not sp.is_file():
+            if audit_cache is not None:
+                audit_cache[clean_root] = None
+            return None, None, None, None
+        try:
+            st = sp.stat()
+            cur_mtime_ns = int(st.st_mtime_ns)
+            cur_size = int(st.st_size)
+        except OSError:
+            if audit_cache is not None:
+                audit_cache[clean_root] = None
+            return None, None, None, None
+
+    eff_meta = metadata
+    if eff_meta is None and load_metadata_if_none and auditor_on:
+        eff_meta = _load_statement_metadata(
+            cfg.paths.oma_root,
+            clean_root,
+            catalog=catalog,
+            open_review=open_review,
+        )
+    meta_sig = _meta_signature(eff_meta, auditor_enabled=auditor_on)
+
+    if persisted_cache is not None:
+        cached = persisted_cache.get(clean_root)
+        if (
+            isinstance(cached, dict)
+            and cached.get("mtime_ns") == cur_mtime_ns
+            and cached.get("size") == cur_size
+            and cached.get("meta_sig") == meta_sig
+        ):
+            cached_res = cached.get("result")
+            cached_feats = cached.get("features")
+            if (not need_features) or isinstance(cached_feats, dict):
+                if audit_cache is not None:
+                    audit_cache[clean_root] = cached_res
+                return cached_res, cached_feats, cur_mtime_ns, cur_size
+
+    raw_text, read_mtime_ns, read_size = _read_statement_bounded(sp)
+    if read_mtime_ns is not None:
+        cur_mtime_ns = read_mtime_ns
+    if read_size is not None:
+        cur_size = read_size
+    if raw_text is None:
+        if audit_cache is not None:
+            audit_cache[clean_root] = None
+        return None, None, cur_mtime_ns, cur_size
+
+    res: dict[str, Any] | None = None
+    if auditor_on:
+        res = _run_auditor_on_text(clean_root, raw_text, cur_size or 0, eff_meta)
+
+    feats: dict[str, Any] | None = None
+    if need_features or (persisted_cache is not None and persisted_dirty is not None):
+        feats = _extract_statement_features(raw_text)
+
+    if audit_cache is not None:
+        audit_cache[clean_root] = res
+    if persisted_cache is not None and persisted_dirty is not None and cur_mtime_ns is not None and cur_size is not None:
+        persisted_cache[clean_root] = {
+            "mtime_ns": cur_mtime_ns,
+            "size": cur_size,
+            "meta_sig": meta_sig,
+            "result": res,
+            "features": feats,
+        }
+        persisted_dirty[0] = True
+    return res, feats, cur_mtime_ns, cur_size
+
+
 def _audit_statement_for_root(
     cfg: FleetConfig,
     root: str,
@@ -688,33 +1383,15 @@ def _audit_statement_for_root(
     audit_cache: dict[str, dict[str, Any] | None] | None = None,
 ) -> dict[str, Any] | None:
     """Run pluggable `$0` statement auditor when enabled and the statement `.lean` exists on disk."""
-    if not _statement_auditor_enabled(cfg):
-        return None
-    clean_root = re.sub(r"\.R\d+.*$", "", clean_problem_id(root))
-    if not clean_root:
-        return None
-    if audit_cache is not None and clean_root in audit_cache:
-        return audit_cache[clean_root]
-
-    sp = stmt_path if stmt_path is not None else (cfg.paths.oma_root / "statements" / f"{clean_root}.lean")
-    if not sp.is_file():
-        if audit_cache is not None:
-            audit_cache[clean_root] = None
-        return None
-
-    res: dict[str, Any] | None = None
-    try:
-        if metadata:
-            try:
-                res = auditor.audit_statement_file(clean_root, sp, metadata=metadata)
-            except TypeError:
-                res = auditor.audit_statement_file(clean_root, sp)
-        else:
-            res = auditor.audit_statement_file(clean_root, sp)
-    except Exception:
-        res = None
-    if audit_cache is not None:
-        audit_cache[clean_root] = res
+    res, _, _, _ = _audit_and_extract_root_info(
+        cfg,
+        root,
+        stmt_path=stmt_path,
+        metadata=metadata,
+        need_features=False,
+        audit_cache=audit_cache,
+        load_metadata_if_none=(metadata is None),
+    )
     return res
 
 
@@ -722,41 +1399,168 @@ def _is_audit_blocked(audit_res: dict[str, Any] | None) -> bool:
     return bool(audit_res and str(audit_res.get("severity", "")).lower() == "block")
 
 
+def _is_git_repo_shallow(repo: Path) -> bool:
+    """Return True if `repo` (or its git worktree common dir) is a shallow clone."""
+    dot_git = repo / ".git"
+    gdir: Path | None = None
+    if dot_git.is_dir():
+        gdir = dot_git
+    elif dot_git.is_file():
+        try:
+            first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.lower().startswith("gitdir:"):
+                raw_gd = first.split(":", 1)[1].strip()
+                gd = Path(raw_gd)
+                gdir = gd if gd.is_absolute() else (repo / gd).resolve()
+        except (OSError, IndexError):
+            gdir = None
+    if gdir is None or not gdir.is_dir():
+        return False
+    if (gdir / "shallow").is_file():
+        return True
+    commondir_file = gdir / "commondir"
+    if commondir_file.is_file():
+        try:
+            raw_cd = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            if raw_cd:
+                cdir = Path(raw_cd)
+                if not cdir.is_absolute():
+                    cdir = (gdir / cdir).resolve()
+                return (cdir / "shallow").is_file()
+        except OSError:
+            pass
+    return False
+
+
+def _send_lock_is_stale(lock_p: Path) -> bool:
+    """Return True only when `claims/send.lock` owner is confirmed dead or unparseable past grace."""
+    try:
+        st = lock_p.stat()
+        raw = lock_p.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    age = time.time() - st.st_mtime
+    if not raw:
+        return age > 15.0
+    if raw.startswith("{"):
+        try:
+            meta = _loads_strict_json(raw)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return age > 15.0
+        if isinstance(meta, dict):
+            raw_pid = meta.get("pid")
+            if not isinstance(raw_pid, bool) and raw_pid:
+                return not lock_owner_is_alive(meta)
+            return age > 15.0
+    return age > 15.0
+
+
 def _sync_upstream_and_metadata(cfg: FleetConfig) -> str:
     """Coordinate a blobless upstream/main fetch under `claims/send.lock` and refresh `data/*.json`."""
-    from .submitter import _acquire_send_lock, _release_send_lock
-
     oma_root = cfg.paths.oma_root
     if not (oma_root / ".git").exists():
         return ""
     git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
     pre_sha = resolve_upstream_sha(oma_root, git_bin=git_bin)
+    is_shallow = _is_git_repo_shallow(oma_root)
+    git_env = http_util.resolve_github_git_env(cfg)
 
-    tok = _acquire_send_lock(cfg, "refresher", stale_sec=300)
-    if tok:
+    lock_p = cfg.paths.send_lock
+    token = uuid.uuid4().hex
+    payload = (
+        json.dumps(
+            {
+                "sub": "refresher",
+                "pid": os.getpid(),
+                "boot_id": host_boot_id(),
+                "proc_start": process_start_id(os.getpid()),
+                "token": token,
+                "ts": time.time(),
+            }
+        )
+        + "\n"
+    )
+    fd: int | None = None
+    try:
+        fd = acquire_reapable_lock(
+            lock_p,
+            payload=payload,
+            is_stale_fn=_send_lock_is_stale,
+            timeout_sec=0.0,
+        )
+    except ValueError:
+        fd = None
+
+    should_midx = False
+    final_sha = pre_sha
+    if fd is not None:
+        lock_ino: int | None = None
         try:
-            subprocess.run(
+            try:
+                lock_ino = os.fstat(fd).st_ino
+            except OSError:
+                lock_ino = None
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            fetch_flags = (
+                ["--depth=1", "--filter=blob:none", "--no-tags"]
+                if is_shallow
+                else ["--filter=blob:none", "--no-tags"]
+            )
+            fres = subprocess.run(
                 [
                     git_bin,
                     "-C",
                     str(oma_root),
                     "fetch",
-                    "--filter=blob:none",
-                    "--no-tags",
+                    *fetch_flags,
                     "upstream",
                     "+refs/heads/main:refs/remotes/upstream/main",
                 ],
+                env=git_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
                 check=False,
+                **hidden_subprocess_kwargs(),
             )
+            if is_shallow and fres.returncode != 0 and re.search(
+                r"filter|uploadpack\.allowFilter|does not support",
+                f"{fres.stderr}\n{fres.stdout}",
+                re.I,
+            ):
+                subprocess.run(
+                    [
+                        git_bin,
+                        "-C",
+                        str(oma_root),
+                        "fetch",
+                        "--depth=1",
+                        "--no-tags",
+                        "upstream",
+                        "+refs/heads/main:refs/remotes/upstream/main",
+                    ],
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                    check=False,
+                    **hidden_subprocess_kwargs(),
+                )
             post_sha = resolve_upstream_sha(oma_root, git_bin=git_bin)
+            if post_sha:
+                final_sha = post_sha
             if post_sha and post_sha != pre_sha:
-                # Refresh tracked metadata files cleanly from upstream/main without fetching proof blobs
-                meta_paths = [
+                # Refresh tracked metadata files individually so one missing file cannot abort the rest
+                meta_paths = (
                     "data/catalog.json",
                     "data/twins.json",
                     "data/placeholders.json",
@@ -764,27 +1568,44 @@ def _sync_upstream_and_metadata(cfg: FleetConfig) -> str:
                     "data/extra2.json",
                     "data/cs_lean.json",
                     "data/settled_elsewhere.json",
-                ]
-                subprocess.run(
-                    [git_bin, "-C", str(oma_root), "checkout", "upstream/main", "--", *meta_paths],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                    check=False,
+                    "data/settled_elsewhere",
+                    "content/open_review.json",
                 )
-                subprocess.run(
-                    [git_bin, "-C", str(oma_root), "checkout", "upstream/main", "--", "content/open_review.json"],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                    check=False,
-                )
-            maybe_write_multi_pack_index(cfg, oma_root)
+                for mp in meta_paths:
+                    cres = subprocess.run(
+                        [git_bin, "-C", str(oma_root), "checkout", "upstream/main", "--", mp],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=15,
+                        check=False,
+                        **hidden_subprocess_kwargs(),
+                    )
+                    if cres.returncode != 0:
+                        err_msg = (cres.stderr or cres.stdout or "").strip()[:200]
+                        log_event(
+                            cfg,
+                            "refresher",
+                            "metadata_checkout_failed",
+                            touch_hb=False,
+                            path=mp,
+                            rc=cres.returncode,
+                            error=err_msg,
+                        )
+            should_midx = True
         except Exception:
             pass
         finally:
-            _release_send_lock(cfg, tok)
-    return resolve_upstream_sha(oma_root, git_bin=git_bin)
+            release_reapable_lock(
+                lock_p,
+                expected_token=token,
+                expected_ino=lock_ino,
+                owner_pid=os.getpid(),
+            )
+    if should_midx:
+        maybe_write_multi_pack_index(cfg, oma_root)
+    return final_sha
 
 
 def _any_lineage_in_set(pid: str, target_set: set[str], twins_map: dict[str, set[str]], oma_root: Path) -> bool:
@@ -819,9 +1640,9 @@ def _family_round_robin(
     for fam_items in buckets.values():
         fam_items.sort(
             key=lambda x: (
-                -float(x.get(score_key) or 0.0),
-                len(x.get("open_hs", [])) if isinstance(x.get("open_hs"), list) else int(x.get("difficulty", 50)),
-                int(x.get("depth", 0)),
+                -_safe_float(x.get(score_key), 0.0),
+                len(x.get("open_hs", [])) if isinstance(x.get("open_hs"), list) else _safe_int(x.get("difficulty"), 50),
+                _safe_int(x.get("depth"), 0),
                 str(x.get(tie_key) or x.get("id") or ""),
             )
         )
@@ -836,7 +1657,7 @@ def _family_round_robin(
         # Order families each round by their current head item's tractability score descending
         active_fams.sort(
             key=lambda fam: (
-                -float(buckets[fam][cursors[fam]].get(score_key) or 0.0),
+                -_safe_float(buckets[fam][cursors[fam]].get(score_key), 0.0),
                 fam,
             )
         )
@@ -882,6 +1703,7 @@ def _collect_closure_and_reduction_index(
     *,
     allow_lazy_fetch: bool,
     parse_all_shallow: bool,
+    red_mtimes: dict[str, int] | None = None,
 ) -> tuple[set[str], dict[str, list[str]], dict[str, dict[str, str]], set[str]]:
     """Phase 1: build verified reduction graph, compute transitive closure, and cache parsed hyp bodies."""
     oma_root = cfg.paths.oma_root
@@ -889,45 +1711,141 @@ def _collect_closure_and_reduction_index(
 
     # Every reduction on the ancestor path of any solved proof must be checked for closure
     closure_needed: set[str] = set()
+    proved_hs_by_rid: dict[str, set[str]] = {}
     for sp in base_solved:
         for anc_rid in _ancestor_reduction_ids(sp):
             closure_needed.add(anc_rid)
+        ml = _REDUCTION_LEAF_RE.match(sp)
+        if ml:
+            proved_hs_by_rid.setdefault(ml.group(1), set()).add(ml.group(2))
+
+    body_cache = _load_red_body_cache(cfg)
+    body_cache_dirty = False
+    now = time.time()
+    neg_cache = _load_neg_fetch_cache(cfg, now=now) if (allow_lazy_fetch and has_git) else {}
+    neg_cache_dirty = False
 
     reduction_graph: dict[str, list[str]] = {}
     bodies_by_rid: dict[str, dict[str, str]] = {}
     verified_rids: set[str] = set()
-    lazy_fetches = 0
+    pending_fetch: list[tuple[str, int]] = []
+
+    def _record_parsed(safe_rid: str, bodies: dict[str, str], syntax_clean: bool) -> None:
+        if not bodies:
+            return
+        bodies_by_rid[safe_rid] = bodies
+        proved_hs = proved_hs_by_rid.get(safe_rid, set())
+        if syntax_clean and proved_hs.issubset(bodies.keys()):
+            hs = sorted(bodies.keys(), key=lambda s: int(s[1:]))
+            reduction_graph[safe_rid] = [f"{safe_rid}.{h}" for h in hs]
+            verified_rids.add(safe_rid)
+
+    def _load_or_cache_bodies(safe_rid: str, rpath: Path, rsize: int, rmtime_ns: int | None) -> tuple[dict[str, str], bool]:
+        nonlocal body_cache_dirty
+        eff_mtime = rmtime_ns
+        if eff_mtime is None:
+            try:
+                eff_mtime = int(rpath.stat().st_mtime_ns)
+            except OSError:
+                eff_mtime = None
+        if eff_mtime is not None:
+            cached = body_cache.get(safe_rid)
+            if isinstance(cached, dict) and cached.get("mtime_ns") == eff_mtime and cached.get("size") == rsize:
+                return dict(cached["bodies"]), bool(cached["syntax_clean"])
+        bodies, syntax_clean = _extract_hypothesis_bodies_and_status(rpath)
+        if eff_mtime is not None:
+            try:
+                encoded_len = len(json.dumps(bodies, separators=(",", ":")))
+            except (TypeError, ValueError):
+                encoded_len = _RED_BODY_CACHE_MAX_ENTRY_BYTES + 1
+            if encoded_len <= _RED_BODY_CACHE_MAX_ENTRY_BYTES:
+                body_cache[safe_rid] = {
+                    "mtime_ns": eff_mtime,
+                    "size": rsize,
+                    "bodies": bodies,
+                    "syntax_clean": syntax_clean,
+                }
+                body_cache_dirty = True
+        return bodies, syntax_clean
 
     for rid in reds:
-        depth = reduction_depth(rid)
+        try:
+            safe_rid = validate_problem_id(rid)
+        except ValueError:
+            continue
+        depth = reduction_depth(safe_rid)
         need_for_tree = parse_all_shallow and depth <= max_depth
-        need_for_closure = rid in closure_needed
+        need_for_closure = safe_rid in closure_needed
         if not need_for_tree and not need_for_closure:
             continue
 
-        entry = local_red_scan.get(rid)
-        bodies: dict[str, str] = {}
+        entry = local_red_scan.get(safe_rid)
         if entry is not None:
-            bodies = _extract_hypothesis_bodies(entry[0])
-        elif allow_lazy_fetch and need_for_tree and lazy_fetches < 25 and has_git:
-            dst_r = oma_root / "reductions" / f"{rid}.lean"
-            if download_file(f"{RAW_BASE}/reductions/{rid}.lean", dst_r, timeout=5, cfg=cfg):
-                lazy_fetches += 1
+            rmtime = red_mtimes.get(safe_rid) if red_mtimes is not None else None
+            bodies, syntax_clean = _load_or_cache_bodies(safe_rid, entry[0], entry[1], rmtime)
+            _record_parsed(safe_rid, bodies, syntax_clean)
+        elif allow_lazy_fetch and need_for_tree and has_git and safe_rid not in neg_cache:
+            pending_fetch.append((safe_rid, depth))
+
+    # Prioritize reductions with >= 2 proved hypotheses ahead of the lazy-fetch attempt cap
+    if allow_lazy_fetch and pending_fetch and has_git:
+        pending_fetch.sort(key=lambda item: (-len(proved_hs_by_rid.get(item[0], ())), item[1], item[0]))
+        lazy_attempts = 0
+        consec_failures = 0
+        for safe_rid, _depth in pending_fetch:
+            if lazy_attempts >= _LAZY_FETCH_MAX_ATTEMPTS or consec_failures >= _LAZY_FETCH_MAX_CONSEC_FAILURES:
+                break
+            if time.time() < http_util._read_api_backoff_until(cfg, url=RAW_BASE):
+                break
+            safe_pair = _safe_oma_lean_path(oma_root, "reductions", safe_rid)
+            if safe_pair is None:
+                continue
+            _, dst_r = safe_pair
+            encoded_rid = urllib.parse.quote(safe_rid, safe="")
+            lazy_attempts += 1
+            if download_file(f"{RAW_BASE}/reductions/{encoded_rid}.lean", dst_r, timeout=5, cfg=cfg):
+                consec_failures = 0
+                if safe_rid in neg_cache:
+                    neg_cache.pop(safe_rid, None)
+                    neg_cache_dirty = True
                 try:
-                    sz = int(dst_r.stat().st_size)
+                    st = dst_r.stat()
+                    sz = int(st.st_size)
+                    mt = int(st.st_mtime_ns)
                 except OSError:
                     sz = 0
-                local_red_scan[rid] = (dst_r, sz)
-                bodies = _extract_hypothesis_bodies(dst_r)
+                    mt = None
+                local_red_scan[safe_rid] = (dst_r, sz)
+                if red_mtimes is not None and mt is not None:
+                    red_mtimes[safe_rid] = mt
+                bodies, syntax_clean = _load_or_cache_bodies(safe_rid, dst_r, sz, mt)
+                _record_parsed(safe_rid, bodies, syntax_clean)
+            else:
+                consec_failures += 1
+                neg_cache[safe_rid] = time.time()
+                neg_cache_dirty = True
 
-        if bodies:
-            bodies_by_rid[rid] = bodies
-            hs = sorted(bodies.keys(), key=lambda s: int(s[1:]))
-            reduction_graph[rid] = [f"{rid}.{h}" for h in hs]
-            verified_rids.add(rid)
+    if body_cache_dirty:
+        _save_red_body_cache(cfg, body_cache)
+    if neg_cache_dirty:
+        _save_neg_fetch_cache(cfg, neg_cache)
 
     closed_nodes = compute_transitively_closed_nodes(base_solved, reduction_graph)
     return closed_nodes, reduction_graph, bodies_by_rid, verified_rids
+
+
+def _existing_queue_counts(cfg: FleetConfig, kinds: tuple[str, ...]) -> tuple[dict[str, int], dict[str, int]]:
+    tree_counts: dict[str, int] = {}
+    root_counts: dict[str, int] = {}
+    if "tree" in kinds:
+        existing_tree = _read_queue_json_if_present(cfg.paths.tree_queue)
+        if isinstance(existing_tree, dict) and isinstance(existing_tree.get("counts"), dict):
+            tree_counts = {str(k): _safe_int(v, 0) for k, v in existing_tree["counts"].items()}
+    if "root" in kinds:
+        existing_root = _read_queue_json_if_present(cfg.paths.root_queue)
+        if isinstance(existing_root, dict) and isinstance(existing_root.get("counts"), dict):
+            root_counts = {str(k): _safe_int(v, 0) for k, v in existing_root["counts"].items()}
+    return tree_counts, root_counts
 
 
 def refresh_queues_coordinated(
@@ -943,30 +1861,69 @@ def refresh_queues_coordinated(
     oma_root = cfg.paths.oma_root
     git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
 
-    block_depth = int(cfg.data.get("discovery", {}).get("block_depth_gte", 4))
+    block_depth = _safe_int(cfg.data.get("discovery", {}).get("block_depth_gte"), 4)
     eff_max_depth = min(max_depth, max(0, block_depth - 1))
 
     if fetch_upstream:
         _sync_upstream_and_metadata(cfg)
 
     ref = resolve_newest_upstream_ref(oma_root, git_bin=git_bin)
-    # Single-pass os.scandir() file-size scans across reductions/ and statements/
-    local_red_scan = _scan_lean_dir(oma_root / "reductions")
-    local_stmt_scan = _scan_lean_dir(oma_root / "statements")
+    # Single-pass os.scandir() file-size and mtime scans across reductions/ and statements/
+    local_red_scan, local_red_mtimes = _scan_lean_dir_with_mtime(oma_root / "reductions")
+    local_stmt_scan, local_stmt_mtimes = _scan_lean_dir_with_mtime(oma_root / "statements")
 
     if ref:
-        proofs_set = set(_git_ls_tree_names(oma_root, "proofs", git_bin=git_bin, ref=ref))
-        reds = sorted(_git_ls_tree_names(oma_root, "reductions", git_bin=git_bin, ref=ref))
-        stmts_set = set(_git_ls_tree_names(oma_root, "statements", git_bin=git_bin, ref=ref)) if "root" in kinds else set()
+        wanted_subdirs = ("proofs", "reductions", "statements") if "root" in kinds else ("proofs", "reductions")
+        listed = _git_ls_tree_names_many(oma_root, wanted_subdirs, git_bin=git_bin, ref=ref)
+        if listed is None:
+            print(
+                f"[warn] git ls-tree failed for ref {ref}; preserving existing queue snapshot(s).",
+                file=sys.stderr,
+            )
+            log_event(
+                cfg,
+                "refresher",
+                "queue_refresh_aborted",
+                touch_hb=False,
+                reason="git_ls_tree_failed",
+                ref=ref,
+                kinds=list(kinds),
+            )
+            return _existing_queue_counts(cfg, kinds)
+        proofs_set = set(listed.get("proofs", ()))
+        reds = sorted(listed.get("reductions", ()))
+        stmts_set = set(listed.get("statements", ())) if "root" in kinds else set()
     else:
         # Offline bare-directory fallback (e.g., isolated non-git test workspace)
         proofs_set = set(_scan_lean_dir(oma_root / "proofs").keys())
         reds = sorted(local_red_scan.keys())
         stmts_set = set(local_stmt_scan.keys()) if "root" in kinds else set()
 
-    catalog = _load_catalog_sources(oma_root)
-    settled_known, zfc_excluded = _load_settled_elsewhere_sets(oma_root)
-    open_review = _load_open_review(oma_root)
+    catalog, catalog_err = _load_catalog_sources_checked(oma_root)
+    settled_known, zfc_excluded, settled_errs = _load_settled_elsewhere_sets_checked(oma_root)
+    open_review, open_review_err = _load_open_review_checked(oma_root)
+    meta_errors: list[str] = []
+    if catalog_err:
+        meta_errors.append(catalog_err)
+    if open_review_err:
+        meta_errors.append(open_review_err)
+    meta_errors.extend(settled_errs)
+    if meta_errors:
+        joined = "; ".join(meta_errors)
+        print(
+            f"[warn] metadata load failure ({joined}); preserving existing queue snapshot(s).",
+            file=sys.stderr,
+        )
+        log_event(
+            cfg,
+            "refresher",
+            "metadata_load_failed",
+            touch_hb=False,
+            errors=meta_errors,
+            kinds=list(kinds),
+        )
+        return _existing_queue_counts(cfg, kinds)
+
     twins_map = load_twins_map(oma_root)
     ours_done = (
         {clean_problem_id(p) for p in ours_done_override if clean_problem_id(p) and not is_reduction_id(p)}
@@ -986,19 +1943,35 @@ def refresh_queues_coordinated(
         local_red_scan,
         allow_lazy_fetch=("tree" in kinds),
         parse_all_shallow=("tree" in kinds),
+        red_mtimes=local_red_mtimes,
     )
 
     frontier_rids: set[str] = set()
-    if fetch_upstream and "tree" in kinds and (oma_root / ".git").exists():
-        try:
-            for fi in http_util.query_frontier(cfg, max_open=2, limit=100, timeout=8):
-                cand = clean_problem_id(str(fi.get("rid") or fi.get("reduction") or fi.get("id") or ""))
-                if cand:
-                    frontier_rids.add(cand)
-        except Exception:
-            pass
+    unregistered_rids: set[str] = set()
+    if "tree" in kinds:
+        if fetch_upstream and (oma_root / ".git").exists():
+            try:
+                for fi in http_util.query_frontier(cfg, max_open=2, limit=100, timeout=8):
+                    if not isinstance(fi, dict):
+                        continue
+                    cand = clean_problem_id(str(fi.get("rid") or fi.get("reduction") or fi.get("id") or ""))
+                    if cand:
+                        frontier_rids.add(cand)
+            except Exception as exc:
+                log_event(
+                    cfg,
+                    "refresher",
+                    "frontier_query_failed",
+                    touch_hb=False,
+                    error=str(exc)[:200],
+                )
+            unregistered_rids = _fetch_unregistered_rids(cfg, reds, max_probe=60)
+        else:
+            unregistered_rids = _fetch_unregistered_rids(cfg, reds, max_probe=0)
 
     audit_cache: dict[str, dict[str, Any] | None] = {}
+    persisted_audit_cache = _load_stmt_audit_cache(cfg)
+    persisted_audit_dirty = [False]
     tree_counts: dict[str, int] = {}
     root_counts: dict[str, int] = {}
 
@@ -1023,6 +1996,10 @@ def refresh_queues_coordinated(
             raced_idx,
             frontier_rids,
             audit_cache,
+            stmt_mtimes=local_stmt_mtimes,
+            persisted_audit_cache=persisted_audit_cache,
+            persisted_audit_dirty=persisted_audit_dirty,
+            unregistered_rids=unregistered_rids,
         )
     if "root" in kinds:
         root_counts = _build_root_queue(
@@ -1039,8 +2016,127 @@ def refresh_queues_coordinated(
             skip_idx,
             raced_idx,
             audit_cache,
+            stmt_mtimes=local_stmt_mtimes,
+            persisted_audit_cache=persisted_audit_cache,
+            persisted_audit_dirty=persisted_audit_dirty,
         )
+    if persisted_audit_dirty[0]:
+        _save_stmt_audit_cache(cfg, persisted_audit_cache)
     return tree_counts, root_counts
+
+
+def _fetch_unregistered_rids(
+    cfg: FleetConfig,
+    candidates: list[Any],
+    max_probe: int = 60,
+) -> set[str]:
+    """Probe and TTL-cache unregistered 4th+ split reduction IDs (fail-open offline or under backoff)."""
+    if not candidates:
+        return set()
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return set()
+    cache_path = claims_dir / _UNREGISTERED_RIDS_CACHE_NAME
+    if is_link_or_junction(cache_path):
+        return set()
+
+    now = time.time()
+    cache: dict[str, dict[str, Any]] = {}
+    unregistered: set[str] = set()
+    if cache_path.is_file():
+        try:
+            raw = _loads_strict_json(cache_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+            raw = None
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if not isinstance(k, str) or not isinstance(v, dict):
+                    continue
+                is_unreg = bool(v.get("unregistered"))
+                ts = _safe_float(v.get("ts"), 0.0)
+                ttl = _UNREGISTERED_TRUE_TTL_SEC if is_unreg else _UNREGISTERED_FALSE_TTL_SEC
+                if ts > 0.0 and (now - ts) <= ttl and ts <= now + 60.0:
+                    cache[k] = {"unregistered": is_unreg, "ts": ts}
+                    if is_unreg:
+                        unregistered.add(k)
+
+    probe_ids: list[str] = []
+    seen_probe: set[str] = set()
+    for cand in candidates:
+        if isinstance(cand, dict):
+            raw_rid = str(cand.get("rid") or "")
+            if not raw_rid:
+                tgt = str(cand.get("target") or "")
+                raw_rid = reduction_prefix_of(tgt) or tgt
+        else:
+            raw_rid = str(cand or "")
+        rid = clean_problem_id(raw_rid)
+        if not rid:
+            continue
+        if rid in unregistered:
+            continue
+        if not _HIGH_SPLIT_RID_RE.search(rid):
+            continue
+        if rid in cache or rid in seen_probe:
+            continue
+        seen_probe.add(rid)
+        probe_ids.append(rid)
+
+    limit = max(0, int(max_probe))
+    updates: dict[str, dict[str, Any]] = {}
+    if probe_ids and limit > 0 and time.time() >= http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+        for rid in probe_ids[:limit]:
+            if time.time() < http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+                break
+            try:
+                meta = http_util.fetch_problem_meta(rid, timeout=5, cfg=cfg, use_cache=True)
+            except Exception:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            is_unreg = meta.get("unregistered") is not None
+            ent = {"unregistered": is_unreg, "ts": round(time.time(), 2)}
+            cache[rid] = ent
+            updates[rid] = ent
+            if is_unreg:
+                unregistered.add(rid)
+
+    if updates and not is_link_or_junction(claims_dir) and not is_link_or_junction(cache_path):
+        lock_path = cache_path.with_name(cache_path.name + ".lock")
+        if not is_link_or_junction(lock_path):
+            try:
+                with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+                    if have_lock and not is_link_or_junction(cache_path):
+                        merged = dict(cache)
+                        if cache_path.is_file():
+                            try:
+                                disk_raw = _loads_strict_json(cache_path.read_text(encoding="utf-8"))
+                            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+                                disk_raw = None
+                            if isinstance(disk_raw, dict):
+                                t_now = time.time()
+                                for k, v in disk_raw.items():
+                                    if not isinstance(k, str) or not isinstance(v, dict):
+                                        continue
+                                    is_u = bool(v.get("unregistered"))
+                                    ts = _safe_float(v.get("ts"), 0.0)
+                                    ttl = _UNREGISTERED_TRUE_TTL_SEC if is_u else _UNREGISTERED_FALSE_TTL_SEC
+                                    if ts > 0.0 and (t_now - ts) <= ttl and ts <= t_now + 60.0:
+                                        existing = merged.get(k)
+                                        if existing is None or ts >= _safe_float(existing.get("ts"), 0.0):
+                                            merged[k] = {"unregistered": is_u, "ts": ts}
+                        for k, v in updates.items():
+                            existing = merged.get(k)
+                            if existing is None or v["ts"] >= _safe_float(existing.get("ts"), 0.0):
+                                merged[k] = v
+                        atomic_write_text(
+                            cache_path,
+                            json.dumps(merged, separators=(",", ":"), allow_nan=False) + "\n",
+                        )
+            except (OSError, ValueError, TypeError):
+                pass
+
+    return unregistered
 
 
 def _build_tree_queue(
@@ -1063,6 +2159,11 @@ def _build_tree_queue(
     raced_idx: dict[str, str],
     frontier_rids: set[str],
     audit_cache: dict[str, dict[str, Any] | None],
+    *,
+    stmt_mtimes: dict[str, int] | None = None,
+    persisted_audit_cache: dict[str, dict[str, Any]] | None = None,
+    persisted_audit_dirty: list[bool] | None = None,
+    unregistered_rids: set[str] | None = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
 
@@ -1099,15 +2200,28 @@ def _build_tree_queue(
     }
 
     for rid in reds:
+        try:
+            rid = validate_problem_id(rid)
+        except ValueError:
+            continue
         depth = reduction_depth(rid)
         if depth > max_depth:
             continue
         root = re.sub(r"\.R\d+.*$", "", rid)
-        if root in zfc_excluded or _any_lineage_in_set(root, flagged_roots, twins_map, oma_root):
+        if _any_lineage_in_set(root, zfc_excluded, twins_map, oma_root) or _any_lineage_in_set(
+            root, flagged_roots, twins_map, oma_root
+        ):
             continue
         if is_famous_or_filtered_target(rid) or is_famous_or_filtered_target(root):
             continue
         if _any_lineage_in_set(rid, closed_nodes, twins_map, oma_root):
+            continue
+        if unregistered_rids and any(
+            cand_id in unregistered_rids
+            for aid in ancestor_ids(rid)
+            for cand_id in (aid, reduction_prefix_of(aid))
+            if cand_id
+        ):
             continue
         if is_problem_skipped(cfg, rid, skip_index=skip_idx, twins_map=twins_map):
             continue
@@ -1119,13 +2233,19 @@ def _build_tree_queue(
 
         # Pre-flight `$0` statement auditor check when root statement exists on disk
         stmt_entry = local_stmt_scan.get(root)
-        stmt_meta = dict(cat_entry) if cat_entry else None
-        audit_res = _audit_statement_for_root(
+        stmt_mt = stmt_mtimes.get(root) if stmt_mtimes is not None else None
+        stmt_meta = _load_statement_metadata(oma_root, root, catalog=catalog, open_review=open_review)
+        audit_res, _, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
             cfg,
             root,
             stmt_path=(stmt_entry[0] if stmt_entry is not None else None),
+            stmt_mtime_ns=stmt_mt,
+            stmt_size=(stmt_entry[1] if stmt_entry is not None else None),
             metadata=stmt_meta,
+            need_features=False,
             audit_cache=audit_cache,
+            persisted_cache=persisted_audit_cache,
+            persisted_dirty=persisted_audit_dirty,
         )
         if _is_audit_blocked(audit_res):
             continue
@@ -1133,11 +2253,12 @@ def _build_tree_queue(
         proved_hs = red_proofs.get(rid, set())
         bodies = bodies_by_rid.get(rid, {})
         hs_verified = rid in verified_rids
-        if bodies:
+        if hs_verified and bodies:
             hs = sorted(bodies.keys(), key=lambda s: int(s[1:]))
         else:
-            # Never falsely mark a 3- or 4-hypothesis reduction closed when unmaterialized
-            max_seen = max([int(h[1:]) for h in proved_hs], default=2)
+            # Preserve all observed indices when unmaterialized or partially parsed
+            seen_nums = [int(h[1:]) for h in (proved_hs | set(bodies.keys())) if len(h) > 1 and h[1:].isdigit()]
+            max_seen = max(seen_nums, default=2)
             hs = [f"H{i}" for i in range(1, max(2, max_seen) + 1)]
         if not hs:
             continue
@@ -1154,7 +2275,9 @@ def _build_tree_queue(
             and not is_problem_skipped(cfg, f"{rid}.{h}", skip_index=skip_idx, twins_map=twins_map)
             and not find_raced_cache(cfg, f"{rid}.{h}", raced_index=raced_idx, twins_map=twins_map)
         ]
-        if not open_hs:
+        # Never silently drop an unmaterialized / unverified reduction when H1..H2 are already proved
+        needs_fetch = not hs_verified
+        if not open_hs and hs_verified:
             continue
 
         kind = str(cat_entry.get("kind") or ("settled_known" if root in settled_known else "community"))
@@ -1175,9 +2298,9 @@ def _build_tree_queue(
             tier, prio = "P3_untouched_gems", 3
 
         # For untouched (0/k solved) P3 gems, exclude hypotheses already carrying child reductions (`reduced_hs`)
-        if tier == "P3_untouched_gems" and len(done_hs) == 0 and reduced_hs:
+        if tier == "P3_untouched_gems" and len(done_hs) == 0 and reduced_hs and open_hs:
             open_hs = [h for h in open_hs if h not in reduced_hs]
-            if not open_hs:
+            if not open_hs and hs_verified:
                 continue
 
         # Score each open hypothesis body for tractability
@@ -1196,14 +2319,24 @@ def _build_tree_queue(
         # Sort open_hs best-tractability-first so highest-value leaf is dispensed first
         open_hs.sort(key=lambda h: (-hyp_scores.get(h, 0.0), int(h[1:])))
 
+        true_last_leaf = bool(
+            hs_verified
+            and len(open_hs) == 1
+            and (set(hs) - done_hs == {open_hs[0]})
+            and (open_hs[0] not in reduced_hs)
+        )
         best_h_score = max(hyp_scores.values()) if hyp_scores else _file_size_tractability_bonus(file_size)
         item_score = best_h_score
         if ours_hs:
             item_score += 18.0
-        if len(open_hs) == 1 and len(done_hs) > 0:
+        if not open_hs and needs_fetch and len(done_hs) > 0:
+            item_score += 15.0
+        elif len(open_hs) == 1 and len(done_hs) > 0:
             item_score += 22.0
         elif len(open_hs) == 2 and len(done_hs) > 0:
             item_score += 10.0
+        if true_last_leaf:
+            item_score += 18.0
         if kind == "warmup":
             item_score += 16.0
         elif is_known:
@@ -1211,8 +2344,8 @@ def _build_tree_queue(
         if rid in frontier_rids or root in frontier_rids:
             item_score += 10.0
         item_score += max(0, 2 - depth) * 6.0
-        if audit_res and str(audit_res.get("severity", "")).lower() == "warn":
-            item_score -= 10.0 * float(audit_res.get("score") or 0.5)
+        if isinstance(audit_res, dict) and str(audit_res.get("severity", "")).lower() == "warn":
+            item_score -= 10.0 * _safe_float(audit_res.get("score"), 0.5)
         item_score = round(item_score, 2)
 
         counts[tier] += 1
@@ -1231,10 +2364,16 @@ def _build_tree_queue(
             "open_hs": open_hs,
             "reduced_hs": sorted(reduced_hs),
             "file_size": file_size,
+            "true_last_leaf": true_last_leaf,
             "tractability_score": item_score,
             "hypothesis_scores": hyp_scores,
             "targets": [f"{rid}.{h}" for h in open_hs],
         }
+        if needs_fetch:
+            rec["needs_fetch"] = True
+        if audit_mtime_ns is not None and audit_size is not None:
+            rec["audit_mtime_ns"] = audit_mtime_ns
+            rec["audit_size"] = audit_size
         if is_confirmed:
             rec["open_review"] = "confirmed"
         if rid in frontier_rids or root in frontier_rids:
@@ -1296,6 +2435,10 @@ def _build_root_queue(
     skip_idx: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]],
     raced_idx: dict[str, str],
     audit_cache: dict[str, dict[str, Any] | None],
+    *,
+    stmt_mtimes: dict[str, int] | None = None,
+    persisted_audit_cache: dict[str, dict[str, Any]] | None = None,
+    persisted_audit_dirty: list[bool] | None = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
     flagged_roots = open_review.get("flagged", set())
@@ -1305,7 +2448,9 @@ def _build_root_queue(
     comm_items: list[dict[str, Any]] = []
 
     def _excluded(pid: str) -> bool:
-        if pid in ours_done or pid in zfc_excluded:
+        if pid in ours_done:
+            return True
+        if _any_lineage_in_set(pid, zfc_excluded, twins_map, oma_root):
             return True
         if _any_lineage_in_set(pid, flagged_roots, twins_map, oma_root):
             return True
@@ -1327,29 +2472,34 @@ def _build_root_queue(
         if _ERDOS_UNPROVABLE_RE.search(erdos_state) or _ZFC_UNDECIDABLE_RE.search(erdos_state):
             continue
         if kind in ("known", "warmup") or pid in settled_known:
+            safe_pair = _safe_oma_lean_path(oma_root, "statements", pid)
+            if safe_pair is None:
+                continue
+            _, safe_sp = safe_pair
             stmt_entry = local_stmt_scan.get(pid)
-            sp = stmt_entry[0] if stmt_entry is not None else (oma_root / "statements" / f"{pid}.lean")
+            sp = stmt_entry[0] if stmt_entry is not None else safe_sp
             file_size = stmt_entry[1] if stmt_entry is not None else None
-            audit_res = _audit_statement_for_root(
+            stmt_mt = stmt_mtimes.get(pid) if stmt_mtimes is not None else None
+            stmt_meta = _load_statement_metadata(oma_root, pid, catalog=catalog, open_review=open_review)
+            audit_res, feats, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
                 cfg,
                 pid,
-                stmt_path=(sp if sp.is_file() else None),
-                metadata=entry,
+                stmt_path=(sp if stmt_entry is not None or sp.is_file() else None),
+                stmt_mtime_ns=stmt_mt,
+                stmt_size=file_size,
+                metadata=stmt_meta,
+                need_features=(stmt_entry is not None and (file_size is None or file_size <= COMPACT_MAX_BYTES * 2)),
                 audit_cache=audit_cache,
+                persisted_cache=persisted_audit_cache,
+                persisted_dirty=persisted_audit_dirty,
             )
             if _is_audit_blocked(audit_res):
                 continue
-            raw_txt: str | None = None
-            if sp.is_file() and (file_size is None or file_size <= COMPACT_MAX_BYTES * 2):
-                try:
-                    raw_txt = sp.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    raw_txt = None
-            diff = int(entry.get("difficulty") or 50)
+            diff = _safe_int(entry.get("difficulty"), 50)
             eff_kind = kind or "settled_known"
             is_confirmed = pid in confirmed_roots
-            t_score = _score_statement_text(
-                raw_txt,
+            t_score = _score_from_statement_features(
+                feats if (file_size is None or file_size <= COMPACT_MAX_BYTES * 2) else None,
                 file_size=file_size,
                 difficulty=diff,
                 kind=eff_kind,
@@ -1365,6 +2515,9 @@ def _build_root_queue(
                 "file_size": file_size,
                 "tractability_score": t_score,
             }
+            if audit_mtime_ns is not None and audit_size is not None:
+                rec["audit_mtime_ns"] = audit_mtime_ns
+                rec["audit_size"] = audit_size
             if is_confirmed:
                 rec["open_review"] = "confirmed"
             known_items.append(rec)
@@ -1372,33 +2525,37 @@ def _build_root_queue(
     for sid in sorted(stmts_set):
         if sid in catalog or _excluded(sid):
             continue
+        safe_pair = _safe_oma_lean_path(oma_root, "statements", sid)
+        if safe_pair is None:
+            continue
+        _, safe_sp = safe_pair
         stmt_entry = local_stmt_scan.get(sid)
-        sp = stmt_entry[0] if stmt_entry is not None else (oma_root / "statements" / f"{sid}.lean")
+        sp = stmt_entry[0] if stmt_entry is not None else safe_sp
         file_size = stmt_entry[1] if stmt_entry is not None else None
-
-        audit_res = _audit_statement_for_root(
+        stmt_mt = stmt_mtimes.get(sid) if stmt_mtimes is not None else None
+        stmt_meta = _load_statement_metadata(oma_root, sid, catalog=catalog, open_review=open_review)
+        audit_res, feats, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
             cfg,
             sid,
-            stmt_path=(sp if sp.is_file() else None),
+            stmt_path=(sp if stmt_entry is not None or sp.is_file() else None),
+            stmt_mtime_ns=stmt_mt,
+            stmt_size=file_size,
+            metadata=stmt_meta,
+            need_features=True,
             audit_cache=audit_cache,
+            persisted_cache=persisted_audit_cache,
+            persisted_dirty=persisted_audit_dirty,
         )
         if _is_audit_blocked(audit_res):
             continue
-
-        raw_txt = None
-        if sp.is_file():
-            try:
-                raw_txt = sp.read_text(encoding="utf-8", errors="replace")
-                if OPEN_CONJ_DOC_RE.search(raw_txt):
-                    continue
-            except OSError:
-                raw_txt = None
+        if isinstance(feats, dict) and feats.get("open_conj"):
+            continue
 
         pool = "known" if sid in settled_known else "community"
         eff_kind = "settled_known" if pool == "known" else "community"
         is_confirmed = sid in confirmed_roots
-        t_score = _score_statement_text(
-            raw_txt,
+        t_score = _score_from_statement_features(
+            feats,
             file_size=file_size,
             difficulty=50,
             kind=eff_kind,
@@ -1414,6 +2571,9 @@ def _build_root_queue(
             "file_size": file_size,
             "tractability_score": t_score,
         }
+        if audit_mtime_ns is not None and audit_size is not None:
+            rec["audit_mtime_ns"] = audit_mtime_ns
+            rec["audit_size"] = audit_size
         if is_confirmed:
             rec["open_review"] = "confirmed"
         (known_items if pool == "known" else comm_items).append(rec)
@@ -1484,9 +2644,9 @@ def _worker_shard_match(key: str, worker: str, worker_names: list[str]) -> bool:
 def _rescue_bundle_to_candidate(bundle: dict[str, Any]) -> dict[str, Any]:
     pid = clean_problem_id(str(bundle.get("problem_id") or ""))
     analysis = bundle.get("analysis") if isinstance(bundle.get("analysis"), dict) else {}
-    helpers = int(analysis.get("proven_helper_count") or 0)
-    sorries = int(analysis.get("sorry_count") or 0)
-    total_decls = int(analysis.get("total_theorems_lemmas") or 0)
+    helpers = _safe_int(analysis.get("proven_helper_count"), 0)
+    sorries = _safe_int(analysis.get("sorry_count"), 0)
+    total_decls = _safe_int(analysis.get("total_theorems_lemmas"), 0)
     depth = reduction_depth(pid)
     score = round(100.0 + helpers * 15.0 - sorries * 8.0, 2)
     return {
@@ -1511,9 +2671,13 @@ def _read_queue_json_if_present(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else None
-    except (OSError, json.JSONDecodeError):
+        raw = _loads_strict_json(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        if "items" in raw and not isinstance(raw.get("items"), list):
+            return None
+        return raw
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
         return None
 
 
@@ -1547,8 +2711,15 @@ def _build_live_closed_nodes(
                 hc = clean_problem_id(str(h))
                 if hc:
                     live_solved.add(f"{rid}.{hc}" if re.fullmatch(r"H\d+", hc) else hc)
-            if item.get("hs_verified", True):
-                all_hs_raw = item.get("all_hs") if isinstance(item.get("all_hs"), list) else list(dict.fromkeys([*done_hs, *open_hs]))
+            raw_all_hs = item.get("all_hs")
+            has_explicit_all_hs = isinstance(raw_all_hs, list) and bool(raw_all_hs)
+            hs_verified = (
+                item.get("hs_verified") is True
+                if "hs_verified" in item
+                else has_explicit_all_hs
+            )
+            if hs_verified:
+                all_hs_raw = raw_all_hs if isinstance(raw_all_hs, list) else list(dict.fromkeys([*done_hs, *open_hs]))
                 if all_hs_raw:
                     live_graph[rid] = [
                         f"{rid}.{hc}" if re.fullmatch(r"H\d+", hc) else hc
@@ -1616,30 +2787,53 @@ def next_targets(
     raced_idx = load_raced_index(cfg)
     batch_idx = load_sibling_batch_index(cfg)
     audit_cache: dict[str, dict[str, Any] | None] = {}
+    persisted_audit_cache = _load_stmt_audit_cache(cfg)
+    lazy_meta_loaded = False
+    lazy_catalog: dict[str, dict[str, Any]] = {}
+    lazy_open_review: dict[str, set[str]] = {"confirmed": set(), "flagged": set(), "known": set()}
+
+    def _ensure_lazy_metadata() -> tuple[dict[str, dict[str, Any]], dict[str, set[str]]]:
+        nonlocal lazy_meta_loaded, lazy_catalog, lazy_open_review
+        if not lazy_meta_loaded:
+            lazy_catalog, _ = _load_catalog_sources_checked(oma_root)
+            lazy_open_review, _ = _load_open_review_checked(oma_root)
+            lazy_meta_loaded = True
+        return lazy_catalog, lazy_open_review
 
     def _load_or_rebuild(q_kind: str) -> dict[str, Any] | None:
         qp = cfg.paths.root_queue if q_kind == "root" else cfg.paths.tree_queue
         loaded = _read_queue_json_if_present(qp)
         if loaded is not None:
             return loaded
-        # Route cache-miss/corruption refresh through ComputeBackend
-        backend = load_backend(cfg)
-        backend.refresh_queues(
-            QueueRefreshRequest(
-                kinds=(q_kind,),
-                max_depth=int(cfg.data.get("discovery", {}).get("max_depth", 2)),
-                ours_done=frozenset(_ours_done_problems(cfg)),
+        lock_name = ".refresh_root.lock" if q_kind == "root" else ".refresh_tree.lock"
+        lock_path = cfg.paths.claims_dir / lock_name
+        with file_lock(lock_path, timeout_sec=60.0) as have_lock:
+            loaded = _read_queue_json_if_present(qp)
+            if loaded is not None or not have_lock:
+                return loaded
+            # Route cache-miss/corruption refresh through ComputeBackend
+            backend = load_backend(cfg)
+            backend.refresh_queues(
+                QueueRefreshRequest(
+                    kinds=(q_kind,),
+                    max_depth=_safe_int(cfg.data.get("discovery", {}).get("max_depth"), 2),
+                    ours_done=frozenset(_ours_done_problems(cfg)),
+                )
             )
-        )
-        return _read_queue_json_if_present(qp)
+            return _read_queue_json_if_present(qp)
 
     tree_data: dict[str, Any] | None = None
     root_data: dict[str, Any] | None = None
+    mode_norm = (mode or "tree").strip().lower()
+    want_both = mode_norm in ("both", "all")
 
     if pool_tier == "rescue_only":
         tree_data = _read_queue_json_if_present(cfg.paths.tree_queue)
+    elif want_both:
+        tree_data = _load_or_rebuild("tree")
+        root_data = _load_or_rebuild("root")
     else:
-        primary_kind = "root" if mode == "root" else "tree"
+        primary_kind = "root" if mode_norm == "root" else "tree"
         if primary_kind == "root":
             root_data = _load_or_rebuild("root")
             tree_data = _read_queue_json_if_present(cfg.paths.tree_queue)
@@ -1650,22 +2844,87 @@ def next_targets(
 
     live_closed = _build_live_closed_nodes(tree_data, batch_idx)
 
-    def _target_is_eligible(tid: str) -> bool:
-        if not tid or tid in active_locks:
+    def _audit_hint_for_item(item: dict[str, Any]) -> tuple[int, int] | None:
+        am = item.get("audit_mtime_ns")
+        az = item.get("audit_size")
+        if (
+            isinstance(am, int)
+            and not isinstance(am, bool)
+            and isinstance(az, int)
+            and not isinstance(az, bool)
+        ):
+            return (am, az)
+        return None
+
+    def _target_is_eligible(tid: str, *, audit_hint: tuple[int, int] | None = None) -> bool:
+        clean_tid = clean_problem_id(tid)
+        if not clean_tid or clean_tid in active_locks or tid in active_locks:
             return False
-        if is_famous_or_filtered_target(tid):
+        if active_list:
+            lock_conflict = claims._check_active_lock_conflicts(
+                cfg,
+                "__discover_probe__",
+                clean_tid,
+                active_list,
+                allow_overlap=True,
+                twins_map=twins_map,
+            )
+            if lock_conflict is not None and lock_conflict.exit_code != claims.RC_MAX_CLAIMS:
+                return False
+        if is_famous_or_filtered_target(clean_tid):
             return False
-        if _any_lineage_in_set(tid, live_closed, twins_map, oma_root):
+        if _any_lineage_in_set(clean_tid, live_closed, twins_map, oma_root):
             return False
-        if is_problem_skipped(cfg, tid, skip_index=skip_idx, twins_map=twins_map):
+        if is_problem_skipped(cfg, clean_tid, skip_index=skip_idx, twins_map=twins_map):
             return False
-        if find_raced_cache(cfg, tid, raced_index=raced_idx, twins_map=twins_map):
+        if find_raced_cache(cfg, clean_tid, raced_index=raced_idx, twins_map=twins_map):
             return False
-        if find_sibling_batch_hit(cfg, tid, batch_index=batch_idx, twins_map=twins_map):
+        if find_sibling_batch_hit(cfg, clean_tid, batch_index=batch_idx, twins_map=twins_map):
             return False
-        audit_res = _audit_statement_for_root(cfg, tid, audit_cache=audit_cache)
-        if _is_audit_blocked(audit_res):
-            return False
+        if _statement_auditor_enabled(cfg):
+            clean_root = re.sub(r"\.R\d+.*$", "", clean_tid)
+            if clean_root in audit_cache:
+                audit_res = audit_cache[clean_root]
+            else:
+                stmt_pair = _safe_oma_lean_path(oma_root, "statements", clean_root)
+                if stmt_pair is None:
+                    audit_res = None
+                    audit_cache[clean_root] = None
+                else:
+                    _, sp = stmt_pair
+                    if not sp.is_file():
+                        audit_res = None
+                        audit_cache[clean_root] = None
+                    else:
+                        try:
+                            st = sp.stat()
+                            cur_mt, cur_sz = int(st.st_mtime_ns), int(st.st_size)
+                        except OSError:
+                            cur_mt, cur_sz = None, None
+                        if audit_hint is not None and cur_mt == audit_hint[0] and cur_sz == audit_hint[1]:
+                            audit_res = None
+                            audit_cache[clean_root] = None
+                        else:
+                            cat_map, or_map = _ensure_lazy_metadata()
+                            stmt_meta = _load_statement_metadata(
+                                oma_root,
+                                clean_root,
+                                catalog=cat_map,
+                                open_review=or_map,
+                            )
+                            audit_res, _, _, _ = _audit_and_extract_root_info(
+                                cfg,
+                                clean_root,
+                                stmt_path=sp,
+                                stmt_mtime_ns=cur_mt,
+                                stmt_size=cur_sz,
+                                metadata=stmt_meta,
+                                need_features=False,
+                                audit_cache=audit_cache,
+                                persisted_cache=persisted_audit_cache,
+                            )
+            if _is_audit_blocked(audit_res):
+                return False
         return True
 
     # Load open rescue bundles via rescue.list_rescue_bundles(cfg, include_claimed=False)
@@ -1708,7 +2967,7 @@ def next_targets(
         item_order: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         raw_seq = item_order if item_order is not None else (data_obj.get("items", []) if data_obj else [])
-        if not raw_seq:
+        if not isinstance(raw_seq, list) or not raw_seq:
             return []
         out: list[dict[str, Any]] = []
         for item in raw_seq:
@@ -1719,20 +2978,27 @@ def next_targets(
             key = str(item.get("rid", ""))
             if not unsharded and w and not _worker_shard_match(key, w, active_queue_workers):
                 continue
-            for tid in item.get("targets", []):
-                if not _target_is_eligible(str(tid)):
+            targets = item.get("targets", [])
+            if not isinstance(targets, list):
+                continue
+            hint = _audit_hint_for_item(item)
+            open_hs = item.get("open_hs", [])
+            open_count = len(open_hs) if isinstance(open_hs, list) else 0
+            for tid in targets:
+                if not _target_is_eligible(str(tid), audit_hint=hint):
                     continue
                 out.append(
                     {
                         "target": str(tid),
                         "tier": item.get("tier"),
-                        "depth": int(item.get("depth") or reduction_depth(str(tid))),
-                        "open_leaves": len(item.get("open_hs", [])),
+                        "depth": _safe_int(item.get("depth"), reduction_depth(str(tid))),
+                        "open_leaves": open_count,
                         "total_leaves": item.get("total_h"),
                         "kind": item.get("kind"),
                         "source": "tree",
+                        "true_last_leaf": bool(item.get("true_last_leaf")),
                         "root_family": item.get("root_family") or extract_root_family(str(tid)),
-                        "tractability_score": float(item.get("tractability_score") or 0.0),
+                        "tractability_score": _safe_float(item.get("tractability_score"), 0.0),
                     }
                 )
             if len(out) >= max_scan:
@@ -1742,16 +3008,26 @@ def next_targets(
     def _collect_root_candidates(data_obj: dict[str, Any] | None, *, respect_tier_filter: bool = True) -> list[dict[str, Any]]:
         if not data_obj:
             return []
-        out: list[dict[str, Any]] = []
-        for item in data_obj.get("items", []):
+        raw_items = data_obj.get("items", [])
+        if not isinstance(raw_items, list):
+            return []
+        priority_items: list[dict[str, Any]] = []
+        other_items: list[dict[str, Any]] = []
+        for item in raw_items:
             if not isinstance(item, dict):
                 continue
+            if str(item.get("kind") or "") in ("warmup", "settled_known"):
+                priority_items.append(item)
+            else:
+                other_items.append(item)
+        out: list[dict[str, Any]] = []
+        for item in (*priority_items, *other_items):
             if respect_tier_filter and tier != "all" and item.get("pool") != tier:
                 continue
             tid = str(item.get("id", ""))
             if not unsharded and w and not _worker_shard_match(tid, w, active_queue_workers):
                 continue
-            if not _target_is_eligible(tid):
+            if not _target_is_eligible(tid, audit_hint=_audit_hint_for_item(item)):
                 continue
             out.append(
                 {
@@ -1763,7 +3039,7 @@ def next_targets(
                     "kind": item.get("kind"),
                     "source": "root",
                     "root_family": item.get("root_family") or extract_root_family(tid),
-                    "tractability_score": float(item.get("tractability_score") or 0.0),
+                    "tractability_score": _safe_float(item.get("tractability_score"), 0.0),
                 }
             )
             if len(out) >= max_scan:
@@ -1792,25 +3068,28 @@ def next_targets(
         ordered_deep_items = sorted(
             raw_tree_items,
             key=lambda it: (
-                0 if int(it.get("depth") or 0) >= 2 else (1 if int(it.get("depth") or 0) >= 1 else 2),
-                0 if int(it.get("total_h") or 1) >= 2 else 1,
-                -float(it.get("tractability_score") or 0.0),
+                0 if _safe_int(it.get("depth"), 0) >= 2 else (1 if _safe_int(it.get("depth"), 0) >= 1 else 2),
+                0 if _safe_int(it.get("total_h"), 1) >= 2 else 1,
+                -_safe_float(it.get("tractability_score"), 0.0),
             ),
         )
         tree_cands = _collect_tree_candidates(
             tree_data,
-            respect_tier_filter=(mode == "tree" or tier != "all"),
+            respect_tier_filter=(mode_norm == "tree" or tier != "all"),
             item_order=ordered_deep_items,
         )
-        root_cands = _collect_root_candidates(root_data, respect_tier_filter=(mode == "root"))
-        deep_trees = [c for c in tree_cands if int(c.get("depth") or 0) >= 1]
-        other_trees = [c for c in tree_cands if int(c.get("depth") or 0) < 1]
-        if mode == "root":
+        root_cands = _collect_root_candidates(root_data, respect_tier_filter=(mode_norm == "root" or (want_both and tier != "all")))
+        deep_trees = [c for c in tree_cands if _safe_int(c.get("depth"), 0) >= 1]
+        other_trees = [c for c in tree_cands if _safe_int(c.get("depth"), 0) < 1]
+        if mode_norm == "root":
             candidates = _dedup_candidates(rescue_candidates + deep_trees + root_cands + other_trees)
+        elif want_both:
+            blended_dt = _blend_weighted_slates([(1, root_cands), (2, deep_trees)], limit=max_scan)
+            candidates = _dedup_candidates(rescue_candidates + blended_dt + other_trees)
         else:
             candidates = _dedup_candidates(rescue_candidates + deep_trees + other_trees + root_cands)
     elif pool_tier == "roots_and_leaves":
-        if mode == "root":
+        if mode_norm == "root":
             candidates = _dedup_candidates(_collect_root_candidates(root_data, respect_tier_filter=True))
         else:
             raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
@@ -1819,9 +3098,9 @@ def next_targets(
                 raw_tree_items,
                 key=lambda it: (
                     0
-                    if (int(it.get("depth") or 0) == 1 and str(it.get("tier") or "") == "P3_untouched_gems")
-                    else (1 if int(it.get("depth") or 0) == 1 else 2),
-                    -float(it.get("tractability_score") or 0.0),
+                    if (_safe_int(it.get("depth"), 0) == 1 and str(it.get("tier") or "") == "P3_untouched_gems")
+                    else (1 if _safe_int(it.get("depth"), 0) == 1 else 2),
+                    -_safe_float(it.get("tractability_score"), 0.0),
                 ),
             )
             tree_cands = _collect_tree_candidates(
@@ -1829,54 +3108,197 @@ def next_targets(
                 respect_tier_filter=True,
                 item_order=ordered_leaf_items,
             )
-            root_cands = _collect_root_candidates(root_data, respect_tier_filter=False) if tier == "all" else []
+            root_cands = _collect_root_candidates(root_data, respect_tier_filter=(want_both and tier != "all")) if (tier == "all" or want_both) else []
             compact_p3 = [
                 c
                 for c in tree_cands
-                if int(c.get("depth") or 0) == 1 and str(c.get("tier") or "") == "P3_untouched_gems"
+                if _safe_int(c.get("depth"), 0) == 1 and str(c.get("tier") or "") == "P3_untouched_gems"
             ]
             other_d1 = [
                 c
                 for c in tree_cands
-                if int(c.get("depth") or 0) == 1 and str(c.get("tier") or "") != "P3_untouched_gems"
+                if _safe_int(c.get("depth"), 0) == 1 and str(c.get("tier") or "") != "P3_untouched_gems"
             ]
-            deeper = [c for c in tree_cands if int(c.get("depth") or 0) >= 2]
+            deeper = [c for c in tree_cands if _safe_int(c.get("depth"), 0) >= 2]
             prioritized_front = _blend_weighted_slates([(1, root_cands), (1, compact_p3)], limit=max_scan)
             candidates = _dedup_candidates(prioritized_front + other_d1 + deeper)
     else:
-        # pool_tier == "any": top open rescues + balanced multi-tier slate
+        # pool_tier == "any": top open rescues + verified closers + balanced multi-tier slate
+        def _is_closer_tree(it: dict[str, Any]) -> bool:
+            return bool(it.get("true_last_leaf")) or str(it.get("tier") or "") == "P0a_known_closers"
+
         if tier.lower().startswith("rescue"):
             candidates = _dedup_candidates(rescue_candidates)
-        else:
-            slate = (
-                _collect_root_candidates(root_data, respect_tier_filter=True)
-                if mode == "root"
-                else _collect_tree_candidates(tree_data, respect_tier_filter=True)
+        elif want_both:
+            raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
+            ordered_any_items = (
+                [it for it in raw_tree_items if _is_closer_tree(it)]
+                + [it for it in raw_tree_items if not _is_closer_tree(it)]
             )
+            root_slate = _collect_root_candidates(root_data, respect_tier_filter=True)
+            tree_slate = _collect_tree_candidates(
+                tree_data,
+                respect_tier_filter=True,
+                item_order=ordered_any_items,
+            )
+            closer_trees = [c for c in tree_slate if _is_closer_tree(c)]
+            general_trees = [c for c in tree_slate if not _is_closer_tree(c)]
+            slate = _blend_weighted_slates([(1, root_slate), (1, general_trees)], limit=max_scan)
             if rescue_candidates and tier == "all":
                 head_cap = max(1, top // 3)
-                head_rescues = rescue_candidates[:head_cap]
-                tail_rescues = rescue_candidates[head_cap:]
-                candidates = _dedup_candidates(head_rescues + slate + tail_rescues)
+                candidates = _dedup_candidates(
+                    rescue_candidates[:head_cap] + closer_trees + slate + rescue_candidates[head_cap:]
+                )
             else:
-                candidates = _dedup_candidates(slate)
+                candidates = _dedup_candidates(closer_trees + slate)
+        else:
+            if mode_norm == "root":
+                slate = _collect_root_candidates(root_data, respect_tier_filter=True)
+                if rescue_candidates and tier == "all":
+                    head_cap = max(1, top // 3)
+                    candidates = _dedup_candidates(rescue_candidates[:head_cap] + slate + rescue_candidates[head_cap:])
+                else:
+                    candidates = _dedup_candidates(slate)
+            else:
+                raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
+                ordered_any_items = (
+                    [it for it in raw_tree_items if _is_closer_tree(it)]
+                    + [it for it in raw_tree_items if not _is_closer_tree(it)]
+                )
+                tree_slate = _collect_tree_candidates(
+                    tree_data,
+                    respect_tier_filter=True,
+                    item_order=ordered_any_items,
+                )
+                closer_trees = [c for c in tree_slate if _is_closer_tree(c)]
+                general_trees = [c for c in tree_slate if not _is_closer_tree(c)]
+                if rescue_candidates and tier == "all":
+                    head_cap = max(1, top // 3)
+                    head_rescues = rescue_candidates[:head_cap]
+                    tail_rescues = rescue_candidates[head_cap:]
+                    candidates = _dedup_candidates(head_rescues + closer_trees + general_trees + tail_rescues)
+                else:
+                    candidates = _dedup_candidates(closer_trees + general_trees)
+
+    # Filter out unregistered 4th+ split reduction IDs (probe live only when live_pending_check is enabled)
+    tree_for_unreg = [c for c in candidates if c.get("source") == "tree"]
+    if tree_for_unreg:
+        unreg_rids = _fetch_unregistered_rids(
+            cfg,
+            tree_for_unreg,
+            max_probe=(60 if live_pending_check else 0),
+        )
+        if unreg_rids:
+            candidates = [
+                c
+                for c in candidates
+                if c.get("source") != "tree"
+                or not any(
+                    cand_id in unreg_rids
+                    for aid in ancestor_ids(str(c.get("target") or ""))
+                    for cand_id in (aid, reduction_prefix_of(aid))
+                    if cand_id
+                )
+            ]
 
     # Advance through candidate chunks on live pending checks, caching hits so contested heads don't starve discovery
+    live_race_ok = True
     if live_pending_check and candidates:
+        disc_cfg = cfg.data.get("discovery") if isinstance(cfg.data, dict) else {}
+        allow_rse = (
+            bool(disc_cfg.get("allow_reported_solved_elsewhere", False))
+            if isinstance(disc_cfg, dict)
+            else False
+        )
+        settled_checked = 0
+        settled_max_probe = 8
         filtered: list[dict[str, Any]] = []
         chunk_sz = max(top * 2, 15)
         for offset in range(0, len(candidates), chunk_sz):
             chunk = candidates[offset : offset + chunk_sz]
-            raced_map, api_ok, _ = check_live_race_status(
+            raced_map, api_ok, err_msg = check_live_race_status(
                 cfg,
                 [c["target"] for c in chunk],
                 timeout=6,
                 include_desk_taken=False,
                 update_cache=True,
             )
+            if not api_ok:
+                live_race_ok = False
+                reason = (err_msg or "API error").strip()[:200]
+                print(
+                    f"[warn] live race check unavailable ({reason}); returned candidate(s) are unverified.",
+                    file=sys.stderr,
+                )
+                log_event(
+                    cfg,
+                    w or "fleet",
+                    "discover_race_unverified",
+                    touch_hb=False,
+                    mode=mode,
+                    error=reason,
+                    unverified_count=len(chunk),
+                )
             for c in chunk:
                 if c["target"] in raced_map:
                     continue
+                if (
+                    not allow_rse
+                    and c.get("source") == "root"
+                    and str(c.get("kind") or "") == "settled_known"
+                    and settled_checked < settled_max_probe
+                    and time.time() >= http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE)
+                ):
+                    settled_checked += 1
+                    rid_root = clean_problem_id(str(c["target"]))
+                    try:
+                        rse_reason = http_util.check_reported_solved_elsewhere(
+                            rid_root, timeout=4, cfg=cfg, use_cache=True
+                        )
+                    except Exception:
+                        rse_reason = None
+                    if rse_reason:
+                        claims.add_raced_cache(cfg, rid_root, rse_reason, permanent=False)
+                        continue
+                    if time.time() >= http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+                        try:
+                            meta = http_util.fetch_problem_meta(
+                                rid_root, timeout=5, cfg=cfg, use_cache=True
+                            )
+                        except Exception:
+                            meta = None
+                        if isinstance(meta, dict):
+                            m_state = str(meta.get("state") or "").lower()
+                            if meta.get("solved") is True:
+                                claims.add_raced_cache(
+                                    cfg, rid_root, f"{rid_root} already solved on lefttosolve.com", permanent=True
+                                )
+                                continue
+                            if meta.get("refuted") is True or m_state == "refuted":
+                                claims.add_raced_cache(
+                                    cfg, rid_root, f"{rid_root} already refuted on lefttosolve.com", permanent=True
+                                )
+                                continue
+                            if meta.get("blocked") is True:
+                                claims.add_raced_cache(
+                                    cfg, rid_root, f"{rid_root} marked blocked on lefttosolve.com", permanent=True
+                                )
+                                continue
+                            if m_state == "flagged":
+                                claims.add_raced_cache(
+                                    cfg, rid_root, f"{rid_root} is flagged on lefttosolve.com", permanent=True
+                                )
+                                continue
+                            if m_state == "reported":
+                                claims.add_raced_cache(
+                                    cfg,
+                                    rid_root,
+                                    f"{rid_root} is reported solved elsewhere on lefttosolve.com",
+                                    permanent=False,
+                                )
+                                continue
+                if not api_ok:
+                    c = {**c, "live_race_verified": False, "live_race_error": (err_msg or "API error").strip()[:200]}
                 filtered.append(c)
                 if len(filtered) >= top:
                     break
@@ -1886,5 +3308,13 @@ def next_targets(
     else:
         result = candidates[:top]
 
-    log_event(cfg, w or "fleet", "discover", mode=mode, pool_tier=pool_tier, returned=len(result))
+    log_event(
+        cfg,
+        w or "fleet",
+        "discover",
+        mode=mode,
+        pool_tier=pool_tier,
+        returned=len(result),
+        live_race_ok=live_race_ok,
+    )
     return result

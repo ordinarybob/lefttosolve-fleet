@@ -1,20 +1,40 @@
-"""Harness-agnostic event ledger (rotated & tail-read), heartbeats, and Maildir-atomic file inbox."""
+"""Harness-agnostic event ledger (locked, rotated & tail-read), heartbeats, and Maildir-atomic file inbox."""
 from __future__ import annotations
 
 import json
+import math
 import os
-import subprocess
 import sys
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from .config import FleetConfig, atomic_write_text, normalize_worker_id
+from .config import (
+    FleetConfig,
+    atomic_write_text,
+    file_lock,
+    is_link_or_junction,
+    is_workspace_trusted_for_plugins,
+    normalize_worker_id,
+    redact_mapping,
+    redact_text_secrets,
+    replace_with_retry,
+)
+from .resources import run_managed_subprocess
 
 _EVENTS_ROTATE_BYTES = 10 * 1024 * 1024  # 10 MiB
 _EVENTS_KEEP_ARCHIVES = 3
+_BUS_ROTATE_BYTES = 2 * 1024 * 1024  # 2 MiB
+_BUS_KEEP_ARCHIVES = 1
+_BUS_MAX_SUMMARY_BYTES = 1024
+_BUS_MAX_PAYLOAD_BYTES = 12 * 1024  # Keep serialized bus rows comfortably under 16 KiB
+_BUS_MAX_META_BYTES = 64
+_JSONL_LOCK_TIMEOUT_SEC = 5.0
+_MAX_ROTATED_ARCHIVES_SCAN = 10
+_TAIL_SKEW_TOLERANCE_SEC = 60.0
+_TAIL_OUT_OF_ORDER_STREAK = 8
 _INBOX_ACKED_RETENTION_SEC = 7 * 86400
 _NON_WORKER_HEARTBEAT_IDS = frozenset({"fleet", "overseer", "daemon_ctl", "refresher", "hygiene"})
 
@@ -22,6 +42,8 @@ FEED_EVENT_KINDS: frozenset[str] = frozenset(
     {
         "nudge_sent",
         "nudge_hook_fail",
+        "nudge_hook_skipped_untrusted",
+        "probe_cmd_skipped_untrusted",
         "race_check",
         "race_check_ownerless_lock",
         "hygiene_reap",
@@ -36,6 +58,7 @@ FEED_EVENT_KINDS: frozenset[str] = frozenset(
         "queue_exhaustion_approaching",
         "rescue_created",
         "rescue_claimed",
+        "rescue_resolved",
         "pool_cooldown",
         "pool_cooldown_expired",
         "bus_advisory",
@@ -63,35 +86,176 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def append_jsonl(path: Path, obj: dict[str, Any]) -> None:
-    """Append one UTF-8 JSON line safely, repairing any torn trailing line lacking `\\n`."""
-    payload = (json.dumps(obj, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+def _sanitize_json_value(val: Any, _seen: set[int] | None = None) -> Any:
+    """Recursively convert non-finite floats (NaN/Inf) to None for strict RFC-8259 JSON encoding."""
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        seen = _seen if _seen is not None else set()
+        oid = id(val)
+        if oid in seen:
+            return None
+        seen.add(oid)
+        try:
+            out: dict[Any, Any] = {}
+            for k, v in val.items():
+                if isinstance(k, float) and not math.isfinite(k):
+                    ck: Any = str(k)
+                else:
+                    ck = k
+                out[ck] = _sanitize_json_value(v, seen)
+            return out
+        finally:
+            seen.discard(oid)
+    if isinstance(val, list):
+        seen = _seen if _seen is not None else set()
+        oid = id(val)
+        if oid in seen:
+            return None
+        seen.add(oid)
+        try:
+            return [_sanitize_json_value(item, seen) for item in val]
+        finally:
+            seen.discard(oid)
+    if isinstance(val, tuple):
+        seen = _seen if _seen is not None else set()
+        oid = id(val)
+        if oid in seen:
+            return None
+        seen.add(oid)
+        try:
+            return [_sanitize_json_value(item, seen) for item in val]
+        finally:
+            seen.discard(oid)
+    return val
+
+
+def _truncate_utf8_text(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _parse_ts_epoch(obj: dict[str, Any]) -> float | None:
+    """Extract a finite numeric ts_epoch from a JSONL dict, or None if absent/invalid."""
+    raw = obj.get("ts_epoch")
+    if raw is None or isinstance(raw, bool):
+        return None
+    if not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        fv = float(raw)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not math.isfinite(fv):
+        return None
+    return fv
+
+
+def _write_ephemeral_text(path: Path, text: str) -> None:
+    """Atomically replace an ephemeral file (such as heartbeats) without calling os.fsync()."""
+    if is_link_or_junction(path) or is_link_or_junction(path.parent):
+        raise ValueError(f"Refusing to write ephemeral file through symlink/junction: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as f:
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        prefix = b""
-        if size > 0:
-            f.seek(size - 1, os.SEEK_SET)
-            if f.read(1) != b"\n":
-                prefix = b"\n"
+    if is_link_or_junction(path) or is_link_or_junction(path.parent):
+        raise ValueError(f"Refusing to write ephemeral file through symlink/junction: {path}")
+    data = text.replace("\r\n", "\n").encode("utf-8")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
+    try:
+        with tmp.open("wb") as f:
+            f.write(data)
+        replace_with_retry(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _rotate_jsonl_locked(path: Path, *, max_bytes: int, backups: int) -> None:
+    """Rotate `path` -> `.1` -> ... -> `.{backups}` while the caller holds the sidecar lock."""
+    if max_bytes <= 0 or backups <= 0:
+        return
+    if is_link_or_junction(path):
+        raise ValueError(f"Refusing to rotate symlink/junction: {path}")
+    if not path.is_file():
+        return
+    for idx in range(backups, 0, -1):
+        src = path.with_name(f"{path.name}.{idx}")
+        if is_link_or_junction(src):
+            raise ValueError(f"Refusing to rotate through symlink/junction: {src}")
+        if idx == backups:
+            src.unlink(missing_ok=True)
+        elif src.is_file():
+            dst = path.with_name(f"{path.name}.{idx + 1}")
+            if is_link_or_junction(dst):
+                raise ValueError(f"Refusing to rotate through symlink/junction: {dst}")
+            replace_with_retry(src, dst)
+    dst_first = path.with_name(f"{path.name}.1")
+    if is_link_or_junction(dst_first):
+        raise ValueError(f"Refusing to rotate through symlink/junction: {dst_first}")
+    replace_with_retry(path, dst_first)
+
+
+def append_jsonl_locked(
+    path: Path,
+    record: dict[str, Any],
+    *,
+    max_bytes: int = 0,
+    backups: int = 1,
+) -> None:
+    """Append one strict UTF-8 JSON line under a sidecar OS lock, with optional atomic rotation."""
+    p = Path(path)
+    if is_link_or_junction(p):
+        raise ValueError(f"Refusing to append to symlink/junction: {p}")
+    sanitized = _sanitize_json_value(record)
+    payload = (json.dumps(sanitized, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.with_name(p.name + ".lock")
+    with file_lock(lock_path, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
+        if not have_lock:
+            raise TimeoutError(f"Timed out acquiring JSONL lock: {lock_path}")
+        if is_link_or_junction(p):
+            raise ValueError(f"Refusing to append to symlink/junction: {p}")
+        if max_bytes > 0 and backups > 0 and p.is_file():
+            cur_size = p.stat().st_size
+            if cur_size > 0 and (cur_size >= max_bytes or cur_size + len(payload) > max_bytes):
+                try:
+                    _rotate_jsonl_locked(p, max_bytes=max_bytes, backups=backups)
+                except OSError:
+                    # Windows readers can briefly hold FILE_SHARE_READ-only handles; skip rotation rather than dropping the event.
+                    pass
+        with p.open("a+b") as f:
             f.seek(0, os.SEEK_END)
-        f.write(prefix + payload)
-        f.flush()
+            size = f.tell()
+            prefix = b""
+            if size > 0:
+                f.seek(size - 1, os.SEEK_SET)
+                if f.read(1) != b"\n":
+                    prefix = b"\n"
+                f.seek(0, os.SEEK_END)
+            f.write(prefix + payload)
+            f.flush()
+
+
+def append_jsonl(path: Path, obj: dict[str, Any]) -> None:
+    """Append one UTF-8 JSON line safely under a sidecar lock, repairing torn trailing lines."""
+    append_jsonl_locked(path, obj)
 
 
 def _maybe_rotate_events(path: Path) -> None:
+    p = Path(path)
+    if is_link_or_junction(p) or not p.is_file():
+        return
     try:
-        if not path.is_file() or path.stat().st_size < _EVENTS_ROTATE_BYTES:
+        if p.stat().st_size < _EVENTS_ROTATE_BYTES:
             return
-        for idx in range(_EVENTS_KEEP_ARCHIVES, 0, -1):
-            src = path.with_name(f"{path.name}.{idx}")
-            if idx == _EVENTS_KEEP_ARCHIVES:
-                src.unlink(missing_ok=True)
-            elif src.is_file():
-                src.replace(path.with_name(f"{path.name}.{idx + 1}"))
-        path.replace(path.with_name(f"{path.name}.1"))
-    except OSError:
+        lock_path = p.with_name(p.name + ".lock")
+        with file_lock(lock_path, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
+            if not have_lock or is_link_or_junction(p) or not p.is_file():
+                return
+            if p.stat().st_size >= _EVENTS_ROTATE_BYTES:
+                _rotate_jsonl_locked(p, max_bytes=_EVENTS_ROTATE_BYTES, backups=_EVENTS_KEEP_ARCHIVES)
+    except (OSError, ValueError):
         pass
 
 
@@ -104,7 +268,6 @@ def log_event(
     **fields: Any,
 ) -> None:
     """Append a structured telemetry event and optionally refresh the worker's heartbeat."""
-    cfg.paths.ensure_runtime_dirs()
     w = normalize_worker_id(worker) if worker else "fleet"
     rec: dict[str, Any] = {
         "ts": utc_now_iso(),
@@ -114,9 +277,13 @@ def log_event(
     }
     rec.update(fields)
     try:
-        _maybe_rotate_events(cfg.paths.events_file)
-        append_jsonl(cfg.paths.events_file, rec)
-    except OSError:
+        append_jsonl_locked(
+            cfg.paths.events_file,
+            rec,
+            max_bytes=_EVENTS_ROTATE_BYTES,
+            backups=_EVENTS_KEEP_ARCHIVES,
+        )
+    except (OSError, ValueError, TypeError):
         pass
 
     if touch_hb and w and w not in _NON_WORKER_HEARTBEAT_IDS:
@@ -124,69 +291,168 @@ def log_event(
 
 
 def touch_heartbeat(cfg: FleetConfig, worker: str, **meta: Any) -> None:
-    cfg.paths.heartbeats_dir.mkdir(parents=True, exist_ok=True)
     w = normalize_worker_id(worker, allow_empty=False)
     hb = cfg.paths.heartbeats_dir / f"{w}.json"
-    payload = {"worker": w, "ts": utc_now_iso(), "ts_epoch": round(time.time(), 2)}
+    payload = {"worker": w, "ts": utc_now_iso(), "ts_epoch": round(time.time(), 3)}
     payload.update({k: v for k, v in meta.items() if k not in ("worker", "ts", "ts_epoch")})
     try:
-        atomic_write_text(hb, json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
-    except OSError:
+        sanitized = _sanitize_json_value(payload)
+        _write_ephemeral_text(hb, json.dumps(sanitized, separators=(",", ":"), allow_nan=False) + "\n")
+    except (OSError, ValueError, TypeError):
         pass
 
 
-def _tail_lines_from_eof(path: Path, *, since_epoch: float = 0.0, max_lines: int = 5000) -> list[dict[str, Any]]:
-    """Read JSONL entries backward from EOF in 64 KiB chunks to bound RAM on multi-week logs."""
-    if not path.is_file():
-        return []
+def _tail_jsonl_file(
+    path: Path,
+    *,
+    since_epoch: float = 0.0,
+    max_lines: int = 5000,
+    strict_gt: bool = False,
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Read JSONL dict entries backward from EOF in 64 KiB chunks.
+
+    Returns `(records_oldest_first, hit_boundary)` where `hit_boundary` is True when
+    `max_lines` was filled or consecutive timestamps fell strictly below the skew window.
+    """
+    p = Path(path)
+    if max_lines <= 0 or is_link_or_junction(p) or not p.is_file():
+        return [], False
     chunk_size = 65536
     collected: list[dict[str, Any]] = []
+    below_skew_streak = 0
+    hit_boundary = False
+
+    def _consume_line(raw_b: bytes) -> bool:
+        nonlocal below_skew_streak, hit_boundary
+        raw = raw_b.decode("utf-8", errors="replace").strip()
+        if not raw:
+            return False
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            return False
+        if not isinstance(obj, dict):
+            return False
+        if since_epoch > 0.0:
+            ts_e = _parse_ts_epoch(obj)
+            if ts_e is None:
+                return False
+            out_of_window = (ts_e <= since_epoch) if strict_gt else (ts_e < since_epoch)
+            if out_of_window:
+                if ts_e < since_epoch - _TAIL_SKEW_TOLERANCE_SEC:
+                    below_skew_streak += 1
+                    if below_skew_streak >= _TAIL_OUT_OF_ORDER_STREAK:
+                        hit_boundary = True
+                        return True
+                return False
+            below_skew_streak = 0
+        if predicate is not None and not predicate(obj):
+            return False
+        collected.append(obj)
+        if len(collected) >= max_lines:
+            hit_boundary = True
+            return True
+        return False
+
     try:
-        with path.open("rb") as f:
+        with p.open("rb") as f:
             f.seek(0, os.SEEK_END)
             pos = f.tell()
             carry = b""
             stop = False
-            while pos > 0 and not stop and len(collected) < max_lines:
+            while pos > 0 and not stop:
                 read_sz = min(chunk_size, pos)
                 pos -= read_sz
                 f.seek(pos, os.SEEK_SET)
                 buf = f.read(read_sz) + carry
                 lines = buf.split(b"\n")
                 carry = lines[0]
-                tail_lines = lines[1:]
-                for raw_b in reversed(tail_lines):
-                    raw = raw_b.decode("utf-8", errors="replace").strip()
-                    if not raw:
-                        continue
-                    try:
-                        obj = json.loads(raw)
-                    except Exception:
-                        continue
-                    ts_e = float(obj.get("ts_epoch", 0))
-                    if since_epoch > 0 and ts_e < since_epoch:
+                for raw_b in reversed(lines[1:]):
+                    if _consume_line(raw_b):
                         stop = True
                         break
-                    collected.append(obj)
-                    if len(collected) >= max_lines:
-                        stop = True
-                        break
-            if not stop and carry.strip() and len(collected) < max_lines:
-                try:
-                    obj = json.loads(carry.decode("utf-8", errors="replace").strip())
-                    if float(obj.get("ts_epoch", 0)) >= since_epoch:
-                        collected.append(obj)
-                except Exception:
-                    pass
+            if not stop and carry.strip():
+                _consume_line(carry)
     except OSError:
-        return []
+        return [], False
     collected.reverse()
-    return collected
+    return collected, hit_boundary
+
+
+def _read_jsonl_rotated_impl(
+    path: Path,
+    *,
+    max_lines: int = 2000,
+    since_epoch: float = 0.0,
+    strict_gt: bool = False,
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+    max_archives: int = _MAX_ROTATED_ARCHIVES_SCAN,
+) -> list[dict[str, Any]]:
+    p = Path(path)
+    if max_lines <= 0 or is_link_or_junction(p):
+        return []
+    candidates: list[Path] = [p]
+    for idx in range(1, max(0, max_archives) + 1):
+        arch = p.with_name(f"{p.name}.{idx}")
+        if is_link_or_junction(arch):
+            continue
+        if not arch.is_file():
+            break
+        candidates.append(arch)
+
+    chunks_newest_first: list[list[dict[str, Any]]] = []
+    remaining = max_lines
+    for cand in candidates:
+        if remaining <= 0:
+            break
+        part, hit_boundary = _tail_jsonl_file(
+            cand,
+            since_epoch=since_epoch,
+            max_lines=remaining,
+            strict_gt=strict_gt,
+            predicate=predicate,
+        )
+        if part:
+            chunks_newest_first.append(part)
+            remaining -= len(part)
+        if hit_boundary or remaining <= 0:
+            break
+
+    out: list[dict[str, Any]] = []
+    for part in reversed(chunks_newest_first):
+        out.extend(part)
+    return out
+
+
+def read_jsonl_rotated(
+    path: Path,
+    *,
+    max_lines: int = 2000,
+    since_epoch: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Read recent dict records across rotated JSONL generations (`.1` .. `.N` then `path`)."""
+    return _read_jsonl_rotated_impl(
+        path,
+        max_lines=max_lines,
+        since_epoch=since_epoch,
+    )
+
+
+def _tail_lines_from_eof(path: Path, *, since_epoch: float = 0.0, max_lines: int = 5000) -> list[dict[str, Any]]:
+    """Read JSONL entries backward from EOF in 64 KiB chunks to bound RAM on multi-week logs."""
+    records, _ = _tail_jsonl_file(path, since_epoch=since_epoch, max_lines=max_lines)
+    return records
 
 
 def read_events(cfg: FleetConfig, since_epoch: float = 0.0, max_lines: int = 5000) -> list[dict[str, Any]]:
-    """Read recent telemetry events bounded in memory via backward EOF chunk scanning."""
-    return _tail_lines_from_eof(cfg.paths.events_file, since_epoch=since_epoch, max_lines=max_lines)
+    """Read recent telemetry events across current and rotated archive logs."""
+    return _read_jsonl_rotated_impl(
+        cfg.paths.events_file,
+        since_epoch=since_epoch,
+        max_lines=max_lines,
+        max_archives=_EVENTS_KEEP_ARCHIVES,
+    )
 
 
 def _worker_inbox_dirs(cfg: FleetConfig, w: str) -> tuple[Path, Path]:
@@ -194,8 +460,46 @@ def _worker_inbox_dirs(cfg: FleetConfig, w: str) -> tuple[Path, Path]:
     return base / "new", base / "acked"
 
 
+def _maildir_has_link(cfg: FleetConfig, w: str) -> bool:
+    base = cfg.paths.inbox_dir / w
+    for d in (cfg.paths.inbox_dir, base, base / "new", base / "acked", base / "quarantine", base / "tmp"):
+        if is_link_or_junction(d):
+            return True
+    return False
+
+
+def _quarantine_maildir_file(fp: Path, quarantine_dir: Path) -> bool:
+    """Move a corrupt or unparseable Maildir message out of `new/` into `quarantine/*.corrupt`."""
+    if is_link_or_junction(fp) or is_link_or_junction(quarantine_dir):
+        return False
+    try:
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        if is_link_or_junction(quarantine_dir):
+            return False
+        dst = quarantine_dir / f"{fp.name}.corrupt"
+        if dst.exists() or is_link_or_junction(dst):
+            dst = quarantine_dir / f"{fp.name}.{uuid.uuid4().hex[:6]}.corrupt"
+        replace_with_retry(fp, dst)
+        print(f"[warn] Quarantined corrupt inbox message: {fp.name}", file=sys.stderr)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
 def _is_paused_flag_active(cfg: FleetConfig) -> bool:
-    return cfg.paths.project_paused_flag.is_file() or cfg.paths.paused_flag.is_file()
+    for flag in (
+        cfg.paths.project_paused_flag,
+        cfg.paths.paused_flag,
+        cfg.paths.blocked_external_flag,
+    ):
+        try:
+            if flag.is_file():
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def post_inbox_message(
@@ -207,21 +511,32 @@ def post_inbox_message(
 ) -> dict[str, Any]:
     """Deliver a harness-agnostic nudge atomically to a worker's Maildir inbox (and optional safe argv hook)."""
     w = normalize_worker_id(worker, allow_empty=False)
+    if _maildir_has_link(cfg, w):
+        raise ValueError(f"Refusing to write Maildir inbox through symlink/junction for worker {w!r}")
     new_dir, _ = _worker_inbox_dirs(cfg, w)
     new_dir.mkdir(parents=True, exist_ok=True)
+    if _maildir_has_link(cfg, w):
+        raise ValueError(f"Refusing to write Maildir inbox through symlink/junction for worker {w!r}")
     msg_id = f"{int(time.time() * 1000)}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+    msg_path = new_dir / f"{msg_id}.json"
+    if is_link_or_junction(msg_path):
+        raise ValueError(f"Refusing to write Maildir message through symlink/junction: {msg_path}")
     rec = {
         "id": msg_id,
         "ts": utc_now_iso(),
-        "ts_epoch": round(time.time(), 2),
+        "ts_epoch": round(time.time(), 3),
         "sender": sender,
         "worker": w,
         "severity": severity,
         "message": message.strip(),
         "acked": False,
     }
-    atomic_write_text(new_dir / f"{msg_id}.json", json.dumps(rec, separators=(",", ":"), allow_nan=False) + "\n")
-    log_event(cfg, "overseer", "nudge_sent", touch_hb=False, target_worker=w, severity=severity, msg_id=msg_id)
+    atomic_write_text(msg_path, json.dumps(_sanitize_json_value(rec), separators=(",", ":"), allow_nan=False) + "\n")
+    try:
+        event_actor = normalize_worker_id(sender) if (sender or "").strip() else "overseer"
+    except ValueError:
+        event_actor = "overseer"
+    log_event(cfg, event_actor, "nudge_sent", touch_hb=False, target_worker=w, severity=severity, msg_id=msg_id)
 
     # Optional external wake hook — strictly argv list, shell=False, env vars only (never shell interpolation)
     ov = cfg.data.get("overseer", {}) or {}
@@ -233,11 +548,27 @@ def post_inbox_message(
             "Migrate to overseer.nudge_command_argv (JSON string list reading LTS_WORKER/LTS_SEVERITY/LTS_MESSAGE).",
             file=sys.stderr,
         )
-        log_event(cfg, "overseer", "nudge_hook_fail", touch_hb=False, reason="deprecated_nudge_command_template")
+        log_event(cfg, event_actor, "nudge_hook_fail", touch_hb=False, reason="deprecated_nudge_command_template")
         return rec
 
     if isinstance(argv_raw, list) and argv_raw:
         if _is_paused_flag_active(cfg):
+            return rec
+        if not is_workspace_trusted_for_plugins(cfg.paths.root):
+            print(
+                f"[warn] Skipping overseer.nudge_command_argv in untrusted workspace "
+                f"({cfg.paths.root}); trust workspace plugins to enable workspace hooks.",
+                file=sys.stderr,
+            )
+            log_event(
+                cfg,
+                event_actor,
+                "nudge_hook_skipped_untrusted",
+                touch_hb=False,
+                target_worker=w,
+                reason="untrusted_workspace",
+            )
+            rec["nudge_hook_skipped"] = "untrusted_workspace"
             return rec
         argv = [str(a) for a in argv_raw]
         env = os.environ.copy()
@@ -245,24 +576,29 @@ def post_inbox_message(
         env["LTS_SEVERITY"] = severity
         env["LTS_MESSAGE"] = message.strip()
         try:
-            proc = subprocess.run(
+            proc = run_managed_subprocess(
                 argv,
                 cwd=str(cfg.paths.root) if cfg.paths.root.is_dir() else None,
-                shell=False,
-                timeout=15,
                 env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
+                timeout=15.0,
             )
-            if proc.returncode != 0:
+            if proc.timed_out:
+                err_tail = "timeout after 15s"
+                print(f"[warn] overseer.nudge_command_argv {err_tail}", file=sys.stderr)
+                log_event(
+                    cfg,
+                    event_actor,
+                    "nudge_hook_fail",
+                    touch_hb=False,
+                    target_worker=w,
+                    error=err_tail,
+                )
+            elif proc.returncode != 0:
                 err_tail = ((proc.stderr or "") + " " + (proc.stdout or "")).strip()[:200]
                 print(f"[warn] overseer.nudge_command_argv exited {proc.returncode}: {err_tail}", file=sys.stderr)
                 log_event(
                     cfg,
-                    "overseer",
+                    event_actor,
                     "nudge_hook_fail",
                     touch_hb=False,
                     rc=proc.returncode,
@@ -271,13 +607,13 @@ def post_inbox_message(
                 )
         except Exception as exc:
             print(f"[warn] overseer.nudge_command_argv failed: {exc}", file=sys.stderr)
-            log_event(cfg, "overseer", "nudge_hook_fail", touch_hb=False, target_worker=w, error=str(exc)[:200])
+            log_event(cfg, event_actor, "nudge_hook_fail", touch_hb=False, target_worker=w, error=str(exc)[:200])
     return rec
 
 
 def _read_legacy_jsonl_inbox(cfg: FleetConfig, w: str, unread_only: bool) -> list[dict[str, Any]]:
     legacy = cfg.paths.inbox_dir / f"{w}.jsonl"
-    if not legacy.is_file():
+    if is_link_or_junction(cfg.paths.inbox_dir) or is_link_or_junction(legacy) or not legacy.is_file():
         return []
     out: list[dict[str, Any]] = []
     try:
@@ -287,6 +623,8 @@ def _read_legacy_jsonl_inbox(cfg: FleetConfig, w: str, unread_only: bool) -> lis
             try:
                 obj = json.loads(line)
             except Exception:
+                continue
+            if not isinstance(obj, dict):
                 continue
             if unread_only and obj.get("acked"):
                 continue
@@ -298,85 +636,182 @@ def _read_legacy_jsonl_inbox(cfg: FleetConfig, w: str, unread_only: bool) -> lis
 
 def read_inbox(cfg: FleetConfig, worker: str, unread_only: bool = True) -> list[dict[str, Any]]:
     w = normalize_worker_id(worker, allow_empty=False)
+    if _maildir_has_link(cfg, w):
+        return []
     new_dir, acked_dir = _worker_inbox_dirs(cfg, w)
     items: list[dict[str, Any]] = []
-    dirs = [new_dir] if unread_only else [new_dir, acked_dir]
+    seen_ids: set[str] = set()
+    acked_stems: set[str] = set()
+    if acked_dir.is_dir():
+        for afp in acked_dir.glob("*.json"):
+            if not is_link_or_junction(afp):
+                acked_stems.add(afp.stem)
+
+    # Scan acked/ before new/ when reading all messages so acked state wins on crash duplicates
+    dirs = [new_dir] if unread_only else [acked_dir, new_dir]
     for d in dirs:
-        if not d.is_dir():
+        if not d.is_dir() or is_link_or_junction(d):
             continue
+        is_acked_dir = d == acked_dir
         for fp in sorted(d.glob("*.json")):
+            if is_link_or_junction(fp):
+                continue
+            if unread_only and fp.stem in acked_stems:
+                continue
             try:
                 obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                if unread_only and obj.get("acked"):
-                    continue
-                items.append(obj)
             except Exception:
                 continue
+            if not isinstance(obj, dict):
+                continue
+            if is_acked_dir:
+                obj["acked"] = True
+            if unread_only and obj.get("acked"):
+                continue
+            raw_id = obj.get("id")
+            mid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else fp.stem
+            if mid in seen_ids:
+                continue
+            seen_ids.add(mid)
+            items.append(obj)
     # Seamless backward-compatible read for any legacy `<w>.jsonl` messages
-    items.extend(_read_legacy_jsonl_inbox(cfg, w, unread_only=unread_only))
-    items.sort(key=lambda m: (str(m.get("ts", "")), str(m.get("id", ""))))
+    for obj in _read_legacy_jsonl_inbox(cfg, w, unread_only=unread_only):
+        raw_id = obj.get("id")
+        mid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else ""
+        if mid and mid in seen_ids:
+            continue
+        if mid:
+            seen_ids.add(mid)
+        items.append(obj)
+    items.sort(
+        key=lambda m: (
+            m.get("ts") if isinstance(m.get("ts"), str) else "",
+            m.get("id") if isinstance(m.get("id"), str) else "",
+        )
+    )
     return items
 
 
 def ack_inbox(cfg: FleetConfig, worker: str, msg_ids: list[str] | None = None) -> int:
-    """Atomically acknowledge unread Maildir messages (optionally filtered by msg_ids) without lost updates."""
+    """Atomically acknowledge unread Maildir messages (quarantining corrupt entries) without duplicates."""
     w = normalize_worker_id(worker, allow_empty=False)
+    if _maildir_has_link(cfg, w):
+        return 0
+    base = cfg.paths.inbox_dir / w
     new_dir, acked_dir = _worker_inbox_dirs(cfg, w)
-    id_set = set(msg_ids or [])
+    quarantine_dir = base / "quarantine"
+    has_id_filter = bool(msg_ids)
+    id_set = {m.strip() for m in (msg_ids or []) if isinstance(m, str) and m.strip()}
     acked = 0
 
     if new_dir.is_dir():
-        acked_dir.mkdir(parents=True, exist_ok=True)
-        for fp in sorted(new_dir.glob("*.json")):
-            try:
-                obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-            except Exception:
-                continue
-            mid = str(obj.get("id") or fp.stem)
-            if id_set and mid not in id_set:
-                continue
-            obj["acked"] = True
-            obj["acked_ts"] = utc_now_iso()
-            dst = acked_dir / fp.name
-            try:
-                atomic_write_text(dst, json.dumps(obj, separators=(",", ":")) + "\n")
-                fp.unlink(missing_ok=True)
-                acked += 1
-            except OSError:
-                continue
-
-        # Prune acked messages older than retention window to bound directory size
-        cutoff = time.time() - _INBOX_ACKED_RETENTION_SEC
-        for old_fp in acked_dir.glob("*.json"):
-            try:
-                if old_fp.stat().st_mtime < cutoff:
-                    old_fp.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    # Migrate any legacy `<w>.jsonl` rows cleanly if present
-    legacy = cfg.paths.inbox_dir / f"{w}.jsonl"
-    if legacy.is_file():
-        rows: list[dict[str, Any]] = []
-        changed = False
+        lock_path = base / ".inbox.lock"
+        if is_link_or_junction(lock_path):
+            return 0
         try:
-            for line in legacy.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                if not obj.get("acked") and (not id_set or obj.get("id") in id_set):
+            with file_lock(lock_path, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
+                if not have_lock or _maildir_has_link(cfg, w):
+                    return 0
+                acked_dir.mkdir(parents=True, exist_ok=True)
+                if is_link_or_junction(acked_dir):
+                    return 0
+                for fp in sorted(new_dir.glob("*.json")):
+                    if is_link_or_junction(fp):
+                        continue
+                    try:
+                        raw_text = fp.read_text(encoding="utf-8")
+                        obj = json.loads(raw_text)
+                    except FileNotFoundError:
+                        continue
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                        _quarantine_maildir_file(fp, quarantine_dir)
+                        continue
+                    except OSError:
+                        continue
+                    if not isinstance(obj, dict):
+                        _quarantine_maildir_file(fp, quarantine_dir)
+                        continue
+                    raw_id = obj.get("id")
+                    mid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else fp.stem
+                    if has_id_filter and mid not in id_set:
+                        continue
+                    dst = acked_dir / fp.name
+                    if is_link_or_junction(dst):
+                        continue
+                    if dst.exists():
+                        # Clean up any leftover duplicate from a prior interrupted move without double-counting
+                        try:
+                            fp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        continue
+                    try:
+                        replace_with_retry(fp, dst)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        continue
+                    acked += 1
                     obj["acked"] = True
                     obj["acked_ts"] = utc_now_iso()
-                    acked += 1
-                    changed = True
-                rows.append(obj)
-            if changed:
-                atomic_write_text(legacy, "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
-        except OSError:
-            pass
+                    try:
+                        atomic_write_text(
+                            dst,
+                            json.dumps(_sanitize_json_value(obj), separators=(",", ":"), allow_nan=False) + "\n",
+                        )
+                    except OSError:
+                        pass
+
+                # Prune acked messages older than retention window to bound directory size
+                cutoff = time.time() - _INBOX_ACKED_RETENTION_SEC
+                for old_fp in acked_dir.glob("*.json"):
+                    if is_link_or_junction(old_fp):
+                        continue
+                    try:
+                        if old_fp.stat().st_mtime < cutoff:
+                            old_fp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except (OSError, ValueError):
+            return acked
+
+    # Migrate any legacy `<w>.jsonl` rows under a sidecar lock while preserving unparseable lines verbatim
+    legacy = cfg.paths.inbox_dir / f"{w}.jsonl"
+    if not is_link_or_junction(cfg.paths.inbox_dir) and not is_link_or_junction(legacy) and legacy.is_file():
+        legacy_lock = legacy.with_name(legacy.name + ".lock")
+        if not is_link_or_junction(legacy_lock):
+            try:
+                with file_lock(legacy_lock, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
+                    if have_lock and not is_link_or_junction(legacy) and legacy.is_file():
+                        out_lines: list[str] = []
+                        changed = False
+                        for line in legacy.read_text(encoding="utf-8", errors="replace").splitlines():
+                            if not line.strip():
+                                continue
+                            try:
+                                obj = json.loads(line)
+                            except Exception:
+                                out_lines.append(line + "\n")
+                                continue
+                            if not isinstance(obj, dict):
+                                out_lines.append(line + "\n")
+                                continue
+                            raw_id = obj.get("id")
+                            mid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else ""
+                            if not obj.get("acked") and (not has_id_filter or (mid and mid in id_set)):
+                                obj["acked"] = True
+                                obj["acked_ts"] = utc_now_iso()
+                                acked += 1
+                                changed = True
+                                out_lines.append(
+                                    json.dumps(_sanitize_json_value(obj), separators=(",", ":"), allow_nan=False) + "\n"
+                                )
+                            else:
+                                out_lines.append(line + "\n")
+                        if changed:
+                            atomic_write_text(legacy, "".join(out_lines))
+            except (OSError, ValueError):
+                pass
 
     return acked
 
@@ -411,18 +846,47 @@ def publish_bus_event(
     summary: str = "",
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Publish a neutral cross-harness coordination advisory to claims/armada_bus.jsonl."""
-    cfg.paths.ensure_runtime_dirs()
+    """Publish a bounded, redacted cross-harness advisory to rotated claims/armada_bus.jsonl."""
+    clean_source = _truncate_utf8_text(
+        redact_text_secrets(str(source_harness or "fleet").strip().lower()),
+        _BUS_MAX_META_BYTES,
+    )
+    clean_event_type = _truncate_utf8_text(
+        redact_text_secrets(str(event_type or "advisory").strip().upper()),
+        _BUS_MAX_META_BYTES,
+    )
+    clean_summary = _truncate_utf8_text(
+        redact_text_secrets(str(summary or "").strip()),
+        _BUS_MAX_SUMMARY_BYTES,
+    )
+    raw_payload = payload if isinstance(payload, dict) else {}
+    clean_payload = redact_mapping(_sanitize_json_value(raw_payload))
+    encoded_payload = json.dumps(clean_payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(encoded_payload) > _BUS_MAX_PAYLOAD_BYTES:
+        clean_payload = {
+            "_truncated": True,
+            "_original_bytes": len(encoded_payload),
+            "preview": _truncate_utf8_text(
+                encoded_payload.decode("utf-8", errors="replace"),
+                min(1024, _BUS_MAX_PAYLOAD_BYTES // 4),
+            ),
+        }
+
     rec: dict[str, Any] = {
         "id": uuid.uuid4().hex[:12],
         "ts": utc_now_iso(),
-        "ts_epoch": round(time.time(), 2),
-        "source_harness": str(source_harness or "fleet").strip().lower(),
-        "event_type": str(event_type or "advisory").strip().upper(),
-        "summary": str(summary or "").strip(),
-        "payload": payload if isinstance(payload, dict) else {},
+        "ts_epoch": round(time.time(), 6),
+        "source_harness": clean_source,
+        "event_type": clean_event_type,
+        "summary": clean_summary,
+        "payload": clean_payload,
     }
-    append_jsonl(cfg.paths.armada_bus_file, rec)
+    append_jsonl_locked(
+        cfg.paths.armada_bus_file,
+        rec,
+        max_bytes=_BUS_ROTATE_BYTES,
+        backups=_BUS_KEEP_ARCHIVES,
+    )
     log_event(
         cfg,
         "fleet",
@@ -442,30 +906,22 @@ def read_bus_events(
     event_types: set[str] | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """Read recent neutral cross-harness bus events."""
-    path = cfg.paths.armada_bus_file
-    if not path.is_file():
-        return []
-    out: list[dict[str, Any]] = []
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    for ln in lines:
-        if not ln.strip():
-            continue
-        try:
-            obj = json.loads(ln)
-        except Exception:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        ts_ep = float(obj.get("ts_epoch") or 0.0)
-        if since_epoch > 0 and ts_ep <= since_epoch:
-            continue
-        if event_types and str(obj.get("event_type") or "").upper() not in event_types:
-            continue
-        out.append(obj)
-    if limit > 0 and len(out) > limit:
-        out = out[-limit:]
-    return out
+    """Read recent cross-harness bus events via bounded EOF tail reading across rotated logs."""
+    allowed = {str(t).upper() for t in event_types} if event_types else None
+
+    def _matches(obj: dict[str, Any]) -> bool:
+        if allowed is not None:
+            et = obj.get("event_type")
+            if not isinstance(et, str) or et.upper() not in allowed:
+                return False
+        return True
+
+    max_lines = limit if limit > 0 else 10000
+    return _read_jsonl_rotated_impl(
+        cfg.paths.armada_bus_file,
+        max_lines=max_lines,
+        since_epoch=since_epoch,
+        strict_gt=True,
+        predicate=_matches if allowed is not None else None,
+        max_archives=_BUS_KEEP_ARCHIVES,
+    )

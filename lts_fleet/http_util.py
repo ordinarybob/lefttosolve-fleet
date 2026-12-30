@@ -1,10 +1,18 @@
 """Cloudflare-safe UTF-8 HTTP, rate-limit backoff, dead-CI PR filtering, fork sync, and lefttosolve.com API utilities."""
 from __future__ import annotations
 
+import base64
+import copy
+from datetime import datetime, timezone
+import email.utils
 import json
+import math
+import os
 import re
 import shutil
 import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -12,62 +20,480 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .config import FleetConfig, atomic_write_text, is_valid_github_handle
+from . import __version__
+from .config import (
+    FleetConfig,
+    _is_windows_exe_path,
+    atomic_write_text,
+    file_lock,
+    is_valid_github_handle,
+    reject_json_constant,
+    which_no_cwd,
+)
+from .resources import hidden_subprocess_kwargs
 
 SITE_BASE = "https://lefttosolve.com"
 RAW_BASE = "https://raw.githubusercontent.com/lefttosolve2/open-math-agents/main"
+_USER_AGENT = f"lefttosolve-fleet/{__version__} (+https://lefttosolve.com)"
 
 _VALID_PENDING_BY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?$")
-_RETRY_AFTER_RE = re.compile(r"^retry-after:\s*(\d+)", re.I | re.M)
+_RETRY_AFTER_RE = re.compile(r"^retry-after:\s*(.+?)\s*$", re.I | re.M)
+_HTTP_RESP_STATUS_LINE_RE = re.compile(r"^HTTP/\d(?:\.\d)?[ \t]+(\d{3})(?:[ \t]+([^\r\n]*))?$")
+_HTTP_HEADER_LINE_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+:")
 _HTTP_STATUS_IN_TEXT_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
 _NO_VERDICT_CHECK_RE = re.compile(r"no[-_]?verdict", re.I)
 _SINGLE_FILE_CHECK_RE = re.compile(r"(?:^|/\s*)(?:check|check-proof)$", re.I)
+_REPORTED_SOLVED_HEADER_RE = re.compile(r"==\s*STATUS:\s*REPORTED SOLVED ELSEWHERE", re.I)
+_REPORTED_SOLVED_URL_RE = re.compile(
+    r"==\s*STATUS:\s*REPORTED SOLVED ELSEWHERE[\s\S]*?SOLVED ELSEWHERE:\s*(https?://\S+)",
+    re.I,
+)
 _ALIVE_CHECK_STATUSES = frozenset({"IN_PROGRESS", "QUEUED", "PENDING", "EXPECTED", "WAITING", "REQUESTED"})
 _FAILED_CHECK_CONCLUSIONS = frozenset(
     {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
 )
 _IGNORED_CHECK_CONCLUSIONS = frozenset({"SKIPPED", "NEUTRAL"})
 _PENDING_URL_MAX_LEN = 5800
+_DESK_TAKEN_URL_MAX_LEN = 1800
 _PENDING_CACHE_TTL_SEC = 75.0
+_DESK_TAKEN_CACHE_TTL_SEC = 30.0
+_PROBLEM_META_CACHE_TTL_SEC = 300.0
+_RSE_CACHE_TTL_SEC = 300.0
+_DISK_CACHE_MAX_ENTRIES = 2000
+_MEM_CACHE_MAX_ENTRIES = 2048
+_BACKOFF_MIN_SEC = 5.0
+_BACKOFF_MAX_SEC = 300.0
+_EARLY_ABORT_STATUS_CODES = frozenset({0, 403, 429, 502, 503, 504})
+_GH_TOKEN_CACHE_TTL_SEC = 300.0
+_GH_TOKEN_CACHE_LOCK = threading.Lock()
+_GH_TOKEN_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+_MEM_CACHE_LOCK = threading.Lock()
+_MEM_CACHE: dict[tuple[str, str, str], tuple[float, Any]] = {}
+_GIT_TRACE_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "GIT_TRACE",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_CURL",
+        "GIT_TRACE_CURL_NO_DATA",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_CONFIG",
+        "GIT_CURL_VERBOSE",
+    }
+)
 
 
-def _curl_bin(cfg: FleetConfig | None = None) -> str | None:
-    if cfg:
-        return cfg.tool_bin("curl_bin", ("curl.exe", "curl"))
-    return shutil.which("curl.exe") or shutil.which("curl")
+def _which_native(names: tuple[str, ...]) -> str | None:
+    is_linux = sys.platform.startswith("linux")
+    for name in names:
+        if is_linux and _is_windows_exe_path(name):
+            continue
+        found = which_no_cwd(name, _which_fn=shutil.which)
+        if found and not (is_linux and _is_windows_exe_path(found)):
+            return found
+    return None
 
 
-def _read_api_backoff_until(cfg: FleetConfig | None) -> float:
-    if cfg is None or not cfg.paths.api_backoff_file.is_file():
-        return 0.0
+def _gh_bin(cfg: FleetConfig | None = None) -> str | None:
+    names: tuple[str, ...] = ("gh", "gh.exe") if sys.platform == "win32" else ("gh",)
+    found = cfg.tool_bin("gh_bin", names) if cfg is not None else _which_native(names)
+    if found and sys.platform.startswith("linux") and _is_windows_exe_path(found):
+        return None
+    return found
+
+
+def _safe_finite_float(val: Any, default: float | None = None) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return default
     try:
-        obj = json.loads(cfg.paths.api_backoff_file.read_text(encoding="utf-8"))
-        return float(obj.get("until_epoch", 0.0))
-    except Exception:
-        return 0.0
+        fv = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return default
+    if not math.isfinite(fv):
+        return default
+    return fv
 
 
-def _record_api_backoff(cfg: FleetConfig | None, seconds: float, reason: str) -> None:
-    if cfg is None or seconds <= 0:
-        return
+def _loads_strict_json(text: str) -> Any:
+    return json.loads(text, parse_constant=reject_json_constant)
+
+
+def _normalize_backoff_host(host_or_url: str) -> str:
+    raw = (host_or_url or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        try:
+            return (urllib.parse.urlsplit(raw).hostname or "").strip().lower()
+        except ValueError:
+            return ""
+    cand = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip().lower()
+    if cand.startswith("[") and "]" in cand:
+        return cand[1 : cand.index("]")]
+    if cand.count(":") == 1:
+        cand = cand.split(":", 1)[0]
+    return cand
+
+
+_SITE_HOST = _normalize_backoff_host(SITE_BASE)
+
+
+def _cache_scope_key(cfg: FleetConfig | None) -> str | None:
+    if cfg is None:
+        return None
     try:
-        until = time.time() + min(300.0, max(5.0, float(seconds)))
-        atomic_write_text(
-            cfg.paths.api_backoff_file,
-            json.dumps({"until_epoch": round(until, 1), "reason": reason}, separators=(",", ":")) + "\n",
-        )
+        return str(cfg.paths.claims_dir.resolve())
     except OSError:
+        return str(cfg.paths.claims_dir)
+
+
+def _mem_cache_get(
+    cfg: FleetConfig | None,
+    namespace: str,
+    key: str,
+    ttl: float,
+    *,
+    now: float | None = None,
+) -> tuple[bool, Any]:
+    scope = _cache_scope_key(cfg)
+    if scope is None:
+        return False, None
+    ts_now = time.time() if now is None else now
+    full_key = (scope, namespace, key)
+    with _MEM_CACHE_LOCK:
+        entry = _MEM_CACHE.get(full_key)
+        if entry is None:
+            return False, None
+        ts, val = entry
+        if (ts_now - ts) > ttl or ts > ts_now + 60.0:
+            _MEM_CACHE.pop(full_key, None)
+            return False, None
+        return True, copy.deepcopy(val)
+
+
+def _mem_cache_set(
+    cfg: FleetConfig | None,
+    namespace: str,
+    key: str,
+    val: Any,
+    *,
+    ts: float | None = None,
+) -> None:
+    scope = _cache_scope_key(cfg)
+    if scope is None:
+        return
+    ts_val = time.time() if ts is None else ts
+    with _MEM_CACHE_LOCK:
+        if len(_MEM_CACHE) >= _MEM_CACHE_MAX_ENTRIES:
+            cutoff = ts_val - _PROBLEM_META_CACHE_TTL_SEC
+            expired = [k for k, (ets, _) in _MEM_CACHE.items() if ets < cutoff or ets > ts_val + 60.0]
+            for ek in expired:
+                _MEM_CACHE.pop(ek, None)
+            if len(_MEM_CACHE) >= _MEM_CACHE_MAX_ENTRIES:
+                oldest = sorted(_MEM_CACHE.items(), key=lambda kv: kv[1][0])[: max(1, len(_MEM_CACHE) // 4)]
+                for ok, _ in oldest:
+                    _MEM_CACHE.pop(ok, None)
+        _MEM_CACHE[(scope, namespace, key)] = (ts_val, copy.deepcopy(val))
+
+
+def _load_ttl_disk_cache(
+    path: Path,
+    ttl: float,
+    *,
+    now: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    ts_now = time.time() if now is None else now
+    try:
+        raw = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        ts = _safe_finite_float(v.get("ts"), None)
+        if ts is None or (ts_now - ts) > ttl or ts > ts_now + 60.0:
+            continue
+        out[k] = v
+    return out
+
+
+def _merge_save_ttl_disk_cache(
+    path: Path,
+    updates: dict[str, dict[str, Any]],
+    ttl: float,
+) -> None:
+    if not updates:
+        return
+    lock_path = path.with_name(path.name + ".lock")
+    try:
+        with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+            if not have_lock:
+                return
+            now = time.time()
+            merged = _load_ttl_disk_cache(path, ttl, now=now)
+            for k, v in updates.items():
+                if not isinstance(k, str) or not isinstance(v, dict):
+                    continue
+                new_ts = _safe_finite_float(v.get("ts"), None)
+                if new_ts is None or (now - new_ts) > ttl or new_ts > now + 60.0:
+                    continue
+                existing = merged.get(k)
+                old_ts = _safe_finite_float(existing.get("ts"), None) if isinstance(existing, dict) else None
+                if old_ts is None or new_ts >= old_ts:
+                    merged[k] = v
+            if len(merged) > _DISK_CACHE_MAX_ENTRIES:
+                keep = sorted(
+                    merged.items(),
+                    key=lambda kv: _safe_finite_float(kv[1].get("ts"), 0.0) or 0.0,
+                    reverse=True,
+                )[:_DISK_CACHE_MAX_ENTRIES]
+                merged = dict(keep)
+            atomic_write_text(path, json.dumps(merged, separators=(",", ":"), allow_nan=False) + "\n")
+    except (OSError, ValueError, TypeError):
         pass
 
 
+def _get_gh_auth_token(cfg: FleetConfig | None = None, *, base_env: dict[str, str] | None = None) -> str:
+    """Resolve the user's GitHub CLI token in memory (never logged or written to disk)."""
+    src_env = os.environ if base_env is None else base_env
+    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+        val = str(src_env.get(key) or "").strip()
+        if val and not any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+            return val
+
+    gh_bin = _gh_bin(cfg)
+    if not gh_bin:
+        return ""
+
+    cache_key = (str(gh_bin), str(src_env.get("GH_CONFIG_DIR") or ""))
+    now = time.monotonic()
+    with _GH_TOKEN_CACHE_LOCK:
+        cached = _GH_TOKEN_CACHE.get(cache_key)
+        if cached is not None and cached[1] and (now - cached[0]) < _GH_TOKEN_CACHE_TTL_SEC:
+            return cached[1]
+
+    token = ""
+    try:
+        r = subprocess.run(
+            [gh_bin, "auth", "token"],
+            env=dict(src_env) if base_env is not None else None,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+        if r.returncode == 0:
+            cand = (r.stdout or "").strip()
+            if cand and not any(ord(ch) < 32 or ord(ch) == 127 for ch in cand):
+                token = cand
+    except Exception:
+        token = ""
+
+    with _GH_TOKEN_CACHE_LOCK:
+        if token:
+            _GH_TOKEN_CACHE[cache_key] = (now, token)
+        else:
+            _GH_TOKEN_CACHE.pop(cache_key, None)
+    return token
+
+
+def resolve_github_git_env(
+    cfg: FleetConfig | None = None,
+    *,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a child-process env with upfront GitHub HTTPS Basic auth via GIT_CONFIG_* env vars.
+
+    Scoped strictly to `https://github.com/` so git clone/fetch authenticates upfront instead of
+    hitting anonymous IP-shared HTTP 429 limits on `POST /git-upload-pack`. The token never
+    appears in command-line argv and is never persisted to `.git/config`.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+    env.setdefault("GIT_HTTP_LOW_SPEED_TIME", "60")
+    token = _get_gh_auth_token(cfg, base_env=env)
+    header_key = "http.https://github.com/.extraHeader"
+    try:
+        count = int(str(env.get("GIT_CONFIG_COUNT") or "0").strip() or "0")
+        if count < 0:
+            count = 0
+    except ValueError:
+        count = 0
+
+    has_auth_header = False
+    for i in range(count):
+        existing_k = str(env.get(f"GIT_CONFIG_KEY_{i}") or "").strip().lower()
+        existing_v = str(env.get(f"GIT_CONFIG_VALUE_{i}") or "").strip().lower()
+        if existing_k == header_key.lower() and existing_v.startswith("authorization:"):
+            has_auth_header = True
+            break
+
+    if not token and not has_auth_header:
+        return env
+
+    for k in list(env.keys()):
+        if k.upper() in _GIT_TRACE_ENV_VARS:
+            env.pop(k, None)
+
+    if has_auth_header:
+        return env
+
+    b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+    env[f"GIT_CONFIG_KEY_{count}"] = header_key
+    env[f"GIT_CONFIG_VALUE_{count}"] = f"Authorization: Basic {b64}"
+    env["GIT_CONFIG_COUNT"] = str(count + 1)
+    return env
+
+
+def _curl_bin(cfg: FleetConfig | None = None) -> str | None:
+    names: tuple[str, ...] = ("curl.exe", "curl") if sys.platform == "win32" else ("curl",)
+    found = cfg.tool_bin("curl_bin", names) if cfg is not None else _which_native(names)
+    if found and sys.platform.startswith("linux") and _is_windows_exe_path(found):
+        return None
+    return found
+
+
+def _read_api_backoff_state(
+    cfg: FleetConfig | None,
+) -> tuple[bool, float, str, dict[str, dict[str, Any]]]:
+    if cfg is None or not cfg.paths.api_backoff_file.is_file():
+        return False, 0.0, "", {}
+    try:
+        obj = _loads_strict_json(cfg.paths.api_backoff_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        return False, 0.0, "", {}
+    if not isinstance(obj, dict):
+        return False, 0.0, "", {}
+    legacy_until = _safe_finite_float(obj.get("until_epoch"), 0.0) or 0.0
+    if legacy_until < 0.0:
+        legacy_until = 0.0
+    legacy_reason = str(obj.get("reason") or "") if isinstance(obj.get("reason"), str) else ""
+    raw_hosts = obj.get("hosts")
+    has_hosts = isinstance(raw_hosts, dict)
+    hosts: dict[str, dict[str, Any]] = {}
+    if has_hosts:
+        for hk, hv in raw_hosts.items():
+            if not isinstance(hk, str) or not isinstance(hv, dict):
+                continue
+            norm_hk = _normalize_backoff_host(hk)
+            if not norm_hk:
+                continue
+            h_until = _safe_finite_float(hv.get("until_epoch"), 0.0) or 0.0
+            if h_until <= 0.0:
+                continue
+            h_reason = str(hv.get("reason") or "") if isinstance(hv.get("reason"), str) else ""
+            prev = hosts.get(norm_hk)
+            if prev is None or h_until > float(prev["until_epoch"]):
+                hosts[norm_hk] = {"until_epoch": h_until, "reason": h_reason}
+    return has_hosts, legacy_until, legacy_reason, hosts
+
+
+def _read_api_backoff_until(
+    cfg: FleetConfig | None,
+    *,
+    host: str = "",
+    url: str = "",
+) -> float:
+    has_hosts, legacy_until, _, hosts = _read_api_backoff_state(cfg)
+    host_key = _normalize_backoff_host(host or url)
+    if has_hosts:
+        target = host_key or _SITE_HOST
+        entry = hosts.get(target)
+        return float(entry["until_epoch"]) if isinstance(entry, dict) else 0.0
+    return legacy_until
+
+
+def _record_api_backoff(
+    cfg: FleetConfig | None,
+    seconds: float,
+    reason: str,
+    *,
+    host: str = "",
+    url: str = "",
+) -> None:
+    sec = _safe_finite_float(seconds, 0.0) or 0.0
+    if cfg is None or sec <= 0.0:
+        return
+    host_key = _normalize_backoff_host(host or url) or _SITE_HOST
+    backoff_path = cfg.paths.api_backoff_file
+    lock_path = backoff_path.with_name(backoff_path.name + ".lock")
+    try:
+        with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+            if not have_lock:
+                return
+            now = time.time()
+            new_until = round(now + min(_BACKOFF_MAX_SEC, max(_BACKOFF_MIN_SEC, sec)), 1)
+            has_hosts, legacy_until, legacy_reason, existing_hosts = _read_api_backoff_state(cfg)
+            hosts = {
+                hk: hv
+                for hk, hv in existing_hosts.items()
+                if float(hv["until_epoch"]) > now
+            }
+            if not has_hosts and legacy_until > now:
+                hosts.setdefault(_SITE_HOST, {"until_epoch": round(legacy_until, 1), "reason": legacy_reason})
+
+            prev = hosts.get(host_key)
+            prev_until = float(prev["until_epoch"]) if isinstance(prev, dict) else 0.0
+            clean_reason = str(reason or "HTTP backoff")
+            if prev_until >= new_until and has_hosts and len(hosts) == len(existing_hosts):
+                return
+            if prev_until >= new_until:
+                eff_until = prev_until
+                eff_reason = str(prev.get("reason") or clean_reason) if isinstance(prev, dict) else clean_reason
+            else:
+                eff_until = new_until
+                eff_reason = clean_reason
+            hosts[host_key] = {"until_epoch": round(eff_until, 1), "reason": eff_reason}
+
+            top_host_entry = max(hosts.values(), key=lambda item: float(item["until_epoch"]))
+            payload = {
+                "until_epoch": round(float(top_host_entry["until_epoch"]), 1),
+                "reason": str(top_host_entry.get("reason") or clean_reason),
+                "hosts": hosts,
+            }
+            atomic_write_text(backoff_path, json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _parse_retry_after_value(raw_value: str | None, default_sec: float = 30.0) -> float:
+    val = (raw_value or "").strip()
+    if not val:
+        return default_sec
+    if val.isascii() and val.isdigit():
+        digits = val.lstrip("0") or "0"
+        if len(digits) > 6:
+            return _BACKOFF_MAX_SEC
+        return min(_BACKOFF_MAX_SEC, max(0.0, float(int(digits))))
+    try:
+        dt = email.utils.parsedate_to_datetime(val)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return default_sec
+    if dt is None:
+        return default_sec
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(delta):
+        return default_sec
+    return max(0.0, min(_BACKOFF_MAX_SEC, delta))
+
+
 def _parse_retry_after(headers_text: str, default_sec: float = 30.0) -> float:
-    m = _RETRY_AFTER_RE.search(headers_text or "")
-    if m:
-        try:
-            return float(int(m.group(1)))
-        except ValueError:
-            pass
-    return default_sec
+    matches = _RETRY_AFTER_RE.findall(headers_text or "")
+    if not matches:
+        return default_sec
+    return _parse_retry_after_value(matches[-1], default_sec=default_sec)
 
 
 def http_get_text(
@@ -79,7 +505,7 @@ def http_get_text(
     respect_backoff: bool = False,
 ) -> tuple[int, str]:
     """Fetch URL using curl (avoids Cloudflare 403 on urllib) with strict UTF-8 decoding and backoff tracking."""
-    if respect_backoff and time.time() < _read_api_backoff_until(cfg):
+    if respect_backoff and time.time() < _read_api_backoff_until(cfg, url=url):
         return 429, ""
 
     m_upper = method.upper()
@@ -99,22 +525,39 @@ def http_get_text(
                 capture_output=True,
                 text=False,
                 timeout=timeout + 5,
+                **hidden_subprocess_kwargs(),
             )
             raw = (res.stdout or b"").decode("utf-8", errors="replace").rstrip("\r\n")
             head_and_body, _, code_str = raw.rpartition("\n")
-            code = int(code_str.strip()) if code_str.strip().isdigit() else 0
+            code = int(code_str.strip()) if code_str.strip().isascii() and code_str.strip().isdigit() else 0
             # Split final HTTP response header block from body (handles redirects cleanly)
             headers_txt = ""
             body = head_and_body
-            while body.startswith("HTTP/"):
-                sep = "\r\n\r\n" if "\r\n\r\n" in body else ("\n\n" if "\n\n" in body else "")
-                if not sep:
+            seen_final_status = False
+            while body.startswith("HTTP/") and not seen_final_status:
+                crlf_idx = body.find("\r\n\r\n")
+                lf_idx = body.find("\n\n")
+                if crlf_idx != -1 and (lf_idx == -1 or crlf_idx < lf_idx):
+                    sep = "\r\n\r\n"
+                elif lf_idx != -1:
+                    sep = "\n\n"
+                else:
                     break
                 hdr, _, rest = body.partition(sep)
+                hdr_lines = hdr.splitlines()
+                status_match = _HTTP_RESP_STATUS_LINE_RE.match(hdr_lines[0]) if hdr_lines else None
+                if status_match is None or not all(_HTTP_HEADER_LINE_RE.match(line) for line in hdr_lines[1:]):
+                    break
+                hdr_code = int(status_match.group(1))
+                hdr_reason = (status_match.group(2) or "").strip().lower()
+                if hdr_code == code and not (hdr_code == 200 and hdr_reason == "connection established"):
+                    seen_final_status = True
                 headers_txt = hdr
                 body = rest
             if code in (429, 503):
-                _record_api_backoff(cfg, _parse_retry_after(headers_txt, 30.0), f"HTTP {code}")
+                _record_api_backoff(cfg, _parse_retry_after(headers_txt, 30.0), f"HTTP {code}", url=url)
+            if res.returncode != 0:
+                return (code, "") if code in (429, 503) else (0, "")
             return code, body
         except Exception:
             return 0, ""
@@ -123,7 +566,7 @@ def http_get_text(
         url,
         data=(b"" if m_upper != "GET" else None),
         method=m_upper,
-        headers={"User-Agent": "lefttosolve-fleet/0.1 (+https://lefttosolve.com)"},
+        headers={"User-Agent": _USER_AGENT},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -132,8 +575,7 @@ def http_get_text(
         code = int(exc.code)
         if code in (429, 503):
             ra = exc.headers.get("Retry-After") if exc.headers else None
-            sec = float(ra) if ra and ra.isdigit() else 30.0
-            _record_api_backoff(cfg, sec, f"HTTP {code}")
+            _record_api_backoff(cfg, _parse_retry_after_value(ra, 30.0), f"HTTP {code}", url=url)
         return code, exc.read().decode("utf-8", errors="replace")
     except Exception:
         return 0, ""
@@ -149,15 +591,15 @@ def http_get_json(
     code, body = http_get_text(url, timeout=timeout, cfg=cfg, respect_backoff=respect_backoff)
     if code == 200 and body.strip():
         try:
-            return code, json.loads(body)
-        except json.JSONDecodeError:
+            return code, _loads_strict_json(body)
+        except (json.JSONDecodeError, ValueError, TypeError):
             return code, None
     return code, None
 
 
 def download_file(url: str, dst: Path, timeout: int = 12, cfg: FleetConfig | None = None) -> bool:
-    """Atomically download a non-empty UTF-8 file normalized to LF."""
-    code, body = http_get_text(url, timeout=timeout, cfg=cfg)
+    """Atomically download a non-empty UTF-8 file normalized to LF while respecting per-host backoff."""
+    code, body = http_get_text(url, timeout=timeout, cfg=cfg, respect_backoff=True)
     if code == 200 and body.strip():
         atomic_write_text(dst, body.replace("\r\n", "\n"))
         return True
@@ -270,46 +712,85 @@ def _entry_is_ci_dead(entry: Any) -> bool:
     return False
 
 
-def _sanitize_pending_hit(hit: Any, *, ignore_dead_ci: bool = True) -> dict[str, Any] | None:
+def pr_touches_exact_path(pr: dict[str, Any], rel_path: str) -> bool:
+    """Return True if a PR's `files` list is absent/empty or touches `rel_path` (case-insensitive POSIX match)."""
+    if not isinstance(pr, dict) or not rel_path:
+        return True
+    raw_files = pr.get("files")
+    if not isinstance(raw_files, list) or not raw_files:
+        return True
+    want = str(rel_path).replace("\\", "/").lstrip("/").lower()
+    for entry in raw_files:
+        if isinstance(entry, dict):
+            cand = str(entry.get("path") or "").replace("\\", "/").lstrip("/").lower()
+        elif isinstance(entry, str):
+            cand = entry.replace("\\", "/").lstrip("/").lower()
+        else:
+            continue
+        if cand == want:
+            return True
+    return False
+
+
+def _sanitize_pending_hit(
+    hit: Any,
+    *,
+    ignore_dead_ci: bool = True,
+    rel_path: str = "",
+) -> dict[str, Any] | None:
     if not isinstance(hit, dict):
         return None
     if ignore_dead_ci and _entry_is_ci_dead(hit):
         return None
+    nested_pr = hit.get("pr")
+    if rel_path:
+        if not pr_touches_exact_path(hit, rel_path):
+            return None
+        if isinstance(nested_pr, dict) and not pr_touches_exact_path(nested_pr, rel_path):
+            return None
     out: dict[str, Any] = {}
     by_raw = str(hit.get("by") or "").strip()
     if by_raw and _VALID_PENDING_BY_RE.fullmatch(by_raw):
         out["by"] = by_raw
     else:
         out["by"] = ""
-    pr_raw = hit.get("pr")
-    if isinstance(pr_raw, int) and not isinstance(pr_raw, bool) and pr_raw > 0:
-        out["pr"] = pr_raw
-    elif isinstance(pr_raw, dict):
-        pr_num = pr_raw.get("number") or pr_raw.get("pr")
+    if isinstance(nested_pr, int) and not isinstance(nested_pr, bool) and nested_pr > 0:
+        out["pr"] = nested_pr
+    elif isinstance(nested_pr, dict):
+        pr_num = nested_pr.get("number") or nested_pr.get("pr")
         if isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0:
             out["pr"] = pr_num
     for k in ("status", "kind", "at", "source", "title", "since", "ok"):
         if k in hit and isinstance(hit[k], (str, int, float, bool)):
             out[k] = hit[k]
-    if "title" not in out and isinstance(pr_raw, dict) and isinstance(pr_raw.get("title"), str):
-        out["title"] = pr_raw["title"]
+    if "title" not in out and isinstance(nested_pr, dict) and isinstance(nested_pr.get("title"), str):
+        out["title"] = nested_pr["title"]
     for ck in ("statusCheckRollup", "checks", "status_checks"):
         if isinstance(hit.get(ck), (list, dict)):
             out[ck] = hit[ck]
-        elif isinstance(pr_raw, dict) and isinstance(pr_raw.get(ck), (list, dict)) and ck not in out:
-            out[ck] = pr_raw[ck]
+        elif isinstance(nested_pr, dict) and isinstance(nested_pr.get(ck), (list, dict)) and ck not in out:
+            out[ck] = nested_pr[ck]
+    if isinstance(hit.get("files"), list):
+        out["files"] = hit["files"]
+    elif isinstance(nested_pr, dict) and isinstance(nested_pr.get("files"), list):
+        out["files"] = nested_pr["files"]
     return out
 
 
-def _resolve_pending_entry(raw_entry: Any, *, ignore_dead_ci: bool = True) -> dict[str, Any] | None:
+def _resolve_pending_entry(
+    raw_entry: Any,
+    *,
+    ignore_dead_ci: bool = True,
+    rel_path: str = "",
+) -> dict[str, Any] | None:
     if isinstance(raw_entry, dict):
-        return _sanitize_pending_hit(raw_entry, ignore_dead_ci=ignore_dead_ci)
+        return _sanitize_pending_hit(raw_entry, ignore_dead_ci=ignore_dead_ci, rel_path=rel_path)
     if isinstance(raw_entry, list):
         candidates = [item for item in raw_entry if isinstance(item, dict)]
         if ignore_dead_ci:
             candidates, _ = filter_alive_pending_prs(candidates)
         for item in candidates:
-            san = _sanitize_pending_hit(item, ignore_dead_ci=ignore_dead_ci)
+            san = _sanitize_pending_hit(item, ignore_dead_ci=ignore_dead_ci, rel_path=rel_path)
             if san is not None:
                 return san
     return None
@@ -328,41 +809,68 @@ def _cacheable_pending_entry(raw_entry: Any) -> dict[str, Any] | list[dict[str, 
     return None
 
 
+def _compact_pending_hit(hit: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(hit, dict):
+        return None
+    out: dict[str, Any] = {}
+    by_raw = hit.get("by")
+    if isinstance(by_raw, str):
+        by_clean = by_raw.strip()
+        out["by"] = by_clean if (by_clean and _VALID_PENDING_BY_RE.fullmatch(by_clean)) else ""
+    else:
+        out["by"] = ""
+    pr_val = hit.get("pr")
+    if isinstance(pr_val, int) and not isinstance(pr_val, bool) and pr_val > 0:
+        out["pr"] = pr_val
+    for k in ("status", "kind", "at", "source", "title", "since", "ok"):
+        if k in hit:
+            val = hit[k]
+            if isinstance(val, (str, int, bool)):
+                out[k] = val
+            elif isinstance(val, float) and math.isfinite(val):
+                out[k] = val
+    return out
+
+
+def _resolve_cached_pending_entry(
+    ent: dict[str, Any],
+    *,
+    ignore_dead_ci: bool,
+    rel_path: str,
+) -> dict[str, Any] | None:
+    if "hit_alive" in ent or "hit_any" in ent:
+        raw = ent.get("hit_alive") if ignore_dead_ci else (ent["hit_any"] if "hit_any" in ent else ent.get("hit_alive"))
+        return _compact_pending_hit(raw) if isinstance(raw, dict) else None
+    return _resolve_pending_entry(ent.get("hit"), ignore_dead_ci=ignore_dead_ci, rel_path=rel_path)
+
+
 def _load_pending_cache(cfg: FleetConfig | None) -> dict[str, dict[str, Any]]:
-    if cfg is None or not cfg.paths.pending_cache_file.is_file():
+    if cfg is None:
         return {}
-    try:
-        raw = json.loads(cfg.paths.pending_cache_file.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return raw
-    except Exception:
-        pass
-    return {}
+    return _load_ttl_disk_cache(cfg.paths.pending_cache_file, _PENDING_CACHE_TTL_SEC)
 
 
 def _save_pending_cache(cfg: FleetConfig | None, cache: dict[str, dict[str, Any]]) -> None:
-    if cfg is None:
+    if cfg is None or not cache:
         return
-    now = time.time()
-    pruned = {
-        k: v
-        for k, v in cache.items()
-        if isinstance(v, dict) and (now - float(v.get("ts", 0))) <= _PENDING_CACHE_TTL_SEC
-    }
-    try:
-        atomic_write_text(cfg.paths.pending_cache_file, json.dumps(pruned, separators=(",", ":")) + "\n")
-    except OSError:
-        pass
+    _merge_save_ttl_disk_cache(cfg.paths.pending_cache_file, cache, _PENDING_CACHE_TTL_SEC)
 
 
-def _chunk_paths_by_url_budget(rel_paths: list[str], base_prefix_len: int) -> list[list[str]]:
+def _chunk_paths_by_url_budget(
+    rel_paths: list[str],
+    base_prefix_len: int,
+    *,
+    max_items: int = 40,
+    max_url_len: int = _PENDING_URL_MAX_LEN,
+    safe_chars: str = "/",
+) -> list[list[str]]:
     chunks: list[list[str]] = []
     cur: list[str] = []
     cur_len = base_prefix_len
     for rp in rel_paths:
-        enc = urllib.parse.quote(rp, safe="/")
+        enc = urllib.parse.quote(rp, safe=safe_chars)
         add_len = len(enc) + (1 if cur else 0)
-        if cur and (len(cur) >= 40 or cur_len + add_len > _PENDING_URL_MAX_LEN):
+        if cur and (len(cur) >= max_items or cur_len + add_len > max_url_len):
             chunks.append(cur)
             cur = [rp]
             cur_len = base_prefix_len + len(enc)
@@ -386,21 +894,34 @@ def query_pending_earliest_status(
     """Query lefttosolve.com/api/pending?view=earliest returning `(earliest, ok, error)`.
 
     Preserves literal commas in `paths`, respects URL length limits, validates handles and payloads,
-    optionally excludes dead-CI open PR entries, shares fleet-wide 429/503 backoff, and uses a
-    short-TTL cache to curb redundant polling.
+    optionally excludes dead-CI open PR entries, shares per-host 429/503 backoff, and uses a
+    compact locked short-TTL cache to curb redundant polling.
     """
     if not rel_paths:
         return {}, True, ""
 
+    handle_clean = github_handle.strip() if is_valid_github_handle(github_handle) else ""
+    handle_key = handle_clean.lower()
     now = time.time()
     out: dict[str, dict[str, Any]] = {}
     cache = _load_pending_cache(cfg) if use_cache else {}
+    cache_updates: dict[str, dict[str, Any]] = {}
     to_fetch: list[str] = []
 
     for rp in dict.fromkeys(rel_paths):
         ent = cache.get(rp)
-        if use_cache and isinstance(ent, dict) and (now - float(ent.get("ts", 0))) <= _PENDING_CACHE_TTL_SEC:
-            resolved = _resolve_pending_entry(ent.get("hit"), ignore_dead_ci=ignore_dead_ci)
+        ent_ts = _safe_finite_float(ent.get("ts"), None) if isinstance(ent, dict) else None
+        ent_by = ent.get("by") if isinstance(ent, dict) else None
+        if (
+            use_cache
+            and isinstance(ent, dict)
+            and ent_ts is not None
+            and (now - ent_ts) <= _PENDING_CACHE_TTL_SEC
+            and ent_ts <= now + 60.0
+            and isinstance(ent_by, str)
+            and ent_by == handle_key
+        ):
+            resolved = _resolve_cached_pending_entry(ent, ignore_dead_ci=ignore_dead_ci, rel_path=rp)
             if resolved is not None:
                 out[rp] = resolved
         else:
@@ -409,34 +930,43 @@ def query_pending_earliest_status(
     if not to_fetch:
         return out, True, ""
 
-    if time.time() < _read_api_backoff_until(cfg):
+    if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
         return out, False, "shared API rate-limit backoff active"
 
-    by_suffix = ""
-    if is_valid_github_handle(github_handle):
-        by_suffix = f"&by={urllib.parse.quote(github_handle.strip(), safe='')}"
+    by_suffix = f"&by={urllib.parse.quote(handle_clean, safe='')}" if handle_clean else ""
     base_prefix = f"{SITE_BASE}/api/pending?view=earliest&paths="
-    chunks = _chunk_paths_by_url_budget(to_fetch, len(base_prefix) + len(by_suffix))
+    chunks = _chunk_paths_by_url_budget(
+        to_fetch,
+        len(base_prefix) + len(by_suffix),
+        max_items=40,
+        max_url_len=_PENDING_URL_MAX_LEN,
+        safe_chars="/",
+    )
 
     all_ok = True
     err_msg = ""
-    cache_dirty = False
 
     for chunk in chunks:
         # Encode each path individually and join with literal `,` (`%2C` triggers HTTP 400).
         paths_param = ",".join(urllib.parse.quote(p, safe="/") for p in chunk)
         url = f"{base_prefix}{paths_param}{by_suffix}"
-        code, data = http_get_json(url, timeout=timeout, cfg=cfg, respect_backoff=True)
+        code, data = http_get_json(url, timeout=timeout, cfg=cfg, respect_backoff=False)
         if code == 200 and isinstance(data, dict) and isinstance(data.get("earliest"), dict):
             earliest_map = data["earliest"]
             ts_now = time.time()
             for rp in chunk:
                 raw_entry = earliest_map.get(rp)
-                san = _resolve_pending_entry(raw_entry, ignore_dead_ci=ignore_dead_ci)
-                if san is not None:
-                    out[rp] = san
-                cache[rp] = {"ts": ts_now, "hit": _cacheable_pending_entry(raw_entry)}
-                cache_dirty = True
+                san_alive = _resolve_pending_entry(raw_entry, ignore_dead_ci=True, rel_path=rp)
+                san_any = _resolve_pending_entry(raw_entry, ignore_dead_ci=False, rel_path=rp)
+                chosen = san_alive if ignore_dead_ci else san_any
+                if chosen is not None:
+                    out[rp] = chosen
+                compact_alive = _compact_pending_hit(san_alive)
+                compact_any = _compact_pending_hit(san_any)
+                rec: dict[str, Any] = {"ts": ts_now, "by": handle_key, "hit_alive": compact_alive}
+                if compact_any != compact_alive:
+                    rec["hit_any"] = compact_any
+                cache_updates[rp] = rec
         elif code == 200 and isinstance(data, dict) and isinstance(data.get("items"), list):
             ts_now = time.time()
             by_path: dict[str, list[dict[str, Any]]] = {}
@@ -450,19 +980,28 @@ def query_pending_earliest_status(
                     by_path.setdefault(item_path, []).append(item)
             for rp in chunk:
                 raw_list = by_path.get(rp)
-                san = _resolve_pending_entry(raw_list, ignore_dead_ci=ignore_dead_ci)
-                if san is not None:
-                    out[rp] = san
-                cache[rp] = {"ts": ts_now, "hit": _cacheable_pending_entry(raw_list)}
-                cache_dirty = True
+                san_alive = _resolve_pending_entry(raw_list, ignore_dead_ci=True, rel_path=rp)
+                san_any = _resolve_pending_entry(raw_list, ignore_dead_ci=False, rel_path=rp)
+                chosen = san_alive if ignore_dead_ci else san_any
+                if chosen is not None:
+                    out[rp] = chosen
+                compact_alive = _compact_pending_hit(san_alive)
+                compact_any = _compact_pending_hit(san_any)
+                rec = {"ts": ts_now, "by": handle_key, "hit_alive": compact_alive}
+                if compact_any != compact_alive:
+                    rec["hit_any"] = compact_any
+                cache_updates[rp] = rec
+        elif code == 200:
+            all_ok = False
+            err_msg = "invalid JSON / schema (HTTP 200)"
         else:
             all_ok = False
             err_msg = f"HTTP {code}" if code else "network/timeout error"
-            if code in (429, 503, 0):
+            if code in _EARLY_ABORT_STATUS_CODES:
                 break
 
-    if cache_dirty and use_cache:
-        _save_pending_cache(cfg, cache)
+    if cache_updates and use_cache:
+        _save_pending_cache(cfg, cache_updates)
     return out, all_ok, err_msg
 
 
@@ -512,48 +1051,199 @@ def query_desk_taken(
     cfg: FleetConfig | None = None,
     *,
     ignore_dead_ci: bool = True,
+    use_cache: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], bool, str]:
     """Query `/api/desk/taken?ids=...&by=...` (covers on_main, pr, batch, live site receipts, submitted leases)."""
     clean_ids = list(dict.fromkeys(p.strip() for p in problem_ids if p and p.strip()))
     if not clean_ids:
         return {}, True, ""
-    if time.time() < _read_api_backoff_until(cfg):
-        return {}, False, "shared API rate-limit backoff active"
 
-    by_suffix = ""
-    if is_valid_github_handle(github_handle):
-        by_suffix = f"&by={urllib.parse.quote(github_handle.strip(), safe='')}"
-
+    handle_clean = github_handle.strip() if is_valid_github_handle(github_handle) else ""
+    handle_key = handle_clean.lower()
     out: dict[str, dict[str, Any]] = {}
+    to_fetch: list[str] = []
+    disk_cache: dict[str, dict[str, Any]] | None = None
+    disk_path = cfg.paths.claims_dir / "desk_taken_cache.json" if cfg is not None else None
+    now = time.time()
+
+    if use_cache and cfg is not None:
+        for pid in clean_ids:
+            ck = f"{handle_key}\0{pid}"
+            hit, val = _mem_cache_get(cfg, "desk_taken", ck, _DESK_TAKEN_CACHE_TTL_SEC, now=now)
+            if not hit and disk_path is not None:
+                if disk_cache is None:
+                    disk_cache = _load_ttl_disk_cache(disk_path, _DESK_TAKEN_CACHE_TTL_SEC, now=now)
+                ent = disk_cache.get(ck)
+                if isinstance(ent, dict) and "val" in ent:
+                    dv = ent.get("val")
+                    if dv is None or isinstance(dv, dict):
+                        ts_ent = _safe_finite_float(ent.get("ts"), now) or now
+                        _mem_cache_set(cfg, "desk_taken", ck, dv, ts=ts_ent)
+                        hit, val = True, copy.deepcopy(dv)
+            if hit:
+                if isinstance(val, dict) and val:
+                    if not (ignore_dead_ci and _entry_is_ci_dead(val)):
+                        out[pid] = val
+            else:
+                to_fetch.append(pid)
+    else:
+        to_fetch = clean_ids
+
+    if not to_fetch:
+        return out, True, ""
+    if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
+        return out, False, "shared API rate-limit backoff active"
+
+    by_suffix = f"&by={urllib.parse.quote(handle_clean, safe='')}" if handle_clean else ""
+    base_prefix = f"{SITE_BASE}/api/desk/taken?ids="
+    chunks = _chunk_paths_by_url_budget(
+        to_fetch,
+        len(base_prefix) + len(by_suffix),
+        max_items=100,
+        max_url_len=_DESK_TAKEN_URL_MAX_LEN,
+        safe_chars="",
+    )
+
     all_ok = True
     err_msg = ""
-    for i in range(0, len(clean_ids), 100):
-        chunk = clean_ids[i : i + 100]
+    cache_updates: dict[str, dict[str, Any]] = {}
+    for chunk in chunks:
         ids_param = ",".join(urllib.parse.quote(pid, safe="") for pid in chunk)
-        url = f"{SITE_BASE}/api/desk/taken?ids={ids_param}{by_suffix}"
-        code, data = http_get_json(url, timeout=timeout, cfg=cfg, respect_backoff=True)
-        if code == 200 and isinstance(data, dict):
-            taken_map = data.get("taken") if isinstance(data.get("taken"), dict) else data
-            if isinstance(taken_map, dict):
-                for k, v in taken_map.items():
-                    if isinstance(v, dict) and v:
-                        if ignore_dead_ci and _entry_is_ci_dead(v):
-                            continue
-                        out[str(k)] = v
+        url = f"{base_prefix}{ids_param}{by_suffix}"
+        code, data = http_get_json(url, timeout=timeout, cfg=cfg, respect_backoff=False)
+        if (
+            code == 200
+            and isinstance(data, dict)
+            and not data.get("error")
+            and data.get("ok") is not False
+            and isinstance(data.get("taken"), dict)
+        ):
+            taken_map = data["taken"]
+            if any(
+                pid in taken_map
+                and (raw_v := taken_map[pid]) is not None
+                and raw_v is not False
+                and not isinstance(raw_v, dict)
+                for pid in chunk
+            ):
+                all_ok = False
+                err_msg = "invalid JSON / schema (HTTP 200)"
+                continue
+            ts_now = time.time()
+            for pid in chunk:
+                raw_val = taken_map.get(pid)
+                cached_val = copy.deepcopy(raw_val) if (isinstance(raw_val, dict) and raw_val) else None
+                if use_cache and cfg is not None:
+                    ck = f"{handle_key}\0{pid}"
+                    _mem_cache_set(cfg, "desk_taken", ck, cached_val, ts=ts_now)
+                    cache_updates[ck] = {"ts": ts_now, "val": cached_val}
+                if cached_val is not None:
+                    if ignore_dead_ci and _entry_is_ci_dead(cached_val):
+                        continue
+                    out[pid] = cached_val
+            for k, v in taken_map.items():
+                if not isinstance(k, str) or k in chunk or not isinstance(v, dict) or not v:
+                    continue
+                if ignore_dead_ci and _entry_is_ci_dead(v):
+                    continue
+                out[k] = copy.deepcopy(v)
+        elif code == 200:
+            all_ok = False
+            err_msg = "invalid JSON / schema (HTTP 200)"
         else:
             all_ok = False
             err_msg = f"HTTP {code}" if code else "network/timeout error"
-            if code in (429, 503, 0):
+            if code in _EARLY_ABORT_STATUS_CODES:
                 break
+
+    if cache_updates and use_cache and disk_path is not None:
+        _merge_save_ttl_disk_cache(disk_path, cache_updates, _DESK_TAKEN_CACHE_TTL_SEC)
     return out, all_ok, err_msg
 
 
-def fetch_problem_meta(problem_id: str, timeout: int = 8, cfg: FleetConfig | None = None) -> dict[str, Any] | None:
-    enc = urllib.parse.quote(problem_id, safe="")
-    code, data = http_get_json(f"{SITE_BASE}/api/problems/{enc}", timeout=timeout, cfg=cfg)
+def fetch_problem_meta(
+    problem_id: str,
+    timeout: int = 8,
+    cfg: FleetConfig | None = None,
+    *,
+    use_cache: bool = True,
+) -> dict[str, Any] | None:
+    pid = (problem_id or "").strip()
+    if not pid:
+        return None
+    disk_path = cfg.paths.claims_dir / "problem_meta_cache.json" if cfg is not None else None
+    if use_cache and cfg is not None:
+        now = time.time()
+        hit, val = _mem_cache_get(cfg, "problem_meta", pid, _PROBLEM_META_CACHE_TTL_SEC, now=now)
+        if hit and isinstance(val, dict):
+            return val
+        if disk_path is not None:
+            ent = _load_ttl_disk_cache(disk_path, _PROBLEM_META_CACHE_TTL_SEC, now=now).get(pid)
+            dv = ent.get("val") if isinstance(ent, dict) else None
+            if isinstance(dv, dict) and dv.get("id"):
+                ts_ent = _safe_finite_float(ent.get("ts"), now) or now
+                _mem_cache_set(cfg, "problem_meta", pid, dv, ts=ts_ent)
+                return copy.deepcopy(dv)
+
+    enc = urllib.parse.quote(pid, safe="")
+    code, data = http_get_json(f"{SITE_BASE}/api/problems/{enc}", timeout=timeout, cfg=cfg, respect_backoff=True)
     if code == 200 and isinstance(data, dict) and data.get("id"):
+        if use_cache and cfg is not None and disk_path is not None:
+            ts_now = time.time()
+            _mem_cache_set(cfg, "problem_meta", pid, data, ts=ts_now)
+            _merge_save_ttl_disk_cache(
+                disk_path,
+                {pid: {"ts": ts_now, "val": data}},
+                _PROBLEM_META_CACHE_TTL_SEC,
+            )
         return data
     return None
+
+
+def check_reported_solved_elsewhere(
+    root_id: str,
+    timeout: int = 4,
+    cfg: FleetConfig | None = None,
+    *,
+    use_cache: bool = True,
+) -> str | None:
+    """Check `/p/<root>/agent.txt` for an active `== STATUS: REPORTED SOLVED ELSEWHERE` banner (fail-open)."""
+    rid = (root_id or "").strip()
+    if not rid:
+        return None
+    disk_path = cfg.paths.claims_dir / "rse_cache.json" if cfg is not None else None
+    if use_cache and cfg is not None:
+        now = time.time()
+        hit, val = _mem_cache_get(cfg, "rse", rid, _RSE_CACHE_TTL_SEC, now=now)
+        if hit and (val is None or isinstance(val, str)):
+            return val
+        if disk_path is not None:
+            ent = _load_ttl_disk_cache(disk_path, _RSE_CACHE_TTL_SEC, now=now).get(rid)
+            if isinstance(ent, dict) and "val" in ent:
+                dv = ent.get("val")
+                if dv is None or isinstance(dv, str):
+                    ts_ent = _safe_finite_float(ent.get("ts"), now) or now
+                    _mem_cache_set(cfg, "rse", rid, dv, ts=ts_ent)
+                    return dv
+
+    enc = urllib.parse.quote(rid, safe="")
+    code, body = http_get_text(f"{SITE_BASE}/p/{enc}/agent.txt", timeout=timeout, cfg=cfg, respect_backoff=True)
+    if code != 200:
+        return None
+    result: str | None = None
+    if body and _REPORTED_SOLVED_HEADER_RE.search(body):
+        m_url = _REPORTED_SOLVED_URL_RE.search(body)
+        src_url = f" ({m_url.group(1)})" if m_url else ""
+        result = f"root {rid} is REPORTED SOLVED ELSEWHERE, BEING CHECKED{src_url}"
+    if use_cache and cfg is not None and disk_path is not None:
+        ts_now = time.time()
+        _mem_cache_set(cfg, "rse", rid, result, ts=ts_now)
+        _merge_save_ttl_disk_cache(
+            disk_path,
+            {rid: {"ts": ts_now, "val": result}},
+            _RSE_CACHE_TTL_SEC,
+        )
+    return result
 
 
 def release_desk_lease(
@@ -570,18 +1260,24 @@ def release_desk_lease(
         f"{SITE_BASE}/api/desk/release?"
         f"lease={urllib.parse.quote(tok, safe='')}&reason={urllib.parse.quote(reason, safe='')}"
     )
+    # Intentionally exempt from rate-limit backoff so active lease slots can always be released.
     code, body = http_get_text(url, timeout=timeout, cfg=cfg, method="POST")
-    data: dict[str, Any] = {}
+    data: dict[str, Any] | None = None
+    parse_failed = False
     if body.strip():
         try:
-            parsed = json.loads(body)
-            if isinstance(parsed, dict):
+            parsed = _loads_strict_json(body)
+            if isinstance(parsed, dict) and parsed:
                 data = parsed
-        except json.JSONDecodeError:
-            data = {}
+            else:
+                parse_failed = True
+        except (json.JSONDecodeError, ValueError, TypeError):
+            parse_failed = True
 
     if code == 200:
-        if data:
+        if parse_failed:
+            return False
+        if data is not None:
             return (
                 data.get("ok") is True
                 and not data.get("error")
@@ -589,13 +1285,13 @@ def release_desk_lease(
                 and data.get("stored", True) is True
             )
         return True
-    if code == 409 and data.get("error") == "not_active":
+    if code == 409 and data is not None and data.get("error") == "not_active":
         return True
     return False
 
 
 def run_gh_api(endpoint: str, timeout: int = 15, cfg: FleetConfig | None = None) -> Any | None:
-    gh = cfg.tool_bin("gh_bin", ("gh", "gh.exe")) if cfg else (shutil.which("gh") or shutil.which("gh.exe"))
+    gh = _gh_bin(cfg)
     if not gh:
         return None
     try:
@@ -606,9 +1302,10 @@ def run_gh_api(endpoint: str, timeout: int = 15, cfg: FleetConfig | None = None)
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            **hidden_subprocess_kwargs(),
         )
         if res.returncode == 0 and res.stdout.strip():
-            return json.loads(res.stdout)
+            return _loads_strict_json(res.stdout)
     except Exception:
         pass
     return None
@@ -627,7 +1324,7 @@ def sync_github_fork_upstream(
     Returns a structured dict and never raises on missing tools, missing owner, timeouts,
     or transient HTTP errors (such as 409/422).
     """
-    gh = cfg.tool_bin("gh_bin", ("gh",)) if cfg is not None else shutil.which("gh")
+    gh = _gh_bin(cfg)
     if not gh:
         reason = "gh CLI is not available"
         return {"ok": False, "skipped": True, "status": "skipped", "reason": reason, "message": reason}
@@ -667,6 +1364,7 @@ def sync_github_fork_upstream(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            **hidden_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return {
@@ -709,7 +1407,14 @@ def sync_github_fork_upstream(
     return {"ok": False, "status": status, "message": message}
 
 
-def _curl_probe_status(curl: str, url: str, *, head: bool, timeout: int) -> int:
+def _curl_probe_status(
+    curl: str,
+    url: str,
+    *,
+    head: bool,
+    timeout: int,
+    cfg: FleetConfig | None = None,
+) -> int:
     cmd = [curl, "-sS", "-L", "--max-time", str(timeout)]
     if head:
         cmd.append("-I")
@@ -723,16 +1428,29 @@ def _curl_probe_status(curl: str, url: str, *, head: bool, timeout: int) -> int:
             capture_output=True,
             text=False,
             timeout=timeout + 5,
+            **hidden_subprocess_kwargs(),
         )
         raw = (res.stdout or b"").decode("utf-8", errors="replace").rstrip("\r\n")
-        _, _, code_str = raw.rpartition("\n")
-        return int(code_str.strip()) if code_str.strip().isdigit() else 0
+        head_txt, _, code_str = raw.rpartition("\n")
+        code = int(code_str.strip()) if code_str.strip().isascii() and code_str.strip().isdigit() else 0
+        if code in (429, 503):
+            sec = _parse_retry_after(head_txt, 30.0) if head else 30.0
+            _record_api_backoff(cfg, sec, f"HTTP {code}", url=url)
+        if res.returncode != 0:
+            return 0
+        return code
     except Exception:
         return 0
 
 
-def _urllib_probe_status(url: str, *, head: bool, timeout: int) -> int:
-    headers = {"User-Agent": "lefttosolve-fleet/0.4 (+https://lefttosolve.com)"}
+def _urllib_probe_status(
+    url: str,
+    *,
+    head: bool,
+    timeout: int,
+    cfg: FleetConfig | None = None,
+) -> int:
+    headers = {"User-Agent": _USER_AGENT}
     if not head:
         headers["Range"] = "bytes=0-0"
     req = urllib.request.Request(
@@ -744,7 +1462,11 @@ def _urllib_probe_status(url: str, *, head: bool, timeout: int) -> int:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return int(resp.status)
     except urllib.error.HTTPError as exc:
-        return int(exc.code)
+        code = int(exc.code)
+        if code in (429, 503):
+            ra = exc.headers.get("Retry-After") if exc.headers else None
+            _record_api_backoff(cfg, _parse_retry_after_value(ra, 30.0), f"HTTP {code}", url=url)
+        return code
     except Exception:
         return 0
 
@@ -759,16 +1481,18 @@ def probe_raw_file_exists(
     target = (url or "").strip()
     if not target:
         return False
+    if time.time() < _read_api_backoff_until(cfg, url=target):
+        return False
     curl = _curl_bin(cfg)
     if curl:
-        code = _curl_probe_status(curl, target, head=True, timeout=timeout)
+        code = _curl_probe_status(curl, target, head=True, timeout=timeout, cfg=cfg)
         if code == 405:
-            code = _curl_probe_status(curl, target, head=False, timeout=timeout)
+            code = _curl_probe_status(curl, target, head=False, timeout=timeout, cfg=cfg)
         return code in (200, 206)
 
-    code = _urllib_probe_status(target, head=True, timeout=timeout)
+    code = _urllib_probe_status(target, head=True, timeout=timeout, cfg=cfg)
     if code == 405:
-        code = _urllib_probe_status(target, head=False, timeout=timeout)
+        code = _urllib_probe_status(target, head=False, timeout=timeout, cfg=cfg)
     return code in (200, 206)
 
 
@@ -780,7 +1504,7 @@ def query_frontier(
     timeout: int = 15,
 ) -> list[dict[str, Any]]:
     """Query `lefttosolve.com/api/frontier` while respecting shared `api_backoff.json` state."""
-    if time.time() < _read_api_backoff_until(cfg):
+    if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
         return []
     max_open_val = max(0, int(max_open))
     limit_val = max(1, int(limit))
