@@ -3986,6 +3986,20 @@ details[open] > summary .feed-chevron::before {
   flex-wrap: wrap;
 }
 
+.pack-summary-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pack-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 /* The local Overview flight is independent of the OS window-animation setting. */
 .fleet-sky {
   position: fixed;

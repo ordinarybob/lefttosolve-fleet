@@ -28,6 +28,7 @@ lts_fleet = ["web/*"]
 [tool.setuptools.data-files]
 "share/lefttosolve-fleet" = [
   "fleet.config.example.json",
+  "pack_pin.json",
   "AGENTS.md",
   "CLAUDE.md",
 ]

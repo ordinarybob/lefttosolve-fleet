@@ -2273,3 +2273,90 @@ test("Deliver Cargo modal enforces 5-step gate, blocks unsafe payloads, previews
   await sb.exports.runCargoUpload();
   assert.equal(sb.document.getElementById("cargo-upload-result").classList.contains("banner-warn"), true);
 });
+
+test("Settings Knowledge Pack card renders status, checks updates, and handles customized docs on sync", async () => {
+  const mkResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    async json() {
+      return body;
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+  });
+  const sb = makeSandbox({
+    authToken: "tok-pack-1",
+    prefillElements: [
+      ["pack-status-badge", "span"],
+      ["pack-status-summary", "strong"],
+      ["pack-status-meta", "span"],
+      ["pack-rules-summary", "p"],
+      ["pack-check-result", "div"],
+      ["pack-check-result-title", "strong"],
+      ["pack-check-result-text", "span"],
+      ["btn-pack-check", "button"],
+      ["btn-pack-sync", "button"],
+      ["btn-pack-force-sync", "button"],
+    ],
+    fetchImpl: async (url) => {
+      if (url.includes("/api/pack/status")) {
+        return mkResp(200, {
+          ok: true,
+          repo: "ordinarybob/lefttosolve-fleet-pack",
+          source: "bundled",
+          pack_version: "0.1.0",
+          ref: "v0.1.0",
+          bundled_version: "0.1.0",
+          synced_utc: "",
+          files_verified: 4,
+          rules_loaded: [],
+          has_customized_docs: false,
+        });
+      }
+      if (url.includes("/api/pack/check")) {
+        return mkResp(200, {
+          ok: true,
+          repo: "ordinarybob/lefttosolve-fleet-pack",
+          installed_version: "0.1.0",
+          installed_source: "bundled",
+          latest_version: "0.2.0",
+          latest_ref: "v0.2.0",
+          min_fleet_version: "0.4.4",
+          compatible: true,
+          update_available: true,
+          files_count: 6,
+        });
+      }
+      if (url.includes("/api/pack/sync")) {
+        return mkResp(200, {
+          ok: true,
+          repo: "ordinarybob/lefttosolve-fleet-pack",
+          source: "synced",
+          pack_version: "0.2.0",
+          ref: "v0.2.0",
+          synced_utc: "2026-12-30T19:10:00Z",
+          files_verified: 6,
+          rules_loaded: ["failure_clusters", "discovery_priors"],
+          has_customized_docs: true,
+        });
+      }
+      return mkResp(200, { ok: true });
+    },
+  });
+
+  await sb.exports.loadPackStatus();
+  assert.equal(sb.document.getElementById("pack-status-badge").textContent, "Bundled v0.1.0");
+  assert.equal(sb.document.getElementById("btn-pack-force-sync").classList.contains("hidden"), true);
+
+  await sb.exports.runPackCheck();
+  assert.equal(sb.document.getElementById("pack-status-badge").textContent, "Update v0.2.0");
+  assert.match(sb.document.getElementById("pack-check-result-text").textContent, /v0\.2\.0/);
+
+  await sb.exports.runPackSync(false);
+  assert.equal(sb.document.getElementById("pack-status-badge").textContent, "Synced v0.2.0");
+  assert.equal(sb.document.getElementById("btn-pack-force-sync").classList.contains("hidden"), false);
+  assert.match(sb.document.getElementById("pack-rules-summary").textContent, /failure_clusters/);
+  assert.match(sb.document.getElementById("pack-status-meta").textContent, /Last synced /);
+});

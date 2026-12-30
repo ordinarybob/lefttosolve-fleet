@@ -482,6 +482,7 @@ def scan_text_security(
     *,
     label: str = "submission",
     extra_privacy_patterns: list[tuple[str, re.Pattern[str]]] | None = None,
+    allow_lean_shortcut_terms: bool = False,
 ) -> dict[str, Any]:
     """Scan text for privacy leaks, prompt injections, dangerous shell commands, untrusted URLs, and banned Lean shortcuts."""
     privacy_findings: list[dict[str, Any]] = []
@@ -524,7 +525,11 @@ def scan_text_security(
         for rule, pat, detail in PROMPT_SAFETY_PATTERNS:
             if pat.search(line):
                 _add(safety_findings, "safety", rule, lineno, detail)
-        if BANNED_LEAN_SHORTCUT_RE.search(line) and not LEAN_WARNING_CONTEXT_RE.search(line):
+        if (
+            not allow_lean_shortcut_terms
+            and BANNED_LEAN_SHORTCUT_RE.search(line)
+            and not LEAN_WARNING_CONTEXT_RE.search(line)
+        ):
             _add(
                 safety_findings,
                 "safety",
@@ -730,7 +735,16 @@ def collect_cargo_candidates(
         except OSError:
             sources_checked.append({"source": label, "present": False, "candidates": 0})
             continue
-        bp = (baseline_root / rel) if baseline_root is not None else None
+        bp = None
+        if category in ("lean_pattern", "sop_guardrail"):
+            try:
+                from .knowledge_pack import resolve_pack_baseline_doc
+
+                bp = resolve_pack_baseline_doc(ws, rel)
+            except Exception:
+                bp = None
+        if bp is None and baseline_root is not None:
+            bp = baseline_root / rel
         b_txt = ""
         if bp is not None and bp.is_file():
             try:

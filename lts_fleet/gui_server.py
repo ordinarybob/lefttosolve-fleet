@@ -162,6 +162,9 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/cargo/scan": ("GET",),
     "/api/cargo/prepare": ("POST",),
     "/api/cargo/upload": ("POST",),
+    "/api/pack/status": ("GET",),
+    "/api/pack/check": ("GET",),
+    "/api/pack/sync": ("POST",),
     "/api/shutdown": ("POST",),
 }
 _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
@@ -2181,6 +2184,15 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
                 self._send_json(HTTPStatus.OK, _ws_call(svc, "cargo_scan", ws_hdr))
                 return
+            if path == "/api/pack/status":
+                ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "pack_status", ws_hdr))
+                return
+            if path == "/api/pack/check":
+                ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
+                ref = (qs.get("ref") or [""])[0].strip()
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(_ws_call(svc, "pack_check", ws_hdr, ref=ref)))
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown API endpoint: {path}"})
         except ConflictError as exc:
             self._send_conflict(exc)
@@ -2361,6 +2373,20 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     status = HTTPStatus.OK
                 else:
                     status = HTTPStatus.BAD_REQUEST
+                self._send_json(status, _sanitize_error_fields(res))
+                return
+            if path == "/api/pack/sync":
+                raw_force = body.get("force_docs", False)
+                if not isinstance(raw_force, bool):
+                    raise ValueError("Field 'force_docs' must be a boolean.")
+                res = _ws_call(
+                    svc,
+                    "pack_sync",
+                    ws_hdr,
+                    ref=_req_str(body, "ref", default=""),
+                    force_docs=raw_force,
+                )
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
                 self._send_json(status, _sanitize_error_fields(res))
                 return
             if path == "/api/workspace/browse":

@@ -5720,3 +5720,65 @@ class FleetService:
             )
             ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
             return upload_cargo_bundle(ws_root, items, title=title, notes=notes, cfg=cfg)
+
+    def pack_status(self, *, expected_workspace: str = "") -> dict[str, Any]:
+        """Return installed/synced Knowledge Pack status without network access."""
+        from .knowledge_pack import get_pack_status
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = (
+                FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
+                if self.config_path.is_file()
+                else None
+            )
+            ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
+            return get_pack_status(ws_root)
+
+    def pack_check(self, *, ref: str = "", expected_workspace: str = "") -> dict[str, Any]:
+        """Check GitHub for a newer compatible Knowledge Pack without holding self._lock across HTTP."""
+        from .knowledge_pack import check_pack_update
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = (
+                FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
+                if self.config_path.is_file()
+                else None
+            )
+            ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
+        return check_pack_update(ws_root, ref=ref)
+
+    def pack_sync(
+        self,
+        *,
+        ref: str = "",
+        force_docs: bool = False,
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """Fetch and verify Knowledge Pack outside self._lock, then apply atomically under self._lock."""
+        from .knowledge_pack import apply_verified_pack, download_and_verify_pack
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = (
+                FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
+                if self.config_path.is_file()
+                else None
+            )
+            ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
+            target_ws_str = str(ws_root)
+
+        verified = download_and_verify_pack(ref=ref)
+        if not verified.get("ok"):
+            return verified
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or target_ws_str)
+            cfg_now = (
+                FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
+                if self.config_path.is_file()
+                else None
+            )
+            ws_now = cfg_now.paths.root if cfg_now is not None else self.config_path.parent
+            return apply_verified_pack(ws_now, verified, force_docs=bool(force_docs))

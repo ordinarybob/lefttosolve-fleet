@@ -17,6 +17,7 @@ from .config import (
     reject_json_constant,
 )
 from .events import utc_now_iso
+from .knowledge_pack import load_pack_discovery_priors, load_pack_failure_rules
 from .systematize import normalize_category, summarize_ledger
 
 TELEMETRY_WEIGHTS_NAME = "telemetry_weights.json"
@@ -158,10 +159,16 @@ def _read_jsonl_tail(path: Path, max_lines: int) -> list[dict[str, Any]]:
     return out
 
 
-def _classify_failure(text: str, *, fallback: str = "") -> str:
+def _classify_failure(
+    text: str,
+    *,
+    fallback: str = "",
+    patterns: tuple[tuple[str, re.Pattern[str]], ...] | None = None,
+) -> str:
     sample = (text or "").strip()
     if sample:
-        for cat, pat in _FAILURE_PATTERNS:
+        active_pats = patterns if patterns is not None else _FAILURE_PATTERNS
+        for cat, pat in active_pats:
             if pat.search(sample):
                 return cat
     return fallback
@@ -205,7 +212,12 @@ def _fixed_rung34_categories(sys_summary: dict[str, Any]) -> set[str]:
     return fixed
 
 
-def _scan_scratch_patterns(cfg: FleetConfig) -> list[dict[str, Any]]:
+def _scan_scratch_patterns(
+    cfg: FleetConfig,
+    *,
+    py_patterns: tuple[tuple[str, re.Pattern[str]], ...] | None = None,
+    lean_patterns: tuple[tuple[str, re.Pattern[str]], ...] | None = None,
+) -> list[dict[str, Any]]:
     workers_dir = cfg.paths.workers_dir
     if is_link_or_junction(workers_dir) or not workers_dir.is_dir():
         return []
@@ -242,7 +254,11 @@ def _scan_scratch_patterns(cfg: FleetConfig) -> list[dict[str, Any]]:
                     txt = fh.read(_MAX_SCRATCH_READ_BYTES).decode("utf-8", errors="replace")
             except OSError:
                 continue
-            table = _PY_SCRATCH_PATTERNS if fp.suffix == ".py" else _LEAN_SCRATCH_PATTERNS
+            table = (
+                (py_patterns if py_patterns else _PY_SCRATCH_PATTERNS)
+                if fp.suffix == ".py"
+                else (lean_patterns if lean_patterns else _LEAN_SCRATCH_PATTERNS)
+            )
             lang = "python" if fp.suffix == ".py" else "lean"
             for name, pat in table:
                 if pat.search(txt):
@@ -282,6 +298,19 @@ def reap_fleet_telemetry(
     limit = max(100, int(max_lines))
     claims_dir = cfg.paths.claims_dir
 
+    pack_rules = load_pack_failure_rules(cfg.paths.root)
+    pack_priors = load_pack_discovery_priors(cfg.paths.root)
+    active_failure_patterns = pack_rules["failure_patterns"] or _FAILURE_PATTERNS
+    active_py_patterns = pack_rules["python_scratch_patterns"] or _PY_SCRATCH_PATTERNS
+    active_lean_patterns = pack_rules["lean_scratch_patterns"] or _LEAN_SCRATCH_PATTERNS
+    prior_defaults = pack_priors.get("defaults") or {}
+    min_sample = int(prior_defaults.get("min_solve_rate_sample") or 5)
+    bounds_raw = prior_defaults.get("adjustment_bounds")
+    if isinstance(bounds_raw, (list, tuple)) and len(bounds_raw) == 2:
+        adj_min, adj_max = float(bounds_raw[0]), float(bounds_raw[1])
+    else:
+        adj_min, adj_max = _ADJ_MIN, _ADJ_MAX
+
     events = _read_jsonl_tail(claims_dir / "events.jsonl", limit)
     skips = _read_jsonl_tail(cfg.paths.skip_file, limit)
     raced = _read_jsonl_tail(cfg.paths.raced_cache_file, limit)
@@ -319,7 +348,7 @@ def reap_fleet_telemetry(
             if fam:
                 fail_by_fam[fam] += 1
             txt = str(row.get("tail") or row.get("error") or row.get("reason") or "")
-            cat = _classify_failure(txt, fallback="submit_fail")
+            cat = _classify_failure(txt, fallback="submit_fail", patterns=active_failure_patterns)
             _add_cluster(cat, f"{pid}: {txt}" if pid else txt)
         elif ev == "send":
             out = str(row.get("output") or row.get("error") or "")
@@ -327,7 +356,7 @@ def reap_fleet_telemetry(
             if re.search(r"\b429\b|too many requests|rate limit", out, re.I):
                 _add_cluster("rate_limit_429", out.splitlines()[0] if out.splitlines() else "HTTP 429")
             elif rc not in (0, None):
-                cat = _classify_failure(out, fallback="submit_fail")
+                cat = _classify_failure(out, fallback="submit_fail", patterns=active_failure_patterns)
                 _add_cluster(cat, out.splitlines()[-1] if out.splitlines() else f"send rc={rc}")
 
     for row in skips:
@@ -335,7 +364,7 @@ def reap_fleet_telemetry(
         reason = str(row.get("reason") or "")
         if pid:
             skip_by_fam[_root_family(pid)] += 1
-        cat = _classify_failure(reason, fallback="")
+        cat = _classify_failure(reason, fallback="", patterns=active_failure_patterns)
         if cat:
             _add_cluster(cat, f"{pid}: {reason}" if pid else reason)
 
@@ -344,7 +373,7 @@ def reap_fleet_telemetry(
         reason = str(row.get("reason") or "")
         if pid:
             raced_by_fam[_root_family(pid)] += 1
-        cat = _classify_failure(reason, fallback="")
+        cat = _classify_failure(reason, fallback="", patterns=active_failure_patterns)
         if cat:
             _add_cluster(cat, f"{pid}: {reason}" if pid else reason)
 
@@ -353,11 +382,11 @@ def reap_fleet_telemetry(
         pid = str(row.get("problem") or row.get("file") or "")
         if ev == "compile_fail":
             err = str(row.get("error") or row.get("reason") or "")
-            cat = _classify_failure(err, fallback="compile_fail")
+            cat = _classify_failure(err, fallback="compile_fail", patterns=active_failure_patterns)
             _add_cluster(cat, f"{pid}: {err}" if pid else (err or "compile_fail"))
         elif ev == "submit_fail":
             err = str(row.get("error") or row.get("reason") or "")
-            cat = _classify_failure(err, fallback="submit_fail")
+            cat = _classify_failure(err, fallback="submit_fail", patterns=active_failure_patterns)
             _add_cluster(cat, f"{pid}: {err}" if pid else (err or "submit_fail"))
         elif ev == "raced_mid_flight" and pid:
             raced_by_fam[_root_family(pid)] += 1
@@ -375,8 +404,8 @@ def reap_fleet_telemetry(
         fail_n = int(fail_by_fam[fam])
         smoothed = (ok_n + 3.0) / (ok_n + skip_n + 6.0)
         adj = (
-            round(max(_ADJ_MIN, min(_ADJ_MAX, (smoothed - 0.50) * 24.0)), 2)
-            if (ok_n + skip_n) >= 5
+            round(max(adj_min, min(adj_max, (smoothed - 0.50) * 24.0)), 2)
+            if (ok_n + skip_n) >= min_sample
             else 0.0
         )
         els = sorted(verify_s_by_fam.get(fam, ()))
@@ -412,7 +441,11 @@ def reap_fleet_telemetry(
         if cnt >= 3 and norm_cat not in fixed_cats:
             systematization_candidates.append(entry)
 
-    scratch_harvest_candidates = _scan_scratch_patterns(cfg)
+    scratch_harvest_candidates = _scan_scratch_patterns(
+        cfg,
+        py_patterns=active_py_patterns,
+        lean_patterns=active_lean_patterns,
+    )
 
     totals = {
         "events_scanned": len(events),
@@ -427,6 +460,8 @@ def reap_fleet_telemetry(
 
     report: dict[str, Any] = {
         "updated_utc": utc_now_iso(),
+        "rules_source": pack_rules["source"],
+        "pack_version": pack_rules["pack_version"],
         "totals": totals,
         "family_adjustments": family_adjustments,
         "family_stats": family_stats,
@@ -479,6 +514,12 @@ def load_family_telemetry_adjustments(cfg: FleetConfig) -> dict[str, float]:
     adj_map = raw.get("family_adjustments")
     if not isinstance(adj_map, dict):
         return {}
+    pack_priors = load_pack_discovery_priors(cfg.paths.root)
+    bounds_raw = (pack_priors.get("defaults") or {}).get("adjustment_bounds")
+    if isinstance(bounds_raw, (list, tuple)) and len(bounds_raw) == 2:
+        adj_min, adj_max = float(bounds_raw[0]), float(bounds_raw[1])
+    else:
+        adj_min, adj_max = _ADJ_MIN, _ADJ_MAX
     out: dict[str, float] = {}
     for k, v in adj_map.items():
         if not isinstance(k, str) or not k.strip():
@@ -488,5 +529,5 @@ def load_family_telemetry_adjustments(cfg: FleetConfig) -> dict[str, float]:
         fv = float(v)
         if not math.isfinite(fv):
             continue
-        out[k.strip().lower()] = round(max(_ADJ_MIN, min(_ADJ_MAX, fv)), 2)
+        out[k.strip().lower()] = round(max(adj_min, min(adj_max, fv)), 2)
     return out

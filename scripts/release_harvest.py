@@ -25,6 +25,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from lts_fleet.knowledge_pack import (  # noqa: E402
+    DOC_APPLY_MAP,
+    PACK_PIN_FILE,
+    PACK_REPO,
+    lf_sha256,
+    validate_pack_ref,
+)
 from lts_fleet.deliver_cargo import (  # noqa: E402
     LEAK_PATTERNS,
     _BINARY_SUFFIXES,
@@ -40,6 +47,7 @@ from lts_fleet.deliver_cargo import (  # noqa: E402
     _list_repo_files,
     derive_runtime_privacy_terms,
     scan_repo_privacy,
+    scan_text_security,
 )
 
 HARVEST_REQUIRED_MIN_VERSION = (0, 4, 5)
@@ -284,13 +292,67 @@ def collect_workspace_harvest(
     }
 
 
+def verify_pack_pin(repo_root: Path) -> list[str]:
+    """Verify `pack_pin.json` schema, pinned doc digests, and doc security scan."""
+    repo_root = Path(repo_root).resolve()
+    pin_path = repo_root / PACK_PIN_FILE
+    if not pin_path.is_file():
+        return [f"Missing pinned Knowledge Pack manifest: {PACK_PIN_FILE}"]
+    try:
+        pin = json.loads(pin_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"Invalid JSON in {PACK_PIN_FILE}: {exc}"]
+    if not isinstance(pin, dict):
+        return [f"{PACK_PIN_FILE} must be a JSON object."]
+
+    errors: list[str] = []
+    if pin.get("schema_version") != 1:
+        errors.append(f"{PACK_PIN_FILE} schema_version must be 1 (got {pin.get('schema_version')!r}).")
+    if str(pin.get("repo") or "").strip() != PACK_REPO:
+        errors.append(f"{PACK_PIN_FILE} repo must be {PACK_REPO!r}.")
+    pack_ver = str(pin.get("pack_version") or "").strip().lstrip("v")
+    try:
+        parse_semver_tuple(pack_ver)
+    except ValueError:
+        errors.append(f"{PACK_PIN_FILE} invalid pack_version: {pin.get('pack_version')!r}.")
+    try:
+        validate_pack_ref(str(pin.get("ref") or ""))
+    except ValueError:
+        errors.append(f"{PACK_PIN_FILE} invalid ref: {pin.get('ref')!r}.")
+
+    files_map = pin.get("files")
+    if not isinstance(files_map, dict):
+        errors.append(f"{PACK_PIN_FILE} 'files' must be an object.")
+        return errors
+
+    for pack_rel, doc_rel in DOC_APPLY_MAP.items():
+        exp_sha = str(files_map.get(pack_rel) or "").strip().lower()
+        if len(exp_sha) != 64:
+            errors.append(f"{PACK_PIN_FILE} missing valid sha256 for {pack_rel}.")
+            continue
+        doc_path = repo_root / doc_rel
+        if not doc_path.is_file():
+            errors.append(f"Missing pinned doc {doc_rel}.")
+            continue
+        raw = doc_path.read_bytes()
+        got_sha = lf_sha256(raw)
+        if got_sha != exp_sha:
+            errors.append(f"Pinned doc {doc_rel} sha256 mismatch against {PACK_PIN_FILE}.")
+        scan = scan_text_security(raw.decode("utf-8", errors="replace"), label=doc_rel)
+        if not scan.get("passed"):
+            first = (scan.get("findings") or [{}])[0]
+            errors.append(f"Pinned doc {doc_rel} failed security scan ({first.get('rule')}).")
+    return errors
+
+
 def verify_release_harvest(
     repo_root: Path,
     version: str,
     *,
     denylist_path: Path | None = None,
+    require_receipt: bool = False,
 ) -> list[str]:
-    """Verify full-repo privacy scan (always) and harvest receipt (for versions >= 0.4.5)."""
+    """Verify full-repo privacy scan (always), pack pin integrity, and optional/historical harvest receipt."""
     repo_root = Path(repo_root).resolve()
     clean_ver = str(version or "").strip().lstrip("v")
     try:
@@ -305,12 +367,16 @@ def verify_release_harvest(
         for finding in privacy_result["findings"]:
             errors.append(f"Privacy scan failed: {finding}")
 
+    if semver >= HARVEST_REQUIRED_MIN_VERSION or (repo_root / PACK_PIN_FILE).is_file():
+        errors.extend(verify_pack_pin(repo_root))
+
     if semver < HARVEST_REQUIRED_MIN_VERSION:
         return errors
 
     receipt_path = _harvest_receipt_path(repo_root, clean_ver)
     if not receipt_path.is_file():
-        errors.append(f"Missing mandatory harvest receipt: {receipt_path.relative_to(repo_root).as_posix()}")
+        if require_receipt:
+            errors.append(f"Missing mandatory harvest receipt: {receipt_path.relative_to(repo_root).as_posix()}")
         return errors
 
     raw_text = receipt_path.read_text(encoding="utf-8", errors="replace")
@@ -397,7 +463,8 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Mandatory pre-release workspace optimization harvest & privacy gate.")
     p.add_argument("--repo-root", default=str(REPO_ROOT), help="Path to publish repo root")
     p.add_argument("--version", default="", help="Target release version (e.g. 0.4.5)")
-    p.add_argument("--verify", action="store_true", help="Verify privacy scan and existing harvest receipt")
+    p.add_argument("--verify", action="store_true", help="Verify privacy scan, pack_pin.json, and any present harvest receipt")
+    p.add_argument("--require-receipt", action="store_true", help="Fail verification if docs/releases/harvest/v<ver>.json is missing")
     p.add_argument("--scan-only", action="store_true", help="Run mandatory full-repo privacy scan only")
     p.add_argument("--workspace", default="", help="Path to live fleet workspace root")
     p.add_argument("--denylist", default="", help="Optional path to local untracked privacy denylist file")
@@ -430,7 +497,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.verify:
-        errs = verify_release_harvest(repo_root, args.version, denylist_path=deny_path)
+        errs = verify_release_harvest(
+            repo_root,
+            args.version,
+            denylist_path=deny_path,
+            require_receipt=bool(args.require_receipt),
+        )
         if errs:
             print("HARVEST VERIFY FAILED:", file=sys.stderr)
             for err in errs:

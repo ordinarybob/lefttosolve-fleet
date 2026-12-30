@@ -6382,15 +6382,17 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertIn("verify_release_harvest", brb_text)
         self.assertIn("--skip-harvest-check", brb_text)
 
-        # 2) Mandatory full-repo privacy scan passes on the real repo, and v0.4.5 receipt passes
+        # 2) Mandatory full-repo privacy scan & pack_pin.json pass on the real repo, and v0.4.5 receipt passes
         real_scan = rh.scan_repo_privacy(REPO_ROOT)
         self.assertTrue(real_scan["passed"], real_scan["findings"])
         self.assertGreaterEqual(real_scan["files_scanned"], 50)
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, __version__), [])
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "0.4.5"), [])
+        self.assertEqual(rh.verify_pack_pin(REPO_ROOT), [])
 
-        # 3) Missing receipt for >= 0.4.5 fails
-        missing_errs = rh.verify_release_harvest(REPO_ROOT, "9.9.9")
+        # 3) Core releases without a receipt pass when privacy + pack_pin.json pass; --require-receipt enforces receipt
+        self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "9.9.9"), [])
+        missing_errs = rh.verify_release_harvest(REPO_ROOT, "9.9.9", require_receipt=True)
         self.assertTrue(any("Missing mandatory harvest receipt" in e for e in missing_errs), missing_errs)
 
         # 4) Synthetic repo: leak scan + missing required source + failed privacy_scan fail; clean round-trip passes
@@ -6404,6 +6406,24 @@ class GuiAndPackagingTests(unittest.TestCase):
         (fake_ws / "plugins" / "lts_myprivsched.py").write_text("# custom plugin\n", encoding="utf-8")
         (fake_repo / "docs" / "LEAN4_PATTERNS.md").write_text("# Patterns\n", encoding="utf-8")
         (fake_repo / "docs" / "FLEET_SOP.md").write_text("# SOP\n", encoding="utf-8")
+        (fake_repo / "pack_pin.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "repo": "ordinarybob/lefttosolve-fleet-pack",
+                    "pack_version": "0.1.0",
+                    "ref": "v0.1.0",
+                    "manifest_sha256": "0" * 64,
+                    "files": {
+                        "knowledge/LEAN4_PATTERNS.md": hashlib.sha256(b"# Patterns\n").hexdigest(),
+                        "knowledge/FLEET_SOP.md": hashlib.sha256(b"# SOP\n").hexdigest(),
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         (fake_ws / "docs" / "LEAN4_PATTERNS.md").write_text("# Patterns\n\n## New Pattern\n", encoding="utf-8")
         (fake_ws / "claims" / "systematization_ledger.jsonl").write_text(
             json.dumps({"type": "harvest", "pattern": "P1"}) + "\n",
@@ -6436,6 +6456,12 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertTrue(any("workspace_worker_rel_link" in e for e in bad_errs), bad_errs)
         self.assertTrue(any("windows_users_path" in e for e in bad_errs), bad_errs)
         self.assertTrue(any("windows_abs_path" in e for e in bad_errs), bad_errs)
+
+        # Drift in pinned doc fails verify_release_harvest even without --require-receipt
+        (fake_repo / "docs" / "LEAN4_PATTERNS.md").write_text("# Drifted\n", encoding="utf-8")
+        drift_errs = rh.verify_release_harvest(fake_repo, "9.9.9")
+        self.assertTrue(any("sha256 mismatch" in e for e in drift_errs), drift_errs)
+        (fake_repo / "docs" / "LEAN4_PATTERNS.md").write_text("# Patterns\n", encoding="utf-8")
 
         # 5) Dynamic runtime terms catch private LAN IP, custom plugin stem, and local denylist entries
         deny_file = Path(self._tmp.name) / "deny.txt"

@@ -1769,6 +1769,14 @@ def _materialize_workspace_assets(
                     if current_sha == bundled_sha:
                         next_manifest[rel_key] = bundled_sha
                     else:
+                        try:
+                            from .knowledge_pack import is_pack_managed_doc
+
+                            pack_managed = is_pack_managed_doc(ws_root, rel_key, current_sha)
+                        except Exception:
+                            pack_managed = False
+                        if pack_managed:
+                            continue
                         prev_sha = prev_manifest.get(rel_key)
                         if prev_sha is not None and (current_sha == prev_sha or current_raw_sha == prev_sha):
                             write_asset = True

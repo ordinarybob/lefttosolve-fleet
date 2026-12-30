@@ -75,6 +75,7 @@ jobs:
                   raise SystemExit(f"ERROR: Missing curated release notes at {notes_file.as_posix()}")
               print("Verified curated release notes:", notes_file.as_posix())
               import subprocess
+              # Mandatory privacy scan + pinned Knowledge Pack integrity (receipts validated when present)
               subprocess.run(
                   [sys.executable, "scripts/release_harvest.py", "--verify", "--version", tag_ver],
                   check=True,

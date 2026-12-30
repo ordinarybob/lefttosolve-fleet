@@ -203,6 +203,13 @@
       error: "",
       targetRepo: "ordinarybob/lefttosolve-fleet-pack",
     },
+    pack: {
+      status: null,
+      check: null,
+      loading: false,
+      syncing: false,
+      error: "",
+    },
     settingsEditSeq: 0,
     settingsTouchedAgg: false,
     settingsTouchedBackendNodes: false,
@@ -10699,6 +10706,7 @@
       renderGlobalBanners(data);
       populateSettingsForm(data);
       setSettingsDirty(false);
+      loadPackStatus();
     } catch (err) {
       if (reqSeq !== state.settingsReqSeq || wsEpoch !== state.workspaceEpoch) return;
       if (!err.handled) toast(`Could not load settings: ${err.message}`, "err");
@@ -11836,6 +11844,175 @@
     state.cargo.reviewMode = "issue";
     openModal("modal-cargo", $("btn-cargo-rescan"));
     await runCargoScan();
+  }
+
+  // ---------- Knowledge Pack (Settings card) ----------
+
+  function renderPackCard() {
+    const p = state.pack || {};
+    const st = p.status || null;
+    const ck = p.check || null;
+    const badgeEl = $("pack-status-badge");
+    const sumEl = $("pack-status-summary");
+    const metaEl = $("pack-status-meta");
+    const rulesEl = $("pack-rules-summary");
+    const resBanner = $("pack-check-result");
+    const forceBtn = $("btn-pack-force-sync");
+    const checkBtn = $("btn-pack-check");
+    const syncBtn = $("btn-pack-sync");
+
+    if (checkBtn) checkBtn.disabled = Boolean(p.loading || p.syncing);
+    if (syncBtn) {
+      syncBtn.disabled = Boolean(p.loading || p.syncing);
+      syncBtn.textContent = p.syncing ? "Syncing..." : "Sync Pack Now";
+    }
+    if (forceBtn) {
+      forceBtn.disabled = Boolean(p.loading || p.syncing);
+      forceBtn.classList.toggle("hidden", !(st && st.has_customized_docs));
+    }
+
+    if (badgeEl) {
+      if (p.syncing) {
+        badgeEl.textContent = "Syncing";
+        badgeEl.className = "badge badge-info";
+      } else if (p.error) {
+        badgeEl.textContent = "Error";
+        badgeEl.className = "badge badge-err";
+      } else if (ck && ck.update_available) {
+        badgeEl.textContent = `Update v${ck.latest_version}`;
+        badgeEl.className = "badge badge-warn";
+      } else if (st && st.source === "synced") {
+        badgeEl.textContent = `Synced v${st.pack_version || "?"}`;
+        badgeEl.className = "badge badge-ok";
+      } else if (st && st.source === "bundled" && st.pack_version) {
+        badgeEl.textContent = `Bundled v${st.pack_version}`;
+        badgeEl.className = "badge badge-muted";
+      } else {
+        badgeEl.textContent = st ? "Built-in" : "Loading";
+        badgeEl.className = "badge badge-muted";
+      }
+    }
+
+    if (sumEl) {
+      if (st && st.source === "synced") {
+        sumEl.textContent = `Installed: v${st.pack_version || "?"}${st.ref ? ` (${st.ref})` : ""}`;
+      } else if (st && st.source === "bundled" && st.pack_version) {
+        sumEl.textContent = `Bundled snapshot: v${st.pack_version} (not yet synced online)`;
+      } else if (st) {
+        sumEl.textContent = "Using built-in rules (no Knowledge Pack synced yet)";
+      } else {
+        sumEl.textContent = "Checking local pack state...";
+      }
+    }
+
+    if (metaEl) {
+      if (st && st.synced_utc) {
+        const localTime = typeof fmtTimeShort === "function" ? fmtTimeShort(st.synced_utc) : st.synced_utc;
+        metaEl.textContent = `Last synced ${localTime} · ${st.files_verified || 0} verified file${st.files_verified === 1 ? "" : "s"}`;
+      } else if (st && st.bundled_version) {
+        metaEl.textContent = `App snapshot v${st.bundled_version}`;
+      } else {
+        metaEl.textContent = "";
+      }
+    }
+
+    if (rulesEl) {
+      if (st && Array.isArray(st.rules_loaded) && st.rules_loaded.length) {
+        rulesEl.textContent = `Dynamic rules active: ${st.rules_loaded.join(", ")}.`;
+      } else {
+        rulesEl.textContent = "Sync verifies SHA-256 hashes and runs privacy & prompt-safety scans before applying updates.";
+      }
+    }
+
+    if (resBanner) {
+      if (p.error) {
+        resBanner.className = "banner banner-err mt-8";
+        setText("pack-check-result-title", "Pack check/sync failed");
+        setText("pack-check-result-text", String(p.error));
+      } else if (ck) {
+        if (!ck.compatible) {
+          resBanner.className = "banner banner-warn mt-8";
+          setText("pack-check-result-title", "App update required");
+          setText(
+            "pack-check-result-text",
+            `Knowledge Pack v${ck.latest_version} requires LeftToSolve Fleet >= v${ck.min_fleet_version}.`
+          );
+        } else if (ck.update_available) {
+          resBanner.className = "banner banner-info mt-8";
+          setText("pack-check-result-title", "Update available");
+          setText(
+            "pack-check-result-text",
+            `v${ck.latest_version} (${ck.latest_ref}) is ready — ${ck.files_count || 0} verified file${ck.files_count === 1 ? "" : "s"}.`
+          );
+        } else {
+          resBanner.className = "banner banner-ok mt-8";
+          setText("pack-check-result-title", "Up to date");
+          setText("pack-check-result-text", `v${ck.latest_version} is the latest compatible pack.`);
+        }
+      } else if (st && st.has_customized_docs) {
+        resBanner.className = "banner banner-warn mt-8";
+        setText("pack-check-result-title", "Custom docs preserved");
+        setText(
+          "pack-check-result-text",
+          "Your edited LEAN4_PATTERNS.md or FLEET_SOP.md was kept. Click Replace Customized Docs to adopt the pack copy."
+        );
+      } else {
+        resBanner.className = "banner banner-info hidden mt-8";
+      }
+    }
+  }
+
+  async function loadPackStatus() {
+    try {
+      const { data } = await api("GET", "/api/pack/status");
+      if (data && data.ok) {
+        state.pack.status = data;
+        state.pack.error = "";
+      }
+    } catch (_err) {
+      // Keep status card fail-soft during initial Settings load
+    }
+    renderPackCard();
+  }
+
+  async function runPackCheck() {
+    state.pack.loading = true;
+    state.pack.error = "";
+    renderPackCard();
+    try {
+      const { data } = await api("GET", "/api/pack/check");
+      state.pack.check = data;
+      return data;
+    } catch (err) {
+      state.pack.error = (err && err.message) || "Could not check for Knowledge Pack updates.";
+      return null;
+    } finally {
+      state.pack.loading = false;
+      renderPackCard();
+    }
+  }
+
+  async function runPackSync(forceDocs = false) {
+    state.pack.syncing = true;
+    state.pack.error = "";
+    renderPackCard();
+    try {
+      const { data } = await api("POST", "/api/pack/sync", { force_docs: Boolean(forceDocs) });
+      if (data && data.ok) {
+        state.pack.status = data;
+        state.pack.check = null;
+        toast(`Knowledge Pack v${data.pack_version} synced and verified.`, "ok");
+      } else {
+        state.pack.error = (data && data.error) || "Knowledge Pack sync was blocked.";
+      }
+      return data;
+    } catch (err) {
+      state.pack.error = (err && err.message) || "Knowledge Pack sync failed.";
+      return null;
+    } finally {
+      state.pack.syncing = false;
+      renderPackCard();
+    }
   }
 
   // ---------- Event Wiring ----------
@@ -13082,6 +13259,13 @@
         if (prep && prep.issue_markdown) copyText(prep.issue_markdown, "sanitized bundle");
       });
     }
+
+    const packCheckBtn = $("btn-pack-check");
+    if (packCheckBtn) packCheckBtn.addEventListener("click", () => runPackCheck());
+    const packSyncBtn = $("btn-pack-sync");
+    if (packSyncBtn) packSyncBtn.addEventListener("click", () => runPackSync(false));
+    const packForceBtn = $("btn-pack-force-sync");
+    if (packForceBtn) packForceBtn.addEventListener("click", () => runPackSync(true));
 
     // Prompts tab buttons
     const promptsCopyWsBtn = $("btn-prompts-copy-ws");
@@ -14478,6 +14662,10 @@
       runCargoUpload,
       addCustomCargoItem,
       renderCargoModal,
+      loadPackStatus,
+      runPackCheck,
+      runPackSync,
+      renderPackCard,
     };
     return;
   }
@@ -14688,10 +14876,38 @@
       const x=pos("x"), y=pos("y");
       const space=Math.max(1,Math.min(x,width-x,y,height-y));
       const depth=camera(mix(distance,z,.10));
-      return {x,y,z:Math.max(.56*wingspan/space,depth)};
+      const pose={x,y,z:Math.max(.56*wingspan/space,depth)};
+      if (side) {
+        for (const [start,right] of climbs) {
+          const age=t-start;
+          if (age>0 && age<19.4) spreadWing(pose,side,t,age,right);
+        }
+      }
+      return pose;
     };
     track.front=camera(closest);
     return track;
+  }
+
+  // Space the V in projected hull widths so a close pass doesn't crowd the lead.
+  // Blend back to the independent routes as the pilots break formation.
+  function spreadWing(p,side,t,age,right) {
+    const lead=tracks[0](t), low=shelf && !right;
+    const blend=smooth(0,2,age)*(1-smooth(17.6,19.4,age));
+    const wing=.81*hull/p.z, size=(hull/lead.z+wing)/2, pad=.56*wing;
+    const across=side*(low ? p.y-lead.y : p.x-lead.x);
+    const behind=low ? p.x-lead.x : p.y-lead.y;
+    const left=low ? height-shelf.gap : right ? width-margins[right] : 0;
+    const center=low ? lead.y : lead.x;
+    const span=low ? shelf.gap : margins[right];
+    const room=(side<0 ? center-left : left+span-center)-pad;
+    const step=Math.min(room,size*1.08+.35*across);
+    // In a slim gutter stagger the inside wing along the direction of flight.
+    const stagger=!low && side===(right ? -1 : 1) ? hull*2.45*(1-smooth(3,6,span/hull)) : 0;
+    const tail=Math.min((low ? width-lead.x : height-lead.y)-pad,
+      size*.91+.35*behind+.55*Math.max(0,size*1.3-step)+stagger);
+    p.x=mix(p.x,lead.x+(low ? tail : side*step),blend);
+    p.y=mix(p.y,lead.y+(low ? side*step : tail),blend);
   }
 
   const glyphSize=(w,z)=>Math.min(w.unit,Math.max(36,w.mass/z));

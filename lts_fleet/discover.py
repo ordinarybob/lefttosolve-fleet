@@ -69,6 +69,7 @@ from .config import (
 from .events import log_event, surface_unread_notices, utc_now_iso
 from .http_util import RAW_BASE, download_file
 from .lean_syntax import mask_lean_string_literals, strip_lean_comments
+from .knowledge_pack import load_pack_discovery_priors
 from .reaper import load_family_telemetry_adjustments
 
 COMPACT_MIN_BYTES = 220
@@ -2436,6 +2437,19 @@ def refresh_queues_coordinated(
 
     allow_live_probes = bool(fetch_upstream and (oma_root / ".git").exists())
     family_adj = load_family_telemetry_adjustments(cfg)
+    pack_priors = load_pack_discovery_priors(cfg.paths.root)
+    prior_map = pack_priors.get("family_priors") or {}
+    if prior_map:
+        bounds_raw = (pack_priors.get("defaults") or {}).get("adjustment_bounds")
+        if isinstance(bounds_raw, (list, tuple)) and len(bounds_raw) == 2:
+            adj_lo, adj_hi = float(bounds_raw[0]), float(bounds_raw[1])
+        else:
+            adj_lo, adj_hi = -12.0, 10.0
+        merged_adj: dict[str, float] = {}
+        for fam in set(prior_map) | set(family_adj):
+            val = float(prior_map.get(fam, 0.0)) + float(family_adj.get(fam, 0.0))
+            merged_adj[fam] = round(max(adj_lo, min(adj_hi, val)), 2)
+        family_adj = merged_adj
     disc_cfg = cfg.data.get("discovery") if isinstance(cfg.data, dict) else {}
     allow_rse = bool(disc_cfg.get("allow_reported_solved_elsewhere", False)) if isinstance(disc_cfg, dict) else False
 

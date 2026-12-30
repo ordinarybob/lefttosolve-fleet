@@ -3036,6 +3036,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_reap.add_argument("--no-write", action="store_true", help="Do not update claims/telemetry_weights.json")
     p_reap.add_argument("--max-lines", type=int, default=20000, help="Max tail lines to read per log file")
 
+    p_pack = sub.add_parser("pack", help="Inspect, check, or sync the companion Knowledge Pack")
+    pack_sub = p_pack.add_subparsers(dest="action", required=True)
+    p_pack_st = pack_sub.add_parser("status", help="Show installed/synced Knowledge Pack status")
+    p_pack_st.add_argument("--json", action="store_true")
+    p_pack_ck = pack_sub.add_parser("check", help="Check ordinarybob/lefttosolve-fleet-pack for updates")
+    p_pack_ck.add_argument("--ref", default="", help="Optional specific pack tag/ref (default: latest release)")
+    p_pack_ck.add_argument("--json", action="store_true")
+    p_pack_sy = pack_sub.add_parser("sync", help="Download, verify SHA-256, security-scan, and apply the Knowledge Pack")
+    p_pack_sy.add_argument("--ref", default="", help="Optional specific pack tag/ref (default: latest release)")
+    p_pack_sy.add_argument("--force-docs", action="store_true", help="Overwrite locally customized LEAN4_PATTERNS.md / FLEET_SOP.md")
+    p_pack_sy.add_argument("--json", action="store_true")
+
     p_dev = sub.add_parser("dev-health", help="Inspect automated runtime anomalies, stuck refreshes, errors, and timings")
     p_dev.add_argument("--json", action="store_true")
     p_dev.add_argument("--hours", type=float, default=6.0, help="Lookback window in hours (default: 6)")
@@ -3573,6 +3585,79 @@ def main(argv: list[str] | None = None) -> int:
             if not args.no_write:
                 print(f"Updated {cfg.paths.claims_dir / 'telemetry_weights.json'}")
             return 0
+        if args.command == "pack":
+            from .knowledge_pack import check_pack_update, get_pack_status, sync_knowledge_pack
+
+            ws_root = cfg.paths.root
+            if args.action == "status":
+                st = get_pack_status(ws_root)
+                if args.json:
+                    _print_json(st)
+                    return 0
+                ver_lbl = f"v{st['pack_version']}" if st.get("pack_version") else "none"
+                src_lbl = st.get("source") or "builtin"
+                ref_lbl = f" ({st['ref']})" if st.get("ref") else ""
+                print(f"Knowledge Pack: {ver_lbl}{ref_lbl} [{src_lbl}] from {st['repo']}")
+                if st.get("synced_utc"):
+                    print(f"  Last synced: {st['synced_utc']} ({st.get('files_verified', 0)} verified files)")
+                if st.get("rules_loaded"):
+                    print(f"  Rules loaded: {', '.join(st['rules_loaded'])}")
+                if st.get("has_customized_docs"):
+                    print("  Note: Locally customized docs were preserved during the last sync.")
+                return 0
+            if args.action == "check":
+                try:
+                    res = check_pack_update(ws_root, ref=str(args.ref or ""))
+                except Exception as exc:
+                    if args.json:
+                        _print_json({"ok": False, "error": str(exc)})
+                    else:
+                        print(f"Knowledge Pack check failed: {exc}", file=sys.stderr)
+                    return 1
+                if args.json:
+                    _print_json(res)
+                    return 0
+                inst = f"v{res['installed_version']}" if res.get("installed_version") else "none"
+                latest = f"v{res['latest_version']}"
+                if not res.get("compatible"):
+                    print(
+                        f"Update {latest} requires LeftToSolve Fleet >= v{res['min_fleet_version']} "
+                        f"(installed: v{res['fleet_version']})."
+                    )
+                elif res.get("update_available"):
+                    print(f"Update available: {inst} -> {latest} ({res['latest_ref']}). Run `lts-fleet pack sync` to apply.")
+                else:
+                    print(f"Knowledge Pack is up to date ({latest}, source: {res['installed_source']}).")
+                return 0
+            if args.action == "sync":
+                try:
+                    res = sync_knowledge_pack(
+                        ws_root,
+                        ref=str(args.ref or ""),
+                        force_docs=bool(args.force_docs),
+                    )
+                except Exception as exc:
+                    if args.json:
+                        _print_json({"ok": False, "error": str(exc)})
+                    else:
+                        print(f"Knowledge Pack sync failed: {exc}", file=sys.stderr)
+                    return 1
+                if args.json:
+                    _print_json(res)
+                    return 0 if res.get("ok") else 1
+                if not res.get("ok"):
+                    print(f"Knowledge Pack sync blocked: {res.get('error')}", file=sys.stderr)
+                    return 1
+                print(
+                    f"Synced Knowledge Pack v{res['pack_version']} ({res['ref']}) — "
+                    f"{res['files_verified']} files verified."
+                )
+                for doc_rel, info in (res.get("applied_docs") or {}).items():
+                    print(f"  {doc_rel}: {info.get('status')}")
+                if res.get("has_customized_docs"):
+                    print("  Tip: Re-run with --force-docs to replace preserved custom docs.")
+                return 0
+            return 2
         if args.command == "dev-health":
             from .dev_telemetry import collect_dev_health
 
