@@ -1,6 +1,7 @@
 """Atomic cross-platform claim locks, unified lineage/twins/batch dedup, skip/raced registries, and live race checks."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,14 +41,18 @@ from .resources import (
 )
 from .events import log_event, surface_unread_notices, utc_now_iso
 from .http_util import (
+    RAW_BASE,
     SITE_BASE,
     _read_api_backoff_until,
     check_reported_solved_elsewhere,
+    download_file,
     fetch_problem_meta,
+    probe_raw_file_exists,
     query_desk_taken,
     query_pending_earliest_status,
     release_desk_lease,
 )
+from .lean_syntax import mask_lean_string_literals, strip_lean_comments
 
 FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = (
     "collatz",
@@ -93,6 +99,17 @@ NON_MATH_KEYWORDS: tuple[str, ...] = (
     "quantum_gravity",
     "navier_stokes_cfd",
     "yang_mills_lattice",
+    "phys-",
+    "bio-",
+)
+
+_TIER3_CONJECTURE_RE = re.compile(
+    r"riemann[-_]?hypothesis|twin[-_]?prime|p[-_](?:vs|ne|eq)[-_](?:np|bpp|pspace)|"
+    r"strong[-_]?bsd|rational[-_]?distance|yang[-_]?mills|navier[-_]?stokes|"
+    r"np[-_](?:ne|eq)[-_]conp|complexitytheory\.p_|perfectnumbers|goormaghtigh|"
+    r"chowla|firoozbakht|balancedprimes|hyperperfectnumber|hilbert10|hilbert5|"
+    r"green14\.w_3_",
+    re.I,
 )
 
 # Exit codes (stable contract for agent prompts & automation)
@@ -139,7 +156,11 @@ _CONCRETE_MATH_SKIP_RE = re.compile(
     r")\b",
     re.I,
 )
-_DEAD_TREE_REASON_RE = re.compile(r"dead\s+tree|open\s+core|open_research_core|unsolved\s+open", re.I)
+_DEAD_TREE_REASON_RE = re.compile(
+    r"dead\s+tree|open\s+core|open_research_core|sibling_open_core|"
+    r"unsolved\s+open|core\s+of\s+.*(?:conjecture|problem)",
+    re.I,
+)
 _SORRY_AX_REASON_RE = re.compile(
     r"(?:sorryAx_tainted|(?:carries|pulls|depends\s+on|contains)\s+sorryAx)",
     re.I,
@@ -153,7 +174,10 @@ _STRIP_REDUCTION_SUFFIX_RE = re.compile(r"\.R\d+.*$")
 _PARENT_BRANCH_RE = re.compile(r"^(.+)\.(R\d+)(?:\.H\d+)?$")
 _ALL_BRANCH_RED_RE = re.compile(r"^(.+)\.(R\d+)$")
 _ALL_BRANCH_LEAF_RE = re.compile(r"^(.+)\.(R\d+)\.H\d+$")
-_PERMANENT_RACED_REASON_RE = re.compile(r"already (?:solved|merged|refuted|settled|proved)|marked blocked", re.I)
+_PERMANENT_RACED_REASON_RE = re.compile(
+    r"already (?:solved|merged|refuted|settled|proved)|marked blocked|unregistered",
+    re.I,
+)
 _SOLVED_RESCUE_REASON_RE = re.compile(r"already (?:solved|merged|proved)|on main", re.I)
 _LEASE_FALSE_RE = re.compile(r"false|cex|counterexample|mis-?stated|sorryAx", re.I)
 _LEASE_HARD_RE = re.compile(r"time|budget|timeout|oom|infeasible|too_hard|open", re.I)
@@ -277,7 +301,11 @@ def reduction_prefix_of(pid: str) -> str | None:
 
 def is_filtered_target_name(pid: str) -> bool:
     low = (pid or "").lower()
-    return any(kw in low for kw in FAMOUS_OPEN_KEYWORDS) or any(kw in low for kw in NON_MATH_KEYWORDS)
+    return (
+        any(kw in low for kw in FAMOUS_OPEN_KEYWORDS)
+        or any(kw in low for kw in NON_MATH_KEYWORDS)
+        or bool(_TIER3_CONJECTURE_RE.search(low))
+    )
 
 
 def lease_target_id(problem_id: str) -> str:
@@ -2134,24 +2162,236 @@ def check_live_race_status(
     return raced, api_ok, err_msg
 
 
-def check_remote_taken(
+_CLAIM_HYP_DEF_RE = re.compile(
+    r"^[ \t]*(?:@\[[^\]]*\]\s*)*"
+    r"(?:(?:private|protected|noncomputable|local|scoped)\s+)*"
+    r"(?:def|abbrev)\s+(H[1-9]\d*)\s*:\s*Prop\s*:=",
+    re.M,
+)
+
+
+def _extract_claim_hyp_names(path: Path) -> list[str]:
+    if not path.is_file() or is_link_or_junction(path):
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    stripped = mask_lean_string_literals(strip_lean_comments(raw.replace("\r\n", "\n").replace("\r", "\n")))
+    return sorted({m.group(1) for m in _CLAIM_HYP_DEF_RE.finditer(stripped)}, key=lambda h: int(h[1:]))
+
+
+def _check_transitive_parallel_closure(
     cfg: FleetConfig,
     problem_id: str,
     *,
     twins_map: dict[str, set[str]] | None = None,
 ) -> str | None:
-    """Check local upstream ref, raced cache, live /api/pending + /api/desk/taken, and /api/problems (with twins)."""
+    """Two-phase optimistic transitive parallel-reduction closure guard at claim time."""
+    pid = clean_problem_id(problem_id)
+    if not pid:
+        return None
+    ancs = ancestor_ids(pid)
+    if not ancs:
+        return None
+    root_id = ancs[-1]
+    ancestors_above = [a for a in ancs if a != pid]
+    if not ancestors_above and reduction_depth(pid) == 0:
+        return None
+
+    oma_root = cfg.paths.oma_root
+    git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
+    ref = resolve_newest_upstream_ref(oma_root, git_bin=git_bin)
+    root_prefix_dot = f"{root_id}."
+
+    root_reds: set[str] = set()
+    solved_nodes: set[str] = set()
+
+    if ref:
+        try:
+            proc = subprocess.run(
+                [git_bin, "-C", str(oma_root), "ls-tree", "-r", "--name-only", ref, "proofs", "reductions"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                **hidden_subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                for ln in proc.stdout.splitlines():
+                    s = ln.strip()
+                    if s.startswith("proofs/") and s.endswith(".lean"):
+                        stem = s[len("proofs/") : -5]
+                        if stem == root_id or stem.startswith(root_prefix_dot):
+                            solved_nodes.add(stem)
+                    elif s.startswith("reductions/") and s.endswith(".lean"):
+                        stem = s[len("reductions/") : -5]
+                        if stem.startswith(root_prefix_dot):
+                            root_reds.add(stem)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        for subdir, target_set, exact_root in (
+            ("proofs", solved_nodes, True),
+            ("reductions", root_reds, False),
+        ):
+            d = oma_root / subdir
+            if d.is_dir() and not is_link_or_junction(d):
+                try:
+                    for fp in d.iterdir():
+                        if fp.suffix != ".lean":
+                            continue
+                        stem = fp.stem
+                        if (exact_root and stem == root_id) or stem.startswith(root_prefix_dot):
+                            target_set.add(stem)
+                except OSError:
+                    pass
+
+    if not root_reds:
+        return None
+
+    for oma_repo in cfg.paths.all_oma_repos():
+        bdir = oma_repo / ".oma" / "batch"
+        for bf in ("queue.tsv", "sending.tsv", "sent.tsv", "site.tsv"):
+            rels, _ = parse_batch_tsv_entries(bdir / bf, is_site_tsv=(bf == "site.tsv"))
+            for rp in rels:
+                if rp.startswith("proofs/") and rp.endswith(".lean"):
+                    stem = rp[len("proofs/") : -5]
+                    if stem == root_id or stem.startswith(root_prefix_dot):
+                        solved_nodes.add(stem)
+                elif rp.startswith("reductions/") and rp.endswith(".lean"):
+                    stem = rp[len("reductions/") : -5]
+                    if stem.startswith(root_prefix_dot):
+                        root_reds.add(stem)
+    for hdir in (cfg.paths.handoff_pending, cfg.paths.handoff_processing, cfg.paths.handoff_done):
+        if not hdir.is_dir() or is_link_or_junction(hdir):
+            continue
+        try:
+            for jf in hdir.glob("*.json"):
+                for hpid in extract_handoff_problem_ids(jf):
+                    if hpid == root_id or hpid.startswith(root_prefix_dot):
+                        if is_reduction_id(hpid):
+                            root_reds.add(hpid)
+                        else:
+                            solved_nodes.add(hpid)
+        except OSError:
+            pass
+
+    if not solved_nodes:
+        return None
+
+    # Phase 1: optimistic bottom-up closure assuming H1 & H2 for unmaterialized reductions (0 network)
+    opt_closed = set(solved_nodes)
+    opt_closed_reds: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for rid in root_reds:
+            parent = _ALL_BRANCH_RED_RE.sub(r"\1", rid)
+            if parent in opt_closed:
+                continue
+            r_path = oma_root / "reductions" / f"{rid}.lean"
+            local_hs = _extract_claim_hyp_names(r_path)
+            hs = local_hs if len(local_hs) >= 2 else ["H1", "H2"]
+            if all(f"{rid}.{h}" in opt_closed for h in hs):
+                opt_closed.add(parent)
+                opt_closed_reds.add(rid)
+                changed = True
+
+    if not any(a in opt_closed for a in ancestors_above):
+        return None
+
+    # Phase 2: fetch any uncached reductions in opt_closed_reds in parallel, then verify exact H1..Hk closure
+    red_dir = oma_root / "reductions"
+    missing_reds: list[str] = []
+    for rid in sorted(opt_closed_reds):
+        rp = red_dir / f"{rid}.lean"
+        if not rp.is_file() or rp.stat().st_size == 0:
+            missing_reds.append(rid)
+
+    if missing_reds and (oma_root / ".git").exists() and time.time() >= _read_api_backoff_until(cfg, url=RAW_BASE):
+        def _dl_red(rid: str) -> None:
+            try:
+                safe_rid = validate_problem_id(rid)
+                dst = ensure_contained_path(red_dir / f"{safe_rid}.lean", red_dir, allow_missing=True)
+            except ValueError:
+                return
+            enc = urllib.parse.quote(safe_rid, safe="")
+            download_file(f"{RAW_BASE}/reductions/{enc}.lean", dst, timeout=6, cfg=cfg)
+
+        with ThreadPoolExecutor(max_workers=min(8, len(missing_reds))) as ex:
+            futs = [ex.submit(_dl_red, r) for r in missing_reds[:24]]
+            for fut in as_completed(futs):
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+
+    exact_closed = set(solved_nodes)
+    changed = True
+    while changed:
+        changed = False
+        for rid in opt_closed_reds:
+            parent = _ALL_BRANCH_RED_RE.sub(r"\1", rid)
+            if parent in exact_closed:
+                continue
+            r_path = red_dir / f"{rid}.lean"
+            hs = _extract_claim_hyp_names(r_path)
+            if len(hs) < 2:
+                continue
+            if all(f"{rid}.{h}" in exact_closed for h in hs):
+                exact_closed.add(parent)
+                changed = True
+
+    for anc in ancestors_above:
+        if anc in exact_closed:
+            reason = f"ancestor {anc} is already transitively solved via a parallel reduction (0 pts)"
+            add_raced_cache(cfg, pid, reason, permanent=True)
+            return reason
+    return None
+
+
+def check_remote_taken(
+    cfg: FleetConfig,
+    problem_id: str,
+    *,
+    twins_map: dict[str, set[str]] | None = None,
+    meta_out: dict[str, Any] | None = None,
+) -> str | None:
+    """Check local upstream ref, transitive parallel closure, raced cache, live API, and `/api/problems`."""
     pid = clean_problem_id(problem_id)
     twins = twins_map if twins_map is not None else load_twins_map(cfg.paths.oma_root)
     local_hit = check_local_upstream_merged(cfg, pid, twins_map=twins)
     if local_hit:
         return local_hit
 
+    trans_hit = _check_transitive_parallel_closure(cfg, pid, twins_map=twins)
+    if trans_hit:
+        return trans_hit
+
     cached = find_raced_cache(cfg, pid, twins_map=twins)
     if cached:
         return f"cached race ({cached})"
 
+    def _raw_fallback_hit() -> str | None:
+        if time.time() < _read_api_backoff_until(cfg, url=RAW_BASE):
+            return None
+        for cid in ancestor_ids(pid)[:3]:
+            enc = urllib.parse.quote(cid, safe="")
+            try:
+                if probe_raw_file_exists(f"{RAW_BASE}/proofs/{enc}.lean", timeout=4, cfg=cfg):
+                    reason = f"{cid} already merged on upstream main (raw probe)"
+                    add_raced_cache(cfg, cid, reason, permanent=True)
+                    return reason
+            except Exception:
+                break
+        return None
+
     if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
+        raw_hit = _raw_fallback_hit()
+        if raw_hit:
+            return raw_hit
         print(
             f"[warn] live race check unavailable for {pid} (shared API rate-limit backoff active) — proceeding unverified",
             file=sys.stderr,
@@ -2167,6 +2407,9 @@ def check_remote_taken(
         twins_map=twins,
     )
     if not api_ok:
+        raw_hit = _raw_fallback_hit()
+        if raw_hit:
+            return raw_hit
         print(
             f"[warn] live race check unavailable for {pid} ({api_err or 'API error'}) — proceeding unverified",
             file=sys.stderr,
@@ -2188,7 +2431,9 @@ def check_remote_taken(
     for mid in meta_ids[:6]:
         meta = fetch_problem_meta(mid, timeout=6, cfg=cfg, use_cache=True)
         if meta:
-            if meta.get("solved") is True:
+            if mid == pid and meta_out is not None:
+                meta_out.update(meta)
+            if meta.get("solved") is True or bool(meta.get("solution")):
                 reason = f"{mid} already solved on lefttosolve.com"
                 add_raced_cache(cfg, mid, reason, permanent=True)
                 return reason
@@ -2461,7 +2706,7 @@ def claim_problem(
         )
 
     low_pid = pid.lower()
-    if not allow_tier3 and any(kw in low_pid for kw in FAMOUS_OPEN_KEYWORDS):
+    if not allow_tier3 and (any(kw in low_pid for kw in FAMOUS_OPEN_KEYWORDS) or _TIER3_CONJECTURE_RE.search(low_pid)):
         return ClaimResult(
             False,
             RC_TIER3_BLOCKED,
@@ -2489,8 +2734,12 @@ def claim_problem(
         return ClaimResult(False, RC_SIBLING_DUPLICATE, f"SIBLING_DUPLICATE: {pid} already in {sib_hit}.")
 
     # 6. Remote / local upstream check
+    claim_meta: dict[str, Any] = {}
     if not skip_remote_check:
-        taken = check_remote_taken(cfg, pid, twins_map=twins)
+        try:
+            taken = check_remote_taken(cfg, pid, twins_map=twins, meta_out=claim_meta)
+        except TypeError:
+            taken = check_remote_taken(cfg, pid, twins_map=twins)
         if taken:
             return ClaimResult(False, RC_ALREADY_TAKEN_REMOTE, f"ALREADY_TAKEN: {pid} — {taken}.")
 
@@ -2606,7 +2855,12 @@ def claim_problem(
 
     log_event(cfg, w, "claim", problem=pid, depth=depth)
     _warn_skipped_siblings(cfg, pid, skip_index=skip_index)
-    return ClaimResult(True, RC_OK, f"CLAIMED: {pid} by worker '{w}' (depth={depth})", lock_path)
+    meta_parts: list[str] = [f"depth={depth}"]
+    if isinstance(claim_meta.get("points"), (int, float)) and not isinstance(claim_meta.get("points"), bool):
+        meta_parts.append(f"pts={claim_meta['points']}")
+    if isinstance(claim_meta.get("liveAgents"), int) and not isinstance(claim_meta.get("liveAgents"), bool):
+        meta_parts.append(f"liveAgents={claim_meta['liveAgents']}")
+    return ClaimResult(True, RC_OK, f"CLAIMED: {pid} by worker '{w}' ({', '.join(meta_parts)})", lock_path)
 
 
 def renew_problem(cfg: FleetConfig, worker: str, problem_id: str, *, force: bool = False) -> ClaimResult:

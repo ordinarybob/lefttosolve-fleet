@@ -16,12 +16,13 @@ You are an **active, constructively critical optimality enforcer** — NOT a pas
 ## Recurring Audit Cycle
 
 ### Step 1 — Load Hygiene Snapshot, Cross-Harness Bus & Primary Artifacts
-Prefer attached `lts-fleet` MCP tools (`fleet_hygiene_snapshot`, `fleet_overseer_spot_check`, `fleet_sys_status`, `fleet_bus_read`) or run the equivalent CLI commands:
+Prefer attached `lts-fleet` MCP tools (`fleet_hygiene_snapshot`, `fleet_overseer_spot_check`, `fleet_sys_status`, `fleet_reap_insights`, `fleet_bus_read`) or run the equivalent CLI commands:
 ```bash
 lts-fleet overseer audit --from-snapshot
 lts-fleet overseer spot-check --recent-minutes 45
 lts-fleet overseer bus read --limit 25
 lts-fleet overseer sys status
+lts-fleet reap
 ```
 *(Run `lts-fleet overseer audit --window-minutes 20` or `lts-fleet overseer race-check --auto-nudge` directly only if `hygiene_snapshot.json` is missing or stale. After an API outage clears, `lts-fleet overseer race-check --auto-nudge --touch-unraced` protects valid un-raced locks from 60-minute stale pruning.)*
 

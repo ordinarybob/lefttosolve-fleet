@@ -90,6 +90,7 @@ from .lean_syntax import (
     scan_banned_lean_constructs,
     strip_lean_comments,
 )
+from .reaper import reap_fleet_telemetry
 from .rescue import list_rescue_bundles
 from .resources import (
     AGGRESSIVENESS_PROFILES,
@@ -3226,6 +3227,23 @@ def run_audit(
         else ("PAUSED.flag" if _flag_is_file(cfg, cfg.paths.paused_flag) else "")
     )
 
+    reap_insights: dict[str, Any] = {}
+    try:
+        reap_full = reap_fleet_telemetry(cfg, write_weights=not read_only)
+        adj_items = sorted(
+            (reap_full.get("family_adjustments") or {}).items(),
+            key=lambda kv: (-kv[1], kv[0]),
+        )
+        reap_insights = {
+            "totals": reap_full.get("totals", {}),
+            "family_adjustments": dict(adj_items[:8] + (adj_items[-8:] if len(adj_items) > 8 else [])),
+            "failure_clusters": (reap_full.get("failure_clusters") or [])[:10],
+            "systematization_candidates": (reap_full.get("systematization_candidates") or [])[:8],
+            "scratch_harvest_candidates": (reap_full.get("scratch_harvest_candidates") or [])[:5],
+        }
+    except Exception:
+        reap_insights = {}
+
     return {
         "ts": utc_now_iso(),
         "ts_epoch": round(now, 2),
@@ -3249,6 +3267,7 @@ def run_audit(
             "was_halted": report_was_halted,
         },
         "systematization": sys_summary,
+        "reap_insights": reap_insights,
         "host": {
             "platform": snap.platform,
             "cpus": snap.logical_cpus,

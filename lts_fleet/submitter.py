@@ -2295,6 +2295,9 @@ def _atomic_conflict_rel_paths(items: list[tuple[str, str]]) -> list[str]:
         pid = clean_problem_id(raw_pid)
         if not pid:
             continue
+        if kind == "statement":
+            _add(f"statements/{pid}.lean")
+            continue
         _add(f"{'reductions' if kind == 'reduction' else 'proofs'}/{pid}.lean")
         for anc in ancestor_ids(pid):
             if anc != pid and not is_reduction_id(anc):
@@ -2840,6 +2843,7 @@ def _run_oma_send(
                     *pre_fetch_flags,
                     "upstream",
                     "+refs/heads/main:refs/remotes/upstream/main",
+                    "+refs/heads/main:refs/oma/upstream/lefttosolve2/open-math-agents",
                 ],
                 env=git_env,
                 timeout=30,
@@ -2858,6 +2862,7 @@ def _run_oma_send(
                         *fallback_flags,
                         "upstream",
                         "+refs/heads/main:refs/remotes/upstream/main",
+                        "+refs/heads/main:refs/oma/upstream/lefttosolve2/open-math-agents",
                     ],
                     env=git_env,
                     timeout=30,
@@ -2869,6 +2874,20 @@ def _run_oma_send(
                     target_ref=pre_target_ref,
                     git_bin=git_bin,
                 )
+                try:
+                    rev = run_managed_subprocess(
+                        [git_bin, "-C", str(sub_oma), "rev-parse", "refs/remotes/upstream/main"],
+                        env=git_env,
+                        timeout=10,
+                    )
+                    tip_sha = (rev.stdout or "").strip()
+                    if rev.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", tip_sha):
+                        stamp_path = sub_oma / ".oma" / "upstream.lefttosolve2.open-math-agents"
+                        if not is_link_or_junction(stamp_path.parent) and not is_link_or_junction(stamp_path):
+                            stamp_path.parent.mkdir(parents=True, exist_ok=True)
+                            atomic_write_text(stamp_path, f"{int(time.time())} {tip_sha}\n")
+                except (OSError, subprocess.SubprocessError):
+                    pass
             else:
                 err_note = redact_text_secrets((fres.stderr or fres.stdout).strip())[:200]
                 print(f"[warn] pre-send git fetch upstream failed (rc={fres.returncode}): {err_note}", file=sys.stderr, flush=True)
@@ -2886,7 +2905,8 @@ def _run_oma_send(
         backoff_unit = 15.0
     transient_send_re = re.compile(
         r"http\s*429|too many requests|rate limit|temporarily unavailable|connection reset|"
-        r"could not write the batch|expected flush after ref listing|Operation too slow|50[234]\b",
+        r"could not write the batch|could not fetch upstream|try again|timed out|"
+        r"expected flush after ref listing|Operation too slow|50[234]\b",
         re.I,
     )
 
@@ -2904,6 +2924,12 @@ def _run_oma_send(
                 # Full child process tree is already killed by run_managed_subprocess; clean BOTH dead batch lockdirs!
                 cleaned = _cleanup_dead_batch_locks(sub_oma, after_kill=True)
                 clean_note = f" [cleaned {', '.join(cleaned)}]" if cleaned else ""
+                if attempt == 0:
+                    has_pending = (_count_tsv_rows(batch_dir / "sending.tsv") > 0) or (_count_tsv_rows(batch_dir / "queue.tsv") > 0)
+                    if has_pending:
+                        normalize_batch_tsv_crlf(batch_dir)
+                        time.sleep(min(3.0, backoff_unit))
+                        continue
                 return 124, f"WATCHDOG_TIMEOUT: oma.sh send exceeded {watchdog_sec}s{clean_note}\n{out}".strip()
 
             if fork_sync_enabled and not fork_synced and _SITE_CAP_OR_PR_FALLBACK_RE.search(out):
@@ -3644,7 +3670,7 @@ def _process_atomic_multi_bundle(
                     raise ValueError("atomic bundle item must be a JSON object")
                 pid = validate_problem_id(it.get("problem"))
                 kind = str(it.get("kind", "proof"))
-                if kind not in ("proof", "reduction"):
+                if kind not in ("proof", "reduction", "statement"):
                     raise ValueError(f"invalid kind {kind!r} for atomic item {pid}")
                 raw_stage = it.get("stage_file")
                 st_p = _resolve_stage_path(cfg, str(raw_stage or ""), cfg.paths.handoff_pending)
@@ -3654,8 +3680,13 @@ def _process_atomic_multi_bundle(
                 if it.get("sha256") and _sha256_file(st_p) != str(it["sha256"]):
                     raise ValueError(f"SHA-256 mismatch on staged atomic item {pid}")
                 file_bytes = st_p.read_bytes()
+                subdir = (
+                    "reductions"
+                    if kind == "reduction"
+                    else ("statements" if kind == "statement" else "proofs")
+                )
                 dst = ensure_contained_path(
-                    sub_oma / ("reductions" if kind == "reduction" else "proofs") / f"{pid}.lean",
+                    sub_oma / subdir / f"{pid}.lean",
                     sub_oma,
                     allow_missing=True,
                 )
@@ -3770,6 +3801,62 @@ def _process_atomic_multi_bundle(
                 submitter=sub_name,
                 reason=str(pre_fetch_status.get("reason") or "")[:200],
             )
+
+        # 3b. Pre-verify live `/api/pending` + `/api/desk/taken` race check before expensive multi-file Lean verify
+        if time.time() >= _read_api_backoff_until(cfg):
+            live_check_ids = list(
+                dict.fromkeys(
+                    p for p, k, _, _, _ in validated_items if k != "statement"
+                )
+            )
+            if live_check_ids:
+                try:
+                    live_raced, _live_ok, _live_err = check_live_race_status(
+                        cfg,
+                        live_check_ids,
+                        timeout=8,
+                        include_desk_taken=True,
+                        update_cache=True,
+                    )
+                except Exception:
+                    live_raced = {}
+                if live_raced:
+                    detail = "; ".join(f"{k}: {v}" for k, v in sorted(live_raced.items()))
+                    print(
+                        f"[{utc_now_iso()}] [{sub_name}] ABORTED {orig_name} — LIVE_RACE: {detail}",
+                        flush=True,
+                    )
+                    _rollback_atomic_stage(release_desk=True)
+                    for r_id in live_raced:
+                        _try_resolve_rescue(cfg, r_id, status="abandoned", worker=solver_w)
+                    _move_atomic_bundle_to_dir(
+                        cfg.paths.handoff_raced,
+                        staged_paths,
+                        claimed_json,
+                        orig_name,
+                        f"LIVE_RACE (pre-verify): {detail}\n",
+                    )
+                    _append_result(
+                        cfg,
+                        {
+                            "ts": utc_now_iso(),
+                            "event": "atomic_bundle_raced",
+                            "phase": "live_race",
+                            "submitter": sub_name,
+                            "worker": worker_tag,
+                            "detail": detail[:600],
+                        },
+                    )
+                    log_event(
+                        cfg,
+                        worker_tag,
+                        "submit_raced",
+                        touch_hb=False,
+                        problem=bundle_root,
+                        phase="live_race",
+                        reason=detail[:200],
+                    )
+                    return False, False
 
         # 4. Acquire strict nanosecond FIFO verification ticket + checkout sync lock + journal backups, THEN stage
         ticket_path = _acquire_atomic_fifo_ticket(
@@ -4392,6 +4479,20 @@ def _recover_orphaned_processing(
     batch_dir = sub_oma / ".oma" / "batch"
     cleaned: list[str] = _cleanup_dead_batch_locks(sub_oma, after_kill=False)
     normalize_batch_tsv_crlf(batch_dir)
+
+    try:
+        sub_fc = cfg.paths.submitter_fc(safe_sub)
+        if sub_fc.is_dir() and not is_link_or_junction(sub_fc):
+            for fp in sub_fc.glob("OMASubmission_*"):
+                if is_link_or_junction(fp):
+                    continue
+                if fp.is_file():
+                    try:
+                        fp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    except (OSError, ValueError):
+        pass
 
     s_tok = _acquire_send_lock(cfg, safe_sub, stale_sec=max(600, watchdog_sec * 2 + 120))
     if s_tok:
@@ -6047,12 +6148,15 @@ def run_atomic_submit(
     for pid in validated_raw_items:
         p_red = w_oma / "reductions" / f"{pid}.lean"
         p_proof = w_oma / "proofs" / f"{pid}.lean"
+        p_stmt = w_oma / "statements" / f"{pid}.lean"
         if p_red.is_file():
             kind, fpath = "reduction", p_red
         elif p_proof.is_file():
             kind, fpath = "proof", p_proof
+        elif p_stmt.is_file():
+            kind, fpath = "statement", p_stmt
         else:
-            print(f"ERROR: Item not found in reductions/ or proofs/: {pid}", file=sys.stderr)
+            print(f"ERROR: Item not found in reductions/, proofs/, or statements/: {pid}", file=sys.stderr)
             return 2
         ok_sz, sz_msg = check_max_proof_bytes(cfg, w_oma, fpath)
         if not ok_sz:
@@ -6069,9 +6173,10 @@ def run_atomic_submit(
     item_ids = [pid for pid, _, _ in resolved]
     _heartbeat_atomic_batch_locks(cfg, w, item_ids)
 
-    # 2. Pre-verify upstream-conflict guard using cached upstream/main ref (avoids send.lock contention from solvers)
+    # 2. Pre-verify upstream-conflict guard (fetch upstream on --verify-only git checkouts to stay accurate)
     conflict_paths = _atomic_conflict_rel_paths([(pid, kind) for pid, kind, _ in resolved])
-    conflicts = _check_upstream_conflicts(cfg, w_oma, conflict_paths, fetch=False)
+    do_fetch = bool(verify_only and (w_oma / ".git").exists())
+    conflicts = _check_upstream_conflicts(cfg, w_oma, conflict_paths, fetch=do_fetch)
     if conflicts:
         detail = f"UPSTREAM_CONFLICT_ABORT (pre-verify): already merged on upstream/main: {', '.join(conflicts)}"
         print(detail, file=sys.stderr)

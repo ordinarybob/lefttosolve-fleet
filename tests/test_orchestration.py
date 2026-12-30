@@ -2653,9 +2653,10 @@ class FleetOrchestrationTests(unittest.TestCase):
 
         tools_r = disp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tool_names = [t["name"] for t in tools_r["result"]["tools"]]
-        self.assertEqual(len(tool_names), 23)
+        self.assertEqual(len(tool_names), 24)
         self.assertIn("fleet_next_targets", tool_names)
         self.assertIn("fleet_hygiene_snapshot", tool_names)
+        self.assertIn("fleet_reap_insights", tool_names)
         self.assertIn("fleet_bus_publish", tool_names)
 
         # 2. prompts/list + prompts/get
@@ -2785,7 +2786,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(out_lines[0]["id"], 101)
         self.assertEqual(out_lines[1]["id"], 102)
         self.assertEqual(out_lines[2]["id"], 103)
-        self.assertEqual(len(out_lines[2]["result"]["tools"]), 23)
+        self.assertEqual(len(out_lines[2]["result"]["tools"]), 24)
         self.assertEqual(out_lines[3]["error"]["code"], -32700)
 
         # 6. FleetMcpHttpServer loopback-only guard, /health, auth, Host/Origin checks & JSON-RPC POST
@@ -3337,7 +3338,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         calls = {"n": 0, "saw_cr": []}
 
         def _fake_send_proc(cmd, **kwargs):
-            if "fetch" in cmd:
+            if "fetch" in cmd or "rev-parse" in cmd:
                 return ManagedProcResult(0, "", "")
             calls["n"] += 1
             raw_b = sending_tsv.read_bytes() if sending_tsv.is_file() else b""

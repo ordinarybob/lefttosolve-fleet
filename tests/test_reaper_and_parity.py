@@ -1,0 +1,411 @@
+"""Focused unit tests for calibrated Tier-0 auditor, closed-loop reaper, and parity fixes."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from lts_fleet.auditor import audit_statement_text, load_statement_metadata
+from lts_fleet.claims import (
+    _DEAD_TREE_REASON_RE,
+    _PERMANENT_RACED_REASON_RE,
+    check_remote_taken,
+    is_filtered_target_name,
+)
+from lts_fleet.cli import main as cli_main
+from lts_fleet.config import FleetConfig
+from lts_fleet.discover import (
+    _fetch_unregistered_rids,
+    _load_settled_elsewhere_sets_checked,
+    extract_fast_tags,
+    next_targets,
+    refresh_queues_coordinated,
+)
+from lts_fleet.http_util import fetch_reported_roots_batch, query_frontier
+from lts_fleet.lean_ops import stage_target
+from lts_fleet.mcp_server import FleetMcpDispatcher
+from lts_fleet.overseer import run_audit
+from lts_fleet.reaper import load_family_telemetry_adjustments, reap_fleet_telemetry
+from lts_fleet.submitter import (
+    _atomic_conflict_rel_paths,
+    _recover_orphaned_processing,
+    _run_oma_send,
+)
+
+
+def _make_cfg(tmp: Path) -> FleetConfig:
+    cfg_path = tmp / "fleet.config.json"
+    data = {
+        "schema_version": 2,
+        "workspace_root": str(tmp),
+        "github_handle": "testuser",
+        "aggressiveness": "balanced",
+        "workers": {"names": ["a", "b"], "submitters": ["submitter"]},
+        "paths": {
+            "oma_root": str(tmp / "open-math-agents"),
+            "fc_root": str(tmp / "formal-conjectures"),
+            "workers_dir": str(tmp / "workers"),
+            "claims_dir": str(tmp / "claims"),
+        },
+        "backend": {"provider": "local"},
+        "discovery": {"statement_auditor": True},
+    }
+    cfg_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    cfg = FleetConfig.load(explicit_path=str(cfg_path))
+    cfg.paths.ensure_runtime_dirs()
+    (cfg.paths.oma_root / "statements").mkdir(parents=True, exist_ok=True)
+    (cfg.paths.oma_root / "reductions").mkdir(parents=True, exist_ok=True)
+    (cfg.paths.oma_root / "proofs").mkdir(parents=True, exist_ok=True)
+    (cfg.paths.oma_root / "data").mkdir(parents=True, exist_ok=True)
+    for w in ("a", "b"):
+        for sub in ("statements", "reductions", "proofs", "data"):
+            (cfg.paths.worker_oma(w) / sub).mkdir(parents=True, exist_ok=True)
+        (cfg.paths.worker_scratch(w)).mkdir(parents=True, exist_ok=True)
+    return cfg
+
+
+class TestReaperAndParityFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cfg = _make_cfg(self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    # --- Step 1: Calibrated Tier-0 auditor & local source_cache ---
+
+    def test_auditor_calibrated_risk_and_source_cache(self) -> None:
+        # Short synthetic statement stays unaffected and carries risk_p_flagged
+        short = "import Mathlib\ntheorem OMA.statement : ∀ n : Nat, n + 0 = n := by sorry\n"
+        r_short = audit_statement_text("mo-12345", short)
+        self.assertTrue(r_short["ok"])
+        self.assertEqual(r_short["severity"], "pass")
+        self.assertEqual(r_short["flags"], [])
+        self.assertIsInstance(r_short["risk_p_flagged"], float)
+
+        # >= 120B unreviewed MO statement triggering calibrated high-risk threshold (>= 0.85)
+        risky_mo = (
+            "import Mathlib\n"
+            "/-- Theorem 3.2 in paper: check finite difference identity. -/\n"
+            "theorem OMA.statement : ∀ x : Fin 10, (x : Nat) - 1 / 2 = (x : Nat) - 1 / 3 "
+            "∧ (x : Nat) + 0 = (x : Nat) - 0 ∧ (x : Nat) ≤ 10 := by sorry\n"
+        )
+        r_risky = audit_statement_text("mo-99999", risky_mo)
+        self.assertGreaterEqual(r_risky["risk_p_flagged"], 0.85)
+        self.assertEqual(r_risky["severity"], "block")
+        self.assertFalse(r_risky["ok"])
+        self.assertIn("calibrated_high_risk", r_risky["flags"])
+
+        # Same statement marked open_review=confirmed does not get calibrated-blocked
+        r_conf = audit_statement_text("mo-99999", risky_mo, metadata={"open_review": "confirmed"})
+        self.assertTrue(r_conf["ok"])
+        self.assertNotIn("calibrated_high_risk", r_conf["flags"])
+
+        # Local source_cache metadata activates mo_closed and oeis_kw_dead_uned offline
+        sc_dir = self.root / "source_cache"
+        sc_dir.mkdir(parents=True, exist_ok=True)
+        (sc_dir / "se_mathoverflow_4242.json").write_text(
+            json.dumps({"items": [{"closed_reason": "duplicate", "tags": ["nt.number-theory"]}]}),
+            encoding="utf-8",
+        )
+        (sc_dir / "oeis_A000777.json").write_text(
+            json.dumps({"results": [{"keyword": "nonn,uned"}]}),
+            encoding="utf-8",
+        )
+        meta_mo = load_statement_metadata("mo-4242", oma_root=self.cfg.paths.oma_root)
+        self.assertEqual(meta_mo.get("closed_reason"), "duplicate")
+        self.assertIn("mo_closed", audit_statement_text("mo-4242", short, metadata=meta_mo)["flags"])
+
+        meta_oeis = load_statement_metadata("oeis-a000777", oma_root=self.cfg.paths.oma_root)
+        self.assertIn("uned", meta_oeis.get("keywords", []))
+        self.assertIn("oeis_kw_dead_uned", audit_statement_text("oeis-a000777", short, metadata=meta_oeis)["flags"])
+
+    # --- Step 2: Closed-loop telemetry reaper ---
+
+    def test_reaper_weights_clusters_scratch_overseer_and_mcp(self) -> None:
+        res_path = self.cfg.paths.handoff_results
+        res_path.parent.mkdir(parents=True, exist_ok=True)
+        res_rows = [
+            {"event": "submit_ok", "problem": f"erdos-{i}.R1.H1", "elapsed_s": 40.0 + i}
+            for i in range(6)
+        ] + [
+            {"event": "submit_fail", "problem": "oeis-a100.R1.H1", "tail": "excessive memory"},
+            {"event": "send", "rc": 1, "output": "HTTP 429 too many requests"},
+        ]
+        res_path.write_text("\n".join(json.dumps(r) for r in res_rows) + "\n", encoding="utf-8")
+
+        skip_rows = [
+            {"problem": f"oeis-a{200 + i}.R1.H1", "reason": "open_research_core conjecture"}
+            for i in range(6)
+        ] + [
+            {"problem": "tiny-1", "reason": "open conjecture"},
+            {"problem": "tiny-2", "reason": "open conjecture"},
+        ]
+        self.cfg.paths.skip_file.write_text(
+            "\n".join(json.dumps(r) for r in skip_rows) + "\n",
+            encoding="utf-8",
+        )
+
+        # Recurring scratch generators across 2 workers
+        for w in ("a", "b"):
+            (self.cfg.paths.worker_scratch(w) / "gen_test.py").write_text(
+                "def emit_lean(x):\n    return f'proofs/{x}.lean'\n",
+                encoding="utf-8",
+            )
+
+        rep = reap_fleet_telemetry(self.cfg, write_weights=True)
+        self.assertGreater(rep["family_adjustments"]["erdos"], 0.0)
+        self.assertLess(rep["family_adjustments"]["oeis"], 0.0)
+        self.assertNotIn("tiny", rep["family_adjustments"])  # n < 5 stays unadjusted
+        self.assertEqual(rep["family_stats"]["erdos"]["median_verify_s"], 43.0)
+
+        # Failure cluster >= 3 appears as systematization candidate
+        sys_cats = {c["category"] for c in rep["systematization_candidates"]}
+        self.assertIn("open_conjecture_core", sys_cats)
+
+        # Scratch harvest detection finds lean_code_generator across 2 workers
+        sc_pats = {s["pattern"] for s in rep["scratch_harvest_candidates"]}
+        self.assertIn("lean_code_generator", sc_pats)
+
+        # Clamped fail-soft loader (rejects non-finite JSON constants safely)
+        adj = load_family_telemetry_adjustments(self.cfg)
+        self.assertEqual(adj["erdos"], rep["family_adjustments"]["erdos"])
+        w_file = self.cfg.paths.claims_dir / "telemetry_weights.json"
+        w_file.write_text(json.dumps({"family_adjustments": {"erdos": 999.0, "oeis": -999.0}}), encoding="utf-8")
+        self.assertEqual(load_family_telemetry_adjustments(self.cfg), {"erdos": 10.0, "oeis": -12.0})
+        w_file.write_text('{"family_adjustments": {"erdos": NaN}}', encoding="utf-8")
+        self.assertEqual(load_family_telemetry_adjustments(self.cfg), {})
+
+        # MCP tool returns insights read-only
+        disp = FleetMcpDispatcher(self.cfg)
+        r_mcp = disp.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fleet_reap_insights", "arguments": {}}}
+        )
+        self.assertFalse(r_mcp["result"]["isError"])
+        self.assertIn("failure_clusters", json.loads(r_mcp["result"]["content"][0]["text"]))
+
+        # Overseer audit attaches reap_insights
+        w_file.unlink(missing_ok=True)
+        audit = run_audit(self.cfg, read_only=True)
+        self.assertIn("reap_insights", audit)
+        self.assertIn("totals", audit["reap_insights"])
+
+    # --- Step 3: Discovery & HTTP parity ---
+
+    def test_discover_fast_tags_settled_filter_frontier_and_shard_fallback(self) -> None:
+        # extract_fast_tags detects SELF_PROVED, NOT_NONEMPTY, VACUOUS, FINITE
+        txt = (
+            "def H1 : Prop := ¬ Nonempty (Fin 5)\n"
+            "def H2 : Prop := ∀ n : Nat, n < 20 → n = n\n"
+            "def H3 : Prop := True\n"
+            "private theorem h3_ok : H3 := trivial\n"
+        )
+        tags = extract_fast_tags(txt, ["H1", "H2", "H3"], {
+            "H1": "¬ Nonempty (Fin 5)",
+            "H2": "∀ n : Nat, n < 20 → n = n",
+            "H3": "True",
+        })
+        self.assertIn("NOT_NONEMPTY", tags["H1"])
+        self.assertIn("FINITE", tags["H2"])
+        self.assertIn("SELF_PROVED", tags["H3"])
+
+        # settled_elsewhere skips not_open.json, community_reports.json, oeis.json
+        se_dir = self.cfg.paths.oma_root / "data" / "settled_elsewhere"
+        se_dir.mkdir(parents=True, exist_ok=True)
+        (se_dir / "libraries.json").write_text(json.dumps({"entries": ["mo-keep"]}), encoding="utf-8")
+        (se_dir / "not_open.json").write_text(json.dumps({"entries": ["mo-drop1"]}), encoding="utf-8")
+        (se_dir / "community_reports.json").write_text(json.dumps({"entries": ["mo-drop2"]}), encoding="utf-8")
+        (se_dir / "oeis.json").write_text(json.dumps({"entries": ["oeis-drop3"]}), encoding="utf-8")
+        known, _, errs = _load_settled_elsewhere_sets_checked(self.cfg.paths.oma_root)
+        self.assertEqual(errs, [])
+        self.assertEqual(known, {"mo-keep"})
+
+        # query_frontier targets wiki.lefttosolve.com and discover extracts leaves[*].node
+        with mock.patch(
+            "lts_fleet.http_util.http_get_json",
+            return_value=(200, [{"leaves": [{"node": "mo-77.R1.H2"}]}]),
+        ) as m_get:
+            fr = query_frontier(self.cfg, max_open=2, limit=25)
+        self.assertTrue(m_get.call_args.args[0].startswith("https://wiki.lefttosolve.com/api/frontier"))
+        self.assertEqual(fr[0]["leaves"][0]["node"], "mo-77.R1.H2")
+
+        # fetch_reported_roots_batch caches bad states and filters flagged/reported
+        with mock.patch(
+            "lts_fleet.http_util.http_get_json",
+            side_effect=lambda url, **kw: (
+                (200, {"problems": [{"id": "mo-rep", "state": "reported"}]})
+                if "mo-rep" in url
+                else (200, {"problems": [{"id": "mo-ok", "state": "open"}]})
+            ),
+        ):
+            bad = fetch_reported_roots_batch(self.cfg, ["mo-rep", "mo-ok"], max_workers=2)
+        self.assertEqual(bad, {"mo-rep"})
+        bad_allow = fetch_reported_roots_batch(
+            self.cfg, ["mo-rep", "mo-ok"], max_probe=0, allow_reported_solved_elsewhere=True
+        )
+        self.assertEqual(bad_allow, set())
+
+        # _fetch_unregistered_rids queries leaf `<rid>.<first_h>` instead of bare `rid`
+        queried: list[str] = []
+
+        def _fake_meta(pid: str, **kw):
+            queried.append(pid)
+            return {"unregistered": {"reduction": "R4"}}
+
+        with mock.patch("lts_fleet.http_util.fetch_problem_meta", side_effect=_fake_meta):
+            unreg = _fetch_unregistered_rids(
+                self.cfg,
+                [{"rid": "mo-55.R4", "open_hs": ["H1", "H2"]}],
+                max_probe=5,
+            )
+        self.assertEqual(queried, ["mo-55.R4.H1"])
+        self.assertEqual(unreg, {"mo-55.R4"})
+
+        # End-to-end refresh: FAMOUS_BODY_KW excluded, telemetry weight applied, mine+others fallback
+        (self.cfg.paths.oma_root / "reductions" / "mo-bad.R1.lean").write_text(
+            "def H1 : Prop := RiemannHypothesis\ndef H2 : Prop := True\n",
+            encoding="utf-8",
+        )
+        (self.cfg.paths.oma_root / "reductions" / "mo-urg.R1.lean").write_text(
+            "def H1 : Prop := ¬ Nonempty (Fin 3)\ndef H2 : Prop := ∀ n : Nat, n = n\n",
+            encoding="utf-8",
+        )
+        refresh_queues_coordinated(self.cfg, kinds=("tree",), fetch_upstream=False)
+        t_data = json.loads(self.cfg.paths.tree_queue.read_text(encoding="utf-8"))
+        rids = [it["rid"] for it in t_data["items"]]
+        self.assertNotIn("mo-bad.R1", rids)
+        self.assertIn("mo-urg.R1", rids)
+        urg_it = next(it for it in t_data["items"] if it["rid"] == "mo-urg.R1")
+        self.assertTrue(urg_it["has_urgent_fast_win"])
+        self.assertIn("NOT_NONEMPTY", urg_it["fast_tags"])
+
+        # Single-item queue still returned to both workers via mine+others shard fallback
+        for w in ("a", "b"):
+            picks = next_targets(self.cfg, worker=w, mode="tree", top=5, live_pending_check=False)
+            self.assertTrue(any(p["target"].startswith("mo-urg.R1.") for p in picks), w)
+
+    # --- Step 4: Claims parity & claim skip lease/lock release ---
+
+    def test_claims_parallel_closure_tier3_regex_and_skip_releases_lock(self) -> None:
+        self.assertTrue(is_filtered_target_name("wp-riemann-hypothesis"))
+        self.assertTrue(is_filtered_target_name("mo-twin-prime-conjecture"))
+        self.assertTrue(is_filtered_target_name("phys-fluid-sim"))
+        self.assertTrue(_DEAD_TREE_REASON_RE.search("sibling_open_core"))
+        self.assertTrue(_DEAD_TREE_REASON_RE.search("core of Foo conjecture"))
+        self.assertTrue(_PERMANENT_RACED_REASON_RE.search("unregistered 4th+ split"))
+
+        # Transitive parallel reduction closure: P.R2 is closed by P.R2.H1 + P.R2.H2 -> claiming P.R1.H1 blocked
+        (self.cfg.paths.oma_root / "reductions" / "par.R1.lean").write_text(
+            "def H1 : Prop := True\ndef H2 : Prop := True\n", encoding="utf-8"
+        )
+        (self.cfg.paths.oma_root / "reductions" / "par.R2.lean").write_text(
+            "def H1 : Prop := True\ndef H2 : Prop := True\n", encoding="utf-8"
+        )
+        (self.cfg.paths.oma_root / "proofs" / "par.R2.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        (self.cfg.paths.oma_root / "proofs" / "par.R2.H2.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        hit = check_remote_taken(self.cfg, "par.R1.H1")
+        self.assertIsNotNone(hit)
+        self.assertIn("transitively solved", hit)
+
+        # claim skip releases lock and desk lease
+        lk = self.cfg.paths.claims_dir / "mo-skipme.lock"
+        lk.write_text("solver=a\nproblem=mo-skipme\n", encoding="utf-8")
+        lease_file = self.cfg.paths.worker_oma("a") / ".oma" / "leases" / "mo-skipme"
+        lease_file.parent.mkdir(parents=True, exist_ok=True)
+        lease_file.write_text("tok123", encoding="utf-8")
+        with mock.patch("lts_fleet.claims.release_desk_lease", return_value=True) as m_rel:
+            rc = cli_main(
+                [
+                    "--config",
+                    str(self.cfg.config_path),
+                    "claim",
+                    "skip",
+                    "--worker",
+                    "a",
+                    "--problem",
+                    "mo-skipme",
+                    "--reason",
+                    "open conjecture core",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertFalse(lk.exists())
+        m_rel.assert_called_once()
+
+    # --- Step 5: Staging & submitter parity ---
+
+    def test_remote_stage_defers_oleans_and_submitter_parity(self) -> None:
+        # Pure remote backend skips remote .olean compile RPCs during stage_target
+        (self.cfg.paths.worker_oma("a") / "statements" / "rem1.lean").write_text(
+            "import Mathlib\ntheorem OMA.statement : True := trivial\n", encoding="utf-8"
+        )
+        remote_data = dict(self.cfg.data)
+        remote_data["backend"] = {"provider": "ssh", "options": {"host": "example.invalid", "remote_fc_dir": "/opt/fc"}}
+        self.cfg.data = remote_data
+        fake_backend = mock.Mock(name="ssh")
+        fake_backend.name = "ssh"
+        with (
+            mock.patch("lts_fleet.lean_ops.load_backend", return_value=fake_backend),
+            mock.patch("lts_fleet.lean_ops.backend_uses_local_compute", return_value=False),
+            mock.patch("lts_fleet.lean_ops.index_track_upstream_statement", return_value=True),
+        ):
+            rc = stage_target(self.cfg, "a", "rem1", compile_oleans=True, fetch_brief=False)
+        self.assertEqual(rc, 0)
+        fake_backend.compile.assert_not_called()
+
+        # _atomic_conflict_rel_paths supports statement items
+        self.assertEqual(
+            _atomic_conflict_rel_paths([("newprob", "statement"), ("newprob", "proof")]),
+            ["statements/newprob.lean", "proofs/newprob.lean"],
+        )
+
+        # _recover_orphaned_processing cleans leftover OMASubmission_* files
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        sub_fc = self.cfg.paths.submitter_fc("submitter")
+        (sub_oma / ".oma" / "batch").mkdir(parents=True, exist_ok=True)
+        sub_fc.mkdir(parents=True, exist_ok=True)
+        orphan = sub_fc / "OMASubmission_abc.lean"
+        orphan.write_text("-- stale", encoding="utf-8")
+        _recover_orphaned_processing(self.cfg, "submitter", sub_oma)
+        self.assertFalse(orphan.exists())
+
+        # _run_oma_send fetches both refs/remotes/upstream/main & refs/oma/upstream/... and writes stamp
+        oma_sh = sub_oma / "tools" / "oma.sh"
+        oma_sh.parent.mkdir(parents=True, exist_ok=True)
+        oma_sh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (sub_oma / ".git").mkdir(parents=True, exist_ok=True)
+        sha = "a" * 40
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if "rev-parse" in cmd:
+                return mock.Mock(returncode=0, stdout=sha + "\n", stderr="", timed_out=False)
+            return mock.Mock(returncode=0, stdout="ok", stderr="", timed_out=False)
+
+        self.cfg.data["backend"] = {"provider": "local"}
+        with (
+            mock.patch.object(self.cfg, "resolve_bash", return_value=sys.executable),
+            mock.patch.object(self.cfg, "tool_bin", return_value="git"),
+            mock.patch("lts_fleet.submitter._repo_is_shallow", return_value=True),
+            mock.patch("lts_fleet.submitter._should_skip_coalesced_fetch", return_value=False),
+            mock.patch("lts_fleet.submitter.run_managed_subprocess", side_effect=_fake_run),
+            mock.patch("lts_fleet.submitter._cleanup_dead_batch_locks", return_value=[]),
+        ):
+            rc_s, _ = _run_oma_send(self.cfg, sub_oma, sub_fc, 10)
+        self.assertEqual(rc_s, 0)
+        fetch_calls = [c for c in calls if "fetch" in c]
+        self.assertTrue(fetch_calls)
+        self.assertIn("+refs/heads/main:refs/oma/upstream/lefttosolve2/open-math-agents", fetch_calls[0])
+        stamp = sub_oma / ".oma" / "upstream.lefttosolve2.open-math-agents"
+        self.assertTrue(stamp.is_file())
+        self.assertTrue(stamp.read_text(encoding="utf-8").strip().endswith(sha))
+
+
+if __name__ == "__main__":
+    unittest.main()

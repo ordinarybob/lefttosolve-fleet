@@ -29,6 +29,7 @@ from .backends.http_worker import run_compile_worker_server
 from .claims import (
     RC_ALREADY_CLAIMED,
     RC_SKIP_TRANSIENT,
+    _release_worker_desk_lease,
     add_fleet_skip,
     block_external,
     claim_problem,
@@ -430,10 +431,21 @@ def _cmd_discover(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0
     print(f"Top {len(items)} uncontested {args.mode} target(s) [worker={args.worker or 'any'}]:")
     for idx, it in enumerate(items, 1):
+        tags = it.get("fast_tags") or []
+        tag_str = ""
+        if it.get("has_urgent_fast_win"):
+            tag_str = " [URGENT-FAST-WIN]" + (f" [{','.join(str(t) for t in tags)}]" if tags else "")
+        elif tags:
+            tag_str = f" [{','.join(str(t) for t in tags)}]"
+        pts_val = it.get("points")
+        pts_str = f", pts={pts_val}" if isinstance(pts_val, (int, float)) else ""
         print(
-            f"  {idx:2d}. [{it['tier']}] {it['target']} "
-            f"(depth={it['depth']}, open={it['open_leaves']}/{it['total_leaves']}, kind={it['kind']})"
+            f"  {idx:2d}. [{it['tier']}]{tag_str} {it['target']} "
+            f"(depth={it['depth']}, open={it['open_leaves']}/{it['total_leaves']}, kind={it['kind']}{pts_str})"
         )
+        preview = str(it.get("body_preview") or "").strip()
+        if preview:
+            print(f"      {preview[:160]}")
     return 0
 
 
@@ -795,10 +807,40 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
             reason,
             allow_transient=allow_transient,
         )
+        released_lock = False
+        if args.worker:
+            try:
+                norm_w = normalize_worker_id(args.worker, allow_empty=True)
+            except ValueError:
+                norm_w = ""
+            if norm_w:
+                try:
+                    lk_path = ensure_contained_path(
+                        cfg.paths.claims_dir / f"{pid}.lock",
+                        cfg.paths.claims_dir,
+                        allow_missing=True,
+                    )
+                    if lk_path.is_file() and not is_link_or_junction(lk_path):
+                        lk_meta = read_lock_meta(lk_path)
+                        lk_owner_raw = str(lk_meta.get("solver") or "").strip()
+                        lk_owner = normalize_worker_id(lk_owner_raw, allow_empty=True) if lk_owner_raw else ""
+                        if not lk_owner or lk_owner == norm_w:
+                            rel_res = release_problem(cfg, norm_w, pid, reason=reason)
+                            released_lock = bool(rel_res.ok)
+                            if not released_lock and not lk_owner:
+                                lk_path.unlink(missing_ok=True)
+                                released_lock = True
+                except (OSError, ValueError):
+                    pass
+                try:
+                    _release_worker_desk_lease(cfg, norm_w, pid, reason=reason)
+                except Exception:
+                    pass
         if args.json:
-            _print_json({"problem": pid, "added": added})
+            _print_json({"problem": pid, "added": added, "released_lock": released_lock})
             return 0
-        print(f"{'SKIPPED' if added else 'SKIP_UNCHANGED'}: {pid}")
+        rel_note = " (released lock & desk lease)" if released_lock else ""
+        print(f"{'SKIPPED' if added else 'SKIP_UNCHANGED'}: {pid}{rel_note}")
         return 0
 
     if not args.worker:
@@ -2848,6 +2890,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--from-snapshot", action="store_true", help="Return fresh hygiene snapshot (<120s) when available")
     p_stat.add_argument("--json", action="store_true")
 
+    p_reap = sub.add_parser("reap", help="Mine events, skips, races, results, and scratch patterns for optimizations")
+    p_reap.add_argument("--json", action="store_true")
+    p_reap.add_argument("--no-write", action="store_true", help="Do not update claims/telemetry_weights.json")
+    p_reap.add_argument("--max-lines", type=int, default=20000, help="Max tail lines to read per log file")
+
     # ui (local web GUI & graphical setup wizard)
     p_ui = sub.add_parser("ui", help="Launch the local desktop GUI, setup wizard, and fleet monitor (127.0.0.1)")
     p_ui.add_argument(
@@ -3330,6 +3377,56 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             args.action = "audit"
             return _cmd_overseer(cfg, args)
+        if args.command == "reap":
+            from .reaper import reap_fleet_telemetry
+
+            rep = reap_fleet_telemetry(
+                cfg,
+                write_weights=not bool(args.no_write),
+                max_lines=max(100, int(args.max_lines)),
+            )
+            if args.json:
+                _print_json(rep)
+                return 0
+            tot = rep["totals"]
+            print(
+                f"Reaped telemetry: {tot['submit_ok']} ok, {tot['skips']} skips, "
+                f"{tot['raced']} raced, {tot['submit_fail']} submit fails "
+                f"(scanned {tot['events_scanned']} events, {tot['results_scanned']} results)."
+            )
+            fstats = rep["family_stats"]
+            if fstats:
+                top_fams = sorted(
+                    fstats.items(),
+                    key=lambda kv: (-(kv[1]["ok"] + kv[1]["skip"]), kv[0]),
+                )[:12]
+                print("Family performance (ok/skip, smoothed rate, discovery score adj):")
+                for fname, st in top_fams:
+                    print(
+                        f"  {fname:16s} | ok={st['ok']:4d} skip={st['skip']:4d} raced={st['raced']:4d} "
+                        f"| rate={st['smoothed_solve_rate']*100:4.1f}% | adj={st['adjustment']:+.2f}"
+                    )
+            clusters = rep["failure_clusters"]
+            if clusters:
+                print("Top failure clusters:")
+                for cl in clusters[:10]:
+                    print(f"  {cl['category']:24s} | {cl['count']:4d}")
+            sysc = rep["systematization_candidates"]
+            if sysc:
+                print("Systematization candidates (count >= 3, not yet fixed at Rung 3/4):")
+                for sc in sysc[:8]:
+                    print(f"  - {sc['category']} ({sc['count']})")
+            sch = rep["scratch_harvest_candidates"]
+            if sch:
+                print("Reusable scratch harvest candidates:")
+                for item in sch[:8]:
+                    print(
+                        f"  - {item['pattern']} ({item['lang']}): "
+                        f"{item['files']} files across {item['worker_count']} worker(s)"
+                    )
+            if not args.no_write:
+                print(f"Updated {cfg.paths.claims_dir / 'telemetry_weights.json'}")
+            return 0
         if args.command == "ui":
             if args.port < 0 or args.port > 65535:
                 _report_fatal_gui_error(

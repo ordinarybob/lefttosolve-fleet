@@ -1432,6 +1432,13 @@ def stage_target(
     if not compile_oleans:
         print(f"[ok] Staged {len(to_compile)} prerequisite source file(s) for {target_id}.")
         return 0
+    if not backend_uses_local_compute(cfg):
+        print(
+            f"[ok] Staged {len(to_compile)} prerequisite source file(s) for {target_id} "
+            "(remote backend builds prerequisites on compile)."
+        )
+        log_event(cfg, w, "stage", target=pid, built=0, remote_deferred=len(to_compile))
+        return 0
 
     # 5. Cascade staleness across ordered prerequisites (check 0-byte .oleans, source, toolchain, and FC .olean mtimes)
     toolchain_path = fc / "lean-toolchain"
@@ -1835,7 +1842,7 @@ def compile_lean_file(
         race_targets: list[str] = []
         if prod_area in ("proofs", "reductions"):
             race_targets = [clean_problem_id(abs_file.stem)]
-        elif not prod_area and _is_scratch_file(cfg, w, abs_file):
+        elif not prod_area:
             race_targets = list(
                 dict.fromkeys(
                     clean_problem_id(str(lk.get("problem") or ""))

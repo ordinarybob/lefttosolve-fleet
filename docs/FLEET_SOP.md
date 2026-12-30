@@ -54,7 +54,7 @@
 
 ### Priority Tiers
 - **Tier 1 (Always Pick First — Highest Verified Solves/Hour & Zero Held Waste):**
-  1. **Nearly-Finished Trees & Open Rescues (`lts-fleet discover next --mode tree`):** Own partial trees (`P0_own_partial`) and shallow closable trees (`depth <= 2`, 1–3 open leaves) where finishing the remaining leaves immediately closes the tree, plus open rescue checkpoints (`claims/rescue/`). Target ranking credits true verified last-leaf closers rather than unverified or partial claims.
+  1. **Nearly-Finished Trees & Open Rescues (`lts-fleet discover next --mode tree`):** Own partial trees (`P0_own_partial`) and shallow closable trees (`depth <= 2`, 1–3 open leaves; `depth <= 3` for `P0`/`P1` known trees) where finishing the remaining leaves immediately closes the tree, plus open rescue checkpoints (`claims/rescue/`). Discovery auto-tags `[URGENT-FAST-WIN]` leaves (`SELF_PROVED`, `NOT_NONEMPTY`, `VACUOUS`, `FINITE`) with compact previews, filters reported/flagged/refuted roots and `FAMOUS_BODY_KW` leaves, credits true verified last-leaf closers, and folds in closed-loop family telemetry weights from `lts-fleet reap` (`claims/telemetry_weights.json`).
   2. **Direct Root Solves (`depth = 0`, `--mode root` fallback):** Instant verified completions on merge with zero sibling dependency, prioritizing `warmup` and `settled_known` roots (plus `known` and `erdosState`-promoted solved problems).
 - **Tier 2 (Solid Value & Rescue Pool):**
   - Clean self-contained leaves on active `depth <= 3` reductions whose sibling hypotheses are all genuinely provable, plus partial-work rescues (`claims/rescue/`) routed to `deep_and_rescue` / `rescue_only` pools.

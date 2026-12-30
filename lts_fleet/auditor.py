@@ -7,6 +7,7 @@ spend compile or LLM budget on them, using family-calibrated risk thresholds.
 from __future__ import annotations
 
 import json
+import math
 import re
 import stat
 from pathlib import Path
@@ -104,6 +105,42 @@ _SOFT_WEIGHTS: dict[str, float] = {
 _OEIS_BAD_KEYWORDS: frozenset[str] = frozenset({"dead", "uned", "dumb"})
 _MO_REF_REQ_TAGS: frozenset[str] = frozenset({"reference-request", "reference_request", "ref-request"})
 _MO_SOFT_TAGS: frozenset[str] = frozenset({"soft-question", "soft_question"})
+
+# Family-stratified 10-feature Tier-0 logistic risk model (disjoint open_review.json fit).
+_TIER0_RISK_BIAS = 8.253662
+_TIER0_RISK_FAMILIES: frozenset[str] = frozenset({"mo", "mse", "oeis", "arxiv", "opg"})
+_TIER0_RISK_MIN_CODE_BYTES = 120
+_TIER0_RISK_BLOCK_THRESHOLD = 0.85
+_TIER0_RISK_WARN_THRESHOLD = 0.75
+_TIER0_RISK_WEIGHTS: dict[str, float] = {
+    "log_code_bytes": -1.254633,
+    "def_count_log": 0.318358,
+    "has_zero_defs": 0.342382,
+    "noncomputable": -0.652987,
+    "has_nat_sub_unguarded": 0.712700,
+    "has_nat_div_in_thm": 0.157560,
+    "has_exists_fn": -0.445193,
+    "has_finite_only": 0.343277,
+    "has_thm_title_doc": 1.491768,
+    "has_unbounded_nat": -0.501273,
+}
+_RISK_DECL_DEF_RE = re.compile(
+    r"(?m)^[ \t]*(?:(?:private|protected|local|scoped|noncomputable|unsafe|partial)\s+)*"
+    r"(?:def|abbrev|structure|class|inductive)\s+"
+)
+_RISK_NONCOMP_RE = re.compile(r"\bnoncomputable\b")
+_RISK_NAT_SUB_RE = re.compile(r"(?:Nat|ℕ)[^:\n]{0,80}\s-\s")
+_RISK_NAT_DIV_RE = re.compile(r"(?:Nat|ℕ)[^:\n]{0,80}\s/\s|/\s*\d+")
+_RISK_EXISTS_FN_RE = re.compile(r"(?:∃|Exists)\s+[^,\n]{1,60}→")
+_RISK_FINITE_ONLY_RE = re.compile(r"\bFin\s+\d+\b|Finset\.range\s+\d+|≤\s*(?:100|50|20|10)\b")
+_RISK_THM_TITLE_RE = re.compile(r"\b(?:theorem|proposition|corollary|lemma)\s+\d", re.I)
+_RISK_UNBOUNDED_NAT_RE = re.compile(r"(?:∀|forall)\s*\(?[a-zA-Z_]\w*\s*:\s*(?:ℕ|Nat)\)?")
+_RISK_DOC_RE = re.compile(r"/--[\s\S]*?-/|--[^\n]*")
+_RISK_MAIN_RE = re.compile(r"\btheorem\s+(?:main|OMA\.statement)\b[\s\S]*")
+_SRC_CACHE_MO_RE = re.compile(r"^mo-(\d+)$", re.I)
+_SRC_CACHE_MSE_RE = re.compile(r"^mse-(\d+)$", re.I)
+_SRC_CACHE_OEIS_RE = re.compile(r"^oeis-[aA](\d+)$")
+_SRC_CACHE_ARXIV_RE = re.compile(r"^arxiv-([A-Za-z0-9._-]+)$", re.I)
 
 
 _strip_lean_comments = strip_lean_comments
@@ -244,6 +281,91 @@ def _is_open_review_flagged(meta: dict[str, Any]) -> bool:
     if isinstance(val, dict):
         return str(val.get("status") or val.get("verdict") or "").strip().lower() == "flagged"
     return False
+
+
+def _is_open_review_confirmed(meta: dict[str, Any]) -> bool:
+    val = meta.get("open_review")
+    if isinstance(val, str):
+        return val.strip().lower() == "confirmed"
+    if isinstance(val, dict):
+        return str(val.get("status") or val.get("verdict") or "").strip().lower() == "confirmed"
+    return False
+
+
+def _source_cache_stem(root_id: str) -> str | None:
+    m_mo = _SRC_CACHE_MO_RE.match(root_id)
+    if m_mo:
+        return f"se_mathoverflow_{m_mo.group(1)}"
+    m_mse = _SRC_CACHE_MSE_RE.match(root_id)
+    if m_mse:
+        return f"se_math_{m_mse.group(1)}"
+    m_oeis = _SRC_CACHE_OEIS_RE.match(root_id)
+    if m_oeis:
+        return f"oeis_A{m_oeis.group(1)}"
+    m_arx = _SRC_CACHE_ARXIV_RE.match(root_id)
+    if m_arx:
+        return f"arxiv_{m_arx.group(1)}"
+    return None
+
+
+def _extract_source_cache_metadata(raw: dict[str, Any]) -> dict[str, Any]:
+    """Extract compact auditable fields from cached MO/MSE/OEIS/arXiv JSON payloads."""
+    out: dict[str, Any] = {}
+    candidate_dicts: list[dict[str, Any]] = [raw]
+    for list_key in ("items", "results"):
+        seq = raw.get(list_key)
+        if isinstance(seq, list) and seq and isinstance(seq[0], dict):
+            candidate_dicts.append(seq[0])
+    for nested_key in ("question", "data", "entry"):
+        sub = raw.get(nested_key)
+        if isinstance(sub, dict):
+            candidate_dicts.append(sub)
+
+    tags: set[str] = set()
+    keywords: set[str] = set()
+    for d in candidate_dicts:
+        if d.get("closed_reason") and "closed_reason" not in out:
+            out["closed_reason"] = str(d["closed_reason"])[:200]
+        if d.get("closed_date") and "closed_date" not in out:
+            out["closed_date"] = d["closed_date"]
+        if d.get("is_closed") is True or d.get("closed") is True:
+            out["is_closed"] = True
+        for tk in ("tags", "mo_tags", "mse_tags"):
+            tags.update(_normalize_token_set(d.get(tk)))
+        for kk in ("keywords", "keyword", "oeis_keywords", "oeis_keyword"):
+            keywords.update(_normalize_token_set(d.get(kk)))
+    if tags:
+        out["tags"] = sorted(tags)
+    if keywords:
+        out["keywords"] = sorted(keywords)
+    return out
+
+
+def score_statement_risk(raw_text: str, stripped_code: str) -> float:
+    """Compute calibrated Tier-0 offline probability of a statement being flagged."""
+    norm = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    code = stripped_code if isinstance(stripped_code, str) else ""
+    code_bytes = len(code.encode("utf-8"))
+    def_cnt = len(_RISK_DECL_DEF_RE.findall(code))
+    doc = "\n".join(_RISK_DOC_RE.findall(norm))
+    m_main = _RISK_MAIN_RE.search(code)
+    thm_code = m_main.group(0) if m_main else code
+
+    feats = {
+        "log_code_bytes": math.log1p(max(0, code_bytes)),
+        "def_count_log": math.log1p(def_cnt),
+        "has_zero_defs": 1.0 if def_cnt == 0 else 0.0,
+        "noncomputable": 1.0 if _RISK_NONCOMP_RE.search(code) else 0.0,
+        "has_nat_sub_unguarded": 1.0 if _RISK_NAT_SUB_RE.search(thm_code) else 0.0,
+        "has_nat_div_in_thm": 1.0 if _RISK_NAT_DIV_RE.search(thm_code) else 0.0,
+        "has_exists_fn": 1.0 if _RISK_EXISTS_FN_RE.search(thm_code) else 0.0,
+        "has_finite_only": 1.0 if _RISK_FINITE_ONLY_RE.search(thm_code) else 0.0,
+        "has_thm_title_doc": 1.0 if _RISK_THM_TITLE_RE.search(doc) else 0.0,
+        "has_unbounded_nat": 1.0 if _RISK_UNBOUNDED_NAT_RE.search(thm_code) else 0.0,
+    }
+    z = _TIER0_RISK_BIAS + sum(_TIER0_RISK_WEIGHTS[k] * v for k, v in feats.items())
+    z = max(-30.0, min(30.0, z))
+    return round(1.0 / (1.0 + math.exp(-z)), 3)
 
 
 _MERGE_TOKEN_KEYS: frozenset[str] = frozenset(
@@ -421,6 +543,22 @@ def load_statement_metadata(
             if comp:
                 merged = _merge_metadata(merged, comp)
 
+    sc_stem = _source_cache_stem(root_id)
+    if sc_stem:
+        cache_dirs: list[Path] = []
+        if repo_root.parent != repo_root:
+            cache_dirs.append(repo_root.parent / "source_cache")
+        cache_dirs.append(repo_root / "source_cache")
+        for cdir in cache_dirs:
+            if is_unc_or_network_path(cdir) or is_link_or_junction(cdir) or not cdir.is_dir():
+                continue
+            sc_raw = _load_contained_companion_json(cdir, sc_stem)
+            if sc_raw:
+                sc_meta = _extract_source_cache_metadata(sc_raw)
+                if sc_meta:
+                    merged = _merge_metadata(merged, sc_meta)
+                break
+
     flagged_map = _load_open_review_flagged_map(repo_root)
     for cid in ids_to_check:
         if cid in flagged_map:
@@ -567,6 +705,9 @@ def audit_statement_text(
         )
 
     # --- Soft-warning traps (risk score 0.0..1.0) ---
+    code_bytes = len(code.encode("utf-8"))
+    risk_p_flagged: float | None = None
+    calibrated_blocked = False
     if code.strip():
         if _matches_conclusion_const(code, _TRIVIAL_FALSE_COLON_RE, _TRIVIAL_FALSE_DEF_RE):
             add_flag(
@@ -598,12 +739,35 @@ def audit_statement_text(
                 weight=_SOFT_WEIGHTS["unbounded_universal_meta"],
             )
 
+        risk_p_flagged = score_statement_risk(normalized, code)
+        if (
+            not hard_blocked
+            and code_bytes >= _TIER0_RISK_MIN_CODE_BYTES
+            and family in _TIER0_RISK_FAMILIES
+            and not _is_open_review_confirmed(meta)
+        ):
+            if risk_p_flagged >= _TIER0_RISK_BLOCK_THRESHOLD:
+                add_flag(
+                    "calibrated_high_risk",
+                    f"Calibrated Tier-0 risk model flagged statement (p={risk_p_flagged:.3f} >= {_TIER0_RISK_BLOCK_THRESHOLD:.2f}).",
+                    weight=0.0,
+                )
+                calibrated_blocked = True
+                score = max(score, risk_p_flagged)
+            elif risk_p_flagged >= _TIER0_RISK_WARN_THRESHOLD and score < WARN_SCORE_THRESHOLD:
+                add_flag(
+                    "calibrated_elevated_risk",
+                    f"Calibrated Tier-0 risk model elevated statement risk (p={risk_p_flagged:.3f} >= {_TIER0_RISK_WARN_THRESHOLD:.2f}).",
+                    weight=0.0,
+                )
+                score = max(score, 0.40)
+
     if hard_blocked:
         score = 1.0
     else:
         score = min(1.0, max(0.0, score))
 
-    if hard_blocked or score >= family_threshold:
+    if hard_blocked or calibrated_blocked or score >= family_threshold:
         severity = "block"
     elif score >= WARN_SCORE_THRESHOLD:
         severity = "warn"
@@ -616,6 +780,7 @@ def audit_statement_text(
         "family": family,
         "severity": severity,
         "score": round(score, 3),
+        "risk_p_flagged": risk_p_flagged,
         "threshold": family_threshold,
         "flags": flags,
         "reasons": reasons,
@@ -639,6 +804,7 @@ def audit_statement_file(
             "family": family,
             "severity": "block",
             "score": 1.0,
+            "risk_p_flagged": None,
             "threshold": family_threshold,
             "flags": ["empty_statement"],
             "reasons": [reason],

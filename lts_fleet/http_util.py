@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 from datetime import datetime, timezone
 import email.utils
@@ -36,6 +37,7 @@ from .config import (
 from .resources import hidden_subprocess_kwargs
 
 SITE_BASE = "https://lefttosolve.com"
+WIKI_BASE = "https://wiki.lefttosolve.com"
 RAW_BASE = "https://raw.githubusercontent.com/lefttosolve2/open-math-agents/main"
 _USER_AGENT = f"lefttosolve-fleet/{__version__} (+https://lefttosolve.com)"
 
@@ -1610,6 +1612,196 @@ def probe_raw_file_exists(
     return code in (200, 206)
 
 
+def fetch_problem_meta_batch(
+    cfg: FleetConfig,
+    problem_ids: list[str],
+    *,
+    max_workers: int = 8,
+    timeout: int = 6,
+) -> dict[str, dict[str, Any]]:
+    """Parallel fail-open batch wrapper over `fetch_problem_meta` honoring shared backoff."""
+    clean_ids = list(dict.fromkeys(str(p).strip() for p in problem_ids if str(p or "").strip()))
+    if not clean_ids:
+        return {}
+    if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
+        return {}
+    workers = max(1, min(16, int(max_workers)))
+    out: dict[str, dict[str, Any]] = {}
+
+    def _one(pid: str) -> tuple[str, dict[str, Any] | None]:
+        if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
+            return pid, None
+        try:
+            meta = fetch_problem_meta(pid, timeout=timeout, cfg=cfg, use_cache=True)
+        except Exception:
+            return pid, None
+        return pid, (meta if isinstance(meta, dict) else None)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_one, pid) for pid in clean_ids]
+        for fut in as_completed(futs):
+            try:
+                pid, meta = fut.result()
+            except Exception:
+                continue
+            if meta is not None:
+                out[pid] = meta
+    return out
+
+
+_REPORTED_ROOTS_CACHE_NAME = ".reported_roots_cache.json"
+_REPORTED_BAD_TTL_SEC = 86400.0
+_REPORTED_CLEAN_TTL_SEC = 1800.0
+_REPORTED_BAD_STATES = frozenset({"reported", "flagged", "refuted", "solved", "held"})
+
+
+def fetch_reported_roots_batch(
+    cfg: FleetConfig,
+    roots: list[str],
+    *,
+    max_workers: int = 8,
+    max_probe: int = 200,
+    timeout: int = 6,
+    allow_reported_solved_elsewhere: bool = False,
+) -> set[str]:
+    """Batch-probe compact `/api/problems?q=<root>&limit=5` with persistent TTL cache.
+
+    Returns root IDs currently marked `reported`/`flagged`/`refuted`/`solved`/`held`.
+    When `allow_reported_solved_elsewhere=True`, `reported` roots are retained while
+    `flagged`/`refuted`/`solved` remain filtered out.
+    """
+    clean_roots = list(dict.fromkeys(str(r).strip() for r in roots if str(r or "").strip()))
+    if not clean_roots:
+        return set()
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return set()
+    cache_path = claims_dir / _REPORTED_ROOTS_CACHE_NAME
+    if is_link_or_junction(cache_path):
+        return set()
+
+    now = time.time()
+    cache: dict[str, dict[str, Any]] = {}
+    if cache_path.is_file():
+        try:
+            raw = _loads_strict_json(cache_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, TypeError):
+            raw = None
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if not isinstance(k, str) or not isinstance(v, dict):
+                    continue
+                st = str(v.get("state") or "").strip().lower() or None
+                ts = _safe_finite_float(v.get("ts"), 0.0) or 0.0
+                ttl = _REPORTED_BAD_TTL_SEC if st in _REPORTED_BAD_STATES else _REPORTED_CLEAN_TTL_SEC
+                if ts > 0.0 and (now - ts) <= ttl and ts <= now + 60.0:
+                    cache[k] = {"state": st, "ts": ts}
+
+    to_probe: list[str] = [r for r in clean_roots if r not in cache]
+    limit = max(0, int(max_probe))
+    updates: dict[str, dict[str, Any]] = {}
+    if to_probe and limit > 0 and time.time() >= _read_api_backoff_until(cfg, url=SITE_BASE):
+        workers = max(1, min(16, int(max_workers)))
+
+        def _probe_one(rid: str) -> tuple[str, str | None] | None:
+            if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
+                return None
+            enc = urllib.parse.quote(rid, safe="")
+            code, data = http_get_json(
+                f"{SITE_BASE}/api/problems?q={enc}&limit=5",
+                timeout=timeout,
+                cfg=cfg,
+                respect_backoff=True,
+            )
+            if code != 200 or data is None:
+                return None
+            items: list[Any]
+            if isinstance(data, list):
+                items = data
+            elif isinstance(data, dict):
+                raw_items = data.get("problems") or data.get("items") or data.get("results") or []
+                items = raw_items if isinstance(raw_items, list) else []
+            else:
+                items = []
+            matched_state: str | None = None
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                if str(it.get("id") or "").strip() != rid:
+                    continue
+                if it.get("solved") is True or bool(it.get("solution")):
+                    matched_state = "solved"
+                elif it.get("refuted") is True:
+                    matched_state = "refuted"
+                elif it.get("blocked") is True:
+                    matched_state = "flagged"
+                else:
+                    st = str(it.get("state") or "").strip().lower()
+                    if st in _REPORTED_BAD_STATES:
+                        matched_state = st
+                break
+            return rid, matched_state
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_probe_one, r) for r in to_probe[:limit]]
+            for fut in as_completed(futs):
+                try:
+                    res = fut.result()
+                except Exception:
+                    continue
+                if res is None:
+                    continue
+                rid, st = res
+                ent = {"state": st, "ts": round(time.time(), 2)}
+                cache[rid] = ent
+                updates[rid] = ent
+
+    if updates and not is_link_or_junction(claims_dir) and not is_link_or_junction(cache_path):
+        lock_path = cache_path.with_name(cache_path.name + ".lock")
+        if not is_link_or_junction(lock_path):
+            try:
+                claims_dir.mkdir(parents=True, exist_ok=True)
+                with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+                    if have_lock and not is_link_or_junction(cache_path):
+                        merged: dict[str, dict[str, Any]] = {}
+                        if cache_path.is_file():
+                            try:
+                                disk_raw = _loads_strict_json(cache_path.read_text(encoding="utf-8"))
+                            except (OSError, UnicodeDecodeError, ValueError, TypeError):
+                                disk_raw = None
+                            if isinstance(disk_raw, dict):
+                                t_now = time.time()
+                                for k, v in disk_raw.items():
+                                    if not isinstance(k, str) or not isinstance(v, dict):
+                                        continue
+                                    st = str(v.get("state") or "").strip().lower() or None
+                                    ts = _safe_finite_float(v.get("ts"), 0.0) or 0.0
+                                    ttl = _REPORTED_BAD_TTL_SEC if st in _REPORTED_BAD_STATES else _REPORTED_CLEAN_TTL_SEC
+                                    if ts > 0.0 and (t_now - ts) <= ttl and ts <= t_now + 60.0:
+                                        merged[k] = {"state": st, "ts": ts}
+                        for k, v in updates.items():
+                            cur = merged.get(k)
+                            if cur is None or v["ts"] >= (_safe_finite_float(cur.get("ts"), 0.0) or 0.0):
+                                merged[k] = v
+                        atomic_write_text(
+                            cache_path,
+                            json.dumps(merged, separators=(",", ":"), allow_nan=False) + "\n",
+                        )
+            except (OSError, ValueError, TypeError):
+                pass
+
+    blocked_states = (
+        frozenset({"flagged", "refuted", "solved"})
+        if allow_reported_solved_elsewhere
+        else _REPORTED_BAD_STATES
+    )
+    return {
+        r
+        for r in clean_roots
+        if isinstance(cache.get(r), dict) and str(cache[r].get("state") or "").lower() in blocked_states
+    }
+
+
 def query_frontier(
     cfg: FleetConfig,
     *,
@@ -1617,12 +1809,12 @@ def query_frontier(
     limit: int = 100,
     timeout: int = 15,
 ) -> list[dict[str, Any]]:
-    """Query `lefttosolve.com/api/frontier` while respecting shared `api_backoff.json` state."""
-    if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
+    """Query `wiki.lefttosolve.com/api/frontier` while respecting shared `api_backoff.json` state."""
+    if time.time() < _read_api_backoff_until(cfg, url=WIKI_BASE):
         return []
     max_open_val = max(0, int(max_open))
     limit_val = max(1, int(limit))
-    url = f"{SITE_BASE}/api/frontier?maxOpen={max_open_val}&limit={limit_val}"
+    url = f"{WIKI_BASE}/api/frontier?maxOpen={max_open_val}&limit={limit_val}"
     code, data = http_get_json(url, timeout=timeout, cfg=cfg, respect_backoff=True)
     if code != 200 or data is None:
         return []

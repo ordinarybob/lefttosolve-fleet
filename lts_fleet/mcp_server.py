@@ -92,6 +92,7 @@ from .lean_ops import (
     stage_target,
 )
 from .overseer import run_audit, run_spot_check
+from .reaper import reap_fleet_telemetry
 from .rescue import create_rescue_bundle, list_rescue_bundles
 from .resources import (
     hidden_subprocess_kwargs,
@@ -1606,6 +1607,29 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "fleet_reap_insights",
+            "description": (
+                "Read-only mine of fleet events, skips, races, submitter results, and worker scratch patterns "
+                "to surface empirical family solve rates, failure clusters, systematization candidates, and "
+                "reusable scratch harvest candidates."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "write_weights": {
+                        "type": "boolean",
+                        "description": "When true, update claims/telemetry_weights.json atomically (default false).",
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 50000,
+                        "description": "Maximum tail lines to scan per log file (default 20000).",
+                    },
+                },
+            },
+        },
+        {
             "name": "fleet_block_external",
             "description": (
                 "Atomically write a 1-line claims/BLOCKED_EXTERNAL.flag to halt new claims cleanly on a "
@@ -1727,6 +1751,7 @@ class FleetMcpDispatcher:
             "fleet_sys_fix": self._tool_sys_fix,
             "fleet_sys_harvest": self._tool_sys_harvest,
             "fleet_sys_status": self._tool_sys_status,
+            "fleet_reap_insights": self._tool_reap_insights,
             "fleet_block_external": self._tool_block_external,
             "fleet_unblock_external": self._tool_unblock_external,
             "fleet_bus_read": self._tool_bus_read,
@@ -3226,6 +3251,12 @@ class FleetMcpDispatcher:
     def _tool_sys_status(self, _args: dict[str, Any]) -> dict[str, Any]:
         cfg = self._active_cfg()
         return {"ok": True, **summarize_ledger(cfg)}
+
+    def _tool_reap_insights(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._active_cfg()
+        write_weights = _opt_bool(args, "write_weights", False)
+        max_lines = _opt_int(args, "max_lines", 20000, min_val=100, max_val=50000)
+        return {"ok": True, **reap_fleet_telemetry(cfg, write_weights=write_weights, max_lines=max_lines)}
 
     def _tool_block_external(self, args: dict[str, Any]) -> dict[str, Any]:
         if self.role == "solver":

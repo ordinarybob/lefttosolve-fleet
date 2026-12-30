@@ -12,6 +12,7 @@ Eliminates decentralized discovery shopping and zero-realized-point traps withou
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import math
@@ -67,6 +68,7 @@ from .config import (
 from .events import log_event, surface_unread_notices, utc_now_iso
 from .http_util import RAW_BASE, download_file
 from .lean_syntax import mask_lean_string_literals, strip_lean_comments
+from .reaper import load_family_telemetry_adjustments
 
 COMPACT_MIN_BYTES = 220
 COMPACT_MAX_BYTES = 32768  # 32 KiB
@@ -74,7 +76,7 @@ P3_COMPACT_BODY_MAX_CHARS = 320
 P3_HIGH_TRACTABILITY_THRESHOLD = 30.0
 _MAX_STMT_READ_BYTES = int(getattr(auditor, "MAX_STATEMENT_BYTES", 262144))
 _MAX_META_READ_BYTES = 262144
-_STMT_AUDIT_CACHE_VERSION = 1
+_STMT_AUDIT_CACHE_VERSION = 2
 _STMT_AUDIT_CACHE_MAX_ENTRIES = 20000
 _RED_BODY_CACHE_VERSION = 1
 _RED_BODY_CACHE_MAX_ENTRIES = 10000
@@ -161,6 +163,48 @@ _BOUNDED_RANGE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:Finset\.|Set\.)?Icc\b"),
     re.compile(r"<\s*2\s*\^"),
 )
+_FAMOUS_BODY_RE = re.compile(
+    r"riemannhypothesis|extendedriemann|birchswinnertondyer|hodgeconjecture|"
+    r"bealconjecture|abc_conjecture|mersenne|schanuel|lehmerconjecture|"
+    r"prime\s+factorization.{0,40}polynomial\s+time",
+    re.I,
+)
+_NON_MATH_BODY_RE = re.compile(
+    r"\b(?:quantum_gravity|navier_stokes_cfd|yang_mills_lattice|hamiltonian\s+simulation|"
+    r"neural\s+network|gradient\s+descent|transformer\s+architecture|fluid\s+dynamics\s+solver|"
+    r"cryptographic\s+protocol|blockchain|protein\s+folding|molecular\s+dynamics)\b",
+    re.I,
+)
+_URGENT_FAST_TAGS: frozenset[str] = frozenset({"SELF_PROVED", "NOT_NONEMPTY", "VACUOUS"})
+_FAST_FINITE_RE = re.compile(r"(?:≤|<=|<)\s*(?:[1-9]\d{0,3})\b|∈\s*\[")
+_SETTLED_EXCLUDED_FILES: frozenset[str] = frozenset({"not_open.json", "community_reports.json", "oeis.json"})
+
+
+def extract_fast_tags(raw_text: str, hs: list[str], bodies: dict[str, str]) -> dict[str, list[str]]:
+    """Detect zero-I/O instant-win leaf patterns already present inside a reduction text."""
+    tags: dict[str, list[str]] = {}
+    txt = raw_text or ""
+    for h in hs:
+        body = bodies.get(h, "") or ""
+        t: list[str] = []
+        if txt and re.search(rf"\b(?:private\s+)?(?:theorem|lemma)\s+\w+\s*:\s*{re.escape(h)}\s*:=", txt):
+            t.append("SELF_PROVED")
+        if "¬ Nonempty" in body or "IsEmpty" in body:
+            t.append("NOT_NONEMPTY")
+        if (".Nonempty" in body and "¬" in body) or "¬ Function.Injective" in body:
+            t.append("VACUOUS")
+        if _FAST_FINITE_RE.search(body) and "atTop" not in body and "Tendsto" not in body:
+            t.append("FINITE")
+        if t:
+            tags[h] = t
+    return tags
+
+
+def _compact_preview(text: str, limit: int = 160) -> str:
+    s = " ".join((text or "").split())
+    if len(s) <= limit:
+        return s
+    return s[: max(0, limit - 3)].rstrip() + "..."
 _EXISTENTIAL_RE = re.compile(r"∃|\bExists\b")
 _UNIVERSAL_RE = re.compile(r"∀|\bforall\b")
 _NUMERIC_CONST_RE = re.compile(r"(?<![A-Za-z0-9_'])\d+(?![A-Za-z0-9_'])")
@@ -517,7 +561,7 @@ def _load_settled_elsewhere_sets_checked(oma_root: Path) -> tuple[set[str], set[
     se_dir = oma_root / "data" / "settled_elsewhere"
     if se_dir.is_dir():
         for jf in sorted(se_dir.rglob("*.json")):
-            if "not_handed_out" in jf.parts:
+            if "not_handed_out" in jf.parts or jf.name.lower() in _SETTLED_EXCLUDED_FILES:
                 continue
             files.append(jf)
     for jf in files:
@@ -651,7 +695,7 @@ def _load_statement_metadata(
     catalog: dict[str, dict[str, Any]] | None = None,
     open_review: dict[str, set[str]] | None = None,
 ) -> dict[str, Any] | None:
-    """Load statement metadata from catalog, proposals, physics problems, and open_review."""
+    """Unified statement metadata loader delegating to `auditor.load_statement_metadata`."""
     clean_root = re.sub(r"\.R\d+.*$", "", clean_problem_id(root_id))
     if not clean_root:
         return None
@@ -660,40 +704,27 @@ def _load_statement_metadata(
     except ValueError:
         return None
 
-    meta: dict[str, Any] | None = None
+    meta: dict[str, Any] = {}
+    loader = getattr(auditor, "load_statement_metadata", None)
+    if callable(loader):
+        try:
+            loaded = loader(safe_root, oma_root=oma_root)
+            if isinstance(loaded, dict):
+                meta.update(loaded)
+        except Exception:
+            pass
+
     if catalog is not None and safe_root in catalog:
         entry = catalog.get(safe_root)
         if isinstance(entry, dict) and entry:
-            meta = dict(entry)
-    else:
-        for rel_dir in (("content", "proposals"), ("content", "physics", "problems")):
-            base_dir = oma_root.joinpath(*rel_dir)
-            if not base_dir.is_dir() or is_link_or_junction(base_dir):
-                continue
-            try:
-                jp = ensure_contained_path(base_dir / f"{safe_root}.json", base_dir, allow_missing=True)
-            except ValueError:
-                continue
-            if not jp.is_file() or is_link_or_junction(jp):
-                continue
-            try:
-                if jp.stat().st_size > _MAX_META_READ_BYTES:
-                    continue
-                raw = _loads_strict_json(jp.read_text(encoding="utf-8", errors="replace"))
-            except Exception:
-                continue
-            if isinstance(raw, dict) and raw:
-                meta = dict(raw)
-                break
+            meta.update(entry)
 
     if open_review is not None:
         flagged = open_review.get("flagged", set())
         confirmed = open_review.get("confirmed", set())
         if safe_root in flagged:
-            meta = dict(meta) if meta is not None else {}
             meta["open_review"] = "flagged"
-        elif safe_root in confirmed and (meta is None or "open_review" not in meta):
-            meta = dict(meta) if meta is not None else {}
+        elif safe_root in confirmed and "open_review" not in meta:
             meta["open_review"] = "confirmed"
 
     return meta if meta else None
@@ -1863,6 +1894,7 @@ def refresh_queues_coordinated(
 
     block_depth = _safe_int(cfg.data.get("discovery", {}).get("block_depth_gte"), 4)
     eff_max_depth = min(max_depth, max(0, block_depth - 1))
+    p01_max_depth = min(max(eff_max_depth, 3), max(0, block_depth - 1))
 
     if fetch_upstream:
         _sync_upstream_and_metadata(cfg)
@@ -1938,7 +1970,7 @@ def refresh_queues_coordinated(
     closed_nodes, reduction_graph, bodies_by_rid, verified_rids = _collect_closure_and_reduction_index(
         cfg,
         reds,
-        eff_max_depth,
+        p01_max_depth,
         base_solved,
         local_red_scan,
         allow_lazy_fetch=("tree" in kinds),
@@ -1946,10 +1978,15 @@ def refresh_queues_coordinated(
         red_mtimes=local_red_mtimes,
     )
 
+    allow_live_probes = bool(fetch_upstream and (oma_root / ".git").exists())
+    family_adj = load_family_telemetry_adjustments(cfg)
+    disc_cfg = cfg.data.get("discovery") if isinstance(cfg.data, dict) else {}
+    allow_rse = bool(disc_cfg.get("allow_reported_solved_elsewhere", False)) if isinstance(disc_cfg, dict) else False
+
     frontier_rids: set[str] = set()
     unregistered_rids: set[str] = set()
     if "tree" in kinds:
-        if fetch_upstream and (oma_root / ".git").exists():
+        if allow_live_probes:
             try:
                 for fi in http_util.query_frontier(cfg, max_open=2, limit=100, timeout=8):
                     if not isinstance(fi, dict):
@@ -1957,6 +1994,15 @@ def refresh_queues_coordinated(
                     cand = clean_problem_id(str(fi.get("rid") or fi.get("reduction") or fi.get("id") or ""))
                     if cand:
                         frontier_rids.add(cand)
+                    leaves = fi.get("leaves")
+                    if isinstance(leaves, list):
+                        for lf in leaves:
+                            if not isinstance(lf, dict):
+                                continue
+                            node_id = clean_problem_id(str(lf.get("node") or ""))
+                            mlf = _REDUCTION_LEAF_RE.match(node_id)
+                            if mlf:
+                                frontier_rids.add(mlf.group(1))
             except Exception as exc:
                 log_event(
                     cfg,
@@ -1965,9 +2011,7 @@ def refresh_queues_coordinated(
                     touch_hb=False,
                     error=str(exc)[:200],
                 )
-            unregistered_rids = _fetch_unregistered_rids(cfg, reds, max_probe=60)
-        else:
-            unregistered_rids = _fetch_unregistered_rids(cfg, reds, max_probe=0)
+        unregistered_rids = _fetch_unregistered_rids(cfg, [], max_probe=0)
 
     audit_cache: dict[str, dict[str, Any] | None] = {}
     persisted_audit_cache = _load_stmt_audit_cache(cfg)
@@ -1997,9 +2041,14 @@ def refresh_queues_coordinated(
             frontier_rids,
             audit_cache,
             stmt_mtimes=local_stmt_mtimes,
+            red_mtimes=local_red_mtimes,
             persisted_audit_cache=persisted_audit_cache,
             persisted_audit_dirty=persisted_audit_dirty,
             unregistered_rids=unregistered_rids,
+            p01_max_depth=p01_max_depth,
+            allow_live_probes=allow_live_probes,
+            allow_reported_solved_elsewhere=allow_rse,
+            family_adj=family_adj,
         )
     if "root" in kinds:
         root_counts = _build_root_queue(
@@ -2019,6 +2068,9 @@ def refresh_queues_coordinated(
             stmt_mtimes=local_stmt_mtimes,
             persisted_audit_cache=persisted_audit_cache,
             persisted_audit_dirty=persisted_audit_dirty,
+            allow_live_probes=allow_live_probes,
+            allow_reported_solved_elsewhere=allow_rse,
+            family_adj=family_adj,
         )
     if persisted_audit_dirty[0]:
         _save_stmt_audit_cache(cfg, persisted_audit_cache)
@@ -2030,9 +2082,7 @@ def _fetch_unregistered_rids(
     candidates: list[Any],
     max_probe: int = 60,
 ) -> set[str]:
-    """Probe and TTL-cache unregistered 4th+ split reduction IDs (fail-open offline or under backoff)."""
-    if not candidates:
-        return set()
+    """Probe and TTL-cache unregistered 4th+ split reduction IDs via leaf `<rid>.H1` (fail-open)."""
     claims_dir = cfg.paths.claims_dir
     if is_link_or_junction(claims_dir):
         return set()
@@ -2060,46 +2110,76 @@ def _fetch_unregistered_rids(
                     if is_unreg:
                         unregistered.add(k)
 
-    probe_ids: list[str] = []
+    if not candidates:
+        return unregistered
+
+    probe_pairs: list[tuple[str, str]] = []
     seen_probe: set[str] = set()
     for cand in candidates:
+        first_h = "H1"
         if isinstance(cand, dict):
             raw_rid = str(cand.get("rid") or "")
+            tgt = str(cand.get("target") or "")
+            if cand.get("first_h"):
+                first_h = str(cand["first_h"])
+            elif isinstance(cand.get("open_hs"), list) and cand["open_hs"]:
+                first_h = str(cand["open_hs"][0])
+            elif isinstance(cand.get("all_hs"), list) and cand["all_hs"]:
+                first_h = str(cand["all_hs"][0])
+            elif _REDUCTION_LEAF_RE.match(tgt):
+                m_t = _REDUCTION_LEAF_RE.match(tgt)
+                if m_t:
+                    raw_rid = raw_rid or m_t.group(1)
+                    first_h = m_t.group(2)
             if not raw_rid:
-                tgt = str(cand.get("target") or "")
                 raw_rid = reduction_prefix_of(tgt) or tgt
         else:
-            raw_rid = str(cand or "")
+            s_cand = str(cand or "")
+            m_c = _REDUCTION_LEAF_RE.match(s_cand)
+            if m_c:
+                raw_rid, first_h = m_c.group(1), m_c.group(2)
+            else:
+                raw_rid = s_cand
         rid = clean_problem_id(raw_rid)
-        if not rid:
-            continue
-        if rid in unregistered:
+        if not rid or rid in unregistered:
             continue
         if not _HIGH_SPLIT_RID_RE.search(rid):
             continue
         if rid in cache or rid in seen_probe:
             continue
         seen_probe.add(rid)
-        probe_ids.append(rid)
+        leaf_id = f"{rid}.{first_h}" if is_reduction_id(rid) else rid
+        probe_pairs.append((rid, leaf_id))
 
     limit = max(0, int(max_probe))
     updates: dict[str, dict[str, Any]] = {}
-    if probe_ids and limit > 0 and time.time() >= http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
-        for rid in probe_ids[:limit]:
+    if probe_pairs and limit > 0 and time.time() >= http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+        def _probe_unreg(pair: tuple[str, str]) -> tuple[str, dict[str, Any]] | None:
+            r_id, leaf_id = pair
             if time.time() < http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
-                break
+                return None
             try:
-                meta = http_util.fetch_problem_meta(rid, timeout=5, cfg=cfg, use_cache=True)
+                meta = http_util.fetch_problem_meta(leaf_id, timeout=5, cfg=cfg, use_cache=True)
             except Exception:
-                continue
+                return None
             if not isinstance(meta, dict):
-                continue
-            is_unreg = meta.get("unregistered") is not None
-            ent = {"unregistered": is_unreg, "ts": round(time.time(), 2)}
-            cache[rid] = ent
-            updates[rid] = ent
-            if is_unreg:
-                unregistered.add(rid)
+                return None
+            return r_id, {"unregistered": meta.get("unregistered") is not None, "ts": round(time.time(), 2)}
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(_probe_unreg, pair) for pair in probe_pairs[:limit]]
+            for fut in as_completed(futs):
+                try:
+                    res = fut.result()
+                except Exception:
+                    continue
+                if res is None:
+                    continue
+                r_id, ent = res
+                cache[r_id] = ent
+                updates[r_id] = ent
+                if ent["unregistered"]:
+                    unregistered.add(r_id)
 
     if updates and not is_link_or_junction(claims_dir) and not is_link_or_junction(cache_path):
         lock_path = cache_path.with_name(cache_path.name + ".lock")
@@ -2161,11 +2241,19 @@ def _build_tree_queue(
     audit_cache: dict[str, dict[str, Any] | None],
     *,
     stmt_mtimes: dict[str, int] | None = None,
+    red_mtimes: dict[str, int] | None = None,
     persisted_audit_cache: dict[str, dict[str, Any]] | None = None,
     persisted_audit_dirty: list[bool] | None = None,
     unregistered_rids: set[str] | None = None,
+    p01_max_depth: int | None = None,
+    allow_live_probes: bool = False,
+    allow_reported_solved_elsewhere: bool = False,
+    family_adj: dict[str, float] | None = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
+    eff_p01_max = p01_max_depth if p01_max_depth is not None else max_depth
+    eff_family_adj = family_adj or {}
+    now_ns = time.time_ns()
 
     red_proofs: dict[str, set[str]] = {}
     for p in proofs_set:
@@ -2198,6 +2286,7 @@ def _build_tree_queue(
         "P2_fresh_sweep": 0,
         "P3_untouched_gems": 0,
     }
+    seen_roots_non_p0: dict[str, int] = {}
 
     for rid in reds:
         try:
@@ -2205,7 +2294,7 @@ def _build_tree_queue(
         except ValueError:
             continue
         depth = reduction_depth(rid)
-        if depth > max_depth:
+        if depth > eff_p01_max:
             continue
         root = re.sub(r"\.R\d+.*$", "", rid)
         if _any_lineage_in_set(root, zfc_excluded, twins_map, oma_root) or _any_lineage_in_set(
@@ -2231,32 +2320,12 @@ def _build_tree_queue(
         if _ERDOS_UNPROVABLE_RE.search(erdos_state) or _ZFC_UNDECIDABLE_RE.search(erdos_state):
             continue
 
-        # Pre-flight `$0` statement auditor check when root statement exists on disk
-        stmt_entry = local_stmt_scan.get(root)
-        stmt_mt = stmt_mtimes.get(root) if stmt_mtimes is not None else None
-        stmt_meta = _load_statement_metadata(oma_root, root, catalog=catalog, open_review=open_review)
-        audit_res, _, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
-            cfg,
-            root,
-            stmt_path=(stmt_entry[0] if stmt_entry is not None else None),
-            stmt_mtime_ns=stmt_mt,
-            stmt_size=(stmt_entry[1] if stmt_entry is not None else None),
-            metadata=stmt_meta,
-            need_features=False,
-            audit_cache=audit_cache,
-            persisted_cache=persisted_audit_cache,
-            persisted_dirty=persisted_audit_dirty,
-        )
-        if _is_audit_blocked(audit_res):
-            continue
-
         proved_hs = red_proofs.get(rid, set())
         bodies = bodies_by_rid.get(rid, {})
         hs_verified = rid in verified_rids
         if hs_verified and bodies:
             hs = sorted(bodies.keys(), key=lambda s: int(s[1:]))
         else:
-            # Preserve all observed indices when unmaterialized or partially parsed
             seen_nums = [int(h[1:]) for h in (proved_hs | set(bodies.keys())) if len(h) > 1 and h[1:].isdigit()]
             max_seen = max(seen_nums, default=2)
             hs = [f"H{i}" for i in range(1, max(2, max_seen) + 1)]
@@ -2274,8 +2343,11 @@ def _build_tree_queue(
             if h not in done_hs
             and not is_problem_skipped(cfg, f"{rid}.{h}", skip_index=skip_idx, twins_map=twins_map)
             and not find_raced_cache(cfg, f"{rid}.{h}", raced_index=raced_idx, twins_map=twins_map)
+            and not _FAMOUS_BODY_RE.search(bodies.get(h, ""))
         ]
-        # Never silently drop an unmaterialized / unverified reduction when H1..H2 are already proved
+        # Never keep a reduction when any remaining open leaf hits a famous open-conjecture body
+        if any(_FAMOUS_BODY_RE.search(bodies.get(h, "")) for h in hs if h not in done_hs):
+            continue
         needs_fetch = not hs_verified
         if not open_hs and hs_verified:
             continue
@@ -2297,11 +2369,53 @@ def _build_tree_queue(
         else:
             tier, prio = "P3_untouched_gems", 3
 
-        # For untouched (0/k solved) P3 gems, exclude hypotheses already carrying child reductions (`reduced_hs`)
+        # Keep depth=3 exclusively for P0 own-partial and P1 known/warmup trees
+        if depth > max_depth and tier not in ("P0_own_partial", "P1_curated_catalog"):
+            continue
+
+        # Exclude hypotheses already carrying child reductions in untouched P3 gems
+        # (non-P3 trees keep them flagged `true_last_leaf=False` with a tractability penalty so closer status stays visible)
         if tier == "P3_untouched_gems" and len(done_hs) == 0 and reduced_hs and open_hs:
             open_hs = [h for h in open_hs if h not in reduced_hs]
             if not open_hs and hs_verified:
                 continue
+
+        # Cap non-P0 reductions per root so one prolific root never crowds out the queue
+        if tier != "P0_own_partial":
+            if seen_roots_non_p0.get(root, 0) >= 2:
+                continue
+
+        # Pre-flight `$0` statement auditor check when root statement exists on disk
+        stmt_entry = local_stmt_scan.get(root)
+        stmt_mt = stmt_mtimes.get(root) if stmt_mtimes is not None else None
+        stmt_meta = _load_statement_metadata(oma_root, root, catalog=catalog, open_review=open_review)
+        audit_res, _, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
+            cfg,
+            root,
+            stmt_path=(stmt_entry[0] if stmt_entry is not None else None),
+            stmt_mtime_ns=stmt_mt,
+            stmt_size=(stmt_entry[1] if stmt_entry is not None else None),
+            metadata=stmt_meta,
+            need_features=False,
+            audit_cache=audit_cache,
+            persisted_cache=persisted_audit_cache,
+            persisted_dirty=persisted_audit_dirty,
+        )
+        if _is_audit_blocked(audit_res):
+            continue
+
+        raw_red_txt = ""
+        if red_entry is not None and red_entry[0].is_file() and not is_link_or_junction(red_entry[0]):
+            try:
+                with red_entry[0].open("rb") as fh:
+                    raw_red_txt = fh.read(65536).decode("utf-8", errors="ignore")
+            except OSError:
+                raw_red_txt = ""
+        if raw_red_txt and _NON_MATH_BODY_RE.search(raw_red_txt[:1200]):
+            continue
+
+        fast_tags_map = extract_fast_tags(raw_red_txt, open_hs, bodies)
+        has_urgent = any(any(t in _URGENT_FAST_TAGS for t in ts) for ts in fast_tags_map.values())
 
         # Score each open hypothesis body for tractability
         hyp_scores: dict[str, float] = {}
@@ -2311,12 +2425,15 @@ def _build_tree_queue(
                 file_size=file_size,
                 is_confirmed_open=is_confirmed,
             )
-            # Slightly prefer non-reduced hypotheses in non-P3 tiers as well
+            h_tags = fast_tags_map.get(h) or []
+            if any(t in _URGENT_FAST_TAGS for t in h_tags):
+                h_score += 35.0
+            elif "FINITE" in h_tags:
+                h_score += 12.0
             if h in reduced_hs:
                 h_score -= 10.0
             hyp_scores[h] = round(h_score, 2)
 
-        # Sort open_hs best-tractability-first so highest-value leaf is dispensed first
         open_hs.sort(key=lambda h: (-hyp_scores.get(h, 0.0), int(h[1:])))
 
         true_last_leaf = bool(
@@ -2325,6 +2442,7 @@ def _build_tree_queue(
             and (set(hs) - done_hs == {open_hs[0]})
             and (open_hs[0] not in reduced_hs)
         )
+        root_fam = extract_root_family(root)
         best_h_score = max(hyp_scores.values()) if hyp_scores else _file_size_tractability_bonus(file_size)
         item_score = best_h_score
         if ours_hs:
@@ -2337,6 +2455,8 @@ def _build_tree_queue(
             item_score += 10.0
         if true_last_leaf:
             item_score += 18.0
+        if has_urgent:
+            item_score += 40.0
         if kind == "warmup":
             item_score += 16.0
         elif is_known:
@@ -2344,9 +2464,27 @@ def _build_tree_queue(
         if rid in frontier_rids or root in frontier_rids:
             item_score += 10.0
         item_score += max(0, 2 - depth) * 6.0
-        if isinstance(audit_res, dict) and str(audit_res.get("severity", "")).lower() == "warn":
-            item_score -= 10.0 * _safe_float(audit_res.get("score"), 0.5)
+        if red_mtimes is not None and rid in red_mtimes:
+            age_days = max(0.0, (now_ns - red_mtimes[rid]) / 86400e9)
+            if age_days <= 3.0:
+                item_score += 6.0
+            elif age_days <= 14.0:
+                item_score += 3.0
+        if isinstance(audit_res, dict):
+            if str(audit_res.get("severity", "")).lower() == "warn":
+                item_score -= 10.0 * _safe_float(audit_res.get("score"), 0.5)
+            rp = audit_res.get("risk_p_flagged")
+            if not is_confirmed and kind == "community" and isinstance(rp, (int, float)) and not isinstance(rp, bool):
+                item_score -= max(0.0, (float(rp) - 0.50) * 30.0)
+        item_score += eff_family_adj.get(root_fam, 0.0)
         item_score = round(item_score, 2)
+
+        top_h = open_hs[0] if open_hs else ""
+        top_tags = fast_tags_map.get(top_h, []) if top_h else []
+        body_preview = _compact_preview(bodies.get(top_h, "")) if top_h else ""
+
+        if tier != "P0_own_partial":
+            seen_roots_non_p0[root] = seen_roots_non_p0.get(root, 0) + 1
 
         counts[tier] += 1
         rec: dict[str, Any] = {
@@ -2354,7 +2492,7 @@ def _build_tree_queue(
             "priority": prio,
             "rid": rid,
             "root": root,
-            "root_family": extract_root_family(root),
+            "root_family": root_fam,
             "kind": kind,
             "depth": depth,
             "total_h": len(hs),
@@ -2365,6 +2503,9 @@ def _build_tree_queue(
             "reduced_hs": sorted(reduced_hs),
             "file_size": file_size,
             "true_last_leaf": true_last_leaf,
+            "has_urgent_fast_win": has_urgent,
+            "fast_tags": top_tags,
+            "body_preview": body_preview,
             "tractability_score": item_score,
             "hypothesis_scores": hyp_scores,
             "targets": [f"{rid}.{h}" for h in open_hs],
@@ -2387,13 +2528,79 @@ def _build_tree_queue(
         else:
             tier_buckets[tier].append(rec)
 
-    # Apply weighted family round-robin inside every tier bucket
-    rr_p0 = _family_round_robin(tier_buckets["P0_own_partial"])
-    rr_p0a = _family_round_robin(tier_buckets["P0a_known_closers"])
-    rr_p3_hi = _family_round_robin(tier_buckets["P3_high_gems"])
-    rr_p2 = _family_round_robin(tier_buckets["P2_fresh_sweep"])
-    rr_p1 = _family_round_robin(tier_buckets["P1_curated_catalog"])
-    rr_p3_lo = _family_round_robin(tier_buckets["P3_other_gems"])
+    # Filter surviving high-split candidates via leaf `<rid>.<first_h>` and batch-filter reported roots
+    all_bucket_items = [it for lst in tier_buckets.values() for it in lst]
+    if all_bucket_items:
+        unreg_post = _fetch_unregistered_rids(
+            cfg,
+            all_bucket_items,
+            max_probe=(60 if allow_live_probes else 0),
+        )
+        bad_roots: set[str] = set()
+        if allow_live_probes:
+            uniq_roots = list(dict.fromkeys(it["root"] for it in all_bucket_items))
+            bad_roots = http_util.fetch_reported_roots_batch(
+                cfg,
+                uniq_roots,
+                max_workers=8,
+                max_probe=200,
+                allow_reported_solved_elsewhere=allow_reported_solved_elsewhere,
+            )
+            # Fetch live points/liveAgents for top 60 candidate leaves
+            top_leaves: list[str] = []
+            for b_key in ("P0_own_partial", "P0a_known_closers", "P3_high_gems", "P2_fresh_sweep", "P1_curated_catalog"):
+                for it in sorted(tier_buckets[b_key], key=lambda x: (-int(bool(x.get("has_urgent_fast_win"))), -x["tractability_score"]))[:16]:
+                    if it["targets"]:
+                        top_leaves.append(it["targets"][0])
+            meta_map = http_util.fetch_problem_meta_batch(cfg, top_leaves[:60], max_workers=8, timeout=5)
+        else:
+            meta_map = {}
+
+        for b_key in list(tier_buckets.keys()):
+            kept: list[dict[str, Any]] = []
+            for it in tier_buckets[b_key]:
+                if it["root"] in bad_roots:
+                    continue
+                if unreg_post and any(
+                    cand_id in unreg_post
+                    for aid in ancestor_ids(it["rid"])
+                    for cand_id in (aid, reduction_prefix_of(aid))
+                    if cand_id
+                ):
+                    continue
+                if it["targets"] and it["targets"][0] in meta_map:
+                    m = meta_map[it["targets"][0]]
+                    if m.get("unregistered") is not None or _safe_int(m.get("liveAgents"), 0) > 0:
+                        continue
+                    pts = m.get("points")
+                    if isinstance(pts, (int, float)) and not isinstance(pts, bool) and math.isfinite(pts):
+                        it["points"] = pts
+                        it["tractability_score"] = round(it["tractability_score"] + min(20.0, max(0.0, float(pts) * 0.5)), 2)
+                kept.append(it)
+            kept.sort(key=lambda x: (-int(bool(x.get("has_urgent_fast_win"))), -x["tractability_score"]))
+            tier_buckets[b_key] = kept
+
+    # Recompute counts after live filtering
+    counts = {
+        "P0_own_partial": len(tier_buckets["P0_own_partial"]),
+        "P0a_known_closers": len(tier_buckets["P0a_known_closers"]),
+        "P1_curated_catalog": len(tier_buckets["P1_curated_catalog"]),
+        "P2_fresh_sweep": len(tier_buckets["P2_fresh_sweep"]),
+        "P3_untouched_gems": len(tier_buckets["P3_high_gems"]) + len(tier_buckets["P3_other_gems"]),
+    }
+
+    # Float urgent fast-win items ahead within each bucket's round-robin slate
+    def _rr_urgent_first(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        urg = [x for x in items if x.get("has_urgent_fast_win")]
+        rest = [x for x in items if not x.get("has_urgent_fast_win")]
+        return _family_round_robin(urg) + _family_round_robin(rest)
+
+    rr_p0 = _rr_urgent_first(tier_buckets["P0_own_partial"])
+    rr_p0a = _rr_urgent_first(tier_buckets["P0a_known_closers"])
+    rr_p3_hi = _rr_urgent_first(tier_buckets["P3_high_gems"])
+    rr_p2 = _rr_urgent_first(tier_buckets["P2_fresh_sweep"])
+    rr_p1 = _rr_urgent_first(tier_buckets["P1_curated_catalog"])
+    rr_p3_lo = _rr_urgent_first(tier_buckets["P3_other_gems"])
 
     # Blend balanced multi-tier default slate optimizing verified solves/hour
     blended = _blend_weighted_slates(
@@ -2439,8 +2646,12 @@ def _build_root_queue(
     stmt_mtimes: dict[str, int] | None = None,
     persisted_audit_cache: dict[str, dict[str, Any]] | None = None,
     persisted_audit_dirty: list[bool] | None = None,
+    allow_live_probes: bool = False,
+    allow_reported_solved_elsewhere: bool = False,
+    family_adj: dict[str, float] | None = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
+    eff_family_adj = family_adj or {}
     flagged_roots = open_review.get("flagged", set())
     confirmed_roots = open_review.get("confirmed", set())
 
@@ -2496,8 +2707,10 @@ def _build_root_queue(
             if _is_audit_blocked(audit_res):
                 continue
             diff = _safe_int(entry.get("difficulty"), 50)
+            lvl = _safe_int(entry.get("level"), 50)
             eff_kind = kind or "settled_known"
             is_confirmed = pid in confirmed_roots
+            root_fam = extract_root_family(pid)
             t_score = _score_from_statement_features(
                 feats if (file_size is None or file_size <= COMPACT_MAX_BYTES * 2) else None,
                 file_size=file_size,
@@ -2506,12 +2719,14 @@ def _build_root_queue(
                 is_confirmed_open=is_confirmed,
                 audit_result=audit_res,
             )
+            t_score = round(t_score + eff_family_adj.get(root_fam, 0.0), 2)
             rec: dict[str, Any] = {
                 "id": pid,
                 "pool": "known",
                 "kind": eff_kind,
                 "difficulty": diff,
-                "root_family": extract_root_family(pid),
+                "level": lvl,
+                "root_family": root_fam,
                 "file_size": file_size,
                 "tractability_score": t_score,
             }
@@ -2554,6 +2769,7 @@ def _build_root_queue(
         pool = "known" if sid in settled_known else "community"
         eff_kind = "settled_known" if pool == "known" else "community"
         is_confirmed = sid in confirmed_roots
+        root_fam = extract_root_family(sid)
         t_score = _score_from_statement_features(
             feats,
             file_size=file_size,
@@ -2562,12 +2778,18 @@ def _build_root_queue(
             is_confirmed_open=is_confirmed,
             audit_result=audit_res,
         )
+        if isinstance(audit_res, dict) and not is_confirmed and pool == "community":
+            rp = audit_res.get("risk_p_flagged")
+            if isinstance(rp, (int, float)) and not isinstance(rp, bool):
+                t_score -= max(0.0, (float(rp) - 0.50) * 30.0)
+        t_score = round(t_score + eff_family_adj.get(root_fam, 0.0), 2)
         rec = {
             "id": sid,
             "pool": pool,
             "kind": eff_kind,
             "difficulty": 50,
-            "root_family": extract_root_family(sid),
+            "level": 50,
+            "root_family": root_fam,
             "file_size": file_size,
             "tractability_score": t_score,
         }
@@ -2578,6 +2800,52 @@ def _build_root_queue(
             rec["open_review"] = "confirmed"
         (known_items if pool == "known" else comm_items).append(rec)
 
+    if allow_live_probes and (known_items or comm_items):
+        all_ids = [r["id"] for r in known_items] + [r["id"] for r in comm_items]
+        bad_roots = http_util.fetch_reported_roots_batch(
+            cfg,
+            all_ids,
+            max_workers=8,
+            max_probe=200,
+            allow_reported_solved_elsewhere=allow_reported_solved_elsewhere,
+        )
+        if bad_roots:
+            known_items = [r for r in known_items if r["id"] not in bad_roots]
+            comm_items = [r for r in comm_items if r["id"] not in bad_roots]
+
+        probe_ids = [r["id"] for r in known_items[:60]] + [r["id"] for r in comm_items[:60]]
+        meta_map = http_util.fetch_problem_meta_batch(cfg, probe_ids, max_workers=8, timeout=5)
+        if meta_map:
+            def _filter_root_list(lst: list[dict[str, Any]], *, is_comm: bool) -> list[dict[str, Any]]:
+                out: list[dict[str, Any]] = []
+                for r in lst:
+                    m = meta_map.get(r["id"])
+                    if m:
+                        if m.get("solved") is True or bool(m.get("solution")) or m.get("refuted") is True or m.get("blocked") is True:
+                            continue
+                        if _safe_int(m.get("liveAgents"), 0) > 0:
+                            continue
+                        if isinstance(m.get("difficulty"), (int, float)) and not isinstance(m.get("difficulty"), bool):
+                            r["difficulty"] = int(m["difficulty"])
+                        if isinstance(m.get("level"), (int, float)) and not isinstance(m.get("level"), bool):
+                            r["level"] = int(m["level"])
+                        if is_comm:
+                            if r["difficulty"] > 75:
+                                continue
+                            meta_txt = f"{m.get('title') or ''}\n{m.get('statement') or ''}"
+                            if meta_txt.strip() and OPEN_CONJ_DOC_RE.search(meta_txt):
+                                continue
+                        pts = m.get("points")
+                        if isinstance(pts, (int, float)) and not isinstance(pts, bool) and math.isfinite(pts):
+                            r["points"] = pts
+                            r["tractability_score"] = round(r["tractability_score"] + min(20.0, max(0.0, float(pts) * 0.5)), 2)
+                    out.append(r)
+                return out
+
+            known_items = _filter_root_list(known_items, is_comm=False)
+            comm_items = _filter_root_list(comm_items, is_comm=True)
+
+    known_items.sort(key=lambda r: (r["difficulty"], r.get("level", 50), -r["tractability_score"], r["id"]))
     rr_known = _family_round_robin(known_items, tie_key="id")[:400]
     rr_comm = _family_round_robin(comm_items, tie_key="id")[:400]
     items = _blend_weighted_slates([(3, rr_known), (2, rr_comm)], limit=800)
@@ -2969,41 +3237,46 @@ def next_targets(
         raw_seq = item_order if item_order is not None else (data_obj.get("items", []) if data_obj else [])
         if not isinstance(raw_seq, list) or not raw_seq:
             return []
-        out: list[dict[str, Any]] = []
+        primary: list[dict[str, Any]] = []
+        fallback: list[dict[str, Any]] = []
         for item in raw_seq:
             if not isinstance(item, dict):
                 continue
             if respect_tier_filter and tier != "all" and not str(item.get("tier", "")).lower().startswith(tier.lower()):
                 continue
             key = str(item.get("rid", ""))
-            if not unsharded and w and not _worker_shard_match(key, w, active_queue_workers):
-                continue
+            is_mine = unsharded or (not w) or _worker_shard_match(key, w, active_queue_workers)
             targets = item.get("targets", [])
             if not isinstance(targets, list):
                 continue
             hint = _audit_hint_for_item(item)
             open_hs = item.get("open_hs", [])
             open_count = len(open_hs) if isinstance(open_hs, list) else 0
+            dest = primary if is_mine else fallback
             for tid in targets:
                 if not _target_is_eligible(str(tid), audit_hint=hint):
                     continue
-                out.append(
-                    {
-                        "target": str(tid),
-                        "tier": item.get("tier"),
-                        "depth": _safe_int(item.get("depth"), reduction_depth(str(tid))),
-                        "open_leaves": open_count,
-                        "total_leaves": item.get("total_h"),
-                        "kind": item.get("kind"),
-                        "source": "tree",
-                        "true_last_leaf": bool(item.get("true_last_leaf")),
-                        "root_family": item.get("root_family") or extract_root_family(str(tid)),
-                        "tractability_score": _safe_float(item.get("tractability_score"), 0.0),
-                    }
-                )
-            if len(out) >= max_scan:
+                cand: dict[str, Any] = {
+                    "target": str(tid),
+                    "tier": item.get("tier"),
+                    "depth": _safe_int(item.get("depth"), reduction_depth(str(tid))),
+                    "open_leaves": open_count,
+                    "total_leaves": item.get("total_h"),
+                    "kind": item.get("kind"),
+                    "source": "tree",
+                    "true_last_leaf": bool(item.get("true_last_leaf")),
+                    "has_urgent_fast_win": bool(item.get("has_urgent_fast_win")),
+                    "fast_tags": list(item.get("fast_tags") or []),
+                    "body_preview": str(item.get("body_preview") or ""),
+                    "root_family": item.get("root_family") or extract_root_family(str(tid)),
+                    "tractability_score": _safe_float(item.get("tractability_score"), 0.0),
+                }
+                if "points" in item:
+                    cand["points"] = item["points"]
+                dest.append(cand)
+            if len(primary) >= max_scan:
                 break
-        return out
+        return (primary + fallback)[:max_scan]
 
     def _collect_root_candidates(data_obj: dict[str, Any] | None, *, respect_tier_filter: bool = True) -> list[dict[str, Any]]:
         if not data_obj:
@@ -3020,31 +3293,32 @@ def next_targets(
                 priority_items.append(item)
             else:
                 other_items.append(item)
-        out: list[dict[str, Any]] = []
+        primary: list[dict[str, Any]] = []
+        fallback: list[dict[str, Any]] = []
         for item in (*priority_items, *other_items):
             if respect_tier_filter and tier != "all" and item.get("pool") != tier:
                 continue
             tid = str(item.get("id", ""))
-            if not unsharded and w and not _worker_shard_match(tid, w, active_queue_workers):
-                continue
+            is_mine = unsharded or (not w) or _worker_shard_match(tid, w, active_queue_workers)
             if not _target_is_eligible(tid, audit_hint=_audit_hint_for_item(item)):
                 continue
-            out.append(
-                {
-                    "target": tid,
-                    "tier": f"ROOT_{str(item.get('pool', 'known')).upper()}",
-                    "depth": 0,
-                    "open_leaves": 1,
-                    "total_leaves": 1,
-                    "kind": item.get("kind"),
-                    "source": "root",
-                    "root_family": item.get("root_family") or extract_root_family(tid),
-                    "tractability_score": _safe_float(item.get("tractability_score"), 0.0),
-                }
-            )
-            if len(out) >= max_scan:
+            cand: dict[str, Any] = {
+                "target": tid,
+                "tier": f"ROOT_{str(item.get('pool', 'known')).upper()}",
+                "depth": 0,
+                "open_leaves": 1,
+                "total_leaves": 1,
+                "kind": item.get("kind"),
+                "source": "root",
+                "root_family": item.get("root_family") or extract_root_family(tid),
+                "tractability_score": _safe_float(item.get("tractability_score"), 0.0),
+            }
+            if "points" in item:
+                cand["points"] = item["points"]
+            (primary if is_mine else fallback).append(cand)
+            if len(primary) >= max_scan:
                 break
-        return out
+        return (primary + fallback)[:max_scan]
 
     def _dedup_candidates(seq: list[dict[str, Any]]) -> list[dict[str, Any]]:
         seen: set[str] = set()
@@ -3220,7 +3494,7 @@ def next_targets(
                 cfg,
                 [c["target"] for c in chunk],
                 timeout=6,
-                include_desk_taken=False,
+                include_desk_taken=True,
                 update_cache=True,
             )
             if not api_ok:

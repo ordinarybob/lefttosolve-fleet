@@ -35,7 +35,7 @@ Use the attached **`lts-fleet` MCP server** (`lts-fleet mcp`) as your primary in
        lts-fleet discover next --worker <WORKER_ID> --mode root --top 10
        lts-fleet claim claim --worker <WORKER_ID> --problem <ID>
        ```
-     - Note: target ranking credits true verified last-leaf closers, and unregistered 4th+ splits (`unregistered != null`) earn `0` pts and should be avoided.
+     - Note: target ranking credits true verified last-leaf closers, surfaces zero-I/O `[URGENT-FAST-WIN]` leaf tags (`SELF_PROVED`, `NOT_NONEMPTY`, `VACUOUS`, `FINITE`) with compact hypothesis body previews, applies closed-loop family telemetry weights (`claims/telemetry_weights.json`), and blocks unregistered 4th+ splits (`unregistered != null` earns `0` pts).
 4. **5-Minute Feasibility Gate, Generator Reuse & Whole-Tree Check:**
    - **Stage immediately:** `fleet_stage(worker="<WORKER_ID>", problem_id="<ID>", lease=True)` (CLI: `lts-fleet stage --worker <WORKER_ID> --target <ID> --lease`). If lease acquisition reports `reported_solved_elsewhere` or lease-cap contention while `/api/problems/<id>` is open (`solved=false`, `blocked=false`), proceed lease-free under your local claim lock.
    - **30-Second Whole-Tree Check:** Confirm no sibling hypothesis is false or a famous unsolved conjecture before drafting `depth >= 1` leaves. Run a 10-second Python reality check and a 3-case Lean micro-benchmark (`< 120s`, `<= 1,600 KiB` for `proofs/`, `<= 512 KiB` for `reductions/` and `statements/`) before generating large certificates.
