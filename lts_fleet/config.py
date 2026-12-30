@@ -1247,6 +1247,14 @@ def clean_stale_batch_locks(
     return cleaned
 
 
+def clean_idle_batch_locks(cfg: "FleetConfig", repo: Path, *, stale_sec: float) -> list[str]:
+    """Do not infer a dead Git Bash owner from a native PID while Fleet holds this checkout."""
+    from .lean_ops import checkout_sync_lock_path
+
+    with file_lock(checkout_sync_lock_path(cfg, repo), nonblocking=True) as idle:
+        return clean_stale_batch_locks(repo, stale_sec=stale_sec) if idle else []
+
+
 def cleanup_stale_git_and_batch_locks(
     cfg: "FleetConfig",
     *,
@@ -1280,7 +1288,7 @@ def cleanup_stale_git_and_batch_locks(
     for label, repo in repos:
         for rel in clean_stale_git_locks(repo, boundary_root=cfg.paths.root, stale_sec=stale_sec):
             git_locks.append(f"{label}:{rel}")
-        for rel in clean_stale_batch_locks(repo, stale_sec=stale_sec):
+        for rel in clean_idle_batch_locks(cfg, repo, stale_sec=stale_sec):
             batch_locks.append(f"{label}:{rel}")
     return {"git_locks": git_locks, "batch_locks": batch_locks}
 

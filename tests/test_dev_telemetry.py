@@ -595,6 +595,218 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertEqual(r_live["reload_impact"]["added_pools_to_start"], ["claude-pool"])
         self.assertEqual(r_live["reload_impact"]["added_overseers_to_start"], ["claude-code"])
 
+    def test_enumerate_processes_windows_sanitizes_control_chars(self) -> None:
+        raw_json = (
+            '[{"ProcessId": 42, "ParentProcessId": 1, "WorkingSetSize": 2097152, '
+            '"CommandLine": "codex \x1b[31mhi\x07world"}]'
+        )
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, raw_json, "")
+
+        with mock.patch("lts_fleet.hygiene.subprocess.run", side_effect=_fake_run):
+            procs, err = hygiene._enumerate_processes_windows()
+        self.assertEqual(err, "")
+        self.assertEqual(len(procs), 1)
+        self.assertEqual(procs[0]["pid"], 42)
+        self.assertNotIn("\x1b", procs[0]["cmdline"])
+        self.assertNotIn("\x07", procs[0]["cmdline"])
+        self.assertIn("codex", procs[0]["cmdline"])
+        self.assertIn("world", procs[0]["cmdline"])
+        self.assertTrue(seen_cmds and r"[\x00-\x1f]" in seen_cmds[0][-1])
+
+        bad = subprocess.CompletedProcess(["powershell"], 0, "{not valid json", "")
+        with mock.patch("lts_fleet.hygiene.subprocess.run", return_value=bad):
+            procs_bad, err_bad = hygiene._enumerate_processes_windows()
+        self.assertEqual(procs_bad, [])
+        self.assertTrue(err_bad.startswith("win32_cim_json_error:"), err_bad)
+
+    def test_acquire_desk_lease_503_isolated_and_cooled_down(self) -> None:
+        resp_503 = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+            b"error code: 1102\n503"
+        )
+        fake_proc = subprocess.CompletedProcess(["curl.exe"], 0, resp_503, b"")
+        with (
+            mock.patch.object(http_util, "_curl_bin", return_value="curl.exe"),
+            mock.patch("lts_fleet.http_util.subprocess.run", return_value=fake_proc) as run_mock,
+        ):
+            ok1, err1, _ = http_util.acquire_desk_lease(self.cfg, self.cfg.paths.oma_root, "prob-503")
+            self.assertFalse(ok1)
+            self.assertEqual(err1, "http_503")
+            self.assertFalse(self.cfg.paths.api_backoff_file.exists())
+            anom_path = self.cfg.paths.claims_dir / dev_telemetry.DEV_ANOMALIES_NAME
+            self.assertFalse(anom_path.exists())
+
+            ok2, err2, detail2 = http_util.acquire_desk_lease(self.cfg, self.cfg.paths.oma_root, "prob-503")
+            self.assertFalse(ok2)
+            self.assertEqual(err2, "desk_unavailable_cached")
+            self.assertIn("HTTP 503", detail2)
+            self.assertEqual(run_mock.call_count, 1)
+
+            # release_desk_lease 503 also does not poison host-wide backoff
+            self.assertFalse(http_util.release_desk_lease("tok-xyz", cfg=self.cfg))
+            self.assertFalse(self.cfg.paths.api_backoff_file.exists())
+            self.assertFalse(anom_path.exists())
+
+    def test_http_get_text_503_records_host_backoff_and_path(self) -> None:
+        resp_503 = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+            b"busy\n503"
+        )
+        fake_proc = subprocess.CompletedProcess(["curl.exe"], 0, resp_503, b"")
+        with (
+            mock.patch.object(http_util, "_curl_bin", return_value="curl.exe"),
+            mock.patch("lts_fleet.http_util.subprocess.run", return_value=fake_proc),
+        ):
+            code, _ = http_util.http_get_text(
+                "https://lefttosolve.com/api/pending?view=earliest&paths=a",
+                cfg=self.cfg,
+            )
+        self.assertEqual(code, 503)
+        self.assertTrue(self.cfg.paths.api_backoff_file.is_file())
+        backoff_obj = json.loads(self.cfg.paths.api_backoff_file.read_text(encoding="utf-8"))
+        self.assertIn("lefttosolve.com", backoff_obj.get("hosts", {}))
+        anom_path = self.cfg.paths.claims_dir / dev_telemetry.DEV_ANOMALIES_NAME
+        recs = [json.loads(ln) for ln in anom_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["kind"], "api_429_backoff")
+        self.assertEqual(recs[0]["metrics"].get("path"), "/api/pending")
+        self.assertNotIn("view=earliest", json.dumps(recs[0]))
+
+    def test_clean_idle_batch_locks_respects_checkout_sync_lock(self) -> None:
+        from lts_fleet import config as config_mod, lean_ops
+
+        oma_root = self.cfg.paths.oma_root
+        lock_dir = oma_root / ".oma" / "batch" / "lock"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        (lock_dir / "pid").write_text(
+            json.dumps({"pid": 999999, "boot_id": "stale-boot-id", "proc_start": "1"}),
+            encoding="utf-8",
+        )
+        old_ts = time.time() - 600.0
+        os.utime(lock_dir / "pid", (old_ts, old_ts))
+        os.utime(lock_dir, (old_ts, old_ts))
+
+        sync_lock = lean_ops.checkout_sync_lock_path(self.cfg, oma_root)
+        with config_mod.file_lock(sync_lock, timeout_sec=2.0) as held:
+            self.assertTrue(held)
+            self.assertEqual(config_mod.clean_idle_batch_locks(self.cfg, oma_root, stale_sec=0.0), [])
+            self.assertTrue(lock_dir.exists())
+
+        cleaned = config_mod.clean_idle_batch_locks(self.cfg, oma_root, stale_sec=0.0)
+        self.assertIn(".oma/batch/lock", cleaned)
+        self.assertFalse(lock_dir.exists())
+
+    def test_index_track_upstream_statement_sparse_sha_check(self) -> None:
+        import hashlib
+        from lts_fleet import lean_ops
+
+        oma_root = self.cfg.paths.oma_root
+        (oma_root / ".git").mkdir(parents=True, exist_ok=True)
+        stmt = oma_root / "statements" / "p-sparse.lean"
+        content = b"theorem t : True := trivial\n"
+        stmt.write_bytes(content)
+        oid = hashlib.sha1(f"blob {len(content)}\0".encode("ascii") + content).hexdigest()
+
+        def _make_runner(tree_oid: str, calls: list[list[str]]):
+            def _run(cmd: list[str], **kwargs: object) -> mock.Mock:
+                calls.append(cmd)
+                if "ls-files" in cmd:
+                    return mock.Mock(returncode=1, timed_out=False, stdout="", stderr="")
+                if "add" in cmd and "--sparse" not in cmd:
+                    return mock.Mock(
+                        returncode=1,
+                        timed_out=False,
+                        stdout="",
+                        stderr="The following paths are ignored by sparse-checkout",
+                    )
+                if "ls-tree" in cmd:
+                    return mock.Mock(
+                        returncode=0,
+                        timed_out=False,
+                        stdout=f"100644 blob {tree_oid}\tstatements/p-sparse.lean\n",
+                        stderr="",
+                    )
+                if "add" in cmd and "--sparse" in cmd:
+                    return mock.Mock(returncode=0, timed_out=False, stdout="", stderr="")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+            return _run
+
+        calls_ok: list[list[str]] = []
+        with (
+            mock.patch.object(self.cfg, "tool_bin", return_value="git"),
+            mock.patch.object(lean_ops, "run_managed_subprocess", side_effect=_make_runner(oid, calls_ok)),
+        ):
+            self.assertTrue(lean_ops.index_track_upstream_statement(self.cfg, oma_root, "p-sparse"))
+        self.assertIn("-c", calls_ok[0])
+        self.assertIn("core.sparseCheckout=false", calls_ok[0])
+        self.assertTrue(any("--sparse" in c for c in calls_ok))
+
+        calls_bad: list[list[str]] = []
+        with (
+            mock.patch.object(self.cfg, "tool_bin", return_value="git"),
+            mock.patch.object(lean_ops, "run_managed_subprocess", side_effect=_make_runner("0" * 40, calls_bad)),
+        ):
+            self.assertFalse(lean_ops.index_track_upstream_statement(self.cfg, oma_root, "p-sparse"))
+        self.assertFalse(any("--sparse" in c for c in calls_bad))
+
+    def test_cmd_mcp_windows_stdio_closes_dup_fd_cleanly(self) -> None:
+        import argparse
+        from lts_fleet import cli as cli_mod
+
+        r_fd, w_fd = os.pipe()
+        os.close(w_fd)
+        self.addCleanup(lambda: os.close(r_fd) if not _fd_closed(r_fd) else None)
+
+        def _fd_closed(fd: int) -> bool:
+            try:
+                os.fstat(fd)
+                return False
+            except OSError:
+                return True
+
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = False
+        dup_fds: list[int] = []
+        dup2_calls: list[tuple[int, int]] = []
+        real_dup = os.dup
+
+        def _fake_dup(fd: int) -> int:
+            new_fd = real_dup(r_fd)
+            dup_fds.append(new_fd)
+            return new_fd
+
+        def _fake_dup2(src: int, dst: int) -> int:
+            dup2_calls.append((src, dst))
+            return dst
+
+        def _fake_run_mcp(cfg: FleetConfig, *, stdin: object = None, role: str = "all") -> int:
+            self.assertIsNotNone(stdin)
+            self.assertEqual(len(dup2_calls), 1)
+            self.assertEqual(dup2_calls[0][1], 0)
+            return 0
+
+        ns = argparse.Namespace(transport="stdio", role="all", token="", token_file="", host="127.0.0.1", port=8766)
+        with (
+            mock.patch.object(cli_mod.os, "name", "nt"),
+            mock.patch.object(cli_mod.sys, "stdin", fake_stdin),
+            mock.patch.object(cli_mod.sys, "__stdin__", fake_stdin),
+            mock.patch.object(cli_mod.os, "dup", side_effect=_fake_dup),
+            mock.patch.object(cli_mod.os, "dup2", side_effect=_fake_dup2),
+            mock.patch.object(cli_mod, "run_mcp_stdio", side_effect=_fake_run_mcp),
+        ):
+            rc = cli_mod._cmd_mcp(self.cfg, ns)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(dup_fds), 1)
+        self.assertTrue(_fd_closed(dup_fds[0]), "duplicated stdin fd leaked open")
+        self.assertEqual(len(dup2_calls), 2)
+        self.assertEqual(dup2_calls[1], (dup_fds[0], 0))
+
 
 if __name__ == "__main__":
     unittest.main()

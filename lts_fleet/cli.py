@@ -1149,6 +1149,23 @@ def _cmd_mcp(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 "and shell history; prefer LTS_MCP_TOKEN or --token-file instead.",
                 file=sys.stderr,
             )
+        if os.name == "nt" and sys.stdin is sys.__stdin__:
+            is_tty = True
+            try:
+                is_tty = bool(sys.stdin.isatty())
+            except Exception:
+                is_tty = True
+            if not is_tty:
+                # Keep the RPC pipe private to the reader. On Windows Git can block
+                # on inherited stdin while the server is reading the next request.
+                dup_fd = os.dup(0)
+                with os.fdopen(dup_fd, "rb") as messages:
+                    with open(os.devnull, "rb") as null:
+                        os.dup2(null.fileno(), 0)
+                    try:
+                        return run_mcp_stdio(cfg, stdin=messages, role=role)
+                    finally:
+                        os.dup2(messages.fileno(), 0)
         return run_mcp_stdio(cfg, role=role)
 
     if args.port < 0 or args.port > 65535:

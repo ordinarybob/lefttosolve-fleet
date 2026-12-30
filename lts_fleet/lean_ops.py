@@ -349,7 +349,10 @@ def index_track_upstream_statement(
 
     def _run_index_track() -> bool:
         ls_res = run_managed_subprocess(
-            [git_bin, "-C", str(oma_dir), "ls-files", "--error-unmatch", "--", rel],
+            # Query index membership only. On Windows the sparse worktree scan
+            # can exceed the timeout even for a single already-tracked path.
+            [git_bin, "-C", str(oma_dir), "-c", "core.sparseCheckout=false",
+             "ls-files", "--error-unmatch", "--", rel],
             timeout=10,
         )
         if ls_res.returncode == 0:
@@ -370,6 +373,27 @@ def index_track_upstream_statement(
             if res.returncode == 0:
                 return True
             out_txt = (res.stdout + "\n" + res.stderr).strip()
+            if res.returncode == 1 and not res.timed_out and "sparse-checkout" in out_txt:
+                # Only extend a sparse index for the exact, already-merged statement.
+                tree = run_managed_subprocess(
+                    [git_bin, "-C", str(oma_dir), "ls-tree", "refs/remotes/upstream/main", "--", rel],
+                    env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, timeout=10,
+                )
+                if tree.returncode == 0 and not tree.timed_out and not is_link_or_junction(stmt_path):
+                    try:
+                        if stmt_path.stat().st_size > DEFAULT_MAX_NON_PROOF_BYTES:
+                            break
+                        data = stmt_path.read_bytes()
+                    except OSError:
+                        break
+                    oid = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).hexdigest()
+                    if tree.stdout.rstrip("\r\n") == f"100644 blob {oid}\t{rel}":
+                        last_res = run_managed_subprocess(
+                            [git_bin, "-C", str(oma_dir), "add", "--sparse", "--", rel], timeout=10,
+                        )
+                        if last_res.returncode == 0 and not last_res.timed_out:
+                            return True
+                break
             is_lock_busy = (not res.timed_out) and bool(re.search(r"index\.lock|cannot lock", out_txt, re.I))
             if is_lock_busy and attempt < 2 and delay > 0.0:
                 time.sleep(delay)

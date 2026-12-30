@@ -36,7 +36,7 @@ from .config import (
     FleetConfig,
     acquire_reapable_lock,
     atomic_write_text,
-    clean_stale_batch_locks,
+    clean_idle_batch_locks,
     cleanup_stale_git_and_batch_locks,
     derive_rss_cap_mb,
     file_lock,
@@ -1037,7 +1037,8 @@ def _enumerate_processes_windows() -> tuple[list[dict[str, Any]], str]:
     ps_cmd = (
         "$ErrorActionPreference='Stop'; "
         "@(Get-CimInstance Win32_Process | "
-        "Select-Object ProcessId,ParentProcessId,WorkingSetSize,CommandLine) | "
+        "Select-Object ProcessId,ParentProcessId,WorkingSetSize,"
+        r"@{Name='CommandLine';Expression={if($null -ne $_.CommandLine){$_.CommandLine -replace '[\x00-\x1f]',' '}else{''}}}) | "
         "ConvertTo-Json -Compress"
     )
     kwargs: dict[str, Any] = {
@@ -1067,7 +1068,7 @@ def _enumerate_processes_windows() -> tuple[list[dict[str, Any]], str]:
         return [], ""
 
     try:
-        parsed = json.loads(raw_out)
+        parsed = json.loads(raw_out, strict=False)
     except (json.JSONDecodeError, ValueError) as exc:
         return [], f"win32_cim_json_error: {exc}"
 
@@ -1086,7 +1087,7 @@ def _enumerate_processes_windows() -> tuple[list[dict[str, Any]], str]:
             rss_mb = round(max(0.0, float(ws_raw)) / (1024.0 * 1024.0), 2)
         except (TypeError, ValueError):
             rss_mb = 0.0
-        cmdline = str(item.get("CommandLine") or "").strip()
+        cmdline = re.sub(r"[\x00-\x1f]+", " ", str(item.get("CommandLine") or "")).strip()
         procs.append(
             {
                 "pid": pid,
@@ -1699,7 +1700,7 @@ def _clean_stranded_submitter_batch_locks(cfg: FleetConfig) -> list[str]:
     for sub_oma in repos:
         if is_link_or_junction(sub_oma.parent):
             continue
-        for rel in clean_stale_batch_locks(sub_oma, stale_sec=30.0):
+        for rel in clean_idle_batch_locks(cfg, sub_oma, stale_sec=30.0):
             cleaned.append(f"{sub_oma.parent.name}/{rel}")
 
     if cleaned:

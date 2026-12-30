@@ -66,6 +66,8 @@ _PROBLEM_META_CACHE_TTL_SEC = 300.0
 _RSE_CACHE_TTL_SEC = 300.0
 _DISK_CACHE_MAX_ENTRIES = 2000
 _MEM_CACHE_MAX_ENTRIES = 2048
+_DESK_NEXT_BACKOFF_FILE = ".desk_next_backoff.json"
+_DESK_NEXT_BACKOFF_TTL_SEC = 120.0
 _BACKOFF_MIN_SEC = 5.0
 _BACKOFF_MAX_SEC = 300.0
 _EARLY_ABORT_STATUS_CODES = frozenset({0, 403, 429, 502, 503, 504})
@@ -477,13 +479,27 @@ def _record_api_backoff(
         try:
             from .dev_telemetry import record_dev_anomaly
 
+            url_path = ""
+            if url:
+                try:
+                    url_path = (urllib.parse.urlsplit(url).path or "").strip()[:120]
+                except ValueError:
+                    url_path = ""
+            metrics: dict[str, Any] = {
+                "host": host_key,
+                "backoff_sec": round(sec, 1),
+                "reason": anomaly_reason[:120],
+            }
+            if url_path:
+                metrics["path"] = url_path
+            path_suffix = f" ({url_path})" if url_path else ""
             record_dev_anomaly(
                 cfg,
                 kind="api_429_backoff",
                 source="http_util",
                 severity="warn",
-                summary=f"API backoff on {host_key}: {anomaly_reason} ({round(sec, 1)}s)",
-                metrics={"host": host_key, "backoff_sec": round(sec, 1), "reason": anomaly_reason[:120]},
+                summary=f"API backoff on {host_key}{path_suffix}: {anomaly_reason} ({round(sec, 1)}s)",
+                metrics=metrics,
                 dedup_key=host_key,
                 cooldown_sec=60.0,
             )
@@ -528,6 +544,7 @@ def http_get_text(
     method: str = "GET",
     *,
     respect_backoff: bool = False,
+    record_backoff: bool = True,
 ) -> tuple[int, str]:
     """Fetch URL using curl (avoids Cloudflare 403 on urllib) with strict UTF-8 decoding and backoff tracking."""
     if respect_backoff and time.time() < _read_api_backoff_until(cfg, url=url):
@@ -579,7 +596,7 @@ def http_get_text(
                     seen_final_status = True
                 headers_txt = hdr
                 body = rest
-            if code in (429, 503):
+            if record_backoff and code in (429, 503):
                 _record_api_backoff(cfg, _parse_retry_after(headers_txt, 30.0), f"HTTP {code}", url=url)
             if res.returncode != 0:
                 return (code, "") if code in (429, 503) else (0, "")
@@ -598,7 +615,7 @@ def http_get_text(
             return int(resp.status), resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         code = int(exc.code)
-        if code in (429, 503):
+        if record_backoff and code in (429, 503):
             ra = exc.headers.get("Retry-After") if exc.headers else None
             _record_api_backoff(cfg, _parse_retry_after_value(ra, 30.0), f"HTTP {code}", url=url)
         return code, exc.read().decode("utf-8", errors="replace")
@@ -1271,6 +1288,49 @@ def check_reported_solved_elsewhere(
     return result
 
 
+def _desk_next_cooldown_reason(cfg: FleetConfig | None) -> str:
+    if cfg is None:
+        return ""
+    now = time.time()
+    hit, val = _mem_cache_get(cfg, "desk_next_backoff", "next", _DESK_NEXT_BACKOFF_TTL_SEC, now=now)
+    if hit and isinstance(val, str):
+        return val
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return ""
+    disk_path = claims_dir / _DESK_NEXT_BACKOFF_FILE
+    if is_link_or_junction(disk_path):
+        return ""
+    ent = _load_ttl_disk_cache(disk_path, _DESK_NEXT_BACKOFF_TTL_SEC, now=now).get("next")
+    if isinstance(ent, dict):
+        reason = ent.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            clean_reason = reason.strip()[:120]
+            ts_ent = _safe_finite_float(ent.get("ts"), now) or now
+            _mem_cache_set(cfg, "desk_next_backoff", "next", clean_reason, ts=ts_ent)
+            return clean_reason
+    return ""
+
+
+def _record_desk_next_cooldown(cfg: FleetConfig | None, reason: str) -> None:
+    if cfg is None:
+        return
+    clean_reason = str(reason or "HTTP 503").strip()[:120] or "HTTP 503"
+    now = time.time()
+    _mem_cache_set(cfg, "desk_next_backoff", "next", clean_reason, ts=now)
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return
+    disk_path = claims_dir / _DESK_NEXT_BACKOFF_FILE
+    if is_link_or_junction(disk_path):
+        return
+    _merge_save_ttl_disk_cache(
+        disk_path,
+        {"next": {"ts": now, "reason": clean_reason}},
+        _DESK_NEXT_BACKOFF_TTL_SEC,
+    )
+
+
 def acquire_desk_lease(
     cfg: FleetConfig,
     oma_dir: Path,
@@ -1288,13 +1348,21 @@ def acquire_desk_lease(
     if not is_valid_github_handle(handle):
         return False, "missing_github_handle", ""
 
+    cached_down = _desk_next_cooldown_reason(cfg)
+    if cached_down:
+        return (
+            False,
+            "desk_unavailable_cached",
+            f"desk /api/desk/next recently returned {cached_down}; proceeding lease-free during cooldown",
+        )
+
     url = (
         f"{SITE_BASE}/api/desk/next?"
         f"handle={urllib.parse.quote(handle, safe='')}"
         f"&agent=lts-fleet&batch=1"
         f"&problem={urllib.parse.quote(pid, safe='')}"
     )
-    code, body = http_get_text(url, timeout=timeout, cfg=cfg, respect_backoff=True)
+    code, body = http_get_text(url, timeout=timeout, cfg=cfg, respect_backoff=True, record_backoff=False)
     data: dict[str, Any] | None = None
     if body.strip():
         try:
@@ -1310,6 +1378,9 @@ def acquire_desk_lease(
         src_url = str(data.get("url") or "").strip()
         detail = f"desk said: {err}" + (f" {hint}" if hint else "") + (f" (source: {src_url})" if src_url else "")
         return False, err, detail
+
+    if code in (429, 502, 503, 504):
+        _record_desk_next_cooldown(cfg, f"HTTP {code}")
 
     if code != 200 or not isinstance(data, dict):
         return False, f"http_{code}", f"HTTP {code}: {body.strip()[:200]}"
@@ -1397,7 +1468,7 @@ def release_desk_lease(
         f"lease={urllib.parse.quote(tok, safe='')}&reason={urllib.parse.quote(reason, safe='')}"
     )
     # Intentionally exempt from rate-limit backoff so active lease slots can always be released.
-    code, body = http_get_text(url, timeout=timeout, cfg=cfg, method="POST")
+    code, body = http_get_text(url, timeout=timeout, cfg=cfg, method="POST", record_backoff=False)
     data: dict[str, Any] | None = None
     parse_failed = False
     if body.strip():
@@ -1599,7 +1670,7 @@ def _urllib_probe_status(
             return int(resp.status)
     except urllib.error.HTTPError as exc:
         code = int(exc.code)
-        if code in (429, 503):
+        if record_backoff and code in (429, 503):
             ra = exc.headers.get("Retry-After") if exc.headers else None
             _record_api_backoff(cfg, _parse_retry_after_value(ra, 30.0), f"HTTP {code}", url=url)
         return code
