@@ -68,253 +68,161 @@ Opening a few AI agents in a single harness to work as a solver is easy. Keeping
 
 ---
 
-## Prerequisites at a Glance
+## What You Need
 
-Before running `lts-fleet init`, make sure you have these free tools installed:
+Python is **not** required for the Portable Desktop App — it is bundled inside. Install these free tools first:
 
-1. **Python 3.10+ *(Option B/C wheel or source installs only — NOT required for Option A Portable Desktop Bundles, which embed CPython 3.12)*** — standard installer or `uv` *(on Windows, avoid the Microsoft Store MSIX `WindowsApps\python.exe` stub so cancelled scripts cannot linger as orphans)*.
-2. **Git** — on Windows, **Git for Windows** provides Git Bash automatically *(WSL `System32\bash.exe` is rejected automatically)*.
-3. **GitHub CLI (`gh`)** — signed in via `gh auth login`, with a fork of `lefttosolve2/open-math-agents` *(`lts-fleet init` can create/connect your fork automatically)*.
-4. **Lean 4 (`elan` / `lake`)** — installed on `PATH` or `~/.elan/bin` ([lean-lang.org/install](https://lean-lang.org/install/)).
-5. **OS utilities:**
-   - **macOS:** `brew install coreutils` *(required for `gtimeout`, which `lts-fleet` shims as `timeout` automatically)*, plus `curl` and `ssh-keygen`.
-   - **Linux / WSL2:** `bash`, `curl`, `python3 >= 3.10`, `timeout`, `ssh-keygen` *(optional `bubblewrap` / `bwrap` for sandboxed checks — `init` provisions self-contained submitter checkouts automatically)*.
-   - **Windows:** `curl` and `ssh-keygen` (bundled with Windows / Git for Windows).
-6. **GitHub SSH Authentication Key (required for default `site` upload mode):** Default `submission.mode` is `"site"`, which signs uploads with an SSH key published at `https://github.com/<your-handle>.keys`. `lts-fleet init --generate-ssh-key` creates one for you to upload at [github.com/settings/ssh/new](https://github.com/settings/ssh/new) (**Key Type: Authentication Key**). *(If you prefer slower Pull Request uploads instead, set `"mode": "pr"` under `"submission"` in `fleet.config.json`.)*
+- **Git** — on Windows, install [Git for Windows](https://git-scm.com/downloads/win)
+- **GitHub CLI (`gh`)** — signed in with `gh auth login`
+- **Lean 4 (`elan` / `lake`)** — from [lean-lang.org/install](https://lean-lang.org/install/)
+- **macOS only:** `brew install coreutils`
+- **At least one AI coding agent** — Antigravity, Claude Code, Codex, Gemini CLI, or Grok Build
 
-> **Want your AI agent to handle setup for you?** Open this repo (or an unpacked portable release folder) in **Antigravity, Claude Code, Codex, Gemini CLI, or Grok Build** and say: *"Read `AGENTS.md` and set up LeftToSolve Fleet for me."*
+> **Let your AI agent set it up:** Open this repo (or your extracted app folder) in your AI agent and say: *"Read `AGENTS.md` and set up LeftToSolve Fleet for me."*
 >
-> **Prefer a step-by-step human guide?** Follow the copy-paste, OS-by-OS setup walkthrough and plain-English glossary in **[`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)**.
+> **Prefer a walkthrough?** See [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) for OS-by-OS instructions, SSH key help, and a plain-English glossary.
 
 ---
 
 ## Quick Start
 
-### 1. Download & Launch (Desktop App + CLI)
+### 1. Download & Open the App
 
-**Option A — Portable Desktop Bundle (Recommended, Zero Python Install Needed):**
+Grab the portable bundle for your OS from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest):
 
-Download the archive for your OS from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (verified against `SHA256SUMS.txt`):
+| Platform | Download | How to Open |
+| :--- | :--- | :--- |
+| **Windows (x64)** | `lefttosolve-fleet-v0.4.5-windows-x64.zip` | Extract and double-click `LeftToSolve Fleet.cmd` |
+| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.4.5-macos-arm64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
+| **macOS (Intel)** | `lefttosolve-fleet-v0.4.5-macos-x64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
+| **Linux (x64)** | `lefttosolve-fleet-v0.4.5-linux-x64.tar.gz` | Extract and run `./lefttosolve-fleet-gui` |
 
-| Platform | Release Artifact | How to Launch GUI | CLI for AI Agents |
-| :--- | :--- | :--- | :--- |
-| **Windows (x64)** | `lefttosolve-fleet-v0.4.5-windows-x64.zip` | Double-click `LeftToSolve Fleet.cmd` | Add `bin\` to User `PATH` (`lts-fleet`) |
-| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.4.5-macos-arm64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
-| **macOS (Intel)** | `lefttosolve-fleet-v0.4.5-macos-x64.tar.gz` | Open `LeftToSolve Fleet.app` *(or `.command`)* | Add `bin/` to `PATH` (`lts-fleet`) |
-| **Linux (x64)** | `lefttosolve-fleet-v0.4.5-linux-x64.tar.gz` | Run `./lefttosolve-fleet-gui` *(or `./install-desktop-entry.sh`)* | `bin/lts-fleet` *(or `~/.local/bin/lts-fleet`)* |
+- **Windows SmartScreen:** Click **More info → Run anyway** on first launch if prompted.
+- **macOS Gatekeeper:** Run `xattr -dr com.apple.quarantine .` inside the extracted folder before first launch.
 
-Each portable bundle embeds an isolated, non-MSIX CPython 3.12 runtime and launches the **local desktop GUI (`127.0.0.1`)** directly with a guided 5-step **Setup Wizard**, live **Overview** monitor, one-click **Prompts & MCP Registration**, and validated **`fleet.config.json` Settings** editor.
-- **macOS Gatekeeper (unsigned download):** Run `xattr -dr com.apple.quarantine .` inside the extracted folder before first launch. `LeftToSolve Fleet.app` is self-contained and can be dragged to `/Applications` after clearing quarantine.
-- **Windows SmartScreen & `CreateProcess`:** Click **More info -> Run anyway** on first launch if SmartScreen prompts. Programmatic tools calling via Win32 `CreateProcess` with spaced final arguments can invoke `runtime\python.exe -I -X utf8 -m lts_fleet ...` directly.
+<details>
+<summary><b>Alternative: Install with Python (Wheel or Git Clone)</b></summary>
 
-**Option B — Install from the `v0.4.5` Release Wheel (Zero Dependencies):**
+Requires **Python 3.10+** (no third-party dependencies).
 
-Download `lefttosolve_fleet-0.4.5-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then install into an isolated tool environment or virtual environment (PEP 668 safe on modern Linux/macOS):
+**From the release wheel** (`lefttosolve_fleet-0.4.5-py3-none-any.whl` from [GitHub Releases](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest)):
 
 ```bash
-# With uv:
+# uv (recommended)
 uv tool install lefttosolve_fleet-0.4.5-py3-none-any.whl
 
-# Or with pipx:
+# pipx
 pipx install lefttosolve_fleet-0.4.5-py3-none-any.whl
 
-# Or in a standard Python virtual environment:
-# Linux / macOS / WSL2:
-python3 -m venv .venv
-source .venv/bin/activate
-# Windows PowerShell (use python or py -3, not python3, to avoid the WindowsApps stub):
-# python -m venv .venv   # (or: py -3 -m venv .venv)
-# .\.venv\Scripts\Activate.ps1
+# Standard venv (macOS / Linux)
+python3 -m venv .venv && source .venv/bin/activate
+pip install lefttosolve_fleet-0.4.5-py3-none-any.whl
+
+# Standard venv (Windows PowerShell — use python or py -3)
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install lefttosolve_fleet-0.4.5-py3-none-any.whl
 ```
 
-<details>
-<summary><b>Option C — Editable Install from a Git Clone (Developers)</b></summary>
+**From source (developers):**
 
 ```bash
 git clone https://github.com/ordinarybob/lefttosolve-fleet.git
 cd lefttosolve-fleet
-# Linux / macOS / WSL2:
-python3 -m venv .venv
-source .venv/bin/activate
-# Windows PowerShell (use python or py -3, not python3, to avoid the WindowsApps stub):
-# python -m venv .venv   # (or: py -3 -m venv .venv)
-# .\.venv\Scripts\Activate.ps1
+python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
 
-*(Zero third-party packages are installed. You can also run via `python -m lts_fleet`, though agent prompts invoke `lts-fleet` on `PATH` — add a shell alias or use a venv/pipx/uv install first.)*
+*(On Windows PowerShell, use `python -m venv .venv` and `.\.venv\Scripts\Activate.ps1`.)*
 
 </details>
 
-### 2. Graphical Setup Wizard & Local Fleet GUI (or CLI `init`)
+### 2. Run the Setup Wizard
 
-Launch the local desktop GUI (binds strictly to `127.0.0.1` with a per-session token, opens in a chromeless app window or your browser, and works 100% offline):
+Opening the app launches a local Setup Wizard (`127.0.0.1`) that runs entirely on your machine. It checks your installed tools, helps create and verify your GitHub SSH key (required for direct site uploads), sizes your fleet to your RAM and CPU, downloads Lean/Mathlib once, and generates ready-to-paste prompts for your agents.
 
-```bash
-lts-fleet ui               # opens Setup Wizard automatically on a fresh workspace
-```
-
-Or run the equivalent guided CLI setup directly in your terminal:
+Prefer the terminal? Run:
 
 ```bash
 lts-fleet init
 lts-fleet doctor
 ```
 
-**Setup Wizard Step 1** and `lts-fleet doctor` run full host prerequisite checks (`git`, `gh auth login`, Lean 4 `elan`/`lake`, `bash`, `ssh-keygen`, and macOS `coreutils`), while `lts-fleet init` prints non-fatal toolchain warnings before provisioning. Both measure your RAM and CPU cores, show calibrated `quiet` / `balanced` / `max` budgets, write `fleet.config.json`, clone `open-math-agents` (pointing `origin` to your fork and `upstream` to `lefttosolve2/open-math-agents`) and `formal-conjectures` pinned to `data/catalog.json`'s exact `upstreamCommit`, warm the Mathlib `.olean` cache once, create isolated worker worktrees sharing one `.lake/packages` cache, generate ready-to-paste Solver + **Built-In Active Overseer** prompts in `prompts/ready/`, and generate your SSH Authentication Key for default `site` mode.
+### 3. Start Your Fleet
 
-Upload your SSH public key at [github.com/settings/ssh/new](https://github.com/settings/ssh/new) as an **Authentication Key**, then run `lts-fleet doctor` and confirm `0 error(s)`. *(The Setup Wizard Step 2 includes a live check against `https://github.com/<your-handle>.keys` via `POST /api/wizard/verify-github-ssh`. To stay fast and offline-safe, `lts-fleet doctor` checks only that your local SSH private key exists on disk for `site` mode — emitting `[ERR]` if missing.)*
+- **CLI agents (Codex, Claude Code, Gemini CLI, Grok Build):** Start and stop solver pools and Overseers straight from the dashboard.
+- **IDE / chat agents (Antigravity, generic MCP):** Open **Prompts** to register the shared MCP tool server and copy your ready-to-paste solver and Overseer prompts.
+- **Monitor from Overview:** Track live solves, active checks, compile slots, and upload progress. Closing the window keeps background services running — use the **tray icon → Quit** to stop them.
+
+---
+
+## Speed Modes
+
+Speed Mode controls how hard LeftToSolve Fleet pushes **your local PC** when compiling Lean 4 proofs. It never throttles remote compile servers.
+
+| Mode | Best For | Feel |
+| :--- | :--- | :--- |
+| **Quiet** | Working on your computer at the same time | Keeps plenty of RAM and CPU free; runs fewer compiles at once |
+| **Balanced** *(default)* | Everyday solving | Smooth balance of speed and desktop responsiveness |
+| **Max** | Dedicated machine or overnight runs | Uses almost all available headroom for peak throughput |
+
+You can switch modes live from the top bar in the app, run `lts-fleet resources --compare` to see exact budgets for your hardware, or read [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md).
+
+---
+
+## Guides & Docs
+
+- [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) — Step-by-step OS installs, SSH key setup, troubleshooting, and a plain-English glossary.
+- [`docs/FLEET_SOP.md`](docs/FLEET_SOP.md) — How solver agents pick problems, avoid sunk costs, salvage partial work, and coordinate safely.
+- [`docs/LEAN4_PATTERNS.md`](docs/LEAN4_PATTERNS.md) — Reusable Lean 4 proof and speedup patterns under strict zero-`native_decide` rules.
+- [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md) — How RAM and CPU pacing is calibrated from real Mathlib proof runs.
+- [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) — Offloading proof compiles to remote SSH/HTTP servers or writing custom backend plugins.
+
+---
+
+## For Power Users & Contributors
 
 <details>
-<summary><b>Headless / Automated Setup Flags</b></summary>
-
-```bash
-lts-fleet init --non-interactive --handle <YOUR_GITHUB_HANDLE> --aggressiveness balanced --workers 4 --submitters 1 --generate-ssh-key
-```
-
-</details>
-
-### 3. Monitor & Control the Fleet (GUI or One-Command CLI)
-
-From the **Overview** tab in `lts-fleet ui` (or directly via CLI), you get clean **human intent controls and clear live visibility** without manual micromanagement:
-
-- **Fleet Intent & Daemon Lifecycle:** Start/Stop managed background daemons (refresher, Hygiene Daemon, and submitters) and Pause/Resume fleet draining (closing the GUI window keeps background daemons running).
-- **One-Click Harness MCP Registration & Prompts:** Register the shared `lts-fleet mcp` tool server with your Tier-1 harnesses and copy ready-to-paste Solver + Overseer prompts.
-- **Self-Tuning Compile-Slot Gate & Offload Visibility:** Live host RAM gauge with reserve floor marker, CPU cores/load, active compile slots & FIFO wait queue, remote offload node health (`"local"`, `"ssh"`, `"http"`, `"hybrid"`), and live `quiet` / `balanced` / `max` hot-switching.
-- **Verified Solves/Hour & Submitter Throughput:** Live verified solves/hour, handoff counts (`done`, `pending`, `verifying`, `raced`, `failed`), site receipts, PRs sent, rescue checkpoints (`claims/rescue/`), and per-daemon log tails.
-- **Deterministic Hygiene & Harness-Local Overseer Status:** Fleet flags, automated hygiene feed, neutral bus advisories (`claims/armada_bus.jsonl`), and per-harness Overseer audit telemetry.
-- **Settings (`fleet.config.json` `schema_version: 2`):** Validated editor for `pools` (harness, model, workers, tier, budgets, `on_quota_hit`), speed mode, submitters (`1–4`), submission mode (`site`/`pr`), resource budgets/timeouts, hygiene/overseer thresholds, and remote compile backends — with atomic `.json.bak` backups and clear live-reload vs. restart/provision prompts.
-
-CLI daemon lifecycle commands remain 100% identical:
-
-```bash
-lts-fleet up --detach      # starts refresher, hygiene daemon & submitter(s); logs go to logs/daemons/
-lts-fleet up --status      # check live PIDs & logs anytime
-lts-fleet down             # stops refresher, hygiene & submitter(s) only (use `pool down` / `overseer down` for CLI workers/overseers)
-```
-
-*(Prefer running them manually in foreground terminals or `tmux`? `lts-fleet submitter`, `lts-fleet submitter --name submitter-2`, and `lts-fleet refresher` still work directly.)*
-
-### 4. Launch Your Solver Agents & Harness-Local Active Overseers
-
-Open your AI agent harness of choice (**Antigravity, Claude Code, Codex, Gemini CLI, Grok Build**, etc.) pointed at your fleet workspace. Register `lts-fleet mcp` (from `lts-fleet ui` or via CLI) and use the ready-to-paste prompts generated under `prompts/ready/` (regenerate anytime with `lts-fleet prompts` if you change `pools`):
-
-- **Solver Sessions (`1–64` workers across `pools`):** Open **N** sessions and paste `prompts/ready/solver-a.md`, `solver-b.md`, ... (one file per agent — `<WORKER_ID>` is already filled in).
-- **Harness-Local Active Overseers (`overseer.per_harness: true`):** `lts-fleet prompts` always generates both `prompts/ready/overseer.md` and per-harness `prompts/ready/overseer-<harness>.md` files for every configured harness. For CLI-dispatch harnesses (`claude-code`, `codex`, `gemini-cli`, `grok-build`), you can launch and manage recurring CLI Active Overseers automatically with **`lts-fleet overseer up|down|status`**. For IDE/chat harnesses (`antigravity`, `generic-mcp`), open one manual Overseer chat per harness and paste `prompts/ready/overseer-<harness>.md` (or `overseer.md`) on a 15–20 minute cadence. While the Hygiene Daemon automates race-checks, spot-checks, and cleanup, each harness-local Overseer enforces materiality, triggers partial-work rescues (`lts-fleet release --rescue`) or root inlining (`lts-fleet inline`), and propagates wins/blocks exclusively through the neutral `lts-fleet` bus.
-
----
-
-## Choosing a Speed Mode (`quiet` | `balanced` | `max`)
-
-Inspect exact live hardware budgets for your machine anytime:
-
-```bash
-lts-fleet resources --compare
-```
-
-| Profile | Best For | RAM Reserved | CPU Target | `lean -j / -M` | Concurrent Compile Slots (`32 / 64 / 128+ GB`) | Typical Fleet Size (`16 / 32 / 64 / 128+ GB`) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`quiet`** | Passive background mode while you work | `max(6.0 GB, 35%)` | `35%` | `-j 1 -M 6144` | `1–2` slots | `2` · `2–3` · `3` · `3` agents |
-| **`balanced`** | Everyday default (smooth & fast) | `max(4.0 GB, 20%)` | `70%` | `-j 1..2 -M 8192` | `2–6` slots | `4` · `4–10` · `10` · `12` agents |
-| **`max`** | Dedicated machine or overnight runs | `max(2.5 GB, 10%)` | `100%` | `-j 1..3 -M 10240` | `4–16` slots | `8` · `10` · `10` · `25–40` agents* |
-
-*\*The `<= 2` worker cap applies only below `14 GiB` RAM (and exact counts scale with logical CPU cores, e.g., `2–4` / `5–8` on 2-CPU 16 GB hosts). LeftToSolve.com caps active server desk leases at 10 per GitHub handle; on `> 64 GB` workstations (or whenever you configure `11–64` workers), extra workers beyond 10 solve and submit cleanly lease-free using local atomic claim locks and live race checks.*
-
-Switch profiles dynamically anytime by editing `"aggressiveness"` in `fleet.config.json` (reloaded automatically on file change by running daemons and `LocalBackend`), or override a single command via `LTS_AGGRESSIVENESS=quiet`. **Speed Mode (`Quiet` / `Balanced` / `Max`) governs local PC checking only — it never throttles remote compile nodes.** See [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md) for the empirical model and single `resources.lean_memory_mb` cap.
-
----
-
-## Everyday Operator Commands
+<summary><b>CLI Reference</b></summary>
 
 | Command | What It Does |
 | :--- | :--- |
-| `lts-fleet ui` | Launch the local desktop GUI (`127.0.0.1`): Setup Wizard, Overview monitor, Prompts, and Settings |
-| `lts-fleet init` / `doctor` | Provision workspace, pinned repos, worktrees, ready prompts, and preflight-check host |
-| `lts-fleet up --detach` / `down` | Start or safely stop background refresher, Hygiene Daemon & submitter(s) (`down` leaves CLI pool workers/overseers running — stop those via `pool down` / `overseer down`) |
-| `lts-fleet prompts` | Regenerate ready-to-paste `prompts/ready/solver-<id>.md` and `overseer.md` |
-| `lts-fleet status` | View live fleet progress, daemon state, active claims, RAM headroom, compile slots, and submitter queue |
-| `lts-fleet resources --compare` | Compare `quiet`, `balanced`, and `max` compile budgets on your hardware |
-| `lts-fleet overseer audit\|spot-check\|race-check\|nudge\|prune-scratch\|prune-artifacts` | Run active oversight, primary-file verification, race detection, inbox nudges, and cleanup |
-| `lts-fleet pause [--project]` / `resume [--project]` | Cleanly drain and pause workers (local fleet or project-wide) and resume later |
-
----
-
-## Go Deeper: Guides & Technical Docs
-
-Read only the layer you need:
-
-- **Starting out or troubleshooting:** [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) — Step-by-step OS installs (Windows, macOS, Linux/WSL2), SSH key walkthrough, common fixes, and a **plain-English glossary**.
-- **How solver agents pick & prove problems:** [`docs/FLEET_SOP.md`](docs/FLEET_SOP.md) — Verified solves/hour rubric, 5-minute feasibility & 20-minute kill-switch rules, structured partial-work rescue (`--rescue`), atomic root inlining (`inline`), shared generator reuse, multi-wave protocols, and strict provider boundaries.
-- **How RAM & CPU pacing is calibrated:** [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md) — Empirical measurements from 637 verified Lean 4 Mathlib proof runs and the closed-loop slot admission gate.
-- **Writing faster Lean 4 proofs:** [`docs/LEAN4_PATTERNS.md`](docs/LEAN4_PATTERNS.md) — 26 battle-tested Lean 4 kernel speedup and certificate patterns under strict zero-`native_decide` checking (`1,850 KiB` proof cap / `512 KiB` for `reductions/` and `statements/`).
-- **Connecting remote compile servers (`ssh` / `http` / `hybrid`):** [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) — SSH (POSIX/Linux & macOS), cross-platform HTTP (`lts-fleet compile-worker` on Windows/macOS/Linux), and Hybrid compile-offload backends (introduced in `v0.4.0`, `v0.4.0+`) plus custom `ComputeBackend` plugins (keeping `.oma/batch/` and submission credentials strictly local). *(Setup Wizard mapping: **Starfighter** = `local`, **Admiral** = remote `ssh`/`http`, **Armada** = `hybrid`.)*
-- **Windows optional guard script:** [`extras/windows/local_orphan_guard.ps1`](extras/windows/local_orphan_guard.ps1) — Optional safety daemon guarding against orphaned Microsoft Store MSIX Python processes.
-
----
-
-## For Advanced Users & Contributors
-
-<details>
-<summary><b>Under the Hood: Architecture, Safety Guarantees & Coordination Mechanics</b></summary>
-
-- **Empirical Resource Control (`lts_fleet/resources.py`):** Calibrated from 637 verified Lean 4 Mathlib runs (typical compile RSS `3.5–5.5 GiB`, heavy spikes `9–10 GiB`, agents spending `~65–80%` of wall time on LLM I/O). Uses heartbeated FIFO wait tickets (`claims/compile_slots/`), dead-slot/post-reboot reaping (`boot_id` + `process_start_id`), 20s cold-start RAM ramp deduction, live OS memory probes (`/proc/meminfo` + nested cgroup v2/v1 on Linux, non-overlapping `vm_stat` on macOS, commit-safe `min(ullAvailPhys, ullAvailPageFile)` on Windows), OS priority lowering (`nice` / Below Normal), and full process-tree cleanup on timeout.
-- **Collision-Proof Coordination (`lts_fleet/claims.py`, `discover.py`):** Atomic `O_CREAT|O_EXCL` claim locks, max-1 claim per worker, parallel-reduction self-competition guards (`P.Rm.Hj` vs `P.Rn.Hi`) across all nesting depths, `upstream/main` + `data/twins.json` checks, live `/api/pending?view=earliest` + `/api/desk/taken` mid-flight race guards, shared `claims/skip_targets.jsonl` and `claims/raced_cache.jsonl` registries, and isolated Git worktrees sharing one Mathlib `.lake/packages` cache (or hardlinked self-contained submitter clones on Linux/WSL2 when `bwrap` sandboxing is active).
-- **Non-Blocking Decoupled Submitter (`lts_fleet/submitter.py`):** Solvers hand off lint-clean proofs (and daemon-queued atomic multi-file reduction+leaves bundles for `>1,850 KiB` proof splits or `>512 KiB` `reductions/`/`statements/`) into `handoff/pending/` in `<1s`. Background submitter daemon(s) run full `oma.sh submit` (`tools/check.sh`) verification with an 8-hour live exact-SHA256 verification cache (`VERIFY_CACHE_TTL_SEC = 28800`), normalize CRLF->LF on batch TSVs, pre-sync `upstream/main` bloblessly, and flush `OMA_SUBMIT=site` batches with a 300s send watchdog and adaptive outage + `site.later` stagnation backoff.
-- **Deterministic Hygiene Daemon, Rescue & Neutral Bus:** Continuous background hygiene automates race-checks, primary-artifact soundness spot-checks, orphan guards, and scratch/artifact pruning. Timed-out proofs with proven sub-lemmas can be saved via `lts-fleet release --rescue` into `claims/rescue/` for `deep_and_rescue` pools, internal helper proofs inline cleanly via `lts-fleet inline`, and harness-local Overseers coordinate exclusively via the neutral bus (`claims/armada_bus.jsonl`, `claims/skip_targets.jsonl`, `docs/LEAN4_PATTERNS.md`).
-- **Remote Compile Offload & Custom Plugins (`lts_fleet/backend.py`):** Built-in `"local"` (**Starfighter**), `"ssh"` (`SSHCompileBackend`, POSIX/Linux & macOS targets — `/proc` RSS cap, `os.killpg`, `16.0` GiB RAM probe fallback) / `"http"` (`HTTPCompileBackend` + cross-platform `lts-fleet compile-worker` on Windows, macOS, and Linux) (**Admiral**), and `"hybrid"` (`HybridBackend` over `backend.nodes[]` + `fallback_local`, **Armada**) backends plus custom `"package.module:ClassName"` plugins isolate compilation with per-host `.olean` caching and per-problem-root `oma_lake_build_<root>.lock` (plus `oma_lake_build_fc.lock`) + `.olean`/`.trace` parity while keeping submission credentials local.
+| `lts-fleet ui` | Launch the local desktop app (`127.0.0.1`) |
+| `lts-fleet init` / `doctor` | Set up a workspace or verify installed tools and config |
+| `lts-fleet repair` | Safely fix interrupted or broken workspace state |
+| `lts-fleet up --detach` / `down` / `up --status` | Start, stop, or inspect background refresher, hygiene, and submitter services |
+| `lts-fleet status` | Show live fleet progress, active claims, compile slots, and queues |
+| `lts-fleet prompts` | Regenerate ready-to-paste solver and Overseer prompts |
+| `lts-fleet harness detect\|register` | Detect installed AI agents and register the MCP server |
+| `lts-fleet pool status\|up\|down` | Manage CLI solver worker pools |
+| `lts-fleet overseer up\|down\|status` | Manage recurring CLI Active Overseers |
+| `lts-fleet overseer audit\|spot-check\|race-check\|nudge` | Run oversight checks, race checks, and worker nudges |
+| `lts-fleet pause [--project]` / `resume [--project]` | Cleanly pause and resume claiming |
+| `lts-fleet block --reason "..."` / `unblock` | Record or clear an external blocker flag |
+| `lts-fleet resources --compare` | Compare Quiet, Balanced, and Max budgets on your hardware |
+| `lts-fleet mcp` | Run the shared MCP server (`stdio` or `http`) |
+| `lts-fleet compile-worker` | Run a remote HTTP compile worker on Windows, macOS, or Linux |
+| `lts-fleet discover` / `claim` / `stage` / `compile` / `handoff` | Core solver pipeline commands |
+| `lts-fleet release --rescue` / `rescue` / `inline` | Save partial work, manage rescue bundles, or inline helper lemmas |
+| `lts-fleet atomic-submit` / `audit-statement` | Bundle reduction + leaves uploads or pre-check Lean statements |
+| `lts-fleet worker cooldown\|clear-cooldown\|cooldowns` | Manage per-worker or per-pool quota cooldowns |
+| `lts-fleet inbox read\|ack` | Read or acknowledge Overseer messages |
+| `lts-fleet submitter` / `refresher` / `hygiene` | Run individual background services directly |
 
 </details>
 
 <details>
-<summary><b>Full CLI Reference (GUI, MCP, Agent, Remote Worker & Daemon Plumbing)</b></summary>
+<summary><b>Architecture & Contributor Notes</b></summary>
 
-| Command | Purpose |
-| :--- | :--- |
-| `lts-fleet ui [--workspace <dir>] [--host 127.0.0.1] [--port 0] [--config <path>] [--no-browser] [--browser] [--no-tray]` | Launch local `127.0.0.1` desktop GUI, Setup Wizard, Prompts & MCP registration, and `fleet.config.json` Settings |
-| `lts-fleet mcp [--transport stdio\|http] [--role all\|solver\|overseer]` | Run the shared MCP tool server for Antigravity, Claude Code, Codex, Gemini CLI, Grok Build, or any MCP client |
-| `lts-fleet init` | Provision workspace, `schema_version: 2` `pools`, pinned repos, worktrees, `submit.env`, ready prompts, and optional SSH key |
-| `lts-fleet doctor [--fix]` | Preflight check for OS, toolchain, `gh` auth, repos, worktrees, backend plugin/nodes, and SSH signing |
-| `lts-fleet repair [--dry-run] [--json]` | Safely fix or clean up partial, interrupted, or broken workspace state |
-| `lts-fleet prompts [--out-dir <dir>] [--refresh-assets] [--json]` | Generate ready-to-paste `solver-<id>.md`, `overseer.md`, and per-harness `overseer-<harness>.md` (`--refresh-assets` forces refresh of workspace `prompts/`, `docs/`, and `extras/` via `claims/asset_manifest.json`) |
-| `lts-fleet up [--detach] [--only ...] [--status]` | Start (idempotently) or inspect detached background `refresher`, `hygiene`, & `submitter` daemon(s) |
-| `lts-fleet down [--only ...] [--timeout 5]` | Stop managed `refresher`, `hygiene`, & `submitter` daemon(s) only (use `pool down` / `overseer down` for CLI workers & overseers) |
-| `lts-fleet resources --compare` | Show real-time RAM/CPU, active backend, and `quiet`/`balanced`/`max` budgets |
-| `lts-fleet discover next\|refresh` | Refresh or pull sharded uncontested targets (`--mode tree\|root`, live race-filtered) |
-| `lts-fleet claim claim\|renew\|release\|skip\|list\|prune` | Atomic claim locks, parallel-branch guard, skip/raced registries (`--force` for overseer overrides) |
-| `lts-fleet release --rescue` | Release a timed-out claim while saving compiled helper sub-lemmas into `claims/rescue/` for `deep_and_rescue` pools |
-| `lts-fleet rescue list\|show\|resolve\|prune` | Inspect, resolve, or prune partial-work rescue bundles under `claims/rescue/` |
-| `lts-fleet inline` | Deterministically inline verified internal helper lemmas (`H1..Hk`) into one `<= 1,600 KiB` `proofs/<root>.lean` |
-| `lts-fleet audit-statement <problem_id> <file_path>` | Run zero-cost pre-flight static formalization audit on a Lean statement file |
-| `lts-fleet stage --worker a --target <id> [--lease]` | Download prerequisites + `agent.txt` brief, scaffold `proofs/<id>.lean`, build `.olean`s |
-| `lts-fleet compile --worker a --file <path>` | 0.3s `lint.py` + mid-flight race check + resource-gated Lean 4 compile (local or remote offload) |
-| `lts-fleet compile-worker [--host 127.0.0.1] [--port 8790]` | Run a persistent HTTP/JSON remote compile worker on Windows, macOS, or Linux (`"http"` / `"hybrid"` backends) |
-| `lts-fleet handoff --worker a --problem <id>` | `<1s` non-blocking handoff to background submitter |
-| `lts-fleet atomic-submit --worker a --items <R1> <H1> ... [--verify-only]` | 8h SHA256-cached multi-file reduction + leaves verification/handoff |
-| `lts-fleet submitter [--name submitter-2]` | Run dedicated background verification & batch flush daemon |
-| `lts-fleet refresher` | Run periodic background upstream fetch & queue refresher daemon |
-| `lts-fleet hygiene [--once] [--interval <sec>]` | Run deterministic zero-token background hygiene daemon (reap, race-check, spot-check, orphan guard, periodic prune/auto-heal) |
-| `lts-fleet worker cooldown\|clear-cooldown\|cooldowns` | Manage per-worker and per-pool quota cooldowns |
-| `lts-fleet harness detect\|register` | Detect installed Tier-1 harnesses and register the `lts-fleet` MCP server (`--all` registers `pools` harnesses only) |
-| `lts-fleet pool status\|up\|down` | Inspect, start, or stop configured CLI harness worker pools (`--pool <name>` for `up`) |
-| `lts-fleet overseer up\|down\|status` | Start, stop, or inspect detached recurring CLI Active Overseers (`claude-code`, `codex`, `gemini-cli`, `grok-build`; IDE/MCP chats stay manual) |
-| `lts-fleet overseer audit\|spot-check\|race-check\|nudge\|prune-scratch\|prune-artifacts\|check-config\|ack-step-back\|sys\|bus` | Active fleet oversight, primary-file verification, race detection, inbox nudges, cleanup, config check, step-back ack, systematization ledger, and neutral bus |
-| `lts-fleet inbox read\|ack --worker a [--id <msg_id>]` | Read or selectively acknowledge Overseer Maildir inbox messages |
-| `lts-fleet block --reason "<why>"` / `unblock` | Record or clear a verified `claims/BLOCKED_EXTERNAL.flag` external blocker |
-| `lts-fleet pause [--project]` / `resume [--project]` | Activate or clear pause flag so workers drain cleanly and pause/resume claiming |
-| `lts-fleet status` | Compact live fleet dashboard (alias for `lts-fleet overseer audit`) |
+Pure Python 3.10+ with zero third-party runtime dependencies:
 
-**Optional External Nudge Hook (`fleet.config.json`):**
+- **Coordination & safety (`lts_fleet/claims.py`, `discover.py`, `hygiene.py`):** Atomic file-based claim locks, parallel-branch conflict checks, live race detection, shared skip/raced registries, isolated Git worktrees sharing one Mathlib cache, and background hygiene/cleanup.
+- **Resource control & remote offload (`lts_fleet/resources.py`, `backend.py`, `backends/`):** Live OS RAM/CPU probes, heartbeated compile-slot queues, hot-reloaded speed modes, built-in `local` / `ssh` / `http` / `hybrid` backends, and a plugin interface for custom backends while keeping upload credentials local.
+- **Submission pipeline (`lts_fleet/lean_ops.py`, `submitter.py`, `atomic_submit.py`):** Fast lint/race checks, `<1s` handoff queue, SHA-256-cached full verification, and adaptive batch uploading for both `site` (SSH-signed) and `pr` modes.
+- **Desktop GUI, CLI & MCP (`lts_fleet/gui_server.py`, `service.py`, `mcp_server.py`, `web/`):** Localhost-only token-authenticated web UI with vanilla HTML/CSS/JS, unified CLI, and shared MCP tool server.
+- **Knowledge sharing (`lts_fleet/cargo_pack.py`, `deliver_cargo.py`):** Verified, security-scanned Cargo Pack loading and sanitized community deliveries.
 
-```json
-{
-  "overseer": {
-    "nudge_command_argv": ["python3", "my_notify.py"]
-  }
-}
-```
-
-Executed with `shell=False`, passing `LTS_WORKER`, `LTS_SEVERITY`, and `LTS_MESSAGE` via environment variables, suppressed automatically while paused, and logging `nudge_hook_fail` on non-zero exit or timeout.
+See the guides in `docs/` for deep dives on each subsystem.
 
 </details>
 
