@@ -2289,6 +2289,7 @@ test("Settings Cargo Pack card renders status, checks updates, and handles custo
   const sb = makeSandbox({
     authToken: "tok-pack-1",
     prefillElements: [
+      ["modal-load-cargo", "div"],
       ["cargo-pack-status-badge", "span"],
       ["cargo-pack-status-summary", "strong"],
       ["cargo-pack-status-meta", "span"],
@@ -2299,6 +2300,16 @@ test("Settings Cargo Pack card renders status, checks updates, and handles custo
       ["btn-cargo-pack-check", "button"],
       ["btn-cargo-pack-load", "button"],
       ["btn-cargo-pack-force-load", "button"],
+      ["load-cargo-status-badge", "span"],
+      ["load-cargo-status-summary", "strong"],
+      ["load-cargo-status-meta", "span"],
+      ["load-cargo-rules-summary", "p"],
+      ["load-cargo-check-result", "div"],
+      ["load-cargo-check-result-title", "strong"],
+      ["load-cargo-check-result-text", "span"],
+      ["btn-load-cargo-check", "button"],
+      ["btn-load-cargo-apply", "button"],
+      ["btn-load-cargo-force", "button"],
     ],
     fetchImpl: async (url) => {
       if (url.includes("/api/cargo-pack/status")) {
@@ -2346,17 +2357,18 @@ test("Settings Cargo Pack card renders status, checks updates, and handles custo
     },
   });
 
-  await sb.exports.loadCargoPackStatus();
-  assert.equal(sb.document.getElementById("cargo-pack-status-badge").textContent, "Bundled v0.1.0");
-  assert.equal(sb.document.getElementById("btn-cargo-pack-force-load").classList.contains("hidden"), true);
-
-  await sb.exports.runCargoPackCheck();
+  await sb.exports.openLoadCargoModal();
+  assert.equal(sb.document.getElementById("modal-load-cargo").classList.contains("hidden"), false);
   assert.equal(sb.document.getElementById("cargo-pack-status-badge").textContent, "Update v0.2.0");
-  assert.match(sb.document.getElementById("cargo-pack-check-result-text").textContent, /v0\.2\.0/);
+  assert.equal(sb.document.getElementById("load-cargo-status-badge").textContent, "Update v0.2.0");
+  assert.match(sb.document.getElementById("load-cargo-check-result-text").textContent, /v0\.2\.0/);
+  assert.equal(sb.document.getElementById("btn-load-cargo-force").classList.contains("hidden"), true);
 
   await sb.exports.runCargoPackLoad(false);
   assert.equal(sb.document.getElementById("cargo-pack-status-badge").textContent, "Loaded v0.2.0");
+  assert.equal(sb.document.getElementById("load-cargo-status-badge").textContent, "Loaded v0.2.0");
   assert.equal(sb.document.getElementById("btn-cargo-pack-force-load").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("btn-load-cargo-force").classList.contains("hidden"), false);
   assert.match(sb.document.getElementById("cargo-pack-rules-summary").textContent, /failure_clusters/);
-  assert.match(sb.document.getElementById("cargo-pack-status-meta").textContent, /Last loaded /);
+  assert.match(sb.document.getElementById("load-cargo-status-meta").textContent, /Last loaded /);
 });

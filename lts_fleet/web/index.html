@@ -23,6 +23,7 @@
           <span class="mono truncate" id="topbar-workspace">...</span>
         </button>
         <button type="button" class="btn btn-secondary btn-sm topbar-anim-toggle" id="btn-animations-toggle" aria-pressed="true" title="Pause or resume background ship and starfield animations">Animations: On</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-load-cargo" title="Check, verify, and load updates from the Cargo Pack on GitHub">Load Cargo</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-deliver-cargo" title="Collect, review, sanitize, and deliver workspace optimizations to GitHub">Deliver Cargo</button>
       </div>
 
@@ -1380,6 +1381,41 @@
         <div class="btn-row">
           <button type="button" class="btn btn-secondary btn-sm modal-close" data-close="modal-fleet">Cancel</button>
           <button type="button" class="btn btn-primary btn-sm" id="btn-fleet-modal-save">Save &amp; Apply</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Load Cargo (verified inbound Cargo Pack updater) -->
+  <div class="modal-backdrop hidden" id="modal-load-cargo" role="dialog" aria-modal="true" aria-labelledby="modal-load-cargo-title">
+    <div class="modal">
+      <div class="modal-head">
+        <div class="fleet-modal-title-row">
+          <h3 id="modal-load-cargo-title">Load Cargo</h3>
+          <span class="badge badge-muted mono">ordinarybob/lefttosolve-fleet-pack</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-load-cargo">Close</button>
+      </div>
+      <div class="pack-summary-grid">
+        <div class="pack-summary-row">
+          <strong id="load-cargo-status-summary">Checking local pack state...</strong>
+          <span class="badge badge-muted" id="load-cargo-status-badge">Loading</span>
+        </div>
+        <span class="small muted" id="load-cargo-status-meta"></span>
+        <p class="small muted" id="load-cargo-rules-summary"></p>
+        <div class="banner banner-info hidden mt-8" id="load-cargo-check-result">
+          <div>
+            <strong id="load-cargo-check-result-title">Status</strong>
+            <span id="load-cargo-check-result-text"></span>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot modal-foot-split">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-load-cargo-check">Check for Updates</button>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-load-cargo-force">Replace Customized Docs</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-load-cargo-apply">Load Cargo</button>
+          <button type="button" class="btn btn-ghost btn-sm modal-close" data-close="modal-load-cargo">Close</button>
         </div>
       </div>
     </div>
