@@ -51,6 +51,7 @@ from .config import (
 from .daemon_ctl import should_stop_daemon
 from .events import log_event, post_inbox_message, publish_bus_event, read_inbox, utc_now_iso
 from .resources import (
+    boot_id_matches,
     compute_budget,
     hidden_subprocess_kwargs,
     host_boot_id,
@@ -2227,6 +2228,185 @@ def _prune_aged_handoff_records(cfg: FleetConfig, *, older_than_hours: float) ->
     return result
 
 
+_MAX_DAEMON_LOG_BYTES = 10 * 1024 * 1024  # 10 MiB cap for live solver/overseer/daemon logs
+_LIVE_LOG_KEEP_TAIL_BYTES = 256 * 1024  # Keep last 256 KiB live tail on session logs
+_DAEMON_LOG_BACKUPS = 2
+
+
+def _copy_capped_tail(src: Path, dst: Path, max_bytes: int) -> None:
+    """Copy up to the last `max_bytes` bytes of `src` into `dst` (newline-aligned when trimmed)."""
+    size = src.stat().st_size
+    start = max(0, size - max_bytes)
+    with src.open("rb") as rf, dst.open("wb") as wf:
+        if start > 0:
+            rf.seek(start)
+            probe = rf.read(4096)
+            nl = probe.find(b"\n")
+            if nl != -1:
+                wf.write(probe[nl + 1 :])
+            else:
+                wf.write(probe)
+        while True:
+            chunk = rf.read(1024 * 1024)
+            if not chunk:
+                break
+            wf.write(chunk)
+
+
+def _rotate_live_log_file(
+    log_path: Path,
+    *,
+    max_bytes: int = _MAX_DAEMON_LOG_BYTES,
+    backups: int = _DAEMON_LOG_BACKUPS,
+    preserve_session_tail: bool = False,
+) -> bool:
+    """Safely copytruncate-rotate a live log file while keeping session headers & tail intact."""
+    if max_bytes <= 0 or backups < 1:
+        return False
+    if is_link_or_junction(log_path) or not log_path.is_file():
+        return False
+    try:
+        if log_path.stat().st_size <= max_bytes:
+            return False
+    except OSError:
+        return False
+
+    lock_path = log_path.with_name(log_path.name + ".lock")
+    with file_lock(lock_path, timeout_sec=1.5) as have_lock:
+        if not have_lock or is_link_or_junction(log_path) or not log_path.is_file():
+            return False
+        if log_path.stat().st_size <= max_bytes:
+            return False
+
+        preserved = b""
+        if preserve_session_tail:
+            hdr_bytes = b""
+            try:
+                from .harnesses import dispatch as _dispatch
+
+                hdr_lines = _dispatch._read_latest_session_header(log_path)
+                if hdr_lines:
+                    hdr_bytes = ("\n".join(hdr_lines) + "\n").encode("utf-8", errors="replace")
+            except Exception:
+                hdr_bytes = b""
+            tail_bytes = b""
+            try:
+                sz = log_path.stat().st_size
+                with log_path.open("rb") as rf:
+                    if sz > _LIVE_LOG_KEEP_TAIL_BYTES:
+                        rf.seek(sz - _LIVE_LOG_KEEP_TAIL_BYTES)
+                        chunk = rf.read(_LIVE_LOG_KEEP_TAIL_BYTES)
+                        nl = chunk.find(b"\n")
+                        tail_bytes = chunk[nl + 1 :] if nl != -1 else chunk
+                    else:
+                        tail_bytes = rf.read()
+            except OSError:
+                tail_bytes = b""
+            marker = (
+                f"\n=== lts-fleet live log rotated @ {utc_now_iso()} "
+                f"(previous tail saved to {log_path.name}.1) ===\n"
+            ).encode("utf-8")
+            preserved = hdr_bytes + marker + tail_bytes
+
+        for idx in range(backups, 1, -1):
+            src = log_path.with_name(f"{log_path.name}.{idx - 1}")
+            dst = log_path.with_name(f"{log_path.name}.{idx}")
+            if is_link_or_junction(src) or is_link_or_junction(dst):
+                return False
+            if src.is_file():
+                replace_with_retry(src, dst)
+        backup = log_path.with_name(f"{log_path.name}.1")
+        if is_link_or_junction(backup):
+            return False
+        tmp_backup = log_path.with_name(f".{log_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.rot")
+        try:
+            _copy_capped_tail(log_path, tmp_backup, max_bytes)
+            replace_with_retry(tmp_backup, backup)
+            if is_link_or_junction(log_path):
+                return False
+            with log_path.open("r+b") as fh:
+                fh.seek(0)
+                if preserved:
+                    fh.write(preserved)
+                fh.truncate()
+                fh.flush()
+            return True
+        finally:
+            try:
+                tmp_backup.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _rotate_daemon_logs_if_needed(
+    cfg: FleetConfig,
+    *,
+    max_bytes: int = _MAX_DAEMON_LOG_BYTES,
+    backups: int = _DAEMON_LOG_BACKUPS,
+) -> list[str]:
+    """Rotate oversized logs under `logs/daemons/*.log` safely even while workers stay running."""
+    rotated: list[str] = []
+    logs_dir = cfg.paths.daemon_logs_dir
+    if is_link_or_junction(cfg.paths.logs_dir) or is_link_or_junction(logs_dir) or not logs_dir.is_dir():
+        return rotated
+
+    def _norm_log_key(raw: str | Path) -> str:
+        try:
+            return os.path.normcase(os.path.normpath(str(Path(raw).resolve())))
+        except OSError:
+            return os.path.normcase(os.path.normpath(str(raw)))
+
+    # Map normalized log_path -> (has_live_owner, all_live_append_safe)
+    owners: dict[str, tuple[bool, bool]] = {}
+    cur_boot = host_boot_id()
+    daemons_dir = cfg.paths.daemons_dir
+    if daemons_dir.is_dir() and not is_link_or_junction(daemons_dir):
+        for rec_p in daemons_dir.glob("*.json"):
+            meta = _read_json_dict(rec_p)
+            if not isinstance(meta, dict):
+                continue
+            lp_raw = str(meta.get("log_path") or "").strip()
+            pid_raw = meta.get("pid")
+            if not lp_raw or not isinstance(pid_raw, int) or pid_raw <= 0:
+                continue
+            is_live = False
+            try:
+                exp_start = str(meta.get("proc_start") or "")
+                if boot_id_matches(meta.get("boot_id"), cur_boot) and pid_is_alive(pid_raw):
+                    is_live = (not exp_start) or (process_start_id(pid_raw) == exp_start)
+            except (OSError, ValueError):
+                is_live = False
+            if not is_live:
+                continue
+            key = _norm_log_key(lp_raw)
+            safe = bool(meta.get("log_append_safe"))
+            prev_live, prev_safe = owners.get(key, (False, True))
+            owners[key] = (True, prev_safe and safe)
+
+    for lp in sorted(logs_dir.glob("*.log")):
+        if is_link_or_junction(lp) or not lp.is_file():
+            continue
+        try:
+            if lp.stat().st_size <= max_bytes:
+                continue
+        except OSError:
+            continue
+        key = _norm_log_key(lp)
+        has_live, append_safe = owners.get(key, (False, True))
+        if sys.platform == "win32" and has_live and not append_safe:
+            # Skip live copytruncate on legacy Windows handles opened without FILE_APPEND_DATA.
+            continue
+        preserve = lp.name.startswith(("pool_", "overseer_"))
+        if _rotate_live_log_file(
+            lp,
+            max_bytes=max_bytes,
+            backups=backups,
+            preserve_session_tail=preserve,
+        ):
+            rotated.append(lp.name)
+    return rotated
+
+
 def _rotate_hygiene_log_if_needed(
     cfg: FleetConfig,
     *,
@@ -2852,6 +3032,18 @@ def run_hygiene_tick(
             except Exception as exc:
                 _record_tick_error(tick_errors, warnings, "maintenance_log_rotate", exc)
                 maint_out["log_rotate_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["daemon_logs_rotated"] = _rotate_daemon_logs_if_needed(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_daemon_logs_rotate", exc)
+                maint_out["daemon_logs_rotate_error"] = _redact_text(str(exc))[:200]
+            try:
+                from .harnesses.codex_home import maintain_fleet_codex_home
+
+                maint_out["codex_home"] = maintain_fleet_codex_home(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_codex_home", exc)
+                maint_out["codex_home_error"] = _redact_text(str(exc))[:200]
             maintenance = maint_out
             st["last_prune_epoch"] = now
 

@@ -27,6 +27,7 @@ from .config import (
     acquire_reapable_lock,
     atomic_write_text,
     is_link_or_junction,
+    open_atomic_append_log,
     release_reapable_lock,
     resolve_console_python,
     sanitize_error_for_client,
@@ -667,13 +668,7 @@ def _spawn_detached(
     else:
         kwargs["start_new_session"] = True
 
-    fd = _open_nofollow_fd(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-    try:
-        log_fh = os.fdopen(fd, "ab")
-    except BaseException:
-        os.close(fd)
-        raise
-    with log_fh:
+    with open_atomic_append_log(log_path) as log_fh:
         banner = f"\n=== lts-fleet up @ {utc_now_iso()} | cmd={' '.join(cmd)} ===\n".encode("utf-8")
         log_fh.write(banner)
         log_fh.flush()
@@ -1010,6 +1005,7 @@ def _up_fleet_unlocked(
             "state": "starting",
             "token": token,
             "log_path": str(spec.log_path),
+            "log_append_safe": True,
             "cmd": cmd,
         }
         try:

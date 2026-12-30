@@ -1641,8 +1641,11 @@ def _match_codex_session(
     *,
     role: str,
     worker: str,
+    workspace_root: Path | None = None,
 ) -> tuple[tuple[str, Path] | None, dict[str, Any]]:
     cands: list[Path] = []
+    if workspace_root is not None:
+        cands.append(Path(workspace_root) / ".codex_fleet" / "sessions")
     codex_home = os.environ.get("CODEX_HOME")
     if codex_home:
         cands.append(Path(codex_home) / "sessions")
@@ -1999,7 +2002,12 @@ def _match_external_session_with_stats(
     found: tuple[str, Path] | None = None
     scan_stats: dict[str, Any] = {}
     if h == "codex":
-        found, scan_stats = _match_codex_session(ws_key, role=role, worker=worker)
+        found, scan_stats = _match_codex_session(
+            ws_key,
+            role=role,
+            worker=worker,
+            workspace_root=cfg.paths.root,
+        )
     elif h == "claude-code":
         found, scan_stats = _match_claude_session(ws_key, role=role, worker=worker)
     elif h == "antigravity":

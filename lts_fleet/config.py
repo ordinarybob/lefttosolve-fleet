@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 if sys.platform == "win32":
     import msvcrt
@@ -1383,6 +1383,86 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
 def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
     """Atomically write UTF-8 text with LF line endings."""
     atomic_write_bytes(path, text.replace("\r\n", "\n").encode("utf-8"), mode=mode)
+
+
+def open_atomic_append_log(path: Path) -> BinaryIO:
+    """Open a log file for kernel-atomic append so live copytruncate never leaves null holes.
+
+    On Windows, opens strictly with ``FILE_APPEND_DATA | SYNCHRONIZE`` (omitting
+    ``FILE_WRITE_DATA``) so every child write appends at current EOF even after
+    external truncation. On POSIX, opens with ``O_APPEND | O_NOFOLLOW``.
+    """
+    lp = Path(path)
+    if is_link_or_junction(lp):
+        raise OSError(f"Refusing to write log through symlink/junction: {lp}")
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    if is_link_or_junction(lp):
+        raise OSError(f"Refusing to write log through symlink/junction: {lp}")
+
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", wintypes.LPVOID),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(_SECURITY_ATTRIBUTES),
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        file_append_data = 0x0004
+        synchronize = 0x00100000
+        share_all = 0x00000001 | 0x00000002 | 0x00000004
+        open_always = 4
+        file_attr_normal = 0x80
+        invalid_handle = ctypes.c_void_p(-1).value
+
+        sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
+        handle = kernel32.CreateFileW(
+            str(lp),
+            file_append_data | synchronize,
+            share_all,
+            ctypes.byref(sa),
+            open_always,
+            file_attr_normal,
+            None,
+        )
+        if handle is None or int(handle) == invalid_handle:
+            err = ctypes.get_last_error()
+            raise OSError(err, f"CreateFileW failed for append log {lp}", str(lp))
+        try:
+            fd = msvcrt.open_osfhandle(int(handle), os.O_WRONLY | os.O_APPEND)
+        except BaseException:
+            kernel32.CloseHandle(handle)
+            raise
+        try:
+            return os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lp), flags, 0o600)
+    try:
+        return os.fdopen(fd, "ab")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 @contextmanager

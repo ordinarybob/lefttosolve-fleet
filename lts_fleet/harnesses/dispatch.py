@@ -42,9 +42,11 @@ from ..config import (
     is_embedded_bundle_runtime,
     is_link_or_junction,
     normalize_worker_id,
+    open_atomic_append_log,
     resolve_console_python,
     validate_pool_model,
 )
+from .codex_home import fleet_codex_home_dir, prepare_fleet_codex_home
 from ..daemon_ctl import list_managed_daemon_records, should_stop_daemon
 from ..events import log_event, publish_bus_event, utc_now_iso
 from ..resources import (
@@ -1025,19 +1027,20 @@ def _resolve_win_cmd_wrapper(binary: str) -> list[str]:
 
 
 _CODEX_TRUST_CACHE: dict[str, bool] = {}
+_CODEX_FLAGS_CACHE: dict[str, frozenset[str]] = {}
 _CODEX_TRUST_CACHE_LOCK = threading.Lock()
 
 
-def _codex_supports_trust_flag(binary: str) -> bool:
-    """Return True iff `codex exec --help` advertises `--trust` (cached per binary path)."""
+def _codex_supported_exec_flags(binary: str) -> frozenset[str]:
+    """Return known optional flags advertised by `codex exec --help` (cached per binary)."""
     key = str(binary or "").strip()
     if not key:
-        return False
+        return frozenset()
     with _CODEX_TRUST_CACHE_LOCK:
-        cached = _CODEX_TRUST_CACHE.get(key)
+        cached = _CODEX_FLAGS_CACHE.get(key)
         if cached is not None:
             return cached
-    supported = False
+    flags: set[str] = set()
     try:
         argv = [*_resolve_win_cmd_wrapper(key), "exec", "--help"]
         res = subprocess.run(
@@ -1051,9 +1054,34 @@ def _codex_supports_trust_flag(binary: str) -> bool:
             **hidden_subprocess_kwargs(),
         )
         combined = f"{res.stdout or ''}\n{res.stderr or ''}"
-        supported = res.returncode == 0 and "--trust" in combined
+        if res.returncode == 0:
+            for cand in ("--trust", "--ephemeral", "--no-read-memories"):
+                if cand in combined:
+                    flags.add(cand)
     except (OSError, subprocess.SubprocessError):
-        supported = False
+        flags = set()
+    frozen = frozenset(flags)
+    with _CODEX_TRUST_CACHE_LOCK:
+        _CODEX_FLAGS_CACHE[key] = frozen
+        if key not in _CODEX_TRUST_CACHE:
+            _CODEX_TRUST_CACHE[key] = "--trust" in frozen
+    return frozen
+
+
+def _codex_supports_flag(binary: str, flag: str) -> bool:
+    return flag in _codex_supported_exec_flags(binary)
+
+
+def _codex_supports_trust_flag(binary: str) -> bool:
+    """Return True iff `codex exec --help` advertises `--trust` (cached per binary path)."""
+    key = str(binary or "").strip()
+    if not key:
+        return False
+    with _CODEX_TRUST_CACHE_LOCK:
+        cached = _CODEX_TRUST_CACHE.get(key)
+        if cached is not None:
+            return cached
+    supported = "--trust" in _codex_supported_exec_flags(key)
     with _CODEX_TRUST_CACHE_LOCK:
         _CODEX_TRUST_CACHE[key] = supported
     return supported
@@ -1096,6 +1124,10 @@ def _build_cli_command(
         codex_cfg = cfg.paths.root / ".codex" / "config.toml"
         if codex_cfg.is_file() and not is_link_or_junction(codex_cfg) and _codex_supports_trust_flag(binary):
             cmd.append("--trust")
+        if _codex_supports_flag(binary, "--ephemeral"):
+            cmd.append("--ephemeral")
+        if _codex_supports_flag(binary, "--no-read-memories"):
+            cmd.append("--no-read-memories")
         if use_model:
             cmd.extend(["-m", norm_model])
         if use_effort:
@@ -1147,6 +1179,8 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
         "LTS_POOL_NAME": pool_name,
         "PYTHONUTF8": "1",
     }
+    if harness == "codex":
+        env["CODEX_HOME"] = str(fleet_codex_home_dir(cfg))
 
     effort_supported = _harness_supports_effort(harness)
     bundle_warnings: list[str] = []
@@ -1489,7 +1523,7 @@ def _spawn_pool_worker(
         "close_fds": True,
     }
 
-    with log_path.open("ab") as log_fh:
+    with open_atomic_append_log(log_path) as log_fh:
         if not _is_json_log_path(log_path):
             banner = f"\n=== lts-fleet pool start @ {utc_now_iso()} | cwd={cwd} ===\n".encode("utf-8")
             log_fh.write(banner)
@@ -1701,6 +1735,24 @@ def start_pool_workers(
                     "workers": [],
                 }
 
+        if harness == "codex" and not dry_run:
+            has_live_codex = False
+            cur_boot = host_boot_id()
+            if cfg.paths.daemons_dir.is_dir() and not is_link_or_junction(cfg.paths.daemons_dir):
+                for _rp in cfg.paths.daemons_dir.glob("*.json"):
+                    _meta = _read_json_record(_rp)
+                    if not isinstance(_meta, dict):
+                        continue
+                    _h = str(_meta.get("runner_harness") or _meta.get("harness") or "").strip().lower()
+                    if _h != "codex":
+                        continue
+                    _pid = _parse_record_pid(_meta)
+                    _exp = str(_meta.get("proc_start") or "")
+                    if _pid and _pid > 0 and boot_id_matches(_meta.get("boot_id"), cur_boot) and pid_is_alive(_pid) and ((not _exp) or process_start_id(_pid) == _exp):
+                        has_live_codex = True
+                        break
+            prepare_fleet_codex_home(cfg, prune_sqlite=not has_live_codex)
+
         worker_results: list[dict[str, Any]] = []
         all_ok = True
         paused_mid_launch = False
@@ -1910,6 +1962,7 @@ def start_pool_workers(
                 "started_at": utc_now_iso(),
                 "workdir": str(workdir),
                 "log_path": str(log_path),
+                "log_append_safe": True,
                 "cmd": cmd,
             }
             try:
@@ -2469,6 +2522,8 @@ def build_overseer_launch_bundle(
     }
     if h == "all":
         env["LTS_RUNNER_HARNESS"] = effective_runner
+    if effective_runner == "codex":
+        env["CODEX_HOME"] = str(fleet_codex_home_dir(cfg))
 
     effort_supported = _harness_supports_effort(effective_runner)
     bundle_warnings: list[str] = []
@@ -2799,6 +2854,8 @@ def run_overseer_loop(
 
             try:
                 bundle = build_overseer_launch_bundle(cur_cfg, h, runner_harness=runner_harness)
+                if eff_runner == "codex":
+                    prepare_fleet_codex_home(cur_cfg, prune_sqlite=False)
                 if not bundle["command"] or not bundle["binary_available"]:
                     _append_log_line(
                         log_path,
@@ -2845,7 +2902,7 @@ def run_overseer_loop(
             stop_requested = False
             proc: subprocess.Popen[bytes] | None = None
             proc_start = ""
-            with log_path.open("ab") as log_fh:
+            with open_atomic_append_log(log_path) as log_fh:
                 if not _is_json_log_path(log_path):
                     log_fh.write(
                         f"\n=== lts-fleet overseer check-in @ {utc_now_iso()} | cycle={cycle} harness={h} ===\n".encode("utf-8")
@@ -3237,7 +3294,7 @@ def start_harness_overseer(
             try:
                 _rotate_log_if_needed(log_path)
                 log_path.parent.mkdir(parents=True, exist_ok=True)
-                with log_path.open("ab") as log_fh:
+                with open_atomic_append_log(log_path) as log_fh:
                     log_fh.write(
                         f"\n=== lts-fleet overseer start @ {utc_now_iso()} | slot={slot} runner={bundle['runner_harness']} interval={clamped_interval}s ===\n".encode("utf-8")
                     )
@@ -3275,6 +3332,7 @@ def start_harness_overseer(
                 "started_at": utc_now_iso(),
                 "interval_sec": clamped_interval,
                 "log_path": str(log_path),
+                "log_append_safe": True,
                 "cmd": sup_cmd,
             }
             # Persist supervisor PID immediately before the startup stability wait.
