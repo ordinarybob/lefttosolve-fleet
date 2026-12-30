@@ -13,7 +13,7 @@ Include or symlink this file in your project root when running Antigravity, Clau
   - `fleet_stage` / `fleet_compile` — fetch prerequisites/briefs, lint, race-check, and RAM-gate compiles.
   - `fleet_inline` — deterministically inline verified helpers `H1..Hk` into one standalone `<= 1,600 KiB` `proofs/<root>.lean`.
   - `fleet_handoff` / `fleet_atomic_submit` — `<1s` single-proof handoff or SHA256-cached multi-file atomic submission.
-  - `fleet_worker_cooldown` / `fleet_rescue_list` — report quota cooldowns and inspect open rescue bundles.
+  - `fleet_worker_cooldown` / `fleet_rescue_list` — report AI model provider quota cooldowns (never GitHub/git/site HTTP 429s) and inspect open rescue bundles.
 - **Harness-Local Overseer & Neutral Bus Tools:**
   - `fleet_hygiene_snapshot` — read precomputed `claims/hygiene_snapshot.json` (zero-token janitor state).
   - `fleet_overseer_spot_check` / `fleet_overseer_post_advisory` — verify `.lean` files on disk and send Maildir nudges to owned workers.

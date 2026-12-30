@@ -144,6 +144,9 @@ VALID_MCP_ROLES: frozenset[str] = frozenset({"all", "solver", "overseer"})
 _SOLVER_DENIED_TOOLS: frozenset[str] = frozenset(
     {"fleet_block_external", "fleet_unblock_external", "fleet_overseer_strategy_set"}
 )
+_NON_LLM_COOLDOWN_REASON_RE = re.compile(
+    r"(?i)(?:github|lefttosolve|git[\s_-]?fetch|ls-remote|curl\s*22|rpc\s+failed|upstream|fetch_file|search_prs|site[\s_-]?api|boxqueue|lean)"
+)
 _FORBIDDEN_INLINE_PATH_PARTS: frozenset[str] = frozenset(
     {"claims", ".git", ".lake", "tools", "plugins"}
 )
@@ -1349,8 +1352,9 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "fleet_worker_cooldown",
             "description": (
-                "Set, clear, or inspect neutral quota cooldown records for a worker or pool, "
-                "optionally releasing active claim locks when entering cooldown."
+                "Set, clear, or inspect neutral AI-provider quota cooldown records for a worker or pool. "
+                "Strictly for LLM/AI model provider usage quota exhaustion (OpenAI/Anthropic/Google) — "
+                "NEVER use for GitHub, git, or lefttosolve.com HTTP 429 rate limits."
             ),
             "inputSchema": {
                 "type": "object",
@@ -3121,6 +3125,12 @@ class FleetMcpDispatcher:
             seconds = _opt_int(args, "seconds", 3600, min_val=1, max_val=604800)
             until_utc = _opt_str(args, "until_utc", "").strip()
             reason = _opt_str(args, "reason", "quota").strip() or "quota"
+            if _NON_LLM_COOLDOWN_REASON_RE.search(reason):
+                raise ValueError(
+                    "Refusing worker cooldown for upstream GitHub/git/site rate limit. "
+                    "Worker cooldowns are strictly for AI model provider quota exhaustion; "
+                    "continue solving using local files and queues."
+                )
             release_locks = _opt_bool(args, "release_locks", True)
             rec = set_worker_cooldown(
                 cfg,

@@ -119,6 +119,13 @@ _AUTH_OR_ACCOUNT_ERROR_RE = re.compile(
     r")"
 )
 _PROMPT_PROSE_LINE_RE = re.compile(r"^(?:#|>|[-*]\s+\*\*|\d+\.\s+\*\*|===\s+lts-fleet\s+)")
+_UPSTREAM_NON_LLM_LINE_RE = re.compile(
+    r"(?i)(?:"
+    r"github\.com|api\.github\.com|codex_apps/github|github\.(?:fetch_file|search_prs|list_pr)|"
+    r"lefttosolve\.com|rpc\s+failed|curl\s+22|git\s+fetch|ls-remote|"
+    r"upstream\s+conflict|pre-send\s+git\s+fetch|\boma\.sh\b|\boma:"
+    r")"
+)
 _VALID_POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MiB per worker log before single-generation rotation
 _SPAWNED_PROCS: dict[int, subprocess.Popen[bytes]] = {}
@@ -388,7 +395,11 @@ def detect_quota_hit(returncode: int | None, output_text: str) -> str:
         return ""
     tail_slice = raw[-3072:]
     non_empty = [ln.strip() for ln in tail_slice.splitlines() if ln.strip()]
-    tail_lines = [ln for ln in non_empty[-25:] if not _PROMPT_PROSE_LINE_RE.match(ln)]
+    tail_lines = [
+        ln
+        for ln in non_empty[-25:]
+        if not _PROMPT_PROSE_LINE_RE.match(ln) and not _UPSTREAM_NON_LLM_LINE_RE.search(ln)
+    ]
     if not tail_lines:
         return ""
     tail_text = "\n".join(tail_lines)

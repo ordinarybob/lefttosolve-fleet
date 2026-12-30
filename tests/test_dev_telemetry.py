@@ -1517,6 +1517,63 @@ class TestDevTelemetry(unittest.TestCase):
         m_stop2.assert_not_called()
         m_start2.assert_not_called()
 
+    def test_github_429_never_triggers_quota_cooldown_in_dispatch_or_mcp(self) -> None:
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+        from lts_fleet.mcp_server import FleetMcpDispatcher
+
+        # 1. Upstream GitHub / git / lefttosolve.com 429s must NEVER trigger LLM quota cooldown
+        self.assertEqual(
+            dispatch_mod.detect_quota_hit(
+                1,
+                "error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429\n"
+                "fatal: expected flush after ref listing",
+            ),
+            "",
+        )
+        self.assertEqual(
+            dispatch_mod.detect_quota_hit(
+                1,
+                "mcp: codex_apps/github.fetch_file failed HTTP 429 Too Many Requests",
+            ),
+            "",
+        )
+        self.assertEqual(
+            dispatch_mod.detect_quota_hit(
+                1,
+                "https://api.github.com/repos/foo returned HTTP 429 rate limit exceeded",
+            ),
+            "",
+        )
+        self.assertEqual(
+            dispatch_mod.detect_quota_hit(
+                1,
+                "lefttosolve.com /api/desk/next returned HTTP 429",
+            ),
+            "",
+        )
+        # Genuine AI provider quota error still triggers cooldown
+        self.assertTrue(
+            dispatch_mod.detect_quota_hit(
+                1,
+                "OpenAI API error: HTTP 429 Too Many Requests (insufficient_quota)",
+            ).startswith("quota_hit:")
+        )
+
+        # 2. MCP fleet_worker_cooldown refuses GitHub/git/site 429 reasons and writes no cooldown file
+        mcp = FleetMcpDispatcher(self.cfg)
+        with self.assertRaises(ValueError):
+            mcp._tool_worker_cooldown(
+                {"action": "set", "worker": "g", "seconds": 3600, "reason": "GitHub HTTP 429"}
+            )
+        cd_file = self.cfg.paths.cooldowns_dir / "worker_g.json"
+        self.assertFalse(cd_file.exists())
+
+        # 3. SOLVER_PROMPT.md explicitly forbids cooling down on GitHub/site 429s
+        prompt_txt = (Path(__file__).resolve().parent.parent / "prompts" / "SOLVER_PROMPT.md").read_text(encoding="utf-8")
+        self.assertIn("NEVER", prompt_txt)
+        self.assertIn("GitHub", prompt_txt)
+        self.assertIn("fleet_worker_cooldown", prompt_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
