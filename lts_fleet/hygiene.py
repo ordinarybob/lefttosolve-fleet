@@ -2207,9 +2207,37 @@ def run_hygiene_tick(
                 _record_tick_error(tick_errors, warnings, "prune_stale", exc)
 
         expired_cooldowns = 0
+        auto_resumed_pools: list[str] = []
         try:
             cd_info = claims.get_active_cooldowns(cfg, prune_expired=True)
             expired_cooldowns = int(cd_info.get("expired_cleared", 0))
+            if expired_cooldowns > 0 and not is_halted and not prov_live:
+                from .harnesses import CLI_DISPATCH_HARNESSES, pool_runtime_status, start_pool_workers
+
+                rt = pool_runtime_status(cfg)
+                for p_entry in rt.get("pools") or []:
+                    if not isinstance(p_entry, dict):
+                        continue
+                    p_name = str(p_entry.get("name") or "").strip().lower()
+                    harness = str(p_entry.get("harness") or "").strip().lower()
+                    if not p_name or harness not in CLI_DISPATCH_HARNESSES:
+                        continue
+                    if p_entry.get("paused") or p_entry.get("cooling_down"):
+                        continue
+                    if not p_entry.get("binary_available", False):
+                        continue
+                    w_entries = p_entry.get("workers") or []
+                    needs_start = any(
+                        isinstance(we, dict) and not we.get("running") and not we.get("cooling_down")
+                        for we in w_entries
+                    )
+                    if needs_start:
+                        try:
+                            sres = start_pool_workers(cfg, p_name)
+                            if sres.get("ok"):
+                                auto_resumed_pools.append(p_name)
+                        except Exception as exc:
+                            _record_tick_error(tick_errors, warnings, f"cooldown_auto_resume:{p_name}", exc)
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "cooldowns_prune", exc)
 

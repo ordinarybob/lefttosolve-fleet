@@ -100,6 +100,7 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/pools/status": ("GET",),
     "/api/pools/start": ("POST",),
     "/api/pools/stop": ("POST",),
+    "/api/pools/cooldown/clear": ("POST",),
     "/api/overseers/start": ("POST",),
     "/api/overseers/stop": ("POST",),
     "/api/doctor": ("GET",),
@@ -126,6 +127,7 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/fleet/unblock": ("POST",),
     "/api/fleet/speed": ("POST",),
     "/api/overseer/inbox": ("GET",),
+    "/api/overseer/inbox/ack": ("POST",),
     "/api/overseer/spot-check": ("POST",),
     "/api/overseer/race-check": ("POST",),
     "/api/overseer/nudge": ("POST",),
@@ -2076,6 +2078,17 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR
                 self._send_json(status, _sanitize_error_fields(res))
                 return
+            if path == "/api/pools/cooldown/clear":
+                res = _ws_call(
+                    svc,
+                    "clear_cooldown",
+                    ws_hdr,
+                    worker=_req_str(body, "worker", default=""),
+                    pool=_req_str(body, "pool", default=""),
+                    auto_start=_req_bool(body, "auto_start", default=True),
+                )
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
+                return
             if path == "/api/overseers/start":
                 res = _ws_call(
                     svc,
@@ -2098,6 +2111,17 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 )
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR
                 self._send_json(status, _sanitize_error_fields(res))
+                return
+            if path == "/api/pools/cooldown/clear":
+                res = _ws_call(
+                    svc,
+                    "clear_cooldown",
+                    ws_hdr,
+                    worker=_req_str(body, "worker", default=""),
+                    pool=_req_str(body, "pool", default=""),
+                    auto_start=_req_bool(body, "auto_start", default=True),
+                )
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
             if path == "/api/fleet/pause":
                 res = _ws_call(
@@ -2138,6 +2162,16 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 )
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
                 self._send_json(status, _sanitize_error_fields(res))
+                return
+            if path == "/api/overseer/inbox/ack":
+                res = _ws_call(
+                    svc,
+                    "ack_worker_inbox",
+                    ws_hdr,
+                    _req_str(body, "worker", default=""),
+                    message_id=_req_str(body, "message_id", default=""),
+                )
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
             if path == "/api/overseer/spot-check":
                 res = _ws_call(

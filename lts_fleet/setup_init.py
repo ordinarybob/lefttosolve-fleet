@@ -2888,7 +2888,7 @@ def auto_heal_workspace(
                 if subs_check_ok and not compiles_active and not send_busy and not running_subs:
                     def _is_clean_worktree(fc_dir: Path) -> bool:
                         st, err = _doctor_probe_run(
-                            [resolved_git, *_git_win_flags(), "-C", str(fc_dir), "status", "--porcelain", "--", ".", ":!OMAStatements", ":!OMAReductions"],
+                            [resolved_git, *_git_win_flags(), "-C", str(fc_dir), "status", "--porcelain", "--", ".", ":!OMAStatements", ":!OMAReductions", ":!.lake"],
                             timeout=10,
                         )
                         return not err and st is not None and st.returncode == 0 and not st.stdout.strip()

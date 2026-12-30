@@ -249,7 +249,7 @@ class TestConfigResourcesDaemonCtlPhase6A(_Phase6ABase):
             r"C:\Windows\System32\bash.exe",
             r"C:\Windows\SysWOW64\bash.exe",
             r"C:\Windows\Sysnative\bash.exe",
-            r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            "\\".join(("C:", "Users", "sample", "AppData", "Local", "Microsoft", "WindowsApps", "bash.exe")),
         ):
             self.assertTrue(is_wsl_bash_path(wsl_path), wsl_path)
         self.assertFalse(is_wsl_bash_path(r"C:\Program Files\Git\bin\bash.exe"))

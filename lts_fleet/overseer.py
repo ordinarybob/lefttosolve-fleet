@@ -2711,7 +2711,18 @@ def run_audit(
 
         pool_cfg = cfg.worker_pool(w)
         pool_name = str(pool_cfg.get("name") or "") if isinstance(pool_cfg, dict) else ""
-        cd_rec = is_worker_cooling_down(cfg, w)
+        raw_cd_rec = is_worker_cooling_down(cfg, w)
+        cd_rec: dict[str, Any] | None = None
+        if isinstance(raw_cd_rec, dict):
+            cd_rec = dict(raw_cd_rec)
+            until_ep = _safe_float(cd_rec.get("until_epoch"), 0.0)
+            if until_ep <= 0.0 and cd_rec.get("until_utc"):
+                parsed_ep = _parse_iso_epoch(cd_rec.get("until_utc"))
+                if parsed_ep is not None:
+                    until_ep = parsed_ep
+                    cd_rec["until_epoch"] = round(until_ep, 2)
+            if "remaining_sec" not in cd_rec and until_ep > 0.0:
+                cd_rec["remaining_sec"] = max(0, int(round(until_ep - now)))
         is_cooling = cd_rec is not None
         if is_cooling:
             cooling_set.add(w)

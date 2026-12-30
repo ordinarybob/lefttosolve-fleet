@@ -654,7 +654,12 @@ def _run_bundle_launcher_checks(
                 f"rc={iso_reg.returncode} stdout={iso_reg.stdout!r} stderr={iso_reg.stderr!r}"
             )
         reg_data = json.loads(iso_reg.stdout or "{}")
-        if not isinstance(reg_data, dict):
+        valid_reg = isinstance(reg_data, dict) or (
+            isinstance(reg_data, list)
+            and bool(reg_data)
+            and all(isinstance(item, dict) and item.get("ok") is True for item in reg_data)
+        )
+        if not valid_reg:
             raise AssertionError(f"Unexpected harness register JSON payload: {reg_data!r}")
         cmd_launcher = bundle_root / "LeftToSolve Fleet.command"
         cmd_ver = subprocess.check_output(

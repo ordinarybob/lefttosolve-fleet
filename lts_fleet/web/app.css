@@ -2773,7 +2773,9 @@ body.is-resizing-rail * {
     flex: 1 1 auto;
     height: clamp(220px, 42vh, 560px);
     min-height: 160px;
-    max-height: none;
+    max-height: 60vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .rail-shell.has-custom-height .feed-mini-list,
@@ -2783,16 +2785,22 @@ body.is-resizing-rail * {
     max-height: 360px;
   }
 
-  .rail-shell .feed-harness-group:only-child[open],
-  .rail-shell .feed-harness-group:only-child[open] > .feed-harness-body,
-  .rail-shell .feed-item-dropdown:only-child[open],
-  .rail-shell .feed-item-dropdown:only-child[open] > .feed-dropdown-body,
-  .rail-shell .feed-item-dropdown:only-child[open] .feed-transcript-wrap {
-    flex: 1 1 auto;
+  .feed-rail-left .rail-shell .feed-item-dropdown:only-child[open] .feed-transcript-stream {
+    flex: 0 0 auto;
+    height: max(180px, calc(var(--rail-left-h, min(82vh, calc(100vh - 130px))) - 290px));
+    min-height: 180px;
+    max-height: max(180px, calc(var(--rail-left-h, min(82vh, calc(100vh - 130px))) - 240px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
-  .rail-shell .feed-item-dropdown:only-child[open] .feed-transcript-stream {
-    height: auto;
+  .feed-rail-right .rail-shell .feed-item-dropdown:only-child[open] .feed-transcript-stream {
+    flex: 0 0 auto;
+    height: max(180px, calc(var(--rail-right-h, min(82vh, calc(100vh - 130px))) - 290px));
+    min-height: 180px;
+    max-height: max(180px, calc(var(--rail-right-h, min(82vh, calc(100vh - 130px))) - 240px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 }
 
@@ -3160,6 +3168,7 @@ details[open] > summary .feed-chevron {
   resize: none;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -3172,6 +3181,7 @@ details[open] > summary .feed-chevron {
 }
 
 .tx-entry {
+  flex-shrink: 0;
   min-width: 0;
   overflow-wrap: anywhere;
 }

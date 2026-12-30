@@ -2495,6 +2495,7 @@ class FleetCoreTests(unittest.TestCase):
 
         with mock.patch("lts_fleet.backend.sys.platform", "win32"), \
              mock.patch("lts_fleet.backend._WIN_COMPILE_RETRY_DELAY_SEC", 0.0), \
+             mock.patch.object(self.cfg, "resolve_elan_env", return_value=dict(os.environ)), \
              mock.patch.object(self.cfg, "resolve_lake", return_value="/fake/lake"), \
              mock.patch("lts_fleet.backend.CompileSlotGate.acquire", return_value=0.0), \
              mock.patch("lts_fleet.backend.CompileSlotGate.release", return_value=None), \
@@ -2512,9 +2513,9 @@ class FleetCoreTests(unittest.TestCase):
             DEFAULT_CONFIG,
             DEFAULT_MAX_NON_PROOF_BYTES,
             DEFAULT_MAX_PROOF_BYTES,
+            DEFAULT_POOL,
             derive_rss_cap_mb,
         )
-        from lts_fleet.overseer import validate_config
 
         self.assertEqual(lts_fleet.__version__, "0.4.2")
         self.assertEqual(CI_MEMORY_CEILING_MB, 16384)
@@ -2527,72 +2528,18 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(derive_rss_cap_mb(20000, verify=True), 22048)
 
         self.assertIs(DEFAULT_CONFIG["hygiene"]["orphan_guard_enabled"], True)
-        self.assertNotIn("daily_budget_usd", DEFAULT_CONFIG["pools"][0])
-        self.assertNotIn("max_attempt_minutes", DEFAULT_CONFIG["pools"][0])
-        for k in ("rss_cap_mb", "verify_rss_cap_mb"):
-            self.assertNotIn(k, DEFAULT_CONFIG["resources"])
-        for k in ("orphan_guard_enforce", "max_worker_rss_mb"):
-            self.assertNotIn(k, DEFAULT_CONFIG["hygiene"])
-        for k in ("north_star_metric", "ci_memory_ceiling_mb"):
-            self.assertNotIn(k, DEFAULT_CONFIG["overseer"])
-
-        legacy_path = self.ws / "legacy_fleet.config.json"
-        legacy_doc = {
-            "schema_version": 2,
-            "github_handle": "testuser",
-            "workspace_dir": str(self.ws),
-            "pools": [
-                {
-                    "name": "default",
-                    "harness": "antigravity",
-                    "workers": 2,
-                    "worker_names": ["a", "b"],
-                    "daily_budget_usd": 25.0,
-                    "max_attempt_minutes": 45,
-                }
-            ],
-            "resources": {
-                "rss_cap_mb": 4096,
-                "verify_rss_cap_mb": 16384,
-            },
-            "hygiene": {
-                "enabled": True,
-                "orphan_guard_enabled": True,
-                "orphan_guard_enforce": True,
-                "max_worker_rss_mb": 12288,
-            },
-            "overseer": {
-                "north_star_metric": "custom_metric",
-                "ci_memory_ceiling_mb": 12000,
-            },
-            "submission": {"mode": "site", "submitters": 1},
-            "backend": {"provider": "local", "fallback_local": True, "nodes": [{"id": "local", "transport": "local"}]},
-        }
-        legacy_path.write_text(json.dumps(legacy_doc, indent=2), encoding="utf-8")
-
-        loaded = FleetConfig.load(explicit_path=str(legacy_path), allow_corrupt=False)
-        report = validate_config(loaded)
-        self.assertTrue(report["ok"], report)
-        self.assertEqual(report["errors"], [])
-        self.assertNotIn("daily_budget_usd", loaded.data["pools"][0])
-        self.assertNotIn("max_attempt_minutes", loaded.data["pools"][0])
-        self.assertNotIn("rss_cap_mb", loaded.data["resources"])
-        self.assertNotIn("verify_rss_cap_mb", loaded.data["resources"])
-        self.assertNotIn("orphan_guard_enforce", loaded.data["hygiene"])
-        self.assertNotIn("max_worker_rss_mb", loaded.data["hygiene"])
-        self.assertNotIn("north_star_metric", loaded.data["overseer"])
-        self.assertNotIn("ci_memory_ceiling_mb", loaded.data["overseer"])
-
-        loaded.save()
-        saved_raw = json.loads(legacy_path.read_text(encoding="utf-8"))
-        for cut_key in ("daily_budget_usd", "max_attempt_minutes"):
-            self.assertNotIn(cut_key, saved_raw["pools"][0])
-        for cut_key in ("rss_cap_mb", "verify_rss_cap_mb"):
-            self.assertNotIn(cut_key, saved_raw["resources"])
-        for cut_key in ("orphan_guard_enforce", "max_worker_rss_mb"):
-            self.assertNotIn(cut_key, saved_raw["hygiene"])
-        for cut_key in ("north_star_metric", "ci_memory_ceiling_mb"):
-            self.assertNotIn(cut_key, saved_raw["overseer"])
+        example_cfg = json.loads((REPO_ROOT / "fleet.config.example.json").read_text(encoding="utf-8"))
+        for doc in (DEFAULT_CONFIG, example_cfg):
+            self.assertNotIn("daily_budget_usd", doc["pools"][0])
+            self.assertNotIn("max_attempt_minutes", doc["pools"][0])
+            for k in ("rss_cap_mb", "verify_rss_cap_mb"):
+                self.assertNotIn(k, doc["resources"])
+            for k in ("orphan_guard_enforce", "max_worker_rss_mb"):
+                self.assertNotIn(k, doc["hygiene"])
+            for k in ("north_star_metric", "ci_memory_ceiling_mb"):
+                self.assertNotIn(k, doc["overseer"])
+        self.assertNotIn("daily_budget_usd", DEFAULT_POOL)
+        self.assertNotIn("max_attempt_minutes", DEFAULT_POOL)
 
     def test_check_max_proof_bytes_split_proof_vs_non_proof_defaults(self) -> None:
         from lts_fleet import lean_ops

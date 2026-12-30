@@ -304,6 +304,7 @@
     serverStopped: false,
     poolActionInFlight: new Set(),
     currentLogDaemon: "",
+    currentInboxWorker: "",
     activeModalId: "",
     modalPrevFocus: null,
     workspaceEpoch: 0,
@@ -2246,7 +2247,8 @@
       return { text: pctMatch ? `${Math.round(Number(pctMatch[1]))}% scratch work` : "Heavy scratch work", raw };
     }
     if (code === "RERUN_SERIES_BLOAT") {
-      return { text: numMatch ? `${numMatch[1]} repeat drafts` : "Repeat drafts", raw };
+      if (/\(\s*old\s*:/i.test(raw)) return null;
+      return { text: numMatch ? `Repeating scratch drafts (${numMatch[1]})` : "Repeating scratch drafts", raw };
     }
     if (code === "LONG_CLAIM") {
       return { text: mMatch ? `Claimed ${Math.round(Number(mMatch[1]))}m` : "Long claim", raw };
@@ -2319,6 +2321,49 @@
         isProjectPaused ? "Fleet is Project-Paused" : "Fleet is Paused"
       );
       setText("paused-banner-detail", formatPauseBannerDetail(pauseReason));
+    }
+
+    const workersForBanner = Array.isArray(audit.workers) ? audit.workers : [];
+    const coolingWorkers = workersForBanner.filter((w) => w && (w.state === "QUOTA_COOLDOWN" || w.cooldown));
+    const liveStatusBanner = $("ov-live-status-banner");
+    const clearCooldownBannerBtn = $("btn-banner-clear-cooldown");
+    if (liveStatusBanner) {
+      const rtBanner = data.realtime_metrics && typeof data.realtime_metrics === "object" ? data.realtime_metrics : {};
+      const servicesUpNow = Number((audit.daemons && audit.daemons.running_count) || 0) > 0;
+      const anyCliActiveNow = Number(rtBanner.active_cli_solvers_count ?? 0) > 0;
+      if (!isPaused && !fleetBlockedExt && coolingWorkers.length > 0) {
+        liveStatusBanner.className = "banner banner-warn";
+        setText("ov-live-status-title", "Solving paused on cooldown");
+        const parts = coolingWorkers.map((w) => {
+          const info = formatCooldownSummary(w.cooldown);
+          return `solver-${w.worker} is waiting ${info.detail}${info.reason ? ` — reason: ${info.reason}` : ""}`;
+        });
+        setText("ov-live-status-detail", `${parts.join("; ")}.`);
+        if (clearCooldownBannerBtn) {
+          clearCooldownBannerBtn.hidden = false;
+          clearCooldownBannerBtn.setAttribute(
+            "data-worker",
+            coolingWorkers.length === 1 ? String(coolingWorkers[0].worker || "") : ""
+          );
+          toggleHidden("btn-banner-clear-cooldown", false);
+        }
+        toggleHidden("ov-live-status-banner", false);
+      } else if (!isPaused && !fleetBlockedExt && servicesUpNow && !anyCliActiveNow && Number(rtBanner.active_mcp_solvers_count ?? 0) === 0) {
+        liveStatusBanner.className = "banner banner-info";
+        setText("ov-live-status-title", "No solvers running");
+        setText("ov-live-status-detail", "Background services are live, but no solver is currently running. Click Start Fleet to begin solving.");
+        if (clearCooldownBannerBtn) {
+          clearCooldownBannerBtn.hidden = true;
+          toggleHidden("btn-banner-clear-cooldown", true);
+        }
+        toggleHidden("ov-live-status-banner", false);
+      } else {
+        if (clearCooldownBannerBtn) {
+          clearCooldownBannerBtn.hidden = true;
+          toggleHidden("btn-banner-clear-cooldown", true);
+        }
+        toggleHidden("ov-live-status-banner", true);
+      }
     }
 
     // Dual Summary Cards: This Fleet (Realtime) vs. LeftToSolve.com (Attributed)
@@ -2508,6 +2553,16 @@
     const modeKey = host.aggressiveness || "balanced";
     const modeMeta = SPEED_FLAVORS[modeKey];
     setText("ov-mode-badge", modeMeta ? `${modeMeta.title} — ${modeMeta.flavor}` : modeKey);
+    const resSubEl = $("ov-resources-subtitle");
+    if (resSubEl) {
+      if (overviewRemoteOnly) {
+        resSubEl.textContent = `Remote proof checking via ${audit.backend || "remote backend"}`;
+      } else {
+        resSubEl.innerHTML = `Live RAM headroom &amp; Lean 4 compile capacity &middot; <span id="ov-mode-badge">${esc(modeMeta ? `${modeMeta.title} — ${modeMeta.flavor}` : modeKey)}</span>`;
+      }
+    }
+    toggleHidden("ov-local-ram-block", overviewRemoteOnly);
+    toggleHidden("ov-local-cpu-strip", overviewRemoteOnly);
     setText(
       "ov-ram-text",
       `${ramUsed.toFixed(1)} / ${ramTotal.toFixed(1)} GiB (${host.ram_used_pct ?? 0}%)`
@@ -2766,8 +2821,11 @@
                       : "Just started";
 
             const statusParts = [];
-            if (w.state === "QUOTA_COOLDOWN" || w.cooldown) {
-              statusParts.push(`<span class="badge badge-warn">Cooldown</span>`);
+            const isWorkerCooling = w.state === "QUOTA_COOLDOWN" || Boolean(w.cooldown);
+            if (isWorkerCooling) {
+              const cdInfo = formatCooldownSummary(w.cooldown);
+              const cdTip = cdInfo.reason ? `Reason: ${cdInfo.reason}` : "Worker is temporarily paused on cooldown";
+              statusParts.push(`<span class="badge badge-warn" title="${esc(cdTip)}">Cooldown &middot; ${esc(cdInfo.detail)}</span>`);
             } else if (isCliWorker && !cliRunning) {
               statusParts.push(
                 !hasEverRun
@@ -2794,7 +2852,7 @@
 
             const isUnconfigured = realFlags.includes("UNCONFIGURED_WORKER");
             if (realFlags.length) {
-              const humanized = realFlags.map((f) => humanizeWorkerFlag(f)).filter((h) => h.text);
+              const humanized = realFlags.map((f) => humanizeWorkerFlag(f)).filter((h) => h && h.text);
               humanized.slice(0, 2).forEach((h) => {
                 statusParts.push(`<span class="badge badge-warn" title="${esc(h.raw)}">${esc(h.text)}</span>`);
               });
@@ -2802,17 +2860,23 @@
                 const restRaws = humanized.slice(2).map((h) => h.raw).join(" · ");
                 statusParts.push(`<span class="badge badge-warn" title="${esc(restRaws)}">+${humanized.length - 2} more</span>`);
               }
-            } else if (hasEverRun) {
+            } else if (hasEverRun && !isWorkerCooling) {
               statusParts.push(
                 `<span class="badge badge-ok" title="No automatic flags">Healthy</span>`
               );
             }
 
             const actionParts = [];
+            if (isWorkerCooling) {
+              actionParts.push(
+                `<button type="button" class="btn btn-primary btn-xs js-clear-cooldown" data-worker="${esc(w.worker)}" title="Clear cooldown and restart solver-${esc(w.worker)}">Resume Now</button>`
+              );
+            }
             const unreadCount = Number(w.unread_inbox || 0);
             if (unreadCount > 0) {
+              const noteWord = unreadCount === 1 ? "note" : "notes";
               actionParts.push(
-                `<button type="button" class="badge badge-warn badge-btn js-open-inbox" data-worker="${esc(w.worker)}">${esc(unreadCount)} unread</button>`
+                `<button type="button" class="badge badge-warn badge-btn js-open-inbox" data-worker="${esc(w.worker)}" title="Note from the Overseer waiting for solver-${esc(w.worker)} to read (click to view or dismiss)">${esc(unreadCount)} ${noteWord}</button>`
               );
             }
 
@@ -2945,7 +3009,7 @@
         });
       if (Number.isFinite(rescueCount) && rescueCount > 0) {
         pills.push(
-          `<span class="badge badge-accent" title="Partially completed proofs saved for resume">${esc(rescueCount)} partial proof${rescueCount === 1 ? "" : "s"} ready to resume</span>`
+          `<span class="badge badge-muted" title="Partially completed proofs stored in claims/rescue/">${esc(rescueCount)} saved partial proof${rescueCount === 1 ? "" : "s"} (solvers pick these up automatically when active)</span>`
         );
       }
       if (unsystematized.length > 0) {
@@ -3793,7 +3857,10 @@
       subText = parts.join(" · ");
     } else {
       const me = formatModelEffortSummary(item.effective_model, item.effective_effort);
-      if (item.current_problem) {
+      if (String(item.state || "").toUpperCase() === "QUOTA_COOLDOWN" || item.cooldown) {
+        const cdInfo = formatCooldownSummary(item.cooldown);
+        subText = `Cooldown · ${cdInfo.short}`;
+      } else if (item.current_problem) {
         subText = item.current_problem;
       } else if (me) {
         subText = me;
@@ -3824,9 +3891,13 @@
       actions.push(`<button type="button" class="btn btn-secondary btn-xs js-open-log" data-daemon="${esc(item.log_daemon)}">Raw Log</button>`);
     }
     if (kind === "solver" && item.worker) {
+      if (String(item.state || "").toUpperCase() === "QUOTA_COOLDOWN" || item.cooldown) {
+        actions.push(`<button type="button" class="btn btn-primary btn-xs js-clear-cooldown" data-worker="${esc(item.worker)}">Resume Now</button>`);
+      }
       actions.push(`<button type="button" class="btn btn-secondary btn-xs js-jump-worker-prompt" data-worker="${esc(item.worker)}">Prompt</button>`);
       if (Number(item.unread_inbox || 0) > 0) {
-        actions.push(`<button type="button" class="badge badge-warn badge-btn js-open-inbox" data-worker="${esc(item.worker)}">${esc(item.unread_inbox)} unread</button>`);
+        const nWord = Number(item.unread_inbox) === 1 ? "note" : "notes";
+        actions.push(`<button type="button" class="badge badge-warn badge-btn js-open-inbox" data-worker="${esc(item.worker)}" title="Note from the Overseer waiting for solver-${esc(item.worker)} to read (click to view or dismiss)">${esc(item.unread_inbox)} ${nWord}</button>`);
       }
     } else if (kind === "overseer") {
       actions.push(`<button type="button" class="btn btn-secondary btn-xs js-open-overseer-prompt" data-harness="${esc(item.harness || "")}">Prompt</button>`);
@@ -3999,10 +4070,19 @@
         const k = el.getAttribute("data-feed-scroll-key");
         if (k && k.startsWith("tx:")) {
           const fid = k.slice(3);
-          if (state.feedPinnedBottom.get(fid) !== false) {
+          const pinned = state.feedPinnedBottom.get(fid) !== false;
+          if (pinned) {
             el.scrollTop = el.scrollHeight;
-            return;
+          } else if (savedScrolls.has(k)) {
+            el.scrollTop = savedScrolls.get(k);
           }
+          const safeId = CSS.escape ? CSS.escape(fid) : fid;
+          const jumpBtn = listEl.querySelector(`[data-tx-jump-btn="${safeId}"]`);
+          if (jumpBtn) {
+            const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+            jumpBtn.classList.toggle("hidden", pinned || dist <= 40);
+          }
+          return;
         }
         if (savedScrolls.has(k)) el.scrollTop = savedScrolls.get(k);
       });
@@ -4698,12 +4778,133 @@
     }
   }
 
+  function formatCooldownSummary(cd) {
+    const rec = cd && typeof cd === "object" ? cd : {};
+    let remSec = Number(rec.remaining_sec);
+    if (!Number.isFinite(remSec) || remSec <= 0) {
+      const untilEp = Number(rec.until_epoch);
+      if (Number.isFinite(untilEp) && untilEp > 0) {
+        remSec = Math.max(0, Math.round(untilEp - Date.now() / 1000));
+      } else if (rec.until_utc) {
+        const ms = Date.parse(String(rec.until_utc));
+        if (Number.isFinite(ms)) remSec = Math.max(0, Math.round((ms - Date.now()) / 1000));
+      }
+    }
+    const mins = Number.isFinite(remSec) && remSec > 0 ? Math.max(1, Math.ceil(remSec / 60)) : 0;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    const shortTxt = mins <= 0 ? "expiring" : hrs > 0 ? (remMins > 0 ? `${hrs}h ${remMins}m left` : `${hrs}h left`) : `${mins}m left`;
+    let untilTxt = "";
+    if (rec.until_utc) {
+      const dt = new Date(String(rec.until_utc));
+      if (Number.isFinite(dt.getTime())) {
+        untilTxt = dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      }
+    }
+    const detail = untilTxt ? `${shortTxt} (until ${untilTxt})` : shortTxt;
+    const rawReason = String(rec.reason || "").trim().toLowerCase();
+    const reason =
+      !rawReason || rawReason === "quota" || rawReason === "rate_limit" || rawReason === "429"
+        ? "rate limit / quota"
+        : String(rec.reason).trim();
+    return { short: shortTxt, detail, reason, untilTxt, remainingSec: Number.isFinite(remSec) ? remSec : 0 };
+  }
+
+  async function clearCooldownAndResume({ worker = "", pool = "", btn = null } = {}) {
+    if (btn) btn.disabled = true;
+    state.overviewReqSeq += 1;
+    try {
+      const { ok, data } = await api("POST", "/api/pools/cooldown/clear", {
+        worker: String(worker || ""),
+        pool: String(pool || ""),
+        auto_start: true,
+      });
+      if (!ok || !data || !data.ok) {
+        toast((data && data.error) || "Could not clear cooldown.", "err");
+      } else {
+        const who = worker ? `solver-${worker}` : pool ? `pool ${pool}` : "fleet";
+        toast(`Cleared cooldown for ${who} and resumed.`, "ok");
+        broadcastSync("config_saved");
+      }
+      await refreshOverview({ silent: true, force: true });
+    } catch (err) {
+      if (!err.handled) toast(`Could not clear cooldown: ${err.message}`, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderInboxMessages(workerName, msgsRaw) {
+    const listEl = $("modal-inbox-list");
+    const ackAllBtn = $("btn-inbox-ack-all");
+    const msgs = Array.isArray(msgsRaw) ? msgsRaw.slice().reverse() : [];
+    const hasUnread = msgs.some((m) => m && !m.acked);
+    if (ackAllBtn) toggleHidden("btn-inbox-ack-all", !hasUnread);
+    if (!listEl) return;
+    if (!msgs.length) {
+      listEl.innerHTML = `<div class="feed-item"><span class="muted">No Overseer notes for solver-${esc(workerName)}.</span></div>`;
+      return;
+    }
+    listEl.innerHTML = msgs
+      .map((m) => {
+        const sev = String(m.severity || "info").toLowerCase();
+        const sevCls =
+          sev === "urgent" ? "badge-err" : sev === "warn" ? "badge-warn" : "badge-muted";
+        const ackBadge = m.acked
+          ? `<span class="badge badge-muted">Read by solver-${esc(workerName)}</span>`
+          : `<span class="badge badge-accent">Waiting for solver-${esc(workerName)}</span>`;
+        const dismissBtn = m.acked
+          ? ""
+          : `<button type="button" class="btn btn-secondary btn-xs js-ack-inbox-msg" data-worker="${esc(workerName)}" data-msg-id="${esc(m.id || "")}">Mark Read</button>`;
+        return `<div class="feed-item">
+          <div>
+            <div class="btn-row mb-8">
+              <span class="badge ${sevCls}">${esc(sev.toUpperCase())}</span>
+              ${ackBadge}
+              <span class="small muted mono">${esc(m.sender || "overseer")}</span>
+              ${dismissBtn}
+            </div>
+            <div>${esc(m.message || "")}</div>
+          </div>
+          <span class="feed-ts mono">${esc(fmtTimeShort(m.ts))}</span>
+        </div>`;
+      })
+      .join("");
+  }
+
+  async function ackInboxMessage(workerName, messageId = "", btn = null) {
+    if (!workerName) return;
+    if (btn) btn.disabled = true;
+    try {
+      const { ok, data } = await api("POST", "/api/overseer/inbox/ack", {
+        worker: String(workerName),
+        message_id: String(messageId || ""),
+      });
+      if (!ok || !data || !data.ok) {
+        toast((data && data.error) || "Could not mark note as read.", "err");
+        return;
+      }
+      renderInboxMessages(workerName, data.messages || []);
+      await refreshOverview({ silent: true, force: true });
+    } catch (err) {
+      if (!err.handled) toast(`Could not mark note as read: ${err.message}`, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function openInboxModal(workerName) {
     if (!workerName) return;
-    setText("modal-inbox-title", `Worker Inbox — solver-${workerName}`);
+    state.currentInboxWorker = String(workerName);
+    setText("modal-inbox-title", `Overseer Notes for solver-${workerName}`);
+    setText(
+      "modal-inbox-sub",
+      `Instructions from the Overseer queued for solver-${workerName} to read on its next turn. Click Mark Read to dismiss now.`
+    );
+    toggleHidden("btn-inbox-ack-all", true);
     const listEl = $("modal-inbox-list");
     if (listEl) {
-      listEl.innerHTML = `<div class="feed-item"><span class="muted">Loading inbox messages...</span></div>`;
+      listEl.innerHTML = `<div class="feed-item"><span class="muted">Loading notes...</span></div>`;
     }
     openModal("modal-inbox");
 
@@ -4715,37 +4916,11 @@
         `/api/overseer/inbox?worker=${encodeURIComponent(workerName)}&unread=0`
       );
       if (reqSeq !== state.inboxReqSeq || wsEpoch !== state.workspaceEpoch) return;
-      const msgs = Array.isArray(data.messages) ? data.messages.slice().reverse() : [];
-      if (!listEl) return;
-      if (!msgs.length) {
-        listEl.innerHTML = `<div class="feed-item"><span class="muted">No inbox messages recorded for solver-${esc(workerName)}.</span></div>`;
-        return;
-      }
-      listEl.innerHTML = msgs
-        .map((m) => {
-          const sev = String(m.severity || "info").toLowerCase();
-          const sevCls =
-            sev === "urgent" ? "badge-err" : sev === "warn" ? "badge-warn" : "badge-muted";
-          const ackBadge = m.acked
-            ? `<span class="badge badge-muted">Acked</span>`
-            : `<span class="badge badge-accent">Unread</span>`;
-          return `<div class="feed-item">
-            <div>
-              <div class="btn-row mb-8">
-                <span class="badge ${sevCls}">${esc(sev.toUpperCase())}</span>
-                ${ackBadge}
-                <span class="small muted mono">${esc(m.sender || "overseer")}</span>
-              </div>
-              <div>${esc(m.message || "")}</div>
-            </div>
-            <span class="feed-ts mono">${esc(fmtTimeShort(m.ts))}</span>
-          </div>`;
-        })
-        .join("");
+      renderInboxMessages(workerName, data.messages || []);
     } catch (err) {
       if (reqSeq !== state.inboxReqSeq || wsEpoch !== state.workspaceEpoch) return;
       if (listEl) {
-        listEl.innerHTML = `<div class="feed-item"><span class="badge badge-err">Error reading inbox: ${esc(err.message)}</span></div>`;
+        listEl.innerHTML = `<div class="feed-item"><span class="badge badge-err">Error reading notes: ${esc(err.message)}</span></div>`;
       }
     }
   }
@@ -10933,6 +11108,25 @@
       });
     }
 
+    const clearCooldownBannerBtn = $("btn-banner-clear-cooldown");
+    if (clearCooldownBannerBtn) {
+      clearCooldownBannerBtn.addEventListener("click", () => {
+        clearCooldownAndResume({
+          worker: clearCooldownBannerBtn.getAttribute("data-worker") || "",
+          btn: clearCooldownBannerBtn,
+        });
+      });
+    }
+
+    const inboxAckAllBtn = $("btn-inbox-ack-all");
+    if (inboxAckAllBtn) {
+      inboxAckAllBtn.addEventListener("click", () => {
+        if (state.currentInboxWorker) {
+          ackInboxMessage(state.currentInboxWorker, "", inboxAckAllBtn);
+        }
+      });
+    }
+
     const copyOvQuick = $("btn-copy-overseer-quick");
     if (copyOvQuick) {
       copyOvQuick.addEventListener("click", () => copyPromptByKey("overseer"));
@@ -11036,6 +11230,26 @@
       if (removePoolBtn) {
         const idx = Number(removePoolBtn.getAttribute("data-pool-idx"));
         if (Number.isInteger(idx)) removeSettingsPoolRow(idx);
+        return;
+      }
+
+      const clearCdBtn = target.closest(".js-clear-cooldown");
+      if (clearCdBtn) {
+        clearCooldownAndResume({
+          worker: clearCdBtn.getAttribute("data-worker") || "",
+          pool: clearCdBtn.getAttribute("data-pool") || "",
+          btn: clearCdBtn,
+        });
+        return;
+      }
+
+      const ackMsgBtn = target.closest(".js-ack-inbox-msg");
+      if (ackMsgBtn) {
+        ackInboxMessage(
+          ackMsgBtn.getAttribute("data-worker") || "",
+          ackMsgBtn.getAttribute("data-msg-id") || "",
+          ackMsgBtn
+        );
         return;
       }
 

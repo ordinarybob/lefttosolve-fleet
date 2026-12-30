@@ -33,6 +33,7 @@ from . import __version__
 from .backend import BackendHealth, load_backend
 from .claims import (
     block_external,
+    clear_worker_cooldown,
     get_active_cooldowns,
     halt_state,
     is_paused,
@@ -45,8 +46,6 @@ from .config import (
     DEFAULT_CONFIG,
     DEFAULT_MAX_PROOF_BYTES,
     DEFAULT_POOL,
-    LEGACY_IGNORED_POOL_KEYS,
-    LEGACY_IGNORED_SECTION_KEYS,
     MAX_WORKERS,
     REDACTED_SENTINEL,
     SERVER_LEASE_CAP,
@@ -90,6 +89,7 @@ from .daemon_ctl import (
 from .events import (
     FEED_EVENT_KINDS,
     _tail_lines_from_eof,
+    ack_inbox,
     post_inbox_message,
     read_events,
     read_inbox,
@@ -993,10 +993,7 @@ def _sanitize_baseline_config(current_data: Any) -> dict[str, Any]:
                 continue
 
             bound_sec = CONFIG_FIELD_BOUNDS.get(k)
-            ignored_sec = LEGACY_IGNORED_SECTION_KEYS.get(k, frozenset())
             for sk, sv in v.items():
-                if sk in ignored_sec:
-                    continue
                 spec = bound_sec.get(sk) if bound_sec is not None else None
                 if spec is not None:
                     if spec.get("allow_none") and sv is None:
@@ -1655,16 +1652,6 @@ def validate_settings_payload(
     out["schema_version"] = CONFIG_SCHEMA_VERSION
     for legacy_key in _LEGACY_CONFIG_KEYS:
         out.pop(legacy_key, None)
-    for sec_name, ignored_keys in LEGACY_IGNORED_SECTION_KEYS.items():
-        sec_val = out.get(sec_name)
-        if isinstance(sec_val, dict):
-            for legacy_k in ignored_keys:
-                sec_val.pop(legacy_k, None)
-    if isinstance(out.get("pools"), list):
-        for pool in out["pools"]:
-            if isinstance(pool, dict):
-                for legacy_k in LEGACY_IGNORED_POOL_KEYS:
-                    pool.pop(legacy_k, None)
 
     if "backend" in payload and "backend.nodes" not in errors:
         eff_nodes = out.get("backend", {}).get("nodes") if isinstance(out.get("backend"), dict) else None
@@ -2917,6 +2904,11 @@ class FleetService:
                     isinstance(snap_any.get("backend"), str)
                     and snap_any["backend"].strip().lower() != cfg_be_provider
                 )
+                or (
+                    isinstance(snap_any.get("host"), dict)
+                    and str(snap_any["host"].get("aggressiveness") or "").strip().lower()
+                    not in ("", str(cfg.aggressiveness or "").strip().lower())
+                )
             )
             snap_halt = snap_any.get("halt") if isinstance(snap_any.get("halt"), dict) else {}
             halt_changed = bool(
@@ -3614,6 +3606,83 @@ class FleetService:
         cfg = self.load_config(allow_corrupt=True)
         w = normalize_worker_id(worker, allow_empty=False)
         return {"worker": w, "messages": read_inbox(cfg, w, unread_only=bool(unread_only))}
+
+    def ack_worker_inbox(
+        self,
+        worker: str,
+        *,
+        message_id: str = "",
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
+            w = normalize_worker_id(worker, allow_empty=False)
+            mid = (message_id or "").strip()
+            msg_ids = [mid] if mid else None
+            acked = ack_inbox(cfg, w, msg_ids=msg_ids)
+            return {
+                "ok": True,
+                "worker": w,
+                "acked": int(acked),
+                "messages": read_inbox(cfg, w, unread_only=False),
+            }
+
+    def clear_cooldown(
+        self,
+        *,
+        worker: str = "",
+        pool: str = "",
+        auto_start: bool = True,
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
+            w = normalize_worker_id(worker, allow_empty=True) if (worker or "").strip() else ""
+            p = (pool or "").strip().lower()
+            cleared = clear_worker_cooldown(cfg, worker=w, pool=p)
+            started: list[dict[str, Any]] = []
+            if auto_start:
+                halt = halt_state(cfg)
+                if not halt["paused"] and not halt["blocked_external"]:
+                    target_pools: list[str] = []
+                    if p:
+                        target_pools.append(p)
+                    elif w:
+                        wp = cfg.worker_pool(w)
+                        if isinstance(wp, dict) and wp.get("name"):
+                            target_pools.append(str(wp["name"]).strip().lower())
+                    else:
+                        target_pools = [
+                            str(pl.get("name") or "").strip().lower()
+                            for pl in cfg.pools
+                            if isinstance(pl, dict) and pl.get("name")
+                        ]
+                    seen: set[str] = set()
+                    for tp in target_pools:
+                        if not tp or tp in seen:
+                            continue
+                        seen.add(tp)
+                        p_cfg = next(
+                            (
+                                pl
+                                for pl in cfg.pools
+                                if isinstance(pl, dict) and str(pl.get("name") or "").strip().lower() == tp
+                            ),
+                            None,
+                        )
+                        if not p_cfg:
+                            continue
+                        harness = str(p_cfg.get("harness") or "").strip().lower()
+                        if harness not in CLI_DISPATCH_HARNESSES:
+                            continue
+                        try:
+                            started.append(start_pool_workers(cfg, tp))
+                        except Exception as exc:
+                            started.append({"ok": False, "pool": tp, "error": sanitize_error_for_client(exc)})
+            self._invalidate_backend_health_cache()
+            return {"ok": True, "cleared": int(cleared), "started": started}
 
     def prune_scratch_files(
         self,

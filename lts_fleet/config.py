@@ -188,18 +188,6 @@ CI_MEMORY_CEILING_MB: int = 16384
 DEFAULT_MAX_PROOF_BYTES: int = 1894400
 DEFAULT_MAX_NON_PROOF_BYTES: int = 524288
 
-LEGACY_IGNORED_POOL_KEYS: frozenset[str] = frozenset(
-    {
-        "daily_budget_usd",
-        "max_attempt_minutes",
-    }
-)
-LEGACY_IGNORED_SECTION_KEYS: dict[str, frozenset[str]] = {
-    "resources": frozenset({"rss_cap_mb", "verify_rss_cap_mb"}),
-    "hygiene": frozenset({"orphan_guard_enforce", "max_worker_rss_mb"}),
-    "overseer": frozenset({"north_star_metric", "ci_memory_ceiling_mb"}),
-}
-
 DEFAULT_POOL: dict[str, Any] = {
     "name": "default",
     "harness": "antigravity",
@@ -279,21 +267,6 @@ def derive_rss_cap_mb(lean_memory_mb: int, *, verify: bool = False) -> int:
     if verify:
         return min(max(int(lean_memory_mb) + 2048, CI_MEMORY_CEILING_MB), mem_max + 2048)
     return min(max(int(lean_memory_mb) + 1024, 4096), mem_max + 1024)
-
-
-def _strip_legacy_ignored_keys(data: dict[str, Any]) -> None:
-    """Strip retired pool and section keys in place."""
-    for sec_name, ignored_keys in LEGACY_IGNORED_SECTION_KEYS.items():
-        sec_val = data.get(sec_name)
-        if isinstance(sec_val, dict):
-            for legacy_k in ignored_keys:
-                sec_val.pop(legacy_k, None)
-    pools_val = data.get("pools")
-    if isinstance(pools_val, list):
-        for pool in pools_val:
-            if isinstance(pool, dict):
-                for legacy_k in LEGACY_IGNORED_POOL_KEYS:
-                    pool.pop(legacy_k, None)
 
 
 def _defaults_from_bounds(section: str) -> dict[str, Any]:
@@ -2462,8 +2435,7 @@ def normalize_pools(raw_pools: Any) -> list[dict[str, Any]]:
 
     total_workers = 0
     for idx, item in enumerate(raw_pools):
-        cleaned_item = {k: v for k, v in item.items() if k not in LEGACY_IGNORED_POOL_KEYS}
-        p = _deep_merge(DEFAULT_POOL, cleaned_item)
+        p = _deep_merge(DEFAULT_POOL, item)
         name = str(p.get("name") or "").strip().lower()
         if not name or not _VALID_POOL_NAME_RE.fullmatch(name):
             raise ValueError(f"pools[{idx}].name {name!r} must match ^[a-z0-9][a-z0-9_-]{{0,63}}$.")
@@ -3020,7 +2992,6 @@ class FleetConfig:
                 raise TypeError(f"{key} must be an object")
 
         merged = _deep_merge(DEFAULT_CONFIG, raw)
-        _strip_legacy_ignored_keys(merged)
         merged["schema_version"] = CONFIG_SCHEMA_VERSION
         merged["pools"] = normalize_pools(raw.get("pools"))
 
@@ -3130,7 +3101,6 @@ class FleetConfig:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             lock_path = self.config_path.with_name(self.config_path.name + ".lock")
             payload_data = copy.deepcopy(self.data)
-            _strip_legacy_ignored_keys(payload_data)
             payload = json.dumps(payload_data, indent=2, allow_nan=False) + "\n"
             with file_lock(lock_path, timeout_sec=10.0, poll_sec=0.02) as have_lock:
                 if not have_lock:

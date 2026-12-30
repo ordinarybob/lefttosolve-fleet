@@ -3268,6 +3268,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         fake_cancel = subprocess.CompletedProcess(["picker"], 0, stdout="", stderr="")
         with (
             mock.patch("lts_fleet.service.sys.platform", "win32"),
+            mock.patch("lts_fleet.service._resolve_windows_powershell", return_value="powershell.exe"),
             mock.patch("lts_fleet.service.subprocess.run", return_value=fake_ok),
         ):
             st, _, raw = client.request(
@@ -3283,6 +3284,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(b_ok["path"], str(ws_dir))
         with (
             mock.patch("lts_fleet.service.sys.platform", "win32"),
+            mock.patch("lts_fleet.service._resolve_windows_powershell", return_value="powershell.exe"),
             mock.patch("lts_fleet.service.subprocess.run", return_value=fake_cancel),
         ):
             st, _, raw = client.request(
@@ -3966,6 +3968,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         http_util._GH_TOKEN_CACHE.clear()
         with (
             mock.patch("lts_fleet.resources.sys.platform", "win32"),
+            mock.patch("lts_fleet.resources.probe_host", return_value=HostSnapshot("win32", 8, 32.0, 20.0, 12.0, 37.5)),
             mock.patch("lts_fleet.setup_init.subprocess.run", side_effect=_cap_run),
             mock.patch("lts_fleet.setup_init.subprocess.check_output", side_effect=_cap_co),
             mock.patch("lts_fleet.claims.subprocess.run", side_effect=_cap_run),

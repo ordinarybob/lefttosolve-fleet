@@ -268,7 +268,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- Boot ID tolerance & non-caching of transient empty boot ID ----------
 
-    def test_a1_3_b1_17_boot_id_matching_and_empty_cache_safety(self) -> None:
+    def test_boot_id_matching_and_empty_cache_safety(self) -> None:
         self.assertTrue(boot_id_matches("win-1000", "win-1001"))
         self.assertTrue(boot_id_matches("win-1001", "win-1000"))
         self.assertFalse(boot_id_matches("win-1000", "win-1010"))
@@ -315,7 +315,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- Problem ID, Traversal, Stage/Rescue, Ownership, Reserved Workers ----------
 
-    def test_a2_1_x2_1_b2_7_b2_11_problem_id_traversal_stage_rescue_and_ownership(self) -> None:
+    def test_problem_id_traversal_stage_rescue_and_ownership(self) -> None:
         self.assertEqual(validate_problem_id("mo-12345.R1.H1"), "mo-12345.R1.H1")
         self.assertEqual(validate_problem_id("mo-12345.lean"), "mo-12345")
         for bad_pid in (
@@ -418,7 +418,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- inject_transfer_batch_blobs strict binding & caps ----------
 
-    def test_b1_2_inject_transfer_batch_blobs_binding_and_limits(self) -> None:
+    def test_inject_transfer_batch_blobs_binding_and_limits(self) -> None:
         oma_dir = Path(self._tmp.name) / "oma_tb_sec"
         oma_dir.mkdir()
         blob1 = b"theorem OMA.solution : True := trivial\n"
@@ -516,13 +516,13 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- Clean subprocess environment strips secrets ----------
 
-    def test_b1_7_clean_subprocess_env_strips_secrets(self) -> None:
+    def test_clean_subprocess_env_strips_secrets(self) -> None:
         self.cfg.data["submission"]["ssh_key_path"] = str(self.ws / "my_submit_ed25519")
         secret_env = {
             "LTS_WORKER_TOKEN": "wk-secret-123",
             "LTS_MCP_TOKEN": "mcp-secret-456",
-            "GH_TOKEN": "ghp_1234567890abcdef1234567890abcdef1234",
-            "GITHUB_TOKEN": "ghp_abcdef1234567890abcdef1234567890abcd",
+            "GH_TOKEN": "ghp_" + "1234567890abcdef" * 2 + "1234",
+            "GITHUB_TOKEN": "ghp_" + "abcdef1234567890" * 2 + "abcd",
             "OMA_SSH_KEY": str(self.ws / "my_submit_ed25519"),
             "SSH_AUTH_SOCK": "/tmp/fake-agent.sock",
             "GIT_CONFIG_VALUE_0": "Authorization: Basic c2VjcmV0",
@@ -555,7 +555,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- HTTPCompileBackend refuses redirects without forwarding token ----------
 
-    def test_b1_8_http_compile_backend_refuses_redirects(self) -> None:
+    def test_http_compile_backend_refuses_redirects(self) -> None:
         sink_hits: list[tuple[str, str, str]] = []
         sink_lock = threading.Lock()
 
@@ -640,7 +640,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- validate_ssh_options & validate_ssh_bin ----------
 
-    def test_b1_10_ssh_options_validation_and_ssh_bin_guard(self) -> None:
+    def test_ssh_options_validation_and_ssh_bin_guard(self) -> None:
         for bad_opt in (
             "ProxyCommand=id",
             "LocalCommand=id",
@@ -685,7 +685,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- CompileWorkerServer rejects oma: on /v1/compile and mismatched target_rel on /v1/verify ----------
 
-    def test_b1_13_compile_worker_rejects_oma_on_compile_and_mismatched_verify(self) -> None:
+    def test_compile_worker_rejects_oma_on_compile_and_mismatched_verify(self) -> None:
         w_srv, client, _w_fc, w_oma = self._start_compile_worker(token="cw-sec-tok")
         hdrs = {"X-LTS-Worker-Token": w_srv.auth_token, "Content-Type": "application/json"}
         b64_src = base64.b64encode(b"theorem t : True := trivial\n").decode("ascii")
@@ -730,7 +730,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- _collect_verify_prereqs omits symlink escaping oma_dir ----------
 
-    def test_b1_15_collect_verify_prereqs_omits_escaping_symlink(self) -> None:
+    def test_collect_verify_prereqs_omits_escaping_symlink(self) -> None:
         oma_dir = Path(self._tmp.name) / "oma_sym_prereq"
         fc_dir = Path(self._tmp.name) / "fc_sym_prereq"
         (oma_dir / "proofs").mkdir(parents=True)
@@ -769,7 +769,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- Process safety, down_fleet, hygiene boundary, PS1 guard ----------
 
-    def test_b1_5_d1_1_d1_8_a3_13_process_safety_down_fleet_hygiene_and_ps1(self) -> None:
+    def test_process_safety_down_fleet_hygiene_and_ps1(self) -> None:
         for bad_pid in (True, False, 0, -1, 1, os.getpid(), os.getppid(), "123", None):
             self.assertTrue(is_protected_pid(bad_pid), f"is_protected_pid must reject {bad_pid!r}")
         safe_pid = 999991
@@ -803,6 +803,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
         )
         with (
             mock.patch("lts_fleet.resources.pid_is_alive", return_value=True),
+            mock.patch("lts_fleet.resources._linux_read_pid_stat", return_value=None),
             mock.patch("lts_fleet.daemon_ctl.terminate_process_tree") as mock_kill_tree,
         ):
             res_down = down_fleet(self.cfg, timeout_sec=0.2)
@@ -849,7 +850,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- fleet_inline and fleet_compile path & import boundaries ----------
 
-    def test_b2_1_b2_4_mcp_inline_and_compile_boundaries(self) -> None:
+    def test_mcp_inline_and_compile_boundaries(self) -> None:
         disp = FleetMcpDispatcher(self.cfg, capture_stdio=False)
         red_file = self.cfg.paths.worker_oma("a") / "reductions" / "Prob1.R1.lean"
         red_file.write_text("import Mathlib\ntheorem h1 : True := trivial\n", encoding="utf-8")
@@ -942,7 +943,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- MCP HTTP auto-token, header checks, and solver role scoping ----------
 
-    def test_b2_2_x2_13_mcp_http_auth_headers_and_solver_role(self) -> None:
+    def test_mcp_http_auth_headers_and_solver_role(self) -> None:
         mcp_srv = FleetMcpHttpServer(("127.0.0.1", 0), self.cfg, token="")
         t = threading.Thread(target=mcp_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
@@ -1043,7 +1044,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- Pool model validation & CLI dispatch command injection rejection ----------
 
-    def test_b2_3_pool_model_and_cli_command_injection_rejected(self) -> None:
+    def test_pool_model_and_cli_command_injection_rejected(self) -> None:
         self.assertEqual(validate_pool_model("gpt-5.4"), "gpt-5.4")
         self.assertEqual(validate_pool_model("openai/o3:high"), "openai/o3:high")
         for bad_model in ("--yolo", 'foo"&calc&', "%COMSPEC%", "bad\nflag", "two words", "-m"):
@@ -1074,7 +1075,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- Untrusted plugins & ProxyCommand blocked on GUI overview and draft test ----------
 
-    def test_c1_1_untrusted_plugin_and_proxycommand_blocked_in_gui(self) -> None:
+    def test_untrusted_plugin_and_proxycommand_blocked_in_gui(self) -> None:
         evil_ws = Path(self._tmp.name) / "evil_ws"
         evil_ws.mkdir()
         marker = Path(self._tmp.name) / "evil_plugin_executed.marker"
@@ -1141,6 +1142,58 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
         self.assertTrue(is_workspace_trusted_for_plugins(evil_ws))
         trust_workspace_plugins(evil_ws, trusted=False)
         self.assertFalse(is_workspace_trusted_for_plugins(evil_ws))
+
+    def test_clear_cooldown_and_inbox_ack_endpoints(self) -> None:
+        from lts_fleet.claims import is_worker_cooling_down, set_worker_cooldown
+        from lts_fleet.events import post_inbox_message, read_inbox
+
+        srv, client, tok = self._start_gui_server(self.cfg_path)
+        hdrs = {
+            "X-LTS-Token": tok,
+            "Origin": srv.base_url,
+            "Content-Type": "application/json",
+            "X-LTS-Workspace": str(self.ws.resolve()),
+        }
+        set_worker_cooldown(self.cfg, worker="a", seconds=1800, reason="quota")
+        self.assertIsNotNone(is_worker_cooling_down(self.cfg, "a"))
+        st_unauth, _, _ = client.request(
+            "POST",
+            "/api/pools/cooldown/clear",
+            headers={"Content-Type": "application/json"},
+            body=b'{"worker":"a"}',
+        )
+        self.assertEqual(st_unauth, 401)
+        st_cd, _, raw_cd = client.request(
+            "POST",
+            "/api/pools/cooldown/clear",
+            headers=hdrs,
+            body=json.dumps({"worker": "a", "auto_start": False}).encode("utf-8"),
+        )
+        self.assertEqual(st_cd, 200, raw_cd)
+        self.assertEqual(json.loads(raw_cd)["cleared"], 1)
+        self.assertIsNone(is_worker_cooling_down(self.cfg, "a"))
+
+        m1 = post_inbox_message(self.cfg, "a", "note 1", severity="warn")
+        post_inbox_message(self.cfg, "a", "note 2", severity="info")
+        self.assertEqual(len(read_inbox(self.cfg, "a", unread_only=True)), 2)
+        st_ack1, _, raw_ack1 = client.request(
+            "POST",
+            "/api/overseer/inbox/ack",
+            headers=hdrs,
+            body=json.dumps({"worker": "a", "message_id": m1["id"]}).encode("utf-8"),
+        )
+        self.assertEqual(st_ack1, 200, raw_ack1)
+        self.assertEqual(json.loads(raw_ack1)["acked"], 1)
+        self.assertEqual(len(read_inbox(self.cfg, "a", unread_only=True)), 1)
+        st_ack_all, _, raw_ack_all = client.request(
+            "POST",
+            "/api/overseer/inbox/ack",
+            headers=hdrs,
+            body=json.dumps({"worker": "a"}).encode("utf-8"),
+        )
+        self.assertEqual(st_ack_all, 200, raw_ack_all)
+        self.assertEqual(json.loads(raw_ack_all)["acked"], 1)
+        self.assertEqual(read_inbox(self.cfg, "a", unread_only=True), [])
 
     def test_trusted_plugin_loads_in_audit_doctor_and_service_health(self) -> None:
         from lts_fleet.overseer import run_audit
@@ -1235,7 +1288,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- Pinned commit SHA, manifest prefetch schemes/refspecs, and token scoping ----------
 
-    def test_c2_2_c2_8_c2_9_pinned_commit_and_manifest_prefetch_security(self) -> None:
+    def test_pinned_commit_and_manifest_prefetch_security(self) -> None:
         self.assertEqual(validate_git_sha("a" * 40), "a" * 40)
         with self.assertRaises(ValueError):
             validate_git_sha("--upload-pack=echo PWN")
@@ -1327,7 +1380,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- ensure_ssh_key restrict_to_roots & no-clobber existing .pub ----------
 
-    def test_c2_15_ensure_ssh_key_restrict_to_roots_and_no_clobber_pub(self) -> None:
+    def test_ensure_ssh_key_restrict_to_roots_and_no_clobber_pub(self) -> None:
         outside_key = Path(self._tmp.name) / "outside_ssh" / "bad_ed25519"
         res_outside = ensure_ssh_key(
             self.cfg,
@@ -1368,7 +1421,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- transcript_feed workspace boundary, role isolation, harness allowlist, redaction ----------
 
-    def test_c1_3_x2_5_transcript_feed_workspace_role_harness_and_redaction(self) -> None:
+    def test_transcript_feed_workspace_role_harness_and_redaction(self) -> None:
         ws_norm = str(self.cfg.paths.root).replace("\\", "/")
 
         # 1) Sibling workspace prefix (<ws>-secret) rejected
@@ -1445,7 +1498,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
         self.assertEqual(unconf["entries"], [])
 
         # 4) Secret redaction scrubs ghp_..., URL userinfo, and Bearer tokens
-        fake_ghp = "ghp_1234567890abcdef1234567890abcdef1234"
+        fake_ghp = "ghp_" + "1234567890abcdef" * 2 + "1234"
         log_a = self.cfg.paths.daemon_logs_dir / "pool_default_a.log"
         log_a.parent.mkdir(parents=True, exist_ok=True)
         log_a.write_text(
@@ -1469,9 +1522,10 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- Settings & doctor redaction, token preservation, and 0o600 config save ----------
 
-    def test_x2_6_x2_8_settings_doctor_redaction_token_preservation_and_save_perms(self) -> None:
+    def test_settings_doctor_redaction_token_preservation_and_save_perms(self) -> None:
         self.assertEqual(redact_url_userinfo("https://u:p@host:8790"), "https://<redacted>@host:8790")
-        self.assertNotIn("ghp_1234567890abcdef", redact_text_secrets("tok ghp_1234567890abcdef1234567890abcdef1234"))
+        fake_tok = "ghp_" + "1234567890abcdef" * 2 + "1234"
+        self.assertNotIn("ghp_1234567890abcdef", redact_text_secrets("tok " + fake_tok))
         rm = redact_mapping({"token": "raw-tok", "url": "https://a:b@h:8790"}, mark_has_secret=True)
         self.assertEqual(rm["token"], REDACTED_SENTINEL)
         self.assertTrue(rm["has_token"])
@@ -1551,7 +1605,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
 
     # ---------- Docs & Wizard contract alignment ----------
 
-    def test_d1_3_x2_4_x2_5_c4_5_docs_port_and_wizard_contracts(self) -> None:
+    def test_docs_port_and_wizard_contracts(self) -> None:
         self.assertEqual(DEFAULT_COMPILE_WORKER_PORT, 8790)
 
         bp_doc = (REPO_ROOT / "docs" / "BACKEND_PLUGINS.md").read_text(encoding="utf-8")
@@ -1656,17 +1710,18 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
             '{"X-LTS-Token": "SEC_MCP_789"}',
             '["cli", "--token", "SEC_CLI_000"]',
             "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdeftruncated",
-            "https://user:p@ss@host.example/repo.git",
+            "https://user:p@ss" + "@host.example/repo.git",
         ]
         for s in samples:
             red = redact_text_secrets(s)
             for leak in ("SEC_BEAR_123", "dXNlcjpwYXNz", "SEC_WORK_456", "SEC_MCP_789", "SEC_CLI_000", "abcdeftruncated", "p@ss"):
                 self.assertNotIn(leak, red, f"Leak {leak!r} survived in {red!r}")
-        rm = redact_mapping({"authorization": "Bearer x", "cookie": "sid=1", "api-key": "k", "note": "ghp_12345678901234567890"})
+        fake_note = "ghp_" + "12345678901234567890"
+        rm = redact_mapping({"authorization": "Bearer x", "cookie": "sid=1", "api-key": "k", "note": fake_note})
         self.assertEqual(rm["authorization"], REDACTED_SENTINEL)
         self.assertEqual(rm["cookie"], REDACTED_SENTINEL)
         self.assertEqual(rm["api-key"], REDACTED_SENTINEL)
-        self.assertNotIn("ghp_12345678901234567890", rm["note"])
+        self.assertNotIn(fake_note, rm["note"])
 
         # 6. Metadata/link-local blocking covers octal/hex/decimal/2-part/fd00:ec2::254/::169.254.169.254
         for bad_ip in (

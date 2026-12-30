@@ -216,17 +216,25 @@
           <button type="button" class="btn btn-secondary btn-xs hidden" id="btn-banner-clear-project-pause" hidden>Clear Project-Wide Pause</button>
         </div>
 
+        <div class="banner banner-warn hidden" id="ov-live-status-banner">
+          <div>
+            <strong id="ov-live-status-title"></strong>
+            <span id="ov-live-status-detail"></span>
+          </div>
+          <button type="button" class="btn btn-primary btn-xs hidden" id="btn-banner-clear-cooldown" hidden>Resume Now</button>
+        </div>
+
         <div class="grid-2">
           <!-- Card 1: Resources & Proof Checker -->
           <article class="card">
             <div class="card-head">
               <div>
                 <h2 class="card-title label-with-help">Resources &amp; Proof Checker<button type="button" class="help-tip" data-help-title="Resources & Proof Checker" data-help="Watches live RAM headroom and paces concurrent Lean 4 proof checks so your machine stays responsive and never runs out of memory." aria-label="Explain Resources & Proof Checker">?</button></h2>
-                <p class="card-subtitle">Live RAM headroom &amp; Lean 4 compile capacity &middot; <span id="ov-mode-badge">Balanced</span></p>
+                <p class="card-subtitle" id="ov-resources-subtitle">Live RAM headroom &amp; Lean 4 compile capacity &middot; <span id="ov-mode-badge">Balanced</span></p>
               </div>
             </div>
 
-            <div class="metric-block">
+            <div class="metric-block" id="ov-local-ram-block">
               <div class="metric-row">
                 <span class="metric-label">Host RAM</span>
                 <span class="mono" id="ov-ram-text">-- / -- GiB</span>
@@ -251,7 +259,7 @@
               <div class="slot-chips hidden" id="ov-slot-wait-chips"></div>
             </div>
 
-            <div class="kv-strip kv-strip-3">
+            <div class="kv-strip kv-strip-3" id="ov-local-cpu-strip">
               <div><span class="kv-k">CPU</span><span class="kv-v mono" id="ov-cpu-text">--</span></div>
               <div><span class="kv-k">Per-Check Limit</span><span class="kv-v mono" id="ov-lean-budget">--</span></div>
               <div><span class="kv-k">Waiting</span><span class="kv-v mono" id="ov-slot-queue">0</span></div>
@@ -1298,8 +1306,8 @@
     </div>
   </div>
 
-  <!-- Modal: Worker Inbox -->
-  <div class="modal-backdrop hidden" id="modal-inbox" role="dialog" aria-modal="true" aria-labelledby="modal-inbox-title"><div class="modal modal-wide"><div class="modal-head"><h3 id="modal-inbox-title">Worker Inbox</h3><button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-inbox">Close</button></div><div class="feed-list" id="modal-inbox-list"></div></div></div>
+  <!-- Modal: Overseer Notes -->
+  <div class="modal-backdrop hidden" id="modal-inbox" role="dialog" aria-modal="true" aria-labelledby="modal-inbox-title"><div class="modal modal-wide"><div class="modal-head"><h3 id="modal-inbox-title">Overseer Notes</h3><div class="btn-row"><button type="button" class="btn btn-secondary btn-xs hidden" id="btn-inbox-ack-all">Mark All Read</button><button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-inbox">Close</button></div></div><p class="small muted mb-8" id="modal-inbox-sub"></p><div class="feed-list" id="modal-inbox-list"></div></div></div>
 
   <!-- Toast Stack (direct child of body so z-index sits above modals) -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>

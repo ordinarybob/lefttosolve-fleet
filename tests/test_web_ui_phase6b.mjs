@@ -1024,7 +1024,7 @@ test("pollProvisionJob clears provJobId on idle/retry exhaustion and renders MCP
           total_lines: 1,
           logs: ["done"],
           result: {
-            ssh_key: { path: "/home/u/.ssh/id_ed25519", public_key: "ssh-ed25519 AAAATEST" },
+            ssh_key: { path: "/tmp/u/.ssh/id_ed25519", public_key: "ssh-ed25519 AAAATEST" },
             mcp_registrations: [
               {
                 harness: "generic-mcp",
@@ -1423,4 +1423,81 @@ test("remote-only config hides topbar-speed and local-only settings fields while
   }
   assert.equal(sb.document.getElementById("set-remote-only-note").classList.contains("hidden"), false);
   assert.equal(sb.document.getElementById("set-hyg-orphan-enabled").checked, true);
+});
+
+test("cooldown banner, remote-only resources card, old rerun suppression, and overseer notes wording", () => {
+  const prefill = [
+    ["ov-live-status-banner", "div"],
+    ["ov-live-status-title", "strong"],
+    ["ov-live-status-detail", "span"],
+    ["btn-banner-clear-cooldown", "button"],
+    ["ov-resources-subtitle", "p"],
+    ["ov-local-ram-block", "div"],
+    ["ov-local-cpu-strip", "div"],
+    ["ov-workers-tbody", "tbody"],
+    ["ov-overseer-flags", "div"],
+    ["modal-inbox-list", "div"],
+    ["btn-inbox-ack-all", "button"],
+  ];
+  const sb = makeSandbox({
+    prefillElements: prefill,
+    extraTestExports: ["formatCooldownSummary", "renderInboxMessages"],
+  });
+
+  const info = sb.exports.formatCooldownSummary({
+    remaining_sec: 1500,
+    until_utc: "2026-12-30T01:17:36Z",
+    reason: "quota",
+  });
+  assert.equal(info.short, "25m left");
+  assert.equal(info.reason, "rate limit / quota");
+
+  sb.exports.renderOverview({
+    initialized: true,
+    has_config: true,
+    uses_local_compute: false,
+    rescue_count: 5,
+    audit: {
+      backend: "boxqueue",
+      daemons: { running_count: 3, daemons: [{ name: "refresher", running: true }] },
+      workers: [
+        {
+          worker: "a",
+          state: "QUOTA_COOLDOWN",
+          pool: "default",
+          harness: "codex",
+          unread_inbox: 1,
+          cooldown: { remaining_sec: 1500, until_utc: "2026-12-30T01:17:36Z", reason: "quota" },
+          flags: ["RERUN_SERIES_BLOAT (old: 6 versioned scratch files in 48h without handoff)"],
+          active_claims: [],
+          window_stats: {},
+          verified_solves_per_hour: { "1h": 0, total: 0 },
+        },
+      ],
+    },
+    pools: [],
+  });
+
+  assert.equal(sb.document.getElementById("ov-live-status-banner").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("ov-live-status-title").textContent, "Solving paused on cooldown");
+  assert.equal(sb.document.getElementById("btn-banner-clear-cooldown").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("ov-local-ram-block").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("ov-local-cpu-strip").classList.contains("hidden"), true);
+  const tbodyHtml = sb.document.getElementById("ov-workers-tbody").innerHTML;
+  assert.ok(tbodyHtml.includes("25m left"));
+  assert.ok(tbodyHtml.includes("Resume Now"));
+  assert.ok(tbodyHtml.includes("1 note"));
+  assert.ok(!tbodyHtml.includes("repeat drafts"));
+  assert.ok(!tbodyHtml.includes("1 unread"));
+  assert.ok(sb.document.getElementById("ov-overseer-flags").innerHTML.includes("5 saved partial proofs"));
+
+  sb.exports.renderInboxMessages("a", [
+    { id: "m1", severity: "warn", sender: "overseer", acked: false, message: "check proof", ts: "2026-12-30T00:00:00Z" },
+    { id: "m2", severity: "info", sender: "overseer", acked: true, message: "done", ts: "2026-12-29T23:00:00Z" },
+  ]);
+  assert.equal(sb.document.getElementById("btn-inbox-ack-all").classList.contains("hidden"), false);
+  const inboxHtml = sb.document.getElementById("modal-inbox-list").innerHTML;
+  assert.ok(inboxHtml.includes("Waiting for solver-a"));
+  assert.ok(inboxHtml.includes("Read by solver-a"));
+  assert.ok(inboxHtml.includes("Mark Read"));
 });
