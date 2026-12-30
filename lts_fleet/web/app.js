@@ -163,6 +163,21 @@
   let hideHelpPopoverFn = () => {};
   let isHelpPopoverOpenFn = () => false;
   const railRenderSigs = { overseer: "", solver: "" };
+  const prevCounters = new Map();
+
+  function bumpOnIncrease(elOrId, key, rawVal) {
+    const el = typeof elOrId === "string" ? $(elOrId) : elOrId;
+    const val = Number(rawVal);
+    if (!Number.isFinite(val)) return;
+    const prev = prevCounters.has(key) ? prevCounters.get(key) : null;
+    prevCounters.set(key, val);
+    if (!el || prev === null || val <= prev) return;
+    if (el.classList && typeof el.classList.remove === "function") {
+      el.classList.remove("metric-bump");
+      void el.offsetWidth;
+      el.classList.add("metric-bump");
+    }
+  }
   let syncChannel = null;
   const seenSyncEvents = new Set();
 
@@ -1559,7 +1574,7 @@
     saveUiPrefsToServer({ theme: next }, { immediate: true });
   }
 
-  const DEFAULT_UI_OPACITY = 40;
+  const DEFAULT_UI_OPACITY = 15;
 
   function applyUiOpacity(rawPct, opts = {}) {
     const parsed = Math.round(Number(rawPct));
@@ -1618,19 +1633,20 @@
     applyBgAnimations(!cur, { persist: true });
   }
 
-  const VALID_PALETTES = ["purple", "red", "green", "orange", "blue", "black"];
+  const DEFAULT_PALETTE = "blue";
+  const VALID_PALETTES = ["blue", "purple", "red", "green", "orange", "black"];
   const PALETTE_LABELS = {
+    blue: "Blue",
     purple: "Purple",
     red: "Red",
     green: "Green",
     orange: "Orange",
-    blue: "Blue",
     black: "Black",
   };
 
   function normalizePalette(raw) {
     const p = String(raw || "").trim().toLowerCase();
-    return VALID_PALETTES.includes(p) ? p : "purple";
+    return VALID_PALETTES.includes(p) ? p : DEFAULT_PALETTE;
   }
 
   function applyPalette(rawPalette, opts = {}) {
@@ -1659,7 +1675,7 @@
 
   function initPalette() {
     const saved = safeStorageGet(window.localStorage, "lts_palette");
-    applyPalette(saved || "purple", { persist: false });
+    applyPalette(saved || DEFAULT_PALETTE, { persist: false });
   }
 
   function setPaletteMenuOpen(open) {
@@ -2599,6 +2615,7 @@
     const localQTotal = Number(rt.local_queue_count ?? 0);
 
     setText("ov-pending-points", pendPts > 0 && pendEst ? `~${fmtNumber(pendPts)}` : fmtNumber(pendPts));
+    bumpOnIncrease("ov-pending-points", "pending_points", pendPts);
     setText(
       "ov-pending-points-sub",
       `${fmtNumber(pendDirectPts)} direct · ${fmtNumber(pendStepPts)} step-held`
@@ -2606,12 +2623,37 @@
     const pendTile = $("ov-tile-pending-pts");
     if (pendTile) pendTile.classList.toggle("hero-ok", pendPts > 0);
 
+    const redTotal = Number(
+      rt.verified_reductions_total !== undefined && rt.verified_reductions_total !== null
+        ? rt.verified_reductions_total
+        : (((audit.verified_solves_per_hour || {}).fleet || {}).total_reductions || 0)
+    );
+    const checks1hFleet = Number(
+      rt.checks_1h !== undefined && rt.checks_1h !== null ? rt.checks_1h : (audit.checks_1h || 0)
+    );
+    const checksPass1hFleet = Number(
+      rt.checks_pass_1h !== undefined && rt.checks_pass_1h !== null ? rt.checks_pass_1h : (audit.checks_pass_1h || 0)
+    );
+
     setText("ov-solves-total", fmtNumber(localTotal));
+    bumpOnIncrease("ov-solves-total", "solves_total", localTotal);
+    const redPill = $("ov-reductions-pill");
+    if (redPill) {
+      if (redTotal > 0) {
+        redPill.textContent = `+${fmtNumber(redTotal)} red${redTotal === 1 ? "" : "s"}`;
+        redPill.classList.remove("hidden");
+        bumpOnIncrease(redPill, "reductions_total", redTotal);
+      } else {
+        redPill.textContent = "";
+        redPill.classList.add("hidden");
+      }
+    }
     const localProofParts = [
       `${pendQ} queued`,
       `${pendUp} uploading`,
       `${pendSent} sent`,
     ];
+    if (redTotal > 0) localProofParts.push(`${fmtNumber(redTotal)} reduction${redTotal === 1 ? "" : "s"}`);
     if (gradN > 0) localProofParts.push(`${gradN} credited`);
     setText("ov-local-proofs-sub", localProofParts.join(" · "));
 
@@ -2622,6 +2664,14 @@
     );
     setText("ov-solves-4h", fmtRate(rate4h));
     setText("ov-solves-24h", fmtRate(rate24h));
+    const solves4hEl = $("ov-solves-4h");
+    const tpSub = solves4hEl && typeof solves4hEl.closest === "function" ? solves4hEl.closest(".hero-kv-sub") : null;
+    if (tpSub) {
+      const checkBit = checks1hFleet > 0
+        ? ` · <span class="mono" title="${esc(checksPass1hFleet)} passed in the last hour">${esc(fmtNumber(checks1hFleet))} checks/hr</span>`
+        : "";
+      tpSub.innerHTML = `4h: <span class="mono" id="ov-solves-4h">${esc(fmtRate(rate4h))}</span> &middot; 24h: <span class="mono" id="ov-solves-24h">${esc(fmtRate(rate24h))}</span>${checkBit}`;
+    }
 
     if (
       rt.active_cli_solvers_count !== undefined &&
@@ -2836,7 +2886,7 @@
     if (chipsEl) {
       if (activeSlots.length) {
         chipsEl.innerHTML = activeSlots
-          .map((s) => `<span class="slot-chip mono">${esc(s.label)} (${esc(s.age_sec)}s)</span>`)
+          .map((s) => `<span class="slot-chip is-live mono"><span class="slot-dot" aria-hidden="true"></span>${esc(s.label)} (${esc(s.age_sec)}s)</span>`)
           .join("");
       } else if (isRemoteGate) {
         chipsEl.innerHTML =
@@ -2905,6 +2955,7 @@
         ? `${proofReceiptsN} (+${redReceiptsN} split${redReceiptsN === 1 ? "" : "s"})`
         : String(proofReceiptsN)
     );
+    bumpOnIncrease("ov-site-receipts", "site_receipts", proofReceiptsN + redReceiptsN);
     setText("ov-site-rejected", String(batch.site_rejected || 0));
     setText("ov-sent-prs", String(batch.sent_prs || 0));
     const batchSending = Number(batch.sending || 0);
@@ -3037,19 +3088,49 @@
                   : `<span class="muted">none</span>`;
 
             const wVel = w.verified_solves_per_hour || {};
-            const wRate1h = fmtRate(wVel["1h"] ?? 0);
+            const wRate1hNum = Number(wVel["1h"] ?? 0);
+            const wRate4hNum = Number(wVel["4h"] ?? 0);
             const wTotal = Number(wVel.total ?? 0);
+            const rtByWorker = (data.realtime_metrics && data.realtime_metrics.by_worker) || {};
+            const wRt = rtByWorker[String(w.worker || "")] || {};
+            const wPts = Number(wRt.pending_points ?? 0);
+            const wReds = Number(wVel.reductions_total ?? wRt.reductions_total ?? 0);
             const st = w.window_stats || {};
             const compN = Number(st.compile || 0);
             const failN = Number(st.compile_fail || 0);
+            const passN = st.compile_pass !== undefined ? Number(st.compile_pass) : Math.max(0, compN - failN);
+            const checks1h = Number(st.checks_1h ?? 0);
+            const checksPass1h = Number(st.checks_pass_1h ?? 0);
             const hoN = Number(st.handoff || 0);
-            const failTxt = failN > 0 ? ` (${failN} failed)` : "";
             const winMin = Number(audit.window_minutes || 20);
+            const line1Parts = [];
+            if (wTotal > 0 || wReds > 0 || wPts > 0) {
+              line1Parts.push(`<strong class="mono">${esc(wTotal)} proof${wTotal === 1 ? "" : "s"}</strong>`);
+              if (wReds > 0) line1Parts.push(`<span class="solver-red-pill mono">${esc(wReds)} red${wReds === 1 ? "" : "s"}</span>`);
+              if (wPts > 0) line1Parts.push(`<span class="solver-pts-pill mono">~${esc(fmtNumber(wPts))} pts</span>`);
+              if (wRate1hNum > 0) line1Parts.push(`<span class="muted small mono">${esc(fmtRate(wRate1hNum))}</span>`);
+              else if (wRate4hNum > 0) line1Parts.push(`<span class="muted small mono">${esc(fmtRate(wRate4hNum))} (4h)</span>`);
+            } else if (checks1h > 0 || compN > 0) {
+              const chkDisp = checks1h > 0 ? checks1h : compN;
+              const passDisp = checks1h > 0 ? checksPass1h : passN;
+              line1Parts.push(`<strong class="mono">${esc(chkDisp)} check${chkDisp === 1 ? "" : "s"}${checks1h > 0 ? "/hr" : ""}</strong>`);
+              if (passDisp > 0) line1Parts.push(`<span class="check-pass small mono">${esc(passDisp)} pass</span>`);
+            } else {
+              line1Parts.push(`<strong class="mono">${esc(fmtRate(wRate1hNum))}</strong> <span class="muted small">(${esc(wTotal)} total)</span>`);
+            }
+            const liveCompileHtml =
+              w.active_compile_slot && w.active_compile_file
+                ? `<div class="solver-live-compile mono">Checking ${esc(w.active_compile_file)} (${esc(w.active_compile_age_sec || 0)}s)</div>`
+                : "";
+            const subBits = [`${esc(compN)} check${compN === 1 ? "" : "s"}`];
+            if (passN > 0) subBits.push(`<span class="check-pass">${esc(passN)} pass</span>`);
+            if (failN > 0) subBits.push(`(${esc(failN)} err)`);
+            if (hoN > 0) subBits.push(`${esc(hoN)} handed off`);
             const activitySubHtml =
               compN > 0 || hoN > 0 || failN > 0
-                ? `<div class="small muted">Last ${esc(winMin)}m: ${esc(compN)} check${compN === 1 ? "" : "s"}${esc(failTxt)} &middot; ${esc(hoN)} handed off</div>`
+                ? `<div class="small muted">Last ${esc(winMin)}m: ${subBits.join(" · ")}</div>`
                 : "";
-            const solvesHtml = `<div><strong class="mono">${esc(wRate1h)}</strong> <span class="muted small">(${esc(wTotal)} total)</span></div>${activitySubHtml}`;
+            const solvesHtml = `<div class="solver-out-row">${line1Parts.join(" ")}</div>${liveCompileHtml}${activitySubHtml}`;
 
             const realFlags = (w.flags || []).filter((f) => !isClearFlag(f));
             const isStalledFlag = realFlags.some((f) => String(f).startsWith("IDLE_OR_STALLED"));
@@ -3486,12 +3567,48 @@
         title: `Last event ${txt} ago`,
       };
     }
+    const stKey = String(item.state || "").toLowerCase();
     const pts = Number(item.pending_points || 0);
+    const reds = Number(item.reductions_total || 0);
+    const checks1h = Number(item.checks_1h || 0);
+    const checksPass1h = Number(item.checks_pass_1h || 0);
+    const compiles = Number(item.compiles || 0);
+    const compilePass = item.compile_pass !== undefined ? Number(item.compile_pass) : Math.max(0, compiles - Number(item.compile_fails || 0));
+    if (stKey === "compiling") {
+      return {
+        text: "checking",
+        cls: "is-ok",
+        title: item.active_compile_file ? `Checking ${item.active_compile_file}` : "Running Lean proof check",
+      };
+    }
+    if (pts > 0 && reds > 0) {
+      return {
+        text: `${fmtNumber(pts)} pts · ${reds} red`,
+        cls: "is-ok",
+        title: `${fmtNumber(pts)} pending points · ${reds} reduction${reds === 1 ? "" : "s"}`,
+      };
+    }
     if (pts > 0) {
       return {
-        text: `${fmtNumber(pts)} pend.`,
+        text: `${fmtNumber(pts)} pts`,
         cls: "is-ok",
         title: `${fmtNumber(pts)} pending points (local)`,
+      };
+    }
+    if (reds > 0) {
+      return {
+        text: `${reds} red${reds === 1 ? "" : "s"}`,
+        cls: "is-ok",
+        title: `${reds} verified reduction${reds === 1 ? "" : "s"}`,
+      };
+    }
+    if (checks1h > 0 || compiles > 0) {
+      const tot = checks1h > 0 ? checks1h : compiles;
+      const ok = checks1h > 0 ? checksPass1h : compilePass;
+      return {
+        text: ok > 0 ? `${ok}/${tot} ok` : `${tot} chk`,
+        cls: ok > 0 ? "is-ok" : "",
+        title: `${ok} passed out of ${tot} Lean check${tot === 1 ? "" : "s"}${checks1h > 0 ? " in the last hour" : " recently"}`,
       };
     }
     const evN = Number((item.events || []).length);

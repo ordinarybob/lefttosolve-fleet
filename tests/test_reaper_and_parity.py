@@ -542,6 +542,125 @@ class TestReaperAndParityFixes(unittest.TestCase):
         self.assertEqual(ss["batch"]["site_proof_receipts"], 2)
         self.assertEqual(ss["batch"]["site_reduction_receipts"], 1)
 
+    def test_remote_compile_slot_tracking_and_service_overview(self) -> None:
+        from unittest import mock
+
+        from lts_fleet.resources import (
+            REMOTE_COMPILE_SLOTS_DIRNAME,
+            host_boot_id,
+            snapshot_remote_compile_slots,
+            track_remote_compile,
+        )
+        from lts_fleet.service import FleetService
+
+        # Live entry exists inside context and vanishes on exit
+        with track_remote_compile(
+            self.cfg,
+            worker="c",
+            file_path=Path("workers/solver-c/scratch/PaleyFrame.lean"),
+            backend_name="remote_stub",
+        ):
+            live = snapshot_remote_compile_slots(self.cfg, reap=False)
+            self.assertEqual(len(live), 1)
+            self.assertEqual(live[0]["worker"], "c")
+            self.assertEqual(live[0]["target"], "PaleyFrame.lean")
+            self.assertEqual(live[0]["label"], "solver-c: PaleyFrame.lean")
+            self.assertEqual(live[0]["backend"], "remote_stub")
+
+            # Verify service.get_overview() surfaces remote active slots & adjusts static free_slots
+            fake_bh = {
+                "ok": True,
+                "backend": "remote_stub",
+                "total_slots": 10,
+                "free_slots": 10,
+                "nodes": [{"id": "remote_stub", "transport": "remote_stub", "ok": True, "max_slots": 10, "free_slots": 10}],
+            }
+            svc = FleetService(config_path=self.cfg.config_path, run_recovery=False)
+            with (
+                mock.patch.object(svc, "get_backend_health", return_value=fake_bh),
+                mock.patch("lts_fleet.service.run_audit", return_value={
+                    "backend": "remote_stub",
+                    "host": {"compile_slots_active": 0, "compile_slots_max": 10, "compile_slots_from_backend": False},
+                    "verified_solves_per_hour": {"fleet": {"1h": 0.0, "4h": 0.0, "24h": 0.0, "total_verified": 0, "total_reductions": 0}, "by_worker": {}},
+                    "checks_1h": 0,
+                    "checks_pass_1h": 0,
+                    "workers": [],
+                }),
+            ):
+                ov = svc.get_overview()
+            self.assertEqual(ov["compile_gate"]["source"], "remote")
+            self.assertEqual(ov["compile_gate"]["active_count"], 1)
+            self.assertEqual(ov["compile_gate"]["max_slots"], 10)
+            self.assertEqual(ov["compile_gate"]["active_slots"][0]["target"], "PaleyFrame.lean")
+            self.assertEqual(ov["backend_health"]["free_slots"], 9)
+            self.assertEqual(ov["backend_health"]["nodes"][0]["free_slots"], 9)
+
+        self.assertEqual(snapshot_remote_compile_slots(self.cfg, reap=False), [])
+
+        # Dead/expired slot is ignored on read-only snapshot and deleted when reap=True
+        slots_dir = self.cfg.paths.claims_dir / REMOTE_COMPILE_SLOTS_DIRNAME
+        slots_dir.mkdir(parents=True, exist_ok=True)
+        stale_fp = slots_dir / "999999_z_dead.json"
+        stale_fp.write_text(
+            json.dumps({
+                "worker": "z",
+                "target": "Dead.lean",
+                "pid": 999999,
+                "boot_id": host_boot_id(),
+                "started_epoch": time.time() - 7200,
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(snapshot_remote_compile_slots(self.cfg, reap=False), [])
+        self.assertTrue(stale_fp.exists())
+        self.assertEqual(snapshot_remote_compile_slots(self.cfg, reap=True), [])
+        self.assertFalse(stale_fp.exists())
+
+    def test_verified_reductions_attribution_and_checks_1h(self) -> None:
+        from lts_fleet.overseer import _collect_verified_reductions, compute_verified_solves_per_hour, run_audit
+
+        now = time.time()
+        sub_batch = self.cfg.paths.submitter_oma("submitter") / ".oma" / "batch"
+        sub_batch.mkdir(parents=True, exist_ok=True)
+        (sub_batch / "site.tsv").write_text(
+            f"{int(now - 300)}\tabc\tproofs/oeis-a194696.R2.H1.lean\treceipt 1\n"
+            f"{int(now - 300)}\tabc\treductions/oeis-a194696.R2.lean\treceipt 2\n",
+            encoding="utf-8",
+        )
+        events = [
+            {
+                "ts_epoch": now - 600,
+                "worker": "f",
+                "kind": "atomic_submit_ok",
+                "items": ["oeis-a194696.R2", "oeis-a194696.R2.H1"],
+            },
+            {"ts_epoch": now - 120, "worker": "c", "kind": "compile", "rc": 0},
+            {"ts_epoch": now - 90, "worker": "c", "kind": "compile", "rc": 1},
+            {"ts_epoch": now - 60, "worker": "c", "kind": "compile", "rc": 0},
+        ]
+        reds = _collect_verified_reductions(self.cfg, events)
+        self.assertEqual(len(reds), 1)
+        self.assertEqual(reds[0]["id"], "oeis-a194696.R2")
+        self.assertEqual(reds[0]["worker"], "f")
+
+        vel = compute_verified_solves_per_hour(self.cfg, _events=events, _now=now)
+        self.assertEqual(vel["fleet"]["total_verified"], 1)
+        self.assertEqual(vel["fleet"]["total_reductions"], 1)
+        self.assertEqual(vel["fleet"]["reductions_1h"], 1)
+        self.assertEqual(vel["by_worker"]["f"]["reductions_total"], 1)
+        self.assertEqual(vel["by_worker"]["f"]["total"], 1)
+
+        (self.cfg.paths.claims_dir / "events.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in events) + "\n",
+            encoding="utf-8",
+        )
+        audit = run_audit(self.cfg, read_only=True)
+        self.assertEqual(audit["checks_1h"], 3)
+        self.assertEqual(audit["checks_pass_1h"], 2)
+        wc = next(w for w in audit["workers"] if w["worker"] == "c")
+        self.assertEqual(wc["window_stats"]["checks_1h"], 3)
+        self.assertEqual(wc["window_stats"]["checks_pass_1h"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ multi-agent fleet telemetry:
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import math
@@ -23,7 +24,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .config import (
     CONFIG_FIELD_BOUNDS,
@@ -34,6 +35,8 @@ from .config import (
     acquire_reapable_lock,
     atomic_write_text,
     file_lock,
+    is_link_or_junction,
+    normalize_worker_id,
     release_reapable_lock,
 )
 
@@ -2613,3 +2616,122 @@ class CompileSlotGate:
             rec["slot"] = p.name
             out.append(rec)
         return out
+
+
+REMOTE_COMPILE_SLOTS_DIRNAME = "remote_compile_slots"
+
+
+@contextlib.contextmanager
+def track_remote_compile(
+    cfg: FleetConfig,
+    *,
+    worker: str,
+    file_path: Path | str,
+    backend_name: str,
+    priority: str = "interactive",
+) -> Iterator[None]:
+    """Track an in-flight remote compile in `claims/remote_compile_slots/` with crash-safe PID metadata."""
+    slots_dir = cfg.paths.claims_dir / REMOTE_COMPILE_SLOTS_DIRNAME
+    norm_w = normalize_worker_id(str(worker or ""), allow_empty=False) if str(worker or "").strip() else "unknown"
+    target = Path(str(file_path)).name or "compile"
+    now = time.time()
+    rec = {
+        "worker": norm_w,
+        "target": target,
+        "label": f"solver-{norm_w}: {target}",
+        "backend": str(backend_name or "remote"),
+        "pid": os.getpid(),
+        "boot_id": host_boot_id(),
+        "proc_start": process_start_id(os.getpid()),
+        "started_epoch": round(now, 3),
+        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "priority": str(priority or "interactive"),
+    }
+    slot_file: Path | None = None
+    try:
+        if not is_link_or_junction(cfg.paths.claims_dir) and not is_link_or_junction(slots_dir):
+            slots_dir.mkdir(parents=True, exist_ok=True)
+            slot_file = slots_dir / f"{os.getpid()}_{norm_w}_{uuid.uuid4().hex[:8]}.json"
+            atomic_write_text(slot_file, json.dumps(rec))
+    except OSError:
+        slot_file = None
+    try:
+        yield
+    finally:
+        if slot_file is not None:
+            try:
+                slot_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def snapshot_remote_compile_slots(
+    cfg: FleetConfig,
+    *,
+    reap: bool = False,
+    max_age_sec: float = 3600.0,
+) -> list[dict[str, Any]]:
+    """Read active remote compile slot entries without mutating disk when `reap=False`."""
+    slots_dir = cfg.paths.claims_dir / REMOTE_COMPILE_SLOTS_DIRNAME
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(slots_dir) or not slots_dir.is_dir():
+        return []
+    now = time.time()
+    cur_boot = host_boot_id()
+    alive: list[tuple[float, dict[str, Any]]] = []
+    for p in sorted(slots_dir.glob("*.json")):
+        if is_link_or_junction(p) or not p.is_file():
+            continue
+        try:
+            meta = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                raise ValueError("slot meta is not a dict")
+        except (OSError, ValueError):
+            if reap:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            continue
+        pid = meta.get("pid")
+        started_ep = float(meta.get("started_epoch") or 0.0)
+        age = max(0.0, now - started_ep) if started_ep > 0.0 else float("inf")
+        is_live = False
+        if (
+            isinstance(pid, int)
+            and not isinstance(pid, bool)
+            and pid > 0
+            and age <= max_age_sec
+            and boot_id_matches(meta.get("boot_id"), cur_boot)
+            and pid_is_alive(pid)
+        ):
+            exp_start = str(meta.get("proc_start") or "")
+            is_live = (not exp_start) or (process_start_id(pid) == exp_start)
+        if not is_live:
+            if reap:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            continue
+        w = str(meta.get("worker") or "")
+        target = str(meta.get("target") or "compile")
+        alive.append(
+            (
+                started_ep,
+                {
+                    "worker": w,
+                    "target": target,
+                    "label": str(meta.get("label") or (f"solver-{w}: {target}" if w else target)),
+                    "backend": str(meta.get("backend") or "remote"),
+                    "pid": pid,
+                    "age_sec": int(max(0.0, now - started_ep)),
+                    "priority": str(meta.get("priority") or "interactive"),
+                },
+            )
+        )
+    alive.sort(key=lambda item: item[0])
+    out: list[dict[str, Any]] = []
+    for idx, (_, rec) in enumerate(alive):
+        rec["slot"] = idx
+        out.append(rec)
+    return out

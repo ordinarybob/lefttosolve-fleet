@@ -1596,7 +1596,7 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
 
   // Unactionable alert badges are hidden from Overseer Feeds & Overview flags
   const pill = sb.exports.feedMetricBadge({ alert_count: 3, pending_points: 39, events: [] }, "harness");
-  assert.equal(pill.text, "39 pend.");
+  assert.equal(pill.text, "39 pts");
   assert.notEqual(pill.cls, "is-alert");
   const alertModePill = sb.exports.feedMetricBadge({ alert_count: 3, pending_points: 39, events: [] }, "alerts");
   assert.notEqual(alertModePill.cls, "is-alert");
@@ -2150,9 +2150,9 @@ test("palette picker and high-contrast toggle persist locally, update DOM/aria, 
   menu.querySelectorAll = (sel) => (sel === ".palette-opt" ? optEls : []);
 
   sb.exports.initPalette();
-  assert.equal(sb.document.documentElement.getAttribute("data-palette"), "purple");
-  assert.equal(sb.document.getElementById("palette-btn-label").textContent, "Palette: Purple");
-  assert.equal(optEls[0].classList.contains("is-selected"), true);
+  assert.equal(sb.document.documentElement.getAttribute("data-palette"), "blue");
+  assert.equal(sb.document.getElementById("palette-btn-label").textContent, "Palette: Blue");
+  assert.equal(optEls[4].classList.contains("is-selected"), true);
 
   sb.exports.togglePaletteMenu();
   assert.equal(menu.classList.contains("hidden"), false);
@@ -2172,7 +2172,7 @@ test("palette picker and high-contrast toggle persist locally, update DOM/aria, 
   assert.ok(sentPrefs.some((p) => p.palette === "green"));
 
   sb.exports.applyPalette("invalid-neon", { persist: false });
-  assert.equal(sb.document.documentElement.getAttribute("data-palette"), "purple");
+  assert.equal(sb.document.documentElement.getAttribute("data-palette"), "blue");
 
   sb.exports.initHighContrast();
   const hcBtn = sb.document.getElementById("btn-contrast-toggle");
@@ -2522,9 +2522,107 @@ test("renderOverview displays proof-level submitted/accepted counts, Last 20m la
   });
   assert.equal(sb.document.getElementById("ov-ho-done").textContent, "11");
   assert.equal(sb.document.getElementById("ov-site-receipts").textContent, "11 (+1 split)");
-  assert.match(sb.document.getElementById("ov-workers-tbody").innerHTML, /Last 20m: 3 checks \(2 failed\)/);
+  assert.match(sb.document.getElementById("ov-workers-tbody").innerHTML, /Last 20m: 3 checks · .*1 pass.*\(2 err\)/);
   const metaText = sb.document.getElementById("ov-ext-sync-meta").textContent;
   assert.match(metaText, /^Site record /);
   assert.equal(metaText.includes("UTC"), false);
   assert.match(sb.document.getElementById("ov-ext-sync-meta").title, /2026-12-30 14:46 UTC/);
+});
+
+test("renderOverview shows live remote compile slots, reduction pill, checks/hr, and feedMetricBadge live states", () => {
+  const sb = makeSandbox({
+    prefillElements: [
+      ["ov-solves-total", "span"],
+      ["ov-reductions-pill", "span"],
+      ["ov-local-proofs-sub", "span"],
+      ["ov-solves-1h", "span"],
+      ["ov-solves-4h", "span"],
+      ["ov-solves-24h", "span"],
+      ["ov-slots-text", "span"],
+      ["ov-slot-pips", "div"],
+      ["ov-slot-chips", "div"],
+      ["ov-workers-tbody", "tbody"],
+    ],
+    extraTestExports: ["feedMetricBadge"],
+  });
+  const solves4h = sb.document.getElementById("ov-solves-4h");
+  const tpSub = sb.document.createElement("span");
+  tpSub.className = "hero-kv-sub";
+  solves4h.closest = (sel) => (sel === ".hero-kv-sub" ? tpSub : null);
+
+  sb.exports.renderOverview({
+    initialized: true,
+    submission_mode: "site",
+    realtime_metrics: {
+      local_verified_total: 12,
+      verified_reductions_total: 1,
+      checks_1h: 42,
+      checks_pass_1h: 19,
+      pending_proofs_sent: 12,
+      by_worker: {
+        f: { pending_points: 71, reductions_total: 1 },
+        c: { pending_points: 0, reductions_total: 0 },
+      },
+    },
+    compile_gate: {
+      source: "remote",
+      active_count: 1,
+      max_slots: 10,
+      active_slots: [{ slot: 0, label: "solver-c: PaleyFrame.lean", age_sec: 14 }],
+    },
+    audit: {
+      backend: "remote_stub",
+      window_minutes: 20,
+      checks_1h: 42,
+      checks_pass_1h: 19,
+      handoff: { done: 12, done_proofs: 12, pending: 0, processing: 0, raced: 0, failed: 0 },
+      submitter: {
+        handoff: { done: 12, done_proofs: 12, pending: 0, processing: 0, raced: 0, failed: 0 },
+        batch: { site_receipts: 13, site_proof_receipts: 12, site_reduction_receipts: 1, site_rejected: 0, queue: 0, sending: 0 },
+        heartbeats: {},
+      },
+      workers: [
+        {
+          worker: "f",
+          state: "ACTIVE",
+          harness: "codex",
+          verified_solves_per_hour: { "1h": 0, "4h": 0.5, total: 4, reductions_total: 1 },
+          window_stats: { compile: 2, compile_pass: 2, compile_fail: 0, checks_1h: 5, checks_pass_1h: 3, handoff: 0 },
+          active_claims: [],
+          flags: [],
+        },
+        {
+          worker: "c",
+          state: "COMPILING",
+          harness: "codex",
+          active_compile_slot: true,
+          active_compile_file: "PaleyFrame.lean",
+          active_compile_age_sec: 14,
+          verified_solves_per_hour: { "1h": 0, "4h": 0, total: 0, reductions_total: 0 },
+          window_stats: { compile: 8, compile_pass: 5, compile_fail: 3, checks_1h: 22, checks_pass_1h: 11, handoff: 0 },
+          active_claims: [],
+          flags: [],
+        },
+      ],
+    },
+  });
+
+  assert.equal(sb.document.getElementById("ov-reductions-pill").textContent, "+1 red");
+  assert.equal(sb.document.getElementById("ov-reductions-pill").classList.contains("hidden"), false);
+  assert.match(sb.document.getElementById("ov-local-proofs-sub").textContent, /1 reduction/);
+  assert.match(tpSub.innerHTML, /42 checks\/hr/);
+  assert.equal(sb.document.getElementById("ov-slots-text").textContent, "1 / 10 active (remote)");
+  assert.match(sb.document.getElementById("ov-slot-chips").innerHTML, /slot-chip is-live/);
+  assert.match(sb.document.getElementById("ov-slot-chips").innerHTML, /solver-c: PaleyFrame\.lean \(14s\)/);
+  const tbodyHtml = sb.document.getElementById("ov-workers-tbody").innerHTML;
+  assert.match(tbodyHtml, /4 proofs/);
+  assert.match(tbodyHtml, /1 red/);
+  assert.match(tbodyHtml, /~71 pts/);
+  assert.match(tbodyHtml, /0\.5\/hr \(4h\)/);
+  assert.match(tbodyHtml, /22 checks\/hr/);
+  assert.match(tbodyHtml, /Checking PaleyFrame\.lean \(14s\)/);
+
+  assert.equal(sb.exports.feedMetricBadge({ state: "compiling", active_compile_file: "A.lean" }, "harness").text, "checking");
+  assert.equal(sb.exports.feedMetricBadge({ state: "active", pending_points: 71, reductions_total: 1 }, "harness").text, "71 pts · 1 red");
+  assert.equal(sb.exports.feedMetricBadge({ state: "active", pending_points: 0, reductions_total: 0, checks_1h: 12, checks_pass_1h: 5 }, "harness").text, "5/12 ok");
 });

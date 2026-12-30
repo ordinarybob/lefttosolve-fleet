@@ -23,16 +23,16 @@
           <span class="mono truncate" id="topbar-workspace">...</span>
         </button>
         <div class="topbar-palette-wrap" id="palette-picker-wrap">
-          <button type="button" class="btn btn-secondary btn-sm topbar-palette-btn" id="btn-palette-picker" aria-haspopup="menu" aria-expanded="false" aria-controls="palette-menu" title="Choose interface color palette (Purple, Red, Green, Orange, Blue, Black)">
-            <span class="palette-swatch swatch-purple" id="palette-btn-swatch" aria-hidden="true"></span>
-            <span id="palette-btn-label">Palette: Purple</span>
+          <button type="button" class="btn btn-secondary btn-sm topbar-palette-btn" id="btn-palette-picker" aria-haspopup="menu" aria-expanded="false" aria-controls="palette-menu" title="Choose interface color palette (Blue, Purple, Red, Green, Orange, Black)">
+            <span class="palette-swatch swatch-blue" id="palette-btn-swatch" aria-hidden="true"></span>
+            <span id="palette-btn-label">Palette: Blue</span>
           </button>
           <div class="palette-menu hidden" id="palette-menu" role="menu" aria-label="Color palette">
-            <button type="button" class="palette-opt is-selected" role="menuitemradio" data-palette="purple" aria-checked="true"><span class="palette-swatch swatch-purple" aria-hidden="true"></span><span class="palette-opt-name">Purple</span><span class="palette-opt-tag">Default</span></button>
+            <button type="button" class="palette-opt is-selected" role="menuitemradio" data-palette="blue" aria-checked="true"><span class="palette-swatch swatch-blue" aria-hidden="true"></span><span class="palette-opt-name">Blue</span><span class="palette-opt-tag">Default</span></button>
+            <button type="button" class="palette-opt" role="menuitemradio" data-palette="purple" aria-checked="false"><span class="palette-swatch swatch-purple" aria-hidden="true"></span><span class="palette-opt-name">Purple</span></button>
             <button type="button" class="palette-opt" role="menuitemradio" data-palette="red" aria-checked="false"><span class="palette-swatch swatch-red" aria-hidden="true"></span><span class="palette-opt-name">Red</span></button>
             <button type="button" class="palette-opt" role="menuitemradio" data-palette="green" aria-checked="false"><span class="palette-swatch swatch-green" aria-hidden="true"></span><span class="palette-opt-name">Green</span></button>
             <button type="button" class="palette-opt" role="menuitemradio" data-palette="orange" aria-checked="false"><span class="palette-swatch swatch-orange" aria-hidden="true"></span><span class="palette-opt-name">Orange</span></button>
-            <button type="button" class="palette-opt" role="menuitemradio" data-palette="blue" aria-checked="false"><span class="palette-swatch swatch-blue" aria-hidden="true"></span><span class="palette-opt-name">Blue</span></button>
             <button type="button" class="palette-opt" role="menuitemradio" data-palette="black" aria-checked="false"><span class="palette-swatch swatch-black" aria-hidden="true"></span><span class="palette-opt-name">Black</span></button>
           </div>
         </div>
@@ -76,8 +76,8 @@
       <div class="tabbar-meta">
         <label class="opacity-control" for="ui-opacity-slider" title="Adjust panel and side-feed translucency while keeping metrics and text readable">
           <span class="opacity-lbl">Opacity</span>
-          <input type="range" id="ui-opacity-slider" class="opacity-slider" min="15" max="100" step="1" value="40" aria-label="Panel and feed opacity">
-          <span class="opacity-val mono" id="ui-opacity-val">40%</span>
+          <input type="range" id="ui-opacity-slider" class="opacity-slider" min="15" max="100" step="1" value="15" aria-label="Panel and feed opacity">
+          <span class="opacity-val mono" id="ui-opacity-val">15%</span>
         </label>
         <span class="toolbar-sep" aria-hidden="true"></span>
         <span class="sync-indicator" id="sync-indicator">Live</span>
@@ -175,7 +175,7 @@
               </div>
               <div class="hero-kv-cell">
                 <span class="hero-lbl label-with-help">Verified Proofs<button type="button" class="help-tip" data-help-title="Verified Proofs (This Fleet)" data-help="Total proofs verified locally by Lean in this fleet across all pipeline stages: to verify, uploading, sent, and credited." aria-label="Explain Verified Proofs">?</button></span>
-                <span class="hero-val mono" id="ov-solves-total">0</span>
+                <span class="hero-val mono hero-val-pair"><span id="ov-solves-total">0</span><span class="hero-val-pill hidden" id="ov-reductions-pill"></span></span>
                 <span class="hero-kv-sub" id="ov-local-proofs-sub">0 to verify · 0 uploading · 0 sent</span>
               </div>
               <div class="hero-kv-cell">

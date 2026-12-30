@@ -257,7 +257,7 @@ class TestStaticParityPhase6B(unittest.TestCase):
             "set-remote-only-note",
         ):
             self.assertIn(f'id="{required}"', self.html, f"Missing required element #{required} in index.html")
-        self.assertIn("const DEFAULT_UI_OPACITY = 40;", self.js)
+        self.assertIn("const DEFAULT_UI_OPACITY = 15;", self.js)
         self.assertIn("uses_local_compute", self.js)
 
 

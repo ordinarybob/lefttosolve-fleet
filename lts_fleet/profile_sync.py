@@ -1731,6 +1731,11 @@ def compute_realtime_metrics(
             "active_hours_1h": round(w_act_1h, 3),
             "local_verified_total": len(w_verified_rows),
             "pending_proofs": len(w_pending_rows),
+            "reductions_total": int(
+                ((audit_by_worker.get(wid) or {}).get("reductions_total"))
+                if isinstance(audit_by_worker.get(wid), dict) and (audit_by_worker.get(wid) or {}).get("reductions_total") is not None
+                else ((comp_by_worker.get(wid) or {}).get("reductions_total") or 0)
+            ),
         }
 
     uncached_ids: list[str] = []
@@ -1763,6 +1768,13 @@ def compute_realtime_metrics(
         "pending_proofs_step": pending_step_n,
         "local_verified_total": len(verified_solves),
         "verified_solves_total": len(verified_solves),
+        "verified_reductions_total": int(
+            audit_fleet.get("total_reductions")
+            if audit_fleet.get("total_reductions") is not None
+            else (comp_fleet.get("total_reductions") or 0)
+        ),
+        "checks_1h": int(audit.get("checks_1h") or 0),
+        "checks_pass_1h": int(audit.get("checks_pass_1h") or 0),
         "graduated_proofs_total": graduated_n,
         "pts_per_hour": pts_per_hour,
         "solves_per_hour": solves_per_hour,
@@ -2187,6 +2199,12 @@ def build_overview_feeds(
             "pts_1h": float(w_pts.get("pts_1h") or 0.0),
             "compiles": compiles,
             "compile_fails": compile_fails,
+            "compile_pass": max(0, compiles - compile_fails),
+            "checks_1h": int(w_stats.get("checks_1h") or 0),
+            "checks_pass_1h": int(w_stats.get("checks_pass_1h") or 0),
+            "reductions_total": int(w_vel.get("reductions_total") or 0),
+            "active_compile_file": str(w_obj.get("active_compile_file") or ""),
+            "active_compile_age_sec": int(w_obj.get("active_compile_age_sec") or 0),
             "handoffs": handoffs,
             "activity_score": compiles + handoffs + len(ev_list),
             "last_event_ts": last_ev_ts,

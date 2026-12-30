@@ -1,6 +1,7 @@
 """Fast upstream prerequisite staging, brief/skeleton generation, lint parity, and resource-gated Lean compilation."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -74,6 +75,7 @@ from .resources import (
     lock_owner_is_alive,
     process_start_id,
     run_managed_subprocess,
+    track_remote_compile,
 )
 
 _LAKE_BUILD_LOCK_MIN_STALE_SEC = 4200.0
@@ -1518,18 +1520,24 @@ def stage_target(
             print(f"ERROR: tools/lint.py --merged rejected {lbl} (exit {mrc}):\n{mout}", file=sys.stderr)
             return mrc
         print(f"[compile] {lbl} (backend={backend.name})...")
-        cres = backend.compile(
-            CompileRequest(
-                worker=w,
-                file_path=src,
-                fc_dir=fc,
-                oma_dir=oma,
-                timeout_sec=timeout_sec,
-                olean_out=ol,
-                extra_args=("-DautoImplicit=true", "-DrelaxedAutoImplicit=true"),
-                prerequisites=prior_by_label[lbl],
-            )
+        rem_ctx = (
+            track_remote_compile(cfg, worker=w, file_path=src, backend_name=backend.name, priority="stage")
+            if getattr(backend, "name", "local") != "local"
+            else contextlib.nullcontext()
         )
+        with rem_ctx:
+            cres = backend.compile(
+                CompileRequest(
+                    worker=w,
+                    file_path=src,
+                    fc_dir=fc,
+                    oma_dir=oma,
+                    timeout_sec=timeout_sec,
+                    olean_out=ol,
+                    extra_args=("-DautoImplicit=true", "-DrelaxedAutoImplicit=true"),
+                    prerequisites=prior_by_label[lbl],
+                )
+            )
         if cres.exit_code != 0:
             print(f"ERROR: Failed building {lbl} (exit {cres.exit_code} in {cres.elapsed_sec:.1f}s):", file=sys.stderr)
             if cres.output:
@@ -1947,16 +1955,22 @@ def compile_lean_file(
             return fc_rc
 
     print(f"=== 2. LEAN COMPILE (worker={w}, backend={backend.name}, mode={cfg.aggressiveness}) ===")
-    res = backend.compile(
-        CompileRequest(
-            worker=w,
-            file_path=abs_file,
-            fc_dir=fc,
-            oma_dir=oma,
-            max_heartbeats=max_heartbeats,
-            timeout_sec=_bounded_int_setting(cfg, "resources", "compile_timeout_sec", 600),
-        )
+    rem_ctx = (
+        track_remote_compile(cfg, worker=w, file_path=abs_file, backend_name=backend.name, priority="interactive")
+        if getattr(backend, "name", "local") != "local"
+        else contextlib.nullcontext()
     )
+    with rem_ctx:
+        res = backend.compile(
+            CompileRequest(
+                worker=w,
+                file_path=abs_file,
+                fc_dir=fc,
+                oma_dir=oma,
+                max_heartbeats=max_heartbeats,
+                timeout_sec=_bounded_int_setting(cfg, "resources", "compile_timeout_sec", 600),
+            )
+        )
     from .backends import format_lean_diagnostics
 
     diag_view = format_lean_diagnostics(

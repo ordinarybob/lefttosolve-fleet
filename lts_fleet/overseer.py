@@ -101,6 +101,7 @@ from .resources import (
     lock_owner_is_alive,
     probe_host,
     run_managed_subprocess,
+    snapshot_remote_compile_slots,
 )
 from .submitter import _oma_batch_lock_is_live, read_submitter_heartbeats
 from .systematize import summarize_ledger
@@ -1437,6 +1438,108 @@ def _collect_verified_solves(
     return list(verified_by_key.values())
 
 
+def _collect_verified_reductions(
+    cfg: FleetConfig,
+    events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collect deduplicated verified accepted `reductions/*.lean` rows from `site.tsv`/`sent.tsv` with worker attribution."""
+    problem_to_worker = _load_handoff_worker_attribution(cfg)
+
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "")
+        if kind not in ("handoff", "submit_ok", "atomic_handoff", "atomic_submit_ok"):
+            continue
+        w = _normalize_attribution_worker(ev.get("worker"))
+        if not w:
+            continue
+        if kind in ("handoff", "submit_ok"):
+            pid = clean_problem_id(str(ev.get("problem") or ev.get("problem_id") or ""))
+            if pid and is_reduction_id(pid):
+                problem_to_worker[pid] = w
+        else:
+            raw_items = ev.get("items")
+            if isinstance(raw_items, list):
+                for it in raw_items:
+                    cand = str(it.get("problem") or it.get("problem_id") or "") if isinstance(it, dict) else str(it or "")
+                    pid = clean_problem_id(cand)
+                    if pid and is_reduction_id(pid):
+                        problem_to_worker[pid] = w
+
+    verified_by_key: dict[str, dict[str, Any]] = {}
+    seen_receipts: set[str] = set()
+    site_accepted_ids: set[str] = set()
+    site_rejected_ids: set[str] = set()
+
+    for oma_repo in cfg.paths.all_oma_repos():
+        if _is_link_or_junction(oma_repo):
+            continue
+        bdir = oma_repo / ".oma" / "batch"
+        if not bdir.is_dir() or _is_link_or_junction(bdir):
+            continue
+
+        site_fp = bdir / "site.tsv"
+        if site_fp.is_file() and not _is_link_or_junction(site_fp):
+            _, _, detail_rows, rej_pids, file_mtime = _load_cached_batch_tsv(site_fp, is_site_tsv=True)
+            site_rejected_ids.update(rej_pids)
+            for rel_path, pid, parsed_ts, status in detail_rows:
+                if not (rel_path.startswith("reductions/") and rel_path.endswith(".lean")):
+                    continue
+                if pid:
+                    site_accepted_ids.add(pid)
+                receipt_key = status
+                if receipt_key in seen_receipts and (not pid or pid in verified_by_key):
+                    continue
+                seen_receipts.add(receipt_key)
+                key = pid if pid else f"receipt:{receipt_key}"
+                worker_attr = problem_to_worker.get(pid, "")
+                prev = verified_by_key.get(key)
+                if prev is not None:
+                    prev["source"] = "site_tsv"
+                    prev["receipt"] = receipt_key
+                    if parsed_ts is not None:
+                        prev["ts_epoch"] = parsed_ts
+                    if not prev["worker"] and worker_attr:
+                        prev["worker"] = worker_attr
+                else:
+                    verified_by_key[key] = {
+                        "id": key,
+                        "ts_epoch": parsed_ts if parsed_ts is not None else file_mtime,
+                        "worker": worker_attr,
+                        "source": "site_tsv",
+                        "receipt": receipt_key,
+                    }
+
+        sent_fp = bdir / "sent.tsv"
+        if sent_fp.is_file() and not _is_link_or_junction(sent_fp):
+            _, _, detail_rows, _, file_mtime = _load_cached_batch_tsv(sent_fp, is_site_tsv=False)
+            for rel_path, pid, parsed_ts, _ in detail_rows:
+                if not (rel_path.startswith("reductions/") and rel_path.endswith(".lean")) or not pid:
+                    continue
+                worker_attr = problem_to_worker.get(pid, "")
+                prev = verified_by_key.get(pid)
+                if prev is not None:
+                    if not prev["worker"] and worker_attr:
+                        prev["worker"] = worker_attr
+                else:
+                    verified_by_key[pid] = {
+                        "id": pid,
+                        "ts_epoch": parsed_ts if parsed_ts is not None else file_mtime,
+                        "worker": worker_attr,
+                        "source": "sent_tsv",
+                        "receipt": "",
+                    }
+
+    for rej_pid in site_rejected_ids:
+        if rej_pid not in site_accepted_ids:
+            rec = verified_by_key.get(rej_pid)
+            if rec is not None and rec.get("source") == "sent_tsv":
+                verified_by_key.pop(rej_pid, None)
+
+    return list(verified_by_key.values())
+
+
 def _build_halt_and_cooldown_intervals(
     cfg: FleetConfig,
     events: list[dict[str, Any]],
@@ -1623,6 +1726,7 @@ def compute_verified_solves_per_hour(
         else _read_events_cached(cfg, since_epoch=now - _AUDIT_EVENTS_LOOKBACK_SEC, max_lines=_AUDIT_EVENTS_MAX_LINES)
     )
     solves = _solves if _solves is not None else _collect_verified_solves(cfg, events)
+    reductions = _collect_verified_reductions(cfg, events)
     fleet_halts, worker_halts = (
         _halts if _halts is not None else _build_halt_and_cooldown_intervals(cfg, events, state, now)
     )
@@ -1632,21 +1736,24 @@ def compute_verified_solves_per_hour(
 
     # Fleet-wide counts & active hours
     fleet_counts: dict[str, int] = {}
+    fleet_red_counts: dict[str, int] = {}
     fleet_active_hrs: dict[str, float] = {}
     fleet_rates: dict[str, float] = {}
     for label, w_sec in windows:
         win_start = now - w_sec
         cnt = sum(1 for s in solves if float(s["ts_epoch"]) >= win_start)
+        red_cnt = sum(1 for r in reductions if float(r["ts_epoch"]) >= win_start)
         halted_sec = _overlap_seconds(fleet_halts, win_start, now)
         act_sec = max(0.0, w_sec - halted_sec)
         fleet_counts[label] = cnt
+        fleet_red_counts[label] = red_cnt
         fleet_active_hrs[label] = round(act_sec / 3600.0, 3)
         fleet_rates[label] = _rate_for_window(cnt, act_sec, w_sec)
 
     # Per-worker counts & active hours
     worker_ids: list[str] = list(cfg.worker_names)
     known_w = set(worker_ids)
-    for s in solves:
+    for s in (*solves, *reductions):
         sw = str(s.get("worker") or "")
         if sw and sw not in known_w:
             worker_ids.append(sw)
@@ -1656,16 +1763,20 @@ def compute_verified_solves_per_hour(
     worker_active_secs: dict[str, dict[str, float]] = {}
     for w in worker_ids:
         w_solves = [s for s in solves if s.get("worker") == w]
+        w_reds = [r for r in reductions if r.get("worker") == w]
         w_ivs = worker_halts.get(w, fleet_halts)
         w_counts: dict[str, int] = {}
+        w_red_counts: dict[str, int] = {}
         w_rates: dict[str, float] = {}
         w_act_map: dict[str, float] = {}
         for label, w_sec in windows:
             win_start = now - w_sec
             cnt = sum(1 for s in w_solves if float(s["ts_epoch"]) >= win_start)
+            rcnt = sum(1 for r in w_reds if float(r["ts_epoch"]) >= win_start)
             halted_sec = _overlap_seconds(w_ivs, win_start, now)
             act_sec = max(0.0, w_sec - halted_sec)
             w_counts[label] = cnt
+            w_red_counts[label] = rcnt
             w_act_map[label] = act_sec
             w_rates[label] = _rate_for_window(cnt, act_sec, w_sec)
         worker_active_secs[w] = w_act_map
@@ -1675,6 +1786,8 @@ def compute_verified_solves_per_hour(
             "24h": w_rates["24h"],
             "total": len(w_solves),
             "counts": w_counts,
+            "reductions_total": len(w_reds),
+            "reductions_counts": w_red_counts,
             "active_hours": {label: round(w_act_map[label] / 3600.0, 3) for label, _ in windows},
         }
 
@@ -1712,6 +1825,11 @@ def compute_verified_solves_per_hour(
             "4h": fleet_rates["4h"],
             "24h": fleet_rates["24h"],
             "total_verified": len(solves),
+            "total_reductions": len(reductions),
+            "reductions_counts": fleet_red_counts,
+            "reductions_1h": fleet_red_counts["1h"],
+            "reductions_4h": fleet_red_counts["4h"],
+            "reductions_24h": fleet_red_counts["24h"],
             "local_queued_total": local_queued_total,
             "counts": fleet_counts,
             "active_hours": fleet_active_hrs,
@@ -2876,8 +2994,10 @@ def run_audit(
                 worker_list.append(wn)
                 known_set.add(wn)
 
-    # Map active CompileSlotGate slots -> worker -> list of slot ages (minutes)
+    # Map active CompileSlotGate slots & live remote compile slots -> worker -> list of slot ages (minutes)
+    remote_slots = snapshot_remote_compile_slots(cfg, reap=False)
     active_slots_by_worker: dict[str, list[float]] = {}
+    remote_slot_by_worker: dict[str, dict[str, Any]] = {}
     for slot in gate_snap.get("active_slots", []) or []:
         if not isinstance(slot, dict):
             continue
@@ -2885,10 +3005,25 @@ def run_audit(
         if sw:
             age_min = max(0.0, _safe_float(slot.get("age_sec"), 0.0) / 60.0)
             active_slots_by_worker.setdefault(sw, []).append(age_min)
+    for rslot in remote_slots:
+        rw = _normalize_attribution_worker(rslot.get("worker"))
+        if rw:
+            age_min = max(0.0, _safe_float(rslot.get("age_sec"), 0.0) / 60.0)
+            active_slots_by_worker.setdefault(rw, []).append(age_min)
+            prev_r = remote_slot_by_worker.get(rw)
+            if prev_r is None or int(rslot.get("age_sec") or 0) >= int(prev_r.get("age_sec") or 0):
+                remote_slot_by_worker[rw] = rslot
 
-    # Pre-index per-worker recent failure events and 48h handoff timestamps
+    # Pre-index per-worker recent failure events, 1h/total compile check counters, and 48h handoff timestamps
     failure_events_by_worker: dict[str, list[float]] = {}
     latest_handoff_48h_by_worker: dict[str, float] = {}
+    checks_1h_by_worker: dict[str, int] = {}
+    checks_pass_1h_by_worker: dict[str, int] = {}
+    checks_total_by_worker: dict[str, int] = {}
+    checks_pass_total_by_worker: dict[str, int] = {}
+    total_checks_1h = 0
+    pass_checks_1h = 0
+    cutoff_1h = now - 3600.0
     lookback_fail_start = now - max(window_minutes * 60.0, 4.0 * 3600.0)
     for ev in all_events:
         if not isinstance(ev, dict):
@@ -2900,6 +3035,17 @@ def run_audit(
         if ts_ep is None:
             continue
         kind = str(ev.get("kind") or "")
+        if kind == "compile":
+            checks_total_by_worker[ew] = checks_total_by_worker.get(ew, 0) + 1
+            is_ok_check = _safe_int(ev.get("rc", 0), 0) == 0
+            if is_ok_check:
+                checks_pass_total_by_worker[ew] = checks_pass_total_by_worker.get(ew, 0) + 1
+            if ts_ep >= cutoff_1h:
+                total_checks_1h += 1
+                checks_1h_by_worker[ew] = checks_1h_by_worker.get(ew, 0) + 1
+                if is_ok_check:
+                    pass_checks_1h += 1
+                    checks_pass_1h_by_worker[ew] = checks_pass_1h_by_worker.get(ew, 0) + 1
         is_fail = (
             (kind == "compile" and _safe_int(ev.get("rc", 0), 0) != 0)
             or kind in ("compile_lint_fail", "submit_fail")
@@ -3236,13 +3382,24 @@ def run_audit(
                 "idle_min": liveness_age_min,
                 "hb_age_min": hb_age_min,
                 "active_compile_slot": has_active_compile_slot,
+                "active_compile_file": str((remote_slot_by_worker.get(w) or {}).get("target") or ""),
+                "active_compile_age_sec": int((remote_slot_by_worker.get(w) or {}).get("age_sec") or 0),
                 "active_seconds_since_solve": round(w_active_sec, 1),
                 "retry_burn_count": retry_count,
                 "last_action": last_action,
                 "unread_inbox": unread_inbox,
                 "unread_inbox_ids": unread_inbox_ids,
                 "verified_solves_per_hour": velocity["by_worker"].get(
-                    w, {"1h": 0.0, "4h": 0.0, "24h": 0.0, "total": 0, "counts": {"1h": 0, "4h": 0, "24h": 0}}
+                    w,
+                    {
+                        "1h": 0.0,
+                        "4h": 0.0,
+                        "24h": 0.0,
+                        "total": 0,
+                        "counts": {"1h": 0, "4h": 0, "24h": 0},
+                        "reductions_total": 0,
+                        "reductions_counts": {"1h": 0, "4h": 0, "24h": 0},
+                    },
                 ),
                 "active_claims": [
                     {
@@ -3256,7 +3413,12 @@ def run_audit(
                     "discover": len(discovers),
                     "claim": len(claims_ev),
                     "compile": len(compiles),
+                    "compile_pass": max(0, len(compiles) - len(compile_fails)),
                     "compile_fail": len(compile_fails),
+                    "checks_1h": checks_1h_by_worker.get(w, 0),
+                    "checks_pass_1h": checks_pass_1h_by_worker.get(w, 0),
+                    "checks_total": checks_total_by_worker.get(w, 0),
+                    "checks_pass_total": checks_pass_total_by_worker.get(w, 0),
                     "handoff": len(handoffs),
                     "raced_mid_flight": len(raced_mid),
                     "submit_fail": len(submit_fails),
@@ -3303,6 +3465,10 @@ def run_audit(
         except Exception as exc:
             backend_name = "error"
             backend_err = str(exc)
+
+    if backend_name != "local" and remote_slots:
+        slots_active = max(slots_active, len(remote_slots))
+        slots_max = max(slots_max, slots_active)
 
     claimed_pids = {str(lk.get("problem") or "") for lk in locks if lk.get("problem")}
     sub = _submitter_summary(cfg)
@@ -3553,6 +3719,8 @@ def run_audit(
         "window_minutes": window_minutes,
         "backend": backend_name,
         "verified_solves_per_hour": velocity,
+        "checks_1h": total_checks_1h,
+        "checks_pass_1h": pass_checks_1h,
         "conversion": conversion,
         "strategy": strategy,
         "active_seconds_since_solve": round(fleet_active_sec, 1),

@@ -134,6 +134,7 @@ from .resources import (
     hidden_subprocess_kwargs,
     probe_host as _orig_probe_host,
     probe_host_cached,
+    snapshot_remote_compile_slots,
     terminate_process_tree,
 )
 
@@ -3041,6 +3042,7 @@ class FleetService:
 
         if audit.get("backend") != "local":
             host_info = audit.get("host") if isinstance(audit.get("host"), dict) else {}
+            remote_active = snapshot_remote_compile_slots(cfg, reap=False)
             if host_info.get("compile_slots_from_backend"):
                 if _is_real_int(host_info.get("compile_slots_active")):
                     gate_snap["active_count"] = int(host_info["compile_slots_active"])
@@ -3065,6 +3067,26 @@ class FleetService:
                     gate_snap["active_count"] = int(host_info["compile_slots_active"])
                 if _is_real_int(host_info.get("compile_slots_max")):
                     gate_snap["max_slots"] = int(host_info["compile_slots_max"])
+            gate_snap["active_slots"] = remote_active
+            active_s = max(int(gate_snap.get("active_count") or 0), len(remote_active))
+            max_s = max(int(gate_snap.get("max_slots") or 1), active_s)
+            gate_snap["active_count"] = active_s
+            gate_snap["max_slots"] = max_s
+            if isinstance(audit.get("host"), dict):
+                audit["host"]["compile_slots_active"] = active_s
+                audit["host"]["compile_slots_max"] = max_s
+            if isinstance(backend_health, dict) and remote_active:
+                bh_total = backend_health.get("total_slots")
+                bh_free = backend_health.get("free_slots")
+                if _is_real_int(bh_total) and _is_real_int(bh_free) and int(bh_free) == int(bh_total):
+                    bh_copy = copy.deepcopy(backend_health)
+                    bh_copy["free_slots"] = max(0, int(bh_total) - active_s)
+                    nodes = bh_copy.get("nodes")
+                    if isinstance(nodes, list) and len(nodes) == 1 and isinstance(nodes[0], dict):
+                        n_max = nodes[0].get("max_slots")
+                        if _is_real_int(n_max):
+                            nodes[0]["free_slots"] = max(0, int(n_max) - active_s)
+                    backend_health = bh_copy
             gate_snap["source"] = "remote"
         else:
             gate_snap["source"] = "local"
@@ -3251,6 +3273,9 @@ class FleetService:
         }
         realtime_metrics["local_verified_total"] = int(fleet_vel.get("total_verified", 0) or 0)
         realtime_metrics["verified_total"] = int(fleet_vel.get("total_verified", 0) or 0)
+        realtime_metrics["verified_reductions_total"] = int(fleet_vel.get("total_reductions", 0) or 0)
+        realtime_metrics["checks_1h"] = int(audit.get("checks_1h", 0) or 0)
+        realtime_metrics["checks_pass_1h"] = int(audit.get("checks_pass_1h", 0) or 0)
         realtime_metrics["verified_source"] = "overseer"
         if isinstance(realtime_metrics.get("by_worker"), dict):
             for wid, w_metrics in realtime_metrics["by_worker"].items():
@@ -3263,6 +3288,7 @@ class FleetService:
                     w_metrics.setdefault("active_hours", copy.deepcopy(wv["active_hours"]))
                 w_metrics.setdefault("verified_solves_1h", float(wv.get("1h", 0.0) or 0.0))
                 w_metrics.setdefault("verified_total", int(wv.get("total", 0) or 0))
+                w_metrics["reductions_total"] = int(wv.get("reductions_total", 0) or 0)
 
         raw_tick_errors = snap_hyg.get("tick_errors")
         last_tick_errors = dict(raw_tick_errors) if isinstance(raw_tick_errors, dict) else {}

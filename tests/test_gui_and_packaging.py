@@ -5406,10 +5406,10 @@ class GuiAndPackagingTests(unittest.TestCase):
         html = (REPO_ROOT / "lts_fleet" / "web" / "index.html").read_text(encoding="utf-8")
         css = (REPO_ROOT / "lts_fleet" / "web" / "app.css").read_text(encoding="utf-8")
         self.assertIn('"--start-maximized"', gui_src)
-        self.assertIn("const DEFAULT_UI_OPACITY = 40;", js)
+        self.assertIn("const DEFAULT_UI_OPACITY = 15;", js)
         self.assertIn('<html lang="en" data-theme="dark">', html)
-        self.assertIn('value="40"', html)
-        self.assertIn(">40%<", html)
+        self.assertIn('value="15"', html)
+        self.assertIn(">15%<", html)
         self.assertIn("clamp(360px, 61vh, calc(100vh - 130px))", css)
 
     def test_ui_prefs_corrupt_symlink_and_concurrent_writes(self) -> None:
