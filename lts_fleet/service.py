@@ -2028,6 +2028,7 @@ def _probe_backend_health_bounded(
 
 
 _VALID_FEED_SORTS = frozenset({"harness", "recent", "earners", "productive", "active", "alerts"})
+_VALID_PALETTES = frozenset({"purple", "red", "green", "orange", "blue", "black"})
 
 
 def user_ui_prefs_path() -> Path:
@@ -2070,6 +2071,12 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
             out["ui_opacity"] = v
     if "bg_animations" in raw and isinstance(raw["bg_animations"], bool):
         out["bg_animations"] = raw["bg_animations"]
+    if "palette" in raw and isinstance(raw["palette"], str):
+        pal = raw["palette"].strip().lower()
+        if pal in _VALID_PALETTES:
+            out["palette"] = pal
+    if "high_contrast" in raw and isinstance(raw["high_contrast"], bool):
+        out["high_contrast"] = raw["high_contrast"]
     for k in ("overseer_feed_sort", "solver_feed_sort"):
         if k in raw and isinstance(raw[k], str):
             s = raw[k].strip().lower()

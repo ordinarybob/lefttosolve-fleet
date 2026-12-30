@@ -1967,7 +1967,7 @@ test("openLogModal defaults to structured session/events views and switches to r
       if (url.includes("/api/daemons/log")) {
         return mkResp(200, {
           ok: true,
-          log_path: "C:\\fleet_ws\\logs\\daemons\\submitter.log",
+          log_path: "C:\\ws\\logs\\daemons\\submitter.log",
           lines: [
             "[2026-12-30T15:40:13Z] [submitter] ACCEPTED Demo.main in 81.6s [local]",
             "raw second line",
@@ -2095,6 +2095,104 @@ test("animations toggle persists locally, updates DOM/aria, and syncs ui_prefs",
   assert.equal(sb.document.documentElement.getAttribute("data-animations"), "on");
   assert.equal(btn.textContent, "Animations: On");
   assert.equal(btn.getAttribute("aria-pressed"), "true");
+});
+
+test("palette picker and high-contrast toggle persist locally, update DOM/aria, and sync ui_prefs", async () => {
+  const sentPrefs = [];
+  const mkResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    async json() {
+      return body;
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+  });
+  const sb = makeSandbox({
+    authToken: "tok-pal-1",
+    prefillElements: [
+      ["btn-palette-picker", "button"],
+      ["palette-btn-swatch", "span"],
+      ["palette-btn-label", "span"],
+      ["palette-menu", "div"],
+      ["btn-contrast-toggle", "button"],
+    ],
+    fetchImpl: async (url, opts) => {
+      if (url.includes("/api/ui-prefs") && opts && opts.method === "POST") {
+        const parsed = JSON.parse(String(opts.body || "{}"));
+        sentPrefs.push(parsed);
+        return mkResp(200, { ok: true, ui_prefs: parsed });
+      }
+      return mkResp(200, { ok: true });
+    },
+    extraTestExports: [
+      "initPalette",
+      "applyPalette",
+      "togglePaletteMenu",
+      "closePaletteMenu",
+      "initHighContrast",
+      "toggleHighContrast",
+      "applyServerUiPrefs",
+    ],
+  });
+
+  const menu = sb.document.getElementById("palette-menu");
+  menu.classList.add("hidden");
+  const optEls = ["purple", "red", "green", "orange", "blue", "black"].map((p) => {
+    const el = sb.document.createElement("button");
+    el.className = "palette-opt";
+    el.dataset = { palette: p };
+    el.setAttribute("aria-checked", "false");
+    return el;
+  });
+  menu.querySelectorAll = (sel) => (sel === ".palette-opt" ? optEls : []);
+
+  sb.exports.initPalette();
+  assert.equal(sb.document.documentElement.getAttribute("data-palette"), "purple");
+  assert.equal(sb.document.getElementById("palette-btn-label").textContent, "Palette: Purple");
+  assert.equal(optEls[0].classList.contains("is-selected"), true);
+
+  sb.exports.togglePaletteMenu();
+  assert.equal(menu.classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("btn-palette-picker").getAttribute("aria-expanded"), "true");
+  sb.exports.closePaletteMenu();
+  assert.equal(menu.classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("btn-palette-picker").getAttribute("aria-expanded"), "false");
+
+  sb.exports.applyPalette("green", { persist: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sb.document.documentElement.getAttribute("data-palette"), "green");
+  assert.equal(sb.document.getElementById("palette-btn-label").textContent, "Palette: Green");
+  assert.equal(sb.document.getElementById("palette-btn-swatch").className, "palette-swatch swatch-green");
+  assert.equal(optEls[2].getAttribute("aria-checked"), "true");
+  assert.equal(optEls[0].getAttribute("aria-checked"), "false");
+  assert.equal(sb.window.localStorage.getItem("lts_palette"), "green");
+  assert.ok(sentPrefs.some((p) => p.palette === "green"));
+
+  sb.exports.applyPalette("invalid-neon", { persist: false });
+  assert.equal(sb.document.documentElement.getAttribute("data-palette"), "purple");
+
+  sb.exports.initHighContrast();
+  const hcBtn = sb.document.getElementById("btn-contrast-toggle");
+  assert.equal(sb.document.documentElement.getAttribute("data-contrast"), "normal");
+  assert.equal(hcBtn.textContent, "High Contrast: Off");
+  assert.equal(hcBtn.getAttribute("aria-pressed"), "false");
+
+  sb.exports.toggleHighContrast();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sb.document.documentElement.getAttribute("data-contrast"), "high");
+  assert.equal(hcBtn.textContent, "High Contrast: On");
+  assert.equal(hcBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(hcBtn.classList.contains("is-active"), true);
+  assert.equal(sb.window.localStorage.getItem("lts_high_contrast"), "on");
+  assert.ok(sentPrefs.some((p) => p.high_contrast === true));
+
+  sb.exports.applyServerUiPrefs({ palette: "orange", high_contrast: false }, { respectLocalDirty: false });
+  assert.equal(sb.document.documentElement.getAttribute("data-palette"), "orange");
+  assert.equal(sb.document.documentElement.getAttribute("data-contrast"), "normal");
+  assert.equal(hcBtn.textContent, "High Contrast: Off");
 });
 
 test("Deliver Cargo modal enforces 5-step gate, blocks unsafe payloads, previews, and handles delivery/fallback", async () => {

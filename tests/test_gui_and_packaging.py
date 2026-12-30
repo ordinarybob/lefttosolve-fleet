@@ -6110,7 +6110,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(gui_server._classify_ui_window("LeftToSolve Fleet — Mozilla Firefox", "MozillaWindowClass", "firefox.exe"), "tab")
         self.assertIsNone(gui_server._classify_ui_window("LeftToSolve Fleet", "Chrome_WidgetWin_1", "Antigravity.exe"))
         self.assertIsNone(gui_server._classify_ui_window("MyProject - Antigravity", "Chrome_WidgetWin_1", "Antigravity.exe"))
-        self.assertIsNone(gui_server._classify_ui_window("D:\\FleetWorkspace - File Explorer", "CabinetWClass", "explorer.exe"))
+        self.assertIsNone(gui_server._classify_ui_window("C:\\ws\\FleetWorkspace - File Explorer", "CabinetWClass", "explorer.exe"))
         self.assertIsNone(gui_server._classify_ui_window("ordinarybob/lefttosolve-fleet — Mozilla Firefox", "MozillaWindowClass", "firefox.exe"))
         self.assertIsNone(gui_server._classify_ui_window("LeftToSolve Fleet", "OtherClass", "msedge.exe"))
 
@@ -6334,7 +6334,7 @@ class GuiAndPackagingTests(unittest.TestCase):
                 "web search: ",
                 'web search: "Erdos Problem 243" rational sum',
                 "exec",
-                '"C:\\pwsh.exe" -Command \'[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); python scratch/check.py\' in C:\\ws\\workers\\solver-a',
+                '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command \'[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); python scratch/check.py\' in C:\\ws\\workers\\solver-a',
                 " succeeded in 412ms:",
                 "mcp: should_stay_in_output started",
                 "hook: PostToolUse",
@@ -6360,7 +6360,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(len(ws_entries), 1)
         self.assertIn("Erdos Problem 243", ws_entries[0]["title"])
 
-        # Exec command strips pwsh preamble and trailing ` in C:\...` cwd suffix, keeps literal stdout
+        # Exec command strips pwsh preamble and trailing ` in C:\ws\...` cwd suffix, keeps literal stdout
         exec_entries = [e for e in entries if e["kind"] == "tool" and "check.py" in e["title"]]
         self.assertEqual(len(exec_entries), 1)
         self.assertEqual(exec_entries[0]["title"], "python scratch/check.py")

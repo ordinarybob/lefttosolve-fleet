@@ -235,6 +235,30 @@ class TestCargoGuiEndpointsAndPrefs(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(got["ui_prefs"]["bg_animations"], False)
 
+        for pal in ("purple", "red", "green", "orange", "blue", "black"):
+            st, saved_p = self._req("POST", "/api/ui-prefs", {"palette": pal})
+            self.assertEqual(st, 200)
+            self.assertEqual(saved_p["ui_prefs"]["palette"], pal)
+        st, got_p = self._req("GET", "/api/ui-prefs")
+        self.assertEqual(st, 200)
+        self.assertEqual(got_p["ui_prefs"]["palette"], "black")
+
+        # Invalid palette & non-bool high_contrast are ignored silently
+        st, saved_bad = self._req("POST", "/api/ui-prefs", {"palette": "neon", "high_contrast": "yes"})
+        self.assertEqual(st, 200)
+        self.assertEqual(saved_bad["ui_prefs"]["palette"], "black")
+        self.assertNotIn("high_contrast", saved_bad["ui_prefs"])
+
+        st, saved_hc = self._req("POST", "/api/ui-prefs", {"high_contrast": True})
+        self.assertEqual(st, 200)
+        self.assertIs(saved_hc["ui_prefs"]["high_contrast"], True)
+        st, got_hc = self._req("GET", "/api/ui-prefs")
+        self.assertEqual(st, 200)
+        self.assertIs(got_hc["ui_prefs"]["high_contrast"], True)
+        st, saved_hc_off = self._req("POST", "/api/ui-prefs", {"high_contrast": False})
+        self.assertEqual(st, 200)
+        self.assertIs(saved_hc_off["ui_prefs"]["high_contrast"], False)
+
         with mock.patch.object(dc, "check_gh_cli_status", return_value={"available": False, "authenticated": False, "login": "", "bin": ""}):
             st, scan = self._req("GET", "/api/cargo/scan")
             self.assertEqual(st, 200)

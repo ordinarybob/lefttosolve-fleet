@@ -22,6 +22,21 @@
         <button class="workspace-pill" id="btn-switch-workspace" type="button" title="Switch workspace folder">
           <span class="mono truncate" id="topbar-workspace">...</span>
         </button>
+        <div class="topbar-palette-wrap" id="palette-picker-wrap">
+          <button type="button" class="btn btn-secondary btn-sm topbar-palette-btn" id="btn-palette-picker" aria-haspopup="menu" aria-expanded="false" aria-controls="palette-menu" title="Choose interface color palette (Purple, Red, Green, Orange, Blue, Black)">
+            <span class="palette-swatch swatch-purple" id="palette-btn-swatch" aria-hidden="true"></span>
+            <span id="palette-btn-label">Palette: Purple</span>
+          </button>
+          <div class="palette-menu hidden" id="palette-menu" role="menu" aria-label="Color palette">
+            <button type="button" class="palette-opt is-selected" role="menuitemradio" data-palette="purple" aria-checked="true"><span class="palette-swatch swatch-purple" aria-hidden="true"></span><span class="palette-opt-name">Purple</span><span class="palette-opt-tag">Default</span></button>
+            <button type="button" class="palette-opt" role="menuitemradio" data-palette="red" aria-checked="false"><span class="palette-swatch swatch-red" aria-hidden="true"></span><span class="palette-opt-name">Red</span></button>
+            <button type="button" class="palette-opt" role="menuitemradio" data-palette="green" aria-checked="false"><span class="palette-swatch swatch-green" aria-hidden="true"></span><span class="palette-opt-name">Green</span></button>
+            <button type="button" class="palette-opt" role="menuitemradio" data-palette="orange" aria-checked="false"><span class="palette-swatch swatch-orange" aria-hidden="true"></span><span class="palette-opt-name">Orange</span></button>
+            <button type="button" class="palette-opt" role="menuitemradio" data-palette="blue" aria-checked="false"><span class="palette-swatch swatch-blue" aria-hidden="true"></span><span class="palette-opt-name">Blue</span></button>
+            <button type="button" class="palette-opt" role="menuitemradio" data-palette="black" aria-checked="false"><span class="palette-swatch swatch-black" aria-hidden="true"></span><span class="palette-opt-name">Black</span></button>
+          </div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm topbar-contrast-toggle" id="btn-contrast-toggle" aria-pressed="false" title="Increase text, panel, and border contrast for easier reading">High Contrast: Off</button>
         <button type="button" class="btn btn-secondary btn-sm topbar-anim-toggle" id="btn-animations-toggle" aria-pressed="true" title="Pause or resume background ship and starfield animations">Animations: On</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-load-cargo" title="Check, verify, and load updates from the Cargo Pack on GitHub">Load Cargo</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-deliver-cargo" title="Collect, review, sanitize, and deliver workspace optimizations to GitHub">Deliver Cargo</button>

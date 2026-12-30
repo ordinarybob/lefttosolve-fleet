@@ -1448,6 +1448,12 @@
     if (canApply("bg_animations") && typeof prefs.bg_animations === "boolean") {
       applyBgAnimations(prefs.bg_animations, { persist: true, skipServer: true });
     }
+    if (canApply("palette") && typeof prefs.palette === "string") {
+      applyPalette(prefs.palette, { persist: true, skipServer: true });
+    }
+    if (canApply("high_contrast") && typeof prefs.high_contrast === "boolean") {
+      applyHighContrast(prefs.high_contrast, { persist: true, skipServer: true });
+    }
     let feedsChanged = false;
     if (canApply("overseer_feed_sort") && typeof prefs.overseer_feed_sort === "string") {
       state.overseerFeedSort = normalizeFeedSort(prefs.overseer_feed_sort);
@@ -1610,6 +1616,95 @@
   function toggleBgAnimations() {
     const cur = document.documentElement.getAttribute("data-animations") !== "off";
     applyBgAnimations(!cur, { persist: true });
+  }
+
+  const VALID_PALETTES = ["purple", "red", "green", "orange", "blue", "black"];
+  const PALETTE_LABELS = {
+    purple: "Purple",
+    red: "Red",
+    green: "Green",
+    orange: "Orange",
+    blue: "Blue",
+    black: "Black",
+  };
+
+  function normalizePalette(raw) {
+    const p = String(raw || "").trim().toLowerCase();
+    return VALID_PALETTES.includes(p) ? p : "purple";
+  }
+
+  function applyPalette(rawPalette, opts = {}) {
+    const pal = normalizePalette(rawPalette);
+    document.documentElement.setAttribute("data-palette", pal);
+    setText("palette-btn-label", `Palette: ${PALETTE_LABELS[pal]}`);
+    const sw = $("palette-btn-swatch");
+    if (sw) {
+      sw.className = `palette-swatch swatch-${pal}`;
+    }
+    const menu = $("palette-menu");
+    if (menu && typeof menu.querySelectorAll === "function") {
+      menu.querySelectorAll(".palette-opt").forEach((el) => {
+        const match = String(el.dataset && el.dataset.palette || "").toLowerCase() === pal;
+        el.classList.toggle("is-selected", match);
+        el.setAttribute("aria-checked", match ? "true" : "false");
+      });
+    }
+    if (opts.persist) {
+      safeStorageSet(window.localStorage, "lts_palette", pal);
+      if (!opts.skipServer) {
+        saveUiPrefsToServer({ palette: pal }, { immediate: true });
+      }
+    }
+  }
+
+  function initPalette() {
+    const saved = safeStorageGet(window.localStorage, "lts_palette");
+    applyPalette(saved || "purple", { persist: false });
+  }
+
+  function setPaletteMenuOpen(open) {
+    const menu = $("palette-menu");
+    const btn = $("btn-palette-picker");
+    const isOpen = Boolean(open);
+    if (menu) menu.classList.toggle("hidden", !isOpen);
+    if (btn) btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+  }
+
+  function closePaletteMenu() {
+    setPaletteMenuOpen(false);
+  }
+
+  function togglePaletteMenu() {
+    const menu = $("palette-menu");
+    if (!menu) return;
+    setPaletteMenuOpen(menu.classList.contains("hidden"));
+  }
+
+  function applyHighContrast(enabled, opts = {}) {
+    const on = Boolean(enabled);
+    document.documentElement.setAttribute("data-contrast", on ? "high" : "normal");
+    const btn = $("btn-contrast-toggle");
+    if (btn) {
+      btn.textContent = on ? "High Contrast: On" : "High Contrast: Off";
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      btn.classList.toggle("is-active", on);
+    }
+    if (opts.persist) {
+      safeStorageSet(window.localStorage, "lts_high_contrast", on ? "on" : "off");
+      if (!opts.skipServer) {
+        saveUiPrefsToServer({ high_contrast: on }, { immediate: true });
+      }
+    }
+  }
+
+  function initHighContrast() {
+    const saved = safeStorageGet(window.localStorage, "lts_high_contrast");
+    applyHighContrast(saved === "on", { persist: false });
+  }
+
+  function toggleHighContrast() {
+    const cur = document.documentElement.getAttribute("data-contrast") === "high";
+    applyHighContrast(!cur, { persist: true });
   }
 
   // ---------- Workspace Reset ----------
@@ -12091,6 +12186,37 @@
     const animToggleBtn = $("btn-animations-toggle");
     if (animToggleBtn) animToggleBtn.addEventListener("click", toggleBgAnimations);
 
+    const paletteBtn = $("btn-palette-picker");
+    if (paletteBtn) {
+      paletteBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        togglePaletteMenu();
+      });
+    }
+    const paletteMenu = $("palette-menu");
+    if (paletteMenu && typeof paletteMenu.querySelectorAll === "function") {
+      paletteMenu.querySelectorAll(".palette-opt").forEach((opt) => {
+        opt.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          applyPalette(opt.dataset && opt.dataset.palette, { persist: true });
+          closePaletteMenu();
+        });
+      });
+    }
+    document.addEventListener("click", (ev) => {
+      const wrap = $("palette-picker-wrap");
+      const menu = $("palette-menu");
+      if (!menu || menu.classList.contains("hidden")) return;
+      if (wrap && ev.target && typeof wrap.contains === "function" && wrap.contains(ev.target)) return;
+      closePaletteMenu();
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") closePaletteMenu();
+    });
+
+    const contrastBtn = $("btn-contrast-toggle");
+    if (contrastBtn) contrastBtn.addEventListener("click", toggleHighContrast);
+
     const loadCargoOpenBtn = $("btn-load-cargo");
     if (loadCargoOpenBtn) loadCargoOpenBtn.addEventListener("click", () => openLoadCargoModal());
 
@@ -14618,6 +14744,8 @@
 
   async function init() {
     initTheme();
+    initPalette();
+    initHighContrast();
     initUiOpacity();
     initBgAnimations();
     initRailResizers();

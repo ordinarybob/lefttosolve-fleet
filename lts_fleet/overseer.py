@@ -3515,7 +3515,7 @@ def run_audit(
 
     from .discover import load_fleet_strategy
 
-    conversion = _compute_conversion_telemetry(all_events, now, verified_solves=solves)
+    conversion = _compute_conversion_telemetry(all_events, now, verified_solves=(solves or None))
     strategy = load_fleet_strategy(cfg)
     c6 = conversion.get("6h", {})
     c6_claims = int(c6.get("claims") or 0)
