@@ -2778,15 +2778,31 @@
               ? `<span class="mono">${esc(poolName)}</span> <span class="muted">&middot; ${esc(hLabel)}</span>`
               : `<span>${esc(hLabel)}</span>`;
             const isCliWorker = Boolean(rt && rt.mode === "cli_dispatch");
+            const isStoppedCli = isCliWorker && !cliRunning;
+            const isWorkerCooling = w.state === "QUOTA_COOLDOWN" || Boolean(w.cooldown);
+            const hasEverRun =
+              cliRunning ||
+              (w.hb_age_min !== null && w.hb_age_min !== undefined) ||
+              (w.idle_min !== null && w.idle_min !== undefined) ||
+              Boolean(w.last_action) ||
+              (Array.isArray(w.active_claims) && w.active_claims.length > 0) ||
+              Boolean(w.active_compile_slot) ||
+              Number((w.verified_solves_per_hour || {}).total ?? 0) > 0 ||
+              Number((w.window_stats || {}).compile || 0) > 0 ||
+              Number((w.window_stats || {}).handoff || 0) > 0;
             const claims = Array.isArray(w.active_claims) ? w.active_claims : [];
             const claimsHtml = claims.length
               ? claims
                   .map(
                     (c) =>
-                      `<span class="mono">${esc(c.problem)}</span> <span class="muted small">(${esc(c.age_min)}m${isCliWorker && !cliRunning ? " · stopped" : ""})</span>`
+                      `<span class="mono">${esc(c.problem)}</span> <span class="muted small">(${esc(c.age_min)}m${isStoppedCli ? " · stopped" : ""})</span>`
                   )
                   .join("<br>")
-              : `<span class="muted">none</span>`;
+              : isStoppedCli || isWorkerCooling || isPaused || fleetBlockedExt || !hasEverRun
+                ? `<span class="muted">&mdash;</span>`
+                : cliRunning
+                  ? `<span class="muted">Screening queue&hellip;</span>`
+                  : `<span class="muted">none</span>`;
 
             const wVel = w.verified_solves_per_hour || {};
             const wRate1h = fmtRate(wVel["1h"] ?? 0);
@@ -2802,16 +2818,6 @@
                 : "";
             const solvesHtml = `<div><strong class="mono">${esc(wRate1h)}</strong> <span class="muted small">(${esc(wTotal)} total)</span></div>${activitySubHtml}`;
 
-            const hasEverRun =
-              cliRunning ||
-              (w.hb_age_min !== null && w.hb_age_min !== undefined) ||
-              (w.idle_min !== null && w.idle_min !== undefined) ||
-              Boolean(w.last_action) ||
-              claims.length > 0 ||
-              Boolean(w.active_compile_slot) ||
-              wTotal > 0 ||
-              compN > 0 ||
-              hoN > 0;
             const realFlags = (w.flags || []).filter((f) => !isClearFlag(f));
             const isStalledFlag = realFlags.some((f) => String(f).startsWith("IDLE_OR_STALLED"));
             const hasFreshActivity =
@@ -2832,12 +2838,11 @@
                       : "Just started";
 
             const statusParts = [];
-            const isWorkerCooling = w.state === "QUOTA_COOLDOWN" || Boolean(w.cooldown);
             if (isWorkerCooling) {
               const cdInfo = formatCooldownSummary(w.cooldown);
               const cdTip = cdInfo.reason ? `Reason: ${cdInfo.reason}` : "Worker is temporarily paused on cooldown";
               statusParts.push(`<span class="badge badge-warn" title="${esc(cdTip)}">Cooldown &middot; ${esc(cdInfo.detail)}</span>`);
-            } else if (isCliWorker && !cliRunning) {
+            } else if (isStoppedCli) {
               statusParts.push(
                 !hasEverRun
                   ? `<span class="badge badge-muted">Not Started</span>`
@@ -2854,7 +2859,7 @@
             } else if (claims.length > 0) {
               statusParts.push(`<span class="badge badge-ok">Working</span>`);
             } else if (cliRunning) {
-              statusParts.push(`<span class="badge badge-ok">Running</span>`);
+              statusParts.push(`<span class="badge badge-ok" title="Running — scanning problem queues before claiming a target">Screening</span>`);
             } else if (!hasEverRun) {
               statusParts.push(`<span class="badge badge-muted">Not Started</span>`);
             } else {
@@ -2862,6 +2867,12 @@
             }
 
             const isUnconfigured = realFlags.includes("UNCONFIGURED_WORKER");
+            const isActivelyRunning =
+              !isWorkerCooling &&
+              !isPaused &&
+              !fleetBlockedExt &&
+              !isStoppedCli &&
+              (cliRunning || claims.length > 0 || Boolean(w.active_compile_slot) || w.state === "ACTIVE" || w.state === "COMPILING");
             const humanized = realFlags.map((f) => humanizeWorkerFlag(f)).filter((h) => h && h.text);
             if (humanized.length) {
               humanized.slice(0, 2).forEach((h) => {
@@ -2871,7 +2882,7 @@
                 const restRaws = humanized.slice(2).map((h) => h.raw).join(" · ");
                 statusParts.push(`<span class="badge badge-warn" title="${esc(restRaws)}">+${humanized.length - 2} more</span>`);
               }
-            } else if (hasEverRun && !isWorkerCooling) {
+            } else if (isActivelyRunning && !isUnconfigured) {
               statusParts.push(
                 `<span class="badge badge-ok" title="No automatic flags">Healthy</span>`
               );

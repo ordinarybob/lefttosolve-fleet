@@ -1349,6 +1349,84 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertEqual(len(wa["unread_inbox_ids"]), 1)
         self.assertTrue(bool(wa["unread_inbox_ids"][0]))
 
+    def test_hygiene_auto_restarts_dead_partial_and_stale_cli_solvers_with_guards(self) -> None:
+        from lts_fleet import hygiene
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        clean_log = self.cfg.paths.root / "solver_e_clean.log"
+        clean_log.write_text("Worker e stopped cleanly.\n", encoding="utf-8")
+        quota_log = self.cfg.paths.root / "solver_e_quota.log"
+        quota_log.write_text("HTTP 429 Too Many Requests\n", encoding="utf-8")
+
+        def _make_rt(e_running: bool, *, a_running: bool = True, e_stale: bool = False, log_p: Path = clean_log) -> dict[str, object]:
+            return {
+                "pools": [
+                    {
+                        "name": "default",
+                        "harness": "codex",
+                        "paused": False,
+                        "cooling_down": False,
+                        "binary_available": True,
+                        "running_count": int(a_running) + int(e_running),
+                        "workers": [
+                            {"worker": "a", "running": a_running, "cooling_down": False, "stale": False, "log_path": str(clean_log)},
+                            {"worker": "e", "running": e_running, "cooling_down": False, "stale": e_stale, "log_path": str(log_p)},
+                        ],
+                    }
+                ]
+            }
+
+        ov_idle = {"overseers": []}
+        # 1. Partial pool (a running, e stopped cleanly) -> auto-restart pool default
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True)),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
+            mock.patch.object(dispatch_mod, "start_pool_workers", return_value={"ok": True, "workers": [{"worker": "e", "status": "started"}]}) as m_start,
+            mock.patch.object(dispatch_mod, "enforce_quota_policy") as m_quota,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start.assert_called_once_with(self.cfg, "default")
+        m_quota.assert_not_called()
+        ev_txt = self.cfg.paths.events_file.read_text(encoding="utf-8")
+        self.assertIn("worker_auto_restarted", ev_txt)
+
+        # 2. Intentionally stopped pool (0 running, no stale, no expired cooldown) -> do NOT restart
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=False, e_stale=False)),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
+            mock.patch.object(dispatch_mod, "start_pool_workers") as m_start2,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start2.assert_not_called()
+
+        # 3. Real HTTP 429 in dead worker log -> enforce_quota_policy instead of blind restart
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True, log_p=quota_log)),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
+            mock.patch.object(dispatch_mod, "start_pool_workers") as m_start3,
+            mock.patch.object(dispatch_mod, "enforce_quota_policy", return_value={"ok": True}) as m_quota3,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start3.assert_not_called()
+        m_quota3.assert_called_once()
+
+        # 4. Crash-loop breaker: 3 restarts in 10m -> stops restarting and records worker_crash_loop anomaly
+        hyg_st_path = self.cfg.paths.claims_dir / ".hygiene_state.json"
+        now_ts = time.time()
+        hyg_st = json.loads(hyg_st_path.read_text(encoding="utf-8")) if hyg_st_path.is_file() else {}
+        hyg_st["worker_auto_restarts"] = {"default:e": [now_ts - 300.0, now_ts - 180.0, now_ts - 60.0]}
+        hyg_st_path.write_text(json.dumps(hyg_st), encoding="utf-8")
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True, log_p=clean_log)),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
+            mock.patch.object(dispatch_mod, "start_pool_workers") as m_start4,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start4.assert_not_called()
+        anom_path = self.cfg.paths.claims_dir / dev_telemetry.DEV_ANOMALIES_NAME
+        self.assertTrue(anom_path.is_file())
+        self.assertIn("worker_crash_loop", anom_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

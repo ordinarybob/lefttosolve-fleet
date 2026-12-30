@@ -1499,9 +1499,33 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
           window_stats: {},
           verified_solves_per_hour: { "1h": 0, total: 1 },
         },
+        {
+          worker: "c",
+          state: "IDLE",
+          pool: "default",
+          harness: "codex",
+          unread_inbox: 0,
+          unread_inbox_ids: [],
+          idle_min: 16,
+          flags: [],
+          active_claims: [],
+          window_stats: {},
+          verified_solves_per_hour: { "1h": 0, total: 0 },
+        },
       ],
     },
-    pools: [],
+    pools: [
+      {
+        name: "default",
+        harness: "codex",
+        mode: "cli_dispatch",
+        workers: [
+          { worker: "a", mode: "cli_dispatch", running: false, stale: false },
+          { worker: "b", mode: "cli_dispatch", running: true, stale: false },
+          { worker: "c", mode: "cli_dispatch", running: false, stale: false },
+        ],
+      },
+    ],
   });
 
   assert.equal(sb.document.getElementById("ov-live-status-banner").classList.contains("hidden"), false);
@@ -1513,6 +1537,11 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
   assert.ok(tbodyHtml.includes("25m left"));
   assert.ok(tbodyHtml.includes("Resume Now"));
   assert.ok(tbodyHtml.includes("1 note"));
+  assert.ok(tbodyHtml.includes("Screening"));
+  assert.ok(tbodyHtml.includes("Screening queue"));
+  assert.ok(tbodyHtml.includes("Stopped"));
+  const cRow = tbodyHtml.split("solver-c")[1] || "";
+  assert.ok(!cRow.includes("Healthy"), "Stopped CLI solver-c must never show Healthy");
   assert.ok(tbodyHtml.includes("Healthy"));
   assert.ok(!tbodyHtml.includes("scratch work"));
   assert.ok(!tbodyHtml.includes("repeat drafts"));

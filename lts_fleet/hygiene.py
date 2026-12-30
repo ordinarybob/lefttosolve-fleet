@@ -93,6 +93,7 @@ _PERSISTED_STATE_KEYS: tuple[str, ...] = (
     "blocker_notified",
     "spot_mtime_cache",
     "last_soundness_alert",
+    "worker_auto_restarts",
 )
 _URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api[_-]?key|apikey|token|access[_-]?token|sig|signature|secret|auth|password|passwd)=)([^&#\s\"']+)"
@@ -361,7 +362,7 @@ def _load_persisted_state(cfg: FleetConfig, *, tick_errors: dict[str, str], warn
         if key not in raw:
             continue
         val = raw[key]
-        if key in ("blocker_notified", "spot_mtime_cache", "last_soundness_alert"):
+        if key in ("blocker_notified", "spot_mtime_cache", "last_soundness_alert", "worker_auto_restarts"):
             if isinstance(val, dict):
                 loaded[key] = dict(val)
         elif key == "blocker_flag_mtime_ns":
@@ -2310,11 +2311,38 @@ def run_hygiene_tick(
 
         expired_cooldowns = 0
         auto_resumed_pools: list[str] = []
+        auto_restarted_overseers: list[str] = []
         try:
             cd_info = claims.get_active_cooldowns(cfg, prune_expired=True)
             expired_cooldowns = int(cd_info.get("expired_cleared", 0))
-            if expired_cooldowns > 0 and not is_halted and not prov_live:
-                from .harnesses import CLI_DISPATCH_HARNESSES, pool_runtime_status, start_pool_workers
+            raw_restarts = st.get("worker_auto_restarts")
+            restarts_map: dict[str, list[float]] = {}
+            if isinstance(raw_restarts, dict):
+                for rk, rv in raw_restarts.items():
+                    if not isinstance(rk, str) or not isinstance(rv, list):
+                        continue
+                    kept = [
+                        float(x)
+                        for x in rv
+                        if isinstance(x, (int, float))
+                        and not isinstance(x, bool)
+                        and math.isfinite(x)
+                        and float(x) >= now - 600.0
+                    ]
+                    if kept:
+                        restarts_map[rk] = kept[-6:]
+            st["worker_auto_restarts"] = restarts_map
+
+            if not is_halted and not prov_live:
+                from .harnesses.dispatch import (
+                    CLI_DISPATCH_HARNESSES,
+                    detect_quota_hit,
+                    enforce_quota_policy,
+                    overseer_runtime_status,
+                    pool_runtime_status,
+                    start_harness_overseer,
+                    start_pool_workers,
+                )
 
                 rt = pool_runtime_status(cfg)
                 for p_entry in rt.get("pools") or []:
@@ -2328,18 +2356,133 @@ def run_hygiene_tick(
                         continue
                     if not p_entry.get("binary_available", False):
                         continue
-                    w_entries = p_entry.get("workers") or []
-                    needs_start = any(
-                        isinstance(we, dict) and not we.get("running") and not we.get("cooling_down")
-                        for we in w_entries
+                    w_entries = [we for we in (p_entry.get("workers") or []) if isinstance(we, dict)]
+                    dead_workers = [
+                        we for we in w_entries if not we.get("running") and not we.get("cooling_down")
+                    ]
+                    should_revive = bool(dead_workers) and (
+                        expired_cooldowns > 0
+                        or int(p_entry.get("running_count") or 0) > 0
+                        or any(bool(we.get("stale")) for we in dead_workers)
                     )
-                    if needs_start:
+                    if not should_revive:
+                        continue
+
+                    quota_hit_found = False
+                    for we in dead_workers:
+                        lp_raw = str(we.get("log_path") or "").strip()
+                        if not lp_raw:
+                            continue
+                        lp = Path(lp_raw)
+                        if is_link_or_junction(lp) or not lp.is_file():
+                            continue
+                        try:
+                            with lp.open("rb") as fh:
+                                sz = lp.stat().st_size
+                                if sz > 4096:
+                                    fh.seek(sz - 4096)
+                                tail_txt = fh.read(4096).decode("utf-8", errors="replace")
+                        except OSError:
+                            continue
+                        quota_reason = detect_quota_hit(1, tail_txt)
+                        if quota_reason:
+                            enforce_quota_policy(
+                                cfg,
+                                p_name,
+                                worker=str(we.get("worker") or ""),
+                                reason=quota_reason,
+                                stop_workers=True,
+                            )
+                            quota_hit_found = True
+                            break
+                    if quota_hit_found:
+                        continue
+
+                    eligible: list[str] = []
+                    for we in dead_workers:
+                        wid = str(we.get("worker") or "").strip().lower()
+                        if not wid:
+                            continue
+                        rkey = f"{p_name}:{wid}"
+                        hist = restarts_map.get(rkey, [])
+                        if len(hist) >= 3:
+                            try:
+                                from .dev_telemetry import record_dev_anomaly
+
+                                record_dev_anomaly(
+                                    cfg,
+                                    kind="worker_crash_loop",
+                                    source="hygiene",
+                                    severity="error",
+                                    summary=f"Solver '{wid}' in pool '{p_name}' crashed 3+ times in 10m; pausing auto-restart.",
+                                    metrics={"pool": p_name, "worker": wid, "restarts_10m": len(hist)},
+                                    dedup_key=f"worker_crash_loop:{p_name}:{wid}",
+                                    cooldown_sec=600.0,
+                                )
+                            except Exception:
+                                pass
+                            continue
+                        if hist and (now - hist[-1]) < 30.0:
+                            continue
+                        eligible.append(wid)
+
+                    if eligible:
                         try:
                             sres = start_pool_workers(cfg, p_name)
-                            if sres.get("ok"):
+                            restarted_ids = [
+                                str(wr.get("worker") or "").strip().lower()
+                                for wr in (sres.get("workers") or [])
+                                if isinstance(wr, dict) and wr.get("status") == "started"
+                            ]
+                            if not restarted_ids and sres.get("ok"):
+                                restarted_ids = list(eligible)
+                            for wid in restarted_ids:
+                                rkey = f"{p_name}:{wid}"
+                                restarts_map.setdefault(rkey, []).append(round(now, 2))
+                            if restarted_ids:
                                 auto_resumed_pools.append(p_name)
+                                log_event(
+                                    cfg,
+                                    "hygiene",
+                                    "worker_auto_restarted",
+                                    touch_hb=False,
+                                    pool=p_name,
+                                    workers=restarted_ids,
+                                )
                         except Exception as exc:
-                            _record_tick_error(tick_errors, warnings, f"cooldown_auto_resume:{p_name}", exc)
+                            _record_tick_error(tick_errors, warnings, f"worker_auto_restart:{p_name}", exc)
+
+                try:
+                    ov_rt = overseer_runtime_status(cfg)
+                    for ov in ov_rt.get("overseers") or []:
+                        if not isinstance(ov, dict):
+                            continue
+                        if str(ov.get("mode") or "") != "cli_dispatch":
+                            continue
+                        if ov.get("running") or not ov.get("stale"):
+                            continue
+                        if not ov.get("binary_available", False):
+                            continue
+                        ov_h = str(ov.get("harness") or "").strip().lower()
+                        if not ov_h:
+                            continue
+                        okey = f"overseer:{ov_h}"
+                        ohist = restarts_map.get(okey, [])
+                        if len(ohist) >= 3 or (ohist and (now - ohist[-1]) < 30.0):
+                            continue
+                        ores = start_harness_overseer(cfg, harness=ov_h)
+                        if ores.get("ok"):
+                            restarts_map.setdefault(okey, []).append(round(now, 2))
+                            auto_restarted_overseers.append(ov_h)
+                            log_event(
+                                cfg,
+                                "hygiene",
+                                "overseer_auto_restarted",
+                                touch_hb=False,
+                                harness=ov_h,
+                            )
+                except Exception as exc:
+                    _record_tick_error(tick_errors, warnings, "overseer_auto_restart", exc)
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "cooldowns_prune", exc)
 
