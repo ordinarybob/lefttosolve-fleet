@@ -28,7 +28,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Collection
 
 from ..claims import is_paused, set_worker_cooldown
 from ..config import (
@@ -2061,10 +2061,16 @@ def _stop_pool_workers_unlocked(
     pool_name: str = "",
     *,
     timeout_sec: float = 10.0,
+    workers: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Internal unlocked stop implementation; callers must hold `.dispatch.lock`."""
     _prune_spawned_procs()
     pool_filter = _normalize_pool_name(pool_name, allow_empty=True)
+    worker_filter = (
+        {str(w).strip().lower() for w in workers if str(w).strip()}
+        if workers is not None
+        else None
+    )
     daemons_dir = cfg.paths.daemons_dir
 
     matched: list[tuple[Path, dict[str, Any] | None, str, str]] = []
@@ -2087,6 +2093,8 @@ def _stop_pool_workers_unlocked(
                     rec_pool, rec_worker = stem.rsplit("_", 1)
                 else:
                     rec_pool = stem
+            if worker_filter is not None and rec_worker.strip().lower() not in worker_filter:
+                continue
             matched.append((rec_p, meta, rec_pool, rec_worker))
 
     results: list[dict[str, Any] | None] = [None] * len(matched)
@@ -2215,6 +2223,7 @@ def stop_pool_workers(
     pool_name: str = "",
     *,
     timeout_sec: float = 10.0,
+    workers: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Stop verified live CLI pool worker processes recorded in `claims/daemons/pool_*.json`."""
     cfg.paths.daemons_dir.mkdir(parents=True, exist_ok=True)
@@ -2230,7 +2239,7 @@ def stop_pool_workers(
                 "error": f"Timed out acquiring dispatch control lock ({_DISPATCH_LOCK_NAME}).",
                 "workers": [],
             }
-        return _stop_pool_workers_unlocked(cfg, pool_name, timeout_sec=timeout_sec)
+        return _stop_pool_workers_unlocked(cfg, pool_name, timeout_sec=timeout_sec, workers=workers)
 
 
 # ---------- Sanctioned CLI Overseer Dispatch & Supervisor Loop ----------

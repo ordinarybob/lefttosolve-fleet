@@ -1864,3 +1864,64 @@ test("shutdown signal closes UI window and updates stopped banner", async () => 
   assert.equal(sb2.document.getElementById("sync-indicator").textContent, "Server stopped");
   assert.equal(sb2.document.getElementById("disconnect-banner").classList.contains("hidden"), false);
 });
+
+test("humanizeWorkerFlag hides internal coaching flags and renders Screening + Healthy", () => {
+  const sb = makeSandbox({
+    prefillElements: [["ov-workers-tbody", "tbody"]],
+    extraTestExports: ["humanizeWorkerFlag", "renderOverview"],
+  });
+  assert.equal(sb.exports.humanizeWorkerFlag("MILESTONE_STALL (98m active without verified solve)"), null);
+  assert.equal(sb.exports.humanizeWorkerFlag("IDLE_OR_STALLED (32m)"), null);
+  assert.equal(sb.exports.humanizeWorkerFlag("META_WORK_RATIO (100% meta/scratch)"), null);
+  assert.equal(sb.exports.humanizeWorkerFlag("SOME_INTERNAL_FLAG (foo)"), null);
+  const uncfg = sb.exports.humanizeWorkerFlag("UNCONFIGURED_WORKER");
+  assert.equal(uncfg && uncfg.text, "Not configured");
+  assert.equal(uncfg && uncfg.raw, "UNCONFIGURED_WORKER");
+
+  sb.exports.renderOverview({
+    has_config: true,
+    initialized: true,
+    pools: [
+      {
+        name: "default",
+        harness: "codex",
+        mode: "cli_dispatch",
+        configured_workers: 1,
+        running_count: 1,
+        runtime_workers: [
+          {
+            worker: "b",
+            pool: "default",
+            harness: "codex",
+            mode: "cli_dispatch",
+            running: true,
+            effective_model: "gpt-6.3-astra",
+            effective_effort: "xhigh",
+            model_source: "live",
+            effort_source: "live",
+          },
+        ],
+      },
+    ],
+    audit: {
+      fleet_flags: [],
+      workers: [
+        {
+          worker: "b",
+          pool: "default",
+          harness: "codex",
+          state: "IDLE",
+          active_claims: [],
+          flags: ["MILESTONE_STALL (98m active without verified solve)"],
+          idle_min: 4.1,
+          verified_solves_per_hour: { "1h": 0, total: 1 },
+          window_stats: { compile: 2, compile_fail: 2, handoff: 0 },
+        },
+      ],
+    },
+  });
+  const html = sb.document.getElementById("ov-workers-tbody").innerHTML;
+  assert.match(html, />Screening</);
+  assert.match(html, />Healthy</);
+  assert.doesNotMatch(html, /No solve in/i);
+});

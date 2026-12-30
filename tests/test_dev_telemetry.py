@@ -1427,6 +1427,96 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertTrue(anom_path.is_file())
         self.assertIn("worker_crash_loop", anom_path.read_text(encoding="utf-8"))
 
+    def test_hygiene_auto_recycles_hung_cli_worker_and_dispatch_worker_filter(self) -> None:
+        from datetime import datetime, timezone
+        from lts_fleet import hygiene
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        # 1. stop_pool_workers(..., workers={"a"}) targets only worker "a" and skips "b"
+        daemons_dir = self.cfg.paths.daemons_dir
+        daemons_dir.mkdir(parents=True, exist_ok=True)
+        rec_a = daemons_dir / "pool_default_a.json"
+        rec_b = daemons_dir / "pool_default_b.json"
+        rec_a.write_text(json.dumps({"pool": "default", "worker": "a", "pid": 999991}), encoding="utf-8")
+        rec_b.write_text(json.dumps({"pool": "default", "worker": "b", "pid": 999992}), encoding="utf-8")
+        with mock.patch.object(dispatch_mod, "_classify_stop_record", return_value=("stale", 999991, "dead")):
+            sres = dispatch_mod.stop_pool_workers(self.cfg, "default", workers={"a"}, timeout_sec=1.0)
+        self.assertTrue(sres["ok"])
+        self.assertEqual([w["worker"] for w in sres["workers"]], ["a"])
+        self.assertFalse(rec_a.exists())
+        self.assertTrue(rec_b.exists())
+        rec_b.unlink(missing_ok=True)
+
+        # 2. _worker_hung_silent_sec requires ALL signals stale >= 30m
+        now = time.time()
+        old_iso = datetime.fromtimestamp(now - 3600.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        fresh_iso = datetime.fromtimestamp(now - 300.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        log_old = self.cfg.paths.root / "hung_a.log"
+        log_old.write_text("silence\n", encoding="utf-8")
+        os.utime(log_old, (now - 2400.0, now - 2400.0))
+        log_fresh = self.cfg.paths.root / "fresh_b.log"
+        log_fresh.write_text("active\n", encoding="utf-8")
+
+        hb_dir = self.cfg.paths.heartbeats_dir
+        hb_dir.mkdir(parents=True, exist_ok=True)
+        hb_a = hb_dir / "a.json"
+        hb_a.write_text("{}", encoding="utf-8")
+        os.utime(hb_a, (now - 2400.0, now - 2400.0))
+
+        we_hung = {"worker": "a", "running": True, "cooling_down": False, "started_at": old_iso, "log_path": str(log_old)}
+        self.assertIsNotNone(hygiene._worker_hung_silent_sec(self.cfg, we_hung, now=now, active_slot_workers=set(), locks_by_worker={}))
+        self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, we_hung, now=now, active_slot_workers={"a"}, locks_by_worker={}))
+        self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, {**we_hung, "started_at": fresh_iso}, now=now, active_slot_workers=set(), locks_by_worker={}))
+        self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, {**we_hung, "log_path": str(log_fresh)}, now=now, active_slot_workers=set(), locks_by_worker={}))
+        self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, we_hung, now=now, active_slot_workers=set(), locks_by_worker={"a": [{"heartbeat_age_min": 5.0, "age_min": 40.0}]}))
+        os.utime(hb_a, (now - 60.0, now - 60.0))
+        self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, we_hung, now=now, active_slot_workers=set(), locks_by_worker={}))
+        os.utime(hb_a, (now - 2400.0, now - 2400.0))
+
+        # 3. run_hygiene_tick stops and restarts ONLY hung worker "a", leaving fresh worker "b" untouched
+        rt_payload = {
+            "pools": [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "paused": False,
+                    "cooling_down": False,
+                    "binary_available": True,
+                    "running_count": 2,
+                    "workers": [
+                        we_hung,
+                        {"worker": "b", "running": True, "cooling_down": False, "started_at": old_iso, "log_path": str(log_fresh)},
+                    ],
+                }
+            ]
+        }
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt_payload),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value={"overseers": []}),
+            mock.patch.object(dispatch_mod, "stop_pool_workers", return_value={"ok": True, "stopped_count": 1, "workers": [{"worker": "a", "status": "stopped"}]}) as m_stop,
+            mock.patch.object(dispatch_mod, "start_pool_workers", return_value={"ok": True, "workers": [{"worker": "a", "status": "started"}]}) as m_start,
+        ):
+            snap = hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_stop.assert_called_once_with(self.cfg, "default", workers={"a"}, timeout_sec=5.0)
+        m_start.assert_called_once_with(self.cfg, "default")
+        self.assertEqual(snap["hygiene"].get("auto_recycled_hung_workers"), ["a"])
+        self.assertIn("worker_auto_recycled_hung", self.cfg.paths.events_file.read_text(encoding="utf-8"))
+
+        # 4. Breaker: 3 restarts in 10m blocks another recycle
+        hyg_st_path = self.cfg.paths.claims_dir / ".hygiene_state.json"
+        hyg_st = json.loads(hyg_st_path.read_text(encoding="utf-8")) if hyg_st_path.is_file() else {}
+        hyg_st["worker_auto_restarts"] = {"default:a": [now - 300.0, now - 180.0, now - 60.0]}
+        hyg_st_path.write_text(json.dumps(hyg_st), encoding="utf-8")
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt_payload),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value={"overseers": []}),
+            mock.patch.object(dispatch_mod, "stop_pool_workers") as m_stop2,
+            mock.patch.object(dispatch_mod, "start_pool_workers") as m_start2,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_stop2.assert_not_called()
+        m_start2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

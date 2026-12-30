@@ -2272,6 +2272,8 @@
   }
 
   const _INTERNAL_OVERSEER_FLAGS = new Set([
+    "MILESTONE_STALL",
+    "IDLE_OR_STALLED",
     "META_WORK_RATIO",
     "RERUN_SERIES_BLOAT",
     "ZERO_COMPILE_SHOPPING",
@@ -2284,27 +2286,17 @@
 
   function humanizeWorkerFlag(rawFlag) {
     const raw = String(rawFlag || "").trim();
-    if (!raw) return { text: "", raw: "" };
+    if (!raw) return null;
     const parenIdx = raw.indexOf("(");
     const head = (parenIdx >= 0 ? raw.slice(0, parenIdx) : raw.split(/\s+/, 1)[0]).trim();
-    const detail = parenIdx >= 0 ? raw.slice(parenIdx + 1).replace(/\)\s*$/, "").trim() : "";
     const code = head.toUpperCase();
     if (_INTERNAL_OVERSEER_FLAGS.has(code) || code.startsWith("CLAIM_OVER_")) {
       return null;
     }
-    const mMatch = detail.match(/(\d+(?:\.\d+)?)\s*m/i);
-    if (code === "MILESTONE_STALL") {
-      return { text: mMatch ? `No solve in ${Math.round(Number(mMatch[1]))}m` : "No recent solve", raw };
-    }
-    if (code === "IDLE_OR_STALLED") {
-      return { text: mMatch ? `Idle ${Math.round(Number(mMatch[1]))}m` : "Idle", raw };
-    }
     if (code === "UNCONFIGURED_WORKER") {
       return { text: "Not configured", raw };
     }
-    const words = head.replace(/_/g, " ").toLowerCase();
-    const nice = words ? words.charAt(0).toUpperCase() + words.slice(1) : raw;
-    return { text: nice, raw };
+    return null;
   }
 
   function formatFeedAuthor(ev) {
@@ -13690,6 +13682,14 @@
     g.setTransform(dpr,0,0,dpr,0,0);
   }
 
+  // Alternating near and far turns, in seconds. Each pilot passes through
+  // the middle on a different beat, including during the shared volleys.
+  const depthTurns=[
+    [4,10,18.8,25,31,38,42,49,55,63,69.5,76,83,91,95,100,110,116],
+    [9,12.5,15.5,21,27,32,39.5,45,48,52,57,65,74,83,88.5,98,106,118],
+    [0,4,12.5,18,23,30,35,42,48,57.5,64,73,81,88,96,103,110,116]
+  ];
+  const depthScale=.70;
   // Frame the waypoints in the open lanes, then fly a 3D spline through them.
   function makeTrack(route,id) {
     const side=[0,-1,1][id], wingspan=hull*(id ? .81 : 1);
@@ -13749,6 +13749,8 @@
       v.dx=clamp(v.dx,-limit,limit);
     });
     const last={...p[0],t:period};
+    const turns=depthTurns[id];
+    const closest=Math.max(near-.03,.27), farthest=Math.max(.925,near*1.85);
     return time=>{
       const t=(time+period)%period;
       let i=0;
@@ -13759,7 +13761,16 @@
       const h=duration*u*v, za=(1-f)*a.z+h*v*a.dz, zb=f*b.z-h*u*b.dz;
       const z=za+zb;
       const pos=k=>(za*a[k]+zb*b[k]+h*(v*a.z*a["d"+k]-u*b.z*b["d"+k]))/z;
-      return {x:pos("x"),y:pos("y"),z};
+      // Apply the depth curve after projection, preserving the screen route.
+      const j=turns.findLastIndex(at=>at<=t);
+      const from=j<0 ? turns.at(-1)-period : turns[j];
+      const to=turns[j+1] ?? turns[0]+period;
+      const phase=smooth(from,to,t);
+      const distance=mix(closest,farthest,j%2===0 ? phase : 1-phase);
+      const x=pos("x"), y=pos("y");
+      const space=Math.max(1,Math.min(x,width-x,y,height-y));
+      const depth=depthScale*Math.max(near,mix(distance,z,.10));
+      return {x,y,z:Math.max(.56*wingspan/space,depth)};
     };
   }
 
@@ -13858,7 +13869,7 @@
     const stack=Array.isArray(row);
     const count=stack ? 5 : rows[row].length;
     const lead=tracks[team[0]](start);
-    const z=clamp(.41+lead.z*.30,.55,.88);
+    const z=.23*depthScale+lead.z*.62;
     const unit=Math.min(hull*(stack ? .68 : .76)/z,span*.79/(count*1.12),height*(stack ? .094 : .115));
     const down=lead.y>height*y/100;
     const w={start,index,count,row,team,right,dir,span,unit,step:unit*1.14,x,y:height*y/100,z,down};
@@ -13993,7 +14004,12 @@
       }
       yaw+=delta(aim-yaw)*smooth(first.fire-.8,first.fire-.02,t)*(1-smooth(last.fire+.12,last.fire+.8,t));
     }
-    const radius=g.canvas.width/(dpr*2), scale=shipSize(id,p);
+    const scale=shipSize(id,p);
+    // Allow 1.8 ship lengths for the exhaust on close passes. Resize in
+    // steps so the canvas stays small at a distance and stable in flight.
+    const side=Math.ceil(hull*Math.max(6.4,4*Math.ceil(.9*scale/hull)));
+    if (g.canvas.width!==Math.ceil(side*dpr)) size(g,side,side);
+    const radius=g.canvas.width/(dpr*2);
     const alpha=(.16+.79*exposure(p.x,p.y))*(1-.38*smooth(.64,1.53,p.z));
     g.canvas.style.zIndex=String(Math.round(100/p.z));
     g.canvas.style.transform="translate3d("+(p.x-radius)+"px,"+(p.y-radius)+"px,0)";
