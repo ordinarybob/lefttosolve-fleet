@@ -736,6 +736,16 @@ class LocalBackend:
                 batch_dir = req.oma_dir / ".oma" / "batch"
                 if not req.check_only:
                     normalize_batch_tsv_crlf(batch_dir)
+                    try:
+                        from .submitter import seed_oma_upstream_ref
+
+                        seed_oma_upstream_ref(
+                            req.oma_dir,
+                            git_bin=self.cfg.tool_bin("git_bin", ("git",)) or "git",
+                            git_env=env,
+                        )
+                    except Exception:
+                        pass
 
                 action = "check" if req.check_only else "submit"
                 if req.check_only:

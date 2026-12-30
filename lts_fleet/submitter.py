@@ -2782,6 +2782,53 @@ def _try_sync_fork_upstream(
         return {"ok": False, "status": "error", "message": str(exc)}
 
 
+def seed_oma_upstream_ref(
+    sub_oma: Path,
+    *,
+    git_bin: str = "git",
+    git_env: dict[str, str] | None = None,
+) -> str:
+    """Ensure `refs/oma/upstream/lefttosolve2/open-math-agents` and its `.oma` stamp match local upstream main."""
+    tip_sha = ""
+    rem_sha = ""
+    oma_sha = ""
+    for ref_name in ("refs/remotes/upstream/main", "refs/oma/upstream/lefttosolve2/open-math-agents"):
+        try:
+            rev = run_managed_subprocess(
+                [git_bin, "-C", str(sub_oma), "rev-parse", "--verify", f"{ref_name}^{{commit}}"],
+                env=git_env,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        cand = (rev.stdout or "").strip() if rev.returncode == 0 else ""
+        if re.fullmatch(r"[0-9a-f]{40}", cand):
+            if ref_name == "refs/remotes/upstream/main":
+                rem_sha = cand
+            else:
+                oma_sha = cand
+    tip_sha = rem_sha or oma_sha
+    if not tip_sha:
+        return ""
+    if rem_sha and oma_sha != rem_sha:
+        try:
+            run_managed_subprocess(
+                [git_bin, "-C", str(sub_oma), "update-ref", "refs/oma/upstream/lefttosolve2/open-math-agents", rem_sha],
+                env=git_env,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        stamp_path = sub_oma / ".oma" / "upstream.lefttosolve2.open-math-agents"
+        if not is_link_or_junction(stamp_path.parent) and not is_link_or_junction(stamp_path):
+            stamp_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(stamp_path, f"{int(time.time())} {tip_sha}\n")
+    except OSError:
+        pass
+    return tip_sha
+
+
 def _run_oma_send(
     cfg: FleetConfig,
     sub_oma: Path,
@@ -2874,23 +2921,11 @@ def _run_oma_send(
                     target_ref=pre_target_ref,
                     git_bin=git_bin,
                 )
-                try:
-                    rev = run_managed_subprocess(
-                        [git_bin, "-C", str(sub_oma), "rev-parse", "refs/remotes/upstream/main"],
-                        env=git_env,
-                        timeout=10,
-                    )
-                    tip_sha = (rev.stdout or "").strip()
-                    if rev.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", tip_sha):
-                        stamp_path = sub_oma / ".oma" / "upstream.lefttosolve2.open-math-agents"
-                        if not is_link_or_junction(stamp_path.parent) and not is_link_or_junction(stamp_path):
-                            stamp_path.parent.mkdir(parents=True, exist_ok=True)
-                            atomic_write_text(stamp_path, f"{int(time.time())} {tip_sha}\n")
-                except (OSError, subprocess.SubprocessError):
-                    pass
             else:
                 err_note = redact_text_secrets((fres.stderr or fres.stdout).strip())[:200]
                 print(f"[warn] pre-send git fetch upstream failed (rc={fres.returncode}): {err_note}", file=sys.stderr, flush=True)
+
+    seed_oma_upstream_ref(sub_oma, git_bin=git_bin, git_env=_github_git_env(cfg))
 
     env = cfg.resolve_oma_env(sub_fc, bash_bin=bash, disable_auto_send=False)
     oma_sh = sub_oma / "tools" / "oma.sh"

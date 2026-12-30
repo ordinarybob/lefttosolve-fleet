@@ -15,7 +15,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from lts_fleet import dev_telemetry, discover, http_util, hygiene
+from lts_fleet import dev_telemetry, discover, http_util, hygiene, submitter
 from lts_fleet.cli import main as cli_main
 from lts_fleet.config import FleetConfig, derive_rss_cap_mb
 from lts_fleet.gui_server import create_gui_server
@@ -464,6 +464,53 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertEqual(res["flagged"], [])
         self.assertEqual(res["reaped"], [])
         mock_kill.assert_not_called()
+
+    def test_resolve_oma_env_first_send_timeout_and_github_auth(self) -> None:
+        fc = self.cfg.paths.worker_fc("a")
+        with mock.patch("lts_fleet.http_util.resolve_github_git_env") as mock_gh_env:
+            def _add_auth(_cfg, *, base_env=None):
+                e = dict(base_env or {})
+                e["GIT_CONFIG_COUNT"] = "1"
+                e["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraHeader"
+                e["GIT_CONFIG_VALUE_0"] = "Authorization: basic dGVzdA=="
+                return e
+
+            mock_gh_env.side_effect = _add_auth
+            env_auth = self.cfg.resolve_oma_env(fc, disable_auto_send=True, create_shims=False, clear_credentials=False)
+            self.assertEqual(env_auth["OMA_FIRST_SEND"], "0")
+            self.assertEqual(env_auth["OMA_GIT_TIMEOUT"], "90")
+            self.assertEqual(env_auth.get("GIT_CONFIG_VALUE_0"), "Authorization: basic dGVzdA==")
+            mock_gh_env.assert_called_once()
+
+            mock_gh_env.reset_mock()
+            env_clean = self.cfg.resolve_oma_env(fc, disable_auto_send=True, create_shims=False, clear_credentials=True)
+            self.assertEqual(env_clean["OMA_FIRST_SEND"], "0")
+            self.assertEqual(env_clean["OMA_GIT_TIMEOUT"], "90")
+            mock_gh_env.assert_not_called()
+
+    def test_seed_oma_upstream_ref_updates_ref_and_stamp(self) -> None:
+        repo = self.root / "oma_seed"
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/upstream/main", sha], check=True, capture_output=True)
+
+        seeded = submitter.seed_oma_upstream_ref(repo, git_bin="git")
+        self.assertEqual(seeded, sha)
+        oma_ref = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "refs/oma/upstream/lefttosolve2/open-math-agents"],
+            text=True,
+        ).strip()
+        self.assertEqual(oma_ref, sha)
+        stamp = (repo / ".oma" / "upstream.lefttosolve2.open-math-agents").read_text(encoding="utf-8").strip().split()
+        self.assertEqual(len(stamp), 2)
+        self.assertTrue(stamp[0].isdigit())
+        self.assertEqual(stamp[1], sha)
 
 
 if __name__ == "__main__":

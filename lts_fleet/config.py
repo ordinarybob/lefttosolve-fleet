@@ -3722,12 +3722,20 @@ class FleetConfig:
             env["PATH"] = os.pathsep.join(merged)
 
         env["OMA_FC"] = fc_dir.resolve().as_posix() if sys.platform == "win32" else str(fc_dir.resolve())
+        env.setdefault("OMA_GIT_TIMEOUT", "90")
         sub_raw = self.data.get("submission")
         sub = sub_raw if isinstance(sub_raw, dict) else {}
         if not clear_credentials:
             env["OMA_SUBMIT"] = str(sub.get("mode", "site"))
+            try:
+                from .http_util import resolve_github_git_env
+
+                env = resolve_github_git_env(self, base_env=env)
+            except Exception:
+                pass
         if disable_auto_send:
             env["OMA_BATCH"] = "1"
+            env["OMA_FIRST_SEND"] = "0"
             env["OMA_BATCH_MAX"] = "999999"
             env["OMA_BATCH_MINUTES"] = "999999"
         if not clear_credentials:
