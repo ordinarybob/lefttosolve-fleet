@@ -139,7 +139,7 @@ pip install -e .
 
 ### 2. Run the Setup Wizard
 
-Opening the app launches a local Setup Wizard (`127.0.0.1`) that runs entirely on your machine. It checks your installed tools, helps create and verify your GitHub SSH key (required for direct site uploads), sizes your fleet to your RAM and CPU, downloads Lean/Mathlib once, and generates ready-to-paste prompts for your agents.
+Opening the app launches a local Setup Wizard (`127.0.0.1`) that runs entirely on your machine. It checks your installed tools, lets you pick your fleet mode (**Starfighter**, **Admiral**, or **Armada**), helps create and verify your GitHub SSH key (required for direct site uploads), sizes your fleet to your RAM and CPU, downloads Lean/Mathlib once, and generates ready-to-paste prompts for your agents.
 
 Prefer the terminal? Run:
 
@@ -156,9 +156,23 @@ lts-fleet doctor
 
 ---
 
-## Speed Modes
+## Fleet Modes & Resource Control
 
-Speed Mode controls how hard LeftToSolve Fleet pushes **your local PC** when compiling Lean 4 proofs. It never throttles remote compile servers.
+### Choose Where Proofs Are Checked
+
+LeftToSolve Fleet lets you run proof checking on one PC, command remote machines, or pool them together:
+
+| Mode | Where Proofs Are Checked | What It Does |
+| :--- | :--- | :--- |
+| **Starfighter** *(default)* | **This computer** | Simple, self-contained single-PC setup; solvers and Lean 4 proof checking both run locally. |
+| **Admiral** | **Other computer(s)** *(SSH or HTTP)* | Command from your laptop or daily driver while one or more remote Windows, macOS, or Linux machines handle the heavy Lean 4 compiles. |
+| **Armada** | **This computer + other computer(s)** | Pool your local PC together with remote machines for maximum parallel proof checking, with automatic fallback. |
+
+Your GitHub credentials and proof uploads stay strictly on your main computer — remote machines only check Lean 4 proofs. See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) for multi-machine setup and custom backends.
+
+### Control Local Resource Usage
+
+Speed Mode dynamically paces **your local PC** against live free RAM and CPU so Lean 4 proof checking never locks up your computer. It never throttles remote **Admiral** or **Armada** nodes.
 
 | Mode | Best For | Feel |
 | :--- | :--- | :--- |
