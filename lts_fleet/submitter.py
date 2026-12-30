@@ -4887,13 +4887,52 @@ def _prune_conflicted_atomic_rows_before_send(
         if dropped_out is not None:
             dropped_out.clear()
             dropped_out.extend(dropped_rels)
-        if child_dropped:
+
+        moved_stems: set[str] = set()
+        done_dir = cfg.paths.handoff_done
+        raced_dir = cfg.paths.handoff_raced
+        if done_dir.is_dir() and not is_link_or_junction(done_dir):
+            raced_dir.mkdir(parents=True, exist_ok=True)
+            dropped_id_set = {Path(r).stem for r in dropped_rels if r}
+            for jf in sorted(done_dir.glob("*.json")):
+                if is_link_or_junction(jf):
+                    continue
+                try:
+                    jobj = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(jobj, dict):
+                    continue
+                jitems = jobj.get("items")
+                if isinstance(jitems, list) and len(jitems) > 1:
+                    continue
+                jprob = str(jobj.get("problem") or jobj.get("problem_id") or "").strip()
+                if not jprob and isinstance(jitems, list) and len(jitems) == 1:
+                    it0 = jitems[0]
+                    jprob = str(it0.get("problem") or it0.get("problem_id") or "") if isinstance(it0, dict) else str(it0 or "")
+                jstem = Path(jprob).stem if jprob else ""
+                if not jstem or jstem not in dropped_id_set:
+                    continue
+                try:
+                    replace_with_retry(jf, raced_dir / jf.name)
+                    moved_stems.add(jstem)
+                except OSError:
+                    continue
+                lean_sib = jf.with_suffix(".lean")
+                if lean_sib.is_file() and not is_link_or_junction(lean_sib):
+                    try:
+                        replace_with_retry(lean_sib, raced_dir / lean_sib.name)
+                    except OSError:
+                        pass
+
+        direct_unmoved = [rel for rel in dropped_rels if rel in conflict_set and Path(rel).stem not in moved_stems]
+        if child_dropped or direct_unmoved:
             ts_tag = int(time.time())
             nonce = uuid.uuid4().hex[:6]
-            cfg.paths.handoff_raced.mkdir(parents=True, exist_ok=True)
+            raced_dir.mkdir(parents=True, exist_ok=True)
             for rel in child_dropped:
                 c_stem = Path(rel).stem
-                if not c_stem:
+                if not c_stem or c_stem in moved_stems:
                     continue
                 rec = {
                     "bundle_type": "pruned_child",
@@ -4906,7 +4945,27 @@ def _prune_conflicted_atomic_rows_before_send(
                 }
                 try:
                     atomic_write_text(
-                        cfg.paths.handoff_raced / f"{ts_tag}_pruned_{nonce}_{c_stem}.json",
+                        raced_dir / f"{ts_tag}_pruned_{nonce}_{c_stem}.json",
+                        json.dumps(rec, indent=2) + "\n",
+                    )
+                except OSError:
+                    pass
+            for rel in direct_unmoved:
+                d_stem = Path(rel).stem
+                if not d_stem:
+                    continue
+                rec = {
+                    "bundle_type": "upstream_conflict",
+                    "event": "pre_send_upstream_conflict",
+                    "problem": d_stem,
+                    "rel_path": rel,
+                    "conflicts": sorted(conflict_set),
+                    "reason": f"dropped pre-send due to upstream conflict on {', '.join(sorted(conflict_set))}",
+                    "ts": utc_now_iso(),
+                }
+                try:
+                    atomic_write_text(
+                        raced_dir / f"{ts_tag}_conflict_{nonce}_{d_stem}.json",
                         json.dumps(rec, indent=2) + "\n",
                     )
                 except OSError:

@@ -2372,3 +2372,61 @@ test("Settings Cargo Pack card renders status, checks updates, and handles custo
   assert.match(sb.document.getElementById("cargo-pack-rules-summary").textContent, /failure_clusters/);
   assert.match(sb.document.getElementById("load-cargo-status-meta").textContent, /Last loaded /);
 });
+
+test("renderOverview displays proof-level submitted/accepted counts, Last 20m label, and local site record time", () => {
+  const sb = makeSandbox({
+    prefillElements: [
+      ["ov-ho-done", "span"],
+      ["ov-ho-pending", "span"],
+      ["ov-ho-proc", "span"],
+      ["ov-ho-raced", "span"],
+      ["ov-ho-failed", "span"],
+      ["ov-site-receipts", "span"],
+      ["ov-site-rejected", "span"],
+      ["ov-sent-prs", "span"],
+      ["ov-batch-queue", "span"],
+      ["ov-ext-sync-meta", "span"],
+      ["ov-workers-tbody", "tbody"],
+    ],
+  });
+  sb.exports.renderOverview({
+    initialized: true,
+    submission_mode: "site",
+    realtime_metrics: { local_verified_total: 11, pending_proofs_sent: 11 },
+    external_profile: {
+      status: "ok",
+      handle: "tester",
+      earned_points: 469,
+      credited_proofs: 191,
+      record_as_of: "2026-12-30 14:46 UTC",
+      age_sec: 120,
+    },
+    audit: {
+      window_minutes: 20,
+      handoff: { done: 8, done_proofs: 11, pending: 0, processing: 0, raced: 1, failed: 0 },
+      submitter: {
+        handoff: { done: 8, done_proofs: 11, pending: 0, processing: 0, raced: 1, failed: 0 },
+        batch: { site_receipts: 12, site_proof_receipts: 11, site_reduction_receipts: 1, site_rejected: 0, queue: 0, sending: 0, sent_prs: 12 },
+        heartbeats: {},
+      },
+      workers: [
+        {
+          worker: "a",
+          state: "ACTIVE",
+          harness: "codex",
+          verified_solves_per_hour: { "1h": 0, total: 4 },
+          window_stats: { compile: 3, compile_fail: 2, handoff: 0 },
+          active_claims: [],
+          flags: [],
+        },
+      ],
+    },
+  });
+  assert.equal(sb.document.getElementById("ov-ho-done").textContent, "11");
+  assert.equal(sb.document.getElementById("ov-site-receipts").textContent, "11 (+1 split)");
+  assert.match(sb.document.getElementById("ov-workers-tbody").innerHTML, /Last 20m: 3 checks \(2 failed\)/);
+  const metaText = sb.document.getElementById("ov-ext-sync-meta").textContent;
+  assert.match(metaText, /^Site record /);
+  assert.equal(metaText.includes("UTC"), false);
+  assert.match(sb.document.getElementById("ov-ext-sync-meta").title, /2026-12-30 14:46 UTC/);
+});

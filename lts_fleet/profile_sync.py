@@ -1327,6 +1327,64 @@ def collect_local_verified_proofs(
             if pid not in rejected_ts or rts > rejected_ts[pid]:
                 rejected_ts[pid] = rts
 
+    def _record_pre_send_drop(rec: dict[str, Any]) -> None:
+        if str(rec.get("kind") or rec.get("event") or "") != "pre_send_upstream_conflict":
+            return
+        ts_val = _parse_iso_epoch(rec.get("ts_epoch")) or _parse_iso_epoch(rec.get("ts")) or 0.0
+        drop_cands: list[str] = []
+        for raw_d in rec.get("dropped_ids") or ():
+            if isinstance(raw_d, str) and raw_d.strip():
+                drop_cands.append(raw_d.strip())
+        for raw_r in rec.get("dropped_rels") or ():
+            if isinstance(raw_r, str) and raw_r.strip():
+                drop_cands.append(Path(raw_r.strip()).stem)
+        for cand in drop_cands:
+            cpid = clean_problem_id(cand)
+            if not cpid:
+                continue
+            eff_ts = float(ts_val) if ts_val > 0.0 else float("inf")
+            if cpid not in rejected_ts or eff_ts > rejected_ts[cpid]:
+                rejected_ts[cpid] = eff_ts
+
+    for ev in events or ():
+        if isinstance(ev, dict):
+            _record_pre_send_drop(ev)
+
+    res_path = cfg.paths.handoff_results
+    if res_path.is_file() and not is_link_or_junction(res_path):
+        try:
+            st = res_path.stat()
+            with res_path.open("rb") as fh:
+                if st.st_size > 2 * 1024 * 1024:
+                    fh.seek(st.st_size - 2 * 1024 * 1024)
+                    fh.readline()
+                raw_tail = fh.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+            for ln in raw_tail.splitlines():
+                s = ln.strip()
+                if not s or "pre_send_upstream_conflict" not in s:
+                    continue
+                try:
+                    obj = json.loads(s, parse_constant=reject_json_constant)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(obj, dict):
+                    _record_pre_send_drop(obj)
+        except OSError:
+            pass
+
+    solves = (
+        _verified_solves
+        if _verified_solves is not None
+        else _collect_verified_solves(cfg, events if events is not None else [])
+    )
+    verified_ids: set[str] = set()
+    for s in solves:
+        sid = str(s.get("id") or "")
+        if sid and not sid.startswith(("receipt:", "event:", "atomic:")):
+            csid = clean_problem_id(sid)
+            if csid:
+                verified_ids.add(csid)
+
     site_accepted_ids, site_rejected_ids = _collect_site_tsv_statuses(cfg)
     unreconciled_site_rejects = site_rejected_ids - site_accepted_ids
 
@@ -1340,15 +1398,13 @@ def collect_local_verified_proofs(
             rts = float(row["ts_epoch"])
             if stage != "sent" and pid in rejected_ts and rts <= rejected_ts[pid]:
                 continue
-            if stage == "sent" and pid in unreconciled_site_rejects:
-                continue
+            if stage == "sent" and pid not in site_accepted_ids and pid not in verified_ids:
+                if pid in unreconciled_site_rejects:
+                    continue
+                if pid in rejected_ts and rts <= rejected_ts[pid]:
+                    continue
             _upsert(pid, stage, rts, row["rel_path"], row.get("worker", ""))
 
-    solves = (
-        _verified_solves
-        if _verified_solves is not None
-        else _collect_verified_solves(cfg, events if events is not None else [])
-    )
     for s in solves:
         sid = str(s.get("id") or "")
         if not sid or sid.startswith(("receipt:", "event:", "atomic:")):

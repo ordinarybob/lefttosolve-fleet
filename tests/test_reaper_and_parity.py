@@ -421,6 +421,127 @@ class TestReaperAndParityFixes(unittest.TestCase):
         self.assertTrue(stamp.is_file())
         self.assertTrue(stamp.read_text(encoding="utf-8").strip().endswith(sha))
 
+    def test_conversion_telemetry_reaper_kind_profile_sync_and_submitter_proof_counts(self) -> None:
+        from lts_fleet.overseer import _compute_conversion_telemetry, _submitter_summary
+        from lts_fleet.profile_sync import collect_local_verified_proofs
+
+        now = time.time()
+        # 1) _compute_conversion_telemetry expands atomic_handoff items, skips bare reductions & dropped handoffs
+        events = [
+            {"ts_epoch": now - 600, "kind": "claim", "problem": "oeis-a194696.R2.H1"},
+            {"ts_epoch": now - 590, "kind": "claim", "problem": "oeis-a194696.R2.H2"},
+            {"ts_epoch": now - 580, "kind": "claim", "problem": "oeis-a283645-c2"},
+            {
+                "ts_epoch": now - 500,
+                "kind": "atomic_handoff",
+                "items": ["oeis-a194696.R2", "oeis-a194696.R2.H1", "oeis-a194696.R2.H2"],
+            },
+            {"ts_epoch": now - 400, "kind": "handoff", "problem": "oeis-a283645-c2"},
+            {
+                "ts_epoch": now - 300,
+                "kind": "pre_send_upstream_conflict",
+                "dropped_ids": ["oeis-a283645-c2"],
+                "dropped_rels": ["proofs/oeis-a283645-c2.lean"],
+            },
+        ]
+        conv = _compute_conversion_telemetry(events, now)
+        self.assertEqual(conv["6h"]["solves"], 2)
+        self.assertEqual(conv["6h"]["by_depth"]["1"]["solves"], 2)
+        self.assertNotIn("0", {k for k, v in conv["6h"]["by_depth"].items() if v["solves"] > 0})
+
+        # Passing verified_solves uses exact accepted solves
+        conv_vs = _compute_conversion_telemetry(
+            events,
+            now,
+            verified_solves=[
+                {"id": "oeis-a194696.R2.H1", "ts_epoch": now - 100},
+                {"id": "oeis-a194696.R2", "ts_epoch": now - 100},
+            ],
+        )
+        self.assertEqual(conv_vs["6h"]["solves"], 1)
+        self.assertEqual(conv_vs["6h"]["by_depth"]["1"]["solves"], 1)
+
+        # 2) reaper.py mines events.jsonl rows using "kind" (compile rc!=0, raced_mid_flight, pre_send_upstream_conflict)
+        (self.cfg.paths.claims_dir / "events.jsonl").write_text(
+            "\n".join(
+                json.dumps(r)
+                for r in [
+                    {"ts_epoch": now - 200, "kind": "compile", "problem": "mo-1", "rc": 1, "diagnostics": "excessive memory"},
+                    {"ts_epoch": now - 150, "kind": "raced_mid_flight", "problem": "oeis-a555"},
+                    {"ts_epoch": now - 100, "kind": "pre_send_upstream_conflict", "dropped_ids": ["erdos-77"]},
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        rep = reap_fleet_telemetry(self.cfg, write_weights=False)
+        cats = {c["category"] for c in rep["failure_clusters"]}
+        self.assertIn("oom_or_memory", cats)
+        self.assertEqual(rep["family_stats"]["oeis"]["raced"], 1)
+        self.assertEqual(rep["family_stats"]["erdos"]["raced"], 1)
+
+        # 3) collect_local_verified_proofs excludes dropped handoff/done proof not in site.tsv
+        ho_done = self.cfg.paths.handoff_done
+        ho_done.mkdir(parents=True, exist_ok=True)
+        (ho_done / "100_1_aa_solver-c_oeis-a283645-c2.json").write_text(
+            json.dumps({"problem": "oeis-a283645-c2", "worker": "solver-c", "ts_epoch": now - 400}),
+            encoding="utf-8",
+        )
+        (ho_done / "101_1_bb_solver-f_oeis-a194696__atomic.json").write_text(
+            json.dumps(
+                {
+                    "problem": "oeis-a194696.R2",
+                    "worker": "solver-f",
+                    "ts_epoch": now - 400,
+                    "items": [
+                        {"problem": "oeis-a194696.R2", "kind": "reduction", "rel_path": "reductions/oeis-a194696.R2.lean"},
+                        {"problem": "oeis-a194696.R2.H1", "kind": "proof", "rel_path": "proofs/oeis-a194696.R2.H1.lean"},
+                        {"problem": "oeis-a194696.R2.H2", "kind": "proof", "rel_path": "proofs/oeis-a194696.R2.H2.lean"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.cfg.paths.handoff_results.parent.mkdir(parents=True, exist_ok=True)
+        self.cfg.paths.handoff_results.write_text(
+            json.dumps(
+                {
+                    "ts_epoch": now - 300,
+                    "event": "pre_send_upstream_conflict",
+                    "dropped_ids": ["oeis-a283645-c2"],
+                    "dropped_rels": ["proofs/oeis-a283645-c2.lean"],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proofs = collect_local_verified_proofs(
+            self.cfg,
+            events=[],
+            _verified_solves=[
+                {"id": "oeis-a194696.R2.H1", "ts_epoch": now - 350, "worker": "f"},
+                {"id": "oeis-a194696.R2.H2", "ts_epoch": now - 350, "worker": "f"},
+            ],
+        )
+        pids = {p["problem_id"] for p in proofs}
+        self.assertEqual(pids, {"oeis-a194696.R2.H1", "oeis-a194696.R2.H2"})
+
+        # 4) _submitter_summary exposes done_proofs, site_proof_receipts, and site_reduction_receipts
+        sub_batch = self.cfg.paths.submitter_oma("submitter") / ".oma" / "batch"
+        sub_batch.mkdir(parents=True, exist_ok=True)
+        (sub_batch / "site.tsv").write_text(
+            f"{int(now - 300)}\tabc\tproofs/oeis-a194696.R2.H1.lean\treceipt 1\n"
+            f"{int(now - 300)}\tabc\tproofs/oeis-a194696.R2.H2.lean\treceipt 2\n"
+            f"{int(now - 300)}\tabc\treductions/oeis-a194696.R2.lean\treceipt 3\n",
+            encoding="utf-8",
+        )
+        ss = _submitter_summary(self.cfg)
+        self.assertEqual(ss["handoff"]["done"], 2)
+        self.assertEqual(ss["handoff"]["done_proofs"], 3)
+        self.assertEqual(ss["batch"]["site_receipts"], 3)
+        self.assertEqual(ss["batch"]["site_proof_receipts"], 2)
+        self.assertEqual(ss["batch"]["site_reduction_receipts"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

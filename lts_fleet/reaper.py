@@ -378,18 +378,28 @@ def reap_fleet_telemetry(
             _add_cluster(cat, f"{pid}: {reason}" if pid else reason)
 
     for row in events:
-        ev = str(row.get("event") or row.get("type") or "")
+        ev = str(row.get("kind") or row.get("event") or row.get("type") or "")
         pid = str(row.get("problem") or row.get("file") or "")
-        if ev == "compile_fail":
-            err = str(row.get("error") or row.get("reason") or "")
+        if ev == "compile":
+            if row.get("rc") not in (0, None):
+                err = str(row.get("diagnostics") or row.get("error") or row.get("reason") or "")
+                cat = _classify_failure(err, fallback="compile_fail", patterns=active_failure_patterns)
+                _add_cluster(cat, f"{pid}: {err}" if pid else (err or "compile_fail"))
+        elif ev in ("compile_fail", "compile_lint_fail"):
+            err = str(row.get("error") or row.get("reason") or row.get("diagnostics") or "")
             cat = _classify_failure(err, fallback="compile_fail", patterns=active_failure_patterns)
             _add_cluster(cat, f"{pid}: {err}" if pid else (err or "compile_fail"))
-        elif ev == "submit_fail":
+        elif ev in ("submit_fail", "submit_fail_no_transfer", "atomic_bundle_fail"):
             err = str(row.get("error") or row.get("reason") or "")
             cat = _classify_failure(err, fallback="submit_fail", patterns=active_failure_patterns)
             _add_cluster(cat, f"{pid}: {err}" if pid else (err or "submit_fail"))
         elif ev == "raced_mid_flight" and pid:
             raced_by_fam[_root_family(pid)] += 1
+        elif ev == "pre_send_upstream_conflict":
+            for raw_d in row.get("dropped_ids") or ():
+                dp = str(raw_d or "").strip()
+                if dp:
+                    raced_by_fam[_root_family(dp)] += 1
         elif ev == "handoff_ok" and pid and pid not in seen_ok_ids:
             # Count handoff_ok only if submitter results haven't recorded submit_ok yet.
             pass

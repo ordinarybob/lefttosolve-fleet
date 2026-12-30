@@ -2168,6 +2168,7 @@ def _refresher_summary(
 
 def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
     counts: dict[str, int] = {}
+    done_proofs = 0
     now = time.time()
     oldest_pending_sec = 0.0
     oldest_processing_sec = 0.0
@@ -2185,6 +2186,39 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
                     if _is_link_or_junction(p):
                         continue
                     n += 1
+                    if name == "done":
+                        try:
+                            jobj = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                        except (OSError, ValueError):
+                            jobj = None
+                        if isinstance(jobj, dict):
+                            jitems = jobj.get("items")
+                            if isinstance(jitems, list) and jitems:
+                                for raw_it in jitems:
+                                    if isinstance(raw_it, dict):
+                                        ik = str(raw_it.get("kind") or "proof").strip().lower()
+                                        ir = str(raw_it.get("rel_path") or raw_it.get("path") or "").replace("\\", "/").lower()
+                                        ip = clean_problem_id(str(raw_it.get("problem") or raw_it.get("problem_id") or ""))
+                                        if ik == "reduction" or ir.startswith("reductions/") or "/reductions/" in ir:
+                                            continue
+                                        if ip and not is_reduction_id(ip):
+                                            done_proofs += 1
+                                    else:
+                                        rs = str(raw_it or "").strip()
+                                        rlow = rs.replace("\\", "/").lower()
+                                        if rlow.startswith("reductions/") or "/reductions/" in rlow:
+                                            continue
+                                        cp = clean_problem_id(rs)
+                                        if cp and not is_reduction_id(cp):
+                                            done_proofs += 1
+                            else:
+                                tk = str(jobj.get("kind") or "").strip().lower()
+                                tr = str(jobj.get("rel_path") or jobj.get("proof_stage") or jobj.get("path") or "").replace("\\", "/").lower()
+                                tp = clean_problem_id(str(jobj.get("problem") or jobj.get("problem_id") or jobj.get("id") or ""))
+                                if tk != "reduction" and not tr.startswith("reductions/") and "/reductions/" not in tr and tp and not is_reduction_id(tp):
+                                    done_proofs += 1
+                        else:
+                            done_proofs += 1
                     if name == "pending":
                         try:
                             age = max(0.0, now - p.stat().st_mtime)
@@ -2202,8 +2236,11 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
             except OSError:
                 pass
         counts[name] = n
+    counts["done_proofs"] = done_proofs
 
     site_total = 0
+    site_proof_receipts = 0
+    site_reduction_receipts = 0
     site_rejected = 0
     sent_prs = 0
     queue_total = 0
@@ -2223,10 +2260,16 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
             if _is_link_or_junction(fp) or not fp.is_file():
                 continue
             try:
-                acc_rels, rej, _, _, _ = _load_cached_batch_tsv(fp, is_site_tsv=(key == "site"))
+                acc_rels, rej, detail_rows, _, _ = _load_cached_batch_tsv(fp, is_site_tsv=(key == "site"))
                 if key == "site":
                     site_total += len(acc_rels)
                     site_rejected += rej
+                    for rel_path, _, _, _ in detail_rows:
+                        rlow = str(rel_path or "").replace("\\", "/").lower()
+                        if rlow.startswith("proofs/") and rlow.endswith(".lean"):
+                            site_proof_receipts += 1
+                        elif rlow.startswith("reductions/") and rlow.endswith(".lean"):
+                            site_reduction_receipts += 1
                 elif key == "sent":
                     sent_prs += len(acc_rels)
                 elif key == "queue":
@@ -2255,6 +2298,8 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
             "sending": sending_total,
             "sent_prs": sent_prs,
             "site_receipts": site_total,
+            "site_proof_receipts": site_proof_receipts,
+            "site_reduction_receipts": site_reduction_receipts,
             "site_rejected": site_rejected,
             "per_repo_unsent": per_repo_unsent,
         },
@@ -2501,6 +2546,8 @@ def _latest_resume_epoch(
 def _compute_conversion_telemetry(
     all_events: list[dict[str, Any]],
     now: float,
+    *,
+    verified_solves: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute empirical claims-to-solves conversion telemetry by depth, leaf slot, family, and rescue."""
     from .discover import extract_root_family
@@ -2517,6 +2564,25 @@ def _compute_conversion_telemetry(
     def _depth_key(pid: str) -> str:
         return str(len(re.findall(r"\.R\d+", pid)))
 
+    dropped_ts: dict[str, float] = {}
+    if verified_solves is None:
+        for ev in all_events:
+            if not isinstance(ev, dict):
+                continue
+            if str(ev.get("kind") or ev.get("event") or "") != "pre_send_upstream_conflict":
+                continue
+            ev_ts = _parse_iso_epoch(ev.get("ts_epoch")) or _parse_iso_epoch(ev.get("ts")) or float("inf")
+            for raw_d in ev.get("dropped_ids") or ():
+                if isinstance(raw_d, str) and raw_d.strip():
+                    dp = clean_problem_id(raw_d.strip())
+                    if dp and (dp not in dropped_ts or ev_ts > dropped_ts[dp]):
+                        dropped_ts[dp] = float(ev_ts)
+            for raw_r in ev.get("dropped_rels") or ():
+                if isinstance(raw_r, str) and raw_r.strip():
+                    dp = clean_problem_id(Path(raw_r.strip()).stem)
+                    if dp and (dp not in dropped_ts or ev_ts > dropped_ts[dp]):
+                        dropped_ts[dp] = float(ev_ts)
+
     out: dict[str, dict[str, Any]] = {}
     for label, horizon_sec in (("6h", 6.0 * 3600.0), ("24h", 24.0 * 3600.0)):
         cutoff = now - horizon_sec
@@ -2529,6 +2595,19 @@ def _compute_conversion_telemetry(
         resc_hydrated = 0
         hydrated_probs: set[str] = set()
         solved_probs: set[str] = set()
+
+        def _record_solve(prob_id: str) -> None:
+            nonlocal solves_n
+            if not prob_id or prob_id in solved_probs or is_reduction_id(prob_id):
+                return
+            solved_probs.add(prob_id)
+            solves_n += 1
+            dk = _depth_key(prob_id)
+            lk = _leaf_bucket(prob_id)
+            fk = extract_root_family(prob_id)
+            by_depth.setdefault(dk, {"claims": 0, "solves": 0})["solves"] += 1
+            by_leaf.setdefault(lk, {"claims": 0, "solves": 0})["solves"] += 1
+            by_family.setdefault(fk, {"claims": 0, "solves": 0})["solves"] += 1
 
         for ev in all_events:
             if not isinstance(ev, dict):
@@ -2554,15 +2633,35 @@ def _compute_conversion_telemetry(
                 by_depth.setdefault(dk, {"claims": 0, "solves": 0})["claims"] += 1
                 by_leaf.setdefault(lk, {"claims": 0, "solves": 0})["claims"] += 1
                 by_family.setdefault(fk, {"claims": 0, "solves": 0})["claims"] += 1
-            elif kind in ("handoff", "atomic_handoff") and prob:
-                solves_n += 1
-                solved_probs.add(prob)
-                dk = _depth_key(prob)
-                lk = _leaf_bucket(prob)
-                fk = extract_root_family(prob)
-                by_depth.setdefault(dk, {"claims": 0, "solves": 0})["solves"] += 1
-                by_leaf.setdefault(lk, {"claims": 0, "solves": 0})["solves"] += 1
-                by_family.setdefault(fk, {"claims": 0, "solves": 0})["solves"] += 1
+            elif verified_solves is None:
+                if kind == "handoff" and prob:
+                    if prob not in dropped_ts or ts_ep > dropped_ts[prob]:
+                        _record_solve(prob)
+                elif kind in ("atomic_handoff", "atomic_submit_ok"):
+                    raw_items = ev.get("items")
+                    if isinstance(raw_items, list):
+                        for raw_it in raw_items:
+                            cand = (
+                                str(raw_it.get("problem") or raw_it.get("problem_id") or "")
+                                if isinstance(raw_it, dict)
+                                else str(raw_it or "")
+                            )
+                            cp = clean_problem_id(cand)
+                            if cp and not is_reduction_id(cp):
+                                if cp not in dropped_ts or ts_ep > dropped_ts[cp]:
+                                    _record_solve(cp)
+
+        if verified_solves is not None:
+            for s in verified_solves:
+                if not isinstance(s, dict):
+                    continue
+                s_ts = _parse_iso_epoch(s.get("ts_epoch"))
+                if s_ts is None or s_ts < cutoff:
+                    continue
+                sid = str(s.get("id") or "")
+                if not sid or sid.startswith(("receipt:", "event:", "atomic:")):
+                    continue
+                _record_solve(clean_problem_id(sid))
 
         top_fams = dict(
             sorted(
@@ -3416,7 +3515,7 @@ def run_audit(
 
     from .discover import load_fleet_strategy
 
-    conversion = _compute_conversion_telemetry(all_events, now)
+    conversion = _compute_conversion_telemetry(all_events, now, verified_solves=solves)
     strategy = load_fleet_strategy(cfg)
     c6 = conversion.get("6h", {})
     c6_claims = int(c6.get("claims") or 0)

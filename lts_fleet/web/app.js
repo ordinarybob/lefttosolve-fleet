@@ -2572,9 +2572,34 @@
         extLink.classList.add("hidden");
       }
     }
+    function formatSiteRecordAsOf(raw) {
+      const s = String(raw || "").trim();
+      const m = s.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?\s*UTC$/i);
+      if (!m) return s;
+      const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || "00"}Z`;
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return s;
+      const now = new Date();
+      const sameDay =
+        d.getFullYear() === now.getFullYear() &&
+        d.getMonth() === now.getMonth() &&
+        d.getDate() === now.getDate();
+      const timeStr = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      if (sameDay) return timeStr;
+      const dateStr = d.toLocaleDateString([], { month: "short", day: "numeric" });
+      return `${dateStr}, ${timeStr}`;
+    }
+
     const extMeta = $("ov-ext-sync-meta");
     if (extMeta) {
       extMeta.classList.remove("hero-meta-stale");
+      const recLocal = ext.record_as_of ? formatSiteRecordAsOf(ext.record_as_of) : "";
+      const fetchTip = ext.age_sec != null
+        ? `Fetched ${fmtSec(ext.age_sec)} ago from lefttosolve.com`
+        : "From lefttosolve.com profile";
+      extMeta.title = ext.record_as_of
+        ? `Site snapshot timestamp: ${ext.record_as_of}. ${fetchTip}.`
+        : fetchTip;
       if (extStatus === "unconfigured") {
         extMeta.textContent = "Connect GitHub in Settings";
       } else if (ext.refreshing && ext.earned_points == null) {
@@ -2583,18 +2608,18 @@
         extMeta.classList.add("hero-meta-stale");
         if (ext.age_sec != null) {
           const ageTxt = `cached ${fmtSec(ext.age_sec)} ago`;
-          extMeta.textContent = ext.record_as_of
-            ? `As of ${ext.record_as_of} (${ageTxt})`
+          extMeta.textContent = recLocal
+            ? `Site record ${recLocal} (${ageTxt})`
             : `Sync unavailable (${ageTxt})`;
         } else if (ext.earned_points != null) {
-          extMeta.textContent = ext.record_as_of
-            ? `As of ${ext.record_as_of} (stale)`
+          extMeta.textContent = recLocal
+            ? `Site record ${recLocal} (stale)`
             : "Sync unavailable (stale)";
         } else {
           extMeta.textContent = "Sync unavailable";
         }
-      } else if (ext.record_as_of) {
-        extMeta.textContent = `As of ${ext.record_as_of}`;
+      } else if (recLocal) {
+        extMeta.textContent = `Site record ${recLocal}`;
       } else if (ext.age_sec != null) {
         extMeta.textContent = `Synced ${fmtSec(ext.age_sec)} ago`;
       } else {
@@ -2764,13 +2789,27 @@
     setText("ov-sub-mode", isPrMode ? "Pull Requests" : "Fast signed upload");
     toggleHidden("ov-tile-site-receipts", isPrMode);
     toggleHidden("ov-tile-sent-prs", !isPrMode);
-    setText("ov-ho-done", String(handoff.done || 0));
+    const hoDoneDisplay =
+      handoff.done_proofs !== undefined && handoff.done_proofs !== null
+        ? Number(handoff.done_proofs)
+        : (localTotal > 0 ? localTotal : Number(handoff.done || 0));
+    setText("ov-ho-done", String(hoDoneDisplay));
     setText("ov-ho-pending", String(handoff.pending || 0));
     setText("ov-ho-proc", String(handoff.processing || 0));
     setText("ov-ho-raced", String(handoff.raced || 0));
     setText("ov-ho-failed", String(handoff.failed || 0));
 
-    setText("ov-site-receipts", String(batch.site_receipts || 0));
+    const proofReceiptsN =
+      batch.site_proof_receipts !== undefined && batch.site_proof_receipts !== null
+        ? Number(batch.site_proof_receipts)
+        : Number(batch.site_receipts || 0);
+    const redReceiptsN = Number(batch.site_reduction_receipts || 0);
+    setText(
+      "ov-site-receipts",
+      redReceiptsN > 0
+        ? `${proofReceiptsN} (+${redReceiptsN} split${redReceiptsN === 1 ? "" : "s"})`
+        : String(proofReceiptsN)
+    );
     setText("ov-site-rejected", String(batch.site_rejected || 0));
     setText("ov-sent-prs", String(batch.sent_prs || 0));
     const batchSending = Number(batch.sending || 0);
@@ -2910,9 +2949,10 @@
             const failN = Number(st.compile_fail || 0);
             const hoN = Number(st.handoff || 0);
             const failTxt = failN > 0 ? ` (${failN} failed)` : "";
+            const winMin = Number(audit.window_minutes || 20);
             const activitySubHtml =
               compN > 0 || hoN > 0 || failN > 0
-                ? `<div class="small muted">${esc(compN)} check${compN === 1 ? "" : "s"}${esc(failTxt)} &middot; ${esc(hoN)} handed off</div>`
+                ? `<div class="small muted">Last ${esc(winMin)}m: ${esc(compN)} check${compN === 1 ? "" : "s"}${esc(failTxt)} &middot; ${esc(hoN)} handed off</div>`
                 : "";
             const solvesHtml = `<div><strong class="mono">${esc(wRate1h)}</strong> <span class="muted small">(${esc(wTotal)} total)</span></div>${activitySubHtml}`;
 
