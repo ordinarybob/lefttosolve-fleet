@@ -1943,7 +1943,7 @@ def _scan_worker_disk_activity(
                         continue
                 except OSError:
                     continue
-                if st.st_mtime >= since_epoch:
+                if st.st_mtime >= since_epoch and not fn.endswith((".brief.txt", ".skeleton.txt")):
                     recent_meta_writes += 1
                 if fn.endswith(".lean") and st.st_size > max_proof_bytes:
                     oversized_scratch.append((fn, st.st_size))
@@ -2829,7 +2829,13 @@ def run_audit(
         handoffs = [e for e in w_events if e.get("kind") in ("handoff", "atomic_submit_ok", "atomic_handoff")]
         raced_mid = [e for e in w_events if e.get("kind") == "raced_mid_flight"]
         submit_fails = [e for e in w_events if e.get("kind") == "submit_fail"]
-        unread_inbox = 0 if _maildir_has_link(cfg, w) else len(read_inbox(cfg, w, unread_only=True))
+        unread_msgs = [] if _maildir_has_link(cfg, w) else read_inbox(cfg, w, unread_only=True)
+        unread_inbox = len(unread_msgs)
+        unread_inbox_ids = [
+            str(m.get("id") or "")
+            for m in unread_msgs
+            if isinstance(m, dict) and str(m.get("id") or "")
+        ]
 
         pool_cfg = cfg.worker_pool(w)
         pool_name = str(pool_cfg.get("name") or "") if isinstance(pool_cfg, dict) else ""
@@ -3135,6 +3141,7 @@ def run_audit(
                 "retry_burn_count": retry_count,
                 "last_action": last_action,
                 "unread_inbox": unread_inbox,
+                "unread_inbox_ids": unread_inbox_ids,
                 "verified_solves_per_hour": velocity["by_worker"].get(
                     w, {"1h": 0.0, "4h": 0.0, "24h": 0.0, "total": 0, "counts": {"1h": 0, "4h": 0, "24h": 0}}
                 ),

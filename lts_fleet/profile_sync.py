@@ -2136,6 +2136,7 @@ def build_overview_feeds(
             "last_event_ts": last_ev_ts,
             "last_event_epoch": round(last_ev_ep, 2),
             "unread_inbox": int(w_obj.get("unread_inbox") or 0),
+            "unread_inbox_ids": [str(x) for x in (w_obj.get("unread_inbox_ids") or []) if str(x)],
             "log_daemon": log_daemon,
             "log_tail": log_tail,
             "events": ev_list,

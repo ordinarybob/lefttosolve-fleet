@@ -1438,11 +1438,15 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
     ["ov-workers-tbody", "tbody"],
     ["ov-overseer-flags", "div"],
     ["modal-inbox-list", "div"],
-    ["btn-inbox-ack-all", "button"],
   ];
   const sb = makeSandbox({
     prefillElements: prefill,
-    extraTestExports: ["formatCooldownSummary", "renderInboxMessages"],
+    extraTestExports: [
+      "formatCooldownSummary",
+      "renderInboxMessages",
+      "markInboxViewed",
+      "getUnviewedInboxCount",
+    ],
   });
 
   const info = sb.exports.formatCooldownSummary({
@@ -1468,11 +1472,32 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
           pool: "default",
           harness: "codex",
           unread_inbox: 1,
+          unread_inbox_ids: ["m1"],
           cooldown: { remaining_sec: 1500, until_utc: "2026-12-30T01:17:36Z", reason: "quota" },
           flags: ["RERUN_SERIES_BLOAT (old: 6 versioned scratch files in 48h without handoff)"],
           active_claims: [],
           window_stats: {},
           verified_solves_per_hour: { "1h": 0, total: 0 },
+        },
+        {
+          worker: "b",
+          state: "ACTIVE",
+          pool: "default",
+          harness: "codex",
+          unread_inbox: 0,
+          unread_inbox_ids: [],
+          flags: [
+            "META_WORK_RATIO (100% meta/scratch, 0 prod .lean)",
+            "RERUN_SERIES_BLOAT (foo: 5 versioned scratch files)",
+            "CROSS_WINDOW_RETRY_BURN (7 failures)",
+            "HIGH_COMPILE_RETRY_BURN (6 failed checks)",
+            "ZERO_COMPILE_SHOPPING",
+            "OVERSIZED_SCRATCH (big.lean)",
+            "CLAIM_OVER_20M (mo-1: 25m)",
+          ],
+          active_claims: [],
+          window_stats: {},
+          verified_solves_per_hour: { "1h": 0, total: 1 },
         },
       ],
     },
@@ -1488,7 +1513,15 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
   assert.ok(tbodyHtml.includes("25m left"));
   assert.ok(tbodyHtml.includes("Resume Now"));
   assert.ok(tbodyHtml.includes("1 note"));
+  assert.ok(tbodyHtml.includes("Healthy"));
+  assert.ok(!tbodyHtml.includes("scratch work"));
   assert.ok(!tbodyHtml.includes("repeat drafts"));
+  assert.ok(!tbodyHtml.includes("Repeating scratch"));
+  assert.ok(!tbodyHtml.includes("retries, no proof"));
+  assert.ok(!tbodyHtml.includes("failed checks"));
+  assert.ok(!tbodyHtml.includes("Zero compile shopping"));
+  assert.ok(!tbodyHtml.includes("Large scratch"));
+  assert.ok(!tbodyHtml.includes("Claim over"));
   assert.ok(!tbodyHtml.includes("1 unread"));
   assert.ok(!sb.document.getElementById("ov-overseer-flags").innerHTML.includes("saved partial proofs"));
 
@@ -1518,11 +1551,17 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
     { id: "m1", severity: "warn", sender: "overseer", acked: false, message: "check proof", ts: "2026-12-30T00:00:00Z" },
     { id: "m2", severity: "info", sender: "overseer", acked: true, message: "done", ts: "2026-12-29T23:00:00Z" },
   ]);
-  assert.equal(sb.document.getElementById("btn-inbox-ack-all").classList.contains("hidden"), false);
   const inboxHtml = sb.document.getElementById("modal-inbox-list").innerHTML;
   assert.equal(inboxHtml.includes("Waiting for solver-a"), true);
   assert.ok(inboxHtml.includes("Read by solver-a"));
-  assert.ok(inboxHtml.includes("Mark Read"));
+  assert.ok(!inboxHtml.includes("Mark Read"));
+  assert.ok(!inboxHtml.includes("Mark All Read"));
+
+  // Viewing marks m1 viewed (0 unviewed), while a brand-new m3 still surfaces as 1 note
+  assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1, unread_inbox_ids: ["m1"] }), 1);
+  sb.exports.markInboxViewed("a", [{ id: "m1", acked: false }]);
+  assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1, unread_inbox_ids: ["m1"] }), 0);
+  assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 2, unread_inbox_ids: ["m1", "m3"] }), 1);
 });
 
 test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto-start and MCP handoff", async () => {

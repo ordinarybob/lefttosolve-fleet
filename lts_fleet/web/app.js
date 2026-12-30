@@ -5,6 +5,7 @@
   const PROV_POLL_MS = 650;
   const PROV_MAX_POLL_RETRIES = 5;
   const SESSION_TOKEN_KEY = "lts_api_token";
+  const VIEWED_INBOX_KEY = "lts_viewed_inbox_ids";
   const REDACTED_SENTINEL = "[REDACTED]";
   const SYNC_CHANNEL_NAME = "lts-fleet-sync-" + window.location.port;
   const TAB_ID = `${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`;
@@ -309,6 +310,8 @@
     poolActionInFlight: new Set(),
     currentLogDaemon: "",
     currentInboxWorker: "",
+    viewedInboxIds: new Set(),
+    viewedInboxWorkerCounts: {},
     activeModalId: "",
     modalPrevFocus: null,
     workspaceEpoch: 0,
@@ -2239,6 +2242,17 @@
     return { text: `${nice}${suffix}`, cls: "badge-warn", raw };
   }
 
+  const _INTERNAL_OVERSEER_FLAGS = new Set([
+    "META_WORK_RATIO",
+    "RERUN_SERIES_BLOAT",
+    "ZERO_COMPILE_SHOPPING",
+    "HIGH_COMPILE_RETRY_BURN",
+    "CROSS_WINDOW_RETRY_BURN",
+    "OVERSIZED_SCRATCH",
+    "DOWNSTREAM_LIMIT_PARITY",
+    "LONG_CLAIM",
+  ]);
+
   function humanizeWorkerFlag(rawFlag) {
     const raw = String(rawFlag || "").trim();
     if (!raw) return { text: "", raw: "" };
@@ -2246,33 +2260,15 @@
     const head = (parenIdx >= 0 ? raw.slice(0, parenIdx) : raw.split(/\s+/, 1)[0]).trim();
     const detail = parenIdx >= 0 ? raw.slice(parenIdx + 1).replace(/\)\s*$/, "").trim() : "";
     const code = head.toUpperCase();
-    const numMatch = detail.match(/(\d+(?:\.\d+)?)/);
-    const pctMatch = detail.match(/(\d+(?:\.\d+)?)\s*%/);
+    if (_INTERNAL_OVERSEER_FLAGS.has(code) || code.startsWith("CLAIM_OVER_")) {
+      return null;
+    }
     const mMatch = detail.match(/(\d+(?:\.\d+)?)\s*m/i);
     if (code === "MILESTONE_STALL") {
       return { text: mMatch ? `No solve in ${Math.round(Number(mMatch[1]))}m` : "No recent solve", raw };
     }
-    if (code === "HIGH_COMPILE_RETRY_BURN") {
-      return { text: numMatch ? `${numMatch[1]} failed checks` : "High check retries", raw };
-    }
-    if (code === "CROSS_WINDOW_RETRY_BURN") {
-      return { text: numMatch ? `${numMatch[1]} retries, no proof` : "Repeated retries", raw };
-    }
-    if (code === "META_WORK_RATIO") {
-      return { text: pctMatch ? `${Math.round(Number(pctMatch[1]))}% scratch work` : "Heavy scratch work", raw };
-    }
-    if (code === "RERUN_SERIES_BLOAT") {
-      if (/\(\s*old\s*:/i.test(raw)) return null;
-      return { text: numMatch ? `Repeating scratch drafts (${numMatch[1]})` : "Repeating scratch drafts", raw };
-    }
-    if (code === "LONG_CLAIM") {
-      return { text: mMatch ? `Claimed ${Math.round(Number(mMatch[1]))}m` : "Long claim", raw };
-    }
     if (code === "IDLE_OR_STALLED") {
       return { text: mMatch ? `Idle ${Math.round(Number(mMatch[1]))}m` : "Idle", raw };
-    }
-    if (code === "OVERSIZED_SCRATCH") {
-      return { text: "Large scratch file", raw };
     }
     if (code === "UNCONFIGURED_WORKER") {
       return { text: "Not configured", raw };
@@ -2866,8 +2862,8 @@
             }
 
             const isUnconfigured = realFlags.includes("UNCONFIGURED_WORKER");
-            if (realFlags.length) {
-              const humanized = realFlags.map((f) => humanizeWorkerFlag(f)).filter((h) => h && h.text);
+            const humanized = realFlags.map((f) => humanizeWorkerFlag(f)).filter((h) => h && h.text);
+            if (humanized.length) {
               humanized.slice(0, 2).forEach((h) => {
                 statusParts.push(`<span class="badge badge-warn" title="${esc(h.raw)}">${esc(h.text)}</span>`);
               });
@@ -2887,11 +2883,11 @@
                 `<button type="button" class="btn btn-primary btn-xs js-clear-cooldown" data-worker="${esc(w.worker)}" title="Clear cooldown and restart solver-${esc(w.worker)}">Resume Now</button>`
               );
             }
-            const unreadCount = Number(w.unread_inbox || 0);
+            const unreadCount = getUnviewedInboxCount(w);
             if (unreadCount > 0) {
               const noteWord = unreadCount === 1 ? "note" : "notes";
               actionParts.push(
-                `<button type="button" class="badge badge-warn badge-btn js-open-inbox" data-worker="${esc(w.worker)}" title="Note from the Overseer waiting for solver-${esc(w.worker)} to read (click to view or dismiss)">${esc(unreadCount)} ${noteWord}</button>`
+                `<button type="button" class="badge badge-warn badge-btn js-open-inbox" data-worker="${esc(w.worker)}" title="Note from the Overseer for solver-${esc(w.worker)} (click to view)">${esc(unreadCount)} ${noteWord}</button>`
               );
             }
 
@@ -3906,9 +3902,10 @@
         actions.push(`<button type="button" class="btn btn-primary btn-xs js-clear-cooldown" data-worker="${esc(item.worker)}">Resume Now</button>`);
       }
       actions.push(`<button type="button" class="btn btn-secondary btn-xs js-jump-worker-prompt" data-worker="${esc(item.worker)}">Prompt</button>`);
-      if (Number(item.unread_inbox || 0) > 0) {
-        const nWord = Number(item.unread_inbox) === 1 ? "note" : "notes";
-        actions.push(`<button type="button" class="badge badge-warn badge-btn js-open-inbox" data-worker="${esc(item.worker)}" title="Note from the Overseer waiting for solver-${esc(item.worker)} to read (click to view or dismiss)">${esc(item.unread_inbox)} ${nWord}</button>`);
+      const feedUnviewedCount = getUnviewedInboxCount(item);
+      if (feedUnviewedCount > 0) {
+        const nWord = feedUnviewedCount === 1 ? "note" : "notes";
+        actions.push(`<button type="button" class="badge badge-warn badge-btn js-open-inbox" data-worker="${esc(item.worker)}" title="Note from the Overseer for solver-${esc(item.worker)} (click to view)">${esc(feedUnviewedCount)} ${nWord}</button>`);
       }
     } else if (kind === "overseer") {
       actions.push(`<button type="button" class="btn btn-secondary btn-xs js-open-overseer-prompt" data-harness="${esc(item.harness || "")}">Prompt</button>`);
@@ -4000,7 +3997,7 @@
         it.compile_fails || 0,
         it.alert_count || 0,
         it.activity_score || 0,
-        it.unread_inbox || 0,
+        getUnviewedInboxCount(it),
         it.log_daemon || "",
         recentBucket,
         isOpen ? 1 : 0,
@@ -4845,12 +4842,66 @@
     }
   }
 
+  function loadViewedInboxIds() {
+    try {
+      const raw = window.localStorage && window.localStorage.getItem(VIEWED_INBOX_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(arr)) {
+        return new Set(arr.map((x) => String(x || "")).filter(Boolean).slice(-500));
+      }
+    } catch (_err) {
+      /* ignore sandboxed storage errors */
+    }
+    return new Set();
+  }
+
+  function saveViewedInboxIds(idSet) {
+    try {
+      if (window.localStorage) {
+        window.localStorage.setItem(VIEWED_INBOX_KEY, JSON.stringify(Array.from(idSet).slice(-500)));
+      }
+    } catch (_err) {
+      /* ignore sandboxed storage errors */
+    }
+  }
+
+  state.viewedInboxIds = loadViewedInboxIds();
+
+  function markInboxViewed(workerName, msgsRaw) {
+    const msgs = Array.isArray(msgsRaw) ? msgsRaw : [];
+    let unackedCount = 0;
+    let changed = false;
+    msgs.forEach((m) => {
+      if (!m) return;
+      if (!m.acked) unackedCount += 1;
+      const mid = String(m.id || "");
+      if (mid && !state.viewedInboxIds.has(mid)) {
+        state.viewedInboxIds.add(mid);
+        changed = true;
+      }
+    });
+    if (changed) saveViewedInboxIds(state.viewedInboxIds);
+    const wKey = String(workerName || "");
+    if (wKey) state.viewedInboxWorkerCounts[wKey] = unackedCount;
+  }
+
+  function getUnviewedInboxCount(wObj) {
+    if (!wObj) return 0;
+    if (Array.isArray(wObj.unread_inbox_ids)) {
+      return wObj.unread_inbox_ids.reduce(
+        (acc, id) => (id && !state.viewedInboxIds.has(String(id)) ? acc + 1 : acc),
+        0
+      );
+    }
+    const wKey = String(wObj.worker || "");
+    const rawCount = Number(wObj.unread_inbox || 0);
+    const viewedFallback = Number(state.viewedInboxWorkerCounts[wKey] || 0);
+    return Math.max(0, rawCount - viewedFallback);
+  }
+
   function renderInboxMessages(workerName, msgsRaw) {
     const listEl = $("modal-inbox-list");
-    const ackAllBtn = $("btn-inbox-ack-all");
     const msgs = Array.isArray(msgsRaw) ? msgsRaw.slice().reverse() : [];
-    const hasUnread = msgs.some((m) => m && !m.acked);
-    if (ackAllBtn) toggleHidden("btn-inbox-ack-all", !hasUnread);
     if (!listEl) return;
     if (!msgs.length) {
       listEl.innerHTML = `<div class="feed-item"><span class="muted">No Overseer notes for solver-${esc(workerName)}.</span></div>`;
@@ -4864,16 +4915,12 @@
         const ackBadge = m.acked
           ? `<span class="badge badge-muted">Read by solver-${esc(workerName)}</span>`
           : `<span class="badge badge-accent">Waiting for solver-${esc(workerName)}</span>`;
-        const dismissBtn = m.acked
-          ? ""
-          : `<button type="button" class="btn btn-secondary btn-xs js-ack-inbox-msg" data-worker="${esc(workerName)}" data-msg-id="${esc(m.id || "")}">Mark Read</button>`;
         return `<div class="feed-item">
           <div>
             <div class="btn-row mb-8">
               <span class="badge ${sevCls}">${esc(sev.toUpperCase())}</span>
               ${ackBadge}
               <span class="small muted mono">${esc(m.sender || "overseer")}</span>
-              ${dismissBtn}
             </div>
             <div>${esc(m.message || "")}</div>
           </div>
@@ -4883,36 +4930,14 @@
       .join("");
   }
 
-  async function ackInboxMessage(workerName, messageId = "", btn = null) {
-    if (!workerName) return;
-    if (btn) btn.disabled = true;
-    try {
-      const { ok, data } = await api("POST", "/api/overseer/inbox/ack", {
-        worker: String(workerName),
-        message_id: String(messageId || ""),
-      });
-      if (!ok || !data || !data.ok) {
-        toast((data && data.error) || "Could not mark note as read.", "err");
-        return;
-      }
-      renderInboxMessages(workerName, data.messages || []);
-      await refreshOverview({ silent: true, force: true });
-    } catch (err) {
-      if (!err.handled) toast(`Could not mark note as read: ${err.message}`, "err");
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  }
-
   async function openInboxModal(workerName) {
     if (!workerName) return;
     state.currentInboxWorker = String(workerName);
     setText("modal-inbox-title", `Overseer Notes for solver-${workerName}`);
     setText(
       "modal-inbox-sub",
-      `Instructions from the Overseer queued for solver-${workerName} to read on its next turn. Click Mark Read to dismiss now.`
+      `Notes from the Overseer for solver-${workerName}. Queued notes are delivered to the solver automatically on its next turn.`
     );
-    toggleHidden("btn-inbox-ack-all", true);
     const listEl = $("modal-inbox-list");
     if (listEl) {
       listEl.innerHTML = `<div class="feed-item"><span class="muted">Loading notes...</span></div>`;
@@ -4927,7 +4952,10 @@
         `/api/overseer/inbox?worker=${encodeURIComponent(workerName)}&unread=0`
       );
       if (reqSeq !== state.inboxReqSeq || wsEpoch !== state.workspaceEpoch) return;
-      renderInboxMessages(workerName, data.messages || []);
+      const msgs = data.messages || [];
+      markInboxViewed(workerName, msgs);
+      renderInboxMessages(workerName, msgs);
+      if (state.overview) renderOverview(state.overview);
     } catch (err) {
       if (reqSeq !== state.inboxReqSeq || wsEpoch !== state.workspaceEpoch) return;
       if (listEl) {
@@ -11902,15 +11930,6 @@
       });
     }
 
-    const inboxAckAllBtn = $("btn-inbox-ack-all");
-    if (inboxAckAllBtn) {
-      inboxAckAllBtn.addEventListener("click", () => {
-        if (state.currentInboxWorker) {
-          ackInboxMessage(state.currentInboxWorker, "", inboxAckAllBtn);
-        }
-      });
-    }
-
     const copyOvQuick = $("btn-copy-overseer-quick");
     if (copyOvQuick) {
       copyOvQuick.addEventListener("click", () => copyPromptByKey("overseer"));
@@ -12024,16 +12043,6 @@
           pool: clearCdBtn.getAttribute("data-pool") || "",
           btn: clearCdBtn,
         });
-        return;
-      }
-
-      const ackMsgBtn = target.closest(".js-ack-inbox-msg");
-      if (ackMsgBtn) {
-        ackInboxMessage(
-          ackMsgBtn.getAttribute("data-worker") || "",
-          ackMsgBtn.getAttribute("data-msg-id") || "",
-          ackMsgBtn
-        );
         return;
       }
 

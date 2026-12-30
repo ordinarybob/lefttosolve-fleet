@@ -1331,6 +1331,24 @@ class TestDevTelemetry(unittest.TestCase):
         w4 = next(w for w in rep4["workers"] if w["worker"] == "a")
         self.assertTrue(any(f.startswith("MILESTONE_STALL") for f in w4["flags"]), w4["flags"])
 
+    def test_stage_files_excluded_from_meta_work_ratio_and_unread_inbox_ids_emitted(self) -> None:
+        from lts_fleet import events as ev_mod, overseer
+        from lts_fleet.resources import HostSnapshot
+
+        scratch = self.cfg.paths.worker_base("a") / "scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        for i in range(6):
+            (scratch / f"prob_{i}.brief.txt").write_text("brief", encoding="utf-8")
+            (scratch / f"prob_{i}.skeleton.txt").write_text("skeleton", encoding="utf-8")
+        ev_mod.post_inbox_message(self.cfg, "a", "check your proof", severity="warn", sender="overseer")
+        host = HostSnapshot("win32", 8, 32.0, 24.0, 8.0, 25.0)
+        rep = overseer.run_audit(self.cfg, host=host, read_only=True)
+        wa = next(w for w in rep["workers"] if w["worker"] == "a")
+        self.assertFalse(any(f.startswith("META_WORK_RATIO") for f in wa["flags"]), wa["flags"])
+        self.assertEqual(wa["unread_inbox"], 1)
+        self.assertEqual(len(wa["unread_inbox_ids"]), 1)
+        self.assertTrue(bool(wa["unread_inbox_ids"][0]))
+
 
 if __name__ == "__main__":
     unittest.main()
