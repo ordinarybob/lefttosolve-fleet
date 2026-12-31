@@ -206,7 +206,7 @@
             <div class="ov-win-body">
             <div class="hero-kv-grid">
               <div class="hero-kv-cell" id="ov-tile-pending-pts">
-                <span class="hero-lbl label-with-help">Pending Points<button type="button" class="help-tip" data-help-title="Pending Points (This Fleet, Realtime)" data-help="Sum of direct and step-held points for proofs verified locally by Lean in this fleet (before credit appears on lefttosolve.com). Values prefixed with ~ are fallback/catalog estimates until exact API point values load. Step-held reduction steps pay out once their full root tree closes; brief overlap with Earned Points can occur during sync lag." aria-label="Explain Pending Points">?</button></span>
+                <span class="hero-lbl label-with-help">Pending Points<button type="button" class="help-tip" data-help-title="Pending Points (This Fleet, Realtime)" data-help="Sum of direct and viable step-held points for proofs verified locally by Lean in this fleet (before credit appears on lefttosolve.com). Unclosed single-leaf splits and dead/skipped trees are excluded from Pending Points and shown separately as stranded. Values prefixed with ~ are fallback/catalog estimates until exact API point values load." aria-label="Explain Pending Points">?</button></span>
                 <span class="hero-val mono" id="ov-pending-points">0</span>
                 <span class="hero-kv-sub" id="ov-pending-points-sub">0 direct · 0 step-held</span>
               </div>

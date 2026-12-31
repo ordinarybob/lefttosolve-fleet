@@ -1103,6 +1103,7 @@ test("renderOverview renders stale hygiene, fallback est, graduated count placem
 
   assert.equal(sb.document.getElementById("ov-hygiene-status").textContent, "Health Monitor: Stale");
   assert.equal(sb.document.getElementById("ov-rt-sub").textContent, "Includes fallback est.");
+  assert.equal(sb.document.getElementById("ov-pending-points-sub").textContent, "8 direct · 4 step-held");
   assert.match(sb.document.getElementById("ov-local-proofs-sub").textContent, /2 credited/);
   assert.equal(sb.document.getElementById("ov-credited-proofs-sub").textContent.includes("credited"), false);
   assert.equal(sb.document.getElementById("ov-ext-sync-meta").textContent, "Sync unavailable");
@@ -1113,16 +1114,26 @@ test("renderOverview renders stale hygiene, fallback est, graduated count placem
   assert.match(sb.document.getElementById("ov-results-list").innerHTML, /badge-err">FAIL</);
   assert.equal(sb.document.getElementById("btn-banner-clear-project-pause").hidden, true);
 
-  // Project-paused flips bare hidden to false
+  // Project-paused flips bare hidden to false; pending_points_stranded displays separately when >0
   sb.exports.renderOverview({
     initialized: true,
     has_config: true,
     project_paused: true,
     paused: "PROJECT_PAUSED.flag",
+    realtime_metrics: {
+      pending_points_total: 1029,
+      pending_points_direct: 238,
+      pending_points_step_held: 791,
+      pending_points_stranded: 5212,
+    },
     audit: { halt: { paused: true, project_paused: true }, workers: [], daemons: { daemons: [] } },
     pools: [],
   });
   assert.equal(sb.document.getElementById("btn-banner-clear-project-pause").hidden, false);
+  assert.equal(
+    sb.document.getElementById("ov-pending-points-sub").textContent,
+    "238 direct · 791 step-held · 5,212 stranded"
+  );
 });
 
 test("initHelpPopovers switches immediately between tips and hides cleanly on leave", async () => {

@@ -50,7 +50,15 @@ from .config import (
     replace_with_retry,
 )
 from .daemon_ctl import should_stop_daemon
-from .events import log_event, post_inbox_message, publish_bus_event, read_inbox, utc_now_iso
+from .events import (
+    compact_armada_bus,
+    log_event,
+    post_inbox_message,
+    publish_bus_event,
+    read_inbox,
+    rotate_events_if_needed,
+    utc_now_iso,
+)
 from .resources import (
     boot_id_matches,
     compute_budget,
@@ -78,7 +86,21 @@ _HARD_SOUNDNESS_PREFIXES: tuple[str, ...] = (
 
 _SOUNDNESS_ALERT_COOLDOWN_SEC = 900.0
 _ORPHAN_GUARD_INTERVAL_SEC = 180.0
-_MAINTENANCE_INTERVAL_SEC = 1800.0
+_MAINTENANCE_INTERVAL_SEC = 900.0
+_MAX_WORKERS_WAKE_PER_TICK = 3
+_CORE_STATIC_LOCK_NAMES: frozenset[str] = frozenset(
+    {
+        "send.lock",
+        "skip_targets.jsonl.lock",
+        "events.jsonl.lock",
+        "armada_bus.jsonl.lock",
+        "raced_cache.jsonl.lock",
+        ".refresh_root.lock",
+        ".refresh_tree.lock",
+        "hygiene.lock",
+        "overseer_state.json.lock",
+    }
+)
 _DEFAULT_PROBE_INTERVAL_SEC = 300.0
 _DEFAULT_VERIFY_CACHE_TTL_SEC = 28800.0
 _HUNG_WORKER_RECYCLE_SEC = 600.0
@@ -2236,6 +2258,248 @@ _LIVE_LOG_KEEP_TAIL_BYTES = 256 * 1024  # Keep last 256 KiB live tail on session
 _DAEMON_LOG_BACKUPS = 2
 
 
+def _clean_unclaimed_solver_worktrees(
+    cfg: FleetConfig,
+    *,
+    active_claim_workers: set[str],
+    active_compile_workers: set[str],
+    recent_write_guard_sec: float = 300.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Reset dirty tracked files and untracked stubs in idle, unclaimed solver worktrees."""
+    cur_now = time.time() if now is None else float(now)
+    git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
+    cleaned_workers: list[str] = []
+    total_files = 0
+    for w in cfg.worker_names:
+        nw = str(w or "").strip().lower()
+        if not nw or nw in active_claim_workers or nw in active_compile_workers:
+            continue
+        oma_dir = cfg.paths.worker_oma(nw)
+        if not (oma_dir / ".git").exists() or is_link_or_junction(oma_dir):
+            continue
+        if (oma_dir / ".git" / "index.lock").exists():
+            continue
+        try:
+            st_res = subprocess.run(
+                [git_bin, "-C", str(oma_dir), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if st_res.returncode != 0:
+                continue
+            dirty_lines = [ln for ln in st_res.stdout.splitlines() if ln.strip()]
+            if not dirty_lines:
+                continue
+            has_recent_write = False
+            for ln in dirty_lines:
+                rel = ln[3:].strip()
+                if " -> " in rel:
+                    rel = rel.split(" -> ", 1)[1].strip()
+                rel = rel.strip('"')
+                if not rel.startswith(("proofs/", "reductions/")):
+                    continue
+                fp = oma_dir / rel
+                try:
+                    if fp.is_file() and (cur_now - fp.stat().st_mtime) < recent_write_guard_sec:
+                        has_recent_write = True
+                        break
+                except OSError:
+                    continue
+            if has_recent_write:
+                continue
+            subprocess.run(
+                [git_bin, "-C", str(oma_dir), "checkout", "--", "."],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            subprocess.run(
+                [git_bin, "-C", str(oma_dir), "clean", "-fd", "--", "proofs", "reductions", "statements", "content"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            cleaned_workers.append(nw)
+            total_files += len(dirty_lines)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return {"workers_cleaned": cleaned_workers, "files_cleaned": total_files}
+
+
+def _sweep_stale_claim_aux_locks(
+    cfg: FleetConfig,
+    *,
+    max_age_sec: float = 3600.0,
+    now: float | None = None,
+) -> int:
+    """Remove unheld ephemeral lock files (e.g. `.checkout_sync_*.lock`) older than `max_age_sec`."""
+    claims_dir = cfg.paths.claims_dir
+    if not claims_dir.is_dir() or is_link_or_junction(claims_dir):
+        return 0
+    cur_now = time.time() if now is None else float(now)
+    active_names = {
+        f"{claims.problem_lock_stem(str(a.get('problem') or ''))}.lock"
+        for a in claims.list_active_locks(cfg)
+        if a.get("problem")
+    } if hasattr(claims, "problem_lock_stem") else set()
+    removed = 0
+    for lp in list(claims_dir.glob("*.lock")):
+        if lp.name in _CORE_STATIC_LOCK_NAMES or lp.name in active_names:
+            continue
+        if is_link_or_junction(lp):
+            continue
+        try:
+            st = lp.stat()
+        except OSError:
+            continue
+        if (cur_now - float(st.st_mtime)) < max_age_sec:
+            continue
+        acquired = False
+        try:
+            with file_lock(lp, timeout_sec=0.0) as have_lock:
+                acquired = bool(have_lock)
+        except (OSError, ValueError):
+            acquired = False
+        if not acquired:
+            continue
+        try:
+            lp.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _quarantine_stale_batch_queue_rows(
+    cfg: FleetConfig,
+    *,
+    max_age_hours: float = 6.0,
+    half_split_age_hours: float = 1.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Move stuck parent-blocked half-split or aged rows out of idle submitter `queue.tsv` files."""
+    from .submitter import _oma_batch_lock_is_live
+
+    cur_now = time.time() if now is None else float(now)
+    workers_dir = cfg.paths.root / "workers"
+    if not workers_dir.is_dir() or is_link_or_junction(workers_dir):
+        return {"quarantined_rows": 0, "repos": []}
+
+    waits_until_rels: set[str] = set()
+    res_path = cfg.paths.handoff_results
+    if res_path.is_file() and not is_link_or_junction(res_path):
+        try:
+            rst = res_path.stat()
+            with res_path.open("rb") as fh:
+                if rst.st_size > 262144:
+                    fh.seek(rst.st_size - 262144)
+                rtail = fh.read(262144).decode("utf-8", errors="replace")
+            for ln in rtail.splitlines():
+                if "waits until" not in ln.lower():
+                    continue
+                for m in re.finditer(r"((?:reductions|proofs)/[^\s\"'|]+?\.lean)\s+waits\s+until", ln, re.I):
+                    waits_until_rels.add(m.group(1).replace("\\", "/"))
+        except OSError:
+            pass
+
+    quarantined_total = 0
+    touched_repos: list[str] = []
+    for sub_dir in sorted(workers_dir.glob("submitter*")):
+        if not sub_dir.is_dir() or is_link_or_junction(sub_dir):
+            continue
+        batch_dir = sub_dir / "open-math-agents" / ".oma" / "batch"
+        q_path = batch_dir / "queue.tsv"
+        s_path = batch_dir / "sending.tsv"
+        if not q_path.is_file() or is_link_or_junction(batch_dir) or is_link_or_junction(q_path):
+            continue
+        if _oma_batch_lock_is_live(batch_dir / "lock") or _oma_batch_lock_is_live(batch_dir / "send.lock"):
+            continue
+        try:
+            if s_path.is_file() and s_path.read_text(encoding="utf-8", errors="replace").strip():
+                continue
+            raw_lines = [ln for ln in q_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        except OSError:
+            continue
+        if not raw_lines:
+            continue
+
+        parsed: list[tuple[str, float, str, str]] = []
+        red_rids: set[str] = set()
+        leaf_hs_by_rid: dict[str, set[str]] = {}
+        for ln in raw_lines:
+            cols = ln.split("\t")
+            row_ts = _finite_float(cols[0], 0.0, min_value=0.0) if cols else 0.0
+            rel = cols[1].strip().replace("\\", "/") if len(cols) > 1 else ""
+            pid = cols[3].strip() if len(cols) > 3 else ""
+            parsed.append((ln, row_ts, rel, pid))
+            if rel.startswith("reductions/") and rel.endswith(".lean"):
+                red_rids.add(Path(rel).stem)
+            elif rel.startswith("proofs/") and rel.endswith(".lean"):
+                m = re.match(r"^(.*\.R\d+)\.(H\d+)$", Path(rel).stem)
+                if m:
+                    leaf_hs_by_rid.setdefault(m.group(1), set()).add(m.group(2))
+
+        stuck_rids: set[str] = set()
+        quarantine_indices: set[int] = set()
+        for idx, (_, row_ts, rel, _pid) in enumerate(parsed):
+            age_sec = (cur_now - row_ts) if row_ts > 0.0 else 0.0
+            if row_ts > 0.0 and age_sec >= max_age_hours * 3600.0:
+                quarantine_indices.add(idx)
+                if rel.startswith("reductions/") and rel.endswith(".lean"):
+                    stuck_rids.add(Path(rel).stem)
+                continue
+            if rel.startswith("reductions/") and rel.endswith(".lean"):
+                rid = Path(rel).stem
+                if len(leaf_hs_by_rid.get(rid, set())) == 1:
+                    if rel in waits_until_rels or (row_ts > 0.0 and age_sec >= half_split_age_hours * 3600.0):
+                        quarantine_indices.add(idx)
+                        stuck_rids.add(rid)
+        if stuck_rids:
+            for idx, (_, _, rel, _) in enumerate(parsed):
+                if rel.startswith("proofs/") and rel.endswith(".lean"):
+                    m = re.match(r"^(.*\.R\d+)\.(H\d+)$", Path(rel).stem)
+                    if m and m.group(1) in stuck_rids:
+                        quarantine_indices.add(idx)
+
+        if not quarantine_indices:
+            continue
+        kept_lines = [parsed[i][0] for i in range(len(parsed)) if i not in quarantine_indices]
+        drop_lines = [f"{utc_now_iso()}\t{parsed[i][0]}" for i in sorted(quarantine_indices)]
+        quar_path = batch_dir / "quarantined.tsv"
+        try:
+            existing_q = quar_path.read_text(encoding="utf-8", errors="replace") if (quar_path.is_file() and not is_link_or_junction(quar_path)) else ""
+            atomic_write_text(quar_path, existing_q + "\n".join(drop_lines) + "\n")
+            atomic_write_text(q_path, ("\n".join(kept_lines) + "\n") if kept_lines else "")
+            quarantined_total += len(drop_lines)
+            touched_repos.append(sub_dir.name)
+            log_event(
+                cfg,
+                "hygiene",
+                "batch_rows_quarantined",
+                touch_hb=False,
+                submitter=sub_dir.name,
+                count=len(drop_lines),
+                rids=sorted(stuck_rids)[:10],
+            )
+        except OSError:
+            continue
+    return {"quarantined_rows": quarantined_total, "repos": touched_repos}
+
+
 def _copy_capped_tail(src: Path, dst: Path, max_bytes: int) -> None:
     """Copy up to the last `max_bytes` bytes of `src` into `dst` (newline-aligned when trimmed)."""
     size = src.stat().st_size
@@ -3149,9 +3413,10 @@ def run_hygiene_tick(
                             eligible.append(wid)
 
                         if eligible:
+                            to_start = eligible[:_MAX_WORKERS_WAKE_PER_TICK]
                             try:
-                                if len(eligible) < len(dead_workers):
-                                    sres = start_pool_workers(cfg, p_name, workers=set(eligible))
+                                if len(to_start) < len(dead_workers):
+                                    sres = start_pool_workers(cfg, p_name, workers=set(to_start))
                                 else:
                                     sres = start_pool_workers(cfg, p_name)
                                 restarted_ids = [
@@ -3160,7 +3425,7 @@ def run_hygiene_tick(
                                     if isinstance(wr, dict) and wr.get("status") == "started"
                                 ]
                                 if not restarted_ids and sres.get("ok"):
-                                    restarted_ids = list(eligible)
+                                    restarted_ids = list(to_start)
                                 for wid in restarted_ids:
                                     rkey = f"{p_name}:{wid}"
                                     restarts_map.setdefault(rkey, []).append(round(now, 2))
@@ -3464,6 +3729,40 @@ def run_hygiene_tick(
             except Exception as exc:
                 _record_tick_error(tick_errors, warnings, "maintenance_raced_cache", exc)
                 maint_out["raced_cache_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["skip_targets_compacted"] = claims.compact_skip_targets(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_skip_targets", exc)
+                maint_out["skip_targets_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["armada_bus_compacted"] = compact_armada_bus(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_armada_bus", exc)
+                maint_out["armada_bus_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["events_rotated"] = rotate_events_if_needed(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_events_rotate", exc)
+                maint_out["events_rotate_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["stale_aux_locks_swept"] = _sweep_stale_claim_aux_locks(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_aux_locks", exc)
+                maint_out["aux_locks_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["worktrees"] = _clean_unclaimed_solver_worktrees(
+                    cfg,
+                    active_claim_workers=set(locks_by_worker.keys()),
+                    active_compile_workers=set(active_slot_workers),
+                )
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_worktrees", exc)
+                maint_out["worktrees_error"] = _redact_text(str(exc))[:200]
+            try:
+                maint_out["batch_quarantined"] = _quarantine_stale_batch_queue_rows(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_batch_quarantine", exc)
+                maint_out["batch_quarantine_error"] = _redact_text(str(exc))[:200]
             try:
                 maint_out["stale_rescues_pruned"] = rescue.prune_stale_rescues(cfg, max_age_hours=72.0)
             except Exception as exc:

@@ -1171,6 +1171,76 @@ def compact_raced_cache(cfg: FleetConfig, ttl_sec: int = 5400) -> int:
         return 0
 
 
+def compact_skip_targets(cfg: FleetConfig) -> dict[str, int]:
+    """Deduplicate skip_targets.jsonl and drop non-permanent transient rows atomically."""
+    p = cfg.paths.skip_file
+    empty = {"before": 0, "after": 0, "dropped_transient": 0, "dropped_dups": 0}
+    if is_link_or_junction(p) or not p.is_file():
+        return empty
+    lock_path = p.with_name(p.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return empty
+    try:
+        with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+            if not have_lock or is_link_or_junction(p) or not p.is_file():
+                return empty
+            raw_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            non_empty = [ln for ln in raw_lines if ln.strip()]
+            n_before = len(non_empty)
+            dropped_transient = 0
+            dropped_dups = 0
+            best_by_pid: dict[str, tuple[int, str, str]] = {}
+            passthrough: list[str] = []
+
+            def _strength(reason: str) -> int:
+                if _SORRY_AX_REASON_RE.search(reason):
+                    return 3
+                if _DEAD_TREE_REASON_RE.search(reason):
+                    return 2
+                return 1
+
+            for ln in non_empty:
+                try:
+                    obj = json.loads(ln)
+                except ValueError:
+                    passthrough.append(ln)
+                    continue
+                if not isinstance(obj, dict):
+                    passthrough.append(ln)
+                    continue
+                pid = clean_problem_id(str(obj.get("problem") or ""))
+                reason = str(obj.get("reason") or "")
+                if not pid:
+                    passthrough.append(ln)
+                    continue
+                is_perm = bool(obj.get("allow_transient") or obj.get("permanent"))
+                if not is_perm and match_transient_skip_reason(cfg, reason) is not None:
+                    dropped_transient += 1
+                    continue
+                rank = _strength(reason)
+                ts_str = str(obj.get("ts") or "")
+                prev = best_by_pid.get(pid)
+                if prev is None:
+                    best_by_pid[pid] = (rank, ts_str, ln)
+                else:
+                    dropped_dups += 1
+                    if rank > prev[0] or (rank == prev[0] and ts_str >= prev[1]):
+                        best_by_pid[pid] = (rank, ts_str, ln)
+
+            kept = passthrough + [entry[2] for entry in best_by_pid.values()]
+            n_after = len(kept)
+            if n_after < n_before:
+                atomic_write_text(p, ("\n".join(kept) + "\n") if kept else "")
+            return {
+                "before": n_before,
+                "after": n_after,
+                "dropped_transient": dropped_transient,
+                "dropped_dups": dropped_dups,
+            }
+    except (OSError, ValueError):
+        return empty
+
+
 def find_raced_cache(
     cfg: FleetConfig,
     problem_id: str,

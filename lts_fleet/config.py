@@ -250,7 +250,7 @@ CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
         "auto_nudge_races": {"type": "bool", "default": True},
         "auto_nudge_soundness": {"type": "bool", "default": True},
         "orphan_guard_enabled": {"type": "bool", "default": True},
-        "scratch_prune_hours": {"type": "num", "min": 0.1, "max": 720.0, "default": 24},
+        "scratch_prune_hours": {"type": "num", "min": 0.1, "max": 720.0, "default": 4},
         "artifact_prune_hours": {"type": "num", "min": 0.1, "max": 720.0, "default": 48},
     },
     "overseer": {

@@ -2792,6 +2792,7 @@
     const pendPts = Number(rt.pending_points_total ?? 0);
     const pendDirectPts = Number(rt.pending_points_direct ?? 0);
     const pendStepPts = Number(rt.pending_points_step_held ?? 0);
+    const pendStrandedPts = Number(rt.pending_points_stranded ?? 0);
     const pendFallbackEst = Boolean(rt.pending_points_has_fallback_estimates);
     const pendCatalogEst = Boolean(rt.pending_points_has_catalog_estimates);
     const pendEst = Boolean(rt.pending_points_has_estimates || pendFallbackEst || pendCatalogEst);
@@ -2809,10 +2810,12 @@
 
     setText("ov-pending-points", pendPts > 0 && pendEst ? `~${fmtNumber(pendPts)}` : fmtNumber(pendPts));
     bumpOnIncrease("ov-pending-points", "pending_points", pendPts);
-    setText(
-      "ov-pending-points-sub",
-      `${fmtNumber(pendDirectPts)} direct · ${fmtNumber(pendStepPts)} step-held`
-    );
+    const pendSubParts = [
+      `${fmtNumber(pendDirectPts)} direct`,
+      `${fmtNumber(pendStepPts)} step-held`,
+    ];
+    if (pendStrandedPts > 0) pendSubParts.push(`${fmtNumber(pendStrandedPts)} stranded`);
+    setText("ov-pending-points-sub", pendSubParts.join(" · "));
     const pendTile = $("ov-tile-pending-pts");
     if (pendTile) pendTile.classList.toggle("hero-ok", pendPts > 0);
 

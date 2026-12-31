@@ -24,9 +24,9 @@ from .config import (
 )
 from .resources import run_managed_subprocess
 
-_EVENTS_ROTATE_BYTES = 10 * 1024 * 1024  # 10 MiB
+_EVENTS_ROTATE_BYTES = 4 * 1024 * 1024  # 4 MiB
 _EVENTS_KEEP_ARCHIVES = 3
-_BUS_ROTATE_BYTES = 2 * 1024 * 1024  # 2 MiB
+_BUS_ROTATE_BYTES = 512 * 1024  # 512 KiB
 _BUS_KEEP_ARCHIVES = 1
 _BUS_MAX_SUMMARY_BYTES = 1024
 _BUS_MAX_PAYLOAD_BYTES = 12 * 1024  # Keep serialized bus rows comfortably under 16 KiB
@@ -925,3 +925,83 @@ def read_bus_events(
         predicate=_matches if allowed is not None else None,
         max_archives=_BUS_KEEP_ARCHIVES,
     )
+
+
+def rotate_events_if_needed(cfg: FleetConfig) -> bool:
+    """Rotate claims/events.jsonl under its sidecar lock if at/above `_EVENTS_ROTATE_BYTES`."""
+    p = cfg.paths.events_file
+    if is_link_or_junction(p) or not p.is_file():
+        return False
+    try:
+        if p.stat().st_size < _EVENTS_ROTATE_BYTES:
+            return False
+        lock_path = p.with_name(p.name + ".lock")
+        if is_link_or_junction(lock_path):
+            return False
+        with file_lock(lock_path, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
+            if not have_lock or is_link_or_junction(p) or not p.is_file():
+                return False
+            if p.stat().st_size >= _EVENTS_ROTATE_BYTES:
+                _rotate_jsonl_locked(p, max_bytes=_EVENTS_ROTATE_BYTES, backups=_EVENTS_KEEP_ARCHIVES)
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def compact_armada_bus(
+    cfg: FleetConfig,
+    *,
+    max_age_hours: float = 12.0,
+    dry_ttl_hours: float = 2.0,
+    max_lines: int = 300,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Age out stale POOL_DRY/QUEUE_EXHAUSTED advisories (2h TTL) and old bus rows atomically."""
+    p = cfg.paths.armada_bus_file
+    empty = {"before": 0, "after": 0, "dropped": 0}
+    if is_link_or_junction(p) or not p.is_file():
+        return empty
+    lock_path = p.with_name(p.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return empty
+    cur_now = time.time() if now is None else float(now)
+    dry_cutoff = cur_now - max(0.0, float(dry_ttl_hours)) * 3600.0
+    max_cutoff = cur_now - max(0.0, float(max_age_hours)) * 3600.0
+    try:
+        with file_lock(lock_path, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
+            if not have_lock or is_link_or_junction(p) or not p.is_file():
+                return empty
+            raw_lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            n_before = len(raw_lines)
+            kept: list[str] = []
+            for ln in raw_lines:
+                try:
+                    obj = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                et = str(obj.get("event_type") or "").upper()
+                ep = obj.get("ts_epoch")
+                if not (isinstance(ep, (int, float)) and not isinstance(ep, bool) and math.isfinite(ep)):
+                    ts_s = str(obj.get("ts") or "").strip()
+                    try:
+                        ep = datetime.fromisoformat(ts_s.replace("Z", "+00:00")).timestamp() if ts_s else cur_now
+                    except ValueError:
+                        ep = cur_now
+                ep_f = float(ep)
+                if et in ("POOL_DRY", "QUEUE_EXHAUSTED"):
+                    if ep_f < dry_cutoff:
+                        continue
+                elif ep_f < max_cutoff:
+                    continue
+                kept.append(ln)
+            if max_lines > 0 and len(kept) > max_lines:
+                kept = kept[-max_lines:]
+            n_after = len(kept)
+            if n_after < n_before:
+                atomic_write_text(p, ("\n".join(kept) + "\n") if kept else "")
+            return {"before": n_before, "after": n_after, "dropped": n_before - n_after}
+    except (OSError, ValueError):
+        return empty

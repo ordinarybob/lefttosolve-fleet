@@ -2323,6 +2323,247 @@ class TestDevTelemetry(unittest.TestCase):
             800.0,
         )
 
+    def test_lazy_statement_prefetch_skips_known_ids_absent_from_stmts_set(self) -> None:
+        oma_root = self.cfg.paths.oma_root
+        (oma_root / ".git").mkdir(parents=True, exist_ok=True)
+        (oma_root / "statements").mkdir(parents=True, exist_ok=True)
+        catalog = {
+            f"FC.missing_{i}": {"id": f"FC.missing_{i}", "kind": "known", "difficulty": 30 + i}
+            for i in range(4)
+        }
+        stmts_set = {"mo-avail-1", "oeis-a123456", "arxiv-2301.00001"}
+        downloaded: list[str] = []
+
+        def _fake_dl(url, dst, timeout=12, cfg=None):
+            downloaded.append(Path(dst).stem)
+            dst.write_text("import Mathlib\ntheorem t : True := trivial\n" + ("-- pad\n" * 30), encoding="utf-8")
+            return True
+
+        with (
+            mock.patch.object(discover, "download_file", side_effect=_fake_dl),
+            mock.patch.object(discover, "_is_audit_blocked", return_value=False),
+            mock.patch.object(discover.http_util, "fetch_reported_roots_batch", return_value=set()),
+            mock.patch.object(discover.http_util, "fetch_problem_meta_batch", return_value={}),
+        ):
+            discover._build_root_queue(
+                self.cfg,
+                stmts_set,
+                set(),
+                {},
+                catalog,
+                set(),
+                set(),
+                {},
+                {},
+                set(),
+                ({}, {}),
+                {},
+                {},
+                allow_live_probes=True,
+                steps_paused=False,
+            )
+        self.assertEqual(set(downloaded), stmts_set)
+        for mid in catalog:
+            self.assertNotIn(mid, downloaded)
+        rq = json.loads(self.cfg.paths.root_queue.read_text(encoding="utf-8"))
+        by_id = {it["id"]: it for it in rq["items"]}
+        for sid in stmts_set:
+            self.assertIsNotNone(by_id[sid]["file_size"])
+
+    def test_realtime_metrics_excludes_stranded_half_splits_and_dead_trees(self) -> None:
+        from lts_fleet import claims, profile_sync
+
+        now = time.time()
+        self.cfg.paths.handoff_done.mkdir(parents=True, exist_ok=True)
+        self.cfg.paths.points_cache_file.write_text(
+            json.dumps(
+                {
+                    "problems": {
+                        "direct-root": {"points": 50, "source": "api", "ts_epoch": now},
+                        "half.R1.H1": {"points": 20, "source": "api", "ts_epoch": now},
+                        "dead-root.R1.H1": {"points": 15, "source": "api", "ts_epoch": now},
+                        "ext-valid.R1.H1": {"points": 10, "source": "api", "ts_epoch": now},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Our own reduction half.R1 paired with single leaf half.R1.H1
+        (self.cfg.paths.handoff_done / "d1.json").write_text(
+            json.dumps(
+                {
+                    "worker": "m",
+                    "ts_epoch": now - 60,
+                    "items": [
+                        {"problem": "half.R1", "kind": "reduction"},
+                        {"problem": "half.R1.H1", "kind": "proof"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.cfg.paths.handoff_done / "d2.json").write_text(
+            json.dumps({"worker": "m", "problem": "direct-root", "kind": "proof", "ts_epoch": now - 60}),
+            encoding="utf-8",
+        )
+        (self.cfg.paths.handoff_done / "d3.json").write_text(
+            json.dumps({"worker": "m", "problem": "dead-root.R1.H1", "kind": "proof", "ts_epoch": now - 60}),
+            encoding="utf-8",
+        )
+        (self.cfg.paths.handoff_done / "d4.json").write_text(
+            json.dumps({"worker": "m", "problem": "ext-valid.R1.H1", "kind": "proof", "ts_epoch": now - 60}),
+            encoding="utf-8",
+        )
+        claims.add_fleet_skip(self.cfg, "dead-root", "m", "open conjecture; dead tree")
+        profile_sync._OWN_REDS_CACHE.clear()
+
+        rt = profile_sync.compute_realtime_metrics(
+            self.cfg,
+            audit={"verified_solves_per_hour": {"fleet": {"active_hours": {"1h": 1.0, "4h": 4.0, "24h": 24.0}}}, "workers": []},
+            pools=[{"configured_workers": 1, "running_count": 1}],
+            events=[],
+            now_epoch=now,
+        )
+        self.assertEqual(rt["pending_points_direct"], 50)
+        self.assertEqual(rt["pending_points_step_held"], 10)
+        self.assertEqual(rt["pending_points_total"], 60)
+        self.assertEqual(rt["pending_points_stranded"], 35)
+        self.assertEqual(rt["pending_proofs_stranded"], 2)
+        self.assertEqual(rt["by_worker"]["m"]["pending_points"], 60)
+        self.assertEqual(rt["by_worker"]["m"]["stranded_points"], 35)
+
+    def test_automated_state_culling_and_staggered_wakeup(self) -> None:
+        import os
+        from lts_fleet import claims, events, hygiene
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        now = time.time()
+        # 1) compact_skip_targets drops transient steps_paused and keeps stronger duplicate
+        self.cfg.paths.skip_file.write_text(
+            "\n".join(
+                [
+                    json.dumps({"problem": "tr-1", "reason": "Desk steps_paused at 14:41 UTC", "ts": "2026-12-30T14:41:00Z"}),
+                    json.dumps({"problem": "dup-1", "reason": "infeasible", "ts": "2026-12-30T10:00:00Z"}),
+                    json.dumps({"problem": "dup-1", "reason": "dead tree: open core", "ts": "2026-12-30T09:00:00Z"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        c_sk = claims.compact_skip_targets(self.cfg)
+        self.assertEqual(c_sk["dropped_transient"], 1)
+        self.assertEqual(c_sk["dropped_dups"], 1)
+        self.assertEqual(c_sk["after"], 1)
+        self.assertIn("dead tree", self.cfg.paths.skip_file.read_text(encoding="utf-8"))
+
+        # 2) compact_armada_bus drops POOL_DRY >2h while keeping recent ADVISORY (<12h)
+        self.cfg.paths.armada_bus_file.write_text(
+            "\n".join(
+                [
+                    json.dumps({"event_type": "POOL_DRY", "ts_epoch": now - 3 * 3600.0, "summary": "old dry"}),
+                    json.dumps({"event_type": "ADVISORY", "ts_epoch": now - 3 * 3600.0, "summary": "keep me"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        c_bus = events.compact_armada_bus(self.cfg, now=now)
+        self.assertEqual(c_bus["dropped"], 1)
+        self.assertEqual(c_bus["after"], 1)
+        self.assertIn("keep me", self.cfg.paths.armada_bus_file.read_text(encoding="utf-8"))
+
+        # 3) _sweep_stale_claim_aux_locks removes stale .checkout_sync_*.lock and keeps send.lock & fresh lock
+        stale_aux = self.cfg.paths.claims_dir / ".checkout_sync_deadbeef.lock"
+        fresh_aux = self.cfg.paths.claims_dir / ".checkout_sync_fresh.lock"
+        send_lk = self.cfg.paths.claims_dir / "send.lock"
+        for lp, age in ((stale_aux, 7200.0), (fresh_aux, 10.0), (send_lk, 7200.0)):
+            lp.write_text("0\n", encoding="utf-8")
+            os.utime(lp, (now - age, now - age))
+        swept = hygiene._sweep_stale_claim_aux_locks(self.cfg, max_age_sec=3600.0, now=now)
+        self.assertEqual(swept, 1)
+        self.assertFalse(stale_aux.exists())
+        self.assertTrue(fresh_aux.exists())
+        self.assertTrue(send_lk.exists())
+
+        # 4) _clean_unclaimed_solver_worktrees resets idle dirty git worktree and skips claimed worker
+        def _init_wt(w: str) -> Path:
+            oma = self.cfg.paths.worker_oma(w)
+            (oma / "proofs").mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(oma), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(oma), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(oma), "config", "user.name", "t"], check=True)
+            pf = oma / "proofs" / "base.lean"
+            pf.write_text("-- base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(oma), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(oma), "commit", "-q", "-m", "init"], check=True)
+            pf.write_text("-- dirty\n", encoding="utf-8")
+            os.utime(pf, (now - 600.0, now - 600.0))
+            return pf
+
+        self.cfg.data["pools"] = [{"name": "default", "harness": "codex", "workers": 2, "worker_names": ["a", "b"]}]
+        pf_a = _init_wt("a")
+        pf_b = _init_wt("b")
+        wt_res = hygiene._clean_unclaimed_solver_worktrees(
+            self.cfg,
+            active_claim_workers={"b"},
+            active_compile_workers=set(),
+            recent_write_guard_sec=300.0,
+            now=now,
+        )
+        self.assertEqual(wt_res["workers_cleaned"], ["a"])
+        self.assertEqual(pf_a.read_text(encoding="utf-8"), "-- base\n")
+        self.assertEqual(pf_b.read_text(encoding="utf-8"), "-- dirty\n")
+
+        # 5) _quarantine_stale_batch_queue_rows moves stuck (R+H1) half-split rows and keeps fresh rows
+        bdir = self.cfg.paths.root / "workers" / "submitter" / "open-math-agents" / ".oma" / "batch"
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "queue.tsv").write_text(
+            "\n".join(
+                [
+                    f"{int(now - 7200)}\treductions/stuck.R1.lean\taaa\tstuck\tnone",
+                    f"{int(now - 7200)}\tproofs/stuck.R1.H1.lean\tbbb\tstuck.R1.H1\tnone",
+                    f"{int(now - 30)}\tproofs/fresh.lean\tccc\tfresh\tnone",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        q_res = hygiene._quarantine_stale_batch_queue_rows(self.cfg, now=now)
+        self.assertEqual(q_res["quarantined_rows"], 2)
+        self.assertIn("fresh.lean", (bdir / "queue.tsv").read_text(encoding="utf-8"))
+        self.assertNotIn("stuck.R1", (bdir / "queue.tsv").read_text(encoding="utf-8"))
+        self.assertIn("stuck.R1.H1.lean", (bdir / "quarantined.tsv").read_text(encoding="utf-8"))
+
+        # 6) Staggered wakeup caps restarts to <=3 per hygiene tick
+        crash_log = self.cfg.paths.root / "crash_stagger.log"
+        crash_log.write_text("Worker exited unexpectedly.\n", encoding="utf-8")
+        rt_6dead = {
+            "pools": [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "paused": False,
+                    "cooling_down": False,
+                    "binary_available": True,
+                    "running_count": 0,
+                    "workers": [
+                        {"worker": wid, "running": False, "cooling_down": False, "stale": True, "log_path": str(crash_log)}
+                        for wid in ("a", "b", "c", "d", "e", "f")
+                    ],
+                }
+            ]
+        }
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt_6dead),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value={"overseers": []}),
+            mock.patch.object(dispatch_mod, "start_pool_workers", return_value={"ok": True, "workers": []}) as m_start,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start.assert_called_once()
+        started_set = m_start.call_args.kwargs.get("workers")
+        self.assertIsNotNone(started_set)
+        self.assertEqual(len(started_set), hygiene._MAX_WORKERS_WAKE_PER_TICK)
+
 
 if __name__ == "__main__":
     unittest.main()

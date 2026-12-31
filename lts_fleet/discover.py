@@ -3662,38 +3662,42 @@ def _build_root_queue(
     )
 
     if allow_live_probes and (oma_root / ".git").exists() and (known_items or comm_items):
-        # Sparse-checkout lazy statement fetch: prioritize unsplit `.lean` files across diverse families
+        # Sparse-checkout lazy statement fetch: only pull IDs guaranteed to exist in `stmts_set`
+        # so absent FormalConjectures catalog entries never trip the 404 circuit breaker.
         unsplit_known_missing = [
             r
-            for r in _family_round_robin([x for x in known_items if not x.get("has_reductions")], tie_key="id")
+            for r in _family_round_robin(
+                [x for x in known_items if not x.get("has_reductions") and x["id"] in stmts_set],
+                tie_key="id",
+            )
             if r.get("file_size") is None
         ][:12]
         if len(unsplit_known_missing) < 12:
             seen_km = {r["id"] for r in unsplit_known_missing}
-            for r in _family_round_robin(known_items, tie_key="id"):
+            for r in _family_round_robin([x for x in known_items if x["id"] in stmts_set], tie_key="id"):
                 if len(unsplit_known_missing) >= 12:
                     break
                 if r.get("file_size") is None and r["id"] not in seen_km:
                     unsplit_known_missing.append(r)
                     seen_km.add(r["id"])
-        unsplit_comm = [x for x in comm_items if not x.get("has_reductions")]
+        unsplit_comm = [x for x in comm_items if not x.get("has_reductions") and x["id"] in stmts_set]
         hi_comm_missing = [
             r
             for r in _family_round_robin([x for x in unsplit_comm if x["root_family"] in _HIGH_YIELD_ROOT_FAMILIES], tie_key="id")
             if r.get("file_size") is None
-        ][:64]
-        if len(hi_comm_missing) < 64:
+        ][:96]
+        if len(hi_comm_missing) < 96:
             seen_cm = {r["id"] for r in hi_comm_missing}
             for r in _family_round_robin(unsplit_comm, tie_key="id"):
-                if len(hi_comm_missing) >= 64:
+                if len(hi_comm_missing) >= 96:
                     break
                 if r.get("file_size") is None and r["id"] not in seen_cm:
                     hi_comm_missing.append(r)
                     seen_cm.add(r["id"])
-        if len(hi_comm_missing) < 64:
+        if len(hi_comm_missing) < 96:
             seen_cm = {r["id"] for r in hi_comm_missing}
-            for r in _family_round_robin(comm_items, tie_key="id"):
-                if len(hi_comm_missing) >= 64:
+            for r in _family_round_robin([x for x in comm_items if x["id"] in stmts_set], tie_key="id"):
+                if len(hi_comm_missing) >= 96:
                     break
                 if r.get("file_size") is None and r["id"] not in seen_cm:
                     hi_comm_missing.append(r)

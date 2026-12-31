@@ -1267,6 +1267,140 @@ def _scan_handoff_dir(directory: Path, stage: str) -> list[dict[str, Any]]:
     return out
 
 
+_OWN_REDS_CACHE_LOCK = threading.Lock()
+_OWN_REDS_CACHE: dict[str, tuple[tuple[int, int, int, int], set[str]]] = {}
+_STEP_LEAF_ID_RE = re.compile(r"^(.*\.R\d+)\.(H\d+)$")
+_ROOT_FROM_STEP_RE = re.compile(r"\.R\d+.*$")
+
+
+def _collect_own_reduction_rids(cfg: FleetConfig) -> set[str]:
+    """Return reduction IDs (`*.R<n>`) authored by this fleet (cached by dir/file stats)."""
+    done_dir = cfg.paths.handoff_dir / "done"
+    sr_path = cfg.paths.handoff_dir.parent / "site_receipts.jsonl"
+    try:
+        done_mt = int(done_dir.stat().st_mtime_ns) if (done_dir.is_dir() and not is_link_or_junction(done_dir)) else 0
+        done_cnt = sum(1 for _ in done_dir.glob("*.json")) if done_mt else 0
+    except OSError:
+        done_mt, done_cnt = 0, 0
+    try:
+        if sr_path.is_file() and not is_link_or_junction(sr_path):
+            sr_st = sr_path.stat()
+            sr_mt, sr_sz = int(sr_st.st_mtime_ns), int(sr_st.st_size)
+        else:
+            sr_mt, sr_sz = 0, 0
+    except OSError:
+        sr_mt, sr_sz = 0, 0
+
+    cache_key = str(cfg.paths.root)
+    sig = (done_mt, done_cnt, sr_mt, sr_sz)
+    with _OWN_REDS_CACHE_LOCK:
+        cached = _OWN_REDS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return set(cached[1])
+
+    own_rids: set[str] = set()
+    if done_mt:
+        try:
+            for fp in done_dir.glob("*.json"):
+                obj = _safe_read_json(fp)
+                if not obj:
+                    continue
+                items = obj.get("items")
+                seq = items if (isinstance(items, list) and items) else [obj]
+                for it in seq:
+                    if not isinstance(it, dict):
+                        continue
+                    it_kind = str(it.get("kind") or "").strip().lower()
+                    it_rel = str(it.get("rel_path") or it.get("path") or "")
+                    pid = clean_problem_id(str(it.get("problem") or it.get("problem_id") or it.get("id") or ""))
+                    if pid and (it_kind == "reduction" or _is_reduction_rel_path(it_rel) or re.search(r"\.R\d+$", pid)):
+                        own_rids.add(pid)
+        except OSError:
+            pass
+    if sr_sz:
+        try:
+            for ln in sr_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s, parse_constant=reject_json_constant)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                f = str(obj.get("file") or obj.get("path") or obj.get("problem") or "")
+                if f.startswith("reductions/") or re.search(r"\.R\d+$", f):
+                    stem = Path(f).stem if f.endswith(".lean") else f
+                    pid = clean_problem_id(stem)
+                    if pid:
+                        own_rids.add(pid)
+        except OSError:
+            pass
+
+    with _OWN_REDS_CACHE_LOCK:
+        _OWN_REDS_CACHE[cache_key] = (sig, set(own_rids))
+    return own_rids
+
+
+def _find_stranded_step_ids(
+    cfg: FleetConfig,
+    proofs: list[dict[str, Any]],
+    credited_ids: set[str],
+) -> set[str]:
+    """Identify step proofs that are unattributable (own unclosed single-leaf split or dead/skipped tree)."""
+    from . import claims, discover
+
+    own_rids = _collect_own_reduction_rids(cfg)
+    skip_idx = claims.load_skip_index(cfg)
+    try:
+        twins_map = discover.load_twins_map(cfg.paths.oma_root)
+    except Exception:
+        twins_map = {}
+
+    skipped_exact = skip_idx[0] if (isinstance(skip_idx, tuple) and skip_idx) else {}
+    skipped_rids_with_leaf = {
+        k.rsplit(".", 1)[0]
+        for k in skipped_exact
+        if _STEP_LEAF_ID_RE.match(k)
+    }
+    our_hs_by_rid: dict[str, set[str]] = {}
+    for p in proofs:
+        pid = str(p.get("problem_id") or "")
+        m = _STEP_LEAF_ID_RE.match(pid)
+        if m:
+            our_hs_by_rid.setdefault(m.group(1), set()).add(m.group(2))
+
+    proofs_dir = cfg.paths.oma_root / "proofs"
+    has_proofs_dir = proofs_dir.is_dir() and not is_link_or_junction(proofs_dir)
+    stranded: set[str] = set()
+    for p in proofs:
+        if not p.get("is_step"):
+            continue
+        pid = str(p.get("problem_id") or "")
+        if not pid or pid in credited_ids:
+            continue
+        m = _STEP_LEAF_ID_RE.match(pid)
+        rid = m.group(1) if m else ""
+        root = _ROOT_FROM_STEP_RE.sub("", pid)
+        if has_proofs_dir and root and (proofs_dir / f"{root}.lean").is_file():
+            continue
+        if rid and rid in own_rids and len(our_hs_by_rid.get(rid, set())) == 1:
+            stranded.add(pid)
+            continue
+        if root and claims.is_problem_skipped(cfg, root, skip_index=skip_idx, twins_map=twins_map):
+            stranded.add(pid)
+            continue
+        if rid and claims.is_problem_skipped(cfg, rid, skip_index=skip_idx, twins_map=twins_map):
+            stranded.add(pid)
+            continue
+        if rid and rid in skipped_rids_with_leaf and any(
+            k.startswith(f"{rid}.H") and k != pid for k in skipped_exact
+        ):
+            stranded.add(pid)
+    return stranded
+
+
 def _collect_site_tsv_statuses(cfg: FleetConfig) -> tuple[set[str], set[str]]:
     """Collect `(accepted_proof_ids, rejected_proof_ids)` from every repo's `.oma/batch/site.tsv`."""
     accepted: set[str] = set()
@@ -1489,8 +1623,10 @@ def compute_realtime_metrics(
         step_flags=step_flags,
     )
 
+    stranded_step_ids = _find_stranded_step_ids(cfg, proofs, credited_ids)
     pending_points_direct = 0
     pending_points_step_held = 0
+    pending_points_stranded = 0
     pending_has_estimates = False
     pending_has_catalog_estimates = False
     pending_has_fallback_estimates = False
@@ -1499,6 +1635,7 @@ def compute_realtime_metrics(
     pending_sent = 0
     pending_direct_n = 0
     pending_step_n = 0
+    pending_stranded_n = 0
     graduated_n = 0
     priced_handoffs: list[dict[str, Any]] = []
 
@@ -1508,7 +1645,8 @@ def compute_realtime_metrics(
         pts_val = int(pts_info.get("points") or 0)
         pts_src = str(pts_info.get("source") or "estimate")
         is_step = bool(p["is_step"])
-        priced_handoffs.append({**p, "points": pts_val, "source": pts_src})
+        is_stranded = bool(is_step and pid in stranded_step_ids)
+        priced_handoffs.append({**p, "points": pts_val, "source": pts_src, "stranded": is_stranded})
         if pid in credited_ids:
             graduated_n += 1
             continue
@@ -1518,6 +1656,10 @@ def compute_realtime_metrics(
             pending_uploading += 1
         else:
             pending_sent += 1
+        if is_stranded:
+            pending_points_stranded += pts_val
+            pending_stranded_n += 1
+            continue
         if is_step:
             pending_points_step_held += pts_val
             pending_step_n += 1
@@ -1541,7 +1683,7 @@ def compute_realtime_metrics(
         else:
             pts_val = estimate_points_from_difficulty(None, is_step=bool(vr["is_step"]))
             src = "estimate"
-        priced_verified.append({**vr, "points": pts_val, "source": src})
+        priced_verified.append({**vr, "points": pts_val, "source": src, "stranded": bool(vpid and vpid in stranded_step_ids)})
 
     fleet_halts, worker_halts = _build_halt_and_cooldown_intervals(cfg, ev_list, None, now)
     computed_vel = compute_verified_solves_per_hour(
@@ -1564,7 +1706,11 @@ def compute_realtime_metrics(
     pts_per_hour: dict[str, float] = {}
     for label, w_hr in (("1h", 1.0), ("4h", 4.0), ("24h", 24.0)):
         win_start = now - w_hr * 3600.0
-        v_pts_sum = sum(int(r["points"]) for r in priced_verified if float(r["ts_epoch"]) >= win_start)
+        v_pts_sum = sum(
+            int(r["points"])
+            for r in priced_verified
+            if float(r["ts_epoch"]) >= win_start and not r.get("stranded")
+        )
         raw_act = _safe_finite_float(audit_act_hrs.get(label))
         if raw_act is None:
             raw_act = _safe_finite_float(comp_act_hrs.get(label))
@@ -1692,8 +1838,11 @@ def compute_realtime_metrics(
     for wid in worker_ids_seen:
         w_handoffs = [r for r in priced_handoffs if str(r.get("worker") or "") == wid]
         w_pending_rows = [r for r in w_handoffs if r["problem_id"] not in credited_ids]
+        w_live_pending_rows = [r for r in w_pending_rows if not r.get("stranded")]
+        w_stranded_pending_rows = [r for r in w_pending_rows if r.get("stranded")]
         w_verified_rows = [r for r in priced_verified if str(r.get("worker") or "") == wid]
-        w_1h_pts = sum(int(r["points"]) for r in w_verified_rows if float(r["ts_epoch"]) >= win_1h_start)
+        w_live_verified_rows = [r for r in w_verified_rows if not r.get("stranded")]
+        w_1h_pts = sum(int(r["points"]) for r in w_live_verified_rows if float(r["ts_epoch"]) >= win_1h_start)
 
         # Prefer per-worker active hours from overseer/audit; fall back to interval overlap
         w_act_1h: float | None = None
@@ -1712,20 +1861,21 @@ def compute_realtime_metrics(
 
         seen_total_ids: dict[str, int] = {}
         anon_verified_pts = 0
-        for r in w_verified_rows:
+        for r in w_live_verified_rows:
             rpid = str(r.get("problem_id") or "")
             if rpid:
                 seen_total_ids[rpid] = int(r["points"])
             else:
                 anon_verified_pts += int(r["points"])
-        for r in w_pending_rows:
+        for r in w_live_pending_rows:
             rpid = str(r.get("problem_id") or "")
             if rpid and rpid not in seen_total_ids:
                 seen_total_ids[rpid] = int(r["points"])
 
         by_worker[wid] = {
-            "pending_points": sum(int(r["points"]) for r in w_pending_rows),
-            "verified_points": sum(int(r["points"]) for r in w_verified_rows),
+            "pending_points": sum(int(r["points"]) for r in w_live_pending_rows),
+            "stranded_points": sum(int(r["points"]) for r in w_stranded_pending_rows),
+            "verified_points": sum(int(r["points"]) for r in w_live_verified_rows),
             "total_points": sum(seen_total_ids.values()) + anon_verified_pts,
             "pts_1h": _rate_pts_per_hour(w_1h_pts, w_act_1h, 1.0),
             "active_hours_1h": round(w_act_1h, 3),
@@ -1755,6 +1905,7 @@ def compute_realtime_metrics(
         "pending_points_total": pending_total_pts,
         "pending_points_direct": pending_points_direct,
         "pending_points_step_held": pending_points_step_held,
+        "pending_points_stranded": pending_points_stranded,
         "pending_points_has_estimates": pending_has_estimates,
         "pending_points_has_catalog_estimates": pending_has_catalog_estimates,
         "pending_points_has_fallback_estimates": pending_has_fallback_estimates,
@@ -1766,6 +1917,7 @@ def compute_realtime_metrics(
         "pending_proofs_sent": pending_sent,
         "pending_proofs_direct": pending_direct_n,
         "pending_proofs_step": pending_step_n,
+        "pending_proofs_stranded": pending_stranded_n,
         "local_verified_total": len(verified_solves),
         "verified_solves_total": len(verified_solves),
         "verified_reductions_total": int(
