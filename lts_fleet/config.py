@@ -212,7 +212,7 @@ CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
     },
     "submission": {
         "mode": {"type": "enum", "choices": ("site", "pr"), "default": "site"},
-        "submitters": {"type": "int", "min": 1, "max": 4, "default": 1},
+        "submitters": {"type": "int", "min": 1, "max": 4, "allow_auto": True, "default": "auto"},
         "flush_min_files": {"type": "int", "min": 1, "max": 100, "default": 5},
         "flush_idle_sec": {"type": "int", "min": 5, "max": 3600, "default": 90},
         "send_watchdog_sec": {"type": "int", "min": 30, "max": 3600, "default": 300},
@@ -3298,7 +3298,26 @@ class FleetConfig:
     @property
     def submitter_count(self) -> int:
         sub = self.data.get("submission")
-        raw = sub.get("submitters", 1) if isinstance(sub, dict) else 1
+        raw = sub.get("submitters", "auto") if isinstance(sub, dict) else "auto"
+        if isinstance(raw, str) and raw.strip().lower() == "auto":
+            backend = self.data.get("backend")
+            provider = (
+                str(backend.get("provider") or "local").strip().lower()
+                if isinstance(backend, dict)
+                else "local"
+            )
+            workers = self.worker_count
+            if provider != "local":
+                if workers >= 10:
+                    return 3
+                if workers >= 5:
+                    return 2
+                return 1
+            if workers >= 16:
+                return 3
+            if workers >= 6:
+                return 2
+            return 1
         try:
             n = int(raw)
         except (TypeError, ValueError):

@@ -2677,7 +2677,8 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 if "workers" in body and body["workers"] is not None:
                     _req_int(body, "workers", default=4, min_val=1, max_val=64)
                 if "submitters" in body and body["submitters"] is not None:
-                    _req_int(body, "submitters", default=1, min_val=1, max_val=4)
+                    if not (isinstance(body["submitters"], str) and body["submitters"].strip().lower() == "auto"):
+                        _req_int(body, "submitters", default=1, min_val=1, max_val=4)
                 if "register_harnesses" in body and body["register_harnesses"] is not None:
                     _req_str_list(body, "register_harnesses")
                 res = svc.start_provision_job(body)

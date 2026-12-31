@@ -8843,14 +8843,18 @@
       setVal("wiz-workers", String(chosenW));
     }
     if (!state.wizardTouched.has("submitters")) {
-      const savedSubs =
-        doc.submitter_count ||
-        doc.submitters ||
-        (doc.submission && doc.submission.submitters) ||
+      const rawDocSubs =
+        (doc.submission && doc.submission.submitters) ??
         (state.settings &&
           state.settings.config &&
           state.settings.config.submission &&
-          state.settings.config.submission.submitters) ||
+          state.settings.config.submission.submitters);
+      const isAutoSubs =
+        typeof rawDocSubs === "string" && rawDocSubs.trim().toLowerCase() === "auto";
+      const savedSubs =
+        doc.submitter_count ||
+        doc.submitters ||
+        (isAutoSubs ? 0 : Number(rawDocSubs || 0)) ||
         0;
       const chosenS =
         (hasConfig && savedSubs) ||
@@ -8989,9 +8993,14 @@
       : multiPoolPreserved
         ? countWorkersFromPools(existingPools)
         : Number(getVal("wiz-workers", "4") || 4);
-    const submitters = overrideParams
-      ? Number(overrideParams.submitters || 1)
-      : Number(getVal("wiz-submitters", "1") || 1);
+    const rawSummarySubs = overrideParams
+      ? overrideParams.submitters
+      : getVal("wiz-submitters", "1");
+    const submittersAuto =
+      typeof rawSummarySubs === "string" && rawSummarySubs.trim().toLowerCase() === "auto";
+    const submitters = submittersAuto
+      ? "auto"
+      : Number(rawSummarySubs || 1);
     const sshPath = overrideParams
       ? String(overrideParams.ssh_key_path || "").trim()
       : getVal("wiz-ssh-path").trim();
@@ -9065,7 +9074,7 @@
       ["Machine Pace", paceLabel, false],
       [
         "Fleet Size",
-        `${totalWorkers} problem solver${totalWorkers === 1 ? "" : "s"}${multiPoolPreserved ? ` across ${existingPools.length} pools` : ""} · ${submitters} background submitter${submitters === 1 ? "" : "s"}`,
+        `${totalWorkers} problem solver${totalWorkers === 1 ? "" : "s"}${multiPoolPreserved ? ` across ${existingPools.length} pools` : ""} · ${submitters === "auto" ? "auto-scaled" : submitters} background submitter${submitters === 1 ? "" : "s"}`,
         false,
       ],
       ["Local Mathlib Cache", skipCacheLabel, false],
@@ -11119,7 +11128,7 @@
     setVal("set-sub-mode", sub.mode || "site");
     setVal("set-sub-sandbox", sub.oma_sandbox || "auto");
     setVal("set-sub-ssh", sub.ssh_key_path || "");
-    setVal("set-sub-count", sub.submitters ?? 1);
+    setVal("set-sub-count", String(sub.submitters ?? "auto"));
     setVal("set-sub-fmin", sub.flush_min_files ?? 5);
     setVal("set-sub-fidle", sub.flush_idle_sec ?? 90);
     setVal("set-sub-wd", sub.send_watchdog_sec ?? 300);
@@ -11325,7 +11334,10 @@
       },
       submission: {
         mode: getVal("set-sub-mode", curSub.mode || "site"),
-        submitters: numOrRaw("set-sub-count", curSub.submitters ?? 1),
+        submitters:
+          getVal("set-sub-count", String(curSub.submitters ?? "auto")).trim().toLowerCase() === "auto"
+            ? "auto"
+            : numOrRaw("set-sub-count", curSub.submitters ?? "auto"),
         fork_sync_enabled: getChecked("set-sub-fork-sync", curSub.fork_sync_enabled !== false),
         oma_sandbox: getVal("set-sub-sandbox", curSub.oma_sandbox || "auto"),
         ssh_key_path: getVal("set-sub-ssh", curSub.ssh_key_path || "").trim(),
@@ -11649,7 +11661,10 @@
             model: firstPool.model || "default",
             tier: firstPool.tier || "any",
             workers: totalW,
-            submitters: Number(sub.submitters || 1),
+            submitters:
+              String(sub.submitters ?? "auto").trim().toLowerCase() === "auto"
+                ? "auto"
+                : Number(sub.submitters || 1),
             submission_mode: subMode,
             ssh_key_path: subMode === "pr" ? "" : sub.ssh_key_path || "",
             skip_clone: false,
@@ -15066,6 +15081,35 @@
   // Shared beats in each climb. Let the wings widen, tuck in and trail by
   // slightly different amounts instead of copying the leader's movement.
   const climbs = [[0,0],[58,1]];
+  // The long pass dives, levels out for the volley and pulls up. On side
+  // passes the V crosses the open bay twice, banking between firing runs.
+  // Each point is seconds, fraction of available width and fraction of height.
+  const crossing = [
+    [0,.895,.50],[2,.84,.66],[3.45,.81,.30],[5.8,.64,.68],
+    [7.4,.55,.35],[9,.54,.25],[10.2,.48,.63],[11.6,.37,.43],
+    [13.1,.32,.24],[14.6,.31,.67],[16.8,.18,.39],[18,.12,.55],[19.4,.08,.34]
+  ];
+  const banking = [
+    [0,.29,.52],[1.6,.57,.15],[3,.90,.65],[4,.75,.85],
+    [5.9,.20,.49],[7,.09,.14],[8.3,.39,.06],[9.85,.91,.66],
+    [11.55,.57,.16],[12.65,.19,.27],[14,.53,.76],[15,.86,.83],
+    [16.8,.33,.33],[17.9,.11,.56],[19.4,.17,.45]
+  ];
+  // In portrait lanes reverse the climb between salvos so the pilots
+  // pass the vertical equation only after it clears.
+  const climbing = [
+    [0,.48,.74],[1.7,.87,.32],[3.5,.17,.91],[5.2,.67,.78],
+    [6.6,.82,.64],[8.8,.14,.08],[10.3,.47,.22],[11.9,.85,.36],
+    [13.6,.35,.85],[14.85,.15,.95],[16.75,.79,.62],[19.4,.18,.14]
+  ];
+  function arc(path,t) {
+    const i=path.findLastIndex(k=>k[0]<=t);
+    const a=path[i], b=path[i+1], prev=path[i-1]||a, next=path[i+2]||b;
+    const duration=b[0]-a[0], u=(t-a[0])/duration, v=1-u;
+    const pos=k=>mix(a[k],b[k],u*u*(3-2*u))+duration*u*v*(
+      v*(b[k]-prev[k])/(b[0]-prev[0])-u*(next[k]-a[k])/(next[0]-a[0]));
+    return {x:pos(1),y:pos(2)};
+  }
   const echelon = [
     // Time, altitude, drift, half span, lag, camera distances for each climb.
     [2,82,0,1.48,1.35,[.72,.93,1.17],[1.02,.63,.87]],
@@ -15141,6 +15185,8 @@
   // Frame the waypoints in the open lanes, then fly a 3D spline through them.
   function makeTrack(route,id) {
     const side=[0,-1,1][id], wingspan=hull*(id ? .81 : 1);
+    const attacks=raids.filter(([start,,,team])=>team.includes(id) &&
+      !climbs.some(([begin])=>start>=begin && start<begin+19.4));
     const clearance=Math.min(...margins)*.49;
     const near=wingspan/Math.max(hull,Math.min(clearance,shelf ? shelf.gap*.36 : height*.19));
     if (shelf) {
@@ -15221,10 +15267,20 @@
       const space=Math.max(1,Math.min(x,width-x,y,height-y));
       const depth=camera(mix(distance,z,.10));
       const pose={x,y,z:Math.max(.56*wingspan/space,depth)};
-      if (side) {
-        for (const [start,right] of climbs) {
-          const age=t-start;
-          if (age>0 && age<19.4) spreadWing(pose,side,t,age,right);
+      for (const [start,right] of climbs) {
+        const age=t-start;
+        if (age>0 && age<19.4) {
+          flyFormation(pose,side,t,age,right);
+          return pose;
+        }
+      }
+      // Give solo and paired shooters a running start, then peel out of the
+      // shot line. The same track is used by the guns and the renderer.
+      for (const [start,right,,team,row] of attacks) {
+        const age=t-start;
+        if (age> -2 && age<3.6) {
+          strafe(pose,age,right,row,team.length===1 ? 0 : team[0]===id ? -1 : 1);
+          break;
         }
       }
       return pose;
@@ -15233,25 +15289,66 @@
     return track;
   }
 
-  // Space the V in projected hull widths so a close pass doesn't crowd the lead.
-  // Blend back to the independent routes as the pilots break formation.
-  function spreadWing(p,side,t,age,right) {
-    const lead=tracks[0](t), low=shelf && !right;
-    const blend=smooth(0,2,age)*(1-smooth(17.6,19.4,age));
-    const wing=.81*hull/p.z, size=(hull/lead.z+wing)/2, pad=.56*wing;
-    const across=side*(low ? p.y-lead.y : p.x-lead.x);
-    const behind=low ? p.x-lead.x : p.y-lead.y;
-    const left=low ? height-shelf.gap : right ? width-margins[right] : 0;
-    const center=low ? lead.y : lead.x;
-    const span=low ? shelf.gap : margins[right];
-    const room=(side<0 ? center-left : left+span-center)-pad;
-    const step=Math.min(room,size*1.08+.35*across);
-    // In a slim gutter stagger the inside wing along the direction of flight.
-    const stagger=!low && side===(right ? -1 : 1) ? hull*2.45*(1-smooth(3,6,span/hull)) : 0;
-    const tail=Math.min((low ? width-lead.x : height-lead.y)-pad,
-      size*.91+.35*behind+.55*Math.max(0,size*1.3-step)+stagger);
-    p.x=mix(p.x,lead.x+(low ? tail : side*step),blend);
-    p.y=mix(p.y,lead.y+(low ? side*step : tail),blend);
+  function strafe(p,age,right,row,wing) {
+    const field=fields[right], span=field.span, depth=field.bottom-field.top;
+    const mixIn=smooth(-2,-.48,age)*(1-smooth(1.85,3.6,age));
+    const u=clamp((age+.67+.12*wing)/2.94), turn=Math.sin(Math.PI*u);
+    const diagonal=row%2 ? u : 1-u;
+    const bow=(row%4<2 ? 1 : -1)*turn;
+    if (field.pocket && depth<9*hull) return;
+    if (field.pocket) {
+      const x=span*(.16+.64*diagonal);
+      const y=field.top+depth*(.5+.24*bow+.14*wing+.14*Math.sin(row)*Math.sin(2*Math.PI*u));
+      p.x=mix(p.x,right ? width-x : x,mixIn);
+      p.y=mix(p.y,y,mixIn);
+    } else {
+      // Keep the existing solo route and add a curved lateral dodge.
+      const pad=.58*hull/p.z;
+      const x=p.x+Math.min(2.6*hull,span*.22)*bow*(right?-1:1);
+      const y=p.y+Math.min(2*hull,depth*.18)*(2*diagonal-1);
+      p.x=mix(p.x,clamp(x,pad,width-pad),mixIn);
+      p.y=mix(p.y,clamp(y,field.top+pad,field.bottom-pad),mixIn);
+    }
+  }
+
+  // Steer the centre of the V through the space below the feeds. The wings
+  // open on each attack and bank independently as they change direction.
+  function flyFormation(p,side,t,age,right) {
+    const low=shelf && !right, field=fields[right];
+    const floor=low || (shelf && shelf.gap>=height*.45);
+    const tight=field.pocket && field.bottom-field.top<9*hull;
+    const top=floor ? field.floorTop : tight ? 0 : field.top;
+    const depth=(tight ? field.top : field.bottom)-top;
+    const span=low ? width : floor ? Math.max(field.span,width*.54) : tight ? margins[right] : field.span;
+    const lead=side ? tracks[0](t) : p;
+    const size=hull/lead.z, pad=.56*(side ? .81*hull : hull)/p.z;
+    const blend=smooth(0,1.85,age)*(1-smooth(17.65,19.4,age));
+    const path=low ? crossing : span<210 ? climbing : banking;
+    const route=arc(path,age);
+    const cross=low ? depth : span;
+    const rim=Math.min(cross*.41,1.52*size);
+    const x=low ? width*route.x : mix(rim,span-rim,route.x);
+    const y=low ? mix(rim,depth-rim,route.y) : mix(.65*size,depth-1.85*size,tight ? .8-.63*route.y : route.y);
+    let cx=right ? width-x : x, cy=top+y;
+    if (side) {
+      const mean=(size+.81*hull/p.z)/2;
+      const fan=Math.sin(age*1.27+side*.55);
+      const step=mean*(1.36+.20*fan);
+      const stagger=side===(right?-1:1) ? 2.3*hull*(1-smooth(3,6,cross/hull)) : 0;
+      const tail=mean*(1.16+.22*Math.cos(age*1.41+side))+.53*Math.max(0,step-cross*.35)+stagger;
+      // Swing the whole V into each lateral turn, leaving space to bank
+      // against the near edge of a panel.
+      const ahead=arc(path,Math.min(19.39,age+.42));
+      const back=arc(path,Math.max(0,age-.42));
+      const bend=(low ? back.y-ahead.y : (ahead.x-back.x)*(right?-1:1));
+      const bank=Math.atan(3.2*bend)*smooth(3.8,6.5,cross/mean);
+      const lateral=side*step*Math.cos(bank)-tail*Math.sin(bank);
+      const trail=tail*Math.cos(bank)+side*step*Math.sin(bank);
+      cx=clamp(cx+(low ? trail : lateral),(right?width-span:0)+pad,(right?width:span)-pad);
+      cy=clamp(cy+(low ? lateral : trail),top+pad,field.bottom-pad);
+    }
+    p.x=mix(p.x,cx,blend);
+    p.y=mix(p.y,cy,blend);
   }
 
   const glyphSize=(w,z)=>Math.min(w.unit,Math.max(36,w.mass/z));
@@ -15310,7 +15407,7 @@
         const enemy=enemies[id===1 ? 0 : line.count-1];
         const b=id ? enemy.b : target(line,center,hit);
         const a=tracks[id](fire);
-        const heading=w.pocket ? angle(b.x-a.x,b.y-a.y) : 0;
+        const heading=angle(b.x-a.x,b.y-a.y);
         const origin=muzzle(id,fire,heading);
         return {id,fire,origin,heading,hit:id?enemy.hit:hit,b};
       });
@@ -15335,9 +15432,9 @@
       });
       w.targets.push(...enemies);
       volleys.forEach((salvo,k)=>{
-        const fire=w.start+k*salvoInterval, heading=-Math.PI/2;
-        const origin=muzzle(id,fire,heading);
+        const fire=w.start+k*salvoInterval, a=tracks[id](fire);
         const {hit,b}=enemies.findLast(e=>e.rank===k);
+        const heading=angle(b.x-a.x,b.y-a.y), origin=muzzle(id,fire,heading);
         salvo.push({fire,hit,heading,origin,b,id});
       });
     }
@@ -15356,11 +15453,15 @@
   function placeWave(w,wide,tall,placed,previous) {
     const field=fields[w.right], rx=wide*w.unit/2, ry=tall*w.unit/2;
     const stack=Array.isArray(w.row);
-    const pilots=w.team.flatMap(id=>[-.25,0,.72,1.45].map(dt=>{
+    const times=[-.35,0,.35,.72,1.05,1.38,1.7,1.95];
+    if (stack) times.push(2.2,2.46);
+    const pilots=w.team.flatMap(id=>times.map(dt=>{
       const p=tracks[id](w.start+dt);
       return {...p,r:shipSize(id,p)*.78,unit:glyphSize(w,w.pilot(w.start+dt).z)};
     }));
-    const lead=pilots[2];
+    const lead=pilots[3];
+    const dx=lead.x-pilots[1].x, dy=lead.y-pilots[1].y;
+    const speed=Math.max(hull,Math.hypot(dx,dy));
     const recent=placed.slice(-3);
     let best=-Infinity;
     function sample(left,right,top,bottom) {
@@ -15372,13 +15473,15 @@
         const y=mix(top+ry,bottom-ry,n*.569840296%1);
         const separation=p=>Math.hypot(p.x-x,p.y-y);
         const clearance=Math.min(...pilots.map(p=>Math.max(
-          Math.abs(p.x-x)-wide*p.unit/2,Math.abs(p.y-y)-tall*p.unit/2)/p.r));
+          Math.abs(p.x-x)-Math.min(wide*p.unit/2+Math.min(p.unit,.09*w.span),x-left,right-x),
+          Math.abs(p.y-y)-tall*p.unit/2)/p.r));
         const gap=Math.min(hull*10,...placed.map(separation));
         const lastGap=Math.min(hull*14,...recent.map(separation));
         const moved=previous ? Math.min(hull*7,separation(previous)) : 0;
         const distance=separation(lead);
+        const behind=Math.max(0,((lead.x-x)*dx+(lead.y-y)*dy)/speed);
         const score=gap+lastGap*.6+moved*.75
-          -hull*28*Math.max(0,1-clearance)-Math.max(0,distance-width*.38);
+          -hull*42*Math.max(0,1-clearance)-Math.max(0,distance-width*.38)-.75*behind;
         if (score>best) {
           best=score;
           w.x=x; w.y=y;
@@ -15394,7 +15497,7 @@
       const left=w.right ? width-field.span : 0;
       const bottom=stack && !field.pocket ? Math.min(field.bottom,lead.y-lead.r) : field.bottom;
       sample(left,left+field.span,field.top,Math.max(field.top+ry*2,bottom));
-      if (!stack && field.floorTop<field.bottom)
+      if ((!stack || w.serial) && field.floorTop<field.bottom)
         sample(w.right ? width*.44 : 0,w.right ? width : width*.56,field.floorTop,field.bottom);
     }
     const bearing=(w.index+1+lap*raids.length)*2.39996323;
@@ -15423,14 +15526,14 @@
     // Leave the pilot and its muzzle clear of the equation during the pass.
     if (!low && !pocket) {
       const pass=pilot(start+.72), clearance=.74*shipSize(team[0],pass);
-      const reserve=(bottom-top)*.32;
+      const reserve=Math.min(bottom-top,Math.max((bottom-top)*.32,(count*1.14+.70)*30));
       if (down) bottom=clamp(pass.y-clearance,top+reserve,bottom);
       else top=clamp(pass.y+clearance,top,bottom-reserve);
     }
     // A slim gutter can hold upright symbols in a column. In tight spaces
     // bring in the three rows one volley at a time instead of shrinking them.
     const vertical=!low && room<count*1.14*35 && bottom-top>room;
-    const serial=stack && !low && (vertical || bottom-top<148);
+    const serial=stack && !low && (vertical || bottom-top<148 || (pocket && bottom-top<16*hull));
     const wide=vertical ? 1.28 : count*1.14+.12;
     const tall=vertical ? count*1.14+.70 : stack && !serial ? 4.46 : 1.76;
     // Fit at the nearest pass, then project with the pilot's actual depth.
@@ -15464,7 +15567,11 @@
   }
   const exposure = (x,y) => {
     const edge=1-smooth(.84,2.3,Math.min(x/margins[0],(width-x)/margins[1]));
-    return shelf ? Math.max(edge,smooth(height-shelf.gap-hull,height-shelf.gap+hull,y)) : edge;
+    if (shelf) return Math.max(edge,smooth(height-shelf.gap-hull,height-shelf.gap+hull,y));
+    const field=fields[+(x>width/2)];
+    if (!field.pocket) return edge;
+    const below=smooth(field.top-hull,field.top+hull,y);
+    return Math.max(edge,below*(1-smooth(field.span,field.span+hull,Math.min(x,width-x))));
   };
   const shipSize = (id,p) => hull*(id ? .81 : 1)*(.7+.3*exposure(p.x,p.y))/p.z;
   function layout() {
@@ -15541,10 +15648,15 @@
     const throttle=clamp(speed*6,.22,1);
     const incoming=angle(p.x-a.x,p.y-a.y);
     const turn=delta(angle(b.x-p.x,b.y-p.y)-incoming);
-    const bank=clamp(turn*1.12,-1,1);
+    const bank=clamp(Math.sin(turn)*1.12,-1,1);
+    const shots=w && w.team.includes(id) ? w.shots.filter(s=>s.id===id) : null;
+    // Turn from the incoming course onto the target, then lead the exit.
+    // Anchor each turn to one heading so it can't flip halfway through a bank.
+    const enter=shots && shots[0].fire-.85, exit=shots && shots.at(-1).fire+.85;
+    const course=shots && t>=enter && t<exit ? (t<shots[0].fire ? enter : exit) : t;
     // A sliding second of course samples keeps the nose turning smoothly
     // even when a tight manoeuvre briefly brings the pilot to a standstill.
-    const sample=Math.floor(t*8), fraction=t*8-sample;
+    const sample=Math.floor(course*8), fraction=course*8-sample;
     let yaw=0, previous=incoming, lastPoint=track((sample-4)/8);
     for (let i=0;i<=8;i++) {
       const next=track((sample-3+i)/8);
@@ -15554,8 +15666,7 @@
       lastPoint=next;
     }
     let kick=0, muzzle=0;
-    if (w && w.team.includes(id)) {
-      const shots=w.shots.filter(s=>s.id===id);
+    if (shots) {
       const first=shots[0], last=shots[shots.length-1];
       let aim=first.heading;
       for (let i=0;i<shots.length;i++) {
@@ -15566,7 +15677,7 @@
           muzzle=1-smooth(0,.14,dt);
         }
       }
-      yaw+=delta(aim-yaw)*smooth(first.fire-.8,first.fire-.02,t)*(1-smooth(last.fire+.12,last.fire+.8,t));
+      yaw+=delta(aim-yaw)*smooth(enter,first.fire-.02,t)*(1-smooth(last.fire+.12,exit,t));
     }
     const scale=shipSize(id,p);
     // Allow 1.8 ship lengths for the exhaust on close passes. Resize in

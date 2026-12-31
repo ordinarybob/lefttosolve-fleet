@@ -2375,10 +2375,11 @@ def _run_main(t0, orig_ppid):
     else:
         max_slots = compute_remote_slots(probed_ram_gb, logical_cpus=ncpu, aggressiveness=aggressiveness)
     max_t = max(1, ncpu // max(1, max_slots))
+    auto_t = min(4, max(1, max_t - 1 if max_t >= 4 else max_t))
     if bundle.get("lean_threads") is not None:
         threads = min(clamp_int(bundle.get("lean_threads"), max_t, 1, 64, "lean_threads"), max_t)
     else:
-        threads = max_t
+        threads = auto_t
     host_ram_mb = max(512, int(probed_ram_gb * 1024.0))
     auto_mem_mb = max(2048, min(16384, int(((max(2.0, probed_ram_gb - 4.0)) / max(1, max_slots)) * 1024.0 * 0.85)))
     auto_mem_mb = min(host_ram_mb, auto_mem_mb)

@@ -1088,9 +1088,11 @@ def _sanitize_baseline_config(current_data: Any) -> dict[str, Any]:
         out["pools"] = normalize_pools(out.get("pools"))
     except (ValueError, TypeError, OverflowError):
         out["pools"] = normalize_pools(None)
-    sub_n = out["submission"].get("submitters", 1)
-    if not _is_real_int(sub_n) or not (1 <= sub_n <= 4):
-        out["submission"]["submitters"] = 1
+    sub_n = out["submission"].get("submitters", "auto")
+    if isinstance(sub_n, str) and sub_n.strip().lower() == "auto":
+        out["submission"]["submitters"] = "auto"
+    elif not _is_real_int(sub_n) or not (1 <= sub_n <= 4):
+        out["submission"]["submitters"] = "auto"
     if isinstance(out.get("overseer"), dict):
         out["overseer"].setdefault("max_proof_bytes", DEFAULT_MAX_PROOF_BYTES)
     out["schema_version"] = CONFIG_SCHEMA_VERSION
@@ -4161,7 +4163,7 @@ class FleetService:
             else params.get("submitter_count")
         )
         if raw_sub_val is not None:
-            _parse_int_range(raw_sub_val, "submitters", 1, 4, errs)
+            _parse_auto_or_int(raw_sub_val, "submitters", 1, 4, errs)
 
         single_harness: str | None = None
         if "harness" in params and params["harness"] is not None:
@@ -4356,10 +4358,15 @@ class FleetService:
                 raise ValueError("Speed mode must be 'quiet', 'balanced', or 'max'.")
 
             val_errs: dict[str, str] = {}
+            raw_base_sub = base_data["submission"].get("submitters", "auto")
             s_count = (
-                int(base_data["submission"].get("submitters", 1))
+                (
+                    "auto"
+                    if isinstance(raw_base_sub, str) and raw_base_sub.strip().lower() == "auto"
+                    else int(raw_base_sub or 1)
+                )
                 if raw_sub_val is None
-                else _parse_int_range(raw_sub_val, "submitters", 1, 4, val_errs)
+                else _parse_auto_or_int(raw_sub_val, "submitters", 1, 4, val_errs)
             )
 
             # Resolve v2 pools from explicit `pools` or single-pool inputs (preserving secondary pools)
@@ -5451,7 +5458,14 @@ class FleetService:
 
             old_sub = old_data.get("submission") if isinstance(old_data.get("submission"), dict) else {}
             new_sub = validated.get("submission") if isinstance(validated.get("submission"), dict) else {}
-            old_submitters = int(old_sub.get("submitters", 1) or 1)
+            raw_old_sub = old_sub.get("submitters", "auto")
+            if isinstance(raw_old_sub, str) and raw_old_sub.strip().lower() == "auto":
+                try:
+                    old_submitters = FleetConfig(old_data, cfg.config_path).submitter_count
+                except Exception:
+                    old_submitters = 1
+            else:
+                old_submitters = int(raw_old_sub or 1)
             new_submitters = cfg.submitter_count
 
             old_pools = old_data.get("pools") if isinstance(old_data.get("pools"), list) else []

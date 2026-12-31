@@ -1588,6 +1588,30 @@ class FleetCoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             FleetConfig({"schema_version": 2, "submission": {"submitters": 5}}, self.ws / "bad_sub.json")
         with self.assertRaises(ValueError):
+            FleetConfig({"schema_version": 2, "submission": {"submitters": True}}, self.ws / "bad_sub_b.json")
+        with self.assertRaises(ValueError):
+            FleetConfig({"schema_version": 2, "submission": {"submitters": "bogus"}}, self.ws / "bad_sub_s.json")
+
+        # submission.submitters = "auto" scales by worker count & backend locality
+        for provider, workers, expected in (
+            ("local", 4, 1),
+            ("local", 6, 2),
+            ("local", 16, 3),
+            ("ssh", 4, 1),
+            ("ssh", 5, 2),
+            ("ssh", 12, 3),
+        ):
+            auto_cfg = FleetConfig(
+                {
+                    "schema_version": 2,
+                    "pools": [{"name": "default", "workers": workers}],
+                    "backend": {"provider": provider},
+                    "submission": {"submitters": "auto"},
+                },
+                self.ws / f"auto_{provider}_{workers}.json",
+            )
+            self.assertEqual(auto_cfg.submitter_count, expected)
+        with self.assertRaises(ValueError):
             FleetConfig({"schema_version": 1, "pools": [{"name": "default", "workers": 1}]}, self.ws / "bad_sv.json")
 
         # >64 total workers rejected across single or multiple pools; exactly 64 accepted

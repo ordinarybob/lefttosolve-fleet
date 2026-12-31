@@ -1198,6 +1198,19 @@ def up_fleet(
     wait_sec = _validate_timeout_sec(startup_wait_sec, allow_zero=True, name="startup_wait_sec")
     expected_daemons(cfg, only=only)
     cfg.paths.ensure_runtime_dirs()
+    if (
+        only in ("all", "submitter")
+        and cmd_builder is None
+        and (cfg.paths.oma_root / ".git").exists()
+        and (cfg.paths.fc_root / ".git").exists()
+        and any(not (cfg.paths.submitter_oma(s) / ".git").exists() for s in cfg.submitter_names)
+    ):
+        try:
+            from .setup_init import sync_missing_worktrees
+
+            sync_missing_worktrees(cfg)
+        except Exception:
+            pass
     with _daemon_ctl_lock(cfg):
         return _up_fleet_unlocked(
             cfg,

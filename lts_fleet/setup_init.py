@@ -7065,7 +7065,11 @@ def provision_workspace(
             cfg.data["pools"] = normalize_pools(cfg.data.get("pools"))
             if not isinstance(cfg.data.get("submission"), dict):
                 cfg.data["submission"] = {}
-            cfg.data["submission"]["submitters"] = cfg.submitter_count
+            raw_sub_n = cfg.data["submission"].get("submitters")
+            if isinstance(raw_sub_n, str) and raw_sub_n.strip().lower() == "auto":
+                cfg.data["submission"]["submitters"] = "auto"
+            else:
+                cfg.data["submission"]["submitters"] = cfg.submitter_count
 
             existing_v1 = _load_raw_v1_config_if_present(cfg.config_path)
             if existing_v1 is not None:
