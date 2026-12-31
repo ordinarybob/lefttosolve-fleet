@@ -81,6 +81,7 @@
         </label>
         <span class="toolbar-sep" aria-hidden="true"></span>
         <span class="sync-indicator" id="sync-indicator">Live</span>
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-reset-layout" title="Reset Overview window positions, sizes, collapse states, and gutter harness groups to default">Reset Layout</button>
         <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-now">Refresh</button>
       </div>
     </nav>
@@ -135,10 +136,14 @@
               <div class="rail-resize-handle rail-resize-corner rail-resize-se" data-rail-side="left" data-resize-dir="se" role="separator" aria-label="Resize Overseer Feeds bottom-right corner" tabindex="0" title="Drag bottom-right corner to resize width and height (double-click to expand or reset)"></div>
               <div class="rail-head">
                 <div class="rail-title-row">
+                  <span class="ov-win-grip rail-drag-grip" data-rail-drag="left" title="Drag vertically to shift position, or drag across to swap Left and Right gutters (double-click to reset offset)" aria-hidden="true">&#8942;&#8942;</span>
                   <h2 class="rail-title">Overseer Feeds</h2>
                   <span class="rail-count mono" id="ov-overseer-feed-count">0</span>
                 </div>
-                <button type="button" class="btn btn-ghost btn-xs" id="btn-overseer-feeds-toggle" title="Expand or collapse all overseer dropdowns">Expand All</button>
+                <div class="rail-head-actions">
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-overseer-feeds-toggle" title="Expand or collapse all overseer dropdowns">Expand All</button>
+                  <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="rail-overseers" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Overseer Feeds">&#9662;</button>
+                </div>
               </div>
               <div class="rail-controls">
                 <label class="sr-only" for="ov-overseer-sort">Sort overseer feeds</label>
@@ -157,16 +162,37 @@
 
           <!-- Center Column: Main Overview Dashboard -->
           <div class="ov-center-col flex-col-gap">
-        <div class="overview-dual-hero grid-2" aria-label="Fleet realtime vs attributed summary">
-          <!-- Left Card: Internal (Realtime from this fleet) -->
-          <article class="card hero-summary-card hero-card-realtime" id="ov-hero-internal">
-            <div class="hero-card-head">
+        <div class="banner banner-warn hidden" id="overview-paused-banner">
+          <div>
+            <strong id="paused-banner-title">Fleet is Paused</strong>
+            <span id="paused-banner-detail">Workers finish in-flight proofs and stop claiming new targets until resumed.</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-xs hidden" id="btn-banner-clear-project-pause" hidden>Clear Project-Wide Pause</button>
+        </div>
+
+        <div class="banner banner-warn hidden" id="ov-live-status-banner">
+          <div>
+            <strong id="ov-live-status-title"></strong>
+            <span id="ov-live-status-detail"></span>
+          </div>
+          <button type="button" class="btn btn-primary btn-xs hidden" id="btn-banner-clear-cooldown" hidden>Resume Now</button>
+        </div>
+
+        <div class="ov-deck" id="ov-center-deck" aria-label="Composable Overview Windows">
+          <!-- Window 1: This Fleet (Realtime) -->
+          <article class="card hero-summary-card hero-card-realtime ov-win" id="ov-hero-internal" data-win-id="hero-internal" data-default-span="6">
+            <div class="hero-card-head" data-win-drag-handle="hero-internal">
               <div class="hero-card-title-row">
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
                 <h2 class="card-title">This Fleet</h2>
                 <span class="scope-pill scope-live">Realtime</span>
               </div>
-              <span class="small muted" id="ov-rt-sub">Local proof pipeline</span>
+              <div class="win-head-actions">
+                <span class="small muted" id="ov-rt-sub">Local proof pipeline</span>
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="hero-internal" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse This Fleet">&#9662;</button>
+              </div>
             </div>
+            <div class="ov-win-body">
             <div class="hero-kv-grid">
               <div class="hero-kv-cell" id="ov-tile-pending-pts">
                 <span class="hero-lbl label-with-help">Pending Points<button type="button" class="help-tip" data-help-title="Pending Points (This Fleet, Realtime)" data-help="Sum of direct and step-held points for proofs verified locally by Lean in this fleet (before credit appears on lefttosolve.com). Values prefixed with ~ are fallback/catalog estimates until exact API point values load. Step-held reduction steps pay out once their full root tree closes; brief overlap with Earned Points can occur during sync lag." aria-label="Explain Pending Points">?</button></span>
@@ -189,18 +215,29 @@
                 <span class="hero-kv-sub" id="ov-local-queue-sub">0 active claims · 0 in local queue</span>
               </div>
             </div>
+            </div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="hero-internal" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize This Fleet left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="hero-internal" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize This Fleet right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="hero-internal" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize This Fleet height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="hero-internal" data-resize-dir="sw" role="separator" aria-label="Resize This Fleet bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="hero-internal" data-resize-dir="se" role="separator" aria-label="Resize This Fleet bottom-right corner" tabindex="0"></div>
           </article>
 
-          <!-- Right Card: External (Attributed on lefttosolve.com) -->
-          <article class="card hero-summary-card hero-card-external" id="ov-hero-external">
-            <div class="hero-card-head">
+          <!-- Window 2: LeftToSolve.com (Attributed) -->
+          <article class="card hero-summary-card hero-card-external ov-win" id="ov-hero-external" data-win-id="hero-external" data-default-span="6">
+            <div class="hero-card-head" data-win-drag-handle="hero-external">
               <div class="hero-card-title-row">
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
                 <h2 class="card-title">LeftToSolve.com</h2>
                 <span class="scope-pill scope-ext">Attributed</span>
                 <a id="ov-ext-handle-link" class="mono small ext-profile-link hidden" target="_blank" rel="noopener noreferrer"></a>
               </div>
-              <span class="small muted" id="ov-ext-sync-meta">Not synced yet</span>
+              <div class="win-head-actions">
+                <span class="small muted" id="ov-ext-sync-meta">Not synced yet</span>
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="hero-external" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse LeftToSolve.com">&#9662;</button>
+              </div>
             </div>
+            <div class="ov-win-body">
             <div class="hero-kv-grid">
               <div class="hero-kv-cell">
                 <span class="hero-lbl label-with-help">Earned Points<button type="button" class="help-tip" data-help-title="Earned Points (Attributed, Account-Wide)" data-help="Official points credited to your GitHub account on lefttosolve.com/a/&lt;handle&gt; across all machines using this handle. Updates when the site processes and credits merged proofs." aria-label="Explain Earned Points">?</button></span>
@@ -223,35 +260,27 @@
                 <span class="hero-kv-sub" id="ov-ext-leases-sub">active on server desk</span>
               </div>
             </div>
+            </div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="hero-external" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize LeftToSolve.com left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="hero-external" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize LeftToSolve.com right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="hero-external" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize LeftToSolve.com height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="hero-external" data-resize-dir="sw" role="separator" aria-label="Resize LeftToSolve.com bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="hero-external" data-resize-dir="se" role="separator" aria-label="Resize LeftToSolve.com bottom-right corner" tabindex="0"></div>
           </article>
-        </div>
 
-        <div class="banner banner-warn hidden" id="overview-paused-banner">
-          <div>
-            <strong id="paused-banner-title">Fleet is Paused</strong>
-            <span id="paused-banner-detail">Workers finish in-flight proofs and stop claiming new targets until resumed.</span>
-          </div>
-          <button type="button" class="btn btn-secondary btn-xs hidden" id="btn-banner-clear-project-pause" hidden>Clear Project-Wide Pause</button>
-        </div>
-
-        <div class="banner banner-warn hidden" id="ov-live-status-banner">
-          <div>
-            <strong id="ov-live-status-title"></strong>
-            <span id="ov-live-status-detail"></span>
-          </div>
-          <button type="button" class="btn btn-primary btn-xs hidden" id="btn-banner-clear-cooldown" hidden>Resume Now</button>
-        </div>
-
-        <div class="grid-2">
-          <!-- Card 1: Resources & Proof Checker -->
-          <article class="card">
-            <div class="card-head">
+          <!-- Window 3: Resources & Proof Checker -->
+          <article class="card ov-win" id="ov-card-resources" data-win-id="resources" data-default-span="6">
+            <div class="card-head" data-win-drag-handle="resources">
               <div>
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
                 <h2 class="card-title label-with-help">Resources &amp; Proof Checker<button type="button" class="help-tip" data-help-title="Resources & Proof Checker" data-help="Watches live RAM headroom and paces concurrent Lean 4 proof checks so your machine stays responsive and never runs out of memory." aria-label="Explain Resources & Proof Checker">?</button></h2>
                 <p class="card-subtitle" id="ov-resources-subtitle">Live RAM headroom &amp; Lean 4 compile capacity &middot; <span id="ov-mode-badge">Balanced</span></p>
               </div>
+              <div class="win-head-actions">
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="resources" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Resources &amp; Proof Checker">&#9662;</button>
+              </div>
             </div>
-
+            <div class="ov-win-body">
             <div class="metric-block" id="ov-local-ram-block">
               <div class="metric-row">
                 <span class="metric-label">Host RAM</span>
@@ -284,17 +313,27 @@
             </div>
 
             <div class="nodes-list mt-8 hidden" id="ov-backend-nodes"></div>
+            </div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="resources" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Resources &amp; Proof Checker left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="resources" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Resources &amp; Proof Checker right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="resources" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Resources &amp; Proof Checker height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="resources" data-resize-dir="sw" role="separator" aria-label="Resize Resources &amp; Proof Checker bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="resources" data-resize-dir="se" role="separator" aria-label="Resize Resources &amp; Proof Checker bottom-right corner" tabindex="0"></div>
           </article>
 
-          <!-- Card 2: Proofs & Background Services -->
-          <article class="card">
-            <div class="card-head">
+          <!-- Window 4: Proofs & Background Services -->
+          <article class="card ov-win" id="ov-card-pipeline" data-win-id="pipeline" data-default-span="6">
+            <div class="card-head" data-win-drag-handle="pipeline">
               <div>
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
                 <h2 class="card-title label-with-help">Proofs &amp; Background Services<button type="button" class="help-tip" data-help-title="Proofs & Background Services" data-help="Pipeline flow: Local Handoff → To Verify → Ready to Send → Uploads Accepted / Submitted. Finished proofs are verified locally and uploaded automatically by the background services below." aria-label="Explain Proofs & Background Services">?</button></h2>
                 <p class="card-subtitle"><span id="ov-sub-mode">Fast signed upload</span></p>
               </div>
+              <div class="win-head-actions">
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="pipeline" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Proofs &amp; Background Services">&#9662;</button>
+              </div>
             </div>
-
+            <div class="ov-win-body">
             <div class="stat-grid-5">
               <div class="stat-tile"><span class="stat-num" id="ov-ho-done">0</span><span class="stat-lbl">Submitted</span></div>
               <div class="stat-tile"><span class="stat-num" id="ov-ho-pending">0</span><span class="stat-lbl">To Verify</span></div>
@@ -317,94 +356,126 @@
               </div>
               <div class="daemon-list" id="ov-daemon-list"></div>
             </div>
+            </div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="pipeline" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Proofs &amp; Background Services left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="pipeline" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Proofs &amp; Background Services right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="pipeline" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Proofs &amp; Background Services height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="pipeline" data-resize-dir="sw" role="separator" aria-label="Resize Proofs &amp; Background Services bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="pipeline" data-resize-dir="se" role="separator" aria-label="Resize Proofs &amp; Background Services bottom-right corner" tabindex="0"></div>
+          </article>
+
+          <!-- Window 5: AI Apps & Solvers -->
+          <article class="card ov-win" id="ov-card-pools" data-win-id="pools" data-default-span="12">
+            <div class="card-head" data-win-drag-handle="pools">
+              <div>
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
+                <h2 class="card-title label-with-help">AI Apps &amp; Solvers<button type="button" class="help-tip" data-help-title="AI Apps & Solvers" data-help="Active AI app groups, solver counts, models, and problem focus." aria-label="Explain AI Apps and Solvers">?</button></h2>
+                <p class="card-subtitle">Active AI apps, solver counts &amp; problem focus</p>
+              </div>
+              <div class="btn-row win-head-actions">
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-ov-edit-pools" title="Add more solvers or mix additional AI apps (Codex, Claude Code, Antigravity, Gemini CLI)">+ Expand Fleet</button>
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="pools" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse AI Apps &amp; Solvers">&#9662;</button>
+              </div>
+            </div>
+            <div class="ov-win-body">
+              <div class="pools-grid" id="ov-pools-list"></div>
+            </div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="pools" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize AI Apps &amp; Solvers left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="pools" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize AI Apps &amp; Solvers right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="pools" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize AI Apps &amp; Solvers height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="pools" data-resize-dir="sw" role="separator" aria-label="Resize AI Apps &amp; Solvers bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="pools" data-resize-dir="se" role="separator" aria-label="Resize AI Apps &amp; Solvers bottom-right corner" tabindex="0"></div>
+          </article>
+
+          <!-- Window 6: Problem Solvers -->
+          <article class="card ov-win" id="ov-card-solvers" data-win-id="solvers" data-default-span="12">
+            <div class="card-head" data-win-drag-handle="solvers">
+              <div>
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
+                <h2 class="card-title">Problem Solvers</h2>
+                <p class="card-subtitle" id="ov-solvers-subtitle">Isolated AI solver folders</p>
+              </div>
+              <div class="btn-row win-head-actions" id="ov-solvers-actions">
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-ov-configure-pools" title="Add more solvers or mix additional AI apps (Codex, Claude Code, Antigravity, Gemini CLI)">+ Expand Fleet</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-ov-prompts">Prompts</button>
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="solvers" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Problem Solvers">&#9662;</button>
+              </div>
+            </div>
+            <div class="ov-win-body">
+            <div class="table-wrap">
+              <table class="data-table solvers-table">
+                <colgroup>
+                  <col class="col-solver" />
+                  <col class="col-app" />
+                  <col class="col-model" />
+                  <col class="col-problem" />
+                  <col class="col-activity" />
+                  <col class="col-solved" />
+                  <col class="col-status" />
+                  <col class="col-action" />
+                </colgroup>
+                <thead>
+                  <tr>
+                    <th>Solver</th>
+                    <th>AI App</th>
+                    <th>Model &amp; Effort</th>
+                    <th>Currently Solving</th>
+                    <th>Last Activity</th>
+                    <th>Solved</th>
+                    <th>Status</th>
+                    <th class="col-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="ov-workers-tbody">
+                  <tr><td colspan="8" class="empty-cell">No solvers set up yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            </div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="solvers" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Problem Solvers left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="solvers" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Problem Solvers right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="solvers" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Problem Solvers height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="solvers" data-resize-dir="sw" role="separator" aria-label="Resize Problem Solvers bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="solvers" data-resize-dir="se" role="separator" aria-label="Resize Problem Solvers bottom-right corner" tabindex="0"></div>
+          </article>
+
+          <!-- Window 7: Health & Recent Activity -->
+          <article class="card ov-win" id="ov-card-health" data-win-id="health" data-default-span="12">
+            <div class="card-head card-head-inline" data-win-drag-handle="health">
+              <div class="card-head-main">
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
+                <h2 class="card-title label-with-help">Health &amp; Recent Activity<button type="button" class="help-tip" data-help-title="Health & Recent Activity" data-help="Shows fleet alerts, automated background events, and recent proof uploads. Copy the Overseer prompt when you want an AI supervisor checking proofs and stuck loops." aria-label="Explain Health & Recent Activity">?</button></h2>
+                <span class="badge badge-muted" id="ov-hygiene-status">Health Monitor: --</span>
+                <div class="flags-row flags-row-inline" id="ov-fleet-flags"></div>
+              </div>
+              <div class="btn-row win-head-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-overseer-quick">Copy Overseer Prompt</button>
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="health" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Health &amp; Recent Activity">&#9662;</button>
+              </div>
+            </div>
+            <div class="ov-win-body">
+            <div class="grid-2 compact-gap">
+              <div>
+                <div class="subhead-row">
+                  <span class="metric-label">Recent Activity</span>
+                </div>
+                <div class="feed-list" id="ov-feed-list"></div>
+              </div>
+              <div>
+                <div class="subhead-row">
+                  <span class="metric-label">Recent Uploads</span>
+                </div>
+                <div class="feed-list" id="ov-results-list"></div>
+              </div>
+            </div>
+            </div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="health" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Health &amp; Recent Activity left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="health" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Health &amp; Recent Activity right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="health" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Health &amp; Recent Activity height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="health" data-resize-dir="sw" role="separator" aria-label="Resize Health &amp; Recent Activity bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="health" data-resize-dir="se" role="separator" aria-label="Resize Health &amp; Recent Activity bottom-right corner" tabindex="0"></div>
           </article>
         </div>
-
-        <!-- Card 3: AI Apps & Solvers -->
-        <article class="card" id="ov-card-pools">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title label-with-help">AI Apps &amp; Solvers<button type="button" class="help-tip" data-help-title="AI Apps & Solvers" data-help="Active AI app groups, solver counts, models, and problem focus." aria-label="Explain AI Apps and Solvers">?</button></h2>
-              <p class="card-subtitle">Active AI apps, solver counts &amp; problem focus</p>
-            </div>
-            <div class="btn-row">
-              <button type="button" class="btn btn-secondary btn-xs" id="btn-ov-edit-pools" title="Add more solvers or mix additional AI apps (Codex, Claude Code, Antigravity, Gemini CLI)">+ Expand Fleet</button>
-            </div>
-          </div>
-          <div class="pools-grid" id="ov-pools-list"></div>
-        </article>
-
-        <!-- Card 4: Problem Solvers -->
-        <article class="card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Problem Solvers</h2>
-              <p class="card-subtitle" id="ov-solvers-subtitle">Isolated AI solver folders</p>
-            </div>
-            <div class="btn-row" id="ov-solvers-actions">
-              <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-ov-configure-pools" title="Add more solvers or mix additional AI apps (Codex, Claude Code, Antigravity, Gemini CLI)">+ Expand Fleet</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-ov-prompts">Prompts</button>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table solvers-table">
-              <colgroup>
-                <col class="col-solver" />
-                <col class="col-app" />
-                <col class="col-model" />
-                <col class="col-problem" />
-                <col class="col-activity" />
-                <col class="col-solved" />
-                <col class="col-status" />
-                <col class="col-action" />
-              </colgroup>
-              <thead>
-                <tr>
-                  <th>Solver</th>
-                  <th>AI App</th>
-                  <th>Model &amp; Effort</th>
-                  <th>Currently Solving</th>
-                  <th>Last Activity</th>
-                  <th>Solved</th>
-                  <th>Status</th>
-                  <th class="col-right">Action</th>
-                </tr>
-              </thead>
-              <tbody id="ov-workers-tbody">
-                <tr><td colspan="8" class="empty-cell">No solvers set up yet.</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </article>
-
-        <!-- Card 5: Health & Recent Activity -->
-        <article class="card">
-          <div class="card-head card-head-inline">
-            <div class="card-head-main">
-              <h2 class="card-title label-with-help">Health &amp; Recent Activity<button type="button" class="help-tip" data-help-title="Health & Recent Activity" data-help="Shows fleet alerts, automated background events, and recent proof uploads. Copy the Overseer prompt when you want an AI supervisor checking proofs and stuck loops." aria-label="Explain Health & Recent Activity">?</button></h2>
-              <span class="badge badge-muted" id="ov-hygiene-status">Health Monitor: --</span>
-              <div class="flags-row flags-row-inline" id="ov-fleet-flags"></div>
-            </div>
-            <div class="btn-row">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-overseer-quick">Copy Overseer Prompt</button>
-            </div>
-          </div>
-
-          <div class="grid-2 compact-gap">
-            <div>
-              <div class="subhead-row">
-                <span class="metric-label">Recent Activity</span>
-              </div>
-              <div class="feed-list" id="ov-feed-list"></div>
-            </div>
-            <div>
-              <div class="subhead-row">
-                <span class="metric-label">Recent Uploads</span>
-              </div>
-              <div class="feed-list" id="ov-results-list"></div>
-            </div>
-          </div>
-        </article>
           </div>
 
           <!-- Right Side Rail: Solvers Feeds -->
@@ -417,10 +488,14 @@
               <div class="rail-resize-handle rail-resize-corner rail-resize-se" data-rail-side="right" data-resize-dir="se" role="separator" aria-label="Resize Solvers Feeds bottom-right corner" tabindex="0" title="Drag bottom-right corner to resize width and height (double-click to expand or reset)"></div>
               <div class="rail-head">
                 <div class="rail-title-row">
+                  <span class="ov-win-grip rail-drag-grip" data-rail-drag="right" title="Drag vertically to shift position, or drag across to swap Left and Right gutters (double-click to reset offset)" aria-hidden="true">&#8942;&#8942;</span>
                   <h2 class="rail-title">Solvers Feeds</h2>
                   <span class="rail-count mono" id="ov-solver-feed-count">0</span>
                 </div>
-                <button type="button" class="btn btn-ghost btn-xs" id="btn-solver-feeds-toggle" title="Expand or collapse all solver dropdowns">Expand All</button>
+                <div class="rail-head-actions">
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-solver-feeds-toggle" title="Expand or collapse all solver dropdowns">Expand All</button>
+                  <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="rail-solvers" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Solvers Feeds">&#9662;</button>
+                </div>
               </div>
               <div class="rail-controls">
                 <label class="sr-only" for="ov-solver-sort">Sort solver feeds</label>

@@ -319,6 +319,18 @@
         return null;
       }
     })(),
+    overviewLayout: (() => {
+      try {
+        const raw = window.localStorage.getItem("lts_overview_layout");
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      } catch (_e) {
+        return {};
+      }
+    })(),
+    _draggingHarnessGroup: null,
+    _pendingFeedRenderAfterDrag: false,
     _renderingFeeds: false,
     wizardRemoteTestDetail: null,
     wizardPreservedBackend: null,
@@ -1553,7 +1565,16 @@
       }
     }
     if (rightChanged) applyRailGeometry("right", { persist: false, skipServer: true });
-    if (feedsChanged && state.overview) renderSideFeeds(state.overview);
+    let layoutChanged = false;
+    if (canApply("overview_layout")) {
+      state.overviewLayout = normalizeOverviewLayout(prefs.overview_layout);
+      safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
+      applyOverviewLayout({ persist: false, skipServer: true });
+      applyRailGeometry("left", { persist: false, skipServer: true });
+      applyRailGeometry("right", { persist: false, skipServer: true });
+      layoutChanged = true;
+    }
+    if ((feedsChanged || layoutChanged) && state.overview) renderSideFeeds(state.overview);
   }
 
   // ---------- Theme ----------
@@ -1898,6 +1919,7 @@
     hideHelpPopover();
     state.activeTab = tab;
     document.body.classList.toggle("tab-wizard-active", tab === "wizard");
+    toggleHidden("btn-reset-layout", tab !== "overview");
     syncOverviewWideLayout();
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tab === tab);
@@ -3713,6 +3735,7 @@
     const h = state[hKey] === null ? null : Math.max(RAIL_MIN_H, Math.min(maxH, Number(state[hKey])));
 
     const rootStyle = document.documentElement.style;
+    const visuallyLeft = isLeft !== Boolean(state.overviewLayout && state.overviewLayout.rails_swapped);
     if (isAutoW) {
       rootStyle.removeProperty(isLeft ? "--rail-left-w" : "--rail-right-w");
       rootStyle.setProperty(isLeft ? "--rail-left-ml" : "--rail-right-ml", "0px");
@@ -3720,12 +3743,12 @@
     } else {
       rootStyle.setProperty(isLeft ? "--rail-left-w" : "--rail-right-w", `${w}px`);
       if (hasGutter) {
-        if (isLeft) {
-          rootStyle.setProperty("--rail-left-mr", `${g}px`);
-          rootStyle.setProperty("--rail-left-ml", `${Math.max(0, gutterW - w - g)}px`);
+        if (visuallyLeft) {
+          rootStyle.setProperty(isLeft ? "--rail-left-mr" : "--rail-right-mr", `${g}px`);
+          rootStyle.setProperty(isLeft ? "--rail-left-ml" : "--rail-right-ml", `${Math.max(0, gutterW - w - g)}px`);
         } else {
-          rootStyle.setProperty("--rail-right-ml", `${g}px`);
-          rootStyle.setProperty("--rail-right-mr", `${Math.max(0, gutterW - w - g)}px`);
+          rootStyle.setProperty(isLeft ? "--rail-left-ml" : "--rail-right-ml", `${g}px`);
+          rootStyle.setProperty(isLeft ? "--rail-left-mr" : "--rail-right-mr", `${Math.max(0, gutterW - w - g)}px`);
         }
       } else {
         rootStyle.removeProperty(isLeft ? "--rail-left-ml" : "--rail-right-ml");
@@ -3983,6 +4006,833 @@
         if (rail) ro.observe(rail);
       });
     }
+  }
+
+  // ---------- Composable Overview Windows & Gutter Harness DnD ----------
+
+  const DEFAULT_OVERVIEW_ORDER = [
+    "hero-internal",
+    "hero-external",
+    "resources",
+    "pipeline",
+    "pools",
+    "solvers",
+    "health",
+  ];
+  const DEFAULT_OVERVIEW_SPANS = {
+    "hero-internal": 6,
+    "hero-external": 6,
+    resources: 6,
+    pipeline: 6,
+    pools: 12,
+    solvers: 12,
+    health: 12,
+  };
+  const OVERVIEW_WIN_MIN_SPAN = 3;
+  const OVERVIEW_WIN_MAX_SPAN = 12;
+  const OVERVIEW_WIN_MIN_H = 120;
+  const OVERVIEW_WIN_MAX_H = 2400;
+  const VALID_COLLAPSIBLE_WINS = new Set([...DEFAULT_OVERVIEW_ORDER, "rail-overseers", "rail-solvers"]);
+  const GUTTER_GROUP_KEY_RE = /^(?:solver|overseer):[a-z0-9][a-z0-9_-]{0,40}$/;
+
+  function normalizeOverviewLayout(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return {};
+    }
+    const out = {};
+    if (Array.isArray(raw.order)) {
+      const seen = new Set();
+      const order = [];
+      raw.order.forEach((id) => {
+        if (typeof id === "string" && Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, id) && !seen.has(id)) {
+          seen.add(id);
+          order.push(id);
+        }
+      });
+      if (order.length) out.order = order;
+    }
+    if (raw.spans && typeof raw.spans === "object" && !Array.isArray(raw.spans)) {
+      const spans = {};
+      Object.keys(raw.spans).forEach((k) => {
+        if (!Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, k)) return;
+        const v = Math.round(Number(raw.spans[k]));
+        if (Number.isFinite(v)) {
+          spans[k] = Math.max(OVERVIEW_WIN_MIN_SPAN, Math.min(OVERVIEW_WIN_MAX_SPAN, v));
+        }
+      });
+      if (Object.keys(spans).length) out.spans = spans;
+    }
+    if (raw.heights && typeof raw.heights === "object" && !Array.isArray(raw.heights)) {
+      const heights = {};
+      Object.keys(raw.heights).forEach((k) => {
+        if (!Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, k)) return;
+        const val = raw.heights[k];
+        if (val === null || val === "") {
+          heights[k] = null;
+        } else {
+          const v = Math.round(Number(val));
+          if (Number.isFinite(v)) {
+            heights[k] = Math.max(OVERVIEW_WIN_MIN_H, Math.min(OVERVIEW_WIN_MAX_H, v));
+          }
+        }
+      });
+      if (Object.keys(heights).length) out.heights = heights;
+    }
+    if (raw.collapsed && typeof raw.collapsed === "object" && !Array.isArray(raw.collapsed)) {
+      const collapsed = {};
+      Object.keys(raw.collapsed).forEach((k) => {
+        if (VALID_COLLAPSIBLE_WINS.has(k) && typeof raw.collapsed[k] === "boolean") {
+          collapsed[k] = raw.collapsed[k];
+        }
+      });
+      if (Object.keys(collapsed).length) out.collapsed = collapsed;
+    }
+    if (typeof raw.rails_swapped === "boolean") {
+      out.rails_swapped = raw.rails_swapped;
+    }
+    if (raw.rail_y && typeof raw.rail_y === "object" && !Array.isArray(raw.rail_y)) {
+      const railY = {};
+      ["left", "right"].forEach((side) => {
+        if (Object.prototype.hasOwnProperty.call(raw.rail_y, side)) {
+          const v = Math.round(Number(raw.rail_y[side]));
+          if (Number.isFinite(v)) {
+            railY[side] = Math.max(0, Math.min(1200, v));
+          }
+        }
+      });
+      if (Object.keys(railY).length) out.rail_y = railY;
+    }
+    if (raw.gutter_groups && typeof raw.gutter_groups === "object" && !Array.isArray(raw.gutter_groups)) {
+      const gg = { left: [], right: [] };
+      const seen = new Set();
+      ["left", "right"].forEach((side) => {
+        const arr = raw.gutter_groups[side];
+        if (!Array.isArray(arr)) return;
+        arr.forEach((item) => {
+          if (seen.size >= 32) return;
+          if (typeof item === "string" && GUTTER_GROUP_KEY_RE.test(item) && !seen.has(item)) {
+            seen.add(item);
+            gg[side].push(item);
+          }
+        });
+      });
+      if (gg.left.length || gg.right.length) out.gutter_groups = gg;
+    }
+    return out;
+  }
+
+  function getResolvedOverviewOrder(layout) {
+    const base = Array.isArray(layout && layout.order) ? layout.order : [];
+    const seen = new Set();
+    const out = [];
+    base.forEach((id) => {
+      if (Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    });
+    DEFAULT_OVERVIEW_ORDER.forEach((id) => {
+      if (!seen.has(id)) out.push(id);
+    });
+    return out;
+  }
+
+  function isOverviewLayoutCustomized(layout) {
+    const l = layout && typeof layout === "object" ? layout : {};
+    if (Array.isArray(l.order)) {
+      const resolved = getResolvedOverviewOrder(l);
+      if (resolved.some((id, idx) => id !== DEFAULT_OVERVIEW_ORDER[idx])) return true;
+    }
+    if (l.spans && Object.keys(l.spans).some((k) => l.spans[k] !== DEFAULT_OVERVIEW_SPANS[k])) return true;
+    if (l.heights && Object.keys(l.heights).some((k) => l.heights[k] !== null && l.heights[k] !== undefined)) return true;
+    if (l.collapsed && Object.keys(l.collapsed).some((k) => Boolean(l.collapsed[k]))) return true;
+    if (l.rails_swapped) return true;
+    if (l.rail_y && ((Number(l.rail_y.left) || 0) > 0 || (Number(l.rail_y.right) || 0) > 0)) return true;
+    if (l.gutter_groups && ((l.gutter_groups.left && l.gutter_groups.left.length) || (l.gutter_groups.right && l.gutter_groups.right.length))) return true;
+    if (state.railLeftW !== null || state.railRightW !== null || state.railLeftH !== null || state.railRightH !== null || state.railLeftGap > 0 || state.railRightGap > 0) return true;
+    return false;
+  }
+
+  function persistOverviewLayout({ skipServer = false } = {}) {
+    state.overviewLayout = normalizeOverviewLayout(state.overviewLayout);
+    safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
+    if (!skipServer) {
+      saveUiPrefsToServer({ overview_layout: state.overviewLayout }, { immediate: true });
+    }
+  }
+
+  function applyOverviewLayout({ persist = false, skipServer = false } = {}) {
+    const layout = normalizeOverviewLayout(state.overviewLayout);
+    state.overviewLayout = layout;
+    const deck = $("ov-center-deck");
+    const order = getResolvedOverviewOrder(layout);
+
+    if (deck && typeof deck.querySelectorAll === "function") {
+      const byId = new Map();
+      deck.querySelectorAll(".ov-win[data-win-id]").forEach((el) => {
+        const wid = el.getAttribute("data-win-id");
+        if (wid) byId.set(wid, el);
+      });
+      const currentIds = Array.from(deck.children || [])
+        .map((c) => (typeof c.getAttribute === "function" ? c.getAttribute("data-win-id") : null))
+        .filter(Boolean);
+      const desiredIds = order.filter((id) => byId.has(id));
+      const orderDiffers =
+        desiredIds.length !== currentIds.length || desiredIds.some((id, idx) => id !== currentIds[idx]);
+      if (orderDiffers && typeof deck.appendChild === "function") {
+        desiredIds.forEach((id) => {
+          const el = byId.get(id);
+          if (el) deck.appendChild(el);
+        });
+      }
+      byId.forEach((el, id) => {
+        const span =
+          layout.spans && Object.prototype.hasOwnProperty.call(layout.spans, id)
+            ? layout.spans[id]
+            : DEFAULT_OVERVIEW_SPANS[id] || 6;
+        if (el.style && typeof el.style.setProperty === "function") {
+          el.style.setProperty("--win-span", String(span));
+        }
+        const hVal = layout.heights && Object.prototype.hasOwnProperty.call(layout.heights, id) ? layout.heights[id] : null;
+        if (hVal !== null && hVal !== undefined) {
+          if (el.style && typeof el.style.setProperty === "function") {
+            el.style.setProperty("--win-h", `${hVal}px`);
+          }
+          el.classList.add("has-custom-height");
+        } else {
+          if (el.style && typeof el.style.removeProperty === "function") {
+            el.style.removeProperty("--win-h");
+          }
+          el.classList.remove("has-custom-height");
+        }
+        const isCol = Boolean(layout.collapsed && layout.collapsed[id]);
+        el.classList.toggle("is-collapsed", isCol);
+      });
+    }
+
+    // Rail collapse states
+    const leftRailEl = $("ov-rail-overseers");
+    const rightRailEl = $("ov-rail-solvers");
+    const leftShell = leftRailEl && typeof leftRailEl.querySelector === "function" ? leftRailEl.querySelector(".rail-shell") : null;
+    const rightShell = rightRailEl && typeof rightRailEl.querySelector === "function" ? rightRailEl.querySelector(".rail-shell") : null;
+    if (leftShell) leftShell.classList.toggle("is-collapsed", Boolean(layout.collapsed && layout.collapsed["rail-overseers"]));
+    if (rightShell) rightShell.classList.toggle("is-collapsed", Boolean(layout.collapsed && layout.collapsed["rail-solvers"]));
+
+    // Sync collapse toggle button states across all 9 windows
+    if (typeof document.querySelectorAll === "function") {
+      document.querySelectorAll(".js-win-collapse[data-collapse-win]").forEach((btn) => {
+        const wid = btn.getAttribute("data-collapse-win");
+        const isCol = Boolean(wid && layout.collapsed && layout.collapsed[wid]);
+        btn.setAttribute("aria-expanded", isCol ? "false" : "true");
+        btn.title = isCol ? "Expand window" : "Collapse window";
+      });
+    }
+
+    // Rail swap & vertical offsets
+    const shellGrid = typeof document.querySelector === "function" ? document.querySelector(".ov-shell-grid") : null;
+    if (shellGrid) {
+      shellGrid.classList.toggle("rails-swapped", Boolean(layout.rails_swapped));
+    }
+    const rootStyle = document.documentElement.style;
+    if (rootStyle && typeof rootStyle.setProperty === "function") {
+      const ly = Math.max(0, Math.min(1200, Math.round(Number(layout.rail_y && layout.rail_y.left) || 0)));
+      const ry = Math.max(0, Math.min(1200, Math.round(Number(layout.rail_y && layout.rail_y.right) || 0)));
+      rootStyle.setProperty("--rail-left-y", `${ly}px`);
+      rootStyle.setProperty("--rail-right-y", `${ry}px`);
+    }
+
+    const resetBtn = $("btn-reset-layout");
+    if (resetBtn) {
+      resetBtn.classList.toggle("has-custom-layout", isOverviewLayoutCustomized(layout));
+    }
+
+    if (persist) {
+      persistOverviewLayout({ skipServer });
+    }
+    return layout;
+  }
+
+  function toggleOverviewWindowCollapse(winId, { forceState, persist = true } = {}) {
+    if (!VALID_COLLAPSIBLE_WINS.has(winId)) return false;
+    const layout = normalizeOverviewLayout(state.overviewLayout);
+    const collapsed = Object.assign({}, layout.collapsed || {});
+    const next = typeof forceState === "boolean" ? forceState : !Boolean(collapsed[winId]);
+    if (next) collapsed[winId] = true;
+    else delete collapsed[winId];
+    if (Object.keys(collapsed).length) layout.collapsed = collapsed;
+    else delete layout.collapsed;
+    state.overviewLayout = layout;
+    applyOverviewLayout({ persist });
+    return next;
+  }
+
+  function moveOverviewWindow(dragId, targetId, position = "before", { persist = true } = {}) {
+    if (!dragId || !targetId || dragId === targetId) return getResolvedOverviewOrder(state.overviewLayout);
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, dragId)) return getResolvedOverviewOrder(state.overviewLayout);
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, targetId)) return getResolvedOverviewOrder(state.overviewLayout);
+    const layout = normalizeOverviewLayout(state.overviewLayout);
+    const order = getResolvedOverviewOrder(layout).filter((id) => id !== dragId);
+    const tgtIdx = order.indexOf(targetId);
+    if (tgtIdx === -1) return order;
+    const insertIdx = position === "after" ? tgtIdx + 1 : tgtIdx;
+    order.splice(insertIdx, 0, dragId);
+    layout.order = order;
+    state.overviewLayout = layout;
+    applyOverviewLayout({ persist });
+    return order;
+  }
+
+  function resizeOverviewWindow(winId, { span, height, persist = true } = {}) {
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, winId)) return null;
+    const layout = normalizeOverviewLayout(state.overviewLayout);
+    if (span !== undefined) {
+      const spans = Object.assign({}, layout.spans || {});
+      if (span === null || span === "") {
+        delete spans[winId];
+      } else {
+        const s = Math.round(Number(span));
+        if (Number.isFinite(s)) {
+          spans[winId] = Math.max(OVERVIEW_WIN_MIN_SPAN, Math.min(OVERVIEW_WIN_MAX_SPAN, s));
+        }
+      }
+      if (Object.keys(spans).length) layout.spans = spans;
+      else delete layout.spans;
+    }
+    if (height !== undefined) {
+      const heights = Object.assign({}, layout.heights || {});
+      if (height === null || height === "") {
+        delete heights[winId];
+      } else {
+        const h = Math.round(Number(height));
+        if (Number.isFinite(h)) {
+          heights[winId] = Math.max(OVERVIEW_WIN_MIN_H, Math.min(OVERVIEW_WIN_MAX_H, h));
+        }
+      }
+      if (Object.keys(heights).length) layout.heights = heights;
+      else delete layout.heights;
+    }
+    state.overviewLayout = layout;
+    applyOverviewLayout({ persist });
+    return {
+      span: (layout.spans && layout.spans[winId]) || DEFAULT_OVERVIEW_SPANS[winId],
+      height: layout.heights && Object.prototype.hasOwnProperty.call(layout.heights, winId) ? layout.heights[winId] : null,
+    };
+  }
+
+  function resolveGutterGroups(data) {
+    const feeds = data && data.feeds && typeof data.feeds === "object" ? data.feeds : {};
+    const ovItems = sortFeedEntries(Array.isArray(feeds.overseers) ? feeds.overseers : [], "harness");
+    const svItems = sortFeedEntries(Array.isArray(feeds.solvers) ? feeds.solvers : [], "harness");
+
+    const allGroups = new Map();
+    const addItems = (items, kind) => {
+      items.forEach((it) => {
+        const hk = String(it.harness || "generic-mcp");
+        const gKey = `${kind}:${hk}`;
+        if (!allGroups.has(gKey)) {
+          allGroups.set(gKey, { key: gKey, kind, harness: hk, members: [] });
+        }
+        allGroups.get(gKey).members.push(it);
+      });
+    };
+    addItems(ovItems, "overseer");
+    addItems(svItems, "solver");
+
+    const saved = (state.overviewLayout && state.overviewLayout.gutter_groups) || {};
+    const assigned = new Set();
+    const left = [];
+    const right = [];
+    const placeList = (arr, target) => {
+      if (!Array.isArray(arr)) return;
+      arr.forEach((k) => {
+        if (assigned.has(k) || !allGroups.has(k)) return;
+        assigned.add(k);
+        target.push(allGroups.get(k));
+      });
+    };
+    placeList(saved.left, left);
+    placeList(saved.right, right);
+    allGroups.forEach((grp, key) => {
+      if (assigned.has(key)) return;
+      assigned.add(key);
+      if (grp.kind === "overseer") left.push(grp);
+      else right.push(grp);
+    });
+    return { left, right };
+  }
+
+  function moveHarnessGroupToGutter(groupKey, targetSide, { beforeKey = null, afterKey = null, persist = true } = {}) {
+    if (!GUTTER_GROUP_KEY_RE.test(String(groupKey || ""))) return null;
+    const side = targetSide === "left" ? "left" : "right";
+    const resolved = resolveGutterGroups(state.overview || {});
+    const layout = normalizeOverviewLayout(state.overviewLayout);
+    const prevGG = layout.gutter_groups || {};
+
+    const seed = (s, entries) => {
+      const seen = new Set();
+      const out = [];
+      entries.forEach((g) => {
+        if (!seen.has(g.key)) {
+          seen.add(g.key);
+          out.push(g.key);
+        }
+      });
+      if (Array.isArray(prevGG[s])) {
+        prevGG[s].forEach((k) => {
+          if (GUTTER_GROUP_KEY_RE.test(k) && !seen.has(k)) {
+            seen.add(k);
+            out.push(k);
+          }
+        });
+      }
+      return out;
+    };
+
+    const lists = {
+      left: seed("left", resolved.left).filter((k) => k !== groupKey),
+      right: seed("right", resolved.right).filter((k) => k !== groupKey),
+    };
+    const tgt = lists[side];
+    let insertIdx = tgt.length;
+    if (beforeKey && tgt.includes(beforeKey)) {
+      insertIdx = tgt.indexOf(beforeKey);
+    } else if (afterKey && tgt.includes(afterKey)) {
+      insertIdx = tgt.indexOf(afterKey) + 1;
+    }
+    tgt.splice(insertIdx, 0, groupKey);
+
+    layout.gutter_groups = {
+      left: lists.left.slice(0, 32),
+      right: lists.right.slice(0, Math.max(0, 32 - lists.left.length)),
+    };
+    state.overviewLayout = layout;
+    if (persist) {
+      persistOverviewLayout();
+    }
+    if (state.overview) renderSideFeeds(state.overview);
+    return layout.gutter_groups;
+  }
+
+  function resetOverviewLayout({ persist = true } = {}) {
+    state.overviewLayout = {};
+    applyOverviewLayout({ persist });
+    applyRailGeometry("left", { width: null, gap: 0, height: null, persist });
+    applyRailGeometry("right", { width: null, gap: 0, height: null, persist });
+    if (state.overview) renderSideFeeds(state.overview);
+    if (persist && typeof toast === "function") {
+      toast("Overview layout reset to default", "info");
+    }
+  }
+
+  let _winSizeBadgeEl = null;
+  function showWinSizeBadge(text, clientX, clientY) {
+    if (!_winSizeBadgeEl) {
+      _winSizeBadgeEl = document.createElement("div");
+      _winSizeBadgeEl.className = "win-size-badge mono";
+      document.body.appendChild(_winSizeBadgeEl);
+    }
+    _winSizeBadgeEl.textContent = text;
+    _winSizeBadgeEl.style.left = `${Math.round(clientX + 14)}px`;
+    _winSizeBadgeEl.style.top = `${Math.round(clientY + 14)}px`;
+  }
+  function hideWinSizeBadge() {
+    if (_winSizeBadgeEl) {
+      _winSizeBadgeEl.remove();
+      _winSizeBadgeEl = null;
+    }
+  }
+
+  function initOverviewComposability() {
+    applyOverviewLayout({ persist: false });
+    toggleHidden("btn-reset-layout", state.activeTab !== "overview");
+
+    const resetBtn = $("btn-reset-layout");
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => resetOverviewLayout({ persist: true }));
+    }
+
+    const overviewPanel = $("panel-overview");
+    if (overviewPanel) {
+      overviewPanel.addEventListener("click", (ev) => {
+        const t = ev.target instanceof Element ? ev.target : null;
+        if (!t) return;
+        const colBtn = t.closest(".js-win-collapse[data-collapse-win]");
+        if (!colBtn) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const wid = colBtn.getAttribute("data-collapse-win");
+        if (wid) toggleOverviewWindowCollapse(wid, { persist: true });
+      });
+    }
+
+    // Center window drag-to-move (pointer drag with 6px threshold)
+    const deck = $("ov-center-deck");
+    if (deck) {
+      deck.querySelectorAll("[data-win-drag-handle]").forEach((handle) => {
+        handle.addEventListener("pointerdown", (ev) => {
+          if (ev.button !== 0) return;
+          const t = ev.target instanceof Element ? ev.target : null;
+          if (t && t.closest("button, a, input, select, textarea, .help-tip, .win-collapse-btn, .win-resize-handle")) {
+            return;
+          }
+          const dragId = handle.getAttribute("data-win-drag-handle");
+          const winEl = handle.closest(".ov-win[data-win-id]");
+          if (!dragId || !winEl) return;
+          const startX = ev.clientX;
+          const startY = ev.clientY;
+          let active = false;
+          let dropTarget = null;
+          let dropPos = "before";
+
+          const clearDropMarks = () => {
+            deck.querySelectorAll(".ov-win.is-drop-before, .ov-win.is-drop-after").forEach((el) => {
+              el.classList.remove("is-drop-before", "is-drop-after");
+            });
+          };
+
+          const onMove = (mEv) => {
+            if (!active) {
+              if (Math.hypot(mEv.clientX - startX, mEv.clientY - startY) < 6) return;
+              active = true;
+              winEl.classList.add("is-dragging-win");
+              document.body.classList.add("is-resizing-win");
+              document.documentElement.style.setProperty("--win-drag-pointer", "grabbing");
+            }
+            mEv.preventDefault();
+            clearDropMarks();
+            dropTarget = null;
+            const under = document.elementFromPoint(mEv.clientX, mEv.clientY);
+            const cand = under && typeof under.closest === "function" ? under.closest(".ov-win[data-win-id]") : null;
+            if (cand && cand !== winEl && deck.contains(cand)) {
+              const r = cand.getBoundingClientRect();
+              const midY = r.top + r.height / 2;
+              dropPos = mEv.clientY < midY ? "before" : "after";
+              dropTarget = cand;
+              cand.classList.add(dropPos === "before" ? "is-drop-before" : "is-drop-after");
+            }
+          };
+
+          const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
+            winEl.classList.remove("is-dragging-win");
+            document.body.classList.remove("is-resizing-win");
+            document.documentElement.style.removeProperty("--win-drag-pointer");
+            clearDropMarks();
+            if (active && dropTarget) {
+              const tgtId = dropTarget.getAttribute("data-win-id");
+              if (tgtId) moveOverviewWindow(dragId, tgtId, dropPos, { persist: true });
+            }
+          };
+
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onUp);
+        });
+      });
+
+      // Center window 2D edge/corner resize handles
+      const pointerMap = {
+        w: "ew-resize",
+        e: "ew-resize",
+        s: "ns-resize",
+        sw: "nesw-resize",
+        se: "nwse-resize",
+      };
+      deck.querySelectorAll(".win-resize-handle[data-win-resize][data-resize-dir]").forEach((handle) => {
+        const winId = handle.getAttribute("data-win-resize");
+        const dir = String(handle.getAttribute("data-resize-dir") || "").toLowerCase();
+        const winEl = handle.closest(".ov-win[data-win-id]");
+        if (!winId || !winEl || !pointerMap[dir]) return;
+
+        handle.addEventListener("pointerdown", (ev) => {
+          if (ev.button !== 0) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          const deckRect = deck.getBoundingClientRect();
+          const winRect = winEl.getBoundingClientRect();
+          const colUnit = Math.max(24, deckRect.width / 12);
+          const startX = ev.clientX;
+          const startY = ev.clientY;
+          const startW = winRect.width;
+          const startH = winRect.height;
+          let nextSpan;
+          let nextH;
+          let moved = false;
+
+          document.documentElement.style.setProperty("--win-drag-pointer", pointerMap[dir]);
+          handle.classList.add("is-dragging");
+          document.body.classList.add("is-resizing-win");
+
+          const onMove = (mEv) => {
+            const dx = mEv.clientX - startX;
+            const dy = mEv.clientY - startY;
+            if (!moved && dx === 0 && dy === 0) return;
+            moved = true;
+            const patch = { persist: false };
+            const badgeParts = [];
+            if (dir.includes("w") || dir.includes("e")) {
+              const effW = dir.includes("w") ? startW - dx : startW + dx;
+              nextSpan = Math.max(
+                OVERVIEW_WIN_MIN_SPAN,
+                Math.min(OVERVIEW_WIN_MAX_SPAN, Math.round(effW / colUnit))
+              );
+              patch.span = nextSpan;
+              badgeParts.push(`${nextSpan}/12`);
+            }
+            if (dir.includes("s")) {
+              nextH = Math.max(
+                OVERVIEW_WIN_MIN_H,
+                Math.min(OVERVIEW_WIN_MAX_H, Math.round(startH + dy))
+              );
+              patch.height = nextH;
+              badgeParts.push(`${nextH}px`);
+            }
+            resizeOverviewWindow(winId, patch);
+            if (badgeParts.length) showWinSizeBadge(badgeParts.join(" · "), mEv.clientX, mEv.clientY);
+          };
+
+          const onUp = () => {
+            handle.classList.remove("is-dragging");
+            document.body.classList.remove("is-resizing-win");
+            document.documentElement.style.removeProperty("--win-drag-pointer");
+            hideWinSizeBadge();
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
+            if (moved) {
+              const finalPatch = { persist: true };
+              if (nextSpan !== undefined) finalPatch.span = nextSpan;
+              if (nextH !== undefined) finalPatch.height = nextH;
+              resizeOverviewWindow(winId, finalPatch);
+            }
+          };
+
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onUp);
+        });
+
+        handle.addEventListener("dblclick", (ev) => {
+          ev.stopPropagation();
+          if (dir === "w" || dir === "e") {
+            resizeOverviewWindow(winId, { span: null, persist: true });
+          } else if (dir === "s") {
+            resizeOverviewWindow(winId, { height: null, persist: true });
+          } else {
+            resizeOverviewWindow(winId, { span: null, height: null, persist: true });
+          }
+        });
+
+        handle.addEventListener("keydown", (ev) => {
+          if (ev.key === "Home") {
+            ev.preventDefault();
+            if (dir === "w" || dir === "e") resizeOverviewWindow(winId, { span: null, persist: true });
+            else if (dir === "s") resizeOverviewWindow(winId, { height: null, persist: true });
+            else resizeOverviewWindow(winId, { span: null, height: null, persist: true });
+            return;
+          }
+          const curLayout = normalizeOverviewLayout(state.overviewLayout);
+          const curSpan = (curLayout.spans && curLayout.spans[winId]) || DEFAULT_OVERVIEW_SPANS[winId] || 6;
+          if ((dir === "w" || dir === "e") && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+            ev.preventDefault();
+            const delta = ev.key === "ArrowRight" ? 1 : -1;
+            const signed = dir === "w" ? -delta : delta;
+            resizeOverviewWindow(winId, { span: curSpan + signed, persist: true });
+          } else if (dir === "s" && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+            ev.preventDefault();
+            const curH = Math.round(winEl.getBoundingClientRect().height);
+            const dy = ev.key === "ArrowDown" ? (ev.shiftKey ? 64 : 24) : -(ev.shiftKey ? 64 : 24);
+            resizeOverviewWindow(winId, { height: curH + dy, persist: true });
+          }
+        });
+      });
+    }
+
+    // Side rail vertical shift & Left <-> Right swap
+    ["left", "right"].forEach((side) => {
+      const railEl = $(side === "left" ? "ov-rail-overseers" : "ov-rail-solvers");
+      const otherEl = $(side === "left" ? "ov-rail-solvers" : "ov-rail-overseers");
+      const head = railEl && typeof railEl.querySelector === "function" ? railEl.querySelector(".rail-head") : null;
+      const otherShell = otherEl && typeof otherEl.querySelector === "function" ? otherEl.querySelector(".rail-shell") : null;
+      if (!railEl || !head) return;
+
+      head.addEventListener("dblclick", (ev) => {
+        const t = ev.target instanceof Element ? ev.target : null;
+        if (t && t.closest("button, select, input, a")) return;
+        const layout = normalizeOverviewLayout(state.overviewLayout);
+        const railY = Object.assign({}, layout.rail_y || {});
+        railY[side] = 0;
+        layout.rail_y = railY;
+        state.overviewLayout = layout;
+        applyOverviewLayout({ persist: true });
+      });
+
+      head.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0) return;
+        const t = ev.target instanceof Element ? ev.target : null;
+        if (t && t.closest("button, select, input, a, .win-collapse-btn")) return;
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const startOffset = Number(state.overviewLayout.rail_y && state.overviewLayout.rail_y[side]) || 0;
+        let active = false;
+        let willSwap = false;
+        let nextY = startOffset;
+
+        const onMove = (mEv) => {
+          const dx = mEv.clientX - startX;
+          const dy = mEv.clientY - startY;
+          if (!active) {
+            if (Math.hypot(dx, dy) < 6) return;
+            active = true;
+            document.body.classList.add("is-resizing-win");
+            document.documentElement.style.setProperty("--win-drag-pointer", "grabbing");
+          }
+          mEv.preventDefault();
+          nextY = Math.max(0, Math.min(1200, Math.round(startOffset + dy)));
+          const layout = normalizeOverviewLayout(state.overviewLayout);
+          const railY = Object.assign({}, layout.rail_y || {});
+          railY[side] = nextY;
+          layout.rail_y = railY;
+          state.overviewLayout = layout;
+          applyOverviewLayout({ persist: false });
+
+          willSwap = false;
+          if (otherEl) {
+            const or = otherEl.getBoundingClientRect();
+            if (mEv.clientX >= or.left && mEv.clientX <= or.right) {
+              willSwap = true;
+            }
+          }
+          if (otherShell) otherShell.classList.toggle("is-rail-swap-target", willSwap);
+        };
+
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          document.body.classList.remove("is-resizing-win");
+          document.documentElement.style.removeProperty("--win-drag-pointer");
+          if (otherShell) otherShell.classList.remove("is-rail-swap-target");
+          if (!active) return;
+          if (willSwap) {
+            const layout = normalizeOverviewLayout(state.overviewLayout);
+            layout.rails_swapped = !Boolean(layout.rails_swapped);
+            state.overviewLayout = layout;
+            applyOverviewLayout({ persist: true });
+            applyRailGeometry("left", { persist: false, skipServer: true });
+            applyRailGeometry("right", { persist: false, skipServer: true });
+          } else {
+            persistOverviewLayout();
+            applyOverviewLayout({ persist: false });
+          }
+        };
+
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+    });
+
+    // Harness-group HTML5 Drag-and-Drop inside & across both gutters
+    const clearHarnessDropClasses = () => {
+      document.querySelectorAll(".feed-harness-group.is-drop-before, .feed-harness-group.is-drop-after, .feed-harness-group.is-dragging-group").forEach((el) => {
+        el.classList.remove("is-drop-before", "is-drop-after", "is-dragging-group");
+      });
+      document.querySelectorAll(".rail-groups.is-gutter-drop-target").forEach((el) => {
+        el.classList.remove("is-gutter-drop-target");
+      });
+    };
+
+    [
+      { side: "left", listId: "ov-overseer-feeds-list" },
+      { side: "right", listId: "ov-solver-feeds-list" },
+    ].forEach(({ side, listId }) => {
+      const listEl = $(listId);
+      if (!listEl) return;
+
+      listEl.addEventListener("dragstart", (ev) => {
+        const t = ev.target instanceof Element ? ev.target : null;
+        const grp = t && typeof t.closest === "function" ? t.closest(".feed-harness-group[data-feed-group-key]") : null;
+        if (!grp) return;
+        const inBody = t && typeof t.closest === "function" ? t.closest(".feed-harness-body") : null;
+        if (inBody) {
+          ev.preventDefault();
+          return;
+        }
+        const gKey = grp.getAttribute("data-feed-group-key") || "";
+        if (!GUTTER_GROUP_KEY_RE.test(gKey)) return;
+        state._draggingHarnessGroup = gKey;
+        state._pendingFeedRenderAfterDrag = false;
+        grp.classList.add("is-dragging-group");
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = "move";
+          try {
+            ev.dataTransfer.setData("text/plain", gKey);
+          } catch (_e) {
+            // Ignore restricted synthetic DataTransfer
+          }
+        }
+      });
+
+      listEl.addEventListener("dragover", (ev) => {
+        if (!state._draggingHarnessGroup) return;
+        ev.preventDefault();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+        clearHarnessDropClasses();
+        const draggedEl = document.querySelector(`[data-feed-group-key="${state._draggingHarnessGroup}"]`);
+        if (draggedEl) draggedEl.classList.add("is-dragging-group");
+        const t = ev.target instanceof Element ? ev.target : null;
+        const overGrp = t && typeof t.closest === "function" ? t.closest(".feed-harness-group[data-feed-group-key]") : null;
+        if (overGrp && overGrp.getAttribute("data-feed-group-key") !== state._draggingHarnessGroup) {
+          const r = overGrp.getBoundingClientRect();
+          const before = ev.clientY < r.top + r.height / 2;
+          overGrp.classList.add(before ? "is-drop-before" : "is-drop-after");
+        } else {
+          listEl.classList.add("is-gutter-drop-target");
+        }
+      });
+
+      listEl.addEventListener("dragleave", (ev) => {
+        if (!state._draggingHarnessGroup) return;
+        if (ev.relatedTarget && listEl.contains(ev.relatedTarget)) return;
+        listEl.classList.remove("is-gutter-drop-target");
+      });
+
+      listEl.addEventListener("drop", (ev) => {
+        const dragKey =
+          state._draggingHarnessGroup ||
+          (ev.dataTransfer && typeof ev.dataTransfer.getData === "function"
+            ? ev.dataTransfer.getData("text/plain")
+            : "");
+        if (!dragKey || !GUTTER_GROUP_KEY_RE.test(dragKey)) return;
+        ev.preventDefault();
+        const t = ev.target instanceof Element ? ev.target : null;
+        const overGrp = t && typeof t.closest === "function" ? t.closest(".feed-harness-group[data-feed-group-key]") : null;
+        let beforeKey = null;
+        let afterKey = null;
+        if (overGrp && overGrp.getAttribute("data-feed-group-key") !== dragKey) {
+          const targetKey = overGrp.getAttribute("data-feed-group-key");
+          const r = overGrp.getBoundingClientRect();
+          if (ev.clientY < r.top + r.height / 2) beforeKey = targetKey;
+          else afterKey = targetKey;
+        }
+        state._draggingHarnessGroup = null;
+        state._pendingFeedRenderAfterDrag = false;
+        clearHarnessDropClasses();
+        moveHarnessGroupToGutter(dragKey, side, { beforeKey, afterKey, persist: true });
+      });
+
+      listEl.addEventListener("dragend", () => {
+        state._draggingHarnessGroup = null;
+        clearHarnessDropClasses();
+        if (state._pendingFeedRenderAfterDrag && state.overview) {
+          state._pendingFeedRenderAfterDrag = false;
+          renderSideFeeds(state.overview);
+        }
+      });
+    });
   }
 
   function formatTxTimestamp(rawTs) {
@@ -4330,8 +5180,11 @@
     </details>`;
   }
 
-  function computeRailRenderSig(kind, list, mode) {
-    const itemSigs = sortFeedEntries(list, mode).map((it) => {
+  function computeRailRenderSig(kind, list, mode, groupEntries = null) {
+    const orderedItems = groupEntries
+      ? groupEntries.reduce((acc, grp) => acc.concat(grp.members), [])
+      : sortFeedEntries(list, mode);
+    const itemSigs = orderedItems.map((it) => {
       const id = String(it.id || `${kind}:${it.label || ""}`);
       const isOpen = state.openFeedItems.has(id);
       const viewMode = getFeedViewMode(id);
@@ -4371,17 +5224,20 @@
         shortHash(txSig),
       ].join("~");
     });
+    const grpOrderSig = groupEntries ? groupEntries.map((g) => g.key).join(",") : "";
     const closedGrpSig = Array.from(state.closedFeedGroups)
-      .filter((k) => k.startsWith(`${kind}:`))
       .sort()
       .join(",");
-    return `${mode}::${closedGrpSig}::${itemSigs.join(";;")}`;
+    return `${mode}::${grpOrderSig}::${closedGrpSig}::${itemSigs.join(";;")}`;
   }
 
-  function renderSideFeedRail({ kind, items, sortMode, listEl, countEl, toggleBtn }) {
+  function renderSideFeedRail({ kind, items, sortMode, listEl, countEl, toggleBtn, harnessGroups = null }) {
     if (!listEl) return;
     const mode = normalizeFeedSort(sortMode);
-    const list = Array.isArray(items) ? items : [];
+    const useCustomGroups = mode === "harness" && Array.isArray(harnessGroups);
+    const list = useCustomGroups
+      ? harnessGroups.reduce((acc, grp) => acc.concat(grp.members), [])
+      : (Array.isArray(items) ? items : []);
     if (countEl) countEl.textContent = String(list.length);
 
     if (!list.length) {
@@ -4396,7 +5252,7 @@
       toggleBtn.textContent = allOpen ? "Collapse All" : "Expand All";
     }
 
-    const nextSig = computeRailRenderSig(kind, list, mode);
+    const nextSig = computeRailRenderSig(kind, list, mode, useCustomGroups ? harnessGroups : null);
     if (nextSig === railRenderSigs[kind] && listEl.children.length > 0) {
       return;
     }
@@ -4413,19 +5269,32 @@
     const sorted = sortFeedEntries(list, mode);
     let html = "";
     if (mode === "harness") {
-      const groups = new Map();
-      sorted.forEach((it) => {
-        const hk = String(it.harness || "generic-mcp");
-        if (!groups.has(hk)) groups.set(hk, []);
-        groups.get(hk).push(it);
-      });
-      groups.forEach((members, hk) => {
-        const gKey = `${kind}:${hk}`;
+      const groupList = useCustomGroups
+        ? harnessGroups
+        : (() => {
+            const groups = new Map();
+            sorted.forEach((it) => {
+              const hk = String(it.harness || "generic-mcp");
+              if (!groups.has(hk)) groups.set(hk, []);
+              groups.get(hk).push(it);
+            });
+            return Array.from(groups.entries()).map(([hk, members]) => ({
+              key: `${kind}:${hk}`,
+              kind,
+              harness: hk,
+              members,
+            }));
+          })();
+      groupList.forEach(({ key: gKey, kind: grpKind, harness: hk, members }) => {
         const gOpen = !state.closedFeedGroups.has(gKey);
-        const itemsHtml = members.map((m) => buildFeedDropdownHtml(m, kind, mode)).join("");
-        html += `<details class="feed-harness-group" data-feed-group-key="${esc(gKey)}"${gOpen ? " open" : ""}>
+        const itemsHtml = members.map((m) => buildFeedDropdownHtml(m, grpKind, mode)).join("");
+        const roleTag =
+          grpKind !== kind
+            ? `<span class="harness-role-tag">${grpKind === "solver" ? "Solvers" : "Overseers"}</span>`
+            : "";
+        html += `<details class="feed-harness-group" draggable="true" data-feed-group-key="${esc(gKey)}" data-feed-kind="${esc(grpKind)}" data-harness-key="${esc(hk)}"${gOpen ? " open" : ""}>
           <summary class="feed-harness-summary">
-            <span class="feed-harness-summary-left"><span class="feed-chevron" aria-hidden="true">&#9656;</span><span>${esc(harnessGroupTitle(hk, kind))}</span></span>
+            <span class="feed-harness-summary-left"><span class="harness-drag-grip" title="Drag to reorder or move between gutters" aria-hidden="true">&#8942;&#8942;</span><span class="feed-chevron" aria-hidden="true">&#9656;</span><span>${esc(harnessGroupTitle(hk, grpKind))}</span>${roleTag}</span>
             <span class="rail-count mono">${esc(members.length)}</span>
           </summary>
           <div class="feed-harness-body">${itemsHtml}</div>
@@ -4467,30 +5336,39 @@
   }
 
   function renderSideFeeds(data) {
+    if (state._draggingHarnessGroup) {
+      state._pendingFeedRenderAfterDrag = true;
+      return;
+    }
     const feeds = data && data.feeds && typeof data.feeds === "object" ? data.feeds : {};
+    const ovSort = normalizeFeedSort(state.overseerFeedSort);
+    const svSort = normalizeFeedSort(state.solverFeedSort);
     const ovSortEl = $("ov-overseer-sort");
     const svSortEl = $("ov-solver-sort");
-    if (ovSortEl && ovSortEl.value !== normalizeFeedSort(state.overseerFeedSort)) {
-      ovSortEl.value = normalizeFeedSort(state.overseerFeedSort);
+    if (ovSortEl && ovSortEl.value !== ovSort) {
+      ovSortEl.value = ovSort;
     }
-    if (svSortEl && svSortEl.value !== normalizeFeedSort(state.solverFeedSort)) {
-      svSortEl.value = normalizeFeedSort(state.solverFeedSort);
+    if (svSortEl && svSortEl.value !== svSort) {
+      svSortEl.value = svSort;
     }
+    const grouped = ovSort === "harness" || svSort === "harness" ? resolveGutterGroups(data) : null;
     renderSideFeedRail({
       kind: "overseer",
       items: feeds.overseers || [],
-      sortMode: state.overseerFeedSort,
+      sortMode: ovSort,
       listEl: $("ov-overseer-feeds-list"),
       countEl: $("ov-overseer-feed-count"),
       toggleBtn: $("btn-overseer-feeds-toggle"),
+      harnessGroups: ovSort === "harness" && grouped ? grouped.left : null,
     });
     renderSideFeedRail({
       kind: "solver",
       items: feeds.solvers || [],
-      sortMode: state.solverFeedSort,
+      sortMode: svSort,
       listEl: $("ov-solver-feeds-list"),
       countEl: $("ov-solver-feed-count"),
       toggleBtn: $("btn-solver-feeds-toggle"),
+      harnessGroups: svSort === "harness" && grouped ? grouped.right : null,
     });
   }
 
@@ -14903,6 +15781,7 @@
     initUiOpacity();
     initBgAnimations();
     initRailResizers();
+    initOverviewComposability();
     bindEvents();
     initHelpPopovers();
     initCrossTabSync();
@@ -14983,6 +15862,14 @@
     globalThis.__LTS_TEST_EXPORTS__ = {
       state,
       applyRailGeometry,
+      normalizeOverviewLayout,
+      applyOverviewLayout,
+      toggleOverviewWindowCollapse,
+      moveOverviewWindow,
+      resizeOverviewWindow,
+      moveHarnessGroupToGutter,
+      resetOverviewLayout,
+      renderSideFeeds,
       readSettingsFormPayload,
       normalizePoolForEditor,
       makeSmartPoolName,

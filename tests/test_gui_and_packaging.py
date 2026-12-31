@@ -5385,6 +5385,41 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["ui_prefs"], saved)
 
+        # Verify overview_layout sanitization, clamping, and cross-gutter deduplication
+        st_ov, _, raw_ov = c2.request(
+            "POST",
+            "/api/ui-prefs",
+            headers={"Content-Type": "application/json", "X-LTS-Token": tok2, "Origin": srv2.base_url},
+            body=json.dumps(
+                {
+                    "overview_layout": {
+                        "order": ["health", "bad-id", "health", "solvers"],
+                        "spans": {"health": 2, "solvers": 99, "bad-id": 6},
+                        "heights": {"health": 50, "solvers": 5000, "resources": None},
+                        "collapsed": {"pipeline": True, "rail-overseers": True, "bad-id": True, "solvers": "yes"},
+                        "rails_swapped": True,
+                        "rail_y": {"left": -10, "right": 3000, "bogus": 5},
+                        "gutter_groups": {
+                            "left": ["overseer:codex", "solver:claude-code", "INVALID KEY", "overseer:codex"],
+                            "right": ["solver:claude-code", "solver:codex", "../evil"],
+                        },
+                    }
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(st_ov, 200, raw_ov)
+        ov_layout = json.loads(raw_ov)["ui_prefs"]["overview_layout"]
+        self.assertEqual(ov_layout["order"], ["health", "solvers"])
+        self.assertEqual(ov_layout["spans"], {"health": 3, "solvers": 12})
+        self.assertEqual(ov_layout["heights"], {"health": 120, "solvers": 2400, "resources": None})
+        self.assertEqual(ov_layout["collapsed"], {"pipeline": True, "rail-overseers": True})
+        self.assertIs(ov_layout["rails_swapped"], True)
+        self.assertEqual(ov_layout["rail_y"], {"left": 0, "right": 1200})
+        self.assertEqual(
+            ov_layout["gutter_groups"],
+            {"left": ["overseer:codex", "solver:claude-code"], "right": ["solver:codex"]},
+        )
+
         # Static frontend contracts
         js = (REPO_ROOT / "lts_fleet" / "web" / "app.js").read_text(encoding="utf-8")
         for tok in ("/api/ui-prefs", "saveUiPrefsToServer", "applyServerUiPrefs", "ui_prefs_changed"):

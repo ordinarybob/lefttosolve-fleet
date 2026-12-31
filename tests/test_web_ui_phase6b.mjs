@@ -2765,3 +2765,135 @@ test("Problem Solvers table locks column widths and prevents mid-word status bre
   assert.match(tbodyHtml, /solver-live-compile-text/);
   assert.match(tbodyHtml, /Checking NoThinTileB\.lean \(12s\)/);
 });
+
+test("Overview windows are composable (collapsible, movable, resizable) and gutter harness groups move across rails", () => {
+  const webDir = path.dirname(APP_JS_PATH);
+  const indexHtml = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
+  assert.match(indexHtml, /id="btn-reset-layout"/);
+  assert.match(indexHtml, /id="ov-center-deck"/);
+  for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "pools", "solvers", "health"]) {
+    assert.match(indexHtml, new RegExp(`data-win-id="${wid}"`));
+    assert.match(indexHtml, new RegExp(`data-collapse-win="${wid}"`));
+    assert.match(indexHtml, new RegExp(`data-win-drag-handle="${wid}"`));
+    for (const dir of ["w", "e", "s", "sw", "se"]) {
+      assert.match(indexHtml, new RegExp(`data-win-resize="${wid}"[^>]*data-resize-dir="${dir}"`));
+    }
+  }
+  for (const rw of ["rail-overseers", "rail-solvers"]) {
+    assert.match(indexHtml, new RegExp(`data-collapse-win="${rw}"`));
+  }
+  assert.match(indexHtml, /data-rail-drag="left"/);
+  assert.match(indexHtml, /data-rail-drag="right"/);
+
+  const sb = makeSandbox({
+    prefillElements: [
+      ["ov-center-deck", "div"],
+      ["ov-rail-overseers", "aside"],
+      ["ov-rail-solvers", "aside"],
+      ["ov-overseer-feeds-list", "div"],
+      ["ov-solver-feeds-list", "div"],
+      ["ov-overseer-feed-count", "span"],
+      ["ov-solver-feed-count", "span"],
+      ["btn-overseer-feeds-toggle", "button"],
+      ["btn-solver-feeds-toggle", "button"],
+      ["btn-reset-layout", "button"],
+    ],
+  });
+
+  // Populate deck window nodes and rail shells
+  const deck = sb.document.getElementById("ov-center-deck");
+  const winEls = new Map();
+  for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "pools", "solvers", "health"]) {
+    const el = sb.document.createElement("article");
+    el.className = "card ov-win";
+    el.setAttribute("data-win-id", wid);
+    deck.appendChild(el);
+    winEls.set(wid, el);
+  }
+  const leftShell = sb.document.createElement("div");
+  leftShell.className = "rail-shell";
+  sb.document.getElementById("ov-rail-overseers").appendChild(leftShell);
+  const rightShell = sb.document.createElement("div");
+  rightShell.className = "rail-shell";
+  sb.document.getElementById("ov-rail-solvers").appendChild(rightShell);
+
+  // Collapse center window & gutter rail
+  assert.equal(sb.exports.toggleOverviewWindowCollapse("resources", { persist: true }), true);
+  assert.equal(winEls.get("resources").classList.contains("is-collapsed"), true);
+  assert.equal(sb.exports.toggleOverviewWindowCollapse("rail-overseers", { persist: true }), true);
+  assert.equal(leftShell.classList.contains("is-collapsed"), true);
+
+  // Reorder center windows
+  const newOrder = sb.exports.moveOverviewWindow("health", "hero-internal", "before", { persist: true });
+  assert.equal(newOrder[0], "health");
+  assert.equal(deck.children[0].getAttribute("data-win-id"), "health");
+
+  // Resize center window (clamped)
+  const sz = sb.exports.resizeOverviewWindow("resources", { span: 99, height: 50, persist: true });
+  assert.equal(sz.span, 12);
+  assert.equal(sz.height, 120);
+  assert.equal(winEls.get("resources").classList.contains("has-custom-height"), true);
+
+  // Apply server ui_prefs overview_layout
+  sb.exports.applyServerUiPrefs({
+    overview_layout: {
+      order: ["solvers", "health"],
+      spans: { solvers: 8, resources: 1 },
+      heights: { solvers: 420 },
+      collapsed: { pipeline: true, "rail-solvers": true },
+      rails_swapped: true,
+      rail_y: { left: 40, right: 20 },
+      gutter_groups: { left: ["overseer:codex", "solver:claude-code"], right: ["solver:codex"] },
+    },
+  });
+  assert.equal(sb.exports.state.overviewLayout.spans.solvers, 8);
+  assert.equal(sb.exports.state.overviewLayout.spans.resources, 3);
+  assert.equal(sb.exports.state.overviewLayout.heights.solvers, 420);
+  assert.equal(winEls.get("pipeline").classList.contains("is-collapsed"), true);
+  assert.equal(rightShell.classList.contains("is-collapsed"), true);
+
+  // Gutter harness DnD: move solver harness group to left gutter and overseer group to right gutter
+  sb.exports.state.overview = {
+    feeds: {
+      overseers: [
+        { id: "ov:codex", harness: "codex", label: "Codex Overseer", events: [] },
+        { id: "ov:claude", harness: "claude-code", label: "Claude Overseer", events: [] },
+      ],
+      solvers: [
+        { id: "sv:codex", harness: "codex", label: "solver-a", worker: "a", events: [] },
+        { id: "sv:claude", harness: "claude-code", label: "solver-b", worker: "b", events: [] },
+      ],
+    },
+  };
+  sb.exports.state.overviewLayout = {};
+  sb.exports.renderSideFeeds(sb.exports.state.overview);
+  assert.match(sb.document.getElementById("ov-overseer-feeds-list").innerHTML, /data-feed-group-key="overseer:codex"/);
+  assert.match(sb.document.getElementById("ov-solver-feeds-list").innerHTML, /data-feed-group-key="solver:claude-code"/);
+
+  // Move solver:claude-code from right -> left before overseer:codex
+  sb.exports.moveHarnessGroupToGutter("solver:claude-code", "left", { beforeKey: "overseer:codex", persist: true });
+  const leftHtml = sb.document.getElementById("ov-overseer-feeds-list").innerHTML;
+  const rightHtml = sb.document.getElementById("ov-solver-feeds-list").innerHTML;
+  assert.match(leftHtml, /data-feed-group-key="solver:claude-code"/);
+  assert.match(leftHtml, /harness-role-tag">Solvers<\/span>/);
+  assert.doesNotMatch(rightHtml, /data-feed-group-key="solver:claude-code"/);
+  assert.ok(leftHtml.indexOf("solver:claude-code") < leftHtml.indexOf("overseer:codex"));
+
+  // Move overseer:claude-code from left -> right after solver:codex
+  sb.exports.moveHarnessGroupToGutter("overseer:claude-code", "right", { afterKey: "solver:codex", persist: true });
+  const rightHtml2 = sb.document.getElementById("ov-solver-feeds-list").innerHTML;
+  assert.match(rightHtml2, /data-feed-group-key="overseer:claude-code"/);
+  assert.match(rightHtml2, /harness-role-tag">Overseers<\/span>/);
+  assert.ok(rightHtml2.indexOf("solver:codex") < rightHtml2.indexOf("overseer:claude-code"));
+
+  // Reset restores defaults cleanly
+  sb.exports.resetOverviewLayout({ persist: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(sb.exports.state.overviewLayout)), {});
+  assert.equal(winEls.get("pipeline").classList.contains("is-collapsed"), false);
+  assert.equal(leftShell.classList.contains("is-collapsed"), false);
+  assert.equal(rightShell.classList.contains("is-collapsed"), false);
+  const leftHtmlReset = sb.document.getElementById("ov-overseer-feeds-list").innerHTML;
+  const rightHtmlReset = sb.document.getElementById("ov-solver-feeds-list").innerHTML;
+  assert.doesNotMatch(leftHtmlReset, /data-feed-group-key="solver:claude-code"/);
+  assert.match(rightHtmlReset, /data-feed-group-key="solver:claude-code"/);
+});

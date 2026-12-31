@@ -2062,6 +2062,94 @@ def _clamp_pref_int(val: Any, lo: int, hi: int) -> int | None:
     return max(lo, min(hi, n))
 
 
+_VALID_OVERVIEW_WIN_IDS: tuple[str, ...] = (
+    "hero-internal",
+    "hero-external",
+    "resources",
+    "pipeline",
+    "pools",
+    "solvers",
+    "health",
+)
+_VALID_COLLAPSIBLE_WIN_IDS: tuple[str, ...] = (
+    *_VALID_OVERVIEW_WIN_IDS,
+    "rail-overseers",
+    "rail-solvers",
+)
+_GUTTER_GROUP_KEY_RE = re.compile(r"^(?:solver|overseer):[a-z0-9][a-z0-9_-]{0,40}\Z")
+
+
+def _sanitize_overview_layout(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    if "order" in raw and isinstance(raw["order"], list):
+        order: list[str] = []
+        seen: set[str] = set()
+        for item in raw["order"]:
+            if isinstance(item, str) and item in _VALID_OVERVIEW_WIN_IDS and item not in seen:
+                order.append(item)
+                seen.add(item)
+        out["order"] = order
+    if "spans" in raw and isinstance(raw["spans"], dict):
+        spans: dict[str, int] = {}
+        for k, val in raw["spans"].items():
+            if k in _VALID_OVERVIEW_WIN_IDS:
+                v = _clamp_pref_int(val, 3, 12)
+                if v is not None:
+                    spans[k] = v
+        out["spans"] = spans
+    if "heights" in raw and isinstance(raw["heights"], dict):
+        heights: dict[str, int | None] = {}
+        for k, val in raw["heights"].items():
+            if k not in _VALID_OVERVIEW_WIN_IDS:
+                continue
+            if val is None or val == "":
+                heights[k] = None
+            else:
+                v = _clamp_pref_int(val, 120, 2400)
+                if v is not None:
+                    heights[k] = v
+        out["heights"] = heights
+    if "collapsed" in raw and isinstance(raw["collapsed"], dict):
+        collapsed: dict[str, bool] = {}
+        for k, val in raw["collapsed"].items():
+            if k in _VALID_COLLAPSIBLE_WIN_IDS and isinstance(val, bool):
+                collapsed[k] = val
+        out["collapsed"] = collapsed
+    if "rails_swapped" in raw and isinstance(raw["rails_swapped"], bool):
+        out["rails_swapped"] = raw["rails_swapped"]
+    if "rail_y" in raw and isinstance(raw["rail_y"], dict):
+        rail_y: dict[str, int] = {}
+        for side in ("left", "right"):
+            if side in raw["rail_y"]:
+                v = _clamp_pref_int(raw["rail_y"][side], 0, 1200)
+                if v is not None:
+                    rail_y[side] = v
+        out["rail_y"] = rail_y
+    if "gutter_groups" in raw and isinstance(raw["gutter_groups"], dict):
+        gutter_groups: dict[str, list[str]] = {"left": [], "right": []}
+        seen_groups: set[str] = set()
+        for side in ("left", "right"):
+            arr = raw["gutter_groups"].get(side)
+            if not isinstance(arr, list):
+                continue
+            for item in arr:
+                if len(seen_groups) >= 32:
+                    break
+                if (
+                    isinstance(item, str)
+                    and _GUTTER_GROUP_KEY_RE.fullmatch(item)
+                    and item not in seen_groups
+                ):
+                    gutter_groups[side].append(item)
+                    seen_groups.add(item)
+        out["gutter_groups"] = gutter_groups
+    return out
+
+
 def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if "theme" in raw and isinstance(raw["theme"], str):
@@ -2106,6 +2194,10 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
                 v = _clamp_pref_int(raw[k], 220, 3000)
                 if v is not None:
                     out[k] = v
+    if "overview_layout" in raw:
+        ov_layout = _sanitize_overview_layout(raw["overview_layout"])
+        if ov_layout is not None:
+            out["overview_layout"] = ov_layout
     return out
 
 
