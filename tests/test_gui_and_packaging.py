@@ -6362,7 +6362,6 @@ class GuiAndPackagingTests(unittest.TestCase):
                 return True, "mock-app", None
 
             with (
-                mock.patch.object(sys, "platform", "win32"),
                 mock.patch.object(gui_server, "_instance_dir", return_value=inst_dir),
                 mock.patch.object(
                     gui_server,
