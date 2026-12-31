@@ -2296,7 +2296,7 @@
     const singlePool = rawPools.length === 1 ? rawPools[0] : null;
     const hidePoolsCard = rawPools.length <= 1;
     toggleHidden("ov-card-pools", hidePoolsCard);
-    toggleHidden("btn-ov-configure-pools", !hidePoolsCard);
+    toggleHidden("btn-ov-configure-pools", false);
 
     const ovSolversSub = $("ov-solvers-subtitle");
     if (singlePool) {
