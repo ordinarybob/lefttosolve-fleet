@@ -7,7 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/app.css">
 </head>
-<body>
+<body class="ov-boot-pending">
   <div class="app-shell">
     <!-- Persistent Top Bar -->
     <header class="topbar">
@@ -88,7 +88,7 @@
     </nav>
 
     <!-- Main Content -->
-    <main class="main-content">
+    <main class="main-content main-wide-overview">
       <div class="banner banner-err hidden" id="disconnect-banner"><div><strong id="disconnect-banner-title">GUI Server Disconnected</strong> <span id="disconnect-banner-text"></span></div><button type="button" class="btn btn-secondary btn-sm" id="btn-reconnect-retry">Retry</button></div>
       <div class="banner banner-err hidden" id="config-error-banner"><div><strong>Configuration Error</strong> <span id="config-error-text"></span></div><button type="button" class="btn btn-secondary btn-xs" id="btn-repair-workspace">Restore Backup / Repair</button></div>
       <div class="banner banner-warn hidden" id="env-override-banner"><div><strong>Environment Override Active</strong> <span id="env-override-text"></span></div></div>
@@ -141,6 +141,11 @@
             </div>
             <button type="button" class="btn btn-primary btn-xs hidden" id="btn-banner-clear-cooldown" hidden>Resume Now</button>
           </div>
+        </div>
+
+        <div class="ov-boot-loader" id="ov-boot-loader" role="status" aria-live="polite">
+          <span class="ov-boot-spinner" aria-hidden="true"></span>
+          <span>Loading fleet dashboard…</span>
         </div>
 
         <div id="ov-live-content" class="ov-live-wrap">

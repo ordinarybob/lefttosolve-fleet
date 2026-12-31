@@ -3450,6 +3450,41 @@ body.is-resizing-rail * {
   margin: 0;
 }
 
+/* Cold-boot hydration guard (prevents unhydrated placeholder flash and layout jump) */
+body.ov-boot-pending #ov-live-content {
+  opacity: 0;
+  pointer-events: none;
+}
+body.ov-boot-pending #topbar-speed {
+  visibility: hidden;
+}
+body:not(.ov-boot-pending) #ov-boot-loader {
+  display: none;
+}
+#ov-live-content {
+  transition: opacity 140ms ease;
+}
+.ov-boot-loader {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 56px 16px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.ov-boot-spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  animation: ov-boot-spin 0.75s linear infinite;
+}
+@keyframes ov-boot-spin {
+  to { transform: rotate(360deg); }
+}
+
 /* Sleek dark scrollbars across Overview surfaces */
 .ov-win-body,
 .table-wrap,

@@ -3143,3 +3143,63 @@ test("updateCargoPackAutoSettings POSTs /api/cargo-pack/settings and syncs all 4
   assert.equal(sb.document.getElementById("wiz-cargo-share-prompt").checked, false);
   assert.equal(sb.document.getElementById("set-cargo-share-prompt").checked, false);
 });
+
+test("boot hydration keeps wide overview layout, hydrates cached overview, and clears cache on reset", () => {
+  const sb = makeSandbox({
+    prefillElements: [
+      ["ov-boot-loader", "div"],
+      ["ov-live-content", "div"],
+      ["ov-uninit-hero", "div"],
+      ["topbar-speed", "div"],
+      ["sync-indicator", "span"],
+      ["tab-armada", "button"],
+      ["ov-card-armada", "article"],
+    ],
+  });
+  const mainEl = sb.document.createElement("main");
+  mainEl.className = "main-content";
+  const origQS = sb.document.querySelector.bind(sb.document);
+  sb.document.querySelector = (sel) => (sel === "main.main-content" ? mainEl : origQS(sel));
+  sb.document.body.classList.add("ov-boot-pending");
+
+  // Defaults to wide overview while bootInitialized is unknown (null)
+  sb.exports.state.activeTab = "overview";
+  sb.exports.state.overview = null;
+  sb.exports.state.bootInitialized = null;
+  sb.exports.syncOverviewWideLayout();
+  assert.equal(mainEl.classList.contains("main-wide-overview"), true);
+
+  // Turns off when explicitly uninitialized or off Overview tab
+  sb.exports.state.bootInitialized = false;
+  sb.exports.syncOverviewWideLayout();
+  assert.equal(mainEl.classList.contains("main-wide-overview"), false);
+  sb.exports.state.bootInitialized = null;
+  sb.exports.state.activeTab = "settings";
+  sb.exports.syncOverviewWideLayout();
+  assert.equal(mainEl.classList.contains("main-wide-overview"), false);
+
+  // Hydrates fresh cached overview from sessionStorage and clears boot-pending
+  sb.exports.state.activeTab = "overview";
+  sb.window.sessionStorage.setItem(
+    "lts_overview_cache_v1",
+    JSON.stringify({
+      ts: Date.now(),
+      data: {
+        initialized: true,
+        has_config: true,
+        workspace_root: "/tmp/cached-ws",
+        audit: { host: {}, submitter: { handoff: {}, batch: {} }, refresher: {}, workers: [], daemons: { daemons: [] } },
+      },
+    })
+  );
+  assert.equal(sb.exports.tryHydrateCachedOverview(), true);
+  assert.equal(sb.document.body.classList.contains("ov-boot-pending"), false);
+  assert.equal(sb.document.getElementById("ov-boot-loader").classList.contains("hidden"), true);
+  assert.equal(mainEl.classList.contains("main-wide-overview"), true);
+  assert.equal(sb.document.getElementById("sync-indicator").textContent, "Syncing...");
+
+  // Workspace reset clears cached overview and bootInitialized
+  sb.exports.resetWorkspaceUiState();
+  assert.equal(sb.window.sessionStorage.getItem("lts_overview_cache_v1"), null);
+  assert.equal(sb.exports.state.bootInitialized, null);
+});

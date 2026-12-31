@@ -5,6 +5,7 @@
   const PROV_POLL_MS = 650;
   const PROV_MAX_POLL_RETRIES = 5;
   const SESSION_TOKEN_KEY = "lts_api_token";
+  const OVERVIEW_CACHE_KEY = "lts_overview_cache_v1";
   const VIEWED_INBOX_KEY = "lts_viewed_inbox_ids";
   const REDACTED_SENTINEL = "[REDACTED]";
   const SYNC_CHANNEL_NAME = "lts-fleet-sync-" + window.location.port;
@@ -188,6 +189,7 @@
   const state = {
     activeTab: "overview",
     bootstrapped: false,
+    bootInitialized: null,
     trayActive: false,
     wizardStep: 1,
     workspaceRoot: "",
@@ -526,12 +528,51 @@
     }
   }
 
+  function clearBootPending() {
+    if (document.body && document.body.classList) {
+      document.body.classList.remove("ov-boot-pending");
+    }
+    toggleHidden("ov-boot-loader", true);
+  }
+
+  function saveOverviewCache(data) {
+    if (!data || typeof data !== "object") return;
+    try {
+      const raw = JSON.stringify({ ts: Date.now(), data });
+      if (raw.length <= 300000) {
+        safeStorageSet(window.sessionStorage, OVERVIEW_CACHE_KEY, raw);
+      }
+    } catch (_e) {
+      // ignore storage quota or serialization errors
+    }
+  }
+
+  function tryHydrateCachedOverview() {
+    try {
+      const raw = safeStorageGet(window.sessionStorage, OVERVIEW_CACHE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.data || typeof parsed.data !== "object") return false;
+      if (Date.now() - Number(parsed.ts || 0) > 10 * 60 * 1000) return false;
+      if (parsed.data.workspace_root && !state.workspaceRoot) {
+        state.workspaceRoot = String(parsed.data.workspace_root);
+      }
+      state.overview = parsed.data;
+      renderOverview(parsed.data, { fromCache: true });
+      setText("sync-indicator", "Syncing...");
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
   function handleSessionExpired() {
     const wasExpired = state.sessionExpired;
     authToken = "";
     safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
     state.sessionExpired = true;
     state.disconnected = true;
+    clearBootPending();
     clearPendingTimers();
     hideHelpPopover();
     setText("sync-indicator", "Session Expired");
@@ -1210,6 +1251,7 @@
 
   function applyServerStoppedState({ broadcast = false, showToast = false } = {}) {
     state.serverStopped = true;
+    clearBootPending();
     clearPendingTimers();
     hideHelpPopover();
     if (broadcast) {
@@ -1779,6 +1821,8 @@
     state.provAttemptSeq += 1;
     state.provCancelPending = false;
     state.overview = null;
+    state.bootInitialized = null;
+    safeStorageRemove(window.sessionStorage, OVERVIEW_CACHE_KEY);
     state.prompts = null;
     state.settings = null;
     state.settingsPools = [];
@@ -1916,9 +1960,9 @@
     const mainEl = document.querySelector("main.main-content");
     if (!mainEl) return;
     const ovData = state.overview;
-    const isInit = Boolean(
-      ovData && (ovData.initialized || (state.wizardProvisionDone && ovData.has_config))
-    );
+    const isInit = ovData
+      ? Boolean(ovData.initialized || (state.wizardProvisionDone && ovData.has_config))
+      : state.bootInitialized !== false;
     const wide = state.activeTab === "overview" && isInit;
     mainEl.classList.toggle("main-wide-overview", wide);
     if (wide && typeof requestAnimationFrame === "function") {
@@ -2537,7 +2581,11 @@
     return w || "Fleet";
   }
 
-  function renderOverview(data) {
+  function renderOverview(data, opts = {}) {
+    clearBootPending();
+    if (!(opts && opts.fromCache)) {
+      saveOverviewCache(data);
+    }
     const audit = data.audit || {};
     const host = audit.host || {};
     const budget = data.budget || {};
@@ -4780,6 +4828,7 @@
 
   function initOverviewComposability() {
     applyOverviewLayout({ persist: false });
+    syncOverviewWideLayout();
     toggleHidden("btn-reset-layout", state.activeTab !== "overview");
 
     const resetBtn = $("btn-reset-layout");
@@ -16708,7 +16757,13 @@
     }
     bootstrapInFlight = true;
     try {
-      const { data: boot } = await api("GET", "/api/bootstrap");
+      const bootPromise = api("GET", "/api/bootstrap");
+      const initialOvPromise = skipInitialOverview
+        ? null
+        : refreshOverview({ silent: true, force: true });
+      const { data: boot } = await bootPromise;
+      state.bootInitialized = Boolean(boot && boot.initialized);
+      syncOverviewWideLayout();
       state.trayActive = Boolean(boot && boot.tray_active);
       setText(
         "footer-bg-note",
@@ -16738,15 +16793,17 @@
       if (boot && boot.workspace_root) state.workspaceRoot = String(boot.workspace_root);
       renderGlobalBanners(boot);
       state.bootstrapped = true;
-      if (!skipInitialOverview) {
-        await refreshOverview({ silent: true, force: true });
+      if (initialOvPromise) {
+        await initialOvPromise;
       }
       if (boot && !boot.initialized) {
+        clearBootPending();
         switchTab("wizard");
       }
       await checkActiveProvisionJob(true);
       return true;
     } catch (err) {
+      clearBootPending();
       if (state.sessionExpired) return false;
       if (!skipInitialOverview) {
         state.disconnected = true;
@@ -16844,6 +16901,7 @@
       }
     }
 
+    tryHydrateCachedOverview();
     await completeBootstrap();
     scheduleNextPoll();
   }
@@ -16882,6 +16940,9 @@
       consumeBootstrapHash,
       pollProvisionJob,
       renderOverview,
+      clearBootPending,
+      syncOverviewWideLayout,
+      tryHydrateCachedOverview,
       formatFeedEvent,
       initHelpPopovers,
       resetWorkspaceUiState,
