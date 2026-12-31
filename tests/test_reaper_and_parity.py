@@ -297,12 +297,26 @@ class TestReaperAndParityFixes(unittest.TestCase):
         self.assertEqual(queried, ["mo-55.R4.H1"])
         self.assertEqual(unreg, {"mo-55.R4"})
 
-        # End-to-end refresh: FAMOUS_BODY_KW excluded, telemetry weight applied, mine+others fallback
+        # End-to-end refresh: FAMOUS_BODY_KW excluded, vetted FC gets urgent fast-win, unvetted community does not
+        cat_p = self.cfg.paths.oma_root / "data" / "catalog.json"
+        cat_p.parent.mkdir(parents=True, exist_ok=True)
+        cat_data = json.loads(cat_p.read_text(encoding="utf-8")) if cat_p.is_file() else {"problems": []}
+        probs_obj = cat_data.get("problems")
+        if isinstance(probs_obj, dict):
+            probs_obj["fc-urg"] = {"id": "fc-urg", "kind": "known", "difficulty": 10}
+        else:
+            cat_data.setdefault("problems", []).append({"id": "fc-urg", "kind": "known", "difficulty": 10})
+        cat_p.write_text(json.dumps(cat_data), encoding="utf-8")
+
         (self.cfg.paths.oma_root / "reductions" / "mo-bad.R1.lean").write_text(
             "def H1 : Prop := RiemannHypothesis\ndef H2 : Prop := True\n",
             encoding="utf-8",
         )
-        (self.cfg.paths.oma_root / "reductions" / "mo-urg.R1.lean").write_text(
+        (self.cfg.paths.oma_root / "reductions" / "fc-urg.R1.lean").write_text(
+            "def H1 : Prop := ¬ Nonempty (Fin 3)\ndef H2 : Prop := ∀ n : Nat, n = n\n",
+            encoding="utf-8",
+        )
+        (self.cfg.paths.oma_root / "reductions" / "mo-comm-vac.R1.lean").write_text(
             "def H1 : Prop := ¬ Nonempty (Fin 3)\ndef H2 : Prop := ∀ n : Nat, n = n\n",
             encoding="utf-8",
         )
@@ -310,15 +324,18 @@ class TestReaperAndParityFixes(unittest.TestCase):
         t_data = json.loads(self.cfg.paths.tree_queue.read_text(encoding="utf-8"))
         rids = [it["rid"] for it in t_data["items"]]
         self.assertNotIn("mo-bad.R1", rids)
-        self.assertIn("mo-urg.R1", rids)
-        urg_it = next(it for it in t_data["items"] if it["rid"] == "mo-urg.R1")
+        self.assertIn("fc-urg.R1", rids)
+        urg_it = next(it for it in t_data["items"] if it["rid"] == "fc-urg.R1")
         self.assertTrue(urg_it["has_urgent_fast_win"])
         self.assertIn("NOT_NONEMPTY", urg_it["fast_tags"])
+        if "mo-comm-vac.R1" in rids:
+            comm_it = next(it for it in t_data["items"] if it["rid"] == "mo-comm-vac.R1")
+            self.assertFalse(comm_it["has_urgent_fast_win"])
 
-        # Single-item queue still returned to both workers via mine+others shard fallback
+        # Single-item/vetted queue still returned to both workers via mine+others shard fallback
         for w in ("a", "b"):
             picks = next_targets(self.cfg, worker=w, mode="tree", top=5, live_pending_check=False)
-            self.assertTrue(any(p["target"].startswith("mo-urg.R1.") for p in picks), w)
+            self.assertTrue(any(p["target"].startswith("fc-urg.R1.") for p in picks), w)
 
     # --- Step 4: Claims parity & claim skip lease/lock release ---
 

@@ -5646,6 +5646,148 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(rem_24.submitter_count, 8)
         m_stop2.assert_called_once_with(rem_24, "submitter-9", timeout_sec=5.0)
 
+    def test_hard_partial_reduction_gate_and_closure_telemetry(self) -> None:
+        import hashlib
+        from lts_fleet.discover import refresh_root_queue
+        from lts_fleet.overseer import _compute_conversion_telemetry, run_audit
+        from lts_fleet.submitter import _process_atomic_multi_bundle, run_atomic_submit
+
+        w_oma = self.cfg.paths.worker_oma("a")
+        (w_oma / "reductions").mkdir(parents=True, exist_ok=True)
+        (w_oma / "proofs").mkdir(parents=True, exist_ok=True)
+        w_fc = self.cfg.paths.worker_fc("a")
+        w_fc.mkdir(parents=True, exist_ok=True)
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        sub_fc = self.cfg.paths.submitter_fc("submitter")
+        (sub_oma / "reductions").mkdir(parents=True, exist_ok=True)
+        (sub_oma / "proofs").mkdir(parents=True, exist_ok=True)
+        sub_fc.mkdir(parents=True, exist_ok=True)
+
+        # 1) Partial (R + H1) missing H2 is refused with exit 2 (both verify_only and live)
+        part_r1 = "def H1 : Prop := True\ndef H2 : Prop := True\n"
+        (w_oma / "reductions" / "part.R1.lean").write_text(part_r1, encoding="utf-8")
+        (w_oma / "proofs" / "part.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        (w_oma / "proofs" / "part.R1.H2.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+
+        stub = _StubBackend(self.cfg)
+        for vo in (True, False):
+            err_buf = io.StringIO()
+            with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+                 mock.patch("lts_fleet.submitter._call_run_upstream_lint", return_value=(0, "")), \
+                 mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
+                 contextlib.redirect_stderr(err_buf):
+                rc = run_atomic_submit(self.cfg, "a", ["part.R1", "part.R1.H1"], verify_only=vo)
+            self.assertEqual(rc, 2)
+            self.assertIn("PARTIAL_REDUCTION_REFUSED", err_buf.getvalue())
+            self.assertIn("H2", err_buf.getvalue())
+
+        # 2) Same reduction with ALL declared H1 & H2 succeeds (verify_only=True)
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter._call_run_upstream_lint", return_value=(0, "")), \
+             mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                run_atomic_submit(self.cfg, "a", ["part.R1", "part.R1.H1", "part.R1.H2"], verify_only=True),
+                0,
+            )
+
+        # 3) Recursive closure: H2 closed by child R1 that closes its own H1 & H2
+        (w_oma / "reductions" / "rec.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n", encoding="utf-8")
+        (w_oma / "proofs" / "rec.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        (w_oma / "reductions" / "rec.R1.H2.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n", encoding="utf-8")
+        (w_oma / "proofs" / "rec.R1.H2.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        (w_oma / "proofs" / "rec.R1.H2.R1.H2.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter._call_run_upstream_lint", return_value=(0, "")), \
+             mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                run_atomic_submit(
+                    self.cfg,
+                    "a",
+                    ["rec.R1", "rec.R1.H1", "rec.R1.H2.R1", "rec.R1.H2.R1.H1", "rec.R1.H2.R1.H2"],
+                    verify_only=True,
+                ),
+                0,
+            )
+            self.assertEqual(
+                run_atomic_submit(
+                    self.cfg,
+                    "a",
+                    ["rec.R1", "rec.R1.H1", "rec.R1.H2.R1", "rec.R1.H2.R1.H1"],
+                    verify_only=True,
+                ),
+                2,
+            )
+
+        # 4) Submitter daemon ALSO rejects a pre-queued partial (R + H1) bundle
+        r_bytes = part_r1.encode("utf-8")
+        p_bytes = b"theorem OMA.solution : True := trivial\n"
+        tag = "1799200000_1234_abc123_solver-a_part__atomic"
+        sr = self.cfg.paths.handoff_pending / f"{tag}_00_part.R1.lean"
+        sp = self.cfg.paths.handoff_pending / f"{tag}_01_part.R1.H1.lean"
+        sr.write_bytes(r_bytes)
+        sp.write_bytes(p_bytes)
+        orig_name = f"{tag}.json"
+        cj = self.cfg.paths.handoff_processing / orig_name
+        meta_obj = {
+            "bundle_type": "atomic_multi",
+            "problem": "part.R1",
+            "root": "part",
+            "worker": "solver-a",
+            "solver": "a",
+            "items": [
+                {"problem": "part.R1", "kind": "reduction", "stage_file": sr.name, "sha256": hashlib.sha256(r_bytes).hexdigest(), "bytes": len(r_bytes), "lease": ""},
+                {"problem": "part.R1.H1", "kind": "proof", "stage_file": sp.name, "sha256": hashlib.sha256(p_bytes).hexdigest(), "bytes": len(p_bytes), "lease": ""},
+            ],
+        }
+        cj.write_text(json.dumps(meta_obj), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            res_sub = _process_atomic_multi_bundle(self.cfg, stub, "submitter", sub_oma, sub_fc, cj, orig_name, meta_obj)
+        self.assertEqual(res_sub, (False, False))
+        f_log = self.cfg.paths.handoff_failed / f"{tag}.log"
+        self.assertTrue(f_log.is_file())
+        self.assertIn("PARTIAL_REDUCTION_REFUSED", f_log.read_text(encoding="utf-8"))
+
+        # 5) _compute_conversion_telemetry + run_audit PARTIAL_SPLIT_FARMING flag
+        now_ep = time.time()
+        evs = []
+        for idx in range(6):
+            evs.append({"ts_epoch": now_ep - 60 - idx, "worker": "a", "kind": "atomic_handoff", "items": [f"x{idx}.R1", f"x{idx}.R1.H1"]})
+            evs.append({"ts_epoch": now_ep - 60 - idx, "worker": "a", "kind": "atomic_submit_ok", "items": [f"x{idx}.R1", f"x{idx}.R1.H1"]})
+        evs.append({"ts_epoch": now_ep - 30, "worker": "a", "kind": "handoff", "problem": "DirectRoot"})
+        conv = _compute_conversion_telemetry(evs, now_ep, verified_solves=None)
+        cb6 = conv["6h"]["closure_breakdown"]
+        self.assertEqual(cb6["total_atomic_reduction_bundles"], 6)
+        self.assertEqual(cb6["partial_r_h1_bundles"], 6)
+        self.assertEqual(cb6["direct_roots"], 1)
+        self.assertEqual(cb6["partial_split_ratio"], 1.0)
+
+        self.cfg.paths.events_file.write_text("\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8")
+        aud = run_audit(self.cfg, read_only=True)
+        self.assertTrue(any(f.startswith("PARTIAL_SPLIT_FARMING") for f in aud["fleet_flags"]), aud["fleet_flags"])
+
+        # 6) _build_root_queue includes vetted FormalConjectures kind=="open" entries in fc_open
+        cat_p = self.cfg.paths.oma_root / "data" / "catalog.json"
+        cat_p.parent.mkdir(parents=True, exist_ok=True)
+        cat_p.write_text(
+            json.dumps({
+                "problems": [
+                    {"id": "FC.known_one", "kind": "known", "difficulty": 10},
+                    {"id": "FC.open_one", "kind": "open", "difficulty": 20},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        (self.cfg.paths.oma_root / "statements").mkdir(parents=True, exist_ok=True)
+        (self.cfg.paths.oma_root / "statements" / "FC.open_one.lean").write_text(
+            "theorem open_one : ∀ n : Nat, n + 0 = n := by sorry\n",
+            encoding="utf-8",
+        )
+        counts_rq = refresh_root_queue(self.cfg, fetch_upstream=False)
+        self.assertGreaterEqual(counts_rq.get("fc_open", 0), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

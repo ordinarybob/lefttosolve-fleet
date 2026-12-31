@@ -3832,6 +3832,40 @@ def _process_atomic_multi_bundle(
         bundle_root = str(meta.get("root") or (ancestor_ids(item_ids[0])[-1] if item_ids else "atomic"))
         conflict_paths = _atomic_conflict_rel_paths([(p, k) for p, k, _, _, _ in validated_items])
 
+        # 1b. Hard closure gate: refuse unclosed partial reductions even from older long-lived MCP processes
+        unclosed_reds = _find_unclosed_reduction_hyps(
+            [(p, k, fb.decode("utf-8", errors="replace")) for p, k, _d, _l, fb in validated_items]
+        )
+        if unclosed_reds:
+            detail = "; ".join(f"{rid} missing [{', '.join(ms)}]" for rid, ms in unclosed_reds)
+            msg = (
+                f"PARTIAL_REDUCTION_REFUSED: {detail}. Every new reduction MUST prove ALL declared H1..Hk "
+                "in the same atomic bundle (or collapse via `lts-fleet inline`).\n"
+            )
+            _rollback_atomic_stage(release_desk=True)
+            _move_atomic_bundle_to_dir(cfg.paths.handoff_failed, staged_paths, claimed_json, orig_name, msg)
+            _append_result(
+                cfg,
+                {
+                    "ts": utc_now_iso(),
+                    "event": "atomic_bundle_fail",
+                    "submitter": sub_name,
+                    "failed_item": unclosed_reds[0][0],
+                    "rc": 2,
+                    "tail": msg.strip(),
+                },
+            )
+            log_event(
+                cfg,
+                worker_tag,
+                "submit_fail",
+                touch_hb=False,
+                problem=unclosed_reds[0][0],
+                rc=2,
+                reason="PARTIAL_REDUCTION_REFUSED",
+            )
+            return False, False
+
         # 2. Foreign-claim guard (abort before touching sub_oma if another worker holds a conflicting lock)
         if solver_w:
             foreign = _find_foreign_claim_conflicts(cfg, solver_w, item_ids)
@@ -6378,6 +6412,42 @@ def run_submitter_daemon(
 run_submitter_loop = run_submitter_daemon
 
 
+_DECLARED_REDUCTION_HYP_RE = re.compile(
+    r"(?m)^\s*(?:def|abbrev)\s+(H[1-9]\d*)(?![A-Za-z0-9_'])"
+)
+
+
+def _find_unclosed_reduction_hyps(
+    items_with_text: list[tuple[str, str, str]],
+) -> list[tuple[str, list[str]]]:
+    """Return [(rid, missing_hyps)] for any reduction in the bundle leaving declared H1..Hk unclosed."""
+    proof_ids = {pid for pid, kind, _ in items_with_text if kind == "proof"}
+    reduction_ids = {pid for pid, kind, _ in items_with_text if kind == "reduction"}
+    unclosed: list[tuple[str, list[str]]] = []
+    for pid, kind, raw_text in items_with_text:
+        if kind != "reduction":
+            continue
+        cleaned = strip_lean_comments(raw_text or "")
+        declared = sorted(
+            set(_DECLARED_REDUCTION_HYP_RE.findall(cleaned)),
+            key=lambda h: int(h[1:]),
+        )
+        if not declared:
+            continue
+        missing: list[str] = []
+        for h in declared:
+            leaf_id = f"{pid}.{h}"
+            if leaf_id in proof_ids:
+                continue
+            child_pat = re.compile(rf"^{re.escape(leaf_id)}\.R\d+$")
+            if any(child_pat.match(crid) for crid in reduction_ids):
+                continue
+            missing.append(h)
+        if missing:
+            unclosed.append((pid, missing))
+    return unclosed
+
+
 def run_atomic_submit(
     cfg: FleetConfig,
     worker: str,
@@ -6441,6 +6511,17 @@ def run_atomic_submit(
         resolved.append((pid, kind, fpath))
 
     item_ids = [pid for pid, _, _ in resolved]
+    unclosed_reds = _find_unclosed_reduction_hyps(
+        [(pid, kind, fpath.read_text(encoding="utf-8", errors="replace")) for pid, kind, fpath in resolved]
+    )
+    if unclosed_reds:
+        detail = "; ".join(f"{rid} missing [{', '.join(ms)}]" for rid, ms in unclosed_reds)
+        print(
+            f"PARTIAL_REDUCTION_REFUSED: {detail}. Every new reduction MUST prove ALL declared H1..Hk "
+            "in the same atomic bundle (or collapse internal lemmas via `lts-fleet inline` into proofs/<root>.lean).",
+            file=sys.stderr,
+        )
+        return 2
     _heartbeat_atomic_batch_locks(cfg, w, item_ids)
 
     # 2. Pre-verify upstream-conflict guard (fetch upstream on --verify-only git checkouts to stay accurate)

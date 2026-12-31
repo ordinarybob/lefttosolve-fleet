@@ -179,7 +179,9 @@ _NON_MATH_BODY_RE = re.compile(
     r"rsa[-_\s]*2048|factoring\s+hardness|one[-\s]?way\s+function)\b",
     re.I,
 )
-_URGENT_FAST_TAGS: frozenset[str] = frozenset({"SELF_PROVED", "NOT_NONEMPTY", "VACUOUS"})
+_ALWAYS_URGENT_FAST_TAGS: frozenset[str] = frozenset({"SELF_PROVED"})
+_VETTED_URGENT_FAST_TAGS: frozenset[str] = frozenset({"NOT_NONEMPTY", "VACUOUS"})
+_URGENT_FAST_TAGS: frozenset[str] = _ALWAYS_URGENT_FAST_TAGS | _VETTED_URGENT_FAST_TAGS
 _FAST_FINITE_RE = re.compile(r"(?:≤|<=|<)\s*(?:[1-9]\d{0,3})\b|∈\s*\[")
 _SYNTHETIC_300_SPLIT_RE = re.compile(r"\b[A-Za-z_]\w*(?:\s+0)?\s*(?:≤|<=)\s*300\b")
 _DEGEN_SEQ0_300_SPLIT_RE = re.compile(r"\b[A-Za-z_]\w*\s+0\s*(?:≤|<=)\s*300\b")
@@ -3050,8 +3052,10 @@ def _build_tree_queue(
         if raw_red_txt and _NON_MATH_BODY_RE.search(raw_red_txt[:1200]):
             continue
 
+        is_vetted_statement = bool(is_known or is_confirmed or (kind != "community"))
+        eff_urgent_tags = _URGENT_FAST_TAGS if is_vetted_statement else _ALWAYS_URGENT_FAST_TAGS
         fast_tags_map = extract_fast_tags(raw_red_txt, open_hs, bodies)
-        has_urgent = any(any(t in _URGENT_FAST_TAGS for t in ts) for ts in fast_tags_map.values())
+        has_urgent = any(any(t in eff_urgent_tags for t in ts) for ts in fast_tags_map.values())
 
         # Score each open hypothesis body for tractability
         hyp_scores: dict[str, float] = {}
@@ -3062,10 +3066,12 @@ def _build_tree_queue(
                 is_confirmed_open=is_confirmed,
             )
             h_tags = fast_tags_map.get(h) or []
-            if any(t in _URGENT_FAST_TAGS for t in h_tags):
+            if any(t in eff_urgent_tags for t in h_tags):
                 h_score += 35.0
+            elif not is_vetted_statement and any(t in _VETTED_URGENT_FAST_TAGS for t in h_tags):
+                h_score -= 15.0
             elif "FINITE" in h_tags:
-                h_score += 12.0
+                h_score += 12.0 if is_vetted_statement else 4.0
             if h in reduced_hs:
                 h_score -= 10.0
             hyp_scores[h] = round(h_score, 2)
@@ -3075,13 +3081,11 @@ def _build_tree_queue(
         top_h = open_hs[0] if open_hs else ""
         top_tags = fast_tags_map.get(top_h, []) if top_h else []
         body_preview = _compact_preview(bodies.get(top_h, "")) if top_h else ""
-        has_h1_open = "H1" in open_hs
         closer_eligible = bool(
             is_known
             or bool(ours_hs)
             or has_urgent
             or ("FINITE" in top_tags)
-            or (has_h1_open and len(open_hs) == 1)
         )
 
         true_last_leaf = bool(
@@ -3095,8 +3099,6 @@ def _build_tree_queue(
         item_score = best_h_score
         if top_h and _DEGEN_SEQ0_300_SPLIT_RE.search(bodies.get(top_h, "") or ""):
             item_score -= 25.0
-        if has_h1_open:
-            item_score += 22.0
         if ours_hs:
             item_score += 18.0
         if len(open_hs) == 1 and len(done_hs) > 0:
@@ -3108,13 +3110,15 @@ def _build_tree_queue(
         elif len(open_hs) == 2 and len(done_hs) > 0:
             item_score += 10.0
         if true_last_leaf and closer_eligible:
-            item_score += 18.0
+            item_score += 32.0
         if has_urgent:
             item_score += 65.0 if prefer_fast_wins else 40.0
         if kind == "warmup":
-            item_score += 16.0
+            item_score += 28.0
         elif is_known:
-            item_score += 12.0
+            item_score += 32.0
+        if is_vetted_statement and kind != "community":
+            item_score += 15.0
         if rid in frontier_rids or root in frontier_rids:
             item_score += 10.0
         if red_mtimes is not None and rid in red_mtimes:
@@ -3403,6 +3407,7 @@ def _build_root_queue(
     confirmed_roots = open_review.get("confirmed", set())
 
     known_items: list[dict[str, Any]] = []
+    fc_open_items: list[dict[str, Any]] = []
     comm_items: list[dict[str, Any]] = []
 
     def _excluded(pid: str) -> bool:
@@ -3483,6 +3488,64 @@ def _build_root_queue(
             if is_confirmed:
                 rec["open_review"] = "confirmed"
             known_items.append(rec)
+        elif kind == "open":
+            safe_pair = _safe_oma_lean_path(oma_root, "statements", pid)
+            if safe_pair is None:
+                continue
+            _, safe_sp = safe_pair
+            stmt_entry = local_stmt_scan.get(pid)
+            sp = stmt_entry[0] if stmt_entry is not None else safe_sp
+            file_size = stmt_entry[1] if stmt_entry is not None else None
+            stmt_mt = stmt_mtimes.get(pid) if stmt_mtimes is not None else None
+            stmt_meta = _load_statement_metadata(oma_root, pid, catalog=catalog, open_review=open_review)
+            audit_res, feats, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
+                cfg,
+                pid,
+                stmt_path=(sp if stmt_entry is not None or sp.is_file() else None),
+                stmt_mtime_ns=stmt_mt,
+                stmt_size=file_size,
+                metadata=stmt_meta,
+                need_features=(stmt_entry is not None and (file_size is None or file_size <= COMPACT_MAX_BYTES * 2)),
+                audit_cache=audit_cache,
+                persisted_cache=persisted_audit_cache,
+                persisted_dirty=persisted_audit_dirty,
+            )
+            if _is_audit_blocked(audit_res):
+                continue
+            diff = _safe_int(entry.get("difficulty"), 50)
+            lvl = _safe_int(entry.get("level"), 50)
+            is_confirmed = pid in confirmed_roots
+            root_fam = extract_root_family(pid)
+            t_score = _score_from_statement_features(
+                feats if (file_size is None or file_size <= COMPACT_MAX_BYTES * 2) else None,
+                file_size=file_size,
+                difficulty=diff,
+                kind="open",
+                is_confirmed_open=is_confirmed,
+                audit_result=audit_res,
+            )
+            t_score += 14.0
+            if root_fam in boost_fams:
+                t_score += 20.0
+            if root_fam in suppress_fams:
+                t_score -= 25.0
+            t_score = round(t_score + eff_family_adj.get(root_fam, 0.0), 2)
+            rec = {
+                "id": pid,
+                "pool": "fc_open",
+                "kind": "open",
+                "difficulty": diff,
+                "level": lvl,
+                "root_family": root_fam,
+                "file_size": file_size,
+                "tractability_score": t_score,
+            }
+            if audit_mtime_ns is not None and audit_size is not None:
+                rec["audit_mtime_ns"] = audit_mtime_ns
+                rec["audit_size"] = audit_size
+            if is_confirmed:
+                rec["open_review"] = "confirmed"
+            fc_open_items.append(rec)
 
     for sid in sorted(stmts_set):
         if sid in catalog or _excluded(sid):
@@ -3692,8 +3755,8 @@ def _build_root_queue(
             known_items = [r for r in known_items if r["id"] not in drop_stmt_ids]
             comm_items = [r for r in comm_items if r["id"] not in drop_stmt_ids]
 
-    if allow_live_probes and (known_items or comm_items):
-        all_ids = [r["id"] for r in known_items] + [r["id"] for r in comm_items]
+    if allow_live_probes and (known_items or fc_open_items or comm_items):
+        all_ids = [r["id"] for r in known_items] + [r["id"] for r in fc_open_items] + [r["id"] for r in comm_items]
         rr_limit = max(0, int(reported_roots_budget[0])) if reported_roots_budget is not None else 30
         rr_stats: dict[str, int] = {}
         bad_roots = http_util.fetch_reported_roots_batch(
@@ -3709,12 +3772,14 @@ def _build_root_queue(
             reported_roots_budget[0] = max(0, reported_roots_budget[0] - rr_stats.get("probed", 0))
         if bad_roots:
             known_items = [r for r in known_items if r["id"] not in bad_roots]
+            fc_open_items = [r for r in fc_open_items if r["id"] not in bad_roots]
             comm_items = [r for r in comm_items if r["id"] not in bad_roots]
 
         probe_ids = list(
             dict.fromkeys(
-                [r["id"] for r in _family_round_robin(known_items, tie_key="id")[:8]]
-                + [r["id"] for r in _family_round_robin(comm_items, tie_key="id")[:12]]
+                [r["id"] for r in _family_round_robin(known_items, tie_key="id")[:6]]
+                + [r["id"] for r in _family_round_robin(fc_open_items, tie_key="id")[:6]]
+                + [r["id"] for r in _family_round_robin(comm_items, tie_key="id")[:8]]
             )
         )[:20]
         meta_map = http_util.fetch_problem_meta_batch(
@@ -3752,9 +3817,11 @@ def _build_root_queue(
                 return out
 
             known_items = _filter_root_list(known_items, is_comm=False)
+            fc_open_items = _filter_root_list(fc_open_items, is_comm=False)
             comm_items = _filter_root_list(comm_items, is_comm=True)
 
     known_items.sort(key=lambda r: (r["difficulty"], r.get("level", 50), -r["tractability_score"], r.get("file_size") if r.get("file_size") is not None else 99999, _stable_id_hash(r["id"])))
+    fc_open_items.sort(key=lambda r: (r["difficulty"], r.get("level", 50), -r["tractability_score"], r.get("file_size") if r.get("file_size") is not None else 99999, _stable_id_hash(r["id"])))
     comm_items.sort(
         key=lambda r: (
             0 if ("points" in r or r.get("file_size") is not None) else 1,
@@ -3764,11 +3831,17 @@ def _build_root_queue(
             _stable_id_hash(r["id"]),
         )
     )
-    rr_known = _family_round_robin(known_items, tie_key="id")[:400]
-    rr_comm = _family_round_robin(comm_items, tie_key="id")[:400]
-    items = _blend_weighted_slates([(3, rr_known), (2, rr_comm)], limit=800)
+    rr_known = _family_round_robin(known_items, tie_key="id")[:300]
+    rr_fc_open = _family_round_robin(fc_open_items, tie_key="id")[:350]
+    rr_comm = _family_round_robin(comm_items, tie_key="id")[:250]
+    items = _blend_weighted_slates([(4, rr_known), (3, rr_fc_open), (1, rr_comm)], limit=800)
 
-    counts = {"known": len(known_items), "community": len(comm_items), "total": len(items)}
+    counts = {
+        "known": len(known_items),
+        "fc_open": len(fc_open_items),
+        "community": len(comm_items),
+        "total": len(items),
+    }
     payload = {
         "refreshed_utc": utc_now_iso(),
         "refreshed_epoch": int(time.time()),

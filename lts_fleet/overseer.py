@@ -2706,6 +2706,9 @@ def _compute_conversion_telemetry(
         cutoff = now - horizon_sec
         claims_n = 0
         solves_n = 0
+        direct_root_solves = 0
+        atomic_bundles_total = 0
+        partial_r_h1_bundles = 0
         by_depth: dict[str, dict[str, int]] = {}
         by_leaf: dict[str, dict[str, int]] = {}
         by_family: dict[str, dict[str, int]] = {}
@@ -2713,13 +2716,16 @@ def _compute_conversion_telemetry(
         resc_hydrated = 0
         hydrated_probs: set[str] = set()
         solved_probs: set[str] = set()
+        seen_red_bundles: set[tuple[str, ...]] = set()
 
         def _record_solve(prob_id: str) -> None:
-            nonlocal solves_n
+            nonlocal solves_n, direct_root_solves
             if not prob_id or prob_id in solved_probs or is_reduction_id(prob_id):
                 return
             solved_probs.add(prob_id)
             solves_n += 1
+            if ".R" not in prob_id:
+                direct_root_solves += 1
             dk = _depth_key(prob_id)
             lk = _leaf_bucket(prob_id)
             fk = extract_root_family(prob_id)
@@ -2743,6 +2749,27 @@ def _compute_conversion_telemetry(
                 if prob:
                     hydrated_probs.add(prob)
                 continue
+            if kind in (("atomic_submit_ok",) if verified_solves is not None else ("atomic_handoff", "atomic_submit_ok")):
+                raw_items_b = ev.get("items")
+                if isinstance(raw_items_b, list):
+                    norm_items_b = [
+                        clean_problem_id(
+                            str(ri.get("problem") or ri.get("problem_id") or "")
+                            if isinstance(ri, dict)
+                            else str(ri or "")
+                        )
+                        for ri in raw_items_b
+                    ]
+                    norm_items_b = [x for x in norm_items_b if x]
+                    has_red_b = any(is_reduction_id(x) for x in norm_items_b)
+                    if has_red_b:
+                        bkey = tuple(sorted(norm_items_b))
+                        if bkey not in seen_red_bundles:
+                            seen_red_bundles.add(bkey)
+                            atomic_bundles_total += 1
+                            proof_n_b = sum(1 for x in norm_items_b if not is_reduction_id(x))
+                            if proof_n_b <= 1:
+                                partial_r_h1_bundles += 1
             if kind == "claim" and prob:
                 claims_n += 1
                 dk = _depth_key(prob)
@@ -2798,6 +2825,16 @@ def _compute_conversion_telemetry(
                 "created": resc_created,
                 "hydrated": resc_hydrated,
                 "solves": len(hydrated_probs & solved_probs),
+            },
+            "closure_breakdown": {
+                "direct_roots": direct_root_solves,
+                "partial_r_h1_bundles": partial_r_h1_bundles,
+                "total_atomic_reduction_bundles": atomic_bundles_total,
+                "partial_split_ratio": (
+                    round(partial_r_h1_bundles / atomic_bundles_total, 3)
+                    if atomic_bundles_total > 0
+                    else 0.0
+                ),
             },
         }
     return out
@@ -3717,6 +3754,16 @@ def run_audit(
             f"LOW_CONVERSION_COLLAPSE ({c6.get('solves', 0)}/{c6_claims} = {float(c6_rate) * 100:.1f}% over 6h; "
             f"depth[{depth_bits}] leaf[{leaf_bits}] fam[{fam_bits}] "
             f"rescues[{resc.get('solves', 0)}/{resc.get('hydrated', 0)}]; adjust claims/strategy.json)"
+        )
+
+    cb6 = c6.get("closure_breakdown") or {}
+    cb6_total = int(cb6.get("total_atomic_reduction_bundles") or 0)
+    cb6_ratio = float(cb6.get("partial_split_ratio") or 0.0)
+    if not is_halted and cb6_total >= 6 and cb6_ratio >= 0.50:
+        fleet_flags.append(
+            f"PARTIAL_SPLIT_FARMING ({cb6.get('partial_r_h1_bundles', 0)}/{cb6_total} = {cb6_ratio * 100:.0f}% "
+            f"of 6h reduction bundles were unclosed (R+H1) half-splits; direct_roots={cb6.get('direct_roots', 0)}; "
+            "steer to FormalConjectures direct closures & full-tree inlining)"
         )
 
     return {
