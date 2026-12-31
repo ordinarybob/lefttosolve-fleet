@@ -5418,6 +5418,137 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue(blob_file.is_file())
         self.assertEqual(blob_file.read_bytes(), proof_bytes)
 
+    def test_remote_verify_only_uses_worker_checkout_and_lock_busy_requeue_backs_off(self) -> None:
+        import threading
+        from lts_fleet.config import file_lock
+        from lts_fleet.submitter import (
+            _process_atomic_multi_bundle,
+            checkout_sync_lock_path,
+            run_atomic_submit,
+        )
+
+        # 1) Remote verify_only uses worker checkout directly without touching submitter's checkout lock
+        stub = _StubBackend(self.cfg)
+        w_oma = self.cfg.paths.worker_oma("a")
+        w_fc = self.cfg.paths.worker_fc("a")
+        w_fc.mkdir(parents=True, exist_ok=True)
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        sub_fc = self.cfg.paths.submitter_fc("submitter")
+        sub_oma.mkdir(parents=True, exist_ok=True)
+        sub_fc.mkdir(parents=True, exist_ok=True)
+        (sub_oma / "proofs").mkdir(parents=True, exist_ok=True)
+        (sub_oma / "reductions").mkdir(parents=True, exist_ok=True)
+        proof_bytes = b"theorem OMA.solution : True := trivial\n"
+        worker_proof = w_oma / "proofs" / "vonly_remote.lean"
+        worker_proof.write_bytes(proof_bytes)
+
+        seen_reqs: list[VerifyRequest] = []
+
+        def _vo_handler(req: VerifyRequest) -> VerifyResult:
+            seen_reqs.append(req)
+            return VerifyResult(0, 0.01, 0.0, "ACCEPTED", "stub-remote")
+
+        stub.verify_handler = _vo_handler
+
+        sub_lock_path = checkout_sync_lock_path(self.cfg, sub_oma)
+        vo_rc: list[int] = []
+        hold_evt = threading.Event()
+        release_evt = threading.Event()
+
+        def _hold_submitter_lock() -> None:
+            with file_lock(sub_lock_path, timeout_sec=5.0) as locked:
+                self.assertTrue(locked)
+                hold_evt.set()
+                release_evt.wait(timeout=10.0)
+
+        holder = threading.Thread(target=_hold_submitter_lock, daemon=True)
+        holder.start()
+        self.assertTrue(hold_evt.wait(timeout=5.0))
+        try:
+            with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+                 mock.patch("lts_fleet.submitter._call_run_upstream_lint", return_value=(0, "")), \
+                 mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
+                 mock.patch("lts_fleet.submitter._sync_prereqs_to_submitters", side_effect=AssertionError("must not sync submitter")), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                vo_rc.append(run_atomic_submit(self.cfg, "a", ["vonly_remote"], verify_only=True))
+        finally:
+            release_evt.set()
+            holder.join(timeout=5.0)
+
+        self.assertEqual(vo_rc, [0])
+        self.assertEqual(len(seen_reqs), 1)
+        self.assertEqual(seen_reqs[0].oma_dir, w_oma)
+        self.assertEqual(seen_reqs[0].proof_path, worker_proof)
+        self.assertTrue(seen_reqs[0].check_only)
+        self.assertTrue(worker_proof.is_file())
+        self.assertEqual(worker_proof.read_bytes(), proof_bytes)
+
+        # 2) CHECKOUT_SYNC_LOCK_BUSY requeues with backoff and allows >4 retries (up to 12)
+        import hashlib
+
+        def _run_lock_busy_bundle(initial_retries: int) -> dict[str, Any]:
+            tag = f"179900000{initial_retries}_1234_abc123_solver-a_busyroot__atomic"
+            staged_lean = self.cfg.paths.handoff_pending / f"{tag}_00_busyroot.lean"
+            staged_lean.write_bytes(proof_bytes)
+            orig_name = f"{tag}.json"
+            claimed_json = self.cfg.paths.handoff_processing / orig_name
+            meta_obj: dict[str, Any] = {
+                "bundle_type": "atomic_multi",
+                "problem": "busyroot",
+                "root": "busyroot",
+                "worker": "solver-a",
+                "solver": "a",
+                "items": [
+                    {
+                        "problem": "busyroot",
+                        "kind": "proof",
+                        "stage_file": staged_lean.name,
+                        "sha256": hashlib.sha256(proof_bytes).hexdigest(),
+                        "bytes": len(proof_bytes),
+                        "lease": "",
+                    }
+                ],
+            }
+            if initial_retries:
+                meta_obj["_retries"] = initial_retries
+            claimed_json.write_text(json.dumps(meta_obj), encoding="utf-8")
+
+            lock_ctx = mock.MagicMock()
+            lock_ctx.__enter__.return_value = False
+            lock_ctx.__exit__.return_value = False
+            with mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
+                 mock.patch("lts_fleet.submitter.check_live_race_status", return_value=({}, True, "")), \
+                 mock.patch("lts_fleet.submitter.file_lock", return_value=lock_ctx), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                sent, failed_flag = _process_atomic_multi_bundle(
+                    self.cfg,
+                    stub,
+                    "submitter",
+                    sub_oma,
+                    sub_fc,
+                    claimed_json,
+                    orig_name,
+                    meta_obj,
+                )
+            self.assertEqual((sent, failed_flag), (False, False))
+            requeued = self.cfg.paths.handoff_pending / orig_name
+            self.assertTrue(requeued.is_file())
+            self.assertTrue((self.cfg.paths.handoff_pending / staged_lean.name).is_file())
+            data = json.loads(requeued.read_text(encoding="utf-8"))
+            requeued.unlink(missing_ok=True)
+            (self.cfg.paths.handoff_pending / staged_lean.name).unlink(missing_ok=True)
+            return data
+
+        now_before = time.time()
+        requeued_1 = _run_lock_busy_bundle(0)
+        self.assertEqual(requeued_1["_retries"], 1)
+        self.assertGreater(requeued_1["_next_retry_epoch"], now_before)
+
+        now_before_5 = time.time()
+        requeued_5 = _run_lock_busy_bundle(4)
+        self.assertEqual(requeued_5["_retries"], 5)
+        self.assertGreater(requeued_5["_next_retry_epoch"], now_before_5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

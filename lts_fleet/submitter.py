@@ -3704,9 +3704,19 @@ def _process_atomic_multi_bundle(
 
     def _requeue_atomic_infra(pid_label: str, reason: str, *, release_on_exhaust: bool = False) -> tuple[bool, bool]:
         retries = int(meta.get("_retries", 0)) + 1
-        _rollback_atomic_stage(release_desk=(release_on_exhaust and retries > _MAX_TRANSIENT_RETRIES))
-        if retries <= _MAX_TRANSIENT_RETRIES:
+        is_lock_busy = (
+            "CHECKOUT_SYNC_LOCK_BUSY" in (reason or "")
+            or "BATCH_COMMIT_DEFERRED" in (reason or "")
+        )
+        max_retries = 12 if is_lock_busy else _MAX_TRANSIENT_RETRIES
+        _rollback_atomic_stage(release_desk=(release_on_exhaust and retries > max_retries))
+        if retries <= max_retries:
             meta["_retries"] = retries
+            backoff_note = ""
+            if is_lock_busy:
+                backoff_sec = min(60.0, 15.0 * retries)
+                meta["_next_retry_epoch"] = round(time.time() + backoff_sec, 2)
+                backoff_note = f", backoff={backoff_sec:.0f}s"
             atomic_write_text(
                 cfg.paths.handoff_pending / orig_name,
                 json.dumps(meta, indent=2) + "\n",
@@ -3723,17 +3733,18 @@ def _process_atomic_multi_bundle(
             )
             print(
                 f"[{utc_now_iso()}] [{sub_name}] REQUEUED atomic bundle {orig_name} "
-                f"(infra/lock retry {retries}/{_MAX_TRANSIENT_RETRIES}): {reason[:160]}",
+                f"(infra/lock retry {retries}/{max_retries}{backoff_note}): {reason[:160]}",
                 flush=True,
             )
             return False, False
+        meta.pop("_next_retry_epoch", None)
         is_inject_err = "TRANSFER_BATCH_INJECT_FAILED" in (reason or "")
         preserve_lease = not release_on_exhaust
         log_body = f"{reason}\n"
         if is_inject_err and preserve_lease:
             log_body = (
                 f"QUARANTINE_NEEDS_ATTENTION (TRANSFER_BATCH_INJECT_FAILED): "
-                f"exhausted {_MAX_TRANSIENT_RETRIES} requeue retries; verified proof and lease preserved.\n"
+                f"exhausted {max_retries} requeue retries; verified proof and lease preserved.\n"
                 f"{reason}\n"
             )
             meta["_retries"] = retries
@@ -6434,21 +6445,24 @@ def run_atomic_submit(
         checkout_stack = ExitStack()
         pre_worktree_bytes: dict[Path, bytes | None] = {}
         try:
-            sub_candidates = [
-                (sname, cfg.paths.submitter_oma(sname), cfg.paths.submitter_fc(sname))
-                for sname in cfg.submitter_names
-                if cfg.paths.submitter_oma(sname).is_dir() and cfg.paths.submitter_fc(sname).is_dir()
-            ]
-            if not sub_candidates:
-                print(
-                    "ERROR: No provisioned submitter checkout found for --verify-only. Run `lts-fleet init` first.",
-                    file=sys.stderr,
-                )
-                return 2
-
             backend = load_backend(cfg)
             _vo_root = ancestor_ids(item_ids[0])[-1] if item_ids else ""
             _vo_be_name = str(getattr(backend, "name", "local") or "local").strip().lower()
+            use_worker_checkout = bool(_vo_be_name != "local" and w_oma.is_dir() and w_fc.is_dir())
+            sub_candidates: list[tuple[str, Path, Path]] = []
+            if not use_worker_checkout:
+                sub_candidates = [
+                    (sname, cfg.paths.submitter_oma(sname), cfg.paths.submitter_fc(sname))
+                    for sname in cfg.submitter_names
+                    if cfg.paths.submitter_oma(sname).is_dir() and cfg.paths.submitter_fc(sname).is_dir()
+                ]
+                if not sub_candidates:
+                    print(
+                        "ERROR: No provisioned submitter checkout found for --verify-only. Run `lts-fleet init` first.",
+                        file=sys.stderr,
+                    )
+                    return 2
+
             _vo_slots = (
                 max(1, min(len(cfg.submitter_names), 8)) if _vo_be_name != "local" else 1
             )
@@ -6459,46 +6473,55 @@ def run_atomic_submit(
                 max_concurrency=_vo_slots,
                 conflict_key=_vo_root,
             )
-            verify_sub_name = ""
-            verify_sub_oma = sub_candidates[0][1]
-            verify_sub_fc = sub_candidates[0][2]
-            for sname, s_oma, s_fc in sub_candidates:
-                tmp_stack = ExitStack()
-                if tmp_stack.enter_context(file_lock(checkout_sync_lock_path(cfg, s_oma), nonblocking=True)):
-                    checkout_stack = tmp_stack
-                    verify_sub_name, verify_sub_oma, verify_sub_fc = sname, s_oma, s_fc
-                    break
-                tmp_stack.close()
-            if not verify_sub_name:
-                sname, s_oma, s_fc = sub_candidates[0]
-                if not checkout_stack.enter_context(file_lock(checkout_sync_lock_path(cfg, s_oma), timeout_sec=30.0)):
+            if use_worker_checkout:
+                if not checkout_stack.enter_context(file_lock(checkout_sync_lock_path(cfg, w_oma), timeout_sec=30.0)):
                     print(
-                        f"ERROR: Timed out waiting for submitter checkout lock on {s_oma}",
+                        f"ERROR: Timed out waiting for worker checkout lock on {w_oma}",
                         file=sys.stderr,
                     )
                     return 75
-                verify_sub_name, verify_sub_oma, verify_sub_fc = sname, s_oma, s_fc
-
-            bundle_reduction_ids = {pid for pid, kind, _ in resolved if kind == "reduction"}
-            synced_chains: set[tuple[str, tuple[str, ...]]] = set()
-            for pid, _kind, _fpath in resolved:
-                p_root, p_reds = prerequisite_chain(pid)
-                chain_key = (p_root, tuple(r for r in p_reds if r not in bundle_reduction_ids))
-                if chain_key not in synced_chains:
-                    synced_chains.add(chain_key)
-                    if not _sync_prereqs_to_submitters(
-                        cfg,
-                        w,
-                        pid,
-                        exclude_reductions=bundle_reduction_ids,
-                        target_sub_oma=verify_sub_oma,
-                        holds_checkout_lock=True,
-                    ):
+                verify_sub_name, verify_sub_oma, verify_sub_fc = w_dir, w_oma, w_fc
+            else:
+                verify_sub_name = ""
+                verify_sub_oma = sub_candidates[0][1]
+                verify_sub_fc = sub_candidates[0][2]
+                for sname, s_oma, s_fc in sub_candidates:
+                    tmp_stack = ExitStack()
+                    if tmp_stack.enter_context(file_lock(checkout_sync_lock_path(cfg, s_oma), nonblocking=True)):
+                        checkout_stack = tmp_stack
+                        verify_sub_name, verify_sub_oma, verify_sub_fc = sname, s_oma, s_fc
+                        break
+                    tmp_stack.close()
+                if not verify_sub_name:
+                    sname, s_oma, s_fc = sub_candidates[0]
+                    if not checkout_stack.enter_context(file_lock(checkout_sync_lock_path(cfg, s_oma), timeout_sec=30.0)):
                         print(
-                            f"ERROR: Could not sync/index-track prerequisites for {pid} into {verify_sub_oma}",
+                            f"ERROR: Timed out waiting for submitter checkout lock on {s_oma}",
                             file=sys.stderr,
                         )
                         return 75
+                    verify_sub_name, verify_sub_oma, verify_sub_fc = sname, s_oma, s_fc
+
+                bundle_reduction_ids = {pid for pid, kind, _ in resolved if kind == "reduction"}
+                synced_chains: set[tuple[str, tuple[str, ...]]] = set()
+                for pid, _kind, _fpath in resolved:
+                    p_root, p_reds = prerequisite_chain(pid)
+                    chain_key = (p_root, tuple(r for r in p_reds if r not in bundle_reduction_ids))
+                    if chain_key not in synced_chains:
+                        synced_chains.add(chain_key)
+                        if not _sync_prereqs_to_submitters(
+                            cfg,
+                            w,
+                            pid,
+                            exclude_reductions=bundle_reduction_ids,
+                            target_sub_oma=verify_sub_oma,
+                            holds_checkout_lock=True,
+                        ):
+                            print(
+                                f"ERROR: Could not sync/index-track prerequisites for {pid} into {verify_sub_oma}",
+                                file=sys.stderr,
+                            )
+                            return 75
 
             earlier_items: list[tuple[str, str, str, str, tuple[tuple[str, str], ...]]] = []
             cache_backend_name, cache_backend_scope = _verify_cache_backend_scope(cfg, backend)
@@ -6507,10 +6530,13 @@ def run_atomic_submit(
             for pid, kind, fpath in resolved:
                 rel_path = f"{'reductions' if kind == 'reduction' else 'proofs'}/{pid}.lean"
                 file_bytes = fpath.read_bytes()
-                verify_dst = ensure_contained_path(verify_sub_oma / rel_path, verify_sub_oma, allow_missing=True)
-                if verify_dst not in pre_worktree_bytes:
-                    pre_worktree_bytes[verify_dst] = verify_dst.read_bytes() if verify_dst.is_file() else None
-                atomic_write_bytes(verify_dst, file_bytes)
+                if use_worker_checkout:
+                    verify_dst = fpath
+                else:
+                    verify_dst = ensure_contained_path(verify_sub_oma / rel_path, verify_sub_oma, allow_missing=True)
+                    if verify_dst not in pre_worktree_bytes:
+                        pre_worktree_bytes[verify_dst] = verify_dst.read_bytes() if verify_dst.is_file() else None
+                    atomic_write_bytes(verify_dst, file_bytes)
 
                 prereq_hashes = _collect_item_prereq_hashes(
                     verify_sub_oma,
