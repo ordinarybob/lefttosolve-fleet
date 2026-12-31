@@ -13,15 +13,18 @@ from .dispatch import (
     stop_pool_workers,
 )
 from .registry import (
+    CLAUDE_WORKSPACE_ALLOWED_TOOLS,
     MCP_SERVER_NAME,
     TIER1_HARNESSES,
     build_mcp_server_entry,
     detect_installed_harnesses,
+    ensure_claude_workspace_permissions,
     register_all_configured_harnesses,
     register_harness_mcp,
 )
 
 __all__ = [
+    "CLAUDE_WORKSPACE_ALLOWED_TOOLS",
     "CLI_DISPATCH_HARNESSES",
     "MCP_SERVER_NAME",
     "TIER1_HARNESSES",
@@ -29,6 +32,7 @@ __all__ = [
     "build_overseer_launch_bundle",
     "build_worker_launch_bundle",
     "detect_installed_harnesses",
+    "ensure_claude_workspace_permissions",
     "overseer_runtime_status",
     "pool_runtime_status",
     "register_all_configured_harnesses",

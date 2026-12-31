@@ -4484,7 +4484,39 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertIn("healuser/open-math-agents.git", by_id_net["oma_origin"]["message"])
 
     def test_claude_dispatch_flags_and_portable_bin_on_child_path(self) -> None:
-        from lts_fleet.harnesses.dispatch import _build_cli_command, _spawn_pool_worker
+        from lts_fleet.harnesses.dispatch import (
+            _build_cli_command,
+            _spawn_pool_worker,
+            _validate_cmd_shim_argv,
+            build_overseer_launch_bundle,
+            build_worker_launch_bundle,
+        )
+        from lts_fleet.harnesses.registry import (
+            CLAUDE_WORKSPACE_ALLOWED_TOOLS,
+            ensure_claude_workspace_permissions,
+        )
+
+        # Workspace permissions auto-provision preserves unrelated keys and is idempotent
+        claude_settings = self.cfg.paths.root / ".claude" / "settings.json"
+        claude_settings.parent.mkdir(parents=True, exist_ok=True)
+        claude_settings.write_text(json.dumps({"customKey": "keep-me"}), encoding="utf-8")
+        res1 = ensure_claude_workspace_permissions(self.cfg)
+        self.assertTrue(res1["ok"] and res1["changed"])
+        parsed_cs = json.loads(claude_settings.read_text(encoding="utf-8"))
+        self.assertEqual(parsed_cs["customKey"], "keep-me")
+        for tool in CLAUDE_WORKSPACE_ALLOWED_TOOLS:
+            self.assertIn(tool, parsed_cs["permissions"]["allow"])
+        res2 = ensure_claude_workspace_permissions(self.cfg)
+        self.assertTrue(res2["ok"] and not res2["changed"])
+
+        wb = build_worker_launch_bundle(self.cfg, "a")
+        self.assertIn("HEADLESS", wb["bootstrap_instruction"])
+        self.assertIn("UNATTENDED", wb["bootstrap_instruction"])
+        _validate_cmd_shim_argv(wb["command"])
+        ob = build_overseer_launch_bundle(self.cfg, "codex")
+        self.assertIn("HEADLESS", ob["bootstrap_instruction"])
+        self.assertIn("UNATTENDED", ob["bootstrap_instruction"])
+        _validate_cmd_shim_argv(ob["command"])
 
         ws_mcp = self.cfg.paths.root / ".mcp.json"
         ws_mcp.write_text('{"mcpServers":{}}\n', encoding="utf-8")

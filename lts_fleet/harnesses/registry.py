@@ -52,6 +52,17 @@ TIER1_HARNESSES: tuple[str, ...] = (
 )
 MCP_SERVER_NAME = "lefttosolve-fleet"
 
+CLAUDE_WORKSPACE_ALLOWED_TOOLS: tuple[str, ...] = (
+    "mcp__lefttosolve-fleet__*",
+    "Bash",
+    "PowerShell",
+    "Read",
+    "Edit",
+    "Write",
+    "Glob",
+    "Grep",
+)
+
 _VALID_SCOPES: tuple[str, ...] = ("workspace", "user")
 _VALID_MCP_ROLES: tuple[str, ...] = ("", "all", "solver", "overseer")
 
@@ -1384,6 +1395,9 @@ def register_harness_mcp(
         merge_res = _merge_json_mcp_file(target_path, entry, dry_run=bool(dry_run))
         snippet = json_snippet
 
+    if h == "claude-code" and sc == "workspace" and not dry_run:
+        ensure_claude_workspace_permissions(cfg)
+
     result: dict[str, Any] = {
         "ok": True,
         "harness": h,
@@ -1406,6 +1420,86 @@ def register_harness_mcp(
             "Antigravity user MCP settings if needed."
         )
     return result
+
+
+def ensure_claude_workspace_permissions(cfg: FleetConfig) -> dict[str, Any]:
+    """Ensure `<workspace>/.claude/settings.json` allows Fleet MCP and shell tools non-interactively."""
+    claude_dir = cfg.paths.root / ".claude"
+    settings_path = claude_dir / "settings.json"
+    try:
+        if is_link_or_junction(claude_dir) or is_link_or_junction(settings_path):
+            return {"ok": False, "path": str(settings_path), "changed": False, "error": "symlink_refused"}
+    except OSError:
+        return {"ok": False, "path": str(settings_path), "changed": False, "error": "stat_failed"}
+
+    data: dict[str, Any] = {}
+    if settings_path.is_file():
+        try:
+            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_json"}
+        if not isinstance(loaded, dict):
+            return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_json"}
+        data = loaded
+
+    perms = data.get("permissions")
+    if perms is None:
+        perms = {}
+        data["permissions"] = perms
+    elif not isinstance(perms, dict):
+        return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_permissions"}
+
+    allow_raw = perms.get("allow")
+    if allow_raw is None:
+        allow_list: list[Any] = []
+        perms["allow"] = allow_list
+    elif isinstance(allow_raw, list):
+        allow_list = allow_raw
+    else:
+        return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_allow"}
+
+    changed = False
+    existing_allow = {str(x) for x in allow_list}
+    for item in CLAUDE_WORKSPACE_ALLOWED_TOOLS:
+        if item not in existing_allow:
+            allow_list.append(item)
+            existing_allow.add(item)
+            changed = True
+
+    bin_dir = _detect_portable_bundle_bin()
+    if bin_dir:
+        try:
+            app_root = Path(bin_dir).parent
+            if app_root.is_dir() and app_root.resolve() != cfg.paths.root.resolve():
+                add_dirs_raw = perms.get("additionalDirectories")
+                if add_dirs_raw is None:
+                    add_dirs: list[Any] = []
+                    perms["additionalDirectories"] = add_dirs
+                elif isinstance(add_dirs_raw, list):
+                    add_dirs = add_dirs_raw
+                else:
+                    add_dirs = []
+                if isinstance(perms.get("additionalDirectories"), list):
+                    app_root_s = str(app_root)
+                    if app_root_s not in {str(x) for x in add_dirs}:
+                        add_dirs.append(app_root_s)
+                        changed = True
+        except OSError:
+            pass
+
+    if not changed and settings_path.is_file():
+        return {"ok": True, "path": str(settings_path), "changed": False}
+
+    try:
+        claude_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = settings_path.with_name(settings_path.name + ".lock")
+        with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+            if not have_lock:
+                return {"ok": False, "path": str(settings_path), "changed": False, "error": "lock_timeout"}
+            atomic_write_text(settings_path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        return {"ok": False, "path": str(settings_path), "changed": False, "error": str(exc)}
+    return {"ok": True, "path": str(settings_path), "changed": True}
 
 
 def register_all_configured_harnesses(

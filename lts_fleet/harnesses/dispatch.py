@@ -57,7 +57,13 @@ from ..resources import (
     process_start_id,
     terminate_process_tree,
 )
-from .registry import MCP_SERVER_NAME, _resolve_first_binary
+from .registry import (
+    CLAUDE_WORKSPACE_ALLOWED_TOOLS,
+    MCP_SERVER_NAME,
+    _detect_portable_bundle_bin,
+    _resolve_first_binary,
+    ensure_claude_workspace_permissions,
+)
 
 CLI_DISPATCH_HARNESSES: frozenset[str] = frozenset(
     {
@@ -76,9 +82,7 @@ _CLI_BINARY_CANDIDATES: dict[str, tuple[str, ...]] = {
 }
 
 _EFFORT_SUPPORTED_HARNESSES: frozenset[str] = frozenset({"claude-code", "codex"})
-_CLAUDE_ALLOWED_TOOLS: str = (
-    "mcp__lefttosolve-fleet__*,Read,Edit,Write,Glob,Grep,Bash,PowerShell"
-)
+_CLAUDE_ALLOWED_TOOLS: str = ",".join(CLAUDE_WORKSPACE_ALLOWED_TOOLS)
 _DISPATCH_LOCK_NAME = ".dispatch.lock"
 _DISPATCH_LOCK_TIMEOUT_SEC = 15.0
 _STARTUP_STABILITY_SEC = 0.35
@@ -1266,6 +1270,14 @@ def _build_cli_command(
             "--allowedTools",
             _CLAUDE_ALLOWED_TOOLS,
         ]
+        bin_dir = _detect_portable_bundle_bin()
+        if bin_dir:
+            try:
+                app_root = Path(bin_dir).parent
+                if app_root.is_dir() and app_root.resolve() != cfg.paths.root.resolve():
+                    cmd.extend(["--add-dir", str(app_root)])
+            except OSError:
+                pass
         if use_model:
             cmd.extend(["--model", norm_model])
         if use_effort:
@@ -1323,9 +1335,11 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
 
     prompt_file = cfg.paths.root / "prompts" / "ready" / f"solver-{w}.md"
     bootstrap_instruction = (
+        "You are running HEADLESS and UNATTENDED (no human operator is reading stdout or answering prompts). "
+        "NEVER address a user, NEVER ask for permission or offer interactive options, and NEVER exit early with a summary or 'waiting' timer while unpaused. "
         f"Read `{prompt_file}` (or fetch MCP prompt `{mcp_prompt_name}` from `{MCP_SERVER_NAME}`) "
         f"and run as solver worker `{w}` (pool `{pool_name}`, tier `{tier}`, isolated directory `{workdir}`) using `lts-fleet` tools. "
-        "Keep solving targets continuously in a loop until paused or externally blocked."
+        "Keep claiming and solving targets continuously in a loop (if top targets look unpromising, query deeper offsets or root/all modes or sleep 60s via shell and re-poll) until paused or externally blocked."
     )
 
     env: dict[str, str] = {
@@ -1912,6 +1926,11 @@ def start_pool_workers(
                         has_live_codex = True
                         break
             prepare_fleet_codex_home(cfg, prune_sqlite=not has_live_codex)
+        if any(b.get("harness") == "claude-code" for b in bundles):
+            try:
+                ensure_claude_workspace_permissions(cfg)
+            except OSError:
+                pass
 
         worker_results: list[dict[str, Any]] = []
         all_ok = True
@@ -2687,6 +2706,8 @@ def build_overseer_launch_bundle(
         scope_desc = f"for harness `{h}`"
 
     bootstrap_instruction = (
+        "You are running HEADLESS and UNATTENDED (no human operator is reading stdout or answering interactive questions). "
+        "NEVER ask a human for permission or emit 'Decision for you' prompts - take sanctioned autonomous actions directly via `lts-fleet` tools and log facts only. "
         f"Read `{prompt_file}` (or fetch MCP prompt `{mcp_prompt_name}` from `{MCP_SERVER_NAME}`) "
         f"and execute one complete Active Fleet Overseer audit cycle {scope_desc} in workspace `{cfg.paths.root}`: "
         "load hygiene snapshot, independently spot-check 1-2 live `.lean` files and raw logs, check races/soundness/materiality/win-harvests, "
@@ -3136,6 +3157,11 @@ def run_overseer_loop(
                 bundle = build_overseer_launch_bundle(cur_cfg, h, runner_harness=runner_harness)
                 if eff_runner == "codex":
                     prepare_fleet_codex_home(cur_cfg, prune_sqlite=False)
+                elif eff_runner == "claude-code":
+                    try:
+                        ensure_claude_workspace_permissions(cur_cfg)
+                    except OSError:
+                        pass
                 if not bundle["command"] or not bundle["binary_available"]:
                     _append_log_line(
                         log_path,
