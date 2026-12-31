@@ -827,6 +827,7 @@ class TestDevTelemetry(unittest.TestCase):
             ("achilles-register-machine-8", 4000),
             ("am-vs-np", 300),
             ("bonus-cryptid-bb25", 300),
+            ("phys-fluid-sim", 300),
             ("mo-compact-win", 320),
             ("oeis-a100001", 350),
         ):
@@ -850,8 +851,9 @@ class TestDevTelemetry(unittest.TestCase):
             discover.refresh_queues_coordinated(self.cfg, kinds=("root",), max_depth=3, fetch_upstream=True)
         rq = json.loads(self.cfg.paths.root_queue.read_text(encoding="utf-8"))
         ids = [it["id"] for it in rq["items"]]
-        self.assertNotIn("am-vs-np", ids)
-        self.assertNotIn("bonus-cryptid-bb25", ids)
+        self.assertIn("am-vs-np", ids)
+        self.assertIn("bonus-cryptid-bb25", ids)
+        self.assertNotIn("phys-fluid-sim", ids)
         self.assertIn("mo-compact-win", ids)
         self.assertLess(ids.index("mo-compact-win"), ids.index("achilles-register-machine-8"))
         self.assertIn("mo-compact-win", probed_ids[:2])
@@ -970,11 +972,11 @@ class TestDevTelemetry(unittest.TestCase):
         solver_disp = FleetMcpDispatcher(self.cfg, role="solver")
         ov_disp = FleetMcpDispatcher(self.cfg, role="overseer")
         solver_resp = solver_disp.handle_payload(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fleet_overseer_strategy_set", "arguments": {"include_rescues": True}}}
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fleet_overseer_strategy_set", "arguments": {"include_rescues": False}}}
         )
         self.assertTrue((solver_resp or {}).get("result", {}).get("isError"), solver_resp)
         self.assertIn("not permitted", json.dumps(solver_resp))
-        self.assertFalse(discover.load_fleet_strategy(self.cfg)["include_rescues"])
+        self.assertTrue(discover.load_fleet_strategy(self.cfg)["include_rescues"])
         ov_resp = ov_disp.handle_payload(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fleet_overseer_strategy_set", "arguments": {"boost_families": ["erdos"], "rationale": "hot"}}}
         )
@@ -2127,7 +2129,7 @@ class TestDevTelemetry(unittest.TestCase):
             self.assertEqual(counts_normal["unsplit_community"], 1)
             self.assertEqual(counts_normal["unsplit_total"], 1)
 
-            # steps_paused=True: strictly excludes reduced root from .root_queue.json
+            # steps_paused=True: keeps reduced roots visible (behind unsplit roots) in .root_queue.json
             counts_paused = discover._build_root_queue(
                 self.cfg,
                 stmts,
@@ -2147,10 +2149,39 @@ class TestDevTelemetry(unittest.TestCase):
             )
             rq_paused = json.loads(self.cfg.paths.root_queue.read_text(encoding="utf-8"))
             self.assertTrue(rq_paused["steps_paused"])
-            self.assertEqual([it["id"] for it in rq_paused["items"]], ["comm-unsplit"])
+            self.assertEqual([it["id"] for it in rq_paused["items"]], ["comm-unsplit", "comm-split"])
             self.assertEqual(counts_paused["unsplit_total"], 1)
 
-        # next_targets(..., mode="tree") auto-routes to unsplit roots and skips has_reductions=True items
+            # In-flight reduction in sibling_batch_index excludes its root from .root_queue.json
+            from lts_fleet import claims
+
+            sib_idx = claims.SiblingBatchIndex(
+                proof_hits={},
+                inflight_reds={"comm-unsplit.R1": ("comm-unsplit", "submitter/sent.tsv")},
+                handoff_hits={},
+            )
+            discover._build_root_queue(
+                self.cfg,
+                stmts,
+                set(),
+                local_scan,
+                {},
+                set(),
+                set(),
+                {},
+                {},
+                set(),
+                ({}, {}),
+                {},
+                {},
+                reduced_roots={"comm-split"},
+                steps_paused=False,
+                batch_idx=sib_idx,
+            )
+            rq_inflight = json.loads(self.cfg.paths.root_queue.read_text(encoding="utf-8"))
+            self.assertEqual([it["id"] for it in rq_inflight["items"]], ["comm-split"])
+
+        # next_targets(..., mode="tree") stays in tree mode even while desk steps_paused is active
         self.cfg.paths.root_queue.write_text(
             json.dumps(
                 {
@@ -2183,8 +2214,12 @@ class TestDevTelemetry(unittest.TestCase):
 
             with contextlib.redirect_stderr(io.StringIO()):
                 tgts = discover.next_targets(self.cfg, mode="tree", tier="all", top=5, live_pending_check=False, unsharded=True)
-            self.assertEqual([t["target"] for t in tgts], ["comm-unsplit"])
-            self.assertEqual(tgts[0]["source"], "root")
+            self.assertEqual([t["target"] for t in tgts], ["Foo.R1.H1"])
+            self.assertEqual(tgts[0]["source"], "tree")
+
+            # mode="root" keeps unsplit first and reduced root behind it even during steps_paused
+            rtgts = discover.next_targets(self.cfg, mode="root", tier="all", top=5, live_pending_check=False, unsharded=True)
+            self.assertEqual([t["target"] for t in rtgts], ["comm-unsplit", "comm-split"])
         finally:
             http_util.clear_desk_steps_paused(self.cfg)
 
@@ -2201,8 +2236,8 @@ class TestDevTelemetry(unittest.TestCase):
         base_t = 1_700_200_000.0
         os.utime(idle_log, (base_t, base_t))
         strat_p = self.cfg.paths.claims_dir / "strategy.json"
-        if strat_p.exists():
-            os.utime(strat_p, (base_t - 20.0, base_t - 20.0))
+        strat_p.write_text(json.dumps({"primary_mode": "tree", "max_depth": 3, "rationale": "v1", "updated_utc": "t1"}), encoding="utf-8")
+        os.utime(strat_p, (base_t - 20.0, base_t - 20.0))
 
         rq = self.cfg.paths.root_queue
         tq = self.cfg.paths.tree_queue
@@ -2223,24 +2258,27 @@ class TestDevTelemetry(unittest.TestCase):
             # First sight initializes fingerprint without falsely waking idle worker
             self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 200.0), 600.0)
 
+            # Cosmetic strategy.json rewrite (rationale/updated_utc only) keeps backoff active
+            strat_p.write_text(json.dumps({"primary_mode": "tree", "max_depth": 3, "rationale": "v2", "updated_utc": "t2"}), encoding="utf-8")
+            os.utime(strat_p, (base_t + 150.0, base_t + 150.0))
+            self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 205.0), 600.0)
+
             # Identical rewrite (only refreshed_epoch changes) keeps backoff active after 180s
             _write_q(rq, {"refreshed_epoch": 2, "items": [{"id": "root-1", "has_reductions": False}]}, base_t + 210.0)
             self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 220.0), 600.0)
 
-            # While steps_paused=True, changing tree_queue does NOT wake sleeping solver
+            # Even during steps_paused=True, changing tree_queue IS actionable and wakes sleeping solver after 180s
             _write_q(tq, {"refreshed_epoch": 2, "items": [{"rid": "T2.R1", "open_hs": ["H1"]}]}, base_t + 225.0)
-            self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 230.0), 600.0)
+            self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 230.0), 0.0)
 
-            # Clearing in-memory cache (hygiene restart) keeps backoff intact on unchanged root_queue
-            dispatch_mod._QUEUE_SUPPLY_STATE.clear()
-            self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 240.0), 600.0)
-
-            # Changing top actionable root_queue items DOES wake sleeping solver after 180s
-            _write_q(rq, {"refreshed_epoch": 3, "items": [{"id": "root-2", "has_reductions": False}]}, base_t + 250.0)
+            # Real operational strategy.json change clears backoff immediately
+            os.utime(idle_log, (base_t + 240.0, base_t + 240.0))
+            self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 250.0), 800.0)
+            strat_p.write_text(json.dumps({"primary_mode": "both", "max_depth": 4, "rationale": "v3", "updated_utc": "t3"}), encoding="utf-8")
+            os.utime(strat_p, (base_t + 255.0, base_t + 255.0))
             self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 260.0), 0.0)
 
             # Clearing steps_paused (True -> False) cancels backoff immediately (even <180s)
-            _write_q(rq, {"refreshed_epoch": 4, "items": [{"id": "root-2", "has_reductions": False}]}, base_t + 270.0)
             os.utime(idle_log, (base_t + 275.0, base_t + 275.0))
             self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 300.0), 800.0)
             http_util.clear_desk_steps_paused(self.cfg)
@@ -2414,7 +2452,7 @@ class TestDevTelemetry(unittest.TestCase):
             json.dumps({"worker": "m", "problem": "ext-valid.R1.H1", "kind": "proof", "ts_epoch": now - 60}),
             encoding="utf-8",
         )
-        claims.add_fleet_skip(self.cfg, "dead-root", "m", "open conjecture; dead tree")
+        claims.add_fleet_skip(self.cfg, "dead-root", "m", "dead tree: sibling H2 is false counterexample n=2")
         profile_sync._OWN_REDS_CACHE.clear()
 
         rt = profile_sync.compute_realtime_metrics(
@@ -2444,7 +2482,7 @@ class TestDevTelemetry(unittest.TestCase):
                 [
                     json.dumps({"problem": "tr-1", "reason": "Desk steps_paused at 14:41 UTC", "ts": "2026-12-30T14:41:00Z"}),
                     json.dumps({"problem": "dup-1", "reason": "infeasible", "ts": "2026-12-30T10:00:00Z"}),
-                    json.dumps({"problem": "dup-1", "reason": "dead tree: open core", "ts": "2026-12-30T09:00:00Z"}),
+                    json.dumps({"problem": "dup-1", "reason": "dead tree: sibling H2 is false counterexample n=1", "ts": "2026-12-30T09:00:00Z"}),
                 ]
             )
             + "\n",
@@ -2563,6 +2601,210 @@ class TestDevTelemetry(unittest.TestCase):
         started_set = m_start.call_args.kwargs.get("workers")
         self.assertIsNotNone(started_set)
         self.assertEqual(len(started_set), hygiene._MAX_WORKERS_WAKE_PER_TICK)
+
+    def test_extract_fast_tags_strict_finite_bounds(self) -> None:
+        from lts_fleet import discover
+
+        bodies = {
+            "H1": "∃ g : SimpleGraph (Fin 99), True",
+            "H2": "∀ k > 20, ∃ B, k < B",
+            "H3": "∀ n : ℕ, n < 2 ^ 50 → n = n",
+            "H4": "∀ n : ℕ, n ≤ 10 ^ 18 → n = n",
+            "H5": "∀ n : ℕ, 1 < n → n = n",
+            "H6": "∀ n : ℕ, n ≤ 50 → n = n",
+            "H7": "∀ x : Fin 12, x = x",
+        }
+        tags = discover.extract_fast_tags("", list(bodies.keys()), bodies)
+        for bad in ("H1", "H2", "H3", "H4", "H5"):
+            self.assertNotIn("FINITE", tags.get(bad, []), (bad, tags.get(bad)))
+        for good in ("H6", "H7"):
+            self.assertIn("FINITE", tags.get(good, []), (good, tags.get(good)))
+
+    def test_attempt_notes_routing_cooldown_staging_compaction_and_migration(self) -> None:
+        import contextlib
+        import io
+        from lts_fleet import claims, lean_ops
+
+        # 1) release_problem routes objective defect -> skip_targets, open PR -> raced_cache, barrier -> attempt_notes
+        self.assertTrue(claims.claim_problem(self.cfg, "a", "obj-1", skip_remote_check=True).ok)
+        r_obj = claims.release_problem(self.cfg, "a", "obj-1", reason="false counterexample n=4")
+        self.assertIn("logged skip", r_obj.message)
+        self.assertIsNotNone(claims.find_fleet_skip(self.cfg, "obj-1"))
+
+        self.assertTrue(claims.claim_problem(self.cfg, "a", "pr-1", skip_remote_check=True).ok)
+        r_pr = claims.release_problem(self.cfg, "a", "pr-1", reason="Existing open GitHub PR 12345")
+        self.assertIn("logged raced TTL", r_pr.message)
+        self.assertIsNone(claims.find_fleet_skip(self.cfg, "pr-1"))
+        self.assertIsNotNone(claims.find_raced_cache(self.cfg, "pr-1"))
+
+        self.assertTrue(claims.claim_problem(self.cfg, "a", "note-1.R1.H1", skip_remote_check=True).ok)
+        r_note = claims.release_problem(self.cfg, "a", "note-1.R1.H1", reason="Tried induction; breaks_at: mod 7 carry; salvage: bound k<=6")
+        self.assertIn("logged attempt note #1", r_note.message)
+        self.assertIsNone(claims.find_fleet_skip(self.cfg, "note-1.R1.H1"))
+
+        # 2) Attempt cooldown blocks immediate re-claim unless force_skip or helper-bearing rescue
+        r_cd = claims.claim_problem(self.cfg, "b", "note-1.R1.H1", skip_remote_check=True)
+        self.assertFalse(r_cd.ok)
+        self.assertEqual(r_cd.exit_code, claims.RC_SKIP_LISTED)
+        self.assertIn("ATTEMPT_COOLDOWN", r_cd.message)
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            r_force = claims.claim_problem(self.cfg, "b", "note-1.R1.H1", force_skip=True, skip_remote_check=True)
+        self.assertTrue(r_force.ok)
+        self.assertIn("[prior-notes]", err_buf.getvalue())
+        self.assertIn("mod 7 carry", err_buf.getvalue())
+
+        # Helper-bearing rescue bypasses cooldown cleanly
+        rdir = self.cfg.paths.rescue_dir
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "note-1.R1.H1.json").write_text(
+            json.dumps({"problem_id": "note-1.R1.H1", "status": "open", "analysis": {"proven_helper_count": 2}}),
+            encoding="utf-8",
+        )
+        claims.release_problem(self.cfg, "b", "note-1.R1.H1")
+        self.assertTrue(claims.claim_problem(self.cfg, "b", "note-1.R1.H1", skip_remote_check=True).ok)
+        claims.release_problem(self.cfg, "b", "note-1.R1.H1")
+
+        # 3) stage_target writes <pid>.fleet_notes.md for worker
+        w_oma = self.cfg.paths.worker_oma("b")
+        w_fc = self.cfg.paths.worker_fc("b")
+        (w_oma / "reductions").mkdir(parents=True, exist_ok=True)
+        (w_oma / "reductions" / "note-1.R1.lean").write_text("def H1 : Prop := True\n", encoding="utf-8")
+        w_fc.mkdir(parents=True, exist_ok=True)
+        with (
+            mock.patch.object(lean_ops, "_fetch_agent_brief", return_value=None),
+            mock.patch.object(lean_ops, "_generate_proof_skeleton", return_value=None),
+            mock.patch.object(lean_ops, "load_backend", return_value=mock.MagicMock(name="local")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            lean_ops.stage_target(self.cfg, "b", "note-1.R1.H1", compile_oleans=False, fetch_brief=True)
+        fn_path = self.cfg.paths.worker_scratch("b") / "note-1.R1.H1.fleet_notes.md"
+        self.assertTrue(fn_path.is_file())
+        self.assertIn("mod 7 carry", fn_path.read_text(encoding="utf-8"))
+
+        # 4) compact_attempt_notes keeps newest max_per_problem entries
+        for i in range(6):
+            claims.add_attempt_note(self.cfg, "cap-1", "a", f"attempt {i}", cooldown_sec=0.0, now=1_700_000_000.0 + i)
+        comp = claims.compact_attempt_notes(self.cfg, max_per_problem=3)
+        self.assertEqual(comp["dropped"], 3)
+        notes_left = claims.get_problem_attempt_notes(self.cfg, "cap-1", max_notes=10)
+        self.assertEqual(len(notes_left), 3)
+        self.assertEqual(notes_left[0]["note"], "attempt 5")
+
+        # 5) migrate_subjective_skips_to_attempt_notes splits skip_targets cleanly
+        self.cfg.paths.skip_file.write_text(
+            "\n".join(
+                [
+                    json.dumps({"problem": "m-obj", "solver": "a", "reason": "false counterexample at n=2"}),
+                    json.dumps({"problem": "m-pr", "solver": "a", "reason": "Confirmed open PR 99999 covers it"}),
+                    json.dumps({"problem": "m-open", "solver": "a", "reason": "open conjecture research barrier"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        mig = claims.migrate_subjective_skips_to_attempt_notes(self.cfg)
+        self.assertEqual(mig["kept_objective"], 1)
+        self.assertEqual(mig["migrated_open_pr"], 1)
+        self.assertEqual(mig["migrated_attempt_notes"], 1)
+        self.assertIsNotNone(claims.find_fleet_skip(self.cfg, "m-obj"))
+        self.assertIsNone(claims.find_fleet_skip(self.cfg, "m-pr"))
+        self.assertIsNone(claims.find_fleet_skip(self.cfg, "m-open"))
+        m_notes = claims.get_problem_attempt_notes(self.cfg, "m-open")
+        self.assertEqual(len(m_notes), 1)
+        self.assertEqual(m_notes[0]["cooldown_until_epoch"], 0.0)
+
+    def test_submitter_site_hold_resets_on_digest_change(self) -> None:
+        import contextlib
+        import io
+        from lts_fleet import submitter
+
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        sub_fc = self.cfg.paths.submitter_fc("submitter")
+        bdir = sub_oma / ".oma" / "batch"
+        bdir.mkdir(parents=True, exist_ok=True)
+        sub_fc.mkdir(parents=True, exist_ok=True)
+        (bdir / "queue.tsv").write_text("1000\tproofs/held.lean\t" + ("a" * 40) + "\theld\tnone\n", encoding="utf-8")
+
+        # Run 1: held row triggers site_hold_active & 900s+ cooldown.
+        # Add a brand-new proof row between sends -> loop MUST reset site_hold_active and flush again within 30s!
+        send_calls: list[int] = []
+        stop_flag = [False]
+        mono_t = [1000.0]
+
+        def _fake_send(*_args, **_kwargs):
+            send_calls.append(1)
+            if len(send_calls) == 1:
+                (bdir / "queue.tsv").write_text(
+                    "1000\tproofs/held.lean\t" + ("a" * 40) + "\theld\tnone\n"
+                    "1001\tproofs/new_proof.lean\t" + ("b" * 40) + "\tnew_proof\tnone\n",
+                    encoding="utf-8",
+                )
+            else:
+                stop_flag[0] = True
+            return (0, "waits until 2027-01-01")
+
+        def _fake_mono():
+            mono_t[0] += 35.0
+            return mono_t[0]
+
+        with (
+            mock.patch.object(submitter, "_run_oma_send", side_effect=_fake_send),
+            mock.patch.object(submitter, "_acquire_send_lock", return_value="tok"),
+            mock.patch.object(submitter, "_release_send_lock", return_value=None),
+            mock.patch.object(submitter, "_prune_conflicted_atomic_rows_before_send", return_value=[]),
+            mock.patch.object(submitter, "_stop_sentinel_matches_self", side_effect=lambda *_a, **_kw: stop_flag[0]),
+            mock.patch("lts_fleet.submitter.time.monotonic", side_effect=_fake_mono),
+            mock.patch("lts_fleet.submitter.time.sleep", side_effect=lambda _s: None),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            submitter.run_submitter_daemon(self.cfg, sub_name="submitter", poll_sec=1, once=False)
+        self.assertGreaterEqual(len(send_calls), 2, send_calls)
+
+    def test_overseer_daemon_revival_passes_worker_and_staggers(self) -> None:
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        self.cfg.data["pools"] = [
+            {"name": "default", "harness": "claude-code", "workers": 5, "worker_names": ["m", "n", "o", "p", "q"]}
+        ]
+        self.cfg.data["overseer"] = {"per_harness": True}
+        self.cfg.save()
+        lp = self.cfg.paths.root / "worker_m.log"
+        lp.write_text("clean exit\n", encoding="utf-8")
+        rt_5dead = {
+            "pools": [
+                {
+                    "name": "default",
+                    "harness": "claude-code",
+                    "paused": False,
+                    "cooling_down": False,
+                    "binary_available": True,
+                    "running_count": 0,
+                    "workers": [
+                        {"worker": wid, "running": False, "cooling_down": False, "stale": True, "log_path": str(lp)}
+                        for wid in ("m", "n", "o", "p", "q")
+                    ],
+                }
+            ]
+        }
+        seen_workers_arg: list[str] = []
+
+        def _fake_backoff(_cfg, _lp, *, now=None, idle_cooldown_sec=900.0, worker=""):
+            seen_workers_arg.append(worker)
+            return 0.0
+
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt_5dead),
+            mock.patch.object(dispatch_mod, "idle_exit_backoff_remaining_sec", side_effect=_fake_backoff),
+            mock.patch.object(dispatch_mod, "start_pool_workers", return_value={"ok": True, "workers": []}) as m_start,
+            mock.patch.object(dispatch_mod, "build_overseer_launch_bundle", return_value={"command": [], "binary_available": False, "env": {}}),
+            mock.patch.object(dispatch_mod, "_ensure_claude_workspace_mcp", return_value=None),
+        ):
+            dispatch_mod.run_overseer_loop(self.cfg, harness="claude-code", max_cycles=1)
+        self.assertEqual(seen_workers_arg, ["m", "n", "o", "p", "q"])
+        m_start.assert_called_once()
+        self.assertEqual(len(m_start.call_args.kwargs.get("workers") or ()), dispatch_mod._MAX_OVERSEER_WAKE_PER_TICK)
 
 
 if __name__ == "__main__":

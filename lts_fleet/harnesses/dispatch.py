@@ -602,8 +602,62 @@ def _worker_had_dry_bus_or_zero_compile_exit(
 
 
 _QUEUE_SUPPLY_FP_FILE = ".queue_supply_fp.json"
+_MAX_OVERSEER_WAKE_PER_TICK = 3
+_STRATEGY_OPERATIONAL_KEYS: tuple[str, ...] = (
+    "primary_mode",
+    "max_depth",
+    "allow_deep_closers",
+    "deep_closer_max_open",
+    "deep_closer_max_depth",
+    "prefer_fast_wins",
+    "prefer_untouched_gems",
+    "avoid_h4_leftovers",
+    "include_rescues",
+    "boost_families",
+    "suppress_families",
+    "worker_overrides",
+)
 # (claims_dir_scope, kind:sp|ok) -> (mtime, fp, changed_epoch)
 _QUEUE_SUPPLY_STATE: dict[tuple[str, str], tuple[float, str, float]] = {}
+
+
+def _strategy_functional_changed_epoch(
+    cfg: FleetConfig,
+    strat_p: Path,
+    fp_state: dict[str, Any],
+    *,
+    log_mtime: float,
+) -> float:
+    """Return mtime of the last operational (non-cosmetic) change to `strategy.json`."""
+    if is_link_or_junction(strat_p) or not strat_p.is_file():
+        return 0.0
+    try:
+        strat_mtime = float(strat_p.stat().st_mtime)
+        raw_obj = json.loads(strat_p.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return 0.0
+    if not isinstance(raw_obj, dict):
+        return 0.0
+    op_view = {k: raw_obj.get(k) for k in _STRATEGY_OPERATIONAL_KEYS if k in raw_obj}
+    fp = hashlib.sha256(json.dumps(op_view, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    prev_ent = fp_state.get("strategy")
+    prev_fp = str(prev_ent.get("fp")) if isinstance(prev_ent, dict) and prev_ent.get("fp") is not None else None
+    prev_changed = float(prev_ent.get("changed", 0.0)) if isinstance(prev_ent, dict) else 0.0
+    if prev_fp is None:
+        changed = strat_mtime if strat_mtime > log_mtime + 1.0 else 0.0
+    elif prev_fp != fp:
+        changed = strat_mtime
+    else:
+        changed = prev_changed
+    if (
+        not isinstance(prev_ent, dict)
+        or prev_ent.get("mtime") != strat_mtime
+        or prev_ent.get("fp") != fp
+        or prev_ent.get("changed") != changed
+    ):
+        fp_state["strategy"] = {"mtime": strat_mtime, "fp": fp, "changed": changed}
+        _save_queue_supply_fp(cfg, fp_state)
+    return changed
 
 
 def _claims_scope_key(cfg: FleetConfig) -> str:
@@ -743,15 +797,12 @@ def idle_exit_backoff_remaining_sec(
     if elapsed >= idle_cooldown_sec:
         return 0.0
     strat_p = cfg.paths.claims_dir / "strategy.json"
-    try:
-        if not is_link_or_junction(strat_p) and strat_p.is_file() and strat_p.stat().st_mtime > log_mtime + 1.0:
-            return 0.0
-    except OSError:
-        pass
+    fp_state = _load_queue_supply_fp(cfg)
+    if _strategy_functional_changed_epoch(cfg, strat_p, fp_state, log_mtime=log_mtime) > log_mtime + 1.0:
+        return 0.0
     from .. import http_util
 
     steps_paused = http_util.is_desk_steps_paused(cfg, now=cur_now)
-    fp_state = _load_queue_supply_fp(cfg)
     prev_sp = fp_state.get("steps_paused_last")
     sp_dirty = False
     if prev_sp is True and not steps_paused:
@@ -767,13 +818,9 @@ def idle_exit_backoff_remaining_sec(
     if cleared_ep > log_mtime + 1.0:
         return 0.0
     if elapsed >= 180.0:
-        queues = (
-            (("root", cfg.paths.root_queue),)
-            if steps_paused
-            else (("root", cfg.paths.root_queue), ("tree", cfg.paths.tree_queue))
-        )
-        for q_kind, qp in queues:
-            if _queue_supply_changed_epoch(cfg, qp, kind=q_kind, steps_paused=steps_paused, fp_state=fp_state) > log_mtime + 1.0:
+        # Both root and tree queues remain actionable lease-free even while desk steps_paused is active.
+        for q_kind, qp in (("root", cfg.paths.root_queue), ("tree", cfg.paths.tree_queue)):
+            if _queue_supply_changed_epoch(cfg, qp, kind=q_kind, steps_paused=False, fp_state=fp_state) > log_mtime + 1.0:
                 return 0.0
     return round(max(0.0, idle_cooldown_sec - elapsed), 2)
 
@@ -3486,6 +3533,7 @@ def run_overseer_loop(
                         revivable_ids: list[str] = []
                         if not auth_changed and "auth" not in wake_reason.lower():
                             for we in dead_ws:
+                                wid = str(we.get("worker") or "").strip().lower()
                                 lp_raw = str(we.get("log_path") or "").strip()
                                 if lp_raw:
                                     lp = Path(lp_raw)
@@ -3501,9 +3549,8 @@ def run_overseer_loop(
                                         if tail_txt and detect_auth_error(1, tail_txt):
                                             still_bad_auth = True
                                             break
-                                        if idle_exit_backoff_remaining_sec(cur_cfg, lp, now=time.time()) > 0.0:
+                                        if idle_exit_backoff_remaining_sec(cur_cfg, lp, now=time.time(), worker=wid) > 0.0:
                                             continue
-                                wid = str(we.get("worker") or "").strip().lower()
                                 if wid:
                                     revivable_ids.append(wid)
                         else:
@@ -3514,8 +3561,9 @@ def run_overseer_loop(
                             ]
                         if still_bad_auth or not revivable_ids:
                             continue
-                        if len(revivable_ids) < len(dead_ws):
-                            rev_res = start_pool_workers(cur_cfg, p_name, workers=set(revivable_ids))
+                        to_start = revivable_ids[:_MAX_OVERSEER_WAKE_PER_TICK]
+                        if len(to_start) < len(dead_ws):
+                            rev_res = start_pool_workers(cur_cfg, p_name, workers=set(to_start))
                         else:
                             rev_res = start_pool_workers(cur_cfg, p_name)
                         rev_ids = [

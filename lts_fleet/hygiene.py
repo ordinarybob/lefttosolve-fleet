@@ -3735,6 +3735,11 @@ def run_hygiene_tick(
                 _record_tick_error(tick_errors, warnings, "maintenance_skip_targets", exc)
                 maint_out["skip_targets_error"] = _redact_text(str(exc))[:200]
             try:
+                maint_out["attempt_notes_compacted"] = claims.compact_attempt_notes(cfg)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "maintenance_attempt_notes", exc)
+                maint_out["attempt_notes_error"] = _redact_text(str(exc))[:200]
+            try:
                 maint_out["armada_bus_compacted"] = compact_armada_bus(cfg)
             except Exception as exc:
                 _record_tick_error(tick_errors, warnings, "maintenance_armada_bus", exc)

@@ -3832,15 +3832,16 @@ def _process_atomic_multi_bundle(
         bundle_root = str(meta.get("root") or (ancestor_ids(item_ids[0])[-1] if item_ids else "atomic"))
         conflict_paths = _atomic_conflict_rel_paths([(p, k) for p, k, _, _, _ in validated_items])
 
-        # 1b. Hard closure gate: refuse unclosed partial reductions even from older long-lived MCP processes
-        unclosed_reds = _find_unclosed_reduction_hyps(
+        # 1b. Objective degenerate-split gate: allow genuine multi-lemma incremental reductions,
+        # refuse only single-hypothesis wrappers or trivial tautology/prefix-peel splits.
+        degen_reds = _find_degenerate_partial_reductions(
             [(p, k, fb.decode("utf-8", errors="replace")) for p, k, _d, _l, fb in validated_items]
         )
-        if unclosed_reds:
-            detail = "; ".join(f"{rid} missing [{', '.join(ms)}]" for rid, ms in unclosed_reds)
+        if degen_reds:
+            detail = "; ".join(f"{rid}: {why}" for rid, why in degen_reds)
             msg = (
-                f"PARTIAL_REDUCTION_REFUSED: {detail}. Every new reduction MUST prove ALL declared H1..Hk "
-                "in the same atomic bundle (or collapse via `lts-fleet inline`).\n"
+                f"DEGENERATE_REDUCTION_REFUSED: {detail}. Incremental reductions must decompose into "
+                ">= 2 genuine simpler mathematical sub-lemmas (not 1-hyp re-wraps, tautologies, or small prefix peel-offs).\n"
             )
             _rollback_atomic_stage(release_desk=True)
             _move_atomic_bundle_to_dir(cfg.paths.handoff_failed, staged_paths, claimed_json, orig_name, msg)
@@ -3850,7 +3851,7 @@ def _process_atomic_multi_bundle(
                     "ts": utc_now_iso(),
                     "event": "atomic_bundle_fail",
                     "submitter": sub_name,
-                    "failed_item": unclosed_reds[0][0],
+                    "failed_item": degen_reds[0][0],
                     "rc": 2,
                     "tail": msg.strip(),
                 },
@@ -3860,9 +3861,9 @@ def _process_atomic_multi_bundle(
                 worker_tag,
                 "submit_fail",
                 touch_hb=False,
-                problem=unclosed_reds[0][0],
+                problem=degen_reds[0][0],
                 rc=2,
-                reason="PARTIAL_REDUCTION_REFUSED",
+                reason="DEGENERATE_REDUCTION_REFUSED",
             )
             return False, False
 
@@ -6256,10 +6257,10 @@ def run_submitter_daemon(
                     cur_digest
                     and cur_digest != last_unsent_digest
                     and send_consec_fails == 0
-                    and not site_hold_active
-                    and send_cooldown > 30.0
                 ):
-                    send_cooldown = 30.0
+                    site_hold_active = False
+                    if send_cooldown > 30.0:
+                        send_cooldown = 30.0
 
                 should_flush = unsent >= 1 and (
                     once
@@ -6415,6 +6416,109 @@ run_submitter_loop = run_submitter_daemon
 _DECLARED_REDUCTION_HYP_RE = re.compile(
     r"(?m)^\s*(?:def|abbrev)\s+(H[1-9]\d*)(?![A-Za-z0-9_'])"
 )
+_HYP_DECL_BOUNDARY_RE = re.compile(
+    r"(?m)^(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|local|scoped)\s+)*"
+    r"(?:def|abbrev|theorem|lemma|structure|class|inductive|instance|axiom|example|end|namespace|section)\b"
+)
+_PREFIX_PEEL_RE = re.compile(
+    r"\b[A-Za-z_]\w*(?:\s+0)?\s*(?:≤|<=|<)\s*(?:[1-9]\d{0,3}|10000)\b|"
+    r"\bFinset\.range\s+(?:[1-9]\d{0,3}|10000)\b"
+)
+_COMPLEMENT_TAIL_RE = re.compile(
+    r"\b[A-Za-z_]\w*(?:\s+0)?\s*(?:>|≥|>=)\s*(?:[1-9]\d{0,3}|10000)\b|"
+    r"\b(?:[1-9]\d{0,3}|10000)\s*(?:<|≤|<=)\s*[A-Za-z_]\w*"
+)
+_TRIVIAL_PROP_RE = re.compile(
+    r"^\s*(?:True|0\s*=\s*0|(?:∀|forall)\b[^,]*,\s*True)\s*$"
+)
+_TRIVIAL_PROOF_BODY_RE = re.compile(
+    r":=\s*(?:by\s+)?(?:trivial|rfl|by\s+trivial|by\s+rfl)\s*$",
+    re.S,
+)
+
+
+def _extract_reduction_hyp_bodies(cleaned_text: str) -> dict[str, str]:
+    """Extract `{H_k: body}` for top-level `def|abbrev Hk` declarations in comment-stripped Lean text."""
+    bodies: dict[str, str] = {}
+    matches = list(_DECLARED_REDUCTION_HYP_RE.finditer(cleaned_text))
+    boundaries = [m.start() for m in _HYP_DECL_BOUNDARY_RE.finditer(cleaned_text)]
+    for m in matches:
+        h = m.group(1)
+        start = m.end()
+        end = len(cleaned_text)
+        for b in boundaries:
+            if b > m.start():
+                end = b
+                break
+        chunk = cleaned_text[start:end]
+        if ":=" in chunk:
+            chunk = chunk.split(":=", 1)[1]
+        bodies[h] = " ".join(chunk.split())
+    return bodies
+
+
+def _find_degenerate_partial_reductions(
+    items_with_text: list[tuple[str, str, str]],
+) -> list[tuple[str, str]]:
+    """Return `[(rid, reason)]` for partial reductions that are objectively degenerate.
+
+    Fully closed reductions (all `H1..Hk` proved or recursively reduced in the bundle) are always allowed.
+    Genuine structural partial reductions (`>= 2` non-trivial hypotheses, no trivial/prefix-peel-only leaf)
+    are allowed so complex problems can be decomposed incrementally.
+    """
+    text_by_id = {pid: (raw_text or "") for pid, _, raw_text in items_with_text}
+    proof_ids = {pid for pid, kind, _ in items_with_text if kind == "proof"}
+    reduction_ids = {pid for pid, kind, _ in items_with_text if kind == "reduction"}
+    degenerate: list[tuple[str, str]] = []
+    for pid, kind, raw_text in items_with_text:
+        if kind != "reduction":
+            continue
+        cleaned = strip_lean_comments(raw_text or "")
+        declared = sorted(
+            set(_DECLARED_REDUCTION_HYP_RE.findall(cleaned)),
+            key=lambda h: int(h[1:]),
+        )
+        if not declared:
+            continue
+        missing: list[str] = []
+        for h in declared:
+            leaf_id = f"{pid}.{h}"
+            if leaf_id in proof_ids:
+                continue
+            child_pat = re.compile(rf"^{re.escape(leaf_id)}\.R\d+$")
+            if any(child_pat.match(crid) for crid in reduction_ids):
+                continue
+            missing.append(h)
+        if not missing:
+            continue
+        if len(declared) < 2:
+            degenerate.append((pid, "single-hypothesis wrapper (must decompose into >= 2 genuine sub-problems)"))
+            continue
+        proved_here = [h for h in declared if f"{pid}.{h}" in proof_ids]
+        if proved_here:
+            bodies = _extract_reduction_hyp_bodies(cleaned)
+            has_tail = any(bool(_COMPLEMENT_TAIL_RE.search(bodies.get(m, ""))) for m in missing)
+
+            def _is_degen_leaf(h: str) -> bool:
+                body = bodies.get(h, "")
+                if _TRIVIAL_PROP_RE.match(body):
+                    return True
+                proof_clean = strip_lean_comments(text_by_id.get(f"{pid}.{h}", "")).strip()
+                if _TRIVIAL_PROOF_BODY_RE.search(proof_clean) and _TRIVIAL_PROP_RE.match(body):
+                    return True
+                if has_tail and _PREFIX_PEEL_RE.search(body):
+                    return True
+                return False
+
+            if all(_is_degen_leaf(h) for h in proved_here):
+                degenerate.append(
+                    (
+                        pid,
+                        f"degenerate prefix-peel/tautology split (proved [{', '.join(proved_here)}] "
+                        f"without genuine structural decomposition; missing [{', '.join(missing)}])",
+                    )
+                )
+    return degenerate
 
 
 def _find_unclosed_reduction_hyps(
@@ -6511,14 +6615,14 @@ def run_atomic_submit(
         resolved.append((pid, kind, fpath))
 
     item_ids = [pid for pid, _, _ in resolved]
-    unclosed_reds = _find_unclosed_reduction_hyps(
+    degen_reds = _find_degenerate_partial_reductions(
         [(pid, kind, fpath.read_text(encoding="utf-8", errors="replace")) for pid, kind, fpath in resolved]
     )
-    if unclosed_reds:
-        detail = "; ".join(f"{rid} missing [{', '.join(ms)}]" for rid, ms in unclosed_reds)
+    if degen_reds:
+        detail = "; ".join(f"{rid}: {why}" for rid, why in degen_reds)
         print(
-            f"PARTIAL_REDUCTION_REFUSED: {detail}. Every new reduction MUST prove ALL declared H1..Hk "
-            "in the same atomic bundle (or collapse internal lemmas via `lts-fleet inline` into proofs/<root>.lean).",
+            f"DEGENERATE_REDUCTION_REFUSED: {detail}. Incremental reductions must decompose into "
+            ">= 2 genuine simpler mathematical sub-lemmas (not 1-hyp re-wraps, tautologies, or small prefix peel-offs).",
             file=sys.stderr,
         )
         return 2

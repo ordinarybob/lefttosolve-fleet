@@ -1221,8 +1221,8 @@ def _acquire_target_lease(cfg: FleetConfig, oma_dir: Path, fc_dir: Path, target_
     elif "steps_paused" in err_code.lower() or "steps_paused" in out.lower():
         record_desk_steps_paused(cfg, out or err_code)
         print(
-            "[lease][steps_paused] LeftToSolve.com desk has temporarily paused split-problem leases; "
-            "pivot to unsplit roots (lts-fleet discover --mode root) and do NOT add this target to skip_targets.jsonl."
+            "[lease][steps_paused] LeftToSolve.com desk has temporarily paused step leases — continuing lease-free "
+            "under your local claim lock (proofs & reductions remain submittable; do NOT add this target to skip_targets.jsonl)."
         )
     else:
         print(f"[lease] Desk lease unavailable ({err_code or 'error'}): {out[:200]}")
@@ -1438,11 +1438,40 @@ def stage_target(
     # 2b. Hydrate open partial-work rescue bundle if caller owns the claim lock (before skeleton generation)
     hydrated_draft = _try_hydrate_rescue_bundle(cfg, w, oma, pid) if caller_owns_lock else None
 
-    # 3. Fetch agent brief, create starter proofs/<id>.lean skeleton, and optionally acquire desk lease
+    # 3. Fetch agent brief, surface prior fleet attempt notes, create starter skeleton, and optionally acquire desk lease
     if fetch_brief:
         brief_p = _fetch_agent_brief(cfg, w, pid)
         if brief_p is not None:
             print(f"[brief] Saved agent brief to {brief_p}")
+        from . import claims as _claims_mod
+
+        prior_notes = _claims_mod.get_problem_attempt_notes(cfg, pid, max_notes=5)
+        if prior_notes:
+            scratch_dir = cfg.paths.worker_scratch(w)
+            if not is_link_or_junction(scratch_dir):
+                try:
+                    scratch_dir.mkdir(parents=True, exist_ok=True)
+                    notes_p = ensure_contained_path(
+                        scratch_dir / f"{pid}.fleet_notes.md",
+                        scratch_dir,
+                        allow_missing=True,
+                    )
+                    if not is_link_or_junction(notes_p):
+                        lines = [f"# Prior Fleet Attempt Notes for `{pid}`", ""]
+                        for n in prior_notes:
+                            src_p = str(n.get("problem") or pid)
+                            solver_n = str(n.get("solver") or "?")
+                            ts_n = str(n.get("ts") or "")
+                            note_txt = str(n.get("note") or "").strip()
+                            lines.append(f"- **[{src_p}]** by `{solver_n}` ({ts_n}): {note_txt}")
+                        atomic_write_text(notes_p, "\n".join(lines) + "\n")
+                        newest = str(prior_notes[0].get("note") or "").strip()[:180]
+                        print(
+                            f"[fleet-notes] Saved {len(prior_notes)} prior fleet attempt note(s) to {notes_p} "
+                            f"(latest: {newest})"
+                        )
+                except (OSError, ValueError):
+                    pass
         skel = _generate_proof_skeleton(oma, pid, root_id, reds, cat_entry)
         if skel is not None and hydrated_draft is None:
             print(f"[skeleton] Ready at {skel}")

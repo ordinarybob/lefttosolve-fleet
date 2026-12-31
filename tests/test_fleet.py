@@ -439,17 +439,20 @@ class FleetCoreTests(unittest.TestCase):
         self.assertTrue((self.cfg.paths.claims_dir / "mo-12345.R1.H1.lock").exists())
         self.assertTrue(renew_problem(self.cfg, "a", "mo-12345.R1.H1").ok)
 
-        # 4. Sibling duplicate, max claims, parallel branch, deep spam, tier-3
+        # 4. Sibling duplicate, max claims, parallel branch, deep spam, non-math tier-3 (math conjectures allowed by default)
         self.assertEqual(claim_problem(self.cfg, "b", "mo-12345.R1.H1", skip_remote_check=True).exit_code, RC_ALREADY_CLAIMED)
         self.assertEqual(claim_problem(self.cfg, "a", "mo-99999.R1.H1", skip_remote_check=True).exit_code, RC_MAX_CLAIMS)
         self.assertEqual(claim_problem(self.cfg, "b", "mo-12345.R2.H1", skip_remote_check=True).exit_code, RC_PARALLEL_SIBLING)
         self.assertEqual(claim_problem(self.cfg, "b", "foo.R1.H1.R1.H1.R1.H1.R1.H1", skip_remote_check=True).exit_code, RC_DEEP_SPAM_BLOCKED)
-        self.assertEqual(claim_problem(self.cfg, "b", "Collatz.conjecture.R1.H1", skip_remote_check=True).exit_code, RC_TIER3_BLOCKED)
+        self.assertEqual(claim_problem(self.cfg, "b", "phys-fluid-sim.R1.H1", skip_remote_check=True).exit_code, RC_TIER3_BLOCKED)
+        r_math = claim_problem(self.cfg, "b", "Collatz.conjecture.R1.H1", skip_remote_check=True)
+        self.assertTrue(r_math.ok, r_math.message)
+        release_problem(self.cfg, "b", "Collatz.conjecture.R1.H1")
 
-        # 5. Release with reason persists skip BEFORE unlink and deletes lock
+        # 5. Release with objective defect persists skip BEFORE unlink and deletes lock
         with mock.patch("lts_fleet.claims._release_worker_desk_lease", side_effect=RuntimeError("net err")):
             try:
-                release_problem(self.cfg, "a", "mo-12345.R1.H1", reason="open conjecture core")
+                release_problem(self.cfg, "a", "mo-12345.R1.H1", reason="false counterexample n=3")
             except RuntimeError:
                 pass
         self.assertIsNotNone(find_fleet_skip(self.cfg, "mo-12345.R1.H1.lean"))  # .lean stripped!
@@ -1654,9 +1657,9 @@ class FleetCoreTests(unittest.TestCase):
         for pid in ("mo-t429", "mo-trc0", "mo-tcust", "mo-t502"):
             self.assertIsNone(find_fleet_skip(self.cfg, pid))
 
-        # erdos-502 does not trip the 502 pattern and succeeds with a concrete mathematical reason
-        self.assertIsNone(match_transient_skip_reason(self.cfg, "erdos-502 requires open conjecture"))
-        self.assertTrue(add_fleet_skip(self.cfg, "erdos-502", "a", "erdos-502 open conjecture; infeasible"))
+        # erdos-502 does not trip the 502 pattern and succeeds with an objective defect reason
+        self.assertIsNone(match_transient_skip_reason(self.cfg, "erdos-502 false counterexample n=2"))
+        self.assertTrue(add_fleet_skip(self.cfg, "erdos-502", "a", "erdos-502 false counterexample n=2"))
         self.assertIsNotNone(find_fleet_skip(self.cfg, "erdos-502"))
 
         # steps_paused / not_handed_out transient rejections (including non-math "open" phrasing)
@@ -1667,9 +1670,9 @@ class FleetCoreTests(unittest.TestCase):
             "Desk returned not_handed_out for split root.",
         ):
             self.assertIsNotNone(match_transient_skip_reason(self.cfg, sp_reason), sp_reason)
-        # Concrete mathematical obstruction that incidentally mentions steps_paused is still allowed
+        # Concrete objective defect that incidentally mentions steps_paused is still allowed
         self.assertIsNone(
-            match_transient_skip_reason(self.cfg, "Desk steps_paused. Cycle growth remains open conjecture.")
+            match_transient_skip_reason(self.cfg, "Desk steps_paused. False counterexample at n=7.")
         )
 
         # Explicit allow_transient=True permits recording a transient reason when operator insists
@@ -1678,8 +1681,8 @@ class FleetCoreTests(unittest.TestCase):
         )
         self.assertIsNotNone(find_fleet_skip(self.cfg, "mo-override-429"))
 
-        # 2. Dead-tree sibling & descendant propagation (Foo.R1.H1 -> Foo.R1.H2 and Foo.R1.H2.R1.H1)
-        self.assertTrue(add_fleet_skip(self.cfg, "Foo.R1.H1", "a", "dead tree: H1 reduces to open conjecture"))
+        # 2. Objective dead-tree sibling & descendant propagation (Foo.R1.H1 -> Foo.R1.H2 and Foo.R1.H2.R1.H1)
+        self.assertTrue(add_fleet_skip(self.cfg, "Foo.R1.H1", "a", "dead tree: sibling H1 is false counterexample n=2"))
         self.assertIsNotNone(find_fleet_skip(self.cfg, "Foo.R1.H2"))
         self.assertIsNotNone(find_fleet_skip(self.cfg, "Foo.R1.H2.R1.H1"))
         self.assertIsNotNone(find_fleet_skip(self.cfg, "Foo.R1"))
@@ -1696,7 +1699,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(r_desc.exit_code, RC_SKIP_LISTED)
 
         # 3. Non-dead-tree sibling skip emits non-blocking WARN (SIBLING_SKIPPED) on claim_problem
-        self.assertTrue(add_fleet_skip(self.cfg, "Bar.R1.H1", "a", "too hard for current approach"))
+        self.assertTrue(add_fleet_skip(self.cfg, "Bar.R1.H1", "a", "OOM on kernel verify"))
         self.assertIsNone(find_fleet_skip(self.cfg, "Bar.R1.H2"))
         self.assertEqual([s["problem"] for s in find_skipped_siblings(self.cfg, "Bar.R1.H2")], ["Bar.R1.H1"])
         err_buf = io.StringIO()

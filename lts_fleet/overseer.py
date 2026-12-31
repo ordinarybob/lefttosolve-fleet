@@ -3763,7 +3763,7 @@ def run_audit(
         fleet_flags.append(
             f"PARTIAL_SPLIT_FARMING ({cb6.get('partial_r_h1_bundles', 0)}/{cb6_total} = {cb6_ratio * 100:.0f}% "
             f"of 6h reduction bundles were unclosed (R+H1) half-splits; direct_roots={cb6.get('direct_roots', 0)}; "
-            "steer to FormalConjectures direct closures & full-tree inlining)"
+            "audit whether unclosed (R+H1) splits are genuine structural progress or need sibling closure / inlining)"
         )
 
     return {

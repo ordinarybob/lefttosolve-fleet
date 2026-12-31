@@ -54,57 +54,9 @@ from .http_util import (
 )
 from .lean_syntax import mask_lean_string_literals, strip_lean_comments
 
-FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = (
-    "collatz",
-    "riemannzeta",
-    "riemannhypothesis",
-    "eulerbrick",
-    "transcendental.",
-    "pellnumbers",
-    "cohenlenstra",
-    "disjointnppairs",
-    "weakbsd",
-    "goldbach",
-    "p_ne_np",
-    "bealconjecture",
-    "hodgeconjecture",
-    "birchswinnertondyer",
-    "twinprime",
-    "abc_conjecture",
-    "bunyakovsky",
-    "schanuel",
-    "poincareconjecture",
-    "millennium",
-    "fermatlast",
-    "euclidnumbers",
-    "almostperfectnumbers",
-    "pierpontprime",
-    "openquantumproblem",
-    "artinprimitiveroots",
-    "grimm",
-    "brocard",
-    "oppermann",
-    "legendre_conjecture",
-    "andrica",
-    "skewes",
-    "vojta",
-    "fourcolor",
-    "keplerconjecture",
-    "weilconjectures",
-    "mordellconjecture",
-    "fatouconjecture",
-    "sarnakconjecture",
-    "hadwigerconjecture",
-    "catalandickson",
-    "palindromicprimes",
-    "cousinprimes",
-    "reinhardtconjecture",
-    "reinhardtsconjecture",
-    "overfullconjecture",
-    "illuminationconjecture",
-    "falconersconjecture",
-    "nowherezero5flow",
-)
+# Subjective "famous open conjecture" blacklists are intentionally empty:
+# problems are solved or unsolved, never excluded based on perceived difficulty/fame.
+FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = ()
 
 NON_MATH_KEYWORDS: tuple[str, ...] = (
     "physics",
@@ -175,20 +127,29 @@ _NON_MATH_OPEN_PHRASE_RE = re.compile(
     re.I,
 )
 
-_CONCRETE_MATH_SKIP_RE = re.compile(
+_OBJECTIVE_DEFECT_SKIP_RE = re.compile(
     r"\b(?:"
-    r"open|false|cex|counterexample|infeasible|too[\s_-]*hard|unprovable|"
-    r"sorryax\w*|oom|zfc|independent|"
-    r"dead\s+tree|open\s+core|open_research_core|unsolved\s+open|"
-    r"mis-?stated|unfaithful"
+    r"false|disprov\w*|counterexample|cex|"
+    r"sorryax\w*|"
+    r"zfc|undecidable|independent\s+of\s+(?:the\s+axioms\s+of\s+)?zfc|"
+    r"mis-?stat\w*|unfaithful|wrong\s+def\w*|untypable|statement\s+bug|"
+    r"oom|out\s+of\s+memory|kernel\s+infeasible|exceeds\s+16\s*g|"
+    r"non[-\s]?math|"
+    r"already\s+(?:solved|merged|proved|refuted)"
     r")\b",
     re.I,
 )
-_DEAD_TREE_REASON_RE = re.compile(
-    r"dead\s+tree|open\s+core|open_research_core|sibling_open_core|"
-    r"unsolved\s+open|core\s+of\s+.*(?:conjecture|problem)",
+_CONCRETE_MATH_SKIP_RE = _OBJECTIVE_DEFECT_SKIP_RE
+_OPEN_PR_RACED_RE = re.compile(
+    r"\b(?:existing\s+open\b.*\bpr\b|confirmed\s+open\s+pr|open\s+(?:github\s+)?(?:pr|pull)\b)",
     re.I,
 )
+_DEAD_TREE_REASON_RE = re.compile(
+    r"dead\s+tree[\s\S]{0,120}\b(?:false|disprov\w*|counterexample|cex|sorryax\w*|mis-?stat\w*|unfaithful|zfc|undecidable|oom|out\s+of\s+memory|kernel\s+infeasible)\b"
+    r"|\b(?:false|disprov\w*|counterexample|cex|sorryax\w*|mis-?stat\w*|unfaithful|zfc|undecidable|oom|out\s+of\s+memory|kernel\s+infeasible)\b[\s\S]{0,80}dead\s+tree",
+    re.I,
+)
+ATTEMPT_COOLDOWN_TIERS_SEC: tuple[float, ...] = (7200.0, 21600.0, 86400.0)
 _SORRY_AX_REASON_RE = re.compile(
     r"(?:sorryAx_tainted|(?:carries|pulls|depends\s+on|contains)\s+sorryAx)",
     re.I,
@@ -336,11 +297,12 @@ def _kw_matches(kw: str, low: str, compact: str) -> bool:
 def is_filtered_target_name(pid: str) -> bool:
     low = (pid or "").lower()
     compact = low.replace("-", "").replace("_", "")
-    return (
-        any(_kw_matches(kw, low, compact) for kw in FAMOUS_OPEN_KEYWORDS)
-        or any(_kw_matches(kw, low, compact) for kw in NON_MATH_KEYWORDS)
-        or bool(_TIER3_CONJECTURE_RE.search(low))
-    )
+    return any(_kw_matches(kw, low, compact) for kw in NON_MATH_KEYWORDS)
+
+
+def is_objective_permanent_skip_reason(reason: str) -> bool:
+    """Return True only when `reason` names an objective logical, soundness, or feasibility defect."""
+    return bool(_OBJECTIVE_DEFECT_SKIP_RE.search(reason or ""))
 
 
 def lease_target_id(problem_id: str) -> str:
@@ -954,6 +916,355 @@ def add_fleet_skip(
     if wrote and (is_dead_tree or is_sorry_ax):
         _try_resolve_rescue(cfg, pid, status="abandoned", worker=norm_worker)
     return wrote
+
+
+def _has_open_helper_rescue(cfg: FleetConfig, problem_id: str) -> bool:
+    """Return True if `problem_id` has an open rescue bundle with >= 1 verified helper lemma."""
+    pid = clean_problem_id(problem_id)
+    if not pid:
+        return False
+    rdir = cfg.paths.rescue_dir
+    if is_link_or_junction(rdir) or not rdir.is_dir():
+        return False
+    try:
+        meta_p = ensure_contained_path(rdir / f"{pid}.json", rdir, allow_missing=True)
+    except ValueError:
+        return False
+    if is_link_or_junction(meta_p) or not meta_p.is_file():
+        return False
+    try:
+        obj = json.loads(meta_p.read_text(encoding="utf-8", errors="replace"), parse_constant=reject_json_constant)
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(obj, dict) or obj.get("status") != "open":
+        return False
+    analysis = obj.get("analysis") if isinstance(obj.get("analysis"), dict) else {}
+    helpers = analysis.get("proven_helper_count")
+    return isinstance(helpers, int) and not isinstance(helpers, bool) and helpers >= 1
+
+
+def _append_attempt_notes_locked(
+    cfg: FleetConfig,
+    records: list[dict[str, Any]],
+    *,
+    dedup_by_pid_note: bool = False,
+) -> int:
+    if not records:
+        return 0
+    notes_path = cfg.paths.attempt_notes_file
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(notes_path):
+        return 0
+    lock_path = notes_path.with_name(notes_path.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return 0
+    cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+            if not have_lock or is_link_or_junction(notes_path):
+                return 0
+            to_write = records
+            if dedup_by_pid_note and notes_path.is_file():
+                seen: set[tuple[str, str]] = set()
+                for ln in notes_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not ln.strip():
+                        continue
+                    try:
+                        obj = json.loads(ln, parse_constant=reject_json_constant)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(obj, dict):
+                        seen.add((clean_problem_id(str(obj.get("problem") or "")), str(obj.get("note") or "").strip()))
+                filtered: list[dict[str, Any]] = []
+                for rec in records:
+                    key = (clean_problem_id(str(rec.get("problem") or "")), str(rec.get("note") or "").strip())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    filtered.append(rec)
+                to_write = filtered
+            if not to_write:
+                return 0
+            _append_jsonl_unlocked(notes_path, to_write)
+            return len(to_write)
+    except (OSError, ValueError):
+        return 0
+
+
+def add_attempt_note(
+    cfg: FleetConfig,
+    problem_id: str,
+    worker: str,
+    note: str,
+    *,
+    cooldown_sec: float | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record a non-defect attempt/barrier note with a progressive cooldown (never a permanent ban)."""
+    pid = clean_problem_id(problem_id)
+    cleaned_note = (note or "").strip()
+    if not pid or not cleaned_note:
+        return {"ok": False, "attempt": 0, "cooldown_sec": 0.0, "cooldown_until_epoch": 0.0}
+    notes_path = cfg.paths.attempt_notes_file
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(notes_path):
+        return {"ok": False, "attempt": 0, "cooldown_sec": 0.0, "cooldown_until_epoch": 0.0}
+    lock_path = notes_path.with_name(notes_path.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return {"ok": False, "attempt": 0, "cooldown_sec": 0.0, "cooldown_until_epoch": 0.0}
+    cur_now = time.time() if now is None else float(now)
+    norm_worker = normalize_worker_id(worker) or "unknown"
+    cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+            if not have_lock or is_link_or_junction(notes_path):
+                return {"ok": False, "attempt": 0, "cooldown_sec": 0.0, "cooldown_until_epoch": 0.0}
+            prior = 0
+            if notes_path.is_file():
+                for ln in notes_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not ln.strip():
+                        continue
+                    try:
+                        obj = json.loads(ln, parse_constant=reject_json_constant)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(obj, dict) and clean_problem_id(str(obj.get("problem") or "")) == pid:
+                        prior += 1
+            attempt = prior + 1
+            if cooldown_sec is None:
+                tier_idx = min(len(ATTEMPT_COOLDOWN_TIERS_SEC) - 1, max(0, attempt - 1))
+                eff_cd = float(ATTEMPT_COOLDOWN_TIERS_SEC[tier_idx])
+            else:
+                eff_cd = max(0.0, float(cooldown_sec))
+            cd_until = round(cur_now + eff_cd, 2) if eff_cd > 0.0 else 0.0
+            rec = {
+                "problem": pid,
+                "solver": norm_worker,
+                "note": cleaned_note,
+                "ts": utc_now_iso(),
+                "ts_epoch": round(cur_now, 2),
+                "attempt": attempt,
+                "cooldown_until_epoch": cd_until,
+            }
+            _append_jsonl_unlocked(notes_path, [rec])
+            return {
+                "ok": True,
+                "attempt": attempt,
+                "cooldown_sec": eff_cd,
+                "cooldown_until_epoch": cd_until,
+                "record": rec,
+            }
+    except (OSError, ValueError):
+        return {"ok": False, "attempt": 0, "cooldown_sec": 0.0, "cooldown_until_epoch": 0.0}
+
+
+def load_attempt_notes_index(
+    cfg: FleetConfig,
+    *,
+    now: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load `{problem_id: {attempts, cooldown_until_epoch, active_cooldown, notes}}` in one file read."""
+    out: dict[str, dict[str, Any]] = {}
+    p = cfg.paths.attempt_notes_file
+    if is_link_or_junction(p) or not p.is_file():
+        return out
+    cur_now = time.time() if now is None else float(now)
+    try:
+        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                obj = json.loads(ln, parse_constant=reject_json_constant)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            pid = clean_problem_id(str(obj.get("problem") or ""))
+            if not pid:
+                continue
+            ent = out.get(pid)
+            if ent is None:
+                ent = {"attempts": 0, "cooldown_until_epoch": 0.0, "active_cooldown": False, "notes": []}
+                out[pid] = ent
+            ent["attempts"] += 1
+            cd_val = _safe_finite_float(obj.get("cooldown_until_epoch")) or 0.0
+            if cd_val > ent["cooldown_until_epoch"]:
+                ent["cooldown_until_epoch"] = cd_val
+            ent["notes"].append(obj)
+            if len(ent["notes"]) > 5:
+                ent["notes"] = ent["notes"][-5:]
+    except OSError:
+        return out
+    for ent in out.values():
+        ent["active_cooldown"] = bool(ent["cooldown_until_epoch"] > cur_now)
+    return out
+
+
+def get_problem_attempt_notes(
+    cfg: FleetConfig,
+    problem_id: str,
+    *,
+    attempt_index: dict[str, dict[str, Any]] | None = None,
+    max_notes: int = 5,
+) -> list[dict[str, Any]]:
+    """Collect recent attempt notes for `problem_id` and its ancestors, newest first."""
+    pid = clean_problem_id(problem_id)
+    if not pid or max_notes <= 0:
+        return []
+    idx = attempt_index if attempt_index is not None else load_attempt_notes_index(cfg)
+    if not idx:
+        return []
+    collected: list[dict[str, Any]] = []
+    for aid in ancestor_ids(pid):
+        ent = idx.get(aid)
+        if not ent:
+            continue
+        for rec in ent.get("notes") or ():
+            if isinstance(rec, dict):
+                collected.append(rec)
+    collected.sort(
+        key=lambda r: (
+            _safe_finite_float(r.get("ts_epoch")) or 0.0,
+            str(r.get("ts") or ""),
+        ),
+        reverse=True,
+    )
+    return collected[:max_notes]
+
+
+def compact_attempt_notes(
+    cfg: FleetConfig,
+    *,
+    max_per_problem: int = 5,
+    max_total_lines: int = 10000,
+) -> dict[str, int]:
+    """Keep the newest `max_per_problem` notes per problem and cap total lines atomically."""
+    p = cfg.paths.attempt_notes_file
+    empty = {"before": 0, "after": 0, "dropped": 0}
+    if is_link_or_junction(p) or not p.is_file():
+        return empty
+    lock_path = p.with_name(p.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return empty
+    eff_per = max(1, int(max_per_problem))
+    eff_total = max(1, int(max_total_lines))
+    try:
+        with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+            if not have_lock or is_link_or_junction(p) or not p.is_file():
+                return empty
+            non_empty = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            n_before = len(non_empty)
+            per_pid: dict[str, list[tuple[int, str]]] = {}
+            passthrough: list[tuple[int, str]] = []
+            for idx_i, ln in enumerate(non_empty):
+                try:
+                    obj = json.loads(ln, parse_constant=reject_json_constant)
+                except (ValueError, TypeError):
+                    passthrough.append((idx_i, ln))
+                    continue
+                if not isinstance(obj, dict):
+                    passthrough.append((idx_i, ln))
+                    continue
+                pid = clean_problem_id(str(obj.get("problem") or ""))
+                if not pid:
+                    passthrough.append((idx_i, ln))
+                    continue
+                bucket = per_pid.setdefault(pid, [])
+                bucket.append((idx_i, ln))
+                if len(bucket) > eff_per:
+                    del bucket[:-eff_per]
+            combined = list(passthrough)
+            for bucket in per_pid.values():
+                combined.extend(bucket)
+            combined.sort(key=lambda pair: pair[0])
+            if len(combined) > eff_total:
+                combined = combined[-eff_total:]
+            kept = [ln for _, ln in combined]
+            n_after = len(kept)
+            if n_after < n_before:
+                atomic_write_text(p, ("\n".join(kept) + "\n") if kept else "")
+            return {"before": n_before, "after": n_after, "dropped": n_before - n_after}
+    except (OSError, ValueError):
+        return empty
+
+
+def migrate_subjective_skips_to_attempt_notes(cfg: FleetConfig) -> dict[str, int]:
+    """Split `skip_targets.jsonl` into objective skips, TTL open-PR raced cache entries, and attempt notes."""
+    skip_path = cfg.paths.skip_file
+    empty = {
+        "before": 0,
+        "kept_objective": 0,
+        "migrated_open_pr": 0,
+        "migrated_attempt_notes": 0,
+        "passthrough": 0,
+    }
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(skip_path) or not skip_path.is_file():
+        return empty
+    lock_path = skip_path.with_name(skip_path.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return empty
+    try:
+        with file_lock(lock_path, timeout_sec=15.0) as have_lock:
+            if not have_lock or is_link_or_junction(skip_path) or not skip_path.is_file():
+                return empty
+            non_empty = [ln for ln in skip_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            n_before = len(non_empty)
+            kept_lines: list[str] = []
+            open_pr_entries: list[tuple[str, str, bool | None]] = []
+            note_records: list[dict[str, Any]] = []
+            passthrough = 0
+            kept_obj = 0
+            now_ep = time.time()
+            for ln in non_empty:
+                try:
+                    obj = json.loads(ln, parse_constant=reject_json_constant)
+                except (ValueError, TypeError):
+                    kept_lines.append(ln)
+                    passthrough += 1
+                    continue
+                if not isinstance(obj, dict):
+                    kept_lines.append(ln)
+                    passthrough += 1
+                    continue
+                pid = clean_problem_id(str(obj.get("problem") or ""))
+                reason = str(obj.get("reason") or "").strip()
+                solver = str(obj.get("solver") or "fleet").strip() or "fleet"
+                ts_str = str(obj.get("ts") or "") or utc_now_iso()
+                ts_ep = _parse_iso_epoch(ts_str) or now_ep
+                if not pid:
+                    kept_lines.append(ln)
+                    passthrough += 1
+                    continue
+                if is_objective_permanent_skip_reason(reason) or obj.get("permanent") is True:
+                    kept_lines.append(ln)
+                    kept_obj += 1
+                elif _OPEN_PR_RACED_RE.search(reason):
+                    open_pr_entries.append((pid, reason, False))
+                else:
+                    note_records.append(
+                        {
+                            "problem": pid,
+                            "solver": solver,
+                            "note": reason or "migrated prior attempt note",
+                            "ts": ts_str,
+                            "ts_epoch": round(ts_ep, 2),
+                            "attempt": 1,
+                            "cooldown_until_epoch": 0.0,
+                        }
+                    )
+            if open_pr_entries:
+                add_raced_cache_batch(cfg, open_pr_entries)
+            if note_records:
+                _append_attempt_notes_locked(cfg, note_records, dedup_by_pid_note=True)
+            if len(kept_lines) < n_before:
+                atomic_write_text(skip_path, ("\n".join(kept_lines) + "\n") if kept_lines else "")
+            return {
+                "before": n_before,
+                "kept_objective": kept_obj,
+                "migrated_open_pr": len(open_pr_entries),
+                "migrated_attempt_notes": len(note_records),
+                "passthrough": passthrough,
+            }
+    except (OSError, ValueError):
+        return empty
 
 
 def _load_raced_entries(cfg: FleetConfig, ttl_sec: int = 5400) -> dict[str, tuple[str, bool]]:
@@ -2881,7 +3192,8 @@ def claim_problem(
     if twins is None:
         twins = load_twins_map(cfg.paths.oma_root)
 
-    # 2. Fleet skip list
+    # 2. Fleet skip list (objective defects only) & progressive attempt cooldown
+    attempt_idx = load_attempt_notes_index(cfg)
     if not force_skip:
         skip_hit = find_fleet_skip(cfg, pid, skip_index=skip_index, twins_map=twins)
         if skip_hit:
@@ -2893,8 +3205,18 @@ def claim_problem(
                 f"SKIP_LISTED: {pid}{via} was marked infeasible/skipped by {skip_hit.get('solver')}: {skip_hit.get('reason')} "
                 "(pass --force-skip only with a concrete new approach).",
             )
+        att_ent = attempt_idx.get(pid)
+        if att_ent and att_ent.get("active_cooldown") and not _has_open_helper_rescue(cfg, pid):
+            rem_min = max(1, int(round((float(att_ent["cooldown_until_epoch"]) - time.time()) / 60.0)))
+            last_note = str((att_ent.get("notes") or [{}])[-1].get("note") or "").strip()
+            return ClaimResult(
+                False,
+                RC_SKIP_LISTED,
+                f"ATTEMPT_COOLDOWN: {pid} has {att_ent['attempts']} prior attempt(s); cooling down for {rem_min}m "
+                f"(last note: {last_note[:160]}; pass --force-skip to resume with a new tactic).",
+            )
 
-    # 3. Depth spam & famous unsolved / unsupported non-math gates
+    # 3. Depth spam & non-math / optional operator-configured exclusions
     cfg_block_depth = int(cfg.data.get("discovery", {}).get("block_depth_gte", 4))
     depth_pol = _load_active_depth_policy(cfg)
     eff_block_depth = (
@@ -2919,18 +3241,24 @@ def claim_problem(
             )
 
     low_pid = pid.lower()
-    if not allow_tier3 and (any(kw in low_pid for kw in FAMOUS_OPEN_KEYWORDS) or _TIER3_CONJECTURE_RE.search(low_pid)):
-        return ClaimResult(
-            False,
-            RC_TIER3_BLOCKED,
-            f"TIER3_BLOCK: {pid} matches famous unsolved conjecture list (pass --allow-tier3 to override).",
-        )
     if not allow_tier3 and any(kw in low_pid for kw in NON_MATH_KEYWORDS):
         return ClaimResult(
             False,
             RC_TIER3_BLOCKED,
             f"TIER3_BLOCK: {pid} matches non-math filter list (pass --allow-tier3 to override).",
         )
+    if not allow_tier3:
+        disc_cfg = cfg.data.get("discovery") if isinstance(cfg.data, dict) else {}
+        extra_excl = disc_cfg.get("exclude_keywords") if isinstance(disc_cfg, dict) else None
+        if isinstance(extra_excl, list):
+            for raw_kw in extra_excl:
+                kw = str(raw_kw or "").strip().lower()
+                if kw and kw in low_pid:
+                    return ClaimResult(
+                        False,
+                        RC_TIER3_BLOCKED,
+                        f"TIER3_BLOCK: {pid} matches configured discovery.exclude_keywords ({kw!r}; pass --allow-tier3 to override).",
+                    )
 
     # 4. Pre-lock active-lock collision checks
     if active is None:
@@ -3017,6 +3345,13 @@ def claim_problem(
                 )
             log_event(cfg, w, "claim_renew", problem=pid)
             _warn_skipped_siblings(cfg, pid, skip_index=skip_index)
+            prior_notes = get_problem_attempt_notes(cfg, pid, attempt_index=attempt_idx, max_notes=3)
+            if prior_notes:
+                snips = "; ".join(
+                    f"[{n.get('problem', pid)} by {n.get('solver', '?')}] {str(n.get('note') or '')[:140]}"
+                    for n in prior_notes
+                )
+                print(f"[prior-notes] {len(prior_notes)} prior attempt note(s): {snips}", file=sys.stderr)
             return ClaimResult(True, RC_OK, f"RENEWED: {pid} (already held by worker '{w}')", lock_path)
         label = owner if owner_status == "ok" else (owner_status if owner_status in ("corrupt", "missing") else "unknown")
         return ClaimResult(
@@ -3068,6 +3403,13 @@ def claim_problem(
 
     log_event(cfg, w, "claim", problem=pid, depth=depth)
     _warn_skipped_siblings(cfg, pid, skip_index=skip_index)
+    prior_notes = get_problem_attempt_notes(cfg, pid, attempt_index=attempt_idx, max_notes=3)
+    if prior_notes:
+        snips = "; ".join(
+            f"[{n.get('problem', pid)} by {n.get('solver', '?')}] {str(n.get('note') or '')[:140]}"
+            for n in prior_notes
+        )
+        print(f"[prior-notes] {len(prior_notes)} prior attempt note(s): {snips}", file=sys.stderr)
     meta_parts: list[str] = [f"depth={depth}"]
     if isinstance(claim_meta.get("points"), (int, float)) and not isinstance(claim_meta.get("points"), bool):
         meta_parts.append(f"pts={claim_meta['points']}")
@@ -3333,12 +3675,22 @@ def release_problem(
                     f"OWNERSHIP_ERROR: refusing to release fresh ownerless lock {pid} (caller='{w}'; pass --force to override).",
                 )
 
-    # Persist skip reason BEFORE unlinking lock or running network lease release (crash-safe!)
+    # Persist outcome BEFORE unlinking lock or running network lease release (crash-safe!)
     skip_added = False
+    raced_logged = False
+    attempt_note_info: dict[str, Any] | None = None
     skip_transient_pat: str | None = None
     if reason:
         skip_transient_pat = None if allow_transient else match_transient_skip_reason(cfg, reason)
-        skip_added = add_fleet_skip(cfg, pid, w, reason, allow_transient=allow_transient)
+        if skip_transient_pat is not None:
+            pass
+        elif not allow_transient and _OPEN_PR_RACED_RE.search(reason) and not is_objective_permanent_skip_reason(reason):
+            add_raced_cache(cfg, pid, reason, permanent=False)
+            raced_logged = True
+        elif allow_transient or is_objective_permanent_skip_reason(reason):
+            skip_added = add_fleet_skip(cfg, pid, w, reason, allow_transient=allow_transient)
+        else:
+            attempt_note_info = add_attempt_note(cfg, pid, w, reason)
 
     removed = False
     unlink_error = ""
@@ -3402,6 +3754,11 @@ def release_problem(
     if reason:
         if skip_added:
             suffix = f" [logged skip: {reason}]"
+        elif raced_logged:
+            suffix = f" [logged raced TTL: {reason}]"
+        elif attempt_note_info and attempt_note_info.get("ok"):
+            cd_h = round(float(attempt_note_info.get("cooldown_sec") or 0.0) / 3600.0, 1)
+            suffix = f" [logged attempt note #{attempt_note_info['attempt']}; cooldown {cd_h:g}h: {reason}]"
         elif skip_transient_pat is not None:
             suffix = f" [transient reason not added to skip list: {reason}]"
     if unlink_error and lock_path.exists():

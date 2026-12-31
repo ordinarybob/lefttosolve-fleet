@@ -93,24 +93,7 @@ _UNREGISTERED_RIDS_CACHE_NAME = ".unregistered_rids_cache.json"
 _UNREGISTERED_TRUE_TTL_SEC = 7.0 * 86400.0
 _UNREGISTERED_FALSE_TTL_SEC = 6.0 * 3600.0
 
-_DEFAULT_EXTRA_FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = (
-    "euclidnumbers",
-    "almostperfectnumbers",
-    "pierpontprime",
-    "openquantumproblem",
-    "artinprimitiveroots",
-    "grimm",
-    "brocard",
-    "oppermann",
-    "legendre_conjecture",
-    "andrica",
-    "skewes",
-    "vojta",
-    "fourcolor",
-    "keplerconjecture",
-    "weilconjectures",
-    "mordellconjecture",
-)
+_DEFAULT_EXTRA_FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = ()
 
 EXTRA_FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = tuple(
     getattr(claims, "EXTRA_FAMOUS_OPEN_KEYWORDS", _DEFAULT_EXTRA_FAMOUS_OPEN_KEYWORDS)
@@ -183,16 +166,51 @@ _ALWAYS_URGENT_FAST_TAGS: frozenset[str] = frozenset({"SELF_PROVED"})
 _VETTED_URGENT_FAST_TAGS: frozenset[str] = frozenset({"NOT_NONEMPTY", "VACUOUS"})
 _URGENT_FAST_TAGS: frozenset[str] = _ALWAYS_URGENT_FAST_TAGS | _VETTED_URGENT_FAST_TAGS
 _FAST_FINITE_RE = re.compile(r"(?:≤|<=|<)\s*(?:[1-9]\d{0,3})\b|∈\s*\[")
+_SMALL_BOUND_RE = re.compile(
+    r"(?:≤|<=|<)\s*(?:[1-4]\d{2}|[1-9]\d?)\b|"
+    r"\bFin\s+(?:[1-2]\d|3[0-2]|[1-9])\b|"
+    r"\bFinset\.range\s+(?:[1-4]\d{2}|[1-9]\d?)\b|"
+    r"\bIcc\s+\d+\s+(?:[1-4]\d{2}|[1-9]\d?)\b"
+)
+_LARGE_EXP_OR_NUM_RE = re.compile(
+    r"\^\s*(?:[1-9]\d+|[6-9])\b|\b(?:10|2)\s*\^\s*(?:1[6-9]|[2-9]\d)\b|\b\d{5,}\b"
+)
+_UNBOUNDED_NAT_INT_BINDER_RE = re.compile(
+    r"(?:∀|forall)\s*\(?\s*([A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*)\s*:\s*(?:ℕ|Nat|ℤ|Int)\b"
+)
+_LOWER_ONLY_FORALL_RE = re.compile(
+    r"(?:∀|forall)\s*\(?\s*([A-Za-z_]\w*)\s*(?:>|≥|>=)\s*\d+"
+)
 _SYNTHETIC_300_SPLIT_RE = re.compile(r"\b[A-Za-z_]\w*(?:\s+0)?\s*(?:≤|<=)\s*300\b")
 _DEGEN_SEQ0_300_SPLIT_RE = re.compile(r"\b[A-Za-z_]\w*\s+0\s*(?:≤|<=)\s*300\b")
 _NON_FINITE_DOMAIN_RE = re.compile(
-    r"[ℝℂℚ]|\b(?:Real|Complex|MetricSpace|CompactSpace|SmoothProj|atTop|Tendsto|Filter)\b"
+    r"[ℝℂℚ]|\b(?:Real|Complex|MetricSpace|CompactSpace|SmoothProj|atTop|Tendsto|Filter|Infinite)\b|Set\.Infinite"
 )
 _SETTLED_EXCLUDED_FILES: frozenset[str] = frozenset({"not_open.json", "community_reports.json", "oeis.json"})
 
 
+def _has_unbounded_nat_int_quantifier(body: str) -> bool:
+    for m in _UNBOUNDED_NAT_INT_BINDER_RE.finditer(body):
+        for var in m.group(1).split():
+            if not re.search(
+                rf"\b{re.escape(var)}\s*(?:≤|<=|<)\s*(?:[1-4]\d{{2}}|[1-9]\d?)\b|"
+                rf"\b{re.escape(var)}\s*∈\s*(?:Finset\.range|Icc|\[)",
+                body,
+            ):
+                return True
+    for m in _LOWER_ONLY_FORALL_RE.finditer(body):
+        var = m.group(1)
+        if not re.search(
+            rf"\b{re.escape(var)}\s*(?:≤|<=|<)\s*(?:[1-4]\d{{2}}|[1-9]\d?)\b|"
+            rf"\b{re.escape(var)}\s*∈\s*(?:Finset\.range|Icc|\[)",
+            body,
+        ):
+            return True
+    return False
+
+
 def extract_fast_tags(raw_text: str, hs: list[str], bodies: dict[str, str]) -> dict[str, list[str]]:
-    """Detect zero-I/O instant-win leaf patterns already present inside a reduction text."""
+    """Detect zero-I/O leaf patterns already present inside a reduction text."""
     tags: dict[str, list[str]] = {}
     txt = raw_text or ""
     for h in hs:
@@ -207,8 +225,10 @@ def extract_fast_tags(raw_text: str, hs: list[str], bodies: dict[str, str]) -> d
         finite_body = _SYNTHETIC_300_SPLIT_RE.sub("", body)
         if (
             not _DEGEN_SEQ0_300_SPLIT_RE.search(body)
-            and not _NON_FINITE_DOMAIN_RE.search(body)
-            and _FAST_FINITE_RE.search(finite_body)
+            and not _NON_FINITE_DOMAIN_RE.search(finite_body)
+            and not _LARGE_EXP_OR_NUM_RE.search(finite_body)
+            and _SMALL_BOUND_RE.search(finite_body)
+            and not _has_unbounded_nat_int_quantifier(finite_body)
         ):
             t.append("FINITE")
         if t:
@@ -231,26 +251,14 @@ _REDUCTION_PARENT_RE = re.compile(r"^(.+)\.R\d+$")
 
 
 def is_famous_or_filtered_target(pid: str) -> bool:
-    """Return True if `pid` matches expanded famous open conjectures or non-math exclusions."""
-    if is_filtered_target_name(pid):
-        return True
-    low = (pid or "").lower()
-    compact = low.replace("-", "").replace("_", "")
-    return any(_kw_matches(kw, low, compact) for kw in FAMOUS_OPEN_KEYWORDS) or any(
-        _kw_matches(kw, low, compact) for kw in NON_MATH_KEYWORDS
-    )
+    """Return True only if `pid` matches non-math / poison-pill exclusions."""
+    return is_filtered_target_name(pid)
 
 
 STRATEGY_FILENAME = "strategy.json"
 _VALID_STRATEGY_MODES: tuple[str, ...] = ("tree", "root", "both")
 _VALID_FAMILY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-_FAMOUS_ROOT_SLUGS: tuple[str, ...] = (
-    "am-vs-np",
-    "cryptid",
-    "bb25",
-    "tachikawa",
-    "subtour-factor-two",
-)
+_FAMOUS_ROOT_SLUGS: tuple[str, ...] = ()
 _HIGH_YIELD_ROOT_FAMILIES: frozenset[str] = frozenset(
     {"mo", "mse", "arxiv", "opg", "oeis", "erdos", "wp", "burdzy", "aist"}
 )
@@ -264,7 +272,7 @@ DEFAULT_FLEET_STRATEGY: dict[str, Any] = {
     "prefer_fast_wins": True,
     "prefer_untouched_gems": True,
     "avoid_h4_leftovers": True,
-    "include_rescues": False,
+    "include_rescues": True,
     "boost_families": [],
     "suppress_families": [],
     "worker_overrides": {},
@@ -1174,9 +1182,6 @@ def score_hypothesis_tractability(
     compact = " ".join((body or "").split())
     if not compact:
         return round(score, 2)
-
-    if OPEN_CONJ_DOC_RE.search(compact):
-        score -= 40.0
 
     # Compact body length bonus (<= 320 chars sweet spot)
     blen = len(compact)
@@ -2608,6 +2613,13 @@ def refresh_queues_coordinated(
         )
         tree_s = round(time.monotonic() - t_tree, 3)
     if "root" in kinds:
+        batch_idx = claims.load_sibling_batch_index(cfg, skip_index=skip_idx, twins_map=twins_map)
+        inflight_red_roots = {
+            re.sub(r"\.R\d+.*$", "", parent)
+            for parent, _ in batch_idx.inflight_reds.values()
+            if parent
+        }
+        reduced_roots = reduced_roots | inflight_red_roots
         t_root = time.monotonic()
         root_counts = _build_root_queue(
             cfg,
@@ -2632,6 +2644,7 @@ def refresh_queues_coordinated(
             reported_roots_budget=reported_roots_budget,
             reduced_roots=reduced_roots,
             steps_paused=desk_steps_paused,
+            batch_idx=batch_idx,
         )
         root_s = round(time.monotonic() - t_root, 3)
     if persisted_audit_dirty[0]:
@@ -2975,11 +2988,7 @@ def _build_tree_queue(
             if h not in done_hs
             and not is_problem_skipped(cfg, f"{rid}.{h}", skip_index=skip_idx, twins_map=twins_map)
             and not find_raced_cache(cfg, f"{rid}.{h}", raced_index=raced_idx, twins_map=twins_map)
-            and not _FAMOUS_BODY_RE.search(bodies.get(h, ""))
         ]
-        # Never keep a reduction when any remaining open leaf hits a famous open-conjecture body
-        if any(_FAMOUS_BODY_RE.search(bodies.get(h, "")) for h in hs if h not in done_hs):
-            continue
         needs_fetch = not hs_verified
         if not open_hs and hs_verified:
             continue
@@ -3404,6 +3413,7 @@ def _build_root_queue(
     reported_roots_budget: list[int] | None = None,
     reduced_roots: set[str] | None = None,
     steps_paused: bool | None = None,
+    batch_idx: Any = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
     eff_reduced_roots = reduced_roots if reduced_roots is not None else set()
@@ -3422,8 +3432,6 @@ def _build_root_queue(
     def _excluded(pid: str) -> bool:
         if pid in ours_done:
             return True
-        if eff_steps_paused and pid in eff_reduced_roots:
-            return True
         if _any_lineage_in_set(pid, zfc_excluded, twins_map, oma_root):
             return True
         if _any_lineage_in_set(pid, flagged_roots, twins_map, oma_root):
@@ -3435,6 +3443,8 @@ def _build_root_queue(
         if is_problem_skipped(cfg, pid, skip_index=skip_idx, twins_map=twins_map):
             return True
         if find_raced_cache(cfg, pid, raced_index=raced_idx, twins_map=twins_map):
+            return True
+        if batch_idx is not None and find_sibling_batch_hit(cfg, pid, batch_index=batch_idx, twins_map=twins_map):
             return True
         return False
 
@@ -3591,8 +3601,6 @@ def _build_root_queue(
             persisted_dirty=persisted_audit_dirty,
         )
         if _is_audit_blocked(audit_res):
-            continue
-        if isinstance(feats, dict) and feats.get("open_conj"):
             continue
 
         pool = "known" if sid in settled_known else "community"
@@ -3852,12 +3860,6 @@ def _build_root_queue(
                             r["difficulty"] = int(m["difficulty"])
                         if isinstance(m.get("level"), (int, float)) and not isinstance(m.get("level"), bool):
                             r["level"] = int(m["level"])
-                        if is_comm:
-                            if r["difficulty"] > 75:
-                                continue
-                            meta_txt = f"{m.get('title') or ''}\n{m.get('statement') or ''}"
-                            if meta_txt.strip() and OPEN_CONJ_DOC_RE.search(meta_txt):
-                                continue
                         pts = m.get("points")
                         if isinstance(pts, (int, float)) and not isinstance(pts, bool) and math.isfinite(pts):
                             r["points"] = pts
@@ -4124,6 +4126,7 @@ def next_targets(
     active_locks = {a["problem"] for a in active_list}
     twins_map = load_twins_map(oma_root)
     skip_idx = load_skip_index(cfg)
+    attempt_idx = claims.load_attempt_notes_index(cfg)
     raced_idx = load_raced_index(cfg)
     batch_idx = load_sibling_batch_index(cfg)
     audit_cache: dict[str, dict[str, Any] | None] = {}
@@ -4177,19 +4180,6 @@ def next_targets(
     elif mode_norm == "tree" and w_ov.get("mode"):
         mode_norm = str(w_ov["mode"]).strip().lower()
     want_both = mode_norm in ("both", "all")
-    desk_steps_paused = http_util.is_desk_steps_paused(cfg)
-    if (
-        desk_steps_paused
-        and pool_tier != "rescue_only"
-        and tier == "all"
-        and mode_norm in ("tree", "both", "all")
-    ):
-        print(
-            "[notice] LeftToSolve.com desk has steps_paused active — routing discovery to unsplit roots.",
-            file=sys.stderr,
-        )
-        mode_norm = "root"
-        want_both = False
 
     if pool_tier == "rescue_only":
         tree_data = _read_queue_json_if_present(cfg.paths.tree_queue)
@@ -4220,6 +4210,15 @@ def next_targets(
             return (am, az)
         return None
 
+    # Load open rescue bundles once so helper-bearing checkpoints bypass attempt cooldowns cleanly.
+    raw_rescues = rescue.list_rescue_bundles(cfg, include_claimed=False)
+    helper_rescue_ids: set[str] = set()
+    for bundle in raw_rescues:
+        b_pid = clean_problem_id(str(bundle.get("problem_id") or ""))
+        b_an = bundle.get("analysis") if isinstance(bundle.get("analysis"), dict) else {}
+        if b_pid and _safe_int(b_an.get("proven_helper_count"), 0) >= 1:
+            helper_rescue_ids.add(b_pid)
+
     def _target_is_eligible(tid: str, *, audit_hint: tuple[int, int] | None = None) -> bool:
         clean_tid = clean_problem_id(tid)
         if not clean_tid or clean_tid in active_locks or tid in active_locks:
@@ -4240,6 +4239,9 @@ def next_targets(
         if _any_lineage_in_set(clean_tid, live_closed, twins_map, oma_root):
             return False
         if is_problem_skipped(cfg, clean_tid, skip_index=skip_idx, twins_map=twins_map):
+            return False
+        att_ent = attempt_idx.get(clean_tid)
+        if att_ent and att_ent.get("active_cooldown") and clean_tid not in helper_rescue_ids:
             return False
         if find_raced_cache(cfg, clean_tid, raced_index=raced_idx, twins_map=twins_map):
             return False
@@ -4291,19 +4293,28 @@ def next_targets(
                 return False
         return True
 
-    # Load open rescue bundles only for explicit rescue pools/requests or Overseer opt-in
+    # Load open rescue bundles (default: helper-bearing checkpoints only; explicit rescue mode includes all).
     rescue_candidates: list[dict[str, Any]] = []
+    explicit_rescue = (
+        pool_tier == "rescue_only"
+        or tier.lower().startswith("rescue")
+        or mode_norm == "rescue"
+    )
     if (
         pool_tier in ("rescue_only", "deep_and_rescue")
         or tier.lower().startswith("rescue")
         or mode_norm == "rescue"
         or eff_include_rescues
     ):
-        raw_rescues = rescue.list_rescue_bundles(cfg, include_claimed=False)
         filtered_rescues: list[dict[str, Any]] = []
         for bundle in raw_rescues:
             cand = _rescue_bundle_to_candidate(bundle)
+            if not explicit_rescue and _safe_int(cand.get("proven_helpers"), 0) < 1:
+                continue
             if _target_is_eligible(cand["target"]):
+                att_n = _safe_int((attempt_idx.get(clean_problem_id(cand["target"])) or {}).get("attempts"), 0)
+                if att_n > 0:
+                    cand["prior_attempts"] = att_n
                 filtered_rescues.append(cand)
 
         if not unsharded and w and len(filtered_rescues) > 1:
@@ -4372,6 +4383,9 @@ def next_targets(
                 }
                 if "points" in item:
                     cand["points"] = item["points"]
+                att_n = _safe_int((attempt_idx.get(clean_problem_id(str(tid))) or {}).get("attempts"), 0)
+                if att_n > 0:
+                    cand["prior_attempts"] = att_n
                 dest.append(cand)
             if len(primary) >= max_scan:
                 break
@@ -4391,8 +4405,6 @@ def next_targets(
             if not isinstance(item, dict):
                 continue
             has_red = bool(item.get("has_reductions") is True)
-            if desk_steps_paused and has_red:
-                continue
             is_prio = str(item.get("kind") or "") in ("warmup", "settled_known")
             if has_red:
                 (split_priority if is_prio else split_other).append(item)
@@ -4420,6 +4432,9 @@ def next_targets(
             }
             if "points" in item:
                 cand["points"] = item["points"]
+            att_n = _safe_int((attempt_idx.get(clean_problem_id(tid)) or {}).get("attempts"), 0)
+            if att_n > 0:
+                cand["prior_attempts"] = att_n
             (primary if is_mine else fallback).append(cand)
             if len(primary) >= max_scan:
                 break

@@ -2143,7 +2143,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertLess(r_order.index("warm-root"), r_order.index("comm-root"))
         self.assertLess(r_order.index("settled-root"), r_order.index("comm-root"))
 
-        # In pool_tier == "any", rescues are OFF by default (no rescue hijack) until Overseer opts in
+        # In pool_tier == "any", helper-bearing rescues are ON by default (include_rescues=True)
         from lts_fleet.discover import save_fleet_strategy
 
         partial_p = self.ws / "any_tier_rescue.lean"
@@ -2152,15 +2152,15 @@ class FleetOrchestrationTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertTrue(create_rescue_bundle(self.cfg, "a", "any-resc.R1.H1", partial_p, reason="timeout")["ok"])
-        out_any = next_targets(self.cfg, worker="a", mode="tree", live_pending_check=False, unsharded=True)
-        out_ids = [x["target"] for x in out_any]
-        self.assertNotIn("any-resc.R1.H1", out_ids)
-        self.assertLess(out_ids.index("lastleaf.R1.H2"), out_ids.index("twoopen.R1.H2"))
-
-        # When Overseer explicitly enables include_rescues, rescues appear at the head
-        save_fleet_strategy(self.cfg, {"include_rescues": True}, updated_by="overseer")
         out_with_resc = next_targets(self.cfg, worker="a", mode="tree", live_pending_check=False, unsharded=True)
         self.assertEqual(out_with_resc[0]["target"], "any-resc.R1.H1")
+
+        # When Overseer explicitly disables include_rescues, rescues are excluded and lastleaf precedes twoopen
+        save_fleet_strategy(self.cfg, {"include_rescues": False}, updated_by="overseer")
+        out_no_resc = next_targets(self.cfg, worker="a", mode="tree", live_pending_check=False, unsharded=True)
+        out_ids = [x["target"] for x in out_no_resc]
+        self.assertNotIn("any-resc.R1.H1", out_ids)
+        self.assertLess(out_ids.index("lastleaf.R1.H2"), out_ids.index("twoopen.R1.H2"))
 
     def test_hygiene_orphan_guard_enabled_runs_enforce_true(self) -> None:
         host = HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)
@@ -5694,23 +5694,42 @@ class FleetOrchestrationTests(unittest.TestCase):
         (sub_oma / "proofs").mkdir(parents=True, exist_ok=True)
         sub_fc.mkdir(parents=True, exist_ok=True)
 
-        # 1) Partial (R + H1) missing H2 is refused with exit 2 (both verify_only and live)
+        # 1) Objective degenerate-split gate:
+        #    - Genuine structural partial reduction (R + H1, missing distinct H2) is ALLOWED
+        #    - Degenerate 1-hyp re-wrap, trivial True split, and small prefix peel-off are REFUSED (exit 2)
+        gen_r1 = "def H1 : Prop := ∀ p : Nat, Nat.Prime p → p ≥ 2\ndef H2 : Prop := ∀ a b : Nat, a + b = b + a\n"
+        (w_oma / "reductions" / "gen.R1.lean").write_text(gen_r1, encoding="utf-8")
+        (w_oma / "proofs" / "gen.R1.H1.lean").write_text("theorem OMA.solution : ∀ p : Nat, Nat.Prime p → p ≥ 2 := by intro p hp; exact hp.two_le\n", encoding="utf-8")
+
+        peel_r1 = "def H1 : Prop := ∀ n : Nat, n ≤ 300 → n = n\ndef H2 : Prop := ∀ n : Nat, n > 300 → n = n\n"
+        (w_oma / "reductions" / "peel.R1.lean").write_text(peel_r1, encoding="utf-8")
+        (w_oma / "proofs" / "peel.R1.H1.lean").write_text("theorem OMA.solution : ∀ n : Nat, n ≤ 300 → n = n := fun _ _ => rfl\n", encoding="utf-8")
+
+        wrap_r1 = "def H1 : Prop := ∀ n : Nat, n = n\n"
+        (w_oma / "reductions" / "wrap.R1.lean").write_text(wrap_r1, encoding="utf-8")
+
         part_r1 = "def H1 : Prop := True\ndef H2 : Prop := True\n"
         (w_oma / "reductions" / "part.R1.lean").write_text(part_r1, encoding="utf-8")
         (w_oma / "proofs" / "part.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
         (w_oma / "proofs" / "part.R1.H2.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
 
         stub = _StubBackend(self.cfg)
-        for vo in (True, False):
-            err_buf = io.StringIO()
-            with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
-                 mock.patch("lts_fleet.submitter._call_run_upstream_lint", return_value=(0, "")), \
-                 mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
-                 contextlib.redirect_stderr(err_buf):
-                rc = run_atomic_submit(self.cfg, "a", ["part.R1", "part.R1.H1"], verify_only=vo)
-            self.assertEqual(rc, 2)
-            self.assertIn("PARTIAL_REDUCTION_REFUSED", err_buf.getvalue())
-            self.assertIn("H2", err_buf.getvalue())
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter._call_run_upstream_lint", return_value=(0, "")), \
+             mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_atomic_submit(self.cfg, "a", ["gen.R1", "gen.R1.H1"], verify_only=True), 0)
+
+        for bad_items in (["part.R1", "part.R1.H1"], ["peel.R1", "peel.R1.H1"], ["wrap.R1"]):
+            for vo in (True, False):
+                err_buf = io.StringIO()
+                with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+                     mock.patch("lts_fleet.submitter._call_run_upstream_lint", return_value=(0, "")), \
+                     mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
+                     contextlib.redirect_stderr(err_buf):
+                    rc = run_atomic_submit(self.cfg, "a", bad_items, verify_only=vo)
+                self.assertEqual(rc, 2, (bad_items, vo, err_buf.getvalue()))
+                self.assertIn("DEGENERATE_REDUCTION_REFUSED", err_buf.getvalue())
 
         # 2) Same reduction with ALL declared H1 & H2 succeeds (verify_only=True)
         with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
@@ -5752,7 +5771,7 @@ class FleetOrchestrationTests(unittest.TestCase):
                 2,
             )
 
-        # 4) Submitter daemon ALSO rejects a pre-queued partial (R + H1) bundle
+        # 4) Submitter daemon ALSO rejects a pre-queued degenerate (R + H1) bundle
         r_bytes = part_r1.encode("utf-8")
         p_bytes = b"theorem OMA.solution : True := trivial\n"
         tag = "1799200000_1234_abc123_solver-a_part__atomic"
@@ -5779,7 +5798,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(res_sub, (False, False))
         f_log = self.cfg.paths.handoff_failed / f"{tag}.log"
         self.assertTrue(f_log.is_file())
-        self.assertIn("PARTIAL_REDUCTION_REFUSED", f_log.read_text(encoding="utf-8"))
+        self.assertIn("DEGENERATE_REDUCTION_REFUSED", f_log.read_text(encoding="utf-8"))
 
         # 5) _compute_conversion_telemetry + run_audit PARTIAL_SPLIT_FARMING flag
         now_ep = time.time()

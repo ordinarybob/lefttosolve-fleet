@@ -323,7 +323,8 @@ class TestReaperAndParityFixes(unittest.TestCase):
         refresh_queues_coordinated(self.cfg, kinds=("tree",), fetch_upstream=False)
         t_data = json.loads(self.cfg.paths.tree_queue.read_text(encoding="utf-8"))
         rids = [it["rid"] for it in t_data["items"]]
-        self.assertNotIn("mo-bad.R1", rids)
+        # Math conjecture bodies are no longer subjectively excluded from discovery
+        self.assertIn("mo-bad.R1", rids)
         self.assertIn("fc-urg.R1", rids)
         urg_it = next(it for it in t_data["items"] if it["rid"] == "fc-urg.R1")
         self.assertTrue(urg_it["has_urgent_fast_win"])
@@ -340,18 +341,20 @@ class TestReaperAndParityFixes(unittest.TestCase):
     # --- Step 4: Claims parity & claim skip lease/lock release ---
 
     def test_claims_parallel_closure_tier3_regex_and_skip_releases_lock(self) -> None:
-        self.assertTrue(is_filtered_target_name("wp-riemann-hypothesis"))
-        self.assertTrue(is_filtered_target_name("mo-twin-prime-conjecture"))
+        # Math conjectures are NOT subjectively filtered; only non-math / poison-pill targets are blocked
+        self.assertFalse(is_filtered_target_name("wp-riemann-hypothesis"))
+        self.assertFalse(is_filtered_target_name("mo-twin-prime-conjecture"))
         self.assertTrue(is_filtered_target_name("phys-fluid-sim"))
         self.assertTrue(is_filtered_target_name("wpc-one-way-functions.R1.H2.R1.H1"))
-        self.assertTrue(is_filtered_target_name("wp-hodge-conjecture.R1.H3.R1.H2"))
-        self.assertTrue(is_filtered_target_name("wp-density-hypothesis-for-zeroes-of-the-riemann-zeta-function.R1.H1"))
-        self.assertTrue(is_filtered_target_name("wp-fatou-conjecture.R1.H2.R1.H2"))
-        self.assertTrue(is_filtered_target_name("wp-reinhardt-s-conjecture.R2.H2"))
+        self.assertFalse(is_filtered_target_name("wp-hodge-conjecture.R1.H3.R1.H2"))
+        self.assertFalse(is_filtered_target_name("wp-density-hypothesis-for-zeroes-of-the-riemann-zeta-function.R1.H1"))
+        self.assertFalse(is_filtered_target_name("wp-fatou-conjecture.R1.H2.R1.H2"))
+        self.assertFalse(is_filtered_target_name("wp-reinhardt-s-conjecture.R2.H2"))
         self.assertFalse(is_filtered_target_name("oeis-a284815.R1.H2"))
         self.assertFalse(is_filtered_target_name("wp-erdos-conjecture-on-arithmetic-progressions.R1.H1.R1.H1"))
-        self.assertTrue(_DEAD_TREE_REASON_RE.search("sibling_open_core"))
-        self.assertTrue(_DEAD_TREE_REASON_RE.search("core of Foo conjecture"))
+        self.assertTrue(_DEAD_TREE_REASON_RE.search("dead tree: sibling H2 is false counterexample n=2"))
+        self.assertFalse(_DEAD_TREE_REASON_RE.search("sibling_open_core"))
+        self.assertFalse(_DEAD_TREE_REASON_RE.search("core of Foo conjecture"))
         self.assertTrue(_PERMANENT_RACED_REASON_RE.search("unregistered 4th+ split"))
 
         # Transitive parallel reduction closure: P.R2 is closed by P.R2.H1 + P.R2.H2 -> claiming P.R1.H1 blocked

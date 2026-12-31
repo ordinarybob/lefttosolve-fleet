@@ -2440,6 +2440,7 @@ class FleetPaths:
         self.events_file = self.claims_dir / "events.jsonl"
         self.skip_file = self.claims_dir / "skip_targets.jsonl"
         self.raced_cache_file = self.claims_dir / "raced_cache.jsonl"
+        self.attempt_notes_file = self.claims_dir / "attempt_notes.jsonl"
         self.api_backoff_file = self.claims_dir / "api_backoff.json"
         self.pending_cache_file = self.claims_dir / "pending_cache.json"
         self.profile_snapshot_file = self.claims_dir / "profile_snapshot.json"

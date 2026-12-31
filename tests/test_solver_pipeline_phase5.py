@@ -761,13 +761,29 @@ class ClaimsTests(_FleetTestBase):
         ]
         self.assertEqual(sum(1 for r in skip_rows if r.get("problem") == "dup-skip-1"), 1)
 
-        # Extra famous open keyword blocked directly in claim_problem unless allow_tier3=True
-        r_t3 = claim_problem(self.cfg, "a", "legendre_conjecture_1", skip_remote_check=True)
-        self.assertFalse(r_t3.ok)
-        self.assertEqual(r_t3.exit_code, RC_TIER3_BLOCKED)
-        r_ov = claim_problem(self.cfg, "a", "legendre_conjecture_1", allow_tier3=True, skip_remote_check=True)
-        self.assertTrue(r_ov.ok)
+        # Math conjecture names are allowed by default; non-math and explicit exclude_keywords are blocked
+        r_math_ok = claim_problem(self.cfg, "a", "legendre_conjecture_1", skip_remote_check=True)
+        self.assertTrue(r_math_ok.ok, r_math_ok.message)
         release_problem(self.cfg, "a", "legendre_conjecture_1")
+
+        r_nonmath = claim_problem(self.cfg, "a", "quantum_gravity_toy_1", skip_remote_check=True)
+        self.assertFalse(r_nonmath.ok)
+        self.assertEqual(r_nonmath.exit_code, RC_TIER3_BLOCKED)
+        r_ov = claim_problem(self.cfg, "a", "quantum_gravity_toy_1", allow_tier3=True, skip_remote_check=True)
+        self.assertTrue(r_ov.ok)
+        release_problem(self.cfg, "a", "quantum_gravity_toy_1")
+
+        orig_excl = self.cfg.data.setdefault("discovery", {}).get("exclude_keywords")
+        try:
+            self.cfg.data["discovery"]["exclude_keywords"] = ["custom_blocked_tag"]
+            r_excl = claim_problem(self.cfg, "a", "custom_blocked_tag_1", skip_remote_check=True)
+            self.assertFalse(r_excl.ok)
+            self.assertEqual(r_excl.exit_code, RC_TIER3_BLOCKED)
+        finally:
+            if orig_excl is None:
+                self.cfg.data["discovery"].pop("exclude_keywords", None)
+            else:
+                self.cfg.data["discovery"]["exclude_keywords"] = orig_excl
 
         # check_local_upstream_merged checks reductions/<cid>.lean
         def _fake_git(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
