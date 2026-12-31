@@ -4991,6 +4991,61 @@ class FleetOrchestrationTests(unittest.TestCase):
             sub_mod._UPSTREAM_FETCH_LAST_MONO.clear()
             sub_mod._UPSTREAM_FETCH_BACKOFF_UNTIL.clear()
 
+    def test_handoff_and_atomic_submit_defer_busy_submitter_checkout_lock(self) -> None:
+        from lts_fleet.lean_ops import checkout_sync_lock_path
+        from lts_fleet.submitter import _sync_prereqs_to_submitters, handoff_proof
+        from lts_fleet.config import file_lock
+
+        stub = _StubBackend(self.cfg)
+        w_oma = self.cfg.paths.worker_oma("a")
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        (w_oma / "statements" / "busylk.lean").write_text("theorem S : True := by sorry\n", encoding="utf-8")
+        (w_oma / "proofs" / "busylk.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+        (w_oma / "reductions" / "busyat.R1.lean").write_text("def H1 : Prop := True\n", encoding="utf-8")
+        (w_oma / "proofs" / "busyat.R1.H1.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+
+        lock_p = checkout_sync_lock_path(self.cfg, sub_oma)
+        with file_lock(lock_p, timeout_sec=2.0) as held:
+            self.assertTrue(held)
+            # Strict mode still returns False when the checkout lock is busy
+            self.assertFalse(
+                _sync_prereqs_to_submitters(
+                    self.cfg,
+                    "a",
+                    "busylk",
+                    defer_busy=False,
+                    lock_timeout_sec=0.05,
+                )
+            )
+            # Live handoff_proof and run_atomic_submit succeed immediately without exit 75
+            with mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
+                 mock.patch("lts_fleet.submitter.check_local_upstream_merged", return_value=""), \
+                 mock.patch("lts_fleet.submitter.find_sibling_batch_hit", return_value=""), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                t0 = time.monotonic()
+                rc_h = handoff_proof(self.cfg, "a", "busylk")
+                elapsed_h = time.monotonic() - t0
+                t1 = time.monotonic()
+                rc_a = run_atomic_submit(self.cfg, "a", ["busyat.R1", "busyat.R1.H1"], verify_only=False)
+                elapsed_a = time.monotonic() - t1
+            self.assertEqual(rc_h, 0)
+            self.assertEqual(rc_a, 0)
+            self.assertLess(elapsed_h, 2.0)
+            self.assertLess(elapsed_a, 2.0)
+
+        # Once the checkout lock releases, the submitter authoritatively syncs & processes both bundles
+        pending_jsons = list(self.cfg.paths.handoff_pending.glob("*.json"))
+        self.assertEqual(len(pending_jsons), 2)
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
+             mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
+             mock.patch("lts_fleet.submitter._run_oma_send", return_value=(0, "sent ok")), \
+             mock.patch("lts_fleet.submitter.check_live_race_status", return_value=({}, True, "")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=True), 0)
+            self.assertEqual(run_submitter_daemon(self.cfg, sub_name="submitter", once=True), 0)
+        self.assertEqual(len(list(self.cfg.paths.handoff_pending.glob("*.json"))), 0)
+        self.assertEqual(len(list(self.cfg.paths.handoff_done.glob("*.json"))), 2)
+
     def test_submitter_materialize_cached_batch_item_real_git_repo(self) -> None:
         import base64
         import hashlib

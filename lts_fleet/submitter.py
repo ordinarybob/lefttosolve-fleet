@@ -542,6 +542,7 @@ def _sync_prereqs_to_submitters(
     target_sub_oma: Path | None = None,
     holds_checkout_lock: bool = False,
     lock_timeout_sec: float = 10.0,
+    defer_busy: bool = False,
 ) -> bool:
     pid = validate_problem_id(problem_id)
     w_oma = cfg.paths.worker_oma(worker)
@@ -624,6 +625,13 @@ def _sync_prereqs_to_submitters(
         if holds_checkout_lock:
             if not _sync_one(t_oma, t_fc):
                 all_ok = False
+            continue
+        if defer_busy:
+            with file_lock(checkout_sync_lock_path(cfg, t_oma), nonblocking=True) as have_lock:
+                if not have_lock:
+                    continue
+                if not _sync_one(t_oma, t_fc):
+                    all_ok = False
             continue
         with file_lock(checkout_sync_lock_path(cfg, t_oma), timeout_sec=lock_timeout_sec) as have_lock:
             if not have_lock:
@@ -728,8 +736,8 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
         print(f"HANDOFF_REFUSED: tools/lint.py failed for {pid} (exit {lrc}). Fix lint errors first.")
         return lrc
 
-    # 3. Sync prerequisites & prebuilt .oleans atomically to submitter checkouts
-    if not _sync_prereqs_to_submitters(cfg, w, pid):
+    # 3. Sync prerequisites & prebuilt .oleans atomically to idle submitter checkouts (busy ones sync on verify)
+    if not _sync_prereqs_to_submitters(cfg, w, pid, defer_busy=True):
         print(
             f"HANDOFF_DEFERRED: {pid} — prerequisite sync/index-track failed (checkout lock busy or git error). Retry shortly.",
             file=sys.stderr,
@@ -6602,7 +6610,13 @@ def run_atomic_submit(
             chain_key = (p_root, tuple(r for r in p_reds if r not in bundle_reduction_ids))
             if chain_key not in synced_chains_live:
                 synced_chains_live.add(chain_key)
-                if not _sync_prereqs_to_submitters(cfg, w, pid, exclude_reductions=bundle_reduction_ids):
+                if not _sync_prereqs_to_submitters(
+                    cfg,
+                    w,
+                    pid,
+                    exclude_reductions=bundle_reduction_ids,
+                    defer_busy=True,
+                ):
                     print(
                         f"ERROR: Could not sync/index-track prerequisites for {pid} to submitter checkout(s)",
                         file=sys.stderr,
