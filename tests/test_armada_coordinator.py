@@ -1,4 +1,4 @@
-"""Offline unit and loopback HTTP tests for Armada coordinator modules (Wave 3 Lane 3A)."""
+"""Offline unit and loopback HTTP tests for Armada coordinator modules."""
 from __future__ import annotations
 
 import base64

@@ -208,7 +208,7 @@ class TestArmadaClientFailover(unittest.TestCase):
     def test_url_ssrf_https_validation_and_token_redaction(self) -> None:
         # Reject plaintext non-loopback HTTP, metadata/link-local, bad scheme, control chars
         for bad_url in (
-            "http://192.168.1.10:8795",
+            "http://203.0.113.10:8795",
             "http://169.254.169.254:8795",
             "http://metadata.google.internal:8795",
             "https://169.254.169.254/latest",
@@ -221,7 +221,7 @@ class TestArmadaClientFailover(unittest.TestCase):
         # Valid URLs
         ArmadaClient("https://coord.example.com:8795", node_id="node-1")
         ArmadaClient("http://127.0.0.1:8795", node_id="node-1")
-        ArmadaClient("http://10.0.0.5:8795", node_id="node-1", allow_insecure_http=True)
+        ArmadaClient("http://203.0.113.5:8795", node_id="node-1", allow_insecure_http=True)
 
         # Token redaction in repr and errors
         secret = "super-secret-node-token-xyz"

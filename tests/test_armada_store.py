@@ -206,7 +206,7 @@ class TestArmadaStoreAndContracts(unittest.TestCase):
 
         # Reject non-loopback plaintext HTTP coordinator_url unless allow_insecure_http=True
         bad_coord = copy.deepcopy(DEFAULT_CONFIG)
-        bad_coord["armada"]["coordinator_url"] = "http://192.168.1.50:8795"
+        bad_coord["armada"]["coordinator_url"] = "http://203.0.113.50:8795"
         bad_errs, _ = validate_config_data(bad_coord, require_schema_version=True)
         self.assertTrue(any("https://" in e for e in bad_errs), bad_errs)
 
