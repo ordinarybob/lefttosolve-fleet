@@ -22,7 +22,7 @@ Opening a few AI agents in a single harness to work as solvers is easy. Opening 
 **LeftToSolve Fleet (`lts-fleet`)** is not a passive script wrapper — it is a **closed-loop, self-tuning solver-fleet orchestration engine** built around four pillars that continuously maximize **solving efficiency**:
 
 1. **Automated Hygiene & Active Overseers:** A background hygiene service continuously handles race checks, soundness spot-checks, orphan-process cleanup, and workspace pruning. Built-in harness-local Active Overseers inspect actual proof files on disk, stop stuck loops early, salvage partial work from timed-out runs, and share wins and dead ends across harnesses through a neutral fleet bus.
-2. **Self-Tuning Hardware Pacing & Multi-Machine Offload:** Locally, LeftToSolve Fleet continuously tracks live free RAM and CPU, accounts for sibling Lean startups, paces concurrent compiles smoothly across **Quiet**, **Balanced**, and **Max** modes, and picks up config changes without restarts. When you need more muscle, **Admiral** offloads builds to remote machines, **Armada** (`lts-fleet armada`) coordinates multi-host solving across persistent **`lts-fleet node`** agents, and your GitHub credentials stay strictly on your main computer.
+2. **Self-Tuning Hardware Pacing & Multi-Machine Offload:** Locally, LeftToSolve Fleet continuously tracks live free RAM and CPU, accounts for sibling Lean startups, paces concurrent compiles smoothly across **Quiet**, **Balanced**, and **Max** modes, and picks up config changes without restarts. When you need more muscle, **Admiral** offloads builds to remote machines, **Armada** coordinates multi-computer solving across always-on remote nodes, and your GitHub credentials stay strictly on your main computer.
 3. **Multi-Harness Pools, Shared Tools & Root Inlining:** Mix different AI apps, models, and problem tiers in one unified fleet, connect any agent through the shared MCP tool server with one-click registration, prevent duplicate work with collision-proof claim locks, and combine verified helper lemmas into clean standalone proofs automatically.
 4. **Instant Proof Handoff:** The moment a proof compiles cleanly, the solver drops it off in under a second and moves straight to the next problem. Managed background services handle full verification, reuse recent verification caches, recover automatically from transient hiccups, and batch-upload accepted proofs to LeftToSolve.com.
 
@@ -168,12 +168,12 @@ LeftToSolve Fleet lets you run proof checking on one PC, command remote machines
 | **Admiral** | **Other computer(s)** *(SSH or HTTP)* | Command from your laptop or daily driver while one or more remote Windows, macOS, or Linux machines handle the heavy Lean 4 compiles. |
 | **Armada** | **This computer + other computer(s)** | Pool your local PC together with remote machines for maximum parallel proof checking, with automatic fallback. |
 
-### Armada Multi-Host Control Plane & Persistent Nodes
+### Multi-Computer Armada & Remote Nodes
 
-For larger setups across multiple computers, **Armada** adds a lightweight coordinator (`lts-fleet armada`) paired with persistent compute node agents (`lts-fleet node`):
+For larger setups across multiple computers, **Armada** links your machines together automatically:
 
-- **Multi-host coordination (`lts-fleet armada`):** Enrolls remote computers with one-time join codes, tracks node health and claim leases, coordinates wave batches and shared findings across hosts, and isolates provider quota cooldowns per `account_group` so one cooled account never stalls others. When Armada is enabled, the dashboard progressively reveals the **Armada** tab and Overview **Armada Nodes** window.
-- **Persistent compute nodes (`lts-fleet node`):** Serves fast staging, checking, and verification on port `8790` with automatic Linux `/dev/shm` tmpfs scratch slots for faster builds when RAM headroom allows. Nodes also support optional, explicitly opted-in sandboxed search (`exec-search`) and a RAM-gated Lean 4 LSP query pool (`lsp-query`).
+- **Multi-computer coordination:** Join remote machines with simple one-time codes, share problem claims and findings across hosts, and group pools by account so rate limits on one account never stall another. The **Armada** tab and **Armada Nodes** card appear automatically when enabled and stay hidden on single-PC setups.
+- **Always-on remote compute nodes:** Run a lightweight helper on remote machines for fast proof checking without cold-start delays. Linux servers with extra RAM automatically use fast in-memory scratch space, with optional sandboxed search helpers and live Lean query lookups available when needed.
 
 Your GitHub credentials and proof uploads stay strictly on your main computer — remote machines only check Lean 4 proofs. See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) for multi-machine setup, node options, and custom backends.
 
@@ -195,8 +195,8 @@ You can switch modes live from the top bar in the app, run `lts-fleet resources 
 
 A **Cargo Pack** is a separate, versioned community knowledge pack ([`ordinarybob/lefttosolve-fleet-pack`](https://github.com/ordinarybob/lefttosolve-fleet-pack)) carrying proven Lean 4 speedup patterns, solver SOPs, and failure-cluster rules. Keeping it decoupled from app releases lets your fleet get smarter anytime without waiting for a new build.
 
-- **Load Cargo & Auto-Update:** Pulls the latest SHA-256-verified, security-scanned Cargo Pack into your workspace from the top bar (or **Settings**), preserving any locally customized docs unless you choose to overwrite them. Enable `cargo_pack.auto_update` in Settings to check and apply verified updates automatically on schedule.
-- **Deliver Cargo & 3-Stage Intake Pipeline:** Harvests new patterns and optimizations your fleet discovers, runs mandatory privacy and security scans with a full review preview, and submits sanitized contributions through a 3-stage community intake pipeline: **Deliver Cargo** issue submission → deterministic security and Lean soundness review (`lts-fleet pack review`) → deduplicated local folding and manifest regeneration (`lts-fleet pack aggregate`).
+- **Load Cargo & Auto-Update:** Pulls the latest verified, security-scanned Cargo Pack into your workspace from the top bar (or **Settings**), preserving any locally edited docs unless you choose to replace them. Turn on automatic updates in Settings to stay current without manual clicks.
+- **Deliver Cargo:** Harvests new patterns and optimizations your fleet discovers, runs mandatory privacy and security scans with a full review preview, and submits sanitized contributions for automated security and Lean checks before review.
 
 ---
 
