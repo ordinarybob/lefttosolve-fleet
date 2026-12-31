@@ -6319,6 +6319,144 @@ class GuiAndPackagingTests(unittest.TestCase):
                 self.assertFalse(t2.is_alive())
                 self.assertEqual(sync_close_events, ["closed"])
 
+    def test_duplicate_window_guards_startup_cleanup_and_reuse_grace(self) -> None:
+        from lts_fleet import gui_server
+
+        # 1) Redirect launch page title is recognized for both standalone app and tab windows
+        self.assertEqual(
+            gui_server._classify_ui_window("Opening LeftToSolve Fleet", "Chrome_WidgetWin_1", "msedge.exe"),
+            "app",
+        )
+        self.assertEqual(
+            gui_server._classify_ui_window(
+                "Opening LeftToSolve Fleet - Microsoft Edge",
+                "Chrome_WidgetWin_1",
+                "msedge.exe",
+            ),
+            "tab",
+        )
+
+        inst_dir = Path(self._tmp.name) / "ui_inst_dedupe"
+        inst_dir.mkdir(parents=True, exist_ok=True)
+        orig_create_srv = gui_server.create_gui_server
+
+        # 2) Fresh single-instance startup closes orphaned app windows BEFORE launching only when
+        #    no other workspace has a live GUI instance.
+        for other_live in (False, True):
+            events: list[str] = []
+            launch_done = threading.Event()
+            srv_box: list[gui_server.FleetGuiServer] = []
+
+            def _wrap_create(*args: object, **kwargs: object) -> gui_server.FleetGuiServer:
+                s = orig_create_srv(*args, **kwargs)
+                srv_box.append(s)
+                return s
+
+            def _fake_close() -> int:
+                events.append("close")
+                return 1
+
+            def _fake_launch(url: str, **kwargs: object) -> tuple[bool, str, None]:
+                events.append("launch")
+                launch_done.set()
+                return True, "mock-app", None
+
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(gui_server, "_instance_dir", return_value=inst_dir),
+                mock.patch.object(
+                    gui_server,
+                    "_probe_existing_instance_info",
+                    return_value=(None, None, False),
+                ),
+                mock.patch.object(gui_server, "_has_other_live_gui_instance", return_value=other_live),
+                mock.patch.object(gui_server, "create_gui_server", side_effect=_wrap_create),
+                mock.patch.object(gui_server, "close_existing_ui_windows", side_effect=_fake_close),
+                mock.patch.object(gui_server, "launch_ui_window", side_effect=_fake_launch),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                t = threading.Thread(
+                    target=gui_server.run_gui_server,
+                    kwargs={
+                        "config_path": self.cfg_path,
+                        "host": "127.0.0.1",
+                        "port": 0,
+                        "open_browser": True,
+                        "allow_multiple": False,
+                        "enable_tray": False,
+                    },
+                    daemon=True,
+                )
+                t.start()
+                self.assertTrue(launch_done.wait(timeout=5.0))
+                dl = time.monotonic() + 5.0
+                while not srv_box and time.monotonic() < dl:
+                    time.sleep(0.01)
+                self.assertEqual(len(srv_box), 1)
+                if other_live:
+                    self.assertEqual(events[0], "launch")
+                else:
+                    self.assertEqual(events[:2], ["close", "launch"])
+                srv_box[0].stop_event.set()
+                srv_box[0].request_shutdown()
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+
+        # 3) Managed GUI server with tray_active=False and stale ui_active (throttled tab >30s)
+        #    still reports has_live_ui=True and focuses without launching a duplicate window.
+        srv, _client, _tok = self._start_server()
+        srv._ui_window_managed = True
+        srv.tray_active = False
+        srv._last_ui_activity_ts = 0.0
+        with mock.patch.object(gui_server, "_instance_dir", return_value=inst_dir):
+            rec_path = gui_server._write_instance_record(self.ws, srv)
+            self.assertIsNotNone(rec_path)
+            base_url, relaunch_url, has_live_ui = gui_server._probe_existing_instance_info(self.ws)
+            self.assertEqual(base_url, srv.base_url)
+            self.assertTrue(relaunch_url)
+            self.assertTrue(has_live_ui)
+            with (
+                mock.patch.object(gui_server, "focus_existing_ui_window", return_value=True) as m_focus,
+                mock.patch.object(gui_server, "launch_ui_window") as m_launch,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = gui_server.run_gui_server(
+                    config_path=self.cfg_path,
+                    host="127.0.0.1",
+                    port=0,
+                    open_browser=True,
+                    reuse_existing=True,
+                    enable_tray=False,
+                )
+            self.assertEqual(rc, 0)
+            m_focus.assert_called_once_with(include_tabs=True)
+            m_launch.assert_not_called()
+
+            # 4) Rapid double-launch during active ui_launching grace polls focus and avoids duplicate launch.
+            srv.mark_ui_launch(True)
+            focus_seq = [False, True]
+
+            def _focus_poll(*, include_tabs: bool = True) -> bool:
+                return focus_seq.pop(0) if focus_seq else False
+
+            with (
+                mock.patch.object(gui_server, "focus_existing_ui_window", side_effect=_focus_poll),
+                mock.patch.object(gui_server, "launch_ui_window") as m_launch2,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc2 = gui_server.run_gui_server(
+                    config_path=self.cfg_path,
+                    host="127.0.0.1",
+                    port=0,
+                    open_browser=True,
+                    reuse_existing=True,
+                    enable_tray=False,
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(focus_seq, [])
+            m_launch2.assert_not_called()
+            gui_server._remove_instance_record(rec_path, srv.relaunch_secret)
+
     def test_codex_cli_log_parses_mcp_web_search_and_strips_pwsh_preamble(self) -> None:
         from lts_fleet import transcript_feed as tf
 

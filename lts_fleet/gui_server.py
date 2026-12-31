@@ -69,7 +69,7 @@ _MAX_KEEP_ALIVE_REQUESTS = 100
 _BOOTSTRAP_TTL_SEC = 120.0
 _MAX_PENDING_BOOTSTRAP_TOKENS = 64
 _REUSE_REDIRECT_CLEANUP_SEC = 2.0
-_REOPEN_LAUNCH_GRACE_SEC = 2.5
+_REOPEN_LAUNCH_GRACE_SEC = 4.5
 _UI_CLIENT_ACTIVE_TTL_SEC = 30.0
 _GUI_ERROR_LOG_MAX_BYTES = 65536
 _CHROMIUM_APP_WINDOW_EXES = frozenset(
@@ -90,8 +90,17 @@ _CHROMIUM_APP_WINDOW_EXES = frozenset(
 _BROWSER_WINDOW_EXES = _CHROMIUM_APP_WINDOW_EXES | frozenset(
     {"firefox.exe", "waterfox.exe", "librewolf.exe", "floorp.exe"}
 )
-_APP_WINDOW_TITLES = frozenset({"LeftToSolve Fleet", "LeftToSolve Fleet — Session Required"})
-_TAB_TITLE_PREFIXES = ("LeftToSolve Fleet - ", "LeftToSolve Fleet — ", "LeftToSolve Fleet \u2013 ")
+_APP_WINDOW_TITLES = frozenset(
+    {"LeftToSolve Fleet", "LeftToSolve Fleet — Session Required", "Opening LeftToSolve Fleet"}
+)
+_TAB_TITLE_PREFIXES = (
+    "LeftToSolve Fleet - ",
+    "LeftToSolve Fleet — ",
+    "LeftToSolve Fleet \u2013 ",
+    "Opening LeftToSolve Fleet - ",
+    "Opening LeftToSolve Fleet — ",
+    "Opening LeftToSolve Fleet \u2013 ",
+)
 _WIN32_WINDOW_APIS: tuple[Any, Any] | None = None
 _WIN32_WINDOW_APIS_LOCK = threading.Lock()
 _SAFE_USER_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -1251,6 +1260,69 @@ def _read_http_response_capped(resp: http.client.HTTPResponse, max_bytes: int) -
     return raw
 
 
+def _has_other_live_gui_instance(workspace_root: Path) -> bool:
+    """Return True if another workspace has a verified-alive GUI instance record."""
+    inst_dir = _instance_dir()
+    try:
+        if is_link_or_junction(inst_dir) or not inst_dir.is_dir():
+            return False
+        cur_ws_key = _norm_ws_key(workspace_root)
+        for rec_path in inst_dir.glob("*.json"):
+            rec = _read_instance_record(rec_path)
+            if rec is None:
+                continue
+            pid = _safe_pid(rec)
+            if pid <= 1 or pid == os.getpid():
+                continue
+            rec_ws = str(rec.get("workspace_root") or "").strip()
+            if not rec_ws:
+                continue
+            try:
+                if _norm_ws_key(Path(rec_ws)) == cur_ws_key:
+                    continue
+            except OSError:
+                continue
+            if _instance_owner_is_verified_alive(rec):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _instance_ui_launch_grace_remaining(base_url: str) -> float:
+    """Query `/api/health` on an existing loopback GUI server for remaining UI launch grace time."""
+    try:
+        parsed = urlparse(base_url)
+        if parsed.scheme != "http":
+            return 0.0
+        hostname = (parsed.hostname or "").strip().lower().strip("[]")
+        if hostname not in _LOOPBACK_HOSTS:
+            return 0.0
+        port = parsed.port
+        if port is None or port < 1 or port > 65535:
+            return 0.0
+        conn = http.client.HTTPConnection(hostname, port, timeout=0.5)
+        try:
+            conn.request("GET", "/api/health")
+            resp = conn.getresponse()
+            raw = _read_http_response_capped(resp, _MAX_REUSE_RESPONSE_BYTES)
+            if raw is None or resp.status != HTTPStatus.OK:
+                return 0.0
+            health_data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+            if not isinstance(health_data, dict) or not health_data.get("ui_launching"):
+                return 0.0
+            raw_rem = health_data.get("ui_launch_grace_remaining_sec")
+            rem = _REOPEN_LAUNCH_GRACE_SEC if raw_rem is None else float(raw_rem)
+            return min(_REOPEN_LAUNCH_GRACE_SEC, max(0.0, rem))
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    except Exception:
+        return 0.0
+
+
 def _probe_existing_instance_info(
     workspace_root: Path,
     *,
@@ -1312,7 +1384,12 @@ def _probe_existing_instance_info(
         resp_inst_id = str(health_data.get("instance_id") or "").strip()
         if not resp_inst_id or not secrets.compare_digest(resp_inst_id, rec_inst_id):
             return None, None, False
-        has_live_ui = bool(health_data.get("tray_active") or health_data.get("ui_active"))
+        has_live_ui = bool(
+            health_data.get("tray_active")
+            or health_data.get("ui_active")
+            or health_data.get("ui_launching")
+            or health_data.get("ui_managed")
+        )
 
         if not mint_relaunch:
             return base_url, None, has_live_ui
@@ -1421,12 +1498,23 @@ class FleetGuiServer(ThreadingHTTPServer):
         self.tray_active: bool = False
         self.tray_error: str = ""
         self._last_ui_activity_ts: float = 0.0
+        self._ui_window_managed: bool = False
+        self._last_ui_launch_ts: float = 0.0
         self.on_workspace_changed: Callable[[Path], None] | None = None
         self.web_dir = _WEB_DIR
         super().__init__((clean_host, port_int), _FleetGuiHandler)
 
     def mark_ui_activity(self) -> None:
         self._last_ui_activity_ts = time.monotonic()
+
+    def mark_ui_launch(self, active: bool = True) -> None:
+        self._last_ui_launch_ts = time.monotonic() if active else 0.0
+
+    def ui_launch_grace_remaining(self, ttl_sec: float = _REOPEN_LAUNCH_GRACE_SEC) -> float:
+        last_ts = self._last_ui_launch_ts
+        if last_ts <= 0.0:
+            return 0.0
+        return max(0.0, float(ttl_sec) - (time.monotonic() - last_ts))
 
     def has_recent_ui_client(self, ttl_sec: float = _UI_CLIENT_ACTIVE_TTL_SEC) -> bool:
         last_ts = self._last_ui_activity_ts
@@ -2046,6 +2134,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
 
         # Unauthenticated liveness check
         if path == "/api/health":
+            launch_grace_rem = self.server.ui_launch_grace_remaining()
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -2053,6 +2142,12 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     "version": __version__,
                     "tray_active": bool(getattr(self.server, "tray_active", False)),
                     "ui_active": bool(self.server.has_recent_ui_client()),
+                    "ui_launching": bool(launch_grace_rem > 0.0),
+                    "ui_launch_grace_remaining_sec": round(launch_grace_rem, 3),
+                    "ui_managed": bool(
+                        getattr(self.server, "_ui_window_managed", False)
+                        or getattr(self.server, "_last_ui_activity_ts", 0.0) > 0.0
+                    ),
                     "shutting_down": bool(self.server.stop_event.is_set()),
                     "instance_id": self.server.instance_id,
                 },
@@ -2807,9 +2902,18 @@ def run_gui_server(
         print("=== LeftToSolve Fleet GUI (Already Running) ===", flush=True)
         print(f"Workspace: {probe_ws}", flush=True)
         print(f"Local URL: {base_url}", flush=True)
-        if try_focus_existing and focus_existing_ui_window(include_tabs=True):
-            print("Focused existing UI window.", flush=True)
-            return 0
+        if try_focus_existing:
+            if focus_existing_ui_window(include_tabs=True):
+                print("Focused existing UI window.", flush=True)
+                return 0
+            grace_sec = _instance_ui_launch_grace_remaining(base_url)
+            if grace_sec > 0.0:
+                grace_deadline = time.monotonic() + grace_sec
+                while time.monotonic() < grace_deadline:
+                    time.sleep(min(0.15, max(0.01, grace_deadline - time.monotonic())))
+                    if focus_existing_ui_window(include_tabs=True):
+                        print("Focused existing UI window.", flush=True)
+                        return 0
         launched = False
         tmp_dir: Path | None = None
         try:
@@ -2919,6 +3023,9 @@ def run_gui_server(
         srv = create_gui_server(config_path=config_path, host=host, port=port, verbose=verbose)
         srv._managed_by_run_loop = True
         srv._close_ui_on_shutdown = bool(open_browser)
+        srv._ui_window_managed = bool(open_browser)
+        if open_browser:
+            srv.mark_ui_launch(True)
         srv.on_workspace_changed = _migrate_instance_record
         if hasattr(srv.service, "on_workspace_changed"):
             try:
@@ -2976,8 +3083,9 @@ def run_gui_server(
             else (bool(enable_tray) and sys.platform == "win32")
         )
         server._close_ui_on_shutdown = bool(open_browser or use_tray)
+        server._ui_window_managed = bool(open_browser or use_tray)
         ui_open_lock = threading.Lock()
-        last_ui_launch_ts_ref: list[float] = [0.0]
+        last_ui_launch_ts_ref: list[float] = [time.monotonic() if open_browser else 0.0]
 
         def _reopen_ui_window() -> None:
             with ui_open_lock:
@@ -2998,6 +3106,8 @@ def run_gui_server(
                             return
                 nonce = server.mint_bootstrap_token()
                 reopen_url = f"{server.base_url}/#bootstrap={nonce}"
+                server.mark_ui_launch(True)
+                last_ui_launch_ts_ref[0] = time.monotonic()
                 launched, method, _tmp = launch_ui_window(
                     reopen_url,
                     prefer_app_window=prefer_app_window,
@@ -3006,7 +3116,10 @@ def run_gui_server(
                 )
                 if launched and method != "manual-url":
                     last_ui_launch_ts_ref[0] = time.monotonic()
+                    server.mark_ui_launch(True)
                 else:
+                    server.mark_ui_launch(False)
+                    last_ui_launch_ts_ref[0] = 0.0
                     _report_gui_message(
                         "Could not open UI window automatically (manual-url). "
                         "Use the tray icon or run 'lts-fleet ui'.",
@@ -3071,6 +3184,14 @@ def run_gui_server(
                 with ui_open_lock:
                     if server.stop_event.is_set():
                         return
+                    if not allow_multiple and not _has_other_live_gui_instance(ws_root):
+                        try:
+                            if close_existing_ui_windows() > 0:
+                                time.sleep(0.15)
+                        except Exception:
+                            pass
+                    server.mark_ui_launch(True)
+                    last_ui_launch_ts_ref[0] = time.monotonic()
                     launched, method, _tmp = launch_ui_window(
                         url,
                         prefer_app_window=prefer_app_window,
@@ -3079,8 +3200,11 @@ def run_gui_server(
                     )
                     if launched and method != "manual-url":
                         last_ui_launch_ts_ref[0] = time.monotonic()
+                        server.mark_ui_launch(True)
                         print(f"Opened UI via: {method}", flush=True)
                     else:
+                        server.mark_ui_launch(False)
+                        last_ui_launch_ts_ref[0] = 0.0
                         _report_gui_message(
                             "Could not open UI window automatically (manual-url). "
                             "Use the tray icon or run 'lts-fleet ui'.",
