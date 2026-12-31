@@ -5393,12 +5393,15 @@ class GuiAndPackagingTests(unittest.TestCase):
             body=json.dumps(
                 {
                     "overview_layout": {
-                        "order": ["health", "bad-id", "health", "solvers"],
-                        "spans": {"health": 2, "solvers": 99, "bad-id": 6},
-                        "heights": {"health": 50, "solvers": 5000, "resources": None},
+                        "mode": " Free ",
+                        "windows": {
+                            "health": {"x": -20, "y": 9999, "w": 100, "h": 50, "z": 0},
+                            "solvers": {"x": 400, "y": 250, "w": 9999, "h": 5000, "z": 9999},
+                            "resources": {"x": 320, "y": 120, "w": 540, "h": None, "z": 5},
+                            "bad-id": {"x": 10, "y": 10, "w": 300},
+                            "pipeline": {"x": 10, "y": 10},
+                        },
                         "collapsed": {"pipeline": True, "rail-overseers": True, "bad-id": True, "solvers": "yes"},
-                        "rails_swapped": True,
-                        "rail_y": {"left": -10, "right": 3000, "bogus": 5},
                         "gutter_groups": {
                             "left": ["overseer:codex", "solver:claude-code", "INVALID KEY", "overseer:codex"],
                             "right": ["solver:claude-code", "solver:codex", "../evil"],
@@ -5409,12 +5412,21 @@ class GuiAndPackagingTests(unittest.TestCase):
         )
         self.assertEqual(st_ov, 200, raw_ov)
         ov_layout = json.loads(raw_ov)["ui_prefs"]["overview_layout"]
-        self.assertEqual(ov_layout["order"], ["health", "solvers"])
-        self.assertEqual(ov_layout["spans"], {"health": 3, "solvers": 12})
-        self.assertEqual(ov_layout["heights"], {"health": 120, "solvers": 2400, "resources": None})
+        self.assertEqual(ov_layout["mode"], "free")
+        self.assertEqual(
+            ov_layout["windows"],
+            {
+                "health": {"x": 0, "y": 6000, "w": 220, "h": 100, "z": 1},
+                "solvers": {"x": 400, "y": 250, "w": 3600, "h": 3000, "z": 1000},
+                "resources": {"x": 320, "y": 120, "w": 540, "h": None, "z": 5},
+            },
+        )
         self.assertEqual(ov_layout["collapsed"], {"pipeline": True, "rail-overseers": True})
-        self.assertIs(ov_layout["rails_swapped"], True)
-        self.assertEqual(ov_layout["rail_y"], {"left": 0, "right": 1200})
+        self.assertNotIn("order", ov_layout)
+        self.assertNotIn("spans", ov_layout)
+        self.assertNotIn("heights", ov_layout)
+        self.assertNotIn("rails_swapped", ov_layout)
+        self.assertNotIn("rail_y", ov_layout)
         self.assertEqual(
             ov_layout["gutter_groups"],
             {"left": ["overseer:codex", "solver:claude-code"], "right": ["solver:codex"]},

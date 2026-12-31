@@ -2766,27 +2766,35 @@ test("Problem Solvers table locks column widths and prevents mid-word status bre
   assert.match(tbodyHtml, /Checking NoThinTileB\.lean \(12s\)/);
 });
 
-test("Overview windows are composable (collapsible, movable, resizable) and gutter harness groups move across rails", () => {
+test("Overview windows are composable on a 2D free canvas (collapsible, movable, 8-dir resizable) and gutter harness groups move across rails", () => {
   const webDir = path.dirname(APP_JS_PATH);
   const indexHtml = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
+  const appCss = fs.readFileSync(path.join(webDir, "app.css"), "utf8");
   assert.match(indexHtml, /id="btn-reset-layout"/);
   assert.match(indexHtml, /id="ov-center-deck"/);
+  assert.match(indexHtml, /id="ov-banners-bar"/);
   for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "pools", "solvers", "health"]) {
     assert.match(indexHtml, new RegExp(`data-win-id="${wid}"`));
     assert.match(indexHtml, new RegExp(`data-collapse-win="${wid}"`));
     assert.match(indexHtml, new RegExp(`data-win-drag-handle="${wid}"`));
-    for (const dir of ["w", "e", "s", "sw", "se"]) {
+    for (const dir of ["n", "s", "e", "w", "nw", "ne", "sw", "se"]) {
       assert.match(indexHtml, new RegExp(`data-win-resize="${wid}"[^>]*data-resize-dir="${dir}"`));
     }
   }
   for (const rw of ["rail-overseers", "rail-solvers"]) {
     assert.match(indexHtml, new RegExp(`data-collapse-win="${rw}"`));
   }
-  assert.match(indexHtml, /data-rail-drag="left"/);
-  assert.match(indexHtml, /data-rail-drag="right"/);
+  for (const side of ["left", "right"]) {
+    for (const dir of ["n", "s", "e", "w", "nw", "ne", "sw", "se"]) {
+      assert.match(indexHtml, new RegExp(`data-rail-side="${side}"[^>]*data-resize-dir="${dir}"`));
+    }
+  }
+  const activityColMatch = appCss.match(/\.solvers-table\s+col\.col-activity\s*\{\s*width:\s*(\d+)px;/);
+  assert.ok(activityColMatch && Number(activityColMatch[1]) >= 108, "col-activity must be >= 108px so LAST ACTIVITY does not truncate");
 
   const sb = makeSandbox({
     prefillElements: [
+      ["ov-live-content", "div"],
       ["ov-center-deck", "div"],
       ["ov-rail-overseers", "aside"],
       ["ov-rail-solvers", "aside"],
@@ -2801,6 +2809,7 @@ test("Overview windows are composable (collapsible, movable, resizable) and gutt
   });
 
   // Populate deck window nodes and rail shells
+  const liveContent = sb.document.getElementById("ov-live-content");
   const deck = sb.document.getElementById("ov-center-deck");
   const winEls = new Map();
   for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "pools", "solvers", "health"]) {
@@ -2823,32 +2832,40 @@ test("Overview windows are composable (collapsible, movable, resizable) and gutt
   assert.equal(sb.exports.toggleOverviewWindowCollapse("rail-overseers", { persist: true }), true);
   assert.equal(leftShell.classList.contains("is-collapsed"), true);
 
-  // Reorder center windows
-  const newOrder = sb.exports.moveOverviewWindow("health", "hero-internal", "before", { persist: true });
-  assert.equal(newOrder[0], "health");
-  assert.equal(deck.children[0].getAttribute("data-win-id"), "health");
+  // Free 2D canvas geometry promotes mode -> "free", clamps values, sets CSS vars, keeps auto height when h: null
+  const gAuto = sb.exports.setOverviewWindowGeometry("resources", { x: -15, y: 140, w: 9999, h: null, z: 7, persist: true });
+  assert.equal(sb.exports.state.overviewLayout.mode, "free");
+  assert.equal(liveContent.classList.contains("is-free-canvas"), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(gAuto)), { x: 0, y: 140, w: 3600, h: null, z: 7 });
+  assert.equal(winEls.get("resources").style.getPropertyValue("--wx"), "0px");
+  assert.equal(winEls.get("resources").style.getPropertyValue("--wy"), "140px");
+  assert.equal(winEls.get("resources").style.getPropertyValue("--ww"), "3600px");
+  assert.equal(winEls.get("resources").style.getPropertyValue("--wh"), "auto");
+  assert.equal(winEls.get("resources").style.getPropertyValue("--wz"), "7");
+  assert.equal(winEls.get("resources").classList.contains("has-custom-height"), false);
 
-  // Resize center window (clamped)
-  const sz = sb.exports.resizeOverviewWindow("resources", { span: 99, height: 50, persist: true });
-  assert.equal(sz.span, 12);
-  assert.equal(sz.height, 120);
-  assert.equal(winEls.get("resources").classList.contains("has-custom-height"), true);
+  const gSized = sb.exports.setOverviewWindowGeometry("solvers", { x: 260, y: 9999, w: 120, h: 40, z: 9999, persist: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(gSized)), { x: 260, y: 6000, w: 220, h: 100, z: 1000 });
+  assert.equal(winEls.get("solvers").classList.contains("has-custom-height"), true);
+  assert.equal(winEls.get("solvers").style.getPropertyValue("--wh"), "100px");
 
-  // Apply server ui_prefs overview_layout
+  // Apply server ui_prefs overview_layout (new free-canvas schema)
   sb.exports.applyServerUiPrefs({
     overview_layout: {
-      order: ["solvers", "health"],
-      spans: { solvers: 8, resources: 1 },
-      heights: { solvers: 420 },
+      mode: "free",
+      windows: {
+        solvers: { x: 310, y: 220, w: 720, h: 420, z: 12 },
+        resources: { x: 10, y: 80, w: 180, h: null, z: 4 },
+      },
       collapsed: { pipeline: true, "rail-solvers": true },
-      rails_swapped: true,
-      rail_y: { left: 40, right: 20 },
       gutter_groups: { left: ["overseer:codex", "solver:claude-code"], right: ["solver:codex"] },
     },
   });
-  assert.equal(sb.exports.state.overviewLayout.spans.solvers, 8);
-  assert.equal(sb.exports.state.overviewLayout.spans.resources, 3);
-  assert.equal(sb.exports.state.overviewLayout.heights.solvers, 420);
+  assert.equal(sb.exports.state.overviewLayout.mode, "free");
+  assert.equal(sb.exports.state.overviewLayout.windows.solvers.w, 720);
+  assert.equal(sb.exports.state.overviewLayout.windows.solvers.h, 420);
+  assert.equal(sb.exports.state.overviewLayout.windows.resources.w, 220);
+  assert.equal(sb.exports.state.overviewLayout.windows.resources.h, null);
   assert.equal(winEls.get("pipeline").classList.contains("is-collapsed"), true);
   assert.equal(rightShell.classList.contains("is-collapsed"), true);
 
@@ -2889,6 +2906,7 @@ test("Overview windows are composable (collapsible, movable, resizable) and gutt
   // Reset restores defaults cleanly
   sb.exports.resetOverviewLayout({ persist: true });
   assert.deepEqual(JSON.parse(JSON.stringify(sb.exports.state.overviewLayout)), {});
+  assert.equal(liveContent.classList.contains("is-free-canvas"), false);
   assert.equal(winEls.get("pipeline").classList.contains("is-collapsed"), false);
   assert.equal(leftShell.classList.contains("is-collapsed"), false);
   assert.equal(rightShell.classList.contains("is-collapsed"), false);

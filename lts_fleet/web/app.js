@@ -3814,9 +3814,13 @@
       const side = handle.getAttribute("data-rail-side") === "left" ? "left" : "right";
       const dir = String(handle.getAttribute("data-resize-dir") || "").toLowerCase();
       const { rail, shell } = getRailElements(side);
-      if (!rail || !shell || !pointerMap[dir]) return;
+      if (!rail || !shell) return;
+      if (!pointerMap[dir]) return;
 
       handle.addEventListener("pointerdown", (ev) => {
+        if (state.overviewLayout && state.overviewLayout.mode === "free") {
+          return;
+        }
         if (ev.button !== 0) return;
         ev.preventDefault();
         const railRect = rail.getBoundingClientRect();
@@ -4008,7 +4012,7 @@
     }
   }
 
-  // ---------- Composable Overview Windows & Gutter Harness DnD ----------
+  // ---------- Composable Overview 2D Free Canvas & Gutter Harness Pointer DnD ----------
 
   const DEFAULT_OVERVIEW_ORDER = [
     "hero-internal",
@@ -4019,88 +4023,106 @@
     "solvers",
     "health",
   ];
-  const DEFAULT_OVERVIEW_SPANS = {
-    "hero-internal": 6,
-    "hero-external": 6,
-    resources: 6,
-    pipeline: 6,
-    pools: 12,
-    solvers: 12,
-    health: 12,
-  };
-  const OVERVIEW_WIN_MIN_SPAN = 3;
-  const OVERVIEW_WIN_MAX_SPAN = 12;
-  const OVERVIEW_WIN_MIN_H = 120;
-  const OVERVIEW_WIN_MAX_H = 2400;
-  const VALID_COLLAPSIBLE_WINS = new Set([...DEFAULT_OVERVIEW_ORDER, "rail-overseers", "rail-solvers"]);
+  const ALL_OVERVIEW_WINS = [...DEFAULT_OVERVIEW_ORDER, "rail-overseers", "rail-solvers"];
+  const VALID_OVERVIEW_WIN_SET = new Set(ALL_OVERVIEW_WINS);
+  const RAIL_WIN_SET = new Set(["rail-overseers", "rail-solvers"]);
   const GUTTER_GROUP_KEY_RE = /^(?:solver|overseer):[a-z0-9][a-z0-9_-]{0,40}$/;
+  const CANVAS_SNAP_GAP = 12;
+  const CANVAS_SNAP_THRESH = 8;
+  const CANVAS_MIN_W = 240;
+  const CANVAS_CENTER_MIN_W = 280;
+  const CANVAS_MIN_H = 110;
+  const CANVAS_MAX_X = 6000;
+  const CANVAS_MAX_Y = 6000;
+  const CANVAS_MAX_W = 3600;
+  const CANVAS_MAX_H = 3000;
+
+  function getOverviewWindowEl(winId) {
+    if (winId === "rail-overseers") return $("ov-rail-overseers");
+    if (winId === "rail-solvers") return $("ov-rail-solvers");
+    const deck = $("ov-center-deck");
+    if (deck && typeof deck.querySelector === "function") {
+      return deck.querySelector(`.ov-win[data-win-id="${winId}"]`);
+    }
+    if (typeof document.querySelector === "function") {
+      return document.querySelector(`.ov-win[data-win-id="${winId}"]`);
+    }
+    return null;
+  }
+
+  function isOverviewWindowVisible(el) {
+    if (!el) return false;
+    if (el.classList && el.classList.contains("hidden")) return false;
+    return true;
+  }
+
+  function minWidthForWin(winId) {
+    return RAIL_WIN_SET.has(winId) ? CANVAS_MIN_W : CANVAS_CENTER_MIN_W;
+  }
+
+  function clampWinGeom(winId, rawGeom) {
+    const minW = minWidthForWin(winId);
+    const gx = Math.round(Number(rawGeom.x));
+    const gy = Math.round(Number(rawGeom.y));
+    const gw = Math.round(Number(rawGeom.w));
+    const out = {
+      x: Number.isFinite(gx) ? Math.max(0, Math.min(CANVAS_MAX_X, gx)) : 0,
+      y: Number.isFinite(gy) ? Math.max(0, Math.min(CANVAS_MAX_Y, gy)) : 0,
+      w: Number.isFinite(gw) ? Math.max(Math.min(minW, 220), Math.min(CANVAS_MAX_W, gw)) : 480,
+    };
+    if (rawGeom.w !== undefined && Number.isFinite(gw)) {
+      out.w = Math.max(220, Math.min(CANVAS_MAX_W, gw));
+    }
+    if (Object.prototype.hasOwnProperty.call(rawGeom, "h")) {
+      if (rawGeom.h === null || rawGeom.h === "") {
+        out.h = null;
+      } else {
+        const gh = Math.round(Number(rawGeom.h));
+        if (Number.isFinite(gh)) {
+          out.h = Math.max(100, Math.min(CANVAS_MAX_H, gh));
+        }
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(rawGeom, "z")) {
+      const gz = Math.round(Number(rawGeom.z));
+      if (Number.isFinite(gz)) {
+        out.z = Math.max(1, Math.min(1000, gz));
+      }
+    }
+    return out;
+  }
 
   function normalizeOverviewLayout(raw) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return {};
     }
     const out = {};
-    if (Array.isArray(raw.order)) {
-      const seen = new Set();
-      const order = [];
-      raw.order.forEach((id) => {
-        if (typeof id === "string" && Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, id) && !seen.has(id)) {
-          seen.add(id);
-          order.push(id);
-        }
-      });
-      if (order.length) out.order = order;
+    if (raw.mode === "default" || raw.mode === "free") {
+      out.mode = raw.mode;
     }
-    if (raw.spans && typeof raw.spans === "object" && !Array.isArray(raw.spans)) {
-      const spans = {};
-      Object.keys(raw.spans).forEach((k) => {
-        if (!Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, k)) return;
-        const v = Math.round(Number(raw.spans[k]));
-        if (Number.isFinite(v)) {
-          spans[k] = Math.max(OVERVIEW_WIN_MIN_SPAN, Math.min(OVERVIEW_WIN_MAX_SPAN, v));
-        }
+    if (raw.windows && typeof raw.windows === "object" && !Array.isArray(raw.windows)) {
+      const windows = {};
+      Object.keys(raw.windows).forEach((k) => {
+        if (!VALID_OVERVIEW_WIN_SET.has(k)) return;
+        const g = raw.windows[k];
+        if (!g || typeof g !== "object" || Array.isArray(g)) return;
+        if (g.x === undefined || g.y === undefined || g.w === undefined) return;
+        const gx = Number(g.x);
+        const gy = Number(g.y);
+        const gw = Number(g.w);
+        if (!Number.isFinite(gx) || !Number.isFinite(gy) || !Number.isFinite(gw)) return;
+        windows[k] = clampWinGeom(k, g);
       });
-      if (Object.keys(spans).length) out.spans = spans;
-    }
-    if (raw.heights && typeof raw.heights === "object" && !Array.isArray(raw.heights)) {
-      const heights = {};
-      Object.keys(raw.heights).forEach((k) => {
-        if (!Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, k)) return;
-        const val = raw.heights[k];
-        if (val === null || val === "") {
-          heights[k] = null;
-        } else {
-          const v = Math.round(Number(val));
-          if (Number.isFinite(v)) {
-            heights[k] = Math.max(OVERVIEW_WIN_MIN_H, Math.min(OVERVIEW_WIN_MAX_H, v));
-          }
-        }
-      });
-      if (Object.keys(heights).length) out.heights = heights;
+      if (Object.keys(windows).length) out.windows = windows;
     }
     if (raw.collapsed && typeof raw.collapsed === "object" && !Array.isArray(raw.collapsed)) {
       const collapsed = {};
       Object.keys(raw.collapsed).forEach((k) => {
-        if (VALID_COLLAPSIBLE_WINS.has(k) && typeof raw.collapsed[k] === "boolean") {
+        if (VALID_OVERVIEW_WIN_SET.has(k) && typeof raw.collapsed[k] === "boolean") {
           collapsed[k] = raw.collapsed[k];
         }
       });
       if (Object.keys(collapsed).length) out.collapsed = collapsed;
-    }
-    if (typeof raw.rails_swapped === "boolean") {
-      out.rails_swapped = raw.rails_swapped;
-    }
-    if (raw.rail_y && typeof raw.rail_y === "object" && !Array.isArray(raw.rail_y)) {
-      const railY = {};
-      ["left", "right"].forEach((side) => {
-        if (Object.prototype.hasOwnProperty.call(raw.rail_y, side)) {
-          const v = Math.round(Number(raw.rail_y[side]));
-          if (Number.isFinite(v)) {
-            railY[side] = Math.max(0, Math.min(1200, v));
-          }
-        }
-      });
-      if (Object.keys(railY).length) out.rail_y = railY;
     }
     if (raw.gutter_groups && typeof raw.gutter_groups === "object" && !Array.isArray(raw.gutter_groups)) {
       const gg = { left: [], right: [] };
@@ -4121,33 +4143,11 @@
     return out;
   }
 
-  function getResolvedOverviewOrder(layout) {
-    const base = Array.isArray(layout && layout.order) ? layout.order : [];
-    const seen = new Set();
-    const out = [];
-    base.forEach((id) => {
-      if (Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, id) && !seen.has(id)) {
-        seen.add(id);
-        out.push(id);
-      }
-    });
-    DEFAULT_OVERVIEW_ORDER.forEach((id) => {
-      if (!seen.has(id)) out.push(id);
-    });
-    return out;
-  }
-
   function isOverviewLayoutCustomized(layout) {
     const l = layout && typeof layout === "object" ? layout : {};
-    if (Array.isArray(l.order)) {
-      const resolved = getResolvedOverviewOrder(l);
-      if (resolved.some((id, idx) => id !== DEFAULT_OVERVIEW_ORDER[idx])) return true;
-    }
-    if (l.spans && Object.keys(l.spans).some((k) => l.spans[k] !== DEFAULT_OVERVIEW_SPANS[k])) return true;
-    if (l.heights && Object.keys(l.heights).some((k) => l.heights[k] !== null && l.heights[k] !== undefined)) return true;
+    if (l.mode === "free") return true;
+    if (l.windows && Object.keys(l.windows).length > 0) return true;
     if (l.collapsed && Object.keys(l.collapsed).some((k) => Boolean(l.collapsed[k]))) return true;
-    if (l.rails_swapped) return true;
-    if (l.rail_y && ((Number(l.rail_y.left) || 0) > 0 || (Number(l.rail_y.right) || 0) > 0)) return true;
     if (l.gutter_groups && ((l.gutter_groups.left && l.gutter_groups.left.length) || (l.gutter_groups.right && l.gutter_groups.right.length))) return true;
     if (state.railLeftW !== null || state.railRightW !== null || state.railLeftH !== null || state.railRightH !== null || state.railLeftGap > 0 || state.railRightGap > 0) return true;
     return false;
@@ -4161,64 +4161,172 @@
     }
   }
 
+  function promoteToFreeCanvas() {
+    const layout = normalizeOverviewLayout(state.overviewLayout);
+    if (layout.mode === "free" && layout.windows && Object.keys(layout.windows).length > 0) {
+      state.overviewLayout = layout;
+      return layout;
+    }
+    const canvas = $("ov-live-content");
+    const canvasRect = canvas && typeof canvas.getBoundingClientRect === "function"
+      ? canvas.getBoundingClientRect()
+      : { left: 0, top: 0, width: 1400, height: 760 };
+    const snap = Object.assign({}, layout.windows || {});
+    ALL_OVERVIEW_WINS.forEach((id, idx) => {
+      const el = getOverviewWindowEl(id);
+      if (!isOverviewWindowVisible(el) || typeof el.getBoundingClientRect !== "function") return;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0) return;
+      snap[id] = clampWinGeom(id, {
+        x: Math.round(r.left - canvasRect.left),
+        y: Math.round(r.top - canvasRect.top),
+        w: Math.round(r.width),
+        h: RAIL_WIN_SET.has(id) ? Math.max(220, Math.round(r.height)) : null,
+        z: idx + 1,
+      });
+    });
+    layout.mode = "free";
+    layout.windows = snap;
+    state.overviewLayout = layout;
+    applyOverviewLayout({ persist: false });
+    return layout;
+  }
+
+  function nextFreeCanvasZ(layout) {
+    let maxZ = 1;
+    const wins = (layout && layout.windows) || {};
+    Object.keys(wins).forEach((k) => {
+      const z = Number(wins[k] && wins[k].z) || 1;
+      if (z > maxZ) maxZ = z;
+    });
+    if (maxZ >= 990) {
+      // Renumber cleanly to stay well below overlay z-index
+      const entries = Object.keys(wins).sort((a, b) => (Number(wins[a].z) || 1) - (Number(wins[b].z) || 1));
+      entries.forEach((k, idx) => {
+        wins[k].z = idx + 1;
+      });
+      return entries.length + 1;
+    }
+    return maxZ + 1;
+  }
+
+  function bringOverviewWindowToFront(winId, { persist = false } = {}) {
+    if (!VALID_OVERVIEW_WIN_SET.has(winId)) return;
+    const layout = normalizeOverviewLayout(state.overviewLayout);
+    if (layout.mode !== "free" || !layout.windows || !layout.windows[winId]) return;
+    layout.windows[winId].z = nextFreeCanvasZ(layout);
+    state.overviewLayout = layout;
+    const el = getOverviewWindowEl(winId);
+    if (el && el.style && typeof el.style.setProperty === "function") {
+      el.style.setProperty("--wz", String(layout.windows[winId].z));
+    }
+    if (persist) persistOverviewLayout();
+  }
+
+  function updateFreeCanvasHeight() {
+    const canvas = $("ov-live-content");
+    if (!canvas || !canvas.classList || !canvas.classList.contains("is-free-canvas")) return;
+    const layout = state.overviewLayout || {};
+    const wins = layout.windows || {};
+    let maxBottom = 720;
+    ALL_OVERVIEW_WINS.forEach((id) => {
+      const el = getOverviewWindowEl(id);
+      if (!isOverviewWindowVisible(el)) return;
+      const g = wins[id];
+      const topY = g ? Number(g.y) || 0 : 0;
+      let h = 0;
+      if (layout.collapsed && layout.collapsed[id]) {
+        h = typeof el.getBoundingClientRect === "function" ? Math.round(el.getBoundingClientRect().height) || 48 : 48;
+      } else if (g && g.h !== null && g.h !== undefined) {
+        h = Number(g.h) || 0;
+      } else if (typeof el.getBoundingClientRect === "function") {
+        h = Math.round(el.getBoundingClientRect().height) || 0;
+      }
+      if (topY + h > maxBottom) maxBottom = topY + h;
+    });
+    if (canvas.style && typeof canvas.style.setProperty === "function") {
+      canvas.style.setProperty("--ov-canvas-h", `${Math.max(760, Math.round(maxBottom + 48))}px`);
+    }
+  }
+
   function applyOverviewLayout({ persist = false, skipServer = false } = {}) {
     const layout = normalizeOverviewLayout(state.overviewLayout);
     state.overviewLayout = layout;
-    const deck = $("ov-center-deck");
-    const order = getResolvedOverviewOrder(layout);
+    const canvas = $("ov-live-content");
+    const isFree = layout.mode === "free";
 
-    if (deck && typeof deck.querySelectorAll === "function") {
-      const byId = new Map();
-      deck.querySelectorAll(".ov-win[data-win-id]").forEach((el) => {
-        const wid = el.getAttribute("data-win-id");
-        if (wid) byId.set(wid, el);
-      });
-      const currentIds = Array.from(deck.children || [])
-        .map((c) => (typeof c.getAttribute === "function" ? c.getAttribute("data-win-id") : null))
-        .filter(Boolean);
-      const desiredIds = order.filter((id) => byId.has(id));
-      const orderDiffers =
-        desiredIds.length !== currentIds.length || desiredIds.some((id, idx) => id !== currentIds[idx]);
-      if (orderDiffers && typeof deck.appendChild === "function") {
-        desiredIds.forEach((id) => {
-          const el = byId.get(id);
-          if (el) deck.appendChild(el);
-        });
-      }
-      byId.forEach((el, id) => {
-        const span =
-          layout.spans && Object.prototype.hasOwnProperty.call(layout.spans, id)
-            ? layout.spans[id]
-            : DEFAULT_OVERVIEW_SPANS[id] || 6;
-        if (el.style && typeof el.style.setProperty === "function") {
-          el.style.setProperty("--win-span", String(span));
-        }
-        const hVal = layout.heights && Object.prototype.hasOwnProperty.call(layout.heights, id) ? layout.heights[id] : null;
-        if (hVal !== null && hVal !== undefined) {
-          if (el.style && typeof el.style.setProperty === "function") {
-            el.style.setProperty("--win-h", `${hVal}px`);
-          }
-          el.classList.add("has-custom-height");
-        } else {
-          if (el.style && typeof el.style.removeProperty === "function") {
-            el.style.removeProperty("--win-h");
-          }
-          el.classList.remove("has-custom-height");
-        }
-        const isCol = Boolean(layout.collapsed && layout.collapsed[id]);
-        el.classList.toggle("is-collapsed", isCol);
-      });
+    if (canvas && canvas.classList) {
+      canvas.classList.toggle("is-free-canvas", isFree);
     }
 
-    // Rail collapse states
-    const leftRailEl = $("ov-rail-overseers");
-    const rightRailEl = $("ov-rail-solvers");
-    const leftShell = leftRailEl && typeof leftRailEl.querySelector === "function" ? leftRailEl.querySelector(".rail-shell") : null;
-    const rightShell = rightRailEl && typeof rightRailEl.querySelector === "function" ? rightRailEl.querySelector(".rail-shell") : null;
-    if (leftShell) leftShell.classList.toggle("is-collapsed", Boolean(layout.collapsed && layout.collapsed["rail-overseers"]));
-    if (rightShell) rightShell.classList.toggle("is-collapsed", Boolean(layout.collapsed && layout.collapsed["rail-solvers"]));
+    // Ensure every visible window has fallback geometry in free mode
+    let maxBottom = 0;
+    if (isFree) {
+      const wins = Object.assign({}, layout.windows || {});
+      Object.keys(wins).forEach((k) => {
+        const bottom = (Number(wins[k].y) || 0) + (Number(wins[k].h) || 260);
+        if (bottom > maxBottom) maxBottom = bottom;
+      });
+      ALL_OVERVIEW_WINS.forEach((id, idx) => {
+        const el = getOverviewWindowEl(id);
+        if (!isOverviewWindowVisible(el) || wins[id]) return;
+        const yPos = maxBottom > 0 ? maxBottom + CANVAS_SNAP_GAP : 0;
+        wins[id] = clampWinGeom(id, {
+          x: 0,
+          y: yPos,
+          w: RAIL_WIN_SET.has(id) ? 300 : 620,
+          h: RAIL_WIN_SET.has(id) ? 460 : null,
+          z: idx + 1,
+        });
+        maxBottom = yPos + (wins[id].h || 260);
+      });
+      layout.windows = wins;
+      state.overviewLayout = layout;
+    }
 
-    // Sync collapse toggle button states across all 9 windows
+    ALL_OVERVIEW_WINS.forEach((id) => {
+      const el = getOverviewWindowEl(id);
+      if (!el) return;
+      const isCol = Boolean(layout.collapsed && layout.collapsed[id]);
+      el.classList.toggle("is-collapsed", isCol);
+      if (RAIL_WIN_SET.has(id) && typeof el.querySelector === "function") {
+        const sh = el.querySelector(".rail-shell");
+        if (sh) sh.classList.toggle("is-collapsed", isCol);
+      }
+
+      if (isFree && layout.windows && layout.windows[id]) {
+        const g = layout.windows[id];
+        if (el.style && typeof el.style.setProperty === "function") {
+          el.style.setProperty("--wx", `${g.x}px`);
+          el.style.setProperty("--wy", `${g.y}px`);
+          el.style.setProperty("--ww", `${g.w}px`);
+          el.style.setProperty("--wz", String(g.z || 2));
+          if (!isCol && g.h !== null && g.h !== undefined) {
+            el.style.setProperty("--wh", `${g.h}px`);
+            el.classList.add("has-custom-height");
+          } else {
+            el.style.setProperty("--wh", "auto");
+            el.classList.remove("has-custom-height");
+          }
+        }
+      } else {
+        if (el.style && typeof el.style.removeProperty === "function") {
+          el.style.removeProperty("--wx");
+          el.style.removeProperty("--wy");
+          el.style.removeProperty("--ww");
+          el.style.removeProperty("--wh");
+          el.style.removeProperty("--wz");
+        }
+        el.classList.remove("has-custom-height");
+      }
+    });
+
+    if (!isFree && canvas && canvas.style && typeof canvas.style.removeProperty === "function") {
+      canvas.style.removeProperty("--ov-canvas-h");
+    } else if (isFree) {
+      updateFreeCanvasHeight();
+    }
+
     if (typeof document.querySelectorAll === "function") {
       document.querySelectorAll(".js-win-collapse[data-collapse-win]").forEach((btn) => {
         const wid = btn.getAttribute("data-collapse-win");
@@ -4226,19 +4334,6 @@
         btn.setAttribute("aria-expanded", isCol ? "false" : "true");
         btn.title = isCol ? "Expand window" : "Collapse window";
       });
-    }
-
-    // Rail swap & vertical offsets
-    const shellGrid = typeof document.querySelector === "function" ? document.querySelector(".ov-shell-grid") : null;
-    if (shellGrid) {
-      shellGrid.classList.toggle("rails-swapped", Boolean(layout.rails_swapped));
-    }
-    const rootStyle = document.documentElement.style;
-    if (rootStyle && typeof rootStyle.setProperty === "function") {
-      const ly = Math.max(0, Math.min(1200, Math.round(Number(layout.rail_y && layout.rail_y.left) || 0)));
-      const ry = Math.max(0, Math.min(1200, Math.round(Number(layout.rail_y && layout.rail_y.right) || 0)));
-      rootStyle.setProperty("--rail-left-y", `${ly}px`);
-      rootStyle.setProperty("--rail-right-y", `${ry}px`);
     }
 
     const resetBtn = $("btn-reset-layout");
@@ -4252,8 +4347,25 @@
     return layout;
   }
 
+  function setOverviewWindowGeometry(winId, patch = {}) {
+    if (!VALID_OVERVIEW_WIN_SET.has(winId)) return null;
+    const persist = patch.persist !== false;
+    const layout = promoteToFreeCanvas();
+    const cur = (layout.windows && layout.windows[winId]) || { x: 0, y: 0, w: 480, h: null, z: nextFreeCanvasZ(layout) };
+    const merged = Object.assign({}, cur);
+    if (patch.x !== undefined) merged.x = patch.x;
+    if (patch.y !== undefined) merged.y = patch.y;
+    if (patch.w !== undefined) merged.w = patch.w;
+    if (Object.prototype.hasOwnProperty.call(patch, "h")) merged.h = patch.h;
+    if (patch.z !== undefined) merged.z = patch.z;
+    layout.windows[winId] = clampWinGeom(winId, merged);
+    state.overviewLayout = layout;
+    applyOverviewLayout({ persist });
+    return layout.windows[winId];
+  }
+
   function toggleOverviewWindowCollapse(winId, { forceState, persist = true } = {}) {
-    if (!VALID_COLLAPSIBLE_WINS.has(winId)) return false;
+    if (!VALID_OVERVIEW_WIN_SET.has(winId)) return false;
     const layout = normalizeOverviewLayout(state.overviewLayout);
     const collapsed = Object.assign({}, layout.collapsed || {});
     const next = typeof forceState === "boolean" ? forceState : !Boolean(collapsed[winId]);
@@ -4264,59 +4376,6 @@
     state.overviewLayout = layout;
     applyOverviewLayout({ persist });
     return next;
-  }
-
-  function moveOverviewWindow(dragId, targetId, position = "before", { persist = true } = {}) {
-    if (!dragId || !targetId || dragId === targetId) return getResolvedOverviewOrder(state.overviewLayout);
-    if (!Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, dragId)) return getResolvedOverviewOrder(state.overviewLayout);
-    if (!Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, targetId)) return getResolvedOverviewOrder(state.overviewLayout);
-    const layout = normalizeOverviewLayout(state.overviewLayout);
-    const order = getResolvedOverviewOrder(layout).filter((id) => id !== dragId);
-    const tgtIdx = order.indexOf(targetId);
-    if (tgtIdx === -1) return order;
-    const insertIdx = position === "after" ? tgtIdx + 1 : tgtIdx;
-    order.splice(insertIdx, 0, dragId);
-    layout.order = order;
-    state.overviewLayout = layout;
-    applyOverviewLayout({ persist });
-    return order;
-  }
-
-  function resizeOverviewWindow(winId, { span, height, persist = true } = {}) {
-    if (!Object.prototype.hasOwnProperty.call(DEFAULT_OVERVIEW_SPANS, winId)) return null;
-    const layout = normalizeOverviewLayout(state.overviewLayout);
-    if (span !== undefined) {
-      const spans = Object.assign({}, layout.spans || {});
-      if (span === null || span === "") {
-        delete spans[winId];
-      } else {
-        const s = Math.round(Number(span));
-        if (Number.isFinite(s)) {
-          spans[winId] = Math.max(OVERVIEW_WIN_MIN_SPAN, Math.min(OVERVIEW_WIN_MAX_SPAN, s));
-        }
-      }
-      if (Object.keys(spans).length) layout.spans = spans;
-      else delete layout.spans;
-    }
-    if (height !== undefined) {
-      const heights = Object.assign({}, layout.heights || {});
-      if (height === null || height === "") {
-        delete heights[winId];
-      } else {
-        const h = Math.round(Number(height));
-        if (Number.isFinite(h)) {
-          heights[winId] = Math.max(OVERVIEW_WIN_MIN_H, Math.min(OVERVIEW_WIN_MAX_H, h));
-        }
-      }
-      if (Object.keys(heights).length) layout.heights = heights;
-      else delete layout.heights;
-    }
-    state.overviewLayout = layout;
-    applyOverviewLayout({ persist });
-    return {
-      span: (layout.spans && layout.spans[winId]) || DEFAULT_OVERVIEW_SPANS[winId],
-      height: layout.heights && Object.prototype.hasOwnProperty.call(layout.heights, winId) ? layout.heights[winId] : null,
-    };
   }
 
   function resolveGutterGroups(data) {
@@ -4424,6 +4483,122 @@
     }
   }
 
+  // Snap guides & floating badges
+  let _snapGuideEls = [];
+  function clearSnapGuides() {
+    _snapGuideEls.forEach((el) => el.remove());
+    _snapGuideEls = [];
+  }
+  function renderSnapGuides(guides) {
+    clearSnapGuides();
+    const canvas = $("ov-live-content");
+    if (!canvas || !guides) return;
+    (guides.v || []).forEach((x) => {
+      const el = document.createElement("div");
+      el.className = "canvas-snap-guide-v";
+      el.style.left = `${Math.round(x)}px`;
+      canvas.appendChild(el);
+      _snapGuideEls.push(el);
+    });
+    (guides.h || []).forEach((y) => {
+      const el = document.createElement("div");
+      el.className = "canvas-snap-guide-h";
+      el.style.top = `${Math.round(y)}px`;
+      canvas.appendChild(el);
+      _snapGuideEls.push(el);
+    });
+  }
+
+  function computeSnappedRect(winId, rect, { resizeDirs = "", disableSnap = false } = {}) {
+    if (disableSnap) return { x: rect.x, y: rect.y, w: rect.w, h: rect.h, guides: { v: [], h: [] } };
+    const canvas = $("ov-live-content");
+    const canvasRect = canvas && typeof canvas.getBoundingClientRect === "function"
+      ? canvas.getBoundingClientRect()
+      : { left: 0, top: 0, width: 1400, height: 760 };
+    const vEdges = [0, Math.round(canvasRect.width)];
+    const hEdges = [0];
+    ALL_OVERVIEW_WINS.forEach((id) => {
+      if (id === winId) return;
+      const sib = getOverviewWindowEl(id);
+      if (!isOverviewWindowVisible(sib) || typeof sib.getBoundingClientRect !== "function") return;
+      const r = sib.getBoundingClientRect();
+      const sx = Math.round(r.left - canvasRect.left);
+      const sy = Math.round(r.top - canvasRect.top);
+      const sr = sx + Math.round(r.width);
+      const sb = sy + Math.round(r.height);
+      vEdges.push(sx, sr, sx - CANVAS_SNAP_GAP, sr + CANVAS_SNAP_GAP);
+      hEdges.push(sy, sb, sy - CANVAS_SNAP_GAP, sb + CANVAS_SNAP_GAP);
+    });
+
+    const findBest = (val, edges) => {
+      let best = null;
+      let bestDist = CANVAS_SNAP_THRESH + 1;
+      edges.forEach((e) => {
+        const d = Math.abs(val - e);
+        if (d <= CANVAS_SNAP_THRESH && d < bestDist) {
+          bestDist = d;
+          best = e;
+        }
+      });
+      return best;
+    };
+
+    let { x, y, w, h } = rect;
+    const guides = { v: [], h: [] };
+
+    if (!resizeDirs) {
+      const sL = findBest(x, vEdges);
+      const sR = findBest(x + w, vEdges);
+      if (sL !== null && (sR === null || Math.abs(sL - x) <= Math.abs(sR - (x + w)))) {
+        x = Math.max(0, sL);
+        guides.v.push(sL);
+      } else if (sR !== null) {
+        x = Math.max(0, sR - w);
+        guides.v.push(sR);
+      }
+      const sT = findBest(y, hEdges);
+      const sB = h !== null ? findBest(y + h, hEdges) : null;
+      if (sT !== null && (sB === null || Math.abs(sT - y) <= Math.abs(sB - (y + h)))) {
+        y = Math.max(0, sT);
+        guides.h.push(sT);
+      } else if (sB !== null) {
+        y = Math.max(0, sB - h);
+        guides.h.push(sB);
+      }
+    } else {
+      const minW = minWidthForWin(winId);
+      if (resizeDirs.includes("w")) {
+        const sL = findBest(x, vEdges);
+        if (sL !== null && x + w - sL >= minW) {
+          w = x + w - sL;
+          x = Math.max(0, sL);
+          guides.v.push(sL);
+        }
+      } else if (resizeDirs.includes("e")) {
+        const sR = findBest(x + w, vEdges);
+        if (sR !== null && sR - x >= minW) {
+          w = sR - x;
+          guides.v.push(sR);
+        }
+      }
+      if (resizeDirs.includes("n") && h !== null) {
+        const sT = findBest(y, hEdges);
+        if (sT !== null && y + h - sT >= CANVAS_MIN_H) {
+          h = y + h - sT;
+          y = Math.max(0, sT);
+          guides.h.push(sT);
+        }
+      } else if (resizeDirs.includes("s") && h !== null) {
+        const sB = findBest(y + h, hEdges);
+        if (sB !== null && sB - y >= CANVAS_MIN_H) {
+          h = sB - y;
+          guides.h.push(sB);
+        }
+      }
+    }
+    return { x, y, w, h, guides };
+  }
+
   let _winSizeBadgeEl = null;
   function showWinSizeBadge(text, clientX, clientY) {
     if (!_winSizeBadgeEl) {
@@ -4440,6 +4615,175 @@
       _winSizeBadgeEl.remove();
       _winSizeBadgeEl = null;
     }
+  }
+
+  function startFreeWindowResize(ev, winId, dir, handleEl) {
+    const pointerMap = {
+      n: "ns-resize",
+      s: "ns-resize",
+      w: "ew-resize",
+      e: "ew-resize",
+      nw: "nwse-resize",
+      se: "nwse-resize",
+      ne: "nesw-resize",
+      sw: "nesw-resize",
+    };
+    if (!pointerMap[dir]) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    const el = getOverviewWindowEl(winId);
+    if (!el) return;
+    promoteToFreeCanvas();
+    bringOverviewWindowToFront(winId, { persist: false });
+    const g = state.overviewLayout.windows[winId];
+    const r = el.getBoundingClientRect();
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const origX = g.x;
+    const origY = g.y;
+    const origW = Math.round(r.width);
+    const origH = Math.round(r.height);
+    const minW = minWidthForWin(winId);
+    let moved = false;
+    let finalRect = { x: origX, y: origY, w: origW, h: g.h };
+
+    document.documentElement.style.setProperty("--win-drag-pointer", pointerMap[dir]);
+    document.body.classList.add("is-resizing-win");
+    el.classList.add("is-win-resizing");
+    if (handleEl) handleEl.classList.add("is-dragging");
+
+    const onMove = (mEv) => {
+      const dx = mEv.clientX - startX;
+      const dy = mEv.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) < 2) return;
+      moved = true;
+      let nx = origX;
+      let ny = origY;
+      let nw = origW;
+      let nh = dir.includes("n") || dir.includes("s") ? origH : g.h;
+      if (dir.includes("e")) nw = Math.max(minW, Math.round(origW + dx));
+      if (dir.includes("w")) {
+        const clamped = Math.max(minW, Math.round(origW - dx));
+        nx = Math.max(0, origX + (origW - clamped));
+        nw = clamped;
+      }
+      if (dir.includes("s")) nh = Math.max(CANVAS_MIN_H, Math.round(origH + dy));
+      if (dir.includes("n")) {
+        const clampedH = Math.max(CANVAS_MIN_H, Math.round(origH - dy));
+        ny = Math.max(0, origY + (origH - clampedH));
+        nh = clampedH;
+      }
+      const snapped = computeSnappedRect(
+        winId,
+        { x: nx, y: ny, w: nw, h: nh },
+        { resizeDirs: dir, disableSnap: Boolean(mEv.altKey) }
+      );
+      finalRect = { x: snapped.x, y: snapped.y, w: snapped.w, h: snapped.h };
+      state.overviewLayout.windows[winId] = clampWinGeom(winId, Object.assign({}, g, finalRect));
+      const applied = state.overviewLayout.windows[winId];
+      el.style.setProperty("--wx", `${applied.x}px`);
+      el.style.setProperty("--wy", `${applied.y}px`);
+      el.style.setProperty("--ww", `${applied.w}px`);
+      if (applied.h !== null && applied.h !== undefined) {
+        el.style.setProperty("--wh", `${applied.h}px`);
+        el.classList.add("has-custom-height");
+      }
+      updateFreeCanvasHeight();
+      renderSnapGuides(snapped.guides);
+      const dispH = applied.h !== null && applied.h !== undefined ? `${applied.h}px` : "auto";
+      showWinSizeBadge(`${applied.w} × ${dispH}`, mEv.clientX, mEv.clientY);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      document.body.classList.remove("is-resizing-win");
+      document.documentElement.style.removeProperty("--win-drag-pointer");
+      el.classList.remove("is-win-resizing");
+      if (handleEl) handleEl.classList.remove("is-dragging");
+      clearSnapGuides();
+      hideWinSizeBadge();
+      if (moved) {
+        applyOverviewLayout({ persist: true });
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  function startFreeWindowDrag(ev, winId) {
+    if (ev.button !== 0) return;
+    const t = ev.target instanceof Element ? ev.target : null;
+    if (t && t.closest("button, a, input, select, textarea, .help-tip, .win-collapse-btn, .win-resize-handle, .rail-resize-handle")) {
+      return;
+    }
+    const el = getOverviewWindowEl(winId);
+    if (!el) return;
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    let active = false;
+    let origX = 0;
+    let origY = 0;
+    let origW = 0;
+    let origH = 0;
+
+    const onMove = (mEv) => {
+      const dx = mEv.clientX - startX;
+      const dy = mEv.clientY - startY;
+      if (!active) {
+        if (Math.hypot(dx, dy) < 5) return;
+        active = true;
+        promoteToFreeCanvas();
+        bringOverviewWindowToFront(winId, { persist: false });
+        const g = state.overviewLayout.windows[winId];
+        const r = el.getBoundingClientRect();
+        origX = g.x;
+        origY = g.y;
+        origW = Math.round(r.width);
+        origH = Math.round(r.height);
+        el.classList.add("is-win-dragging");
+        document.body.classList.add("is-resizing-win");
+        document.documentElement.style.setProperty("--win-drag-pointer", "grabbing");
+      }
+      mEv.preventDefault();
+      const snapped = computeSnappedRect(
+        winId,
+        {
+          x: Math.max(0, Math.round(origX + dx)),
+          y: Math.max(0, Math.round(origY + dy)),
+          w: origW,
+          h: origH,
+        },
+        { disableSnap: Boolean(mEv.altKey) }
+      );
+      const g = state.overviewLayout.windows[winId];
+      g.x = Math.max(0, Math.min(CANVAS_MAX_X, snapped.x));
+      g.y = Math.max(0, Math.min(CANVAS_MAX_Y, snapped.y));
+      el.style.setProperty("--wx", `${g.x}px`);
+      el.style.setProperty("--wy", `${g.y}px`);
+      renderSnapGuides(snapped.guides);
+      updateFreeCanvasHeight();
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (!active) return;
+      el.classList.remove("is-win-dragging");
+      document.body.classList.remove("is-resizing-win");
+      document.documentElement.style.removeProperty("--win-drag-pointer");
+      clearSnapGuides();
+      applyOverviewLayout({ persist: true });
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   }
 
   function initOverviewComposability() {
@@ -4465,267 +4809,201 @@
       });
     }
 
-    // Center window drag-to-move (pointer drag with 6px threshold)
-    const deck = $("ov-center-deck");
-    if (deck) {
-      deck.querySelectorAll("[data-win-drag-handle]").forEach((handle) => {
-        handle.addEventListener("pointerdown", (ev) => {
-          if (ev.button !== 0) return;
-          const t = ev.target instanceof Element ? ev.target : null;
-          if (t && t.closest("button, a, input, select, textarea, .help-tip, .win-collapse-btn, .win-resize-handle")) {
-            return;
-          }
-          const dragId = handle.getAttribute("data-win-drag-handle");
-          const winEl = handle.closest(".ov-win[data-win-id]");
-          if (!dragId || !winEl) return;
-          const startX = ev.clientX;
-          const startY = ev.clientY;
-          let active = false;
-          let dropTarget = null;
-          let dropPos = "before";
-
-          const clearDropMarks = () => {
-            deck.querySelectorAll(".ov-win.is-drop-before, .ov-win.is-drop-after").forEach((el) => {
-              el.classList.remove("is-drop-before", "is-drop-after");
-            });
-          };
-
-          const onMove = (mEv) => {
-            if (!active) {
-              if (Math.hypot(mEv.clientX - startX, mEv.clientY - startY) < 6) return;
-              active = true;
-              winEl.classList.add("is-dragging-win");
-              document.body.classList.add("is-resizing-win");
-              document.documentElement.style.setProperty("--win-drag-pointer", "grabbing");
-            }
-            mEv.preventDefault();
-            clearDropMarks();
-            dropTarget = null;
-            const under = document.elementFromPoint(mEv.clientX, mEv.clientY);
-            const cand = under && typeof under.closest === "function" ? under.closest(".ov-win[data-win-id]") : null;
-            if (cand && cand !== winEl && deck.contains(cand)) {
-              const r = cand.getBoundingClientRect();
-              const midY = r.top + r.height / 2;
-              dropPos = mEv.clientY < midY ? "before" : "after";
-              dropTarget = cand;
-              cand.classList.add(dropPos === "before" ? "is-drop-before" : "is-drop-after");
-            }
-          };
-
-          const onUp = () => {
-            window.removeEventListener("pointermove", onMove);
-            window.removeEventListener("pointerup", onUp);
-            window.removeEventListener("pointercancel", onUp);
-            winEl.classList.remove("is-dragging-win");
-            document.body.classList.remove("is-resizing-win");
-            document.documentElement.style.removeProperty("--win-drag-pointer");
-            clearDropMarks();
-            if (active && dropTarget) {
-              const tgtId = dropTarget.getAttribute("data-win-id");
-              if (tgtId) moveOverviewWindow(dragId, tgtId, dropPos, { persist: true });
-            }
-          };
-
-          window.addEventListener("pointermove", onMove);
-          window.addEventListener("pointerup", onUp);
-          window.addEventListener("pointercancel", onUp);
-        });
+    // Bring clicked window to front in free canvas mode + bind header drag on all 9 windows
+    ALL_OVERVIEW_WINS.forEach((winId) => {
+      const el = getOverviewWindowEl(winId);
+      if (!el) return;
+      el.addEventListener("pointerdown", () => {
+        if (state.overviewLayout && state.overviewLayout.mode === "free") {
+          bringOverviewWindowToFront(winId, { persist: false });
+        }
       });
+      const dragHandle = RAIL_WIN_SET.has(winId)
+        ? (typeof el.querySelector === "function" ? el.querySelector(".rail-head") : null)
+        : (typeof el.querySelector === "function" ? el.querySelector(`[data-win-drag-handle="${winId}"]`) : null);
+      if (dragHandle) {
+        dragHandle.addEventListener("pointerdown", (ev) => startFreeWindowDrag(ev, winId));
+      }
+    });
 
-      // Center window 2D edge/corner resize handles
-      const pointerMap = {
-        w: "ew-resize",
-        e: "ew-resize",
-        s: "ns-resize",
-        sw: "nesw-resize",
-        se: "nwse-resize",
-      };
+    // 8-direction free resize handles for all 7 center windows
+    const deck = $("ov-center-deck");
+    if (deck && typeof deck.querySelectorAll === "function") {
       deck.querySelectorAll(".win-resize-handle[data-win-resize][data-resize-dir]").forEach((handle) => {
         const winId = handle.getAttribute("data-win-resize");
         const dir = String(handle.getAttribute("data-resize-dir") || "").toLowerCase();
-        const winEl = handle.closest(".ov-win[data-win-id]");
-        if (!winId || !winEl || !pointerMap[dir]) return;
-
+        if (!winId || !dir) return;
         handle.addEventListener("pointerdown", (ev) => {
           if (ev.button !== 0) return;
-          ev.preventDefault();
-          ev.stopPropagation();
-          const deckRect = deck.getBoundingClientRect();
-          const winRect = winEl.getBoundingClientRect();
-          const colUnit = Math.max(24, deckRect.width / 12);
-          const startX = ev.clientX;
-          const startY = ev.clientY;
-          const startW = winRect.width;
-          const startH = winRect.height;
-          let nextSpan;
-          let nextH;
-          let moved = false;
-
-          document.documentElement.style.setProperty("--win-drag-pointer", pointerMap[dir]);
-          handle.classList.add("is-dragging");
-          document.body.classList.add("is-resizing-win");
-
-          const onMove = (mEv) => {
-            const dx = mEv.clientX - startX;
-            const dy = mEv.clientY - startY;
-            if (!moved && dx === 0 && dy === 0) return;
-            moved = true;
-            const patch = { persist: false };
-            const badgeParts = [];
-            if (dir.includes("w") || dir.includes("e")) {
-              const effW = dir.includes("w") ? startW - dx : startW + dx;
-              nextSpan = Math.max(
-                OVERVIEW_WIN_MIN_SPAN,
-                Math.min(OVERVIEW_WIN_MAX_SPAN, Math.round(effW / colUnit))
-              );
-              patch.span = nextSpan;
-              badgeParts.push(`${nextSpan}/12`);
-            }
-            if (dir.includes("s")) {
-              nextH = Math.max(
-                OVERVIEW_WIN_MIN_H,
-                Math.min(OVERVIEW_WIN_MAX_H, Math.round(startH + dy))
-              );
-              patch.height = nextH;
-              badgeParts.push(`${nextH}px`);
-            }
-            resizeOverviewWindow(winId, patch);
-            if (badgeParts.length) showWinSizeBadge(badgeParts.join(" · "), mEv.clientX, mEv.clientY);
-          };
-
-          const onUp = () => {
-            handle.classList.remove("is-dragging");
-            document.body.classList.remove("is-resizing-win");
-            document.documentElement.style.removeProperty("--win-drag-pointer");
-            hideWinSizeBadge();
-            window.removeEventListener("pointermove", onMove);
-            window.removeEventListener("pointerup", onUp);
-            window.removeEventListener("pointercancel", onUp);
-            if (moved) {
-              const finalPatch = { persist: true };
-              if (nextSpan !== undefined) finalPatch.span = nextSpan;
-              if (nextH !== undefined) finalPatch.height = nextH;
-              resizeOverviewWindow(winId, finalPatch);
-            }
-          };
-
-          window.addEventListener("pointermove", onMove);
-          window.addEventListener("pointerup", onUp);
-          window.addEventListener("pointercancel", onUp);
+          startFreeWindowResize(ev, winId, dir, handle);
         });
-
         handle.addEventListener("dblclick", (ev) => {
           ev.stopPropagation();
-          if (dir === "w" || dir === "e") {
-            resizeOverviewWindow(winId, { span: null, persist: true });
-          } else if (dir === "s") {
-            resizeOverviewWindow(winId, { height: null, persist: true });
-          } else {
-            resizeOverviewWindow(winId, { span: null, height: null, persist: true });
-          }
-        });
-
-        handle.addEventListener("keydown", (ev) => {
-          if (ev.key === "Home") {
-            ev.preventDefault();
-            if (dir === "w" || dir === "e") resizeOverviewWindow(winId, { span: null, persist: true });
-            else if (dir === "s") resizeOverviewWindow(winId, { height: null, persist: true });
-            else resizeOverviewWindow(winId, { span: null, height: null, persist: true });
-            return;
-          }
-          const curLayout = normalizeOverviewLayout(state.overviewLayout);
-          const curSpan = (curLayout.spans && curLayout.spans[winId]) || DEFAULT_OVERVIEW_SPANS[winId] || 6;
-          if ((dir === "w" || dir === "e") && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
-            ev.preventDefault();
-            const delta = ev.key === "ArrowRight" ? 1 : -1;
-            const signed = dir === "w" ? -delta : delta;
-            resizeOverviewWindow(winId, { span: curSpan + signed, persist: true });
-          } else if (dir === "s" && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
-            ev.preventDefault();
-            const curH = Math.round(winEl.getBoundingClientRect().height);
-            const dy = ev.key === "ArrowDown" ? (ev.shiftKey ? 64 : 24) : -(ev.shiftKey ? 64 : 24);
-            resizeOverviewWindow(winId, { height: curH + dy, persist: true });
+          if (state.overviewLayout && state.overviewLayout.mode === "free" && state.overviewLayout.windows && state.overviewLayout.windows[winId]) {
+            if (dir.includes("n") || dir.includes("s")) {
+              setOverviewWindowGeometry(winId, { h: null, persist: true });
+            }
           }
         });
       });
     }
 
-    // Side rail vertical shift & Left <-> Right swap
-    ["left", "right"].forEach((side) => {
-      const railEl = $(side === "left" ? "ov-rail-overseers" : "ov-rail-solvers");
-      const otherEl = $(side === "left" ? "ov-rail-solvers" : "ov-rail-overseers");
-      const head = railEl && typeof railEl.querySelector === "function" ? railEl.querySelector(".rail-head") : null;
-      const otherShell = otherEl && typeof otherEl.querySelector === "function" ? otherEl.querySelector(".rail-shell") : null;
-      if (!railEl || !head) return;
-
-      head.addEventListener("dblclick", (ev) => {
-        const t = ev.target instanceof Element ? ev.target : null;
-        if (t && t.closest("button, select, input, a")) return;
-        const layout = normalizeOverviewLayout(state.overviewLayout);
-        const railY = Object.assign({}, layout.rail_y || {});
-        railY[side] = 0;
-        layout.rail_y = railY;
-        state.overviewLayout = layout;
-        applyOverviewLayout({ persist: true });
+    // In free canvas mode, route ALL 8 rail resize handles through the exact same smooth 8-direction resizer
+    if (typeof document.querySelectorAll === "function") {
+      document.querySelectorAll(".rail-resize-handle[data-rail-side][data-resize-dir]").forEach((handle) => {
+        const side = handle.getAttribute("data-rail-side") === "left" ? "left" : "right";
+        const winId = side === "left" ? "rail-overseers" : "rail-solvers";
+        const dir = String(handle.getAttribute("data-resize-dir") || "").toLowerCase();
+        handle.addEventListener("pointerdown", (ev) => {
+          if (ev.button !== 0) return;
+          const isFree = Boolean(state.overviewLayout && state.overviewLayout.mode === "free");
+          const isTopHandle = dir === "n" || dir === "nw" || dir === "ne";
+          if (!isFree && !isTopHandle) return;
+          startFreeWindowResize(ev, winId, dir, handle);
+        });
       });
+    }
 
-      head.addEventListener("pointerdown", (ev) => {
+    // Smooth pointer-based drag-and-drop for harness groups across BOTH gutters
+    let suppressSummaryClick = false;
+    document.addEventListener(
+      "click",
+      (ev) => {
+        if (!suppressSummaryClick) return;
+        const t = ev.target instanceof Element ? ev.target : null;
+        if (t && t.closest(".feed-harness-summary")) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          suppressSummaryClick = false;
+        }
+      },
+      true
+    );
+
+    const clearHarnessDropClasses = () => {
+      document.querySelectorAll(".feed-harness-group.is-drop-before, .feed-harness-group.is-drop-after, .feed-harness-group.is-dragging-group").forEach((el) => {
+        el.classList.remove("is-drop-before", "is-drop-after", "is-dragging-group");
+      });
+      document.querySelectorAll(".rail-shell.is-gutter-drop-target").forEach((el) => {
+        el.classList.remove("is-gutter-drop-target");
+      });
+    };
+
+    const bindGutterPointerDnd = (listId) => {
+      const listEl = $(listId);
+      if (!listEl) return;
+      listEl.addEventListener("pointerdown", (ev) => {
         if (ev.button !== 0) return;
         const t = ev.target instanceof Element ? ev.target : null;
-        if (t && t.closest("button, select, input, a, .win-collapse-btn")) return;
+        if (!t) return;
+        const summary = t.closest(".feed-harness-summary");
+        if (!summary || t.closest("button, a, input, select")) return;
+        const grp = summary.closest(".feed-harness-group[data-feed-group-key]");
+        if (!grp) return;
+        const gKey = grp.getAttribute("data-feed-group-key") || "";
+        if (!GUTTER_GROUP_KEY_RE.test(gKey)) return;
+
         const startX = ev.clientX;
         const startY = ev.clientY;
-        const startOffset = Number(state.overviewLayout.rail_y && state.overviewLayout.rail_y[side]) || 0;
+        const labelSpan = summary.querySelector(".feed-harness-summary-left span:nth-of-type(3)");
+        const ghostLabel = (labelSpan && labelSpan.textContent) || gKey;
         let active = false;
-        let willSwap = false;
-        let nextY = startOffset;
+        let ghostEl = null;
+        let dropSide = null;
+        let beforeKey = null;
+        let afterKey = null;
 
-        const onMove = (mEv) => {
-          const dx = mEv.clientX - startX;
-          const dy = mEv.clientY - startY;
-          if (!active) {
-            if (Math.hypot(dx, dy) < 6) return;
-            active = true;
-            document.body.classList.add("is-resizing-win");
-            document.documentElement.style.setProperty("--win-drag-pointer", "grabbing");
-          }
-          mEv.preventDefault();
-          nextY = Math.max(0, Math.min(1200, Math.round(startOffset + dy)));
-          const layout = normalizeOverviewLayout(state.overviewLayout);
-          const railY = Object.assign({}, layout.rail_y || {});
-          railY[side] = nextY;
-          layout.rail_y = railY;
-          state.overviewLayout = layout;
-          applyOverviewLayout({ persist: false });
+        const leftRail = $("ov-rail-overseers");
+        const rightRail = $("ov-rail-solvers");
+        const leftShell = leftRail && leftRail.querySelector(".rail-shell");
+        const rightShell = rightRail && rightRail.querySelector(".rail-shell");
 
-          willSwap = false;
-          if (otherEl) {
-            const or = otherEl.getBoundingClientRect();
-            if (mEv.clientX >= or.left && mEv.clientX <= or.right) {
-              willSwap = true;
+        const hitTest = (px, py) => {
+          dropSide = null;
+          beforeKey = null;
+          afterKey = null;
+          clearHarnessDropClasses();
+          grp.classList.add("is-dragging-group");
+          const cands = [
+            { side: "left", shell: leftShell, list: $("ov-overseer-feeds-list") },
+            { side: "right", shell: rightShell, list: $("ov-solver-feeds-list") },
+          ];
+          let matched = null;
+          for (const c of cands) {
+            if (!c.shell) continue;
+            const r = c.shell.getBoundingClientRect();
+            if (px >= r.left && px <= r.right && py >= r.top && py <= r.bottom) {
+              matched = c;
+              break;
             }
           }
-          if (otherShell) otherShell.classList.toggle("is-rail-swap-target", willSwap);
+          if (!matched) return;
+          dropSide = matched.side;
+          matched.shell.classList.add("is-gutter-drop-target");
+          if (matched.list) {
+            const groups = Array.from(matched.list.querySelectorAll(".feed-harness-group[data-feed-group-key]"));
+            for (const gEl of groups) {
+              const k = gEl.getAttribute("data-feed-group-key");
+              if (k === gKey) continue;
+              const gr = gEl.getBoundingClientRect();
+              if (py >= gr.top && py <= gr.bottom) {
+                if (py < gr.top + gr.height / 2) {
+                  beforeKey = k;
+                  gEl.classList.add("is-drop-before");
+                } else {
+                  afterKey = k;
+                  gEl.classList.add("is-drop-after");
+                }
+                break;
+              }
+            }
+          }
+        };
+
+        const onMove = (mEv) => {
+          if (!active) {
+            if (Math.hypot(mEv.clientX - startX, mEv.clientY - startY) < 6) return;
+            active = true;
+            state._draggingHarnessGroup = gKey;
+            state._pendingFeedRenderAfterDrag = false;
+            document.body.classList.add("is-resizing-win");
+            document.documentElement.style.setProperty("--win-drag-pointer", "grabbing");
+            ghostEl = document.createElement("div");
+            ghostEl.className = "harness-drag-ghost";
+            ghostEl.textContent = ghostLabel;
+            document.body.appendChild(ghostEl);
+          }
+          mEv.preventDefault();
+          if (ghostEl) {
+            ghostEl.style.left = `${Math.round(mEv.clientX)}px`;
+            ghostEl.style.top = `${Math.round(mEv.clientY)}px`;
+          }
+          hitTest(mEv.clientX, mEv.clientY);
         };
 
         const onUp = () => {
           window.removeEventListener("pointermove", onMove);
           window.removeEventListener("pointerup", onUp);
           window.removeEventListener("pointercancel", onUp);
+          if (ghostEl) {
+            ghostEl.remove();
+            ghostEl = null;
+          }
           document.body.classList.remove("is-resizing-win");
           document.documentElement.style.removeProperty("--win-drag-pointer");
-          if (otherShell) otherShell.classList.remove("is-rail-swap-target");
+          clearHarnessDropClasses();
           if (!active) return;
-          if (willSwap) {
-            const layout = normalizeOverviewLayout(state.overviewLayout);
-            layout.rails_swapped = !Boolean(layout.rails_swapped);
-            state.overviewLayout = layout;
-            applyOverviewLayout({ persist: true });
-            applyRailGeometry("left", { persist: false, skipServer: true });
-            applyRailGeometry("right", { persist: false, skipServer: true });
-          } else {
-            persistOverviewLayout();
-            applyOverviewLayout({ persist: false });
+          suppressSummaryClick = true;
+          window.setTimeout(() => {
+            suppressSummaryClick = false;
+          }, 0);
+          state._draggingHarnessGroup = null;
+          if (dropSide) {
+            state._pendingFeedRenderAfterDrag = false;
+            moveHarnessGroupToGutter(gKey, dropSide, { beforeKey, afterKey, persist: true });
+          } else if (state._pendingFeedRenderAfterDrag && state.overview) {
+            state._pendingFeedRenderAfterDrag = false;
+            renderSideFeeds(state.overview);
           }
         };
 
@@ -4733,106 +5011,10 @@
         window.addEventListener("pointerup", onUp);
         window.addEventListener("pointercancel", onUp);
       });
-    });
-
-    // Harness-group HTML5 Drag-and-Drop inside & across both gutters
-    const clearHarnessDropClasses = () => {
-      document.querySelectorAll(".feed-harness-group.is-drop-before, .feed-harness-group.is-drop-after, .feed-harness-group.is-dragging-group").forEach((el) => {
-        el.classList.remove("is-drop-before", "is-drop-after", "is-dragging-group");
-      });
-      document.querySelectorAll(".rail-groups.is-gutter-drop-target").forEach((el) => {
-        el.classList.remove("is-gutter-drop-target");
-      });
     };
 
-    [
-      { side: "left", listId: "ov-overseer-feeds-list" },
-      { side: "right", listId: "ov-solver-feeds-list" },
-    ].forEach(({ side, listId }) => {
-      const listEl = $(listId);
-      if (!listEl) return;
-
-      listEl.addEventListener("dragstart", (ev) => {
-        const t = ev.target instanceof Element ? ev.target : null;
-        const grp = t && typeof t.closest === "function" ? t.closest(".feed-harness-group[data-feed-group-key]") : null;
-        if (!grp) return;
-        const inBody = t && typeof t.closest === "function" ? t.closest(".feed-harness-body") : null;
-        if (inBody) {
-          ev.preventDefault();
-          return;
-        }
-        const gKey = grp.getAttribute("data-feed-group-key") || "";
-        if (!GUTTER_GROUP_KEY_RE.test(gKey)) return;
-        state._draggingHarnessGroup = gKey;
-        state._pendingFeedRenderAfterDrag = false;
-        grp.classList.add("is-dragging-group");
-        if (ev.dataTransfer) {
-          ev.dataTransfer.effectAllowed = "move";
-          try {
-            ev.dataTransfer.setData("text/plain", gKey);
-          } catch (_e) {
-            // Ignore restricted synthetic DataTransfer
-          }
-        }
-      });
-
-      listEl.addEventListener("dragover", (ev) => {
-        if (!state._draggingHarnessGroup) return;
-        ev.preventDefault();
-        if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
-        clearHarnessDropClasses();
-        const draggedEl = document.querySelector(`[data-feed-group-key="${state._draggingHarnessGroup}"]`);
-        if (draggedEl) draggedEl.classList.add("is-dragging-group");
-        const t = ev.target instanceof Element ? ev.target : null;
-        const overGrp = t && typeof t.closest === "function" ? t.closest(".feed-harness-group[data-feed-group-key]") : null;
-        if (overGrp && overGrp.getAttribute("data-feed-group-key") !== state._draggingHarnessGroup) {
-          const r = overGrp.getBoundingClientRect();
-          const before = ev.clientY < r.top + r.height / 2;
-          overGrp.classList.add(before ? "is-drop-before" : "is-drop-after");
-        } else {
-          listEl.classList.add("is-gutter-drop-target");
-        }
-      });
-
-      listEl.addEventListener("dragleave", (ev) => {
-        if (!state._draggingHarnessGroup) return;
-        if (ev.relatedTarget && listEl.contains(ev.relatedTarget)) return;
-        listEl.classList.remove("is-gutter-drop-target");
-      });
-
-      listEl.addEventListener("drop", (ev) => {
-        const dragKey =
-          state._draggingHarnessGroup ||
-          (ev.dataTransfer && typeof ev.dataTransfer.getData === "function"
-            ? ev.dataTransfer.getData("text/plain")
-            : "");
-        if (!dragKey || !GUTTER_GROUP_KEY_RE.test(dragKey)) return;
-        ev.preventDefault();
-        const t = ev.target instanceof Element ? ev.target : null;
-        const overGrp = t && typeof t.closest === "function" ? t.closest(".feed-harness-group[data-feed-group-key]") : null;
-        let beforeKey = null;
-        let afterKey = null;
-        if (overGrp && overGrp.getAttribute("data-feed-group-key") !== dragKey) {
-          const targetKey = overGrp.getAttribute("data-feed-group-key");
-          const r = overGrp.getBoundingClientRect();
-          if (ev.clientY < r.top + r.height / 2) beforeKey = targetKey;
-          else afterKey = targetKey;
-        }
-        state._draggingHarnessGroup = null;
-        state._pendingFeedRenderAfterDrag = false;
-        clearHarnessDropClasses();
-        moveHarnessGroupToGutter(dragKey, side, { beforeKey, afterKey, persist: true });
-      });
-
-      listEl.addEventListener("dragend", () => {
-        state._draggingHarnessGroup = null;
-        clearHarnessDropClasses();
-        if (state._pendingFeedRenderAfterDrag && state.overview) {
-          state._pendingFeedRenderAfterDrag = false;
-          renderSideFeeds(state.overview);
-        }
-      });
-    });
+    bindGutterPointerDnd("ov-overseer-feeds-list");
+    bindGutterPointerDnd("ov-solver-feeds-list");
   }
 
   function formatTxTimestamp(rawTs) {
@@ -5292,7 +5474,7 @@
           grpKind !== kind
             ? `<span class="harness-role-tag">${grpKind === "solver" ? "Solvers" : "Overseers"}</span>`
             : "";
-        html += `<details class="feed-harness-group" draggable="true" data-feed-group-key="${esc(gKey)}" data-feed-kind="${esc(grpKind)}" data-harness-key="${esc(hk)}"${gOpen ? " open" : ""}>
+        html += `<details class="feed-harness-group" data-feed-group-key="${esc(gKey)}" data-feed-kind="${esc(grpKind)}" data-harness-key="${esc(hk)}"${gOpen ? " open" : ""}>
           <summary class="feed-harness-summary">
             <span class="feed-harness-summary-left"><span class="harness-drag-grip" title="Drag to reorder or move between gutters" aria-hidden="true">&#8942;&#8942;</span><span class="feed-chevron" aria-hidden="true">&#9656;</span><span>${esc(harnessGroupTitle(hk, grpKind))}</span>${roleTag}</span>
             <span class="rail-count mono">${esc(members.length)}</span>
@@ -15864,9 +16046,9 @@
       applyRailGeometry,
       normalizeOverviewLayout,
       applyOverviewLayout,
+      setOverviewWindowGeometry,
+      promoteToFreeCanvas,
       toggleOverviewWindowCollapse,
-      moveOverviewWindow,
-      resizeOverviewWindow,
       moveHarnessGroupToGutter,
       resetOverviewLayout,
       renderSideFeeds,

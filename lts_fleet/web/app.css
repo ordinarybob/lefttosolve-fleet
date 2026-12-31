@@ -1370,7 +1370,9 @@ body::before {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+  min-width: 0;
   padding: 8px 2px;
   border-radius: 0;
   background: transparent;
@@ -1420,7 +1422,7 @@ body::before {
 .solvers-table {
   table-layout: fixed;
   width: 100%;
-  min-width: 960px;
+  min-width: 976px;
 }
 .solvers-table th {
   white-space: nowrap;
@@ -1435,7 +1437,7 @@ body::before {
 .solvers-table col.col-app { width: 74px; }
 .solvers-table col.col-model { width: 116px; }
 .solvers-table col.col-problem { width: auto; }
-.solvers-table col.col-activity { width: 96px; }
+.solvers-table col.col-activity { width: 108px; }
 .solvers-table col.col-solved { width: 204px; }
 .solvers-table col.col-status { width: 114px; }
 .solvers-table col.col-action { width: 124px; }
@@ -3312,10 +3314,48 @@ code {
   position: absolute;
   width: 10px;
   height: 10px;
-  opacity: 0.78;
+  opacity: 0;
   border: 0 solid var(--btn-sec-border);
   transition: opacity 0.14s ease, border-color 0.14s ease;
   pointer-events: none;
+}
+
+.rail-resize-n {
+  left: 14px;
+  right: 14px;
+  top: 0;
+  height: 8px;
+  cursor: ns-resize;
+}
+.rail-resize-n::after {
+  top: 2px;
+  left: 22%;
+  right: 22%;
+  height: 3px;
+}
+.rail-resize-nw {
+  left: 0;
+  top: 0;
+  cursor: nwse-resize;
+}
+.rail-resize-nw::after {
+  left: 2px;
+  top: 2px;
+  border-left-width: 2px;
+  border-top-width: 2px;
+  border-top-left-radius: 3px;
+}
+.rail-resize-ne {
+  right: 0;
+  top: 0;
+  cursor: nesw-resize;
+}
+.rail-resize-ne::after {
+  right: 2px;
+  top: 2px;
+  border-right-width: 2px;
+  border-top-width: 2px;
+  border-top-right-radius: 3px;
 }
 
 .rail-resize-corner:hover::after,
@@ -3388,7 +3428,54 @@ body.is-resizing-rail * {
   flex-shrink: 0;
 }
 
-/* Composable Overview Deck & Windows */
+/* Alert banner strip pinned above composable canvas */
+.ov-banners-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.ov-banners-bar:empty {
+  display: none;
+  margin: 0;
+}
+
+/* Sleek dark scrollbars across Overview surfaces */
+.ov-win-body,
+.table-wrap,
+.rail-groups,
+.feed-list {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.34) transparent;
+}
+.ov-win-body::-webkit-scrollbar,
+.table-wrap::-webkit-scrollbar,
+.rail-groups::-webkit-scrollbar,
+.feed-list::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.ov-win-body::-webkit-scrollbar-track,
+.table-wrap::-webkit-scrollbar-track,
+.rail-groups::-webkit-scrollbar-track,
+.feed-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.ov-win-body::-webkit-scrollbar-thumb,
+.table-wrap::-webkit-scrollbar-thumb,
+.rail-groups::-webkit-scrollbar-thumb,
+.feed-list::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.32);
+  border-radius: 999px;
+}
+.ov-win-body::-webkit-scrollbar-thumb:hover,
+.table-wrap::-webkit-scrollbar-thumb:hover,
+.rail-groups::-webkit-scrollbar-thumb:hover,
+.feed-list::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
+}
+
+/* Composable Overview Deck (Default Layout) & Free 2D Window Canvas */
 .ov-deck {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
@@ -3400,17 +3487,20 @@ body.is-resizing-rail * {
 
 .ov-win {
   position: relative;
-  grid-column: span var(--win-span, 6);
+  grid-column: span 6;
   display: flex;
   flex-direction: column;
   min-width: 0;
   container-type: inline-size;
   transition: box-shadow 0.14s ease, border-color 0.14s ease;
 }
+.ov-win[data-default-span="12"] {
+  grid-column: span 12;
+}
 
 .ov-win.has-custom-height {
-  height: var(--win-h);
-  max-height: var(--win-h);
+  height: var(--wh, var(--win-h));
+  max-height: var(--wh, var(--win-h));
   overflow: hidden;
 }
 
@@ -3419,6 +3509,7 @@ body.is-resizing-rail * {
   flex-direction: column;
   gap: 6px;
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
 }
 
@@ -3432,7 +3523,10 @@ body.is-resizing-rail * {
 }
 
 .ov-win.is-collapsed .ov-win-body,
+.ov-win.is-collapsed .win-resize-n,
 .ov-win.is-collapsed .win-resize-s,
+.ov-win.is-collapsed .win-resize-nw,
+.ov-win.is-collapsed .win-resize-ne,
 .ov-win.is-collapsed .win-resize-sw,
 .ov-win.is-collapsed .win-resize-se {
   display: none !important;
@@ -3443,13 +3537,80 @@ body.is-resizing-rail * {
   margin-bottom: 0;
 }
 
+/* Free 2D canvas mode — promoted with zero pixel jump on first drag or resize */
+#ov-live-content.is-free-canvas {
+  position: relative;
+  min-height: var(--ov-canvas-h, 760px);
+  width: 100%;
+}
+#ov-live-content.is-free-canvas .ov-shell-grid,
+#ov-live-content.is-free-canvas .ov-center-col,
+#ov-live-content.is-free-canvas .ov-deck {
+  position: static;
+  overflow: visible;
+}
+#ov-live-content.is-free-canvas .ov-win,
+#ov-live-content.is-free-canvas .feed-rail {
+  position: absolute !important;
+  left: var(--wx, 0px);
+  top: var(--wy, 0px);
+  width: var(--ww, 480px);
+  height: var(--wh, auto);
+  max-height: none;
+  margin: 0 !important;
+  z-index: var(--wz, 2);
+}
+#ov-live-content.is-free-canvas .feed-rail {
+  overflow: visible;
+}
+#ov-live-content.is-free-canvas .feed-rail .rail-shell {
+  width: 100% !important;
+  min-width: 0;
+  max-width: none;
+  height: 100% !important;
+  max-height: none !important;
+  margin: 0 !important;
+}
+#ov-live-content.is-free-canvas .feed-rail.is-collapsed,
+#ov-live-content.is-free-canvas .ov-win.is-collapsed {
+  height: auto !important;
+}
+#ov-live-content.is-free-canvas .feed-rail.is-collapsed .rail-shell {
+  height: auto !important;
+}
+#ov-live-content.is-free-canvas .ov-win.has-custom-height {
+  overflow: hidden;
+}
+#ov-live-content.is-free-canvas .ov-win.has-custom-height .ov-win-body {
+  overflow: auto;
+}
+#ov-live-content.is-free-canvas .ov-win:not(.has-custom-height) {
+  height: auto;
+  overflow: visible;
+}
+#ov-live-content.is-free-canvas .ov-win:not(.has-custom-height) .ov-win-body {
+  overflow: visible;
+}
+
+.ov-win.is-win-dragging,
+.feed-rail.is-win-dragging {
+  box-shadow: 0 18px 42px rgba(2, 6, 23, 0.55), 0 0 0 1.5px var(--accent);
+  transition: none !important;
+}
+.ov-win.is-win-resizing,
+.feed-rail.is-win-resizing {
+  transition: none !important;
+}
+
 .ov-win .card-head[data-win-drag-handle],
-.ov-win .hero-card-head[data-win-drag-handle] {
+.ov-win .hero-card-head[data-win-drag-handle],
+.rail-head {
   cursor: grab;
 }
 
 .ov-win .card-head[data-win-drag-handle]:active,
-.ov-win .hero-card-head[data-win-drag-handle]:active {
+.ov-win .hero-card-head[data-win-drag-handle]:active,
+.rail-head:active {
   cursor: grabbing;
 }
 
@@ -3522,23 +3683,10 @@ body.is-resizing-rail * {
   transform: rotate(-90deg);
 }
 
-.ov-win.is-dragging-win {
-  opacity: 0.45;
-  border: 1px dashed var(--accent);
-}
-
-.ov-win.is-drop-before {
-  box-shadow: 0 -3px 0 0 var(--accent), 0 0 0 1px var(--accent);
-}
-
-.ov-win.is-drop-after {
-  box-shadow: 0 3px 0 0 var(--accent), 0 0 0 1px var(--accent);
-}
-
-/* Window resize handles */
+/* 8-direction window resize handles (invisible until hovered) */
 .win-resize-handle {
   position: absolute;
-  z-index: 5;
+  z-index: 6;
   touch-action: none;
   user-select: none;
 }
@@ -3559,32 +3707,18 @@ body.is-resizing-rail * {
   opacity: 0.9;
 }
 
-.win-resize-w {
-  left: 0;
-  top: 10px;
-  bottom: 14px;
-  width: 8px;
-  cursor: ew-resize;
+.win-resize-n {
+  left: 14px;
+  right: 14px;
+  top: 0;
+  height: 7px;
+  cursor: ns-resize;
 }
-.win-resize-w::after {
-  left: 2px;
-  top: 18%;
-  bottom: 18%;
-  width: 3px;
-}
-
-.win-resize-e {
-  right: 0;
-  top: 10px;
-  bottom: 14px;
-  width: 8px;
-  cursor: ew-resize;
-}
-.win-resize-e::after {
-  right: 2px;
-  top: 18%;
-  bottom: 18%;
-  width: 3px;
+.win-resize-n::after {
+  top: 2px;
+  left: 22%;
+  right: 22%;
+  height: 3px;
 }
 
 .win-resize-s {
@@ -3601,51 +3735,72 @@ body.is-resizing-rail * {
   height: 3px;
 }
 
+.win-resize-w {
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 8px;
+  cursor: ew-resize;
+}
+.win-resize-w::after {
+  left: 2px;
+  top: 18%;
+  bottom: 18%;
+  width: 3px;
+}
+
+.win-resize-e {
+  right: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 8px;
+  cursor: ew-resize;
+}
+.win-resize-e::after {
+  right: 2px;
+  top: 18%;
+  bottom: 18%;
+  width: 3px;
+}
+
+.win-resize-nw,
+.win-resize-ne,
 .win-resize-sw,
 .win-resize-se {
   width: 12px;
   height: 12px;
-  bottom: 0;
-  z-index: 6;
+  z-index: 7;
 }
-.win-resize-sw {
-  left: 0;
-  cursor: nesw-resize;
-}
-.win-resize-se {
-  right: 0;
-  cursor: nwse-resize;
-}
+.win-resize-nw { left: 0; top: 0; cursor: nwse-resize; }
+.win-resize-ne { right: 0; top: 0; cursor: nesw-resize; }
+.win-resize-sw { left: 0; bottom: 0; cursor: nesw-resize; }
+.win-resize-se { right: 0; bottom: 0; cursor: nwse-resize; }
+
+.win-resize-nw::after,
+.win-resize-ne::after,
 .win-resize-sw::after,
 .win-resize-se::after {
-  width: 8px;
-  height: 8px;
+  width: 9px;
+  height: 9px;
   background: transparent;
-  border: 0 solid var(--btn-sec-border);
+  border: 0 solid var(--accent-hover);
   border-radius: 0;
-  opacity: 0.72;
+  opacity: 0;
 }
+.win-resize-nw:hover::after,
+.win-resize-ne:hover::after,
 .win-resize-sw:hover::after,
 .win-resize-se:hover::after,
+.win-resize-nw.is-dragging::after,
+.win-resize-ne.is-dragging::after,
 .win-resize-sw.is-dragging::after,
 .win-resize-se.is-dragging::after {
   opacity: 1;
-  border-color: var(--accent-hover);
 }
-.win-resize-sw::after {
-  left: 2px;
-  bottom: 2px;
-  border-left-width: 2px;
-  border-bottom-width: 2px;
-  border-bottom-left-radius: 3px;
-}
-.win-resize-se::after {
-  right: 2px;
-  bottom: 2px;
-  border-right-width: 2px;
-  border-bottom-width: 2px;
-  border-bottom-right-radius: 3px;
-}
+.win-resize-nw::after { left: 2px; top: 2px; border-left-width: 2px; border-top-width: 2px; border-top-left-radius: 3px; }
+.win-resize-ne::after { right: 2px; top: 2px; border-right-width: 2px; border-top-width: 2px; border-top-right-radius: 3px; }
+.win-resize-sw::after { left: 2px; bottom: 2px; border-left-width: 2px; border-bottom-width: 2px; border-bottom-left-radius: 3px; }
+.win-resize-se::after { right: 2px; bottom: 2px; border-right-width: 2px; border-bottom-width: 2px; border-bottom-right-radius: 3px; }
 
 .win-size-badge {
   position: fixed;
@@ -3661,13 +3816,29 @@ body.is-resizing-rail * {
   box-shadow: var(--shadow);
 }
 
-/* Rail vertical offset, swap, and collapse */
-.ov-shell-grid.rails-swapped .feed-rail-left { order: 3; }
-.ov-shell-grid.rails-swapped .ov-center-col { order: 2; }
-.ov-shell-grid.rails-swapped .feed-rail-right { order: 1; }
-.feed-rail-left { margin-top: var(--rail-left-y, 0px); }
-.feed-rail-right { margin-top: var(--rail-right-y, 0px); }
+/* Magnetic snap guide lines */
+.canvas-snap-guide-v {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--accent-hover);
+  box-shadow: 0 0 6px var(--accent);
+  pointer-events: none;
+  z-index: 900;
+}
+.canvas-snap-guide-h {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--accent-hover);
+  box-shadow: 0 0 6px var(--accent);
+  pointer-events: none;
+  z-index: 900;
+}
 
+/* Rail collapse */
 .rail-shell.is-collapsed {
   height: auto !important;
   min-height: 0;
@@ -3676,36 +3847,50 @@ body.is-resizing-rail * {
 
 .rail-shell.is-collapsed .rail-controls,
 .rail-shell.is-collapsed .rail-groups,
+.rail-shell.is-collapsed .rail-resize-n,
 .rail-shell.is-collapsed .rail-resize-s,
+.rail-shell.is-collapsed .rail-resize-nw,
+.rail-shell.is-collapsed .rail-resize-ne,
 .rail-shell.is-collapsed .rail-resize-sw,
 .rail-shell.is-collapsed .rail-resize-se {
   display: none !important;
 }
 
-.rail-shell.is-rail-swap-target {
-  outline: 2px dashed var(--accent);
-  outline-offset: 2px;
+/* Gutter harness-group pointer drag-and-drop */
+.feed-harness-summary {
+  touch-action: none;
 }
-
-/* Gutter harness-group drag-and-drop */
 .feed-harness-group.is-dragging-group {
   opacity: 0.42;
   border-style: dashed;
 }
-
 .feed-harness-group.is-drop-before {
   box-shadow: 0 -2px 0 0 var(--accent);
 }
-
 .feed-harness-group.is-drop-after {
   box-shadow: 0 2px 0 0 var(--accent);
 }
-
-.rail-groups.is-gutter-drop-target {
+.rail-shell.is-gutter-drop-target {
   outline: 2px dashed var(--accent);
   outline-offset: -2px;
+  background: color-mix(in srgb, var(--surface) 85%, var(--accent) 15%);
+}
+.harness-drag-ghost {
+  position: fixed;
+  z-index: 980;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
   border-radius: 8px;
-  background: var(--accent-soft);
+  background: var(--surface-solid, #0f172a);
+  border: 1.5px solid var(--accent);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  transform: translate(-50%, -50%);
 }
 
 .harness-role-tag {

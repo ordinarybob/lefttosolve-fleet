@@ -2071,7 +2071,7 @@ _VALID_OVERVIEW_WIN_IDS: tuple[str, ...] = (
     "solvers",
     "health",
 )
-_VALID_COLLAPSIBLE_WIN_IDS: tuple[str, ...] = (
+_VALID_ALL_OVERVIEW_WINS: tuple[str, ...] = (
     *_VALID_OVERVIEW_WIN_IDS,
     "rail-overseers",
     "rail-solvers",
@@ -2085,50 +2085,40 @@ def _sanitize_overview_layout(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     out: dict[str, Any] = {}
-    if "order" in raw and isinstance(raw["order"], list):
-        order: list[str] = []
-        seen: set[str] = set()
-        for item in raw["order"]:
-            if isinstance(item, str) and item in _VALID_OVERVIEW_WIN_IDS and item not in seen:
-                order.append(item)
-                seen.add(item)
-        out["order"] = order
-    if "spans" in raw and isinstance(raw["spans"], dict):
-        spans: dict[str, int] = {}
-        for k, val in raw["spans"].items():
-            if k in _VALID_OVERVIEW_WIN_IDS:
-                v = _clamp_pref_int(val, 3, 12)
-                if v is not None:
-                    spans[k] = v
-        out["spans"] = spans
-    if "heights" in raw and isinstance(raw["heights"], dict):
-        heights: dict[str, int | None] = {}
-        for k, val in raw["heights"].items():
-            if k not in _VALID_OVERVIEW_WIN_IDS:
+    if "mode" in raw and isinstance(raw["mode"], str):
+        mode = raw["mode"].strip().lower()
+        if mode in ("default", "free"):
+            out["mode"] = mode
+    if "windows" in raw and isinstance(raw["windows"], dict):
+        windows: dict[str, dict[str, int | None]] = {}
+        for k, geom in raw["windows"].items():
+            if k not in _VALID_ALL_OVERVIEW_WINS or not isinstance(geom, dict):
                 continue
-            if val is None or val == "":
-                heights[k] = None
-            else:
-                v = _clamp_pref_int(val, 120, 2400)
-                if v is not None:
-                    heights[k] = v
-        out["heights"] = heights
+            gx = _clamp_pref_int(geom.get("x"), 0, 6000) if "x" in geom else None
+            gy = _clamp_pref_int(geom.get("y"), 0, 6000) if "y" in geom else None
+            gw = _clamp_pref_int(geom.get("w"), 220, 3600) if "w" in geom else None
+            if gx is None or gy is None or gw is None:
+                continue
+            entry: dict[str, int | None] = {"x": gx, "y": gy, "w": gw}
+            if "h" in geom:
+                if geom["h"] is None or geom["h"] == "":
+                    entry["h"] = None
+                else:
+                    gh = _clamp_pref_int(geom["h"], 100, 3000)
+                    if gh is not None:
+                        entry["h"] = gh
+            if "z" in geom:
+                gz = _clamp_pref_int(geom["z"], 1, 1000)
+                if gz is not None:
+                    entry["z"] = gz
+            windows[k] = entry
+        out["windows"] = windows
     if "collapsed" in raw and isinstance(raw["collapsed"], dict):
         collapsed: dict[str, bool] = {}
         for k, val in raw["collapsed"].items():
-            if k in _VALID_COLLAPSIBLE_WIN_IDS and isinstance(val, bool):
+            if k in _VALID_ALL_OVERVIEW_WINS and isinstance(val, bool):
                 collapsed[k] = val
         out["collapsed"] = collapsed
-    if "rails_swapped" in raw and isinstance(raw["rails_swapped"], bool):
-        out["rails_swapped"] = raw["rails_swapped"]
-    if "rail_y" in raw and isinstance(raw["rail_y"], dict):
-        rail_y: dict[str, int] = {}
-        for side in ("left", "right"):
-            if side in raw["rail_y"]:
-                v = _clamp_pref_int(raw["rail_y"][side], 0, 1200)
-                if v is not None:
-                    rail_y[side] = v
-        out["rail_y"] = rail_y
     if "gutter_groups" in raw and isinstance(raw["gutter_groups"], dict):
         gutter_groups: dict[str, list[str]] = {"left": [], "right": []}
         seen_groups: set[str] = set()
