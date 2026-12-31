@@ -761,17 +761,19 @@ class ClaimsTests(_FleetTestBase):
         ]
         self.assertEqual(sum(1 for r in skip_rows if r.get("problem") == "dup-skip-1"), 1)
 
-        # Math conjecture names are allowed by default; non-math and explicit exclude_keywords are blocked
-        r_math_ok = claim_problem(self.cfg, "a", "legendre_conjecture_1", skip_remote_check=True)
-        self.assertTrue(r_math_ok.ok, r_math_ok.message)
-        release_problem(self.cfg, "a", "legendre_conjecture_1")
+        # Math and physics/CS targets are allowed by default; only mo-104444 (provider safety filter trigger)
+        # and explicit discovery.exclude_keywords are blocked.
+        for allowed_pid in ("legendre_conjecture_1", "quantum_gravity_toy_1"):
+            r_ok = claim_problem(self.cfg, "a", allowed_pid, skip_remote_check=True)
+            self.assertTrue(r_ok.ok, (allowed_pid, r_ok.message))
+            release_problem(self.cfg, "a", allowed_pid)
 
-        r_nonmath = claim_problem(self.cfg, "a", "quantum_gravity_toy_1", skip_remote_check=True)
-        self.assertFalse(r_nonmath.ok)
-        self.assertEqual(r_nonmath.exit_code, RC_TIER3_BLOCKED)
-        r_ov = claim_problem(self.cfg, "a", "quantum_gravity_toy_1", allow_tier3=True, skip_remote_check=True)
+        r_blocked = claim_problem(self.cfg, "a", "mo-104444", skip_remote_check=True)
+        self.assertFalse(r_blocked.ok)
+        self.assertEqual(r_blocked.exit_code, RC_TIER3_BLOCKED)
+        r_ov = claim_problem(self.cfg, "a", "mo-104444", allow_tier3=True, skip_remote_check=True)
         self.assertTrue(r_ov.ok)
-        release_problem(self.cfg, "a", "quantum_gravity_toy_1")
+        release_problem(self.cfg, "a", "mo-104444")
 
         orig_excl = self.cfg.data.setdefault("discovery", {}).get("exclude_keywords")
         try:

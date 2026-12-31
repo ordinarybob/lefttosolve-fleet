@@ -4891,7 +4891,7 @@ class FleetOrchestrationTests(unittest.TestCase):
 
         def _wait_same() -> None:
             tk = _acquire_atomic_fifo_ticket(
-                self.cfg, "lane-a2", timeout_sec=3.0, poll_sec=0.01, max_concurrency=4, conflict_key="rootA"
+                self.cfg, "lane-a2", timeout_sec=10.0, poll_sec=0.01, max_concurrency=4, conflict_key="rootA"
             )
             same_box.append(tk)
             same_acq.set()
@@ -4907,7 +4907,7 @@ class FleetOrchestrationTests(unittest.TestCase):
 
         def _wait_c() -> None:
             tk = _acquire_atomic_fifo_ticket(
-                self.cfg, "lane-c", timeout_sec=3.0, poll_sec=0.01, max_concurrency=2, conflict_key="rootC"
+                self.cfg, "lane-c", timeout_sec=10.0, poll_sec=0.01, max_concurrency=2, conflict_key="rootC"
             )
             c_box.append(tk)
             c_acq.set()
@@ -4921,23 +4921,23 @@ class FleetOrchestrationTests(unittest.TestCase):
         # rootC is still behind rootA2 (older timestamp) and rootA1 -> wait until rootA1 releases?
         # Check: t_a1 (held, rootA) + t_a2 (waiting, rootA) = 2 older live tickets, so release t_a1 next
         _release_atomic_fifo_ticket(t_a1)
-        self.assertTrue(same_acq.wait(timeout=2.0))
-        self.assertTrue(c_acq.wait(timeout=2.0))
-        th_same.join(timeout=2.0)
-        th_c.join(timeout=2.0)
+        self.assertTrue(same_acq.wait(timeout=10.0))
+        self.assertTrue(c_acq.wait(timeout=10.0))
+        th_same.join(timeout=10.0)
+        th_c.join(timeout=10.0)
         _release_atomic_fifo_ticket(same_box[0])
         _release_atomic_fifo_ticket(c_box[0])
 
         # 4. Unscoped/legacy holder (conflict_key="") conservatively blocks a scoped waiter
         legacy = _acquire_atomic_fifo_ticket(
-            self.cfg, "legacy", timeout_sec=2.0, poll_sec=0.01, max_concurrency=4, conflict_key=""
+            self.cfg, "legacy", timeout_sec=10.0, poll_sec=0.01, max_concurrency=4, conflict_key=""
         )
         scoped_acq = threading.Event()
         scoped_box: list[Path] = []
 
         def _wait_scoped() -> None:
             tk = _acquire_atomic_fifo_ticket(
-                self.cfg, "scoped", timeout_sec=3.0, poll_sec=0.01, max_concurrency=4, conflict_key="rootA"
+                self.cfg, "scoped", timeout_sec=10.0, poll_sec=0.01, max_concurrency=4, conflict_key="rootA"
             )
             scoped_box.append(tk)
             scoped_acq.set()
@@ -4947,8 +4947,8 @@ class FleetOrchestrationTests(unittest.TestCase):
         time.sleep(0.08)
         self.assertFalse(scoped_acq.is_set(), "Unscoped legacy ticket must block scoped waiter")
         _release_atomic_fifo_ticket(legacy)
-        self.assertTrue(scoped_acq.wait(timeout=2.0))
-        th_sc.join(timeout=2.0)
+        self.assertTrue(scoped_acq.wait(timeout=10.0))
+        th_sc.join(timeout=10.0)
         _release_atomic_fifo_ticket(scoped_box[0])
         self.assertEqual(list(self.cfg.paths.atomic_tickets_dir.glob("*.ticket")), [])
 

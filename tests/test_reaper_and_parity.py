@@ -181,7 +181,7 @@ class TestReaperAndParityFixes(unittest.TestCase):
 
         # Failure cluster >= 3 appears as systematization candidate
         sys_cats = {c["category"] for c in rep["systematization_candidates"]}
-        self.assertIn("open_conjecture_core", sys_cats)
+        self.assertIn("approach_barrier", sys_cats)
 
         # Scratch harvest detection finds lean_code_generator across 2 workers
         sc_pats = {s["pattern"] for s in rep["scratch_harvest_candidates"]}
@@ -341,11 +341,13 @@ class TestReaperAndParityFixes(unittest.TestCase):
     # --- Step 4: Claims parity & claim skip lease/lock release ---
 
     def test_claims_parallel_closure_tier3_regex_and_skip_releases_lock(self) -> None:
-        # Math conjectures are NOT subjectively filtered; only non-math / poison-pill targets are blocked
+        # Math, physics, and CS targets are NOT subjectively filtered; only mo-104444 (provider safety filter crash trigger) is blocked by default
         self.assertFalse(is_filtered_target_name("wp-riemann-hypothesis"))
         self.assertFalse(is_filtered_target_name("mo-twin-prime-conjecture"))
-        self.assertTrue(is_filtered_target_name("phys-fluid-sim"))
-        self.assertTrue(is_filtered_target_name("wpc-one-way-functions.R1.H2.R1.H1"))
+        self.assertFalse(is_filtered_target_name("phys-fluid-sim"))
+        self.assertFalse(is_filtered_target_name("wpc-one-way-functions.R1.H2.R1.H1"))
+        self.assertTrue(is_filtered_target_name("mo-104444"))
+        self.assertTrue(is_filtered_target_name("mo-104444.R1.H1"))
         self.assertFalse(is_filtered_target_name("wp-hodge-conjecture.R1.H3.R1.H2"))
         self.assertFalse(is_filtered_target_name("wp-density-hypothesis-for-zeroes-of-the-riemann-zeta-function.R1.H1"))
         self.assertFalse(is_filtered_target_name("wp-fatou-conjecture.R1.H2.R1.H2"))

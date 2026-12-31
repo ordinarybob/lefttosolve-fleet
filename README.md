@@ -14,7 +14,7 @@ Works with **Antigravity, Claude Code, Codex, Gemini CLI, Grok Build**, or any A
 
 Opening a few AI agents in a single harness to work as solvers is easy. Opening an arbitrary numbers of solvers across many harnesses is certainly more complicated. Efficiently distributing the verifier load across many computer systems is more difficult still. And keeping them **actually productive instead of burning tokens in circles** is the especially hard part. Unsupervised multi-agent setups fail in four predictable ways:
 
-- **Silent waste & proxy-win traps:** Agents burn hours spinning on impossible leaves, browsing without compiling, chasing high-bounty helper lemmas on unsolvable open conjectures that earn `0` realized points, or bloating files past LeftToSolve's `1,850 KiB` proof cap (`512 KiB` for `reductions/` and `statements/`).
+- **Silent waste & proxy-win traps:** Agents burn hours repeating failed approaches without shared notes, discarding verified helper lemmas, farming trivial prefix splits, or bloating files past LeftToSolve's `1,850 KiB` proof cap (`512 KiB` for `reductions/` and `statements/`).
 - **Duplicate collisions & online races:** Two agents grab the same problem or compete on parallel branches, or keep working on a target someone else online already submitted.
 - **Memory lockups & erratic hardware utilization:** Checking a single Lean 4 Mathlib proof consumes ~4–6 GB of RAM (heavy proofs spike to ~10 GB). Unpaced agents either underutilize your CPU or collide and lock up the host.
 - **Dead-time verification loops:** Full verification and uploading take 1–3 minutes per proof, stalling every agent between solves.

@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "repo": "ordinarybob/lefttosolve-fleet-pack",
-  "pack_version": "1.2.1",
-  "ref": "v1.2.1",
-  "manifest_sha256": "373ec45d4860251ce14d78368ae01eac164083990be698ff7f5d9c4b5124c2eb",
+  "pack_version": "1.2.2",
+  "ref": "v1.2.2",
+  "manifest_sha256": "c75dfb6fbc7dbc06a6d74321581dbab3714f2b56e694920d472819482fd1a926",
   "files": {
-    "knowledge/LEAN4_PATTERNS.md": "7a9e5e6299a030f2561bafb3377182ed93d1e3530af962234d12a6fb32fbb71a",
+    "knowledge/LEAN4_PATTERNS.md": "06424a9a1e246f49ddeb7062d4ff829e1a52c2c0741f7649faeca751875b86ac",
     "knowledge/FLEET_SOP.md": "0339fb721f24e38fb41abbd8adde28f169dcbd5e96a850701c42458bf11fb1fa",
-    "rules/failure_clusters.json": "63262c2b59f85f43ee615e9a729273709556a61fac7f7c78cdb139f4aa02160f",
+    "rules/failure_clusters.json": "aaa3ab6a9adfd0b509324c5d880a98260c123ef299dca60bf068aad82813efea",
     "rules/discovery_priors.json": "9160505e8c35a8e70dc77af3001f0e687f3b474f9ae6eaecc4981203f2ca8f03"
   }
 }

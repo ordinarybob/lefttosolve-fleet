@@ -444,10 +444,11 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(claim_problem(self.cfg, "a", "mo-99999.R1.H1", skip_remote_check=True).exit_code, RC_MAX_CLAIMS)
         self.assertEqual(claim_problem(self.cfg, "b", "mo-12345.R2.H1", skip_remote_check=True).exit_code, RC_PARALLEL_SIBLING)
         self.assertEqual(claim_problem(self.cfg, "b", "foo.R1.H1.R1.H1.R1.H1.R1.H1", skip_remote_check=True).exit_code, RC_DEEP_SPAM_BLOCKED)
-        self.assertEqual(claim_problem(self.cfg, "b", "phys-fluid-sim.R1.H1", skip_remote_check=True).exit_code, RC_TIER3_BLOCKED)
-        r_math = claim_problem(self.cfg, "b", "Collatz.conjecture.R1.H1", skip_remote_check=True)
-        self.assertTrue(r_math.ok, r_math.message)
-        release_problem(self.cfg, "b", "Collatz.conjecture.R1.H1")
+        self.assertEqual(claim_problem(self.cfg, "b", "mo-104444.R1.H1", skip_remote_check=True).exit_code, RC_TIER3_BLOCKED)
+        for allowed_pid in ("phys-fluid-sim.R1.H1", "Collatz.conjecture.R1.H1"):
+            r_ok = claim_problem(self.cfg, "b", allowed_pid, skip_remote_check=True)
+            self.assertTrue(r_ok.ok, (allowed_pid, r_ok.message))
+            release_problem(self.cfg, "b", allowed_pid)
 
         # 5. Release with objective defect persists skip BEFORE unlink and deletes lock
         with mock.patch("lts_fleet.claims._release_worker_desk_lease", side_effect=RuntimeError("net err")):

@@ -3063,8 +3063,6 @@ def _build_tree_queue(
                     raw_red_txt = fh.read(65536).decode("utf-8", errors="ignore")
             except OSError:
                 raw_red_txt = ""
-        if raw_red_txt and _NON_MATH_BODY_RE.search(raw_red_txt[:1200]):
-            continue
 
         is_vetted_statement = bool(is_known or is_confirmed or (kind != "community"))
         eff_urgent_tags = _URGENT_FAST_TAGS if is_vetted_statement else _ALWAYS_URGENT_FAST_TAGS

@@ -828,6 +828,7 @@ class TestDevTelemetry(unittest.TestCase):
             ("am-vs-np", 300),
             ("bonus-cryptid-bb25", 300),
             ("phys-fluid-sim", 300),
+            ("mo-104444", 300),
             ("mo-compact-win", 320),
             ("oeis-a100001", 350),
         ):
@@ -853,7 +854,8 @@ class TestDevTelemetry(unittest.TestCase):
         ids = [it["id"] for it in rq["items"]]
         self.assertIn("am-vs-np", ids)
         self.assertIn("bonus-cryptid-bb25", ids)
-        self.assertNotIn("phys-fluid-sim", ids)
+        self.assertIn("phys-fluid-sim", ids)
+        self.assertNotIn("mo-104444", ids)
         self.assertIn("mo-compact-win", ids)
         self.assertLess(ids.index("mo-compact-win"), ids.index("achilles-register-machine-8"))
         self.assertIn("mo-compact-win", probed_ids[:2])
@@ -1730,7 +1732,7 @@ class TestDevTelemetry(unittest.TestCase):
         r_after = json.loads((rescue_dir / "Demo.p2.json").read_text(encoding="utf-8"))
         self.assertEqual(r_after.get("status"), "open")
 
-        # 4) reaper classifies "open GitHub PR" as open_pr_duplicate, not open_conjecture_core
+        # 4) reaper classifies "open GitHub PR" as open_pr_duplicate, not approach_barrier
         cat = next(
             (name for name, pat in reaper._FAILURE_PATTERNS if pat.search("Existing open GitHub PR 264626 covers target.")),
             "",
@@ -1740,7 +1742,7 @@ class TestDevTelemetry(unittest.TestCase):
             (name for name, pat in reaper._FAILURE_PATTERNS if pat.search("Leaves the open conjecture branch unsolved.")),
             "",
         )
-        self.assertEqual(cat_open, "open_conjecture_core")
+        self.assertEqual(cat_open, "approach_barrier")
 
     def test_detect_auth_error_and_account_switch_recovery_end_to_end(self) -> None:
         from lts_fleet import claims, hygiene
@@ -2805,6 +2807,36 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertEqual(seen_workers_arg, ["m", "n", "o", "p", "q"])
         m_start.assert_called_once()
         self.assertEqual(len(m_start.call_args.kwargs.get("workers") or ()), dispatch_mod._MAX_OVERSEER_WAKE_PER_TICK)
+
+    def test_objective_permanent_skip_reason_precision(self) -> None:
+        from lts_fleet import claims
+
+        for should_be_note in (
+            "No counterexample through n=317 (base-2 test).",
+            "No small counterexample found up to 10^6.",
+            "No decisive counterexample after 92,500 markets.",
+            "A counterexample needs large pseudocharacter.",
+            "any distinct-size counterexample must be finite.",
+            "For p(false,·)=(.01,1), p(true,·)=(.99,0), a disagreement dies.",
+            "Arhangelskii Problem 2 asks for an unconditional ZFC construction.",
+            "Exact all-n Landau bound already proved by Deleglise and Nicolas, arXiv:1009.2944.",
+            "Check [false, true, true] case.",
+        ):
+            self.assertFalse(claims.is_objective_permanent_skip_reason(should_be_note), should_be_note)
+
+        for should_be_skip in (
+            "False at n=1 since 1 < p <= 1.",
+            "False. Choose G p r := True.",
+            "Misstatement tracked by upstream issue #161438.",
+            "Statement is unfaithful to source problem.",
+            "sorryAx_tainted root",
+            "ZFC-independent under CH vs MA",
+            "OOM at 18 GB RSS during kernel verify",
+            "Identical permutation theorem already merged Dec 20 as oeis-a356431.R1.H1",
+            "Explicit counterexample at k=7",
+            "Disproved by witness n=12",
+        ):
+            self.assertTrue(claims.is_objective_permanent_skip_reason(should_be_skip), should_be_skip)
 
 
 if __name__ == "__main__":

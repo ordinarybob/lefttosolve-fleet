@@ -37,11 +37,11 @@ _FAILURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "open_conjecture_core",
+        "approach_barrier",
         re.compile(
+            r"breaks_at|approach\s+failed|barrier|needs\s+new|"
             r"open\s+(?:problem|conjecture|core|question|case|branch)|remains\s+open|"
-            r"leaves?\s+[^\n]{0,40}\bopen\b|still\s+open|conjecture|unsolved|famous|"
-            r"research[\s_-]*core|millennium|riemann|collatz|goldbach",
+            r"leaves?\s+[^\n]{0,40}\bopen\b|still\s+open|research[\s_-]*core",
             re.I,
         ),
     ),

@@ -58,17 +58,10 @@ from .lean_syntax import mask_lean_string_literals, strip_lean_comments
 # problems are solved or unsolved, never excluded based on perceived difficulty/fame.
 FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = ()
 
+# Subjective physics/CS/crypto exclusions are intentionally removed.
+# `mo-104444` is kept ONLY as a known AI-provider `[cyber]` safety-filter crash trigger
+# (its docstring references the "number field sieve"); override with `--allow-tier3`.
 NON_MATH_KEYWORDS: tuple[str, ...] = (
-    "physics",
-    "quantum_gravity",
-    "navier_stokes_cfd",
-    "yang_mills_lattice",
-    "phys-",
-    "bio-",
-    "onewayfunctions",
-    "bb84",
-    "weakcosmiccensorship",
-    "rsa2048",
     "mo-104444",
 )
 
@@ -127,26 +120,41 @@ _NON_MATH_OPEN_PHRASE_RE = re.compile(
     re.I,
 )
 
-_OBJECTIVE_DEFECT_SKIP_RE = re.compile(
-    r"\b(?:"
-    r"false|disprov\w*|counterexample|cex|"
-    r"sorryax\w*|"
-    r"zfc|undecidable|independent\s+of\s+(?:the\s+axioms\s+of\s+)?zfc|"
-    r"mis-?stat\w*|unfaithful|wrong\s+def\w*|untypable|statement\s+bug|"
-    r"oom|out\s+of\s+memory|kernel\s+infeasible|exceeds\s+16\s*g|"
-    r"non[-\s]?math|"
-    r"already\s+(?:solved|merged|proved|refuted)"
-    r")\b",
+_ALWAYS_OBJECTIVE_DEFECT_RE = re.compile(
+    r"\bsorryax\w*|"
+    r"\b(?:mis-?stat\w*|unfaithful|wrong\s+def\w*|untypable|statement\s+bug)\b|"
+    r"\bindependent\s+of\s+(?:the\s+axioms\s+of\s+)?zfc\b|"
+    r"\bzfc[-\s]+independent\b|\bundecidable\b|\bunprovable\s+in\s+zfc\b|"
+    r"\b(?:oom|out\s+of\s+memory|kernel\s+infeasible|exceeds\s+16\s*g)\b|"
+    r"\balready\s+(?:merged|solved\s+(?:by|on|in|upstream)|proved\s+on\s+main|on\s+main|refuted)\b",
     re.I,
 )
-_CONCRETE_MATH_SKIP_RE = _OBJECTIVE_DEFECT_SKIP_RE
+_VERDICT_FALSE_RE = re.compile(
+    r"(?:^|[.;:!]\s*)(?:(?:statement|step|leaf|hypothesis|claim|target|side|lie\s+side)\s+(?:is\s+)?)?"
+    r"(?:trivially\s+|provably\s+|proved\s+|shown\s+)?false\b|"
+    r"\b(?:is|are|proved|shown|verified)\s+(?:trivially\s+)?false\b|"
+    r"\bfalse\s+(?:at|for|by|on|when|witness|statement|counterexample|cex)\b|"
+    r"(?<!not\s)(?<!never\s)(?<!un)\bdisproved\b",
+    re.I,
+)
+_POS_CEX_RE = re.compile(
+    r"(?:^|[.;:!]\s*)(?:concrete\s+|explicit\s+|valid\s+)?(?:counterexample|cex)\b|"
+    r"\b(?:has|found|gives|yields|exhibits|disproved\s+by|explicit|concrete)\s+(?:a\s+)?(?:counterexample|cex)\b|"
+    r"\b(?:counterexample|cex)\s*(?:at|for|:|=)",
+    re.I,
+)
+_NEG_CEX_PREFIX_RE = re.compile(
+    r"\b(?:no|without|any|needs?|must|would|if|searching|check(?:ed|ing)?|zero|for\s+a)\b",
+    re.I,
+)
+_DEAD_TREE_WORD_RE = re.compile(r"\bdead\s+tree\b", re.I)
 _OPEN_PR_RACED_RE = re.compile(
     r"\b(?:existing\s+open\b.*\bpr\b|confirmed\s+open\s+pr|open\s+(?:github\s+)?(?:pr|pull)\b)",
     re.I,
 )
 _DEAD_TREE_REASON_RE = re.compile(
-    r"dead\s+tree[\s\S]{0,120}\b(?:false|disprov\w*|counterexample|cex|sorryax\w*|mis-?stat\w*|unfaithful|zfc|undecidable|oom|out\s+of\s+memory|kernel\s+infeasible)\b"
-    r"|\b(?:false|disprov\w*|counterexample|cex|sorryax\w*|mis-?stat\w*|unfaithful|zfc|undecidable|oom|out\s+of\s+memory|kernel\s+infeasible)\b[\s\S]{0,80}dead\s+tree",
+    r"dead\s+tree[\s\S]{0,120}(?:\bsorryax\w*|\b(?:false|disprov\w*|counterexample|cex|mis-?stat\w*|unfaithful|undecidable|oom|out\s+of\s+memory|kernel\s+infeasible|zfc[-\s]+independent)\b)"
+    r"|(?:\bsorryax\w*|\b(?:false|disprov\w*|counterexample|cex|mis-?stat\w*|unfaithful|undecidable|oom|out\s+of\s+memory|kernel\s+infeasible|zfc[-\s]+independent)\b)[\s\S]{0,80}dead\s+tree",
     re.I,
 )
 ATTEMPT_COOLDOWN_TIERS_SEC: tuple[float, ...] = (7200.0, 21600.0, 86400.0)
@@ -301,8 +309,24 @@ def is_filtered_target_name(pid: str) -> bool:
 
 
 def is_objective_permanent_skip_reason(reason: str) -> bool:
-    """Return True only when `reason` names an objective logical, soundness, or feasibility defect."""
-    return bool(_OBJECTIVE_DEFECT_SKIP_RE.search(reason or ""))
+    """Return True only when `reason` reports an objective logical, soundness, or feasibility defect."""
+    txt = (reason or "").strip()
+    if not txt:
+        return False
+    if _ALWAYS_OBJECTIVE_DEFECT_RE.search(txt):
+        return True
+    if _VERDICT_FALSE_RE.search(txt):
+        return True
+    for m in _POS_CEX_RE.finditer(txt):
+        prefix = txt[max(0, m.start() - 32) : m.start()]
+        if not _NEG_CEX_PREFIX_RE.search(prefix):
+            return True
+    return False
+
+
+def _is_dead_tree_reason(reason: str) -> bool:
+    txt = reason or ""
+    return bool(_DEAD_TREE_WORD_RE.search(txt) and is_objective_permanent_skip_reason(txt))
 
 
 def lease_target_id(problem_id: str) -> str:
@@ -718,13 +742,13 @@ def load_skip_index(cfg: FleetConfig) -> tuple[dict[str, dict[str, Any]], dict[s
             lm = _LEAF_ID_RE.match(prob)
             if lm:
                 prefix_map = by_red_prefix.setdefault(lm.group(1), {})
-                if _DEAD_TREE_REASON_RE.search(reason):
+                if _is_dead_tree_reason(reason):
                     prefix_map.pop(prob, None)
                 else:
                     prefix_map[prob] = obj
             if _SORRY_AX_REASON_RE.search(reason):
                 propagated[prob] = obj
-            if _DEAD_TREE_REASON_RE.search(reason):
+            if _is_dead_tree_reason(reason):
                 red_prefix = reduction_prefix_of(prob)
                 if red_prefix:
                     propagated[red_prefix] = obj
@@ -801,7 +825,7 @@ def find_skipped_siblings(
         if not sm or sm.group(1) != prefix:
             continue
         s_obj = exact[s_pid]
-        if _DEAD_TREE_REASON_RE.search(str(s_obj.get("reason", ""))):
+        if _is_dead_tree_reason(str(s_obj.get("reason", ""))):
             continue
         hits.append(s_obj)
     return hits
@@ -846,7 +870,7 @@ def match_transient_skip_reason(cfg: FleetConfig, reason: str) -> str | None:
     if not text:
         return None
     math_check_text = _NON_MATH_OPEN_PHRASE_RE.sub(" ", text)
-    if _CONCRETE_MATH_SKIP_RE.search(math_check_text):
+    if is_objective_permanent_skip_reason(math_check_text):
         return None
     for pat in _transient_skip_patterns(cfg):
         try:
@@ -887,7 +911,7 @@ def add_fleet_skip(
         return False
 
     norm_worker = normalize_worker_id(worker) or "unknown"
-    is_dead_tree = bool(_DEAD_TREE_REASON_RE.search(reason))
+    is_dead_tree = _is_dead_tree_reason(reason)
     is_sorry_ax = bool(_SORRY_AX_REASON_RE.search(reason))
     cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
     wrote = False
@@ -898,7 +922,7 @@ def add_fleet_skip(
             existing = find_fleet_skip(cfg, pid)
             if existing:
                 existing_reason = str(existing.get("reason", ""))
-                upgrade_to_dead_tree = bool(is_dead_tree and not _DEAD_TREE_REASON_RE.search(existing_reason))
+                upgrade_to_dead_tree = bool(is_dead_tree and not _is_dead_tree_reason(existing_reason))
                 upgrade_to_sorry_ax = bool(is_sorry_ax and not _SORRY_AX_REASON_RE.search(existing_reason))
                 if not (upgrade_to_dead_tree or upgrade_to_sorry_ax):
                     return False
@@ -1506,7 +1530,7 @@ def compact_skip_targets(cfg: FleetConfig) -> dict[str, int]:
             def _strength(reason: str) -> int:
                 if _SORRY_AX_REASON_RE.search(reason):
                     return 3
-                if _DEAD_TREE_REASON_RE.search(reason):
+                if _is_dead_tree_reason(reason):
                     return 2
                 return 1
 
@@ -1769,7 +1793,7 @@ def load_sibling_batch_index(
             if eff_twins is None:
                 eff_twins = load_twins_map(cfg.paths.oma_root)
             hit = find_fleet_skip(cfg, rid, skip_index=eff_skip_idx, twins_map=eff_twins)
-            if hit and _DEAD_TREE_REASON_RE.search(str(hit.get("reason", ""))):
+            if hit and _is_dead_tree_reason(str(hit.get("reason", ""))):
                 return
         inflight_reds[rid] = (pb[0], src_desc)
         inflight_reds_by_parent.setdefault(pb[0], []).append((rid, src_desc))
