@@ -6527,6 +6527,17 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "0.4.5"), [])
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "0.4.6", require_receipt=True), [])
         self.assertEqual(rh.verify_pack_pin(REPO_ROOT), [])
+        self.assertEqual(rh.verify_agents_docs_freshness(REPO_ROOT), [])
+
+        stale_repo = Path(self._tmp.name) / "rh_stale_agents"
+        (stale_repo / "prompts").mkdir(parents=True)
+        (stale_repo / "prompts" / "AGENT_INSTRUCTIONS.md").write_text(
+            "Consult docs/LEAN4_PATTERNS.md (26 patterns)\n",
+            encoding="utf-8",
+        )
+        stale_errs = rh.verify_agents_docs_freshness(stale_repo)
+        self.assertTrue(any("26 patterns" in e for e in stale_errs), stale_errs)
+        self.assertTrue(any("fleet_overseer_strategy_set" in e for e in stale_errs), stale_errs)
 
         # 3) Core releases without a receipt pass when privacy + pack_pin.json pass; --require-receipt enforces receipt
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "9.9.9"), [])

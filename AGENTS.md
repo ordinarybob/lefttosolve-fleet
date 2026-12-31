@@ -3,10 +3,10 @@
 If a user opened this repository (or an extracted portable release bundle) and asked you to **"set up LeftToSolve Fleet"** (or **"get me solving on lefttosolve.com"**), follow this playbook step by step.
 
 **What this project is:** LeftToSolve Fleet (`lts-fleet`) orchestrates a group of AI problem solvers proving open Lean 4 problems on [lefttosolve.com](https://lefttosolve.com), built around four core pillars:
-1. **Deterministic Hygiene Daemon & Harness-Local Active Overseers (Pillar #1):** A background Hygiene Daemon runs routine lock reaping, race-checks, spot-checks, orphan guards, and periodic pruning/auto-heal. Dedicated harness-local Active Overseers (`overseer.md` / `overseer-<harness>.md`) audit `.lean` proofs on disk, stop sunk-cost loops and online races, salvage partials (`--rescue`), and compound fleet speed. Never skip or treat oversight as optional.
-2. **Self-Tuning Compile-Slot Gate & Remote Compile Offload (Pillar #2):** Live RAM/CPU admission control (`quiet` | `balanced` | `max`) with commit-safe probing and optional multi-machine offload (`ssh` on POSIX/Linux & macOS, cross-platform `http` `compile-worker` on Windows/macOS/Linux, or `hybrid`).
-3. **Unified `pools` Dispatch, MCP Server & Atomic Root Inlining (Pillar #3):** `schema_version: 2` `pools` configuration, shared `lts-fleet mcp` tool server, collision-proof atomic `O_CREAT|O_EXCL` claim locks, and deterministic `lts-fleet inline` root merging (`<= 1,600 KiB`).
-4. **Zero-Wait Non-Blocking Submission Pipeline (Pillar #4):** `<1s` handoff into managed background submitters (`lts-fleet up --detach`) backed by an 8-hour exact-SHA256 verification cache and adaptive batch flushing.
+1. **Deterministic Hygiene Daemon & Built-In Harness-Local Active Overseers (Pillar #1):** A background Hygiene Daemon runs routine lock reaping, race-checks, spot-checks, orphan guards, and periodic pruning/auto-heal. It auto-recycles hung CLI solvers after 10 minutes of total silence across logs, heartbeats, and compile slots, uses bounded crash-loop backoff, auto-recovers solvers and Overseers after account switches, and auto-guards remote compile blackouts. Built-in harness-local Active Overseers (`overseer.md` / `overseer-<harness>.md`) dynamically govern search depth, near-closure exemptions, and family priorities via `claims/strategy.json` (`fleet_overseer_strategy_set` / `lts-fleet overseer strategy set`), audit `.lean` proofs on disk, stop sunk-cost loops and online races, and release dead ends into `skip_targets.jsonl` (partial rescues `--rescue` are opt-in only). Never skip or treat oversight as optional.
+2. **Self-Tuning Compile-Slot Gate & Multi-Machine Offload (Pillar #2):** Live local RAM/CPU pacing (`quiet` | `balanced` | `max` — local PC only, never throttles remote nodes) plus **Starfighter** (local), **Admiral** (remote `ssh` on POSIX/Linux & macOS or cross-platform `http` `compile-worker` on Windows/macOS/Linux), and **Armada** (`hybrid`) offload. Remote backends default to offline check-only verification with automatic catalog sync and self-tuned remote Lean 4 threads.
+3. **Unified `pools` Dispatch, MCP Server, Atomic Inlining & Cargo Packs (Pillar #3):** `schema_version: 2` `pools` configuration, shared `lts-fleet mcp` tool server, collision-proof atomic `O_CREAT|O_EXCL` claim locks (with Windows unlink retry and `git safe.directory=*` sandbox hygiene), deterministic `lts-fleet inline` root merging (`<= 1,600 KiB`), and verified data-only **Cargo Packs** (`ordinarybob/lefttosolve-fleet-pack`, loaded via **Load Cargo** / `lts-fleet cargo-pack load`, community intake via **Deliver Cargo**).
+4. **Zero-Wait Non-Blocking Submission Pipeline (Pillar #4):** `<1s` handoff into auto-scaling background submitters (`"submitters": "auto"` default) backed by an 8-hour exact-SHA256 verification cache and adaptive batch flushing.
 
 ---
 
@@ -84,12 +84,12 @@ lts-fleet --config "<workspace>/fleet.config.json" init \
   --handle "<github-handle>" \
   --aggressiveness "<quiet|balanced|max>" \
   --workers "<N>" \
-  --submitters "<1-4>" \
+  --submitters "auto" \
   --harness "<primary-harness>" \
   --mode "<site|pr>" \
   --generate-ssh-key   # site mode only — omit for --mode pr
 ```
-*(Optional: omit `--workers` / `--submitters` to let `lts-fleet` size them automatically from host RAM & CPU.)*
+*(Optional: omit `--workers` / `--submitters` to let `lts-fleet` size them automatically — `"auto"` scales submitters 1–3 from worker count and local vs remote backend.)*
 
 - **Custom `elan` folder:** If Lean 4 lives outside `~/.elan` / `PATH`, set `"tools": { "elan_home": "<path>" }` in `<workspace>/fleet.config.json`.
 - **Multi-machine remote or hybrid compile offload (any OS — Windows, macOS, or Linux):**
@@ -123,15 +123,20 @@ lts-fleet --config "<workspace>/fleet.config.json" init \
    ```bash
    lts-fleet --config "<workspace>/fleet.config.json" doctor
    ```
-3. **Start managed background daemons** (queue refresher, submitter(s), hygiene):
+3. **Check/load the latest verified Cargo Pack** (optional, keeps Lean 4 patterns, SOP rules, and discovery priors fresh without reinstalling the app):
    ```bash
-   lts-fleet --config "<workspace>/fleet.config.json" up
+   lts-fleet --config "<workspace>/fleet.config.json" cargo-pack load
    ```
-4. **Launch the desktop GUI dashboard** (optional, stays strictly on `127.0.0.1`; closing it keeps daemons alive):
+   *(Or click **Load Cargo** in the desktop GUI; community contributions go through **Deliver Cargo**.)*
+4. **Start managed background daemons** (queue refresher, submitter(s), hygiene):
+   ```bash
+   lts-fleet --config "<workspace>/fleet.config.json" up --detach
+   ```
+5. **Launch the desktop GUI dashboard** (optional, stays strictly on `127.0.0.1` with customizable palettes, High Contrast mode, Animations toggle, and **Load Cargo** / **Deliver Cargo** controls; closing it keeps daemons alive):
    ```bash
    lts-fleet --config "<workspace>/fleet.config.json" ui
    ```
-5. **Hand off ready-to-launch agent prompts** in `<workspace>/prompts/ready/` (both `overseer.md` and per-harness `overseer-<harness>.md` are always generated):
+6. **Hand off ready-to-launch agent prompts** in `<workspace>/prompts/ready/` (both `overseer.md` and per-harness `overseer-<harness>.md` are always generated):
    - Start **Active Overseer FIRST** (Required Core Pillar #1): for CLI-dispatch harnesses (`claude-code`, `codex`, `gemini-cli`, `grok-build`), you can launch and manage recurring CLI Active Overseers automatically via `lts-fleet --config "<workspace>/fleet.config.json" overseer up|down|status`; for IDE/chat harnesses (`antigravity`, `generic-mcp`), open a manual Overseer chat and paste `overseer-<harness>.md` (or `overseer.md`).
    - Then start **`solver-a.md`, `solver-b.md`, …** (one AI session per solver, or run CLI harnesses directly via `lts-fleet --config "<workspace>/fleet.config.json" pool up --pool default`).
 
@@ -145,5 +150,14 @@ If the user is developing `lefttosolve-fleet` itself rather than setting up a so
 - Run the full offline test suite matching CI (`.github/workflows/ci.yml`) before finishing:
   ```bash
   python -W error -m unittest discover -s tests -v
+  node --check lts_fleet/web/app.js && node --test tests/test_web_ui_phase6b.mjs
   ```
+- **Mandatory per-release checklist:**
+  1. Review and refresh `AGENTS.md`, `CLAUDE.md`, and `prompts/AGENT_INSTRUCTIONS.md` so agent instructions match current behavior (`scripts/release_harvest.py` enforces freshness automatically).
+  2. Consolidate and sanitize new Lean 4 patterns and SOP rules directly into `ordinarybob/lefttosolve-fleet-pack` (do not use community **Deliver Cargo** intake for official pack releases) and sync via `python scripts/sync_pack_snapshot.py`.
+  3. Verify harvest & full-repo privacy scan before tagging:
+     ```bash
+     python scripts/release_harvest.py --verify --version <ver> --require-receipt
+     python scripts/release_harvest.py --scan-only
+     ```
 - See [`README.md`](README.md), [`docs/FLEET_SOP.md`](docs/FLEET_SOP.md), [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md), and [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) for deep design references.

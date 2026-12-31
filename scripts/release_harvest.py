@@ -51,6 +51,7 @@ from lts_fleet.deliver_cargo import (  # noqa: E402
 )
 
 HARVEST_REQUIRED_MIN_VERSION = (0, 4, 5)
+HARVEST_AGENTS_AUDIT_MIN_VERSION = (0, 4, 7)
 REQUIRED_SOURCES: tuple[str, ...] = (
     "docs_diff",
     "systematization_ledger",
@@ -60,6 +61,7 @@ REQUIRED_SOURCES: tuple[str, ...] = (
     "privacy_scan",
 )
 TRACKED_DOCS: tuple[str, ...] = (
+    "AGENTS.md",
     "docs/LEAN4_PATTERNS.md",
     "docs/FLEET_SOP.md",
     "prompts/SOLVER_PROMPT.md",
@@ -285,10 +287,66 @@ def collect_workspace_harvest(
                 "passed": privacy_result["passed"],
                 "host_env_checked": privacy_result["host_env_checked"],
             },
+            "agents_md_audit": _build_agents_md_audit(repo_root),
         },
         "privacy_findings": privacy_result["findings"],
         "repo_dirty_files": _collect_dirty_files(repo_root),
         "_scrub_terms": scrub_terms,
+    }
+
+
+def verify_agents_docs_freshness(repo_root: Path) -> list[str]:
+    """Verify `AGENTS.md`, `CLAUDE.md`, and `prompts/AGENT_INSTRUCTIONS.md` stay current."""
+    repo_root = Path(repo_root).resolve()
+    errors: list[str] = []
+
+    agents_path = repo_root / "AGENTS.md"
+    if agents_path.is_file():
+        agents_txt = agents_path.read_text(encoding="utf-8", errors="replace")
+        agents_low = agents_txt.lower()
+        if not agents_txt.strip():
+            errors.append("AGENTS.md is empty.")
+        else:
+            if "cargo pack" not in agents_low and "cargo-pack" not in agents_low:
+                errors.append("AGENTS.md missing Cargo Pack guidance.")
+            for token, desc in (
+                ("strategy.json", "dynamic Overseer strategy.json guidance"),
+                ("release_harvest.py", "release_harvest.py release-gate reference"),
+                ("--host 127.0.0.1 --port 8790", "loopback compile-worker command"),
+                ("LTS_WORKER_TOKEN", "LTS_WORKER_TOKEN env-var guidance"),
+            ):
+                if token not in agents_txt:
+                    errors.append(f"AGENTS.md missing required {desc} ({token!r}).")
+
+        claude_path = repo_root / "CLAUDE.md"
+        if claude_path.is_file():
+            claude_txt = claude_path.read_text(encoding="utf-8", errors="replace")
+            if "AGENTS.md" not in claude_txt:
+                errors.append("CLAUDE.md must reference AGENTS.md.")
+
+    ai_path = repo_root / "prompts" / "AGENT_INSTRUCTIONS.md"
+    if ai_path.is_file():
+        ai_txt = ai_path.read_text(encoding="utf-8", errors="replace")
+        if "fleet_overseer_strategy_set" not in ai_txt:
+            errors.append("prompts/AGENT_INSTRUCTIONS.md missing fleet_overseer_strategy_set reference.")
+        for stale in ("26 patterns", "open rescues — FIRST", "--notes ", "worker cooldown set"):
+            if stale in ai_txt:
+                errors.append(f"prompts/AGENT_INSTRUCTIONS.md contains stale text: {stale!r}.")
+
+    return errors
+
+
+def _build_agents_md_audit(repo_root: Path) -> dict[str, Any]:
+    checked = [
+        rel
+        for rel in ("AGENTS.md", "CLAUDE.md", "prompts/AGENT_INSTRUCTIONS.md")
+        if (repo_root / rel).is_file()
+    ]
+    issues = verify_agents_docs_freshness(repo_root)
+    return {
+        "passed": not issues,
+        "issues": issues,
+        "files_checked": checked,
     }
 
 
@@ -370,6 +428,8 @@ def verify_release_harvest(
     if semver >= HARVEST_REQUIRED_MIN_VERSION or (repo_root / PACK_PIN_FILE).is_file():
         errors.extend(verify_pack_pin(repo_root))
 
+    errors.extend(verify_agents_docs_freshness(repo_root))
+
     if semver < HARVEST_REQUIRED_MIN_VERSION:
         return errors
 
@@ -408,6 +468,10 @@ def verify_release_harvest(
         ps = sources.get("privacy_scan")
         if not isinstance(ps, dict) or ps.get("passed") is not True or int(ps.get("files_scanned") or 0) <= 0:
             errors.append("Harvest receipt 'sources_checked.privacy_scan' must report passed=true and files_scanned>0.")
+        if semver >= HARVEST_AGENTS_AUDIT_MIN_VERSION:
+            ama = sources.get("agents_md_audit")
+            if not isinstance(ama, dict) or ama.get("passed") is not True:
+                errors.append("Harvest receipt 'sources_checked.agents_md_audit' must report passed=true for >= v0.4.7.")
 
     absorbed = data.get("absorbed")
     deferred = data.get("deferred")
