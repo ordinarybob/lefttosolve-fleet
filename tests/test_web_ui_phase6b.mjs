@@ -1639,6 +1639,7 @@ test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto
     ["fleet-modal-handoff-text", "span"],
     ["fleet-modal-list", "div"],
     ["fleet-modal-add-chips", "div"],
+    ["fleet-modal-impact", "div"],
     ["fleet-modal-lease-note", "p"],
     ["btn-fleet-modal-save", "button"],
     ["btn-fleet-modal-open-prompts", "button"],
@@ -1737,6 +1738,27 @@ test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto
   assert.equal(sb.document.getElementById("modal-fleet").classList.contains("hidden"), false);
   assert.equal(sb.document.getElementById("fleet-modal-handoff").classList.contains("hidden"), false);
   assert.match(sb.document.getElementById("fleet-modal-handoff-text").textContent, /Antigravity/);
+
+  // Explicit Overseer ownership badges + live replace-vs-add warning & 1-click split recovery
+  assert.match(sb.exports.poolLaunchModeSummary("claude-code"), /Own Claude Code Overseer/);
+  assert.match(sb.exports.poolLaunchModeSummary("antigravity"), /Own Antigravity \(agy\) Overseer/);
+  await sb.exports.openFleetModal();
+  const basePools = sb.exports.state.fleetModalBaseSettings.config.pools;
+  sb.exports.state.fleetModalPools[0].harness = "claude-code";
+  sb.exports.state.fleetModalPools[0].name = "claude-code";
+  sb.exports.renderFleetModal();
+  const warnImpact = sb.exports.buildPoolChangeImpact(basePools, sb.exports.state.fleetModalPools, { paused: false });
+  assert.equal(warnImpact.kind, "warn");
+  assert.match(warnImpact.message, /Replaces Codex/);
+  assert.equal(warnImpact.actionLabel, "Keep Codex & Add Claude Code Instead");
+  const addedIdx = sb.exports.splitReplacedPool(sb.exports.state.fleetModalPools, 0);
+  assert.equal(addedIdx, 1);
+  assert.equal(sb.exports.state.fleetModalPools[0].harness, "codex");
+  assert.equal(sb.exports.state.fleetModalPools[1].harness, "claude-code");
+  const infoImpact = sb.exports.buildPoolChangeImpact(basePools, sb.exports.state.fleetModalPools, { paused: false });
+  assert.equal(infoImpact.kind, "info");
+  assert.match(infoImpact.message, /Keeps Codex/);
+  assert.match(infoImpact.message, /own Claude Code Overseer/);
 });
 
 test("settings visibility hides nodes JSON for local/custom plugin, fallback for local, and SSH key for PR mode", () => {

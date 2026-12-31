@@ -11229,9 +11229,147 @@
 
   function poolLaunchModeSummary(harness) {
     const h = String(harness || "").trim().toLowerCase();
+    const label = harnessLabel(h);
     return CLI_DISPATCH_HARNESSES.has(h)
-      ? "Runs automatically in background"
-      : "Chat tab via Prompts";
+      ? `Runs automatically · Own ${label} Overseer`
+      : `Chat tab via Prompts · Own ${label} Overseer`;
+  }
+
+  function buildPoolChangeImpact(basePools, currentPools, opts = {}) {
+    const baseList = Array.isArray(basePools) ? basePools.filter(Boolean) : [];
+    const curList = Array.isArray(currentPools) ? currentPools.filter(Boolean) : [];
+    const paused = Boolean(opts && opts.paused);
+    const fmtCount = (n) => `${n} solver${n === 1 ? "" : "s"}`;
+
+    for (let i = 0; i < curList.length; i++) {
+      const p = curList[i];
+      const origH = String(p._origHarness || "").trim().toLowerCase();
+      const curH = String(p.harness || "").trim().toLowerCase();
+      if (origH && curH && origH !== curH) {
+        const oldLabel = harnessLabel(origH);
+        const newLabel = harnessLabel(curH);
+        const oldW = Number.isFinite(Number(p._origWorkers)) && Number(p._origWorkers) > 0
+          ? Math.floor(Number(p._origWorkers))
+          : Math.max(1, Math.floor(Number(p.workers) || 1));
+        const newW = Number.isFinite(Number(p.workers)) && Number(p.workers) > 0
+          ? Math.floor(Number(p.workers))
+          : oldW;
+        return {
+          kind: "warn",
+          replaceIdx: i,
+          oldHarness: origH,
+          newHarness: curH,
+          oldWorkers: oldW,
+          newWorkers: newW,
+          message: `Replaces ${oldLabel} (${fmtCount(oldW)} + ${oldLabel} Overseer) with ${newLabel} (${fmtCount(newW)} + ${newLabel} Overseer).`,
+          actionLabel: `Keep ${oldLabel} & Add ${newLabel} Instead`,
+        };
+      }
+    }
+
+    const baseByKey = new Map();
+    baseList.forEach((p, idx) => {
+      const h = String(p.harness || "").trim().toLowerCase();
+      const name = String(p.name || "").trim().toLowerCase() || `pool-${idx}`;
+      baseByKey.set(name, { harness: h, workers: countPoolWorkers(p) || 1, label: harnessLabel(h) });
+    });
+
+    const curOrigKeys = new Set();
+    const kept = [];
+    const added = [];
+    const resized = [];
+    curList.forEach((p) => {
+      const h = String(p.harness || "").trim().toLowerCase();
+      const label = harnessLabel(h);
+      const w = Number.isFinite(Number(p.workers)) && Number(p.workers) > 0 ? Math.floor(Number(p.workers)) : 1;
+      const origName = String(p._origName || "").trim().toLowerCase();
+      if (origName && baseByKey.has(origName)) {
+        curOrigKeys.add(origName);
+        const prev = baseByKey.get(origName);
+        if (prev.workers !== w) {
+          resized.push(`${label} (${prev.workers} → ${w} solvers)`);
+        } else {
+          kept.push(`${label} (${fmtCount(w)})`);
+        }
+      } else {
+        added.push(`${label} (${fmtCount(w)} + own ${label} Overseer)`);
+      }
+    });
+    const removed = [];
+    baseByKey.forEach((info, key) => {
+      if (!curOrigKeys.has(key)) {
+        removed.push(`${info.label} (${fmtCount(info.workers)})`);
+      }
+    });
+
+    if (!added.length && !removed.length && !resized.length) {
+      return null;
+    }
+    const parts = [];
+    if (added.length && kept.length && !removed.length && !resized.length) {
+      parts.push(`Keeps ${kept.join(", ")} and adds ${added.join(", ")}.`);
+    } else {
+      if (kept.length) parts.push(`Keeps ${kept.join(", ")}.`);
+      if (resized.length) parts.push(`Updates ${resized.join(", ")}.`);
+      if (added.length) parts.push(`Adds ${added.join(", ")}.`);
+      if (removed.length) parts.push(`Removes ${removed.join(", ")}.`);
+    }
+    if (paused) {
+      parts.push("Fleet is paused — changes save now and start when you Resume.");
+    }
+    return {
+      kind: "info",
+      replaceIdx: -1,
+      message: parts.join(" "),
+      actionLabel: "",
+    };
+  }
+
+  function renderPoolImpactBanner(elId, basePools, currentPools, splitAttr) {
+    const el = $(elId);
+    if (!el) return null;
+    const paused = Boolean(
+      (state.overview && (state.overview.paused || state.overview.project_paused)) ||
+      (state.settings && state.settings.paused)
+    );
+    const impact = buildPoolChangeImpact(basePools, currentPools, { paused });
+    if (!impact) {
+      el.className = "banner hidden mt-8";
+      el.innerHTML = "";
+      return null;
+    }
+    const tone = impact.kind === "warn" ? "banner-warn" : "banner-info";
+    el.className = `banner ${tone} mt-8`;
+    const btnHtml = impact.actionLabel
+      ? `<button type="button" class="btn btn-secondary btn-xs" ${splitAttr}="${impact.replaceIdx}">${esc(impact.actionLabel)}</button>`
+      : "";
+    el.innerHTML = `<div class="pool-impact-row"><span class="small pool-impact-text">${esc(impact.message)}</span>${btnHtml}</div>`;
+    return impact;
+  }
+
+  function splitReplacedPool(poolList, idx) {
+    if (!Array.isArray(poolList) || !poolList[idx]) return -1;
+    const row = poolList[idx];
+    const origH = String(row._origHarness || "").trim().toLowerCase();
+    const newH = String(row.harness || "").trim().toLowerCase();
+    if (!origH || !newH || origH === newH) return -1;
+    const oldW = Number.isFinite(Number(row._origWorkers)) && Number(row._origWorkers) > 0
+      ? Math.floor(Number(row._origWorkers))
+      : 1;
+    const newW = Number.isFinite(Number(row.workers)) && Number(row.workers) > 0
+      ? Math.floor(Number(row.workers))
+      : oldW;
+    row.harness = origH;
+    row.workers = oldW;
+    if (row._origName) row.name = row._origName;
+    if (row._origModel !== undefined) row.model = row._origModel;
+    if (row._origEffort !== undefined) row.effort = row._origEffort;
+    const newName = makeSmartPoolName(newH, poolList);
+    const added = makeDefaultPool(newName, newH, newW);
+    added._origHarness = "";
+    added._origName = "";
+    poolList.push(added);
+    return poolList.length - 1;
   }
 
   function isMultiNodeBackendConfigured(settingsData = state.settings) {
@@ -11535,6 +11673,10 @@
     const removedIdx = Number.isInteger(opts.removedIdx) ? opts.removedIdx : -1;
     const openDetailsRows = new Set();
     const savedPoolErrors = new Map();
+    const baseCfgPools =
+      state.settings && state.settings.config && Array.isArray(state.settings.config.pools)
+        ? state.settings.config.pools
+        : [];
     container.querySelectorAll(".pool-row-card[data-pool-row]").forEach((row) => {
       let idx = Number(row.getAttribute("data-pool-row"));
       if (!Number.isInteger(idx) || idx < 0) return;
@@ -11575,6 +11717,7 @@
       )
       .join("");
     renderPoolQuickAddChips($("set-pools-add-chips"), "data-set-add-harness");
+    renderPoolImpactBanner("set-pools-impact", baseCfgPools, state.settingsPools, "data-set-split-replace");
     if (Number.isInteger(opts.focusPoolIdx)) {
       const focusEl = $(`set-pool-${opts.focusPoolIdx}-model`) || $(`set-pool-${opts.focusPoolIdx}-harness`);
       if (focusEl) focusEl.focus();
@@ -11611,6 +11754,12 @@
     );
     setText("fleet-modal-total", `${total} solver${total === 1 ? "" : "s"}`);
     toggleHidden("fleet-modal-lease-note", total <= 10);
+    const baseSettings = state.fleetModalBaseSettings || state.settings;
+    const basePools =
+      baseSettings && baseSettings.config && Array.isArray(baseSettings.config.pools)
+        ? baseSettings.config.pools
+        : [];
+    renderPoolImpactBanner("fleet-modal-impact", basePools, state.fleetModalPools, "data-fm-split-replace");
   }
 
   function renderFleetModal(opts = {}) {
@@ -11724,7 +11873,15 @@
       srcSettings && srcSettings.config && Array.isArray(srcSettings.config.pools) && srcSettings.config.pools.length
         ? srcSettings.config.pools
         : [makeDefaultPool("codex", "codex", 1)];
-    state.fleetModalPools = rawPools.map((p, idx) => normalizePoolForEditor(p, idx));
+    state.fleetModalPools = rawPools.map((p, idx) => {
+      const ed = normalizePoolForEditor(p, idx);
+      ed._origHarness = String(ed.harness || "").trim().toLowerCase();
+      ed._origWorkers = Number(ed.workers) || 1;
+      ed._origName = String(ed.name || "").trim().toLowerCase();
+      ed._origModel = ed.model;
+      ed._origEffort = ed.effort;
+      return ed;
+    });
     renderFleetModal();
     openModal("modal-fleet");
     if (!state.harnesses.length) {
@@ -12237,7 +12394,15 @@
     setVal("set-backend-nodes-json", JSON.stringify(displayNodesVal, null, 2));
 
     const rawPools = Array.isArray(c.pools) && c.pools.length ? c.pools : [makeDefaultPool()];
-    state.settingsPools = rawPools.map((p, idx) => normalizePoolForEditor(p, idx));
+    state.settingsPools = rawPools.map((p, idx) => {
+      const ed = normalizePoolForEditor(p, idx);
+      ed._origHarness = String(ed.harness || "").trim().toLowerCase();
+      ed._origWorkers = Number(ed.workers) || 1;
+      ed._origName = String(ed.name || "").trim().toLowerCase();
+      ed._origModel = ed.model;
+      ed._origEffort = ed.effort;
+      return ed;
+    });
     renderSettingsPools();
 
     setVal("set-res-slots", String(res.max_concurrent_compiles ?? "auto"));
@@ -14404,6 +14569,30 @@
         addFleetModalPool(btn.getAttribute("data-fm-add-harness") || "");
       });
     }
+    const fmImpact = $("fleet-modal-impact");
+    if (fmImpact) {
+      fmImpact.addEventListener("click", (ev) => {
+        const btn = ev.target instanceof Element ? ev.target.closest("[data-fm-split-replace]") : null;
+        if (!btn) return;
+        const idx = Number(btn.getAttribute("data-fm-split-replace"));
+        const addedIdx = splitReplacedPool(state.fleetModalPools, idx);
+        if (addedIdx >= 0) renderFleetModal({ focusPoolIdx: addedIdx });
+      });
+    }
+    const setPoolsImpact = $("set-pools-impact");
+    if (setPoolsImpact) {
+      setPoolsImpact.addEventListener("click", (ev) => {
+        const btn = ev.target instanceof Element ? ev.target.closest("[data-set-split-replace]") : null;
+        if (!btn) return;
+        const idx = Number(btn.getAttribute("data-set-split-replace"));
+        const addedIdx = splitReplacedPool(state.settingsPools, idx);
+        if (addedIdx >= 0) {
+          renderSettingsPools({ focusPoolIdx: addedIdx });
+          state.settingsEditSeq += 1;
+          setSettingsDirty(true);
+        }
+      });
+    }
     const fmList = $("fleet-modal-list");
     if (fmList) {
       const updateFmField = (ev) => {
@@ -14453,6 +14642,7 @@
         } else {
           curPool[key] = raw;
         }
+        syncFleetModalMeta();
         toggleHidden("fleet-modal-handoff", true);
       };
       fmList.addEventListener("input", updateFmField);
@@ -16056,6 +16246,11 @@
         if (incBtn) incBtn.disabled = next >= bounds.max;
         state.settingsEditSeq += 1;
         setSettingsDirty(true);
+        const baseCfgPools =
+          state.settings && state.settings.config && Array.isArray(state.settings.config.pools)
+            ? state.settings.config.pools
+            : [];
+        renderPoolImpactBanner("set-pools-impact", baseCfgPools, state.settingsPools, "data-set-split-replace");
       });
     }
 
@@ -16128,6 +16323,11 @@
             } else {
               curPool[key] = raw;
             }
+            const baseCfgPools =
+              state.settings && state.settings.config && Array.isArray(state.settings.config.pools)
+                ? state.settings.config.pools
+                : [];
+            renderPoolImpactBanner("set-pools-impact", baseCfgPools, state.settingsPools, "data-set-split-replace");
           }
         }
       };
@@ -16663,6 +16863,9 @@
       readSettingsFormPayload,
       normalizePoolForEditor,
       makeSmartPoolName,
+      poolLaunchModeSummary,
+      buildPoolChangeImpact,
+      splitReplacedPool,
       openFleetModal,
       renderFleetModal,
       addFleetModalPool,
