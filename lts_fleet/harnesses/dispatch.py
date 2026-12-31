@@ -461,8 +461,13 @@ def detect_auth_error(returncode: int | None, output_text: str) -> str:
 
 _IDLE_NO_SUPPLY_EXIT_RE = re.compile(
     r"(?i)(?:\bidle_no_supply\b"
-    r"|\b(?:no|zero)\s+(?:closable|viable|actionable|tractable)\s+(?:targets?|supply|work)\b"
+    r"|\b(?:pool_dry|queue_exhausted)\b"
+    r"|\b(?:pool[- ]dry|dry[- ]pool)\b"
+    r"|\b(?:no|zero)\s+(?:closable|viable|actionable|tractable)\s+(?:targets?|leaves?|supply|work)\b"
+    r"|\bzero\s+(?:tractable\s+)?supply\b"
+    r"|\brun\s+out\s+of\s+tractable\b"
     r"|\bstopped\s+rather\s+than\s+(?:keep\s+)?re-?scanning\b"
+    r"|\bstopped\s+the\s+claim\s+loop\b"
     r"|\bsupply\s+is\s+(?:gone|exhausted)\b"
     r"|\bsame\s+exhausted\s+queues?\b"
     r"|\bmarking\s+`?[a-z0-9_-]+`?\s+as\s+having\s+no\s+work\b"
@@ -470,9 +475,130 @@ _IDLE_NO_SUPPLY_EXIT_RE = re.compile(
     r"|\bnothing\s+left\s+that\s+can\s+be\s+proved\b"
     r"|\bstopped\s+(?:scanning\s+)?instead\s+of\s+(?:repeating|re-?scanning|re-?running)\b"
     r"|\bending\s+here\s+breaks\s+the\s+prompt\b"
+    r"|\bnever-exit\s+rule\b"
     r"|\bstanding\s+down:\s+there\s+is\s+nothing\b"
     r"|\bnext\s+useful\s+run\s+is\s+once\b)"
 )
+
+_POOL_START_TS_RE = re.compile(
+    r"^===\s+lts-fleet\s+pool\s+start\s+@\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\b",
+    re.M,
+)
+_CRASH_TAIL_RE = re.compile(
+    r"(?i)(?:traceback\s+\(most\s+recent\s+call\s+last\)|exited\s+unexpectedly|"
+    r"\bfatal:|\bsigkill\b|\beconnreset\b|\bsegfault\b|\bunhandled\s+exception\b)"
+)
+_WORK_EVENT_NAMES = frozenset(
+    {"compile", "compile_ok", "compile_fail", "handoff", "submit", "submit_ok", "proof_verified", "claim"}
+)
+
+
+def _latest_session_start_epoch(output_text: str) -> float | None:
+    matches = _POOL_START_TS_RE.findall(output_text or "")
+    if not matches:
+        return None
+    try:
+        return datetime.strptime(matches[-1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _event_epoch(ev: dict[str, Any]) -> float | None:
+    raw_ep = ev.get("ts_epoch")
+    if isinstance(raw_ep, (int, float)) and not isinstance(raw_ep, bool) and math.isfinite(raw_ep):
+        return float(raw_ep)
+    raw_ts = str(ev.get("ts") or "").strip()
+    if not raw_ts:
+        return None
+    try:
+        return datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _worker_had_dry_bus_or_zero_compile_exit(
+    cfg: FleetConfig,
+    worker: str,
+    tail_txt: str,
+    log_mtime: float,
+) -> bool:
+    """Detect dry-pool exits via recent POOL_DRY/QUEUE_EXHAUSTED bus events or clean zero-compile sessions."""
+    w = normalize_worker_id(worker)
+    if not w:
+        return False
+    if detect_auth_error(1, tail_txt) or detect_quota_hit(1, tail_txt):
+        return False
+
+    # Signal 1: structured bus event posted by this worker near log_mtime
+    bus_path = cfg.paths.claims_dir / "armada_bus.jsonl"
+    if not is_link_or_junction(cfg.paths.claims_dir) and not is_link_or_junction(bus_path) and bus_path.is_file():
+        try:
+            bst = bus_path.stat()
+            with bus_path.open("rb") as fh:
+                if bst.st_size > 32768:
+                    fh.seek(bst.st_size - 32768)
+                bus_tail = fh.read(32768).decode("utf-8", errors="replace")
+            w_pat = re.compile(rf"(?i)\bsolver[- ]{re.escape(w)}\b")
+            for line in bus_tail.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("event_type") or "").upper() not in ("POOL_DRY", "QUEUE_EXHAUSTED"):
+                    continue
+                ev_ep = _event_epoch(entry)
+                if ev_ep is None or not (log_mtime - 600.0 <= ev_ep <= log_mtime + 30.0):
+                    continue
+                payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+                pw = normalize_worker_id(str(payload.get("worker") or ""))
+                if pw == w or w_pat.search(str(entry.get("summary") or "")):
+                    return True
+        except OSError:
+            pass
+
+    # Signal 2: crash-safe clean zero-compile session
+    tail_lines = _slice_latest_session_tail(tail_txt)
+    body = "\n".join(tail_lines).strip()
+    if len(body) < 120 or _CRASH_TAIL_RE.search(body):
+        return False
+    start_ep = _latest_session_start_epoch(tail_txt)
+    if start_ep is None or (log_mtime - start_ep) < 30.0:
+        return False
+
+    ev_path = cfg.paths.events_file
+    if not is_link_or_junction(ev_path) and ev_path.is_file():
+        try:
+            est = ev_path.stat()
+            with ev_path.open("rb") as fh:
+                if est.st_size > 65536:
+                    fh.seek(est.st_size - 65536)
+                ev_tail = fh.read(65536).decode("utf-8", errors="replace")
+            for line in ev_tail.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if normalize_worker_id(str(ev.get("worker") or "")) != w:
+                    continue
+                ev_ep = _event_epoch(ev)
+                if ev_ep is None or ev_ep < start_ep - 2.0:
+                    continue
+                ev_name = str(ev.get("event") or ev.get("kind") or "").strip().lower()
+                if ev_name in _WORK_EVENT_NAMES or ev_name.startswith(("compile", "handoff", "submit")):
+                    return False
+        except OSError:
+            pass
+    return True
 
 
 _QUEUE_SUPPLY_FP_FILE = ".queue_supply_fp.json"
@@ -592,6 +718,7 @@ def idle_exit_backoff_remaining_sec(
     *,
     now: float | None = None,
     idle_cooldown_sec: float = 900.0,
+    worker: str = "",
 ) -> float:
     """Return remaining backoff seconds for a worker that cleanly exited on exhausted supply."""
     if log_path is None:
@@ -608,7 +735,8 @@ def idle_exit_backoff_remaining_sec(
     except OSError:
         return 0.0
     if not detect_idle_no_supply_exit(tail_txt):
-        return 0.0
+        if not worker or not _worker_had_dry_bus_or_zero_compile_exit(cfg, worker, tail_txt, float(st.st_mtime)):
+            return 0.0
     cur_now = time.time() if now is None else float(now)
     log_mtime = float(st.st_mtime)
     elapsed = max(0.0, cur_now - log_mtime)

@@ -2249,6 +2249,80 @@ class TestDevTelemetry(unittest.TestCase):
             http_util.clear_desk_steps_paused(self.cfg)
             dispatch_mod._QUEUE_SUPPLY_STATE.clear()
 
+    def test_idle_exit_backoff_worker_bus_and_zero_compile_fallback(self) -> None:
+        import os
+        from datetime import datetime, timezone
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        base_t = 1_700_300_000.0
+        start_iso = datetime.fromtimestamp(base_t - 90.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        generic_prose = (
+            f"=== lts-fleet pool start @ {start_iso} | cwd=ws ===\n"
+            "Finished checking the open items listed in the queue across all tiers and families. "
+            "Every statement I opened required an unresolved theorem or large computation, so I finished cleanly without claiming anything.\n"
+        )
+        gen_log = self.cfg.paths.root / "solver_n_generic.log"
+        gen_log.write_text(generic_prose, encoding="utf-8")
+        os.utime(gen_log, (base_t, base_t))
+        strat_p = self.cfg.paths.claims_dir / "strategy.json"
+        if strat_p.exists():
+            os.utime(strat_p, (base_t - 120.0, base_t - 120.0))
+
+        # Without worker arg, generic prose doesn't trigger regex backoff
+        self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, gen_log, now=base_t + 60.0), 0.0)
+        # With worker="n" and zero compile/handoff/submit events, backs off cleanly
+        self.assertGreater(
+            dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, gen_log, now=base_t + 60.0, worker="n"),
+            800.0,
+        )
+
+        # Compile event during that session disables zero-compile backoff
+        ev_file = self.cfg.paths.events_file
+        ev_file.parent.mkdir(parents=True, exist_ok=True)
+        ev_file.write_text(
+            json.dumps({"ts_epoch": base_t - 30.0, "worker": "n", "event": "compile"}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, gen_log, now=base_t + 60.0, worker="n"),
+            0.0,
+        )
+        ev_file.unlink(missing_ok=True)
+
+        # Crash markers disable zero-compile backoff even with >120 chars and no work events
+        crash_log = self.cfg.paths.root / "solver_n_crash.log"
+        crash_log.write_text(
+            generic_prose + "Traceback (most recent call last):\n  File 'x.py', line 1\nRuntimeError: boom\n",
+            encoding="utf-8",
+        )
+        os.utime(crash_log, (base_t, base_t))
+        self.assertEqual(
+            dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, crash_log, now=base_t + 60.0, worker="n"),
+            0.0,
+        )
+
+        # Structured POOL_DRY bus event backs off even short prose
+        short_log = self.cfg.paths.root / "solver_n_short.log"
+        short_log.write_text(f"=== lts-fleet pool start @ {start_iso} | cwd=ws ===\nDone.\n", encoding="utf-8")
+        os.utime(short_log, (base_t, base_t))
+        bus_path = self.cfg.paths.claims_dir / "armada_bus.jsonl"
+        bus_path.write_text(
+            json.dumps(
+                {
+                    "ts_epoch": base_t - 15.0,
+                    "event_type": "POOL_DRY",
+                    "summary": "solver-n scan finished",
+                    "payload": {"worker": "n"},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertGreater(
+            dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, short_log, now=base_t + 60.0, worker="n"),
+            800.0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

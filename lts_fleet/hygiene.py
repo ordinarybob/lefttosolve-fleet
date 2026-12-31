@@ -3114,7 +3114,7 @@ def run_hygiene_tick(
                                 and p_name not in auth_cleared_pools
                             ):
                                 lp_raw = str(we.get("log_path") or "").strip()
-                                if lp_raw and idle_exit_backoff_remaining_sec(cfg, Path(lp_raw), now=now) > 0.0:
+                                if lp_raw and idle_exit_backoff_remaining_sec(cfg, Path(lp_raw), now=now, worker=wid) > 0.0:
                                     continue
                             rkey = f"{p_name}:{wid}"
                             hist = restarts_map.get(rkey, [])
