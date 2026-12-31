@@ -2711,3 +2711,57 @@ test("Settings payload preserves dynamic depth and idle defaults without removed
   assert.equal(payload.discovery.block_depth_gte, 4);
   assert.equal(payload.overseer.idle_warn_minutes, 10);
 });
+
+test("Problem Solvers table locks column widths and prevents mid-word status breaks", () => {
+  const webDir = path.dirname(APP_JS_PATH);
+  const indexHtml = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
+  const appCss = fs.readFileSync(path.join(webDir, "app.css"), "utf8");
+  assert.match(indexHtml, /<table class="data-table solvers-table">/);
+  for (const colClass of [
+    "col-solver",
+    "col-app",
+    "col-model",
+    "col-problem",
+    "col-activity",
+    "col-solved",
+    "col-status",
+    "col-action",
+  ]) {
+    assert.match(indexHtml, new RegExp(`<col class="${colClass}"\\s*/>`));
+  }
+  assert.match(appCss, /\.solvers-table\s*\{[^}]*table-layout:\s*fixed;/);
+  assert.match(
+    appCss,
+    /\.solvers-table\s+\.solver-status-cell\s+\.badge\s*\{[^}]*white-space:\s*nowrap;[^}]*overflow-wrap:\s*normal;/
+  );
+
+  const sb = makeSandbox({
+    prefillElements: [["ov-workers-tbody", "tbody"]],
+  });
+  sb.exports.renderOverview({
+    initialized: true,
+    pools: [{ name: "default", harness: "codex", mode: "cli_dispatch", running_count: 1, workers: [{ worker: "a", running: true, mode: "cli_dispatch" }] }],
+    audit: {
+      backend: "local",
+      daemons: { running_count: 3 },
+      workers: [
+        {
+          worker: "a",
+          state: "COMPILING",
+          harness: "codex",
+          idle_min: 0,
+          active_compile_slot: "slot-1",
+          active_compile_file: "NoThinTileB.lean",
+          active_compile_age_sec: 12,
+          active_claims: [{ problem: "oeis-a186080.R2.H2", age_min: 4 }],
+          flags: [],
+        },
+      ],
+    },
+  });
+  const tbodyHtml = sb.document.getElementById("ov-workers-tbody").innerHTML;
+  assert.match(tbodyHtml, /solver-status-stack/);
+  assert.match(tbodyHtml, /solver-problem-id/);
+  assert.match(tbodyHtml, /solver-live-compile-text/);
+  assert.match(tbodyHtml, /Checking NoThinTileB\.lean \(12s\)/);
+});

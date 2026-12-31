@@ -3100,7 +3100,7 @@
               ? claims
                   .map(
                     (c) =>
-                      `<span class="mono">${esc(c.problem)}</span> <span class="muted small">(${esc(c.age_min)}m${isStoppedCli ? " · stopped" : ""})</span>`
+                      `<span class="mono solver-problem-id" title="${esc(c.problem)}">${esc(c.problem)}</span> <span class="muted small solver-problem-age">(${esc(c.age_min)}m${isStoppedCli ? " · stopped" : ""})</span>`
                   )
                   .join("<br>")
               : isStoppedCli || isWorkerCooling || isPaused || fleetBlockedExt || !hasEverRun
@@ -3142,7 +3142,7 @@
             }
             const liveCompileHtml =
               w.active_compile_slot && w.active_compile_file
-                ? `<div class="solver-live-compile mono">Checking ${esc(w.active_compile_file)} (${esc(w.active_compile_age_sec || 0)}s)</div>`
+                ? `<div class="solver-live-compile mono" title="Checking ${esc(w.active_compile_file)} (${esc(w.active_compile_age_sec || 0)}s)"><span class="solver-live-compile-text">Checking ${esc(w.active_compile_file)} (${esc(w.active_compile_age_sec || 0)}s)</span></div>`
                 : "";
             const subBits = [`${esc(compN)} check${compN === 1 ? "" : "s"}`];
             if (passN > 0) subBits.push(`<span class="check-pass">${esc(passN)} pass</span>`);
@@ -3150,7 +3150,7 @@
             if (hoN > 0) subBits.push(`${esc(hoN)} handed off`);
             const activitySubHtml =
               compN > 0 || hoN > 0 || failN > 0
-                ? `<div class="small muted">Last ${esc(winMin)}m: ${subBits.join(" · ")}</div>`
+                ? `<div class="small muted solver-activity-sub">Last ${esc(winMin)}m: ${subBits.join(" · ")}</div>`
                 : "";
             const solvesHtml = `<div class="solver-out-row">${line1Parts.join(" ")}</div>${liveCompileHtml}${activitySubHtml}`;
 
@@ -3275,14 +3275,14 @@
               : `<span class="solver-model-effort muted" title="${esc(eTip)}">Effort: App default</span>`;
 
             return `<tr>
-              <td class="mono"><strong>solver-${esc(w.worker)}</strong></td>
-              <td>${appCellHtml}</td>
+              <td class="mono solver-id-cell"><strong>solver-${esc(w.worker)}</strong></td>
+              <td class="solver-app-cell">${appCellHtml}</td>
               <td class="solver-model-cell">${modelHtml}${effortHtml}</td>
-              <td>${claimsHtml}</td>
-              <td class="small muted">${esc(lastActTxt)}</td>
-              <td>${solvesHtml}</td>
-              <td><div class="btn-row">${statusParts.join("")}</div></td>
-              <td class="col-right"><div class="btn-row">${actionParts.join("")}</div></td>
+              <td class="solver-problem-cell">${claimsHtml}</td>
+              <td class="small muted solver-activity-cell">${esc(lastActTxt)}</td>
+              <td class="solver-solved-cell">${solvesHtml}</td>
+              <td class="solver-status-cell"><div class="btn-row solver-status-stack">${statusParts.join("")}</div></td>
+              <td class="col-right solver-action-cell"><div class="btn-row solver-action-row">${actionParts.join("")}</div></td>
             </tr>`;
           })
           .join("");

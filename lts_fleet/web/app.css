@@ -1043,7 +1043,7 @@ body::before {
   background: transparent;
   border: none;
   max-width: 100%;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   white-space: normal;
 }
 .badge-accent::before,
@@ -1268,13 +1268,22 @@ body::before {
   border: 1px solid var(--border-strong);
 }
 .solver-live-compile {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 5px;
   font-size: 11px;
   font-weight: 600;
   color: var(--accent-hover);
   margin-top: 2px;
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+}
+.solver-live-compile-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .solver-live-compile::before {
   content: "";
@@ -1407,6 +1416,93 @@ body::before {
 .col-right { text-align: right; white-space: nowrap; }
 .col-right .btn-row { justify-content: flex-end; }
 .empty-cell { text-align: center; color: var(--text-muted); padding: 18px !important; }
+
+.solvers-table {
+  table-layout: fixed;
+  width: 100%;
+  min-width: 960px;
+}
+.solvers-table th {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.solvers-table td {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.solvers-table col.col-solver { width: 78px; }
+.solvers-table col.col-app { width: 74px; }
+.solvers-table col.col-model { width: 116px; }
+.solvers-table col.col-problem { width: auto; }
+.solvers-table col.col-activity { width: 96px; }
+.solvers-table col.col-solved { width: 204px; }
+.solvers-table col.col-status { width: 114px; }
+.solvers-table col.col-action { width: 124px; }
+
+.solvers-table .solver-id-cell,
+.solvers-table .solver-app-cell {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.solvers-table .solver-model-cell {
+  white-space: nowrap;
+  overflow: hidden;
+}
+.solvers-table .solver-model-name,
+.solvers-table .solver-model-effort {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.solvers-table .solver-problem-cell {
+  overflow: hidden;
+}
+.solvers-table .solver-problem-id {
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.solvers-table .solver-problem-age {
+  white-space: nowrap;
+}
+.solvers-table .solver-activity-cell {
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+  font-variant-numeric: tabular-nums;
+}
+.solvers-table .solver-solved-cell {
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+}
+.solvers-table .solver-activity-sub {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.solvers-table .solver-status-stack {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  flex-wrap: nowrap;
+}
+.solvers-table .solver-status-cell .badge {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.solvers-table .solver-action-row {
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.solvers-table .solver-action-cell .btn,
+.solvers-table .solver-action-cell .badge-btn {
+  white-space: nowrap;
+}
 
 /* Overseer Feed */
 .flags-row {
