@@ -5046,6 +5046,46 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(len(list(self.cfg.paths.handoff_pending.glob("*.json"))), 0)
         self.assertEqual(len(list(self.cfg.paths.handoff_done.glob("*.json"))), 2)
 
+    def test_poison_pill_mo104444_blocked_and_hygiene_cleans_git_lock_during_active_compiles(self) -> None:
+        from lts_fleet.claims import RC_TIER3_BLOCKED, claim_problem, is_filtered_target_name
+        from lts_fleet.hygiene import run_hygiene_tick
+
+        self.assertTrue(is_filtered_target_name("mo-104444"))
+        self.assertTrue(is_filtered_target_name("mo-104444.R1.H1"))
+        cres = claim_problem(self.cfg, "a", "mo-104444")
+        self.assertFalse(cres.ok)
+        self.assertEqual(cres.exit_code, RC_TIER3_BLOCKED)
+
+        git_dir = self.cfg.paths.oma_root / ".git"
+        git_dir.mkdir(parents=True, exist_ok=True)
+        shallow_lock = git_dir / "shallow.lock"
+        shallow_lock.write_text("stale-content", encoding="utf-8")
+        old_ts = time.time() - 600.0
+        os.utime(shallow_lock, (old_ts, old_ts))
+
+        host = HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)
+        # While send_lock is live, shallow.lock must remain untouched
+        with mock.patch("lts_fleet.setup_init._is_provision_lock_live", return_value=(False, "")), \
+             mock.patch("lts_fleet.hygiene._is_send_lock_live", return_value=True), \
+             mock.patch("lts_fleet.hygiene._has_live_compile_slots", return_value=True), \
+             mock.patch("lts_fleet.overseer.probe_host", return_value=host), \
+             mock.patch("lts_fleet.overseer.check_live_race_status", return_value=({}, True, "")):
+            run_hygiene_tick(self.cfg, state={})
+        self.assertTrue(shallow_lock.exists(), "send_live must protect shallow.lock")
+
+        # While compile slots are busy (send_lock idle), hygiene STILL cleans >300s stale git lock
+        with mock.patch("lts_fleet.setup_init._is_provision_lock_live", return_value=(False, "")), \
+             mock.patch("lts_fleet.hygiene._is_send_lock_live", return_value=False), \
+             mock.patch("lts_fleet.hygiene._has_live_compile_slots", return_value=True), \
+             mock.patch("lts_fleet.overseer.probe_host", return_value=host), \
+             mock.patch("lts_fleet.overseer.check_live_race_status", return_value=({}, True, "")):
+            res = run_hygiene_tick(self.cfg, state={})
+        self.assertFalse(shallow_lock.exists(), "active compile slots must not starve stale git lock cleanup")
+        self.assertIn(
+            "open-math-agents:shallow.lock",
+            (res.get("hygiene") or {}).get("cleaned_git_locks") or [],
+        )
+
     def test_submitter_materialize_cached_batch_item_real_git_repo(self) -> None:
         import base64
         import hashlib

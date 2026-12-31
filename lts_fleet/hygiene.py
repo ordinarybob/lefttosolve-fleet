@@ -3046,17 +3046,21 @@ def run_hygiene_tick(
         run_slow_maint = bool(force_all or (now - last_prune_pre) >= _MAINTENANCE_INTERVAL_SEC)
         cleaned_git_locks: list[str] = []
         interrupted_recovery: dict[str, Any] = {}
+        if not prov_live and not send_live:
+            try:
+                lock_clean = cleanup_stale_git_and_batch_locks(
+                    cfg,
+                    stale_sec=(120.0 if (run_slow_maint and not slots_live) else 300.0),
+                )
+                cleaned_git_locks = list(lock_clean.get("git_locks") or [])
+                for bl in lock_clean.get("batch_locks") or []:
+                    lbl_norm = bl.replace(":", "/", 1)
+                    if lbl_norm not in cleaned_batch_locks:
+                        cleaned_batch_locks.append(lbl_norm)
+            except Exception as exc:
+                _record_tick_error(tick_errors, warnings, "git_locks_cleanup", exc)
         if not prov_live and not send_live and not slots_live:
             if run_slow_maint:
-                try:
-                    lock_clean = cleanup_stale_git_and_batch_locks(cfg, stale_sec=120.0)
-                    cleaned_git_locks = list(lock_clean.get("git_locks") or [])
-                    for bl in lock_clean.get("batch_locks") or []:
-                        lbl_norm = bl.replace(":", "/", 1)
-                        if lbl_norm not in cleaned_batch_locks:
-                            cleaned_batch_locks.append(lbl_norm)
-                except Exception as exc:
-                    _record_tick_error(tick_errors, warnings, "git_locks_cleanup", exc)
                 try:
                     if cfg.config_path.is_file():
                         params = inspect.signature(auto_heal_workspace).parameters

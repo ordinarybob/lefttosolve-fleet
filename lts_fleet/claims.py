@@ -117,6 +117,7 @@ NON_MATH_KEYWORDS: tuple[str, ...] = (
     "bb84",
     "weakcosmiccensorship",
     "rsa2048",
+    "mo-104444",
 )
 
 _TIER3_CONJECTURE_RE = re.compile(
