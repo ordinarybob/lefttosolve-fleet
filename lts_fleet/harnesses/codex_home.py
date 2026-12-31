@@ -373,6 +373,9 @@ def build_lean_codex_config_toml(
     mcp_entry = dict(build_mcp_server_entry(cfg))
     mcp_entry["startup_timeout_sec"] = 30
     mcp_entry["tool_timeout_sec"] = 300
+    mcp_env = dict(mcp_entry.get("env") or {})
+    mcp_env.setdefault("GIT_CONFIG_PARAMETERS", "'safe.directory=*'")
+    mcp_entry["env"] = mcp_env
     doc["mcp_servers"] = {MCP_SERVER_NAME: mcp_entry}
 
     doc["projects"] = {p: {"trust_level": "trusted"} for p in _trusted_project_paths(cfg)}

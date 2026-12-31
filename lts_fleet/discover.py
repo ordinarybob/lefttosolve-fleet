@@ -1036,6 +1036,24 @@ def _ours_done_problems(cfg: FleetConfig) -> set[str]:
             for pid in extract_handoff_problem_ids(jf, include_reductions=False):
                 if pid and not is_reduction_id(pid):
                     ours.add(pid)
+    # Include credited/on-hold proof IDs scraped from the account profile so fresh workspaces surface P0_own_partial.
+    for prof_name, list_key in (("profile_snapshot.json", "known_credited_ids"), ("credited_archive.json", "ids")):
+        prof_path = cfg.paths.claims_dir / prof_name
+        if not prof_path.is_file() or is_link_or_junction(prof_path):
+            continue
+        try:
+            raw_prof = json.loads(prof_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        raw_ids = raw_prof if isinstance(raw_prof, list) else (raw_prof.get(list_key) if isinstance(raw_prof, dict) else None)
+        if not isinstance(raw_ids, list):
+            continue
+        for raw_id in raw_ids:
+            if not isinstance(raw_id, str):
+                continue
+            pid = clean_problem_id(raw_id)
+            if pid and not is_reduction_id(pid):
+                ours.add(pid)
     return ours
 
 
@@ -3176,7 +3194,7 @@ def _build_tree_queue(
                 unver_nonempty.append(it)
         return ver, unver_nonempty, unver_empty
 
-    p3_hi_w = 4 if prefer_untouched else 2
+    p3_hi_w = 2 if prefer_untouched else 1
     split_map = {k: _split_bucket(tier_buckets[k]) for k in ("P3_high_gems", "P0_own_partial", "P0a_known_closers", "P1_curated_catalog", "P2_fresh_sweep", "P3_other_gems")}
 
     def _blend_part(part_idx: int, limit: int) -> list[dict[str, Any]]:
@@ -3184,11 +3202,11 @@ def _build_tree_queue(
             return []
         return _blend_weighted_slates(
             [
-                (p3_hi_w, _rr_urgent_first(split_map["P3_high_gems"][part_idx])),
-                (2, _rr_urgent_first(split_map["P0_own_partial"][part_idx])),
-                (2, _rr_urgent_first(split_map["P0a_known_closers"][part_idx])),
+                (4, _rr_urgent_first(split_map["P0_own_partial"][part_idx])),
+                (3, _rr_urgent_first(split_map["P0a_known_closers"][part_idx])),
+                (3, _rr_urgent_first(split_map["P2_fresh_sweep"][part_idx])),
                 (2, _rr_urgent_first(split_map["P1_curated_catalog"][part_idx])),
-                (2, _rr_urgent_first(split_map["P2_fresh_sweep"][part_idx])),
+                (p3_hi_w, _rr_urgent_first(split_map["P3_high_gems"][part_idx])),
                 (1, _rr_urgent_first(split_map["P3_other_gems"][part_idx])),
             ],
             limit=limit,
@@ -4197,9 +4215,9 @@ def next_targets(
                 tier_rank = 0
             elif t_str == "P0a_known_closers":
                 tier_rank = 1
-            elif t_str == "P3_untouched_gems":
-                tier_rank = 2
             elif t_str == "P1_curated_catalog":
+                tier_rank = 2
+            elif t_str == "P2_fresh_sweep":
                 tier_rank = 3
             else:
                 tier_rank = 4

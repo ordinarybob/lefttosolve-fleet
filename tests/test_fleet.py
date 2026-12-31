@@ -2597,6 +2597,86 @@ class FleetCoreTests(unittest.TestCase):
             self.assertFalse(ok_nb, f"{sub} >512 KiB unexpectedly accepted")
             self.assertIn("OVER_MAX_BYTES", msg_nb)
 
+    def test_git_safe_directory_env_and_profile_own_partial_ranking(self) -> None:
+        from lts_fleet import discover, resources
+
+        # 1. _env_with_git_safe_directory injects safe.directory=* for git only
+        git_env = resources._env_with_git_safe_directory(["git", "status"], {"PATH": "x"})
+        self.assertIsNotNone(git_env)
+        self.assertIn("safe.directory=*", str(git_env.get("GIT_CONFIG_PARAMETERS") or ""))
+        self.assertEqual(
+            resources._env_with_git_safe_directory(["python", "-c", "1"], {"PATH": "x"}),
+            {"PATH": "x"},
+        )
+
+        # 2. _ours_done_problems includes known_credited_ids from profile_snapshot.json (skipping bare reductions)
+        self.cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.paths.claims_dir / "profile_snapshot.json").write_text(
+            json.dumps(
+                {
+                    "known_credited_ids": [
+                        "mo-12345.R1.H1",
+                        "mo-12345.R1",
+                        "oeis-a999999.R2.H2",
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        ours = discover._ours_done_problems(self.cfg)
+        self.assertIn("mo-12345.R1.H1", ours)
+        self.assertIn("oeis-a999999.R2.H2", ours)
+        self.assertNotIn("mo-12345.R1", ours)
+
+        # 3. tier="any" ranks P0_own_partial > P2_fresh_sweep (clean H1/H2) > P3_untouched_gems
+        self.cfg.paths.tree_queue.write_text(
+            json.dumps(
+                {
+                    "refreshed_epoch": int(time.time()),
+                    "items": [
+                        {
+                            "tier": "P3_untouched_gems",
+                            "rid": "untouched-p3.R1",
+                            "root": "untouched-p3",
+                            "depth": 1,
+                            "open_leaves": 2,
+                            "open_hs": ["H1", "H2"],
+                            "targets": ["untouched-p3.R1.H1"],
+                            "tractability_score": 90.0,
+                        },
+                        {
+                            "tier": "P2_fresh_sweep",
+                            "rid": "fresh-p2.R1",
+                            "root": "fresh-p2",
+                            "depth": 1,
+                            "open_leaves": 1,
+                            "open_hs": ["H2"],
+                            "targets": ["fresh-p2.R1.H2"],
+                            "tractability_score": 50.0,
+                        },
+                        {
+                            "tier": "P0_own_partial",
+                            "rid": "own-p0.R1",
+                            "root": "own-p0",
+                            "depth": 1,
+                            "open_leaves": 1,
+                            "open_hs": ["H2"],
+                            "targets": ["own-p0.R1.H2"],
+                            "tractability_score": 20.0,
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        ranked = [
+            x["target"]
+            for x in discover.next_targets(
+                self.cfg, worker="a", mode="tree", live_pending_check=False, unsharded=True
+            )
+        ]
+        self.assertEqual(ranked, ["own-p0.R1.H2", "fresh-p2.R1.H2", "untouched-p3.R1.H1"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

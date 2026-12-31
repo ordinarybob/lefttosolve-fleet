@@ -1321,6 +1321,11 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
         "LTS_POOL_NAME": pool_name,
         "PYTHONUTF8": "1",
     }
+    _existing_gcp = os.environ.get("GIT_CONFIG_PARAMETERS", "").strip()
+    if "safe.directory" not in _existing_gcp:
+        env["GIT_CONFIG_PARAMETERS"] = (
+            f"{_existing_gcp} 'safe.directory=*'" if _existing_gcp else "'safe.directory=*'"
+        )
     if harness == "codex":
         env["CODEX_HOME"] = str(fleet_codex_home_dir(cfg))
 
@@ -2680,6 +2685,11 @@ def build_overseer_launch_bundle(
         "LTS_HARNESS": h,
         "PYTHONUTF8": "1",
     }
+    _existing_gcp = os.environ.get("GIT_CONFIG_PARAMETERS", "").strip()
+    if "safe.directory" not in _existing_gcp:
+        env["GIT_CONFIG_PARAMETERS"] = (
+            f"{_existing_gcp} 'safe.directory=*'" if _existing_gcp else "'safe.directory=*'"
+        )
     if h == "all":
         env["LTS_RUNNER_HARNESS"] = effective_runner
     if effective_runner == "codex":

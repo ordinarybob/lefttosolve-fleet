@@ -1572,6 +1572,24 @@ class ManagedProcResult:
     rss_exceeded: bool = False
 
 
+def _env_with_git_safe_directory(cmd: list[str], env: dict[str, str] | None) -> dict[str, str] | None:
+    """Inject `GIT_CONFIG_PARAMETERS='safe.directory=*'` for direct `git` invocations."""
+    if not cmd:
+        return env
+    exe = os.path.basename(str(cmd[0])).lower()
+    if exe.endswith(".exe"):
+        exe = exe[:-4]
+    if exe != "git":
+        return env
+    merged = dict(os.environ if env is None else env)
+    cur = str(merged.get("GIT_CONFIG_PARAMETERS") or "").strip()
+    if not cur:
+        merged["GIT_CONFIG_PARAMETERS"] = "'safe.directory=*'"
+    elif "safe.directory" not in cur:
+        merged["GIT_CONFIG_PARAMETERS"] = f"{cur} 'safe.directory=*'"
+    return merged
+
+
 def run_managed_subprocess(
     cmd: list[str],
     *,
@@ -1583,9 +1601,10 @@ def run_managed_subprocess(
 ) -> ManagedProcResult:
     """Run a subprocess in an isolated process group / Win32 Job Object and kill the full tree on timeout or interrupt."""
     final_cmd = apply_nice_prefix(cmd, budget) if budget is not None else list(cmd)
+    eff_env = _env_with_git_safe_directory(list(cmd), env)
     kwargs: dict[str, Any] = {
         "cwd": str(cwd) if cwd else None,
-        "env": env,
+        "env": eff_env,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
     }
