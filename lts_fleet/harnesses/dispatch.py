@@ -138,7 +138,7 @@ _UPSTREAM_NON_LLM_LINE_RE = re.compile(
     r"(?i)(?:"
     r"github\.com|api\.github\.com|codex_apps/github|github\.(?:fetch_file|search_prs|list_pr)|"
     r"\bgithub(?:'s)?\b|\braw\s+file\s+server\b|not\s+the\s+rate[\s_-]?limited\b|"
-    r"lefttosolve\.com|\bapi_429_backoff\b|\bshared\s+api\b|\bsite(?:'s)?\s+(?:api|desk|rate[\s_-]?limit)\b|"
+    r"lefttosolve\.com|\bapi_429_backoff\b|\bshared\s+api\b|\bsite(?:'s)?\b[^\n]{0,32}\b(?:api|desk|rate[\s_-]?limit(?:ed)?)\b|\b(?:already|upstream|shared|external)\s+rate[\s_-]?limit(?:ed)?\b|\brate[\s_-]?limited\s+(?:api|endpoint|server|site)\b|"
     r"rpc\s+failed|curl\s+22|git\s+fetch|ls-remote|"
     r"upstream\s+conflict|pre-send\s+git\s+fetch|\boma\.sh\b|\boma:"
     r")"
@@ -465,7 +465,10 @@ _IDLE_NO_SUPPLY_EXIT_RE = re.compile(
     r"|\bsupply\s+is\s+(?:gone|exhausted)\b"
     r"|\bsame\s+exhausted\s+queues?\b"
     r"|\bmarking\s+`?[a-z0-9_-]+`?\s+as\s+having\s+no\s+work\b"
-    r"|\bwill\s+pick\s+up\s+work\s+again\s+once\s+(?:new|the\s+overseer)\b)"
+    r"|\bwill\s+pick\s+up\s+work\s+again\s+once\s+(?:new|the\s+overseer)\b"
+    r"|\bnothing\s+left\s+that\s+can\s+be\s+proved\b"
+    r"|\bstopped\s+instead\s+of\s+(?:repeating|re-?scanning)\b"
+    r"|\bending\s+here\s+breaks\s+the\s+prompt\b)"
 )
 
 

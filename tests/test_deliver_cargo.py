@@ -300,6 +300,44 @@ class TestCargoGuiEndpointsAndPrefs(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertEqual(fallback["fallback"], "manual_url")
 
+    def test_local_addenda_harvesting_silence_and_deduplication(self) -> None:
+        from lts_fleet.cargo_pack import ensure_local_doc_addenda
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            ensure_local_doc_addenda(ws)
+            with mock.patch.object(dc, "check_gh_cli_status", return_value={"available": False, "authenticated": False, "login": "", "bin": ""}):
+                empty_scan = dc.collect_cargo_candidates(ws, cfg=None)
+            self.assertEqual(
+                [c for c in empty_scan["candidates"] if c["source"] in ("LOCAL_PATTERNS.md", "LOCAL_SOP_NOTES.md")],
+                [],
+            )
+
+            (ws / "pack" / "knowledge").mkdir(parents=True, exist_ok=True)
+            (ws / "pack" / "knowledge" / "LEAN4_PATTERNS.md").write_text(
+                "# Patterns\n\n## Shipped Tip\nAlready shipped body.\n",
+                encoding="utf-8",
+            )
+            (ws / "docs" / "LEAN4_PATTERNS.md").write_text(
+                "# Patterns\n\n## Shipped Tip\nAlready shipped body.\n",
+                encoding="utf-8",
+            )
+            (ws / "docs" / "LOCAL_PATTERNS.md").write_text(
+                "# Local\n\n## Shipped Tip\nAlready shipped body.\n\n## Brand New Tip\nUse structural induction.\n",
+                encoding="utf-8",
+            )
+            (ws / "docs" / "LOCAL_SOP_NOTES.md").write_text(
+                "# Local SOP\n\n## Local Rule\nKeep scratch small.\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(dc, "check_gh_cli_status", return_value={"available": False, "authenticated": False, "login": "", "bin": ""}):
+                scan = dc.collect_cargo_candidates(ws, cfg=None)
+            titles = [(c["source"], c["title"]) for c in scan["candidates"]]
+            self.assertIn(("LOCAL_PATTERNS.md", "Brand New Tip"), titles)
+            self.assertIn(("LOCAL_SOP_NOTES.md", "Local Rule"), titles)
+            self.assertNotIn(("LOCAL_PATTERNS.md", "Shipped Tip"), titles)
+            self.assertEqual(sum(1 for _, t in titles if t == "Brand New Tip"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

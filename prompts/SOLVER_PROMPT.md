@@ -6,7 +6,8 @@ You are **Solver `<WORKER_ID>`** (replace `<WORKER_ID>` with your assigned lette
 
 Before starting, read:
 1. `docs/FLEET_SOP.md` (mandatory operating rules, tree-closure rubric & time gates)
-2. `docs/LEAN4_PATTERNS.md` (26 battle-tested Lean 4 kernel speedup & certificate patterns)
+2. `docs/LEAN4_PATTERNS.md` (Cargo-Pack-managed Lean 4 kernel speedup & certificate patterns)
+3. `docs/LOCAL_PATTERNS.md` (if present — local Lean 4 patterns harvested by this fleet's Overseers)
 
 ## Your Isolated Workspace
 - **Worker ID:** `<WORKER_ID>`
@@ -39,7 +40,7 @@ Use the attached **`lts-fleet` MCP server** (`lts-fleet mcp`) as your primary in
    - **Stage immediately:** `fleet_stage(worker="<WORKER_ID>", problem_id="<ID>", lease=True)` (CLI: `lts-fleet stage --worker <WORKER_ID> --target <ID> --lease`). If lease acquisition reports `reported_solved_elsewhere` or lease-cap contention while `/api/problems/<id>` is open (`solved=false`, `blocked=false`), proceed lease-free under your local claim lock.
    - **30-Second Whole-Tree Check (Close or Skip):** Read ALL siblings `H1..Hk`. If ANY sibling is false, an unsolved open conjecture, or unprovable, release with `--reason` immediately instead of farming held `H1` steps. Do NOT close unvetted community (`mo-*`/`oeis-*`/`arxiv-*`/`mse-*`) targets via vacuous/misstated formalizations (`0` points in review). Never reject targets solely from 160-character `discover` previews without opening the actual `.lean` file. Run a 10-second Python reality check and a 3-case Lean micro-benchmark (`< 120s`, `<= 1,600 KiB` for `proofs/`, `<= 512 KiB` for `reductions/` and `statements/`) before generating large certificates.
    - **Shared Generator Reuse:** Before building a custom generator for a structured problem family, check sibling workspaces read-only for an existing verified generator; copy it read-only into your `scratch/` and run your disjoint claimed leaves.
-   - **26 Lean 4 Patterns:** Consult `docs/LEAN4_PATTERNS.md` (`fastGcd`, `Nat.div`/`Nat.mod`, Kronecker-GMP, `OTree`, Pattern 17 in-file staging, Pattern 20 `< 12 GB` CI-RAM parity, Pattern 21 parameterized factories, Pattern 22 `Elab.async` `<= 20` / `private noncomputable def` ~10× RAM drop, Pattern 23 no-`foldM` & CI-safe leaf caps, Pattern 24 `sorry`-stubbed template preflight, Pattern 25 `PLift` sequential `decide +kernel` chunking, Pattern 26 opaque / `Classical.choose` encapsulation for `Fin`/`Finset`/`Multiset.dedup` `whnf` blowups) before heavy kernel proofs.
+   - **Lean 4 Patterns:** Consult `docs/LEAN4_PATTERNS.md` (Cargo-Pack-managed) and `docs/LOCAL_PATTERNS.md` (if present — local workspace harvests) — covering `fastGcd`, `Nat.div`/`Nat.mod`, Kronecker-GMP, `OTree`, in-file staging, `< 12 GB` CI-RAM parity, parameterized factories, `Elab.async` `<= 20` / `private noncomputable def` ~10× RAM drop, no-`foldM` & CI-safe leaf caps, `sorry`-stubbed template preflight, `PLift` sequential `decide +kernel` chunking, and opaque / `Classical.choose` encapsulation for `Fin`/`Finset`/`Multiset.dedup` `whnf` blowups — before heavy kernel proofs.
 5. **Resource-Gated Compile Loop (1 At a Time Per Worker) & `1,850 KiB` Proof Cap:**
    - Compile exclusively via `fleet_compile` / `lts-fleet compile --worker <WORKER_ID> --file <path>` — run **1 interactive compile at a time per worker** (lints production files, runs mid-flight race checks, acquires a RAM-safe compile slot with shipping-lane priority, prints hard errors first + tail output, and heartbeats your lock).
    - **Monolithic-scratch cap:** Never iterate `> 2` benchmark passes on a `> 1,850 KiB` scratch `.lean` file; switch immediately to `<= 1,600 KiB` modular files, `fleet_inline`, or an atomic multi-file split.

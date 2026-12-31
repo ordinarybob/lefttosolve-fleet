@@ -3832,9 +3832,9 @@ def _build_root_queue(
         )
     )
     rr_known = _family_round_robin(known_items, tie_key="id")[:300]
-    rr_fc_open = _family_round_robin(fc_open_items, tie_key="id")[:350]
-    rr_comm = _family_round_robin(comm_items, tie_key="id")[:250]
-    items = _blend_weighted_slates([(4, rr_known), (3, rr_fc_open), (1, rr_comm)], limit=800)
+    rr_comm = _family_round_robin(comm_items, tie_key="id")[:450]
+    rr_fc_open = _family_round_robin(fc_open_items, tie_key="id")[:250]
+    items = _blend_weighted_slates([(5, rr_known), (4, rr_comm), (2, rr_fc_open)], limit=800)
 
     counts = {
         "known": len(known_items),

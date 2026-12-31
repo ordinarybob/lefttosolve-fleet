@@ -1014,14 +1014,34 @@ def _read_doc_resource(cfg: FleetConfig, filename: str) -> str | None:
     bundled = _resolve_bundled_asset_root()
     if bundled is not None:
         candidates.append(bundled / "docs" / filename)
+    text: str | None = None
     for cand in candidates:
         if is_link_or_junction(cand) or not cand.is_file():
             continue
         try:
-            return cand.read_text(encoding="utf-8", errors="replace")
+            text = cand.read_text(encoding="utf-8", errors="replace")
+            break
         except OSError:
             continue
-    return None
+    if text is None:
+        return None
+    companion_map = {
+        "LEAN4_PATTERNS.md": "LOCAL_PATTERNS.md",
+        "FLEET_SOP.md": "LOCAL_SOP_NOTES.md",
+    }
+    comp_name = companion_map.get(filename)
+    if comp_name:
+        comp_path = cfg.paths.root / "docs" / comp_name
+        if not is_link_or_junction(comp_path) and comp_path.is_file():
+            try:
+                local_text = comp_path.read_text(encoding="utf-8", errors="replace")
+                from .deliver_cargo import _split_markdown_sections
+
+                if _split_markdown_sections(local_text):
+                    text = f"{text.rstrip()}\n\n---\n\n{local_text.strip()}\n"
+            except OSError:
+                pass
+    return text
 
 
 def _build_tool_definitions() -> list[dict[str, Any]]:
@@ -2470,7 +2490,7 @@ class FleetMcpDispatcher:
                 f"> **Owned Pools & Workers (`{len(h_workers)}`):** {h_pools_desc}\n"
                 f"> **Harness-Local Standing Authority:** You hold full standing authority across all phases to audit, "
                 f"spot-check primary `.lean` artifacts, systematize recurring friction (`claims/systematization_ledger.jsonl`, "
-                f"`docs/FLEET_SOP.md`, `claims/skip_targets.jsonl`), and directly nudge or redirect workers in your `{harness}` "
+                f"`docs/LOCAL_PATTERNS.md`, `docs/LOCAL_SOP_NOTES.md`, `claims/skip_targets.jsonl`; keep `docs/FLEET_SOP.md` and `docs/LEAN4_PATTERNS.md` Cargo-Pack-managed), and directly nudge or redirect workers in your `{harness}` "
                 f"pools (`{', '.join(h_workers)}`) without stopping to ask permission.\n"
                 f"> **Strict Provider-Boundary Isolation:** Operate strictly inside the `{harness}` provider boundary"
                 f"{other_clause}. Direct nudges, session interventions, and worker lifecycle actions apply ONLY to "

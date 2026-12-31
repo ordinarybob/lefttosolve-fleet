@@ -86,6 +86,8 @@ _STRICT_DOC_PREFIXES: tuple[str, ...] = (
     "docs/releases/",
     "docs/LEAN4_PATTERNS.md",
     "docs/FLEET_SOP.md",
+    "docs/LOCAL_PATTERNS.md",
+    "docs/LOCAL_SOP_NOTES.md",
     "prompts/",
 )
 _REL_WORKERS_TOKEN = ".." + "/workers/"
@@ -719,13 +721,16 @@ def collect_cargo_candidates(
             }
         )
 
-    doc_specs: tuple[tuple[str, str, str], ...] = (
-        ("docs/LEAN4_PATTERNS.md", "lean_pattern", "LEAN4_PATTERNS.md"),
-        ("docs/FLEET_SOP.md", "sop_guardrail", "FLEET_SOP.md"),
-        ("prompts/SOLVER_PROMPT.md", "prompt_refinement", "SOLVER_PROMPT.md"),
-        ("prompts/OVERSEER_PROMPT.md", "prompt_refinement", "OVERSEER_PROMPT.md"),
+    doc_specs: tuple[tuple[str, str, str, str], ...] = (
+        ("docs/LOCAL_PATTERNS.md", "lean_pattern", "LOCAL_PATTERNS.md", "docs/LEAN4_PATTERNS.md"),
+        ("docs/LOCAL_SOP_NOTES.md", "sop_guardrail", "LOCAL_SOP_NOTES.md", "docs/FLEET_SOP.md"),
+        ("docs/LEAN4_PATTERNS.md", "lean_pattern", "LEAN4_PATTERNS.md", "docs/LEAN4_PATTERNS.md"),
+        ("docs/FLEET_SOP.md", "sop_guardrail", "FLEET_SOP.md", "docs/FLEET_SOP.md"),
+        ("prompts/SOLVER_PROMPT.md", "prompt_refinement", "SOLVER_PROMPT.md", "prompts/SOLVER_PROMPT.md"),
+        ("prompts/OVERSEER_PROMPT.md", "prompt_refinement", "OVERSEER_PROMPT.md", "prompts/OVERSEER_PROMPT.md"),
     )
-    for rel, category, label in doc_specs:
+    seen_doc_bodies: set[tuple[str, str]] = set()
+    for rel, category, label, baseline_rel in doc_specs:
         wp = ws / rel
         if not wp.is_file():
             sources_checked.append({"source": label, "present": False, "candidates": 0})
@@ -740,11 +745,11 @@ def collect_cargo_candidates(
             try:
                 from .cargo_pack import resolve_cargo_pack_baseline_doc
 
-                bp = resolve_cargo_pack_baseline_doc(ws, rel)
+                bp = resolve_cargo_pack_baseline_doc(ws, baseline_rel)
             except Exception:
                 bp = None
         if bp is None and baseline_root is not None:
-            bp = baseline_root / rel
+            bp = baseline_root / baseline_rel
         b_txt = ""
         if bp is not None and bp.is_file():
             try:
@@ -757,8 +762,9 @@ def collect_cargo_candidates(
         found = 0
         for idx, (heading, body) in enumerate(_split_markdown_sections(w_txt), 1):
             norm_b = _norm_ws(body)
-            if norm_b in base_bodies:
+            if norm_b in base_bodies or (category, norm_b) in seen_doc_bodies:
                 continue
+            seen_doc_bodies.add((category, norm_b))
             base_match = base_by_heading.get(heading.lower(), "")
             if category == "prompt_refinement" and base_match and _is_boilerplate_diff(body, base_match):
                 continue

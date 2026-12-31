@@ -5656,6 +5656,27 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertFalse(st_bad["ok"])
         self.assertEqual(st_bad["status"], "invalid_name")
 
+        # 6) Orphaned excess submitters above elastic count=10 skip busy submitter-12, reap idle submitter-11, then reap submitter-12 once empty
+        es_path = rem_24.paths.elastic_submitters_file
+        es_path.write_text(json.dumps({"count": 10, "base": 8, "ceiling": 12, "last_scale_epoch": now_t, "idle_since_epoch": now_t}), encoding="utf-8")
+        s12_batch = rem_24.paths.submitter_oma("submitter-12") / ".oma" / "batch"
+        s12_batch.mkdir(parents=True, exist_ok=True)
+        (s12_batch / "queue.tsv").write_text("1000\tproofs/y.lean\t" + ("b" * 40) + "\ty\tnone\n", encoding="utf-8")
+        with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(12)), \
+             mock.patch("lts_fleet.daemon_ctl.stop_named_daemon", return_value={"ok": True}) as m_reap_def:
+            r_keep = _reconcile_elastic_submitters(rem_24, now=now_t + 900.0, halt={}, prov_live=False)
+        self.assertEqual(r_keep["action"], "reaped_orphans")
+        self.assertEqual(r_keep["stopped"], ["submitter-11"])
+        self.assertEqual([c.args[1] for c in m_reap_def.call_args_list], ["submitter-11"])
+
+        (s12_batch / "queue.tsv").write_text("", encoding="utf-8")
+        with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(12)), \
+             mock.patch("lts_fleet.daemon_ctl.stop_named_daemon", return_value={"ok": True}) as m_reap_ok:
+            r_reap = _reconcile_elastic_submitters(rem_24, now=now_t + 905.0, halt={}, prov_live=False)
+        self.assertEqual(r_reap["action"], "reaped_orphans")
+        self.assertEqual(r_reap["stopped"], ["submitter-12", "submitter-11"])
+        self.assertEqual([c.args[1] for c in m_reap_ok.call_args_list], ["submitter-12", "submitter-11"])
+
     def test_hard_partial_reduction_gate_and_closure_telemetry(self) -> None:
         import hashlib
         from lts_fleet.discover import refresh_root_queue

@@ -2702,6 +2702,54 @@ def _reconcile_elastic_submitters(
             if age_s > oldest_pending_sec:
                 oldest_pending_sec = age_s
 
+    def _submitter_index(name: str) -> int:
+        if name == "submitter":
+            return 1
+        if name.startswith("submitter-"):
+            suf = name.split("-", 1)[1]
+            if suf.isdigit():
+                return int(suf)
+        return 0
+
+    def _submitter_has_unsent(sname: str) -> bool:
+        batch_dir = cfg.paths.submitter_oma(sname) / ".oma" / "batch"
+        if not batch_dir.is_dir() or is_link_or_junction(batch_dir):
+            return False
+        if (batch_dir / "send.lock").exists():
+            return True
+        for fn in ("queue.tsv", "sending.tsv"):
+            bf = batch_dir / fn
+            if bf.is_file() and not is_link_or_junction(bf):
+                try:
+                    if any(ln.strip() for ln in bf.read_text(encoding="utf-8", errors="replace").splitlines()):
+                        return True
+                except OSError:
+                    return True
+        return False
+
+    excess_running = [
+        s for s in sorted(running_subs, key=_submitter_index, reverse=True)
+        if _submitter_index(s) > cur_count
+    ]
+    if excess_running:
+        stopped_orphans: list[str] = []
+        for sname in excess_running:
+            if _submitter_has_unsent(sname):
+                continue
+            stop_res = daemon_ctl.stop_named_daemon(cfg, sname, timeout_sec=5.0)
+            if isinstance(stop_res, dict) and stop_res.get("ok"):
+                stopped_orphans.append(sname)
+                log_event(
+                    cfg,
+                    "hygiene",
+                    "elastic_submitters_reaped_orphan",
+                    touch_hb=False,
+                    count=cur_count,
+                    stopped=sname,
+                )
+        if stopped_orphans:
+            return {"action": "reaped_orphans", "count": cur_count, "stopped": stopped_orphans}
+
     if len(running_subs) < cur_count:
         daemon_ctl.up_fleet(cfg, only="submitter", startup_wait_sec=0.5)
         return {"action": "reconcile_up", "target": cur_count}
@@ -2739,23 +2787,7 @@ def _reconcile_elastic_submitters(
                 return {"action": "idle_timer_started", "count": cur_count}
             if (now - idle_since_epoch) >= 600.0 and (now - last_scale_epoch) >= 120.0:
                 sname = f"submitter-{cur_count}"
-                batch_dir = cfg.paths.submitter_oma(sname) / ".oma" / "batch"
-                has_unsent = False
-                if batch_dir.is_dir() and not is_link_or_junction(batch_dir):
-                    if (batch_dir / "send.lock").exists():
-                        has_unsent = True
-                    else:
-                        for fn in ("queue.tsv", "sending.tsv"):
-                            bf = batch_dir / fn
-                            if bf.is_file() and not is_link_or_junction(bf):
-                                try:
-                                    if any(ln.strip() for ln in bf.read_text(encoding="utf-8", errors="replace").splitlines()):
-                                        has_unsent = True
-                                        break
-                                except OSError:
-                                    has_unsent = True
-                                    break
-                if has_unsent:
+                if _submitter_has_unsent(sname):
                     return {"action": "scale_down_deferred_unsent", "submitter": sname}
                 new_count = cur_count - 1
                 _save_state(
@@ -2923,6 +2955,7 @@ def run_hygiene_tick(
                     CLI_DISPATCH_HARNESSES,
                     clear_harness_auth_recovery_state,
                     detect_auth_error,
+                    detect_idle_no_supply_exit,
                     detect_quota_hit,
                     enforce_quota_policy,
                     idle_exit_backoff_remaining_sec,
@@ -3054,6 +3087,8 @@ def run_hygiene_tick(
                                     }
                                     auth_wait_found = True
                                     break
+                                if detect_idle_no_supply_exit(tail_txt):
+                                    continue
                                 quota_reason = detect_quota_hit(1, tail_txt)
                                 if quota_reason:
                                     enforce_quota_policy(

@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "version": "0.5.1",
+  "since_tag": "v0.5.0",
+  "harvested_utc": "2026-12-31T16:56:01Z",
+  "sources_checked": {
+    "docs_diff": {
+      "AGENTS.md": {
+        "present_in_workspace": false
+      },
+      "docs/LEAN4_PATTERNS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 6431,
+        "workspace_only_headings": []
+      },
+      "docs/FLEET_SOP.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 5318,
+        "workspace_only_headings": []
+      },
+      "prompts/SOLVER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -125,
+        "workspace_only_headings": []
+      },
+      "prompts/OVERSEER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -453,
+        "workspace_only_headings": []
+      },
+      "prompts/AGENT_INSTRUCTIONS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -1432,
+        "workspace_only_headings": []
+      }
+    },
+    "systematization_ledger": {
+      "present": true,
+      "fixes": 42,
+      "harvests": 53,
+      "categories": [
+        "released_draft",
+        "milestone_stall",
+        "downstream_limit_parity",
+        "prerequisite_build",
+        "remote_backend_toolchain",
+        "first_send_checkout_lock",
+        "sparse_statement_index",
+        "active_send_lock_reap",
+        "Prime-rich intervals via residue-class L-series comparison (Pattern 27)",
+        "mcp_transport_timeout",
+        "sparse_index_lookup_timeout",
+        "remote_backend_lease_race",
+        "staging",
+        "remote_backend_compile_timeout",
+        "open_pr_overlap",
+        "Construct an accumulation point from frequent blocks of carries (Pattern 28)",
+        "Prove sibling goals with one induction and check the interfaces first (Pattern…",
+        "split_root_discovery",
+        "Encode real addition tables by rational row spans (Pattern 30)",
+        "unsplit_shortlist_truncation",
+        "closing_targets_windows_unicode",
+        "duplicate_unsplit_previews",
+        "remote_backend_setup_refusal",
+        "pending_statement_pr_mismatch",
+        "repeated_unsplit_restart_scans",
+        "codex_windows_sandbox_startup",
+        "retained_claim_after_release",
+        "remote_backend_secondary_catalogs",
+        "Reuse one polynomial evaluation across many blocks (Pattern 31)",
+        "Cancel cross terms by translating within a hyperplane (Pattern 32)",
+        "codex_submitter_prerequisite_sync",
+        "Certify an interval of cycles with one insertion tree (Pattern 33)",
+        "Fix the LCM with two divisors and fill the remaining sum (Pattern 34)",
+        "Pin down an integer quotient before checking parity (Pattern 35)",
+        "Check many exponents with one packed row (Pattern 36)",
+        "Force a token boundary with a long run of zeros (Pattern 37)",
+        "Force agreement along an infinite orbit (Pattern 38)",
+        "Check a residue restriction against coprimality (Pattern 39)",
+        "Check a case split against inherited hypotheses (Pattern 40)",
+        "Check whether the split leaves any integer in range (Pattern 41)"
+      ]
+    },
+    "reap": {
+      "present": true,
+      "totals": {
+        "events_scanned": 20000,
+        "skips_scanned": 4335,
+        "raced_scanned": 236,
+        "results_scanned": 1040,
+        "submit_ok": 142,
+        "skips": 4335,
+        "raced": 287,
+        "submit_fail": 86
+      },
+      "failure_categories": [
+        {
+          "category": "open_conjecture_core",
+          "count": 1172
+        },
+        {
+          "category": "compile_fail",
+          "count": 991
+        },
+        {
+          "category": "size_or_cert_budget",
+          "count": 222
+        },
+        {
+          "category": "submit_fail",
+          "count": 156
+        },
+        {
+          "category": "false_or_misstated",
+          "count": 127
+        },
+        {
+          "category": "oom_or_memory",
+          "count": 113
+        },
+        {
+          "category": "reported_elsewhere",
+          "count": 65
+        },
+        {
+          "category": "rate_limit_429",
+          "count": 29
+        },
+        {
+          "category": "open_pr_duplicate",
+          "count": 26
+        },
+        {
+          "category": "unregistered_4th",
+          "count": 5
+        },
+        {
+          "category": "sorryAx_or_tainted",
+          "count": 2
+        }
+      ],
+      "scratch_patterns": [
+        {
+          "pattern": "decide_kernel_cert",
+          "files": 791
+        },
+        {
+          "pattern": "lean_code_generator",
+          "files": 168
+        },
+        {
+          "pattern": "grind_tactic",
+          "files": 59
+        },
+        {
+          "pattern": "plift_decide_chunking",
+          "files": 46
+        },
+        {
+          "pattern": "opaque_classical_choose",
+          "files": 12
+        },
+        {
+          "pattern": "sat_solver_bridge",
+          "files": 9
+        },
+        {
+          "pattern": "symbolic_cas",
+          "files": 4
+        }
+      ]
+    },
+    "dev_health": {
+      "present": true,
+      "status": "warn",
+      "finding_count": 27,
+      "finding_kinds": [
+        "REFRESHER_SLOW",
+        "API_RATE_LIMIT_BURST",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP"
+      ]
+    },
+    "workspace_extras": {
+      "present": true,
+      "files": [
+        "windows/closing_targets.py",
+        "windows/local_orphan_guard.ps1",
+        "windows/restore_prerequisite.py",
+        "windows/save_released_draft.py"
+      ]
+    },
+    "privacy_scan": {
+      "files_scanned": 116,
+      "passed": true,
+      "host_env_checked": true
+    },
+    "agents_md_audit": {
+      "passed": true,
+      "issues": [],
+      "files_checked": [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "prompts/AGENT_INSTRUCTIONS.md"
+      ]
+    }
+  },
+  "absorbed": [
+    "Hard zero-escape closure gate (PARTIAL_REDUCTION_REFUSED) and closure_breakdown telemetry",
+    "Managed-vs-local Cargo Pack split (LOCAL_PATTERNS.md / LOCAL_SOP_NOTES.md) with automatic claw-back",
+    "Elastic submitters 1-16 with orphan reaping and daemon_ctl import re fix",
+    "idle_no_supply exit backoff, prose-safe quota detection, and root_queue 5:4:2 rebalance",
+    "Consolidated sanitized Lean 4 Patterns 31-72 into Cargo Pack v1.2.0 (Pattern 70 rewritten)"
+  ],
+  "deferred": [
+    "Remote plugin lease rebalance kept workspace-scoped outside core package"
+  ]
+}

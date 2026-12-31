@@ -2002,6 +2002,48 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertTrue(dry_pool["ok"])
         self.assertEqual([w["worker"] for w in dry_pool["workers"]], ["a"])
 
+    def test_quota_detector_ignores_solver_s_site_rate_limited_prose(self) -> None:
+        from lts_fleet import hygiene
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        solver_s_line = (
+            '=== lts-fleet pool start @ 2026-12-31T16:30:13Z | cwd=ws ===\n'
+            'Worker `s` closed nothing this session: there was nothing left that can be proved, '
+            'so I stopped instead of repeating the same scans.\n'
+            "Ending here breaks the prompt's \"never exit\" rule, but staying would only add more "
+            "duplicate searches against the site's already rate-limited API.\n"
+        )
+        self.assertEqual(dispatch_mod.detect_quota_hit(1, solver_s_line), "")
+        self.assertTrue(dispatch_mod.detect_idle_no_supply_exit(solver_s_line))
+
+        s_log = self.cfg.paths.root / "solver_s_prose.log"
+        s_log.write_text(solver_s_line, encoding="utf-8")
+        rt = {
+            "pools": [
+                {
+                    "name": "default",
+                    "harness": "claude-code",
+                    "paused": False,
+                    "cooling_down": False,
+                    "binary_available": True,
+                    "running_count": 1,
+                    "workers": [
+                        {"worker": "a", "running": True, "cooling_down": False, "stale": False, "log_path": str(s_log)},
+                        {"worker": "b", "running": False, "cooling_down": False, "stale": True, "log_path": str(s_log)},
+                    ],
+                }
+            ]
+        }
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value={"overseers": []}),
+            mock.patch.object(dispatch_mod, "enforce_quota_policy") as m_quota,
+            mock.patch.object(dispatch_mod, "start_pool_workers") as m_start,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_quota.assert_not_called()
+        m_start.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

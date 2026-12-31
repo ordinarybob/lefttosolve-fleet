@@ -50,6 +50,22 @@ DOC_APPLY_MAP: dict[str, str] = {
     "knowledge/FLEET_SOP.md": "docs/FLEET_SOP.md",
 }
 DOC_TO_PACK_MAP: dict[str, str] = {v: k for k, v in DOC_APPLY_MAP.items()}
+LOCAL_ADDENDUM_MAP: dict[str, str] = {
+    "docs/LEAN4_PATTERNS.md": "docs/LOCAL_PATTERNS.md",
+    "docs/FLEET_SOP.md": "docs/LOCAL_SOP_NOTES.md",
+}
+LOCAL_ADDENDUM_HEADERS: dict[str, str] = {
+    "docs/LOCAL_PATTERNS.md": (
+        "# Local Lean 4 Patterns (Workspace Addendum)\n\n"
+        "Workspace-specific Lean 4 patterns harvested by local Overseers and Solvers.\n"
+        "Cargo Pack updates never overwrite this file; Deliver Cargo harvests new `##` / `###` sections from here.\n"
+    ),
+    "docs/LOCAL_SOP_NOTES.md": (
+        "# Local Fleet SOP Notes (Workspace Addendum)\n\n"
+        "Workspace-specific operational notes and guardrails added by local Overseers or operators.\n"
+        "Cargo Pack updates never overwrite this file; Deliver Cargo harvests new `##` / `###` sections from here.\n"
+    ),
+}
 ALLOWED_FETCH_HOSTS: frozenset[str] = frozenset(
     {"api.github.com", "raw.githubusercontent.com", "objects.githubusercontent.com"}
 )
@@ -607,6 +623,15 @@ def get_cargo_pack_status(workspace_root: Path | None) -> dict[str, Any]:
                     isinstance(v, dict) and v.get("status") == "kept_customized"
                     for v in docs_info.values()
                 )
+                migrated_docs = sorted(
+                    k
+                    for k, v in docs_info.items()
+                    if isinstance(v, dict) and v.get("status") == "updated_migrated"
+                )
+                local_addenda = {
+                    rel: (not is_link_or_junction(ws / rel) and (ws / rel).is_file())
+                    for rel in LOCAL_ADDENDUM_MAP.values()
+                }
                 return {
                     "ok": True,
                     "repo": PACK_REPO,
@@ -619,6 +644,8 @@ def get_cargo_pack_status(workspace_root: Path | None) -> dict[str, Any]:
                     "rules_loaded": list(state.get("rules_loaded") or []),
                     "docs": docs_info,
                     "has_customized_docs": has_custom,
+                    "migrated_docs": migrated_docs,
+                    "local_addenda": local_addenda,
                     "bundled_version": str(pin.get("pack_version") or "").strip().lstrip("v"),
                     "fleet_version": __version__,
                 }
@@ -635,6 +662,8 @@ def get_cargo_pack_status(workspace_root: Path | None) -> dict[str, Any]:
         "rules_loaded": [],
         "docs": {},
         "has_customized_docs": False,
+        "migrated_docs": [],
+        "local_addenda": {},
         "bundled_version": str(pin.get("pack_version") or "").strip().lstrip("v"),
         "fleet_version": __version__,
     }
@@ -819,13 +848,133 @@ def _baseline_doc_hashes(ws_root: Path, doc_rel: str, prev_state: dict[str, Any]
     return hashes
 
 
+def ensure_local_doc_addenda(workspace_root: Path) -> list[str]:
+    """Create starter local addendum docs if missing (never overwrites existing files)."""
+    ws = Path(workspace_root)
+    if is_link_or_junction(ws):
+        return []
+    created: list[str] = []
+    for local_rel, header in LOCAL_ADDENDUM_HEADERS.items():
+        dst = ws / local_rel
+        try:
+            _check_no_link_path(dst, ws, f"local addendum {local_rel}")
+        except ValueError:
+            continue
+        if dst.exists():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(dst, header)
+        created.append(local_rel)
+    return created
+
+
+def _baseline_doc_texts(ws_root: Path, doc_rel: str) -> list[str]:
+    texts: list[str] = []
+    pack_rel = DOC_TO_PACK_MAP.get(doc_rel)
+    if pack_rel:
+        prev_pack_file = ws_root / PACK_DIR_NAME / pack_rel
+        if not is_link_or_junction(prev_pack_file) and prev_pack_file.is_file():
+            try:
+                texts.append(prev_pack_file.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+    try:
+        from .setup_init import _resolve_bundled_asset_root
+
+        b_root = _resolve_bundled_asset_root()
+        if b_root is not None:
+            bf = b_root / doc_rel
+            if not is_link_or_junction(bf) and bf.is_file():
+                texts.append(bf.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        pass
+    return texts
+
+
+def _extract_custom_markdown_sections(
+    cur_text: str,
+    baseline_texts: list[str],
+    new_text: str,
+) -> list[tuple[str, str]]:
+    """Extract only locally added/modified sections absent from old/bundled/new pack baselines."""
+    from .deliver_cargo import _norm_ws, _split_markdown_sections
+
+    known_bodies = {
+        _norm_ws(body)
+        for txt in (*baseline_texts, new_text)
+        if txt
+        for _, body in _split_markdown_sections(txt)
+    }
+    cur_sections = _split_markdown_sections(cur_text)
+    if cur_sections:
+        out: list[tuple[str, str]] = []
+        for heading, body in cur_sections:
+            norm_b = _norm_ws(body)
+            if norm_b and norm_b not in known_bodies:
+                out.append((heading, body))
+        return out
+    norm_cur = _norm_ws(cur_text)
+    known_whole = {_norm_ws(t) for t in (*baseline_texts, new_text) if t}
+    if not norm_cur or norm_cur in known_whole:
+        return []
+    lines = cur_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    if lines and lines[0].lstrip().startswith("# "):
+        lines = lines[1:]
+    body_without_h1 = "\n".join(lines).strip()
+    if not body_without_h1:
+        return []
+    return [("Migrated Local Notes", f"## Migrated Local Notes\n\n{body_without_h1}")]
+
+
+def _append_sections_to_local_addendum(
+    ws: Path,
+    local_rel: str,
+    sections: list[tuple[str, str]],
+) -> int:
+    """Append deduplicated custom Markdown sections into `local_rel` atomically."""
+    if not sections:
+        return 0
+    from .deliver_cargo import _norm_ws, _split_markdown_sections
+
+    dst = ws / local_rel
+    _check_no_link_path(dst, ws, f"local addendum {local_rel}")
+    if dst.exists() and not dst.is_file():
+        return 0
+    existing = ""
+    if dst.is_file():
+        existing = dst.read_text(encoding="utf-8", errors="replace")
+    if not existing.strip():
+        existing = LOCAL_ADDENDUM_HEADERS.get(local_rel, "# Local Workspace Notes\n")
+    existing_bodies = {_norm_ws(body) for _, body in _split_markdown_sections(existing)}
+    to_add: list[str] = []
+    for _heading, body in sections:
+        norm_b = _norm_ws(body)
+        if not norm_b or norm_b in existing_bodies:
+            continue
+        existing_bodies.add(norm_b)
+        to_add.append(body.strip())
+    if not to_add:
+        return 0
+    merged = existing.rstrip() + "\n\n" + "\n\n".join(to_add) + "\n"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(dst, merged)
+    return len(to_add)
+
+
 def apply_verified_cargo_pack(
     workspace_root: Path,
     verified_bundle: dict[str, Any],
     *,
     force_docs: bool = False,
 ) -> dict[str, Any]:
-    """Atomically apply an already-verified in-memory pack bundle into `workspace_root`."""
+    """Atomically apply an already-verified in-memory pack bundle into `workspace_root`.
+
+    Managed baseline docs (`docs/LEAN4_PATTERNS.md`, `docs/FLEET_SOP.md`) are always
+    updated so repaired or retracted Cargo Pack entries claw back automatically. When
+    `force_docs=False`, any locally added or edited sections are safely migrated into
+    the companion local addendum (`docs/LOCAL_PATTERNS.md` / `docs/LOCAL_SOP_NOTES.md`)
+    before overwriting the managed baseline.
+    """
     if not verified_bundle.get("ok"):
         return verified_bundle
     ws = Path(workspace_root)
@@ -842,8 +991,8 @@ def apply_verified_cargo_pack(
     files: dict[str, bytes] = verified_bundle["files"]
     prev_state = _read_json_regular(pack_dir / PACK_STATE_FILE) or {}
 
-    # Compute doc-application plan before writing pack files so prev hashes stay intact
-    doc_decisions: dict[str, tuple[str, str, bytes | None]] = {}
+    # Compute doc-application & migration plan before writing pack files so prev baselines stay intact
+    doc_plans: dict[str, dict[str, Any]] = {}
     for pack_rel, doc_rel in DOC_APPLY_MAP.items():
         if pack_rel not in files:
             continue
@@ -852,24 +1001,36 @@ def apply_verified_cargo_pack(
         dst = ws / doc_rel
         _check_no_link_path(dst, ws, f"doc {doc_rel}")
         if not dst.exists():
-            doc_decisions[doc_rel] = ("updated", new_sha, new_bytes)
+            doc_plans[doc_rel] = {"status": "updated", "sha": new_sha, "payload": new_bytes, "migrate": []}
             continue
         if not dst.is_file():
-            doc_decisions[doc_rel] = ("kept_customized", "", None)
+            doc_plans[doc_rel] = {"status": "kept_customized", "sha": "", "payload": None, "migrate": []}
             continue
         cur_bytes = dst.read_bytes()
         if not cur_bytes:
-            doc_decisions[doc_rel] = ("updated", new_sha, new_bytes)
+            doc_plans[doc_rel] = {"status": "updated", "sha": new_sha, "payload": new_bytes, "migrate": []}
             continue
         cur_sha = lf_sha256(cur_bytes)
         if cur_sha == new_sha:
-            doc_decisions[doc_rel] = ("unchanged", new_sha, None)
+            doc_plans[doc_rel] = {"status": "unchanged", "sha": new_sha, "payload": None, "migrate": []}
             continue
         allowed_bases = _baseline_doc_hashes(ws, doc_rel, prev_state)
         if force_docs or cur_sha in allowed_bases:
-            doc_decisions[doc_rel] = ("updated", new_sha, new_bytes)
-        else:
-            doc_decisions[doc_rel] = ("kept_customized", cur_sha, None)
+            doc_plans[doc_rel] = {"status": "updated", "sha": new_sha, "payload": new_bytes, "migrate": []}
+            continue
+        cur_text = cur_bytes.decode("utf-8", errors="replace")
+        new_text = new_bytes.decode("utf-8", errors="replace")
+        custom_sections = _extract_custom_markdown_sections(
+            cur_text,
+            _baseline_doc_texts(ws, doc_rel),
+            new_text,
+        )
+        doc_plans[doc_rel] = {
+            "status": "updated_migrated" if custom_sections else "updated",
+            "sha": new_sha,
+            "payload": new_bytes,
+            "migrate": custom_sections,
+        }
 
     for rel, raw in files.items():
         target = pack_dir / rel
@@ -880,14 +1041,31 @@ def apply_verified_cargo_pack(
     _check_no_link_path(manifest_path, ws, "pack manifest")
     atomic_write_bytes(manifest_path, manifest_raw)
 
-    applied_docs: dict[str, dict[str, str]] = {}
-    for doc_rel, (status_lbl, sha_val, payload) in doc_decisions.items():
+    ensure_local_doc_addenda(ws)
+
+    applied_docs: dict[str, dict[str, Any]] = {}
+    migrated_docs: list[str] = []
+    for doc_rel, plan in doc_plans.items():
+        status_lbl = str(plan["status"])
+        sha_val = str(plan["sha"])
+        payload = plan["payload"]
+        sections = plan["migrate"]
         pack_rel = DOC_TO_PACK_MAP[doc_rel]
         new_pack_sha = lf_sha256(files[pack_rel])
+        info: dict[str, Any] = {"status": status_lbl, "sha256": sha_val or new_pack_sha}
+        if sections:
+            local_rel = LOCAL_ADDENDUM_MAP.get(doc_rel, "")
+            if local_rel:
+                added_count = _append_sections_to_local_addendum(ws, local_rel, sections)
+                info["migrated_to"] = local_rel
+                info["migrated_sections"] = added_count
+                if added_count > 0:
+                    migrated_docs.append(doc_rel)
+                else:
+                    info["status"] = "updated"
         if payload is not None:
             dst = ws / doc_rel
             atomic_write_bytes(dst, payload)
-        info: dict[str, str] = {"status": status_lbl, "sha256": sha_val or new_pack_sha}
         if status_lbl == "kept_customized":
             info["pack_sha256"] = new_pack_sha
         applied_docs[doc_rel] = info
@@ -926,6 +1104,7 @@ def apply_verified_cargo_pack(
         "applied_docs": applied_docs,
         "docs": applied_docs,
         "has_customized_docs": has_custom,
+        "migrated_docs": sorted(migrated_docs),
     }
 
 
@@ -959,7 +1138,7 @@ def is_cargo_pack_managed_doc(workspace_root: Path, rel_key: str, current_sha: s
     if state and isinstance(state.get("applied_docs"), dict):
         entry = state["applied_docs"].get(rel_key)
         if isinstance(entry, dict) and str(entry.get("sha256") or "").lower() == norm_sha:
-            if entry.get("status") in ("updated", "unchanged"):
+            if entry.get("status") in ("updated", "unchanged", "updated_migrated"):
                 return True
     pack_file = pack_dir / DOC_TO_PACK_MAP[rel_key]
     return _doc_matches_sha(pack_file, norm_sha)
@@ -1216,6 +1395,7 @@ def auto_update_cargo_pack_if_due(
             "updated": True,
             "version": str(applied.get("pack_version") or latest_ver),
             "preserved_docs": preserved_docs,
+            "migrated_docs": list(applied.get("migrated_docs") or []),
             "error": "",
         }
     except Exception as exc:

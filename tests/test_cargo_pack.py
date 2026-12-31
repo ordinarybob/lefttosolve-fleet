@@ -177,27 +177,55 @@ class TestCargoPackLoadAndSecurity(unittest.TestCase):
             _materialize_workspace_assets(cfg, force_refresh=False)
             self.assertIn("Clean Omega", (ws / "docs" / "LEAN4_PATTERNS.md").read_text(encoding="utf-8"))
 
-            # Customize workspace doc, then sync v0.3.0 -> preserves user edit unless force_docs=True
-            (ws / "docs" / "LEAN4_PATTERNS.md").write_text("# Custom\n\n## My Custom Pattern\nKeep me.\n", encoding="utf-8")
+            # Customize workspace doc, then sync v0.3.0 -> auto-claws-back managed doc & migrates custom section
+            (ws / "docs" / "LEAN4_PATTERNS.md").write_text(
+                "# Patterns\n\n## Pattern 1: Clean Omega\nUse omega cleanly.\n\n## My Custom Pattern\nKeep me.\n",
+                encoding="utf-8",
+            )
             _, fetcher_v3 = _make_pack_payload(
                 pack_version="0.3.0",
                 ref="v0.3.0",
                 files={
-                    "knowledge/LEAN4_PATTERNS.md": b"# Patterns\n\n## Pattern 2: New Pack Doc\nPack v0.3.0.\n",
+                    "knowledge/LEAN4_PATTERNS.md": b"# Patterns\n\n## Pattern 1: Repaired Omega\nRepaired guidance.\n\n## Pattern 2: New Pack Doc\nPack v0.3.0.\n",
                     "knowledge/FLEET_SOP.md": b"# SOP\n\n## Rule 1: Stay Safe\nNever use native_decide.\n",
                 },
             )
-            res_keep = kp.load_cargo_pack(ws, fetcher=fetcher_v3)
-            self.assertTrue(res_keep["ok"])
-            self.assertTrue(res_keep["has_customized_docs"])
-            self.assertEqual(res_keep["applied_docs"]["docs/LEAN4_PATTERNS.md"]["status"], "kept_customized")
-            self.assertIn("My Custom Pattern", (ws / "docs" / "LEAN4_PATTERNS.md").read_text(encoding="utf-8"))
+            res_mig = kp.load_cargo_pack(ws, fetcher=fetcher_v3)
+            self.assertTrue(res_mig["ok"])
+            self.assertFalse(res_mig["has_customized_docs"])
+            self.assertEqual(res_mig["migrated_docs"], ["docs/LEAN4_PATTERNS.md"])
+            self.assertEqual(res_mig["applied_docs"]["docs/LEAN4_PATTERNS.md"]["status"], "updated_migrated")
+            managed_txt = (ws / "docs" / "LEAN4_PATTERNS.md").read_text(encoding="utf-8")
+            self.assertIn("Repaired Omega", managed_txt)
+            self.assertNotIn("Clean Omega", managed_txt)
+            self.assertNotIn("My Custom Pattern", managed_txt)
+            local_txt = (ws / "docs" / "LOCAL_PATTERNS.md").read_text(encoding="utf-8")
+            self.assertIn("My Custom Pattern", local_txt)
+            self.assertNotIn("Clean Omega", local_txt)
 
-            # force_docs=True replaces customized doc
+            # Deliver Cargo harvests custom section from LOCAL_PATTERNS.md with zero baseline duplicates
+            with mock.patch.object(dc, "check_gh_cli_status", return_value={"available": False, "authenticated": False, "login": "", "bin": ""}):
+                scan_mig = dc.collect_cargo_candidates(ws, cfg=None)
+            lean_titles = [c["title"] for c in scan_mig["candidates"] if c["category"] == "lean_pattern"]
+            self.assertEqual(lean_titles, ["My Custom Pattern"])
+
+            # _materialize_workspace_assets preserves both pack-managed baseline & local addendum
+            _materialize_workspace_assets(cfg, force_refresh=False)
+            self.assertIn("Repaired Omega", (ws / "docs" / "LEAN4_PATTERNS.md").read_text(encoding="utf-8"))
+            self.assertIn("My Custom Pattern", (ws / "docs" / "LOCAL_PATTERNS.md").read_text(encoding="utf-8"))
+
+            # MCP doc resource returns both managed baseline and local addendum
+            from lts_fleet.mcp_server import _read_doc_resource
+
+            mcp_doc = _read_doc_resource(cfg, "LEAN4_PATTERNS.md") or ""
+            self.assertIn("Repaired Omega", mcp_doc)
+            self.assertIn("My Custom Pattern", mcp_doc)
+
+            # force_docs=True refreshes managed doc and leaves LOCAL_PATTERNS.md intact
             res_force = kp.load_cargo_pack(ws, force_docs=True, fetcher=fetcher_v3)
             self.assertTrue(res_force["ok"])
-            self.assertEqual(res_force["applied_docs"]["docs/LEAN4_PATTERNS.md"]["status"], "updated")
             self.assertIn("Pack v0.3.0", (ws / "docs" / "LEAN4_PATTERNS.md").read_text(encoding="utf-8"))
+            self.assertIn("My Custom Pattern", (ws / "docs" / "LOCAL_PATTERNS.md").read_text(encoding="utf-8"))
 
     def test_sync_aborts_with_zero_writes_on_integrity_and_security_failures(self) -> None:
         cases = [

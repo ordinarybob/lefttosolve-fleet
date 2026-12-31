@@ -1821,6 +1821,13 @@ def _materialize_workspace_assets(
                 file=sys.stderr,
             )
 
+    try:
+        from .cargo_pack import ensure_local_doc_addenda
+
+        ensure_local_doc_addenda(ws_root)
+    except Exception:
+        pass
+
 
 def _insert_after_h1(template: str, header: str) -> str:
     if template.startswith("# "):
@@ -1931,7 +1938,7 @@ def _render_harness_overseer_prompt(cfg: FleetConfig, overseer_tpl: str, harness
         f"> **Owned Pools & Workers (`{len(h_workers)}`):** {h_pools_desc}\n"
         f"> **Harness-Local Standing Authority:** You hold full standing authority across all phases to audit, "
         f"spot-check primary `.lean` artifacts, systematize recurring friction (`claims/systematization_ledger.jsonl`, "
-        f"`docs/FLEET_SOP.md`, `claims/skip_targets.jsonl`), and directly nudge or redirect workers in your `{harness}` "
+        f"`docs/LOCAL_PATTERNS.md`, `docs/LOCAL_SOP_NOTES.md`, `claims/skip_targets.jsonl`; keep `docs/FLEET_SOP.md` and `docs/LEAN4_PATTERNS.md` Cargo-Pack-managed), and directly nudge or redirect workers in your `{harness}` "
         f"pools (`{', '.join(h_workers)}`) without stopping to ask permission.\n"
         f"> **Strict Provider-Boundary Isolation:** Operate strictly inside the `{harness}` provider boundary"
         f"{other_clause}. Direct nudges, session interventions, and worker lifecycle actions apply ONLY to "

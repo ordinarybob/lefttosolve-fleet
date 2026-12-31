@@ -218,9 +218,11 @@ class CargoPackV050Tests(unittest.TestCase):
         self.assertTrue(res["checked"])
         self.assertTrue(res["updated"])
         self.assertEqual(res["version"], "0.2.0")
-        self.assertEqual(res["preserved_docs"], ["docs/LEAN4_PATTERNS.md"])
+        self.assertEqual(res["preserved_docs"], [])
+        self.assertEqual(res["migrated_docs"], ["docs/LEAN4_PATTERNS.md"])
         self.assertEqual(res["error"], "")
-        self.assertEqual((docs_dir / "LEAN4_PATTERNS.md").read_text(encoding="utf-8"), custom_lean)
+        self.assertIn("Prefer structural induction", (docs_dir / "LEAN4_PATTERNS.md").read_text(encoding="utf-8"))
+        self.assertIn("Keep my local Lean tips untouched.", (docs_dir / "LOCAL_PATTERNS.md").read_text(encoding="utf-8"))
         self.assertTrue((docs_dir / "FLEET_SOP.md").is_file())
         state = json.loads(
             (ws / cargo_pack.PACK_DIR_NAME / cargo_pack.PACK_STATE_FILE).read_text(encoding="utf-8")

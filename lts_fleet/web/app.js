@@ -13570,6 +13570,10 @@
       bannerClass = "banner banner-warn mt-8";
       bannerTitle = "Custom docs preserved";
       bannerText = "Your edited LEAN4_PATTERNS.md or FLEET_SOP.md was kept. Click Replace Customized Docs to adopt the Cargo Pack copy.";
+    } else if (st && Array.isArray(st.migrated_docs) && st.migrated_docs.length) {
+      bannerClass = "banner banner-ok mt-8";
+      bannerTitle = "Local notes preserved";
+      bannerText = "Cargo Pack updated cleanly. Local edits were moved to docs/LOCAL_PATTERNS.md / docs/LOCAL_SOP_NOTES.md.";
     }
 
     const busy = Boolean(p.loading || p.syncing);
