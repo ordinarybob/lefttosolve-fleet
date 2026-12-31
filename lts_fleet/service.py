@@ -2070,6 +2070,7 @@ _VALID_OVERVIEW_WIN_IDS: tuple[str, ...] = (
     "pools",
     "solvers",
     "health",
+    "armada",
 )
 _VALID_ALL_OVERVIEW_WINS: tuple[str, ...] = (
     *_VALID_OVERVIEW_WIN_IDS,
@@ -2222,6 +2223,8 @@ class FleetService:
         self._doctor_cache_gen = 0
         self._backend_health_lock = threading.Lock()
         self._backend_health_cache: tuple[str, float, dict[str, Any]] | None = None
+        self._cargo_ready_lock = threading.Lock()
+        self._cargo_ready_cache: dict[str, tuple[float, int, bool, dict[str, Any]]] = {}
         self._profile_lock = threading.Lock()
         self._profile_threads: dict[tuple[str, str], threading.Thread] = {}
         self._profile_flights: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2397,7 +2400,155 @@ class FleetService:
                 )
                 return {"ok": True, "ui_prefs": merged}
 
+    def _get_cargo_pack_settings(self, cfg: FleetConfig) -> dict[str, Any]:
+        cp = cfg.cargo_pack_config
+        return {
+            "auto_update": bool(cp.get("auto_update", False)),
+            "check_interval_hours": int(cp.get("check_interval_hours", 6) or 6),
+            "share_prompt_enabled": bool(cp.get("share_prompt_enabled", True)),
+            "share_prompt_min_items": int(cp.get("share_prompt_min_items", 3) or 3),
+        }
+
+    def _get_cargo_ready_cached(self, cfg: FleetConfig, settings: dict[str, Any]) -> dict[str, Any]:
+        enabled = bool(settings.get("share_prompt_enabled", True))
+        try:
+            min_items = max(1, int(settings.get("share_prompt_min_items", 3) or 3))
+        except (TypeError, ValueError):
+            min_items = 3
+        if not enabled:
+            return {
+                "enabled": False,
+                "ready": False,
+                "candidate_count": 0,
+                "min_items": min_items,
+            }
+        ws_key = _norm_ws_key(cfg.paths.root)
+        now_m = time.monotonic()
+        with self._cargo_ready_lock:
+            cached = self._cargo_ready_cache.get(ws_key)
+            if (
+                cached is not None
+                and (now_m - cached[0]) < 60.0
+                and cached[1] == min_items
+                and cached[2] == enabled
+            ):
+                return copy.deepcopy(cached[3])
+        try:
+            from .cargo_pack import compute_cargo_ready_summary
+
+            summary = compute_cargo_ready_summary(
+                cfg.paths.root,
+                min_items=min_items,
+                enabled=enabled,
+            )
+        except Exception:
+            summary = {
+                "enabled": enabled,
+                "ready": False,
+                "candidate_count": 0,
+                "min_items": min_items,
+            }
+        with self._cargo_ready_lock:
+            self._cargo_ready_cache[ws_key] = (now_m, min_items, enabled, copy.deepcopy(summary))
+        return summary
+
+    def _read_armada_snapshot(self, cfg: FleetConfig, *, include_details: bool = False) -> dict[str, Any]:
+        from .armada.contracts import SERVER_DESK_LEASE_CAP
+
+        armada_cfg = cfg.armada_config
+        role = str(armada_cfg.get("role") or "standalone").strip().lower() or "standalone"
+        node_id = str(armada_cfg.get("node_id") or "local").strip() or "local"
+        cfg_enabled = bool(armada_cfg.get("enabled", False))
+        nodes: list[dict[str, Any]] = []
+        quota_groups: list[dict[str, Any]] = []
+        active_claims: list[dict[str, Any]] = []
+        desk_leases_active = 0
+        waves_summary: dict[str, Any] = {"total": 0, "by_stage": {}}
+        sync_seq = 0
+
+        db_path = cfg.paths.armada_db_file
+        if (
+            not is_link_or_junction(db_path.parent)
+            and not is_link_or_junction(db_path)
+            and db_path.is_file()
+        ):
+            from .armada.provider_pool import ProviderPoolManager
+            from .armada.store import ArmadaStore
+            from .armada.waves import WaveMergeWatcher
+
+            with ArmadaStore(db_path) as store:
+                for node in store.list_nodes(include_revoked=False):
+                    clean_node = dict(node)
+                    clean_node.pop("token_hash", None)
+                    nodes.append(clean_node)
+                quota_groups = ProviderPoolManager(store).list_quota_groups(expire_elapsed=True)
+                with store.transaction(immediate=False) as conn:
+                    dl_row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM desk_leases WHERE state = 'active'"
+                    ).fetchone()
+                    desk_leases_active = int(dl_row["cnt"]) if dl_row is not None else 0
+                    if include_details:
+                        claim_rows = conn.execute(
+                            "SELECT problem_id, node_id, worker_id, harness, account_group, "
+                            "pool_name, start_id, status, root_id, depth, lease_expires_at, "
+                            "acquired_at, heartbeat_at "
+                            "FROM claims WHERE status = 'active' "
+                            "ORDER BY acquired_at DESC, problem_id ASC"
+                        ).fetchall()
+                        active_claims = [dict(r) for r in claim_rows]
+                        seq_row = conn.execute(
+                            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bus_events"
+                        ).fetchone()
+                        sync_seq = int(seq_row["max_seq"]) if seq_row is not None else 0
+                if include_details:
+                    waves = WaveMergeWatcher(store).list_waves()
+                    by_stage: dict[str, int] = {}
+                    for w in waves:
+                        st = str(w.get("stage") or "unknown")
+                        by_stage[st] = by_stage.get(st, 0) + 1
+                    waves_summary = {"total": len(waves), "by_stage": by_stage}
+
+        active = bool(cfg_enabled or role != "standalone" or len(nodes) >= 2)
+        summary: dict[str, Any] = {
+            "active": active,
+            "role": role,
+            "node_id": node_id,
+            "nodes": nodes,
+            "quota_groups": quota_groups,
+            "desk_leases_active": desk_leases_active,
+            "desk_leases_cap": SERVER_DESK_LEASE_CAP,
+        }
+        if include_details:
+            summary["active_claims"] = active_claims
+            summary["desk_leases"] = {
+                "active": desk_leases_active,
+                "cap": SERVER_DESK_LEASE_CAP,
+            }
+            summary["waves_summary"] = waves_summary
+            summary["sync_seq"] = sync_seq
+        return summary
+
+    def _safe_armada_summary(self, cfg: FleetConfig) -> dict[str, Any]:
+        from .armada.contracts import SERVER_DESK_LEASE_CAP
+
+        try:
+            return self._read_armada_snapshot(cfg, include_details=False)
+        except Exception:
+            armada_cfg = cfg.armada_config
+            role = str(armada_cfg.get("role") or "standalone").strip().lower() or "standalone"
+            node_id = str(armada_cfg.get("node_id") or "local").strip() or "local"
+            return {
+                "active": bool(armada_cfg.get("enabled", False) or role != "standalone"),
+                "role": role,
+                "node_id": node_id,
+                "nodes": [],
+                "quota_groups": [],
+                "desk_leases_active": 0,
+                "desk_leases_cap": SERVER_DESK_LEASE_CAP,
+            }
+
     def _bootstrap_from_cfg(self, cfg: FleetConfig) -> dict[str, Any]:
+        cargo_pack_settings = self._get_cargo_pack_settings(cfg)
         return {
             "version": __version__,
             "schema_version": CONFIG_SCHEMA_VERSION,
@@ -2421,6 +2572,9 @@ class FleetService:
             "ui_prefs": self.get_ui_prefs(),
             "last_auto_recovery": copy.deepcopy(self._last_auto_recovery),
             "last_auto_recovery_error": self._last_auto_recovery_error,
+            "armada": self._safe_armada_summary(cfg),
+            "cargo_pack_settings": cargo_pack_settings,
+            "cargo_ready": self._get_cargo_ready_cached(cfg, cargo_pack_settings),
         }
 
     def browse_workspace_directory(self, initial_dir: str = "", *, title: str = "") -> dict[str, Any]:
@@ -3405,6 +3559,7 @@ class FleetService:
             overseers_runtime=ov_rt.get("overseers") or [],
         )
 
+        cargo_pack_settings = self._get_cargo_pack_settings(cfg)
         return {
             "ts": utc_now_iso(),
             "version": __version__,
@@ -3451,6 +3606,9 @@ class FleetService:
                 "overseer_harness_count": overseer_harness_count,
                 "solver_count": solver_ready_count,
             },
+            "armada": self._safe_armada_summary(cfg),
+            "cargo_pack_settings": cargo_pack_settings,
+            "cargo_ready": self._get_cargo_ready_cached(cfg, cargo_pack_settings),
         }
 
     def get_tray_snapshot(self) -> dict[str, Any]:
@@ -5911,3 +6069,254 @@ class FleetService:
             )
             ws_now = cfg_now.paths.root if cfg_now is not None else self.config_path.parent
             return apply_verified_cargo_pack(ws_now, verified, force_docs=bool(force_docs))
+
+    def get_armada_topology(self, *, expected_workspace: str = "") -> dict[str, Any]:
+        """Return full Armada topology, active claims, desk leases, quota groups, and wave summary."""
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = self.load_config(allow_corrupt=True)
+            snap = self._read_armada_snapshot(cfg, include_details=True)
+        return {
+            "ok": True,
+            "active": snap["active"],
+            "role": snap["role"],
+            "node_id": snap["node_id"],
+            "nodes": snap["nodes"],
+            "active_claims": snap["active_claims"],
+            "desk_leases": snap["desk_leases"],
+            "quota_groups": snap["quota_groups"],
+            "waves_summary": snap["waves_summary"],
+            "sync_seq": snap["sync_seq"],
+        }
+
+    def armada_add_node(
+        self,
+        node_id: str,
+        role: str = "solver_host",
+        scopes: list[str] | None = None,
+        ttl_sec: int = 900,
+        *,
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """Issue a one-time Armada join code for a node and return an enrollment command."""
+        from .armada.auth import ArmadaAuthManager
+        from .armada.contracts import VALID_NODE_SCOPES
+        from .armada.store import ArmadaStore
+
+        if isinstance(ttl_sec, bool) or not isinstance(ttl_sec, int):
+            raise ValueError("ttl_sec must be an integer between 60 and 86400.")
+        ttl = int(ttl_sec)
+        if ttl < 60 or ttl > 86400:
+            raise ValueError("ttl_sec must be between 60 and 86400.")
+        norm_role = str(role or "").strip().lower()
+        if scopes is None:
+            if norm_role in VALID_NODE_SCOPES:
+                eff_scopes = [norm_role]
+            elif norm_role == "virtual_plugin":
+                eff_scopes = ["solver_host"]
+            else:
+                eff_scopes = []
+        else:
+            if not isinstance(scopes, (list, tuple)) or any(not isinstance(s, str) for s in scopes):
+                raise ValueError("scopes must be a list of strings.")
+            eff_scopes = list(scopes)
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = self.load_config(allow_corrupt=True)
+            db_path = cfg.paths.armada_db_file
+            if is_link_or_junction(db_path) or is_link_or_junction(db_path.parent):
+                raise ValueError(f"Refusing symlink/junction Armada database path: {db_path}")
+            with ArmadaStore(db_path) as store:
+                issued = ArmadaAuthManager(store).create_join_code(
+                    node_id=node_id,
+                    role=norm_role,
+                    scopes=eff_scopes,
+                    ttl_sec=ttl,
+                    created_by="gui",
+                )
+            armada_cfg = cfg.armada_config
+            coord_url = str(armada_cfg.get("coordinator_url") or "").strip()
+            parts = [
+                "lts-fleet",
+                "node",
+                "--node-id",
+                issued["node_id"],
+                "--join-code",
+                issued["code"],
+            ]
+            if coord_url:
+                parts.extend(["--coordinator", coord_url])
+            enroll_cmd = shlex.join(parts)
+            return {
+                "ok": True,
+                "code": issued["code"],
+                "node_id": issued["node_id"],
+                "role": issued["role"],
+                "scopes": issued["scopes"],
+                "expires_at": issued["expires_at"],
+                "enroll_cmd": enroll_cmd,
+            }
+
+    def armada_revoke_node(
+        self,
+        node_id: str,
+        reason: str = "",
+        *,
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """Revoke an Armada node, clear its token hash, and release its active claims/leases."""
+        from .armada.auth import ArmadaAuthManager
+        from .armada.contracts import NotFoundError, validate_node_id
+        from .armada.store import ArmadaStore
+
+        nid = validate_node_id(node_id)
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = self.load_config(allow_corrupt=True)
+            db_path = cfg.paths.armada_db_file
+            if is_link_or_junction(db_path.parent) or is_link_or_junction(db_path) or not db_path.is_file():
+                raise NotFoundError(f"Unknown node {nid!r}.")
+            with ArmadaStore(db_path) as store:
+                res = ArmadaAuthManager(store).revoke_node(nid, reason=reason)
+        return {
+            "ok": True,
+            "node_id": res["node_id"],
+            "revoked_at": res["revoked_at"],
+            "released_claims": res["released_claims"],
+        }
+
+    def armada_drain_node(
+        self,
+        node_id: str,
+        draining: bool = True,
+        *,
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """Toggle an Armada node between `draining` and `online`."""
+        from .armada.auth import ArmadaAuthManager
+        from .armada.contracts import NotFoundError, validate_node_id
+        from .armada.store import ArmadaStore
+
+        if not isinstance(draining, bool):
+            raise ValueError("draining must be a boolean.")
+        nid = validate_node_id(node_id)
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = self.load_config(allow_corrupt=True)
+            db_path = cfg.paths.armada_db_file
+            if is_link_or_junction(db_path.parent) or is_link_or_junction(db_path) or not db_path.is_file():
+                raise NotFoundError(f"Unknown node {nid!r}.")
+            with ArmadaStore(db_path) as store:
+                res = ArmadaAuthManager(store).set_node_draining(nid, draining=draining)
+        return {
+            "ok": True,
+            "node_id": res["node_id"],
+            "state": res["state"],
+        }
+
+    def armada_list_findings(
+        self,
+        root_id: str = "",
+        state: str = "",
+        limit: int = 200,
+        *,
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """List Armada findings filtered optionally by `root_id` and `state`."""
+        from .armada.findings import FindingsLedger
+        from .armada.store import ArmadaStore
+
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("limit must be an integer between 1 and 1000.")
+        safe_limit = max(1, min(1000, limit))
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = self.load_config(allow_corrupt=True)
+            db_path = cfg.paths.armada_db_file
+            if is_link_or_junction(db_path.parent) or is_link_or_junction(db_path) or not db_path.is_file():
+                return {"ok": True, "findings": []}
+            with ArmadaStore(db_path) as store:
+                findings = FindingsLedger(store).list_findings(
+                    root_id=root_id,
+                    state=state,
+                    limit=safe_limit,
+                )
+        return {"ok": True, "findings": findings}
+
+    def armada_list_waves(
+        self,
+        root_id: str = "",
+        stage: str = "",
+        *,
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """List Armada wave batches filtered optionally by `root_id` and `stage`."""
+        from .armada.store import ArmadaStore
+        from .armada.waves import WaveMergeWatcher
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = self.load_config(allow_corrupt=True)
+            db_path = cfg.paths.armada_db_file
+            if is_link_or_junction(db_path.parent) or is_link_or_junction(db_path) or not db_path.is_file():
+                return {"ok": True, "waves": []}
+            with ArmadaStore(db_path) as store:
+                waves = WaveMergeWatcher(store).list_waves(root_id=root_id, stage=stage)
+        return {"ok": True, "waves": waves}
+
+    def cargo_pack_settings_update(
+        self,
+        patch: dict[str, Any],
+        *,
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """Validate, merge, and persist `cargo_pack` settings in `fleet.config.json`."""
+        if not isinstance(patch, dict):
+            raise ValueError("Cargo pack settings payload must be a JSON object.")
+        bounds = CONFIG_FIELD_BOUNDS["cargo_pack"]
+        unknown_keys = sorted(str(k) for k in patch.keys() if k not in bounds)
+        if unknown_keys:
+            raise ValueError(f"Unknown cargo_pack setting(s): {', '.join(unknown_keys)}.")
+
+        clean_patch: dict[str, Any] = {}
+        for key, raw in patch.items():
+            spec = bounds[key]
+            stype = spec["type"]
+            if stype == "bool":
+                if not isinstance(raw, bool):
+                    raise ValueError(f"cargo_pack.{key} must be a boolean.")
+                clean_patch[key] = raw
+            elif stype == "int":
+                if not _is_real_int(raw):
+                    raise ValueError(f"cargo_pack.{key} must be an integer.")
+                val = int(raw)
+                lo = int(spec["min"])
+                hi = int(spec["max"])
+                if val < lo or val > hi:
+                    raise ValueError(f"cargo_pack.{key} must be between {lo} and {hi} (got {val}).")
+                clean_patch[key] = val
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            if is_link_or_junction(self.config_path) or is_link_or_junction(self.config_path.parent):
+                raise ValueError(f"Refusing to overwrite symlink/junction config file: {self.config_path}")
+            lock_path = self.config_path.with_name(self.config_path.name + ".lock")
+            with file_lock(lock_path, timeout_sec=10.0, poll_sec=0.02) as have_lock:
+                if not have_lock:
+                    raise TimeoutError(f"Timed out acquiring config lock {lock_path}")
+                if is_link_or_junction(self.config_path):
+                    raise ValueError(f"Refusing to overwrite symlink/junction config file: {self.config_path}")
+                cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
+                if cfg.load_error:
+                    raise ValueError(
+                        f"Refusing to overwrite corrupt fleet.config.json: {cfg.load_error}."
+                    )
+                merged = cfg.cargo_pack_config
+                merged.update(clean_patch)
+                cfg.data["cargo_pack"] = merged
+                _backup_and_write_config_locked(cfg)
+                ws_key = _norm_ws_key(cfg.paths.root)
+        with self._cargo_ready_lock:
+            self._cargo_ready_cache.pop(ws_key, None)
+        return {"ok": True, "cargo_pack": merged}

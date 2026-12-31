@@ -49,6 +49,7 @@ from .claims import (
 )
 from .config import (
     CONFIG_FIELD_BOUNDS,
+    DEFAULT_ARMADA_PORT,
     DEFAULT_COMPILE_WORKER_PORT,
     MAX_WORKERS,
     VALID_HARNESSES,
@@ -64,6 +65,7 @@ from .config import (
     is_v1_config_dict,
     migrate_v1_config_dict,
     normalize_worker_id,
+    reject_json_constant,
     release_reapable_lock,
     validate_pool_model,
     validate_problem_id,
@@ -1773,10 +1775,14 @@ def _cmd_pool(cfg: FleetConfig, args: argparse.Namespace) -> int:
     return 2
 
 
-def _cmd_compile_worker(cfg: FleetConfig, args: argparse.Namespace) -> int:
+def _validate_compile_worker_opts(
+    args: argparse.Namespace,
+    *,
+    label: str = "compile-worker",
+) -> dict[str, Any] | None:
     if args.port < 0 or args.port > 65535:
         print(f"ERROR: --port must be between 0 and 65535 (got {args.port}).", file=sys.stderr)
-        return 2
+        return None
     try:
         resolved_token, _token_src = _resolve_cli_secret_token(
             token_file=getattr(args, "token_file", "") or "",
@@ -1786,20 +1792,20 @@ def _cmd_compile_worker(cfg: FleetConfig, args: argparse.Namespace) -> int:
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+        return None
 
     if not resolved_token and not _is_loopback_host(args.host):
         print(
-            f"ERROR: refusing to bind compile-worker on non-loopback host {args.host!r} without an auth token. "
+            f"ERROR: refusing to bind {label} on non-loopback host {args.host!r} without an auth token. "
             "Supply a non-empty token via --token-file, --token-stdin, or LTS_WORKER_TOKEN "
             "(or bind to 127.0.0.1 over an SSH tunnel).",
             file=sys.stderr,
         )
-        return 2
+        return None
 
     if args.max_slots is not None and (args.max_slots < 1 or args.max_slots > MAX_WORKERS):
         print(f"ERROR: --max-slots must be between 1 and {MAX_WORKERS} (got {args.max_slots}).", file=sys.stderr)
-        return 2
+        return None
     res_bounds = CONFIG_FIELD_BOUNDS["resources"]
     threads_min = int(res_bounds["lean_threads"]["min"])
     threads_max = int(res_bounds["lean_threads"]["max"])
@@ -1810,13 +1816,13 @@ def _cmd_compile_worker(cfg: FleetConfig, args: argparse.Namespace) -> int:
             f"ERROR: --lean-threads must be between {threads_min} and {threads_max} (got {args.lean_threads}).",
             file=sys.stderr,
         )
-        return 2
+        return None
     if args.lean_memory_mb is not None and (args.lean_memory_mb < mem_min_mb or args.lean_memory_mb > mem_max_mb):
         print(
             f"ERROR: --lean-memory-mb must be between {mem_min_mb} and {mem_max_mb} (got {args.lean_memory_mb}).",
             file=sys.stderr,
         )
-        return 2
+        return None
     try:
         fc_dir = (
             Path(_validate_explicit_path_flag("--fc-dir", args.fc_dir)).expanduser().resolve()
@@ -1834,24 +1840,721 @@ def _cmd_compile_worker(cfg: FleetConfig, args: argparse.Namespace) -> int:
             raise ValueError(f"--oma-dir does not exist or is not a directory: {oma_dir}")
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        return None
+
+    return {
+        "host": args.host,
+        "port": args.port,
+        "token": resolved_token,
+        "node_id": args.node_id,
+        "fc_dir": fc_dir,
+        "oma_dir": oma_dir,
+        "max_slots": args.max_slots,
+        "lean_threads": args.lean_threads,
+        "lean_memory_mb": args.lean_memory_mb,
+        "verbose": args.verbose,
+    }
+
+
+def _cmd_compile_worker(
+    cfg: FleetConfig,
+    args: argparse.Namespace,
+    *,
+    extra_kwargs: dict[str, Any] | None = None,
+    label: str = "compile-worker",
+) -> int:
+    opts = _validate_compile_worker_opts(args, label=label)
+    if opts is None:
         return 2
+    if extra_kwargs:
+        opts.update(extra_kwargs)
     try:
-        return run_compile_worker_server(
+        return run_compile_worker_server(cfg, **opts)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: Could not start {label} on {args.host}:{args.port}: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_node(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    from .exec_guard import ExecGuard
+    from .lsp_pool import LeanLspPool
+    from .node_agent import NodeAgentRuntime
+    from .tmpfs_slots import TmpfsSlotAllocator
+
+    opts = _validate_compile_worker_opts(args, label="node")
+    if opts is None:
+        return 2
+
+    na_cfg = cfg.node_agent_config
+    armada_cfg = cfg.armada_config
+    node_id = str(opts["node_id"] or armada_cfg.get("node_id") or "local").strip() or "local"
+    opts["node_id"] = node_id
+
+    na_bounds = CONFIG_FIELD_BOUNDS["node_agent"]
+
+    def _validate_na_num(flag: str, bound_key: str, raw_val: Any) -> float | None:
+        spec = na_bounds[bound_key]
+        lo = float(spec["min"])
+        hi = float(spec["max"])
+        if isinstance(raw_val, bool):
+            print(f"ERROR: {flag} must be a finite number between {lo} and {hi} (got {raw_val!r}).", file=sys.stderr)
+            return None
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            print(f"ERROR: {flag} must be a finite number between {lo} and {hi} (got {raw_val!r}).", file=sys.stderr)
+            return None
+        if not math.isfinite(val) or val < lo or val > hi:
+            print(f"ERROR: {flag} must be a finite number between {lo} and {hi} (got {raw_val!r}).", file=sys.stderr)
+            return None
+        return val
+
+    def _validate_na_int(flag: str, bound_key: str, raw_val: Any) -> int | None:
+        spec = na_bounds[bound_key]
+        lo = int(spec["min"])
+        hi = int(spec["max"])
+        if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+            print(f"ERROR: {flag} must be an integer between {lo} and {hi} (got {raw_val!r}).", file=sys.stderr)
+            return None
+        if raw_val < lo or raw_val > hi:
+            print(f"ERROR: {flag} must be an integer between {lo} and {hi} (got {raw_val!r}).", file=sys.stderr)
+            return None
+        return raw_val
+
+    tmpfs_enabled = bool(na_cfg.get("tmpfs_enabled", True)) if args.tmpfs is None else bool(args.tmpfs)
+    raw_tmpfs_min_free = (
+        na_cfg.get("tmpfs_min_free_gb", 8.0)
+        if args.tmpfs_min_free_gb is None
+        else args.tmpfs_min_free_gb
+    )
+    tmpfs_min_free_gb = _validate_na_num(
+        "--tmpfs-min-free-gb",
+        "tmpfs_min_free_gb",
+        8.0 if raw_tmpfs_min_free is None else raw_tmpfs_min_free,
+    )
+    if tmpfs_min_free_gb is None:
+        return 2
+    raw_exec_max_ram = (
+        na_cfg.get("exec_search_max_ram_mb", 16384)
+        if args.exec_max_ram_mb is None
+        else args.exec_max_ram_mb
+    )
+    exec_max_ram_mb = _validate_na_int(
+        "--exec-max-ram-mb",
+        "exec_search_max_ram_mb",
+        16384 if raw_exec_max_ram is None else raw_exec_max_ram,
+    )
+    if exec_max_ram_mb is None:
+        return 2
+    raw_exec_max_sec = (
+        na_cfg.get("exec_search_max_sec", 300)
+        if args.exec_max_sec is None
+        else args.exec_max_sec
+    )
+    exec_max_sec = _validate_na_int(
+        "--exec-max-sec",
+        "exec_search_max_sec",
+        300 if raw_exec_max_sec is None else raw_exec_max_sec,
+    )
+    if exec_max_sec is None:
+        return 2
+    raw_lsp_pool = (
+        na_cfg.get("lsp_pool_size", 0)
+        if args.lsp_pool is None
+        else args.lsp_pool
+    )
+    lsp_pool_size = _validate_na_int(
+        "--lsp-pool",
+        "lsp_pool_size",
+        0 if raw_lsp_pool is None else raw_lsp_pool,
+    )
+    if lsp_pool_size is None:
+        return 2
+    raw_lsp_min_free = (
+        na_cfg.get("lsp_min_free_gb", 16.0)
+        if args.lsp_min_free_gb is None
+        else args.lsp_min_free_gb
+    )
+    lsp_min_free_gb = _validate_na_num(
+        "--lsp-min-free-gb",
+        "lsp_min_free_gb",
+        16.0 if raw_lsp_min_free is None else raw_lsp_min_free,
+    )
+    if lsp_min_free_gb is None:
+        return 2
+
+    try:
+        tmpfs = TmpfsSlotAllocator(
+            node_id=node_id,
+            enabled=tmpfs_enabled,
+            min_free_gb=tmpfs_min_free_gb,
+            fallback_root=cfg.paths.claims_dir / "node_tmp",
+        )
+        exec_guard = ExecGuard(
+            config_enabled=bool(na_cfg.get("enable_exec_search", False)),
+            cli_enabled=bool(args.enable_exec_search),
+            max_ram_mb=exec_max_ram_mb,
+            max_sec=exec_max_sec,
+            allow_unsandboxed=bool(args.allow_unsandboxed_search),
+        )
+        lsp_pool = (
+            LeanLspPool(
+                pool_size=lsp_pool_size,
+                min_free_gb=lsp_min_free_gb,
+                fc_dir=(opts["fc_dir"] or cfg.paths.fc_root),
+            )
+            if lsp_pool_size > 0
+            else None
+        )
+        runtime = NodeAgentRuntime(
+            node_id=node_id,
+            tmpfs=tmpfs,
+            exec_guard=exec_guard,
+            lsp_pool=lsp_pool,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: Invalid node runtime configuration: {exc}", file=sys.stderr)
+        return 2
+
+    from .backends.http_worker import CompileWorkerServer
+
+    try:
+        server = CompileWorkerServer(
+            (opts["host"], int(opts["port"])),
             cfg,
-            host=args.host,
-            port=args.port,
-            token=resolved_token,
-            node_id=args.node_id,
-            fc_dir=fc_dir,
-            oma_dir=oma_dir,
-            max_slots=args.max_slots,
-            lean_threads=args.lean_threads,
-            lean_memory_mb=args.lean_memory_mb,
-            verbose=args.verbose,
+            token=opts["token"],
+            node_id=opts["node_id"],
+            fc_dir=opts["fc_dir"],
+            oma_dir=opts["oma_dir"],
+            max_slots=opts["max_slots"],
+            lean_threads=opts["lean_threads"],
+            lean_memory_mb=opts["lean_memory_mb"],
+            verbose=opts["verbose"],
+            node_agent=runtime,
         )
     except (OSError, ValueError) as exc:
-        print(f"ERROR: Could not start compile worker on {args.host}:{args.port}: {exc}", file=sys.stderr)
+        if lsp_pool is not None:
+            try:
+                lsp_pool.shutdown()
+            except Exception:
+                pass
+        print(f"ERROR: Could not start node on {args.host}:{args.port}: {exc}", file=sys.stderr)
         return 2
+
+    prev_signals: list[tuple[int, Any]] = []
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        server.stop_event.set()
+
+    serve_thread: threading.Thread | None = None
+    try:
+        for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            sig_num = getattr(signal, sig_name, None)
+            if sig_num is None:
+                continue
+            try:
+                prev = signal.getsignal(sig_num)
+                signal.signal(sig_num, _handle_sig)
+                prev_signals.append((sig_num, prev))
+            except (ValueError, OSError):
+                pass
+
+        serve_thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.25},
+            name="lts-node-agent",
+            daemon=True,
+        )
+        serve_thread.start()
+        meta = runtime.health_metadata()
+        print(f"=== LeftToSolve Node Agent ({server.node_id}) ===", flush=True)
+        print(f"Listening:    {server.base_url}", flush=True)
+        print(f"Capabilities: {', '.join(meta['capabilities'])}", flush=True)
+        print(f"Capacity:     max_slots={server.max_slots}, lean -j {server.lean_threads} -M {server.lean_memory_mb}", flush=True)
+        print(f"tmpfs:        active={meta['tmpfs_active']} free_gb={meta['tmpfs_free_gb']}", flush=True)
+        if getattr(server, "_ephemeral_token", False) and _is_loopback_host(server.bound_host):
+            print(
+                f"Auth:         ephemeral X-LTS-Worker-Token={server.auth_token} "
+                "(loopback only; set LTS_WORKER_TOKEN or --token-file to pin)",
+                flush=True,
+            )
+        else:
+            print("Auth:         X-LTS-Worker-Token configured", flush=True)
+        while not server.stop_event.wait(timeout=0.25):
+            if not serve_thread.is_alive():
+                break
+        return 0
+    except KeyboardInterrupt:
+        server.stop_event.set()
+        return 0
+    finally:
+        for sig_num, prev in reversed(prev_signals):
+            try:
+                signal.signal(sig_num, prev)
+            except (ValueError, OSError):
+                pass
+        if serve_thread is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            serve_thread.join(timeout=5.0)
+        try:
+            server.drain_active_work(grace_sec=server._shutdown_grace_sec)
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        if lsp_pool is not None:
+            try:
+                lsp_pool.shutdown()
+            except Exception:
+                pass
+
+
+def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    import shlex
+
+    from .armada.auth import ArmadaAuthManager
+    from .armada.contracts import SERVER_DESK_LEASE_CAP, VALID_NODE_SCOPES, ArmadaError, validate_node_id
+    from .armada.findings import FindingsLedger
+    from .armada.provider_pool import ProviderPoolManager
+    from .armada.store import ArmadaStore
+    from .armada.waves import WaveMergeWatcher
+    from .resources import pid_is_alive, process_start_id, terminate_process_tree
+
+    action = args.armada_action
+    db_path = cfg.paths.armada_db_file
+    pid_file = cfg.paths.claims_dir / "armada_coordinator.pid"
+    armada_cfg = cfg.armada_config
+
+    def _emit_err(msg: str, *, code: str = "error", rc: int = 1) -> int:
+        if getattr(args, "json", False):
+            _print_json({"ok": False, "error": code, "message": msg})
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        return rc
+
+    if action == "up":
+        from .armada.server import ArmadaCoordinatorServer
+
+        host = str(args.host or armada_cfg.get("listen_host") or "127.0.0.1").strip()
+        port = int(armada_cfg.get("listen_port", DEFAULT_ARMADA_PORT) if args.port is None else args.port)
+        if port < 0 or port > 65535:
+            return _emit_err(f"--port must be between 0 and 65535 (got {port}).", code="invalid_port", rc=2)
+        try:
+            admin_token, _tok_src = _resolve_cli_secret_token(
+                token_file=getattr(args, "token_file", "") or "",
+                token_stdin=bool(getattr(args, "token_stdin", False)),
+                env_var="LTS_ARMADA_ADMIN_TOKEN",
+                argv_token=None,
+            )
+        except ValueError as exc:
+            return _emit_err(str(exc), code="invalid_token", rc=2)
+        if not admin_token and not _is_loopback_host(host):
+            return _emit_err(
+                f"Refusing to bind Armada coordinator on non-loopback host {host!r} without an admin token.",
+                code="token_required",
+                rc=2,
+            )
+        if is_link_or_junction(db_path) or is_link_or_junction(db_path.parent):
+            return _emit_err(f"Refusing symlink/junction Armada database path: {db_path}", code="invalid_path", rc=2)
+        stop_event = threading.Event()
+        prev_signals: list[tuple[int, Any]] = []
+
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            stop_event.set()
+
+        try:
+            with ArmadaStore(db_path) as store:
+                srv = ArmadaCoordinatorServer(
+                    store,
+                    host=host,
+                    port=port,
+                    admin_token=admin_token or "",
+                    rescue_dir=cfg.paths.armada_rescue_dir,
+                )
+                try:
+                    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+                        sig_num = getattr(signal, sig_name, None)
+                        if sig_num is None:
+                            continue
+                        try:
+                            prev = signal.getsignal(sig_num)
+                            signal.signal(sig_num, _handle_sig)
+                            prev_signals.append((sig_num, prev))
+                        except (ValueError, OSError):
+                            pass
+                    srv.start()
+                    pid_meta = {
+                        "pid": os.getpid(),
+                        "start_id": process_start_id(os.getpid()),
+                        "host": srv.bound_host,
+                        "port": srv.bound_port,
+                        "url": srv.base_url,
+                    }
+                    atomic_write_text(pid_file, json.dumps(pid_meta, indent=2) + "\n", mode=0o600)
+                    if args.json:
+                        _print_json(
+                            {
+                                "ok": True,
+                                "url": srv.base_url,
+                                "host": srv.bound_host,
+                                "port": srv.bound_port,
+                                "pid": os.getpid(),
+                            }
+                        )
+                    else:
+                        print(f"=== Armada Coordinator ===", flush=True)
+                        print(f"Listening: {srv.base_url}", flush=True)
+                        if not admin_token and _is_loopback_host(srv.bound_host):
+                            print(
+                                "Auth:      ephemeral loopback admin token generated "
+                                "(set LTS_ARMADA_ADMIN_TOKEN or --token-file to pin)",
+                                flush=True,
+                            )
+                        else:
+                            print("Auth:      X-LTS-Token configured", flush=True)
+                    while not stop_event.wait(timeout=0.25):
+                        pass
+                    return 0
+                except KeyboardInterrupt:
+                    return 0
+                finally:
+                    for sig_num, prev in reversed(prev_signals):
+                        try:
+                            signal.signal(sig_num, prev)
+                        except (ValueError, OSError):
+                            pass
+                    try:
+                        srv.shutdown()
+                    except Exception:
+                        pass
+                    try:
+                        pid_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except (ArmadaError, OSError, ValueError) as exc:
+            return _emit_err(str(exc), code=getattr(exc, "error_code", "coordinator_error"), rc=1)
+
+    if action == "down":
+        if not pid_file.is_file() or is_link_or_junction(pid_file):
+            res = {"ok": True, "status": "not_running", "stopped": False}
+            if args.json:
+                _print_json(res)
+            else:
+                print("Armada coordinator is not running.")
+            return 0
+        try:
+            meta = json.loads(pid_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {}
+        pid = meta.get("pid") if isinstance(meta, dict) else None
+        start_id = str(meta.get("start_id") or "") if isinstance(meta, dict) else ""
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+            pid_file.unlink(missing_ok=True)
+            res = {"ok": True, "status": "stale_pid_removed", "stopped": False}
+            if args.json:
+                _print_json(res)
+            else:
+                print("Removed stale Armada coordinator PID file.")
+            return 0
+        if not pid_is_alive(pid) or (start_id and process_start_id(pid) not in ("", start_id)):
+            pid_file.unlink(missing_ok=True)
+            res = {"ok": True, "status": "stale_pid_removed", "stopped": False, "pid": pid}
+            if args.json:
+                _print_json(res)
+            else:
+                print(f"Removed stale Armada coordinator PID file (pid={pid}).")
+            return 0
+        stopped = terminate_process_tree(pid, expected_start_id=start_id, grace_sec=3.0)
+        if stopped:
+            pid_file.unlink(missing_ok=True)
+        res = {"ok": bool(stopped), "status": "stopped" if stopped else "stop_failed", "stopped": bool(stopped), "pid": pid}
+        if args.json:
+            _print_json(res)
+        else:
+            print(f"Armada coordinator pid={pid}: {res['status']}")
+        return 0 if stopped else 1
+
+    if action == "status":
+        role = str(armada_cfg.get("role") or "standalone").strip().lower() or "standalone"
+        node_id = str(armada_cfg.get("node_id") or "local").strip() or "local"
+        nodes: list[dict[str, Any]] = []
+        quota_groups: list[dict[str, Any]] = []
+        active_claims_count = 0
+        desk_leases_active = 0
+        waves_count = 0
+        sync_seq = 0
+        if db_path.is_file() and not is_link_or_junction(db_path):
+            with ArmadaStore(db_path) as store:
+                for node in store.list_nodes(include_revoked=False):
+                    n = dict(node)
+                    n.pop("token_hash", None)
+                    nodes.append(n)
+                quota_groups = ProviderPoolManager(store).list_quota_groups(expire_elapsed=True)
+                with store.transaction(immediate=False) as conn:
+                    r_cl = conn.execute("SELECT COUNT(*) AS cnt FROM claims WHERE status = 'active'").fetchone()
+                    active_claims_count = int(r_cl["cnt"]) if r_cl is not None else 0
+                    r_dl = conn.execute("SELECT COUNT(*) AS cnt FROM desk_leases WHERE state = 'active'").fetchone()
+                    desk_leases_active = int(r_dl["cnt"]) if r_dl is not None else 0
+                    r_wv = conn.execute("SELECT COUNT(*) AS cnt FROM wave_batches").fetchone()
+                    waves_count = int(r_wv["cnt"]) if r_wv is not None else 0
+                    r_sq = conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bus_events").fetchone()
+                    sync_seq = int(r_sq["max_seq"]) if r_sq is not None else 0
+        active = bool(armada_cfg.get("enabled", False) or role != "standalone" or len(nodes) >= 2)
+        rep = {
+            "ok": True,
+            "active": active,
+            "role": role,
+            "node_id": node_id,
+            "nodes_count": len(nodes),
+            "nodes": nodes,
+            "active_claims_count": active_claims_count,
+            "desk_leases_active": desk_leases_active,
+            "desk_leases_cap": SERVER_DESK_LEASE_CAP,
+            "quota_groups": quota_groups,
+            "waves_count": waves_count,
+            "sync_seq": sync_seq,
+        }
+        if args.json:
+            _print_json(rep)
+        else:
+            print(
+                f"Armada: active={active} role={role} node_id={node_id} "
+                f"nodes={len(nodes)} claims={active_claims_count} "
+                f"desk_leases={desk_leases_active}/{SERVER_DESK_LEASE_CAP} "
+                f"waves={waves_count} sync_seq={sync_seq}"
+            )
+        return 0
+
+    if action == "add-node":
+        norm_role = str(args.role or "solver_host").strip().lower()
+        raw_scopes: list[str] = []
+        for s_item in (args.scopes or []):
+            raw_scopes.extend(part.strip() for part in str(s_item).split(",") if part.strip())
+        if not raw_scopes:
+            raw_scopes = [norm_role] if norm_role in VALID_NODE_SCOPES else ["solver_host"]
+        if args.ttl_sec < 60 or args.ttl_sec > 86400:
+            return _emit_err("--ttl-sec must be between 60 and 86400.", code="invalid_ttl", rc=2)
+        if is_link_or_junction(db_path) or is_link_or_junction(db_path.parent):
+            return _emit_err(f"Refusing symlink/junction Armada database path: {db_path}", code="invalid_path", rc=2)
+        try:
+            with ArmadaStore(db_path) as store:
+                issued = ArmadaAuthManager(store).create_join_code(
+                    node_id=args.node_id,
+                    role=norm_role,
+                    scopes=raw_scopes,
+                    ttl_sec=int(args.ttl_sec),
+                    created_by="cli",
+                )
+        except (ArmadaError, ValueError) as exc:
+            return _emit_err(str(exc), code=getattr(exc, "error_code", "invalid_request"), rc=2)
+        coord_url = str(armada_cfg.get("coordinator_url") or "").strip()
+        cmd_parts = ["lts-fleet", "node", "--node-id", issued["node_id"], "--join-code", issued["code"]]
+        if coord_url:
+            cmd_parts.extend(["--coordinator", coord_url])
+        out = {"ok": True, **issued, "enroll_cmd": shlex.join(cmd_parts)}
+        if args.json:
+            _print_json(out)
+        else:
+            print(f"Join code issued for {out['node_id']} (role={out['role']}, expires={out['expires_at']}):")
+            print(f"  code: {out['code']}")
+            print(f"  cmd:  {out['enroll_cmd']}")
+        return 0
+
+    if action == "revoke-node":
+        try:
+            nid = validate_node_id(args.node_id)
+        except ValueError as exc:
+            return _emit_err(str(exc), code="invalid_node_id", rc=2)
+        if not db_path.is_file() or is_link_or_junction(db_path):
+            return _emit_err(f"Unknown node {nid!r}.", code="not_found", rc=1)
+        try:
+            with ArmadaStore(db_path) as store:
+                res = ArmadaAuthManager(store).revoke_node(nid, reason=str(args.reason or ""))
+        except (ArmadaError, ValueError) as exc:
+            return _emit_err(str(exc), code=getattr(exc, "error_code", "error"), rc=1)
+        if args.json:
+            _print_json(res)
+        else:
+            print(f"Revoked {res['node_id']} at {res['revoked_at']} (released_claims={res['released_claims']})")
+        return 0
+
+    if action == "drain-node":
+        try:
+            nid = validate_node_id(args.node_id)
+        except ValueError as exc:
+            return _emit_err(str(exc), code="invalid_node_id", rc=2)
+        if not db_path.is_file() or is_link_or_junction(db_path):
+            return _emit_err(f"Unknown node {nid!r}.", code="not_found", rc=1)
+        draining = not bool(args.resume)
+        try:
+            with ArmadaStore(db_path) as store:
+                res = ArmadaAuthManager(store).set_node_draining(nid, draining=draining)
+        except (ArmadaError, ValueError) as exc:
+            return _emit_err(str(exc), code=getattr(exc, "error_code", "error"), rc=1)
+        out = {"ok": True, "node_id": res["node_id"], "state": res["state"]}
+        if args.json:
+            _print_json(out)
+        else:
+            print(f"Node {out['node_id']} state -> {out['state']}")
+        return 0
+
+    if action == "nodes":
+        nodes_out: list[dict[str, Any]] = []
+        if db_path.is_file() and not is_link_or_junction(db_path):
+            with ArmadaStore(db_path) as store:
+                for node in store.list_nodes(include_revoked=bool(args.include_revoked)):
+                    clean = dict(node)
+                    clean.pop("token_hash", None)
+                    nodes_out.append(clean)
+        if args.json:
+            _print_json({"ok": True, "nodes": nodes_out})
+        else:
+            if not nodes_out:
+                print("No Armada nodes registered.")
+            for n in nodes_out:
+                print(
+                    f"  {n['node_id']:18s} role={n['role']:14s} state={n['state']:8s} "
+                    f"slots={n.get('slots_active', 0)}/{n.get('slots_total', 0)} "
+                    f"hb={n.get('last_heartbeat_at', '')}"
+                )
+        return 0
+
+    if action == "findings":
+        findings_out: list[dict[str, Any]] = []
+        try:
+            if db_path.is_file() and not is_link_or_junction(db_path):
+                with ArmadaStore(db_path) as store:
+                    findings_out = FindingsLedger(store).list_findings(
+                        root_id=str(args.root_id or ""),
+                        state=str(args.state or ""),
+                        limit=int(args.limit),
+                    )
+        except (ArmadaError, ValueError) as exc:
+            return _emit_err(str(exc), code=getattr(exc, "error_code", "invalid_request"), rc=2)
+        if args.json:
+            _print_json({"ok": True, "findings": findings_out})
+        else:
+            if not findings_out:
+                print("No Armada findings recorded.")
+            for f in findings_out:
+                print(
+                    f"  [{f['state']:11s}] {f['finding_id']} root={f['root_id']} "
+                    f"kind={f['kind']} summary={f['summary']}"
+                )
+        return 0
+
+    if action == "waves":
+        waves_out: list[dict[str, Any]] = []
+        try:
+            if db_path.is_file() and not is_link_or_junction(db_path):
+                with ArmadaStore(db_path) as store:
+                    waves_out = WaveMergeWatcher(store).list_waves(
+                        root_id=str(args.root_id or ""),
+                        stage=str(args.stage or ""),
+                    )
+        except (ArmadaError, ValueError) as exc:
+            return _emit_err(str(exc), code=getattr(exc, "error_code", "invalid_request"), rc=2)
+        if args.json:
+            _print_json({"ok": True, "waves": waves_out})
+        else:
+            if not waves_out:
+                print("No Armada waves recorded.")
+            for w in waves_out:
+                print(
+                    f"  [{w['stage']:9s}] {w['wave_id']} root={w['root_id']} "
+                    f"members={len(w.get('members') or [])} ref={w.get('pr_or_batch_ref', '')}"
+                )
+        return 0
+
+    return 2
+
+
+def _cmd_pack(args: argparse.Namespace) -> int:
+    from .cargo_pack import PACK_REPO
+    from .pack_maintainer import aggregate_approved_issues, fetch_and_review_issue
+
+    if args.pack_action == "review":
+        res = fetch_and_review_issue(
+            int(args.issue),
+            repo=str(args.repo or PACK_REPO),
+            gh_bin=str(args.gh_bin or "gh"),
+        )
+        if args.json:
+            _print_json(res)
+        else:
+            print(f"Issue #{res.get('issue_number')} ({res.get('repo')}): verdict={res.get('verdict')}")
+            for r in res.get("reasons") or []:
+                print(f"  - {r}")
+        return 0 if res.get("verdict") == "approve" else 1
+
+    if args.pack_action == "aggregate":
+        max_issues_json_bytes = 16 * 1024 * 1024
+        issues_path = Path(args.issues_json)
+        if is_link_or_junction(issues_path) or not issues_path.is_file():
+            msg = f"Issues JSON file not found or is a symlink: {issues_path}"
+            if args.json:
+                _print_json({"ok": False, "error": msg})
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return 2
+        try:
+            with issues_path.open("rb") as fh:
+                raw_bytes = fh.read(max_issues_json_bytes + 1)
+            if len(raw_bytes) > max_issues_json_bytes:
+                raise ValueError(
+                    f"Issues JSON file exceeds {max_issues_json_bytes // (1024 * 1024)} MiB limit."
+                )
+            issues_data = json.loads(
+                raw_bytes.decode("utf-8"),
+                parse_constant=reject_json_constant,
+            )
+        except (OSError, ValueError) as exc:
+            msg = f"Failed reading issues JSON: {exc}"
+            if args.json:
+                _print_json({"ok": False, "error": msg})
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return 2
+        if not isinstance(issues_data, list):
+            msg = "Issues JSON file must contain a top-level list of issue objects."
+            if args.json:
+                _print_json({"ok": False, "error": msg})
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return 2
+        try:
+            res = aggregate_approved_issues(
+                Path(args.pack_dir),
+                issues_data,
+                dry_run=bool(args.dry_run),
+            )
+        except (OSError, ValueError) as exc:
+            msg = str(exc)
+            if args.json:
+                _print_json({"ok": False, "error": msg})
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return 1
+        out = {"ok": True, **res}
+        if args.json:
+            _print_json(out)
+        else:
+            print(
+                f"Aggregated: folded={res['folded_count']} "
+                f"skipped_duplicates={res['skipped_duplicates']} "
+                f"rejected={len(res['rejected_items'])} "
+                f"manifest_updated={res['manifest_updated']}"
+            )
+            for f in res.get("touched_files") or []:
+                print(f"  touched: {f}")
+        return 0
+
+    return 2
 
 
 def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
@@ -2802,6 +3505,83 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw.add_argument("--lean-memory-mb", type=int, default=None, help="Override per-compile Lean memory limit in MB (-M)")
     p_cw.add_argument("--verbose", action="store_true", help="Log HTTP worker requests to stderr")
 
+    # node agent server (compile-worker + tmpfs + exec-search + LSP pool)
+    p_nd = sub.add_parser("node", help="Run Armada compute node agent daemon (compile-worker + tmpfs/exec-search/LSP)")
+    p_nd.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_nd.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_COMPILE_WORKER_PORT,
+        help=f"Bind port (default: {DEFAULT_COMPILE_WORKER_PORT})",
+    )
+    p_nd.add_argument(
+        "--token",
+        default=None,
+        help="Shared X-LTS-Worker-Token secret (prefer --token-file, --token-stdin, or LTS_WORKER_TOKEN)",
+    )
+    p_nd.add_argument("--token-file", default="", help="Read X-LTS-Worker-Token secret from a file")
+    p_nd.add_argument("--token-stdin", action="store_true", help="Read X-LTS-Worker-Token secret from stdin")
+    p_nd.add_argument("--node-id", default=None, help="Optional worker node identifier")
+    p_nd.add_argument("--fc-dir", default=None, help="Override formal-conjectures checkout directory")
+    p_nd.add_argument("--oma-dir", default=None, help="Override open-math-agents checkout directory")
+    p_nd.add_argument("--max-slots", type=int, default=None, help="Override concurrent compile slot cap")
+    p_nd.add_argument("--lean-threads", type=int, default=None, help="Override per-compile Lean thread count (-j)")
+    p_nd.add_argument("--lean-memory-mb", type=int, default=None, help="Override per-compile Lean memory limit in MB (-M)")
+    p_nd.add_argument("--verbose", action="store_true", help="Log HTTP node requests to stderr")
+    p_nd_tmpfs = p_nd.add_mutually_exclusive_group()
+    p_nd_tmpfs.add_argument("--tmpfs", dest="tmpfs", action="store_true", default=None, help="Enable tmpfs scratch slots")
+    p_nd_tmpfs.add_argument("--no-tmpfs", dest="tmpfs", action="store_false", default=None, help="Disable tmpfs scratch slots")
+    p_nd.add_argument("--tmpfs-min-free-gb", type=float, default=None, help="Minimum free GiB on /dev/shm for tmpfs slots")
+    p_nd.add_argument("--enable-exec-search", action="store_true", help="CLI opt-in for sandboxed exec-search (double opt-in with config)")
+    p_nd.add_argument("--allow-unsandboxed-search", action="store_true", help="Allow exec-search without OS sandbox (explicit opt-in)")
+    p_nd.add_argument("--exec-max-ram-mb", type=int, default=None, help="Override exec-search RAM cap in MiB")
+    p_nd.add_argument("--exec-max-sec", type=int, default=None, help="Override exec-search timeout cap in seconds")
+    p_nd.add_argument("--lsp-pool", type=int, default=None, help="Number of Lean 4 LSP server slots (0 disables)")
+    p_nd.add_argument("--lsp-min-free-gb", type=float, default=None, help="Minimum free GiB RAM required for LSP queries")
+
+    # armada coordinator management
+    p_arm = sub.add_parser("armada", help="Manage Armada multi-node coordinator, nodes, findings, and waves")
+    arm_sub = p_arm.add_subparsers(dest="armada_action", required=True)
+    p_arm_up = arm_sub.add_parser("up", help="Start the Armada coordinator HTTP server")
+    p_arm_up.add_argument("--host", default=None, help="Bind host (defaults to armada.listen_host)")
+    p_arm_up.add_argument("--port", type=int, default=None, help=f"Bind port (defaults to armada.listen_port / {DEFAULT_ARMADA_PORT})")
+    p_arm_up.add_argument("--token-file", default="", help="Read LTS_ARMADA_ADMIN_TOKEN from a file")
+    p_arm_up.add_argument("--token-stdin", action="store_true", help="Read LTS_ARMADA_ADMIN_TOKEN from stdin")
+    p_arm_up.add_argument("--foreground", action="store_true", help="Run coordinator in foreground")
+    p_arm_up.add_argument("--json", action="store_true")
+    p_arm_dn = arm_sub.add_parser("down", help="Stop the running Armada coordinator process")
+    p_arm_dn.add_argument("--json", action="store_true")
+    p_arm_st = arm_sub.add_parser("status", help="Show Armada coordinator topology and lease status")
+    p_arm_st.add_argument("--json", action="store_true")
+    p_arm_add = arm_sub.add_parser("add-node", help="Issue a one-time join code for a new Armada node")
+    p_arm_add.add_argument("--node-id", required=True, help="Node identifier")
+    p_arm_add.add_argument("--role", default="solver_host", help="Node role (default: solver_host)")
+    p_arm_add.add_argument("--scopes", action="append", default=None, help="Token scope(s), comma-separated or repeatable")
+    p_arm_add.add_argument("--ttl-sec", type=int, default=900, help="Join code TTL in seconds (default: 900)")
+    p_arm_add.add_argument("--json", action="store_true")
+    p_arm_rev = arm_sub.add_parser("revoke-node", help="Revoke an Armada node and release its active claims/leases")
+    p_arm_rev.add_argument("--node-id", required=True, help="Node identifier to revoke")
+    p_arm_rev.add_argument("--reason", default="", help="Optional revocation reason")
+    p_arm_rev.add_argument("--json", action="store_true")
+    p_arm_dr = arm_sub.add_parser("drain-node", help="Drain or resume an Armada node")
+    p_arm_dr.add_argument("--node-id", required=True, help="Node identifier")
+    p_arm_dr_grp = p_arm_dr.add_mutually_exclusive_group()
+    p_arm_dr_grp.add_argument("--drain", action="store_true", help="Set node state to draining (default)")
+    p_arm_dr_grp.add_argument("--resume", action="store_true", help="Return node state to online")
+    p_arm_dr.add_argument("--json", action="store_true")
+    p_arm_ls = arm_sub.add_parser("nodes", help="List registered Armada nodes")
+    p_arm_ls.add_argument("--include-revoked", action="store_true", help="Include revoked nodes")
+    p_arm_ls.add_argument("--json", action="store_true")
+    p_arm_fd = arm_sub.add_parser("findings", help="List Armada findings")
+    p_arm_fd.add_argument("--root-id", default="", help="Optional root_id filter")
+    p_arm_fd.add_argument("--state", default="", help="Optional state filter (active|invalidated|reopened)")
+    p_arm_fd.add_argument("--limit", type=int, default=200, help="Max findings to return (default: 200)")
+    p_arm_fd.add_argument("--json", action="store_true")
+    p_arm_wv = arm_sub.add_parser("waves", help="List Armada wave batches")
+    p_arm_wv.add_argument("--root-id", default="", help="Optional root_id filter")
+    p_arm_wv.add_argument("--stage", default="", help="Optional stage filter")
+    p_arm_wv.add_argument("--json", action="store_true")
+
     # worker cooldowns
     p_wk = sub.add_parser("worker", help="Manage per-worker and per-pool quota cooldowns")
     wk_sub = p_wk.add_subparsers(dest="worker_action", required=True)
@@ -3058,6 +3838,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack_sy.add_argument("--ref", default="", help="Optional specific pack tag/ref (default: latest release)")
     p_pack_sy.add_argument("--force-docs", action="store_true", help="Overwrite locally customized LEAN4_PATTERNS.md / FLEET_SOP.md")
     p_pack_sy.add_argument("--json", action="store_true")
+
+    # maintainer pack review/aggregate
+    p_maint = sub.add_parser("pack", help="Maintainer tools to review and aggregate Cargo Pack issue submissions")
+    maint_sub = p_maint.add_subparsers(dest="pack_action", required=True)
+    p_maint_rev = maint_sub.add_parser("review", help="Fetch and run deterministic security/soundness review on a GitHub issue")
+    p_maint_rev.add_argument("--issue", type=int, required=True, help="GitHub issue number")
+    p_maint_rev.add_argument("--repo", default="", help="GitHub repository slug (defaults to PACK_REPO)")
+    p_maint_rev.add_argument("--gh-bin", default="gh", help="Path to GitHub CLI executable")
+    p_maint_rev.add_argument("--json", action="store_true")
+    p_maint_agg = maint_sub.add_parser("aggregate", help="Fold approved issue bundles JSON into a local pack directory")
+    p_maint_agg.add_argument("--pack-dir", required=True, help="Path to local pack repository checkout")
+    p_maint_agg.add_argument("--issues-json", required=True, help="Path to JSON file containing a list of issue dicts")
+    p_maint_agg.add_argument("--dry-run", action="store_true", help="Validate and report changes without writing files")
+    p_maint_agg.add_argument("--json", action="store_true")
 
     p_dev = sub.add_parser("dev-health", help="Inspect automated runtime anomalies, stuck refreshes, errors, and timings")
     p_dev.add_argument("--json", action="store_true")
@@ -3505,6 +4299,12 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_mcp(cfg, args)
         if args.command == "compile-worker":
             return _cmd_compile_worker(cfg, args)
+        if args.command == "node":
+            return _cmd_node(cfg, args)
+        if args.command == "armada":
+            return _cmd_armada(cfg, args)
+        if args.command == "pack":
+            return _cmd_pack(args)
         if args.command == "worker":
             return _cmd_worker(cfg, args)
         if args.command == "harness":

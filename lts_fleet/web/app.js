@@ -221,9 +221,19 @@
     cargoPack: {
       status: null,
       check: null,
+      settings: null,
       loading: false,
       syncing: false,
       error: "",
+    },
+    armada: {
+      active: false,
+      topology: null,
+      findings: [],
+      waves: [],
+      loading: false,
+      error: "",
+      lastEnroll: "",
     },
     settingsEditSeq: 0,
     settingsTouchedAgg: false,
@@ -1942,6 +1952,7 @@
       }
     }
     if (tab === "settings") loadSettings(false);
+    if (tab === "armada") refreshArmadaTab();
   }
 
   // ---------- Polling & Overview ----------
@@ -2537,6 +2548,8 @@
     const ref = audit.refresher || {};
     const { isBlockedExternal: fleetBlockedExt, isPaused, pauseReason, isProjectPaused } =
       resolvePauseState(data);
+    const armInfo = getArmadaState(data);
+    renderArmadaOverview(data);
 
     const isInit = Boolean(data.initialized || (state.wizardProvisionDone && data.has_config));
     const overviewRemoteOnly =
@@ -3275,6 +3288,7 @@
 
             const effModel = rt && rt.effective_model ? rt.effective_model : "";
             const effEffort = rt && rt.effective_effort ? rt.effective_effort : "";
+            const hostBadgeHtml = renderHostBadgeHtml(w, armInfo.multiNode);
             const mSrc = (rt && rt.model_source) || "app_default";
             const eSrc = (rt && rt.effort_source) || "app_default";
             const mTip =
@@ -3298,7 +3312,7 @@
               : `<span class="solver-model-effort muted" title="${esc(eTip)}">Effort: App default</span>`;
 
             return `<tr>
-              <td class="mono solver-id-cell"><strong>solver-${esc(w.worker)}</strong></td>
+              <td class="mono solver-id-cell"><strong>solver-${esc(w.worker)}</strong>${hostBadgeHtml}</td>
               <td class="solver-app-cell">${appCellHtml}</td>
               <td class="solver-model-cell">${modelHtml}${effortHtml}</td>
               <td class="solver-problem-cell">${claimsHtml}</td>
@@ -4021,6 +4035,7 @@
     "resources",
     "pipeline",
     "pools",
+    "armada",
     "solvers",
     "health",
   ];
@@ -5285,7 +5300,7 @@
     });
   }
 
-  function buildFeedDropdownHtml(item, kind, sortMode) {
+  function buildFeedDropdownHtml(item, kind, sortMode, showHostBadge = false) {
     const id = String(item.id || `${kind}:${item.label || ""}`);
     const isOpen = state.openFeedItems.has(id);
     const viewMode = getFeedViewMode(id);
@@ -5293,6 +5308,7 @@
     const badge = feedMetricBadge(item, sortMode);
     const hTag = harnessLabel(item.harness);
     const showInlineHarness = sortMode !== "harness";
+    const hostBadgeHtml = renderHostBadgeHtml(item, showHostBadge);
 
     let subText = "";
     if (kind === "overseer") {
@@ -5384,7 +5400,7 @@
           <span class="feed-item-name-wrap">
             <span class="feed-chevron" aria-hidden="true">&#9656;</span>
             <span class="feed-status-dot ${dotCls}" aria-hidden="true"></span>
-            <span class="feed-item-name">${esc(item.label || id)}</span>
+            <span class="feed-item-name">${esc(item.label || id)}</span>${hostBadgeHtml}
           </span>
           <span class="feed-item-metric mono ${badge.cls}"${badge.title ? ` title="${esc(badge.title)}"` : ""}>${esc(badge.text)}</span>
         </div>
@@ -5405,7 +5421,7 @@
     </details>`;
   }
 
-  function computeRailRenderSig(kind, list, mode, groupEntries = null) {
+  function computeRailRenderSig(kind, list, mode, groupEntries = null, showHostBadge = false) {
     const orderedItems = groupEntries
       ? groupEntries.reduce((acc, grp) => acc.concat(grp.members), [])
       : sortFeedEntries(list, mode);
@@ -5442,6 +5458,7 @@
         it.activity_score || 0,
         getUnviewedInboxCount(it),
         it.log_daemon || "",
+        showHostBadge ? (it.node_id || it.host || "") : "",
         recentBucket,
         isOpen ? 1 : 0,
         viewMode,
@@ -5453,10 +5470,10 @@
     const closedGrpSig = Array.from(state.closedFeedGroups)
       .sort()
       .join(",");
-    return `${mode}::${grpOrderSig}::${closedGrpSig}::${itemSigs.join(";;")}`;
+    return `${mode}::${showHostBadge ? 1 : 0}::${grpOrderSig}::${closedGrpSig}::${itemSigs.join(";;")}`;
   }
 
-  function renderSideFeedRail({ kind, items, sortMode, listEl, countEl, toggleBtn, harnessGroups = null }) {
+  function renderSideFeedRail({ kind, items, sortMode, listEl, countEl, toggleBtn, harnessGroups = null, showHostBadge = false }) {
     if (!listEl) return;
     const mode = normalizeFeedSort(sortMode);
     const useCustomGroups = mode === "harness" && Array.isArray(harnessGroups);
@@ -5477,7 +5494,7 @@
       toggleBtn.textContent = allOpen ? "Collapse All" : "Expand All";
     }
 
-    const nextSig = computeRailRenderSig(kind, list, mode, useCustomGroups ? harnessGroups : null);
+    const nextSig = computeRailRenderSig(kind, list, mode, useCustomGroups ? harnessGroups : null, showHostBadge);
     if (nextSig === railRenderSigs[kind] && listEl.children.length > 0) {
       return;
     }
@@ -5512,7 +5529,7 @@
           })();
       groupList.forEach(({ key: gKey, kind: grpKind, harness: hk, members }) => {
         const gOpen = !state.closedFeedGroups.has(gKey);
-        const itemsHtml = members.map((m) => buildFeedDropdownHtml(m, grpKind, mode)).join("");
+        const itemsHtml = members.map((m) => buildFeedDropdownHtml(m, grpKind, mode, showHostBadge)).join("");
         const roleTag =
           grpKind !== kind
             ? `<span class="harness-role-tag">${grpKind === "solver" ? "Solvers" : "Overseers"}</span>`
@@ -5526,7 +5543,7 @@
         </details>`;
       });
     } else {
-      html = sorted.map((m) => buildFeedDropdownHtml(m, kind, mode)).join("");
+      html = sorted.map((m) => buildFeedDropdownHtml(m, kind, mode, showHostBadge)).join("");
     }
 
     state._renderingFeeds = true;
@@ -5577,6 +5594,7 @@
       svSortEl.value = svSort;
     }
     const grouped = ovSort === "harness" || svSort === "harness" ? resolveGutterGroups(data) : null;
+    const showHostBadge = getArmadaState(data).multiNode;
     renderSideFeedRail({
       kind: "overseer",
       items: feeds.overseers || [],
@@ -5585,6 +5603,7 @@
       countEl: $("ov-overseer-feed-count"),
       toggleBtn: $("btn-overseer-feeds-toggle"),
       harnessGroups: ovSort === "harness" && grouped ? grouped.left : null,
+      showHostBadge,
     });
     renderSideFeedRail({
       kind: "solver",
@@ -5594,6 +5613,7 @@
       countEl: $("ov-solver-feed-count"),
       toggleBtn: $("btn-solver-feeds-toggle"),
       harnessGroups: svSort === "harness" && grouped ? grouped.right : null,
+      showHostBadge,
     });
   }
 
@@ -13434,6 +13454,517 @@
     }
   }
 
+  // ---------- Cargo Pack Auto-Update & Armada Controllers ----------
+
+  const CARGO_PREF_CHECKBOX_MAP = [
+    ["set-cargo-auto-update", "auto_update"],
+    ["wiz-cargo-auto-update", "auto_update"],
+    ["set-cargo-share-prompt", "share_prompt_enabled"],
+    ["wiz-cargo-share-prompt", "share_prompt_enabled"],
+  ];
+
+  function syncCargoPackSettingsCheckboxes(settings, { force = false } = {}) {
+    if (!settings || typeof settings !== "object") return;
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    CARGO_PREF_CHECKBOX_MAP.forEach(([id, key]) => {
+      if (!Object.prototype.hasOwnProperty.call(settings, key)) return;
+      const el = $(id);
+      if (!el) return;
+      if (!force) {
+        if (activeEl && el === activeEl) return;
+        if (el.dataset && el.dataset.dirty === "1") return;
+        if (typeof el.getAttribute === "function" && el.getAttribute("data-dirty") === "true") return;
+      } else if (el.dataset && el.dataset.dirty === "1") {
+        delete el.dataset.dirty;
+      }
+      el.checked = Boolean(settings[key]);
+    });
+  }
+
+  async function updateCargoPackAutoSettings(patch) {
+    const body = {};
+    if (patch && typeof patch === "object") {
+      if (Object.prototype.hasOwnProperty.call(patch, "auto_update")) {
+        body.auto_update = Boolean(patch.auto_update);
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, "check_interval_hours")) {
+        const hrs = Number(patch.check_interval_hours);
+        if (Number.isFinite(hrs)) body.check_interval_hours = hrs;
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, "share_prompt_enabled")) {
+        body.share_prompt_enabled = Boolean(patch.share_prompt_enabled);
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, "share_prompt_min_items")) {
+        const minN = Number(patch.share_prompt_min_items);
+        if (Number.isFinite(minN)) body.share_prompt_min_items = minN;
+      }
+    }
+    const prevSettings =
+      state.cargoPack.settings && typeof state.cargoPack.settings === "object"
+        ? Object.assign({}, state.cargoPack.settings)
+        : null;
+    try {
+      const { ok, data } = await api("POST", "/api/cargo-pack/settings", body);
+      if (!ok || (data && data.ok === false)) {
+        toast((data && data.error) || "Could not update Cargo Pack preferences.", "err");
+        if (prevSettings) syncCargoPackSettingsCheckboxes(prevSettings, { force: true });
+        return null;
+      }
+      let nextSettings;
+      if (data && data.cargo_pack_settings && typeof data.cargo_pack_settings === "object") {
+        nextSettings = data.cargo_pack_settings;
+      } else if (data && data.settings && typeof data.settings === "object") {
+        nextSettings = data.settings;
+      } else {
+        nextSettings = Object.assign({}, prevSettings || {}, body);
+        if (data && typeof data === "object") {
+          ["auto_update", "check_interval_hours", "share_prompt_enabled", "share_prompt_min_items"].forEach((k) => {
+            if (Object.prototype.hasOwnProperty.call(data, k)) nextSettings[k] = data[k];
+          });
+        }
+      }
+      state.cargoPack.settings = nextSettings;
+      syncCargoPackSettingsCheckboxes(nextSettings, { force: true });
+      toast("Cargo Pack preferences saved.", "ok");
+      return data;
+    } catch (err) {
+      if (!err || !err.handled) {
+        toast((err && err.message) || "Could not update Cargo Pack preferences.", "err");
+      }
+      if (prevSettings) syncCargoPackSettingsCheckboxes(prevSettings, { force: true });
+      return null;
+    } finally {
+      CARGO_PREF_CHECKBOX_MAP.forEach(([id, key]) => {
+        if (!Object.prototype.hasOwnProperty.call(body, key)) return;
+        const el = $(id);
+        if (el && el.dataset && el.dataset.dirty) delete el.dataset.dirty;
+      });
+    }
+  }
+
+  function getArmadaState(data) {
+    const raw = data && data.armada && typeof data.armada === "object" ? data.armada : null;
+    const nodes = raw && Array.isArray(raw.nodes) ? raw.nodes : [];
+    const active = Boolean(raw && raw.active);
+    return {
+      raw: raw || { active: false, nodes: [] },
+      active,
+      nodes,
+      multiNode: active && nodes.length >= 2,
+    };
+  }
+
+  function isArmadaNodeOnline(node) {
+    if (!node || typeof node !== "object") return false;
+    if (node.revoked) return false;
+    if (typeof node.online === "boolean") return node.online;
+    const st = String(node.status || node.state || "").trim().toLowerCase();
+    return st === "online" || st === "ready" || st === "active" || st === "healthy" || st === "up" || st === "draining";
+  }
+
+  function renderHostBadgeHtml(item, showHostBadge) {
+    if (!showHostBadge || !item || typeof item !== "object") return "";
+    const hostTxt = String(item.node_id || item.host || "").trim();
+    if (!hostTxt) return "";
+    return ` <span class="host-badge mono" title="Host: ${esc(hostTxt)}">${esc(hostTxt)}</span>`;
+  }
+
+  function renderArmadaOverview(data) {
+    const armInfo = getArmadaState(data);
+    const armada = armInfo.raw;
+    const isActive = armInfo.active;
+    const nodes = armInfo.nodes;
+
+    state.armada.active = isActive;
+
+    toggleHidden("tab-armada", !isActive);
+    toggleHidden("ov-card-armada", !isActive);
+    const tabCountEl = $("tab-armada-count");
+    if (tabCountEl) {
+      const onlineFallback = Number(armada.online_count ?? armada.node_count ?? 0);
+      const countVal = isActive ? (nodes.length || onlineFallback) : 0;
+      tabCountEl.textContent = String(countVal);
+      toggleHidden("tab-armada-count", !isActive);
+    }
+
+    const cargoReady = data && data.cargo_ready && typeof data.cargo_ready === "object" ? data.cargo_ready : null;
+    const isCargoReady = Boolean(cargoReady && cargoReady.ready);
+    toggleHidden("deliver-cargo-ready-dot", !isCargoReady);
+    const cargoDot = $("deliver-cargo-ready-dot");
+    if (cargoDot && isCargoReady) {
+      const readyCount = Number(cargoReady.candidate_count ?? cargoReady.count ?? cargoReady.pending_count ?? 0);
+      cargoDot.title = readyCount > 0
+        ? `${readyCount} shareable improvement${readyCount === 1 ? "" : "s"} ready to deliver`
+        : String(cargoReady.reason || "Shareable improvements ready to deliver");
+    }
+
+    if (data && data.cargo_pack_settings && typeof data.cargo_pack_settings === "object") {
+      state.cargoPack.settings = Object.assign({}, data.cargo_pack_settings);
+      syncCargoPackSettingsCheckboxes(data.cargo_pack_settings);
+    }
+
+    const sumEl = $("ov-armada-summary");
+    const listEl = $("ov-armada-nodes-list");
+    if (!isActive) {
+      if (sumEl) sumEl.textContent = "";
+      if (listEl) listEl.innerHTML = "";
+      return;
+    }
+
+    const onlineCount =
+      armada.online_count !== undefined && armada.online_count !== null
+        ? Number(armada.online_count)
+        : nodes.filter((n) => isArmadaNodeOnline(n)).length;
+    const totalCount =
+      armada.node_count !== undefined && armada.node_count !== null
+        ? Number(armada.node_count)
+        : nodes.length;
+    const leasesObj = armada.leases && typeof armada.leases === "object" ? armada.leases : null;
+    const deskActive = Number(
+      armada.desk_leases_active ?? armada.leases_active ?? (leasesObj && (leasesObj.active ?? leasesObj.used)) ?? 0
+    );
+    const deskCap = Number(
+      armada.desk_leases_cap ?? armada.leases_cap ?? (leasesObj && (leasesObj.cap ?? leasesObj.max ?? leasesObj.limit)) ?? 0
+    );
+    const quotaArr = Array.isArray(armada.quota_groups)
+      ? armada.quota_groups
+      : Array.isArray(armada.quotas)
+        ? armada.quotas
+        : [];
+    const coolingGroups =
+      armada.cooling_quota_groups !== undefined && armada.cooling_quota_groups !== null
+        ? Number(armada.cooling_quota_groups)
+        : quotaArr.filter((q) => q && (q.cooling || q.in_cooldown || String(q.state || q.status || "").toLowerCase() === "cooling")).length;
+
+    if (sumEl) {
+      const parts = [
+        `${onlineCount}/${totalCount || onlineCount} online`,
+        `desk leases ${deskActive}/${deskCap}`,
+        coolingGroups > 0
+          ? `${coolingGroups} quota group${coolingGroups === 1 ? "" : "s"} cooling`
+          : "0 cooling",
+      ];
+      sumEl.textContent = parts.join(" · ");
+    }
+
+    if (listEl) {
+      if (!nodes.length) {
+        listEl.innerHTML = `<span class="small muted">No armada nodes registered.</span>`;
+      } else {
+        listEl.innerHTML = nodes
+          .map((n) => {
+            const nid = String((n && (n.node_id || n.id || n.host)) || "node");
+            const role = String((n && n.role) || "").trim();
+            const revoked = Boolean(n && n.revoked);
+            const draining = Boolean(n && n.draining);
+            const online = isArmadaNodeOnline(n);
+            const statusCls = revoked ? " is-revoked" : draining ? " is-draining" : online ? " is-online" : " is-offline";
+            const statusTxt = revoked ? "revoked" : draining ? "draining" : online ? "online" : String((n && (n.status || n.state)) || "offline");
+            const roleHtml = role ? ` <span class="muted">(${esc(role)})</span>` : "";
+            const tipParts = [nid];
+            if (role) tipParts.push(role);
+            tipParts.push(statusTxt);
+            if (n && n.last_seen_sec !== undefined && n.last_seen_sec !== null) {
+              tipParts.push(`seen ${fmtSec(n.last_seen_sec)} ago`);
+            }
+            return `<span class="armada-node-chip${statusCls}" title="${esc(tipParts.join(" · "))}"><span class="mono">${esc(nid)}</span>${roleHtml} <span class="small muted">&middot; ${esc(statusTxt)}</span></span>`;
+          })
+          .join("");
+      }
+    }
+  }
+
+  function renderArmadaTab(topo, findings, waves) {
+    const topoObj = topo && typeof topo === "object" ? topo : {};
+    const nodes = Array.isArray(topoObj.nodes)
+      ? topoObj.nodes
+      : Array.isArray(topo)
+        ? topo
+        : [];
+    const quotaGroups = Array.isArray(topoObj.quota_groups)
+      ? topoObj.quota_groups
+      : Array.isArray(topoObj.quotas)
+        ? topoObj.quotas
+        : [];
+    const findingsArr = Array.isArray(findings)
+      ? findings
+      : findings && Array.isArray(findings.findings)
+        ? findings.findings
+        : [];
+    const wavesArr = Array.isArray(waves)
+      ? waves
+      : waves && Array.isArray(waves.waves)
+        ? waves.waves
+        : [];
+
+    const nodesBody = $("armada-nodes-tbody");
+    if (nodesBody) {
+      if (!nodes.length) {
+        nodesBody.innerHTML = `<tr><td colspan="7" class="empty-cell">No armada nodes enrolled yet.</td></tr>`;
+      } else {
+        nodesBody.innerHTML = nodes
+          .map((n) => {
+            const nid = String((n && (n.node_id || n.id || n.host)) || "");
+            const role = String((n && n.role) || "worker");
+            const revoked = Boolean(n && n.revoked) || String((n && n.status) || "").toLowerCase() === "revoked";
+            const draining = Boolean(n && n.draining) || String((n && n.status) || "").toLowerCase() === "draining";
+            const online = isArmadaNodeOnline(n);
+            const statusBadge = revoked
+              ? `<span class="badge badge-err">Revoked</span>`
+              : draining
+                ? `<span class="badge badge-warn">Draining</span>`
+                : online
+                  ? `<span class="badge badge-ok">Online</span>`
+                  : `<span class="badge badge-muted">Offline</span>`;
+            const scopesTxt = Array.isArray(n && n.scopes) && n.scopes.length
+              ? n.scopes.join(", ")
+              : String((n && (n.host || n.address || n.endpoint)) || "—");
+            const loadActive = n && (n.active_leases ?? n.active_workers ?? n.leases_active);
+            const loadCap = n && (n.lease_cap ?? n.max_workers ?? n.leases_cap);
+            const loadTxt = loadActive !== undefined && loadActive !== null
+              ? `${loadActive}${loadCap !== undefined && loadCap !== null ? `/${loadCap}` : ""}`
+              : "—";
+            const seenTxt = n && n.last_seen_sec !== undefined && n.last_seen_sec !== null
+              ? `${fmtSec(n.last_seen_sec)} ago`
+              : n && (n.last_seen || n.last_heartbeat_ts)
+                ? fmtTimeShort(n.last_seen || n.last_heartbeat_ts)
+                : "—";
+            const drainLabel = draining ? "Undrain" : "Drain";
+            const drainNext = draining ? "0" : "1";
+            const actionsHtml = nid
+              ? `<div class="btn-row">
+                  <button type="button" class="btn btn-secondary btn-xs js-armada-drain" data-node-id="${esc(nid)}" data-draining="${drainNext}"${revoked ? " disabled" : ""}>${drainLabel}</button>
+                  <button type="button" class="btn btn-danger btn-xs js-armada-revoke" data-node-id="${esc(nid)}"${revoked ? " disabled" : ""}>Revoke</button>
+                </div>`
+              : `<span class="muted">&mdash;</span>`;
+            return `<tr>
+              <td class="mono"><strong>${esc(nid || "—")}</strong></td>
+              <td><span class="badge badge-accent">${esc(role)}</span></td>
+              <td>${statusBadge}</td>
+              <td class="mono small">${esc(scopesTxt)}</td>
+              <td class="mono small">${esc(loadTxt)}</td>
+              <td class="small muted">${esc(seenTxt)}</td>
+              <td class="col-right">${actionsHtml}</td>
+            </tr>`;
+          })
+          .join("");
+      }
+    }
+
+    const quotaEl = $("armada-quota-list");
+    if (quotaEl) {
+      if (!quotaGroups.length) {
+        quotaEl.innerHTML = `<div class="small muted">No shared quota groups reported.</div>`;
+      } else {
+        quotaEl.innerHTML = quotaGroups
+          .map((q) => {
+            const gName = String((q && (q.group || q.name || q.id || q.key)) || "quota");
+            const cooling = Boolean(
+              q && (q.cooling || q.in_cooldown || String(q.state || q.status || "").toLowerCase() === "cooling")
+            );
+            const badgeCls = cooling ? "badge-warn" : "badge-ok";
+            const badgeTxt = cooling ? "Cooling" : String((q && (q.state || q.status)) || "OK");
+            const detailParts = [];
+            if (q && q.remaining_sec !== undefined && q.remaining_sec !== null && Number(q.remaining_sec) > 0) {
+              detailParts.push(`${fmtSec(q.remaining_sec)} left`);
+            }
+            if (q && q.reason) detailParts.push(String(q.reason));
+            if (q && Array.isArray(q.nodes) && q.nodes.length) detailParts.push(`nodes: ${q.nodes.join(", ")}`);
+            const detailHtml = detailParts.length ? ` <span class="small muted">${esc(detailParts.join(" · "))}</span>` : "";
+            return `<div class="feed-item"><div><strong class="mono">${esc(gName)}</strong> <span class="badge ${badgeCls}">${esc(badgeTxt)}</span>${detailHtml}</div></div>`;
+          })
+          .join("");
+      }
+    }
+
+    const findingsBody = $("armada-findings-tbody");
+    if (findingsBody) {
+      if (!findingsArr.length) {
+        findingsBody.innerHTML = `<tr><td colspan="5" class="empty-cell">No shared armada findings yet.</td></tr>`;
+      } else {
+        findingsBody.innerHTML = findingsArr
+          .map((f) => {
+            const idTxt = String((f && (f.problem || f.finding_id || f.id)) || "—");
+            const nodeTxt = String((f && (f.node_id || f.host || f.author)) || "—");
+            const sevRaw = String((f && (f.severity || f.kind || f.status)) || "info");
+            const sevLow = sevRaw.toLowerCase();
+            const sevCls = sevLow === "error" || sevLow === "critical" || sevLow === "high"
+              ? "badge-err"
+              : sevLow === "warn" || sevLow === "warning"
+                ? "badge-warn"
+                : "badge-accent";
+            const sumTxt = String((f && (f.summary || f.title || f.message)) || "—");
+            const tsTxt = f && (f.ts || f.created_at) ? fmtTimeShort(f.ts || f.created_at) : "—";
+            return `<tr>
+              <td class="mono">${esc(idTxt)}</td>
+              <td class="mono small">${esc(nodeTxt)}</td>
+              <td><span class="badge ${sevCls}">${esc(sevRaw)}</span></td>
+              <td>${esc(sumTxt)}</td>
+              <td class="small muted mono">${esc(tsTxt)}</td>
+            </tr>`;
+          })
+          .join("");
+      }
+    }
+
+    const wavesBody = $("armada-waves-tbody");
+    if (wavesBody) {
+      if (!wavesArr.length) {
+        wavesBody.innerHTML = `<tr><td colspan="5" class="empty-cell">No armada waves recorded yet.</td></tr>`;
+      } else {
+        wavesBody.innerHTML = wavesArr
+          .map((w) => {
+            const wid = String((w && (w.wave_id || w.id || w.name)) || "—");
+            const stRaw = String((w && (w.status || w.state)) || "active");
+            const stLow = stRaw.toLowerCase();
+            const stCls = stLow === "done" || stLow === "completed" || stLow === "ok"
+              ? "badge-ok"
+              : stLow === "failed" || stLow === "error"
+                ? "badge-err"
+                : stLow === "paused" || stLow === "draining"
+                  ? "badge-warn"
+                  : "badge-accent";
+            const nodesTxt = w && Array.isArray(w.nodes)
+              ? (w.nodes.join(", ") || "—")
+              : String((w && (w.node_id || w.assigned_nodes || (w.node_count !== undefined ? `${w.node_count} node(s)` : ""))) || "—");
+            let progTxt = "—";
+            if (w && w.done !== undefined && w.total !== undefined) {
+              progTxt = `${w.done}/${w.total}`;
+            } else if (w && Array.isArray(w.targets)) {
+              progTxt = `${w.targets.length} target${w.targets.length === 1 ? "" : "s"}`;
+            } else if (w && w.summary) {
+              progTxt = String(w.summary);
+            }
+            const tsTxt = w && (w.updated_at || w.ts || w.created_at) ? fmtTimeShort(w.updated_at || w.ts || w.created_at) : "—";
+            return `<tr>
+              <td class="mono">${esc(wid)}</td>
+              <td><span class="badge ${stCls}">${esc(stRaw)}</span></td>
+              <td class="mono small">${esc(nodesTxt)}</td>
+              <td class="small">${esc(progTxt)}</td>
+              <td class="small muted mono">${esc(tsTxt)}</td>
+            </tr>`;
+          })
+          .join("");
+      }
+    }
+  }
+
+  async function refreshArmadaTab() {
+    if (state.sessionExpired || !authToken) return null;
+    state.armada.loading = true;
+    state.armada.error = "";
+    try {
+      const [topoRes, findingsRes, wavesRes] = await Promise.all([
+        api("GET", "/api/armada/topology"),
+        api("GET", "/api/armada/findings"),
+        api("GET", "/api/armada/waves"),
+      ]);
+      const topo = (topoRes && topoRes.data) || {};
+      const findings = (findingsRes && findingsRes.data) || [];
+      const waves = (wavesRes && wavesRes.data) || [];
+      state.armada.topology = topo;
+      state.armada.findings = Array.isArray(findings) ? findings : (findings.findings || []);
+      state.armada.waves = Array.isArray(waves) ? waves : (waves.waves || []);
+      renderArmadaTab(topo, findings, waves);
+      return { topo, findings, waves };
+    } catch (err) {
+      state.armada.error = (err && err.message) || "Failed to load Armada status.";
+      if (!err || !err.handled) {
+        toast(state.armada.error, "err");
+      }
+      return null;
+    } finally {
+      state.armada.loading = false;
+    }
+  }
+
+  async function addArmadaNode() {
+    const nodeId = getVal("armada-add-node-id", "").trim();
+    const role = getVal("armada-add-node-role", "worker").trim() || "worker";
+    if (!nodeId) {
+      toast("Enter a node ID before generating a join code.", "warn");
+      return null;
+    }
+    const btn = $("btn-armada-add-node");
+    if (btn) btn.disabled = true;
+    try {
+      const { ok, data } = await api("POST", "/api/armada/nodes/add", { node_id: nodeId, role });
+      if (!ok || (data && data.ok === false)) {
+        toast((data && data.error) || "Could not add Armada node.", "err");
+        return null;
+      }
+      const enrollTxt = String(
+        (data && (data.enroll_cmd || data.command || data.code || data.join_code)) || ""
+      ).trim();
+      state.armada.lastEnroll = enrollTxt;
+      setText("armada-join-code-text", enrollTxt);
+      toggleHidden("armada-join-code-box", !enrollTxt);
+      setVal("armada-add-node-id", "");
+      toast(`Enrollment code ready for ${nodeId}.`, "ok");
+      await refreshArmadaTab();
+      return data;
+    } catch (err) {
+      if (!err || !err.handled) {
+        toast((err && err.message) || "Could not add Armada node.", "err");
+      }
+      return null;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function setArmadaNodeDrain(nodeId, draining, btn = null) {
+    if (!nodeId) return null;
+    if (btn) btn.disabled = true;
+    try {
+      const { ok, data } = await api("POST", "/api/armada/nodes/drain", {
+        node_id: nodeId,
+        draining: Boolean(draining),
+      });
+      if (!ok || (data && data.ok === false)) {
+        toast((data && data.error) || `Could not update drain state for ${nodeId}.`, "err");
+        return null;
+      }
+      toast(`${nodeId} ${draining ? "marked draining" : "undrained"}.`, "ok");
+      await refreshArmadaTab();
+      refreshOverview({ silent: true, force: true });
+      return data;
+    } catch (err) {
+      if (!err || !err.handled) {
+        toast((err && err.message) || `Could not update drain state for ${nodeId}.`, "err");
+      }
+      return null;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function revokeArmadaNode(nodeId, btn = null) {
+    if (!nodeId) return null;
+    if (btn) btn.disabled = true;
+    try {
+      const { ok, data } = await api("POST", "/api/armada/nodes/revoke", {
+        node_id: nodeId,
+        reason: "revoked_via_gui",
+      });
+      if (!ok || (data && data.ok === false)) {
+        toast((data && data.error) || `Could not revoke ${nodeId}.`, "err");
+        return null;
+      }
+      toast(`Revoked node ${nodeId}.`, "ok");
+      await refreshArmadaTab();
+      refreshOverview({ silent: true, force: true });
+      return data;
+    } catch (err) {
+      if (!err || !err.handled) {
+        toast((err && err.message) || `Could not revoke ${nodeId}.`, "err");
+      }
+      return null;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   // ---------- Event Wiring ----------
 
   function bindEvents() {
@@ -14422,6 +14953,21 @@
         return;
       }
 
+      const armadaDrainBtn = target.closest(".js-armada-drain");
+      if (armadaDrainBtn) {
+        const nid = armadaDrainBtn.getAttribute("data-node-id") || "";
+        const nextDraining = armadaDrainBtn.getAttribute("data-draining") === "1";
+        setArmadaNodeDrain(nid, nextDraining, armadaDrainBtn);
+        return;
+      }
+
+      const armadaRevokeBtn = target.closest(".js-armada-revoke");
+      if (armadaRevokeBtn) {
+        const nid = armadaRevokeBtn.getAttribute("data-node-id") || "";
+        revokeArmadaNode(nid, armadaRevokeBtn);
+        return;
+      }
+
       const inboxBtn = target.closest(".js-open-inbox");
       if (inboxBtn) {
         openInboxModal(inboxBtn.getAttribute("data-worker"));
@@ -14725,6 +15271,18 @@
     if (loadCargoApplyBtn) loadCargoApplyBtn.addEventListener("click", () => runCargoPackLoad(false));
     const loadCargoForceBtn = $("btn-load-cargo-force");
     if (loadCargoForceBtn) loadCargoForceBtn.addEventListener("click", () => runCargoPackLoad(true));
+
+    CARGO_PREF_CHECKBOX_MAP.forEach(([id, key]) => {
+      const cb = $(id);
+      if (!cb) return;
+      cb.addEventListener("change", () => {
+        if (cb.dataset) cb.dataset.dirty = "1";
+        updateCargoPackAutoSettings({ [key]: Boolean(cb.checked) });
+      });
+    });
+
+    const armadaAddBtn = $("btn-armada-add-node");
+    if (armadaAddBtn) armadaAddBtn.addEventListener("click", () => addArmadaNode());
 
     // Prompts tab buttons
     const promptsCopyWsBtn = $("btn-prompts-copy-ws");
@@ -15967,6 +16525,13 @@
       if (boot && boot.ui_prefs) {
         applyServerUiPrefs(boot.ui_prefs, { respectLocalDirty: true });
       }
+      if (boot && boot.cargo_pack_settings && typeof boot.cargo_pack_settings === "object") {
+        state.cargoPack.settings = Object.assign({}, boot.cargo_pack_settings);
+        syncCargoPackSettingsCheckboxes(boot.cargo_pack_settings);
+      }
+      if (boot && boot.cargo_ready && typeof boot.cargo_ready === "object") {
+        toggleHidden("deliver-cargo-ready-dot", !boot.cargo_ready.ready);
+      }
       if (Object.keys(pendingUiPrefs).length > 0) {
         flushPendingUiPrefs();
       }
@@ -16137,6 +16702,9 @@
       runCargoPackCheck,
       runCargoPackLoad,
       renderCargoPackCard,
+      renderArmadaOverview,
+      renderArmadaTab,
+      updateCargoPackAutoSettings,
     };
     return;
   }

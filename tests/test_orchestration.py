@@ -2660,13 +2660,21 @@ class FleetOrchestrationTests(unittest.TestCase):
 
         tools_r = disp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tool_names = [t["name"] for t in tools_r["result"]["tools"]]
-        self.assertEqual(len(tool_names), 26)
+        self.assertEqual(len(tool_names), 31)
         self.assertIn("fleet_next_targets", tool_names)
         self.assertIn("fleet_overseer_strategy_get", tool_names)
         self.assertIn("fleet_overseer_strategy_set", tool_names)
         self.assertIn("fleet_hygiene_snapshot", tool_names)
         self.assertIn("fleet_reap_insights", tool_names)
         self.assertIn("fleet_bus_publish", tool_names)
+        for v050_tool in (
+            "fleet_armada_status",
+            "fleet_exec_search",
+            "fleet_lsp_query",
+            "fleet_findings_list",
+            "fleet_findings_report",
+        ):
+            self.assertIn(v050_tool, tool_names)
 
         # 2. prompts/list + prompts/get
         prompts_r = disp.handle_request({"jsonrpc": "2.0", "id": 3, "method": "prompts/list"})
@@ -2795,7 +2803,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(out_lines[0]["id"], 101)
         self.assertEqual(out_lines[1]["id"], 102)
         self.assertEqual(out_lines[2]["id"], 103)
-        self.assertEqual(len(out_lines[2]["result"]["tools"]), 26)
+        self.assertEqual(len(out_lines[2]["result"]["tools"]), 31)
         self.assertEqual(out_lines[3]["error"]["code"], -32700)
 
         # 6. FleetMcpHttpServer loopback-only guard, /health, auth, Host/Origin checks & JSON-RPC POST

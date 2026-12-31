@@ -2918,3 +2918,206 @@ test("Overview windows are composable on a 2D free canvas (collapsible, movable,
   assert.doesNotMatch(leftHtmlReset, /data-feed-group-key="solver:claude-code"/);
   assert.match(rightHtmlReset, /data-feed-group-key="solver:claude-code"/);
 });
+
+test("renderArmadaOverview hides Armada in standalone mode, shows chips and host badges when active, and toggles cargo ready dot", () => {
+  const sb = makeSandbox({
+    prefillElements: [
+      ["tab-armada", "button"],
+      ["tab-armada-count", "span"],
+      ["ov-card-armada", "article"],
+      ["ov-armada-summary", "span"],
+      ["ov-armada-nodes-list", "div"],
+      ["deliver-cargo-ready-dot", "span"],
+      ["ov-workers-tbody", "tbody"],
+    ],
+  });
+
+  // Standalone mode: hidden UI, zero .host-badge, cargo dot hidden
+  const standalonePayload = {
+    initialized: true,
+    armada: { active: false, nodes: [] },
+    cargo_ready: { enabled: true, ready: false, count: 1 },
+    pools: [{ name: "default", harness: "codex", mode: "cli_dispatch", running_count: 1, workers: [{ worker: "a", running: true, mode: "cli_dispatch", node_id: "host-a" }] }],
+    audit: {
+      backend: "local",
+      daemons: { running_count: 1 },
+      workers: [{ worker: "a", node_id: "host-a", state: "IDLE", harness: "codex", idle_min: 1, active_claims: [], flags: [] }],
+    },
+  };
+  sb.exports.renderOverview(standalonePayload);
+  sb.exports.renderArmadaOverview(standalonePayload);
+  assert.equal(sb.document.getElementById("tab-armada").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("ov-card-armada").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("tab-armada-count").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("deliver-cargo-ready-dot").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("ov-armada-summary").textContent, "");
+  assert.equal(sb.document.getElementById("ov-armada-nodes-list").innerHTML, "");
+  assert.doesNotMatch(sb.document.getElementById("ov-workers-tbody").innerHTML, /class="host-badge/);
+
+  // Active multi-node armada: visible chips, host-badge rendered, cargo dot toggled on
+  const activePayload = {
+    initialized: true,
+    armada: {
+      active: true,
+      online_count: 1,
+      node_count: 2,
+      leases: { active: 3, cap: 10 },
+      quota_groups: [{ group: "codex", cooling: true }],
+      nodes: [
+        { node_id: "alpha-1", role: "coordinator", online: true, last_seen_sec: 5 },
+        { node_id: "beta-2", role: "solver_host", online: false, draining: true, last_seen_sec: 12 },
+      ],
+    },
+    cargo_ready: { enabled: true, ready: true, count: 4 },
+    pools: [{ name: "default", harness: "codex", mode: "cli_dispatch", running_count: 1, workers: [{ worker: "a", running: true, mode: "cli_dispatch", node_id: "alpha-1" }] }],
+    audit: {
+      backend: "local",
+      daemons: { running_count: 1 },
+      workers: [{ worker: "a", node_id: "alpha-1", state: "IDLE", harness: "codex", idle_min: 1, active_claims: [], flags: [] }],
+    },
+  };
+  sb.exports.renderOverview(activePayload);
+  sb.exports.renderArmadaOverview(activePayload);
+  assert.equal(sb.document.getElementById("tab-armada").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("ov-card-armada").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("tab-armada-count").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("tab-armada-count").textContent, "2");
+  assert.equal(sb.document.getElementById("deliver-cargo-ready-dot").classList.contains("hidden"), false);
+  assert.match(sb.document.getElementById("deliver-cargo-ready-dot").title, /4 shareable improvements/);
+  assert.match(sb.document.getElementById("ov-armada-summary").textContent, /1\/2 online/);
+  assert.match(sb.document.getElementById("ov-armada-summary").textContent, /desk leases 3\/10/);
+  assert.match(sb.document.getElementById("ov-armada-summary").textContent, /1 quota group cooling/);
+  const chipHtml = sb.document.getElementById("ov-armada-nodes-list").innerHTML;
+  assert.match(chipHtml, /armada-node-chip is-online/);
+  assert.match(chipHtml, /armada-node-chip is-draining/);
+  assert.match(chipHtml, /alpha-1/);
+  assert.match(chipHtml, /beta-2/);
+  assert.match(sb.document.getElementById("ov-workers-tbody").innerHTML, /<span class="host-badge mono" title="Host: alpha-1">alpha-1<\/span>/);
+});
+
+test("renderArmadaTab uses 7/5/5 colspans, renders nodes/quota/findings/waves, and escapes XSS", () => {
+  const sb = makeSandbox({
+    prefillElements: [
+      ["armada-nodes-tbody", "tbody"],
+      ["armada-quota-list", "div"],
+      ["armada-findings-tbody", "tbody"],
+      ["armada-waves-tbody", "tbody"],
+    ],
+  });
+
+  // Empty states verify exact 7/5/5 colspans
+  sb.exports.renderArmadaTab({}, [], []);
+  assert.match(sb.document.getElementById("armada-nodes-tbody").innerHTML, /colspan="7"/);
+  assert.match(sb.document.getElementById("armada-findings-tbody").innerHTML, /colspan="5"/);
+  assert.match(sb.document.getElementById("armada-waves-tbody").innerHTML, /colspan="5"/);
+
+  const xss = '<img src=x onerror="alert(1)">';
+  const xssScript = "<script>alert(2)</script>";
+  sb.exports.renderArmadaTab(
+    {
+      nodes: [
+        {
+          node_id: `node-${xss}`,
+          role: xssScript,
+          online: true,
+          scopes: [`scope-${xss}`],
+          active_leases: 2,
+          lease_cap: 5,
+          last_seen_sec: 3,
+        },
+        {
+          node_id: "node-drain",
+          role: "compute",
+          draining: true,
+          last_seen_sec: 9,
+        },
+      ],
+      quota_groups: [
+        { group: `grp-${xss}`, cooling: true, remaining_sec: 90, reason: xssScript, nodes: ["node-drain"] },
+      ],
+    },
+    {
+      findings: [
+        { problem: `prob-${xss}`, node_id: "node-drain", severity: "high", summary: xssScript },
+      ],
+    },
+    {
+      waves: [
+        { wave_id: `wave-${xss}`, status: "completed", nodes: [xssScript], done: 3, total: 4 },
+      ],
+    }
+  );
+
+  const nodesHtml = sb.document.getElementById("armada-nodes-tbody").innerHTML;
+  const quotaHtml = sb.document.getElementById("armada-quota-list").innerHTML;
+  const findingsHtml = sb.document.getElementById("armada-findings-tbody").innerHTML;
+  const wavesHtml = sb.document.getElementById("armada-waves-tbody").innerHTML;
+
+  for (const html of [nodesHtml, quotaHtml, findingsHtml, wavesHtml]) {
+    assert.doesNotMatch(html, /<img\b/i);
+    assert.doesNotMatch(html, /<script\b/i);
+    assert.match(html, /&lt;/);
+  }
+  assert.match(nodesHtml, /js-armada-drain/);
+  assert.match(nodesHtml, /Undrain/);
+  assert.match(nodesHtml, /js-armada-revoke/);
+  assert.match(quotaHtml, /Cooling/);
+  assert.match(findingsHtml, /badge-err/);
+  assert.match(wavesHtml, /3\/4/);
+  assert.match(wavesHtml, /badge-ok/);
+});
+
+test("updateCargoPackAutoSettings POSTs /api/cargo-pack/settings and syncs all 4 checkboxes", async () => {
+  const calls = [];
+  const sb = makeSandbox({
+    authToken: "tok-cargo-test",
+    prefillElements: [
+      ["wiz-cargo-auto-update", "input"],
+      ["wiz-cargo-share-prompt", "input"],
+      ["set-cargo-auto-update", "input"],
+      ["set-cargo-share-prompt", "input"],
+    ],
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, method: opts.method, body: opts.body ? JSON.parse(opts.body) : null });
+      return jsonResponse(200, {
+        ok: true,
+        cargo_pack: {
+          auto_update: true,
+          check_interval_hours: 12,
+          share_prompt_enabled: false,
+          share_prompt_min_items: 5,
+        },
+      });
+    },
+  });
+
+  // Start with opposite states across all 4 checkboxes
+  for (const id of ["wiz-cargo-auto-update", "set-cargo-auto-update"]) {
+    sb.document.getElementById(id).checked = false;
+  }
+  for (const id of ["wiz-cargo-share-prompt", "set-cargo-share-prompt"]) {
+    sb.document.getElementById(id).checked = true;
+  }
+
+  await sb.exports.updateCargoPackAutoSettings({
+    auto_update: true,
+    check_interval_hours: 12,
+    share_prompt_enabled: false,
+    share_prompt_min_items: 5,
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[0].url, "/api/cargo-pack/settings");
+  assert.deepEqual(calls[0].body, {
+    auto_update: true,
+    check_interval_hours: 12,
+    share_prompt_enabled: false,
+    share_prompt_min_items: 5,
+  });
+
+  assert.equal(sb.document.getElementById("wiz-cargo-auto-update").checked, true);
+  assert.equal(sb.document.getElementById("set-cargo-auto-update").checked, true);
+  assert.equal(sb.document.getElementById("wiz-cargo-share-prompt").checked, false);
+  assert.equal(sb.document.getElementById("set-cargo-share-prompt").checked, false);
+});

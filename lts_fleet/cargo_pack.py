@@ -21,6 +21,7 @@ import os
 import re
 import stat
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -66,6 +67,7 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _CATEGORY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _FAMILY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _BACKREF_RE = re.compile(r"\\[1-9]|\(\?P=")
+_BRACE_QUANT_RE = re.compile(r"\{(?:\d+(?:,\d*)?|,\d+)\}")
 _ASSET_MANIFEST_REL = Path("claims") / "asset_manifest.json"
 
 _RULES_CACHE_LOCK = threading.Lock()
@@ -134,12 +136,13 @@ def validate_pack_rel_path(rel: str) -> str:
 
 
 def _has_nested_quantifier(pattern: str) -> bool:
-    """Return True if a regex group contains a quantifier and is itself quantified (ReDoS guard)."""
+    """Return True if a regex contains ReDoS-prone nested/alternating quantifiers or wildcard chains."""
     n = len(pattern)
     i = 0
     in_char_class = False
-    # Stack entries: [has_quantifier_inside_group]
-    group_stack: list[bool] = []
+    wildcard_repeats = 0
+    # Stack entries: [has_quantifier_inside_group, has_alternation_inside_group]
+    group_stack: list[list[bool]] = []
 
     def _is_quantifier_at(pos: int) -> bool:
         if pos >= n:
@@ -148,13 +151,12 @@ def _has_nested_quantifier(pattern: str) -> bool:
         if ch in ("*", "+"):
             return True
         if ch == "{":
-            m = re.match(r"\{\d+(?:,\d*)?\}", pattern[pos:])
-            return m is not None
+            return _BRACE_QUANT_RE.match(pattern, pos) is not None
         return False
 
     def _mark_quantifier() -> None:
         if group_stack:
-            group_stack[-1] = True
+            group_stack[-1][0] = True
 
     while i < n:
         ch = pattern[i]
@@ -170,9 +172,27 @@ def _has_nested_quantifier(pattern: str) -> bool:
             in_char_class = True
             i += 1
             continue
+        if ch == ".":
+            if i + 1 < n and pattern[i + 1] in ("*", "+"):
+                wildcard_repeats += 1
+                if wildcard_repeats > 2:
+                    return True
+            elif i + 1 < n and pattern[i + 1] == "{":
+                wm = _BRACE_QUANT_RE.match(pattern, i + 1)
+                if wm is not None and "," in wm.group(0):
+                    wildcard_repeats += 1
+                    if wildcard_repeats > 2:
+                        return True
+            i += 1
+            continue
+        if ch == "|":
+            if group_stack:
+                group_stack[-1][1] = True
+            i += 1
+            continue
         if ch == "(":
             # Skip non-capturing/inline-flag prefix without mistaking `?` for a quantifier
-            group_stack.append(False)
+            group_stack.append([False, False])
             if i + 2 < n and pattern[i + 1] == "?":
                 if pattern[i + 2] in (":", "=", "!"):
                     i += 3
@@ -188,19 +208,24 @@ def _has_nested_quantifier(pattern: str) -> bool:
             i += 1
             continue
         if ch == ")":
-            had_inner_q = group_stack.pop() if group_stack else False
+            had_inner_q, had_inner_alt = group_stack.pop() if group_stack else [False, False]
             i += 1
             if _is_quantifier_at(i):
-                if had_inner_q:
+                if had_inner_q or had_inner_alt:
                     return True
                 _mark_quantifier()
+            elif group_stack:
+                if had_inner_q:
+                    group_stack[-1][0] = True
+                if had_inner_alt:
+                    group_stack[-1][1] = True
             continue
         if ch in ("*", "+"):
             _mark_quantifier()
             i += 1
             continue
         if ch == "{":
-            m = re.match(r"\{\d+(?:,\d*)?\}", pattern[i:])
+            m = _BRACE_QUANT_RE.match(pattern, i)
             if m is not None:
                 _mark_quantifier()
                 i += len(m.group(0))
@@ -224,7 +249,7 @@ def validate_safe_regex(pattern: str, flags: str = "") -> re.Pattern[str]:
     if _BACKREF_RE.search(pattern):
         raise ValueError("Regex backreferences are not allowed in pack rules.")
     if _has_nested_quantifier(pattern):
-        raise ValueError("Nested quantifier group rejected in pack rule regex.")
+        raise ValueError("Unsafe nested/alternating quantifier or wildcard chain rejected in pack rule regex.")
     re_flags = re.IGNORECASE if ("i" in flags or "I" in flags) else 0
     try:
         return re.compile(pattern, re_flags)
@@ -241,6 +266,12 @@ def _validate_https_pack_url(url: str) -> urllib.parse.SplitResult:
         raise ValueError(f"Refusing Cargo Pack URL outside host allowlist: {host!r}")
     if parts.username or parts.password:
         raise ValueError("Refusing URL containing embedded credentials.")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in Cargo Pack URL: {url!r}") from exc
+    if port not in (None, 443):
+        raise ValueError(f"Refusing non-443 port in Cargo Pack URL: {port!r}")
     return parts
 
 
@@ -1050,3 +1081,188 @@ def load_cargo_pack_discovery_priors(workspace_root: Path | None) -> dict[str, A
     with _RULES_CACHE_LOCK:
         _PRIORS_CACHE[key] = (sig, result)
     return result
+
+
+def _parse_iso_utc_ts(raw: Any) -> float | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _update_last_auto_check_utc(ws: Path, ts_iso: str) -> None:
+    state_path = ws / PACK_DIR_NAME / PACK_STATE_FILE
+    _check_no_link_path(state_path, ws, "pack state")
+    existing = _read_json_regular(state_path)
+    payload = dict(existing) if isinstance(existing, dict) else {}
+    payload["last_auto_check_utc"] = ts_iso
+    atomic_write_text(state_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+def auto_update_cargo_pack_if_due(
+    workspace_root: Path,
+    *,
+    cfg: dict[str, Any],
+    fetcher: FetcherFn | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Check and apply compatible Cargo Pack updates when `auto_update` is enabled and due.
+
+    Preserves user-customized docs (`force_docs=False`) and never raises uncaught errors.
+    """
+    if not isinstance(cfg, dict) or not bool(cfg.get("auto_update", False)):
+        return {"checked": False, "updated": False, "reason": "disabled"}
+
+    raw_hours = cfg.get("check_interval_hours", 6)
+    if isinstance(raw_hours, bool):
+        hours = 6
+    else:
+        try:
+            hours_f = float(raw_hours)
+            hours = int(hours_f) if math.isfinite(hours_f) else 6
+        except (TypeError, ValueError, OverflowError):
+            hours = 6
+    interval_sec = max(1, min(168, hours)) * 3600
+
+    try:
+        now = float(now_ts) if now_ts is not None else time.time()
+        if not math.isfinite(now):
+            now = time.time()
+    except (TypeError, ValueError, OverflowError):
+        now = time.time()
+
+    ws = Path(workspace_root)
+    try:
+        if is_link_or_junction(ws):
+            return {
+                "checked": False,
+                "updated": False,
+                "version": "",
+                "preserved_docs": [],
+                "error": f"Refusing symlink/junction workspace: {ws}",
+            }
+        pack_dir = ws / PACK_DIR_NAME
+        if is_link_or_junction(pack_dir):
+            return {
+                "checked": False,
+                "updated": False,
+                "version": "",
+                "preserved_docs": [],
+                "error": f"Refusing symlink/junction pack directory: {pack_dir}",
+            }
+        state = _read_json_regular(pack_dir / PACK_STATE_FILE) or {}
+        last_ts = _parse_iso_utc_ts(state.get("last_auto_check_utc"))
+        if last_ts is not None and 0.0 <= (now - last_ts) < interval_sec:
+            return {"checked": False, "updated": False, "reason": "interval_not_elapsed"}
+    except Exception as exc:
+        return {
+            "checked": False,
+            "updated": False,
+            "version": "",
+            "preserved_docs": [],
+            "error": str(exc)[:300],
+        }
+
+    now_iso = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    latest_ver = ""
+    try:
+        check = check_cargo_pack_update(ws, fetcher=fetcher)
+        _update_last_auto_check_utc(ws, now_iso)
+        latest_ver = str(check.get("latest_version") or "")
+        if not check.get("update_available"):
+            return {
+                "checked": True,
+                "updated": False,
+                "version": str(check.get("installed_version") or latest_ver),
+                "preserved_docs": [],
+                "error": "",
+            }
+        latest_ref = str(check.get("latest_ref") or "").strip()
+        verified = download_and_verify_cargo_pack(ref=latest_ref, fetcher=fetcher)
+        if not verified.get("ok"):
+            return {
+                "checked": True,
+                "updated": False,
+                "version": latest_ver,
+                "preserved_docs": [],
+                "error": str(verified.get("error") or "Cargo Pack verification failed.")[:300],
+            }
+        applied = apply_verified_cargo_pack(ws, verified, force_docs=False)
+        _update_last_auto_check_utc(ws, now_iso)
+        if not applied.get("ok"):
+            return {
+                "checked": True,
+                "updated": False,
+                "version": latest_ver,
+                "preserved_docs": [],
+                "error": str(applied.get("error") or "Cargo Pack apply failed.")[:300],
+            }
+        applied_docs = applied.get("applied_docs") if isinstance(applied.get("applied_docs"), dict) else {}
+        preserved_docs = sorted(
+            doc_rel
+            for doc_rel, info in applied_docs.items()
+            if isinstance(info, dict) and info.get("status") == "kept_customized"
+        )
+        return {
+            "checked": True,
+            "updated": True,
+            "version": str(applied.get("pack_version") or latest_ver),
+            "preserved_docs": preserved_docs,
+            "error": "",
+        }
+    except Exception as exc:
+        try:
+            _update_last_auto_check_utc(ws, now_iso)
+        except Exception:
+            pass
+        return {
+            "checked": True,
+            "updated": False,
+            "version": latest_ver,
+            "preserved_docs": [],
+            "error": str(exc)[:300],
+        }
+
+
+def compute_cargo_ready_summary(
+    workspace_root: Path,
+    *,
+    min_items: int = 3,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    """Return read-only Deliver Cargo readiness summary without raising."""
+    if isinstance(min_items, bool):
+        threshold = 3
+    else:
+        try:
+            threshold = max(1, int(min_items))
+        except (TypeError, ValueError):
+            threshold = 3
+
+    count = 0
+    try:
+        from .deliver_cargo import collect_cargo_candidates
+
+        res = collect_cargo_candidates(Path(workspace_root))
+        if isinstance(res, dict) and res.get("ok", True):
+            cands = res.get("candidates")
+            if isinstance(cands, list):
+                count = len(cands)
+    except Exception:
+        count = 0
+
+    is_enabled = bool(enabled)
+    return {
+        "enabled": is_enabled,
+        "ready": bool(is_enabled and count >= threshold),
+        "candidate_count": count,
+        "min_items": threshold,
+    }

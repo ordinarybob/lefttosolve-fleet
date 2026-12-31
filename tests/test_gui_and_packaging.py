@@ -6572,7 +6572,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertGreaterEqual(real_scan["files_scanned"], 50)
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, __version__), [])
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "0.4.5"), [])
-        self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "0.4.6", require_receipt=True), [])
+        self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "0.5.0", require_receipt=True), [])
         self.assertEqual(rh.verify_pack_pin(REPO_ROOT), [])
         self.assertEqual(rh.verify_agents_docs_freshness(REPO_ROOT), [])
 

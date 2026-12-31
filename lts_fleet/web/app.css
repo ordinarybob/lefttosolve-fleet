@@ -5284,6 +5284,133 @@ details[open] > summary .feed-chevron::before {
   flex-wrap: wrap;
 }
 
+/* Cargo Pack auto-update & ready indicator + Armada multi-node UI */
+.cargo-ready-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 6px var(--ok);
+  flex-shrink: 0;
+}
+
+.cargo-prefs-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+}
+.cargo-prefs-row > .small.muted {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+.tab-badge:empty {
+  display: none;
+}
+.tab-btn.active .tab-badge {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.host-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  white-space: nowrap;
+}
+.host-badge.is-local,
+.host-badge.is-ok {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+.host-badge.is-warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.host-badge.is-err {
+  border-color: var(--err);
+  color: var(--err);
+}
+
+.armada-join-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.armada-join-box code {
+  word-break: break-all;
+  color: var(--accent);
+}
+
+.armada-node-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.armada-node-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  min-width: 0;
+}
+.armada-node-chip.is-online,
+.armada-node-chip.is-ok {
+  border-color: var(--ok);
+}
+.armada-node-chip.is-warn,
+.armada-node-chip.is-stale {
+  border-color: var(--warn);
+}
+.armada-node-chip.is-offline,
+.armada-node-chip.is-err {
+  border-color: var(--err);
+}
+
 /* The local Overview flight is independent of the OS window-animation setting. */
 .fleet-sky {
   position: fixed;

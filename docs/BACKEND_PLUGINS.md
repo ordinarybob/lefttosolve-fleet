@@ -100,7 +100,21 @@ ssh -N -L 127.0.0.1:8790:127.0.0.1:8790 builder@builder.example.net
 3. **Explicit `-j` / `-M`, Single Memory Cap & Local-Only Speed Mode:**
    - Always pass explicit `-j <threads>` and `-M <mb>` on `lean` invocations and terminate remote process groups promptly if the caller disconnects.
    - `aggressiveness` (`quiet` | `balanced` | `max`) applies **only to local PC checking** and never throttles remote `"ssh"` or `"http"` compile nodes (remote nodes honor their own `lean_threads`, `lean_memory_mb`, and `max_slots` settings or probed host capacity).
-   - A single `resources.lean_memory_mb` cap auto-derives compile, verify, and orphan-guard RSS caps (checked against the hardcoded `16384` MB CI ceiling, with `< 12 GB` peak verification RSS as a manual headroom target), while `hygiene.orphan_guard_enabled` is the single orphan-cleanup switch. Proof files are capped at `1,850 KiB` (`512 KiB` for `reductions/` and `statements/`), and solvers share 26 Lean 4 kernel patterns via `docs/LEAN4_PATTERNS.md`.
+   - A single `resources.lean_memory_mb` cap auto-derives compile, verify, and orphan-guard RSS caps (checked against the hardcoded `16384` MB CI ceiling, with `< 12 GB` peak verification RSS as a manual headroom target), while `hygiene.orphan_guard_enabled` is the single orphan-cleanup switch. Proof files are capped at `1,850 KiB` (`512 KiB` for `reductions/` and `statements/`), and solvers share 30+ Lean 4 kernel patterns via `docs/LEAN4_PATTERNS.md`.
+
+---
+
+## Armada Coordinator & Persistent Node Agent (`lts-fleet armada` / `lts-fleet node`)
+
+For multi-host fleets (`"armada"` config section, `armada.listen_port` default `8795`), LeftToSolve Fleet pairs a SQLite WAL coordinator (`lts-fleet armada`) with persistent compute node agents (`lts-fleet node`, default port `8790`):
+
+- **Armada coordinator routing (`lts-fleet armada`):** Manages node enrollment via one-time join codes (`lts-fleet armada add-node --node-id <id> --role solver_host`), scoped node bearer tokens (`LTS_NODE_TOKEN` / `token_file`), claim leases (`claim_lease_sec`), node drain/revoke lifecycle, structured findings, wave batching, shared prefix packets, and `account_group` quota federation across pools.
+- **Persistent node agent (`lts-fleet node`):** Extends `compile-worker` (`LTS_WORKER_TOKEN` or `--token-file` / `--token-stdin`) to serve `stage`, `check-fast`, `verify-full`, and Tier-1.5 `audit-tier15` alongside two optional capabilities:
+  - **Linux `/dev/shm` tmpfs scratch slots (`node_agent.tmpfs_enabled`):** Allocates per-compile scratch slots under `/dev/shm/lts-node-<id>/` when free memory meets `node_agent.tmpfs_min_free_gb` (default `8.0` GiB; configurable via `--tmpfs` / `--no-tmpfs` / `--tmpfs-min-free-gb`), automatically falling back to disk and reaping orphan slots.
+  - **Double-opt-in `exec-search` & `lsp-query`:**
+    - `exec-search` runs only allowlisted runtimes (`python3`, `python`, `g++`, `cadical`, `kissat`) under `ExecGuard` (Linux `bwrap --unshare-net` / `unshare -n` sandbox, scrubbed env, RAM/timeout caps) and requires **both** `node_agent.enable_exec_search: true` in config **and** explicit CLI `--enable-exec-search` (or `LTS_ENABLE_EXEC_SEARCH=1` for MCP `fleet_exec_search`).
+    - `lsp-query` exposes a warm Lean 4 LSP worker pool (`hover`, `diagnostics`, `check`) when `node_agent.lsp_pool_size > 0` (`--lsp-pool N`) and host free RAM meets `node_agent.lsp_min_free_gb` (default `16.0` GiB).
+- **`VirtualPluginNodeAdapter` (`lts_fleet.backends.plugin_adapter`):** Wraps any `ComputeBackend` plugin implementing `compile()` and/or `verify()` as an Armada `virtual_plugin` node (`as_node_record()`, `capabilities()`, `dispatch()`), translating `health_check()` and `capacity()` into Armada node routing state.
 
 ---
 

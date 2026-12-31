@@ -4,8 +4,8 @@ If a user opened this repository (or an extracted portable release bundle) and a
 
 **What this project is:** LeftToSolve Fleet (`lts-fleet`) orchestrates a group of AI problem solvers proving open Lean 4 problems on [lefttosolve.com](https://lefttosolve.com), built around four core pillars:
 1. **Deterministic Hygiene Daemon & Built-In Harness-Local Active Overseers (Pillar #1):** A background Hygiene Daemon runs routine lock reaping, race-checks, spot-checks, orphan guards, and periodic pruning/auto-heal. It auto-recycles hung CLI solvers after 10 minutes of total silence across logs, heartbeats, and compile slots, uses bounded crash-loop backoff, auto-recovers solvers and Overseers after account switches, and auto-guards remote compile blackouts. Built-in harness-local Active Overseers (`overseer.md` / `overseer-<harness>.md`) dynamically govern search depth, near-closure exemptions, and family priorities via `claims/strategy.json` (`fleet_overseer_strategy_set` / `lts-fleet overseer strategy set`), audit `.lean` proofs on disk, stop sunk-cost loops and online races, and release dead ends into `skip_targets.jsonl` (partial rescues `--rescue` are opt-in only). Never skip or treat oversight as optional.
-2. **Self-Tuning Compile-Slot Gate & Multi-Machine Offload (Pillar #2):** Live local RAM/CPU pacing (`quiet` | `balanced` | `max` — local PC only, never throttles remote nodes) plus **Starfighter** (local), **Admiral** (remote `ssh` on POSIX/Linux & macOS or cross-platform `http` `compile-worker` on Windows/macOS/Linux), and **Armada** (`hybrid`) offload. Remote backends default to offline check-only verification with automatic catalog sync and self-tuned remote Lean 4 threads.
-3. **Unified `pools` Dispatch, MCP Server, Atomic Inlining & Cargo Packs (Pillar #3):** `schema_version: 2` `pools` configuration, shared `lts-fleet mcp` tool server, collision-proof atomic `O_CREAT|O_EXCL` claim locks (with Windows unlink retry and `git safe.directory=*` sandbox hygiene), deterministic `lts-fleet inline` root merging (`<= 1,600 KiB`), and verified data-only **Cargo Packs** (`ordinarybob/lefttosolve-fleet-pack`, loaded via **Load Cargo** / `lts-fleet cargo-pack load`, community intake via **Deliver Cargo**).
+2. **Self-Tuning Compile-Slot Gate & Multi-Machine Offload (Pillar #2):** Live local RAM/CPU pacing (`quiet` | `balanced` | `max` — local PC only, never throttles remote nodes) plus **Starfighter** (local), **Admiral** (remote `ssh` on POSIX/Linux & macOS or cross-platform `http` `compile-worker` on Windows/macOS/Linux), and **Armada** (`hybrid` / multi-host `lts-fleet armada` coordinator + persistent `lts-fleet node` compute agents with Linux `/dev/shm` tmpfs slots and opt-in `exec-search` / `lsp-query`). Remote backends default to offline check-only verification with automatic catalog sync and self-tuned remote Lean 4 threads.
+3. **Unified `pools` Dispatch, MCP Server, Atomic Inlining & Cargo Packs (Pillar #3):** `schema_version: 2` `pools` configuration (with per-pool `account_group` quota isolation and federation), shared `lts-fleet mcp` tool server (including Armada/node tools `fleet_armada_status`, `fleet_exec_search`, `fleet_lsp_query`, `fleet_findings_list`, `fleet_findings_report`), collision-proof atomic `O_CREAT|O_EXCL` claim locks (with Windows unlink retry and `git safe.directory=*` sandbox hygiene), deterministic `lts-fleet inline` root merging (`<= 1,600 KiB`), and verified data-only **Cargo Packs** (`ordinarybob/lefttosolve-fleet-pack`, loaded via **Load Cargo** / `lts-fleet cargo-pack load` or optional `cargo_pack.auto_update`, with 3-stage community intake via **Deliver Cargo** and `lts-fleet pack review|aggregate`).
 4. **Zero-Wait Non-Blocking Submission Pipeline (Pillar #4):** `<1s` handoff into auto-scaling background submitters (`"submitters": "auto"` default) backed by an 8-hour exact-SHA256 verification cache and adaptive batch flushing.
 
 ---
@@ -108,7 +108,7 @@ lts-fleet --config "<workspace>/fleet.config.json" init \
       ]
     }
     ```
-    *(**Trusted-LAN plaintext-HTTP warning:** Only use `--host 0.0.0.0 --port 8790` with `LTS_WORKER_TOKEN` or `--token-file` on a strictly trusted private LAN or encrypted VPN like Tailscale/WireGuard — `compile-worker` speaks plaintext HTTP, so bearer tokens and `.lean` proof sources are unencrypted on the wire; never expose `0.0.0.0` on untrusted networks or the public internet. For SSH nodes, use `"transport": "ssh"`, `"host": "<user@host-or-alias>"`, and `"remote_fc_dir": "<path-to-formal-conjectures>"` (plus optional `"remote_oma_dir"`). See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md).)*
+    *(**Trusted-LAN plaintext-HTTP warning:** Only use `--host 0.0.0.0 --port 8790` with `LTS_WORKER_TOKEN` or `--token-file` on a strictly trusted private LAN or encrypted VPN like Tailscale/WireGuard — `compile-worker` and `node` speak plaintext HTTP, so bearer tokens and `.lean` proof sources are unencrypted on the wire; never expose `0.0.0.0` on untrusted networks or the public internet. For Armada multi-host setups, use `lts-fleet armada up` on the coordinator, `lts-fleet armada add-node --node-id <id>` to issue a one-time join code, and `lts-fleet node --host 127.0.0.1 --port 8790` on compute hosts with optional `--tmpfs`, `--enable-exec-search`, and `--lsp-pool <n>`. For SSH nodes, use `"transport": "ssh"`, `"host": "<user@host-or-alias>"`, and `"remote_fc_dir": "<path-to-formal-conjectures>"` (plus optional `"remote_oma_dir"`). See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md).)*
 
 ### Step 5 — Connect AI Apps (MCP), Verify & Start the Fleet
 
@@ -123,11 +123,11 @@ lts-fleet --config "<workspace>/fleet.config.json" init \
    ```bash
    lts-fleet --config "<workspace>/fleet.config.json" doctor
    ```
-3. **Check/load the latest verified Cargo Pack** (optional, keeps Lean 4 patterns, SOP rules, and discovery priors fresh without reinstalling the app):
+3. **Check/load the latest verified Cargo Pack** (optional, keeps Lean 4 patterns, SOP rules, and discovery priors fresh without reinstalling the app; set `cargo_pack.auto_update: true` to automate scheduled checks and loads):
    ```bash
    lts-fleet --config "<workspace>/fleet.config.json" cargo-pack load
    ```
-   *(Or click **Load Cargo** in the desktop GUI; community contributions go through **Deliver Cargo**.)*
+   *(Or click **Load Cargo** in the desktop GUI; community contributions go through **Deliver Cargo** and maintainer review via `lts-fleet pack review` / `lts-fleet pack aggregate`.)*
 4. **Start managed background daemons** (queue refresher, submitter(s), hygiene):
    ```bash
    lts-fleet --config "<workspace>/fleet.config.json" up --detach
@@ -136,6 +136,7 @@ lts-fleet --config "<workspace>/fleet.config.json" init \
    ```bash
    lts-fleet --config "<workspace>/fleet.config.json" ui
    ```
+   - **Pool & Armada controls:** Set `"account_group"` on `pools[]` to isolate or federate provider quota cooldowns across pools without crossing harness boundaries. Use `lts-fleet armada status|nodes|drain-node|revoke-node|findings|waves` to manage multi-host Armada state, and MCP tools `fleet_armada_status`, `fleet_exec_search`, `fleet_lsp_query`, `fleet_findings_list`, and `fleet_findings_report` when enabled.
 6. **Hand off ready-to-launch agent prompts** in `<workspace>/prompts/ready/` (both `overseer.md` and per-harness `overseer-<harness>.md` are always generated):
    - Start **Active Overseer FIRST** (Required Core Pillar #1): for CLI-dispatch harnesses (`claude-code`, `codex`, `gemini-cli`, `grok-build`), you can launch and manage recurring CLI Active Overseers automatically via `lts-fleet --config "<workspace>/fleet.config.json" overseer up|down|status`; for IDE/chat harnesses (`antigravity`, `generic-mcp`), open a manual Overseer chat and paste `overseer-<harness>.md` (or `overseer.md`).
    - Then start **`solver-a.md`, `solver-b.md`, …** (one AI session per solver, or run CLI harnesses directly via `lts-fleet --config "<workspace>/fleet.config.json" pool up --pool default`).

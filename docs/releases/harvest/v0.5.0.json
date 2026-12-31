@@ -1,0 +1,235 @@
+{
+  "schema_version": 1,
+  "version": "0.5.0",
+  "since_tag": "v0.4.6",
+  "harvested_utc": "2026-12-31T04:32:39Z",
+  "sources_checked": {
+    "docs_diff": {
+      "AGENTS.md": {
+        "present_in_workspace": false
+      },
+      "docs/LEAN4_PATTERNS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 24219,
+        "workspace_only_headings": [
+          "## Exact computation on consecutive integers",
+          "### 31. Reuse one polynomial evaluation across many blocks",
+          "## Finite field incidence bounds",
+          "### 32. Cancel cross terms by translating within a hyperplane",
+          "## Hamiltonian cycles on growing graphs",
+          "### 33. Certify an interval of cycles with one insertion tree",
+          "## Sums of divisors",
+          "### 34. Fix the LCM with two divisors and fill the remaining sum",
+          "## Divisibility and parity",
+          "### 35. Pin down an integer quotient before checking parity",
+          "## Finite binomial estimates",
+          "### 36. Check many exponents with one packed row",
+          "## Greedy digit streams",
+          "### 37. Force a token boundary with a long run of zeros",
+          "## Permutation actions",
+          "### 38. Force agreement along an infinite orbit",
+          "## Coprimality",
+          "### 39. Check a residue restriction against coprimality",
+          "## Case splits",
+          "### 40. Check a case split against inherited hypotheses"
+        ]
+      },
+      "docs/FLEET_SOP.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 5161,
+        "workspace_only_headings": []
+      },
+      "prompts/SOLVER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "prompts/OVERSEER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "prompts/AGENT_INSTRUCTIONS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -1297,
+        "workspace_only_headings": []
+      }
+    },
+    "systematization_ledger": {
+      "present": true,
+      "fixes": 40,
+      "harvests": 20,
+      "categories": [
+        "released_draft",
+        "milestone_stall",
+        "downstream_limit_parity",
+        "prerequisite_build",
+        "remote_backend_toolchain",
+        "first_send_checkout_lock",
+        "sparse_statement_index",
+        "active_send_lock_reap",
+        "Prime-rich intervals via residue-class L-series comparison (Pattern 27)",
+        "mcp_transport_timeout",
+        "sparse_index_lookup_timeout",
+        "remote_backend_lease_race",
+        "staging",
+        "remote_backend_compile_timeout",
+        "open_pr_overlap",
+        "Construct an accumulation point from frequent blocks of carries (Pattern 28)",
+        "Prove sibling goals with one induction and check the interfaces first (Pattern…",
+        "split_root_discovery",
+        "Encode real addition tables by rational row spans (Pattern 30)",
+        "unsplit_shortlist_truncation",
+        "closing_targets_windows_unicode",
+        "duplicate_unsplit_previews",
+        "remote_backend_setup_refusal",
+        "pending_statement_pr_mismatch",
+        "repeated_unsplit_restart_scans",
+        "codex_windows_sandbox_startup",
+        "retained_claim_after_release",
+        "remote_backend_secondary_catalogs",
+        "Reuse one polynomial evaluation across many blocks (Pattern 31)",
+        "Cancel cross terms by translating within a hyperplane (Pattern 32)",
+        "codex_submitter_prerequisite_sync",
+        "Certify an interval of cycles with one insertion tree (Pattern 33)",
+        "Fix the LCM with two divisors and fill the remaining sum (Pattern 34)",
+        "Pin down an integer quotient before checking parity (Pattern 35)",
+        "Check many exponents with one packed row (Pattern 36)",
+        "Force a token boundary with a long run of zeros (Pattern 37)",
+        "Force agreement along an infinite orbit (Pattern 38)",
+        "Check a residue restriction against coprimality (Pattern 39)",
+        "Check a case split against inherited hypotheses (Pattern 40)",
+        "Check whether the split leaves any integer in range (Pattern 41)"
+      ]
+    },
+    "reap": {
+      "present": true,
+      "totals": {
+        "events_scanned": 17749,
+        "skips_scanned": 1898,
+        "raced_scanned": 36,
+        "results_scanned": 72,
+        "submit_ok": 33,
+        "skips": 1898,
+        "raced": 57,
+        "submit_fail": 5
+      },
+      "failure_categories": [
+        {
+          "category": "compile_fail",
+          "count": 1738
+        },
+        {
+          "category": "open_conjecture_core",
+          "count": 200
+        },
+        {
+          "category": "size_or_cert_budget",
+          "count": 101
+        },
+        {
+          "category": "false_or_misstated",
+          "count": 73
+        },
+        {
+          "category": "oom_or_memory",
+          "count": 45
+        },
+        {
+          "category": "reported_elsewhere",
+          "count": 32
+        },
+        {
+          "category": "open_pr_duplicate",
+          "count": 25
+        },
+        {
+          "category": "submit_fail",
+          "count": 10
+        },
+        {
+          "category": "rate_limit_429",
+          "count": 6
+        },
+        {
+          "category": "sorryAx_or_tainted",
+          "count": 2
+        },
+        {
+          "category": "unregistered_4th",
+          "count": 2
+        }
+      ],
+      "scratch_patterns": [
+        {
+          "pattern": "decide_kernel_cert",
+          "files": 320
+        },
+        {
+          "pattern": "grind_tactic",
+          "files": 46
+        },
+        {
+          "pattern": "lean_code_generator",
+          "files": 42
+        },
+        {
+          "pattern": "plift_decide_chunking",
+          "files": 26
+        },
+        {
+          "pattern": "opaque_classical_choose",
+          "files": 11
+        },
+        {
+          "pattern": "sat_solver_bridge",
+          "files": 7
+        }
+      ]
+    },
+    "dev_health": {
+      "present": true,
+      "status": "warn",
+      "finding_count": 3,
+      "finding_kinds": [
+        "API_RATE_LIMIT_BURST",
+        "DAEMON_RESTART_LOOP",
+        "SUBMITTER_FAIL_SPIKE"
+      ]
+    },
+    "workspace_extras": {
+      "present": true,
+      "files": [
+        "windows/closing_targets.py",
+        "windows/local_orphan_guard.ps1",
+        "windows/restore_prerequisite.py",
+        "windows/save_released_draft.py"
+      ]
+    },
+    "privacy_scan": {
+      "files_scanned": 90,
+      "passed": true,
+      "host_env_checked": true
+    },
+    "agents_md_audit": {
+      "passed": true,
+      "issues": [],
+      "files_checked": [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "prompts/AGENT_INSTRUCTIONS.md"
+      ]
+    }
+  },
+  "absorbed": [
+    "Armada multi-host coordinator (lts_fleet/armada/), persistent lts-fleet node (/dev/shm tmpfs, opt-in sandboxed exec-search & pooled lean --server LSP, virtual plugin node bridge), Inner-Ring account_group federation & harness-local watchdog, progressive Armada GUI, auto-updating Cargo Pack + 3-stag…"
+  ],
+  "deferred": [
+    "Public Proof-of-Improvement GitHub Pages site: deferred until extended multi-week server benchmark logs accumulate."
+  ]
+}

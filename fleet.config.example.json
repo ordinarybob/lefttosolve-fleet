@@ -12,7 +12,8 @@
       "workers": 4,
       "tier": "any",
       "on_quota_hit": "cooldown_and_shift",
-      "node_affinity": "any"
+      "node_affinity": "any",
+      "account_group": ""
     }
   ],
   "resources": {
@@ -52,6 +53,36 @@
     "orphan_guard_enabled": true,
     "scratch_prune_hours": 24,
     "artifact_prune_hours": 48
+  },
+  "armada": {
+    "enabled": false,
+    "role": "standalone",
+    "coordinator_url": "",
+    "node_id": "local",
+    "token_env": "LTS_NODE_TOKEN",
+    "token_file": "",
+    "listen_host": "127.0.0.1",
+    "listen_port": 8795,
+    "allow_insecure_http": false,
+    "grace_disconnect_sec": 60,
+    "heartbeat_interval_sec": 15,
+    "claim_lease_sec": 120,
+    "shared_prefix_packets": true
+  },
+  "node_agent": {
+    "tmpfs_enabled": true,
+    "tmpfs_min_free_gb": 8.0,
+    "enable_exec_search": false,
+    "exec_search_max_ram_mb": 16384,
+    "exec_search_max_sec": 300,
+    "lsp_pool_size": 0,
+    "lsp_min_free_gb": 16.0
+  },
+  "cargo_pack": {
+    "auto_update": false,
+    "check_interval_hours": 6,
+    "share_prompt_enabled": true,
+    "share_prompt_min_items": 3
   },
   "overseer": {
     "per_harness": true,

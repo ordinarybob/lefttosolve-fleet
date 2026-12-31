@@ -17,6 +17,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from ..armada.contracts import ArmadaError
 from ..backend import (
     BackendHealth,
     CompileRequest,
@@ -118,6 +120,7 @@ _DEFAULT_RUN_MANAGED_SUBPROCESS = run_managed_subprocess
 _MAX_REQUEST_BYTES = 16 * 1024 * 1024  # 16 MiB hard body cap
 _MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB hard client response cap
 _MAX_ERROR_BODY_BYTES = 65536
+_MAX_JSON_DEPTH = 128
 _MAX_HEALTH_TIMEOUT_SEC = 15.0
 _MAX_CONCURRENT_REQUESTS = 16
 _MAX_CONCURRENT_VERIFY_REQUESTS = 4
@@ -376,6 +379,31 @@ def _is_explicit_resource_setting(
     return False
 
 
+def _check_json_nesting_depth(text: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    """Reject deeply nested JSON payloads iteratively before calling json.loads()."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{" or ch == "[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds limit ({max_depth})")
+        elif ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+
+
 class _WorkerRequestError(Exception):
     def __init__(self, status: int, message: str, *, close_connection: bool = False):
         super().__init__(message)
@@ -481,8 +509,10 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
                     close_connection=True,
                 )
         try:
-            data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            decoded = raw.decode("utf-8")
+            _check_json_nesting_depth(decoded, _MAX_JSON_DEPTH)
+            data = json.loads(decoded, parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             err_msg = _sanitize_worker_error(
                 exc,
                 extra_secrets=(getattr(self.server, "auth_token", ""),),
@@ -518,7 +548,14 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
             )
             return
         path = urlparse(self.path).path.rstrip("/") or "/"
-        if path not in ("/v1/compile", "/v1/verify", "/v1/stage"):
+        node_agent_routes = (
+            "/v1/check-fast",
+            "/v1/verify-full",
+            "/v1/audit-tier15",
+            "/v1/exec-search",
+            "/v1/lsp-query",
+        )
+        if path not in ("/v1/compile", "/v1/verify", "/v1/stage", *node_agent_routes):
             self._send_json(
                 HTTPStatus.NOT_FOUND,
                 {"ok": False, "error": f"Unknown route: {path}"},
@@ -539,7 +576,7 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
                 close_connection=True,
             )
             return
-        is_verify = path == "/v1/verify"
+        is_verify = path in ("/v1/verify", "/v1/verify-full")
         sem = self.server._verify_sem if is_verify else self.server._req_sem
         if not sem.acquire(blocking=False):
             lane = "verify lane" if is_verify else "concurrency limit"
@@ -571,9 +608,86 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
                     res = self.server.handle_compile(body)
                 elif path == "/v1/verify":
                     res = self.server.handle_verify(body)
+                elif path == "/v1/stage":
+                    if (
+                        "root_id" in body
+                        and "prereqs" not in body
+                        and "modules" not in body
+                        and "build_missing" not in body
+                    ):
+                        res = self.server.node_agent.handle_stage(body)
+                    else:
+                        res = self.server.handle_stage(body)
+                elif path == "/v1/check-fast":
+                    try:
+                        self.server._acquire_slot(
+                            timeout_sec=self.server.slot_wait_timeout_sec,
+                            priority="interactive",
+                        )
+                    except TimeoutError as exc:
+                        self._send_json(
+                            HTTPStatus.SERVICE_UNAVAILABLE,
+                            {
+                                "ok": False,
+                                "error": _sanitize_worker_error(exc),
+                                "busy": True,
+                                "saturated": True,
+                                "node_id": self.server.node_id,
+                            },
+                            close_connection=True,
+                            extra_headers={"Retry-After": "5"},
+                        )
+                        return
+                    try:
+                        res = self.server.node_agent.handle_check_fast(body)
+                    finally:
+                        self.server._release_slot(priority="interactive")
+                elif path == "/v1/verify-full":
+                    with self.server._slot_cond:
+                        self.server._active_verifies += 1
+                    slot_held = False
+                    try:
+                        try:
+                            self.server._acquire_slot(
+                                timeout_sec=self.server.slot_wait_timeout_sec,
+                                priority="shipping",
+                            )
+                            slot_held = True
+                        except TimeoutError as exc:
+                            self._send_json(
+                                HTTPStatus.SERVICE_UNAVAILABLE,
+                                {
+                                    "ok": False,
+                                    "error": _sanitize_worker_error(exc),
+                                    "busy": True,
+                                    "saturated": True,
+                                    "node_id": self.server.node_id,
+                                },
+                                close_connection=True,
+                                extra_headers={"Retry-After": "5"},
+                            )
+                            return
+                        res = self.server.node_agent.handle_verify_full(body)
+                    finally:
+                        if slot_held:
+                            self.server._release_slot(priority="shipping")
+                        with self.server._slot_cond:
+                            self.server._active_verifies = max(0, self.server._active_verifies - 1)
+                elif path == "/v1/audit-tier15":
+                    res = self.server.node_agent.handle_audit_tier15(body)
+                elif path == "/v1/exec-search":
+                    res = self.server.node_agent.handle_exec_search(body)
                 else:
-                    res = self.server.handle_stage(body)
+                    res = self.server.node_agent.handle_lsp_query(body)
                 self._send_json(HTTPStatus.OK, res)
+            except ArmadaError as exc:
+                payload = exc.to_dict()
+                payload["message"] = _sanitize_worker_error(
+                    payload.get("message", ""),
+                    extra_secrets=(getattr(self.server, "auth_token", ""),),
+                    max_len=400,
+                )
+                self._send_json(exc.status_code, payload)
             except ValueError as exc:
                 err_msg = _sanitize_worker_error(
                     exc,
@@ -616,6 +730,7 @@ class CompileWorkerServer(ThreadingHTTPServer):
         maintenance: bool = False,
         verbose: bool = False,
         shutdown_grace_sec: float = 3.0,
+        node_agent: Any = None,
     ):
         host, port = server_address
         host_norm = str(host).strip()
@@ -692,7 +807,32 @@ class CompileWorkerServer(ThreadingHTTPServer):
         self._active_procs: dict[int, str] = {}
         self._active_handlers_lock = threading.Lock()
         self._active_handlers: set[threading.Thread] = set()
+        self._node_agent_lock = threading.Lock()
+        self._node_agent: Any = node_agent
         super().__init__((host_norm, int(port)), _CompileWorkerHandler)
+
+    @property
+    def node_agent(self) -> Any:
+        if self._node_agent is None:
+            with self._node_agent_lock:
+                if self._node_agent is None:
+                    from ..exec_guard import ExecGuard
+                    from ..node_agent import NodeAgentRuntime
+                    from ..tmpfs_slots import TmpfsSlotAllocator
+
+                    cleaned_nid = re.sub(r"[^a-z0-9_-]+", "-", str(self.node_id or "").strip().lower()).strip("-_")
+                    if not cleaned_nid or not cleaned_nid[0].isalnum():
+                        cleaned_nid = f"n-{cleaned_nid}" if cleaned_nid else "http-worker"
+                    safe_nid = cleaned_nid[:64]
+                    fallback_root = Path(tempfile.gettempdir()) / "lts-node-slots"
+                    self._node_agent = NodeAgentRuntime(
+                        safe_nid,
+                        tmpfs=TmpfsSlotAllocator(safe_nid, fallback_root=fallback_root),
+                        exec_guard=ExecGuard(config_enabled=False, cli_enabled=False),
+                        lsp_pool=None,
+                        toolchain_sha256=_toolchain_sha256(self.fc_dir),
+                    )
+        return self._node_agent
 
     def server_bind(self) -> None:
         if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -1027,7 +1167,8 @@ class CompileWorkerServer(ThreadingHTTPServer):
             active = self._active_slots
         free = max(0, self.max_slots - active)
         saturated = active >= self.max_slots
-        return {
+        tc_sha = _toolchain_sha256(self.fc_dir)
+        payload: dict[str, Any] = {
             "ok": not self.maintenance,
             "node_id": self.node_id,
             "os": sys.platform,
@@ -1037,11 +1178,18 @@ class CompileWorkerServer(ThreadingHTTPServer):
             "max_slots": self.max_slots,
             "active_slots": active,
             "free_slots": free,
-            "toolchain_sha256": _toolchain_sha256(self.fc_dir),
+            "toolchain_sha256": tc_sha,
             "maintenance": self.maintenance,
             "busy": saturated,
             "saturated": saturated,
         }
+        meta = self.node_agent.health_metadata()
+        for key in ("capabilities", "tmpfs_active", "tmpfs_free_gb", "lsp_pool_size", "warm_roots"):
+            if key in meta:
+                payload[key] = meta[key]
+        if not payload["toolchain_sha256"] and meta.get("toolchain_sha256"):
+            payload["toolchain_sha256"] = meta["toolchain_sha256"]
+        return payload
 
     def _max_client_lean_threads(self) -> int:
         ncpu = max(1, int(getattr(self, "_logical_cpus", 0) or os.cpu_count() or 1))

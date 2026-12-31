@@ -41,6 +41,10 @@ NON_CLAIM_LOCK_NAMES: frozenset[str] = frozenset(
         "oma_lake_build.lock",
         "events.jsonl.lock",
         "armada_bus.jsonl.lock",
+        "armada.db",
+        "armada.db-wal",
+        "armada.db-shm",
+        "armada.db.lock",
         "systematization_ledger.jsonl.lock",
         "hybrid_state.json.lock",
         "overseer_state.json.lock",
@@ -58,7 +62,7 @@ def is_non_claim_lock_name(name: str) -> bool:
         or low in NON_CLAIM_LOCK_NAMES
         or n.startswith(".")
         or n.startswith("oma_lake_build")
-        or low.endswith((".guard", ".jsonl.lock", ".json.lock", ".tsv.lock", ".txt.lock", ".log.lock"))
+        or low.endswith((".guard", ".jsonl.lock", ".json.lock", ".tsv.lock", ".txt.lock", ".log.lock", ".db", ".db-wal", ".db-shm"))
     )
 
 
@@ -87,6 +91,10 @@ def _safe_finite_float(val: Any) -> float | None:
     return fv
 
 DEFAULT_COMPILE_WORKER_PORT: int = 8790
+DEFAULT_ARMADA_PORT: int = 8795
+VALID_ARMADA_ROLES: tuple[str, ...] = ("standalone", "coordinator", "solver_host", "hybrid")
+_VALID_ACCOUNT_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
+OPTIONAL_CONFIG_SECTIONS: frozenset[str] = frozenset({"armada", "node_agent", "cargo_pack"})
 REDACTED_SENTINEL: str = "[REDACTED]"
 VALID_POOL_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 SAFE_PROBLEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
@@ -103,6 +111,8 @@ WIN_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
 SENSITIVE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
     {
         "LTS_WORKER_TOKEN",
+        "LTS_NODE_TOKEN",
+        "LTS_ARMADA_ADMIN_TOKEN",
         "LTS_MCP_TOKEN",
         "LTS_TOKEN",
         "GH_TOKEN",
@@ -118,6 +128,9 @@ SENSITIVE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
         "HF_TOKEN",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GOOGLE_APPLICATION_CREDENTIALS",
     }
 )
 
@@ -136,7 +149,7 @@ _AUTH_BASIC_RE = re.compile(
     r"(?i)(\"?authorization\"?[ \t]*[:=][ \t]*\"?basic[ \t]+)([^\s\"',}\]]+)"
 )
 _LTS_TOKEN_HEADER_RE = re.compile(
-    r"(?i)(\"?X-LTS(?:-Worker)?-Token\"?[ \t]*[:=][ \t]*)(?:\"[^\n\"]*\"|'[^\n']*'|[^\s\"',}\]]+)"
+    r"(?i)(\"?X-LTS(?:-Worker|-Node)?-Token\"?[ \t]*[:=][ \t]*)(?:\"[^\n\"]*\"|'[^\n']*'|[^\s\"',}\]]+)"
 )
 _CLI_TOKEN_FLAG_RE = re.compile(
     r"(\"?--token\"?(?:=|[ \t]*,[ \t]*|[ \t]+))(?:\"[^\n\"]*\"|'[^\n']*'|[^\s\"',}\]]+)"
@@ -151,7 +164,7 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {"metadata.google.internal", "metadata.goog", "instance-data", "fd00:ec2::254"}
 )
 _SENSITIVE_ENV_KEY_RE = re.compile(
-    r"(?i)(?:_TOKEN$|_SECRET$|_API_KEY$|_PASSWORD$|^GIT_CONFIG_(?:KEY|VALUE|COUNT))"
+    r"(?i)(?:_TOKEN$|_SECRET$|_API_KEY$|_PASSWORD$|^GIT_CONFIG_(?:KEY|VALUE|COUNT)|^LTS_(?:WORKER|NODE|ARMADA_ADMIN|MCP)_TOKEN(?:_|$))"
 )
 _SENSITIVE_SUBPROCESS_ENV_KEYS_UPPER: frozenset[str] = frozenset(
     k.upper() for k in SENSITIVE_SUBPROCESS_ENV_KEYS
@@ -197,6 +210,7 @@ DEFAULT_POOL: dict[str, Any] = {
     "tier": "any",
     "on_quota_hit": "cooldown_and_shift",
     "node_affinity": "any",
+    "account_group": "",
 }
 
 CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
@@ -258,6 +272,36 @@ CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
     "pools": {
         "workers": {"type": "int", "min": 1, "max": MAX_WORKERS, "default": 1},
     },
+    "armada": {
+        "enabled": {"type": "bool", "default": False},
+        "role": {"type": "enum", "choices": VALID_ARMADA_ROLES, "default": "standalone"},
+        "coordinator_url": {"type": "str", "default": ""},
+        "node_id": {"type": "str", "default": "local"},
+        "token_env": {"type": "str", "default": "LTS_NODE_TOKEN"},
+        "token_file": {"type": "str", "default": ""},
+        "listen_host": {"type": "str", "default": "127.0.0.1"},
+        "listen_port": {"type": "int", "min": 1024, "max": 65535, "default": DEFAULT_ARMADA_PORT},
+        "allow_insecure_http": {"type": "bool", "default": False},
+        "grace_disconnect_sec": {"type": "int", "min": 5, "max": 600, "default": 60},
+        "heartbeat_interval_sec": {"type": "int", "min": 2, "max": 300, "default": 15},
+        "claim_lease_sec": {"type": "int", "min": 30, "max": 3600, "default": 120},
+        "shared_prefix_packets": {"type": "bool", "default": True},
+    },
+    "node_agent": {
+        "tmpfs_enabled": {"type": "bool", "default": True},
+        "tmpfs_min_free_gb": {"type": "num", "min": 0.5, "max": 1024.0, "default": 8.0},
+        "enable_exec_search": {"type": "bool", "default": False},
+        "exec_search_max_ram_mb": {"type": "int", "min": 512, "max": 262144, "default": 16384},
+        "exec_search_max_sec": {"type": "int", "min": 5, "max": 3600, "default": 300},
+        "lsp_pool_size": {"type": "int", "min": 0, "max": 8, "default": 0},
+        "lsp_min_free_gb": {"type": "num", "min": 1.0, "max": 1024.0, "default": 16.0},
+    },
+    "cargo_pack": {
+        "auto_update": {"type": "bool", "default": False},
+        "check_interval_hours": {"type": "int", "min": 1, "max": 168, "default": 6},
+        "share_prompt_enabled": {"type": "bool", "default": True},
+        "share_prompt_min_items": {"type": "int", "min": 1, "max": 50, "default": 3},
+    },
 }
 
 
@@ -283,6 +327,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "submission": _defaults_from_bounds("submission"),
     "discovery": _defaults_from_bounds("discovery"),
     "hygiene": _defaults_from_bounds("hygiene"),
+    "armada": _defaults_from_bounds("armada"),
+    "node_agent": _defaults_from_bounds("node_agent"),
+    "cargo_pack": _defaults_from_bounds("cargo_pack"),
     "overseer": {
         **_defaults_from_bounds("overseer"),
         "transient_skip_reason_patterns": [],
@@ -2405,6 +2452,9 @@ class FleetPaths:
         self.pool_state_file = self.claims_dir / "pool_state.json"
         self.hybrid_state_file = self.claims_dir / "hybrid_state.json"
         self.armada_bus_file = self.claims_dir / "armada_bus.jsonl"
+        self.armada_db_file = self.claims_dir / "armada.db"
+        self.armada_spool_dir = self.claims_dir / "armada_spool"
+        self.armada_rescue_dir = self.claims_dir / "armada_rescues"
         self.rescue_dir = self.claims_dir / "rescue"
         self.staged_batches_dir = self.claims_dir / "staged_batches"
         self.verify_cache_dir = self.claims_dir / "verify_cache"
@@ -2435,6 +2485,8 @@ class FleetPaths:
             self.inbox_dir,
             self.heartbeats_dir,
             self.rescue_dir,
+            self.armada_spool_dir,
+            self.armada_rescue_dir,
             self.staged_batches_dir,
             self.verify_cache_dir,
             self.atomic_tickets_dir,
@@ -2558,6 +2610,17 @@ def normalize_pools(raw_pools: Any) -> list[dict[str, Any]]:
 
         pool_bounds = CONFIG_FIELD_BOUNDS["pools"]
         node_aff = str(p.get("node_affinity") or "any").strip() or "any"
+        raw_acct = p.get("account_group", "")
+        if raw_acct is None:
+            acct_grp = ""
+        elif isinstance(raw_acct, str):
+            acct_grp = raw_acct.strip().lower()
+        else:
+            raise TypeError(f"pools[{idx}].account_group must be a string.")
+        if acct_grp and not _VALID_ACCOUNT_GROUP_RE.fullmatch(acct_grp):
+            raise ValueError(
+                f"pools[{idx}].account_group {raw_acct!r} must match ^[a-z0-9][a-z0-9_.:-]{{0,63}}$."
+            )
 
         explicit_wn = item.get("worker_names")
         if explicit_wn is not None:
@@ -2603,6 +2666,7 @@ def normalize_pools(raw_pools: Any) -> list[dict[str, Any]]:
             "tier": tier,
             "on_quota_hit": quota_pol,
             "node_affinity": node_aff,
+            "account_group": acct_grp,
         }
         if explicit_wn is not None:
             pool_out["worker_names"] = norm_names
@@ -2610,6 +2674,15 @@ def normalize_pools(raw_pools: Any) -> list[dict[str, Any]]:
             pool_out["worker_names"] = norm_names
         normalized.append(pool_out)
     return normalized
+
+
+def effective_pool_account_group(pool: dict[str, Any]) -> str:
+    """Return explicit pool `account_group` or default `<harness>:default`."""
+    explicit = str((pool or {}).get("account_group") or "").strip().lower()
+    if explicit:
+        return explicit
+    harness = str((pool or {}).get("harness") or "antigravity").strip().lower() or "antigravity"
+    return f"{harness}:default"
 
 
 def validate_ssh_remote_dirs(
@@ -2726,7 +2799,7 @@ def validate_config_data(
         if section == "pools":
             continue
         if section not in data:
-            if require_schema_version:
+            if require_schema_version and section not in OPTIONAL_CONFIG_SECTIONS:
                 errors.append(f"{section} must be a JSON object.")
             continue
         sec = data.get(section)
@@ -2781,6 +2854,47 @@ def validate_config_data(
                     errors.append(f"{label} must be {lo_op} {lo} and <= {hi}, got {val!r}.")
 
     # 5. Cross-field & special-section checks
+    armada_sec = data.get("armada")
+    if isinstance(armada_sec, dict):
+        coord_raw = armada_sec.get("coordinator_url", "")
+        if isinstance(coord_raw, str) and coord_raw.strip():
+            coord_url = coord_raw.strip()
+            if _CONTROL_CHAR_RE.search(coord_url):
+                errors.append("armada.coordinator_url contains invalid control characters.")
+            else:
+                import ipaddress
+                from urllib.parse import urlparse
+
+                parsed_coord = urlparse(coord_url)
+                scheme = parsed_coord.scheme.lower()
+                host = (parsed_coord.hostname or "").strip().lower()
+                allow_http = bool(armada_sec.get("allow_insecure_http", False))
+                if scheme not in ("http", "https") or not host:
+                    errors.append(
+                        f"armada.coordinator_url must be a valid http(s) URL, got {coord_url!r}."
+                    )
+                elif is_blocked_metadata_or_link_local_host(host):
+                    errors.append(
+                        f"armada.coordinator_url refuses link-local or metadata host {host!r}."
+                    )
+                elif scheme == "http" and not allow_http:
+                    is_loop = host == "localhost"
+                    if not is_loop:
+                        try:
+                            ip_obj = ipaddress.ip_address(host.strip("[]"))
+                            is_loop = ip_obj.is_loopback or (
+                                isinstance(ip_obj, ipaddress.IPv6Address)
+                                and ip_obj.ipv4_mapped is not None
+                                and ip_obj.ipv4_mapped.is_loopback
+                            )
+                        except ValueError:
+                            is_loop = False
+                    if not is_loop:
+                        errors.append(
+                            f"armada.coordinator_url requires https:// for non-loopback host {host!r} "
+                            "(or explicitly set armada.allow_insecure_http=true)."
+                        )
+
     res = data.get("resources")
     lean_mem_explicit: int | None = None
     if isinstance(res, dict):
@@ -3270,6 +3384,24 @@ class FleetConfig:
             if h and h not in seen:
                 seen.append(h)
         return seen
+
+    @property
+    def armada_config(self) -> dict[str, Any]:
+        with self._lock:
+            sec = self.data.get("armada")
+            return copy.deepcopy(sec) if isinstance(sec, dict) else _defaults_from_bounds("armada")
+
+    @property
+    def node_agent_config(self) -> dict[str, Any]:
+        with self._lock:
+            sec = self.data.get("node_agent")
+            return copy.deepcopy(sec) if isinstance(sec, dict) else _defaults_from_bounds("node_agent")
+
+    @property
+    def cargo_pack_config(self) -> dict[str, Any]:
+        with self._lock:
+            sec = self.data.get("cargo_pack")
+            return copy.deepcopy(sec) if isinstance(sec, dict) else _defaults_from_bounds("cargo_pack")
 
     def set_single_pool_workers(
         self,

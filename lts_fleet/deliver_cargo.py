@@ -341,9 +341,9 @@ def is_allowed_pack_url(url_raw: str) -> bool:
         path = parsed.path or "/"
         path_low = path.lower()
         return any(
-            path_low == pref.rstrip("/").lower() or path_low.startswith(pref.lower())
-            or (not pref.endswith("/") and path_low.startswith(pref.lower() + "/"))
+            path_low == base or path_low.startswith(base + "/")
             for pref in ALLOWED_GITHUB_PREFIXES
+            for base in (pref.rstrip("/").lower(),)
         )
     return False
 

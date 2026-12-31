@@ -3335,6 +3335,22 @@ def run_hygiene_tick(
         except Exception:
             pass
 
+        try:
+            cp_cfg = cfg.cargo_pack_config
+            if cp_cfg.get("auto_update"):
+                from .cargo_pack import auto_update_cargo_pack_if_due
+
+                snapshot["last_cargo_auto_update"] = auto_update_cargo_pack_if_due(
+                    cfg.paths.root,
+                    cfg=cp_cfg,
+                )
+        except Exception as exc:
+            snapshot["last_cargo_auto_update"] = {
+                "checked": False,
+                "updated": False,
+                "error": _redact_text(str(exc))[:200],
+            }
+
         snapshot = redact_mapping(snapshot)
         snap_path = cfg.paths.hygiene_snapshot_file
         if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(snap_path):

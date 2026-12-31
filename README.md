@@ -22,7 +22,7 @@ Opening a few AI agents in a single harness to work as solvers is easy. Opening 
 **LeftToSolve Fleet (`lts-fleet`)** is not a passive script wrapper — it is a **closed-loop, self-tuning solver-fleet orchestration engine** built around four pillars that continuously maximize **solving efficiency**:
 
 1. **Automated Hygiene & Active Overseers:** A background hygiene service continuously handles race checks, soundness spot-checks, orphan-process cleanup, and workspace pruning. Built-in harness-local Active Overseers inspect actual proof files on disk, stop stuck loops early, salvage partial work from timed-out runs, and share wins and dead ends across harnesses through a neutral fleet bus.
-2. **Self-Tuning Hardware Pacing & Multi-Machine Offload:** Locally, LeftToSolve Fleet continuously tracks live free RAM and CPU, accounts for sibling Lean startups, paces concurrent compiles smoothly across **Quiet**, **Balanced**, and **Max** modes, and picks up config changes without restarts. When you need more muscle, built-in **Admiral** and **Armada** remote offload routes heavy proof checking to other Windows, macOS, or Linux machines over SSH or HTTP while keeping your GitHub credentials strictly on your main computer.
+2. **Self-Tuning Hardware Pacing & Multi-Machine Offload:** Locally, LeftToSolve Fleet continuously tracks live free RAM and CPU, accounts for sibling Lean startups, paces concurrent compiles smoothly across **Quiet**, **Balanced**, and **Max** modes, and picks up config changes without restarts. When you need more muscle, **Admiral** offloads builds to remote machines, **Armada** (`lts-fleet armada`) coordinates multi-host solving across persistent **`lts-fleet node`** agents, and your GitHub credentials stay strictly on your main computer.
 3. **Multi-Harness Pools, Shared Tools & Root Inlining:** Mix different AI apps, models, and problem tiers in one unified fleet, connect any agent through the shared MCP tool server with one-click registration, prevent duplicate work with collision-proof claim locks, and combine verified helper lemmas into clean standalone proofs automatically.
 4. **Instant Proof Handoff:** The moment a proof compiles cleanly, the solver drops it off in under a second and moves straight to the next problem. Managed background services handle full verification, reuse recent verification caches, recover automatically from transient hiccups, and batch-upload accepted proofs to LeftToSolve.com.
 
@@ -92,10 +92,10 @@ Grab the portable bundle for your OS from [**GitHub Releases**](https://github.c
 
 | Platform | Download | How to Open |
 | :--- | :--- | :--- |
-| **Windows (x64)** | `lefttosolve-fleet-v0.4.6-windows-x64.zip` | Extract and double-click `LeftToSolve Fleet.cmd` |
-| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.4.6-macos-arm64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
-| **macOS (Intel)** | `lefttosolve-fleet-v0.4.6-macos-x64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
-| **Linux (x64)** | `lefttosolve-fleet-v0.4.6-linux-x64.tar.gz` | Extract and run `./lefttosolve-fleet-gui` |
+| **Windows (x64)** | `lefttosolve-fleet-v0.5.0-windows-x64.zip` | Extract and double-click `LeftToSolve Fleet.cmd` |
+| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.5.0-macos-arm64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
+| **macOS (Intel)** | `lefttosolve-fleet-v0.5.0-macos-x64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
+| **Linux (x64)** | `lefttosolve-fleet-v0.5.0-linux-x64.tar.gz` | Extract and run `./lefttosolve-fleet-gui` |
 
 - **Windows SmartScreen:** Click **More info → Run anyway** on first launch if prompted.
 - **macOS Gatekeeper:** Run `xattr -dr com.apple.quarantine .` inside the extracted folder before first launch.
@@ -105,23 +105,23 @@ Grab the portable bundle for your OS from [**GitHub Releases**](https://github.c
 
 Requires **Python 3.10+** (no third-party dependencies).
 
-**From the release wheel** (`lefttosolve_fleet-0.4.6-py3-none-any.whl` from [GitHub Releases](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest)):
+**From the release wheel** (`lefttosolve_fleet-0.5.0-py3-none-any.whl` from [GitHub Releases](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest)):
 
 ```bash
 # uv (recommended)
-uv tool install lefttosolve_fleet-0.4.6-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.5.0-py3-none-any.whl
 
 # pipx
-pipx install lefttosolve_fleet-0.4.6-py3-none-any.whl
+pipx install lefttosolve_fleet-0.5.0-py3-none-any.whl
 
 # Standard venv (macOS / Linux)
 python3 -m venv .venv && source .venv/bin/activate
-pip install lefttosolve_fleet-0.4.6-py3-none-any.whl
+pip install lefttosolve_fleet-0.5.0-py3-none-any.whl
 
 # Standard venv (Windows PowerShell — use python or py -3)
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.4.6-py3-none-any.whl
+pip install lefttosolve_fleet-0.5.0-py3-none-any.whl
 ```
 
 **From source (developers):**
@@ -152,7 +152,7 @@ lts-fleet doctor
 
 - **CLI agents (Codex, Claude Code, Gemini CLI, Grok Build):** Start and stop solver pools and Overseers straight from the dashboard.
 - **IDE / chat agents (Antigravity, generic MCP):** Open **Prompts** to register the shared MCP tool server and copy your ready-to-paste solver and Overseer prompts.
-- **Monitor from Overview:** Track live solves, active checks, compile slots, and upload progress. Closing the window keeps background services running — use the **tray icon → Quit** to stop them.
+- **Monitor from Overview:** Track live solves, active checks, compile slots, and upload progress on a composable 2D Overview canvas where every window can be dragged 1:1, resized from any edge or corner, collapsed, and grouped across gutters. Closing the window keeps background services running — use the **tray icon → Quit** to stop them.
 
 ---
 
@@ -168,7 +168,14 @@ LeftToSolve Fleet lets you run proof checking on one PC, command remote machines
 | **Admiral** | **Other computer(s)** *(SSH or HTTP)* | Command from your laptop or daily driver while one or more remote Windows, macOS, or Linux machines handle the heavy Lean 4 compiles. |
 | **Armada** | **This computer + other computer(s)** | Pool your local PC together with remote machines for maximum parallel proof checking, with automatic fallback. |
 
-Your GitHub credentials and proof uploads stay strictly on your main computer — remote machines only check Lean 4 proofs. See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) for multi-machine setup and custom backends.
+### Armada Multi-Host Control Plane & Persistent Nodes
+
+For larger setups across multiple computers, **Armada** adds a lightweight coordinator (`lts-fleet armada`) paired with persistent compute node agents (`lts-fleet node`):
+
+- **Multi-host coordination (`lts-fleet armada`):** Enrolls remote computers with one-time join codes, tracks node health and claim leases, coordinates wave batches and shared findings across hosts, and isolates provider quota cooldowns per `account_group` so one cooled account never stalls others. When Armada is enabled, the dashboard progressively reveals the **Armada** tab and Overview **Armada Nodes** window.
+- **Persistent compute nodes (`lts-fleet node`):** Serves fast staging, checking, and verification on port `8790` with automatic Linux `/dev/shm` tmpfs scratch slots for faster builds when RAM headroom allows. Nodes also support optional, explicitly opted-in sandboxed search (`exec-search`) and a RAM-gated Lean 4 LSP query pool (`lsp-query`).
+
+Your GitHub credentials and proof uploads stay strictly on your main computer — remote machines only check Lean 4 proofs. See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) for multi-machine setup, node options, and custom backends.
 
 ### Control Local Resource Usage
 
@@ -188,8 +195,8 @@ You can switch modes live from the top bar in the app, run `lts-fleet resources 
 
 A **Cargo Pack** is a separate, versioned community knowledge pack ([`ordinarybob/lefttosolve-fleet-pack`](https://github.com/ordinarybob/lefttosolve-fleet-pack)) carrying proven Lean 4 speedup patterns, solver SOPs, and failure-cluster rules. Keeping it decoupled from app releases lets your fleet get smarter anytime without waiting for a new build.
 
-- **Load Cargo:** Pulls the latest SHA-256-verified, security-scanned Cargo Pack into your workspace from the top bar (or **Settings**), preserving any locally customized docs unless you choose to overwrite them.
-- **Deliver Cargo:** Harvests new patterns and optimizations your fleet discovers, runs mandatory privacy and security scans with a full review preview, and submits sanitized contributions for community review and inclusion.
+- **Load Cargo & Auto-Update:** Pulls the latest SHA-256-verified, security-scanned Cargo Pack into your workspace from the top bar (or **Settings**), preserving any locally customized docs unless you choose to overwrite them. Enable `cargo_pack.auto_update` in Settings to check and apply verified updates automatically on schedule.
+- **Deliver Cargo & 3-Stage Intake Pipeline:** Harvests new patterns and optimizations your fleet discovers, runs mandatory privacy and security scans with a full review preview, and submits sanitized contributions through a 3-stage community intake pipeline: **Deliver Cargo** issue submission → deterministic security and Lean soundness review (`lts-fleet pack review`) → deduplicated local folding and manifest regeneration (`lts-fleet pack aggregate`).
 
 ---
 
@@ -225,12 +232,15 @@ A **Cargo Pack** is a separate, versioned community knowledge pack ([`ordinarybo
 | `lts-fleet resources --compare` | Compare Quiet, Balanced, and Max budgets on your hardware |
 | `lts-fleet mcp` | Run the shared MCP server (`stdio` or `http`) |
 | `lts-fleet compile-worker` | Run a remote HTTP compile worker on Windows, macOS, or Linux |
+| `lts-fleet node` | Run a persistent Armada node agent (`compile-worker` + `/dev/shm` tmpfs + opt-in `exec-search` / `lsp-query`) |
+| `lts-fleet armada up\|down\|status\|add-node\|nodes\|findings\|waves` | Run and manage the Armada multi-host coordinator and enrolled nodes |
 | `lts-fleet discover` / `claim` / `stage` / `compile` / `handoff` | Core solver pipeline commands |
 | `lts-fleet release --rescue` / `rescue` / `inline` | Save partial work, manage rescue bundles, or inline helper lemmas |
 | `lts-fleet atomic-submit` / `audit-statement` | Bundle reduction + leaves uploads or pre-check Lean statements |
 | `lts-fleet worker cooldown\|clear-cooldown\|cooldowns` | Manage per-worker or per-pool quota cooldowns |
 | `lts-fleet inbox read\|ack` | Read or acknowledge Overseer messages |
 | `lts-fleet cargo-pack status\|check\|load` | Check status, check for updates, or verify and load the latest Cargo Pack |
+| `lts-fleet pack review\|aggregate` | Review and aggregate community Cargo Pack submissions |
 | `lts-fleet submitter` / `refresher` / `hygiene` | Run individual background services directly |
 
 </details>
@@ -241,7 +251,7 @@ A **Cargo Pack** is a separate, versioned community knowledge pack ([`ordinarybo
 Pure Python 3.10+ with zero third-party runtime dependencies:
 
 - **Coordination & safety (`lts_fleet/claims.py`, `discover.py`, `hygiene.py`):** Atomic file-based claim locks, parallel-branch conflict checks, live race detection, shared skip/raced registries, isolated Git worktrees sharing one Mathlib cache, and background hygiene/cleanup.
-- **Resource control & remote offload (`lts_fleet/resources.py`, `backend.py`, `backends/`):** Live OS RAM/CPU probes, heartbeated compile-slot queues, hot-reloaded speed modes, built-in `local` / `ssh` / `http` / `hybrid` backends, and a plugin interface for custom backends while keeping upload credentials local.
+- **Resource control & remote offload (`lts_fleet/resources.py`, `backend.py`, `backends/`, `node_agent.py`, `armada/`):** Live OS RAM/CPU probes, heartbeated compile-slot queues, hot-reloaded speed modes, built-in `local` / `ssh` / `http` / `hybrid` backends, persistent `lts-fleet node` agents with `/dev/shm` tmpfs slots and opt-in `exec-search` / `lsp-query`, the SQLite-backed Armada coordinator (`lts-fleet armada`), and `VirtualPluginNodeAdapter` for custom backend plugins while keeping upload credentials local.
 - **Submission pipeline (`lts_fleet/lean_ops.py`, `submitter.py`, `atomic_submit.py`):** Fast lint/race checks, `<1s` handoff queue, SHA-256-cached full verification, and adaptive batch uploading for both `site` (SSH-signed) and `pr` modes.
 - **Desktop GUI, CLI & MCP (`lts_fleet/gui_server.py`, `service.py`, `mcp_server.py`, `web/`):** Localhost-only token-authenticated web UI with vanilla HTML/CSS/JS, unified CLI, and shared MCP tool server.
 - **Knowledge sharing (`lts_fleet/cargo_pack.py`, `deliver_cargo.py`):** Verified, security-scanned Cargo Pack loading and sanitized community deliveries.

@@ -44,6 +44,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from .armada.contracts import ArmadaError
 from .config import FleetConfig, file_lock, is_link_or_junction, sanitize_error_for_client
 from .daemon_ctl import _VALID_ONLY
 from .resources import (
@@ -174,6 +175,13 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/cargo-pack/status": ("GET",),
     "/api/cargo-pack/check": ("GET",),
     "/api/cargo-pack/load": ("POST",),
+    "/api/cargo-pack/settings": ("POST",),
+    "/api/armada/topology": ("GET",),
+    "/api/armada/nodes/add": ("POST",),
+    "/api/armada/nodes/revoke": ("POST",),
+    "/api/armada/nodes/drain": ("POST",),
+    "/api/armada/findings": ("GET",),
+    "/api/armada/waves": ("GET",),
     "/api/shutdown": ("POST",),
 }
 _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
@@ -2288,9 +2296,51 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 ref = (qs.get("ref") or [""])[0].strip()
                 self._send_json(HTTPStatus.OK, _sanitize_error_fields(_ws_call(svc, "cargo_pack_check", ws_hdr, ref=ref)))
                 return
+            if path == "/api/armada/topology":
+                ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(_ws_call(svc, "get_armada_topology", ws_hdr)))
+                return
+            if path == "/api/armada/findings":
+                ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
+                root_id = (qs.get("root_id") or [""])[0].strip()
+                state = (qs.get("state") or [""])[0].strip()
+                limit = max(1, min(1000, _qs_int(qs, "limit", default=200)))
+                self._send_json(
+                    HTTPStatus.OK,
+                    _sanitize_error_fields(
+                        _ws_call(
+                            svc,
+                            "armada_list_findings",
+                            ws_hdr,
+                            root_id=root_id,
+                            state=state,
+                            limit=limit,
+                        )
+                    ),
+                )
+                return
+            if path == "/api/armada/waves":
+                ws_hdr = (self.headers.get("X-LTS-Workspace") or "").strip()
+                root_id = (qs.get("root_id") or [""])[0].strip()
+                stage = (qs.get("stage") or [""])[0].strip()
+                self._send_json(
+                    HTTPStatus.OK,
+                    _sanitize_error_fields(
+                        _ws_call(
+                            svc,
+                            "armada_list_waves",
+                            ws_hdr,
+                            root_id=root_id,
+                            stage=stage,
+                        )
+                    ),
+                )
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown API endpoint: {path}"})
         except ConflictError as exc:
             self._send_conflict(exc)
+        except ArmadaError as exc:
+            self._send_json(exc.status_code, _sanitize_error_fields(exc.to_dict()))
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": sanitize_error_for_client(exc)})
         except TimeoutError as exc:
@@ -2483,6 +2533,53 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 )
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
                 self._send_json(status, _sanitize_error_fields(res))
+                return
+            if path == "/api/cargo-pack/settings":
+                res = _ws_call(svc, "cargo_pack_settings_update", ws_hdr, patch=body)
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
+                return
+            if path == "/api/armada/nodes/add":
+                node_id = _req_str(body, "node_id", required=True)
+                role = _req_str(body, "role", default="solver_host")
+                scopes = _req_str_list(body, "scopes") if body.get("scopes") is not None else None
+                raw_ttl = body.get("ttl_sec", 900)
+                if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+                    raise ValueError("Field 'ttl_sec' must be an integer.")
+                res = _ws_call(
+                    svc,
+                    "armada_add_node",
+                    ws_hdr,
+                    node_id=node_id,
+                    role=role,
+                    scopes=scopes,
+                    ttl_sec=raw_ttl,
+                )
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
+                return
+            if path == "/api/armada/nodes/revoke":
+                node_id = _req_str(body, "node_id", required=True)
+                reason = _req_str(body, "reason", default="")
+                res = _ws_call(
+                    svc,
+                    "armada_revoke_node",
+                    ws_hdr,
+                    node_id=node_id,
+                    reason=reason,
+                )
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
+                return
+            if path == "/api/armada/nodes/drain":
+                node_id = _req_str(body, "node_id", required=True)
+                if "draining" not in body or not isinstance(body["draining"], bool):
+                    raise ValueError("Field 'draining' must be a boolean.")
+                res = _ws_call(
+                    svc,
+                    "armada_drain_node",
+                    ws_hdr,
+                    node_id=node_id,
+                    draining=body["draining"],
+                )
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
             if path == "/api/workspace/browse":
                 res = svc.browse_workspace_directory(
@@ -2833,6 +2930,8 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown API endpoint: {path}"})
         except ConflictError as exc:
             self._send_conflict(exc)
+        except ArmadaError as exc:
+            self._send_json(exc.status_code, _sanitize_error_fields(exc.to_dict()))
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": sanitize_error_for_client(exc)})
         except TimeoutError as exc:

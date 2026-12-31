@@ -158,6 +158,8 @@ _SLOW_STDIO_TOOLS: frozenset[str] = frozenset(
         "fleet_overseer_spot_check",
         "fleet_hygiene_snapshot",
         "fleet_next_targets",
+        "fleet_exec_search",
+        "fleet_lsp_query",
     }
 )
 
@@ -1743,6 +1745,149 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "required": ["source_harness", "event_type"],
             },
         },
+        # --- Armada / Node Agent Tools (5) ---
+        {
+            "name": "fleet_armada_status",
+            "description": (
+                "Return Armada coordinator topology, non-revoked nodes (scrubbed of token hashes), "
+                "active claims count, desk leases, quota groups, waves summary, and sync sequence."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+        {
+            "name": "fleet_exec_search",
+            "description": (
+                "Execute an allowlisted auxiliary search runtime under ExecGuard sandbox and resource caps. "
+                "Requires both config node_agent.enable_exec_search=true and LTS_ENABLE_EXEC_SEARCH=1."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "executable": {
+                        "type": "string",
+                        "description": "Allowlisted search runtime name (e.g. 'python3', 'z3').",
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Command-line arguments passed to the runtime (shell=False).",
+                    },
+                    "files": {
+                        "type": "object",
+                        "description": "Optional map of relative workspace paths to UTF-8 text contents.",
+                    },
+                    "timeout_sec": {
+                        "type": "number",
+                        "minimum": 1,
+                        "description": "Optional execution timeout cap in seconds.",
+                    },
+                    "stdin_text": {
+                        "type": "string",
+                        "description": "Optional UTF-8 stdin text passed to the runtime.",
+                    },
+                },
+                "required": ["executable"],
+            },
+        },
+        {
+            "name": "fleet_lsp_query",
+            "description": (
+                "Query the Lean 4 LSP pool ('hover', 'diagnostics', or 'check'). "
+                "Requires node_agent.lsp_pool_size > 0 and sufficient free RAM."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "method": {
+                        "type": "string",
+                        "enum": ["hover", "diagnostics", "check"],
+                        "description": "LSP query method.",
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "Method-specific LSP parameters (e.g. file/path/uri/text/line/character).",
+                    },
+                    "timeout_sec": {
+                        "type": "number",
+                        "minimum": 1,
+                        "maximum": 300,
+                        "description": "Query timeout in seconds (1..300, default 30).",
+                    },
+                },
+                "required": ["method"],
+            },
+        },
+        {
+            "name": "fleet_findings_list",
+            "description": "List structured Armada findings optionally filtered by root_id and state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root_id": {
+                        "type": "string",
+                        "description": "Optional root problem ID filter.",
+                    },
+                    "state": {
+                        "type": "string",
+                        "enum": ["active", "invalidated", "reopened"],
+                        "description": "Optional finding state filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of findings to return (default 200).",
+                    },
+                },
+            },
+        },
+        {
+            "name": "fleet_findings_report",
+            "description": "Record a new structured finding in the Armada findings ledger with optional dependency links.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root_id": {
+                        "type": "string",
+                        "description": "Root problem ID the finding applies to.",
+                    },
+                    "problem_id": {
+                        "type": "string",
+                        "description": "Optional specific problem/sublemma ID.",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["proof_win", "obstruction", "misstated", "dead_branch", "lint_trap"],
+                        "description": "Finding classification.",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise factual finding summary.",
+                    },
+                    "evidence_sha256": {
+                        "type": "string",
+                        "description": "Optional 64-hex SHA-256 evidence digest.",
+                    },
+                    "author_node_id": {
+                        "type": "string",
+                        "description": "Optional author node ID (defaults to armada.node_id or 'local').",
+                    },
+                    "author_harness": {
+                        "type": "string",
+                        "description": "Optional author harness name.",
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of parent finding IDs.",
+                    },
+                },
+                "required": ["root_id", "kind", "summary"],
+            },
+        },
     ]
 
 
@@ -1764,6 +1909,10 @@ class FleetMcpDispatcher:
         self._cancel_lock = threading.Lock()
         self._in_flight: dict[tuple[type, Any], threading.Event] = {}
         self._cancelled_ids: dict[tuple[type, Any], float] = {}
+        self._lsp_lock = threading.Lock()
+        self._lsp_pool: Any = None
+        self._lsp_pool_cfg_key: tuple[int, float, str] | None = None
+        self._lsp_closed = False
         self._initialized = False
         self._tool_defs = _build_tool_definitions()
         self._tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -1793,7 +1942,50 @@ class FleetMcpDispatcher:
             "fleet_unblock_external": self._tool_unblock_external,
             "fleet_bus_read": self._tool_bus_read,
             "fleet_bus_publish": self._tool_bus_publish,
+            "fleet_armada_status": self._tool_armada_status,
+            "fleet_exec_search": self._tool_exec_search,
+            "fleet_lsp_query": self._tool_lsp_query,
+            "fleet_findings_list": self._tool_findings_list,
+            "fleet_findings_report": self._tool_findings_report,
         }
+
+    def _get_lsp_pool(self, *, pool_size: int, min_free_gb: float, fc_dir: Path) -> Any:
+        from .lsp_pool import LeanLspPool
+
+        key = (int(pool_size), float(min_free_gb), str(fc_dir))
+        old_pool: Any = None
+        with self._lsp_lock:
+            if self._lsp_closed:
+                return None
+            if self._lsp_pool is not None and self._lsp_pool_cfg_key == key:
+                return self._lsp_pool
+            new_pool = LeanLspPool(
+                pool_size=int(pool_size),
+                min_free_gb=float(min_free_gb),
+                fc_dir=fc_dir,
+            )
+            old_pool = self._lsp_pool
+            self._lsp_pool = new_pool
+            self._lsp_pool_cfg_key = key
+        if old_pool is not None:
+            try:
+                old_pool.shutdown()
+            except Exception:
+                pass
+        return new_pool
+
+    def close(self) -> None:
+        """Shut down shared resources (such as the lazy Lean LSP pool) owned by this dispatcher."""
+        with self._lsp_lock:
+            self._lsp_closed = True
+            pool = self._lsp_pool
+            self._lsp_pool = None
+            self._lsp_pool_cfg_key = None
+        if pool is not None:
+            try:
+                pool.shutdown()
+            except Exception:
+                pass
 
     def _reload_cfg(self) -> None:
         reload_fn = getattr(self.cfg, "reload_if_changed", None)
@@ -3430,6 +3622,233 @@ class FleetMcpDispatcher:
         )
         return {"ok": True, "event": rec}
 
+    def _tool_armada_status(self, _args: dict[str, Any]) -> dict[str, Any]:
+        from .armada.contracts import SERVER_DESK_LEASE_CAP
+        from .armada.provider_pool import ProviderPoolManager
+        from .armada.store import ArmadaStore
+        from .armada.waves import WaveMergeWatcher
+
+        cfg = self._active_cfg()
+        armada_cfg = cfg.armada_config
+        role = str(armada_cfg.get("role") or "standalone").strip().lower() or "standalone"
+        node_id = str(armada_cfg.get("node_id") or "local").strip() or "local"
+        cfg_enabled = bool(armada_cfg.get("enabled", False))
+        db_path = cfg.paths.armada_db_file
+        has_db = (
+            not is_link_or_junction(db_path.parent)
+            and not is_link_or_junction(db_path)
+            and db_path.is_file()
+        )
+        if not has_db and not cfg_enabled and role == "standalone":
+            return {
+                "ok": False,
+                "error": "armada_disabled",
+                "message": "Armada coordinator is not enabled or initialized in this workspace.",
+                "active": False,
+                "role": role,
+                "node_id": node_id,
+            }
+
+        nodes: list[dict[str, Any]] = []
+        quota_groups: list[dict[str, Any]] = []
+        active_claims_count = 0
+        desk_leases_active = 0
+        waves_summary: dict[str, Any] = {"total": 0, "by_stage": {}}
+        sync_seq = 0
+        if has_db:
+            with ArmadaStore(db_path) as store:
+                for node in store.list_nodes(include_revoked=False):
+                    clean = dict(node)
+                    clean.pop("token_hash", None)
+                    nodes.append(clean)
+                quota_groups = ProviderPoolManager(store).list_quota_groups(expire_elapsed=True)
+                with store.transaction(immediate=False) as conn:
+                    r_cl = conn.execute("SELECT COUNT(*) AS cnt FROM claims WHERE status = 'active'").fetchone()
+                    active_claims_count = int(r_cl["cnt"]) if r_cl is not None else 0
+                    r_dl = conn.execute("SELECT COUNT(*) AS cnt FROM desk_leases WHERE state = 'active'").fetchone()
+                    desk_leases_active = int(r_dl["cnt"]) if r_dl is not None else 0
+                    r_sq = conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bus_events").fetchone()
+                    sync_seq = int(r_sq["max_seq"]) if r_sq is not None else 0
+                waves = WaveMergeWatcher(store).list_waves()
+                by_stage: dict[str, int] = {}
+                for w in waves:
+                    st = str(w.get("stage") or "unknown")
+                    by_stage[st] = by_stage.get(st, 0) + 1
+                waves_summary = {"total": len(waves), "by_stage": by_stage}
+        active = bool(cfg_enabled or role != "standalone" or len(nodes) >= 2)
+        return {
+            "ok": True,
+            "active": active,
+            "role": role,
+            "node_id": node_id,
+            "nodes": nodes,
+            "active_claims_count": active_claims_count,
+            "desk_leases": {"active": desk_leases_active, "cap": SERVER_DESK_LEASE_CAP},
+            "quota_groups": quota_groups,
+            "waves_summary": waves_summary,
+            "sync_seq": sync_seq,
+        }
+
+    def _tool_exec_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .armada.contracts import ArmadaError
+        from .exec_guard import ExecGuard
+
+        cfg = self._active_cfg()
+        na_cfg = cfg.node_agent_config
+        config_enabled = bool(na_cfg.get("enable_exec_search", False))
+        env_opt_in = os.environ.get("LTS_ENABLE_EXEC_SEARCH", "").strip().lower() in ("1", "true", "yes")
+        guard = ExecGuard(
+            config_enabled=config_enabled,
+            cli_enabled=env_opt_in,
+            max_ram_mb=int(na_cfg.get("exec_search_max_ram_mb", 16384) or 16384),
+            max_sec=int(na_cfg.get("exec_search_max_sec", 300) or 300),
+            allow_unsandboxed=False,
+        )
+        executable = _req_str(args, "executable")
+        cmd_args = _opt_str_list(args, "args") if args.get("args") is not None else []
+        raw_files = args.get("files")
+        if raw_files is not None and not isinstance(raw_files, dict):
+            raise ValueError("Argument 'files' must be a JSON object.")
+        timeout_sec = (
+            _opt_float(args, "timeout_sec", float(guard.max_sec), min_val=1.0)
+            if args.get("timeout_sec") is not None
+            else None
+        )
+        stdin_text = args.get("stdin_text")
+        if stdin_text is not None and not isinstance(stdin_text, str):
+            raise ValueError("Argument 'stdin_text' must be a string.")
+        try:
+            return guard.run(
+                executable,
+                cmd_args,
+                files=raw_files,
+                timeout_sec=timeout_sec,
+                stdin_text=stdin_text,
+            )
+        except ArmadaError as exc:
+            return exc.to_dict()
+
+    def _tool_lsp_query(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .armada.contracts import ArmadaError
+
+        cfg = self._active_cfg()
+        na_cfg = cfg.node_agent_config
+        raw_pool_size = na_cfg.get("lsp_pool_size", 0)
+        pool_size = 0 if raw_pool_size is None else int(raw_pool_size)
+        if pool_size <= 0:
+            return {
+                "ok": False,
+                "error": "lsp_disabled",
+                "message": "Lean LSP pool is disabled (node_agent.lsp_pool_size == 0).",
+            }
+        method = _req_str(args, "method")
+        raw_params = args.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            raise ValueError("Argument 'params' must be a JSON object.")
+        timeout_sec = _opt_float(args, "timeout_sec", 30.0, min_val=1.0, max_val=300.0)
+        raw_min_free = na_cfg.get("lsp_min_free_gb", 16.0)
+        min_free_gb = 16.0 if raw_min_free is None else float(raw_min_free)
+        pool = self._get_lsp_pool(
+            pool_size=pool_size,
+            min_free_gb=min_free_gb,
+            fc_dir=cfg.paths.fc_root,
+        )
+        if pool is None:
+            return {
+                "ok": False,
+                "error": "lsp_closed",
+                "message": "Lean LSP pool is shutting down.",
+            }
+        try:
+            return pool.query(method, params, timeout_sec=timeout_sec)
+        except ArmadaError as exc:
+            return exc.to_dict()
+
+    def _tool_findings_list(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .armada.contracts import ArmadaError
+        from .armada.findings import FindingsLedger
+        from .armada.store import ArmadaStore
+
+        cfg = self._active_cfg()
+        root_id = _opt_str(args, "root_id", "").strip()
+        state = _opt_str(args, "state", "").strip().lower()
+        limit = _opt_int(args, "limit", 200, min_val=1, max_val=1000)
+        db_path = cfg.paths.armada_db_file
+        armada_cfg = cfg.armada_config
+        role = str(armada_cfg.get("role") or "standalone").strip().lower() or "standalone"
+        has_db = (
+            not is_link_or_junction(db_path.parent)
+            and not is_link_or_junction(db_path)
+            and db_path.is_file()
+        )
+        if not has_db and not bool(armada_cfg.get("enabled", False)) and role == "standalone":
+            return {
+                "ok": False,
+                "error": "armada_disabled",
+                "message": "Armada coordinator is not enabled or initialized in this workspace.",
+                "findings": [],
+            }
+        if not has_db:
+            return {"ok": True, "findings": []}
+        try:
+            with ArmadaStore(db_path) as store:
+                findings = FindingsLedger(store).list_findings(
+                    root_id=root_id,
+                    state=state,
+                    limit=limit,
+                )
+        except ArmadaError as exc:
+            return exc.to_dict()
+        return {"ok": True, "findings": findings}
+
+    def _tool_findings_report(self, args: dict[str, Any]) -> dict[str, Any]:
+        from .armada.contracts import ArmadaError
+        from .armada.findings import FindingsLedger
+        from .armada.store import ArmadaStore
+
+        cfg = self._active_cfg()
+        db_path = cfg.paths.armada_db_file
+        armada_cfg = cfg.armada_config
+        role = str(armada_cfg.get("role") or "standalone").strip().lower() or "standalone"
+        has_db = db_path.is_file() and not is_link_or_junction(db_path)
+        if not has_db and not bool(armada_cfg.get("enabled", False)) and role == "standalone":
+            return {
+                "ok": False,
+                "error": "armada_disabled",
+                "message": "Armada coordinator is not enabled or initialized in this workspace.",
+            }
+        if is_link_or_junction(db_path) or is_link_or_junction(db_path.parent):
+            raise ValueError(f"Refusing symlink/junction Armada database path: {db_path}")
+
+        root_id = _req_str(args, "root_id").strip()
+        problem_id = _opt_str(args, "problem_id", "").strip()
+        kind = _req_str(args, "kind").strip().lower()
+        summary = _req_str(args, "summary").strip()
+        evidence_sha256 = _opt_str(args, "evidence_sha256", "").strip()
+        default_nid = str(armada_cfg.get("node_id") or "local").strip() or "local"
+        author_node_id = _opt_str(args, "author_node_id", default_nid).strip() or default_nid
+        author_harness = _opt_str(args, "author_harness", "").strip().lower()
+        depends_on = _opt_str_list(args, "depends_on") if args.get("depends_on") is not None else []
+        try:
+            with ArmadaStore(db_path) as store:
+                finding = FindingsLedger(store).add_finding(
+                    root_id=root_id,
+                    problem_id=problem_id,
+                    kind=kind,
+                    summary=summary,
+                    evidence_sha256=evidence_sha256,
+                    author_node_id=author_node_id,
+                    author_harness=author_harness,
+                    depends_on=depends_on,
+                )
+        except ArmadaError as exc:
+            return exc.to_dict()
+        return {"ok": True, "finding": finding}
+
 
 # ---------- Stdio Transport ----------
 
@@ -3997,6 +4416,7 @@ def run_mcp_stdio(
         _terminate_own_children()
         exit_code = 0
     finally:
+        dispatcher.close()
         if is_main:
             for sig_obj, prev in prev_handlers.items():
                 try:
@@ -4070,6 +4490,14 @@ class FleetMcpHttpServer(ThreadingHTTPServer):
         self.verbose = verbose
         self._conn_sem = threading.BoundedSemaphore(_MAX_HTTP_CONNECTIONS)
         super().__init__((clean_host, port_int), _FleetMcpHttpHandler)
+
+    def server_close(self) -> None:
+        try:
+            disp = getattr(self, "dispatcher", None)
+            if disp is not None:
+                disp.close()
+        finally:
+            super().server_close()
 
     def server_bind(self) -> None:
         if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

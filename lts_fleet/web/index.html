@@ -39,7 +39,7 @@
         <button type="button" class="btn btn-secondary btn-sm topbar-contrast-toggle" id="btn-contrast-toggle" aria-pressed="false" title="Increase text, panel, and border contrast for easier reading">High Contrast: Off</button>
         <button type="button" class="btn btn-secondary btn-sm topbar-anim-toggle" id="btn-animations-toggle" aria-pressed="true" title="Pause or resume background ship and starfield animations">Animations: On</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-load-cargo" title="Check, verify, and load updates from the Cargo Pack on GitHub">Load Cargo</button>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-deliver-cargo" title="Collect, review, sanitize, and deliver workspace optimizations to GitHub">Deliver Cargo</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-deliver-cargo" title="Collect, review, sanitize, and deliver workspace optimizations to GitHub">Deliver Cargo <span class="cargo-ready-dot hidden" id="deliver-cargo-ready-dot" title="New workspace optimizations ready to review and deliver"></span></button>
       </div>
 
       <div class="topbar-right">
@@ -72,6 +72,7 @@
         </button>
         <button type="button" class="tab-btn" data-tab="prompts">Prompts</button>
         <button type="button" class="tab-btn" data-tab="settings">Settings</button>
+        <button type="button" class="tab-btn hidden" id="tab-armada" data-tab="armada" hidden>Armada <span class="tab-badge mono" id="tab-armada-count"></span></button>
       </div>
       <div class="tabbar-meta">
         <label class="opacity-control" for="ui-opacity-slider" title="Adjust panel and side-feed translucency while keeping metrics and text readable">
@@ -501,6 +502,31 @@
             <div class="win-resize-handle win-resize-sw" data-win-resize="health" data-resize-dir="sw" role="separator" aria-label="Resize Health &amp; Recent Activity bottom-left corner" tabindex="0"></div>
             <div class="win-resize-handle win-resize-se" data-win-resize="health" data-resize-dir="se" role="separator" aria-label="Resize Health &amp; Recent Activity bottom-right corner" tabindex="0"></div>
           </article>
+
+          <!-- Window 8: Armada Nodes (hidden in standalone mode) -->
+          <article class="card ov-win hidden" id="ov-card-armada" data-win-id="armada" data-default-span="12" hidden>
+            <div class="card-head card-head-inline" data-win-drag-handle="armada">
+              <div class="card-head-main">
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
+                <h2 class="card-title">Armada Nodes</h2>
+                <span class="small muted" id="ov-armada-summary">Standalone mode</span>
+              </div>
+              <div class="btn-row win-head-actions">
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="armada" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Armada Nodes">&#9662;</button>
+              </div>
+            </div>
+            <div class="ov-win-body">
+              <div class="armada-node-grid" id="ov-armada-nodes-list"></div>
+            </div>
+            <div class="win-resize-handle win-resize-n" data-win-resize="armada" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Armada Nodes top edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-nw" data-win-resize="armada" data-resize-dir="nw" role="separator" aria-label="Resize Armada Nodes top-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-ne" data-win-resize="armada" data-resize-dir="ne" role="separator" aria-label="Resize Armada Nodes top-right corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="armada" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Armada Nodes left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="armada" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Armada Nodes right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="armada" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Armada Nodes height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="armada" data-resize-dir="sw" role="separator" aria-label="Resize Armada Nodes bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="armada" data-resize-dir="se" role="separator" aria-label="Resize Armada Nodes bottom-right corner" tabindex="0"></div>
+          </article>
         </div>
           </div>
 
@@ -914,6 +940,18 @@
                   <div class="chip-grid mt-8" id="wiz-manual-solver-buttons"></div>
                 </details>
               </div>
+            </div>
+
+            <div class="cargo-prefs-row mt-12">
+              <label class="checkbox-row">
+                <input type="checkbox" id="wiz-cargo-auto-update">
+                <span>Always keep Cargo Pack up to date</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="wiz-cargo-share-prompt" checked>
+                <span>Notify me when sanitized optimizations are ready to review &amp; deliver</span>
+              </label>
+              <span class="small muted">Nothing is ever uploaded silently — you always review and approve before delivery.</span>
             </div>
 
             <div class="sub-box mt-12 hidden" id="wiz-path-guidance">
@@ -1400,10 +1438,144 @@
               </div>
             </div>
           </div>
+          <div class="cargo-prefs-row mt-10">
+            <div class="checkbox-with-help">
+              <label class="checkbox-row">
+                <input type="checkbox" id="set-cargo-auto-update">
+                <span>Always keep Cargo Pack up to date</span>
+              </label>
+              <button type="button" class="help-tip" data-help-title="Auto-Update Cargo Pack" data-help="Periodically checks for compatible, SHA-256-verified Cargo Pack updates and applies them automatically while keeping any locally customized docs intact." aria-label="Explain Auto-Update Cargo Pack">?</button>
+            </div>
+            <div class="checkbox-with-help">
+              <label class="checkbox-row">
+                <input type="checkbox" id="set-cargo-share-prompt" checked>
+                <span>Show Cargo Ready reminder badge</span>
+              </label>
+              <button type="button" class="help-tip" data-help-title="Cargo Ready Reminder Badge" data-help="Shows a subtle indicator dot on Deliver Cargo when your workspace collects enough shareable improvements to review and send." aria-label="Explain Cargo Ready Reminder Badge">?</button>
+            </div>
+          </div>
           <div class="btn-row mt-12">
             <button type="button" class="btn btn-secondary btn-sm" id="btn-cargo-pack-check">Check for Updates</button>
             <button type="button" class="btn btn-primary btn-sm" id="btn-cargo-pack-load">Load Cargo</button>
             <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-cargo-pack-force-load">Replace Customized Docs</button>
+          </div>
+        </article>
+      </section>
+
+      <!-- ==================== TAB 5: ARMADA (CONDITIONAL) ==================== -->
+      <section class="tab-panel hidden" id="panel-armada" hidden>
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Enroll Armada Node</h2>
+              <p class="card-subtitle">Register a solver host, compute node, or hybrid peer and generate its join code.</p>
+            </div>
+          </div>
+          <div class="form-row-inline">
+            <div class="field grow">
+              <label for="armada-add-node-id">Node ID</label>
+              <input type="text" id="armada-add-node-id" class="mono" placeholder="e.g. sigma-5090">
+            </div>
+            <div class="field">
+              <label for="armada-add-node-role">Role</label>
+              <select id="armada-add-node-role">
+                <option value="solver_host">solver_host</option>
+                <option value="compute_node">compute_node</option>
+                <option value="hybrid">hybrid</option>
+              </select>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-armada-add-node">Enroll Node</button>
+          </div>
+          <div class="armada-join-box hidden" id="armada-join-code-box" hidden>
+            <span class="small muted">Join Code</span>
+            <code class="mono" id="armada-join-code-text"></code>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Armada Nodes</h2>
+              <p class="card-subtitle">Live status, resource capacity, compile slots, and peer latency across enrolled nodes.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Node</th>
+                  <th>Role</th>
+                  <th>State</th>
+                  <th>Resources</th>
+                  <th>Slots &amp; Cache</th>
+                  <th>Latency</th>
+                  <th class="col-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="armada-nodes-tbody">
+                <tr><td colspan="7" class="empty-cell">No armada nodes enrolled yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Quota Groups</h2>
+              <p class="card-subtitle">Shared rate limits and active quota budgets across nodes.</p>
+            </div>
+          </div>
+          <div id="armada-quota-list"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Shared Findings</h2>
+              <p class="card-subtitle">Cross-node lemmas, blockers, and proof discoveries.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Root</th>
+                  <th>Kind</th>
+                  <th>State</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody id="armada-findings-tbody">
+                <tr><td colspan="5" class="empty-cell">No shared findings yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Active Waves</h2>
+              <p class="card-subtitle">Coordinated multi-node proof waves and member assignments.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Wave</th>
+                  <th>Root</th>
+                  <th>Stage</th>
+                  <th>Members</th>
+                  <th>Ref</th>
+                </tr>
+              </thead>
+              <tbody id="armada-waves-tbody">
+                <tr><td colspan="5" class="empty-cell">No active waves yet.</td></tr>
+              </tbody>
+            </table>
           </div>
         </article>
       </section>
