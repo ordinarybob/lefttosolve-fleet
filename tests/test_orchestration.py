@@ -4501,6 +4501,10 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--add-dir") + 1], str(self.cfg.paths.root))
         self.assertIn("--permission-mode", cmd)
         self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "acceptEdits")
+        self.assertIn("--allowedTools", cmd)
+        allowed_tools = cmd[cmd.index("--allowedTools") + 1]
+        for tool in ("mcp__lefttosolve-fleet__*", "Bash", "PowerShell", "Read", "Edit", "Write", "Glob", "Grep"):
+            self.assertIn(tool, allowed_tools)
         self.assertIn("--mcp-config", cmd)
 
         fake_root = Path(self._tmp.name) / "portable_app"

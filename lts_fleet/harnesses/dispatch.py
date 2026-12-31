@@ -76,6 +76,9 @@ _CLI_BINARY_CANDIDATES: dict[str, tuple[str, ...]] = {
 }
 
 _EFFORT_SUPPORTED_HARNESSES: frozenset[str] = frozenset({"claude-code", "codex"})
+_CLAUDE_ALLOWED_TOOLS: str = (
+    "mcp__lefttosolve-fleet__*,Read,Edit,Write,Glob,Grep,Bash,PowerShell"
+)
 _DISPATCH_LOCK_NAME = ".dispatch.lock"
 _DISPATCH_LOCK_TIMEOUT_SEC = 15.0
 _STARTUP_STABILITY_SEC = 0.35
@@ -1252,7 +1255,17 @@ def _build_cli_command(
 
     cmd: list[str]
     if harness == "claude-code":
-        cmd = [*cmd_prefix, "-p", bootstrap_instruction, "--add-dir", str(cfg.paths.root), "--permission-mode", "acceptEdits"]
+        cmd = [
+            *cmd_prefix,
+            "-p",
+            bootstrap_instruction,
+            "--add-dir",
+            str(cfg.paths.root),
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            _CLAUDE_ALLOWED_TOOLS,
+        ]
         if use_model:
             cmd.extend(["--model", norm_model])
         if use_effort:
