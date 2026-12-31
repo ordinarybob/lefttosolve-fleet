@@ -5130,6 +5130,29 @@ def _prune_conflicted_atomic_rows_before_send(
     return conflicts
 
 
+def _pending_handoff_sort_key(
+    path: Path,
+    now_epoch: float,
+    *,
+    age_promote_sec: float = 600.0,
+) -> tuple[int, str]:
+    """Sort shallowest pending proofs first, promoting aged deep proofs to prevent starvation."""
+    depth = len(re.findall(r"\.R\d+", path.name))
+    if depth > 0:
+        lead = path.name.split("_", 1)[0]
+        handoff_ts: float | None = None
+        if lead.isdigit():
+            handoff_ts = float(int(lead))
+        else:
+            try:
+                handoff_ts = path.stat().st_mtime
+            except OSError:
+                handoff_ts = None
+        if handoff_ts is not None and (now_epoch - handoff_ts) >= age_promote_sec:
+            depth = 0
+    return (depth, path.name)
+
+
 def run_submitter_daemon(
     cfg: FleetConfig,
     *,
@@ -5315,15 +5338,15 @@ def run_submitter_daemon(
                 # skipping new claims while per-daemon REMOTE_UNAVAILABLE backoff is active.
                 now_mono_loop = time.monotonic()
                 if now_mono_loop >= remote_unavail_until_mono:
+                    now_epoch = time.time()
                     candidates = sorted(
                         (
                             p
                             for p in cfg.paths.handoff_pending.glob("*.json")
                             if not is_link_or_junction(p)
                         ),
-                        key=lambda p: (len(re.findall(r"\.R\d+", p.name)), p.name),
+                        key=lambda p: _pending_handoff_sort_key(p, now_epoch),
                     )
-                    now_epoch = time.time()
                     for cand in candidates:
                         try:
                             raw_meta = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
@@ -6463,16 +6486,17 @@ def run_atomic_submit(
                     )
                     return 2
 
-            _vo_slots = (
-                max(1, min(len(cfg.submitter_names), 8)) if _vo_be_name != "local" else 1
-            )
-            ticket_path = _acquire_atomic_fifo_ticket(
-                cfg,
-                f"verify-only:{w}",
-                heartbeat_fn=lambda: _heartbeat_atomic_batch_locks(cfg, w, item_ids),
-                max_concurrency=_vo_slots,
-                conflict_key=_vo_root,
-            )
+            if not use_worker_checkout:
+                _vo_slots = (
+                    max(1, min(len(cfg.submitter_names), 8)) if _vo_be_name != "local" else 1
+                )
+                ticket_path = _acquire_atomic_fifo_ticket(
+                    cfg,
+                    f"verify-only:{w}",
+                    heartbeat_fn=lambda: _heartbeat_atomic_batch_locks(cfg, w, item_ids),
+                    max_concurrency=_vo_slots,
+                    conflict_key=_vo_root,
+                )
             if use_worker_checkout:
                 if not checkout_stack.enter_context(file_lock(checkout_sync_lock_path(cfg, w_oma), timeout_sec=30.0)):
                     print(

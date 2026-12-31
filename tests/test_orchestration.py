@@ -5469,6 +5469,7 @@ class FleetOrchestrationTests(unittest.TestCase):
                  mock.patch("lts_fleet.submitter._call_run_upstream_lint", return_value=(0, "")), \
                  mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
                  mock.patch("lts_fleet.submitter._sync_prereqs_to_submitters", side_effect=AssertionError("must not sync submitter")), \
+                 mock.patch("lts_fleet.submitter._acquire_atomic_fifo_ticket", side_effect=AssertionError("remote verify_only must not consume submitter FIFO slot")), \
                  contextlib.redirect_stdout(io.StringIO()):
                 vo_rc.append(run_atomic_submit(self.cfg, "a", ["vonly_remote"], verify_only=True))
         finally:
@@ -5548,6 +5549,23 @@ class FleetOrchestrationTests(unittest.TestCase):
         requeued_5 = _run_lock_busy_bundle(4)
         self.assertEqual(requeued_5["_retries"], 5)
         self.assertGreater(requeued_5["_next_retry_epoch"], now_before_5)
+
+        # 3) Pending handoff aging promotes deep proofs >= 600s old ahead of newer atomic bundles
+        from lts_fleet.submitter import _pending_handoff_sort_key
+
+        atomic_p = Path("1799000100_1_a_solver-a_foo__atomic.json")
+        deep_p = Path("1799000050_1_a_solver-a_bar.R2.H3.json")
+        # Fresh: atomic bundle (depth 0) sorts ahead of .R2.H3 proof (depth 1)
+        self.assertLess(
+            _pending_handoff_sort_key(atomic_p, 1799000120.0),
+            _pending_handoff_sort_key(deep_p, 1799000120.0),
+        )
+        # Aged >= 600s: .R2.H3 proof is promoted to depth 0 and sorts ahead of newer atomic bundle
+        self.assertEqual(_pending_handoff_sort_key(deep_p, 1799000700.0)[0], 0)
+        self.assertLess(
+            _pending_handoff_sort_key(deep_p, 1799000700.0),
+            _pending_handoff_sort_key(atomic_p, 1799000700.0),
+        )
 
 
 if __name__ == "__main__":
