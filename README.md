@@ -68,6 +68,50 @@ Opening a few AI agents in a single harness to work as solvers is easy. Opening 
 
 ---
 
+## Fleet Modes & Resource Control
+
+### Choose Where Proofs Are Checked
+
+LeftToSolve Fleet lets you run proof checking on one PC, command remote machines, or pool them together:
+
+| Mode | Where Proofs Are Checked | What It Does |
+| :--- | :--- | :--- |
+| **Starfighter** *(default)* | **This computer** | Simple, self-contained single-PC setup; solvers and Lean 4 proof checking both run locally. |
+| **Admiral** | **Other computer(s)** *(SSH or HTTP)* | Command from your laptop or daily driver while one or more remote Windows, macOS, or Linux machines handle the heavy Lean 4 compiles. |
+| **Armada** | **This computer + other computer(s)** | Pool your local PC together with remote machines for maximum parallel proof checking, with automatic fallback. |
+
+### Multi-Computer Armada & Remote Nodes
+
+For larger setups across multiple computers, **Armada** links your machines together automatically:
+
+- **Multi-computer coordination:** Join remote machines with simple one-time codes, share problem claims and findings across hosts, and group pools by account so rate limits on one account never stall another. The **Armada** tab and **Armada Nodes** card appear automatically when enabled and stay hidden on single-PC setups.
+- **Always-on remote compute nodes:** Run a lightweight helper on remote machines for fast proof checking without cold-start delays. Linux servers with extra RAM automatically use fast in-memory scratch space, with optional sandboxed search helpers and live Lean query lookups available when needed.
+
+Your GitHub credentials and proof uploads stay strictly on your main computer — remote machines only check Lean 4 proofs. See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) for multi-machine setup, node options, and custom backends.
+
+### Control Local Resource Usage
+
+Speed Mode dynamically paces **your local PC** against live free RAM and CPU so Lean 4 proof checking never locks up your computer. It never throttles remote **Admiral** or **Armada** nodes.
+
+| Mode | Best For | Feel |
+| :--- | :--- | :--- |
+| **Quiet** | Working on your computer at the same time | Keeps plenty of RAM and CPU free; runs fewer compiles at once |
+| **Balanced** *(default)* | Everyday solving | Smooth balance of speed and desktop responsiveness |
+| **Max** | Dedicated machine or overnight runs | Uses almost all available headroom for peak throughput |
+
+You can switch modes live from the top bar in the app, run `lts-fleet resources --compare` to see exact budgets for your hardware, or read [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md).
+
+---
+
+## Cargo Packs (Load Cargo & Deliver Cargo)
+
+A **Cargo Pack** is a separate, versioned community knowledge pack ([`ordinarybob/lefttosolve-fleet-pack`](https://github.com/ordinarybob/lefttosolve-fleet-pack)) carrying proven Lean 4 speedup patterns, solver SOPs, and failure-cluster rules. Keeping it decoupled from app releases lets your fleet get smarter anytime without waiting for a new build.
+
+- **Load Cargo & Auto-Update:** Pulls the latest verified, security-scanned Cargo Pack into your workspace from the top bar (or **Settings**), preserving any locally edited docs unless you choose to replace them. Turn on automatic updates in Settings to stay current without manual clicks.
+- **Deliver Cargo:** Harvests new patterns and optimizations your fleet discovers, runs mandatory privacy and security scans with a full review preview, and submits sanitized contributions for automated security and Lean checks before review.
+
+---
+
 ## What You Need
 
 Python is **not** required for the Portable Desktop App — it is bundled inside. Install these free tools first:
@@ -153,50 +197,6 @@ lts-fleet doctor
 - **CLI agents (Codex, Claude Code, Gemini CLI, Grok Build):** Start and stop solver pools and Overseers straight from the dashboard.
 - **IDE / chat agents (Antigravity, generic MCP):** Open **Prompts** to register the shared MCP tool server and copy your ready-to-paste solver and Overseer prompts.
 - **Monitor from Overview:** Track live solves, active checks, compile slots, and upload progress on a composable 2D Overview canvas where every window can be dragged 1:1, resized from any edge or corner, collapsed, and grouped across gutters. Closing the window keeps background services running — use the **tray icon → Quit** to stop them.
-
----
-
-## Fleet Modes & Resource Control
-
-### Choose Where Proofs Are Checked
-
-LeftToSolve Fleet lets you run proof checking on one PC, command remote machines, or pool them together:
-
-| Mode | Where Proofs Are Checked | What It Does |
-| :--- | :--- | :--- |
-| **Starfighter** *(default)* | **This computer** | Simple, self-contained single-PC setup; solvers and Lean 4 proof checking both run locally. |
-| **Admiral** | **Other computer(s)** *(SSH or HTTP)* | Command from your laptop or daily driver while one or more remote Windows, macOS, or Linux machines handle the heavy Lean 4 compiles. |
-| **Armada** | **This computer + other computer(s)** | Pool your local PC together with remote machines for maximum parallel proof checking, with automatic fallback. |
-
-### Multi-Computer Armada & Remote Nodes
-
-For larger setups across multiple computers, **Armada** links your machines together automatically:
-
-- **Multi-computer coordination:** Join remote machines with simple one-time codes, share problem claims and findings across hosts, and group pools by account so rate limits on one account never stall another. The **Armada** tab and **Armada Nodes** card appear automatically when enabled and stay hidden on single-PC setups.
-- **Always-on remote compute nodes:** Run a lightweight helper on remote machines for fast proof checking without cold-start delays. Linux servers with extra RAM automatically use fast in-memory scratch space, with optional sandboxed search helpers and live Lean query lookups available when needed.
-
-Your GitHub credentials and proof uploads stay strictly on your main computer — remote machines only check Lean 4 proofs. See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) for multi-machine setup, node options, and custom backends.
-
-### Control Local Resource Usage
-
-Speed Mode dynamically paces **your local PC** against live free RAM and CPU so Lean 4 proof checking never locks up your computer. It never throttles remote **Admiral** or **Armada** nodes.
-
-| Mode | Best For | Feel |
-| :--- | :--- | :--- |
-| **Quiet** | Working on your computer at the same time | Keeps plenty of RAM and CPU free; runs fewer compiles at once |
-| **Balanced** *(default)* | Everyday solving | Smooth balance of speed and desktop responsiveness |
-| **Max** | Dedicated machine or overnight runs | Uses almost all available headroom for peak throughput |
-
-You can switch modes live from the top bar in the app, run `lts-fleet resources --compare` to see exact budgets for your hardware, or read [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md).
-
----
-
-## Cargo Packs (Load Cargo & Deliver Cargo)
-
-A **Cargo Pack** is a separate, versioned community knowledge pack ([`ordinarybob/lefttosolve-fleet-pack`](https://github.com/ordinarybob/lefttosolve-fleet-pack)) carrying proven Lean 4 speedup patterns, solver SOPs, and failure-cluster rules. Keeping it decoupled from app releases lets your fleet get smarter anytime without waiting for a new build.
-
-- **Load Cargo & Auto-Update:** Pulls the latest verified, security-scanned Cargo Pack into your workspace from the top bar (or **Settings**), preserving any locally edited docs unless you choose to replace them. Turn on automatic updates in Settings to stay current without manual clicks.
-- **Deliver Cargo:** Harvests new patterns and optimizations your fleet discovers, runs mandatory privacy and security scans with a full review preview, and submits sanitized contributions for automated security and Lean checks before review.
 
 ---
 
