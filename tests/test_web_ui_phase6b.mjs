@@ -1530,9 +1530,8 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
     ],
   });
 
-  assert.equal(sb.document.getElementById("ov-live-status-banner").classList.contains("hidden"), false);
-  assert.equal(sb.document.getElementById("ov-live-status-title").textContent, "Solving paused on cooldown");
-  assert.equal(sb.document.getElementById("btn-banner-clear-cooldown").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("ov-live-status-banner").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("btn-banner-clear-cooldown").classList.contains("hidden"), true);
   assert.equal(sb.document.getElementById("ov-local-ram-block").classList.contains("hidden"), true);
   assert.equal(sb.document.getElementById("ov-local-cpu-strip").classList.contains("hidden"), true);
   const tbodyHtml = sb.document.getElementById("ov-workers-tbody").innerHTML;

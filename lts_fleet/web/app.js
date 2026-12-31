@@ -2738,59 +2738,43 @@
       const rtBanner = data.realtime_metrics && typeof data.realtime_metrics === "object" ? data.realtime_metrics : {};
       const servicesUpNow = Number((audit.daemons && audit.daemons.running_count) || 0) > 0;
       const anyCliActiveNow = Number(rtBanner.active_cli_solvers_count ?? 0) > 0;
-      if (!isPaused && !fleetBlockedExt && coolingWorkers.length > 0) {
+      const idleNoSolvers =
+        !isPaused &&
+        !fleetBlockedExt &&
+        servicesUpNow &&
+        !anyCliActiveNow &&
+        Number(rtBanner.active_mcp_solvers_count ?? 0) === 0;
+      const authWaitingMap =
+        audit.hygiene && audit.hygiene.auth_waiting_pools && typeof audit.hygiene.auth_waiting_pools === "object"
+          ? audit.hygiene.auth_waiting_pools
+          : {};
+      const authWaitingEntries = Object.values(authWaitingMap).filter((v) => v && typeof v === "object");
+      if (clearCooldownBannerBtn) {
+        clearCooldownBannerBtn.hidden = true;
+        toggleHidden("btn-banner-clear-cooldown", true);
+      }
+      if (idleNoSolvers && authWaitingEntries.length > 0) {
+        const harnessNames = Array.from(
+          new Set(
+            authWaitingEntries
+              .map((e) => harnessLabel(String(e.harness || "")))
+              .filter(Boolean)
+          )
+        );
+        const waitingHarnessLabel = harnessNames.length > 0 ? harnessNames.join(" / ") : "AI";
         liveStatusBanner.className = "banner banner-warn";
-        setText("ov-live-status-title", "Solving paused on cooldown");
-        const parts = coolingWorkers.map((w) => {
-          const info = formatCooldownSummary(w.cooldown);
-          return `solver-${w.worker} is waiting ${info.detail}${info.reason ? ` — reason: ${info.reason}` : ""}`;
-        });
-        setText("ov-live-status-detail", `${parts.join("; ")}.`);
-        if (clearCooldownBannerBtn) {
-          clearCooldownBannerBtn.hidden = false;
-          clearCooldownBannerBtn.setAttribute(
-            "data-worker",
-            coolingWorkers.length === 1 ? String(coolingWorkers[0].worker || "") : ""
-          );
-          toggleHidden("btn-banner-clear-cooldown", false);
-        }
+        setText("ov-live-status-title", `Waiting for ${waitingHarnessLabel} sign-in`);
+        setText(
+          "ov-live-status-detail",
+          "Account sign-in expired or switched. Solvers and Overseer will resume automatically within seconds after you sign in."
+        );
         toggleHidden("ov-live-status-banner", false);
-      } else if (!isPaused && !fleetBlockedExt && servicesUpNow && !anyCliActiveNow && Number(rtBanner.active_mcp_solvers_count ?? 0) === 0) {
-        const authWaitingMap =
-          audit.hygiene && audit.hygiene.auth_waiting_pools && typeof audit.hygiene.auth_waiting_pools === "object"
-            ? audit.hygiene.auth_waiting_pools
-            : {};
-        const authWaitingEntries = Object.values(authWaitingMap).filter((v) => v && typeof v === "object");
-        if (authWaitingEntries.length > 0) {
-          const harnessNames = Array.from(
-            new Set(
-              authWaitingEntries
-                .map((e) => harnessLabel(String(e.harness || "")))
-                .filter(Boolean)
-            )
-          );
-          const waitingHarnessLabel = harnessNames.length > 0 ? harnessNames.join(" / ") : "AI";
-          liveStatusBanner.className = "banner banner-warn";
-          setText("ov-live-status-title", `Waiting for ${waitingHarnessLabel} sign-in`);
-          setText(
-            "ov-live-status-detail",
-            "Account sign-in expired or switched. Solvers and Overseer will resume automatically within seconds after you sign in."
-          );
-        } else {
-          liveStatusBanner.className = "banner banner-info";
-          setText("ov-live-status-title", "No solvers running");
-          setText("ov-live-status-detail", "Background services are live, but no solver is currently running. Click Start Fleet to begin solving.");
-        }
-        if (clearCooldownBannerBtn) {
-          clearCooldownBannerBtn.hidden = true;
-          toggleHidden("btn-banner-clear-cooldown", true);
-        }
+      } else if (idleNoSolvers && coolingWorkers.length === 0) {
+        liveStatusBanner.className = "banner banner-info";
+        setText("ov-live-status-title", "No solvers running");
+        setText("ov-live-status-detail", "Background services are live, but no solver is currently running. Click Start Fleet to begin solving.");
         toggleHidden("ov-live-status-banner", false);
       } else {
-        if (clearCooldownBannerBtn) {
-          clearCooldownBannerBtn.hidden = true;
-          toggleHidden("btn-banner-clear-cooldown", true);
-        }
         toggleHidden("ov-live-status-banner", true);
       }
     }
