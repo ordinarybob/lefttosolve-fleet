@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import errno
+import hashlib
 import json
 import math
 import os
@@ -460,16 +461,121 @@ def detect_auth_error(returncode: int | None, output_text: str) -> str:
 
 _IDLE_NO_SUPPLY_EXIT_RE = re.compile(
     r"(?i)(?:\bidle_no_supply\b"
-    r"|\b(?:no|zero)\s+(?:closable|viable|actionable)\s+(?:targets?|supply|work)\b"
+    r"|\b(?:no|zero)\s+(?:closable|viable|actionable|tractable)\s+(?:targets?|supply|work)\b"
     r"|\bstopped\s+rather\s+than\s+(?:keep\s+)?re-?scanning\b"
     r"|\bsupply\s+is\s+(?:gone|exhausted)\b"
     r"|\bsame\s+exhausted\s+queues?\b"
     r"|\bmarking\s+`?[a-z0-9_-]+`?\s+as\s+having\s+no\s+work\b"
     r"|\bwill\s+pick\s+up\s+work\s+again\s+once\s+(?:new|the\s+overseer)\b"
     r"|\bnothing\s+left\s+that\s+can\s+be\s+proved\b"
-    r"|\bstopped\s+instead\s+of\s+(?:repeating|re-?scanning)\b"
-    r"|\bending\s+here\s+breaks\s+the\s+prompt\b)"
+    r"|\bstopped\s+(?:scanning\s+)?instead\s+of\s+(?:repeating|re-?scanning|re-?running)\b"
+    r"|\bending\s+here\s+breaks\s+the\s+prompt\b"
+    r"|\bstanding\s+down:\s+there\s+is\s+nothing\b"
+    r"|\bnext\s+useful\s+run\s+is\s+once\b)"
 )
+
+
+_QUEUE_SUPPLY_FP_FILE = ".queue_supply_fp.json"
+# (claims_dir_scope, kind:sp|ok) -> (mtime, fp, changed_epoch)
+_QUEUE_SUPPLY_STATE: dict[tuple[str, str], tuple[float, str, float]] = {}
+
+
+def _claims_scope_key(cfg: FleetConfig) -> str:
+    try:
+        return str(cfg.paths.claims_dir.resolve())
+    except OSError:
+        return str(cfg.paths.claims_dir)
+
+
+def _load_queue_supply_fp(cfg: FleetConfig) -> dict[str, Any]:
+    fp_path = cfg.paths.claims_dir / _QUEUE_SUPPLY_FP_FILE
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(fp_path) or not fp_path.is_file():
+        return {"entries": {}}
+    try:
+        raw = json.loads(fp_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            if not isinstance(raw.get("entries"), dict):
+                raw["entries"] = {}
+            return raw
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"entries": {}}
+
+
+def _save_queue_supply_fp(cfg: FleetConfig, state: dict[str, Any]) -> None:
+    fp_path = cfg.paths.claims_dir / _QUEUE_SUPPLY_FP_FILE
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(fp_path):
+        return
+    try:
+        cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(fp_path, json.dumps(state, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def _queue_supply_changed_epoch(
+    cfg: FleetConfig,
+    qp: Path,
+    *,
+    kind: str,
+    steps_paused: bool,
+    fp_state: dict[str, Any],
+) -> float:
+    """Epoch when the queue's top actionable item slate last changed (restart-safe)."""
+    try:
+        if is_link_or_junction(qp) or not qp.is_file():
+            return 0.0
+        mtime = float(qp.stat().st_mtime)
+    except OSError:
+        return 0.0
+    scope = _claims_scope_key(cfg)
+    fp_key = f"{kind}:{'sp' if steps_paused else 'ok'}"
+    mem_key = (scope, fp_key)
+    prev_mem = _QUEUE_SUPPLY_STATE.get(mem_key)
+    if prev_mem is not None and prev_mem[0] == mtime:
+        return prev_mem[2]
+    try:
+        data = json.loads(qp.read_text(encoding="utf-8"))
+        raw_items = data.get("items") if isinstance(data, dict) else data
+        slate_ids: list[str] = []
+        for it in (raw_items or []):
+            if not isinstance(it, dict):
+                continue
+            if kind == "root":
+                has_red = bool(it.get("has_reductions") is True)
+                if steps_paused and has_red:
+                    continue
+                slate_ids.append(f"{it.get('id') or ''}|{int(has_red)}")
+            else:
+                open_hs = ",".join(sorted(str(h) for h in (it.get("open_hs") or [])))
+                slate_ids.append(f"{it.get('rid') or it.get('id') or ''}|{open_hs}")
+            if len(slate_ids) >= 120:
+                break
+        fp = hashlib.sha256("\n".join(slate_ids).encode("utf-8")).hexdigest()
+    except (OSError, ValueError, AttributeError, TypeError):
+        return mtime
+
+    entries = fp_state.setdefault("entries", {})
+    prev_ent = entries.get(fp_key) if isinstance(entries, dict) else None
+    prev_fp = str(prev_ent.get("fp")) if isinstance(prev_ent, dict) and prev_ent.get("fp") is not None else None
+    prev_changed = float(prev_ent.get("changed", 0.0)) if isinstance(prev_ent, dict) else 0.0
+    if prev_fp is None:
+        # First sight (e.g. fresh start): initialize without falsely waking idle solvers.
+        changed = 0.0
+    elif prev_fp != fp:
+        changed = mtime
+    else:
+        changed = prev_changed
+    _QUEUE_SUPPLY_STATE[mem_key] = (mtime, fp, changed)
+    if (
+        not isinstance(prev_ent, dict)
+        or prev_ent.get("mtime") != mtime
+        or prev_ent.get("fp") != fp
+        or prev_ent.get("changed") != changed
+    ):
+        entries[fp_key] = {"mtime": mtime, "fp": fp, "changed": changed}
+        _save_queue_supply_fp(cfg, fp_state)
+    return changed
 
 
 def detect_idle_no_supply_exit(output_text: str) -> bool:
@@ -514,13 +620,33 @@ def idle_exit_backoff_remaining_sec(
             return 0.0
     except OSError:
         pass
+    from .. import http_util
+
+    steps_paused = http_util.is_desk_steps_paused(cfg, now=cur_now)
+    fp_state = _load_queue_supply_fp(cfg)
+    prev_sp = fp_state.get("steps_paused_last")
+    sp_dirty = False
+    if prev_sp is True and not steps_paused:
+        fp_state["steps_paused_cleared_epoch"] = cur_now
+        fp_state["steps_paused_last"] = False
+        sp_dirty = True
+    elif prev_sp != steps_paused:
+        fp_state["steps_paused_last"] = steps_paused
+        sp_dirty = True
+    if sp_dirty:
+        _save_queue_supply_fp(cfg, fp_state)
+    cleared_ep = float(fp_state.get("steps_paused_cleared_epoch", 0.0) or 0.0)
+    if cleared_ep > log_mtime + 1.0:
+        return 0.0
     if elapsed >= 180.0:
-        for qp in (cfg.paths.root_queue, cfg.paths.tree_queue):
-            try:
-                if not is_link_or_junction(qp) and qp.is_file() and qp.stat().st_mtime > log_mtime + 1.0:
-                    return 0.0
-            except OSError:
-                pass
+        queues = (
+            (("root", cfg.paths.root_queue),)
+            if steps_paused
+            else (("root", cfg.paths.root_queue), ("tree", cfg.paths.tree_queue))
+        )
+        for q_kind, qp in queues:
+            if _queue_supply_changed_epoch(cfg, qp, kind=q_kind, steps_paused=steps_paused, fp_state=fp_state) > log_mtime + 1.0:
+                return 0.0
     return round(max(0.0, idle_cooldown_sec - elapsed), 2)
 
 

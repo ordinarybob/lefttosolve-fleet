@@ -2044,6 +2044,211 @@ class TestDevTelemetry(unittest.TestCase):
         m_quota.assert_not_called()
         m_start.assert_not_called()
 
+    def test_steps_paused_lease_state_ttl_and_clear_on_reduction_lease(self) -> None:
+        paused_resp = (
+            b"HTTP/1.1 409 Conflict\r\n"
+            b"Content-Type: application/json\r\n\r\n"
+            b'{"error":"steps_paused","hint":"Problems with steps are paused while solved steps renew."}\n409'
+        )
+        ok_resp = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n\r\n"
+            b'{"lease":"tok-step-123","problem":{"id":"prob-step.R1.H1"}}\n200'
+        )
+        http_util.clear_desk_steps_paused(self.cfg)
+        self.assertFalse(http_util.is_desk_steps_paused(self.cfg))
+        with (
+            mock.patch.object(http_util, "_curl_bin", return_value="curl.exe"),
+            mock.patch("lts_fleet.http_util.subprocess.run", return_value=subprocess.CompletedProcess(["curl.exe"], 0, paused_resp, b"")),
+        ):
+            ok, err, detail = http_util.acquire_desk_lease(self.cfg, self.cfg.paths.oma_root, "prob-step.R1.H1")
+        self.assertFalse(ok)
+        self.assertEqual(err, "steps_paused")
+        self.assertIn("steps_paused", detail)
+        self.assertTrue(http_util.is_desk_steps_paused(self.cfg))
+
+        # Persists on disk across memory-cache clear
+        scope = http_util._cache_scope_key(self.cfg)
+        with http_util._MEM_CACHE_LOCK:
+            http_util._MEM_CACHE.pop((scope, "desk_steps_paused", "state"), None)
+        self.assertTrue(http_util.is_desk_steps_paused(self.cfg))
+
+        # Honors custom TTL expiry
+        now_t = 1_700_100_000.0
+        http_util.record_desk_steps_paused(self.cfg, "temp pause", ttl_sec=30.0, now=now_t)
+        self.assertTrue(http_util.is_desk_steps_paused(self.cfg, now=now_t + 10.0))
+        self.assertFalse(http_util.is_desk_steps_paused(self.cfg, now=now_t + 31.0))
+
+        # Successful lease on a reduction target clears active steps_paused immediately
+        http_util.record_desk_steps_paused(self.cfg, "temp pause", ttl_sec=600.0)
+        self.assertTrue(http_util.is_desk_steps_paused(self.cfg))
+        with (
+            mock.patch.object(http_util, "_curl_bin", return_value="curl.exe"),
+            mock.patch("lts_fleet.http_util.subprocess.run", return_value=subprocess.CompletedProcess(["curl.exe"], 0, ok_resp, b"")),
+        ):
+            ok_step, leased_id, _ = http_util.acquire_desk_lease(self.cfg, self.cfg.paths.oma_root, "prob-step.R1.H1")
+        self.assertTrue(ok_step)
+        self.assertEqual(leased_id, "prob-step.R1.H1")
+        self.assertFalse(http_util.is_desk_steps_paused(self.cfg))
+
+    def test_root_queue_unsplit_priority_and_steps_paused_routing(self) -> None:
+        stmt_dir = self.cfg.paths.oma_root / "statements"
+        stmt_dir.mkdir(parents=True, exist_ok=True)
+        split_file = stmt_dir / "comm-split.lean"
+        split_file.write_text("import Mathlib\ntheorem s (n : Nat) : n = n := rfl\n" + ("-- pad\n" * 40), encoding="utf-8")
+        local_scan = {"comm-split": (split_file, split_file.stat().st_size)}
+        stmts = {"comm-split", "comm-unsplit"}
+
+        with mock.patch.object(discover, "_is_audit_blocked", return_value=False):
+            # steps_paused=False: unsplit comes ahead of split even though split has a local .lean file
+            counts_normal = discover._build_root_queue(
+                self.cfg,
+                stmts,
+                set(),
+                local_scan,
+                {},
+                set(),
+                set(),
+                {},
+                {},
+                set(),
+                ({}, {}),
+                {},
+                {},
+                reduced_roots={"comm-split"},
+                steps_paused=False,
+            )
+            rq_normal = json.loads(self.cfg.paths.root_queue.read_text(encoding="utf-8"))
+            self.assertFalse(rq_normal["steps_paused"])
+            self.assertEqual([it["id"] for it in rq_normal["items"]], ["comm-unsplit", "comm-split"])
+            by_id = {it["id"]: it for it in rq_normal["items"]}
+            self.assertFalse(by_id["comm-unsplit"]["has_reductions"])
+            self.assertTrue(by_id["comm-split"]["has_reductions"])
+            self.assertEqual(counts_normal["unsplit_community"], 1)
+            self.assertEqual(counts_normal["unsplit_total"], 1)
+
+            # steps_paused=True: strictly excludes reduced root from .root_queue.json
+            counts_paused = discover._build_root_queue(
+                self.cfg,
+                stmts,
+                set(),
+                local_scan,
+                {},
+                set(),
+                set(),
+                {},
+                {},
+                set(),
+                ({}, {}),
+                {},
+                {},
+                reduced_roots={"comm-split"},
+                steps_paused=True,
+            )
+            rq_paused = json.loads(self.cfg.paths.root_queue.read_text(encoding="utf-8"))
+            self.assertTrue(rq_paused["steps_paused"])
+            self.assertEqual([it["id"] for it in rq_paused["items"]], ["comm-unsplit"])
+            self.assertEqual(counts_paused["unsplit_total"], 1)
+
+        # next_targets(..., mode="tree") auto-routes to unsplit roots and skips has_reductions=True items
+        self.cfg.paths.root_queue.write_text(
+            json.dumps(
+                {
+                    "refreshed_utc": "2026-12-31T17:00:00Z",
+                    "refreshed_epoch": 1798736400,
+                    "steps_paused": True,
+                    "counts": {"known": 0, "fc_open": 0, "community": 2, "total": 2},
+                    "items": [
+                        {"id": "comm-split", "pool": "community", "kind": "community", "root_family": "comm", "has_reductions": True, "tractability_score": 99.0},
+                        {"id": "comm-unsplit", "pool": "community", "kind": "community", "root_family": "comm", "has_reductions": False, "tractability_score": 10.0},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.cfg.paths.tree_queue.write_text(
+            json.dumps(
+                {
+                    "refreshed_utc": "2026-12-31T17:00:00Z",
+                    "refreshed_epoch": 1798736400,
+                    "items": [{"rid": "Foo.R1", "tier": "P2_fresh_sweep", "depth": 1, "open_hs": ["H1"], "targets": ["Foo.R1.H1"]}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        http_util.record_desk_steps_paused(self.cfg, "steps paused test", ttl_sec=600.0)
+        try:
+            import contextlib
+            import io
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                tgts = discover.next_targets(self.cfg, mode="tree", tier="all", top=5, live_pending_check=False, unsharded=True)
+            self.assertEqual([t["target"] for t in tgts], ["comm-unsplit"])
+            self.assertEqual(tgts[0]["source"], "root")
+        finally:
+            http_util.clear_desk_steps_paused(self.cfg)
+
+    def test_idle_exit_backoff_actionable_fingerprint_and_steps_paused(self) -> None:
+        import os
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        idle_log = self.cfg.paths.root / "solver_fp_idle.log"
+        idle_log.write_text(
+            "=== lts-fleet pool start @ 2026-12-31T16:00:00Z | cwd=ws ===\n"
+            "No tractable supply. Standing down: there is nothing left to claim.\n",
+            encoding="utf-8",
+        )
+        base_t = 1_700_200_000.0
+        os.utime(idle_log, (base_t, base_t))
+        strat_p = self.cfg.paths.claims_dir / "strategy.json"
+        if strat_p.exists():
+            os.utime(strat_p, (base_t - 20.0, base_t - 20.0))
+
+        rq = self.cfg.paths.root_queue
+        tq = self.cfg.paths.tree_queue
+        rq.parent.mkdir(parents=True, exist_ok=True)
+        fp_file = self.cfg.paths.claims_dir / dispatch_mod._QUEUE_SUPPLY_FP_FILE
+        fp_file.unlink(missing_ok=True)
+        dispatch_mod._QUEUE_SUPPLY_STATE.clear()
+        http_util.record_desk_steps_paused(self.cfg, "paused", ttl_sec=900.0, now=base_t)
+
+        def _write_q(path: Path, payload: dict, mtime: float) -> None:
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            os.utime(path, (mtime, mtime))
+
+        try:
+            _write_q(rq, {"refreshed_epoch": 1, "items": [{"id": "root-1", "has_reductions": False}]}, base_t + 10.0)
+            _write_q(tq, {"refreshed_epoch": 1, "items": [{"rid": "T1.R1", "open_hs": ["H1"]}]}, base_t + 10.0)
+
+            # First sight initializes fingerprint without falsely waking idle worker
+            self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 200.0), 600.0)
+
+            # Identical rewrite (only refreshed_epoch changes) keeps backoff active after 180s
+            _write_q(rq, {"refreshed_epoch": 2, "items": [{"id": "root-1", "has_reductions": False}]}, base_t + 210.0)
+            self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 220.0), 600.0)
+
+            # While steps_paused=True, changing tree_queue does NOT wake sleeping solver
+            _write_q(tq, {"refreshed_epoch": 2, "items": [{"rid": "T2.R1", "open_hs": ["H1"]}]}, base_t + 225.0)
+            self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 230.0), 600.0)
+
+            # Clearing in-memory cache (hygiene restart) keeps backoff intact on unchanged root_queue
+            dispatch_mod._QUEUE_SUPPLY_STATE.clear()
+            self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 240.0), 600.0)
+
+            # Changing top actionable root_queue items DOES wake sleeping solver after 180s
+            _write_q(rq, {"refreshed_epoch": 3, "items": [{"id": "root-2", "has_reductions": False}]}, base_t + 250.0)
+            self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 260.0), 0.0)
+
+            # Clearing steps_paused (True -> False) cancels backoff immediately (even <180s)
+            _write_q(rq, {"refreshed_epoch": 4, "items": [{"id": "root-2", "has_reductions": False}]}, base_t + 270.0)
+            os.utime(idle_log, (base_t + 275.0, base_t + 275.0))
+            self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 300.0), 800.0)
+            http_util.clear_desk_steps_paused(self.cfg)
+            self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 305.0), 0.0)
+        finally:
+            http_util.clear_desk_steps_paused(self.cfg)
+            dispatch_mod._QUEUE_SUPPLY_STATE.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

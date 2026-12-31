@@ -162,6 +162,17 @@ DEFAULT_TRANSIENT_SKIP_PATTERNS: tuple[str, ...] = (
     r"\bssh[\s_-]+tunnel\b",
     r"\breported_solved_elsewhere\b",
     r"\balready[\s_-]+leased\b",
+    r"\bsteps[\s_-]*paused\b",
+    r"\bsteps?\s+are\s+paused\b",
+    r"\bsolved[\s_-]*steps?\s+renewal\b",
+    r"\bnot[\s_-]*handed[\s_-]*out\b",
+)
+
+_NON_MATH_OPEN_PHRASE_RE = re.compile(
+    r"\b(?:(?:H\d+|leaf|leaves|step|steps|root|roots)\s+(?:is\s+|are\s+)?open|"
+    r"open\s+(?:PR|PRs|leaf|leaves|step|steps)|"
+    r"(?:roots?|targets?)\s+are\s+open)\b",
+    re.I,
 )
 
 _CONCRETE_MATH_SKIP_RE = re.compile(
@@ -872,7 +883,8 @@ def match_transient_skip_reason(cfg: FleetConfig, reason: str) -> str | None:
     text = (reason or "").strip()
     if not text:
         return None
-    if _CONCRETE_MATH_SKIP_RE.search(text):
+    math_check_text = _NON_MATH_OPEN_PHRASE_RE.sub(" ", text)
+    if _CONCRETE_MATH_SKIP_RE.search(math_check_text):
         return None
     for pat in _transient_skip_patterns(cfg):
         try:

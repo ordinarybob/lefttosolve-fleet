@@ -68,6 +68,8 @@ _DISK_CACHE_MAX_ENTRIES = 2000
 _MEM_CACHE_MAX_ENTRIES = 2048
 _DESK_NEXT_BACKOFF_FILE = ".desk_next_backoff.json"
 _DESK_NEXT_BACKOFF_TTL_SEC = 120.0
+_DESK_STEPS_PAUSED_FILE = ".desk_steps_paused.json"
+_DESK_STEPS_PAUSED_TTL_SEC = 600.0
 _BACKOFF_MIN_SEC = 5.0
 _BACKOFF_MAX_SEC = 300.0
 _EARLY_ABORT_STATUS_CODES = frozenset({0, 403, 429, 502, 503, 504})
@@ -1331,6 +1333,108 @@ def _record_desk_next_cooldown(cfg: FleetConfig | None, reason: str) -> None:
     )
 
 
+def get_desk_steps_paused_info(
+    cfg: FleetConfig | None,
+    *,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Return active `steps_paused` metadata dict if present and unexpired, else `None`."""
+    if cfg is None:
+        return None
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return None
+    disk_path = claims_dir / _DESK_STEPS_PAUSED_FILE
+    if is_link_or_junction(disk_path):
+        return None
+    cur_now = time.time() if now is None else float(now)
+
+    def _valid_entry(ent: Any) -> dict[str, Any] | None:
+        if not isinstance(ent, dict):
+            return None
+        ts_val = _safe_finite_float(ent.get("ts"), None)
+        if ts_val is None or ts_val > cur_now + 60.0:
+            return None
+        ttl_val = _safe_finite_float(ent.get("ttl_sec"), _DESK_STEPS_PAUSED_TTL_SEC)
+        if ttl_val is None or ttl_val <= 0.0:
+            ttl_val = _DESK_STEPS_PAUSED_TTL_SEC
+        if (cur_now - ts_val) >= ttl_val:
+            return None
+        return {
+            "ts": ts_val,
+            "ttl_sec": ttl_val,
+            "detail": str(ent.get("detail") or "").strip()[:300],
+        }
+
+    hit, val = _mem_cache_get(cfg, "desk_steps_paused", "state", _DESK_STEPS_PAUSED_TTL_SEC, now=cur_now)
+    if hit:
+        valid = _valid_entry(val)
+        if valid is not None:
+            return valid
+        scope = _cache_scope_key(cfg)
+        if scope is not None:
+            with _MEM_CACHE_LOCK:
+                _MEM_CACHE.pop((scope, "desk_steps_paused", "state"), None)
+
+    ent = _load_ttl_disk_cache(disk_path, _DESK_STEPS_PAUSED_TTL_SEC, now=cur_now).get("state")
+    valid = _valid_entry(ent)
+    if valid is not None:
+        _mem_cache_set(cfg, "desk_steps_paused", "state", valid, ts=valid["ts"])
+        return valid
+    return None
+
+
+def is_desk_steps_paused(cfg: FleetConfig | None, *, now: float | None = None) -> bool:
+    """Return True while LeftToSolve.com desk `steps_paused` backoff is active."""
+    return get_desk_steps_paused_info(cfg, now=now) is not None
+
+
+def record_desk_steps_paused(
+    cfg: FleetConfig | None,
+    detail: str = "",
+    *,
+    ttl_sec: float = _DESK_STEPS_PAUSED_TTL_SEC,
+    now: float | None = None,
+) -> None:
+    """Persist short-TTL `steps_paused` state so queues route to unsplit roots without poisoning skips."""
+    if cfg is None:
+        return
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return
+    disk_path = claims_dir / _DESK_STEPS_PAUSED_FILE
+    if is_link_or_junction(disk_path):
+        return
+    cur_now = time.time() if now is None else float(now)
+    eff_ttl = _safe_finite_float(ttl_sec, _DESK_STEPS_PAUSED_TTL_SEC)
+    if eff_ttl is None or eff_ttl <= 0.0:
+        eff_ttl = _DESK_STEPS_PAUSED_TTL_SEC
+    clean_detail = str(detail or "steps_paused").strip()[:300] or "steps_paused"
+    entry = {"ts": cur_now, "ttl_sec": eff_ttl, "detail": clean_detail}
+    _mem_cache_set(cfg, "desk_steps_paused", "state", entry, ts=cur_now)
+    _merge_save_ttl_disk_cache(disk_path, {"state": entry}, eff_ttl)
+
+
+def clear_desk_steps_paused(cfg: FleetConfig | None) -> None:
+    """Clear active `steps_paused` memory and disk state."""
+    if cfg is None:
+        return
+    scope = _cache_scope_key(cfg)
+    if scope is not None:
+        with _MEM_CACHE_LOCK:
+            _MEM_CACHE.pop((scope, "desk_steps_paused", "state"), None)
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return
+    disk_path = claims_dir / _DESK_STEPS_PAUSED_FILE
+    if is_link_or_junction(disk_path):
+        return
+    try:
+        disk_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def acquire_desk_lease(
     cfg: FleetConfig,
     oma_dir: Path,
@@ -1377,6 +1481,8 @@ def acquire_desk_lease(
         hint = str(data.get("hint") or "").strip()
         src_url = str(data.get("url") or "").strip()
         detail = f"desk said: {err}" + (f" {hint}" if hint else "") + (f" (source: {src_url})" if src_url else "")
+        if err.lower() == "steps_paused" or "steps_paused" in detail.lower():
+            record_desk_steps_paused(cfg, detail or err)
         return False, err, detail
 
     if code in (429, 502, 503, 504):
@@ -1450,6 +1556,8 @@ def acquire_desk_lease(
             atomic_write_text(me_path, handle + "\n")
         except OSError:
             pass
+    if ".R" in pid or ".R" in leased_id:
+        clear_desk_steps_paused(cfg)
     return True, leased_id, ""
 
 

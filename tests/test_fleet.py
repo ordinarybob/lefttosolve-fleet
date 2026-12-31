@@ -1659,6 +1659,19 @@ class FleetCoreTests(unittest.TestCase):
         self.assertTrue(add_fleet_skip(self.cfg, "erdos-502", "a", "erdos-502 open conjecture; infeasible"))
         self.assertIsNotNone(find_fleet_skip(self.cfg, "erdos-502"))
 
+        # steps_paused / not_handed_out transient rejections (including non-math "open" phrasing)
+        for sp_reason in (
+            "Desk steps_paused at 14:41 UTC during solved-step renewal.",
+            "Desk steps_paused; H2 open and unblocked.",
+            "steps_paused: only unsplit roots are open",
+            "Desk returned not_handed_out for split root.",
+        ):
+            self.assertIsNotNone(match_transient_skip_reason(self.cfg, sp_reason), sp_reason)
+        # Concrete mathematical obstruction that incidentally mentions steps_paused is still allowed
+        self.assertIsNone(
+            match_transient_skip_reason(self.cfg, "Desk steps_paused. Cycle growth remains open conjecture.")
+        )
+
         # Explicit allow_transient=True permits recording a transient reason when operator insists
         self.assertTrue(
             add_fleet_skip(self.cfg, "mo-override-429", "a", "HTTP 429 manual bypass", allow_transient=True)

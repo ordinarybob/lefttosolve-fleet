@@ -61,6 +61,7 @@ from .http_util import (
     check_reported_solved_elsewhere,
     download_file,
     http_get_text,
+    record_desk_steps_paused,
 )
 from .lean_syntax import (
     extract_lean_imports,
@@ -1217,6 +1218,12 @@ def _acquire_target_lease(cfg: FleetConfig, oma_dir: Path, fc_dir: Path, target_
                 f"[lease] Desk reports 'reported_solved_elsewhere' for {pid} — "
                 "proceeding lease-free (full points eligible)."
             )
+    elif "steps_paused" in err_code.lower() or "steps_paused" in out.lower():
+        record_desk_steps_paused(cfg, out or err_code)
+        print(
+            "[lease][steps_paused] LeftToSolve.com desk has temporarily paused split-problem leases; "
+            "pivot to unsplit roots (lts-fleet discover --mode root) and do NOT add this target to skip_targets.jsonl."
+        )
     else:
         print(f"[lease] Desk lease unavailable ({err_code or 'error'}): {out[:200]}")
 

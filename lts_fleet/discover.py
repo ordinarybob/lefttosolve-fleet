@@ -2461,6 +2461,9 @@ def refresh_queues_coordinated(
         reds = sorted(local_red_scan.keys())
         stmts_set = set(local_stmt_scan.keys()) if "root" in kinds else set()
 
+    reduced_roots = {re.sub(r"\.R\d+.*$", "", r) for r in reds if r}
+    desk_steps_paused = http_util.is_desk_steps_paused(cfg)
+
     catalog, catalog_err = _load_catalog_sources_checked(oma_root)
     settled_known, zfc_excluded, settled_errs = _load_settled_elsewhere_sets_checked(oma_root)
     open_review, open_review_err = _load_open_review_checked(oma_root)
@@ -2627,6 +2630,8 @@ def refresh_queues_coordinated(
             allow_reported_solved_elsewhere=allow_rse,
             family_adj=family_adj,
             reported_roots_budget=reported_roots_budget,
+            reduced_roots=reduced_roots,
+            steps_paused=desk_steps_paused,
         )
         root_s = round(time.monotonic() - t_root, 3)
     if persisted_audit_dirty[0]:
@@ -3397,8 +3402,12 @@ def _build_root_queue(
     allow_reported_solved_elsewhere: bool = False,
     family_adj: dict[str, float] | None = None,
     reported_roots_budget: list[int] | None = None,
+    reduced_roots: set[str] | None = None,
+    steps_paused: bool | None = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
+    eff_reduced_roots = reduced_roots if reduced_roots is not None else set()
+    eff_steps_paused = http_util.is_desk_steps_paused(cfg) if steps_paused is None else bool(steps_paused)
     strategy = load_fleet_strategy(cfg)
     boost_fams = set(strategy.get("boost_families") or ())
     suppress_fams = set(strategy.get("suppress_families") or ())
@@ -3412,6 +3421,8 @@ def _build_root_queue(
 
     def _excluded(pid: str) -> bool:
         if pid in ours_done:
+            return True
+        if eff_steps_paused and pid in eff_reduced_roots:
             return True
         if _any_lineage_in_set(pid, zfc_excluded, twins_map, oma_root):
             return True
@@ -3481,6 +3492,7 @@ def _build_root_queue(
                 "root_family": root_fam,
                 "file_size": file_size,
                 "tractability_score": t_score,
+                "has_reductions": bool(pid in eff_reduced_roots),
             }
             if audit_mtime_ns is not None and audit_size is not None:
                 rec["audit_mtime_ns"] = audit_mtime_ns
@@ -3539,6 +3551,7 @@ def _build_root_queue(
                 "root_family": root_fam,
                 "file_size": file_size,
                 "tractability_score": t_score,
+                "has_reductions": bool(pid in eff_reduced_roots),
             }
             if audit_mtime_ns is not None and audit_size is not None:
                 rec["audit_mtime_ns"] = audit_mtime_ns
@@ -3617,6 +3630,7 @@ def _build_root_queue(
             "root_family": root_fam,
             "file_size": file_size,
             "tractability_score": t_score,
+            "has_reductions": bool(sid in eff_reduced_roots),
         }
         if audit_mtime_ns is not None and audit_size is not None:
             rec["audit_mtime_ns"] = audit_mtime_ns
@@ -3625,10 +3639,20 @@ def _build_root_queue(
             rec["open_review"] = "confirmed"
         (known_items if pool == "known" else comm_items).append(rec)
 
-    # Sort BEFORE live probing so probe budgets vet the smallest, highest-yield families instead of alphabetical slugs
-    known_items.sort(key=lambda r: (r["difficulty"], r.get("level", 50), -r["tractability_score"], r.get("file_size") if r.get("file_size") is not None else 99999, _stable_id_hash(r["id"])))
+    # Sort BEFORE live probing so probe budgets vet unsplit, smallest, highest-yield families first
+    known_items.sort(
+        key=lambda r: (
+            1 if r.get("has_reductions") else 0,
+            r["difficulty"],
+            r.get("level", 50),
+            -r["tractability_score"],
+            r.get("file_size") if r.get("file_size") is not None else 99999,
+            _stable_id_hash(r["id"]),
+        )
+    )
     comm_items.sort(
         key=lambda r: (
+            1 if r.get("has_reductions") else 0,
             0 if r["root_family"] in _HIGH_YIELD_ROOT_FAMILIES else 1,
             0 if (r.get("file_size") is not None and 220 <= r["file_size"] <= 2500) else 1,
             -r["tractability_score"],
@@ -3638,22 +3662,43 @@ def _build_root_queue(
     )
 
     if allow_live_probes and (oma_root / ".git").exists() and (known_items or comm_items):
-        # Sparse-checkout lazy statement fetch: pull up to 24 missing `.lean` files across diverse families
-        known_missing = [r for r in _family_round_robin(known_items, tie_key="id") if r.get("file_size") is None][:8]
+        # Sparse-checkout lazy statement fetch: prioritize unsplit `.lean` files across diverse families
+        unsplit_known_missing = [
+            r
+            for r in _family_round_robin([x for x in known_items if not x.get("has_reductions")], tie_key="id")
+            if r.get("file_size") is None
+        ][:12]
+        if len(unsplit_known_missing) < 12:
+            seen_km = {r["id"] for r in unsplit_known_missing}
+            for r in _family_round_robin(known_items, tie_key="id"):
+                if len(unsplit_known_missing) >= 12:
+                    break
+                if r.get("file_size") is None and r["id"] not in seen_km:
+                    unsplit_known_missing.append(r)
+                    seen_km.add(r["id"])
+        unsplit_comm = [x for x in comm_items if not x.get("has_reductions")]
         hi_comm_missing = [
             r
-            for r in _family_round_robin([x for x in comm_items if x["root_family"] in _HIGH_YIELD_ROOT_FAMILIES], tie_key="id")
+            for r in _family_round_robin([x for x in unsplit_comm if x["root_family"] in _HIGH_YIELD_ROOT_FAMILIES], tie_key="id")
             if r.get("file_size") is None
-        ][:16]
-        if len(hi_comm_missing) < 16:
+        ][:64]
+        if len(hi_comm_missing) < 64:
             seen_cm = {r["id"] for r in hi_comm_missing}
-            for r in _family_round_robin(comm_items, tie_key="id"):
-                if len(hi_comm_missing) >= 16:
+            for r in _family_round_robin(unsplit_comm, tie_key="id"):
+                if len(hi_comm_missing) >= 64:
                     break
                 if r.get("file_size") is None and r["id"] not in seen_cm:
                     hi_comm_missing.append(r)
                     seen_cm.add(r["id"])
-        stmt_dl_targets = known_missing + hi_comm_missing
+        if len(hi_comm_missing) < 64:
+            seen_cm = {r["id"] for r in hi_comm_missing}
+            for r in _family_round_robin(comm_items, tie_key="id"):
+                if len(hi_comm_missing) >= 64:
+                    break
+                if r.get("file_size") is None and r["id"] not in seen_cm:
+                    hi_comm_missing.append(r)
+                    seen_cm.add(r["id"])
+        stmt_dl_targets = unsplit_known_missing + hi_comm_missing
         dl_stmt_items: list[tuple[str, str, Path]] = []
         rec_by_id: dict[str, dict[str, Any]] = {}
         for r in stmt_dl_targets:
@@ -3820,10 +3865,29 @@ def _build_root_queue(
             fc_open_items = _filter_root_list(fc_open_items, is_comm=False)
             comm_items = _filter_root_list(comm_items, is_comm=True)
 
-    known_items.sort(key=lambda r: (r["difficulty"], r.get("level", 50), -r["tractability_score"], r.get("file_size") if r.get("file_size") is not None else 99999, _stable_id_hash(r["id"])))
-    fc_open_items.sort(key=lambda r: (r["difficulty"], r.get("level", 50), -r["tractability_score"], r.get("file_size") if r.get("file_size") is not None else 99999, _stable_id_hash(r["id"])))
+    known_items.sort(
+        key=lambda r: (
+            1 if r.get("has_reductions") else 0,
+            r["difficulty"],
+            r.get("level", 50),
+            -r["tractability_score"],
+            r.get("file_size") if r.get("file_size") is not None else 99999,
+            _stable_id_hash(r["id"]),
+        )
+    )
+    fc_open_items.sort(
+        key=lambda r: (
+            1 if r.get("has_reductions") else 0,
+            r["difficulty"],
+            r.get("level", 50),
+            -r["tractability_score"],
+            r.get("file_size") if r.get("file_size") is not None else 99999,
+            _stable_id_hash(r["id"]),
+        )
+    )
     comm_items.sort(
         key=lambda r: (
+            1 if r.get("has_reductions") else 0,
             0 if ("points" in r or r.get("file_size") is not None) else 1,
             0 if r["root_family"] in _HIGH_YIELD_ROOT_FAMILIES else 1,
             -r["tractability_score"],
@@ -3831,20 +3895,33 @@ def _build_root_queue(
             _stable_id_hash(r["id"]),
         )
     )
-    rr_known = _family_round_robin(known_items, tie_key="id")[:300]
-    rr_comm = _family_round_robin(comm_items, tie_key="id")[:450]
-    rr_fc_open = _family_round_robin(fc_open_items, tie_key="id")[:250]
-    items = _blend_weighted_slates([(5, rr_known), (4, rr_comm), (2, rr_fc_open)], limit=800)
+
+    def _unsplit_first_rr(lst: list[dict[str, Any]], cap: int) -> list[dict[str, Any]]:
+        unsplit = [r for r in lst if not r.get("has_reductions")]
+        split = [r for r in lst if r.get("has_reductions")]
+        out = _family_round_robin(unsplit, tie_key="id")
+        if len(out) < cap and split:
+            out.extend(_family_round_robin(split, tie_key="id"))
+        return out[:cap]
+
+    rr_known = _unsplit_first_rr(known_items, 300)
+    rr_comm = _unsplit_first_rr(comm_items, 650)
+    rr_fc_open = _unsplit_first_rr(fc_open_items, 250)
+    items = _blend_weighted_slates([(5, rr_known), (4, rr_comm), (2, rr_fc_open)], limit=1000)
 
     counts = {
         "known": len(known_items),
         "fc_open": len(fc_open_items),
         "community": len(comm_items),
+        "unsplit_community": sum(1 for r in comm_items if not r.get("has_reductions")),
+        "unsplit_fc_open": sum(1 for r in fc_open_items if not r.get("has_reductions")),
+        "unsplit_total": sum(1 for r in items if not r.get("has_reductions")),
         "total": len(items),
     }
     payload = {
         "refreshed_utc": utc_now_iso(),
         "refreshed_epoch": int(time.time()),
+        "steps_paused": eff_steps_paused,
         "counts": counts,
         "items": items,
     }
@@ -4096,6 +4173,19 @@ def next_targets(
     elif mode_norm == "tree" and w_ov.get("mode"):
         mode_norm = str(w_ov["mode"]).strip().lower()
     want_both = mode_norm in ("both", "all")
+    desk_steps_paused = http_util.is_desk_steps_paused(cfg)
+    if (
+        desk_steps_paused
+        and pool_tier != "rescue_only"
+        and tier == "all"
+        and mode_norm in ("tree", "both", "all")
+    ):
+        print(
+            "[notice] LeftToSolve.com desk has steps_paused active — routing discovery to unsplit roots.",
+            file=sys.stderr,
+        )
+        mode_norm = "root"
+        want_both = False
 
     if pool_tier == "rescue_only":
         tree_data = _read_queue_json_if_present(cfg.paths.tree_queue)
@@ -4289,18 +4379,24 @@ def next_targets(
         raw_items = data_obj.get("items", [])
         if not isinstance(raw_items, list):
             return []
-        priority_items: list[dict[str, Any]] = []
-        other_items: list[dict[str, Any]] = []
+        unsplit_priority: list[dict[str, Any]] = []
+        unsplit_other: list[dict[str, Any]] = []
+        split_priority: list[dict[str, Any]] = []
+        split_other: list[dict[str, Any]] = []
         for item in raw_items:
             if not isinstance(item, dict):
                 continue
-            if str(item.get("kind") or "") in ("warmup", "settled_known"):
-                priority_items.append(item)
+            has_red = bool(item.get("has_reductions") is True)
+            if desk_steps_paused and has_red:
+                continue
+            is_prio = str(item.get("kind") or "") in ("warmup", "settled_known")
+            if has_red:
+                (split_priority if is_prio else split_other).append(item)
             else:
-                other_items.append(item)
+                (unsplit_priority if is_prio else unsplit_other).append(item)
         primary: list[dict[str, Any]] = []
         fallback: list[dict[str, Any]] = []
-        for item in (*priority_items, *other_items):
+        for item in (*unsplit_priority, *unsplit_other, *split_priority, *split_other):
             if respect_tier_filter and tier != "all" and item.get("pool") != tier:
                 continue
             tid = str(item.get("id", ""))
