@@ -4682,6 +4682,18 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue((ws_svc / ".mcp.json").is_file())
         self.assertFalse((ws_svc / ".claude" / "settings.json").exists())
 
+    def test_discard_stale_midcycle_wake_preserves_auth_wakes(self) -> None:
+        from lts_fleet.harnesses.dispatch import _discard_stale_midcycle_wake
+
+        wake_p = Path(self._tmp.name) / "overseer_claude-code.wake"
+        wake_p.write_text(json.dumps({"reason": "workers_revived"}), encoding="utf-8")
+        self.assertTrue(_discard_stale_midcycle_wake(wake_p))
+        self.assertFalse(wake_p.exists())
+
+        wake_p.write_text(json.dumps({"reason": "auth_switched"}), encoding="utf-8")
+        self.assertFalse(_discard_stale_midcycle_wake(wake_p))
+        self.assertTrue(wake_p.exists())
+
     def test_auto_heal_reaps_dead_daemon_records_preserves_live_and_pool_records(self) -> None:
         from lts_fleet.resources import host_boot_id, process_start_id
         from lts_fleet.setup_init import auto_heal_workspace

@@ -563,6 +563,29 @@ def _consume_overseer_wake(wake_path: Path | None) -> str:
         return ""
 
 
+def _discard_stale_midcycle_wake(wake_path: Path | None) -> bool:
+    """Clear non-auth routine `.wake` sentinels written while a healthy overseer cycle was already running."""
+    if wake_path is None:
+        return False
+    try:
+        if is_link_or_junction(wake_path) or not wake_path.is_file():
+            return False
+        raw = wake_path.read_text(encoding="utf-8", errors="replace")
+        reason = raw
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                reason = str(obj.get("reason") or "")
+        except Exception:
+            pass
+        if "auth" in reason.lower():
+            return False
+        wake_path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 def read_pool_paused_state(cfg: FleetConfig, pool_name: str) -> dict[str, Any] | None:
     """Strictly read-only lookup of persisted pool-paused state in `claims/pool_state.json`."""
     p_name = _normalize_pool_name(pool_name, allow_empty=False)
@@ -3395,6 +3418,8 @@ def run_overseer_loop(
 
             if stop_event.is_set() or stop_requested or (max_cycles > 0 and cycle >= max_cycles):
                 break
+            if rc == 0:
+                _discard_stale_midcycle_wake(wake_path)
             _wait_interruptible(
                 stop_event,
                 cur_cfg,

@@ -181,6 +181,8 @@ _NON_MATH_BODY_RE = re.compile(
 )
 _URGENT_FAST_TAGS: frozenset[str] = frozenset({"SELF_PROVED", "NOT_NONEMPTY", "VACUOUS"})
 _FAST_FINITE_RE = re.compile(r"(?:≤|<=|<)\s*(?:[1-9]\d{0,3})\b|∈\s*\[")
+_SYNTHETIC_300_SPLIT_RE = re.compile(r"\b[A-Za-z_]\w*(?:\s+0)?\s*(?:≤|<=)\s*300\b")
+_DEGEN_SEQ0_300_SPLIT_RE = re.compile(r"\b[A-Za-z_]\w*\s+0\s*(?:≤|<=)\s*300\b")
 _NON_FINITE_DOMAIN_RE = re.compile(
     r"[ℝℂℚ]|\b(?:Real|Complex|MetricSpace|CompactSpace|SmoothProj|atTop|Tendsto|Filter)\b"
 )
@@ -200,7 +202,12 @@ def extract_fast_tags(raw_text: str, hs: list[str], bodies: dict[str, str]) -> d
             t.append("NOT_NONEMPTY")
         if re.search(r"¬\s*\(?[^→\n]{0,40}\.Nonempty\b", body) or "¬ Function.Injective" in body:
             t.append("VACUOUS")
-        if _FAST_FINITE_RE.search(body) and not _NON_FINITE_DOMAIN_RE.search(body):
+        finite_body = _SYNTHETIC_300_SPLIT_RE.sub("", body)
+        if (
+            not _DEGEN_SEQ0_300_SPLIT_RE.search(body)
+            and not _NON_FINITE_DOMAIN_RE.search(body)
+            and _FAST_FINITE_RE.search(finite_body)
+        ):
             t.append("FINITE")
         if t:
             tags[h] = t
@@ -3086,6 +3093,8 @@ def _build_tree_queue(
         root_fam = extract_root_family(root)
         best_h_score = max(hyp_scores.values()) if hyp_scores else _file_size_tractability_bonus(file_size)
         item_score = best_h_score
+        if top_h and _DEGEN_SEQ0_300_SPLIT_RE.search(bodies.get(top_h, "") or ""):
+            item_score -= 25.0
         if has_h1_open:
             item_score += 22.0
         if ours_hs:

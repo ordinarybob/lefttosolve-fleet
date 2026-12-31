@@ -220,7 +220,7 @@ class TestReaperAndParityFixes(unittest.TestCase):
             "def H3 : Prop := True\n"
             "private theorem h3_ok : H3 := trivial\n"
         )
-        tags = extract_fast_tags(txt, ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"], {
+        tags = extract_fast_tags(txt, ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8", "H9", "H10", "H11"], {
             "H1": "¬ Nonempty (Fin 5)",
             "H2": "∀ n : Nat, n < 20 → n = n",
             "H3": "True",
@@ -229,6 +229,9 @@ class TestReaperAndParityFixes(unittest.TestCase):
             "H6": "∀ K : Set ℝ, K.Nonempty → ¬ IsEllipse K → True",
             "H7": "∀ S : Set ℕ, ¬ S.Nonempty → False",
             "H8": "¬ Function.Injective f",
+            "H9": "∀ a : ℕ → ℕ, a 0 ≤ 300 → IsA235598 a → True",
+            "H10": "∀ (n : ℕ), n ≤ 300 → ∀ (H : Subgroup (Equiv.Perm (Fin n))), 3 ≤ n → True",
+            "H11": "∀ k : ℕ, k ≤ 300 → k < 9 → True",
         })
         self.assertIn("NOT_NONEMPTY", tags["H1"])
         self.assertIn("FINITE", tags["H2"])
@@ -238,6 +241,9 @@ class TestReaperAndParityFixes(unittest.TestCase):
         self.assertNotIn("VACUOUS", tags.get("H6", []))
         self.assertIn("VACUOUS", tags["H7"])
         self.assertIn("VACUOUS", tags["H8"])
+        self.assertNotIn("FINITE", tags.get("H9", []))
+        self.assertNotIn("FINITE", tags.get("H10", []))
+        self.assertIn("FINITE", tags["H11"])
 
         # settled_elsewhere skips not_open.json, community_reports.json, oeis.json
         se_dir = self.cfg.paths.oma_root / "data" / "settled_elsewhere"
