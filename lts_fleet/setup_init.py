@@ -7092,6 +7092,18 @@ def provision_workspace(
                 emit_err(w_msg)
                 warnings.append(w_msg)
 
+            if "claude-code" in cfg.active_harnesses():
+                try:
+                    from .harnesses.registry import register_harness_mcp
+
+                    reg_out = register_harness_mcp(cfg, "claude-code", scope="workspace", dry_run=False)
+                    if reg_out.get("ok") and reg_out.get("written"):
+                        emit("[ok] Registered claude-code workspace MCP config (.mcp.json)")
+                except Exception as exc:
+                    w_msg = f"[warn] Could not register claude-code workspace MCP config: {exc}"
+                    emit_err(w_msg)
+                    warnings.append(w_msg)
+
             if not cfg.paths.skip_file.exists():
                 atomic_write_text(cfg.paths.skip_file, "")
 

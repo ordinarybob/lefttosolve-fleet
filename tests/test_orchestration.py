@@ -4584,6 +4584,104 @@ class FleetOrchestrationTests(unittest.TestCase):
                 pass
         self.assertIn(os.path.normcase(os.path.normpath(str(fake_bin.resolve()))), norm_parts)
 
+    def test_claude_workspace_mcp_auto_provisioned_across_entry_points(self) -> None:
+        from lts_fleet.config import FleetConfig
+        from lts_fleet.harnesses.dispatch import start_pool_workers
+        from lts_fleet.service import FleetService
+        from lts_fleet.setup_init import provision_workspace
+
+        # 1) start_pool_workers: dry_run must NOT create .mcp.json; real start creates it and passes --mcp-config
+        ws_pool = Path(self._tmp.name) / "ws_claude_pool"
+        ws_pool.mkdir(parents=True, exist_ok=True)
+        cfg_pool = FleetConfig(
+            {
+                "schema_version": 2,
+                "workspace": str(ws_pool),
+                "github_handle": "tester",
+                "pools": [{"name": "claude-code", "harness": "claude-code", "workers": 1, "model": "default", "tier": "any"}],
+            },
+            ws_pool / "fleet.config.json",
+        )
+        cfg_pool.save()
+        cfg_pool.paths.ensure_runtime_dirs()
+        mcp_pool = ws_pool / ".mcp.json"
+        cs_pool = ws_pool / ".claude" / "settings.json"
+        dry_res = start_pool_workers(cfg_pool, "claude-code", dry_run=True)
+        self.assertTrue(dry_res["ok"])
+        self.assertFalse(mcp_pool.exists())
+        self.assertFalse(cs_pool.exists())
+
+        spawned_cmds: list[list[str]] = []
+
+        def _fake_spawn(cmd, **_kwargs):
+            spawned_cmds.append(list(cmd))
+            proc = mock.MagicMock(pid=54321)
+            proc.poll.return_value = None
+            return proc
+
+        with (
+            mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="claude"),
+            mock.patch("lts_fleet.harnesses.dispatch._spawn_pool_worker", side_effect=_fake_spawn),
+            mock.patch("lts_fleet.harnesses.dispatch.process_start_id", return_value="100"),
+            mock.patch("lts_fleet.harnesses.dispatch.time.sleep", return_value=None),
+        ):
+            up_res = start_pool_workers(cfg_pool, "claude-code", dry_run=False)
+        self.assertTrue(up_res["ok"], up_res)
+        self.assertTrue(mcp_pool.is_file())
+        self.assertFalse(cs_pool.exists())
+        self.assertEqual(len(spawned_cmds), 1)
+        self.assertIn("--mcp-config", spawned_cmds[0])
+        self.assertEqual(
+            Path(spawned_cmds[0][spawned_cmds[0].index("--mcp-config") + 1]).resolve(),
+            mcp_pool.resolve(),
+        )
+
+        # 2) provision_workspace(skip_clone=True) with claude-code pool auto-creates .mcp.json
+        ws_init = Path(self._tmp.name) / "ws_claude_init"
+        ws_init.mkdir(parents=True, exist_ok=True)
+        cfg_init = FleetConfig(
+            {
+                "schema_version": 2,
+                "workspace": str(ws_init),
+                "github_handle": "tester",
+                "pools": [{"name": "claude-code", "harness": "claude-code", "workers": 1, "model": "default", "tier": "any"}],
+            },
+            ws_init / "fleet.config.json",
+        )
+        init_res = provision_workspace(cfg_init, skip_clone=True, log_cb=lambda _m: None)
+        self.assertTrue(init_res["ok"], init_res)
+        self.assertTrue((ws_init / ".mcp.json").is_file())
+        self.assertFalse((ws_init / ".claude" / "settings.json").exists())
+
+        # 3) FleetService.save_settings adding a claude-code pool auto-creates .mcp.json
+        ws_svc = Path(self._tmp.name) / "ws_claude_svc"
+        ws_svc.mkdir(parents=True, exist_ok=True)
+        cfg_svc = FleetConfig(
+            {
+                "schema_version": 2,
+                "workspace": str(ws_svc),
+                "github_handle": "tester",
+                "pools": [{"name": "default", "harness": "codex", "workers": 1, "model": "default", "tier": "any"}],
+            },
+            ws_svc / "fleet.config.json",
+        )
+        cfg_svc.save()
+        cfg_svc.paths.ensure_runtime_dirs()
+        self.assertFalse((ws_svc / ".mcp.json").exists())
+        svc = FleetService(config_path=cfg_svc.config_path, start_dir=ws_svc, run_recovery=False)
+        save_res = svc.save_settings(
+            {
+                "pools": [
+                    {"name": "default", "harness": "codex", "workers": 1, "model": "default", "tier": "any"},
+                    {"name": "claude-code", "harness": "claude-code", "workers": 1, "model": "default", "tier": "any"},
+                ]
+            },
+            auto_regen_prompts=False,
+        )
+        self.assertTrue(save_res["ok"], save_res)
+        self.assertTrue((ws_svc / ".mcp.json").is_file())
+        self.assertFalse((ws_svc / ".claude" / "settings.json").exists())
+
     def test_auto_heal_reaps_dead_daemon_records_preserves_live_and_pool_records(self) -> None:
         from lts_fleet.resources import host_boot_id, process_start_id
         from lts_fleet.setup_init import auto_heal_workspace

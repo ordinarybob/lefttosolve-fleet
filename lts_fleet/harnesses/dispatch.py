@@ -62,6 +62,7 @@ from .registry import (
     MCP_SERVER_NAME,
     _detect_portable_bundle_bin,
     _resolve_first_binary,
+    register_harness_mcp,
 )
 
 CLI_DISPATCH_HARNESSES: frozenset[str] = frozenset(
@@ -1235,6 +1236,17 @@ def _codex_supports_trust_flag(binary: str) -> bool:
     return supported
 
 
+def _ensure_claude_workspace_mcp(cfg: FleetConfig) -> None:
+    """Idempotently register `<workspace>/.mcp.json` for Claude Code without creating `.claude/settings.json`."""
+    ws_mcp = cfg.paths.root / ".mcp.json"
+    if is_link_or_junction(ws_mcp):
+        return
+    try:
+        register_harness_mcp(cfg, "claude-code", scope="workspace", dry_run=False)
+    except Exception:
+        pass
+
+
 def _build_cli_command(
     cfg: FleetConfig,
     *,
@@ -1925,6 +1937,12 @@ def start_pool_workers(
                         has_live_codex = True
                         break
             prepare_fleet_codex_home(cfg, prune_sqlite=not has_live_codex)
+        if harness == "claude-code" and not dry_run:
+            _ensure_claude_workspace_mcp(cfg)
+            ws_mcp = cfg.paths.root / ".mcp.json"
+            if ws_mcp.is_file() and not is_link_or_junction(ws_mcp):
+                if any("--mcp-config" not in (b.get("command") or []) for b in bundles):
+                    bundles = [build_worker_launch_bundle(cfg, b["worker_id"]) for b in bundles]
 
         worker_results: list[dict[str, Any]] = []
         all_ok = True
@@ -3148,6 +3166,8 @@ def run_overseer_loop(
                     pass
 
             try:
+                if eff_runner == "claude-code":
+                    _ensure_claude_workspace_mcp(cur_cfg)
                 bundle = build_overseer_launch_bundle(cur_cfg, h, runner_harness=runner_harness)
                 if eff_runner == "codex":
                     prepare_fleet_codex_home(cur_cfg, prune_sqlite=False)

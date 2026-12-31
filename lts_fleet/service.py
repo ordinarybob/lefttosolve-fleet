@@ -5879,6 +5879,12 @@ class FleetService:
                 except FileNotFoundError:
                     pass
 
+            if pools_changed and "claude-code" in cfg.active_harnesses():
+                try:
+                    register_harness_mcp(cfg, "claude-code", scope="workspace", dry_run=False)
+                except Exception:
+                    pass
+
             readiness = inspect_workspace_readiness(cfg)
             missing_workers = list(readiness["missing_workers"])
             missing_submitters = list(readiness["missing_submitters"])
