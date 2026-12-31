@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "version": "0.4.6",
+  "since_tag": "v0.4.5",
+  "harvested_utc": "2026-12-31T00:37:28Z",
+  "sources_checked": {
+    "docs_diff": {
+      "docs/LEAN4_PATTERNS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 105,
+        "workspace_only_headings": []
+      },
+      "docs/FLEET_SOP.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 1524,
+        "workspace_only_headings": []
+      },
+      "prompts/SOLVER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "prompts/OVERSEER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "prompts/AGENT_INSTRUCTIONS.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      }
+    },
+    "systematization_ledger": {
+      "present": true,
+      "fixes": 33,
+      "harvests": 4,
+      "categories": [
+        "released_draft",
+        "milestone_stall",
+        "downstream_limit_parity",
+        "prerequisite_build",
+        "remote_backend_toolchain",
+        "first_send_checkout_lock",
+        "sparse_statement_index",
+        "active_send_lock_reap",
+        "Prime-rich intervals via residue-class L-series comparison (Pattern 27)",
+        "mcp_transport_timeout",
+        "sparse_index_lookup_timeout",
+        "remote_backend_lease_race",
+        "staging",
+        "remote_backend_compile_timeout",
+        "open_pr_overlap",
+        "Construct an accumulation point from frequent blocks of carries (Pattern 28)",
+        "Prove sibling goals with one induction and check the interfaces first (Pattern…",
+        "split_root_discovery",
+        "Encode real addition tables by rational row spans (Pattern 30)",
+        "unsplit_shortlist_truncation",
+        "closing_targets_windows_unicode",
+        "duplicate_unsplit_previews",
+        "remote_backend_setup_refusal",
+        "pending_statement_pr_mismatch",
+        "repeated_unsplit_restart_scans",
+        "codex_windows_sandbox_startup",
+        "retained_claim_after_release"
+      ]
+    },
+    "reap": {
+      "present": true,
+      "totals": {
+        "events_scanned": 10273,
+        "skips_scanned": 1263,
+        "raced_scanned": 96,
+        "results_scanned": 20,
+        "submit_ok": 9,
+        "skips": 1263,
+        "raced": 101,
+        "submit_fail": 2
+      },
+      "failure_categories": [
+        {
+          "category": "compile_fail",
+          "count": 965
+        },
+        {
+          "category": "open_conjecture_core",
+          "count": 113
+        },
+        {
+          "category": "size_or_cert_budget",
+          "count": 74
+        },
+        {
+          "category": "false_or_misstated",
+          "count": 51
+        },
+        {
+          "category": "reported_elsewhere",
+          "count": 43
+        },
+        {
+          "category": "oom_or_memory",
+          "count": 35
+        },
+        {
+          "category": "open_pr_duplicate",
+          "count": 22
+        },
+        {
+          "category": "submit_fail",
+          "count": 4
+        },
+        {
+          "category": "rate_limit_429",
+          "count": 3
+        },
+        {
+          "category": "sorryAx_or_tainted",
+          "count": 2
+        },
+        {
+          "category": "unregistered_4th",
+          "count": 1
+        }
+      ],
+      "scratch_patterns": [
+        {
+          "pattern": "decide_kernel_cert",
+          "files": 161
+        },
+        {
+          "pattern": "grind_tactic",
+          "files": 19
+        },
+        {
+          "pattern": "lean_code_generator",
+          "files": 19
+        },
+        {
+          "pattern": "plift_decide_chunking",
+          "files": 17
+        },
+        {
+          "pattern": "sat_solver_bridge",
+          "files": 4
+        }
+      ]
+    },
+    "dev_health": {
+      "present": true,
+      "status": "warn",
+      "finding_count": 13,
+      "finding_kinds": [
+        "API_RATE_LIMIT_BURST",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP"
+      ]
+    },
+    "workspace_extras": {
+      "present": true,
+      "files": [
+        "windows/closing_targets.py",
+        "windows/local_orphan_guard.ps1",
+        "windows/save_released_draft.py"
+      ]
+    },
+    "privacy_scan": {
+      "files_scanned": 88,
+      "passed": true,
+      "host_env_checked": true
+    }
+  },
+  "absorbed": [
+    "docs/LEAN4_PATTERNS.md (Cargo Pack v1.1.0): Absorbed sanitized Pattern 30 (encode real addition tables by rational row spans) with no workspace-local links.",
+    "docs/FLEET_SOP.md (Cargo Pack v1.1.0): Absorbed Windows Codex sandbox startup diagnostics, statement-only PR handling, steps_paused tree-mode continuity, single-pass staging with sparse checkout checks, exit-75 skip rule, and Windows claim-release verification.",
+    "lts_fleet/claims.py: Added bounded retry on Windows claim-lock unlink PermissionError and return RELEASE_ERROR instead of falsely reporting no lock existed when the lock stays on disk.",
+    "lts_fleet/backends/, submitter.py, config.py, service.py, daemon_ctl.py, hygiene.py, resources.py, discover.py, harnesses/, gui_server.py, web/: Absorbed offline check-only remote verify default, self-tuned remote Lean threads, auto-scaling submitters, non-optional Overseer recovery, crash-loop bac…"
+  ],
+  "deferred": [
+    "workspace closing-targets helper script: Superseded by core discover.py tier ranking and P0_own_partial profile merging; kept workspace-local.",
+    "workspace custom remote-scheduler plugin: Site-specific backend plugin outside the public core repository.",
+    "dev_health DAEMON_RESTART_LOOP / API_RATE_LIMIT_BURST: Historical startup/sandbox-storm and external rate-limit warnings; addressed by bounded backoff and safe.directory=* injection."
+  ]
+}

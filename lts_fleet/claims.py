@@ -3128,6 +3128,7 @@ def release_problem(
         skip_added = add_fleet_skip(cfg, pid, w, reason, allow_transient=allow_transient)
 
     removed = False
+    unlink_error = ""
     if lock_path.is_file() and not is_link_or_junction(lock_path):
         can_unlink = force
         if not can_unlink:
@@ -3148,12 +3149,21 @@ def release_problem(
             except OSError:
                 can_unlink = False
         if can_unlink:
-            try:
-                lock_path.unlink(missing_ok=True)
-                _fsync_dir_posix(lock_path.parent)
-                removed = True
-            except OSError:
-                removed = False
+            for attempt in range(6):
+                try:
+                    lock_path.unlink(missing_ok=True)
+                    _fsync_dir_posix(lock_path.parent)
+                    removed = True
+                    unlink_error = ""
+                    break
+                except OSError as exc:
+                    unlink_error = str(exc) or type(exc).__name__
+                    if not lock_path.exists():
+                        removed = True
+                        unlink_error = ""
+                        break
+                    if attempt < 5:
+                        time.sleep(0.05 * (attempt + 1))
 
     try:
         _archive_released_proof_draft(cfg, w, pid)
@@ -3175,13 +3185,20 @@ def release_problem(
 
     _release_worker_desk_lease(cfg, w, pid, reason=reason)
     log_event(cfg, w, "claim_release", problem=pid, reason=reason)
-    msg = f"RELEASED: {pid} (worker '{w}')" if removed else f"RELEASED (no lock existed): {pid}"
+    suffix = ""
     if reason:
         if skip_added:
-            msg += f" [logged skip: {reason}]"
+            suffix = f" [logged skip: {reason}]"
         elif skip_transient_pat is not None:
-            msg += f" [transient reason not added to skip list: {reason}]"
-    return ClaimResult(True, RC_OK, msg)
+            suffix = f" [transient reason not added to skip list: {reason}]"
+    if unlink_error and lock_path.exists():
+        return ClaimResult(
+            False,
+            1,
+            f"RELEASE_ERROR: could not remove lock {pid} (worker '{w}'): {unlink_error}{suffix}",
+        )
+    msg = f"RELEASED: {pid} (worker '{w}')" if removed else f"RELEASED (no lock existed): {pid}"
+    return ClaimResult(True, RC_OK, msg + suffix)
 
 
 # ---------- Worker & pool quota cooldown helpers ----------

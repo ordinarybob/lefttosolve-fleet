@@ -2543,7 +2543,7 @@ class FleetCoreTests(unittest.TestCase):
             derive_rss_cap_mb,
         )
 
-        self.assertEqual(lts_fleet.__version__, "0.4.5")
+        self.assertEqual(lts_fleet.__version__, "0.4.6")
         self.assertEqual(CI_MEMORY_CEILING_MB, 16384)
         self.assertEqual(DEFAULT_MAX_PROOF_BYTES, 1894400)
         self.assertEqual(DEFAULT_MAX_NON_PROOF_BYTES, 524288)
@@ -2676,6 +2676,65 @@ class FleetCoreTests(unittest.TestCase):
             )
         ]
         self.assertEqual(ranked, ["own-p0.R1.H2", "fresh-p2.R1.H2", "untouched-p3.R1.H1"])
+
+    def test_release_claim_retries_transient_unlink_and_reports_persistent_error(self) -> None:
+        from lts_fleet import claims
+
+        pid = "RetryUnlink.prob"
+        _, lock_path = claims._claim_lock_path(self.cfg, pid)
+        res_claim = claims.claim_problem(
+            self.cfg,
+            worker="a",
+            problem_id=pid,
+            skip_remote_check=True,
+            allow_tier3=True,
+        )
+        self.assertTrue(res_claim.ok, res_claim.message)
+
+        orig_unlink = Path.unlink
+        calls: list[Path] = []
+
+        def _transient_unlink(path_self: Path, missing_ok: bool = False) -> None:
+            if path_self == lock_path:
+                calls.append(path_self)
+                if len(calls) == 1:
+                    raise PermissionError("sharing violation")
+            orig_unlink(path_self, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", _transient_unlink), mock.patch.object(claims.time, "sleep"):
+            res_rel = claims.release_problem(self.cfg, worker="a", problem_id=pid)
+        self.assertTrue(res_rel.ok, res_rel.message)
+        self.assertEqual(res_rel.exit_code, claims.RC_OK)
+        self.assertIn("RELEASED:", res_rel.message)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertFalse(lock_path.exists())
+
+        res_claim2 = claims.claim_problem(
+            self.cfg,
+            worker="a",
+            problem_id=pid,
+            skip_remote_check=True,
+            allow_tier3=True,
+        )
+        self.assertTrue(res_claim2.ok, res_claim2.message)
+
+        persist_calls: list[Path] = []
+
+        def _persistent_unlink(path_self: Path, missing_ok: bool = False) -> None:
+            if path_self == lock_path:
+                persist_calls.append(path_self)
+                raise PermissionError("sharing violation")
+            orig_unlink(path_self, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", _persistent_unlink), mock.patch.object(claims.time, "sleep"):
+            res_fail = claims.release_problem(self.cfg, worker="a", problem_id=pid, reason="done test")
+        self.assertFalse(res_fail.ok)
+        self.assertEqual(res_fail.exit_code, 1)
+        self.assertIn("RELEASE_ERROR:", res_fail.message)
+        self.assertNotIn("no lock existed", res_fail.message)
+        self.assertEqual(len(persist_calls), 6)
+        self.assertTrue(lock_path.exists())
+        orig_unlink(lock_path, missing_ok=True)
 
 
 if __name__ == "__main__":

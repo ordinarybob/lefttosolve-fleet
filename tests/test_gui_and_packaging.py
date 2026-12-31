@@ -6526,6 +6526,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertGreaterEqual(real_scan["files_scanned"], 50)
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, __version__), [])
         self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "0.4.5"), [])
+        self.assertEqual(rh.verify_release_harvest(REPO_ROOT, "0.4.6", require_receipt=True), [])
         self.assertEqual(rh.verify_pack_pin(REPO_ROOT), [])
 
         # 3) Core releases without a receipt pass when privacy + pack_pin.json pass; --require-receipt enforces receipt
