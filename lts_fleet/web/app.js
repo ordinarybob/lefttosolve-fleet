@@ -271,6 +271,10 @@
     })(),
     openFeedItems: new Set(),
     closedFeedGroups: new Set(),
+    solversAutoCollapseCooldown: true,
+    solverCollapsedHarnesses: new Set(),
+    solverHarnessPrevCooling: new Map(),
+    solverManualOverrides: new Set(),
     feedViewMode: new Map(),
     feedTranscripts: new Map(),
     feedPinnedBottom: new Map(),
@@ -1534,6 +1538,9 @@
     if (canApply("high_contrast") && typeof prefs.high_contrast === "boolean") {
       applyHighContrast(prefs.high_contrast, { persist: true, skipServer: true });
     }
+    if (canApply("solvers_auto_collapse_cooldown") && typeof prefs.solvers_auto_collapse_cooldown === "boolean") {
+      applySolversAutoCollapse(prefs.solvers_auto_collapse_cooldown, { persist: true, skipServer: true });
+    }
     let feedsChanged = false;
     if (canApply("overseer_feed_sort") && typeof prefs.overseer_feed_sort === "string") {
       state.overseerFeedSort = normalizeFeedSort(prefs.overseer_feed_sort);
@@ -1797,6 +1804,100 @@
     applyHighContrast(!cur, { persist: true });
   }
 
+  function loadCollapsedSolverHarnesses() {
+    state.solverCollapsedHarnesses.clear();
+    try {
+      const raw = safeStorageGet(window.localStorage, "lts_solvers_collapsed_harnesses");
+      if (!raw) return;
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        arr.forEach((hk) => {
+          const clean = String(hk || "").trim().toLowerCase();
+          if (clean) state.solverCollapsedHarnesses.add(clean);
+        });
+      }
+    } catch (_e) {
+      // Ignore malformed storage entries
+    }
+  }
+
+  function saveCollapsedSolverHarnesses() {
+    try {
+      safeStorageSet(
+        window.localStorage,
+        "lts_solvers_collapsed_harnesses",
+        JSON.stringify(Array.from(state.solverCollapsedHarnesses))
+      );
+    } catch (_e) {
+      // Ignore storage quota errors
+    }
+  }
+
+  function applySolversAutoCollapse(enabled, opts = {}) {
+    const on = Boolean(enabled);
+    state.solversAutoCollapseCooldown = on;
+    const btn = $("btn-solvers-auto-collapse");
+    if (btn) {
+      btn.textContent = on ? "Cooldown Auto-Hide: On" : "Cooldown Auto-Hide: Off";
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      btn.classList.toggle("is-active", on);
+    }
+    if (opts.persist) {
+      safeStorageSet(window.localStorage, "lts_solvers_auto_collapse_cooldown", on ? "on" : "off");
+      if (!opts.skipServer) {
+        saveUiPrefsToServer({ solvers_auto_collapse_cooldown: on }, { immediate: true });
+      }
+    }
+    if (opts.applyNow && on) {
+      let changed = false;
+      state.solverHarnessPrevCooling.forEach((isCooling, hk) => {
+        if (isCooling) {
+          if (!state.solverCollapsedHarnesses.has(hk)) {
+            state.solverCollapsedHarnesses.add(hk);
+            changed = true;
+          }
+          state.solverManualOverrides.delete(hk);
+          state.closedFeedGroups.add(`solver:${hk}`);
+        }
+      });
+      if (changed) saveCollapsedSolverHarnesses();
+      if (state.overview) renderOverview(state.overview);
+    }
+  }
+
+  function initSolversAutoCollapse() {
+    const saved = safeStorageGet(window.localStorage, "lts_solvers_auto_collapse_cooldown");
+    applySolversAutoCollapse(saved !== "off", { persist: false });
+    loadCollapsedSolverHarnesses();
+  }
+
+  function toggleSolversAutoCollapse() {
+    applySolversAutoCollapse(!state.solversAutoCollapseCooldown, { persist: true, applyNow: true });
+  }
+
+  function toggleSolverHarnessGroup(harnessKey) {
+    const hk = String(harnessKey || "").trim().toLowerCase();
+    if (!hk) return;
+    const nowCollapsed = !state.solverCollapsedHarnesses.has(hk);
+    if (nowCollapsed) state.solverCollapsedHarnesses.add(hk);
+    else state.solverCollapsedHarnesses.delete(hk);
+    state.solverManualOverrides.add(hk);
+    saveCollapsedSolverHarnesses();
+
+    const tbody = $("ov-workers-tbody");
+    if (!tbody || typeof tbody.querySelectorAll !== "function") return;
+    tbody.querySelectorAll("tr.solver-group-row").forEach((row) => {
+      if (String(row.getAttribute("data-solver-group") || "").toLowerCase() !== hk) return;
+      row.classList.toggle("is-collapsed", nowCollapsed);
+      const toggleBtn = row.querySelector && row.querySelector(".js-toggle-solver-group");
+      if (toggleBtn) toggleBtn.setAttribute("aria-expanded", nowCollapsed ? "false" : "true");
+    });
+    tbody.querySelectorAll("tr.solver-member-row").forEach((row) => {
+      if (String(row.getAttribute("data-solver-group") || "").toLowerCase() !== hk) return;
+      row.classList.toggle("hidden", nowCollapsed);
+    });
+  }
+
   // ---------- Workspace Reset ----------
 
   function resetWorkspaceUiState() {
@@ -1838,6 +1939,8 @@
     state.poolActionInFlight.clear();
     state.openFeedItems.clear();
     state.closedFeedGroups.clear();
+    state.solverHarnessPrevCooling.clear();
+    state.solverManualOverrides.clear();
     state.feedViewMode.clear();
     state.feedTranscripts.clear();
     state.feedPinnedBottom.clear();
@@ -3150,22 +3253,139 @@
       });
     });
 
-    // Card 4: Problem Solvers
+    // Card 4: Problem Solvers (grouped per harness with collapsible accordions)
     const tbody = $("ov-workers-tbody");
     if (tbody) {
       const workers = audit.workers || [];
       if (!workers.length) {
         tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">No solvers set up yet.</td></tr>`;
       } else {
-        tbody.innerHTML = workers
-          .map((w) => {
+        const rtByWorker = (data.realtime_metrics && data.realtime_metrics.by_worker) || {};
+        const groups = new Map();
+        workers.forEach((w) => {
+          const hk = String((w && w.harness) || "generic-mcp").trim().toLowerCase() || "generic-mcp";
+          if (!groups.has(hk)) groups.set(hk, []);
+          groups.get(hk).push(w);
+        });
+        let collapsedChanged = false;
+        const rowsHtml = [];
+
+        groups.forEach((groupWorkers, hk) => {
+          const hLabel = harnessLabel(hk);
+          const coolingPoolsSet = new Set();
+          let coolingCount = 0;
+          let activeCount = 0;
+          let stoppedCount = 0;
+          let totalProofs = 0;
+          let totalReds = 0;
+          let totalPts = 0;
+          let totalRate1h = 0;
+          let repCooldown = null;
+
+          groupWorkers.forEach((w) => {
+            const pName = String(w.pool || "default");
+            const rt = runtimeByWorker.get(String(w.worker || "")) || null;
+            const cliRunning = Boolean(rt && rt.running);
+            const isCliWorker = Boolean(rt && rt.mode === "cli_dispatch");
+            const isCooling = w.state === "QUOTA_COOLDOWN" || Boolean(w.cooldown);
+            if (isCooling) {
+              coolingCount += 1;
+              coolingPoolsSet.add(pName);
+              if (!repCooldown && w.cooldown) repCooldown = w.cooldown;
+            } else if (isCliWorker && !cliRunning) {
+              stoppedCount += 1;
+            } else {
+              activeCount += 1;
+            }
+            const wVel = w.verified_solves_per_hour || {};
+            const wRt = rtByWorker[String(w.worker || "")] || {};
+            totalProofs += Number(wVel.total ?? 0);
+            totalReds += Number(wVel.reductions_total ?? wRt.reductions_total ?? 0);
+            totalPts += Number(wRt.pending_points ?? 0);
+            totalRate1h += Number(wVel["1h"] ?? 0);
+          });
+
+          const isGroupCooling = coolingCount > 0 && coolingCount === groupWorkers.length;
+          const hadPrev = state.solverHarnessPrevCooling.has(hk);
+          const prevCooling = hadPrev ? state.solverHarnessPrevCooling.get(hk) : null;
+          state.solverHarnessPrevCooling.set(hk, isGroupCooling);
+
+          if (state.solversAutoCollapseCooldown) {
+            if (!hadPrev && isGroupCooling && !state.solverManualOverrides.has(hk)) {
+              if (!state.solverCollapsedHarnesses.has(hk)) {
+                state.solverCollapsedHarnesses.add(hk);
+                collapsedChanged = true;
+              }
+              state.closedFeedGroups.add(`solver:${hk}`);
+            } else if (hadPrev && !prevCooling && isGroupCooling) {
+              if (!state.solverCollapsedHarnesses.has(hk)) {
+                state.solverCollapsedHarnesses.add(hk);
+                collapsedChanged = true;
+              }
+              state.solverManualOverrides.delete(hk);
+              state.closedFeedGroups.add(`solver:${hk}`);
+            } else if (hadPrev && prevCooling && !isGroupCooling) {
+              if (state.solverCollapsedHarnesses.has(hk)) {
+                state.solverCollapsedHarnesses.delete(hk);
+                collapsedChanged = true;
+              }
+              state.solverManualOverrides.delete(hk);
+              state.closedFeedGroups.delete(`solver:${hk}`);
+            }
+          }
+
+          const isCollapsed = state.solverCollapsedHarnesses.has(hk);
+          let groupBadgeHtml = "";
+          if (isGroupCooling) {
+            const cdInfo = formatCooldownSummary(repCooldown);
+            const cdTip = cdInfo.reason ? `Reason: ${cdInfo.reason}` : "All solvers in this harness are on cooldown";
+            groupBadgeHtml = `<span class="badge badge-warn" title="${esc(cdTip)}">Cooldown &middot; ${esc(cdInfo.detail)}</span>`;
+          } else if (coolingCount > 0) {
+            groupBadgeHtml = `<span class="badge badge-warn">${esc(coolingCount)} cooling</span>`;
+          } else if (stoppedCount === groupWorkers.length) {
+            groupBadgeHtml = `<span class="badge badge-muted">Stopped</span>`;
+          } else {
+            groupBadgeHtml = `<span class="badge badge-ok">${esc(activeCount)} active</span>`;
+          }
+
+          const metricBits = [`${esc(totalProofs)} proof${totalProofs === 1 ? "" : "s"}`];
+          if (totalReds > 0) metricBits.push(`${esc(totalReds)} red${totalReds === 1 ? "" : "s"}`);
+          if (totalPts > 0) metricBits.push(`~${esc(fmtNumber(totalPts))} pts`);
+          if (totalRate1h > 0) metricBits.push(esc(fmtRate(totalRate1h)));
+
+          const coolingPools = Array.from(coolingPoolsSet);
+          let groupActionHtml = "";
+          if (coolingPools.length === 1) {
+            groupActionHtml = `<button type="button" class="btn btn-primary btn-xs js-clear-cooldown" data-pool="${esc(coolingPools[0])}" title="Clear cooldown and restart ${esc(hLabel)} solvers">Resume All</button>`;
+          } else if (coolingPools.length > 1) {
+            groupActionHtml = `<button type="button" class="btn btn-primary btn-xs js-clear-harness-cooldown" data-pools="${esc(coolingPools.join(","))}" title="Clear cooldown and restart all ${esc(hLabel)} pools">Resume All</button>`;
+          }
+
+          rowsHtml.push(
+            `<tr class="solver-group-row${isCollapsed ? " is-collapsed" : ""}${isGroupCooling ? " is-cooling" : ""}" data-solver-group="${esc(hk)}">
+              <td colspan="8" class="solver-group-cell">
+                <div class="solver-group-bar">
+                  <button type="button" class="solver-group-toggle js-toggle-solver-group" data-solver-group="${esc(hk)}" aria-expanded="${isCollapsed ? "false" : "true"}">
+                    <span class="solver-group-chevron" aria-hidden="true">&#9662;</span>
+                    <strong class="solver-group-title">${esc(hLabel)}</strong>
+                    <span class="solver-group-count mono">${esc(groupWorkers.length)} solver${groupWorkers.length === 1 ? "" : "s"}</span>
+                    ${groupBadgeHtml}
+                    <span class="solver-group-metrics mono">${metricBits.join(" &middot; ")}</span>
+                  </button>
+                  <div class="solver-group-actions">${groupActionHtml}</div>
+                </div>
+              </td>
+            </tr>`
+          );
+
+          groupWorkers.forEach((w) => {
             const poolName = w.pool || "default";
             const rt = runtimeByWorker.get(String(w.worker || "")) || null;
             const cliRunning = Boolean(rt && rt.running);
-            const hLabel = harnessLabel(w.harness);
+            const hLabelRow = harnessLabel(w.harness);
             const appCellHtml = multiPool
-              ? `<span class="mono">${esc(poolName)}</span> <span class="muted">&middot; ${esc(hLabel)}</span>`
-              : `<span>${esc(hLabel)}</span>`;
+              ? `<span class="mono">${esc(poolName)}</span> <span class="muted">&middot; ${esc(hLabelRow)}</span>`
+              : `<span>${esc(hLabelRow)}</span>`;
             const isCliWorker = Boolean(rt && rt.mode === "cli_dispatch");
             const isStoppedCli = isCliWorker && !cliRunning;
             const isWorkerCooling = w.state === "QUOTA_COOLDOWN" || Boolean(w.cooldown);
@@ -3197,7 +3417,6 @@
             const wRate1hNum = Number(wVel["1h"] ?? 0);
             const wRate4hNum = Number(wVel["4h"] ?? 0);
             const wTotal = Number(wVel.total ?? 0);
-            const rtByWorker = (data.realtime_metrics && data.realtime_metrics.by_worker) || {};
             const wRt = rtByWorker[String(w.worker || "")] || {};
             const wPts = Number(wRt.pending_points ?? 0);
             const wReds = Number(wVel.reductions_total ?? wRt.reductions_total ?? 0);
@@ -3341,16 +3560,16 @@
             const eSrc = (rt && rt.effort_source) || "app_default";
             const mTip =
               mSrc === "live"
-                ? `Live from ${hLabel} session`
+                ? `Live from ${hLabelRow} session`
                 : mSrc === "config"
                   ? "Configured in pool settings"
-                  : `Using ${hLabel} default model`;
+                  : `Using ${hLabelRow} default model`;
             const eTip =
               eSrc === "live"
-                ? `Live from ${hLabel} session`
+                ? `Live from ${hLabelRow} session`
                 : eSrc === "config"
                   ? "Configured in pool settings"
-                  : `Using ${hLabel} default reasoning effort`;
+                  : `Using ${hLabelRow} default reasoning effort`;
             const modelHtml = effModel
               ? `<span class="solver-model-name mono" title="${esc(mTip)}">${esc(effModel)}</span>`
               : `<span class="solver-model-name muted" title="${esc(mTip)}">App default</span>`;
@@ -3359,18 +3578,23 @@
               ? `<span class="solver-model-effort" title="${esc(eTip)}">Effort: <strong class="mono">${esc(effortDisplay)}</strong></span>`
               : `<span class="solver-model-effort muted" title="${esc(eTip)}">Effort: App default</span>`;
 
-            return `<tr>
-              <td class="mono solver-id-cell"><strong>solver-${esc(w.worker)}</strong>${hostBadgeHtml}</td>
-              <td class="solver-app-cell">${appCellHtml}</td>
-              <td class="solver-model-cell">${modelHtml}${effortHtml}</td>
-              <td class="solver-problem-cell">${claimsHtml}</td>
-              <td class="small muted solver-activity-cell">${esc(lastActTxt)}</td>
-              <td class="solver-solved-cell">${solvesHtml}</td>
-              <td class="solver-status-cell"><div class="btn-row solver-status-stack">${statusParts.join("")}</div></td>
-              <td class="col-right solver-action-cell"><div class="btn-row solver-action-row">${actionParts.join("")}</div></td>
-            </tr>`;
-          })
-          .join("");
+            rowsHtml.push(
+              `<tr class="solver-member-row${isCollapsed ? " hidden" : ""}" data-solver-group="${esc(hk)}">
+                <td class="mono solver-id-cell"><strong>solver-${esc(w.worker)}</strong>${hostBadgeHtml}</td>
+                <td class="solver-app-cell">${appCellHtml}</td>
+                <td class="solver-model-cell">${modelHtml}${effortHtml}</td>
+                <td class="solver-problem-cell">${claimsHtml}</td>
+                <td class="small muted solver-activity-cell">${esc(lastActTxt)}</td>
+                <td class="solver-solved-cell">${solvesHtml}</td>
+                <td class="solver-status-cell"><div class="btn-row solver-status-stack">${statusParts.join("")}</div></td>
+                <td class="col-right solver-action-cell"><div class="btn-row solver-action-row">${actionParts.join("")}</div></td>
+              </tr>`
+            );
+          });
+        });
+
+        if (collapsedChanged) saveCollapsedSolverHarnesses();
+        tbody.innerHTML = rowsHtml.join("");
       }
     }
 
@@ -14223,6 +14447,9 @@
     const contrastBtn = $("btn-contrast-toggle");
     if (contrastBtn) contrastBtn.addEventListener("click", toggleHighContrast);
 
+    const autoCollapseBtn = $("btn-solvers-auto-collapse");
+    if (autoCollapseBtn) autoCollapseBtn.addEventListener("click", toggleSolversAutoCollapse);
+
     const loadCargoOpenBtn = $("btn-load-cargo");
     if (loadCargoOpenBtn) loadCargoOpenBtn.addEventListener("click", () => openLoadCargoModal());
 
@@ -15186,12 +15413,30 @@
         return;
       }
 
+      const toggleSolverGrpBtn = target.closest(".js-toggle-solver-group");
+      if (toggleSolverGrpBtn) {
+        toggleSolverHarnessGroup(toggleSolverGrpBtn.getAttribute("data-solver-group") || "");
+        return;
+      }
+
       const clearCdBtn = target.closest(".js-clear-cooldown");
       if (clearCdBtn) {
         clearCooldownAndResume({
           worker: clearCdBtn.getAttribute("data-worker") || "",
           pool: clearCdBtn.getAttribute("data-pool") || "",
           btn: clearCdBtn,
+        });
+        return;
+      }
+
+      const clearHarnessCdBtn = target.closest(".js-clear-harness-cooldown");
+      if (clearHarnessCdBtn) {
+        const poolsList = String(clearHarnessCdBtn.getAttribute("data-pools") || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        poolsList.forEach((poolName) => {
+          clearCooldownAndResume({ pool: poolName, btn: clearHarnessCdBtn });
         });
         return;
       }
@@ -16829,6 +17074,7 @@
     initTheme();
     initPalette();
     initHighContrast();
+    initSolversAutoCollapse();
     initUiOpacity();
     initBgAnimations();
     initRailResizers();
@@ -16958,6 +17204,10 @@
       applyBgAnimations,
       initBgAnimations,
       toggleBgAnimations,
+      applySolversAutoCollapse,
+      initSolversAutoCollapse,
+      toggleSolversAutoCollapse,
+      toggleSolverHarnessGroup,
       openCargoModal,
       setCargoStep,
       runCargoScan,

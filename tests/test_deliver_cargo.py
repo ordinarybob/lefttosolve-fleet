@@ -259,6 +259,19 @@ class TestCargoGuiEndpointsAndPrefs(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIs(saved_hc_off["ui_prefs"]["high_contrast"], False)
 
+        st, saved_ac_bad = self._req("POST", "/api/ui-prefs", {"solvers_auto_collapse_cooldown": "yes"})
+        self.assertEqual(st, 200)
+        self.assertNotIn("solvers_auto_collapse_cooldown", saved_ac_bad["ui_prefs"])
+        st, saved_ac_off = self._req("POST", "/api/ui-prefs", {"solvers_auto_collapse_cooldown": False})
+        self.assertEqual(st, 200)
+        self.assertIs(saved_ac_off["ui_prefs"]["solvers_auto_collapse_cooldown"], False)
+        st, got_ac = self._req("GET", "/api/ui-prefs")
+        self.assertEqual(st, 200)
+        self.assertIs(got_ac["ui_prefs"]["solvers_auto_collapse_cooldown"], False)
+        st, saved_ac_on = self._req("POST", "/api/ui-prefs", {"solvers_auto_collapse_cooldown": True})
+        self.assertEqual(st, 200)
+        self.assertIs(saved_ac_on["ui_prefs"]["solvers_auto_collapse_cooldown"], True)
+
         with mock.patch.object(dc, "check_gh_cli_status", return_value={"available": False, "authenticated": False, "login": "", "bin": ""}):
             st, scan = self._req("GET", "/api/cargo/scan")
             self.assertEqual(st, 200)

@@ -1516,6 +1516,77 @@ body::before {
   white-space: nowrap;
 }
 
+.btn-cooldown-collapse-toggle.is-active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  color: var(--text);
+}
+
+.solvers-table tr.solver-group-row td.solver-group-cell {
+  padding: 0;
+  background: var(--data-surface);
+  border-top: 1px solid var(--border);
+}
+
+.solvers-table tr.solver-group-row.is-cooling td.solver-group-cell {
+  background: color-mix(in srgb, var(--warn) 10%, var(--data-surface));
+}
+
+.solver-group-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+}
+
+.solver-group-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.solver-group-chevron {
+  display: inline-block;
+  transition: transform 140ms ease;
+  font-size: 0.9em;
+  opacity: 0.85;
+}
+
+.solvers-table tr.solver-group-row.is-collapsed .solver-group-chevron {
+  transform: rotate(-90deg);
+}
+
+.solver-group-title {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 0.82rem;
+}
+
+.solver-group-count,
+.solver-group-metrics {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.solver-group-actions {
+  flex-shrink: 0;
+}
+
+.solvers-table tr.solver-member-row.hidden {
+  display: none;
+}
+
 /* Overseer Feed */
 .flags-row {
   display: flex;

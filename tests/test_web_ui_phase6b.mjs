@@ -3203,3 +3203,107 @@ test("boot hydration keeps wide overview layout, hydrates cached overview, and c
   assert.equal(sb.window.sessionStorage.getItem("lts_overview_cache_v1"), null);
   assert.equal(sb.exports.state.bootInitialized, null);
 });
+
+test("Problem Solvers per-harness accordions auto-close/open on cooldown set/clear and honor toggle", async () => {
+  const uiPrefsCalls = [];
+  const sb = makeSandbox({
+    authToken: "tok-cd",
+    prefillElements: [
+      ["ov-workers-tbody", "tbody"],
+      ["btn-solvers-auto-collapse", "button"],
+    ],
+    fetchImpl: async (url, opts) => {
+      if (url === "/api/ui-prefs" && opts && opts.method === "POST") {
+        const body = JSON.parse(opts.body);
+        uiPrefsCalls.push(body);
+        return jsonResponse(200, { ok: true, ui_prefs: body });
+      }
+      return jsonResponse(200, { ok: true });
+    },
+  });
+
+  const makeOverview = (codexCooling) => ({
+    initialized: true,
+    has_config: true,
+    audit: {
+      workers: [
+        {
+          worker: "a",
+          pool: "default",
+          harness: "codex",
+          state: codexCooling ? "QUOTA_COOLDOWN" : "ACTIVE",
+          cooldown: codexCooling ? { remaining_sec: 3000, reason: "quota_hit:usage_limit" } : null,
+          active_claims: [],
+          flags: [],
+          verified_solves_per_hour: { "1h": 5, total: 10 },
+        },
+        {
+          worker: "b",
+          pool: "default",
+          harness: "codex",
+          state: codexCooling ? "QUOTA_COOLDOWN" : "ACTIVE",
+          cooldown: codexCooling ? { remaining_sec: 3000, reason: "quota_hit:usage_limit" } : null,
+          active_claims: [],
+          flags: [],
+          verified_solves_per_hour: { "1h": 2, total: 4 },
+        },
+        {
+          worker: "m",
+          pool: "claude-code",
+          harness: "claude-code",
+          state: "ACTIVE",
+          cooldown: null,
+          active_claims: [],
+          flags: [],
+          verified_solves_per_hour: { "1h": 8, total: 20 },
+        },
+      ],
+      daemons: { daemons: [] },
+    },
+    pools: [
+      { name: "default", harness: "codex", mode: "cli_dispatch", workers: [{ worker: "a", running: !codexCooling }, { worker: "b", running: !codexCooling }] },
+      { name: "claude-code", harness: "claude-code", mode: "cli_dispatch", workers: [{ worker: "m", running: true }] },
+    ],
+  });
+
+  // 1) Initial load with Auto-Hide ON: cooling codex collapses & closes feed group; active claude-code stays open
+  sb.exports.initSolversAutoCollapse();
+  sb.exports.renderOverview(makeOverview(true));
+  let html = sb.document.getElementById("ov-workers-tbody").innerHTML;
+  assert.match(html, /solver-group-row is-collapsed is-cooling" data-solver-group="codex"/);
+  assert.match(html, /solver-member-row hidden" data-solver-group="codex"/);
+  assert.match(html, /Resume All/);
+  assert.match(html, /14 proofs/);
+  assert.match(html, /solver-group-row" data-solver-group="claude-code"/);
+  assert.match(html, /solver-member-row" data-solver-group="claude-code"/);
+  assert.equal(sb.exports.state.closedFeedGroups.has("solver:codex"), true);
+
+  // 2) Manual expand survives re-render while still cooling
+  sb.exports.toggleSolverHarnessGroup("codex");
+  assert.equal(sb.exports.state.solverCollapsedHarnesses.has("codex"), false);
+  sb.exports.renderOverview(makeOverview(true));
+  html = sb.document.getElementById("ov-workers-tbody").innerHTML;
+  assert.match(html, /solver-group-row is-cooling" data-solver-group="codex"/);
+  assert.match(html, /solver-member-row" data-solver-group="codex"/);
+
+  // 3) Re-collapse, then cooldown clear auto-opens codex and removes solver:codex from closedFeedGroups
+  sb.exports.toggleSolverHarnessGroup("codex");
+  assert.equal(sb.exports.state.solverCollapsedHarnesses.has("codex"), true);
+  sb.exports.renderOverview(makeOverview(false));
+  assert.equal(sb.exports.state.solverCollapsedHarnesses.has("codex"), false);
+  assert.equal(sb.exports.state.closedFeedGroups.has("solver:codex"), false);
+
+  // 4) Entering cooldown again auto-closes codex
+  sb.exports.renderOverview(makeOverview(true));
+  assert.equal(sb.exports.state.solverCollapsedHarnesses.has("codex"), true);
+  assert.equal(sb.exports.state.closedFeedGroups.has("solver:codex"), true);
+
+  // 5) Turning Auto-Hide OFF persists via /api/ui-prefs and stops auto-opening on clear
+  sb.exports.toggleSolversAutoCollapse();
+  await flushMicrotasks();
+  assert.equal(sb.exports.state.solversAutoCollapseCooldown, false);
+  assert.equal(sb.document.getElementById("btn-solvers-auto-collapse").textContent, "Cooldown Auto-Hide: Off");
+  assert.deepEqual(uiPrefsCalls, [{ solvers_auto_collapse_cooldown: false }]);
+  sb.exports.renderOverview(makeOverview(false));
+  assert.equal(sb.exports.state.solverCollapsedHarnesses.has("codex"), true);
+});
