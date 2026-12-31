@@ -99,6 +99,7 @@ FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = (
     "palindromicprimes",
     "cousinprimes",
     "reinhardtconjecture",
+    "reinhardtsconjecture",
     "overfullconjecture",
     "illuminationconjecture",
     "falconersconjecture",

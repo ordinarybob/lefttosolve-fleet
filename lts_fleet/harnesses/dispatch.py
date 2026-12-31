@@ -1350,7 +1350,8 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
         "NEVER address a user, NEVER ask for permission or offer interactive options, and NEVER exit early with a summary or 'waiting' timer while unpaused. "
         f"Read `{prompt_file}` (or fetch MCP prompt `{mcp_prompt_name}` from `{MCP_SERVER_NAME}`) "
         f"and run as solver worker `{w}` (pool `{pool_name}`, tier `{tier}`, isolated directory `{workdir}`) using `lts-fleet` tools. "
-        "Keep claiming and solving targets continuously in a loop (if top targets look unpromising, query deeper offsets or root/all modes or sleep 60s via shell (never 5-20m timers) and re-poll) until paused or externally blocked."
+        "NEVER write a background polling/watcher/sleep script or `seen.txt` preview-rejector, and NEVER reject targets from 160-character `discover` previews without opening the real `.lean` file. "
+        "Keep claiming, compiling, and handing off continuously in a loop: if top 10 look hard, immediately scan `--top 40` or `--unsharded`, claim a tractable `H1`/finite/structural leaf, open its `.lean` file, and run `fleet_compile` within 5 minutes — never exit or park on a timer while unpaused."
     )
 
     env: dict[str, str] = {

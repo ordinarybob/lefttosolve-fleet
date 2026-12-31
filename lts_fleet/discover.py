@@ -82,9 +82,9 @@ _MAX_META_READ_BYTES = 262144
 _STMT_AUDIT_CACHE_VERSION = 2
 _STMT_AUDIT_CACHE_MAX_ENTRIES = 20000
 _RED_BODY_CACHE_VERSION = 1
-_RED_BODY_CACHE_MAX_ENTRIES = 10000
+_RED_BODY_CACHE_MAX_ENTRIES = 30000
 _RED_BODY_CACHE_MAX_ENTRY_BYTES = 65536
-_LAZY_FETCH_MAX_ATTEMPTS = 100
+_LAZY_FETCH_MAX_ATTEMPTS = 250
 _LAZY_FETCH_MAX_CONSEC_FAILURES = 3
 _LAZY_FETCH_NEG_CACHE_TTL_SEC = 900.0
 _LAZY_FETCH_NEG_CACHE_MAX_ENTRIES = 2000
@@ -198,7 +198,7 @@ def extract_fast_tags(raw_text: str, hs: list[str], bodies: dict[str, str]) -> d
             t.append("SELF_PROVED")
         if "¬ Nonempty" in body or "IsEmpty" in body:
             t.append("NOT_NONEMPTY")
-        if (".Nonempty" in body and "¬" in body) or "¬ Function.Injective" in body:
+        if re.search(r"¬\s*\(?[^→\n]{0,40}\.Nonempty\b", body) or "¬ Function.Injective" in body:
             t.append("VACUOUS")
         if _FAST_FINITE_RE.search(body) and not _NON_FINITE_DOMAIN_RE.search(body):
             t.append("FINITE")
@@ -3011,7 +3011,7 @@ def _build_tree_queue(
 
         # Cap non-P0 reductions per root so one prolific root never crowds out the queue
         if tier != "P0_own_partial":
-            if seen_roots_non_p0.get(root, 0) >= 2:
+            if seen_roots_non_p0.get(root, 0) >= 4:
                 continue
 
         # Pre-flight `$0` statement auditor check when root statement exists on disk
@@ -3068,7 +3068,14 @@ def _build_tree_queue(
         top_h = open_hs[0] if open_hs else ""
         top_tags = fast_tags_map.get(top_h, []) if top_h else []
         body_preview = _compact_preview(bodies.get(top_h, "")) if top_h else ""
-        closer_eligible = bool(is_known or bool(ours_hs) or has_urgent or ("FINITE" in top_tags))
+        has_h1_open = "H1" in open_hs
+        closer_eligible = bool(
+            is_known
+            or bool(ours_hs)
+            or has_urgent
+            or ("FINITE" in top_tags)
+            or (has_h1_open and len(open_hs) == 1)
+        )
 
         true_last_leaf = bool(
             hs_verified
@@ -3079,13 +3086,15 @@ def _build_tree_queue(
         root_fam = extract_root_family(root)
         best_h_score = max(hyp_scores.values()) if hyp_scores else _file_size_tractability_bonus(file_size)
         item_score = best_h_score
+        if has_h1_open:
+            item_score += 22.0
         if ours_hs:
             item_score += 18.0
         if len(open_hs) == 1 and len(done_hs) > 0:
             if closer_eligible:
                 item_score += 22.0
-            elif avoid_h4 and len(done_hs) >= 2:
-                # Penalize survivorship-bias leftover tails (e.g. lone community H3/H4 after peers peeled H1..H2)
+            elif avoid_h4 or open_hs[0] != "H1":
+                # Penalize survivorship-bias leftover tails (lone community H2/H3/H4 after peers peeled earlier leaves)
                 item_score -= 18.0
         elif len(open_hs) == 2 and len(done_hs) > 0:
             item_score += 10.0
@@ -3246,11 +3255,51 @@ def _build_tree_queue(
         "P3_untouched_gems": len(tier_buckets["P3_high_gems"]) + len(tier_buckets["P3_other_gems"]),
     }
 
-    # Partition verified vs unverified/empty so live top slots are 100% verified with real bodies & targets
+    # Partition verified vs unverified/empty so live top slots stay verified with fresh upstream coverage
+    def _weighted_family_rr(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if len(items) <= 1 or not boost_fams:
+            return _family_round_robin(items)
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for it in items:
+            fam = str(it.get("root_family") or "catalog")
+            buckets.setdefault(fam, []).append(it)
+        for fam in buckets:
+            buckets[fam].sort(
+                key=lambda x: (
+                    -_safe_float(x.get("tractability_score"), 0.0),
+                    len(x.get("open_hs", [])) if isinstance(x.get("open_hs"), list) else 50,
+                    str(x.get("rid") or ""),
+                )
+            )
+        fam_order = sorted(
+            buckets.keys(),
+            key=lambda f: (
+                0 if f in boost_fams else 1,
+                -_safe_float(buckets[f][0].get("tractability_score"), 0.0),
+                f,
+            ),
+        )
+        idxs = {f: 0 for f in fam_order}
+        out: list[dict[str, Any]] = []
+        while True:
+            progressed = False
+            for f in fam_order:
+                b = buckets[f]
+                step = 3 if f in boost_fams else 1
+                i = idxs[f]
+                if i < len(b):
+                    end = min(len(b), i + step)
+                    out.extend(b[i:end])
+                    idxs[f] = end
+                    progressed = True
+            if not progressed:
+                break
+        return out
+
     def _rr_urgent_first(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         urg = [x for x in items if x.get("has_urgent_fast_win")]
         rest = [x for x in items if not x.get("has_urgent_fast_win")]
-        return _family_round_robin(urg) + _family_round_robin(rest)
+        return _weighted_family_rr(urg) + _weighted_family_rr(rest)
 
     def _split_bucket(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         ver: list[dict[str, Any]] = []
@@ -3265,7 +3314,7 @@ def _build_tree_queue(
                 unver_nonempty.append(it)
         return ver, unver_nonempty, unver_empty
 
-    p3_hi_w = 2 if prefer_untouched else 1
+    p3_hi_w = 4 if prefer_untouched else 2
     split_map = {k: _split_bucket(tier_buckets[k]) for k in ("P3_high_gems", "P0_own_partial", "P0a_known_closers", "P1_curated_catalog", "P2_fresh_sweep", "P3_other_gems")}
 
     def _blend_part(part_idx: int, limit: int) -> list[dict[str, Any]]:
@@ -3275,19 +3324,30 @@ def _build_tree_queue(
             [
                 (4, _rr_urgent_first(split_map["P0_own_partial"][part_idx])),
                 (3, _rr_urgent_first(split_map["P0a_known_closers"][part_idx])),
-                (3, _rr_urgent_first(split_map["P2_fresh_sweep"][part_idx])),
-                (2, _rr_urgent_first(split_map["P1_curated_catalog"][part_idx])),
                 (p3_hi_w, _rr_urgent_first(split_map["P3_high_gems"][part_idx])),
+                (2, _rr_urgent_first(split_map["P2_fresh_sweep"][part_idx])),
+                (2, _rr_urgent_first(split_map["P1_curated_catalog"][part_idx])),
                 (1, _rr_urgent_first(split_map["P3_other_gems"][part_idx])),
             ],
             limit=limit,
         )
 
-    blended = _blend_part(0, 1500)
-    if len(blended) < 1500:
-        blended.extend(_blend_part(1, 1500 - len(blended)))
-    if len(blended) < 1500:
-        blended.extend(_blend_part(2, 1500 - len(blended)))
+    tree_queue_cap = 8000
+    blended = _blend_part(0, 6000)
+    blended.extend(_blend_part(1, 2000))
+    if len(blended) < tree_queue_cap:
+        seen_rids = {str(x.get("rid") or "") for x in blended}
+        for p_idx in (0, 1, 2):
+            if len(blended) >= tree_queue_cap:
+                break
+            for it in _blend_part(p_idx, tree_queue_cap):
+                rid_k = str(it.get("rid") or "")
+                if rid_k in seen_rids:
+                    continue
+                seen_rids.add(rid_k)
+                blended.append(it)
+                if len(blended) >= tree_queue_cap:
+                    break
 
     total_items = sum(counts.values())
     payload = {
@@ -3298,7 +3358,7 @@ def _build_tree_queue(
         "closed_count": len(closed_nodes),
         "items": blended,
     }
-    atomic_write_text(cfg.paths.tree_queue, json.dumps(payload, indent=2) + "\n")
+    atomic_write_text(cfg.paths.tree_queue, json.dumps(payload, separators=(",", ":")) + "\n")
     return payload["counts"]
 
 
@@ -4273,7 +4333,7 @@ def next_targets(
             tgts = it.get("targets") if isinstance(it.get("targets"), list) else ([it.get("target")] if it.get("target") else [])
             return open_cnt == 1 and any(str(t).endswith((".H3", ".H4")) for t in tgts)
 
-        def _strategy_item_key(it: dict[str, Any]) -> tuple[int, int, int, int]:
+        def _strategy_item_key(it: dict[str, Any]) -> tuple[int, int, int, int, int]:
             fam = str(it.get("root_family") or "")
             if not fam:
                 t_ref = str(it.get("target") or it.get("rid") or "")
@@ -4292,7 +4352,9 @@ def next_targets(
                 tier_rank = 3
             else:
                 tier_rank = 4
-            return (fam_rank, h4_rank, urg_rank, tier_rank)
+            tgts = it.get("targets") if isinstance(it.get("targets"), list) else ([it.get("target")] if it.get("target") else [])
+            h1_rank = 0 if any(str(t).endswith(".H1") for t in tgts) else 1
+            return (fam_rank, h4_rank, urg_rank, tier_rank, h1_rank)
 
         def _order_by_strategy(items_seq: list[dict[str, Any]]) -> list[dict[str, Any]]:
             # Stable sort preserves _build_tree_queue / _build_root_queue intra-bucket tractability & round-robin order
