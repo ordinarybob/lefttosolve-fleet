@@ -4991,6 +4991,28 @@ class FleetOrchestrationTests(unittest.TestCase):
             sub_mod._UPSTREAM_FETCH_LAST_MONO.clear()
             sub_mod._UPSTREAM_FETCH_BACKOFF_UNTIL.clear()
 
+    def test_release_atomic_fifo_ticket_retries_windows_sharing_violation(self) -> None:
+        tk = self.cfg.paths.atomic_tickets_dir / "00000000000000000001_123_abcd1234.ticket"
+        tk.parent.mkdir(parents=True, exist_ok=True)
+        tk.write_text("{}\n", encoding="utf-8")
+
+        real_unlink = Path.unlink
+        attempts = 0
+
+        def _flaky_unlink(self_path: Path, *args: Any, **kwargs: Any) -> Any:
+            nonlocal attempts
+            if self_path == tk:
+                attempts += 1
+                if attempts <= 3:
+                    raise PermissionError(13, "sharing violation")
+            return real_unlink(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", _flaky_unlink):
+            _release_atomic_fifo_ticket(tk)
+
+        self.assertEqual(attempts, 4)
+        self.assertFalse(tk.exists())
+
     def test_handoff_and_atomic_submit_defer_busy_submitter_checkout_lock(self) -> None:
         from lts_fleet.lean_ops import checkout_sync_lock_path
         from lts_fleet.submitter import _sync_prereqs_to_submitters, handoff_proof

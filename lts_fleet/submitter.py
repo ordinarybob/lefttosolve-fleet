@@ -2797,10 +2797,18 @@ def _release_atomic_fifo_ticket(ticket_path: Path | None) -> None:
     """Release a previously acquired atomic FIFO verification ticket."""
     if ticket_path is None:
         return
-    try:
-        Path(ticket_path).unlink(missing_ok=True)
-    except OSError:
-        pass
+    p = Path(ticket_path)
+    for attempt in range(40):
+        try:
+            p.unlink(missing_ok=True)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
+                return
+            if attempt + 1 < 40:
+                time.sleep(min(0.05, 0.005 * (attempt + 1)))
 
 
 def _has_site_wait_rows(batch_dir: Path) -> bool:
