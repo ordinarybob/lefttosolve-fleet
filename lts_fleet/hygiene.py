@@ -2615,6 +2615,177 @@ def _check_remote_compile_blackout(cfg: FleetConfig, *, now: float) -> str:
     return ""
 
 
+def _reconcile_elastic_submitters(
+    cfg: FleetConfig,
+    *,
+    now: float,
+    halt: dict[str, Any],
+    prov_live: bool,
+) -> dict[str, Any]:
+    """Scale auto-managed submitters up on backlog and back down once drained and idle."""
+    es_path = cfg.paths.elastic_submitters_file
+    if not cfg.is_submitters_auto:
+        if es_path.exists() and not is_link_or_junction(es_path):
+            try:
+                es_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"mode": "fixed"}
+    if halt.get("paused") or halt.get("project_paused") or halt.get("blocked_external") or prov_live:
+        return {"skipped": "halted_or_provisioning"}
+
+    from . import daemon_ctl
+
+    recs = daemon_ctl.list_managed_daemon_records(
+        cfg,
+        include_core=True,
+        include_pools=False,
+        include_overseers=False,
+    )
+    sub_recs = [r for r in recs if isinstance(r, dict) and r.get("kind") == "submitter"]
+    running_subs = {str(r.get("name") or "") for r in sub_recs if r.get("running")}
+    if not running_subs:
+        return {"skipped": "no_running_submitters"}
+
+    base, ceiling = cfg.submitter_auto_bounds
+    cur_count = cfg.submitter_count
+    state = _read_json_dict(es_path) if (es_path.is_file() and not is_link_or_junction(es_path)) else None
+    if not isinstance(state, dict):
+        state = {}
+    last_scale_epoch = _finite_float(state.get("last_scale_epoch"), 0.0, min_value=0.0)
+    idle_since_epoch = _finite_float(state.get("idle_since_epoch"), 0.0, min_value=0.0)
+
+    def _save_state(
+        count_val: int,
+        *,
+        last_scale: float,
+        idle_since: float,
+        reason: str,
+    ) -> None:
+        if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(es_path):
+            return
+        payload = {
+            "count": int(max(base, min(ceiling, count_val))),
+            "base": int(base),
+            "ceiling": int(ceiling),
+            "updated_utc": utc_now_iso(),
+            "last_scale_epoch": round(float(last_scale), 2),
+            "idle_since_epoch": round(float(idle_since), 2),
+            "reason": str(reason)[:200],
+        }
+        atomic_write_text(es_path, json.dumps(payload, indent=2) + "\n")
+
+    pending_files = (
+        [p for p in cfg.paths.handoff_pending.glob("*.json") if not is_link_or_junction(p)]
+        if cfg.paths.handoff_pending.is_dir() and not is_link_or_junction(cfg.paths.handoff_pending)
+        else []
+    )
+    pending_cnt = len(pending_files)
+    processing_cnt = (
+        sum(1 for p in cfg.paths.handoff_processing.glob("*.json") if not is_link_or_junction(p))
+        if cfg.paths.handoff_processing.is_dir() and not is_link_or_junction(cfg.paths.handoff_processing)
+        else 0
+    )
+    oldest_pending_sec = 0.0
+    for pf in pending_files:
+        lead = pf.name.split("_", 1)[0]
+        p_ts: float | None = None
+        if lead.isdigit():
+            p_ts = float(int(lead))
+        else:
+            try:
+                p_ts = pf.stat().st_mtime
+            except OSError:
+                p_ts = None
+        if p_ts is not None:
+            age_s = max(0.0, now - p_ts)
+            if age_s > oldest_pending_sec:
+                oldest_pending_sec = age_s
+
+    if len(running_subs) < cur_count:
+        daemon_ctl.up_fleet(cfg, only="submitter", startup_wait_sec=0.5)
+        return {"action": "reconcile_up", "target": cur_count}
+
+    if (pending_cnt >= 10 or oldest_pending_sec >= 300.0) and cur_count < ceiling and (now - last_scale_epoch) >= 90.0:
+        step = 2 if pending_cnt >= 25 else 1
+        new_count = min(ceiling, cur_count + step)
+        _save_state(
+            new_count,
+            last_scale=now,
+            idle_since=0.0,
+            reason=f"backlog pending={pending_cnt} oldest={round(oldest_pending_sec / 60.0, 1)}m",
+        )
+        daemon_ctl.up_fleet(cfg, only="submitter", startup_wait_sec=0.5)
+        log_event(
+            cfg,
+            "hygiene",
+            "elastic_submitters_scaled_up",
+            touch_hb=False,
+            from_count=cur_count,
+            to_count=new_count,
+            pending=pending_cnt,
+        )
+        return {"action": "scale_up", "from": cur_count, "to": new_count, "pending": pending_cnt}
+
+    if cur_count > base:
+        if pending_cnt == 0 and processing_cnt == 0:
+            if idle_since_epoch <= 0.0:
+                _save_state(
+                    cur_count,
+                    last_scale=last_scale_epoch,
+                    idle_since=now,
+                    reason="drained_waiting_idle_window",
+                )
+                return {"action": "idle_timer_started", "count": cur_count}
+            if (now - idle_since_epoch) >= 600.0 and (now - last_scale_epoch) >= 120.0:
+                sname = f"submitter-{cur_count}"
+                batch_dir = cfg.paths.submitter_oma(sname) / ".oma" / "batch"
+                has_unsent = False
+                if batch_dir.is_dir() and not is_link_or_junction(batch_dir):
+                    if (batch_dir / "send.lock").exists():
+                        has_unsent = True
+                    else:
+                        for fn in ("queue.tsv", "sending.tsv"):
+                            bf = batch_dir / fn
+                            if bf.is_file() and not is_link_or_junction(bf):
+                                try:
+                                    if any(ln.strip() for ln in bf.read_text(encoding="utf-8", errors="replace").splitlines()):
+                                        has_unsent = True
+                                        break
+                                except OSError:
+                                    has_unsent = True
+                                    break
+                if has_unsent:
+                    return {"action": "scale_down_deferred_unsent", "submitter": sname}
+                new_count = cur_count - 1
+                _save_state(
+                    new_count,
+                    last_scale=now,
+                    idle_since=now,
+                    reason="drained_idle",
+                )
+                daemon_ctl.stop_named_daemon(cfg, sname, timeout_sec=5.0)
+                log_event(
+                    cfg,
+                    "hygiene",
+                    "elastic_submitters_scaled_down",
+                    touch_hb=False,
+                    from_count=cur_count,
+                    to_count=new_count,
+                    stopped=sname,
+                )
+                return {"action": "scale_down", "from": cur_count, "to": new_count, "stopped": sname}
+        elif idle_since_epoch > 0.0:
+            _save_state(
+                cur_count,
+                last_scale=last_scale_epoch,
+                idle_since=0.0,
+                reason="backlog_resumed",
+            )
+
+    return {"action": "steady", "count": cur_count, "base": base, "ceiling": ceiling, "pending": pending_cnt}
+
+
 def run_hygiene_tick(
     cfg: FleetConfig,
     *,
@@ -3277,6 +3448,17 @@ def run_hygiene_tick(
         # Step 8: Run full audit (updates overseer_state.json) and atomically write hygiene_snapshot.json
         audit_report = overseer.run_audit(cfg, read_only=False)
         tick_epoch = round(time.time(), 2)
+        elastic_submitters: dict[str, Any] = {}
+        try:
+            elastic_submitters = _reconcile_elastic_submitters(
+                cfg,
+                now=now,
+                halt=halt,
+                prov_live=prov_live,
+            )
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "elastic_submitters", exc)
+
         tick_ts = utc_now_iso()
         cfg_version = _config_version_hash(cfg)
         cfg_mtime_ns = _config_mtime_ns(cfg)
@@ -3307,6 +3489,7 @@ def run_hygiene_tick(
             "auth_waiting_pools": auth_waiting_pools,
             **({"auto_recycled_hung_workers": auto_recycled_hung_workers} if auto_recycled_hung_workers else {}),
             **({"interrupted_recovery": interrupted_recovery} if interrupted_recovery else {}),
+            **({"elastic_submitters": elastic_submitters} if elastic_submitters else {}),
             "race_check": race_summary,
             "soundness_checked": soundness_checked,
             "soundness_alerts": soundness_alerts,

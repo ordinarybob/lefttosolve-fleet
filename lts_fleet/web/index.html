@@ -762,8 +762,8 @@
 
                 <div class="form-grid-2 mt-12">
                   <div class="field">
-                    <span class="field-label-row label-with-help"><label for="wiz-submitters">Background Submitters (1–4)</label><button type="button" class="help-tip" data-help-title="Background Submitters" data-help="Background workers that verify and upload finished proofs so solvers move to the next problem in under 1 second." aria-label="Explain Background Submitters">?</button></span>
-                    <input type="number" id="wiz-submitters" min="1" max="4" value="1">
+                    <span class="field-label-row label-with-help"><label for="wiz-submitters">Background Submitters (1–16)</label><button type="button" class="help-tip" data-help-title="Background Submitters" data-help="Background workers that verify and upload finished proofs so solvers move to the next problem in under 1 second." aria-label="Explain Background Submitters">?</button></span>
+                    <input type="number" id="wiz-submitters" min="1" max="16" value="1">
                   </div>
                   <div class="field">
                     <span class="field-label-row label-with-help"><label for="wiz-harness">Default Agent Harness</label><button type="button" class="help-tip" data-help-title="Default Agent Harness" data-help="Which AI tool this initial solver pool targets. You can add additional pools to mix harnesses in Settings anytime." aria-label="Explain Default Agent Harness">?</button></span>
@@ -1169,13 +1169,25 @@
                   <span class="field-error" data-err="submission.ssh_key_path"></span>
                 </div>
                 <div class="field">
-                  <span class="field-label-row label-with-help"><label for="set-sub-count">Parallel Uploaders</label><button type="button" class="help-tip" data-help-title="Parallel Uploaders" data-help="Auto scales automatically from your fleet size and proof checker (1–3), or pick a fixed count (1–4)." aria-label="Explain Parallel Uploaders">?</button></span>
+                  <span class="field-label-row label-with-help"><label for="set-sub-count">Parallel Uploaders</label><button type="button" class="help-tip" data-help-title="Parallel Uploaders" data-help="Auto scales dynamically from your fleet size, proof checker, and live backlog, or pick a fixed count (1–16)." aria-label="Explain Parallel Uploaders">?</button></span>
                   <select id="set-sub-count" data-field="submission.submitters">
                     <option value="auto">Auto (recommended)</option>
                     <option value="1">1</option>
                     <option value="2">2</option>
                     <option value="3">3</option>
                     <option value="4">4</option>
+                    <option value="5">5</option>
+                    <option value="6">6</option>
+                    <option value="7">7</option>
+                    <option value="8">8</option>
+                    <option value="9">9</option>
+                    <option value="10">10</option>
+                    <option value="11">11</option>
+                    <option value="12">12</option>
+                    <option value="13">13</option>
+                    <option value="14">14</option>
+                    <option value="15">15</option>
+                    <option value="16">16</option>
                   </select>
                   <span class="field-error" data-err="submission.submitters"></span>
                 </div>

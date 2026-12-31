@@ -1734,6 +1734,58 @@ def down_fleet(
         return _down_fleet_unlocked(cfg, only=only, timeout_sec=tsec)
 
 
+def stop_named_daemon(
+    cfg: FleetConfig,
+    name: str,
+    *,
+    timeout_sec: float = 5.0,
+) -> dict[str, Any]:
+    """Stop a single verified managed daemon by record name without killing unrelated processes."""
+    safe_name = str(name or "").strip()
+    if not safe_name or not re.fullmatch(r"[A-Za-z0-9._-]+", safe_name):
+        return {"ok": False, "name": safe_name, "status": "invalid_name", "error": "Invalid daemon name."}
+    tsec = _validate_timeout_sec(timeout_sec)
+    pad = tsec + 15.0
+    lock_timeout = max(30.0, pad if math.isfinite(pad) else 3600.0)
+    with _daemon_ctl_lock(cfg, timeout_sec=lock_timeout):
+        rec_path = cfg.paths.daemons_dir / f"{safe_name}.json"
+        meta = _read_record(rec_path, root=cfg.paths.root)
+        if not isinstance(meta, dict):
+            return {"ok": True, "name": safe_name, "status": "not_running", "reaped_stale": False}
+        pid = _safe_positive_pid(meta.get("pid"))
+        stop_res = _stop_verified_daemon(
+            meta,
+            timeout_sec=tsec,
+            stop_file=_stop_sentinel_path(cfg, safe_name),
+        )
+        if isinstance(stop_res, dict) and stop_res.get("ok"):
+            if not _is_link_or_parent_link(rec_path, root=cfg.paths.root):
+                rec_path.unlink(missing_ok=True)
+            _unlink_stop_sentinel(cfg, safe_name)
+            _rotate_log_if_needed(cfg.paths.daemon_logs_dir / f"{safe_name}.log", root=cfg.paths.root)
+            if not stop_res.get("reaped_stale"):
+                log_event(cfg, "daemon_ctl", "daemon_stop", touch_hb=False, daemon=safe_name, pid=pid)
+            return {
+                "ok": True,
+                "name": safe_name,
+                "status": str(stop_res.get("status") or "stopped"),
+                "pid": pid,
+                "reaped_stale": bool(stop_res.get("reaped_stale", False)),
+            }
+        err_msg = (
+            stop_res.get("error")
+            if isinstance(stop_res, dict)
+            else f"Process {pid} did not terminate within {tsec}s"
+        )
+        return {
+            "ok": False,
+            "name": safe_name,
+            "status": str((stop_res or {}).get("status") or "stop_failed") if isinstance(stop_res, dict) else "stop_failed",
+            "pid": pid,
+            "error": sanitize_error_for_client(err_msg),
+        }
+
+
 def restart_fleet(
     cfg: FleetConfig,
     *,

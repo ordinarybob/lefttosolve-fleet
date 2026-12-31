@@ -46,6 +46,7 @@ from .config import (
     DEFAULT_CONFIG,
     DEFAULT_MAX_PROOF_BYTES,
     DEFAULT_POOL,
+    MAX_SUBMITTERS,
     MAX_WORKERS,
     REDACTED_SENTINEL,
     SERVER_LEASE_CAP,
@@ -1091,7 +1092,7 @@ def _sanitize_baseline_config(current_data: Any) -> dict[str, Any]:
     sub_n = out["submission"].get("submitters", "auto")
     if isinstance(sub_n, str) and sub_n.strip().lower() == "auto":
         out["submission"]["submitters"] = "auto"
-    elif not _is_real_int(sub_n) or not (1 <= sub_n <= 4):
+    elif not _is_real_int(sub_n) or not (1 <= sub_n <= MAX_SUBMITTERS):
         out["submission"]["submitters"] = "auto"
     if isinstance(out.get("overseer"), dict):
         out["overseer"].setdefault("max_proof_bytes", DEFAULT_MAX_PROOF_BYTES)
@@ -4403,7 +4404,7 @@ class FleetService:
             else params.get("submitter_count")
         )
         if raw_sub_val is not None:
-            _parse_auto_or_int(raw_sub_val, "submitters", 1, 4, errs)
+            _parse_auto_or_int(raw_sub_val, "submitters", 1, MAX_SUBMITTERS, errs)
 
         single_harness: str | None = None
         if "harness" in params and params["harness"] is not None:
@@ -4606,7 +4607,7 @@ class FleetService:
                     else int(raw_base_sub or 1)
                 )
                 if raw_sub_val is None
-                else _parse_auto_or_int(raw_sub_val, "submitters", 1, 4, val_errs)
+                else _parse_auto_or_int(raw_sub_val, "submitters", 1, MAX_SUBMITTERS, val_errs)
             )
 
             # Resolve v2 pools from explicit `pools` or single-pool inputs (preserving secondary pools)

@@ -92,6 +92,7 @@ def _safe_finite_float(val: Any) -> float | None:
 
 DEFAULT_COMPILE_WORKER_PORT: int = 8790
 DEFAULT_ARMADA_PORT: int = 8795
+MAX_SUBMITTERS: int = 16
 VALID_ARMADA_ROLES: tuple[str, ...] = ("standalone", "coordinator", "solver_host", "hybrid")
 _VALID_ACCOUNT_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
 OPTIONAL_CONFIG_SECTIONS: frozenset[str] = frozenset({"armada", "node_agent", "cargo_pack"})
@@ -226,7 +227,7 @@ CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
     },
     "submission": {
         "mode": {"type": "enum", "choices": ("site", "pr"), "default": "site"},
-        "submitters": {"type": "int", "min": 1, "max": 4, "allow_auto": True, "default": "auto"},
+        "submitters": {"type": "int", "min": 1, "max": MAX_SUBMITTERS, "allow_auto": True, "default": "auto"},
         "flush_min_files": {"type": "int", "min": 1, "max": 100, "default": 5},
         "flush_idle_sec": {"type": "int", "min": 5, "max": 3600, "default": 90},
         "send_watchdog_sec": {"type": "int", "min": 30, "max": 3600, "default": 300},
@@ -2448,6 +2449,7 @@ class FleetPaths:
         self.blocked_external_flag = self.claims_dir / "BLOCKED_EXTERNAL.flag"
         self.hygiene_snapshot_file = self.claims_dir / "hygiene_snapshot.json"
         self.overseer_state_file = self.claims_dir / "overseer_state.json"
+        self.elastic_submitters_file = self.claims_dir / "elastic_submitters.json"
         self.systematization_ledger_file = self.claims_dir / "systematization_ledger.jsonl"
         self.pool_state_file = self.claims_dir / "pool_state.json"
         self.hybrid_state_file = self.claims_dir / "hybrid_state.json"
@@ -3428,33 +3430,60 @@ class FleetConfig:
         self.data["pools"] = normalize_pools([base])
 
     @property
-    def submitter_count(self) -> int:
+    def is_submitters_auto(self) -> bool:
         sub = self.data.get("submission")
-        raw = sub.get("submitters", "auto") if isinstance(sub, dict) else "auto"
-        if isinstance(raw, str) and raw.strip().lower() == "auto":
-            backend = self.data.get("backend")
-            provider = (
-                str(backend.get("provider") or "local").strip().lower()
-                if isinstance(backend, dict)
-                else "local"
-            )
-            workers = self.worker_count
-            if provider != "local":
-                if workers >= 10:
-                    return 3
-                if workers >= 5:
-                    return 2
-                return 1
-            if workers >= 16:
-                return 3
-            if workers >= 6:
-                return 2
-            return 1
+        if not isinstance(sub, dict) or "submitters" not in sub or sub.get("submitters") is None:
+            return True
+        raw = sub.get("submitters")
+        return isinstance(raw, str) and raw.strip().lower() == "auto"
+
+    @property
+    def submitter_auto_bounds(self) -> tuple[int, int]:
+        backend = self.data.get("backend")
+        provider = (
+            str(backend.get("provider") or "local").strip().lower()
+            if isinstance(backend, dict)
+            else "local"
+        )
+        workers = self.worker_count
+        if provider == "local":
+            if workers >= 20:
+                base = 4
+            elif workers >= 16:
+                base = 3
+            elif workers >= 6:
+                base = 2
+            else:
+                base = 1
+            ceiling = min(4, max(base, workers // 4))
+            return (base, ceiling)
+        if workers < 5:
+            base = 1
+        else:
+            base = max(2, min(12, int((workers + 1) // 3)))
+        ceiling = min(MAX_SUBMITTERS, max(base, (workers + 1) // 2))
+        return (base, ceiling)
+
+    @property
+    def submitter_count(self) -> int:
+        if self.is_submitters_auto:
+            base, ceiling = self.submitter_auto_bounds
+            es_path = self.paths.elastic_submitters_file
+            if es_path.is_file() and not is_link_or_junction(es_path):
+                try:
+                    data = json.loads(es_path.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(data, dict) and _is_real_int(data.get("count")):
+                        return max(base, min(ceiling, int(data["count"])))
+                except (OSError, ValueError, TypeError):
+                    pass
+            return base
+        sub = self.data.get("submission")
+        raw = sub.get("submitters") if isinstance(sub, dict) else None
         try:
             n = int(raw)
         except (TypeError, ValueError):
             n = 1
-        return max(1, min(4, n))
+        return max(1, min(MAX_SUBMITTERS, n))
 
     @property
     def submitter_names(self) -> list[str]:

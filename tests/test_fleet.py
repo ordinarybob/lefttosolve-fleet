@@ -1586,7 +1586,9 @@ class FleetCoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize_pools([{"name": "p1", "on_quota_hit": "ignore_quota", "workers": 1}])
         with self.assertRaises(ValueError):
-            FleetConfig({"schema_version": 2, "submission": {"submitters": 5}}, self.ws / "bad_sub.json")
+            FleetConfig({"schema_version": 2, "submission": {"submitters": 17}}, self.ws / "bad_sub.json")
+        ok_16 = FleetConfig({"schema_version": 2, "submission": {"submitters": 16}}, self.ws / "ok_sub_16.json")
+        self.assertEqual(ok_16.submitter_count, 16)
         with self.assertRaises(ValueError):
             FleetConfig({"schema_version": 2, "submission": {"submitters": True}}, self.ws / "bad_sub_b.json")
         with self.assertRaises(ValueError):
@@ -1597,9 +1599,11 @@ class FleetCoreTests(unittest.TestCase):
             ("local", 4, 1),
             ("local", 6, 2),
             ("local", 16, 3),
+            ("local", 20, 4),
             ("ssh", 4, 1),
             ("ssh", 5, 2),
-            ("ssh", 12, 3),
+            ("ssh", 12, 4),
+            ("ssh", 24, 8),
         ):
             auto_cfg = FleetConfig(
                 {

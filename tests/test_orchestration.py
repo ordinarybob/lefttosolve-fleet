@@ -5567,6 +5567,85 @@ class FleetOrchestrationTests(unittest.TestCase):
             _pending_handoff_sort_key(atomic_p, 1799000700.0),
         )
 
+    def test_dynamic_submitters_bounds_and_elastic_hygiene_scaling(self) -> None:
+        from lts_fleet.config import MAX_SUBMITTERS
+        from lts_fleet.hygiene import _reconcile_elastic_submitters
+
+        self.assertEqual(MAX_SUBMITTERS, 16)
+        rem_24 = FleetConfig(
+            {
+                "schema_version": 2,
+                "workspace_dir": str(self.ws / "rem24"),
+                "pools": [{"name": "p1", "workers": 12}, {"name": "p2", "workers": 12}],
+                "backend": {"provider": "ssh"},
+                "submission": {"submitters": "auto"},
+            },
+            self.ws / "rem24" / "fleet.config.json",
+        )
+        rem_24.paths.ensure_runtime_dirs()
+        self.assertEqual(rem_24.submitter_auto_bounds, (8, 12))
+        self.assertEqual(rem_24.submitter_count, 8)
+
+        loc_24 = FleetConfig(
+            {
+                "schema_version": 2,
+                "workspace_dir": str(self.ws / "loc24"),
+                "pools": [{"name": "p1", "workers": 24}],
+                "backend": {"provider": "local"},
+                "submission": {"submitters": "auto"},
+            },
+            self.ws / "loc24" / "fleet.config.json",
+        )
+        self.assertLessEqual(loc_24.submitter_auto_bounds[0], 4)
+        self.assertLessEqual(loc_24.submitter_auto_bounds[1], 4)
+
+        def _recs(n: int) -> list[dict[str, Any]]:
+            return [
+                {"name": ("submitter" if i == 1 else f"submitter-{i}"), "kind": "submitter", "running": True}
+                for i in range(1, n + 1)
+            ]
+
+        # 1) Scale UP on pending >= 10 (10 -> +1 => 9)
+        now_t = 1799100000.0
+        for idx in range(10):
+            (rem_24.paths.handoff_pending / f"{int(now_t) - 60}_{idx}_a_solver-a_p{idx}.json").write_text("{}", encoding="utf-8")
+
+        with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(8)), \
+             mock.patch("lts_fleet.daemon_ctl.up_fleet", return_value={"ok": True}) as m_up:
+            r_up = _reconcile_elastic_submitters(rem_24, now=now_t, halt={}, prov_live=False)
+        self.assertEqual(r_up["action"], "scale_up")
+        self.assertEqual((r_up["from"], r_up["to"]), (8, 9))
+        self.assertEqual(rem_24.submitter_count, 9)
+        m_up.assert_called_once()
+
+        # 2) Clear pending & processing, start idle timer
+        for pf in rem_24.paths.handoff_pending.glob("*.json"):
+            pf.unlink()
+        with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(9)):
+            r_idle = _reconcile_elastic_submitters(rem_24, now=now_t + 100.0, halt={}, prov_live=False)
+        self.assertEqual(r_idle["action"], "idle_timer_started")
+
+        # 3) Defer scale DOWN when submitter-9 has an unsent row in queue.tsv
+        s9_batch = rem_24.paths.submitter_oma("submitter-9") / ".oma" / "batch"
+        s9_batch.mkdir(parents=True, exist_ok=True)
+        (s9_batch / "queue.tsv").write_text("1000\tproofs/x.lean\t" + ("a" * 40) + "\tx\tnone\n", encoding="utf-8")
+        with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(9)), \
+             mock.patch("lts_fleet.daemon_ctl.stop_named_daemon") as m_stop:
+            r_def = _reconcile_elastic_submitters(rem_24, now=now_t + 800.0, halt={}, prov_live=False)
+        self.assertEqual(r_def["action"], "scale_down_deferred_unsent")
+        self.assertEqual(r_def["submitter"], "submitter-9")
+        m_stop.assert_not_called()
+
+        # 4) Once queue.tsv is empty, scale DOWN cleanly via stop_named_daemon
+        (s9_batch / "queue.tsv").write_text("", encoding="utf-8")
+        with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(9)), \
+             mock.patch("lts_fleet.daemon_ctl.stop_named_daemon", return_value={"ok": True}) as m_stop2:
+            r_dn = _reconcile_elastic_submitters(rem_24, now=now_t + 850.0, halt={}, prov_live=False)
+        self.assertEqual(r_dn["action"], "scale_down")
+        self.assertEqual((r_dn["from"], r_dn["to"], r_dn["stopped"]), (9, 8, "submitter-9"))
+        self.assertEqual(rem_24.submitter_count, 8)
+        m_stop2.assert_called_once_with(rem_24, "submitter-9", timeout_sec=5.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

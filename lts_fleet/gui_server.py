@@ -45,7 +45,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .armada.contracts import ArmadaError
-from .config import FleetConfig, file_lock, is_link_or_junction, sanitize_error_for_client
+from .config import FleetConfig, MAX_SUBMITTERS, file_lock, is_link_or_junction, sanitize_error_for_client
 from .daemon_ctl import _VALID_ONLY
 from .resources import (
     boot_id_matches,
@@ -2870,7 +2870,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     _req_int(body, "workers", default=4, min_val=1, max_val=64)
                 if "submitters" in body and body["submitters"] is not None:
                     if not (isinstance(body["submitters"], str) and body["submitters"].strip().lower() == "auto"):
-                        _req_int(body, "submitters", default=1, min_val=1, max_val=4)
+                        _req_int(body, "submitters", default=1, min_val=1, max_val=MAX_SUBMITTERS)
                 if "register_harnesses" in body and body["register_harnesses"] is not None:
                     _req_str_list(body, "register_harnesses")
                 res = svc.start_provision_job(body)

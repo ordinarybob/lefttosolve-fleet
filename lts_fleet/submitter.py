@@ -50,6 +50,7 @@ from .claims import (
 )
 from .config import (
     DEFAULT_MAX_PROOF_BYTES,
+    MAX_SUBMITTERS,
     RESERVED_WORKER_IDS,
     FleetConfig,
     acquire_reapable_lock,
@@ -3981,7 +3982,7 @@ def _process_atomic_multi_bundle(
         # 4. Acquire strict nanosecond FIFO verification ticket + checkout sync lock + journal backups, THEN stage
         _be_name_ticket = str(getattr(backend, "name", "local") or "local").strip().lower()
         _atomic_ticket_slots = (
-            max(1, min(len(cfg.submitter_names), 8)) if _be_name_ticket != "local" else 1
+            max(1, min(len(cfg.submitter_names), MAX_SUBMITTERS)) if _be_name_ticket != "local" else 1
         )
         ticket_path = _acquire_atomic_fifo_ticket(
             cfg,
@@ -6488,7 +6489,7 @@ def run_atomic_submit(
 
             if not use_worker_checkout:
                 _vo_slots = (
-                    max(1, min(len(cfg.submitter_names), 8)) if _vo_be_name != "local" else 1
+                    max(1, min(len(cfg.submitter_names), MAX_SUBMITTERS)) if _vo_be_name != "local" else 1
                 )
                 ticket_path = _acquire_atomic_fifo_ticket(
                     cfg,

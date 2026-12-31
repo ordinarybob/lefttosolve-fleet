@@ -51,6 +51,7 @@ from .config import (
     CONFIG_FIELD_BOUNDS,
     DEFAULT_ARMADA_PORT,
     DEFAULT_COMPILE_WORKER_PORT,
+    MAX_SUBMITTERS,
     MAX_WORKERS,
     VALID_HARNESSES,
     VALID_POOL_TIERS,
@@ -455,8 +456,8 @@ def _cmd_init(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if args.workers != 0 and (args.workers < 1 or args.workers > MAX_WORKERS):
         print(f"ERROR: --workers must be between 1 and {MAX_WORKERS} (got {args.workers}).", file=sys.stderr)
         return 2
-    if args.submitters != 0 and (args.submitters < 1 or args.submitters > 4):
-        print(f"ERROR: --submitters must be between 1 and 4 (got {args.submitters}).", file=sys.stderr)
+    if args.submitters != 0 and (args.submitters < 1 or args.submitters > MAX_SUBMITTERS):
+        print(f"ERROR: --submitters must be between 1 and {MAX_SUBMITTERS} (got {args.submitters}).", file=sys.stderr)
         return 2
     harness = (getattr(args, "harness", "") or "").strip().lower()
     raw_model = getattr(args, "model", "")
