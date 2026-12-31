@@ -2770,6 +2770,9 @@ test("Overview windows are composable on a 2D free canvas (collapsible, movable,
   const webDir = path.dirname(APP_JS_PATH);
   const indexHtml = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
   const appCss = fs.readFileSync(path.join(webDir, "app.css"), "utf8");
+  const appJs = fs.readFileSync(APP_JS_PATH, "utf8");
+  assert.doesNotMatch(appCss, /canvas-snap-guide/);
+  assert.doesNotMatch(appJs, /canvas-snap-guide|renderSnapGuides|clearSnapGuides/);
   assert.match(indexHtml, /id="btn-reset-layout"/);
   assert.match(indexHtml, /id="ov-center-deck"/);
   assert.match(indexHtml, /id="ov-banners-bar"/);

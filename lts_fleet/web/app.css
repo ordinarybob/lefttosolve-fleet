@@ -3321,10 +3321,10 @@ code {
 }
 
 .rail-resize-n {
-  left: 14px;
-  right: 14px;
+  left: 16px;
+  right: 16px;
   top: 0;
-  height: 8px;
+  height: 5px;
   cursor: ns-resize;
 }
 .rail-resize-n::after {
@@ -3380,15 +3380,15 @@ code {
 }
 
 .rail-resize-se {
-  right: 18px;
+  right: 0;
   bottom: 0;
-  width: 14px;
+  width: 12px;
   height: 12px;
   cursor: nwse-resize;
 }
 
 .rail-resize-se::after {
-  right: 0;
+  right: 2px;
   bottom: 2px;
   border-right-width: 2px;
   border-bottom-width: 2px;
@@ -3606,6 +3606,9 @@ body.is-resizing-rail * {
 .ov-win .hero-card-head[data-win-drag-handle],
 .rail-head {
   cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
 }
 
 .ov-win .card-head[data-win-drag-handle]:active,
@@ -3708,10 +3711,10 @@ body.is-resizing-rail * {
 }
 
 .win-resize-n {
-  left: 14px;
-  right: 14px;
+  left: 16px;
+  right: 16px;
   top: 0;
-  height: 7px;
+  height: 5px;
   cursor: ns-resize;
 }
 .win-resize-n::after {
@@ -3816,28 +3819,6 @@ body.is-resizing-rail * {
   box-shadow: var(--shadow);
 }
 
-/* Magnetic snap guide lines */
-.canvas-snap-guide-v {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: var(--accent-hover);
-  box-shadow: 0 0 6px var(--accent);
-  pointer-events: none;
-  z-index: 900;
-}
-.canvas-snap-guide-h {
-  position: absolute;
-  left: 0;
-  right: 0;
-  height: 1px;
-  background: var(--accent-hover);
-  box-shadow: 0 0 6px var(--accent);
-  pointer-events: none;
-  z-index: 900;
-}
-
 /* Rail collapse */
 .rail-shell.is-collapsed {
   height: auto !important;
@@ -3858,6 +3839,8 @@ body.is-resizing-rail * {
 
 /* Gutter harness-group pointer drag-and-drop */
 .feed-harness-summary {
+  user-select: none;
+  -webkit-user-select: none;
   touch-action: none;
 }
 .feed-harness-group.is-dragging-group {

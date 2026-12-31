@@ -330,6 +330,7 @@
       }
     })(),
     _draggingHarnessGroup: null,
+    _draggingOverviewWindow: null,
     _pendingFeedRenderAfterDrag: false,
     _renderingFeeds: false,
     wizardRemoteTestDetail: null,
@@ -1566,7 +1567,7 @@
     }
     if (rightChanged) applyRailGeometry("right", { persist: false, skipServer: true });
     let layoutChanged = false;
-    if (canApply("overview_layout")) {
+    if (canApply("overview_layout") && !state._draggingOverviewWindow) {
       state.overviewLayout = normalizeOverviewLayout(prefs.overview_layout);
       safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
       applyOverviewLayout({ persist: false, skipServer: true });
@@ -4483,120 +4484,11 @@
     }
   }
 
-  // Snap guides & floating badges
-  let _snapGuideEls = [];
-  function clearSnapGuides() {
-    _snapGuideEls.forEach((el) => el.remove());
-    _snapGuideEls = [];
-  }
-  function renderSnapGuides(guides) {
-    clearSnapGuides();
-    const canvas = $("ov-live-content");
-    if (!canvas || !guides) return;
-    (guides.v || []).forEach((x) => {
-      const el = document.createElement("div");
-      el.className = "canvas-snap-guide-v";
-      el.style.left = `${Math.round(x)}px`;
-      canvas.appendChild(el);
-      _snapGuideEls.push(el);
-    });
-    (guides.h || []).forEach((y) => {
-      const el = document.createElement("div");
-      el.className = "canvas-snap-guide-h";
-      el.style.top = `${Math.round(y)}px`;
-      canvas.appendChild(el);
-      _snapGuideEls.push(el);
-    });
-  }
-
-  function computeSnappedRect(winId, rect, { resizeDirs = "", disableSnap = false } = {}) {
-    if (disableSnap) return { x: rect.x, y: rect.y, w: rect.w, h: rect.h, guides: { v: [], h: [] } };
-    const canvas = $("ov-live-content");
-    const canvasRect = canvas && typeof canvas.getBoundingClientRect === "function"
-      ? canvas.getBoundingClientRect()
-      : { left: 0, top: 0, width: 1400, height: 760 };
-    const vEdges = [0, Math.round(canvasRect.width)];
-    const hEdges = [0];
-    ALL_OVERVIEW_WINS.forEach((id) => {
-      if (id === winId) return;
-      const sib = getOverviewWindowEl(id);
-      if (!isOverviewWindowVisible(sib) || typeof sib.getBoundingClientRect !== "function") return;
-      const r = sib.getBoundingClientRect();
-      const sx = Math.round(r.left - canvasRect.left);
-      const sy = Math.round(r.top - canvasRect.top);
-      const sr = sx + Math.round(r.width);
-      const sb = sy + Math.round(r.height);
-      vEdges.push(sx, sr, sx - CANVAS_SNAP_GAP, sr + CANVAS_SNAP_GAP);
-      hEdges.push(sy, sb, sy - CANVAS_SNAP_GAP, sb + CANVAS_SNAP_GAP);
-    });
-
-    const findBest = (val, edges) => {
-      let best = null;
-      let bestDist = CANVAS_SNAP_THRESH + 1;
-      edges.forEach((e) => {
-        const d = Math.abs(val - e);
-        if (d <= CANVAS_SNAP_THRESH && d < bestDist) {
-          bestDist = d;
-          best = e;
-        }
-      });
-      return best;
-    };
-
-    let { x, y, w, h } = rect;
-    const guides = { v: [], h: [] };
-
-    if (!resizeDirs) {
-      const sL = findBest(x, vEdges);
-      const sR = findBest(x + w, vEdges);
-      if (sL !== null && (sR === null || Math.abs(sL - x) <= Math.abs(sR - (x + w)))) {
-        x = Math.max(0, sL);
-        guides.v.push(sL);
-      } else if (sR !== null) {
-        x = Math.max(0, sR - w);
-        guides.v.push(sR);
-      }
-      const sT = findBest(y, hEdges);
-      const sB = h !== null ? findBest(y + h, hEdges) : null;
-      if (sT !== null && (sB === null || Math.abs(sT - y) <= Math.abs(sB - (y + h)))) {
-        y = Math.max(0, sT);
-        guides.h.push(sT);
-      } else if (sB !== null) {
-        y = Math.max(0, sB - h);
-        guides.h.push(sB);
-      }
-    } else {
-      const minW = minWidthForWin(winId);
-      if (resizeDirs.includes("w")) {
-        const sL = findBest(x, vEdges);
-        if (sL !== null && x + w - sL >= minW) {
-          w = x + w - sL;
-          x = Math.max(0, sL);
-          guides.v.push(sL);
-        }
-      } else if (resizeDirs.includes("e")) {
-        const sR = findBest(x + w, vEdges);
-        if (sR !== null && sR - x >= minW) {
-          w = sR - x;
-          guides.v.push(sR);
-        }
-      }
-      if (resizeDirs.includes("n") && h !== null) {
-        const sT = findBest(y, hEdges);
-        if (sT !== null && y + h - sT >= CANVAS_MIN_H) {
-          h = y + h - sT;
-          y = Math.max(0, sT);
-          guides.h.push(sT);
-        }
-      } else if (resizeDirs.includes("s") && h !== null) {
-        const sB = findBest(y + h, hEdges);
-        if (sB !== null && sB - y >= CANVAS_MIN_H) {
-          h = sB - y;
-          guides.h.push(sB);
-        }
-      }
-    }
-    return { x, y, w, h, guides };
+  // Optional 12px grid snap when holding Shift (1:1 free pixels by default)
+  function maybeGridSnap(val, gridOn) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 0;
+    return gridOn ? Math.round(n / CANVAS_SNAP_GAP) * CANVAS_SNAP_GAP : Math.round(n);
   }
 
   let _winSizeBadgeEl = null;
@@ -4638,15 +4530,24 @@
     bringOverviewWindowToFront(winId, { persist: false });
     const g = state.overviewLayout.windows[winId];
     const r = el.getBoundingClientRect();
+    const pointerId = ev.pointerId;
     const startX = ev.clientX;
     const startY = ev.clientY;
     const origX = g.x;
     const origY = g.y;
     const origW = Math.round(r.width);
     const origH = Math.round(r.height);
+    const origCustomH = g.h;
     const minW = minWidthForWin(winId);
     let moved = false;
-    let finalRect = { x: origX, y: origY, w: origW, h: g.h };
+    let ended = false;
+
+    state._draggingOverviewWindow = winId;
+    try {
+      if (handleEl && typeof handleEl.setPointerCapture === "function") {
+        handleEl.setPointerCapture(pointerId);
+      }
+    } catch (_e) {}
 
     document.documentElement.style.setProperty("--win-drag-pointer", pointerMap[dir]);
     document.body.classList.add("is-resizing-win");
@@ -4654,33 +4555,40 @@
     if (handleEl) handleEl.classList.add("is-dragging");
 
     const onMove = (mEv) => {
+      if (ended) return;
+      if (typeof mEv.buttons === "number" && (mEv.buttons & 1) === 0) {
+        onUp(false);
+        return;
+      }
       const dx = mEv.clientX - startX;
       const dy = mEv.clientY - startY;
       if (!moved && Math.hypot(dx, dy) < 2) return;
       moved = true;
+      const gridOn = Boolean(mEv.shiftKey);
       let nx = origX;
       let ny = origY;
       let nw = origW;
-      let nh = dir.includes("n") || dir.includes("s") ? origH : g.h;
-      if (dir.includes("e")) nw = Math.max(minW, Math.round(origW + dx));
+      let nh = dir.includes("n") || dir.includes("s") ? origH : origCustomH;
+      if (dir.includes("e")) {
+        nw = Math.max(minW, maybeGridSnap(origW + dx, gridOn));
+      }
       if (dir.includes("w")) {
-        const clamped = Math.max(minW, Math.round(origW - dx));
+        const clamped = Math.max(minW, maybeGridSnap(origW - dx, gridOn));
         nx = Math.max(0, origX + (origW - clamped));
         nw = clamped;
       }
-      if (dir.includes("s")) nh = Math.max(CANVAS_MIN_H, Math.round(origH + dy));
+      if (dir.includes("s")) {
+        nh = Math.max(CANVAS_MIN_H, maybeGridSnap(origH + dy, gridOn));
+      }
       if (dir.includes("n")) {
-        const clampedH = Math.max(CANVAS_MIN_H, Math.round(origH - dy));
+        const clampedH = Math.max(CANVAS_MIN_H, maybeGridSnap(origH - dy, gridOn));
         ny = Math.max(0, origY + (origH - clampedH));
         nh = clampedH;
       }
-      const snapped = computeSnappedRect(
+      state.overviewLayout.windows[winId] = clampWinGeom(
         winId,
-        { x: nx, y: ny, w: nw, h: nh },
-        { resizeDirs: dir, disableSnap: Boolean(mEv.altKey) }
+        Object.assign({}, g, { x: nx, y: ny, w: nw, h: nh })
       );
-      finalRect = { x: snapped.x, y: snapped.y, w: snapped.w, h: snapped.h };
-      state.overviewLayout.windows[winId] = clampWinGeom(winId, Object.assign({}, g, finalRect));
       const applied = state.overviewLayout.windows[winId];
       el.style.setProperty("--wx", `${applied.x}px`);
       el.style.setProperty("--wy", `${applied.y}px`);
@@ -4690,29 +4598,54 @@
         el.classList.add("has-custom-height");
       }
       updateFreeCanvasHeight();
-      renderSnapGuides(snapped.guides);
       const dispH = applied.h !== null && applied.h !== undefined ? `${applied.h}px` : "auto";
       showWinSizeBadge(`${applied.w} × ${dispH}`, mEv.clientX, mEv.clientY);
     };
 
-    const onUp = () => {
+    const onKeyDown = (kEv) => {
+      if (kEv.key === "Escape") {
+        kEv.preventDefault();
+        onUp(true);
+      }
+    };
+
+    const onEndEvent = () => onUp(false);
+
+    const onUp = (cancelled = false) => {
+      if (ended) return;
+      ended = true;
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointerup", onEndEvent);
+      window.removeEventListener("pointercancel", onEndEvent);
+      window.removeEventListener("blur", onEndEvent);
+      window.removeEventListener("keydown", onKeyDown);
+      try {
+        if (handleEl && typeof handleEl.releasePointerCapture === "function") {
+          handleEl.releasePointerCapture(pointerId);
+        }
+      } catch (_e) {}
       document.body.classList.remove("is-resizing-win");
       document.documentElement.style.removeProperty("--win-drag-pointer");
       el.classList.remove("is-win-resizing");
       if (handleEl) handleEl.classList.remove("is-dragging");
-      clearSnapGuides();
       hideWinSizeBadge();
-      if (moved) {
+      state._draggingOverviewWindow = null;
+      if (cancelled === true) {
+        state.overviewLayout.windows[winId] = clampWinGeom(
+          winId,
+          Object.assign({}, g, { x: origX, y: origY, w: origW, h: origCustomH })
+        );
+        applyOverviewLayout({ persist: false });
+      } else if (moved) {
         applyOverviewLayout({ persist: true });
       }
     };
 
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointerup", onEndEvent);
+    window.addEventListener("pointercancel", onEndEvent);
+    window.addEventListener("blur", onEndEvent);
+    window.addEventListener("keydown", onKeyDown);
   }
 
   function startFreeWindowDrag(ev, winId) {
@@ -4723,67 +4656,111 @@
     }
     const el = getOverviewWindowEl(winId);
     if (!el) return;
+    ev.preventDefault();
+    const captureTarget = ev.currentTarget instanceof Element ? ev.currentTarget : el;
+    const pointerId = ev.pointerId;
     const startX = ev.clientX;
     const startY = ev.clientY;
     let active = false;
+    let ended = false;
     let origX = 0;
     let origY = 0;
-    let origW = 0;
-    let origH = 0;
+    let grabOffsetX = 0;
+    let grabOffsetY = 0;
 
     const onMove = (mEv) => {
+      if (ended) return;
+      if (typeof mEv.buttons === "number" && (mEv.buttons & 1) === 0) {
+        onUp(false);
+        return;
+      }
       const dx = mEv.clientX - startX;
       const dy = mEv.clientY - startY;
       if (!active) {
-        if (Math.hypot(dx, dy) < 5) return;
+        if (Math.hypot(dx, dy) < 3) return;
         active = true;
         promoteToFreeCanvas();
         bringOverviewWindowToFront(winId, { persist: false });
+        state._draggingOverviewWindow = winId;
+        try {
+          if (captureTarget && typeof captureTarget.setPointerCapture === "function") {
+            captureTarget.setPointerCapture(pointerId);
+          }
+        } catch (_e) {}
+        try {
+          const sel = window.getSelection && window.getSelection();
+          if (sel) sel.removeAllRanges();
+        } catch (_e) {}
         const g = state.overviewLayout.windows[winId];
-        const r = el.getBoundingClientRect();
+        const canvas = $("ov-live-content");
+        const canvasRect = canvas && typeof canvas.getBoundingClientRect === "function"
+          ? canvas.getBoundingClientRect()
+          : { left: 0, top: 0 };
         origX = g.x;
         origY = g.y;
-        origW = Math.round(r.width);
-        origH = Math.round(r.height);
+        grabOffsetX = startX - canvasRect.left - origX;
+        grabOffsetY = startY - canvasRect.top - origY;
         el.classList.add("is-win-dragging");
         document.body.classList.add("is-resizing-win");
         document.documentElement.style.setProperty("--win-drag-pointer", "grabbing");
       }
       mEv.preventDefault();
-      const snapped = computeSnappedRect(
-        winId,
-        {
-          x: Math.max(0, Math.round(origX + dx)),
-          y: Math.max(0, Math.round(origY + dy)),
-          w: origW,
-          h: origH,
-        },
-        { disableSnap: Boolean(mEv.altKey) }
-      );
+      const canvas = $("ov-live-content");
+      const curCanvasRect = canvas && typeof canvas.getBoundingClientRect === "function"
+        ? canvas.getBoundingClientRect()
+        : { left: 0, top: 0 };
+      const gridOn = Boolean(mEv.shiftKey);
+      const rawX = Math.max(0, mEv.clientX - curCanvasRect.left - grabOffsetX);
+      const rawY = Math.max(0, mEv.clientY - curCanvasRect.top - grabOffsetY);
       const g = state.overviewLayout.windows[winId];
-      g.x = Math.max(0, Math.min(CANVAS_MAX_X, snapped.x));
-      g.y = Math.max(0, Math.min(CANVAS_MAX_Y, snapped.y));
+      g.x = Math.max(0, Math.min(CANVAS_MAX_X, maybeGridSnap(rawX, gridOn)));
+      g.y = Math.max(0, Math.min(CANVAS_MAX_Y, maybeGridSnap(rawY, gridOn)));
       el.style.setProperty("--wx", `${g.x}px`);
       el.style.setProperty("--wy", `${g.y}px`);
-      renderSnapGuides(snapped.guides);
       updateFreeCanvasHeight();
     };
 
-    const onUp = () => {
+    const onKeyDown = (kEv) => {
+      if (kEv.key === "Escape") {
+        kEv.preventDefault();
+        onUp(true);
+      }
+    };
+
+    const onEndEvent = () => onUp(false);
+
+    const onUp = (cancelled = false) => {
+      if (ended) return;
+      ended = true;
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointerup", onEndEvent);
+      window.removeEventListener("pointercancel", onEndEvent);
+      window.removeEventListener("blur", onEndEvent);
+      window.removeEventListener("keydown", onKeyDown);
+      try {
+        if (captureTarget && typeof captureTarget.releasePointerCapture === "function") {
+          captureTarget.releasePointerCapture(pointerId);
+        }
+      } catch (_e) {}
       if (!active) return;
       el.classList.remove("is-win-dragging");
       document.body.classList.remove("is-resizing-win");
       document.documentElement.style.removeProperty("--win-drag-pointer");
-      clearSnapGuides();
-      applyOverviewLayout({ persist: true });
+      state._draggingOverviewWindow = null;
+      if (cancelled === true && state.overviewLayout.windows && state.overviewLayout.windows[winId]) {
+        state.overviewLayout.windows[winId].x = origX;
+        state.overviewLayout.windows[winId].y = origY;
+        applyOverviewLayout({ persist: false });
+      } else {
+        applyOverviewLayout({ persist: true });
+      }
     };
 
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointerup", onEndEvent);
+    window.addEventListener("pointercancel", onEndEvent);
+    window.addEventListener("blur", onEndEvent);
+    window.addEventListener("keydown", onKeyDown);
   }
 
   function initOverviewComposability() {
@@ -4822,6 +4799,7 @@
         ? (typeof el.querySelector === "function" ? el.querySelector(".rail-head") : null)
         : (typeof el.querySelector === "function" ? el.querySelector(`[data-win-drag-handle="${winId}"]`) : null);
       if (dragHandle) {
+        dragHandle.addEventListener("dragstart", (ev) => ev.preventDefault());
         dragHandle.addEventListener("pointerdown", (ev) => startFreeWindowDrag(ev, winId));
       }
     });
@@ -4892,6 +4870,12 @@
     const bindGutterPointerDnd = (listId) => {
       const listEl = $(listId);
       if (!listEl) return;
+      listEl.addEventListener("dragstart", (ev) => {
+        const t = ev.target instanceof Element ? ev.target : null;
+        if (t && t.closest(".feed-harness-summary")) {
+          ev.preventDefault();
+        }
+      });
       listEl.addEventListener("pointerdown", (ev) => {
         if (ev.button !== 0) return;
         const t = ev.target instanceof Element ? ev.target : null;
@@ -4903,11 +4887,19 @@
         const gKey = grp.getAttribute("data-feed-group-key") || "";
         if (!GUTTER_GROUP_KEY_RE.test(gKey)) return;
 
+        const pointerId = ev.pointerId;
         const startX = ev.clientX;
         const startY = ev.clientY;
-        const labelSpan = summary.querySelector(".feed-harness-summary-left span:nth-of-type(3)");
-        const ghostLabel = (labelSpan && labelSpan.textContent) || gKey;
+        const leftSummary = summary.querySelector(".feed-harness-summary-left");
+        let ghostLabel = gKey;
+        if (leftSummary && typeof leftSummary.cloneNode === "function") {
+          const clone = leftSummary.cloneNode(true);
+          clone.querySelectorAll(".harness-drag-grip, .harness-role-tag").forEach((n) => n.remove());
+          const cleaned = String(clone.textContent || "").trim();
+          if (cleaned) ghostLabel = cleaned;
+        }
         let active = false;
+        let ended = false;
         let ghostEl = null;
         let dropSide = null;
         let beforeKey = null;
@@ -4937,6 +4929,23 @@
               break;
             }
           }
+          if (!matched) {
+            const pad = 28;
+            let bestDist = Infinity;
+            for (const c of cands) {
+              if (!c.shell) continue;
+              const r = c.shell.getBoundingClientRect();
+              if (px >= r.left - pad && px <= r.right + pad && py >= r.top - pad && py <= r.bottom + pad) {
+                const dx = px < r.left ? r.left - px : px > r.right ? px - r.right : 0;
+                const dy = py < r.top ? r.top - py : py > r.bottom ? py - r.bottom : 0;
+                const dist = Math.hypot(dx, dy);
+                if (dist < bestDist) {
+                  bestDist = dist;
+                  matched = c;
+                }
+              }
+            }
+          }
           if (!matched) return;
           dropSide = matched.side;
           matched.shell.classList.add("is-gutter-drop-target");
@@ -4961,11 +4970,25 @@
         };
 
         const onMove = (mEv) => {
+          if (ended) return;
+          if (typeof mEv.buttons === "number" && (mEv.buttons & 1) === 0) {
+            onUp(false);
+            return;
+          }
           if (!active) {
-            if (Math.hypot(mEv.clientX - startX, mEv.clientY - startY) < 6) return;
+            if (Math.hypot(mEv.clientX - startX, mEv.clientY - startY) < 5) return;
             active = true;
             state._draggingHarnessGroup = gKey;
             state._pendingFeedRenderAfterDrag = false;
+            try {
+              if (summary && typeof summary.setPointerCapture === "function") {
+                summary.setPointerCapture(pointerId);
+              }
+            } catch (_e) {}
+            try {
+              const sel = window.getSelection && window.getSelection();
+              if (sel) sel.removeAllRanges();
+            } catch (_e) {}
             document.body.classList.add("is-resizing-win");
             document.documentElement.style.setProperty("--win-drag-pointer", "grabbing");
             ghostEl = document.createElement("div");
@@ -4981,10 +5004,28 @@
           hitTest(mEv.clientX, mEv.clientY);
         };
 
-        const onUp = () => {
+        const onKeyDown = (kEv) => {
+          if (kEv.key === "Escape") {
+            kEv.preventDefault();
+            onUp(true);
+          }
+        };
+
+        const onEndEvent = () => onUp(false);
+
+        const onUp = (cancelled = false) => {
+          if (ended) return;
+          ended = true;
           window.removeEventListener("pointermove", onMove);
-          window.removeEventListener("pointerup", onUp);
-          window.removeEventListener("pointercancel", onUp);
+          window.removeEventListener("pointerup", onEndEvent);
+          window.removeEventListener("pointercancel", onEndEvent);
+          window.removeEventListener("blur", onEndEvent);
+          window.removeEventListener("keydown", onKeyDown);
+          try {
+            if (summary && typeof summary.releasePointerCapture === "function") {
+              summary.releasePointerCapture(pointerId);
+            }
+          } catch (_e) {}
           if (ghostEl) {
             ghostEl.remove();
             ghostEl = null;
@@ -4998,7 +5039,7 @@
             suppressSummaryClick = false;
           }, 0);
           state._draggingHarnessGroup = null;
-          if (dropSide) {
+          if (cancelled !== true && dropSide) {
             state._pendingFeedRenderAfterDrag = false;
             moveHarnessGroupToGutter(gKey, dropSide, { beforeKey, afterKey, persist: true });
           } else if (state._pendingFeedRenderAfterDrag && state.overview) {
@@ -5008,8 +5049,10 @@
         };
 
         window.addEventListener("pointermove", onMove);
-        window.addEventListener("pointerup", onUp);
-        window.addEventListener("pointercancel", onUp);
+        window.addEventListener("pointerup", onEndEvent);
+        window.addEventListener("pointercancel", onEndEvent);
+        window.addEventListener("blur", onEndEvent);
+        window.addEventListener("keydown", onKeyDown);
       });
     };
 
