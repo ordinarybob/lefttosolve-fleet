@@ -485,34 +485,49 @@ class ExecGuard:
     def _make_preexec_fn(self, timeout_sec: float) -> Callable[[], None] | None:
         if os.name != "posix":
             return None
+        import resource
+
         mem_bytes = self.max_ram_mb * 1024 * 1024
         cpu_limit = max(1, math.ceil(timeout_sec)) + 5
         fsize_limit = max(self.max_output_bytes * 4, _MIN_RLIMIT_FSIZE_BYTES)
+        is_linux = sys.platform.startswith("linux")
+
+        def _set_cap(res_id: int, target: int, *, best_effort: bool = False) -> None:
+            try:
+                soft_cur, hard_cur = resource.getrlimit(res_id)
+                eff_hard = (
+                    target
+                    if hard_cur == resource.RLIM_INFINITY or hard_cur < 0
+                    else min(target, hard_cur)
+                )
+                eff_soft = (
+                    min(soft_cur, eff_hard)
+                    if (soft_cur != resource.RLIM_INFINITY and soft_cur >= 0)
+                    else eff_hard
+                )
+                resource.setrlimit(res_id, (eff_soft, eff_hard))
+            except (OSError, ValueError):
+                if not best_effort:
+                    raise
 
         def _apply_limits() -> None:
-            import resource
-
             os.setsid()
-            _soft_as, hard_as = resource.getrlimit(resource.RLIMIT_AS)
-            target_as = mem_bytes if hard_as == resource.RLIM_INFINITY else min(mem_bytes, hard_as)
-            resource.setrlimit(resource.RLIMIT_AS, (target_as, target_as))
-
-            _soft_cpu, hard_cpu = resource.getrlimit(resource.RLIMIT_CPU)
-            target_cpu = cpu_limit if hard_cpu == resource.RLIM_INFINITY else min(cpu_limit, hard_cpu)
-            resource.setrlimit(resource.RLIMIT_CPU, (target_cpu, target_cpu))
-
-            nproc_res = getattr(resource, "RLIMIT_NPROC", None)
-            if nproc_res is not None:
-                soft_nproc, hard_nproc = resource.getrlimit(nproc_res)
-                cap_nproc = _DEFAULT_RLIMIT_NPROC if hard_nproc == resource.RLIM_INFINITY else min(_DEFAULT_RLIMIT_NPROC, hard_nproc)
-                target_nproc = min(soft_nproc, cap_nproc) if soft_nproc > 0 else cap_nproc
-                resource.setrlimit(nproc_res, (target_nproc, target_nproc))
-
-            fsize_res = getattr(resource, "RLIMIT_FSIZE", None)
-            if fsize_res is not None:
-                _soft_fs, hard_fs = resource.getrlimit(fsize_res)
-                target_fs = fsize_limit if hard_fs == resource.RLIM_INFINITY else min(fsize_limit, hard_fs)
-                resource.setrlimit(fsize_res, (target_fs, target_fs))
+            # Linux enforces full fail-closed rlimits; macOS/XNU rejects RLIMIT_AS
+            # below dyld shared-cache virtual mappings and shares RLIMIT_NPROC per UID.
+            if is_linux:
+                _set_cap(resource.RLIMIT_AS, mem_bytes, best_effort=False)
+                _set_cap(resource.RLIMIT_CPU, cpu_limit, best_effort=False)
+                nproc_res = getattr(resource, "RLIMIT_NPROC", None)
+                if nproc_res is not None:
+                    _set_cap(nproc_res, _DEFAULT_RLIMIT_NPROC, best_effort=False)
+                fsize_res = getattr(resource, "RLIMIT_FSIZE", None)
+                if fsize_res is not None:
+                    _set_cap(fsize_res, fsize_limit, best_effort=False)
+            else:
+                _set_cap(resource.RLIMIT_CPU, cpu_limit, best_effort=True)
+                fsize_res = getattr(resource, "RLIMIT_FSIZE", None)
+                if fsize_res is not None:
+                    _set_cap(fsize_res, fsize_limit, best_effort=True)
 
         return _apply_limits
 

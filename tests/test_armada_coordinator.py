@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -932,12 +934,20 @@ class TestArmadaCoordinatorServerHTTP(unittest.TestCase):
         for _ in range(4):
             self.assertTrue(self.server._large_release_sem.acquire(blocking=False))
         try:
-            st, err_busy = _http_json(
-                f"{self.base}/v1/armada/claims/release",
-                method="POST",
-                headers=hdr_a,
-                raw_body=b'{"problem_id":"p-own","worker_id":"shared-w","start_id":1,"pad":"' + (b"x" * (1024 * 1024 + 64)) + b'"}',
-            )
+            parsed_base = urllib.parse.urlparse(self.base)
+            conn = http.client.HTTPConnection(str(parsed_base.hostname), int(parsed_base.port or 80), timeout=5.0)
+            try:
+                conn.putrequest("POST", "/v1/armada/claims/release")
+                for hk, hv in hdr_a.items():
+                    conn.putheader(hk, hv)
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(1024 * 1024 + 128))
+                conn.endheaders()
+                resp = conn.getresponse()
+                st = int(resp.status)
+                err_busy = json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
             self.assertEqual(st, 503)
             self.assertEqual(err_busy["error"], "server_busy")
         finally:
