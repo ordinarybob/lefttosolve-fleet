@@ -1303,15 +1303,15 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertEqual(w1["active_seconds_since_solve"], 0.0)
         self.assertFalse(any(f.startswith(("MILESTONE_STALL", "IDLE_OR_STALLED")) for f in w1["flags"]), w1["flags"])
 
-        # 2. Freshly started CLI worker (10m ago) with stale 7500s & 4h heartbeat clamps to <= 610s
+        # 2. Freshly started CLI worker (8m ago) with stale 7500s & 4h heartbeat clamps to <= 490s
         hb_p = self.cfg.paths.heartbeats_dir / "a.json"
         hb_p.parent.mkdir(parents=True, exist_ok=True)
         hb_p.write_text(json.dumps({"worker": "a", "ts_epoch": now - 14400.0, "kind": "old"}), encoding="utf-8")
         _seed_stale_state(active_sec=7500.0, was_running=True, last_started=0.0)
-        with mock.patch("lts_fleet.harnesses.dispatch.pool_runtime_status", return_value=_fake_pool_status(True, now - 600.0)):
+        with mock.patch("lts_fleet.harnesses.dispatch.pool_runtime_status", return_value=_fake_pool_status(True, now - 480.0)):
             rep2 = overseer.run_audit(self.cfg, host=host, read_only=False)
         w2 = next(w for w in rep2["workers"] if w["worker"] == "a")
-        self.assertLessEqual(float(w2["active_seconds_since_solve"]), 610.0)
+        self.assertLessEqual(float(w2["active_seconds_since_solve"]), 490.0)
         self.assertFalse(any(f.startswith(("MILESTONE_STALL", "IDLE_OR_STALLED")) for f in w2["flags"]), w2["flags"])
 
         # 3. Worker resuming 5m ago with stale pre-pause 7500s clamps to <= 310s
@@ -1447,13 +1447,17 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertTrue(rec_b.exists())
         rec_b.unlink(missing_ok=True)
 
-        # 2. _worker_hung_silent_sec requires ALL signals stale >= 30m
+        # 2. _worker_hung_silent_sec uses 10m threshold (600s) and requires ALL signals stale >= 10m
+        self.assertEqual(hygiene._HUNG_WORKER_RECYCLE_SEC, 600.0)
         now = time.time()
         old_iso = datetime.fromtimestamp(now - 3600.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
         fresh_iso = datetime.fromtimestamp(now - 300.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
         log_old = self.cfg.paths.root / "hung_a.log"
         log_old.write_text("silence\n", encoding="utf-8")
-        os.utime(log_old, (now - 2400.0, now - 2400.0))
+        os.utime(log_old, (now - 660.0, now - 660.0))
+        log_7m = self.cfg.paths.root / "silent_7m.log"
+        log_7m.write_text("thinking\n", encoding="utf-8")
+        os.utime(log_7m, (now - 420.0, now - 420.0))
         log_fresh = self.cfg.paths.root / "fresh_b.log"
         log_fresh.write_text("active\n", encoding="utf-8")
 
@@ -1461,17 +1465,18 @@ class TestDevTelemetry(unittest.TestCase):
         hb_dir.mkdir(parents=True, exist_ok=True)
         hb_a = hb_dir / "a.json"
         hb_a.write_text("{}", encoding="utf-8")
-        os.utime(hb_a, (now - 2400.0, now - 2400.0))
+        os.utime(hb_a, (now - 660.0, now - 660.0))
 
         we_hung = {"worker": "a", "running": True, "cooling_down": False, "started_at": old_iso, "log_path": str(log_old)}
         self.assertIsNotNone(hygiene._worker_hung_silent_sec(self.cfg, we_hung, now=now, active_slot_workers=set(), locks_by_worker={}))
+        self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, {**we_hung, "log_path": str(log_7m)}, now=now, active_slot_workers=set(), locks_by_worker={}))
         self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, we_hung, now=now, active_slot_workers={"a"}, locks_by_worker={}))
         self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, {**we_hung, "started_at": fresh_iso}, now=now, active_slot_workers=set(), locks_by_worker={}))
         self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, {**we_hung, "log_path": str(log_fresh)}, now=now, active_slot_workers=set(), locks_by_worker={}))
         self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, we_hung, now=now, active_slot_workers=set(), locks_by_worker={"a": [{"heartbeat_age_min": 5.0, "age_min": 40.0}]}))
         os.utime(hb_a, (now - 60.0, now - 60.0))
         self.assertIsNone(hygiene._worker_hung_silent_sec(self.cfg, we_hung, now=now, active_slot_workers=set(), locks_by_worker={}))
-        os.utime(hb_a, (now - 2400.0, now - 2400.0))
+        os.utime(hb_a, (now - 660.0, now - 660.0))
 
         # 3. run_hygiene_tick stops and restarts ONLY hung worker "a", leaving fresh worker "b" untouched
         rt_payload = {

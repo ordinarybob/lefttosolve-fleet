@@ -237,9 +237,13 @@ _FAMOUS_ROOT_SLUGS: tuple[str, ...] = (
 _HIGH_YIELD_ROOT_FAMILIES: frozenset[str] = frozenset(
     {"mo", "mse", "arxiv", "opg", "oeis", "erdos", "wp", "burdzy", "aist"}
 )
+_ANTI_SPAM_MAX_DEPTH = 10
 DEFAULT_FLEET_STRATEGY: dict[str, Any] = {
     "primary_mode": "tree",
     "max_depth": 3,
+    "allow_deep_closers": True,
+    "deep_closer_max_open": 2,
+    "deep_closer_max_depth": 6,
     "prefer_fast_wins": True,
     "prefer_untouched_gems": True,
     "avoid_h4_leftovers": True,
@@ -280,9 +284,16 @@ def _normalize_family_list(raw: Any) -> list[str]:
 
 def _normalize_strategy_dict(cfg: FleetConfig, raw: Any, *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
     block_depth = _safe_int(cfg.data.get("discovery", {}).get("block_depth_gte"), 4)
-    max_allowed_depth = max(1, min(10, block_depth - 1))
+    explicit_depth = (
+        (isinstance(raw, dict) and raw.get("max_depth") is not None)
+        or str((existing or {}).get("updated_by") or "") != "default"
+        or str((raw or {}).get("updated_by") or "") != "default"
+    )
+    max_allowed_depth = (
+        _ANTI_SPAM_MAX_DEPTH if explicit_depth else max(1, min(_ANTI_SPAM_MAX_DEPTH, block_depth - 1))
+    )
     base: dict[str, Any] = dict(DEFAULT_FLEET_STRATEGY)
-    base["max_depth"] = min(3, max_allowed_depth)
+    base["max_depth"] = min(3, max(1, min(_ANTI_SPAM_MAX_DEPTH, block_depth - 1)))
     if isinstance(existing, dict):
         base.update(existing)
     if not isinstance(raw, dict):
@@ -311,7 +322,24 @@ def _normalize_strategy_dict(cfg: FleetConfig, raw: Any, *, existing: dict[str, 
     else:
         out["max_depth"] = max(1, min(max_allowed_depth, _safe_int(out.get("max_depth"), min(3, max_allowed_depth))))
 
-    for bkey in ("prefer_fast_wins", "prefer_untouched_gems", "avoid_h4_leftovers", "include_rescues"):
+    if "deep_closer_max_open" in raw and raw["deep_closer_max_open"] is not None:
+        if isinstance(raw["deep_closer_max_open"], bool):
+            raise ValueError("deep_closer_max_open must be an integer.")
+        out["deep_closer_max_open"] = max(1, min(4, int(raw["deep_closer_max_open"])))
+    else:
+        out["deep_closer_max_open"] = max(1, min(4, _safe_int(out.get("deep_closer_max_open"), 2)))
+
+    if "deep_closer_max_depth" in raw and raw["deep_closer_max_depth"] is not None:
+        if isinstance(raw["deep_closer_max_depth"], bool):
+            raise ValueError("deep_closer_max_depth must be an integer.")
+        out["deep_closer_max_depth"] = max(max(out["max_depth"], 1), min(_ANTI_SPAM_MAX_DEPTH, int(raw["deep_closer_max_depth"])))
+    else:
+        out["deep_closer_max_depth"] = max(
+            max(out["max_depth"], 1),
+            min(_ANTI_SPAM_MAX_DEPTH, _safe_int(out.get("deep_closer_max_depth"), max(out["max_depth"], 6))),
+        )
+
+    for bkey in ("allow_deep_closers", "prefer_fast_wins", "prefer_untouched_gems", "avoid_h4_leftovers", "include_rescues"):
         if bkey in raw and raw[bkey] is not None:
             if not isinstance(raw[bkey], bool):
                 raise ValueError(f"{bkey} must be a boolean.")
@@ -2179,6 +2207,7 @@ def _collect_closure_and_reduction_index(
     *,
     allow_lazy_fetch: bool,
     parse_all_shallow: bool,
+    shallow_max_depth: int | None = None,
     red_mtimes: dict[str, int] | None = None,
     ours_done: set[str] | None = None,
     catalog: dict[str, dict[str, Any]] | None = None,
@@ -2247,13 +2276,14 @@ def _collect_closure_and_reduction_index(
                 body_cache_dirty = True
         return bodies, syntax_clean
 
+    tree_parse_limit = max_depth if shallow_max_depth is None else shallow_max_depth
     for rid in reds:
         try:
             safe_rid = validate_problem_id(rid)
         except ValueError:
             continue
         depth = reduction_depth(safe_rid)
-        need_for_tree = parse_all_shallow and depth <= max_depth
+        need_for_tree = parse_all_shallow and depth <= tree_parse_limit
         need_for_closure = safe_rid in closure_needed
         if not need_for_tree and not need_for_closure:
             continue
@@ -2263,7 +2293,7 @@ def _collect_closure_and_reduction_index(
             rmtime = red_mtimes.get(safe_rid) if red_mtimes is not None else None
             bodies, syntax_clean = _load_or_cache_bodies(safe_rid, entry[0], entry[1], rmtime)
             _record_parsed(safe_rid, bodies, syntax_clean)
-        elif allow_lazy_fetch and need_for_tree and has_git and safe_rid not in neg_cache:
+        elif allow_lazy_fetch and (need_for_tree or (need_for_closure and depth <= max_depth)) and has_git and safe_rid not in neg_cache:
             pending_fetch.append((safe_rid, depth))
 
     # Prioritize P0/known closers, then depth-stratified (45% d3 / 35% d2 / 20% d1), family-diversified fetches
@@ -2355,8 +2385,21 @@ def refresh_queues_coordinated(
     git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
 
     block_depth = _safe_int(cfg.data.get("discovery", {}).get("block_depth_gte"), 4)
-    eff_max_depth = min(max_depth, max(0, block_depth - 1))
-    p01_max_depth = min(max(eff_max_depth, 3), max(0, block_depth - 1))
+    strategy = load_fleet_strategy(cfg)
+    allow_deep_closers = bool(strategy.get("allow_deep_closers", True))
+    deep_closer_max_depth = max(1, min(_ANTI_SPAM_MAX_DEPTH, _safe_int(strategy.get("deep_closer_max_depth"), 6)))
+    if max_depth == 0:
+        eff_max_depth = 0
+        p01_max_depth = 0
+        closure_scan_max_depth = 0
+    elif strategy.get("updated_by") != "default":
+        eff_max_depth = max(1, min(_ANTI_SPAM_MAX_DEPTH, _safe_int(strategy.get("max_depth"), max_depth)))
+        p01_max_depth = max(eff_max_depth, min(3, max(0, block_depth - 1)))
+        closure_scan_max_depth = max(p01_max_depth, deep_closer_max_depth) if allow_deep_closers else p01_max_depth
+    else:
+        eff_max_depth = min(max_depth, max(0, block_depth - 1))
+        p01_max_depth = min(max(eff_max_depth, 3), max(0, block_depth - 1))
+        closure_scan_max_depth = max(p01_max_depth, deep_closer_max_depth) if allow_deep_closers else p01_max_depth
 
     t_start = time.monotonic()
     sync_s = 0.0
@@ -2441,11 +2484,12 @@ def refresh_queues_coordinated(
     closed_nodes, reduction_graph, bodies_by_rid, verified_rids = _collect_closure_and_reduction_index(
         cfg,
         reds,
-        p01_max_depth,
+        closure_scan_max_depth,
         base_solved,
         local_red_scan,
         allow_lazy_fetch=("tree" in kinds),
         parse_all_shallow=("tree" in kinds),
+        shallow_max_depth=p01_max_depth,
         red_mtimes=local_red_mtimes,
         ours_done=ours_done,
         catalog=catalog,
@@ -2807,13 +2851,17 @@ def _build_tree_queue(
     prefer_fast_wins = bool(strategy.get("prefer_fast_wins", True))
     prefer_untouched = bool(strategy.get("prefer_untouched_gems", True))
     avoid_h4 = bool(strategy.get("avoid_h4_leftovers", True))
+    allow_deep_closers = bool(strategy.get("allow_deep_closers", True))
+    deep_closer_max_open = max(1, min(4, _safe_int(strategy.get("deep_closer_max_open"), 2)))
+    deep_closer_max_depth = max(1, min(_ANTI_SPAM_MAX_DEPTH, _safe_int(strategy.get("deep_closer_max_depth"), 6)))
     boost_fams = set(strategy.get("boost_families") or ())
     suppress_fams = set(strategy.get("suppress_families") or ())
     eff_p01_max = p01_max_depth if p01_max_depth is not None else max_depth
-    if strategy.get("updated_by") != "default":
-        eff_max_depth = max(1, min(eff_p01_max, int(strategy.get("max_depth", max_depth))))
+    if strategy.get("updated_by") != "default" and max_depth > 0:
+        eff_max_depth = max(1, min(_ANTI_SPAM_MAX_DEPTH, _safe_int(strategy.get("max_depth"), max_depth)))
     else:
         eff_max_depth = max_depth
+    scan_depth_limit = max(eff_p01_max, eff_max_depth, deep_closer_max_depth if (allow_deep_closers and eff_max_depth > 0) else 0)
     eff_family_adj = family_adj or {}
     now_ns = time.time_ns()
 
@@ -2856,7 +2904,7 @@ def _build_tree_queue(
         except ValueError:
             continue
         depth = reduction_depth(rid)
-        if depth > eff_p01_max:
+        if depth > scan_depth_limit:
             continue
         root = re.sub(r"\.R\d+.*$", "", rid)
         if _any_lineage_in_set(root, zfc_excluded, twins_map, oma_root) or _any_lineage_in_set(
@@ -2931,9 +2979,20 @@ def _build_tree_queue(
         else:
             tier, prio = "P3_untouched_gems", 3
 
-        # Keep depth beyond eff_max_depth exclusively for P0 own-partial and P1 known/warmup trees
-        if depth > eff_max_depth and tier not in ("P0_own_partial", "P1_curated_catalog"):
-            continue
+        is_deep_closer = bool(
+            depth > eff_max_depth
+            and allow_deep_closers
+            and depth <= deep_closer_max_depth
+            and len(open_hs) <= deep_closer_max_open
+            and (bool(ours_hs) or len(done_hs) > 0)
+        )
+        if depth > eff_max_depth:
+            if is_deep_closer:
+                pass
+            elif depth <= eff_p01_max and tier in ("P0_own_partial", "P1_curated_catalog"):
+                pass
+            else:
+                continue
 
         # Exclude hypotheses already carrying child reductions in untouched P3 gems
         # (non-P3 trees keep them flagged `true_last_leaf=False` with a tractability penalty so closer status stays visible)
@@ -3048,6 +3107,8 @@ def _build_tree_queue(
             item_score += 20.0
         if root_fam in suppress_fams:
             item_score -= 25.0
+        if is_deep_closer:
+            item_score += 12.0 if len(open_hs) == 1 else 6.0
         item_score += eff_family_adj.get(root_fam, 0.0)
         item_score = round(item_score, 2)
 
@@ -3078,6 +3139,8 @@ def _build_tree_queue(
             "hypothesis_scores": hyp_scores,
             "targets": [f"{rid}.{h}" for h in open_hs],
         }
+        if is_deep_closer:
+            rec["deep_closer"] = True
         if needs_fetch:
             rec["needs_fetch"] = True
         if audit_mtime_ns is not None and audit_size is not None:

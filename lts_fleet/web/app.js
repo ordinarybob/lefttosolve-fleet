@@ -11135,8 +11135,6 @@
     setChecked("set-sub-fork-sync", sub.fork_sync_enabled !== false);
 
     setVal("set-disc-int", disc.refresh_interval_sec ?? 480);
-    setVal("set-disc-maxd", disc.max_depth ?? 2);
-    setVal("set-disc-block", disc.block_depth_gte ?? 4);
 
     setChecked("set-hyg-enabled", hyg.enabled !== false);
     setVal("set-hyg-int", hyg.interval_sec ?? 60);
@@ -11146,7 +11144,6 @@
 
     setVal("set-ov-warn", ov.claim_warn_minutes ?? 20);
     setVal("set-ov-stale", ov.claim_stale_minutes ?? 60);
-    setVal("set-ov-idle", ov.idle_warn_minutes ?? 25);
     setVal("set-ov-bytes", ov.max_proof_bytes ?? 1894400);
     setChecked("set-ov-per-harness", ov.per_harness !== false);
     setVal("set-ov-argv", JSON.stringify(ov.nudge_command_argv || []));
@@ -11347,8 +11344,8 @@
       },
       discovery: {
         refresh_interval_sec: numOrRaw("set-disc-int", curDisc.refresh_interval_sec ?? 480),
-        max_depth: numOrRaw("set-disc-maxd", curDisc.max_depth ?? 2),
-        block_depth_gte: numOrRaw("set-disc-block", curDisc.block_depth_gte ?? 4),
+        max_depth: curDisc.max_depth ?? 3,
+        block_depth_gte: curDisc.block_depth_gte ?? 4,
       },
       hygiene: {
         enabled: getChecked("set-hyg-enabled", curHyg.enabled !== false),
@@ -11363,7 +11360,7 @@
       overseer: {
         claim_warn_minutes: numOrRaw("set-ov-warn", curOv.claim_warn_minutes ?? 20),
         claim_stale_minutes: numOrRaw("set-ov-stale", curOv.claim_stale_minutes ?? 60),
-        idle_warn_minutes: numOrRaw("set-ov-idle", curOv.idle_warn_minutes ?? 25),
+        idle_warn_minutes: curOv.idle_warn_minutes ?? 10,
         max_proof_bytes: numOrRaw("set-ov-bytes", curOv.max_proof_bytes ?? 1894400),
         per_harness: getChecked("set-ov-per-harness", curOv.per_harness !== false),
         nudge_command_argv: argvParsed,
@@ -12188,7 +12185,10 @@
 
     let sumText = "Checking local pack state...";
     if (st && st.source === "synced") {
-      sumText = `Installed: v${st.pack_version || "?"}${st.ref ? ` (${st.ref})` : ""}`;
+      const pVer = String(st.pack_version || "?");
+      const pRef = String(st.ref || "").trim();
+      const showRef = Boolean(pRef && pRef !== pVer && pRef !== `v${pVer}`);
+      sumText = `Installed: v${pVer}${showRef ? ` (${pRef})` : ""}`;
     } else if (st && st.source === "bundled" && st.pack_version) {
       sumText = `Bundled snapshot: v${st.pack_version} (not yet loaded online)`;
     } else if (st) {

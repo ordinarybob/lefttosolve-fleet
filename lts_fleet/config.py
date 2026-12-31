@@ -243,7 +243,7 @@ CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
         "review_interval_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 10},
         "claim_warn_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 20},
         "claim_stale_minutes": {"type": "num", "min": 5.0, "max": 10080.0, "default": 60},
-        "idle_warn_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 25},
+        "idle_warn_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 10},
         "max_proof_bytes": {"type": "int", "min": 1024, "max": 16777216, "default": DEFAULT_MAX_PROOF_BYTES},
         "backlog_warn_count": {"type": "int", "min": 1, "max": 1000, "default": 15},
         "backlog_warn_oldest_min": {"type": "num", "min": 1.0, "max": 1440.0, "default": 20},

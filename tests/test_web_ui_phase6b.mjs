@@ -2465,6 +2465,8 @@ test("Settings Cargo Pack card renders status, checks updates, and handles custo
   await sb.exports.runCargoPackLoad(false);
   assert.equal(sb.document.getElementById("cargo-pack-status-badge").textContent, "Loaded v0.2.0");
   assert.equal(sb.document.getElementById("load-cargo-status-badge").textContent, "Loaded v0.2.0");
+  assert.equal(sb.document.getElementById("cargo-pack-status-summary").textContent, "Installed: v0.2.0");
+  assert.equal(sb.document.getElementById("load-cargo-status-summary").textContent, "Installed: v0.2.0");
   assert.equal(sb.document.getElementById("btn-cargo-pack-force-load").classList.contains("hidden"), false);
   assert.equal(sb.document.getElementById("btn-load-cargo-force").classList.contains("hidden"), false);
   assert.match(sb.document.getElementById("cargo-pack-rules-summary").textContent, /failure_clusters/);
@@ -2678,4 +2680,34 @@ test("renderOverview hides rank_of=0, uses Last active for stopped CLI solvers, 
   const tbodyHtml = sb.document.getElementById("ov-workers-tbody").innerHTML;
   assert.match(tbodyHtml, /Last active 12m ago/);
   assert.doesNotMatch(tbodyHtml, /Stopped · 12m ago/);
+});
+
+test("Settings payload preserves dynamic depth and idle defaults without removed DOM fields", () => {
+  const sb = makeSandbox({
+    prefillElements: [["set-disc-int", "input"]],
+  });
+  const poolsBox = sb.document.getElementById("set-pools-list");
+  addPoolRow(sb.document, poolsBox, 0, {
+    name: "default",
+    harness: "codex",
+    workers: 2,
+    tier: "any",
+  });
+  sb.exports.state.settingsPools = [{ name: "default" }];
+  sb.document.getElementById("set-disc-int").value = "480";
+  sb.exports.state.settings = {
+    has_config: true,
+    config_version: "ver-1",
+    config: {
+      discovery: { refresh_interval_sec: 480, max_depth: 3, block_depth_gte: 4 },
+      overseer: { idle_warn_minutes: 10 },
+      pools: [{ name: "default", harness: "codex", workers: 2, tier: "any" }],
+    },
+    validation_bounds: { pools: { workers: { min: 1, max: 64 } } },
+  };
+  const payload = sb.exports.readSettingsFormPayload();
+  assert.ok(payload);
+  assert.equal(payload.discovery.max_depth, 3);
+  assert.equal(payload.discovery.block_depth_gte, 4);
+  assert.equal(payload.overseer.idle_warn_minutes, 10);
 });

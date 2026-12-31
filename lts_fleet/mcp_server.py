@@ -1482,6 +1482,9 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "primary_mode": {"type": "string", "enum": ["tree", "root", "both"]},
                     "max_depth": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "allow_deep_closers": {"type": "boolean"},
+                    "deep_closer_max_open": {"type": "integer", "minimum": 1, "maximum": 4},
+                    "deep_closer_max_depth": {"type": "integer", "minimum": 1, "maximum": 10},
                     "prefer_fast_wins": {"type": "boolean"},
                     "prefer_untouched_gems": {"type": "boolean"},
                     "avoid_h4_leftovers": {"type": "boolean"},
@@ -3216,6 +3219,9 @@ class FleetMcpDispatcher:
             for k in (
                 "primary_mode",
                 "max_depth",
+                "allow_deep_closers",
+                "deep_closer_max_open",
+                "deep_closer_max_depth",
                 "prefer_fast_wins",
                 "prefer_untouched_gems",
                 "avoid_h4_leftovers",

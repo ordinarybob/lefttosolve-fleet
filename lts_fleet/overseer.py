@@ -2840,7 +2840,7 @@ def run_audit(
 
     ov_cfg = cfg.data.get("overseer", {}) if isinstance(cfg.data.get("overseer"), dict) else {}
     claim_warn = _safe_float(ov_cfg.get("claim_warn_minutes", 20), 20.0)
-    idle_warn = _safe_float(ov_cfg.get("idle_warn_minutes", 25), 25.0)
+    idle_warn = _safe_float(ov_cfg.get("idle_warn_minutes", 10), 10.0)
     max_proof_bytes = _safe_int(
         ov_cfg.get("max_proof_bytes", DEFAULT_MAX_PROOF_BYTES),
         DEFAULT_MAX_PROOF_BYTES,
@@ -2884,6 +2884,7 @@ def run_audit(
                     "is_cli": True,
                     "running": bool(w_rec.get("running")),
                     "started_epoch": float(started_ep) if started_ep is not None else 0.0,
+                    "log_path": str(w_rec.get("log_path") or "").strip(),
                 }
     except Exception:
         cli_runtime_by_worker = {}
@@ -3278,8 +3279,19 @@ def run_audit(
             liveness_candidates.append(min(float(lk.get("heartbeat_age_min", lk["age_min"])) for lk in w_locks))
         if w_slot_ages:
             liveness_candidates.append(min(w_slot_ages))
-        if w_is_cli and w_is_running and w_started_ep > 0.0:
-            liveness_candidates.append(max(0.0, (now - w_started_ep) / 60.0))
+        if w_is_cli and w_is_running:
+            if w_started_ep > 0.0:
+                liveness_candidates.append(max(0.0, (now - w_started_ep) / 60.0))
+            lp_raw = str(cli_info.get("log_path") or "").strip() if cli_info else ""
+            if lp_raw:
+                lp_obj = Path(lp_raw)
+                if not _is_link_or_junction(lp_obj) and lp_obj.is_file():
+                    try:
+                        liveness_candidates.append(max(0.0, (now - lp_obj.stat().st_mtime) / 60.0))
+                    except OSError:
+                        pass
+        if latest_code_mtime > 0.0 and latest_code_mtime <= now:
+            liveness_candidates.append(max(0.0, (now - latest_code_mtime) / 60.0))
         if recent_res_ts is not None and recent_res_ts <= now:
             liveness_candidates.append(max(0.0, (now - recent_res_ts) / 60.0))
         liveness_age_min: float | None = round(min(liveness_candidates), 1) if liveness_candidates else None
@@ -3291,9 +3303,10 @@ def run_audit(
             if lk["age_min"] >= claim_warn:
                 flags.append(f"CLAIM_OVER_{int(claim_warn)}M ({lk['problem']}: {lk['age_min']}m)")
 
+        eff_idle_warn = min(idle_warn, 10.0) if (w_is_cli and w_is_running and idle_warn >= 25.0) else idle_warn
         # IDLE_OR_STALLED & MILESTONE_STALL suppressed while cooling down, halted, stopped, or holding an active compile slot
         if not is_cooling and not is_halted and not w_is_stopped:
-            if liveness_age_min is not None and liveness_age_min >= idle_warn and not has_active_compile_slot:
+            if liveness_age_min is not None and liveness_age_min >= eff_idle_warn and not has_active_compile_slot:
                 flags.append(f"IDLE_OR_STALLED ({liveness_age_min}m)")
             if w_active_sec >= milestone_stall_sec and not has_active_compile_slot:
                 flags.append(f"MILESTONE_STALL ({round(w_active_sec / 60.0, 1)}m active without verified solve)")

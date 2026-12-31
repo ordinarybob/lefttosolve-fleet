@@ -2621,6 +2621,101 @@ def _check_active_lock_conflicts(
     return None
 
 
+def _load_active_depth_policy(cfg: FleetConfig) -> dict[str, Any]:
+    """Read active Overseer depth & near-closure policy from `claims/strategy.json` safely."""
+    out: dict[str, Any] = {
+        "updated_by": "default",
+        "max_depth": 3,
+        "allow_deep_closers": True,
+        "deep_closer_max_open": 2,
+        "deep_closer_max_depth": 6,
+    }
+    strat_path = cfg.paths.claims_dir / "strategy.json"
+    if not strat_path.is_file() or is_link_or_junction(strat_path):
+        return out
+    try:
+        raw = json.loads(strat_path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+        if not isinstance(raw, dict):
+            return out
+        out["updated_by"] = str(raw.get("updated_by") or "default").strip() or "default"
+        if isinstance(raw.get("max_depth"), int) and not isinstance(raw.get("max_depth"), bool):
+            out["max_depth"] = max(1, min(10, int(raw["max_depth"])))
+        if isinstance(raw.get("allow_deep_closers"), bool):
+            out["allow_deep_closers"] = raw["allow_deep_closers"]
+        if isinstance(raw.get("deep_closer_max_open"), int) and not isinstance(raw.get("deep_closer_max_open"), bool):
+            out["deep_closer_max_open"] = max(1, min(4, int(raw["deep_closer_max_open"])))
+        if isinstance(raw.get("deep_closer_max_depth"), int) and not isinstance(raw.get("deep_closer_max_depth"), bool):
+            out["deep_closer_max_depth"] = max(out["max_depth"], min(10, int(raw["deep_closer_max_depth"])))
+    except Exception:
+        return out
+    return out
+
+
+def _is_near_closure_target(cfg: FleetConfig, pid: str, *, max_open: int = 2) -> bool:
+    """Return True when `pid` belongs to a partial reduction tree within `max_open` leaves of closure."""
+    tq = cfg.paths.tree_queue
+    if tq.is_file() and not is_link_or_junction(tq):
+        try:
+            qdata = json.loads(tq.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+            items = qdata.get("items") if isinstance(qdata, dict) else None
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    targets = item.get("targets")
+                    if not isinstance(targets, list) or pid not in targets:
+                        continue
+                    if bool(item.get("deep_closer")):
+                        return True
+                    open_hs = item.get("open_hs")
+                    done_hs = item.get("done_hs")
+                    if (
+                        isinstance(open_hs, list)
+                        and 0 < len(open_hs) <= max_open
+                        and (
+                            item.get("tier") in ("P0_own_partial", "P0a_known_closers")
+                            or (isinstance(done_hs, list) and len(done_hs) > 0)
+                        )
+                    ):
+                        return True
+        except Exception:
+            pass
+
+    m = re.match(r"^(.+\.R\d+)\.(H\d+)$", pid)
+    if not m:
+        return False
+    rid, hyp = m.group(1), m.group(2)
+    proved_siblings: set[str] = set()
+    proofs_dir = cfg.paths.oma_root / "proofs"
+    if proofs_dir.is_dir() and not is_link_or_junction(proofs_dir):
+        for pf in proofs_dir.glob(f"{rid}.H*.lean"):
+            pm = re.match(rf"^{re.escape(rid)}\.(H\d+)\.lean$", pf.name)
+            if pm and pm.group(1) != hyp:
+                proved_siblings.add(pm.group(1))
+    done_dir = cfg.paths.handoff_done
+    if done_dir.is_dir() and not is_link_or_junction(done_dir):
+        for df in done_dir.glob(f"*{rid}.H*.lean"):
+            dm = re.search(rf"{re.escape(rid)}\.(H\d+)\.lean$", df.name)
+            if dm and dm.group(1) != hyp:
+                proved_siblings.add(dm.group(1))
+    if not proved_siblings:
+        return False
+    red_file = cfg.paths.oma_root / "reductions" / f"{rid}.lean"
+    if red_file.is_file() and not is_link_or_junction(red_file):
+        try:
+            rtxt = red_file.read_text(encoding="utf-8", errors="replace")
+            all_hs = {
+                a or b or c
+                for a, b, c in re.findall(r"\bdef\s+(H\d+)\b|\btheorem\s+(H\d+)\b|\babbrev\s+(H\d+)\b", rtxt)
+            }
+            if all_hs:
+                remaining = all_hs - proved_siblings
+                return len(remaining) <= max_open
+        except OSError:
+            pass
+    return True
+
+
 def claim_problem(
     cfg: FleetConfig,
     worker: str,
@@ -2694,16 +2789,28 @@ def claim_problem(
             )
 
     # 3. Depth spam & famous unsolved / unsupported non-math gates
-    block_depth = int(cfg.data.get("discovery", {}).get("block_depth_gte", 4))
+    cfg_block_depth = int(cfg.data.get("discovery", {}).get("block_depth_gte", 4))
+    depth_pol = _load_active_depth_policy(cfg)
+    eff_block_depth = (
+        max(2, int(depth_pol["max_depth"]) + 1)
+        if depth_pol["updated_by"] != "default"
+        else cfg_block_depth
+    )
     depth = reduction_depth(pid)
-    if depth >= block_depth and not allow_deep:
-        return ClaimResult(
-            False,
-            RC_DEEP_SPAM_BLOCKED,
-            f"DEEP_SPAM_BLOCK: {pid} has reduction depth={depth} (>= {block_depth}). "
-            "Peeling easy leaves off deep chains earns 0 realized points unless the entire root closes "
-            "(pass --allow-deep only when closing the remaining tree).",
+    if depth >= eff_block_depth and not allow_deep:
+        near_closer_ok = (
+            bool(depth_pol["allow_deep_closers"])
+            and depth <= int(depth_pol["deep_closer_max_depth"])
+            and _is_near_closure_target(cfg, pid, max_open=int(depth_pol["deep_closer_max_open"]))
         )
+        if not near_closer_ok:
+            return ClaimResult(
+                False,
+                RC_DEEP_SPAM_BLOCKED,
+                f"DEEP_SPAM_BLOCK: {pid} has reduction depth={depth} (>= {eff_block_depth}). "
+                "Peeling easy leaves off deep chains earns 0 realized points unless the entire root closes "
+                "(pass --allow-deep only when closing the remaining tree).",
+            )
 
     low_pid = pid.lower()
     if not allow_tier3 and (any(kw in low_pid for kw in FAMOUS_OPEN_KEYWORDS) or _TIER3_CONJECTURE_RE.search(low_pid)):

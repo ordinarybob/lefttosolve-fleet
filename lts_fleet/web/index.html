@@ -1147,16 +1147,6 @@
                       <span class="field-error" data-err="discovery.refresh_interval_sec"></span>
                     </div>
                     <div class="field">
-                      <span class="field-label-row label-with-help"><label for="set-disc-maxd">Max Tree Depth</label><button type="button" class="help-tip" data-help-title="Max Tree Depth" data-help="How deep into reduction trees to discover open problems (default: 2)." aria-label="Explain Max Tree Depth">?</button></span>
-                      <input type="number" id="set-disc-maxd" data-field="discovery.max_depth" min="0" max="10">
-                      <span class="field-error" data-err="discovery.max_depth"></span>
-                    </div>
-                    <div class="field">
-                      <span class="field-label-row label-with-help"><label for="set-disc-block">Stop Claiming at Depth (&ge;)</label><button type="button" class="help-tip" data-help-title="Stop Claiming at Depth" data-help="Prevent solvers from claiming sub-problems at or beyond this depth (must exceed Max Tree Depth)." aria-label="Explain Stop Claiming at Depth">?</button></span>
-                      <input type="number" id="set-disc-block" data-field="discovery.block_depth_gte" min="1" max="20">
-                      <span class="field-error" data-err="discovery.block_depth_gte"></span>
-                    </div>
-                    <div class="field">
                       <span class="field-label-row label-with-help"><label for="set-hyg-int">Health Monitor Interval (sec)</label><button type="button" class="help-tip" data-help-title="Health Monitor Interval (sec)" data-help="How often the background Health Monitor runs checks and updates Overview (default: 60)." aria-label="Explain Health Monitor Interval">?</button></span>
                       <input type="number" id="set-hyg-int" data-field="hygiene.interval_sec" min="5" max="3600">
                       <span class="field-error" data-err="hygiene.interval_sec"></span>
@@ -1172,6 +1162,7 @@
                       <span class="field-error" data-err="hygiene.spot_check_interval_sec"></span>
                     </div>
                   </div>
+                  <p class="hint mt-8">Tree depth and near-closure targeting are governed dynamically by the Active Overseer based on live conversion and queue yield.</p>
                   <div class="check-options mt-8">
                     <div class="checkbox-with-help">
                       <label class="checkbox-row">
@@ -1202,7 +1193,7 @@
 
                 <details class="settings-advanced settings-sub-advanced mt-8">
                   <summary>Overseer Rules &amp; Alerts</summary>
-                  <div class="form-grid-4 mt-12">
+                  <div class="form-grid-3 mt-12">
                     <div class="field">
                       <span class="field-label-row label-with-help"><label for="set-ov-warn">Long-Running Warning (min)</label><button type="button" class="help-tip" data-help-title="Long-Running Warning" data-help="Minutes on one problem before the Overseer flags it (default: 20)." aria-label="Explain Long-Running Warning">?</button></span>
                       <input type="number" id="set-ov-warn" data-field="overseer.claim_warn_minutes" min="1" max="1440">
@@ -1214,16 +1205,13 @@
                       <span class="field-error" data-err="overseer.claim_stale_minutes"></span>
                     </div>
                     <div class="field">
-                      <span class="field-label-row label-with-help"><label for="set-ov-idle">Idle Solver Warning (min)</label><button type="button" class="help-tip" data-help-title="Idle Solver Warning" data-help="Minutes with no activity before flagging a solver as idle (default: 25)." aria-label="Explain Idle Solver Warning">?</button></span>
-                      <input type="number" id="set-ov-idle" data-field="overseer.idle_warn_minutes" min="1" max="1440">
-                      <span class="field-error" data-err="overseer.idle_warn_minutes"></span>
-                    </div>
-                    <div class="field">
                       <span class="field-label-row label-with-help"><label for="set-ov-bytes">Max Proof File Size (bytes)</label><button type="button" class="help-tip" data-help-title="Max Proof File Size" data-help="Maximum size for submitted proof files (default: 1,894,400 bytes / 1,850 KiB)." aria-label="Explain Max Proof File Size">?</button></span>
                       <input type="number" id="set-ov-bytes" data-field="overseer.max_proof_bytes" min="1024" max="16777216">
                       <span class="field-error" data-err="overseer.max_proof_bytes"></span>
                     </div>
                   </div>
+                  <p class="hint mt-8">Hung CLI solvers auto-recycle after 10 minutes of total silence across logs, heartbeats, and compile slots.</p>
+                  <p class="hint mt-8">Tree depth and near-closure targeting are governed dynamically by the Active Overseer based on live conversion and queue yield.</p>
                   <div class="check-options mt-8">
                     <div class="checkbox-with-help">
                       <label class="checkbox-row">

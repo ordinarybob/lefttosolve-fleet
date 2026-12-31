@@ -81,7 +81,7 @@ _ORPHAN_GUARD_INTERVAL_SEC = 180.0
 _MAINTENANCE_INTERVAL_SEC = 1800.0
 _DEFAULT_PROBE_INTERVAL_SEC = 300.0
 _DEFAULT_VERIFY_CACHE_TTL_SEC = 28800.0
-_HUNG_WORKER_RECYCLE_SEC = 1800.0
+_HUNG_WORKER_RECYCLE_SEC = 600.0
 _MIN_HANDOFF_META_RETENTION_HOURS = 336.0
 _MAX_HYGIENE_LOG_BYTES = 5 * 1024 * 1024
 _HYGIENE_LOG_BACKUPS = 1
@@ -2965,7 +2965,7 @@ def run_hygiene_tick(
                             except Exception as exc:
                                 _record_tick_error(tick_errors, warnings, f"worker_auto_restart:{p_name}", exc)
 
-                    # Recycle provably hung running CLI workers (all liveness signals stale >= 30m)
+                    # Recycle provably hung running CLI workers (all liveness signals stale >= 10m)
                     for we in w_entries:
                         if not we.get("running") or we.get("cooling_down"):
                             continue

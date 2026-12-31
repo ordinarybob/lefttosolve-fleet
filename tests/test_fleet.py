@@ -2736,6 +2736,82 @@ class FleetCoreTests(unittest.TestCase):
         self.assertTrue(lock_path.exists())
         orig_unlink(lock_path, missing_ok=True)
 
+    def test_overseer_dynamic_depth_near_closure_and_cli_log_liveness(self) -> None:
+        from lts_fleet import discover, overseer
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        # 1) Untouched depth-5 leaf is blocked under default settings
+        untouched_d5 = "deep-untouched.R1.H1.R1.H1.R1.H1.R1.H1.R1.H1"
+        r_blk = claim_problem(self.cfg, "a", untouched_d5, skip_remote_check=True)
+        self.assertEqual(r_blk.exit_code, RC_DEEP_SPAM_BLOCKED)
+
+        # 2) Near-closure depth-5 leaf (proved sibling, 1 open leaf remaining) is admitted into
+        #    .tree_queue.json with deep_closer=True and claimable without --allow-deep
+        oma = self.cfg.paths.oma_root
+        (oma / "reductions").mkdir(parents=True, exist_ok=True)
+        (oma / "proofs").mkdir(parents=True, exist_ok=True)
+        closer_rid = "deep-closer.R1.H1.R1.H1.R1.H1.R1.H1.R1"
+        closer_leaf = f"{closer_rid}.H2"
+        (oma / "reductions" / f"{closer_rid}.lean").write_text(
+            "def H1 : Prop := True\ndef H2 : Prop := True\n",
+            encoding="utf-8",
+        )
+        (oma / "proofs" / f"{closer_rid}.H1.lean").write_text(
+            "theorem OMA.solution : True := trivial\n",
+            encoding="utf-8",
+        )
+        (oma / "reductions" / "deep-untouched.R1.H1.R1.H1.R1.H1.R1.H1.R1.lean").write_text(
+            "def H1 : Prop := True\ndef H2 : Prop := True\n",
+            encoding="utf-8",
+        )
+        discover.refresh_queues_coordinated(self.cfg, kinds=("tree",), max_depth=3, fetch_upstream=False)
+        qdata = json.loads(self.cfg.paths.tree_queue.read_text(encoding="utf-8"))
+        by_rid = {it["rid"]: it for it in qdata.get("items", [])}
+        self.assertIn(closer_rid, by_rid)
+        self.assertTrue(by_rid[closer_rid].get("deep_closer"))
+        self.assertNotIn("deep-untouched.R1.H1.R1.H1.R1.H1.R1.H1.R1", by_rid)
+        r_ok = claim_problem(self.cfg, "a", closer_leaf, skip_remote_check=True)
+        self.assertTrue(r_ok.ok, r_ok.message)
+        release_problem(self.cfg, "a", closer_leaf)
+
+        # 3) Overseer dynamic max_depth=5 is NOT clamped by legacy block_depth_gte=4 and allows claiming depth 5
+        strat = discover.save_fleet_strategy(
+            self.cfg,
+            {"max_depth": 5, "allow_deep_closers": True, "deep_closer_max_open": 2, "deep_closer_max_depth": 6},
+            updated_by="overseer",
+        )
+        self.assertEqual(strat["max_depth"], 5)
+        r_d5 = claim_problem(self.cfg, "b", untouched_d5, skip_remote_check=True)
+        self.assertTrue(r_d5.ok, r_d5.message)
+        release_problem(self.cfg, "b", untouched_d5)
+
+        # 4) Active CLI worker log mtime prevents false IDLE_OR_STALLED even when heartbeat is >30m old
+        now = time.time()
+        live_log = self.cfg.paths.root / "live_a.log"
+        live_log.write_text("streaming...\n", encoding="utf-8")
+        hb_a = self.cfg.paths.heartbeats_dir / "a.json"
+        hb_a.parent.mkdir(parents=True, exist_ok=True)
+        hb_a.write_text(json.dumps({"worker": "a", "kind": "handoff", "ts_epoch": now - 35 * 60}), encoding="utf-8")
+        old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 3600.0))
+        mock_ps = {
+            "pools": [
+                {
+                    "name": "default",
+                    "mode": "cli_dispatch",
+                    "workers": [
+                        {"worker": "a", "running": True, "started_at": old_iso, "log_path": str(live_log)},
+                    ],
+                }
+            ]
+        }
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=mock_ps),
+            mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5, 1.2)),
+        ):
+            rep = overseer.run_audit(self.cfg, window_minutes=20)
+        by_w = {w["worker"]: w for w in rep["workers"]}
+        self.assertFalse(any("IDLE_OR_STALLED" in f for f in by_w["a"]["flags"]), by_w["a"]["flags"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

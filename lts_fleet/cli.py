@@ -2171,6 +2171,7 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 return 0
             print(
                 f"Strategy: mode={strat['primary_mode']} max_depth={strat['max_depth']} "
+                f"deep_closers={strat.get('allow_deep_closers', True)}(open<={strat.get('deep_closer_max_open', 2)},d<={strat.get('deep_closer_max_depth', 6)}) "
                 f"fast_wins={strat['prefer_fast_wins']} untouched_gems={strat['prefer_untouched_gems']} "
                 f"avoid_h4={strat['avoid_h4_leftovers']} include_rescues={strat['include_rescues']}"
             )
@@ -2194,6 +2195,12 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 patch["primary_mode"] = args.primary_mode
             if args.max_depth is not None:
                 patch["max_depth"] = args.max_depth
+            if args.allow_deep_closers is not None:
+                patch["allow_deep_closers"] = args.allow_deep_closers.lower() == "true"
+            if args.deep_closer_max_open is not None:
+                patch["deep_closer_max_open"] = args.deep_closer_max_open
+            if args.deep_closer_max_depth is not None:
+                patch["deep_closer_max_depth"] = args.deep_closer_max_depth
             if args.prefer_fast_wins is not None:
                 patch["prefer_fast_wins"] = args.prefer_fast_wins.lower() == "true"
             if args.prefer_untouched_gems is not None:
@@ -2234,6 +2241,7 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 return 0
             print(
                 f"STRATEGY_UPDATED: mode={strat['primary_mode']} max_depth={strat['max_depth']} "
+                f"deep_closers={strat.get('allow_deep_closers', True)}(open<={strat.get('deep_closer_max_open', 2)},d<={strat.get('deep_closer_max_depth', 6)}) "
                 f"boost={strat['boost_families']} suppress={strat['suppress_families']} "
                 f"include_rescues={strat['include_rescues']}"
             )
@@ -2973,6 +2981,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_st_set = strat_sub.add_parser("set", help="Update fleet targeting strategy dynamically")
     p_st_set.add_argument("--primary-mode", choices=("tree", "root", "both"), default=None)
     p_st_set.add_argument("--max-depth", type=int, default=None)
+    p_st_set.add_argument("--allow-deep-closers", choices=("true", "false"), default=None)
+    p_st_set.add_argument("--deep-closer-max-open", type=int, default=None)
+    p_st_set.add_argument("--deep-closer-max-depth", type=int, default=None)
     p_st_set.add_argument("--prefer-fast-wins", choices=("true", "false"), default=None)
     p_st_set.add_argument("--prefer-untouched-gems", choices=("true", "false"), default=None)
     p_st_set.add_argument("--avoid-h4-leftovers", choices=("true", "false"), default=None)
