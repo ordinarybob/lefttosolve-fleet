@@ -2925,6 +2925,7 @@ def run_hygiene_tick(
                     detect_auth_error,
                     detect_quota_hit,
                     enforce_quota_policy,
+                    idle_exit_backoff_remaining_sec,
                     overseer_runtime_status,
                     pool_runtime_status,
                     start_harness_overseer,
@@ -3072,6 +3073,14 @@ def run_hygiene_tick(
                             wid = str(we.get("worker") or "").strip().lower()
                             if not wid:
                                 continue
+                            if (
+                                harness not in auth_refreshed_harnesses
+                                and expired_cooldowns == 0
+                                and p_name not in auth_cleared_pools
+                            ):
+                                lp_raw = str(we.get("log_path") or "").strip()
+                                if lp_raw and idle_exit_backoff_remaining_sec(cfg, Path(lp_raw), now=now) > 0.0:
+                                    continue
                             rkey = f"{p_name}:{wid}"
                             hist = restarts_map.get(rkey, [])
                             backoff_sec = _worker_restart_backoff_sec(len(hist))
@@ -3106,7 +3115,10 @@ def run_hygiene_tick(
 
                         if eligible:
                             try:
-                                sres = start_pool_workers(cfg, p_name)
+                                if len(eligible) < len(dead_workers):
+                                    sres = start_pool_workers(cfg, p_name, workers=set(eligible))
+                                else:
+                                    sres = start_pool_workers(cfg, p_name)
                                 restarted_ids = [
                                     str(wr.get("worker") or "").strip().lower()
                                     for wr in (sres.get("workers") or [])

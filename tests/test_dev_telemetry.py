@@ -1923,6 +1923,85 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertNotIn("OVERSEER_FAILURE_BACKOFF", ov_log)
         self.assertEqual(waited_secs, [])  # max_cycles=1 breaks before trailing wait
 
+    def test_idle_no_supply_exit_backoff_and_worker_filter(self) -> None:
+        import os
+        from lts_fleet import hygiene
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        # 1) detect_idle_no_supply_exit matches clean exhausted-supply tail and ignores older sessions
+        old_idle = (
+            "=== lts-fleet pool start @ 2026-12-31T15:00:00Z | cwd=ws ===\n"
+            "Logged n as idle_no_supply.\n"
+            "=== lts-fleet pool start @ 2026-12-31T16:00:00Z | cwd=ws ===\n"
+            "Worker resumed and exited unexpectedly.\n"
+        )
+        self.assertFalse(dispatch_mod.detect_idle_no_supply_exit(old_idle))
+        fresh_idle = (
+            "=== lts-fleet pool start @ 2026-12-31T16:00:00Z | cwd=ws ===\n"
+            "Stopped rather than keep re-scanning the same exhausted queues.\n"
+        )
+        self.assertTrue(dispatch_mod.detect_idle_no_supply_exit(fresh_idle))
+
+        # 2) idle_exit_backoff_remaining_sec backs off for 900s, clears on newer strategy.json or >=900s
+        idle_log = self.cfg.paths.root / "solver_e_idle.log"
+        idle_log.write_text(fresh_idle, encoding="utf-8")
+        crash_log = self.cfg.paths.root / "solver_f_crash.log"
+        crash_log.write_text("Worker f exited unexpectedly.\n", encoding="utf-8")
+        base_t = 1_700_000_000.0
+        os.utime(idle_log, (base_t, base_t))
+        strat_p = self.cfg.paths.claims_dir / "strategy.json"
+        if strat_p.exists():
+            os.utime(strat_p, (base_t - 10.0, base_t - 10.0))
+
+        rem = dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 120.0)
+        self.assertGreater(rem, 770.0)
+        self.assertLessEqual(rem, 780.0)
+        self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 901.0), 0.0)
+
+        # Newer strategy.json clears backoff immediately
+        strat_p.write_text("{}", encoding="utf-8")
+        os.utime(strat_p, (base_t + 5.0, base_t + 5.0))
+        self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 120.0), 0.0)
+        # Restore strategy older than idle_log for hygiene test
+        os.utime(strat_p, (base_t - 10.0, base_t - 10.0))
+
+        # 3) hygiene skips idle-exited dead worker (e) while reviving crashed sibling (f), with no worker_crash_loop
+        now_ts = time.time()
+        os.utime(idle_log, (now_ts - 60.0, now_ts - 60.0))
+        os.utime(strat_p, (now_ts - 120.0, now_ts - 120.0))
+        rt_mixed = {
+            "pools": [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "paused": False,
+                    "cooling_down": False,
+                    "binary_available": True,
+                    "running_count": 1,
+                    "workers": [
+                        {"worker": "a", "running": True, "cooling_down": False, "stale": False, "log_path": str(crash_log)},
+                        {"worker": "e", "running": False, "cooling_down": False, "stale": True, "log_path": str(idle_log)},
+                        {"worker": "f", "running": False, "cooling_down": False, "stale": True, "log_path": str(crash_log)},
+                    ],
+                }
+            ]
+        }
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt_mixed),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value={"overseers": []}),
+            mock.patch.object(dispatch_mod, "start_pool_workers", return_value={"ok": True, "workers": [{"worker": "f", "status": "started"}]}) as m_start,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start.assert_called_once_with(self.cfg, "default", workers={"f"})
+        anom_path = self.cfg.paths.claims_dir / dev_telemetry.DEV_ANOMALIES_NAME
+        if anom_path.is_file():
+            self.assertNotIn("worker_crash_loop", anom_path.read_text(encoding="utf-8"))
+
+        # 4) start_pool_workers(..., workers={"a"}, dry_run=True) filters strictly to worker a
+        dry_pool = dispatch_mod.start_pool_workers(self.cfg, "default", workers={"a"}, dry_run=True)
+        self.assertTrue(dry_pool["ok"])
+        self.assertEqual([w["worker"] for w in dry_pool["workers"]], ["a"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -458,6 +458,69 @@ def detect_auth_error(returncode: int | None, output_text: str) -> str:
     return f"auth_error:{token}" if token else "auth_error"
 
 
+_IDLE_NO_SUPPLY_EXIT_RE = re.compile(
+    r"(?i)(?:\bidle_no_supply\b"
+    r"|\b(?:no|zero)\s+(?:closable|viable|actionable)\s+(?:targets?|supply|work)\b"
+    r"|\bstopped\s+rather\s+than\s+(?:keep\s+)?re-?scanning\b"
+    r"|\bsupply\s+is\s+(?:gone|exhausted)\b"
+    r"|\bsame\s+exhausted\s+queues?\b"
+    r"|\bmarking\s+`?[a-z0-9_-]+`?\s+as\s+having\s+no\s+work\b"
+    r"|\bwill\s+pick\s+up\s+work\s+again\s+once\s+(?:new|the\s+overseer)\b)"
+)
+
+
+def detect_idle_no_supply_exit(output_text: str) -> bool:
+    """Return True when the latest session tail indicates a clean exit due to exhausted supply."""
+    tail_lines = _slice_latest_session_tail(output_text)
+    if not tail_lines:
+        return False
+    return bool(_IDLE_NO_SUPPLY_EXIT_RE.search("\n".join(tail_lines)))
+
+
+def idle_exit_backoff_remaining_sec(
+    cfg: FleetConfig,
+    log_path: Path | None,
+    *,
+    now: float | None = None,
+    idle_cooldown_sec: float = 900.0,
+) -> float:
+    """Return remaining backoff seconds for a worker that cleanly exited on exhausted supply."""
+    if log_path is None:
+        return 0.0
+    lp = Path(log_path)
+    if is_link_or_junction(lp) or not lp.is_file():
+        return 0.0
+    try:
+        st = lp.stat()
+        with lp.open("rb") as fh:
+            if st.st_size > 8192:
+                fh.seek(st.st_size - 8192)
+            tail_txt = fh.read(8192).decode("utf-8", errors="replace")
+    except OSError:
+        return 0.0
+    if not detect_idle_no_supply_exit(tail_txt):
+        return 0.0
+    cur_now = time.time() if now is None else float(now)
+    log_mtime = float(st.st_mtime)
+    elapsed = max(0.0, cur_now - log_mtime)
+    if elapsed >= idle_cooldown_sec:
+        return 0.0
+    strat_p = cfg.paths.claims_dir / "strategy.json"
+    try:
+        if not is_link_or_junction(strat_p) and strat_p.is_file() and strat_p.stat().st_mtime > log_mtime + 1.0:
+            return 0.0
+    except OSError:
+        pass
+    if elapsed >= 180.0:
+        for qp in (cfg.paths.root_queue, cfg.paths.tree_queue):
+            try:
+                if not is_link_or_junction(qp) and qp.is_file() and qp.stat().st_mtime > log_mtime + 1.0:
+                    return 0.0
+            except OSError:
+                pass
+    return round(max(0.0, idle_cooldown_sec - elapsed), 2)
+
+
 _AUTH_RECOVERABLE_PAUSE_RE = re.compile(r"(?i)(?:quota|rate|429|cooldown|auth|token)")
 
 
@@ -1767,6 +1830,7 @@ def start_pool_workers(
     cfg: FleetConfig,
     pool_name: str,
     *,
+    workers: set[str] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Start worker sessions for a configured pool (or return launch bundles for IDE/MCP pools)."""
@@ -1775,6 +1839,9 @@ def start_pool_workers(
     p_name = str(pool.get("name") or "default").strip().lower()
     harness = str(pool.get("harness") or "generic-mcp").strip().lower()
     worker_ids = [normalize_worker_id(str(w), allow_empty=False) for w in pool.get("worker_names", [])]
+    if workers is not None:
+        wanted = {normalize_worker_id(str(w), allow_empty=False) for w in workers}
+        worker_ids = [w for w in worker_ids if w in wanted]
     bundles = [build_worker_launch_bundle(cfg, w) for w in worker_ids]
 
     if harness not in CLI_DISPATCH_HARNESSES:
@@ -3159,28 +3226,41 @@ def run_overseer_loop(
                         if not should_revive_here:
                             continue
                         still_bad_auth = False
+                        revivable_ids: list[str] = []
                         if not auth_changed and "auth" not in wake_reason.lower():
                             for we in dead_ws:
                                 lp_raw = str(we.get("log_path") or "").strip()
-                                if not lp_raw:
-                                    continue
-                                lp = Path(lp_raw)
-                                if is_link_or_junction(lp) or not lp.is_file():
-                                    continue
-                                try:
-                                    with lp.open("rb") as fh:
-                                        sz = lp.stat().st_size
-                                        if sz > 8192:
-                                            fh.seek(sz - 8192)
-                                        tail_txt = fh.read(8192).decode("utf-8", errors="replace")
-                                except OSError:
-                                    continue
-                                if detect_auth_error(1, tail_txt):
-                                    still_bad_auth = True
-                                    break
-                        if still_bad_auth:
+                                if lp_raw:
+                                    lp = Path(lp_raw)
+                                    if not is_link_or_junction(lp) and lp.is_file():
+                                        try:
+                                            with lp.open("rb") as fh:
+                                                sz = lp.stat().st_size
+                                                if sz > 8192:
+                                                    fh.seek(sz - 8192)
+                                                tail_txt = fh.read(8192).decode("utf-8", errors="replace")
+                                        except OSError:
+                                            tail_txt = ""
+                                        if tail_txt and detect_auth_error(1, tail_txt):
+                                            still_bad_auth = True
+                                            break
+                                        if idle_exit_backoff_remaining_sec(cur_cfg, lp, now=time.time()) > 0.0:
+                                            continue
+                                wid = str(we.get("worker") or "").strip().lower()
+                                if wid:
+                                    revivable_ids.append(wid)
+                        else:
+                            revivable_ids = [
+                                str(we.get("worker") or "").strip().lower()
+                                for we in dead_ws
+                                if str(we.get("worker") or "").strip()
+                            ]
+                        if still_bad_auth or not revivable_ids:
                             continue
-                        rev_res = start_pool_workers(cur_cfg, p_name)
+                        if len(revivable_ids) < len(dead_ws):
+                            rev_res = start_pool_workers(cur_cfg, p_name, workers=set(revivable_ids))
+                        else:
+                            rev_res = start_pool_workers(cur_cfg, p_name)
                         rev_ids = [
                             str(wr.get("worker") or "").strip().lower()
                             for wr in (rev_res.get("workers") or [])

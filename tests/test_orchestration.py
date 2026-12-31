@@ -5646,6 +5646,16 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(rem_24.submitter_count, 8)
         m_stop2.assert_called_once_with(rem_24, "submitter-9", timeout_sec=5.0)
 
+        # 5) Unmocked stop_named_daemon validation & missing-record path (regression for missing `import re`)
+        from lts_fleet import daemon_ctl
+
+        st_missing = daemon_ctl.stop_named_daemon(rem_24, "submitter-12")
+        self.assertTrue(st_missing["ok"])
+        self.assertEqual(st_missing["status"], "not_running")
+        st_bad = daemon_ctl.stop_named_daemon(rem_24, "../bad")
+        self.assertFalse(st_bad["ok"])
+        self.assertEqual(st_bad["status"], "invalid_name")
+
     def test_hard_partial_reduction_gate_and_closure_telemetry(self) -> None:
         import hashlib
         from lts_fleet.discover import refresh_root_queue
