@@ -37,6 +37,7 @@ from .config import (
     FleetConfig,
     acquire_reapable_lock,
     atomic_write_text,
+    backend_uses_local_compute,
     clean_idle_batch_locks,
     cleanup_stale_git_and_batch_locks,
     derive_rss_cap_mb,
@@ -86,6 +87,7 @@ _MAX_HYGIENE_LOG_BYTES = 5 * 1024 * 1024
 _HYGIENE_LOG_BACKUPS = 1
 _HYGIENE_STATE_FILENAME = ".hygiene_state.json"
 _EXTERNAL_BLOCKER_RECHECK_EVENT = "EXTERNAL_BLOCKER_RECHECK_DUE"
+_AUTO_COMPILE_BLACKOUT_PREFIX = "AUTO_REMOTE_COMPILE_BLACKOUT:"
 _PERSISTED_STATE_KEYS: tuple[str, ...] = (
     "last_race_check_epoch",
     "last_spot_check_epoch",
@@ -2502,6 +2504,117 @@ def _busy_snapshot_response(cfg: FleetConfig, reason: str) -> dict[str, Any]:
     }
 
 
+def _worker_restart_backoff_sec(recent_count: int) -> float:
+    if recent_count <= 0:
+        return 0.0
+    if recent_count == 1:
+        return 30.0
+    if recent_count == 2:
+        return 60.0
+    if recent_count == 3:
+        return 120.0
+    return 180.0
+
+
+def _check_remote_compile_blackout(cfg: FleetConfig, *, now: float) -> str:
+    """Pause solvers during sustained remote rc=75 blackouts and auto-clear once backend recovers."""
+    if backend_uses_local_compute(cfg):
+        return ""
+    be_cfg = cfg.data.get("backend") if isinstance(cfg.data.get("backend"), dict) else {}
+    if bool(be_cfg.get("fallback_local", True)):
+        return ""
+    flag_p = cfg.paths.blocked_external_flag
+    if flag_p.is_file() and not is_link_or_junction(flag_p):
+        try:
+            txt = flag_p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        if txt.lstrip().startswith(_AUTO_COMPILE_BLACKOUT_PREFIX):
+            try:
+                age = now - flag_p.stat().st_mtime
+            except OSError:
+                return ""
+            if age >= 180.0:
+                try:
+                    from .backend import load_backend
+
+                    health = load_backend(cfg).health_check()
+                except Exception:
+                    return ""
+                if bool(getattr(health, "ok", False)):
+                    try:
+                        flag_p.unlink(missing_ok=True)
+                    except OSError:
+                        return ""
+                    log_event(cfg, "hygiene", "remote_compile_blackout_cleared", touch_hb=False)
+                    try:
+                        from .harnesses.dispatch import CLI_DISPATCH_HARNESSES, wake_harness_overseer
+
+                        for h in cfg.active_harnesses():
+                            hl = str(h).strip().lower()
+                            if hl in CLI_DISPATCH_HARNESSES:
+                                wake_harness_overseer(cfg, hl, reason="remote_compile_recovered")
+                    except Exception:
+                        pass
+                    return "cleared"
+        return ""
+
+    if claims.is_paused(cfg):
+        return ""
+    ev_p = cfg.paths.events_file
+    if not ev_p.is_file() or is_link_or_junction(ev_p):
+        return ""
+    try:
+        sz = ev_p.stat().st_size
+        with ev_p.open("rb") as fh:
+            if sz > 65536:
+                fh.seek(sz - 65536)
+            raw = fh.read(65536).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    cutoff = now - 600.0
+    compiles: list[dict[str, Any]] = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or obj.get("kind") != "compile":
+            continue
+        ts_ep = obj.get("ts_epoch")
+        if isinstance(ts_ep, (int, float)) and not isinstance(ts_ep, bool) and float(ts_ep) >= cutoff:
+            compiles.append(obj)
+    if len(compiles) >= 6 and all(int(c.get("rc", -1)) == 75 for c in compiles[-6:]):
+        if is_link_or_junction(flag_p.parent):
+            return ""
+        atomic_write_text(
+            flag_p,
+            f"{_AUTO_COMPILE_BLACKOUT_PREFIX} 6+ consecutive remote compile failures (rc=75); "
+            "solvers paused to protect quota until backend recovers.\n",
+        )
+        log_event(cfg, "hygiene", "remote_compile_blackout", touch_hb=False, consecutive_rc75=6)
+        try:
+            from .dev_telemetry import record_dev_anomaly
+
+            record_dev_anomaly(
+                cfg,
+                kind="remote_compile_blackout",
+                source="hygiene",
+                severity="error",
+                summary="6+ consecutive remote compile failures (rc=75); paused solvers to protect quota.",
+                metrics={"consecutive_rc75": 6},
+                dedup_key="remote_compile_blackout",
+                cooldown_sec=600.0,
+            )
+        except Exception:
+            pass
+        return "tripped"
+    return ""
+
+
 def run_hygiene_tick(
     cfg: FleetConfig,
     *,
@@ -2555,6 +2668,10 @@ def run_hygiene_tick(
             cfg.reload_if_changed()
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "config_reload", exc)
+        try:
+            _check_remote_compile_blackout(cfg, now=now)
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "remote_compile_blackout", exc)
         halt = claims.halt_state(cfg)
         hyg = _hygiene_cfg(cfg)
         ov_cfg = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
@@ -2712,6 +2829,13 @@ def run_hygiene_tick(
                     if not p_entry.get("binary_available", False):
                         continue
                     w_entries = [we for we in (p_entry.get("workers") or []) if isinstance(we, dict)]
+                    for we in w_entries:
+                        if we.get("running"):
+                            r_wid = str(we.get("worker") or "").strip().lower()
+                            r_key = f"{p_name}:{r_wid}"
+                            r_hist = restarts_map.get(r_key)
+                            if r_hist and (now - r_hist[-1]) >= 120.0:
+                                restarts_map.pop(r_key, None)
                     dead_workers = [
                         we for we in w_entries if not we.get("running") and not we.get("cooling_down")
                     ]
@@ -2779,7 +2903,8 @@ def run_hygiene_tick(
                                 continue
                             rkey = f"{p_name}:{wid}"
                             hist = restarts_map.get(rkey, [])
-                            if len(hist) >= 3:
+                            backoff_sec = _worker_restart_backoff_sec(len(hist))
+                            if len(hist) >= 3 and hist and (now - hist[-1]) < backoff_sec:
                                 try:
                                     from .dev_telemetry import record_dev_anomaly
 
@@ -2788,15 +2913,23 @@ def run_hygiene_tick(
                                         kind="worker_crash_loop",
                                         source="hygiene",
                                         severity="error",
-                                        summary=f"Solver '{wid}' in pool '{p_name}' crashed 3+ times in 10m; pausing auto-restart.",
-                                        metrics={"pool": p_name, "worker": wid, "restarts_10m": len(hist)},
+                                        summary=(
+                                            f"Solver '{wid}' in pool '{p_name}' crashed {len(hist)}x in 10m; "
+                                            f"backing off {int(backoff_sec)}s before auto-retry."
+                                        ),
+                                        metrics={
+                                            "pool": p_name,
+                                            "worker": wid,
+                                            "restarts_10m": len(hist),
+                                            "backoff_sec": int(backoff_sec),
+                                        },
                                         dedup_key=f"worker_crash_loop:{p_name}:{wid}",
                                         cooldown_sec=600.0,
                                     )
                                 except Exception:
                                     pass
                                 continue
-                            if hist and (now - hist[-1]) < 30.0:
+                            if hist and (now - hist[-1]) < backoff_sec:
                                 continue
                             eligible.append(wid)
 
@@ -2850,7 +2983,7 @@ def run_hygiene_tick(
                             continue
                         rkey = f"{p_name}:{wid}"
                         hist = restarts_map.get(rkey, [])
-                        if len(hist) >= 3 or (hist and (now - hist[-1]) < 30.0):
+                        if hist and (now - hist[-1]) < _worker_restart_backoff_sec(len(hist)):
                             continue
                         try:
                             stop_res = stop_pool_workers(cfg, p_name, workers={wid}, timeout_sec=5.0)
@@ -2885,7 +3018,7 @@ def run_hygiene_tick(
                             continue
                         okey = f"overseer:{ov_h}"
                         ohist = restarts_map.get(okey, [])
-                        if len(ohist) >= 3 or (ohist and (now - ohist[-1]) < 30.0):
+                        if ohist and (now - ohist[-1]) < _worker_restart_backoff_sec(len(ohist)):
                             continue
                         ores = start_harness_overseer(cfg, harness=ov_h)
                         if ores.get("ok"):
@@ -3360,7 +3493,8 @@ def _hygiene_fast_wake_needed(cfg: FleetConfig, state: dict[str, Any]) -> bool:
                         and math.isfinite(x)
                         and float(x) >= now - 600.0
                     ]
-                    if len(recent) >= 3 or (recent and (now - recent[-1]) < 30.0):
+                    backoff_sec = _worker_restart_backoff_sec(len(recent))
+                    if recent and (now - recent[-1]) < backoff_sec:
                         continue
                 return True
     except Exception:

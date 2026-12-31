@@ -1517,6 +1517,86 @@ class TestDevTelemetry(unittest.TestCase):
         m_stop2.assert_not_called()
         m_start2.assert_not_called()
 
+    def test_hygiene_crash_loop_backoff_auto_rescue_and_healthy_reset(self) -> None:
+        from lts_fleet import hygiene
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+
+        clean_log = self.cfg.paths.root / "clean_rescue.log"
+        clean_log.write_text("idle\n", encoding="utf-8")
+        now_ts = time.time()
+        hyg_st_path = self.cfg.paths.claims_dir / ".hygiene_state.json"
+        hyg_st_path.parent.mkdir(parents=True, exist_ok=True)
+        hyg_st_path.write_text(
+            json.dumps(
+                {
+                    "worker_auto_restarts": {
+                        "default:e": [now_ts - 300.0, now_ts - 200.0, now_ts - 125.0],
+                        "default:a": [now_ts - 300.0, now_ts - 200.0, now_ts - 130.0],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        rt = {
+            "pools": [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "paused": False,
+                    "cooling_down": False,
+                    "binary_available": True,
+                    "running_count": 1,
+                    "workers": [
+                        {"worker": "a", "running": True, "cooling_down": False, "log_path": str(clean_log)},
+                        {"worker": "e", "running": False, "cooling_down": False, "stale": True, "log_path": str(clean_log)},
+                    ],
+                }
+            ]
+        }
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value={"overseers": []}),
+            mock.patch.object(
+                dispatch_mod,
+                "start_pool_workers",
+                return_value={"ok": True, "workers": [{"worker": "e", "status": "started"}]},
+            ) as m_start,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start.assert_called_once_with(self.cfg, "default")
+        persisted = json.loads(hyg_st_path.read_text(encoding="utf-8"))
+        self.assertNotIn("default:a", persisted.get("worker_auto_restarts", {}))
+
+    def test_hygiene_remote_compile_blackout_trips_and_recovers(self) -> None:
+        from types import SimpleNamespace
+        from lts_fleet import backend as backend_mod
+        from lts_fleet import hygiene
+
+        self.cfg.data["backend"] = {"provider": "ssh", "fallback_local": False, "nodes": []}
+        self.cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        now_ts = time.time()
+        ev_lines = [
+            json.dumps({"ts_epoch": now_ts - (60 - i), "kind": "compile", "worker": "a", "rc": 75})
+            for i in range(6)
+        ]
+        self.cfg.paths.events_file.write_text("\n".join(ev_lines) + "\n", encoding="utf-8")
+        res = hygiene._check_remote_compile_blackout(self.cfg, now=now_ts)
+        self.assertEqual(res, "tripped")
+        flag_p = self.cfg.paths.blocked_external_flag
+        self.assertTrue(flag_p.is_file())
+        self.assertTrue(flag_p.read_text(encoding="utf-8").startswith(hygiene._AUTO_COMPILE_BLACKOUT_PREFIX))
+
+        os.utime(flag_p, (now_ts - 200.0, now_ts - 200.0))
+        fake_be = mock.Mock()
+        fake_be.health_check.return_value = SimpleNamespace(ok=True)
+        with (
+            mock.patch.object(backend_mod, "load_backend", return_value=fake_be),
+            mock.patch("lts_fleet.harnesses.dispatch.wake_harness_overseer"),
+        ):
+            res2 = hygiene._check_remote_compile_blackout(self.cfg, now=now_ts)
+        self.assertEqual(res2, "cleared")
+        self.assertFalse(flag_p.exists())
+
     def test_github_429_never_triggers_quota_cooldown_in_dispatch_or_mcp(self) -> None:
         from lts_fleet.harnesses import dispatch as dispatch_mod
         from lts_fleet.mcp_server import FleetMcpDispatcher
