@@ -1000,7 +1000,7 @@ class TestDevTelemetry(unittest.TestCase):
         oma = self.cfg.paths.oma_root
         (oma / ".git").mkdir(parents=True, exist_ok=True)
         reds = ["my-p0.R1"]
-        for i in range(40):
+        for i in range(100):
             reds.append(f"mo-d1-{i}.R1")
             reds.append(f"mse-d2-{i}.R1.H1.R1")
             reds.append(f"erdos-d3-{i}.R1.H1.R1.H1.R1")
@@ -1633,6 +1633,20 @@ class TestDevTelemetry(unittest.TestCase):
             dispatch_mod.detect_quota_hit(
                 1,
                 "lefttosolve.com /api/desk/next returned HTTP 429",
+            ),
+            "",
+        )
+        self.assertEqual(
+            dispatch_mod.detect_quota_hit(
+                1,
+                "- I also downloaded about 140 parent reduction files from GitHub's raw file server (not the rate-limited API).",
+            ),
+            "",
+        )
+        self.assertEqual(
+            dispatch_mod.detect_quota_hit(
+                1,
+                "- The shared API is rate-limited right now; pausing bulk fetches.",
             ),
             "",
         )

@@ -130,11 +130,16 @@ _AUTH_OR_ACCOUNT_ERROR_RE = re.compile(
     r"please\s+(?:log|sign)\s+in"
     r")"
 )
-_PROMPT_PROSE_LINE_RE = re.compile(r"^(?:#|>|[-*]\s+\*\*|\d+\.\s+\*\*|===\s+lts-fleet\s+)")
+_PROMPT_PROSE_LINE_RE = re.compile(
+    r"^(?:#|>|[-*]\s+(?!\s*(?:api\s+)?error\b)|\d+\.\s+\*\*|===\s+lts-fleet\s+)",
+    re.I,
+)
 _UPSTREAM_NON_LLM_LINE_RE = re.compile(
     r"(?i)(?:"
     r"github\.com|api\.github\.com|codex_apps/github|github\.(?:fetch_file|search_prs|list_pr)|"
-    r"lefttosolve\.com|rpc\s+failed|curl\s+22|git\s+fetch|ls-remote|"
+    r"\bgithub(?:'s)?\b|\braw\s+file\s+server\b|not\s+the\s+rate[\s_-]?limited\b|"
+    r"lefttosolve\.com|\bapi_429_backoff\b|\bshared\s+api\b|\bsite(?:'s)?\s+(?:api|desk|rate[\s_-]?limit)\b|"
+    r"rpc\s+failed|curl\s+22|git\s+fetch|ls-remote|"
     r"upstream\s+conflict|pre-send\s+git\s+fetch|\boma\.sh\b|\boma:"
     r")"
 )
