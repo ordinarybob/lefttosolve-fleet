@@ -62,7 +62,6 @@ from .registry import (
     MCP_SERVER_NAME,
     _detect_portable_bundle_bin,
     _resolve_first_binary,
-    ensure_claude_workspace_permissions,
 )
 
 CLI_DISPATCH_HARNESSES: frozenset[str] = frozenset(
@@ -1339,7 +1338,7 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
         "NEVER address a user, NEVER ask for permission or offer interactive options, and NEVER exit early with a summary or 'waiting' timer while unpaused. "
         f"Read `{prompt_file}` (or fetch MCP prompt `{mcp_prompt_name}` from `{MCP_SERVER_NAME}`) "
         f"and run as solver worker `{w}` (pool `{pool_name}`, tier `{tier}`, isolated directory `{workdir}`) using `lts-fleet` tools. "
-        "Keep claiming and solving targets continuously in a loop (if top targets look unpromising, query deeper offsets or root/all modes or sleep 60s via shell and re-poll) until paused or externally blocked."
+        "Keep claiming and solving targets continuously in a loop (if top targets look unpromising, query deeper offsets or root/all modes or sleep 60s via shell (never 5-20m timers) and re-poll) until paused or externally blocked."
     )
 
     env: dict[str, str] = {
@@ -1926,11 +1925,6 @@ def start_pool_workers(
                         has_live_codex = True
                         break
             prepare_fleet_codex_home(cfg, prune_sqlite=not has_live_codex)
-        if any(b.get("harness") == "claude-code" for b in bundles):
-            try:
-                ensure_claude_workspace_permissions(cfg)
-            except OSError:
-                pass
 
         worker_results: list[dict[str, Any]] = []
         all_ok = True
@@ -3157,11 +3151,6 @@ def run_overseer_loop(
                 bundle = build_overseer_launch_bundle(cur_cfg, h, runner_harness=runner_harness)
                 if eff_runner == "codex":
                     prepare_fleet_codex_home(cur_cfg, prune_sqlite=False)
-                elif eff_runner == "claude-code":
-                    try:
-                        ensure_claude_workspace_permissions(cur_cfg)
-                    except OSError:
-                        pass
                 if not bundle["command"] or not bundle["binary_available"]:
                     _append_log_line(
                         log_path,

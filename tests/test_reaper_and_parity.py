@@ -220,14 +220,18 @@ class TestReaperAndParityFixes(unittest.TestCase):
             "def H3 : Prop := True\n"
             "private theorem h3_ok : H3 := trivial\n"
         )
-        tags = extract_fast_tags(txt, ["H1", "H2", "H3"], {
+        tags = extract_fast_tags(txt, ["H1", "H2", "H3", "H4", "H5"], {
             "H1": "¬ Nonempty (Fin 5)",
             "H2": "∀ n : Nat, n < 20 → n = n",
             "H3": "True",
+            "H4": "∀ c : ℂ, ‖c‖ ≤ 2 → 0 ≤ c.im → True",
+            "H5": "∀ q δ : ℚ, q ≤ 3 / 4 → True",
         })
         self.assertIn("NOT_NONEMPTY", tags["H1"])
         self.assertIn("FINITE", tags["H2"])
         self.assertIn("SELF_PROVED", tags["H3"])
+        self.assertNotIn("FINITE", tags.get("H4", []))
+        self.assertNotIn("FINITE", tags.get("H5", []))
 
         # settled_elsewhere skips not_open.json, community_reports.json, oeis.json
         se_dir = self.cfg.paths.oma_root / "data" / "settled_elsewhere"
@@ -310,6 +314,12 @@ class TestReaperAndParityFixes(unittest.TestCase):
         self.assertTrue(is_filtered_target_name("wp-riemann-hypothesis"))
         self.assertTrue(is_filtered_target_name("mo-twin-prime-conjecture"))
         self.assertTrue(is_filtered_target_name("phys-fluid-sim"))
+        self.assertTrue(is_filtered_target_name("wpc-one-way-functions.R1.H2.R1.H1"))
+        self.assertTrue(is_filtered_target_name("wp-hodge-conjecture.R1.H3.R1.H2"))
+        self.assertTrue(is_filtered_target_name("wp-density-hypothesis-for-zeroes-of-the-riemann-zeta-function.R1.H1"))
+        self.assertTrue(is_filtered_target_name("wp-fatou-conjecture.R1.H2.R1.H2"))
+        self.assertFalse(is_filtered_target_name("oeis-a284815.R1.H2"))
+        self.assertFalse(is_filtered_target_name("wp-erdos-conjecture-on-arithmetic-progressions.R1.H1.R1.H1"))
         self.assertTrue(_DEAD_TREE_REASON_RE.search("sibling_open_core"))
         self.assertTrue(_DEAD_TREE_REASON_RE.search("core of Foo conjecture"))
         self.assertTrue(_PERMANENT_RACED_REASON_RE.search("unregistered 4th+ split"))

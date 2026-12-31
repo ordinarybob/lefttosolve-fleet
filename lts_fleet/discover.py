@@ -32,6 +32,7 @@ from .resources import hidden_subprocess_kwargs, host_boot_id, lock_owner_is_ali
 from .claims import (
     FAMOUS_OPEN_KEYWORDS as _BASE_FAMOUS_OPEN_KEYWORDS,
     NON_MATH_KEYWORDS,
+    _kw_matches,
     ancestor_ids,
     check_live_race_status,
     clean_problem_id,
@@ -174,11 +175,15 @@ _FAMOUS_BODY_RE = re.compile(
 _NON_MATH_BODY_RE = re.compile(
     r"\b(?:quantum_gravity|navier_stokes_cfd|yang_mills_lattice|hamiltonian\s+simulation|"
     r"neural\s+network|gradient\s+descent|transformer\s+architecture|fluid\s+dynamics\s+solver|"
-    r"cryptographic\s+protocol|blockchain|protein\s+folding|molecular\s+dynamics)\b",
+    r"cryptographic\s+protocol|blockchain|protein\s+folding|molecular\s+dynamics|"
+    r"rsa[-_\s]*2048|factoring\s+hardness|one[-\s]?way\s+function)\b",
     re.I,
 )
 _URGENT_FAST_TAGS: frozenset[str] = frozenset({"SELF_PROVED", "NOT_NONEMPTY", "VACUOUS"})
 _FAST_FINITE_RE = re.compile(r"(?:≤|<=|<)\s*(?:[1-9]\d{0,3})\b|∈\s*\[")
+_NON_FINITE_DOMAIN_RE = re.compile(
+    r"[ℝℂℚ]|\b(?:Real|Complex|MetricSpace|CompactSpace|SmoothProj|atTop|Tendsto|Filter)\b"
+)
 _SETTLED_EXCLUDED_FILES: frozenset[str] = frozenset({"not_open.json", "community_reports.json", "oeis.json"})
 
 
@@ -195,7 +200,7 @@ def extract_fast_tags(raw_text: str, hs: list[str], bodies: dict[str, str]) -> d
             t.append("NOT_NONEMPTY")
         if (".Nonempty" in body and "¬" in body) or "¬ Function.Injective" in body:
             t.append("VACUOUS")
-        if _FAST_FINITE_RE.search(body) and "atTop" not in body and "Tendsto" not in body:
+        if _FAST_FINITE_RE.search(body) and not _NON_FINITE_DOMAIN_RE.search(body):
             t.append("FINITE")
         if t:
             tags[h] = t
@@ -221,7 +226,10 @@ def is_famous_or_filtered_target(pid: str) -> bool:
     if is_filtered_target_name(pid):
         return True
     low = (pid or "").lower()
-    return any(kw in low for kw in FAMOUS_OPEN_KEYWORDS) or any(kw in low for kw in NON_MATH_KEYWORDS)
+    compact = low.replace("-", "").replace("_", "")
+    return any(_kw_matches(kw, low, compact) for kw in FAMOUS_OPEN_KEYWORDS) or any(
+        _kw_matches(kw, low, compact) for kw in NON_MATH_KEYWORDS
+    )
 
 
 STRATEGY_FILENAME = "strategy.json"

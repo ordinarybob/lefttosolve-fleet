@@ -92,6 +92,17 @@ FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = (
     "keplerconjecture",
     "weilconjectures",
     "mordellconjecture",
+    "fatouconjecture",
+    "sarnakconjecture",
+    "hadwigerconjecture",
+    "catalandickson",
+    "palindromicprimes",
+    "cousinprimes",
+    "reinhardtconjecture",
+    "overfullconjecture",
+    "illuminationconjecture",
+    "falconersconjecture",
+    "nowherezero5flow",
 )
 
 NON_MATH_KEYWORDS: tuple[str, ...] = (
@@ -101,6 +112,10 @@ NON_MATH_KEYWORDS: tuple[str, ...] = (
     "yang_mills_lattice",
     "phys-",
     "bio-",
+    "onewayfunctions",
+    "bb84",
+    "weakcosmiccensorship",
+    "rsa2048",
 )
 
 _TIER3_CONJECTURE_RE = re.compile(
@@ -299,11 +314,18 @@ def reduction_prefix_of(pid: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _kw_matches(kw: str, low: str, compact: str) -> bool:
+    if "-" in kw or "." in kw:
+        return kw in low
+    return kw in low or kw.replace("_", "") in compact
+
+
 def is_filtered_target_name(pid: str) -> bool:
     low = (pid or "").lower()
+    compact = low.replace("-", "").replace("_", "")
     return (
-        any(kw in low for kw in FAMOUS_OPEN_KEYWORDS)
-        or any(kw in low for kw in NON_MATH_KEYWORDS)
+        any(_kw_matches(kw, low, compact) for kw in FAMOUS_OPEN_KEYWORDS)
+        or any(_kw_matches(kw, low, compact) for kw in NON_MATH_KEYWORDS)
         or bool(_TIER3_CONJECTURE_RE.search(low))
     )
 

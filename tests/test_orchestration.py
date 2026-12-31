@@ -4494,10 +4494,18 @@ class FleetOrchestrationTests(unittest.TestCase):
         from lts_fleet.harnesses.registry import (
             CLAUDE_WORKSPACE_ALLOWED_TOOLS,
             ensure_claude_workspace_permissions,
+            register_harness_mcp,
         )
 
-        # Workspace permissions auto-provision preserves unrelated keys and is idempotent
+        # register_harness_mcp must NOT auto-create .claude/settings.json (avoids untrusted-workspace noise)
         claude_settings = self.cfg.paths.root / ".claude" / "settings.json"
+        if claude_settings.exists():
+            claude_settings.unlink()
+        reg_res = register_harness_mcp(self.cfg, "claude-code", scope="workspace")
+        self.assertTrue(reg_res["ok"])
+        self.assertFalse(claude_settings.exists())
+
+        # Direct helper still preserves unrelated keys and is idempotent
         claude_settings.parent.mkdir(parents=True, exist_ok=True)
         claude_settings.write_text(json.dumps({"customKey": "keep-me"}), encoding="utf-8")
         res1 = ensure_claude_workspace_permissions(self.cfg)

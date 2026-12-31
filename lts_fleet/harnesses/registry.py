@@ -1395,9 +1395,6 @@ def register_harness_mcp(
         merge_res = _merge_json_mcp_file(target_path, entry, dry_run=bool(dry_run))
         snippet = json_snippet
 
-    if h == "claude-code" and sc == "workspace" and not dry_run:
-        ensure_claude_workspace_permissions(cfg)
-
     result: dict[str, Any] = {
         "ok": True,
         "harness": h,
