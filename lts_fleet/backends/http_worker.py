@@ -77,6 +77,7 @@ from . import (
     MAX_OLEAN_TRANSFER_BYTES,
     _acquire_lake_build_lock,
     _collect_compile_bundle,
+    _collect_verify_data_files,
     _collect_verify_prereqs,
     _extract_fc_imports,
     _extract_oma_imports,
@@ -89,6 +90,7 @@ from . import (
     _resolve_olean_out,
     _resolve_oma_write,
     _safe_rel_path,
+    _should_retry_verify_with_longtail_data,
     _toolchain_sha256,
     _validate_extra_args,
     _validate_fc_module,
@@ -105,6 +107,7 @@ from . import (
     remote_oma_verify_lock,
     resolve_remote_compile_limits,
     strip_lean_guillemets,
+    sync_verify_data_files,
     write_if_changed,
     write_olean_and_trace,
     write_oma_trace,
@@ -1872,6 +1875,18 @@ class CompileWorkerServer(ThreadingHTTPServer):
                             "node_id": self.node_id,
                             "transfer_batch": None,
                         }
+            if body.get("data_files") is not None:
+                try:
+                    sync_verify_data_files(self.oma_dir, body.get("data_files"))
+                except Exception as exc:
+                    return {
+                        "exit_code": 2,
+                        "elapsed_sec": 0.0,
+                        "wait_sec": round(time.monotonic() - wait_t0, 2),
+                        "output": f"ERROR: invalid data_files sync payload: {exc}",
+                        "node_id": self.node_id,
+                        "transfer_batch": None,
+                    }
 
             with self._slot_cond:
                 self._active_verifies += 1
@@ -2453,6 +2468,14 @@ class HTTPCompileBackend:
                     payload["catalog_gz_b64"] = base64.b64encode(zlib.compress(cat_bytes, level=6)).decode("ascii")
         except OSError:
             pass
+        base_data_files = _collect_verify_data_files(
+            req.oma_dir,
+            include_longtail=False,
+            problem_id=req.problem_id,
+            max_compressed_bytes=10 * 1024 * 1024,
+        )
+        if base_data_files:
+            payload["data_files"] = base_data_files
         status, data, err = self._request_json(
             "POST",
             "/v1/verify",
@@ -2488,6 +2511,27 @@ class HTTPCompileBackend:
 
         rc = int(data.get("exit_code", 1))
         out = str(data.get("output") or "")
+        if _should_retry_verify_with_longtail_data(rc, out):
+            full_data_files = _collect_verify_data_files(
+                req.oma_dir,
+                include_longtail=True,
+                problem_id=req.problem_id,
+                max_compressed_bytes=10 * 1024 * 1024,
+            )
+            base_names = {d["name"] for d in base_data_files}
+            if any(d["name"] not in base_names for d in full_data_files):
+                payload["data_files"] = full_data_files
+                status2, data2, _err2 = self._request_json(
+                    "POST",
+                    "/v1/verify",
+                    payload,
+                    timeout_sec=max(30.0, float(req.timeout_sec or 1800) + 60.0),
+                    retries=0,
+                )
+                if status2 == 200 and data2 is not None:
+                    data = data2
+                    rc = int(data.get("exit_code", 1))
+                    out = str(data.get("output") or "")
         transfer_batch = data.get("transfer_batch") if isinstance(data.get("transfer_batch"), dict) else None
         if rc == 0 and not req.check_only:
             raw_qrows = (

@@ -1095,6 +1095,242 @@ class SSHDriverPhase3Tests(_TempWorkspaceTestCase):
         self.assertNotEqual(res_bad["exit_code"], 0)
         self.assertEqual(cat_dst.read_bytes(), new_cat)
 
+    def test_verify_data_files_sync_validation_and_longtail_retry(self) -> None:
+        import gzip
+        import hashlib
+        import zlib
+        from lts_fleet.backend import VerifyRequest
+        from lts_fleet.backends import (
+            CompileWorkerServer,
+            HTTPCompileBackend,
+            SSHCompileBackend,
+            _collect_verify_data_files,
+            sync_verify_data_files,
+        )
+
+        cat_oma = self.ws / "df_oma"
+        (cat_oma / "tools").mkdir(parents=True, exist_ok=True)
+        (cat_oma / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        data_dir = cat_oma / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        cat_fc = self.ws / "df_fc"
+        _mark_lake_present(cat_fc)
+
+        extra_bytes = b'{"problems":[{"id":"ext-1"}]}'
+        twins_bytes = b'{"pairs":[["a","b"]]}'
+        extra2_bytes = b'{"rows":[["oeis-a229005","title"]]}'
+        gz_buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=gz_buf, mode="wb") as gz_out:
+            gz_out.write(b'{"rows":[["12345","mo"]]}')
+        extra3_bytes = gz_buf.getvalue()
+
+        def _entry(name: str, raw: bytes, enc: str = "zlib", sha: str | None = None) -> dict[str, str]:
+            payload = raw if enc == "raw" else zlib.compress(raw, level=6)
+            return {
+                "name": name,
+                "sha256": hashlib.sha256(raw).hexdigest() if sha is None else sha,
+                "encoding": enc,
+                "b64": base64.b64encode(payload).decode("ascii"),
+            }
+
+        def _fake_ok(cmd, cwd, env, timeout_sec, orig_ppid, rss_cap_mb=0, nice_inc=0):
+            if "oma.sh" in " ".join(cmd):
+                vp = cat_oma / ".oma" / "verdict.json"
+                vp.parent.mkdir(parents=True, exist_ok=True)
+                vp.write_text(json.dumps({"file": "proofs/oeis-a229005.R2.H1.lean", "verdict": "accepted"}), encoding="utf-8")
+            return 0, "ok"
+
+        base_req = {
+            "action": "verify",
+            "remote_fc_dir": str(cat_fc),
+            "remote_oma_dir": str(cat_oma),
+            "problem_id": "oeis-a229005.R2.H1",
+            "target_rel": "proofs/oeis-a229005.R2.H1.lean",
+            "target_b64": base64.b64encode(b"theorem OMA.solution : True := trivial\n").decode("ascii"),
+            "prereqs": [],
+            "check_only": True,
+        }
+        good_entries = [
+            _entry("extra.json", extra_bytes),
+            _entry("twins.json", twins_bytes),
+            _entry("extra2.json", extra2_bytes),
+            _entry("extra3.json.gz", extra3_bytes, enc="raw"),
+        ]
+        res_ok = self._exec_driver({**base_req, "data_files": good_entries}, _fake_ok)
+        self.assertEqual(res_ok["exit_code"], 0, res_ok)
+        self.assertEqual((data_dir / "extra.json").read_bytes(), extra_bytes)
+        self.assertEqual((data_dir / "twins.json").read_bytes(), twins_bytes)
+        self.assertEqual((data_dir / "extra2.json").read_bytes(), extra2_bytes)
+        self.assertEqual((data_dir / "extra3.json.gz").read_bytes(), extra3_bytes)
+
+        # Matching SHA-256 skips rewriting (preserves mtime)
+        mtime_before = (data_dir / "extra.json").stat().st_mtime_ns
+        res_skip = self._exec_driver(
+            {**base_req, "data_files": [_entry("extra.json", extra_bytes)]},
+            _fake_ok,
+        )
+        self.assertEqual(res_skip["exit_code"], 0, res_skip)
+        self.assertEqual((data_dir / "extra.json").stat().st_mtime_ns, mtime_before)
+
+        # Reject disallowed names, SHA mismatch, and invalid JSON
+        for bad in (
+            [_entry("../evil.json", extra_bytes)],
+            [_entry("other.json", extra_bytes)],
+            [_entry("extra.json", extra_bytes, sha="0" * 64)],
+            [_entry("extra.json", b'{"wrong":true}')],
+        ):
+            res_bad = self._exec_driver({**base_req, "data_files": bad}, _fake_ok)
+            self.assertNotEqual(res_bad["exit_code"], 0, bad)
+            with self.assertRaises(ValueError):
+                sync_verify_data_files(cat_oma, bad)
+
+        # Build local source oma_dir for SSH/HTTP retry tests
+        src_oma = self.ws / "src_df_oma"
+        (src_oma / "data").mkdir(parents=True, exist_ok=True)
+        (src_oma / "data" / "extra.json").write_bytes(extra_bytes)
+        (src_oma / "data" / "extra2.json").write_bytes(extra2_bytes)
+        (src_oma / "data" / "extra3.json.gz").write_bytes(extra3_bytes)
+        (src_oma / "proofs").mkdir(parents=True, exist_ok=True)
+        proof_p = src_oma / "proofs" / "oeis-a229005.R2.H1.lean"
+        proof_p.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
+
+        base_collected = _collect_verify_data_files(src_oma, include_longtail=False, problem_id="oeis-a229005.R2.H1")
+        self.assertEqual([e["name"] for e in base_collected], ["extra.json"])
+        lt_collected = _collect_verify_data_files(src_oma, include_longtail=True, problem_id="oeis-a229005.R2.H1")
+        self.assertEqual([e["name"] for e in lt_collected], ["extra.json", "extra2.json"])
+        mo_collected = _collect_verify_data_files(src_oma, include_longtail=True, problem_id="mo-12345.R1.H1")
+        self.assertEqual([e["name"] for e in mo_collected], ["extra.json", "extra3.json.gz"])
+
+        # SSHCompileBackend retries ONCE with extra2.json on missing-index lint rejection
+        ssh_be = SSHCompileBackend(
+            self.cfg,
+            {"id": "s-df", "host": "build.example.invalid", "remote_fc_dir": str(cat_fc), "fallback_local": False},
+        )
+        seen_ssh: list[list[str]] = []
+
+        def _fake_ssh_invoke(bundle, timeout_sec, retries=None):
+            seen_ssh.append([e["name"] for e in bundle.get("data_files", [])])
+            if len(seen_ssh) == 1:
+                return {
+                    "exit_code": 1,
+                    "output": "REJECTED: lint: reductions/oeis-a229005.R2.lean does not declare H1: check the target step",
+                }, ""
+            return {"exit_code": 0, "output": "ok", "transfer_batch": None}, ""
+
+        with mock.patch.object(ssh_be, "_invoke_remote_bundle", side_effect=_fake_ssh_invoke):
+            vr = ssh_be.verify(
+                VerifyRequest(
+                    submitter_name="submitter",
+                    problem_id="oeis-a229005.R2.H1",
+                    proof_path=proof_p,
+                    oma_dir=src_oma,
+                    fc_dir=cat_fc,
+                    check_only=True,
+                )
+            )
+        self.assertEqual(vr.exit_code, 0)
+        self.assertEqual(seen_ssh, [["extra.json"], ["extra.json", "extra2.json"]])
+
+        # Normal Lean compile failure does NOT trigger long-tail retry
+        seen_ssh.clear()
+        with mock.patch.object(
+            ssh_be,
+            "_invoke_remote_bundle",
+            side_effect=lambda b, timeout_sec, retries=None: (
+                seen_ssh.append([e["name"] for e in b.get("data_files", [])])
+                or ({"exit_code": 1, "output": "proofs/oeis-a229005.R2.H1.lean:10:2: error: type mismatch"}, "")
+            ),
+        ):
+            vr2 = ssh_be.verify(
+                VerifyRequest(
+                    submitter_name="submitter",
+                    problem_id="oeis-a229005.R2.H1",
+                    proof_path=proof_p,
+                    oma_dir=src_oma,
+                    fc_dir=cat_fc,
+                    check_only=True,
+                )
+            )
+        self.assertEqual(vr2.exit_code, 1)
+        self.assertEqual(seen_ssh, [["extra.json"]])
+
+        # HTTPCompileBackend retries ONCE with extra2.json on missing-index lint rejection
+        http_be = HTTPCompileBackend(
+            self.cfg,
+            {"id": "h-df", "url": "http://127.0.0.1:9999", "allow_insecure_http": True, "fallback_local": False},
+        )
+        seen_http: list[list[str]] = []
+
+        def _fake_http_req(method, route, payload=None, timeout_sec=30.0, retries=None):
+            seen_http.append([e["name"] for e in (payload or {}).get("data_files", [])])
+            if len(seen_http) == 1:
+                return (
+                    200,
+                    {
+                        "exit_code": 1,
+                        "output": "REJECTED: lint: reductions/oeis-a229005.R2.lean does not declare H1: check the target step",
+                    },
+                    "",
+                )
+            return 200, {"exit_code": 0, "output": "ok", "transfer_batch": None}, ""
+
+        with mock.patch.object(http_be, "_request_json", side_effect=_fake_http_req):
+            hvr = http_be.verify(
+                VerifyRequest(
+                    submitter_name="submitter",
+                    problem_id="oeis-a229005.R2.H1",
+                    proof_path=proof_p,
+                    oma_dir=src_oma,
+                    fc_dir=cat_fc,
+                    check_only=True,
+                )
+            )
+        self.assertEqual(hvr.exit_code, 0)
+        self.assertEqual(seen_http, [["extra.json"], ["extra.json", "extra2.json"]])
+
+        # CompileWorkerServer.handle_verify syncs valid data_files and rejects disallowed names
+        srv_oma = self.ws / "http_srv_oma"
+        (srv_oma / "tools").mkdir(parents=True, exist_ok=True)
+        (srv_oma / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (srv_oma / "data").mkdir(parents=True, exist_ok=True)
+        srv = CompileWorkerServer(("127.0.0.1", 0), self.cfg, fc_dir=cat_fc, oma_dir=srv_oma, token="tok-test")
+        try:
+            with mock.patch.object(srv, "_run_tracked_subprocess") as mp:
+                def _fake_sub(*a, **kw):
+                    vp = srv_oma / ".oma" / "verdict.json"
+                    vp.parent.mkdir(parents=True, exist_ok=True)
+                    vp.write_text(json.dumps({"file": "proofs/oeis-a229005.R2.H1.lean", "verdict": "accepted"}), encoding="utf-8")
+                    return mock.Mock(returncode=0, stdout="ok", stderr="", timed_out=False)
+
+                mp.side_effect = _fake_sub
+                good_resp = srv.handle_verify(
+                    {
+                        "problem_id": "oeis-a229005.R2.H1",
+                        "target_rel": "proofs/oeis-a229005.R2.H1.lean",
+                        "target_b64": base64.b64encode(b"theorem OMA.solution : True := trivial\n").decode("ascii"),
+                        "prereqs": [],
+                        "check_only": True,
+                        "data_files": [_entry("extra2.json", extra2_bytes)],
+                    }
+                )
+                self.assertEqual(good_resp["exit_code"], 0, good_resp)
+                self.assertEqual((srv_oma / "data" / "extra2.json").read_bytes(), extra2_bytes)
+
+                bad_resp = srv.handle_verify(
+                    {
+                        "problem_id": "oeis-a229005.R2.H1",
+                        "target_rel": "proofs/oeis-a229005.R2.H1.lean",
+                        "target_b64": base64.b64encode(b"theorem OMA.solution : True := trivial\n").decode("ascii"),
+                        "prereqs": [],
+                        "check_only": True,
+                        "data_files": [_entry("../evil.json", extra_bytes)],
+                    }
+                )
+                self.assertEqual(bad_resp["exit_code"], 2, bad_resp)
+                self.assertIn("data_files", bad_resp["output"])
+        finally:
+            srv.server_close()
+
 
 class DaemonCtlPhase3Tests(_TempWorkspaceTestCase):
     def test_down_fleet_reports_external_running_and_handles_corrupt_pid_records(self) -> None:

@@ -593,7 +593,14 @@ def _sync_prereqs_to_submitters(
                         ok = False
                     break
 
-        for rel_sync in (Path("data/catalog.json"), Path("tools/lint.py")):
+        for rel_sync in (
+            Path("data/catalog.json"),
+            Path("data/extra.json"),
+            Path("data/cs_lean.json"),
+            Path("data/placeholders.json"),
+            Path("data/twins.json"),
+            Path("tools/lint.py"),
+        ):
             dst_sync = t_oma / rel_sync
             if is_link_or_junction(dst_sync):
                 continue

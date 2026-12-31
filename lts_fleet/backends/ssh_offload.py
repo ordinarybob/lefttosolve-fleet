@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
+import io
 import json
 import math
 import platform
@@ -37,10 +39,12 @@ from ..resources import hidden_subprocess_kwargs
 from . import (
     MAX_OLEAN_TRANSFER_BYTES,
     _collect_compile_bundle,
+    _collect_verify_data_files,
     _collect_verify_prereqs,
     _fallback_local_enabled,
     _local_toolchain_sha256,
     _reject_json_constant,
+    _should_retry_verify_with_longtail_data,
     compute_remote_slots,
     has_functional_local_lake,
     inject_transfer_batch_blobs,
@@ -128,7 +132,9 @@ def _is_windows_os_label(raw: Any) -> bool:
 
 _REMOTE_SSH_DRIVER = r'''
 import base64
+import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -158,7 +164,16 @@ AGGRESSIVENESS_CPU_FRAC = {"quiet": 0.35, "balanced": 0.70, "max": 1.00}
 AGGRESSIVENESS_NICE = {"quiet": 10, "balanced": 5, "max": 0}
 HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
 LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}\Z")
+HEX64_LOWER_RE = re.compile(r"^[0-9a-f]{64}\Z")
 ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
+VERIFY_DATA_FILE_SPEC = {
+    "extra.json": ("problems", 8 * 1024 * 1024, "zlib"),
+    "cs_lean.json": ("problems", 4 * 1024 * 1024, "zlib"),
+    "placeholders.json": (None, 4 * 1024 * 1024, "zlib"),
+    "twins.json": ("pairs", 4 * 1024 * 1024, "zlib"),
+    "extra2.json": ("rows", 32 * 1024 * 1024, "zlib"),
+    "extra3.json.gz": ("rows", 24 * 1024 * 1024, "raw"),
+}
 OMA_WRITE_REL_RE = re.compile(
     r"^(?:(?:proofs|reductions|statements)/[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.lean|"
     r"content/(?:proposals|physics/problems)/[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.json)\Z"
@@ -2750,6 +2765,71 @@ def _run_main(t0, orig_ppid):
                         if not isinstance(cat_obj, dict) or "problems" not in cat_obj:
                             raise ValueError("catalog.json must be a JSON object containing 'problems'")
                         write_if_changed(cat_dst, cat_raw)
+                raw_data_files = bundle.get("data_files")
+                if raw_data_files is not None:
+                    if not isinstance(raw_data_files, list):
+                        raise ValueError("data_files must be a list")
+                    data_dir = oma_dir / "data"
+                    if oma_dir.is_symlink() or data_dir.is_symlink():
+                        raise ValueError("Refusing to sync data_files through symlink")
+                    for idx, df_entry in enumerate(raw_data_files):
+                        if not isinstance(df_entry, dict):
+                            raise ValueError(f"data_files[{idx}] must be an object")
+                        df_name = df_entry.get("name")
+                        if not isinstance(df_name, str) or df_name not in VERIFY_DATA_FILE_SPEC:
+                            raise ValueError(f"disallowed data_files[{idx}] name: {df_name!r}")
+                        df_req_key, df_max_raw, df_expected_enc = VERIFY_DATA_FILE_SPEC[df_name]
+                        if df_entry.get("encoding") != df_expected_enc:
+                            raise ValueError(f"invalid encoding for {df_name}")
+                        df_b64 = df_entry.get("b64")
+                        if not isinstance(df_b64, str) or not df_b64:
+                            raise ValueError(f"missing b64 payload for {df_name}")
+                        df_want_sha_raw = df_entry.get("sha256")
+                        df_want_sha = ""
+                        if df_want_sha_raw is not None:
+                            if not isinstance(df_want_sha_raw, str):
+                                raise ValueError(f"invalid sha256 for {df_name}")
+                            df_want_sha = df_want_sha_raw.strip().lower()
+                            if df_want_sha and not HEX64_LOWER_RE.fullmatch(df_want_sha):
+                                raise ValueError(f"invalid sha256 format for {df_name}")
+                        df_dst = data_dir / df_name
+                        if df_dst.is_symlink():
+                            raise ValueError(f"Refusing to sync {df_name} through symlink")
+                        if df_want_sha and df_dst.is_file():
+                            try:
+                                cur_df_sha = hashlib.sha256(df_dst.read_bytes()).hexdigest().lower()
+                            except OSError:
+                                cur_df_sha = ""
+                            if cur_df_sha == df_want_sha:
+                                continue
+                        df_payload = base64.b64decode(df_b64.encode("ascii"), validate=True)
+                        if df_expected_enc == "zlib":
+                            df_decomp = zlib.decompressobj()
+                            df_raw = df_decomp.decompress(df_payload, df_max_raw + 1)
+                            if len(df_raw) > df_max_raw or df_decomp.unconsumed_tail:
+                                raise ValueError(f"{df_name} exceeds {df_max_raw} byte decompressed limit")
+                            if df_want_sha and hashlib.sha256(df_raw).hexdigest().lower() != df_want_sha:
+                                raise ValueError(f"sha256 mismatch for {df_name}")
+                            df_obj = json.loads(df_raw.decode("utf-8"))
+                            if not isinstance(df_obj, dict) or (df_req_key is not None and df_req_key not in df_obj):
+                                raise ValueError(f"{df_name} must be a JSON object" + (f" containing {df_req_key!r}" if df_req_key else ""))
+                        else:
+                            if len(df_payload) > df_max_raw:
+                                raise ValueError(f"{df_name} exceeds {df_max_raw} byte limit")
+                            if not df_payload.startswith(b"\x1f\x8b"):
+                                raise ValueError(f"{df_name} is not a gzip stream")
+                            df_raw = df_payload
+                            if df_want_sha and hashlib.sha256(df_raw).hexdigest().lower() != df_want_sha:
+                                raise ValueError(f"sha256 mismatch for {df_name}")
+                            with gzip.GzipFile(fileobj=io.BytesIO(df_raw)) as df_gz:
+                                df_unpacked = df_gz.read(64 * 1024 * 1024 + 1)
+                            if len(df_unpacked) > 64 * 1024 * 1024:
+                                raise ValueError(f"{df_name} exceeds 64 MiB decompressed validation limit")
+                            df_obj = json.loads(df_unpacked.decode("utf-8"))
+                            if not isinstance(df_obj, dict) or (df_req_key is not None and df_req_key not in df_obj):
+                                raise ValueError(f"{df_name} must be a JSON object" + (f" containing {df_req_key!r}" if df_req_key else ""))
+                        data_dir.mkdir(parents=True, exist_ok=True)
+                        write_if_changed(df_dst, df_raw)
                 _reap_dead_batch_locks(oma_dir)
 
                 queue_tsv = oma_dir / ".oma" / "batch" / "queue.tsv"
@@ -3882,6 +3962,13 @@ class SSHCompileBackend:
                     bundle["catalog_gz_b64"] = base64.b64encode(zlib.compress(cat_bytes, level=6)).decode("ascii")
         except OSError:
             pass
+        base_data_files = _collect_verify_data_files(
+            req.oma_dir,
+            include_longtail=False,
+            problem_id=req.problem_id,
+        )
+        if base_data_files:
+            bundle["data_files"] = base_data_files
         if local_tc:
             bundle["expected_toolchain_sha256"] = local_tc
         if self.remote_git_bin:
@@ -3911,6 +3998,24 @@ class SSHCompileBackend:
 
         rc = int(res.get("exit_code", 1))
         out = str(res.get("output") or "")
+        if _should_retry_verify_with_longtail_data(rc, out):
+            full_data_files = _collect_verify_data_files(
+                req.oma_dir,
+                include_longtail=True,
+                problem_id=req.problem_id,
+            )
+            base_names = {d["name"] for d in base_data_files}
+            if any(d["name"] not in base_names for d in full_data_files):
+                bundle["data_files"] = full_data_files
+                res2, _transport_err2 = self._invoke_remote_bundle(
+                    bundle,
+                    timeout_sec=float(timeout_sec),
+                    retries=0,
+                )
+                if res2 is not None:
+                    res = res2
+                    rc = int(res.get("exit_code", 1))
+                    out = str(res.get("output") or "")
         transfer_batch = res.get("transfer_batch") if isinstance(res.get("transfer_batch"), dict) else None
 
         if rc == 0 and not req.check_only:

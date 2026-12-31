@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zlib
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -76,6 +79,30 @@ _QUEUE_ROW_PATH_RE = re.compile(r"^(?:proofs|reductions|statements)/[A-Za-z0-9][
 _OMA_MOD_RE = re.compile(r"^(?:OMAStatements|OMAReductions)\.[A-Za-z0-9_.«»]+\Z")
 _HARD_LEAN_ERROR_RE = re.compile(r"(?::\d+:\d+:\s*error(?:\([^)]+\))?:|^\s*error(?:\([^)]+\))?:|\(kernel\)\s)")
 _DIAG_LINE_RE = re.compile(r":\d+:\d+:\s*(?:error|warning)(?:\([^)]+\))?:")
+
+VERIFY_ALWAYS_DATA_FILES: tuple[str, ...] = (
+    "extra.json",
+    "cs_lean.json",
+    "placeholders.json",
+    "twins.json",
+)
+VERIFY_LONGTAIL_DATA_FILES: tuple[str, ...] = (
+    "extra2.json",
+    "extra3.json.gz",
+)
+# Allowlist mapping filename -> (required_json_key_or_None, max_raw_bytes, wire_encoding).
+VERIFY_DATA_FILE_SPEC: dict[str, tuple[str | None, int, str]] = {
+    "extra.json": ("problems", 8 * 1024 * 1024, "zlib"),
+    "cs_lean.json": ("problems", 4 * 1024 * 1024, "zlib"),
+    "placeholders.json": (None, 4 * 1024 * 1024, "zlib"),
+    "twins.json": ("pairs", 4 * 1024 * 1024, "zlib"),
+    "extra2.json": ("rows", 32 * 1024 * 1024, "zlib"),
+    "extra3.json.gz": ("rows", 24 * 1024 * 1024, "raw"),
+}
+_VERIFY_LINT_MISSING_INDEX_RE = re.compile(
+    r"REJECTED:\s*lint:.*(?:does not declare H[1-4]|unknown problem|unknown reduction target|not a problem waiting for a statement)",
+    re.I | re.S,
+)
 
 
 def strip_lean_guillemets(module_name: str) -> str:
@@ -1578,6 +1605,151 @@ def _collect_verify_prereqs(
     return [{"rel": rel, "b64": base64.b64encode(out_map[rel]).decode("ascii")} for rel in ordered_rels]
 
 
+def _collect_verify_data_files(
+    oma_dir: Path,
+    *,
+    include_longtail: bool = False,
+    problem_id: str = "",
+    max_compressed_bytes: int | None = None,
+) -> list[dict[str, str]]:
+    """Collect allowlisted secondary lint index files from `oma_dir/data/` for remote verify."""
+    data_dir = Path(oma_dir) / "data"
+    if not data_dir.is_dir() or is_link_or_junction(Path(oma_dir)) or is_link_or_junction(data_dir):
+        return []
+    wanted: list[str] = list(VERIFY_ALWAYS_DATA_FILES)
+    if include_longtail:
+        root_id = str(problem_id or "").strip()
+        if root_id:
+            try:
+                from ..lean_ops import prerequisite_chain
+
+                parsed_root, _ = prerequisite_chain(root_id)
+                if parsed_root:
+                    root_id = parsed_root
+            except ValueError:
+                pass
+        if root_id.startswith("mo-"):
+            candidates = ("extra3.json.gz",)
+        elif root_id:
+            candidates = ("extra2.json",)
+        else:
+            candidates = VERIFY_LONGTAIL_DATA_FILES
+        picked = [fn for fn in candidates if (data_dir / fn).is_file()]
+        if not picked and len(candidates) == 1:
+            picked = [fn for fn in VERIFY_LONGTAIL_DATA_FILES if (data_dir / fn).is_file()]
+        wanted.extend(picked)
+
+    entries: list[dict[str, str]] = []
+    for fname in wanted:
+        spec = VERIFY_DATA_FILE_SPEC.get(fname)
+        if spec is None:
+            continue
+        _req_key, max_raw_bytes, encoding = spec
+        cand = data_dir / fname
+        if is_link_or_junction(cand) or not cand.is_file():
+            continue
+        try:
+            st = cand.stat()
+            if st.st_size <= 0 or st.st_size > max_raw_bytes:
+                continue
+            raw = cand.read_bytes()
+        except OSError:
+            continue
+        if not raw or len(raw) > max_raw_bytes:
+            continue
+        sha256 = hashlib.sha256(raw).hexdigest()
+        payload_bytes = raw if encoding == "raw" else zlib.compress(raw, level=6)
+        if max_compressed_bytes is not None and len(payload_bytes) > max_compressed_bytes:
+            continue
+        entries.append(
+            {
+                "name": fname,
+                "sha256": sha256,
+                "encoding": encoding,
+                "b64": base64.b64encode(payload_bytes).decode("ascii"),
+            }
+        )
+    return entries
+
+
+def _should_retry_verify_with_longtail_data(exit_code: int, output: str) -> bool:
+    """Return True when remote lint returned a missing-index error recoverable with long-tail catalogs."""
+    return int(exit_code) == 1 and bool(_VERIFY_LINT_MISSING_INDEX_RE.search(output or ""))
+
+
+def sync_verify_data_files(oma_dir: Path, data_files: Any) -> None:
+    """Validate and atomically write allowlisted secondary lint index files into `oma_dir/data/`."""
+    if data_files is None:
+        return
+    if not isinstance(data_files, list):
+        raise ValueError("data_files must be a list")
+    data_dir = Path(oma_dir) / "data"
+    if is_link_or_junction(Path(oma_dir)) or is_link_or_junction(data_dir):
+        raise ValueError("refusing to sync data_files through symlink/junction")
+    for idx, entry in enumerate(data_files):
+        if not isinstance(entry, dict):
+            raise ValueError(f"data_files[{idx}] must be an object")
+        name = entry.get("name")
+        if not isinstance(name, str) or name not in VERIFY_DATA_FILE_SPEC:
+            raise ValueError(f"disallowed data_files[{idx}] name: {name!r}")
+        req_key, max_raw_bytes, expected_enc = VERIFY_DATA_FILE_SPEC[name]
+        enc = entry.get("encoding")
+        if enc != expected_enc:
+            raise ValueError(f"invalid encoding {enc!r} for {name} (expected {expected_enc!r})")
+        b64_val = entry.get("b64")
+        if not isinstance(b64_val, str) or not b64_val:
+            raise ValueError(f"missing b64 payload for {name}")
+        want_sha_raw = entry.get("sha256")
+        want_sha = ""
+        if want_sha_raw is not None:
+            if not isinstance(want_sha_raw, str):
+                raise ValueError(f"invalid sha256 for {name}")
+            want_sha = want_sha_raw.strip().lower()
+            if want_sha and not re.fullmatch(r"[0-9a-f]{64}", want_sha):
+                raise ValueError(f"invalid sha256 format for {name}")
+        dst = data_dir / name
+        if is_link_or_junction(dst):
+            raise ValueError(f"refusing to sync {name} through symlink/junction")
+        if want_sha and dst.is_file():
+            try:
+                cur_sha = hashlib.sha256(dst.read_bytes()).hexdigest().lower()
+            except OSError:
+                cur_sha = ""
+            if cur_sha == want_sha:
+                continue
+        try:
+            payload_bytes = base64.b64decode(b64_val.encode("ascii"), validate=True)
+        except Exception as exc:
+            raise ValueError(f"invalid base64 for {name}: {exc}") from exc
+        if enc == "zlib":
+            decomp = zlib.decompressobj()
+            raw_bytes = decomp.decompress(payload_bytes, max_raw_bytes + 1)
+            if len(raw_bytes) > max_raw_bytes or decomp.unconsumed_tail:
+                raise ValueError(f"{name} exceeds {max_raw_bytes} byte decompressed limit")
+            if want_sha and hashlib.sha256(raw_bytes).hexdigest().lower() != want_sha:
+                raise ValueError(f"sha256 mismatch for {name}")
+            obj = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(obj, dict) or (req_key is not None and req_key not in obj):
+                raise ValueError(f"{name} must be a JSON object" + (f" containing {req_key!r}" if req_key else ""))
+        else:
+            if len(payload_bytes) > max_raw_bytes:
+                raise ValueError(f"{name} exceeds {max_raw_bytes} byte limit")
+            if not payload_bytes.startswith(b"\x1f\x8b"):
+                raise ValueError(f"{name} is not a gzip stream")
+            raw_bytes = payload_bytes
+            if want_sha and hashlib.sha256(raw_bytes).hexdigest().lower() != want_sha:
+                raise ValueError(f"sha256 mismatch for {name}")
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz_in:
+                unpacked = gz_in.read(64 * 1024 * 1024 + 1)
+            if len(unpacked) > 64 * 1024 * 1024:
+                raise ValueError(f"{name} exceeds 64 MiB decompressed validation limit")
+            obj = json.loads(unpacked.decode("utf-8"))
+            if not isinstance(obj, dict) or (req_key is not None and req_key not in obj):
+                raise ValueError(f"{name} must be a JSON object" + (f" containing {req_key!r}" if req_key else ""))
+        data_dir.mkdir(parents=True, exist_ok=True)
+        write_if_changed(dst, raw_bytes)
+
+
 def _acquire_lake_build_lock(
     lock_path: Path,
     *,
@@ -1891,6 +2063,11 @@ __all__ = [
     "HybridBackend",
     "MAX_OLEAN_TRANSFER_BYTES",
     "SSHCompileBackend",
+    "VERIFY_ALWAYS_DATA_FILES",
+    "VERIFY_DATA_FILE_SPEC",
+    "VERIFY_LONGTAIL_DATA_FILES",
+    "_collect_verify_data_files",
+    "_should_retry_verify_with_longtail_data",
     "cleanup_packaged_batch_rows",
     "compute_remote_slots",
     "encode_olean_artifact",
@@ -1906,6 +2083,7 @@ __all__ = [
     "resolve_remote_compile_limits",
     "run_compile_worker_server",
     "strip_lean_guillemets",
+    "sync_verify_data_files",
     "validate_ssh_bin",
     "validate_ssh_options",
     "write_if_changed",
