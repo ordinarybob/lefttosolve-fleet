@@ -109,9 +109,11 @@ _MAX_REMOTE_UNAVAILABLE_RETRIES = 12
 _REMOTE_UNAVAILABLE_BASE_BACKOFF_SEC = 15.0
 _REMOTE_UNAVAILABLE_CAP_BACKOFF_SEC = 600.0
 _REMOTE_UNAVAILABLE_EVENT_MIN_INTERVAL_SEC = 60.0
-_UPSTREAM_FETCH_COALESCE_SEC = 20.0
+_UPSTREAM_FETCH_COALESCE_SEC = 45.0
+_UPSTREAM_FETCH_429_BACKOFF_SEC = 60.0
 _DEFAULT_UPSTREAM_TARGET_REF = "refs/remotes/upstream/main"
 _UPSTREAM_FETCH_LAST_MONO: dict[tuple[str, str, str], float] = {}
+_UPSTREAM_FETCH_BACKOFF_UNTIL: dict[tuple[str, str, str], float] = {}
 _UPSTREAM_FETCH_LOCK = threading.Lock()
 _FORK_SYNC_COOLDOWN_SEC = 300.0
 _FORK_SYNC_LAST_MONO: dict[str, float] = {}
@@ -2081,6 +2083,7 @@ def _record_upstream_fetch_ok(
     key = _upstream_fetch_cache_key(repo_dir, remote_url=eff_remote_url, target_ref=target_ref)
     with _UPSTREAM_FETCH_LOCK:
         _UPSTREAM_FETCH_LAST_MONO[key] = time.monotonic()
+        _UPSTREAM_FETCH_BACKOFF_UNTIL.pop(key, None)
 
 
 def _invalidate_upstream_fetch_cache(
@@ -2134,7 +2137,22 @@ def _check_upstream_conflicts(
     rem_url: str | None = None
     if fetch:
         rem_url = _resolve_git_remote_url(repo_dir, "upstream", git_bin=git_bin)
-        if rem_url and _should_skip_coalesced_fetch(
+        fetch_key = (
+            _upstream_fetch_cache_key(repo_dir, remote_url=rem_url, target_ref=target_ref)
+            if rem_url
+            else None
+        )
+        in_429_backoff = False
+        if fetch_key is not None and _git_ref_exists(repo_dir, target_ref):
+            with _UPSTREAM_FETCH_LOCK:
+                backoff_until = _UPSTREAM_FETCH_BACKOFF_UNTIL.get(fetch_key, 0.0)
+                if time.monotonic() < backoff_until:
+                    in_429_backoff = True
+                elif backoff_until:
+                    _UPSTREAM_FETCH_BACKOFF_UNTIL.pop(fetch_key, None)
+        if in_429_backoff:
+            status.update({"attempted": False, "ok": False, "reason": "rate_limit_backoff", "rc": 429})
+        elif rem_url and _should_skip_coalesced_fetch(
             repo_dir,
             min_interval_sec=coalesce_sec,
             remote_url=rem_url,
@@ -2214,6 +2232,16 @@ def _check_upstream_conflicts(
                                 target_ref=target_ref,
                                 git_bin=git_bin,
                             )
+                            raw_err = f"{fres.stderr}\n{fres.stdout}"
+                            if fetch_key is not None and re.search(
+                                r"HTTP\s*429|error:\s*429|rate\s*limit",
+                                raw_err,
+                                re.I,
+                            ):
+                                with _UPSTREAM_FETCH_LOCK:
+                                    _UPSTREAM_FETCH_BACKOFF_UNTIL[fetch_key] = (
+                                        time.monotonic() + _UPSTREAM_FETCH_429_BACKOFF_SEC
+                                    )
                             err_note = redact_text_secrets((fres.stderr or fres.stdout).strip())[:240]
                             status.update({"ok": False, "reason": err_note or f"rc={fres.returncode}"})
                             print(
@@ -2624,6 +2652,22 @@ def _atomic_ticket_owner_is_alive(ticket_path: Path) -> bool:
         return True
 
 
+def _read_ticket_conflict_key(ticket_path: Path) -> str | None:
+    """Return the ticket's `conflict_key` string, or `None` if unreadable/unparseable."""
+    try:
+        raw = ticket_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw.startswith("{"):
+            return None
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return None
+        return str(parsed.get("conflict_key") or "").strip()
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _acquire_atomic_fifo_ticket(
     cfg: FleetConfig,
     label: str,
@@ -2632,6 +2676,8 @@ def _acquire_atomic_fifo_ticket(
     poll_sec: float = 0.1,
     heartbeat_fn: Callable[[], None] | None = None,
     heartbeat_interval_sec: float = 300.0,
+    max_concurrency: int = 1,
+    conflict_key: str = "",
 ) -> Path:
     """Acquire a strict nanosecond FIFO verification ticket in `cfg.paths.atomic_tickets_dir`."""
     tdir = cfg.paths.atomic_tickets_dir
@@ -2639,6 +2685,8 @@ def _acquire_atomic_fifo_ticket(
     pid = os.getpid()
     boot = host_boot_id()
     pstart = process_start_id(pid)
+    eff_slots = max(1, int(max_concurrency or 1))
+    my_ck = str(conflict_key or "").strip()
 
     my_ticket: Path | None = None
     for _ in range(10):
@@ -2654,6 +2702,7 @@ def _acquire_atomic_fifo_ticket(
                     "proc_start": pstart,
                     "ts_ns": ts_ns,
                     "ts_epoch": round(time.time(), 3),
+                    "conflict_key": my_ck,
                 },
                 separators=(",", ":"),
             )
@@ -2685,18 +2734,27 @@ def _acquire_atomic_fifo_ticket(
         while True:
             tickets = sorted(tdir.glob("*.ticket"), key=_ticket_sort_key)
             blocked = False
+            older_live = 0
             for tp in tickets:
                 if tp == my_ticket:
                     break
                 if not _atomic_ticket_owner_is_alive(tp):
                     try:
                         tp.unlink(missing_ok=True)
+                        continue
                     except OSError:
                         blocked = True
+                        older_live += 1
                         break
-                    continue
-                blocked = True
-                break
+                older_live += 1
+                if eff_slots <= 1 or older_live >= eff_slots:
+                    blocked = True
+                    break
+                if my_ck:
+                    other_ck = _read_ticket_conflict_key(tp)
+                    if other_ck is None or not other_ck or other_ck == my_ck:
+                        blocked = True
+                        break
             if not blocked:
                 return my_ticket
             now_m = time.monotonic()
@@ -3902,9 +3960,20 @@ def _process_atomic_multi_bundle(
                     return False, False
 
         # 4. Acquire strict nanosecond FIFO verification ticket + checkout sync lock + journal backups, THEN stage
+        _be_name_ticket = str(getattr(backend, "name", "local") or "local").strip().lower()
+        _atomic_ticket_slots = (
+            max(1, min(len(cfg.submitter_names), 8)) if _be_name_ticket != "local" else 1
+        )
         ticket_path = _acquire_atomic_fifo_ticket(
             cfg,
             f"atomic:{sub_name}:{bundle_root}",
+            max_concurrency=_atomic_ticket_slots,
+            conflict_key=bundle_root,
+        )
+        print(
+            f"[{utc_now_iso()}] [{sub_name}] ATOMIC_VERIFYING {bundle_root} "
+            f"({len(item_ids)} items, from {worker_tag})...",
+            flush=True,
         )
 
         have_checkout_lock = checkout_lock_stack.enter_context(
@@ -6370,10 +6439,17 @@ def run_atomic_submit(
                 return 2
 
             backend = load_backend(cfg)
+            _vo_root = ancestor_ids(item_ids[0])[-1] if item_ids else ""
+            _vo_be_name = str(getattr(backend, "name", "local") or "local").strip().lower()
+            _vo_slots = (
+                max(1, min(len(cfg.submitter_names), 8)) if _vo_be_name != "local" else 1
+            )
             ticket_path = _acquire_atomic_fifo_ticket(
                 cfg,
                 f"verify-only:{w}",
                 heartbeat_fn=lambda: _heartbeat_atomic_batch_locks(cfg, w, item_ids),
+                max_concurrency=_vo_slots,
+                conflict_key=_vo_root,
             )
             verify_sub_name = ""
             verify_sub_oma = sub_candidates[0][1]

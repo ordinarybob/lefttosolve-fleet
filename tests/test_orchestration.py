@@ -4873,6 +4873,124 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertGreaterEqual(len(hb_calls), 1)
         self.assertIn("[atomic-queue] waiting in FIFO", buf.getvalue())
 
+    def test_atomic_fifo_ticket_parallel_distinct_roots_and_same_root_serialization(self) -> None:
+        from types import SimpleNamespace
+        from lts_fleet import submitter as sub_mod
+
+        # 1. Distinct roots run concurrently when max_concurrency=2
+        t_a1 = _acquire_atomic_fifo_ticket(
+            self.cfg, "lane-a1", timeout_sec=2.0, poll_sec=0.01, max_concurrency=2, conflict_key="rootA"
+        )
+        t_b = _acquire_atomic_fifo_ticket(
+            self.cfg, "lane-b", timeout_sec=2.0, poll_sec=0.01, max_concurrency=2, conflict_key="rootB"
+        )
+
+        # 2. Same root blocks even when max_concurrency=4
+        same_acq = threading.Event()
+        same_box: list[Path] = []
+
+        def _wait_same() -> None:
+            tk = _acquire_atomic_fifo_ticket(
+                self.cfg, "lane-a2", timeout_sec=3.0, poll_sec=0.01, max_concurrency=4, conflict_key="rootA"
+            )
+            same_box.append(tk)
+            same_acq.set()
+
+        th_same = threading.Thread(target=_wait_same, daemon=True)
+        th_same.start()
+        time.sleep(0.08)
+        self.assertFalse(same_acq.is_set(), "Same conflict_key must serialize strictly")
+
+        # 3. Third distinct root blocks when max_concurrency=2 slots are full, acquires once rootB releases
+        c_acq = threading.Event()
+        c_box: list[Path] = []
+
+        def _wait_c() -> None:
+            tk = _acquire_atomic_fifo_ticket(
+                self.cfg, "lane-c", timeout_sec=3.0, poll_sec=0.01, max_concurrency=2, conflict_key="rootC"
+            )
+            c_box.append(tk)
+            c_acq.set()
+
+        th_c = threading.Thread(target=_wait_c, daemon=True)
+        th_c.start()
+        time.sleep(0.08)
+        self.assertFalse(c_acq.is_set(), "Third root must block while 2/2 slots are held")
+
+        _release_atomic_fifo_ticket(t_b)
+        # rootC is still behind rootA2 (older timestamp) and rootA1 -> wait until rootA1 releases?
+        # Check: t_a1 (held, rootA) + t_a2 (waiting, rootA) = 2 older live tickets, so release t_a1 next
+        _release_atomic_fifo_ticket(t_a1)
+        self.assertTrue(same_acq.wait(timeout=2.0))
+        self.assertTrue(c_acq.wait(timeout=2.0))
+        th_same.join(timeout=2.0)
+        th_c.join(timeout=2.0)
+        _release_atomic_fifo_ticket(same_box[0])
+        _release_atomic_fifo_ticket(c_box[0])
+
+        # 4. Unscoped/legacy holder (conflict_key="") conservatively blocks a scoped waiter
+        legacy = _acquire_atomic_fifo_ticket(
+            self.cfg, "legacy", timeout_sec=2.0, poll_sec=0.01, max_concurrency=4, conflict_key=""
+        )
+        scoped_acq = threading.Event()
+        scoped_box: list[Path] = []
+
+        def _wait_scoped() -> None:
+            tk = _acquire_atomic_fifo_ticket(
+                self.cfg, "scoped", timeout_sec=3.0, poll_sec=0.01, max_concurrency=4, conflict_key="rootA"
+            )
+            scoped_box.append(tk)
+            scoped_acq.set()
+
+        th_sc = threading.Thread(target=_wait_scoped, daemon=True)
+        th_sc.start()
+        time.sleep(0.08)
+        self.assertFalse(scoped_acq.is_set(), "Unscoped legacy ticket must block scoped waiter")
+        _release_atomic_fifo_ticket(legacy)
+        self.assertTrue(scoped_acq.wait(timeout=2.0))
+        th_sc.join(timeout=2.0)
+        _release_atomic_fifo_ticket(scoped_box[0])
+        self.assertEqual(list(self.cfg.paths.atomic_tickets_dir.glob("*.ticket")), [])
+
+        # 5. _check_upstream_conflicts backs off for 60s on HTTP 429 and falls back to git ls-tree
+        self.assertEqual(sub_mod._UPSTREAM_FETCH_COALESCE_SEC, 45.0)
+        fake_oma = self.cfg.paths.root / "fake_oma_429"
+        (fake_oma / ".git").mkdir(parents=True, exist_ok=True)
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+            calls.append(list(cmd))
+            if "fetch" in cmd:
+                return SimpleNamespace(returncode=128, stdout="", stderr="error: RPC failed; HTTP 429 curl 22")
+            if "ls-tree" in cmd:
+                return SimpleNamespace(returncode=0, stdout="proofs/p429.lean\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with sub_mod._UPSTREAM_FETCH_LOCK:
+            sub_mod._UPSTREAM_FETCH_LAST_MONO.clear()
+            sub_mod._UPSTREAM_FETCH_BACKOFF_UNTIL.clear()
+        with mock.patch("lts_fleet.submitter._resolve_git_remote_url", return_value="https://example.invalid/repo.git"), \
+             mock.patch("lts_fleet.submitter._git_ref_exists", return_value=True), \
+             mock.patch("lts_fleet.submitter._acquire_send_lock", return_value="tok-429"), \
+             mock.patch("lts_fleet.submitter._release_send_lock"), \
+             mock.patch("lts_fleet.submitter.run_managed_subprocess", side_effect=_fake_run):
+            st1: dict[str, Any] = {}
+            hits1 = sub_mod._check_upstream_conflicts(self.cfg, fake_oma, ["proofs/p429.lean"], fetch_status=st1)
+            self.assertEqual(hits1, ["proofs/p429.lean"])
+            self.assertTrue(st1["attempted"])
+            self.assertFalse(st1["ok"])
+            st2: dict[str, Any] = {}
+            hits2 = sub_mod._check_upstream_conflicts(self.cfg, fake_oma, ["proofs/p429.lean"], fetch_status=st2)
+            self.assertEqual(hits2, ["proofs/p429.lean"])
+            self.assertFalse(st2["attempted"])
+            self.assertEqual(st2["reason"], "rate_limit_backoff")
+            self.assertEqual(st2["rc"], 429)
+            fetch_calls = [c for c in calls if "fetch" in c]
+            self.assertEqual(len(fetch_calls), 1)
+        with sub_mod._UPSTREAM_FETCH_LOCK:
+            sub_mod._UPSTREAM_FETCH_LAST_MONO.clear()
+            sub_mod._UPSTREAM_FETCH_BACKOFF_UNTIL.clear()
+
     def test_submitter_materialize_cached_batch_item_real_git_repo(self) -> None:
         import base64
         import hashlib
