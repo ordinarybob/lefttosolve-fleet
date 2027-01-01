@@ -118,7 +118,7 @@ from .harnesses import (
 )
 from .harnesses.dispatch import (
     _harness_supports_effort,
-    _resolve_overseer_pool_defaults,
+    _resolve_overseer_model_effort,
     _validate_pool_effort,
     clear_harness_auth_recovery_state,
     stop_all_pool_workers,
@@ -6549,7 +6549,7 @@ class FleetService:
         new_per_h = bool(new_ov.get("per_harness", True))
         per_harness_changed = old_per_h != new_per_h
         ov_changed = old_ov != new_ov
-        ov_restart_only_keys = ("review_interval_minutes", "per_harness")
+        ov_restart_only_keys = ("review_interval_minutes", "per_harness", "models", "efforts")
         ov_restart_only_changed = [
             k
             for k in ov_restart_only_keys
@@ -6611,15 +6611,15 @@ class FleetService:
                 removed_running_overseers.append(ov_h)
             else:
                 ov_defaults_changed = False
-                if pools_changed:
+                if pools_changed or ov_changed:
                     if ov_h == "all":
                         ov_defaults_changed = any(
-                            _resolve_overseer_pool_defaults(old_cfg, ch) != _resolve_overseer_pool_defaults(cfg, ch)
+                            _resolve_overseer_model_effort(old_cfg, ch) != _resolve_overseer_model_effort(cfg, ch)
                             for ch in (old_cli_harnesses | new_cli_harnesses)
                         )
                     else:
                         ov_defaults_changed = (
-                            _resolve_overseer_pool_defaults(old_cfg, ov_h) != _resolve_overseer_pool_defaults(cfg, ov_h)
+                            _resolve_overseer_model_effort(old_cfg, ov_h) != _resolve_overseer_model_effort(cfg, ov_h)
                         )
                 if (backend_changed or ov_defaults_changed) and ov_h not in affected_running_overseers:
                     affected_running_overseers.append(ov_h)

@@ -408,6 +408,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "cargo_pack": _defaults_from_bounds("cargo_pack"),
     "overseer": {
         **_defaults_from_bounds("overseer"),
+        "models": {},
+        "efforts": {},
+        "critic_models": {},
+        "critic_efforts": {},
         "transient_skip_reason_patterns": [],
         "external_blocker": {
             "probe_cmd": "",
@@ -3754,6 +3758,38 @@ def validate_config_data(
                 not isinstance(tok, str) or not tok.strip() or "\x00" in tok for tok in argv
             ):
                 errors.append("overseer.nudge_command_argv must be a list of non-empty strings without NUL bytes.")
+        for map_key in ("models", "critic_models"):
+            if map_key in ov and ov.get(map_key) is not None:
+                mp = ov.get(map_key)
+                if not isinstance(mp, dict):
+                    errors.append(f"overseer.{map_key} must be a JSON object.")
+                elif len(mp) > 16:
+                    errors.append(f"overseer.{map_key} supports at most 16 entries (got {len(mp)}).")
+                else:
+                    for hk, mv in mp.items():
+                        if not isinstance(hk, str) or not hk.strip() or hk.strip().lower() != hk.strip():
+                            errors.append(f"overseer.{map_key} key {hk!r} must be a non-empty lowercase harness name.")
+                            continue
+                        try:
+                            validate_pool_model(mv)
+                        except ValueError as exc:
+                            errors.append(f"overseer.{map_key}.{hk}: {exc}")
+        for map_key in ("efforts", "critic_efforts"):
+            if map_key in ov and ov.get(map_key) is not None:
+                ep = ov.get(map_key)
+                if not isinstance(ep, dict):
+                    errors.append(f"overseer.{map_key} must be a JSON object.")
+                elif len(ep) > 16:
+                    errors.append(f"overseer.{map_key} supports at most 16 entries (got {len(ep)}).")
+                else:
+                    for hk, ev in ep.items():
+                        if not isinstance(hk, str) or not hk.strip() or hk.strip().lower() != hk.strip():
+                            errors.append(f"overseer.{map_key} key {hk!r} must be a non-empty lowercase harness name.")
+                            continue
+                        if not isinstance(ev, str) or ev.strip().lower() not in VALID_POOL_EFFORTS:
+                            errors.append(
+                                f"overseer.{map_key}.{hk} must be one of {', '.join(VALID_POOL_EFFORTS)}, got {ev!r}."
+                            )
 
     # 6. Backend & tools sections
     node_ids_and_tags: set[str] = set()

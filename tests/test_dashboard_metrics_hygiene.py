@@ -366,6 +366,127 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
             self.assertEqual(det_inc["effective_effort"], "medium")
             self.assertEqual(det_inc["effort_source"], "live")
 
+    def test_decoupled_overseer_effort_and_claude_bootstrap_and_site_cap_429(self) -> None:
+        from unittest import mock
+        from lts_fleet import submitter
+        from lts_fleet.harnesses import dispatch
+        from lts_fleet.service import FleetService
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.data["pools"] = [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "model": "default",
+                    "effort": "low",
+                    "workers": 1,
+                    "worker_names": ["a"],
+                    "tier": "any",
+                },
+                {
+                    "name": "claude-code",
+                    "harness": "claude-code",
+                    "model": "claude-opus-5-6",
+                    "effort": "low",
+                    "workers": 1,
+                    "worker_names": ["m"],
+                    "tier": "any",
+                },
+            ]
+            cfg.data["overseer"] = {
+                **(cfg.data.get("overseer") or {}),
+                "per_harness": True,
+                "efforts": {},
+                "models": {},
+                "critic_models": {},
+                "critic_efforts": {},
+            }
+            cfg.config_path.write_text(json.dumps(cfg.data, indent=2), encoding="utf-8")
+
+            # 1) Overseer defaults to xhigh independently of solver pool effort="low"
+            self.assertEqual(dispatch._resolve_overseer_model_effort(cfg, "codex"), ("default", "xhigh"))
+            self.assertEqual(dispatch._resolve_overseer_model_effort(cfg, "claude-code"), ("claude-opus-5-6", "xhigh"))
+
+            # Explicit override takes precedence
+            cfg.data["overseer"]["efforts"] = {"codex": "medium"}
+            self.assertEqual(dispatch._resolve_overseer_model_effort(cfg, "codex"), ("default", "medium"))
+            self.assertEqual(dispatch._resolve_overseer_model_effort(cfg, "claude-code"), ("claude-opus-5-6", "xhigh"))
+            cfg.data["overseer"]["efforts"] = {}
+            cfg.config_path.write_text(json.dumps(cfg.data, indent=2), encoding="utf-8")
+
+            # 2) Reload impact when solver effort changes does NOT put running overseers into affected_running_overseers
+            svc = FleetService(config_path=cfg.config_path)
+            fake_ov_rt = {
+                "overseers": [
+                    {"harness": "codex", "running": True},
+                    {"harness": "claude-code", "running": True},
+                ],
+                "stray_records": [],
+            }
+            fake_pool_rt = {
+                "pools": [
+                    {"name": "default", "harness": "codex", "running_count": 1, "workers": [{"worker": "a", "running": True}]},
+                    {"name": "claude-code", "harness": "claude-code", "running_count": 1, "workers": [{"worker": "m", "running": True}]},
+                ]
+            }
+            with mock.patch("lts_fleet.service.pool_runtime_status", return_value=fake_pool_rt), \
+                 mock.patch("lts_fleet.service.overseer_runtime_status", return_value=fake_ov_rt), \
+                 mock.patch("lts_fleet.service.stop_pool_workers", return_value={"ok": True}), \
+                 mock.patch("lts_fleet.service.start_pool_workers", return_value={"ok": True}), \
+                 mock.patch("lts_fleet.service.stop_harness_overseer") as m_ov_stop, \
+                 mock.patch("lts_fleet.service.start_harness_overseer") as m_ov_start:
+                res = svc.configure_pool("default", effort="high", apply=True)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res.get("overseers_restarted") or [], [])
+            m_ov_stop.assert_not_called()
+            m_ov_start.assert_not_called()
+
+            # 3) Claude bootstrap prompt includes anti-churn rule and drops stale blind-claim / unclosed-reduction copy
+            with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="claude.exe"):
+                cl_b = dispatch.build_worker_launch_bundle(cfg, "m")
+                cx_b = dispatch.build_worker_launch_bundle(cfg, "a")
+            self.assertIn("Claude workflow rule:", cl_b["bootstrap_instruction"])
+            self.assertNotIn("Claude workflow rule:", cx_b["bootstrap_instruction"])
+            self.assertIn("up to 3 top candidate", cl_b["bootstrap_instruction"])
+            self.assertNotIn("immediately claim target #1 on Turn 1-2 before opening", cl_b["bootstrap_instruction"])
+            self.assertNotIn("write a genuine structural multi-lemma reduction", cl_b["bootstrap_instruction"])
+
+            # 4) _run_oma_send skips pre-send fork sync in mode="site" and returns in 1 attempt on 100 MB cap HTTP 429
+            sub_oma = root / "sub_oma"
+            sub_fc = root / "sub_fc"
+            batch_dir = sub_oma / ".oma" / "batch"
+            (sub_oma / "tools").mkdir(parents=True, exist_ok=True)
+            batch_dir.mkdir(parents=True, exist_ok=True)
+            sub_fc.mkdir(parents=True, exist_ok=True)
+            (sub_oma / "tools" / "oma.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (batch_dir / "sending.tsv").write_text("1\tproofs/x.lean\tabc\tx\tnone\n", encoding="utf-8")
+            (batch_dir / "site.tsv").write_text("1\tproofs/y.lean\tdef\ty\tsub\n", encoding="utf-8")
+            cfg.data["submission"] = {**(cfg.data.get("submission") or {}), "mode": "site", "fork_sync_enabled": True}
+
+            fake_proc = mock.Mock(
+                returncode=1,
+                timed_out=False,
+                stdout='oma: the site answered HTTP 429 ({"ok":false,"error":"rate_limited","hint":"at most 100 MB of pending proofs"})',
+                stderr="",
+            )
+            with mock.patch.object(submitter, "_try_sync_fork_upstream") as m_sync, \
+                 mock.patch.object(submitter, "seed_oma_upstream_ref"), \
+                 mock.patch.object(submitter, "_resolve_git_remote_url", return_value=""), \
+                 mock.patch.object(submitter, "run_managed_subprocess", return_value=fake_proc) as m_run:
+                rc, out = submitter._run_oma_send(
+                    cfg,
+                    sub_oma,
+                    sub_fc,
+                    watchdog_sec=60,
+                    skip_pre_fetch=True,
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("at most 100 MB", out)
+            m_sync.assert_not_called()
+            self.assertEqual(m_run.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

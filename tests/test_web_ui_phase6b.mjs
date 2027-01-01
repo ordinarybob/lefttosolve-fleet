@@ -3555,3 +3555,77 @@ test("Quit button directly calls POST /api/shutdown and handles failure cleanly"
   assert.equal(closeCalls, 1);
   assert.equal(sb.document.getElementById("disconnect-banner-title").textContent, "LeftToSolve Fleet Stopped");
 });
+
+test("serviceDisplayMeta and renderDaemonList label shared MCP server without Unconfigured badge", () => {
+  const sb = makeSandbox({
+    prefillElements: [["ov-daemons-list", "div"]],
+    extraTestExports: ["serviceDisplayMeta", "renderDaemonList"],
+  });
+  const mcpMeta = sb.exports.serviceDisplayMeta("mcp", "mcp");
+  assert.equal(mcpMeta.label, "Shared MCP Server");
+  assert.equal(sb.exports.serviceDisplayMeta("submitter", "submitter").label, "Proof Submitter #1");
+  const container = sb.document.getElementById("ov-daemons-list");
+  sb.exports.renderDaemonList(
+    container,
+    [
+      { name: "submitter", kind: "submitter", configured: true, running: true },
+      { name: "mcp", kind: "mcp", configured: false, running: true },
+      { name: "submitter-5", kind: "submitter", configured: false, running: true },
+    ],
+    {},
+    { initialized: true }
+  );
+  const rows = container.innerHTML.split('<div class="daemon-row"').slice(1);
+  assert.equal(rows.length, 3);
+  assert.match(rows[0], /Proof Submitter #1/);
+  assert.match(rows[1], /Shared MCP Server/);
+  assert.match(rows[1], /shared by AI solvers/);
+  assert.doesNotMatch(rows[1], /Unconfigured/);
+  assert.match(rows[2], /Proof Submitter #5/);
+  assert.match(rows[2], /Unconfigured/);
+});
+
+test("readSettingsFormPayload preserves independent overseer and blind critic model/effort settings", () => {
+  const sb = makeSandbox({
+    prefillElements: [
+      ["set-ov-effort-codex", "select"],
+      ["set-ov-effort-claude", "select"],
+      ["set-critic-model-claude", "input"],
+      ["set-critic-effort-claude", "select"],
+      ["set-critic-model-codex", "input"],
+      ["set-critic-effort-codex", "select"],
+      ["set-pools-list", "div"],
+      ["settings-reload-banner", "div"],
+    ],
+  });
+  sb.exports.state.settings = {
+    has_config: true,
+    config_version: "v-test",
+    config: {
+      github_handle: "tester",
+      aggressiveness: "balanced",
+      pools: [{ name: "default", harness: "codex", model: "default", effort: "high", workers: 1, tier: "any" }],
+      overseer: {
+        per_harness: true,
+        models: { codex: "default" },
+        efforts: { codex: "xhigh", "claude-code": "xhigh" },
+        critic_models: { "claude-code": "claude-fable-5-2", codex: "default" },
+        critic_efforts: { "claude-code": "high", codex: "high" },
+      },
+    },
+    validation_bounds: { pools: { workers: { min: 1, max: 64 } } },
+  };
+  sb.exports.state.settingsPools = [{ name: "default", harness: "codex", model: "default", effort: "high", workers: 1, tier: "any" }];
+  sb.document.getElementById("set-ov-effort-codex").value = "xhigh";
+  sb.document.getElementById("set-ov-effort-claude").value = "medium";
+  sb.document.getElementById("set-critic-model-claude").value = "claude-fable-5-2";
+  sb.document.getElementById("set-critic-effort-claude").value = "xhigh";
+  sb.document.getElementById("set-critic-model-codex").value = "gpt-6.3-astra";
+  sb.document.getElementById("set-critic-effort-codex").value = "high";
+  const payload = sb.exports.readSettingsFormPayload();
+  assert.ok(payload);
+  assert.deepEqual(payload.overseer.models, { codex: "default" });
+  assert.deepEqual(payload.overseer.efforts, { codex: "xhigh", "claude-code": "medium" });
+  assert.deepEqual(payload.overseer.critic_models, { "claude-code": "claude-fable-5-2", codex: "gpt-6.3-astra" });
+  assert.deepEqual(payload.overseer.critic_efforts, { "claude-code": "xhigh", codex: "high" });
+});

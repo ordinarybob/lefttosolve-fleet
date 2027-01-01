@@ -1366,6 +1366,57 @@
 
                 <details class="settings-advanced settings-sub-advanced mt-8">
                   <summary>Overseer Rules &amp; Alerts</summary>
+                  <div class="mt-12">
+                    <div class="small muted mb-6"><strong>Overseer &amp; Blind Critic Effort / Models (Independent of Solvers)</strong> — changing solver effort never changes Overseers or Blind Critics.</div>
+                    <div class="form-grid-3">
+                      <div class="field">
+                        <span class="field-label-row"><label for="set-ov-effort-codex">Codex Overseer Effort</label></span>
+                        <select id="set-ov-effort-codex" data-field="overseer.efforts.codex">
+                          <option value="xhigh">Extra High (xhigh)</option>
+                          <option value="high">High (high)</option>
+                          <option value="medium">Medium (medium)</option>
+                          <option value="low">Low (low)</option>
+                          <option value="default">App default</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <span class="field-label-row"><label for="set-ov-effort-claude">Claude Overseer Effort</label></span>
+                        <select id="set-ov-effort-claude" data-field="overseer.efforts.claude-code">
+                          <option value="xhigh">Extra High (xhigh)</option>
+                          <option value="high">High (high)</option>
+                          <option value="medium">Medium (medium)</option>
+                          <option value="low">Low (low)</option>
+                          <option value="default">App default</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <span class="field-label-row"><label for="set-critic-effort-claude">Claude Critic Effort</label></span>
+                        <select id="set-critic-effort-claude" data-field="overseer.critic_efforts.claude-code">
+                          <option value="high">High (high)</option>
+                          <option value="xhigh">Extra High (xhigh)</option>
+                          <option value="medium">Medium (medium)</option>
+                          <option value="low">Low (low)</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <span class="field-label-row"><label for="set-critic-model-claude">Claude Blind Critic Model</label></span>
+                        <input type="text" id="set-critic-model-claude" data-field="overseer.critic_models.claude-code" class="mono" placeholder="claude-fable-5-2">
+                      </div>
+                      <div class="field">
+                        <span class="field-label-row"><label for="set-critic-effort-codex">Codex Critic Effort</label></span>
+                        <select id="set-critic-effort-codex" data-field="overseer.critic_efforts.codex">
+                          <option value="high">High (high)</option>
+                          <option value="xhigh">Extra High (xhigh)</option>
+                          <option value="medium">Medium (medium)</option>
+                          <option value="low">Low (low)</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <span class="field-label-row"><label for="set-critic-model-codex">Codex Blind Critic Model</label></span>
+                        <input type="text" id="set-critic-model-codex" data-field="overseer.critic_models.codex" class="mono" placeholder="default">
+                      </div>
+                    </div>
+                  </div>
                   <div class="form-grid-3 mt-12">
                     <div class="field">
                       <span class="field-label-row label-with-help"><label for="set-ov-warn">Long-Running Warning (min)</label><button type="button" class="help-tip" data-help-title="Long-Running Warning" data-help="Minutes on one problem before the Overseer flags it (default: 20)." aria-label="Explain Long-Running Warning">?</button></span>

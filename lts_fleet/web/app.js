@@ -6915,7 +6915,7 @@
     if (k === "submitter" || n.startsWith("submitter")) {
       const m = n.match(/^submitter-(\d+)$/);
       return {
-        label: m ? `Proof Submitter #${m[1]}` : "Proof Submitter",
+        label: m ? `Proof Submitter #${m[1]}` : "Proof Submitter #1",
         tip: "Verifies & uploads finished proofs",
       };
     }
@@ -6923,6 +6923,12 @@
       return {
         label: "Health Monitor",
         tip: "Runs race checks, soundness audits & cleanup",
+      };
+    }
+    if (k === "mcp" || n === "mcp") {
+      return {
+        label: "Shared MCP Server",
+        tip: "Shared local tool server for Codex & Claude Code solvers",
       };
     }
     if (n.startsWith("overseer_")) {
@@ -6947,7 +6953,8 @@
       .map((d) => {
         const hb = heartbeats[d.name];
         const isExternal = Boolean(d.external);
-        const isUnconfigured = d.configured === false;
+        const isSharedMcp = String(d.kind || d.name || "").toLowerCase() === "mcp";
+        const isUnconfigured = d.configured === false && !isSharedMcp;
         const meta = serviceDisplayMeta(d.name, d.kind);
         let badge = "";
         if (isExternal) {
@@ -6988,6 +6995,8 @@
           if (isLiveSvc && age !== null && age !== undefined && Number.isFinite(Number(age))) {
             metaHtml = `<span class="muted small">checked ${esc(fmtSec(age))} ago</span>`;
           }
+        } else if (isSharedMcp && isLiveSvc) {
+          metaHtml = `<span class="muted small">shared by AI solvers</span>`;
         } else if (isLiveSvc && hb) {
           metaHtml = `<span class="muted small">${esc(hb.state || "idle")} &middot; checked ${esc(fmtSec(hb.age_sec))} ago</span>`;
         }
@@ -14107,6 +14116,15 @@
     setVal("set-hyg-spot-int", hyg.spot_check_interval_sec ?? 120);
     setChecked("set-hyg-orphan-enabled", hyg.orphan_guard_enabled !== false);
 
+    const ovEff = ov.efforts && typeof ov.efforts === "object" ? ov.efforts : {};
+    const ovCritM = ov.critic_models && typeof ov.critic_models === "object" ? ov.critic_models : {};
+    const ovCritE = ov.critic_efforts && typeof ov.critic_efforts === "object" ? ov.critic_efforts : {};
+    setVal("set-ov-effort-codex", ovEff.codex || "xhigh");
+    setVal("set-ov-effort-claude", ovEff["claude-code"] || "xhigh");
+    setVal("set-critic-model-claude", ovCritM["claude-code"] || "claude-fable-5-2");
+    setVal("set-critic-effort-claude", ovCritE["claude-code"] || "high");
+    setVal("set-critic-model-codex", ovCritM.codex || "default");
+    setVal("set-critic-effort-codex", ovCritE.codex || "high");
     setVal("set-ov-warn", ov.claim_warn_minutes ?? 20);
     setVal("set-ov-stale", ov.claim_stale_minutes ?? 60);
     setVal("set-ov-bytes", ov.max_proof_bytes ?? 1894400);
@@ -14339,6 +14357,25 @@
         idle_warn_minutes: curOv.idle_warn_minutes ?? 10,
         max_proof_bytes: numOrRaw("set-ov-bytes", curOv.max_proof_bytes ?? 1894400),
         per_harness: getChecked("set-ov-per-harness", curOv.per_harness !== false),
+        models: curOv.models && typeof curOv.models === "object" ? cloneJson(curOv.models) : {},
+        efforts: (() => {
+          const base = curOv.efforts && typeof curOv.efforts === "object" ? cloneJson(curOv.efforts) : {};
+          if (hasEl("set-ov-effort-codex")) base.codex = getVal("set-ov-effort-codex", base.codex || "xhigh").trim().toLowerCase() || "xhigh";
+          if (hasEl("set-ov-effort-claude")) base["claude-code"] = getVal("set-ov-effort-claude", base["claude-code"] || "xhigh").trim().toLowerCase() || "xhigh";
+          return base;
+        })(),
+        critic_models: (() => {
+          const base = curOv.critic_models && typeof curOv.critic_models === "object" ? cloneJson(curOv.critic_models) : {};
+          if (hasEl("set-critic-model-claude")) base["claude-code"] = getVal("set-critic-model-claude", base["claude-code"] || "claude-fable-5-2").trim() || "claude-fable-5-2";
+          if (hasEl("set-critic-model-codex")) base.codex = getVal("set-critic-model-codex", base.codex || "default").trim() || "default";
+          return base;
+        })(),
+        critic_efforts: (() => {
+          const base = curOv.critic_efforts && typeof curOv.critic_efforts === "object" ? cloneJson(curOv.critic_efforts) : {};
+          if (hasEl("set-critic-effort-claude")) base["claude-code"] = getVal("set-critic-effort-claude", base["claude-code"] || "high").trim().toLowerCase() || "high";
+          if (hasEl("set-critic-effort-codex")) base.codex = getVal("set-critic-effort-codex", base.codex || "high").trim().toLowerCase() || "high";
+          return base;
+        })(),
         nudge_command_argv: argvParsed,
       },
       backend: backendProviderLow === "local"

@@ -14,6 +14,7 @@ from unittest import mock
 from lts_fleet.config import FleetConfig
 from lts_fleet.daemon_ctl import (
     classify_daemon_record_name,
+    daemon_status,
     down_fleet,
     ensure_shared_mcp_daemon,
     expected_daemons,
@@ -227,6 +228,24 @@ class TestSharedMcpHttp(unittest.TestCase):
         self.assertIsNotNone(ep1, "Expected shared MCP HTTP daemon to start")
         assert ep1 is not None
         self.assertEqual(read_live_shared_mcp_endpoint(self.cfg, probe_health=True)["pid"], ep1["pid"])
+
+        # daemon_status(only="all") must treat the live on-demand shared mcp daemon as configured
+        # without inflating expected_count/running_count for core daemons.
+        st_all = daemon_status(self.cfg)
+        by_name = {d["name"]: d for d in st_all["daemons"]}
+        self.assertIn("mcp", by_name)
+        self.assertTrue(by_name["mcp"]["running"])
+        self.assertTrue(by_name["mcp"]["configured"])
+        self.assertTrue(by_name["mcp"].get("on_demand"))
+        self.assertEqual(st_all["expected_count"], 3)
+        self.assertEqual(st_all["running_count"], 0)
+        self.assertEqual(st_all["running_total"], 1)
+
+        st_mcp = daemon_status(self.cfg, only="mcp")
+        self.assertEqual(st_mcp["expected_count"], 1)
+        self.assertEqual(st_mcp["running_count"], 1)
+        self.assertTrue(st_mcp["daemons"][0]["configured"])
+        self.assertNotIn("on_demand", st_mcp["daemons"][0])
 
         # Idempotent second call keeps same PID & port
         ep2 = ensure_shared_mcp_daemon(self.cfg, startup_wait_sec=5.0)

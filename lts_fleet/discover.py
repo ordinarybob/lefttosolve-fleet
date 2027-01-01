@@ -279,7 +279,7 @@ def extract_fast_tags(
     return tags
 
 
-def _compact_preview(text: str, limit: int = 160) -> str:
+def _compact_preview(text: str, limit: int = 420) -> str:
     s = " ".join((text or "").split())
     if len(s) <= limit:
         return s

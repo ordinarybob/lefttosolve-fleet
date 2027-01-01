@@ -212,6 +212,10 @@ _SITE_CAP_OR_PR_FALLBACK_RE = re.compile(
     r"non-fast-forward",
     re.I,
 )
+_SITE_PENDING_CAP_429_RE = re.compile(
+    r"at\s+most\s+\d+\s*MB|\"error\"\s*:\s*\"rate_limited\"",
+    re.I,
+)
 _FORK_STALE_RETRY_RE = re.compile(r"could not read .*fork|fork.*behind|non-fast-forward", re.I)
 _PROOF_RACED_RE = re.compile(r"is already on upstream main|already solved on main|already proved:", re.I)
 _INFRA_REQUEUE_RE = re.compile(
@@ -4253,7 +4257,7 @@ def _run_oma_send(
     submit_mode = str(sub_cfg.get("mode", "site")).strip().lower()
     fork_sync_enabled = bool(sub_cfg.get("fork_sync_enabled", True))
     fork_synced = False
-    if fork_sync_enabled and (sync_fork or submit_mode == "pr" or _has_site_wait_rows(batch_dir)):
+    if fork_sync_enabled and (sync_fork or submit_mode == "pr"):
         _try_sync_fork_upstream(cfg, reason=("pr_mode" if submit_mode == "pr" else "pre_send_fallback"))
         fork_synced = True
 
@@ -4400,7 +4404,12 @@ def _run_oma_send(
                 clean_note = f" [cleaned {', '.join(cleaned)}]" if cleaned else ""
                 return 124, f"WATCHDOG_TIMEOUT: oma.sh send exceeded {watchdog_sec}s{clean_note}\n{out}".strip()
 
-            if fork_sync_enabled and not fork_synced and _SITE_CAP_OR_PR_FALLBACK_RE.search(out):
+            if (
+                fork_sync_enabled
+                and not fork_synced
+                and not _SITE_PENDING_CAP_429_RE.search(out)
+                and _SITE_CAP_OR_PR_FALLBACK_RE.search(out)
+            ):
                 _try_sync_fork_upstream(cfg, reason="site_cap_or_pr_fallback")
                 fork_synced = True
 
@@ -4450,9 +4459,15 @@ def _run_oma_send(
                 time.sleep(sleep_s)
                 continue
             # Bounded LF-normalized retry (up to 3 total attempts) strictly for fast HTTP 429 rate-limits
-            # while sending.tsv / queue.tsv still holds unsent rows (slow 429s release claims/send.lock immediately).
+            # while sending.tsv / queue.tsv still holds unsent rows (slow 429s or site pending-cap 429s
+            # release claims/send.lock immediately so other submitters and daemon backoff take over).
             has_pending = (_count_tsv_rows(batch_dir / "sending.tsv") > 0) or (_count_tsv_rows(batch_dir / "queue.tsv") > 0)
-            if attempt < 2 and has_pending and re.search(r"http\s*429|too many requests|rate limit", out, re.I):
+            if (
+                attempt < 2
+                and has_pending
+                and not _SITE_PENDING_CAP_429_RE.search(out)
+                and re.search(r"http\s*429|too many requests|rate limit", out, re.I)
+            ):
                 delay = backoff_unit * (attempt + 1)
                 if (deadline - time.monotonic() - delay) >= (overall_budget * 0.5):
                     normalize_batch_tsv_crlf(batch_dir, cfg=cfg, holds_checkout_lock=True)
@@ -7425,7 +7440,10 @@ def run_submitter_daemon(
                     last_unsent_digest = post_digest if post_unsent > 0 else ""
 
                     send_out_safe = redact_text_secrets(send_out)
-                    need_fork_sync = bool(_SITE_CAP_OR_PR_FALLBACK_RE.search(send_out))
+                    need_fork_sync = bool(
+                        not _SITE_PENDING_CAP_429_RE.search(send_out)
+                        and _SITE_CAP_OR_PR_FALLBACK_RE.search(send_out)
+                    )
                     if src_rc == 0:
                         send_consec_fails = 0
                         if post_unsent == 0:
@@ -7446,7 +7464,10 @@ def run_submitter_daemon(
                     else:
                         send_failed = True
                         send_consec_fails += 1
-                        base_cd = min(240.0, 30.0 * (2 ** min(3, send_consec_fails)))
+                        if _SITE_PENDING_CAP_429_RE.search(send_out):
+                            base_cd = min(1800.0, 600.0 * (2 ** min(1, max(0, send_consec_fails - 1))))
+                        else:
+                            base_cd = min(240.0, 30.0 * (2 ** min(3, send_consec_fails)))
                         send_cooldown = round(base_cd * random.uniform(0.85, 1.15), 1)
                     summary = re.sub(r"\r?\n", " | ", send_out_safe)[:240]
                     print(f"[{utc_now_iso()}] [{safe_sub}] SEND rc={src_rc} ({el}s, next_cooldown={int(send_cooldown)}s): {summary}", flush=True)

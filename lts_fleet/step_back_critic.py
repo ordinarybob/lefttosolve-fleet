@@ -701,6 +701,9 @@ def choose_critic_runner(cfg: FleetConfig, majority_harness: str) -> dict[str, s
     cooling_pools = set(str(k).strip().lower() for k in (cd.get("pools") or {}).keys())
     ov_cfg = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
     configured_critic_model = str(ov_cfg.get("critic_model") or "").strip()
+    configured_critic_effort = str(ov_cfg.get("critic_effort") or "").strip().lower()
+    critic_models = ov_cfg.get("critic_models") if isinstance(ov_cfg.get("critic_models"), dict) else {}
+    critic_efforts = ov_cfg.get("critic_efforts") if isinstance(ov_cfg.get("critic_efforts"), dict) else {}
 
     order: list[str] = []
     if majority_harness:
@@ -725,14 +728,20 @@ def choose_critic_runner(cfg: FleetConfig, majority_harness: str) -> dict[str, s
         binary = dispatch._resolve_cli_binary(h)
         if not binary:
             continue
-        if h == "claude-code":
+        per_h_model = str(critic_models.get(h) or "").strip()
+        if per_h_model:
+            model = per_h_model
+        elif h == "claude-code":
             model = configured_critic_model if configured_critic_model.startswith("claude-") else DEFAULT_CLAUDE_CRITIC_MODEL
         else:
-            if configured_critic_model and not configured_critic_model.startswith("claude-"):
-                model = configured_critic_model
-            else:
-                model = str((h_pools[0].get("model") if h_pools else "default") or "default").strip()
-        return {"harness": h, "binary": binary, "model": model, "effort": DEFAULT_CRITIC_EFFORT}
+            model = (
+                configured_critic_model
+                if configured_critic_model and not configured_critic_model.startswith("claude-")
+                else "default"
+            )
+        per_h_effort = str(critic_efforts.get(h) or "").strip().lower()
+        effort = per_h_effort or configured_critic_effort or DEFAULT_CRITIC_EFFORT
+        return {"harness": h, "binary": binary, "model": model, "effort": effort}
 
     return {"harness": "", "binary": "", "model": "", "effort": ""}
 
@@ -1118,6 +1127,8 @@ def run_step_back_critic(
             "ts": utc_now_iso(),
             "ts_epoch": round(now, 2),
             "trigger": trig,
+            "majority_harness": packet.get("majority_harness", ""),
+            "harness_counts": packet.get("harness_counts") or {},
             "runner": {
                 "harness": runner["harness"],
                 "model": runner["model"],

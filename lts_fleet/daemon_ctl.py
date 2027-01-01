@@ -1077,6 +1077,8 @@ def daemon_status(
         default_log = spec.log_path if spec else (cfg.paths.daemon_logs_dir / f"{name}.log")
         meta = meta_by_name.get(name)
         kind = spec.kind if spec else (kind_by_name.get(name) or _daemon_kind(name, meta) or "submitter")
+        is_on_demand_mcp = spec is None and kind == "mcp"
+        is_configured = (spec is not None) or is_on_demand_mcp
 
         owner_state = lock_owner_status(meta, _proc_cache=proc_cache) if meta is not None else "dead"
         if meta is not None and (
@@ -1088,7 +1090,7 @@ def daemon_status(
             row_entry: dict[str, Any] = {
                 "name": name,
                 "kind": str(meta.get("kind") or kind),
-                "configured": spec is not None,
+                "configured": is_configured,
                 "running": True,
                 "external": False,
                 "stale": False,
@@ -1096,6 +1098,8 @@ def daemon_status(
                 "started_at": str(meta.get("started_at") or ""),
                 "log_path": str(meta.get("log_path") or default_log),
             }
+            if is_on_demand_mcp:
+                row_entry["on_demand"] = True
             if owner_state == "unverifiable":
                 row_entry["unverifiable"] = True
             entries.append(row_entry)
@@ -1106,19 +1110,20 @@ def daemon_status(
             running_total += 1
             if spec is not None:
                 running_configured += 1
-            entries.append(
-                {
-                    "name": name,
-                    "kind": kind,
-                    "configured": spec is not None,
-                    "running": True,
-                    "external": True,
-                    "stale": False,
-                    "pid": _safe_positive_pid(ext_meta.get("pid")),
-                    "started_at": str(ext_meta.get("started_at") or ""),
-                    "log_path": "",
-                }
-            )
+            ext_entry: dict[str, Any] = {
+                "name": name,
+                "kind": kind,
+                "configured": is_configured,
+                "running": True,
+                "external": True,
+                "stale": False,
+                "pid": _safe_positive_pid(ext_meta.get("pid")),
+                "started_at": str(ext_meta.get("started_at") or ""),
+                "log_path": "",
+            }
+            if is_on_demand_mcp:
+                ext_entry["on_demand"] = True
+            entries.append(ext_entry)
             continue
 
         if meta is None:
@@ -1126,34 +1131,36 @@ def daemon_status(
                 not _is_link_or_parent_link(rec_path, root=cfg.paths.root)
                 and rec_path.is_file()
             )
-            entries.append(
-                {
-                    "name": name,
-                    "kind": kind,
-                    "configured": spec is not None,
-                    "running": False,
-                    "external": False,
-                    "stale": has_corrupt,
-                    "pid": None,
-                    "started_at": "",
-                    "log_path": str(default_log),
-                }
-            )
-            continue
-
-        entries.append(
-            {
+            missing_entry: dict[str, Any] = {
                 "name": name,
-                "kind": str(meta.get("kind") or kind),
-                "configured": spec is not None,
+                "kind": kind,
+                "configured": is_configured,
                 "running": False,
                 "external": False,
-                "stale": True,
-                "pid": _safe_positive_pid(meta.get("pid")),
-                "started_at": str(meta.get("started_at") or ""),
-                "log_path": str(meta.get("log_path") or default_log),
+                "stale": has_corrupt,
+                "pid": None,
+                "started_at": "",
+                "log_path": str(default_log),
             }
-        )
+            if is_on_demand_mcp:
+                missing_entry["on_demand"] = True
+            entries.append(missing_entry)
+            continue
+
+        stale_entry: dict[str, Any] = {
+            "name": name,
+            "kind": str(meta.get("kind") or kind),
+            "configured": is_configured,
+            "running": False,
+            "external": False,
+            "stale": True,
+            "pid": _safe_positive_pid(meta.get("pid")),
+            "started_at": str(meta.get("started_at") or ""),
+            "log_path": str(meta.get("log_path") or default_log),
+        }
+        if is_on_demand_mcp:
+            stale_entry["on_demand"] = True
+        entries.append(stale_entry)
 
     return {
         "ts": utc_now_iso(),

@@ -277,7 +277,24 @@ class StepBackCriticAndGuardsTests(unittest.TestCase):
         self.assertEqual(runner["model"], "claude-fable-5-2")
         self.assertEqual(runner["effort"], "high")
 
-        # End-to-end mocked run writes verdict, history, bus event, acks state, and surfaces flags in run_audit
+        # Independent critic_models/critic_efforts override solver pool defaults cleanly
+        self.cfg.data["overseer"]["critic_models"] = {"claude-code": "claude-fable-5-2", "codex": "gpt-critic"}
+        self.cfg.data["overseer"]["critic_efforts"] = {"claude-code": "xhigh", "codex": "medium"}
+        self.cfg.pools[0]["model"] = "solver-only-model"
+        self.cfg.pools[0]["effort"] = "low"
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="fake-bin"):
+            r_cl = step_back_critic.choose_critic_runner(self.cfg, "codex")
+            r_cx = step_back_critic.choose_critic_runner(self.cfg, "claude-code")
+        self.assertEqual((r_cl["harness"], r_cl["model"], r_cl["effort"]), ("claude-code", "claude-fable-5-2", "xhigh"))
+        self.assertEqual((r_cx["harness"], r_cx["model"], r_cx["effort"]), ("codex", "gpt-critic", "medium"))
+        # Also verify codex fallback never copies solver pool model when critic_models is unset
+        self.cfg.data["overseer"]["critic_models"] = {}
+        self.cfg.data["overseer"]["critic_efforts"] = {}
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="fake-bin"):
+            r_cx_def = step_back_critic.choose_critic_runner(self.cfg, "claude-code")
+        self.assertEqual((r_cx_def["harness"], r_cx_def["model"], r_cx_def["effort"]), ("codex", "default", "high"))
+
+        # End-to-end mocked run writes verdict, history (with majority_harness), bus event, acks state, and surfaces flags in run_audit
         def _fake_invoke(_cfg, _prompt, **_kw):
             return {
                 "bundles": [
@@ -297,6 +314,8 @@ class StepBackCriticAndGuardsTests(unittest.TestCase):
             res = step_back_critic.run_step_back_critic(self.cfg, force=True, invoke_fn=_fake_invoke)
         self.assertTrue(res["ok"])
         self.assertEqual(res["verdict"]["health"], "RED")
+        self.assertIn("majority_harness", res["verdict"])
+        self.assertIn("harness_counts", res["verdict"])
         self.assertTrue((self.cfg.paths.claims_dir / "step_back_verdict.json").is_file())
         self.assertTrue((self.cfg.paths.claims_dir / "step_back_history.jsonl").is_file())
         self.assertIn("STEP_BACK_CRITIC", self.cfg.paths.armada_bus_file.read_text(encoding="utf-8"))

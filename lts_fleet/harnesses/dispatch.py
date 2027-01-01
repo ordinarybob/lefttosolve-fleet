@@ -2273,16 +2273,23 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
     mcp_prompt_name = f"solver-{w}"
 
     prompt_file = cfg.paths.root / "prompts" / "ready" / f"solver-{w}.md"
+    claude_clause = (
+        " Claude workflow rule: NEVER claim-and-release targets in <30s loops; inspect up to 3 candidates' `.lean` statements read-only from `fleet_next_targets` before calling `fleet_claim`, commit to at least one real `fleet_compile` attempt on every claimed target unless objectively defective/raced, and if `tree` targets are saturated with open-research tails, switch to `fleet_next_targets(..., kind='both')` or `kind='roots'` rather than spinning rapid releases or stopping."
+        if harness == "claude-code"
+        else ""
+    )
     bootstrap_instruction = (
         "You are running HEADLESS and UNATTENDED (no human operator is reading stdout or answering prompts). "
         "NEVER address a user, NEVER ask for permission or offer interactive options, and NEVER exit early with a summary or 'waiting' timer while unpaused. "
         f"Read `{prompt_file}` (or fetch MCP prompt `{mcp_prompt_name}` from `{MCP_SERVER_NAME}`) "
         f"and run as solver worker `{w}` (pool `{pool_name}`, tier `{tier}`, isolated directory `{workdir}`) using `lts-fleet` tools. "
-        "NEVER write or copy catalog-wide target scanners, batch claim/release scripts, background polling/watcher/sleep scripts, or `seen.txt` preview-rejectors; NEVER reject targets from 160-character `discover` previews without opening the real `.lean` file; and ALWAYS call `fleet_claim` before running scratch micro-benchmarks or generating certificates for a target. "
+        "NEVER write or copy catalog-wide target scanners, batch claim/release scripts, background polling/watcher/sleep scripts, or `seen.txt` preview-rejectors; and ALWAYS call `fleet_claim` before running scratch micro-benchmarks or generating certificates for a target. "
         "NEVER create local Python virtualenvs (`venv`/`pip install`) or run multi-core / `multiprocessing` brute-force scripts on the host PC; keep any local scratch helper script single-process and under 15 seconds. "
-        "Call `fleet_next_targets(..., limit=10)` once and immediately claim target #1 on Turn 1-2 before opening `.lean` files — never run pre-claim multi-file `for`/`grep`/`Get-ChildItem`/`git ls-tree`/`discover --top 60` shopping loops, never read `~/.claude/projects/*.jsonl`, and never run `Start-Sleep`/`until` polling loops. "
-        "Keep claiming, compiling, and handing off continuously in a loop while unpaused: stay in your own shard first (only widen to `--top 40` if your top 10 are all already claimed), pick an unclaimed leaf or root, open its real `.lean` file, and run `fleet_compile` within 5 minutes. "
-        "If a problem does not close in one shot, DO NOT abandon the queue or declare supply exhausted — write a genuine structural multi-lemma reduction (`R1` + `H1..Hk` via `atomic-submit`) or prove and save compiled helper lemmas with `--rescue` (just like every other active solver on this queue). "
+        "Call `fleet_next_targets(..., limit=10)` once, check statement previews, and read up to 3 top candidate `.lean` statements read-only if needed to skip obvious open-research walls (Twin Primes, Collatz, Landau, parity barriers) before calling `fleet_claim` on the first concrete closable target — never run catalog-wide `for`/`grep`/`Get-ChildItem`/`git ls-tree`/`discover --top 60` shopping loops, never read `~/.claude/projects/*.jsonl`, and never run `Start-Sleep`/`until` polling loops. "
+        "Keep claiming, compiling, and handing off continuously in a loop while unpaused: stay in your own shard first (only widen to `--top 40` or switch to `kind='both'`/`kind='roots'` if your top 10 are claimed or open-research tails), open the real `.lean` file, and run `fleet_compile` within 5 minutes. "
+        "Every submission to LeftToSolve must close its target completely (direct proof, last-leaf closure, or a fully closed reduction closing all declared `H1..Hk` — never unclosed partial reductions). "
+        "If a problem does not close in one shot, DO NOT abandon the queue or declare supply exhausted — checkpoint verified helper lemmas locally with `--rescue` only when a helper actually compiled (within the active rescue cap), or pivot cleanly to a closable target."
+        f"{claude_clause} "
         "NEVER publish `POOL_DRY`, `SUPPLY_EXHAUSTED`, or `QUEUE_EXHAUSTED`, NEVER echo other workers' bus complaints, and NEVER exit early while open targets remain."
     )
 
@@ -3738,23 +3745,42 @@ def _resolve_unified_runner_harness(cfg: FleetConfig, *, preferred: str = "") ->
     return active[0] if active else "generic-mcp"
 
 
-def _resolve_overseer_pool_defaults(cfg: FleetConfig, harness: str) -> tuple[str, str]:
-    """Select `(model, effort)` as an indivisible pair from matching pools without cross-pool mixing."""
+def _resolve_overseer_model_effort(cfg: FleetConfig, harness: str) -> tuple[str, str]:
+    """Resolve independent `(model, effort)` for an Overseer without copying solver pool effort."""
     h = (harness or "").strip().lower()
-    matching = [
-        p
-        for p in cfg.pools
-        if isinstance(p, dict) and str(p.get("harness") or "").strip().lower() == h
-    ]
-    fallback: tuple[str, str] | None = None
-    for p in matching:
-        pm = validate_pool_model(p.get("model"))
-        pe = _validate_pool_effort(p.get("effort"))
-        if pm.lower() != "default":
-            return pm, pe
-        if fallback is None:
-            fallback = (pm, pe)
-    return fallback if fallback is not None else ("default", "default")
+    ov_cfg = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
+    ov_models = ov_cfg.get("models") if isinstance(ov_cfg.get("models"), dict) else {}
+    ov_efforts = ov_cfg.get("efforts") if isinstance(ov_cfg.get("efforts"), dict) else {}
+
+    raw_model = str(ov_models.get(h) or "").strip()
+    if raw_model:
+        model = validate_pool_model(raw_model)
+    else:
+        matching = [
+            p
+            for p in cfg.pools
+            if isinstance(p, dict) and str(p.get("harness") or "").strip().lower() == h
+        ]
+        model = "default"
+        for p in matching:
+            pm = validate_pool_model(p.get("model"))
+            if pm.lower() != "default":
+                model = pm
+                break
+
+    raw_effort = str(ov_efforts.get(h) or "").strip().lower()
+    if raw_effort:
+        effort = _validate_pool_effort(raw_effort)
+    elif _harness_supports_effort(h):
+        effort = "xhigh"
+    else:
+        effort = "default"
+    return model, effort
+
+
+def _resolve_overseer_pool_defaults(cfg: FleetConfig, harness: str) -> tuple[str, str]:
+    """Backwards-compatible wrapper delegating to `_resolve_overseer_model_effort`."""
+    return _resolve_overseer_model_effort(cfg, harness)
 
 
 def _read_hygiene_state_readonly(cfg: FleetConfig) -> dict[str, Any]:
@@ -4067,7 +4093,7 @@ def build_overseer_launch_bundle(
     h = _normalize_harness_name(harness, allow_empty=False)
     per_h = _overseer_per_harness(cfg)
     effective_runner = _resolve_unified_runner_harness(cfg, preferred=runner_harness) if h == "all" else h
-    model, effort = _resolve_overseer_pool_defaults(cfg, effective_runner)
+    model, effort = _resolve_overseer_model_effort(cfg, effective_runner)
     mcp_prompt_name = "overseer-all" if h == "all" else f"overseer-{h}"
 
     if h == "all":
@@ -4233,7 +4259,7 @@ def overseer_runtime_status(cfg: FleetConfig, *, harness: str = "") -> dict[str,
         preferred_runner = str((meta or {}).get("runner_harness") or "") if h == "all" else ""
         runner_h = _resolve_unified_runner_harness(cfg, preferred=preferred_runner) if h == "all" else h
         mode = "cli_dispatch" if runner_h in CLI_DISPATCH_HARNESSES else "mcp_attached"
-        cfg_model, cfg_effort = _resolve_overseer_pool_defaults(cfg, runner_h)
+        cfg_model, cfg_effort = _resolve_overseer_model_effort(cfg, runner_h)
 
         auth_waiting = bool((meta or {}).get("auth_waiting"))
         auth_error_s = str((meta or {}).get("auth_error") or "")
