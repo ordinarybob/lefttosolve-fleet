@@ -419,6 +419,17 @@ class TestStartupAndCooldownFixes(unittest.TestCase):
         self.assertFalse(q_file.exists())
         self.assertTrue(pend_ticket.exists())
 
+    def test_detect_quota_hit_matches_anthropic_monthly_spend_limit(self) -> None:
+        monthly_msg = (
+            "=== lts-fleet pool start @ 2027-01-01T16:15:23Z ===\n"
+            "You've hit your monthly spend limit \u00b7 raise it at clau.de/usage-credits \u00b7 "
+            "your weekly limit resets Jan 3, 11pm (America/Regina)\n"
+        )
+        hit = dispatch.detect_quota_hit(1, monthly_msg)
+        self.assertTrue(hit.startswith("quota_hit:"), hit)
+        self.assertTrue(dispatch.detect_quota_hit(1, "reached your weekly spend limit\n").startswith("quota_hit:"))
+        self.assertEqual(dispatch.detect_quota_hit(0, monthly_msg), "")
+
 
 if __name__ == "__main__":
     unittest.main()

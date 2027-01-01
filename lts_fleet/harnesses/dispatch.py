@@ -158,11 +158,12 @@ _QUOTA_ERROR_RE = re.compile(
     r"exceeded\s+(?:your\s+)?(?:current\s+)?quota|"
     r"insufficient_quota|"
     r"resource_exhausted|"
-    r"(?:usage|spending|billing|monthly|daily|hourly|weekly)\s+limit\s+(?:reached|exceeded|hit)|"
+    r"(?:usage|spend(?:ing)?|billing|monthly|daily|hourly|weekly|credit)\s+limit\s+(?:reached|exceeded|hit)|"
     r"billing\s+(?:quota|hard\s+limit)|"
     r"credit\s+balance\s+is\s+too\s+low|"
     r"out\s+of\s+(?:credits|quota)|"
-    r"you['\u2019]ve\s+hit\s+your\s+(?:usage\s+)?limit"
+    r"you['\u2019]ve\s+hit\s+your\s+(?:(?:usage|spend(?:ing)?|billing|monthly|daily|hourly|weekly|credit)\s+)*limit\b|"
+    r"(?:hit|reached|exceeded)\s+(?:your|the)\s+(?:(?:usage|spend(?:ing)?|billing|monthly|daily|hourly|weekly|credit)\s+)+limit\b"
     r")"
 )
 _EXPLICIT_QUOTA_OVERRIDE_RE = re.compile(
@@ -174,10 +175,11 @@ _EXPLICIT_QUOTA_OVERRIDE_RE = re.compile(
     r"insufficient_quota|"
     r"resource_exhausted|"
     r"quota[\s_-]?(?:exceeded|exhausted)|"
-    r"(?:usage|spending|billing|monthly|daily|hourly|weekly)\s+limit\s+(?:reached|exceeded|hit)|"
+    r"(?:usage|spend(?:ing)?|billing|monthly|daily|hourly|weekly|credit)\s+limit\s+(?:reached|exceeded|hit)|"
     r"credit\s+balance\s+is\s+too\s+low|"
     r"out\s+of\s+(?:credits|quota)|"
-    r"you['\u2019]ve\s+hit\s+your\s+(?:usage\s+)?limit"
+    r"you['\u2019]ve\s+hit\s+your\s+(?:(?:usage|spend(?:ing)?|billing|monthly|daily|hourly|weekly|credit)\s+)*limit\b|"
+    r"(?:hit|reached|exceeded)\s+(?:your|the)\s+(?:(?:usage|spend(?:ing)?|billing|monthly|daily|hourly|weekly|credit)\s+)+limit\b"
     r")"
 )
 _AUTH_OR_ACCOUNT_ERROR_RE = re.compile(
