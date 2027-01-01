@@ -240,6 +240,22 @@ def _read_gui_local_url(
     reader_thread = threading.Thread(target=_reader, daemon=True)
     reader_thread.start()
 
+    def _extract_gui_url(line: str) -> str:
+        m = re.search(r"(?:Bootstrap|Local) URL:\s+(http://\S+/#bootstrap=\S+)", line)
+        if m:
+            return m.group(1)
+        m_file = re.search(r"Bootstrap URL written to [^:]+:\s+(.+)$", line.strip())
+        if m_file:
+            bp = Path(m_file.group(1).strip())
+            try:
+                content = bp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+            m_u = re.search(r"(http://\S+/#bootstrap=\S+)", content)
+            if m_u:
+                return m_u.group(1)
+        return ""
+
     deadline = time.monotonic() + timeout_sec
     collected: list[str] = []
     while True:
@@ -258,17 +274,17 @@ def _read_gui_local_url(
                     if extra is None:
                         return "", collected, reader_thread
                     collected.append(extra.strip())
-                    m = re.search(r"(?:Bootstrap|Local) URL:\s+(http://\S+/#bootstrap=\S+)", extra)
-                    if m:
-                        return m.group(1), collected, reader_thread
+                    found_url = _extract_gui_url(extra)
+                    if found_url:
+                        return found_url, collected, reader_thread
                 return "", collected, reader_thread
             continue
         if item is None:
             return "", collected, reader_thread
         collected.append(item.strip())
-        m = re.search(r"(?:Bootstrap|Local) URL:\s+(http://\S+/#bootstrap=\S+)", item)
-        if m:
-            return m.group(1), collected, reader_thread
+        found_url = _extract_gui_url(item)
+        if found_url:
+            return found_url, collected, reader_thread
 
 
 def _build_host_python_mask_env(base_env: dict[str, str], mask_bin: Path, *, is_win: bool) -> dict[str, str]:
@@ -779,9 +795,9 @@ def _run_bundle_launcher_checks(
         quoted_spaced_arg = f'--config="{spaced_cfg}"'
         quoted_amp_arg = f'--config="{td_root / "A&echo SMOKE_INJECTED" / "fleet.config.json"}"'
         for test_arg in (quoted_spaced_arg, quoted_amp_arg):
-            cmd_line = f'"{win_gui_cmd}" {test_arg} --no-browser --version'
+            raw_cmd = f'cmd.exe /d /s /c ""{win_gui_cmd}" {test_arg} --no-browser --version"'
             q_res = subprocess.run(
-                ["cmd.exe", "/d", "/c", cmd_line],
+                raw_cmd,
                 cwd=str(ws),
                 env=no_prof_env,
                 capture_output=True,
@@ -1181,7 +1197,7 @@ def _run_smoke_core(
                 **_WIN_SUBPROCESS_KWARGS,
             )
             doc_out = doc_res.stdout or ""
-            if "=== LeftToSolve Fleet Doctor ===" not in doc_out or "Doctor summary:" not in doc_out:
+            if "=== LeftToSolve Fleet Doctor" not in doc_out or "Doctor summary:" not in doc_out:
                 raise AssertionError(
                     f"doctor failed: rc={doc_res.returncode} stdout={doc_out!r} stderr={doc_res.stderr!r}"
                 )

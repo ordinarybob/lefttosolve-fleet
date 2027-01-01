@@ -190,28 +190,42 @@ class TestCodexHomeAndLogRotation(unittest.TestCase):
             )
             lp.write_text(seed, encoding="utf-8")
 
+            ready_flag = Path(td) / "ready"
+            go_flag = Path(td) / "go"
             with open_atomic_append_log(lp) as fh:
                 proc = subprocess.Popen(
                     [
                         sys.executable,
                         "-c",
                         (
-                            "import time\n"
-                            "for i in range(6):\n"
+                            "import pathlib, sys, time\n"
+                            "ready, go = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
+                            "for i in range(3):\n"
                             "    print(f'STREAM_{i} ' + ('B'*200), flush=True)\n"
-                            "    time.sleep(0.15)\n"
+                            "ready.write_text('ok', encoding='utf-8')\n"
+                            "dl = time.monotonic() + 5.0\n"
+                            "while not go.exists() and time.monotonic() < dl:\n"
+                            "    time.sleep(0.01)\n"
+                            "for i in range(3, 6):\n"
+                            "    print(f'STREAM_{i} ' + ('B'*200), flush=True)\n"
                         ),
+                        str(ready_flag),
+                        str(go_flag),
                     ],
                     stdout=fh,
                     stderr=subprocess.STDOUT,
                 )
-            time.sleep(0.35)
+            ready_dl = time.monotonic() + 5.0
+            while not ready_flag.exists() and time.monotonic() < ready_dl:
+                time.sleep(0.01)
+            self.assertTrue(ready_flag.exists())
             rotated = hygiene._rotate_live_log_file(
                 lp,
                 max_bytes=4096,
                 backups=2,
                 preserve_session_tail=True,
             )
+            go_flag.write_text("go", encoding="utf-8")
             proc.wait(timeout=5)
             self.assertTrue(rotated)
             backup = lp.with_name(lp.name + ".1")
