@@ -3629,3 +3629,149 @@ test("readSettingsFormPayload preserves independent overseer and blind critic mo
   assert.deepEqual(payload.overseer.critic_models, { "claude-code": "claude-fable-5-2", codex: "gpt-6.3-astra" });
   assert.deepEqual(payload.overseer.critic_efforts, { "claude-code": "xhigh", codex: "high" });
 });
+
+test("Overview free canvas auto-reflows collisions on open/resize and magnetically snaps drag/resize edges", () => {
+  const sb = makeSandbox({
+    prefillElements: [
+      ["ov-live-content", "div"],
+      ["ov-center-deck", "div"],
+      ["ov-rail-overseers", "aside"],
+      ["ov-rail-solvers", "aside"],
+      ["ov-pools-list", "div"],
+      ["ov-card-pools", "article"],
+      ["ov-solvers-subtitle", "span"],
+      ["btn-ov-configure-pools", "button"],
+      ["btn-reset-layout", "button"],
+    ],
+  });
+  const liveContent = sb.document.getElementById("ov-live-content");
+  liveContent.getBoundingClientRect = () => ({ left: 0, top: 0, width: 2560, height: 1400 });
+  const deck = sb.document.getElementById("ov-center-deck");
+  const winHeights = new Map([
+    ["health", 620],
+    ["solvers", 400],
+    ["pools", 211],
+    ["hero-internal", 278],
+    ["hero-external", 274],
+    ["resources", 235],
+    ["pipeline", 485],
+  ]);
+  const winEls = new Map();
+  for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "pools", "solvers", "health"]) {
+    const el = sb.document.createElement("article");
+    el.className = "card ov-win";
+    el.setAttribute("data-win-id", wid);
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: winHeights.get(wid) || 0 });
+    deck.appendChild(el);
+    winEls.set(wid, el);
+  }
+
+  sb.exports.state.overviewLayout = {
+    mode: "free",
+    windows: {
+      pools: { x: 2, y: 0, w: 701, h: 211, z: 1 },
+      "hero-internal": { x: 0, y: 224, w: 395, h: 278, z: 2 },
+      "hero-external": { x: 401, y: 223, w: 300, h: 274, z: 3 },
+      resources: { x: 6, y: 511, w: 700, h: 235, z: 4 },
+      pipeline: { x: 3, y: 758, w: 705, h: 485, z: 5 },
+      health: { x: 717, y: 0, w: 1089, h: null, z: 6 },
+      solvers: { x: 717, y: 499, w: 1100, h: null, z: 7 },
+    },
+  };
+
+  // Auto-reflow pushes colliding solvers below expanded health (620 + 12 = 632) without mutating saved y=499
+  sb.exports.applyOverviewLayout({ persist: false });
+  assert.equal(winEls.get("health").style.getPropertyValue("--wy"), "0px");
+  assert.equal(winEls.get("solvers").style.getPropertyValue("--wy"), "632px");
+  assert.equal(winEls.get("resources").style.getPropertyValue("--wy"), "511px");
+  assert.equal(sb.exports.state.overviewLayout.windows.solvers.y, 499);
+
+  // Shrinking health back to 487 automatically restores solvers to saved y=499
+  winHeights.set("health", 487);
+  sb.exports.reflowFreeCanvasPositions({ commitToSaved: false });
+  assert.equal(winEls.get("solvers").style.getPropertyValue("--wy"), "499px");
+
+  // Re-expand health and test magnetic drag snapping (edge-align & 12px gap) + Alt bypass
+  winHeights.set("health", 620);
+  sb.exports.reflowFreeCanvasPositions({ commitToSaved: false });
+  assert.equal(winEls.get("solvers").style.getPropertyValue("--wy"), "632px");
+  // x=725 is 5px from pipeline right+12 (720) vs 8px from health left (717), so closest snap is 720
+  const snappedGap = sb.exports.snapDragPosition("solvers", 725, 625, 1100, 400, { altKey: false, canvasW: 2560 });
+  assert.equal(snappedGap.x, 720);
+  assert.equal(snappedGap.y, 632);
+  assert.equal(snappedGap.snappedX, true);
+  assert.equal(snappedGap.snappedY, true);
+  // With only health as sibling, x=725 snaps directly to health's left edge (717)
+  const snappedEdge = sb.exports.snapDragPosition("solvers", 725, 625, 1100, 400, {
+    altKey: false,
+    canvasW: 2560,
+    siblings: [{ id: "health", x: 717, y: 0, w: 1089, h: 620 }],
+  });
+  assert.equal(snappedEdge.x, 717);
+  assert.equal(snappedEdge.y, 632);
+  const bypassed = sb.exports.snapDragPosition("solvers", 725, 625, 1100, 400, { altKey: true, canvasW: 2560 });
+  assert.equal(bypassed.x, 725);
+  assert.equal(bypassed.y, 625);
+  assert.equal(bypassed.snappedX, false);
+  assert.equal(bypassed.snappedY, false);
+
+  // Magnetic resize snapping + horizontal-only keeps h: null
+  const rHoriz = sb.exports.snapResizeEdges(
+    "solvers",
+    "e",
+    { x: 717, y: 632, w: 1096, h: null, hasCustomH: false },
+    { altKey: false, canvasW: 2560 }
+  );
+  assert.equal(rHoriz.w, 1089);
+  assert.equal(rHoriz.h, null);
+  const rVert = sb.exports.snapResizeEdges(
+    "health",
+    "s",
+    { x: 717, y: 0, w: 1089, h: 615, hasCustomH: true },
+    { altKey: false, canvasW: 2560 }
+  );
+  assert.equal(rVert.h, 620);
+
+  // Commit persists de-collided y coordinate
+  sb.exports.reflowFreeCanvasPositions({ anchorWinId: "health", commitToSaved: true });
+  assert.equal(sb.exports.state.overviewLayout.windows.solvers.y, 632);
+
+  // renderPoolsList renders separate labeled Solvers & Overseer rows with resolved default_model
+  sb.exports.state.harnessModels = {
+    codex: {
+      default_model: "gpt-6.3-astra",
+      effort_supported: true,
+      supported_efforts: ["low", "medium", "high", "xhigh"],
+      models: [{ id: "gpt-6.3-astra", label: "GPT-6.3-Astra", efforts: ["low", "medium", "high", "xhigh"] }],
+    },
+    "claude-code": {
+      default_model: "claude-opus-5-6",
+      effort_supported: true,
+      supported_efforts: ["low", "medium", "high", "xhigh"],
+      models: [{ id: "claude-opus-5-6", label: "Opus 5.6", efforts: ["low", "medium", "high", "xhigh"] }],
+    },
+  };
+  sb.exports.renderPoolsList({
+    has_config: true,
+    initialized: true,
+    pools: [
+      { name: "default", harness: "codex", model: "default", effort: "high", workers: 12, running_count: 0, worker_names: ["a"] },
+      { name: "claude-code", harness: "claude-code", model: "claude-opus-5-6", effort: "high", workers: 12, running_count: 0, worker_names: ["m"] },
+    ],
+    overseers_runtime: {
+      overseers: [
+        { harness: "codex", running: false, model: "default", effort: "xhigh" },
+        { harness: "claude-code", running: false, model: "claude-opus-5-6", effort: "xhigh" },
+      ],
+    },
+    audit: { workers: [] },
+  });
+  const poolsHtml = sb.document.getElementById("ov-pools-list").innerHTML;
+  assert.match(poolsHtml, /<span class="pool-control-lbl">Solvers<\/span>/);
+  assert.match(poolsHtml, /<span class="pool-control-lbl">Overseer<\/span>/);
+  assert.match(poolsHtml, /gpt-6\.3-astra · stopped/);
+  assert.match(poolsHtml, /js-pool-quick-effort"[^>]*data-pool="default"/);
+  assert.match(poolsHtml, /js-overseer-quick-effort"[^>]*data-overseer-harness="codex"/);
+  assert.match(poolsHtml, /js-overseer-quick-effort"[^>]*data-overseer-harness="claude-code"/);
+  assert.match(poolsHtml, /data-overseer-harness="codex"[^>]*>[\s\S]*?<option value="xhigh" selected>/);
+});

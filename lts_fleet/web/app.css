@@ -1633,12 +1633,26 @@ body::before {
   cursor: not-allowed;
 }
 
+.pool-control-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.pool-control-lbl {
+  flex: 0 0 58px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
 .pool-card-controls {
+  flex: 1 1 auto;
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
-  margin-bottom: 6px;
   min-width: 0;
 }
 .pool-card-controls .js-pool-quick-model {
@@ -1650,6 +1664,30 @@ body::before {
 }
 .pool-card-controls .js-pool-quick-effort {
   flex: 0 0 auto;
+}
+.pool-overseer-controls {
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.pool-overseer-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pool-overseer-controls .js-overseer-quick-effort {
+  flex: 0 0 auto;
+}
+.pool-control-row.pool-overseer-line {
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin: 0;
 }
 
 .mt-4 {

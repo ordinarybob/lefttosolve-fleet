@@ -3522,6 +3522,162 @@ class FleetService:
             **({"error": restart_error} if restart_error else {}),
         }
 
+    def configure_overseer(
+        self,
+        harness: str,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        apply: bool = True,
+        expected_config_version: str = "",
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update one harness overseer's model/effort without modifying solver pools."""
+        if not isinstance(harness, str) or not harness.strip():
+            raise ValueError("Harness name is required.")
+        if model is None and effort is None:
+            raise ValueError("At least one of 'model' or 'effort' must be provided.")
+        if model is not None and not isinstance(model, str):
+            raise ValueError("model must be a string.")
+        if effort is not None and not isinstance(effort, str):
+            raise ValueError("effort must be a string.")
+
+        h_clean = harness.strip().lower()
+        allowed_h = set(VALID_HARNESSES) | {"all"}
+        if h_clean not in allowed_h:
+            raise ValueError(
+                f"Invalid harness {harness!r}; expected one of: {', '.join(sorted(allowed_h))}."
+            )
+
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = self.load_config(allow_corrupt=False)
+            cur_ov = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
+            cur_models = copy.deepcopy(cur_ov.get("models")) if isinstance(cur_ov.get("models"), dict) else {}
+            cur_efforts = copy.deepcopy(cur_ov.get("efforts")) if isinstance(cur_ov.get("efforts"), dict) else {}
+            targets = (
+                [h for h in cfg.active_harnesses() if h in CLI_DISPATCH_HARNESSES]
+                if h_clean == "all"
+                else [h_clean]
+            )
+        if not targets:
+            raise ValueError("No active CLI harnesses available to configure.")
+
+        catalog = discover_harness_models(cfg)
+        old_effective = {t: _resolve_overseer_model_effort(cfg, t) for t in targets}
+        new_models = copy.deepcopy(cur_models)
+        new_efforts = copy.deepcopy(cur_efforts)
+        ov_patch: dict[str, Any] = {}
+
+        if model is not None:
+            raw_m = model.strip()
+            val_m = validate_pool_model(raw_m if raw_m else "default")
+            for t in targets:
+                new_models[t] = val_m
+            ov_patch["models"] = new_models
+
+        if effort is not None:
+            raw_e = effort.strip().lower()
+            for t in targets:
+                if not _harness_supports_effort(t):
+                    new_efforts[t] = "default"
+                else:
+                    new_efforts[t] = _validate_pool_effort(raw_e if raw_e else "default")
+            ov_patch["efforts"] = new_efforts
+        elif model is not None:
+            efforts_adjusted = False
+            for t in targets:
+                cur_eff = str(new_efforts.get(t) or old_effective[t][1] or "default").strip().lower() or "default"
+                if cur_eff != "default" and _harness_supports_effort(t):
+                    allowed_effs = resolve_model_efforts(t, str(new_models.get(t) or "default"), catalog)
+                    if cur_eff not in allowed_effs:
+                        new_efforts[t] = "default"
+                        efforts_adjusted = True
+            if efforts_adjusted:
+                ov_patch["efforts"] = new_efforts
+
+        save_res = self.save_settings(
+            {"schema_version": CONFIG_SCHEMA_VERSION, "overseer": ov_patch},
+            auto_regen_prompts=True,
+            expected_config_version=expected_config_version,
+            expected_workspace=expected_workspace,
+        )
+        if not save_res.get("ok"):
+            return save_res
+
+        reloaded_cfg = self.load_config(allow_corrupt=False)
+        new_effective = {t: _resolve_overseer_model_effort(reloaded_cfg, t) for t in targets}
+        changed = old_effective != new_effective
+        impact = save_res.get("reload_impact") if isinstance(save_res.get("reload_impact"), dict) else {}
+        is_halted = bool(
+            save_res.get("paused")
+            or save_res.get("project_paused")
+            or save_res.get("blocked_external")
+        )
+        restarted = False
+        restart_skipped_reason = ""
+        restart_error = ""
+        overseers_restarted: list[str] = []
+        warnings = list(save_res.get("warnings") or [])
+
+        if apply:
+            aff_ov_keys = [str(x).strip().lower() for x in (impact.get("affected_running_overseers") or [])]
+            target_set = set(targets)
+            to_restart = [
+                ov_key
+                for ov_key in aff_ov_keys
+                if ov_key and (h_clean == "all" or ov_key in target_set or ov_key == "all")
+            ]
+            if to_restart:
+                if is_halted:
+                    restart_skipped_reason = "paused"
+                else:
+                    for ov_key in to_restart:
+                        try:
+                            ov_stop = stop_harness_overseer(reloaded_cfg, ov_key)
+                            if not ov_stop.get("ok", False):
+                                restart_error = sanitize_error_for_client(
+                                    ov_stop.get("error") or f"Failed stopping overseer '{ov_key}'."
+                                )
+                                continue
+                            ov_start = start_harness_overseer(reloaded_cfg, ov_key)
+                            if ov_start.get("ok", False):
+                                overseers_restarted.append(ov_key)
+                                restarted = True
+                            else:
+                                restart_error = sanitize_error_for_client(
+                                    ov_start.get("error") or f"Failed restarting overseer '{ov_key}'."
+                                )
+                        except Exception as exc:
+                            restart_error = sanitize_error_for_client(exc)
+            elif changed:
+                restart_skipped_reason = "overseer_stopped"
+        elif changed:
+            restart_skipped_reason = "apply_disabled"
+
+        if h_clean != "all":
+            resolved_model, resolved_effort = new_effective[h_clean]
+        else:
+            resolved_model = str((new_models.get(targets[0]) if targets else None) or "default")
+            resolved_effort = str((new_efforts.get(targets[0]) if targets else None) or "default")
+
+        return {
+            "ok": not bool(restart_error),
+            "harness": h_clean,
+            "model": resolved_model,
+            "effort": resolved_effort,
+            "changed": changed,
+            "restarted": restarted,
+            "overseers_restarted": overseers_restarted,
+            "restart_skipped_reason": restart_skipped_reason,
+            "restart_error": restart_error,
+            "warnings": warnings,
+            "config": save_res.get("config"),
+            "config_version": save_res.get("config_version"),
+            "reload_impact": impact,
+            **({"error": restart_error} if restart_error else {}),
+        }
+
     def register_harness(
         self,
         harness: str,

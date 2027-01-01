@@ -919,6 +919,117 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                     ("", ""),
                 )
 
+    def test_configure_overseer_is_independent_of_solver_pools_and_prompt_shows_runtime(self) -> None:
+        from unittest import mock
+        from lts_fleet.service import FleetService
+        from lts_fleet.setup_init import _render_harness_overseer_prompt
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.data["pools"] = [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "model": "default",
+                    "effort": "high",
+                    "workers": 1,
+                    "worker_names": ["a"],
+                    "tier": "any",
+                },
+                {
+                    "name": "claude-code",
+                    "harness": "claude-code",
+                    "model": "claude-opus-5-6",
+                    "effort": "high",
+                    "workers": 1,
+                    "worker_names": ["m"],
+                    "tier": "any",
+                },
+            ]
+            cfg.data["overseer"] = {
+                **(cfg.data.get("overseer") or {}),
+                "per_harness": True,
+                "models": {"codex": "default", "claude-code": "claude-opus-5-6"},
+                "efforts": {"codex": "xhigh", "claude-code": "xhigh"},
+            }
+            cfg.config_path.write_text(json.dumps(cfg.data, indent=2), encoding="utf-8")
+            svc = FleetService(config_path=cfg.config_path, run_recovery=False)
+
+            fake_ov_rt = {
+                "running_overseers": 2,
+                "overseers": [
+                    {"harness": "codex", "running": True},
+                    {"harness": "claude-code", "running": True},
+                ],
+                "stray_records": [],
+            }
+            fake_pool_rt = {
+                "running_workers": 2,
+                "pools": [
+                    {"name": "default", "harness": "codex", "running_count": 1, "workers": [{"worker": "a", "running": True}]},
+                    {"name": "claude-code", "harness": "claude-code", "running_count": 1, "workers": [{"worker": "m", "running": True}]},
+                ],
+            }
+            fake_daemons = {"running_total": 0, "running_count": 0, "daemons": []}
+            fake_cat = {
+                "codex": {"effort_supported": True, "supported_efforts": ["low", "medium", "high", "xhigh"], "models": []},
+                "claude-code": {"effort_supported": True, "supported_efforts": ["low", "medium", "high", "xhigh"], "models": []},
+            }
+
+            with self.assertRaises(ValueError):
+                svc.configure_overseer("bogus-harness", effort="high")
+
+            with mock.patch("lts_fleet.service.daemon_status", return_value=fake_daemons), \
+                 mock.patch("lts_fleet.service.pool_runtime_status", return_value=fake_pool_rt), \
+                 mock.patch("lts_fleet.service.overseer_runtime_status", return_value=fake_ov_rt), \
+                 mock.patch("lts_fleet.service.discover_harness_models", return_value=fake_cat), \
+                 mock.patch("lts_fleet.service.stop_harness_overseer", return_value={"ok": True}) as m_ov_stop, \
+                 mock.patch("lts_fleet.service.start_harness_overseer", return_value={"ok": True}) as m_ov_start, \
+                 mock.patch("lts_fleet.service.stop_pool_workers") as m_pool_stop, \
+                 mock.patch("lts_fleet.service.start_pool_workers") as m_pool_start:
+                res = svc.configure_overseer("codex", effort="medium", apply=True)
+
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["changed"])
+            self.assertTrue(res["restarted"])
+            self.assertEqual(res["harness"], "codex")
+            self.assertEqual(res["effort"], "medium")
+            self.assertEqual(res["overseers_restarted"], ["codex"])
+            self.assertEqual(res["reload_impact"]["affected_running_pools"], [])
+            self.assertEqual(res["reload_impact"]["affected_running_overseers"], ["codex"])
+            m_ov_stop.assert_called_once()
+            m_ov_start.assert_called_once()
+            m_pool_stop.assert_not_called()
+            m_pool_start.assert_not_called()
+
+            on_disk = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["pools"][0]["effort"], "high")
+            self.assertEqual(on_disk["pools"][1]["effort"], "high")
+            self.assertEqual(on_disk["overseer"]["efforts"], {"codex": "medium", "claude-code": "xhigh"})
+
+            # Verify prompt prints independent Overseer Runtime
+            reloaded = svc.load_config(allow_corrupt=False)
+            rendered = _render_harness_overseer_prompt(reloaded, "# Overseer Prompt\n", "codex")
+            self.assertIn("**Overseer Runtime:** model=`default`, effort=`medium`", rendered)
+            self.assertIn("effort=`high`", rendered)
+
+            # Verify paused workspace skips overseer restart
+            cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.paths.claims_dir / "PAUSED.flag").write_text("paused\n", encoding="utf-8")
+            with mock.patch("lts_fleet.service.daemon_status", return_value=fake_daemons), \
+                 mock.patch("lts_fleet.service.pool_runtime_status", return_value=fake_pool_rt), \
+                 mock.patch("lts_fleet.service.overseer_runtime_status", return_value=fake_ov_rt), \
+                 mock.patch("lts_fleet.service.discover_harness_models", return_value=fake_cat), \
+                 mock.patch("lts_fleet.service.stop_harness_overseer") as m_ov_stop_p, \
+                 mock.patch("lts_fleet.service.start_harness_overseer") as m_ov_start_p:
+                res_p = svc.configure_overseer("codex", effort="xhigh", apply=True)
+            self.assertTrue(res_p["ok"], res_p)
+            self.assertFalse(res_p["restarted"])
+            self.assertEqual(res_p["restart_skipped_reason"], "paused")
+            m_ov_stop_p.assert_not_called()
+            m_ov_start_p.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -183,6 +183,12 @@
     if (e) return `effort: ${e}`;
     return "";
   }
+  function resolveDisplayModel(harness, rawModel) {
+    const m = String(rawModel || "").trim();
+    if (m && m.toLowerCase() !== "default") return m;
+    const cat = getHarnessModelCatalog(harness);
+    return String(cat.default_model || "").trim() || "default";
+  }
 
   let authToken = "";
   let pendingBootstrapNonce = "";
@@ -407,6 +413,7 @@
     sessionExpired: false,
     serverStopped: false,
     poolActionInFlight: new Set(),
+    overseerActionInFlight: new Set(),
     currentLogDaemon: "",
     currentLogMode: "session",
     currentLogFeedId: "",
@@ -2141,6 +2148,7 @@
     state.harnesses = [];
     state.harnessModels = {};
     state.poolActionInFlight.clear();
+    state.overseerActionInFlight.clear();
     state.openFeedItems.clear();
     state.closedFeedGroups.clear();
     state.solverCollapsedHarnesses.clear();
@@ -2825,26 +2833,52 @@
           ovRuntimeList.find((o) => o && String(o.harness || "").toLowerCase() === harness) ||
           ovRuntimeList.find((o) => o && String(o.harness || "").toLowerCase() === "all") ||
           null;
-        const ovModelStr = ovMatch
+        const ovHarnessKey = ovMatch ? String(ovMatch.harness || harness).trim().toLowerCase() : "";
+        const ovRawModel = ovMatch
           ? String(
               ovMatch.running
                 ? (ovMatch.effective_model || ovMatch.detected_model || ovMatch.model || "default")
                 : (ovMatch.model || "default")
             )
           : "";
-        const ovEffortStr = ovMatch
-          ? String(
-              ovMatch.running
-                ? (ovMatch.effective_effort || ovMatch.detected_effort || ovMatch.effort || "default")
-                : (ovMatch.effort || "default")
-            )
+        const ovModelShown = ovMatch ? resolveDisplayModel(harness, ovRawModel) : "";
+        const ovCfgEffort = ovMatch
+          ? String(ovMatch.effort || "default").trim().toLowerCase() || "default"
+          : "default";
+        const ovLiveEffort = ovMatch && ovMatch.running
+          ? String(ovMatch.effective_effort || ovMatch.detected_effort || ovCfgEffort).trim().toLowerCase() || ovCfgEffort
+          : ovCfgEffort;
+        const ovStateTxt = ovMatch
+          ? (ovMatch.running ? (ovLiveEffort !== ovCfgEffort ? ` · live: ${ovLiveEffort}` : "") : " · stopped")
           : "";
-        const ovMeSummary = ovMatch ? formatModelEffortSummary(ovModelStr, ovEffortStr) : "";
-        const ovStateTxt = ovMatch ? (ovMatch.running ? "" : " · stopped") : "";
-        const ovLineHtml = ovMatch && ovMeSummary
-          ? `<div class="pool-overseer-line small muted" title="Overseer model and effort are configured independently in Settings → Overseer Rules">Overseer: <span class="mono">${esc(ovMeSummary)}</span>${esc(ovStateTxt)}</div>`
+        const ovBusy = Boolean(
+          ovMatch && (state.overseerActionInFlight.has(ovHarnessKey) || state.overseerActionInFlight.has("all"))
+        );
+        const canOvEffort = Boolean(
+          ovMatch && CLI_DISPATCH_HARNESSES.has(harness) && !EFFORT_UNSUPPORTED_HARNESSES.has(harness)
+        );
+        const ovEffInfo = canOvEffort ? buildEffortOptionsHtml(harness, ovRawModel || "default", ovCfgEffort) : null;
+        const ovEffortHtml = canOvEffort
+          ? `<select class="solver-group-select js-overseer-quick-effort" data-overseer-harness="${esc(ovHarnessKey)}" data-harness="${esc(harness)}" data-prev="${esc(ovCfgEffort)}" aria-label="${esc(hLabel)} overseer effort" title="Reasoning effort for ${esc(hLabel)} overseer (independent of solver pools)"${!hasConfig || ovBusy || ovEffInfo.disabled ? " disabled" : ""}>${ovEffInfo.html}</select>`
+          : ovMatch
+            ? `<span class="mono small muted">${esc(effortLabel(ovCfgEffort))}</span>`
+            : "";
+        const ovRowHtml = ovMatch
+          ? `<div class="pool-control-row pool-overseer-row pool-overseer-line" title="Overseer model and effort are configured independently of solver pools">
+              <span class="pool-control-lbl">Overseer</span>
+              <div class="pool-overseer-controls">
+                <span class="mono small muted pool-overseer-meta">${esc(ovModelShown)}${esc(ovStateTxt)}</span>
+                ${ovEffortHtml}
+              </div>
+            </div>`
           : "";
         const quickControlsHtml = renderPoolQuickControlsHtml(p, { busy });
+        const solversRowHtml = quickControlsHtml
+          ? `<div class="pool-control-row">
+              <span class="pool-control-lbl">Solvers</span>
+              <div class="pool-card-controls">${quickControlsHtml}</div>
+            </div>`
+          : "";
         return `<div class="pool-card">
           <div class="pool-card-head">
             <div class="btn-row">
@@ -2858,8 +2892,8 @@
             <span class="badge badge-muted">Overseer-managed</span>
             ${showModel ? `<span class="mono small muted">Live: ${esc(showModel)}</span>` : ""}
           </div>
-          ${ovLineHtml}
-          ${quickControlsHtml ? `<div class="pool-card-controls">${quickControlsHtml}</div>` : ""}
+          ${solversRowHtml}
+          ${ovRowHtml}
           <div class="btn-row">
             ${controlsHtml}
           </div>
@@ -4430,6 +4464,9 @@
     }
 
     renderSideFeeds(data);
+    if (state.overviewLayout && state.overviewLayout.mode === "free") {
+      scheduleFreeCanvasReflow();
+    }
   }
 
   const FEED_SORT_OPTIONS = ["harness", "recent", "earners", "productive", "active", "alerts"];
@@ -5065,7 +5102,7 @@
   const RAIL_WIN_SET = new Set(["rail-overseers", "rail-solvers"]);
   const GUTTER_GROUP_KEY_RE = /^(?:solver|overseer):[a-z0-9][a-z0-9_-]{0,40}$/;
   const CANVAS_SNAP_GAP = 12;
-  const CANVAS_SNAP_THRESH = 8;
+  const CANVAS_SNAP_THRESH = 14;
   const CANVAS_MIN_W = 240;
   const CANVAS_CENTER_MIN_W = 280;
   const CANVAS_MIN_H = 110;
@@ -5270,7 +5307,306 @@
     if (persist) persistOverviewLayout();
   }
 
-  function updateFreeCanvasHeight() {
+  let _freeReflowRaf = 0;
+
+  function measureOverviewWindowRect(winId, layout = null, canvasW = 0, overrideYMap = null) {
+    const l = layout || state.overviewLayout || {};
+    const g = l.windows && l.windows[winId];
+    const el = getOverviewWindowEl(winId);
+    if (!g || !isOverviewWindowVisible(el)) return null;
+    const isCol = Boolean(l.collapsed && l.collapsed[winId]);
+    const hasBounds = canvasW >= 480 && canvasW <= 1679;
+    const rawW = Number(g.w) || 0;
+    const rawX = Number(g.x) || 0;
+    const w = hasBounds ? Math.min(rawW, Math.max(220, canvasW)) : rawW;
+    const x = hasBounds ? Math.max(0, Math.min(rawX, Math.max(0, canvasW - w))) : rawX;
+    const y =
+      overrideYMap && Object.prototype.hasOwnProperty.call(overrideYMap, winId)
+        ? Number(overrideYMap[winId]) || 0
+        : Number(g.y) || 0;
+    const rectH =
+      el && typeof el.getBoundingClientRect === "function"
+        ? Math.round(Number(el.getBoundingClientRect().height) || 0)
+        : 0;
+    let h = 0;
+    if (isCol) {
+      h = rectH || 48;
+    } else if (g.h !== null && g.h !== undefined) {
+      h = Number(g.h) || 0;
+    } else {
+      h = rectH || Number(el.offsetHeight || 0) || 0;
+    }
+    return { id: winId, x, y, w, h, right: x + w, bottom: y + h };
+  }
+
+  function collectVisibleFreeRects(excludeWinId = "", layout = null, canvasW = 0, overrideYMap = null) {
+    const out = [];
+    const l = layout || state.overviewLayout || {};
+    ALL_OVERVIEW_WINS.forEach((id) => {
+      if (id === excludeWinId) return;
+      const r = measureOverviewWindowRect(id, l, canvasW, overrideYMap);
+      if (r && r.w > 0 && r.h > 0) out.push(r);
+    });
+    return out;
+  }
+
+  function _pickSnapDelta(pairs, thresh) {
+    let bestDelta = 0;
+    let bestAbs = thresh + 1;
+    let snapped = false;
+    for (let i = 0; i < pairs.length; i++) {
+      const edge = pairs[i][0];
+      const targets = pairs[i][1];
+      for (let j = 0; j < targets.length; j++) {
+        const d = targets[j] - edge;
+        const absD = Math.abs(d);
+        if (absD <= thresh && absD < bestAbs) {
+          bestAbs = absD;
+          bestDelta = d;
+          snapped = true;
+        }
+      }
+    }
+    return { delta: bestDelta, snapped };
+  }
+
+  function snapDragPosition(
+    winId,
+    rawX,
+    rawY,
+    w,
+    h,
+    { altKey = false, gridOn = false, layout = null, siblings = null, canvasW = 0 } = {}
+  ) {
+    const baseX = Math.max(0, Math.min(CANVAS_MAX_X, maybeGridSnap(rawX, gridOn)));
+    const baseY = Math.max(0, Math.min(CANVAS_MAX_Y, maybeGridSnap(rawY, gridOn)));
+    if (altKey) {
+      return { x: baseX, y: baseY, snappedX: false, snappedY: false };
+    }
+    const sibs = Array.isArray(siblings)
+      ? siblings
+      : collectVisibleFreeRects(winId, layout, canvasW, state._freeCanvasYMap || null);
+    const width = Math.max(0, Number(w) || 0);
+    const height = Math.max(0, Number(h) || 0);
+    const leftTargets = [0];
+    const rightTargets = canvasW > 0 ? [canvasW] : [];
+    const topTargets = [0];
+    const bottomTargets = [];
+    sibs.forEach((s) => {
+      if (!s) return;
+      const sx = Number(s.x) || 0;
+      const sy = Number(s.y) || 0;
+      const sr = s.right !== undefined ? Number(s.right) : sx + (Number(s.w) || 0);
+      const sb = s.bottom !== undefined ? Number(s.bottom) : sy + (Number(s.h) || 0);
+      leftTargets.push(sx, sr + CANVAS_SNAP_GAP);
+      rightTargets.push(sr, sx - CANVAS_SNAP_GAP);
+      topTargets.push(sy, sb + CANVAS_SNAP_GAP);
+      bottomTargets.push(sb, sy - CANVAS_SNAP_GAP);
+    });
+    const xPairs = [[baseX, leftTargets]];
+    if (width > 0) xPairs.push([baseX + width, rightTargets]);
+    const yPairs = [[baseY, topTargets]];
+    if (height > 0) yPairs.push([baseY + height, bottomTargets]);
+    const sx = _pickSnapDelta(xPairs, CANVAS_SNAP_THRESH);
+    const sy = _pickSnapDelta(yPairs, CANVAS_SNAP_THRESH);
+    return {
+      x: Math.max(0, Math.min(CANVAS_MAX_X, Math.round(baseX + sx.delta))),
+      y: Math.max(0, Math.min(CANVAS_MAX_Y, Math.round(baseY + sy.delta))),
+      snappedX: sx.snapped,
+      snappedY: sy.snapped,
+    };
+  }
+
+  function snapResizeEdges(
+    winId,
+    dir,
+    rect,
+    {
+      altKey = false,
+      gridOn = false,
+      minW = CANVAS_CENTER_MIN_W,
+      minH = CANVAS_MIN_H,
+      layout = null,
+      siblings = null,
+      canvasW = 0,
+    } = {}
+  ) {
+    const hasCustomH = Boolean(rect && rect.hasCustomH);
+    let nx = Math.max(0, Number(rect && rect.x) || 0);
+    let ny = Math.max(0, Number(rect && rect.y) || 0);
+    let nw = Math.max(minW, Number(rect && rect.w) || minW);
+    const rawH = rect && rect.h !== null && rect.h !== undefined ? Number(rect.h) : null;
+    let nh = hasCustomH ? Math.max(minH, rawH !== null && Number.isFinite(rawH) ? rawH : minH) : null;
+    if (altKey) {
+      return {
+        x: Math.round(nx),
+        y: Math.round(ny),
+        w: Math.round(nw),
+        h: nh === null ? null : Math.round(nh),
+      };
+    }
+    const sibs = Array.isArray(siblings)
+      ? siblings
+      : collectVisibleFreeRects(winId, layout, canvasW, state._freeCanvasYMap || null);
+    const eTargets = canvasW > 0 ? [canvasW] : [];
+    const wTargets = [0];
+    const sTargets = [];
+    const nTargets = [0];
+    sibs.forEach((s) => {
+      if (!s) return;
+      const sx = Number(s.x) || 0;
+      const sy = Number(s.y) || 0;
+      const sr = s.right !== undefined ? Number(s.right) : sx + (Number(s.w) || 0);
+      const sb = s.bottom !== undefined ? Number(s.bottom) : sy + (Number(s.h) || 0);
+      eTargets.push(sx - CANVAS_SNAP_GAP, sr, sx);
+      wTargets.push(sr + CANVAS_SNAP_GAP, sx, sr);
+      sTargets.push(sy - CANVAS_SNAP_GAP, sb, sy);
+      nTargets.push(sb + CANVAS_SNAP_GAP, sy, sb);
+    });
+    if (dir.includes("e")) {
+      const rightEdge = nx + nw;
+      const d = _pickSnapDelta([[rightEdge, eTargets]], CANVAS_SNAP_THRESH);
+      nw = Math.max(minW, Math.round(rightEdge + d.delta - nx));
+    }
+    if (dir.includes("w")) {
+      const fixedRight = nx + nw;
+      const d = _pickSnapDelta([[nx, wTargets]], CANVAS_SNAP_THRESH);
+      const snappedLeft = Math.round(nx + d.delta);
+      nx = Math.max(0, Math.min(fixedRight - minW, snappedLeft));
+      nw = Math.round(fixedRight - nx);
+    }
+    if (hasCustomH && dir.includes("s")) {
+      const botEdge = ny + nh;
+      const d = _pickSnapDelta([[botEdge, sTargets]], CANVAS_SNAP_THRESH);
+      nh = Math.max(minH, Math.round(botEdge + d.delta - ny));
+    }
+    if (hasCustomH && dir.includes("n")) {
+      const fixedBottom = ny + nh;
+      const d = _pickSnapDelta([[ny, nTargets]], CANVAS_SNAP_THRESH);
+      const snappedTop = Math.round(ny + d.delta);
+      ny = Math.max(0, Math.min(fixedBottom - minH, snappedTop));
+      nh = Math.round(fixedBottom - ny);
+    }
+    return {
+      x: Math.max(0, Math.min(CANVAS_MAX_X, Math.round(nx))),
+      y: Math.max(0, Math.min(CANVAS_MAX_Y, Math.round(ny))),
+      w: Math.max(minW, Math.min(CANVAS_MAX_W, Math.round(nw))),
+      h: nh === null ? null : Math.max(minH, Math.min(CANVAS_MAX_H, Math.round(nh))),
+    };
+  }
+
+  function computeCollisionFreeYMap(rects, { anchorWinId = "", gap = CANVAS_SNAP_GAP } = {}) {
+    const items = (Array.isArray(rects) ? rects : []).filter((r) => r && r.w > 0 && r.h > 0);
+    const yMap = {};
+    items.forEach((r) => {
+      yMap[r.id] = Number(r.y) || 0;
+    });
+    const overlapsX = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w;
+
+    const anchor = anchorWinId ? items.find((r) => r.id === anchorWinId) : null;
+    if (anchor) {
+      const anchorTop = yMap[anchor.id];
+      const anchorBottom = anchorTop + anchor.h;
+      items.forEach((other) => {
+        if (other.id === anchor.id || !overlapsX(anchor, other)) return;
+        const oTop = yMap[other.id];
+        if (oTop < anchorBottom && anchorTop < oTop + other.h) {
+          yMap[other.id] = Math.min(CANVAS_MAX_Y, Math.round(anchorBottom + gap));
+        }
+      });
+    }
+
+    for (let pass = 0; pass < 10; pass++) {
+      let changed = false;
+      const ordered = items.slice().sort((a, b) => {
+        const dy = yMap[a.id] - yMap[b.id];
+        if (dy !== 0) return dy;
+        if (a.id === anchorWinId) return -1;
+        if (b.id === anchorWinId) return 1;
+        if (a.x !== b.x) return a.x - b.x;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+      for (let i = 0; i < ordered.length; i++) {
+        const upper = ordered[i];
+        const uTop = yMap[upper.id];
+        const uBottom = uTop + upper.h;
+        for (let j = i + 1; j < ordered.length; j++) {
+          const lower = ordered[j];
+          if (!overlapsX(upper, lower)) continue;
+          const lTop = yMap[lower.id];
+          if (lTop < uBottom && uTop < lTop + lower.h) {
+            if (lower.id === anchorWinId) {
+              const nextY = Math.min(CANVAS_MAX_Y, Math.round(lTop + lower.h + gap));
+              if (nextY > uTop) {
+                yMap[upper.id] = nextY;
+                changed = true;
+              }
+            } else {
+              const nextY = Math.min(CANVAS_MAX_Y, Math.round(uBottom + gap));
+              if (nextY > lTop) {
+                yMap[lower.id] = nextY;
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+      if (!changed) break;
+    }
+    return yMap;
+  }
+
+  function reflowFreeCanvasPositions({ anchorWinId = "", commitToSaved = false } = {}) {
+    const layout = state.overviewLayout || {};
+    if (layout.mode !== "free" || !layout.windows) {
+      state._freeCanvasYMap = null;
+      return {};
+    }
+    const canvas = $("ov-live-content");
+    const canvasW =
+      canvas && typeof canvas.getBoundingClientRect === "function"
+        ? Math.round(canvas.getBoundingClientRect().width || 0)
+        : 0;
+    const rects = [];
+    ALL_OVERVIEW_WINS.forEach((id) => {
+      const r = measureOverviewWindowRect(id, layout, canvasW, null);
+      if (r && r.w > 0 && r.h > 0) rects.push(r);
+    });
+    const yMap = computeCollisionFreeYMap(rects, { anchorWinId, gap: CANVAS_SNAP_GAP });
+    state._freeCanvasYMap = yMap;
+    ALL_OVERVIEW_WINS.forEach((id) => {
+      const g = layout.windows[id];
+      const el = getOverviewWindowEl(id);
+      if (!g || !el) return;
+      const resolvedY = Object.prototype.hasOwnProperty.call(yMap, id) ? yMap[id] : g.y;
+      if (el.style && typeof el.style.setProperty === "function") {
+        el.style.setProperty("--wy", `${resolvedY}px`);
+      }
+      if (commitToSaved && Object.prototype.hasOwnProperty.call(yMap, id)) {
+        g.y = Math.max(0, Math.min(CANVAS_MAX_Y, Math.round(yMap[id])));
+      }
+    });
+    updateFreeCanvasHeight(yMap);
+    return yMap;
+  }
+
+  function scheduleFreeCanvasReflow() {
+    if (state._draggingOverviewWindow) return;
+    if (!state.overviewLayout || state.overviewLayout.mode !== "free") return;
+    if (typeof requestAnimationFrame !== "function") {
+      reflowFreeCanvasPositions({ commitToSaved: false });
+      return;
+    }
+    if (_freeReflowRaf) return;
+    _freeReflowRaf = requestAnimationFrame(() => {
+      _freeReflowRaf = 0;
+      if (!state._draggingOverviewWindow && state.overviewLayout && state.overviewLayout.mode === "free") {
+        reflowFreeCanvasPositions({ commitToSaved: false });
+      }
+    });
+  }
+
+  function updateFreeCanvasHeight(resolvedYMap = null) {
     const canvas = $("ov-live-content");
     if (!canvas || !canvas.classList || !canvas.classList.contains("is-free-canvas")) return;
     const layout = state.overviewLayout || {};
@@ -5280,7 +5616,12 @@
       const el = getOverviewWindowEl(id);
       if (!isOverviewWindowVisible(el)) return;
       const g = wins[id];
-      const topY = g ? Number(g.y) || 0 : 0;
+      const topY =
+        resolvedYMap && Object.prototype.hasOwnProperty.call(resolvedYMap, id)
+          ? Number(resolvedYMap[id]) || 0
+          : g
+            ? Number(g.y) || 0
+            : 0;
       let h = 0;
       if (layout.collapsed && layout.collapsed[id]) {
         h = typeof el.getBoundingClientRect === "function" ? Math.round(el.getBoundingClientRect().height) || 48 : 48;
@@ -5296,7 +5637,7 @@
     }
   }
 
-  function applyOverviewLayout({ persist = false, skipServer = false } = {}) {
+  function applyOverviewLayout({ persist = false, skipServer = false, anchorWinId = "" } = {}) {
     const layout = normalizeOverviewLayout(state.overviewLayout);
     state.overviewLayout = layout;
     const canvas = $("ov-live-content");
@@ -5375,10 +5716,13 @@
       }
     });
 
-    if (!isFree && canvas && canvas.style && typeof canvas.style.removeProperty === "function") {
-      canvas.style.removeProperty("--ov-canvas-h");
-    } else if (isFree) {
-      updateFreeCanvasHeight();
+    if (!isFree) {
+      state._freeCanvasYMap = null;
+      if (canvas && canvas.style && typeof canvas.style.removeProperty === "function") {
+        canvas.style.removeProperty("--ov-canvas-h");
+      }
+    } else {
+      reflowFreeCanvasPositions({ anchorWinId, commitToSaved: false });
     }
 
     if (typeof document.querySelectorAll === "function") {
@@ -5414,7 +5758,7 @@
     if (patch.z !== undefined) merged.z = patch.z;
     layout.windows[winId] = clampWinGeom(winId, merged);
     state.overviewLayout = layout;
-    applyOverviewLayout({ persist });
+    applyOverviewLayout({ persist, anchorWinId: winId });
     return layout.windows[winId];
   }
 
@@ -5633,10 +5977,12 @@
       if (!moved && Math.hypot(dx, dy) < 2) return;
       moved = true;
       const gridOn = Boolean(mEv.shiftKey);
+      const isVertDir = dir.includes("n") || dir.includes("s");
+      const hasCustomH = isVertDir || origCustomH !== null;
       let nx = origX;
       let ny = origY;
       let nw = origW;
-      let nh = dir.includes("n") || dir.includes("s") ? origH : origCustomH;
+      let nh = isVertDir ? origH : origCustomH;
       if (dir.includes("e")) {
         nw = Math.max(minW, maybeGridSnap(origW + dx, gridOn));
       }
@@ -5653,9 +5999,26 @@
         ny = Math.max(0, origY + origH - clampedH);
         nh = origY + origH - ny;
       }
+      const canvas = $("ov-live-content");
+      const canvasW =
+        canvas && typeof canvas.getBoundingClientRect === "function"
+          ? Math.round(canvas.getBoundingClientRect().width || 0)
+          : 0;
+      const snapped = snapResizeEdges(
+        winId,
+        dir,
+        { x: nx, y: ny, w: nw, h: nh, hasCustomH },
+        {
+          altKey: Boolean(mEv.altKey),
+          gridOn,
+          minW,
+          minH: CANVAS_MIN_H,
+          canvasW,
+        }
+      );
       state.overviewLayout.windows[winId] = clampWinGeom(
         winId,
-        Object.assign({}, g, { x: nx, y: ny, w: nw, h: nh })
+        Object.assign({}, g, { x: snapped.x, y: snapped.y, w: snapped.w, h: hasCustomH ? snapped.h : null })
       );
       const applied = state.overviewLayout.windows[winId];
       el.style.setProperty("--wx", `${applied.x}px`);
@@ -5665,7 +6028,7 @@
         el.style.setProperty("--wh", `${applied.h}px`);
         el.classList.add("has-custom-height");
       }
-      updateFreeCanvasHeight();
+      reflowFreeCanvasPositions({ anchorWinId: winId, commitToSaved: false });
       const dispH = applied.h !== null && applied.h !== undefined ? `${applied.h}px` : "auto";
       showWinSizeBadge(`${applied.w} × ${dispH}`, mEv.clientX, mEv.clientY);
     };
@@ -5702,6 +6065,7 @@
         state.overviewLayout = prevLayout && typeof prevLayout === "object" ? prevLayout : {};
         applyOverviewLayout({ persist: false });
       } else if (moved) {
+        reflowFreeCanvasPositions({ anchorWinId: winId, commitToSaved: true });
         applyOverviewLayout({ persist: true });
       }
     };
@@ -5780,11 +6144,25 @@
       const rawX = Math.max(0, mEv.clientX - curCanvasRect.left - grabOffsetX);
       const rawY = Math.max(0, mEv.clientY - curCanvasRect.top - grabOffsetY);
       const g = state.overviewLayout.windows[winId];
-      g.x = Math.max(0, Math.min(CANVAS_MAX_X, maybeGridSnap(rawX, gridOn)));
-      g.y = Math.max(0, Math.min(CANVAS_MAX_Y, maybeGridSnap(rawY, gridOn)));
+      const elRect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+      const dragW = g.w || Math.round((elRect && elRect.width) || 0);
+      const dragH =
+        state.overviewLayout.collapsed && state.overviewLayout.collapsed[winId]
+          ? Math.round((elRect && elRect.height) || 48)
+          : g.h !== null && g.h !== undefined
+            ? Number(g.h) || 0
+            : Math.round((elRect && elRect.height) || 0);
+      const canvasW = Math.round((curCanvasRect && curCanvasRect.width) || 0);
+      const snapped = snapDragPosition(winId, rawX, rawY, dragW, dragH, {
+        altKey: Boolean(mEv.altKey),
+        gridOn,
+        canvasW,
+      });
+      g.x = snapped.x;
+      g.y = snapped.y;
       el.style.setProperty("--wx", `${g.x}px`);
       el.style.setProperty("--wy", `${g.y}px`);
-      updateFreeCanvasHeight();
+      reflowFreeCanvasPositions({ anchorWinId: winId, commitToSaved: false });
     };
 
     const onKeyDown = (kEv) => {
@@ -5818,6 +6196,7 @@
         state.overviewLayout = prevLayout;
         applyOverviewLayout({ persist: false });
       } else {
+        reflowFreeCanvasPositions({ anchorWinId: winId, commitToSaved: true });
         applyOverviewLayout({ persist: true });
       }
     };
@@ -5935,6 +6314,15 @@
           }
           setOverviewWindowGeometry(winId, { ...patch, persist: true });
         });
+      });
+    }
+
+    // Auto-reflow free-canvas windows whenever an auto-height window changes size
+    if (typeof ResizeObserver === "function") {
+      const ovWinRo = new ResizeObserver(() => scheduleFreeCanvasReflow());
+      ALL_OVERVIEW_WINS.forEach((winId) => {
+        const el = getOverviewWindowEl(winId);
+        if (el) ovWinRo.observe(el);
       });
     }
 
@@ -6486,13 +6874,19 @@
       const rcNum = item.last_cycle_rc;
       const rcSuffix = rcNum !== undefined && rcNum !== null && Number(rcNum) !== 0 ? ` (code ${rcNum})` : "";
       const stTxt = `${humanizeFeedState(item.status || "idle")}${rcSuffix}`;
-      const me = formatModelEffortSummary(item.effective_model, item.effective_effort);
+      const me = formatModelEffortSummary(
+        resolveDisplayModel(item.harness, item.effective_model),
+        item.effective_effort
+      );
       const parts = [stTxt];
       if (me) parts.push(me);
       parts.push(`${runW}/${wCount} solver${wCount === 1 ? "" : "s"}`);
       subText = parts.join(" · ");
     } else {
-      const me = formatModelEffortSummary(item.effective_model, item.effective_effort);
+      const me = formatModelEffortSummary(
+        resolveDisplayModel(item.harness, item.effective_model),
+        item.effective_effort
+      );
       if (isCoolingItem) {
         if (item.cooldown) {
           const cdInfo = formatCooldownSummary(item.cooldown);
@@ -13187,7 +13581,7 @@
     const active = document.activeElement;
     if (!active || !containerEl.contains(active)) return false;
     return Boolean(
-      active.matches && active.matches(".js-pool-quick-model, .js-pool-quick-effort")
+      active.matches && active.matches(".js-pool-quick-model, .js-pool-quick-effort, .js-overseer-quick-effort")
     );
   }
 
@@ -13279,6 +13673,69 @@
       if (!err.handled) toast(`Update failed: ${err.message}`, "err");
     } finally {
       state.poolActionInFlight.delete(pName);
+      if (wsEpoch === state.workspaceEpoch) {
+        await refreshOverview({ silent: true, force: true });
+      }
+    }
+  }
+
+  async function quickConfigureOverseer(harness, patch = {}) {
+    const hKey = String(harness || "").trim().toLowerCase();
+    if (!hKey || state.overseerActionInFlight.has(hKey)) return;
+    state.overseerActionInFlight.add(hKey);
+    document.querySelectorAll(".js-overseer-quick-effort").forEach((el) => {
+      if (String(el.getAttribute("data-overseer-harness") || "").trim().toLowerCase() === hKey) {
+        el.disabled = true;
+      }
+    });
+    const wsEpoch = state.workspaceEpoch;
+    try {
+      const payload = {
+        harness: hKey,
+        apply: true,
+        expected_config_version: String(
+          (state.overview && state.overview.config_version) ||
+          (state.settings && state.settings.config_version) ||
+          ""
+        ).trim(),
+      };
+      if (Object.prototype.hasOwnProperty.call(patch, "model")) payload.model = patch.model;
+      if (Object.prototype.hasOwnProperty.call(patch, "effort")) payload.effort = patch.effort;
+      const { ok, data } = await api("POST", "/api/overseers/configure", payload);
+      if (wsEpoch !== state.workspaceEpoch) return;
+      if (!ok || !data || !data.ok) {
+        const errTxt =
+          (data && data.error) ||
+          (data && data.errors && Object.values(data.errors).join("; ")) ||
+          "Could not update overseer model/effort.";
+        toast(errTxt, "err");
+      } else {
+        if (!state.settingsDirty && state.settings) {
+          state.settings.config = data.config;
+          if (data.config_version !== undefined) state.settings.config_version = data.config_version;
+          populateSettingsForm(state.settings);
+        } else if (state.settingsDirty) {
+          showSettingsConflictBanner(
+            `Overseer '${hKey}' was updated from Overview. Your unsaved Settings edits were kept — reload from disk before saving.`
+          );
+        }
+        state.prompts = null;
+        broadcastSync("config_saved");
+        const hLabel = hKey === "all" ? "all" : harnessLabel(hKey);
+        const effShown = String(data.effort || "default");
+        const modelShown = resolveDisplayModel(hKey, data.model || "default");
+        let suffix = "";
+        if (data.restarted) suffix = " — restarted overseer automatically.";
+        else if (data.restart_skipped_reason === "paused") suffix = " — paused, applies on Resume.";
+        else if (data.restart_skipped_reason === "overseer_stopped") suffix = " — overseer is stopped, applies on Start.";
+        else suffix = ".";
+        toast(`Switched ${hLabel} overseer to ${modelShown} (${effortLabel(effShown)})${suffix}`, "ok");
+      }
+    } catch (err) {
+      if (wsEpoch !== state.workspaceEpoch) return;
+      if (!err.handled) toast(`Update failed: ${err.message}`, "err");
+    } finally {
+      state.overseerActionInFlight.delete(hKey);
       if (wsEpoch === state.workspaceEpoch) {
         await refreshOverview({ silent: true, force: true });
       }
@@ -16901,6 +17358,12 @@
         const pName = String(el.getAttribute("data-pool") || "").trim().toLowerCase();
         const val = String(el.value || "default").trim().toLowerCase() || "default";
         quickConfigurePool(pName, { effort: val });
+        return;
+      }
+      if (el.matches(".js-overseer-quick-effort")) {
+        const hKey = String(el.getAttribute("data-overseer-harness") || "").trim().toLowerCase();
+        const val = String(el.value || "default").trim().toLowerCase() || "default";
+        quickConfigureOverseer(hKey, { effort: val });
       }
     });
 
@@ -19265,6 +19728,10 @@
       applyOverviewLayout,
       setOverviewWindowGeometry,
       promoteToFreeCanvas,
+      snapDragPosition,
+      snapResizeEdges,
+      reflowFreeCanvasPositions,
+      renderPoolsList,
       toggleOverviewWindowCollapse,
       moveHarnessGroupToGutter,
       resetOverviewLayout,
