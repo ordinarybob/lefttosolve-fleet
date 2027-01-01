@@ -603,6 +603,10 @@ def _is_noise_line(stripped: str) -> bool:
     low = stripped.lower()
     if low == "--------":
         return True
+    if low.startswith("<frozen runpy>:"):
+        return True
+    if "runtimewarning:" in low and "lts_fleet.harnesses.dispatch" in low:
+        return True
     if any(low.startswith(pfx) for pfx in _NOISE_PREFIXES):
         return True
     return False
@@ -1277,9 +1281,37 @@ def parse_claude_jsonl_tail(raw_text: str, *, max_entries: int = 80) -> tuple[li
             continue
         t = str(obj.get("type") or "").lower()
         ts = str(obj.get("timestamp") or "")
+        if t == "system":
+            subtype = str(obj.get("subtype") or "").strip().lower()
+            ref_cat = str(obj.get("apiRefusalCategory") or "").strip()
+            if subtype == "model_refusal_no_fallback" or ref_cat:
+                entries.append(
+                    {
+                        "kind": "session",
+                        "ts": ts,
+                        "title": "API Safeguard Refusal",
+                        "body": str(obj.get("apiRefusalExplanation") or "").strip()[:400],
+                        "meta": ref_cat,
+                        "status": "err",
+                    }
+                )
+            elif subtype == "informational" and "safeguard" in str(obj.get("content") or "").lower():
+                entries.append(
+                    {
+                        "kind": "session",
+                        "ts": ts,
+                        "title": "Safeguard Notice",
+                        "body": str(obj.get("content") or "").strip()[:400],
+                        "meta": "",
+                        "status": "warn",
+                    }
+                )
+            continue
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-        if msg.get("model") and not meta["model"]:
-            meta["model"] = str(msg["model"])[:80]
+        if msg.get("model"):
+            cand_model = str(msg["model"]).strip()
+            if cand_model and cand_model.lower() != "<synthetic>":
+                meta["model"] = cand_model[:80]
         if t not in ("assistant", "user"):
             continue
         content = msg.get("content")
@@ -2691,6 +2723,113 @@ def read_feed_transcript(
             already_redacted=True,
         )
 
+    def _merge_claude_live_transcript(
+        *,
+        role: str,
+        worker: str,
+        cli_entries: list[dict[str, Any]],
+        cli_meta: dict[str, str],
+        cli_mtime: float,
+        proc_alive: bool | None,
+        rt_hints: dict[str, str],
+        h_label: str,
+        status_error: str,
+    ) -> dict[str, Any] | None:
+        if os.environ.get("LTS_FLEET_NO_EXTERNAL_SESSION_PROBE") == "1":
+            return None
+        ext, _ = _match_external_session_with_stats(
+            cfg,
+            harness="claude-code",
+            role=role,
+            worker=worker,
+        )
+        if ext is None or ext[0] != "claude_jsonl":
+            return None
+        _, fp = ext
+        eff_bytes = max(tail_bytes, 512 * 1024)
+        eff_kb = eff_bytes // 1024
+        st_fp = _safe_stat_reg_file(fp)
+        if st_fp is None:
+            return None
+        ck_ext = _parsed_tx_cache_key(fp, eff_kb, clamped_max, "claude_jsonl")
+        cached_ext = _parsed_tx_cache_get(ck_ext)
+        if cached_ext is not None:
+            ext_entries, ext_meta, _ = cached_ext
+            esz, emtime = int(st_fp.st_size), float(st_fp.st_mtime)
+        else:
+            eraw, esz, emtime, truncated_line = _read_tail_bytes_checked(fp, eff_bytes)
+            ext_entries, ext_meta = parse_claude_jsonl_tail(
+                eraw.decode("utf-8", errors="replace"),
+                max_entries=clamped_max,
+            )
+            _parsed_tx_cache_put(ck_ext, ext_entries, ext_meta, truncated_line)
+        if not ext_entries:
+            return None
+
+        last_session_idx = max(
+            (i for i, e in enumerate(cli_entries) if e.get("kind") == "session"),
+            default=-1,
+        )
+        latest_cli_session_ep = (
+            _parse_ts_epoch(cli_entries[last_session_idx].get("ts"))
+            if last_session_idx >= 0
+            else 0.0
+        )
+        trailing_cli = cli_entries[last_session_idx + 1 :] if last_session_idx >= 0 else list(cli_entries)
+        cli_has_substantive = any(e.get("kind") in ("assistant", "tool", "user", "thinking") for e in trailing_cli)
+        if not (emtime >= latest_cli_session_ep - 5.0 or not cli_has_substantive):
+            return None
+
+        merged_entries = list(ext_entries)
+        if cli_mtime > emtime - 2.0 and trailing_cli:
+            seen_bodies = {
+                (str(e.get("kind") or ""), " ".join(str(e.get("body") or e.get("title") or "").split()))
+                for e in merged_entries
+                if str(e.get("body") or e.get("title") or "").strip()
+            }
+            for ce in trailing_cli:
+                ce_kind = str(ce.get("kind") or "")
+                ce_text = str(ce.get("body") or ce.get("title") or "")
+                ce_low = ce_text.lower()
+                is_err_or_refusal = (
+                    ce.get("status") == "err"
+                    or "api error" in ce_low
+                    or "safeguards flagged" in ce_low
+                    or "cryptanalysis" in ce_low
+                    or "details:" in ce_low
+                )
+                if not is_err_or_refusal:
+                    continue
+                sig = (ce_kind, " ".join(ce_text.split()))
+                if sig[1] and sig not in seen_bodies:
+                    merged_entries.append(ce)
+                    seen_bodies.add(sig)
+            merged_entries = merged_entries[-clamped_max:]
+
+        merged_meta = {
+            "model": str(ext_meta.get("model") or cli_meta.get("model") or rt_hints.get("model") or ""),
+            "effort": str(ext_meta.get("effort") or cli_meta.get("effort") or rt_hints.get("effort") or ""),
+            "session_id": str(ext_meta.get("session_id") or cli_meta.get("session_id") or ""),
+        }
+        best_mtime = max(emtime, cli_mtime)
+        live_ov: bool | None = (
+            bool(proc_alive and best_mtime > 0 and (now - best_mtime) <= 300.0)
+            if proc_alive is not None
+            else None
+        )
+        return _pack(
+            source="claude_jsonl",
+            source_label=f"Live · {h_label}",
+            file_name=fp.name,
+            file_size=esz,
+            mtime_epoch=best_mtime,
+            meta=merged_meta,
+            entries=merged_entries,
+            live_override=live_ov,
+            status_error=status_error,
+            already_redacted=True,
+        )
+
     # Strict feed-ID allowlist: never scan unconfigured workers or unconfigured harness session stores
     if kind == "solver":
         if ident not in set(cfg.worker_names):
@@ -2742,6 +2881,20 @@ def read_feed_transcript(
                     status_error=status_error,
                 )
                 _parsed_tx_cache_put(ck, entries, meta, truncated_line)
+            if harness == "claude-code":
+                merged_res = _merge_claude_live_transcript(
+                    role="solver",
+                    worker=ident,
+                    cli_entries=entries,
+                    cli_meta=meta,
+                    cli_mtime=mtime,
+                    proc_alive=worker_alive,
+                    rt_hints=rt_hints,
+                    h_label=h_label,
+                    status_error=status_error,
+                )
+                if merged_res is not None:
+                    return merged_res
             live_ov: bool | None = (
                 bool(worker_alive and mtime > 0 and (now - mtime) <= 180.0)
                 if worker_alive is not None
@@ -2837,6 +2990,20 @@ def read_feed_transcript(
                 status_error=status_error,
             )
             _parsed_tx_cache_put(ck, entries, meta, truncated_line)
+        if harness == "claude-code":
+            merged_res = _merge_claude_live_transcript(
+                role="overseer",
+                worker="",
+                cli_entries=entries,
+                cli_meta=meta,
+                cli_mtime=mtime,
+                proc_alive=ov_alive,
+                rt_hints=rt_hints,
+                h_label=h_label,
+                status_error=status_error,
+            )
+            if merged_res is not None:
+                return merged_res
         live_ov = (
             bool(ov_alive and mtime > 0 and (now - mtime) <= 180.0)
             if ov_alive is not None

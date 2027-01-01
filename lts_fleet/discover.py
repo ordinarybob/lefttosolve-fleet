@@ -317,6 +317,7 @@ def grade_candidate_tier(cand: dict[str, Any]) -> str:
     tier_str = str(cand.get("tier") or "")
     open_leaves = _safe_int(cand.get("open_leaves"), 0)
     depth = _safe_int(cand.get("depth"), 0)
+    prior_attempts = _safe_int(cand.get("prior_attempts"), 0)
     diff_raw = cand.get("difficulty")
     difficulty: int | None = (
         None if diff_raw is None or isinstance(diff_raw, bool) else _safe_int(diff_raw, 50)
@@ -330,24 +331,52 @@ def grade_candidate_tier(cand: dict[str, Any]) -> str:
 
     if (
         (src == "rescue" and proven_helpers >= 1)
-        or (src == "tree" and tier_str in ("P0_own_partial", "P0a_known_closers") and 1 <= open_leaves <= 2)
-        or (src == "tree" and (bool(cand.get("true_last_leaf")) or bool(cand.get("has_urgent_fast_win"))) and depth <= 3)
         or (
-            kind in ("warmup", "known", "settled_known")
-            and (difficulty is None or difficulty <= 35)
-            and (file_size is None or file_size <= 12288)
-        )
-        or (
-            src == "root"
-            and difficulty is not None
-            and difficulty <= 25
-            and (file_size is None or file_size <= 12288)
+            prior_attempts < 2
+            and (
+                (
+                    src == "tree"
+                    and tier_str in ("P0_own_partial", "P0a_known_closers")
+                    and 1 <= open_leaves <= 2
+                    and depth <= 3
+                )
+                or (
+                    src == "tree"
+                    and (bool(cand.get("true_last_leaf")) or bool(cand.get("has_urgent_fast_win")))
+                    and depth <= 3
+                )
+                or (
+                    kind in ("warmup", "known", "settled_known")
+                    and (difficulty is None or difficulty <= 35)
+                    and (file_size is None or file_size <= 12288)
+                    and depth <= 3
+                )
+                or (
+                    src == "root"
+                    and difficulty is not None
+                    and difficulty <= 25
+                    and (file_size is None or file_size <= 12288)
+                )
+                or (
+                    src == "root"
+                    and kind != "open"
+                    and not has_reductions
+                    and prior_attempts == 0
+                    and file_size is not None
+                    and 220 <= file_size <= 4096
+                    and (difficulty is None or difficulty <= 50)
+                )
+            )
         )
     ):
         return "T1"
     if (
         (difficulty is not None and difficulty > 60)
-        or (src == "tree" and depth >= 4)
+        or (
+            src == "tree"
+            and depth >= 4
+            and not (open_leaves == 1 and kind in ("known", "warmup", "settled_known") and depth <= 5)
+        )
         or (
             src == "root"
             and kind == "open"
@@ -4742,6 +4771,34 @@ def next_targets(
                 return False
         return True
 
+    def _attempt_meta_for_target(tid: str) -> tuple[int, bool]:
+        clean_tid = clean_problem_id(tid)
+        if not clean_tid or not attempt_idx:
+            return 0, False
+        max_att = 0
+        tried_self = False
+        for cid in expand_with_twins([clean_tid], oma_root, twins_map=twins_map):
+            ent = attempt_idx.get(cid)
+            if not isinstance(ent, dict):
+                continue
+            att_n = _safe_int(ent.get("attempts"), 0)
+            if att_n > max_att:
+                max_att = att_n
+            if w and not tried_self:
+                for note in ent.get("notes") or ():
+                    if not isinstance(note, dict):
+                        continue
+                    note_solver = str(note.get("solver") or "").strip()
+                    if not note_solver:
+                        continue
+                    try:
+                        if normalize_worker_id(note_solver, allow_empty=True) == w:
+                            tried_self = True
+                            break
+                    except ValueError:
+                        continue
+        return max_att, tried_self
+
     # Load open rescue bundles (default: helper-bearing checkpoints only; explicit rescue mode includes all).
     rescue_candidates: list[dict[str, Any]] = []
     if want_rescues_in_slate:
@@ -4751,9 +4808,13 @@ def next_targets(
             if not explicit_rescue and _safe_int(cand.get("proven_helpers"), 0) < 1:
                 continue
             if _target_is_eligible(cand["target"]):
-                att_n = _safe_int((attempt_idx.get(clean_problem_id(cand["target"])) or {}).get("attempts"), 0)
+                clean_rt = clean_problem_id(cand["target"])
+                att_n, tried_self = _attempt_meta_for_target(clean_rt)
                 if att_n > 0:
                     cand["prior_attempts"] = att_n
+                cand["_tried_by_self"] = tried_self
+                cand["_has_fresh_rescue"] = clean_rt in helper_rescue_ids
+                cand["_hs_verified"] = True
                 filtered_rescues.append(cand)
 
         if not unsharded and w and len(filtered_rescues) > 1:
@@ -4864,10 +4925,14 @@ def next_targets(
                     cand["difficulty"] = item_diff
                 if item_fs is not None and not isinstance(item_fs, bool):
                     cand["file_size"] = _safe_int(item_fs, 0)
-                cand["difficulty_tier"] = grade_candidate_tier(cand)
-                att_n = _safe_int((attempt_idx.get(clean_problem_id(str(tid))) or {}).get("attempts"), 0)
+                clean_tt = clean_problem_id(str(tid))
+                att_n, tried_self = _attempt_meta_for_target(clean_tt)
                 if att_n > 0:
                     cand["prior_attempts"] = att_n
+                cand["_tried_by_self"] = tried_self
+                cand["_has_fresh_rescue"] = clean_tt in helper_rescue_ids
+                cand["_hs_verified"] = bool(item.get("hs_verified", True))
+                cand["difficulty_tier"] = grade_candidate_tier(cand)
                 dest.append(cand)
             if len(primary) >= max_scan:
                 break
@@ -4919,10 +4984,14 @@ def next_targets(
             if item.get("file_size") is not None and not isinstance(item.get("file_size"), bool):
                 cand["file_size"] = _safe_int(item.get("file_size"), 0)
             cand["has_reductions"] = bool(item.get("has_reductions") is True)
-            cand["difficulty_tier"] = grade_candidate_tier(cand)
-            att_n = _safe_int((attempt_idx.get(clean_problem_id(tid)) or {}).get("attempts"), 0)
+            clean_rt = clean_problem_id(tid)
+            att_n, tried_self = _attempt_meta_for_target(clean_rt)
             if att_n > 0:
                 cand["prior_attempts"] = att_n
+            cand["_tried_by_self"] = tried_self
+            cand["_has_fresh_rescue"] = clean_rt in helper_rescue_ids
+            cand["_hs_verified"] = True
+            cand["difficulty_tier"] = grade_candidate_tier(cand)
             (primary if is_mine else fallback).append(cand)
             if len(primary) >= max_scan:
                 break
@@ -5113,7 +5182,7 @@ def next_targets(
                 else:
                     candidates = _dedup_candidates(tree_slate)
 
-    if eff_prefer_tiers and candidates:
+    if candidates:
         pref_set = set(eff_prefer_tiers)
 
         def _tier_pref_rank(c: dict[str, Any]) -> int:
@@ -5126,14 +5195,38 @@ def next_targets(
                 return 1 if dt == "T2" else 2
             return 1
 
-        # Stable sort puts preferred tiers first while keeping all fallback tiers reachable (no starvation).
-        candidates = sorted(candidates, key=_tier_pref_rank)
+        def _attempt_priority_bucket(c: dict[str, Any]) -> int:
+            if (
+                c.get("source") == "rescue"
+                or c.get("_has_fresh_rescue")
+                or c.get("has_urgent_fast_win")
+            ):
+                return 0
+            pa = _safe_int(c.get("prior_attempts"), 0)
+            if pa == 0:
+                return 0
+            if c.get("_tried_by_self"):
+                return 3
+            if pa == 1:
+                return 1
+            return 2
+
+        # Stable sort: fresh untried targets & rescues first, verified local items ahead of unverified,
+        # then soft difficulty-tier preference (all fallback tiers and prior attempts stay reachable).
+        candidates = sorted(
+            candidates,
+            key=lambda c: (
+                _attempt_priority_bucket(c),
+                0 if c.get("_hs_verified", True) else 1,
+                _tier_pref_rank(c) if eff_prefer_tiers else 0,
+            ),
+        )
 
     if persisted_audit_dirty[0] and persisted_audit_cache is not None:
         _save_stmt_audit_cache(cfg, persisted_audit_cache)
 
     # Filter out unregistered 4th+ split reduction IDs (bound inline probes to first chunk only).
-    chunk_sz = max(top * 2, 15)
+    chunk_sz = min(max(top * 2, 15), 40)
     tree_for_unreg = [c for c in candidates if c.get("source") == "tree"]
     if tree_for_unreg:
         unreg_rids = _fetch_unregistered_rids(
@@ -5166,9 +5259,9 @@ def next_targets(
         meta_checked_roots: dict[str, bool] = {}
         rse_checked_roots: dict[str, bool] = {}
         meta_probe_count = 0
-        meta_max_probe = 10
+        meta_max_probe = min(4, max(1, top))
         rse_probe_count = 0
-        rse_max_probe = 10
+        rse_max_probe = min(4, max(1, top))
         filtered: list[dict[str, Any]] = []
         for offset in range(0, len(candidates), chunk_sz):
             chunk = candidates[offset : offset + chunk_sz]
@@ -5275,6 +5368,11 @@ def next_targets(
         result = filtered
     else:
         result = candidates[:top]
+
+    result = [
+        {k: v for k, v in c.items() if not k.startswith("_")}
+        for c in result
+    ]
 
     log_event(
         cfg,

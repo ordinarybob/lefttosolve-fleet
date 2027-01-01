@@ -5192,15 +5192,20 @@ def run_hygiene_tick(
                                     if wid:
                                         refused_workers.add(wid)
                                     sid = _safety_refusal_session_id(p_name, wid, we, rec_obj, clean_tail, safety_refusal)
-                                    refusal_backoff = max(60.0, _worker_restart_backoff_sec(len(restarts_map.get(rkey, [])) + 1))
-                                    suppressed_workers[rkey] = {
-                                        "identity": identity,
-                                        "reason": "safety_refusal",
-                                        "retry_after_epoch": round(now + refusal_backoff, 2),
-                                        "session_id": sid,
-                                        "recorded_epoch": round(now, 2),
-                                    }
                                     if sid in emitted_refusal_sessions:
+                                        roll_n = len(restarts_map.get(rkey, []))
+                                        dup_backoff = (
+                                            max(60.0, _worker_restart_backoff_sec(roll_n + 1))
+                                            if roll_n >= 5
+                                            else min(120.0, max(30.0, 30.0 * (2 ** min(roll_n, 2))))
+                                        )
+                                        suppressed_workers[rkey] = {
+                                            "identity": identity,
+                                            "reason": "safety_refusal",
+                                            "retry_after_epoch": round(now + dup_backoff, 2),
+                                            "session_id": sid,
+                                            "recorded_epoch": round(now, 2),
+                                        }
                                         continue
                                     emitted_refusal_sessions[sid] = round(now, 2)
                                     rec_pid_val = we.get("pid") if isinstance(we.get("pid"), int) and not isinstance(we.get("pid"), bool) else (rec_obj or {}).get("pid")
@@ -5246,6 +5251,20 @@ def run_hygiene_tick(
                                         detected_ns=detected_ns,
                                         is_startup_crash=is_startup_crash,
                                     )
+                                    roll_n = len(restarts_map.get(rkey, []))
+                                    if refusal_res.get("released") or refusal_res.get("recorded"):
+                                        refusal_backoff = 30.0
+                                    elif roll_n >= 5:
+                                        refusal_backoff = max(60.0, _worker_restart_backoff_sec(roll_n + 1))
+                                    else:
+                                        refusal_backoff = min(120.0, max(30.0, 30.0 * (2 ** min(roll_n, 2))))
+                                    suppressed_workers[rkey] = {
+                                        "identity": identity,
+                                        "reason": "safety_refusal",
+                                        "retry_after_epoch": round(now + refusal_backoff, 2),
+                                        "session_id": sid,
+                                        "recorded_epoch": round(now, 2),
+                                    }
                                     if refusal_res.get("error"):
                                         _record_tick_error(
                                             tick_errors,

@@ -3372,7 +3372,7 @@ def check_live_race_status(
         add_raced_cache_batch(cfg, cache_updates)
 
     api_ok = bool(ok_pend and (not include_desk_taken or ok_taken))
-    err_msg = "; ".join(e for e in (err_pend, err_taken) if e)
+    err_msg = "; ".join(dict.fromkeys(e for e in (err_pend, err_taken) if e))
     return raced, api_ok, err_msg
 
 

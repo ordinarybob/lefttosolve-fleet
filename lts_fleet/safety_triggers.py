@@ -2095,7 +2095,22 @@ def _lock_belongs_to_spawned_worker(
         return sp_ns > 0 and claimed_ns >= sp_ns
 
     if sp_ns > 0 and claimed_ns > 0:
-        return claimed_ns >= sp_ns
+        if claimed_ns >= sp_ns:
+            return True
+        # Resumed pre-existing claim: attribute only when actively heartbeated >= 5s post-spawn.
+        hb_ns = 0
+        for hb_key in ("heartbeat_ns", "mtime_ns"):
+            raw_hb = lk.get(hb_key)
+            if _is_real_int(raw_hb) and raw_hb > 0:
+                hb_ns = int(raw_hb)
+                break
+        if hb_ns <= 0:
+            for ep_key in ("heartbeat_epoch", "hb_epoch"):
+                raw_ep = lk.get(ep_key)
+                if isinstance(raw_ep, (int, float)) and not isinstance(raw_ep, bool) and math.isfinite(float(raw_ep)) and float(raw_ep) > 0:
+                    hb_ns = int(float(raw_ep) * 1_000_000_000)
+                    break
+        return hb_ns >= (sp_ns + 5_000_000_000)
 
     if sp_ns > 0 and claimed_ns == 0:
         if det_ns > 0 and (det_ns - sp_ns) < _IMMEDIATE_STARTUP_NS:
