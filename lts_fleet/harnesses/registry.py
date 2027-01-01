@@ -116,6 +116,8 @@ CLAUDE_WORKSPACE_DENY_RULES: tuple[str, ...] = (
     "Edit(**/claims/daemons/mcp_endpoint.json)",
     "Read(**/claims/.mcp_fleet_*.json)",
     "Edit(**/claims/.mcp_fleet_*.json)",
+    "Read(~/.claude/projects/**)",
+    "Edit(~/.claude/projects/**)",
 )
 
 _VALID_SCOPES: tuple[str, ...] = ("workspace", "user")

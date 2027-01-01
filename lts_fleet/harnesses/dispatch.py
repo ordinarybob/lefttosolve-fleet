@@ -2311,6 +2311,9 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
         env["CODEX_HOME"] = str(fleet_codex_home_dir(cfg))
         if shared_ep is not None:
             env["LTS_MCP_TOKEN"] = shared_ep["solver_token"]
+    elif harness == "claude-code":
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        env["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"] = "1"
 
     effort_supported = _harness_supports_effort(harness)
     bundle_warnings: list[str] = []
@@ -4135,6 +4138,9 @@ def build_overseer_launch_bundle(
         env["CODEX_HOME"] = str(fleet_codex_home_dir(cfg))
         if shared_ep is not None:
             env["LTS_MCP_TOKEN"] = shared_ep["overseer_token"]
+    elif effective_runner == "claude-code":
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        env["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"] = "1"
 
     effort_supported = _harness_supports_effort(effective_runner)
     bundle_warnings: list[str] = []

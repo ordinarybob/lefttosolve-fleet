@@ -156,6 +156,7 @@ _PERSISTED_STATE_KEYS: tuple[str, ...] = (
     "spot_mtime_cache",
     "last_soundness_alert",
     "worker_auto_restarts",
+    "model_fallback_recycles",
     "auth_waiting_pools",
     "wedge_gridlock_wakes",
     "suppressed_workers",
@@ -173,6 +174,7 @@ _PERSISTED_DICT_KEYS: frozenset[str] = frozenset(
         "spot_mtime_cache",
         "last_soundness_alert",
         "worker_auto_restarts",
+        "model_fallback_recycles",
         "auth_waiting_pools",
         "wedge_gridlock_wakes",
         "suppressed_workers",
@@ -3395,6 +3397,17 @@ def _busy_snapshot_response(cfg: FleetConfig, reason: str) -> dict[str, Any]:
     }
 
 
+def _is_downgraded_fallback_model(configured_model: str, detected_model: str) -> bool:
+    """Return True when a live session switched off a pinned model onto a different fallback model."""
+    cfg_m = str(configured_model or "").strip().lower()
+    det_m = str(detected_model or "").strip().lower()
+    if not cfg_m or cfg_m == "default" or not det_m:
+        return False
+    if det_m == cfg_m or det_m.startswith(cfg_m + "-"):
+        return False
+    return True
+
+
 def _worker_restart_backoff_sec(recent_count: int) -> float:
     if recent_count <= 0:
         return 0.0
@@ -4916,6 +4929,7 @@ def run_hygiene_tick(
                     "last_revive_overseer_wake_epoch",
                     "codex_auth_sync_failed",
                     "emitted_refusal_sessions",
+                    "model_fallback_recycles",
                     "submitter_auto_bounces",
                 ):
                     if isinstance(val, dict) and isinstance(state[key], dict):
@@ -5037,6 +5051,24 @@ def run_hygiene_tick(
                 if kept:
                     restarts_map[rk] = kept[-12:]
         st["worker_auto_restarts"] = restarts_map
+
+        fallback_recycles: dict[str, list[float]] = {}
+        raw_fb_recycles = st.get("model_fallback_recycles")
+        if isinstance(raw_fb_recycles, dict):
+            for rk, rv in raw_fb_recycles.items():
+                if not isinstance(rk, str) or not isinstance(rv, list):
+                    continue
+                kept_fb = [
+                    float(x)
+                    for x in rv
+                    if isinstance(x, (int, float))
+                    and not isinstance(x, bool)
+                    and math.isfinite(x)
+                    and float(x) >= now - 3600.0
+                ]
+                if kept_fb:
+                    fallback_recycles[rk] = kept_fb[-6:]
+        st["model_fallback_recycles"] = fallback_recycles
 
         try:
             pre_exp_pools, pre_exp_workers = _scan_expired_cooldown_targets(cfg, now=now)
@@ -5209,6 +5241,38 @@ def run_hygiene_tick(
                                 if _parse_iso_epoch(we.get("started_at")) > auth_since_ep + 1.0:
                                     auth_waiting_pools.pop(p_name, None)
                                     auth_wait_entry = None
+                            # Recycle idle Claude workers latched onto a downgraded refusal-fallback model.
+                            if (
+                                harness == "claude-code"
+                                and str(we.get("model_source") or "").strip().lower() == "live"
+                                and _is_downgraded_fallback_model(
+                                    str(we.get("configured_model") or ""),
+                                    str(we.get("detected_model") or ""),
+                                )
+                                and locks_by_worker is not None
+                                and not locks_by_worker.get(r_wid)
+                                and r_wid not in active_slot_workers
+                            ):
+                                fb_hist = fallback_recycles.get(r_key, [])
+                                if len(fb_hist) < 3 and (not fb_hist or (now - fb_hist[-1]) >= 600.0):
+                                    try:
+                                        stop_fb = stop_pool_workers(cfg, p_name, workers={r_wid}, timeout_sec=5.0)
+                                        if int(stop_fb.get("stopped_count") or 0) > 0:
+                                            start_fb = start_pool_workers(cfg, p_name, workers={r_wid})
+                                            fallback_recycles.setdefault(r_key, []).append(round(now, 2))
+                                            log_event(
+                                                cfg,
+                                                "hygiene",
+                                                "worker_model_fallback_recycled",
+                                                touch_hb=False,
+                                                pool=p_name,
+                                                target_worker=r_wid,
+                                                configured_model=str(we.get("configured_model") or ""),
+                                                detected_model=str(we.get("detected_model") or ""),
+                                                restarted=bool(start_fb.get("ok")),
+                                            )
+                                    except Exception as exc:
+                                        _record_tick_error(tick_errors, warnings, f"model_fallback_recycle:{p_name}:{r_wid}", exc)
                     dead_workers = [
                         we for we in w_entries if not we.get("running") and not we.get("cooling_down")
                     ]

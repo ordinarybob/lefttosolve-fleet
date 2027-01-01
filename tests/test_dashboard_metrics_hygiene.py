@@ -487,6 +487,121 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
             m_sync.assert_not_called()
             self.assertEqual(m_run.call_count, 1)
 
+    def test_claude_auto_memory_and_refusal_fallback_controls_and_idle_recycle(self) -> None:
+        from datetime import datetime, timezone
+        from unittest import mock
+        from lts_fleet import hygiene
+        from lts_fleet.harnesses import dispatch
+        from lts_fleet.harnesses.registry import CLAUDE_WORKSPACE_DENY_RULES
+
+        # 1) Deny rules block ~/.claude/projects/** with zero Write(...) entries
+        self.assertIn("Read(~/.claude/projects/**)", CLAUDE_WORKSPACE_DENY_RULES)
+        self.assertIn("Edit(~/.claude/projects/**)", CLAUDE_WORKSPACE_DENY_RULES)
+        self.assertFalse(any(r.startswith("Write(") for r in CLAUDE_WORKSPACE_DENY_RULES))
+
+        # 2) Launch bundles disable auto-memory & silent refusal fallback for Claude only
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.data["pools"] = [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "model": "default",
+                    "effort": "high",
+                    "workers": 1,
+                    "worker_names": ["a"],
+                    "tier": "any",
+                },
+                {
+                    "name": "claude-code",
+                    "harness": "claude-code",
+                    "model": "claude-opus-5-6",
+                    "effort": "high",
+                    "workers": 1,
+                    "worker_names": ["m"],
+                    "tier": "any",
+                },
+            ]
+            with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="fake.exe"):
+                cl_w = dispatch.build_worker_launch_bundle(cfg, "m")
+                cx_w = dispatch.build_worker_launch_bundle(cfg, "a")
+                cl_o = dispatch.build_overseer_launch_bundle(cfg, "claude-code")
+                cx_o = dispatch.build_overseer_launch_bundle(cfg, "codex")
+            for b in (cl_w, cl_o):
+                self.assertEqual(b["env"].get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"), "1")
+                self.assertEqual(b["env"].get("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"), "1")
+            for b in (cx_w, cx_o):
+                self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", b["env"])
+                self.assertNotIn("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", b["env"])
+
+        # 3) _is_downgraded_fallback_model handles dated snapshots, default, and downgrades
+        self.assertTrue(hygiene._is_downgraded_fallback_model("claude-opus-5-6", "claude-opus-5-5"))
+        self.assertTrue(hygiene._is_downgraded_fallback_model("claude-opus-5-6", "claude-opus-5"))
+        self.assertFalse(hygiene._is_downgraded_fallback_model("claude-opus-5-6", "claude-opus-5-6"))
+        self.assertFalse(hygiene._is_downgraded_fallback_model("claude-opus-5-6", "claude-opus-5-6-20270101"))
+        self.assertFalse(hygiene._is_downgraded_fallback_model("default", "claude-opus-5-5"))
+
+        # 4) run_hygiene_tick recycles ONLY idle downgraded Claude workers and honors 600s cooldown
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.data["pools"] = [
+                {
+                    "name": "claude-code",
+                    "harness": "claude-code",
+                    "model": "claude-opus-5-6",
+                    "effort": "high",
+                    "workers": 1,
+                    "worker_names": ["m"],
+                    "tier": "any",
+                }
+            ]
+            cfg.paths.ensure_runtime_dirs()
+            fake_rt = {
+                "pools": [
+                    {
+                        "name": "claude-code",
+                        "harness": "claude-code",
+                        "binary_available": True,
+                        "running_count": 1,
+                        "workers": [
+                            {
+                                "worker": "m",
+                                "running": True,
+                                "model_source": "live",
+                                "configured_model": "claude-opus-5-6",
+                                "detected_model": "claude-opus-5-5",
+                                "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            }
+                        ],
+                    }
+                ]
+            }
+            with mock.patch.object(dispatch, "pool_runtime_status", return_value=fake_rt), \
+                 mock.patch.object(dispatch, "overseer_runtime_status", return_value={"overseers": []}), \
+                 mock.patch.object(hygiene, "_read_daemon_status", return_value={"daemons": []}) if hasattr(hygiene, "_read_daemon_status") else mock.patch("lts_fleet.daemon_ctl.daemon_status", return_value={"daemons": []}), \
+                 mock.patch.object(hygiene, "_active_compile_slot_workers", return_value=set()) as m_slots, \
+                 mock.patch("lts_fleet.claims.list_active_locks", return_value=[{"solver": "m", "problem": "p1"}]) as m_locks, \
+                 mock.patch.object(dispatch, "stop_pool_workers", return_value={"ok": True, "stopped_count": 1}) as m_stop, \
+                 mock.patch.object(dispatch, "start_pool_workers", return_value={"ok": True, "workers": [{"worker": "m", "status": "started"}]}) as m_start:
+                # Active claim -> skip
+                hygiene.run_hygiene_tick(cfg, force_all=False)
+                m_stop.assert_not_called()
+                # Active compile slot -> skip
+                m_locks.return_value = []
+                m_slots.return_value = {"m"}
+                hygiene.run_hygiene_tick(cfg, force_all=False)
+                m_stop.assert_not_called()
+                # Idle -> recycle once
+                m_slots.return_value = set()
+                hygiene.run_hygiene_tick(cfg, force_all=False)
+                m_stop.assert_called_once_with(cfg, "claude-code", workers={"m"}, timeout_sec=5.0)
+                m_start.assert_called_once_with(cfg, "claude-code", workers={"m"})
+                # Immediate 2nd tick -> skipped by 600s cooldown
+                hygiene.run_hygiene_tick(cfg, force_all=False)
+                self.assertEqual(m_stop.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
