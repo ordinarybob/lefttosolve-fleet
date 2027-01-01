@@ -5103,11 +5103,11 @@
     "hero-internal",
     "hero-external",
     "resources",
-    "pipeline",
     "pools",
+    "pipeline",
     "armada",
-    "solvers",
     "health",
+    "solvers",
   ];
   const ALL_OVERVIEW_WINS = [...DEFAULT_OVERVIEW_ORDER, "rail-overseers", "rail-solvers"];
   const VALID_OVERVIEW_WIN_SET = new Set(ALL_OVERVIEW_WINS);
@@ -5348,7 +5348,16 @@
     } else {
       h = rectH || Number(el.offsetHeight || 0) || 0;
     }
-    return { id: winId, x, y, w, h, right: x + w, bottom: y + h };
+    return {
+      id: winId,
+      x,
+      y,
+      w,
+      h,
+      hAuto: g.h === null || g.h === undefined,
+      right: x + w,
+      bottom: y + h,
+    };
   }
 
   function collectVisibleFreeRects(excludeWinId = "", layout = null, canvasW = 0, overrideYMap = null) {
@@ -5507,58 +5516,41 @@
     };
   }
 
-  function computeCollisionFreeYMap(rects, { anchorWinId = "", gap = CANVAS_SNAP_GAP } = {}) {
-    const items = (Array.isArray(rects) ? rects : []).filter((r) => r && r.w > 0 && r.h > 0);
+  function computeCollisionFreeYMap(rects, { gap = CANVAS_SNAP_GAP } = {}) {
+    const items = (Array.isArray(rects) ? rects : []).filter(
+      (r) => r && !RAIL_WIN_SET.has(r.id) && r.w > 0 && r.h > 0
+    );
     const yMap = {};
     items.forEach((r) => {
       yMap[r.id] = Number(r.y) || 0;
     });
-    const overlapsX = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w;
-
-    const anchor = anchorWinId ? items.find((r) => r.id === anchorWinId) : null;
-    if (anchor) {
-      const anchorTop = yMap[anchor.id];
-      const anchorBottom = anchorTop + anchor.h;
-      items.forEach((other) => {
-        if (other.id === anchor.id || !overlapsX(anchor, other)) return;
-        const oTop = yMap[other.id];
-        if (oTop < anchorBottom && anchorTop < oTop + other.h) {
-          yMap[other.id] = Math.min(CANVAS_MAX_Y, Math.round(anchorBottom + gap));
-        }
-      });
-    }
+    const horizOverlap = (a, b) =>
+      Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
 
     for (let pass = 0; pass < 10; pass++) {
       let changed = false;
       const ordered = items.slice().sort((a, b) => {
         const dy = yMap[a.id] - yMap[b.id];
         if (dy !== 0) return dy;
-        if (a.id === anchorWinId) return -1;
-        if (b.id === anchorWinId) return 1;
         if (a.x !== b.x) return a.x - b.x;
         return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
       });
       for (let i = 0; i < ordered.length; i++) {
         const upper = ordered[i];
+        if (!upper.hAuto) continue;
         const uTop = yMap[upper.id];
         const uBottom = uTop + upper.h;
         for (let j = i + 1; j < ordered.length; j++) {
           const lower = ordered[j];
-          if (!overlapsX(upper, lower)) continue;
           const lTop = yMap[lower.id];
-          if (lTop < uBottom && uTop < lTop + lower.h) {
-            if (lower.id === anchorWinId) {
-              const nextY = Math.min(CANVAS_MAX_Y, Math.round(lTop + lower.h + gap));
-              if (nextY > uTop) {
-                yMap[upper.id] = nextY;
-                changed = true;
-              }
-            } else {
-              const nextY = Math.min(CANVAS_MAX_Y, Math.round(uBottom + gap));
-              if (nextY > lTop) {
-                yMap[lower.id] = nextY;
-                changed = true;
-              }
+          if (uTop >= lTop) continue;
+          const overlapW = horizOverlap(upper, lower);
+          if (overlapW < 0.5 * Math.min(upper.w, lower.w)) continue;
+          if (lTop >= uTop + upper.h * 0.5 && lTop < uBottom) {
+            const nextY = Math.min(CANVAS_MAX_Y, Math.round(uBottom + gap));
+            if (nextY > lTop) {
+              yMap[lower.id] = nextY;
+              changed = true;
             }
           }
         }
@@ -5568,7 +5560,7 @@
     return yMap;
   }
 
-  function reflowFreeCanvasPositions({ anchorWinId = "", commitToSaved = false } = {}) {
+  function reflowFreeCanvasPositions() {
     const layout = state.overviewLayout || {};
     if (layout.mode !== "free" || !layout.windows) {
       state._freeCanvasYMap = null;
@@ -5581,21 +5573,20 @@
         : 0;
     const rects = [];
     ALL_OVERVIEW_WINS.forEach((id) => {
+      if (RAIL_WIN_SET.has(id)) return;
       const r = measureOverviewWindowRect(id, layout, canvasW, null);
       if (r && r.w > 0 && r.h > 0) rects.push(r);
     });
-    const yMap = computeCollisionFreeYMap(rects, { anchorWinId, gap: CANVAS_SNAP_GAP });
+    const yMap = computeCollisionFreeYMap(rects, { gap: CANVAS_SNAP_GAP });
     state._freeCanvasYMap = yMap;
     ALL_OVERVIEW_WINS.forEach((id) => {
+      if (RAIL_WIN_SET.has(id)) return;
       const g = layout.windows[id];
       const el = getOverviewWindowEl(id);
       if (!g || !el) return;
       const resolvedY = Object.prototype.hasOwnProperty.call(yMap, id) ? yMap[id] : g.y;
       if (el.style && typeof el.style.setProperty === "function") {
         el.style.setProperty("--wy", `${resolvedY}px`);
-      }
-      if (commitToSaved && Object.prototype.hasOwnProperty.call(yMap, id)) {
-        g.y = Math.max(0, Math.min(CANVAS_MAX_Y, Math.round(yMap[id])));
       }
     });
     updateFreeCanvasHeight(yMap);
@@ -5606,14 +5597,14 @@
     if (state._draggingOverviewWindow) return;
     if (!state.overviewLayout || state.overviewLayout.mode !== "free") return;
     if (typeof requestAnimationFrame !== "function") {
-      reflowFreeCanvasPositions({ commitToSaved: false });
+      reflowFreeCanvasPositions();
       return;
     }
     if (_freeReflowRaf) return;
     _freeReflowRaf = requestAnimationFrame(() => {
       _freeReflowRaf = 0;
       if (!state._draggingOverviewWindow && state.overviewLayout && state.overviewLayout.mode === "free") {
-        reflowFreeCanvasPositions({ commitToSaved: false });
+        reflowFreeCanvasPositions();
       }
     });
   }
@@ -5649,7 +5640,7 @@
     }
   }
 
-  function applyOverviewLayout({ persist = false, skipServer = false, anchorWinId = "" } = {}) {
+  function applyOverviewLayout({ persist = false, skipServer = false } = {}) {
     const layout = normalizeOverviewLayout(state.overviewLayout);
     state.overviewLayout = layout;
     const canvas = $("ov-live-content");
@@ -5734,7 +5725,7 @@
         canvas.style.removeProperty("--ov-canvas-h");
       }
     } else {
-      reflowFreeCanvasPositions({ anchorWinId, commitToSaved: false });
+      reflowFreeCanvasPositions();
     }
 
     if (typeof document.querySelectorAll === "function") {
@@ -5770,7 +5761,7 @@
     if (patch.z !== undefined) merged.z = patch.z;
     layout.windows[winId] = clampWinGeom(winId, merged);
     state.overviewLayout = layout;
-    applyOverviewLayout({ persist, anchorWinId: winId });
+    applyOverviewLayout({ persist });
     return layout.windows[winId];
   }
 
@@ -6040,7 +6031,7 @@
         el.style.setProperty("--wh", `${applied.h}px`);
         el.classList.add("has-custom-height");
       }
-      reflowFreeCanvasPositions({ anchorWinId: winId, commitToSaved: false });
+      updateFreeCanvasHeight();
       const dispH = applied.h !== null && applied.h !== undefined ? `${applied.h}px` : "auto";
       showWinSizeBadge(`${applied.w} × ${dispH}`, mEv.clientX, mEv.clientY);
     };
@@ -6077,7 +6068,6 @@
         state.overviewLayout = prevLayout && typeof prevLayout === "object" ? prevLayout : {};
         applyOverviewLayout({ persist: false });
       } else if (moved) {
-        reflowFreeCanvasPositions({ anchorWinId: winId, commitToSaved: true });
         applyOverviewLayout({ persist: true });
       }
     };
@@ -6174,7 +6164,7 @@
       g.y = snapped.y;
       el.style.setProperty("--wx", `${g.x}px`);
       el.style.setProperty("--wy", `${g.y}px`);
-      reflowFreeCanvasPositions({ anchorWinId: winId, commitToSaved: false });
+      updateFreeCanvasHeight();
     };
 
     const onKeyDown = (kEv) => {
@@ -6208,7 +6198,6 @@
         state.overviewLayout = prevLayout;
         applyOverviewLayout({ persist: false });
       } else {
-        reflowFreeCanvasPositions({ anchorWinId: winId, commitToSaved: true });
         applyOverviewLayout({ persist: true });
       }
     };

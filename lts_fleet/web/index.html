@@ -191,6 +191,7 @@
           <!-- Center Column: Main Overview Dashboard -->
           <div class="ov-center-col flex-col-gap">
         <div class="ov-deck" id="ov-center-deck" aria-label="Composable Overview Windows">
+          <div class="ov-deck-hero-row">
           <!-- Window 1: This Fleet (Realtime) -->
           <article class="card hero-summary-card hero-card-realtime ov-win" id="ov-hero-internal" data-win-id="hero-internal" data-default-span="6">
             <div class="hero-card-head" data-win-drag-handle="hero-internal">
@@ -285,7 +286,10 @@
             <div class="win-resize-handle win-resize-sw" data-win-resize="hero-external" data-resize-dir="sw" role="separator" aria-label="Resize LeftToSolve.com bottom-left corner" tabindex="0"></div>
             <div class="win-resize-handle win-resize-se" data-win-resize="hero-external" data-resize-dir="se" role="separator" aria-label="Resize LeftToSolve.com bottom-right corner" tabindex="0"></div>
           </article>
+          </div>
 
+          <div class="ov-deck-mid-grid">
+            <div class="ov-deck-col">
           <!-- Window 3: Resources & Proof Checker -->
           <article class="card ov-win" id="ov-card-resources" data-win-id="resources" data-default-span="6">
             <div class="card-head" data-win-drag-handle="resources">
@@ -342,6 +346,34 @@
             <div class="win-resize-handle win-resize-se" data-win-resize="resources" data-resize-dir="se" role="separator" aria-label="Resize Resources &amp; Proof Checker bottom-right corner" tabindex="0"></div>
           </article>
 
+          <!-- Window 5: AI Apps & Solvers -->
+          <article class="card ov-win" id="ov-card-pools" data-win-id="pools" data-default-span="6">
+            <div class="card-head" data-win-drag-handle="pools">
+              <div>
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
+                <h2 class="card-title label-with-help">AI Apps &amp; Solvers<button type="button" class="help-tip" data-help-title="AI Apps & Solvers" data-help="Active AI app groups, solver counts, models, and problem focus." aria-label="Explain AI Apps and Solvers">?</button></h2>
+                <p class="card-subtitle">Active AI apps, solver counts &amp; problem focus</p>
+              </div>
+              <div class="btn-row win-head-actions">
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-ov-edit-pools" title="Add more solvers or mix additional AI apps (Codex, Claude Code, Antigravity, Gemini CLI)">+ Expand Fleet</button>
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="pools" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse AI Apps &amp; Solvers">&#9662;</button>
+              </div>
+            </div>
+            <div class="ov-win-body">
+              <div class="pools-grid" id="ov-pools-list"></div>
+            </div>
+            <div class="win-resize-handle win-resize-n" data-win-resize="pools" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize AI Apps &amp; Solvers top edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-nw" data-win-resize="pools" data-resize-dir="nw" role="separator" aria-label="Resize AI Apps &amp; Solvers top-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-ne" data-win-resize="pools" data-resize-dir="ne" role="separator" aria-label="Resize AI Apps &amp; Solvers top-right corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="pools" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize AI Apps &amp; Solvers left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="pools" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize AI Apps &amp; Solvers right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="pools" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize AI Apps &amp; Solvers height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="pools" data-resize-dir="sw" role="separator" aria-label="Resize AI Apps &amp; Solvers bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="pools" data-resize-dir="se" role="separator" aria-label="Resize AI Apps &amp; Solvers bottom-right corner" tabindex="0"></div>
+          </article>
+            </div>
+
+            <div class="ov-deck-col">
           <!-- Window 4: Proofs & Background Services -->
           <article class="card ov-win" id="ov-card-pipeline" data-win-id="pipeline" data-default-span="6">
             <div class="card-head" data-win-drag-handle="pipeline">
@@ -387,31 +419,73 @@
             <div class="win-resize-handle win-resize-sw" data-win-resize="pipeline" data-resize-dir="sw" role="separator" aria-label="Resize Proofs &amp; Background Services bottom-left corner" tabindex="0"></div>
             <div class="win-resize-handle win-resize-se" data-win-resize="pipeline" data-resize-dir="se" role="separator" aria-label="Resize Proofs &amp; Background Services bottom-right corner" tabindex="0"></div>
           </article>
+            </div>
+          </div>
 
-          <!-- Window 5: AI Apps & Solvers -->
-          <article class="card ov-win" id="ov-card-pools" data-win-id="pools" data-default-span="12">
-            <div class="card-head" data-win-drag-handle="pools">
-              <div>
+          <!-- Window 8: Armada Nodes (hidden in standalone mode) -->
+          <article class="card ov-win hidden" id="ov-card-armada" data-win-id="armada" data-default-span="12">
+            <div class="card-head card-head-inline" data-win-drag-handle="armada">
+              <div class="card-head-main">
                 <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
-                <h2 class="card-title label-with-help">AI Apps &amp; Solvers<button type="button" class="help-tip" data-help-title="AI Apps & Solvers" data-help="Active AI app groups, solver counts, models, and problem focus." aria-label="Explain AI Apps and Solvers">?</button></h2>
-                <p class="card-subtitle">Active AI apps, solver counts &amp; problem focus</p>
+                <h2 class="card-title">Armada Nodes</h2>
+                <span class="small muted" id="ov-armada-summary">Standalone mode</span>
               </div>
               <div class="btn-row win-head-actions">
-                <button type="button" class="btn btn-secondary btn-xs" id="btn-ov-edit-pools" title="Add more solvers or mix additional AI apps (Codex, Claude Code, Antigravity, Gemini CLI)">+ Expand Fleet</button>
-                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="pools" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse AI Apps &amp; Solvers">&#9662;</button>
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="armada" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Armada Nodes">&#9662;</button>
               </div>
             </div>
             <div class="ov-win-body">
-              <div class="pools-grid" id="ov-pools-list"></div>
+              <div class="armada-node-grid" id="ov-armada-nodes-list"></div>
             </div>
-            <div class="win-resize-handle win-resize-n" data-win-resize="pools" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize AI Apps &amp; Solvers top edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-nw" data-win-resize="pools" data-resize-dir="nw" role="separator" aria-label="Resize AI Apps &amp; Solvers top-left corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-ne" data-win-resize="pools" data-resize-dir="ne" role="separator" aria-label="Resize AI Apps &amp; Solvers top-right corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-w" data-win-resize="pools" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize AI Apps &amp; Solvers left edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-e" data-win-resize="pools" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize AI Apps &amp; Solvers right edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-s" data-win-resize="pools" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize AI Apps &amp; Solvers height" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-sw" data-win-resize="pools" data-resize-dir="sw" role="separator" aria-label="Resize AI Apps &amp; Solvers bottom-left corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-se" data-win-resize="pools" data-resize-dir="se" role="separator" aria-label="Resize AI Apps &amp; Solvers bottom-right corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-n" data-win-resize="armada" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Armada Nodes top edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-nw" data-win-resize="armada" data-resize-dir="nw" role="separator" aria-label="Resize Armada Nodes top-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-ne" data-win-resize="armada" data-resize-dir="ne" role="separator" aria-label="Resize Armada Nodes top-right corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="armada" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Armada Nodes left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="armada" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Armada Nodes right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="armada" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Armada Nodes height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="armada" data-resize-dir="sw" role="separator" aria-label="Resize Armada Nodes bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="armada" data-resize-dir="se" role="separator" aria-label="Resize Armada Nodes bottom-right corner" tabindex="0"></div>
+          </article>
+
+          <!-- Window 7: Health & Recent Activity -->
+          <article class="card ov-win" id="ov-card-health" data-win-id="health" data-default-span="12">
+            <div class="card-head card-head-inline" data-win-drag-handle="health">
+              <div class="card-head-main">
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
+                <h2 class="card-title label-with-help">Health &amp; Recent Activity<button type="button" class="help-tip" data-help-title="Health & Recent Activity" data-help="Shows fleet alerts, automated background events, and recent proof uploads. Copy the Overseer prompt when you want an AI supervisor checking proofs and stuck loops." aria-label="Explain Health & Recent Activity">?</button></h2>
+                <span class="badge badge-muted" id="ov-hygiene-status">Health Monitor: --</span>
+                <div class="flags-row flags-row-inline" id="ov-fleet-flags"></div>
+              </div>
+              <div class="btn-row win-head-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-overseer-quick">Copy Overseer Prompt</button>
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="health" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Health &amp; Recent Activity">&#9662;</button>
+              </div>
+            </div>
+            <div class="ov-win-body">
+            <div class="critic-strip hidden" id="ov-critic-strip"></div>
+            <div class="grid-2 compact-gap">
+              <div>
+                <div class="subhead-row">
+                  <span class="metric-label">Recent Activity</span>
+                </div>
+                <div class="feed-list" id="ov-feed-list"></div>
+              </div>
+              <div>
+                <div class="subhead-row">
+                  <span class="metric-label">Recent Uploads</span>
+                </div>
+                <div class="feed-list" id="ov-results-list"></div>
+              </div>
+            </div>
+            </div>
+            <div class="win-resize-handle win-resize-n" data-win-resize="health" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Health &amp; Recent Activity top edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-nw" data-win-resize="health" data-resize-dir="nw" role="separator" aria-label="Resize Health &amp; Recent Activity top-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-ne" data-win-resize="health" data-resize-dir="ne" role="separator" aria-label="Resize Health &amp; Recent Activity top-right corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="health" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Health &amp; Recent Activity left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="health" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Health &amp; Recent Activity right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="health" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Health &amp; Recent Activity height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="health" data-resize-dir="sw" role="separator" aria-label="Resize Health &amp; Recent Activity bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="health" data-resize-dir="se" role="separator" aria-label="Resize Health &amp; Recent Activity bottom-right corner" tabindex="0"></div>
           </article>
 
           <!-- Window 6: Problem Solvers -->
@@ -468,72 +542,6 @@
             <div class="win-resize-handle win-resize-s" data-win-resize="solvers" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Problem Solvers height" tabindex="0"></div>
             <div class="win-resize-handle win-resize-sw" data-win-resize="solvers" data-resize-dir="sw" role="separator" aria-label="Resize Problem Solvers bottom-left corner" tabindex="0"></div>
             <div class="win-resize-handle win-resize-se" data-win-resize="solvers" data-resize-dir="se" role="separator" aria-label="Resize Problem Solvers bottom-right corner" tabindex="0"></div>
-          </article>
-
-          <!-- Window 7: Health & Recent Activity -->
-          <article class="card ov-win" id="ov-card-health" data-win-id="health" data-default-span="12">
-            <div class="card-head card-head-inline" data-win-drag-handle="health">
-              <div class="card-head-main">
-                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
-                <h2 class="card-title label-with-help">Health &amp; Recent Activity<button type="button" class="help-tip" data-help-title="Health & Recent Activity" data-help="Shows fleet alerts, automated background events, and recent proof uploads. Copy the Overseer prompt when you want an AI supervisor checking proofs and stuck loops." aria-label="Explain Health & Recent Activity">?</button></h2>
-                <span class="badge badge-muted" id="ov-hygiene-status">Health Monitor: --</span>
-                <div class="flags-row flags-row-inline" id="ov-fleet-flags"></div>
-              </div>
-              <div class="btn-row win-head-actions">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-overseer-quick">Copy Overseer Prompt</button>
-                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="health" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Health &amp; Recent Activity">&#9662;</button>
-              </div>
-            </div>
-            <div class="ov-win-body">
-            <div class="critic-strip hidden" id="ov-critic-strip"></div>
-            <div class="grid-2 compact-gap">
-              <div>
-                <div class="subhead-row">
-                  <span class="metric-label">Recent Activity</span>
-                </div>
-                <div class="feed-list" id="ov-feed-list"></div>
-              </div>
-              <div>
-                <div class="subhead-row">
-                  <span class="metric-label">Recent Uploads</span>
-                </div>
-                <div class="feed-list" id="ov-results-list"></div>
-              </div>
-            </div>
-            </div>
-            <div class="win-resize-handle win-resize-n" data-win-resize="health" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Health &amp; Recent Activity top edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-nw" data-win-resize="health" data-resize-dir="nw" role="separator" aria-label="Resize Health &amp; Recent Activity top-left corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-ne" data-win-resize="health" data-resize-dir="ne" role="separator" aria-label="Resize Health &amp; Recent Activity top-right corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-w" data-win-resize="health" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Health &amp; Recent Activity left edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-e" data-win-resize="health" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Health &amp; Recent Activity right edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-s" data-win-resize="health" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Health &amp; Recent Activity height" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-sw" data-win-resize="health" data-resize-dir="sw" role="separator" aria-label="Resize Health &amp; Recent Activity bottom-left corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-se" data-win-resize="health" data-resize-dir="se" role="separator" aria-label="Resize Health &amp; Recent Activity bottom-right corner" tabindex="0"></div>
-          </article>
-
-          <!-- Window 8: Armada Nodes (hidden in standalone mode) -->
-          <article class="card ov-win hidden" id="ov-card-armada" data-win-id="armada" data-default-span="12">
-            <div class="card-head card-head-inline" data-win-drag-handle="armada">
-              <div class="card-head-main">
-                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
-                <h2 class="card-title">Armada Nodes</h2>
-                <span class="small muted" id="ov-armada-summary">Standalone mode</span>
-              </div>
-              <div class="btn-row win-head-actions">
-                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="armada" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Armada Nodes">&#9662;</button>
-              </div>
-            </div>
-            <div class="ov-win-body">
-              <div class="armada-node-grid" id="ov-armada-nodes-list"></div>
-            </div>
-            <div class="win-resize-handle win-resize-n" data-win-resize="armada" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Armada Nodes top edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-nw" data-win-resize="armada" data-resize-dir="nw" role="separator" aria-label="Resize Armada Nodes top-left corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-ne" data-win-resize="armada" data-resize-dir="ne" role="separator" aria-label="Resize Armada Nodes top-right corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-w" data-win-resize="armada" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Armada Nodes left edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-e" data-win-resize="armada" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Armada Nodes right edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-s" data-win-resize="armada" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Armada Nodes height" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-sw" data-win-resize="armada" data-resize-dir="sw" role="separator" aria-label="Resize Armada Nodes bottom-left corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-se" data-win-resize="armada" data-resize-dir="se" role="separator" aria-label="Resize Armada Nodes bottom-right corner" tabindex="0"></div>
           </article>
         </div>
           </div>

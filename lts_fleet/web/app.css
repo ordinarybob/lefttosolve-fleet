@@ -3846,25 +3846,46 @@ body:not(.ov-boot-pending) #ov-boot-loader {
 
 /* Composable Overview Deck (Default Layout) & Free 2D Window Canvas */
 .ov-deck {
-  display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
-  grid-auto-flow: dense;
+  display: flex;
+  flex-direction: column;
   gap: 10px;
-  align-items: start;
   width: 100%;
+}
+
+.ov-deck-hero-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: stretch;
+  width: 100%;
+}
+
+.ov-deck-mid-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: stretch;
+  width: 100%;
+}
+
+.ov-deck-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ov-deck-col > .ov-win:only-child {
+  flex: 1 1 auto;
 }
 
 .ov-win {
   position: relative;
-  grid-column: span 6;
   display: flex;
   flex-direction: column;
   min-width: 0;
   container-type: inline-size;
   transition: box-shadow 0.14s ease, border-color 0.14s ease;
-}
-.ov-win[data-default-span="12"] {
-  grid-column: span 12;
 }
 
 .ov-win.has-custom-height {
@@ -3919,6 +3940,11 @@ body:not(.ov-boot-pending) #ov-boot-loader {
 #ov-live-content.is-free-canvas .ov-deck {
   position: static;
   overflow: visible;
+}
+#ov-live-content.is-free-canvas .ov-deck-hero-row,
+#ov-live-content.is-free-canvas .ov-deck-mid-grid,
+#ov-live-content.is-free-canvas .ov-deck-col {
+  display: contents;
 }
 #ov-live-content.is-free-canvas .ov-win,
 #ov-live-content.is-free-canvas .feed-rail {
@@ -4293,11 +4319,9 @@ body.is-resizing-win * {
 }
 
 @media (max-width: 960px) {
-  .ov-deck {
+  .ov-deck-hero-row,
+  .ov-deck-mid-grid {
     grid-template-columns: 1fr;
-  }
-  .ov-win {
-    grid-column: 1 / -1 !important;
   }
 }
 

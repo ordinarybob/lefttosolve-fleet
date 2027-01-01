@@ -3635,6 +3635,14 @@ test("readSettingsFormPayload preserves independent overseer and blind critic mo
 });
 
 test("Overview free canvas auto-reflows collisions on open/resize and magnetically snaps drag/resize edges", () => {
+  const indexHtml = fs.readFileSync(path.join(path.dirname(APP_JS_PATH), "index.html"), "utf8");
+  const midGridMatch = indexHtml.match(/<div class="ov-deck-mid-grid">([\s\S]*?)<!-- Window 8: Armada Nodes/);
+  assert.ok(midGridMatch, "index.html must contain .ov-deck-mid-grid");
+  const midGridHtml = midGridMatch[1];
+  assert.ok(midGridHtml.indexOf('data-win-id="resources"') < midGridHtml.indexOf('data-win-id="pools"'));
+  assert.ok(midGridHtml.indexOf('data-win-id="pools"') < midGridHtml.indexOf('data-win-id="pipeline"'));
+  assert.ok(indexHtml.indexOf('data-win-id="health"') < indexHtml.indexOf('data-win-id="solvers"'));
+
   const sb = makeSandbox({
     prefillElements: [
       ["ov-live-content", "div"],
@@ -3659,6 +3667,8 @@ test("Overview free canvas auto-reflows collisions on open/resize and magnetical
     ["hero-external", 274],
     ["resources", 235],
     ["pipeline", 485],
+    ["rail-overseers", 325],
+    ["rail-solvers", 942],
   ]);
   const winEls = new Map();
   for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "pools", "solvers", "health"]) {
@@ -3669,6 +3679,12 @@ test("Overview free canvas auto-reflows collisions on open/resize and magnetical
     deck.appendChild(el);
     winEls.set(wid, el);
   }
+  const railOv = sb.document.getElementById("ov-rail-overseers");
+  railOv.getBoundingClientRect = () => ({ left: 0, top: 0, width: 420, height: winHeights.get("rail-overseers") });
+  winEls.set("rail-overseers", railOv);
+  const railSv = sb.document.getElementById("ov-rail-solvers");
+  railSv.getBoundingClientRect = () => ({ left: 0, top: 0, width: 420, height: winHeights.get("rail-solvers") });
+  winEls.set("rail-solvers", railSv);
 
   sb.exports.state.overviewLayout = {
     mode: "free",
@@ -3680,24 +3696,28 @@ test("Overview free canvas auto-reflows collisions on open/resize and magnetical
       pipeline: { x: 3, y: 758, w: 705, h: 485, z: 5 },
       health: { x: 717, y: 0, w: 1089, h: null, z: 6 },
       solvers: { x: 717, y: 499, w: 1100, h: null, z: 7 },
+      "rail-overseers": { x: 1820, y: 0, w: 420, h: 325, z: 8 },
+      "rail-solvers": { x: 1828, y: 329, w: 420, h: 942, z: 9 },
     },
   };
 
-  // Auto-reflow pushes colliding solvers below expanded health (620 + 12 = 632) without mutating saved y=499
+  // Auto-reflow pushes colliding solvers below expanded auto-height health (620 + 12 = 632) without mutating saved y=499
   sb.exports.applyOverviewLayout({ persist: false });
   assert.equal(winEls.get("health").style.getPropertyValue("--wy"), "0px");
   assert.equal(winEls.get("solvers").style.getPropertyValue("--wy"), "632px");
   assert.equal(winEls.get("resources").style.getPropertyValue("--wy"), "511px");
+  assert.equal(winEls.get("rail-overseers").style.getPropertyValue("--wy"), "0px");
+  assert.equal(winEls.get("rail-solvers").style.getPropertyValue("--wy"), "329px");
   assert.equal(sb.exports.state.overviewLayout.windows.solvers.y, 499);
 
   // Shrinking health back to 487 automatically restores solvers to saved y=499
   winHeights.set("health", 487);
-  sb.exports.reflowFreeCanvasPositions({ commitToSaved: false });
+  sb.exports.reflowFreeCanvasPositions();
   assert.equal(winEls.get("solvers").style.getPropertyValue("--wy"), "499px");
 
   // Re-expand health and test magnetic drag snapping (edge-align & 12px gap) + Alt bypass
   winHeights.set("health", 620);
-  sb.exports.reflowFreeCanvasPositions({ commitToSaved: false });
+  sb.exports.reflowFreeCanvasPositions();
   assert.equal(winEls.get("solvers").style.getPropertyValue("--wy"), "632px");
   // x=725 is 5px from pipeline right+12 (720) vs 8px from health left (717), so closest snap is 720
   const snappedGap = sb.exports.snapDragPosition("solvers", 725, 625, 1100, 400, { altKey: false, canvasW: 2560 });
@@ -3720,11 +3740,21 @@ test("Overview free canvas auto-reflows collisions on open/resize and magnetical
   assert.equal(bypassed.snappedY, false);
 
   // Magnetic resize snapping + horizontal-only keeps h: null
-  const rHoriz = sb.exports.snapResizeEdges(
+  // With rail-solvers at x=1828, right edge 717+1096=1813 is 3px from rail-solvers left-12 (1816) -> w=1099
+  const rHorizGap = sb.exports.snapResizeEdges(
     "solvers",
     "e",
     { x: 717, y: 632, w: 1096, h: null, hasCustomH: false },
     { altKey: false, canvasW: 2560 }
+  );
+  assert.equal(rHorizGap.w, 1099);
+  assert.equal(rHorizGap.h, null);
+  // With only health as sibling, right edge snaps flush to health right (1806 -> w=1089)
+  const rHoriz = sb.exports.snapResizeEdges(
+    "solvers",
+    "e",
+    { x: 717, y: 632, w: 1096, h: null, hasCustomH: false },
+    { altKey: false, canvasW: 2560, siblings: [{ id: "health", x: 717, y: 0, w: 1089, h: 620 }] }
   );
   assert.equal(rHoriz.w, 1089);
   assert.equal(rHoriz.h, null);
@@ -3736,9 +3766,18 @@ test("Overview free canvas auto-reflows collisions on open/resize and magnetical
   );
   assert.equal(rVert.h, 620);
 
-  // Commit persists de-collided y coordinate
-  sb.exports.reflowFreeCanvasPositions({ anchorWinId: "health", commitToSaved: true });
-  assert.equal(sb.exports.state.overviewLayout.windows.solvers.y, 632);
+  // Regression: moving a tall auto-height window overlapping top windows & grazing rails never scatters them or mutates saved y
+  winHeights.set("solvers", 1500);
+  sb.exports.state.overviewLayout.windows.solvers.y = 200;
+  sb.exports.state.overviewLayout.windows.solvers.x = 740;
+  sb.exports.applyOverviewLayout({ persist: false });
+  assert.equal(winEls.get("health").style.getPropertyValue("--wy"), "0px");
+  assert.equal(winEls.get("rail-overseers").style.getPropertyValue("--wy"), "0px");
+  assert.equal(winEls.get("rail-solvers").style.getPropertyValue("--wy"), "329px");
+  assert.equal(sb.exports.state.overviewLayout.windows.health.y, 0);
+  assert.equal(sb.exports.state.overviewLayout.windows["rail-overseers"].y, 0);
+  assert.equal(sb.exports.state.overviewLayout.windows["rail-solvers"].y, 329);
+  assert.equal(sb.exports.state.overviewLayout.windows.solvers.y, 200);
 
   // renderPoolsList renders separate labeled Solvers & Overseer rows with resolved default_model
   sb.exports.state.harnessModels = {
