@@ -78,6 +78,55 @@ class TestResourceGovernance(unittest.TestCase):
         else:
             self.assertEqual(resolve_windowless_python(sys.executable), sys.executable)
 
+    def test_hidden_console_spawns_prevent_windows_terminal_popups(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows console hiding test")
+        from lts_fleet import daemon_ctl
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+        from lts_fleet.resources import hidden_subprocess_kwargs
+
+        kw = hidden_subprocess_kwargs()
+        create_no_win = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        self.assertTrue(int(kw.get("creationflags", 0)) & create_no_win)
+        si = kw.get("startupinfo")
+        self.assertIsNotNone(si)
+        self.assertTrue(si.dwFlags & int(subprocess.STARTF_USESHOWWINDOW))
+        self.assertEqual(si.wShowWindow, int(subprocess.SW_HIDE))
+
+        py_dir = self.ws / "rt_con"
+        py_dir.mkdir(parents=True, exist_ok=True)
+        py_exe = py_dir / "python.exe"
+        pyw_exe = py_dir / "pythonw.exe"
+        py_exe.write_bytes(b"")
+        pyw_exe.write_bytes(b"")
+        log_p = self.ws / "daemon.log"
+
+        with mock.patch.object(daemon_ctl.subprocess, "Popen") as m_popen:
+            daemon_ctl._spawn_detached_with_meta([str(pyw_exe), "-c", "pass"], cwd=self.ws, log_path=log_p, below_normal=True)
+            args, kwargs = m_popen.call_args
+            self.assertEqual(Path(args[0][0]).name.lower(), "python.exe")
+            self.assertTrue(int(kwargs.get("creationflags", 0)) & create_no_win)
+            self.assertIsNotNone(kwargs.get("startupinfo"))
+            self.assertEqual(kwargs["startupinfo"].wShowWindow, int(subprocess.SW_HIDE))
+            self.assertTrue(int(kwargs.get("creationflags", 0)) & 0x00004000)
+
+        with mock.patch.object(dispatch_mod.subprocess, "Popen") as m_dpopen:
+            dispatch_mod._popen_detached([str(py_exe), "-c", "pass"], {"cwd": str(self.ws)})
+            _dargs, dkwargs = m_dpopen.call_args
+            self.assertTrue(int(dkwargs.get("creationflags", 0)) & create_no_win)
+            self.assertIsNotNone(dkwargs.get("startupinfo"))
+            self.assertEqual(dkwargs["startupinfo"].wShowWindow, int(subprocess.SW_HIDE))
+
+        with mock.patch.object(dispatch_mod, "_popen_detached") as m_det:
+            dispatch_mod._spawn_pool_worker(
+                [str(pyw_exe), "-m", "lts_fleet.harnesses._exec_main", "--worker-exec"],
+                cwd=self.ws,
+                log_path=self.ws / "worker.log",
+                bundle_env={},
+            )
+            wargs, _wkwargs = m_det.call_args
+            self.assertEqual(Path(wargs[0][0]).name.lower(), "python.exe")
+
     def test_win_job_object_cpu_cap_and_below_normal(self) -> None:
         if sys.platform != "win32":
             self.skipTest("Windows Job Object test")

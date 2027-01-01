@@ -38,13 +38,13 @@ from .config import (
     reject_json_constant,
     release_reapable_lock,
     resolve_console_python,
-    resolve_windowless_python,
     sanitize_error_for_client,
 )
 from .events import log_event, utc_now_iso
 from .resources import (
     _batch_proc_status,
     boot_id_matches,
+    hidden_subprocess_kwargs,
     host_boot_id,
     is_protected_pid,
     lock_owner_is_alive,
@@ -938,27 +938,26 @@ def _spawn_detached_with_meta(
         "close_fds": True,
     }
     spawn_cmd = list(cmd)
-    use_windowless = False
-    if sys.platform == "win32" and spawn_cmd and Path(spawn_cmd[0]).name.lower() == "python.exe":
-        pyw = resolve_windowless_python(spawn_cmd[0])
-        if pyw != spawn_cmd[0]:
-            spawn_cmd[0] = pyw
-            use_windowless = True
-    elif sys.platform == "win32" and spawn_cmd and Path(spawn_cmd[0]).name.lower() == "pythonw.exe":
-        use_windowless = True
+    if sys.platform == "win32" and spawn_cmd and Path(spawn_cmd[0]).name.lower() == "pythonw.exe":
+        # Console python.exe + CREATE_NO_WINDOW + SW_HIDE provides an invisible conhost inherited by
+        # descendant git/bash/powershell children so Windows 11 never delegates popups to WindowsTerminal.
+        spawn_cmd[0] = resolve_console_python(spawn_cmd[0])
 
     cflags = 0
     breakaway_flag = 0
     job_breakaway_ok = True
     if sys.platform == "win32":
-        # CREATE_NEW_PROCESS_GROUP detaches Ctrl-C; GUI-subsystem pythonw.exe needs no hidden console (0 conhost.exe).
-        # (Never combine DETACHED_PROCESS with CREATE_NO_WINDOW; Win32 treats them as mutually exclusive.)
-        cflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        if not use_windowless:
-            cflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        # Always pair CREATE_NO_WINDOW with hidden STARTUPINFO (never combine with DETACHED_PROCESS).
+        cflags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
         if below_normal:
             cflags |= 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
         breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        hidden_kw = hidden_subprocess_kwargs()
+        if "startupinfo" in hidden_kw:
+            kwargs["startupinfo"] = hidden_kw["startupinfo"]
         kwargs["creationflags"] = cflags | breakaway_flag
     else:
         kwargs["start_new_session"] = True

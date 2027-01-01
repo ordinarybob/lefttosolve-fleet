@@ -1228,11 +1228,21 @@ def _close_win_handle(handle: Any) -> None:
 
 
 def hidden_subprocess_kwargs(*, extra_flags: int = 0) -> dict[str, Any]:
-    """Return Windows `creationflags` including `CREATE_NO_WINDOW` so `pythonw.exe` never flashes console windows."""
+    """Return Windows creationflags + hidden STARTUPINFO so console children never flash terminal windows."""
     if sys.platform != "win32":
         return {}
     flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) | int(extra_flags)
-    return {"creationflags": flags} if flags else {}
+    out: dict[str, Any] = {}
+    if flags:
+        out["creationflags"] = flags
+    si_cls = getattr(subprocess, "STARTUPINFO", None)
+    startf = int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0) or 0)
+    if si_cls is not None and startf:
+        si = si_cls()
+        si.dwFlags |= startf
+        si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0) or 0)
+        out["startupinfo"] = si
+    return out
 
 
 def _linux_scan_proc() -> dict[int, tuple[int, int, int]]:

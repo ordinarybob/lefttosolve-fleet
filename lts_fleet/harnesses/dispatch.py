@@ -55,7 +55,6 @@ from ..config import (
     open_atomic_append_log,
     redact_text_secrets,
     resolve_console_python,
-    resolve_windowless_python,
     validate_pool_model,
     which_no_cwd,
 )
@@ -2624,11 +2623,16 @@ def _popen_detached(cmd: list[str], kwargs: dict[str, Any]) -> subprocess.Popen[
     cflags = 0
     breakaway_flag = 0
     if sys.platform == "win32":
-        use_windowless = bool(cmd) and Path(cmd[0]).name.lower() == "pythonw.exe"
-        cflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        if not use_windowless:
-            cflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        # Always allocate an invisible conhost (CREATE_NO_WINDOW + SW_HIDE) so descendant
+        # pwsh/powershell/git processes never trigger Windows 11 WindowsTerminal popups.
+        cflags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
         breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        hidden_kw = hidden_subprocess_kwargs()
+        if "startupinfo" in hidden_kw:
+            spawn_kwargs["startupinfo"] = hidden_kw["startupinfo"]
         spawn_kwargs["creationflags"] = cflags | breakaway_flag
     else:
         spawn_kwargs["start_new_session"] = True
@@ -2685,7 +2689,7 @@ def _spawn_pool_worker(
         kwargs["stderr"] = subprocess.STDOUT
         spawn_cmd = list(cmd)
         if sys.platform == "win32" and "--worker-exec" in spawn_cmd and spawn_cmd:
-            spawn_cmd[0] = resolve_windowless_python(spawn_cmd[0])
+            spawn_cmd[0] = resolve_console_python(spawn_cmd[0])
         proc = _popen_detached(spawn_cmd, kwargs)
     return proc
 
@@ -5208,7 +5212,7 @@ def start_harness_overseer(
                     kwargs["stderr"] = subprocess.STDOUT
                     spawn_sup_cmd = list(sup_cmd)
                     if sys.platform == "win32" and spawn_sup_cmd:
-                        spawn_sup_cmd[0] = resolve_windowless_python(spawn_sup_cmd[0])
+                        spawn_sup_cmd[0] = resolve_console_python(spawn_sup_cmd[0])
                     proc = _popen_detached(spawn_sup_cmd, kwargs)
             except OSError as exc:
                 all_ok = False
