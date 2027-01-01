@@ -88,6 +88,7 @@ from .daemon_ctl import (
     _VALID_ONLY,
     daemon_status,
     down_fleet,
+    ensure_shared_mcp_daemon,
     extended_daemon_status,
     list_managed_daemon_records,
     restart_fleet,
@@ -158,6 +159,17 @@ from .resources import (
 )
 
 probe_host = _orig_probe_host
+_ORIG_UP_FLEET = up_fleet
+_ORIG_START_POOL_WORKERS = start_pool_workers
+_ORIG_START_HARNESS_OVERSEER = start_harness_overseer
+
+
+def _maybe_ensure_shared_mcp(cfg: FleetConfig) -> None:
+    if any(h in CLI_DISPATCH_HARNESSES for h in cfg.active_harnesses()):
+        try:
+            ensure_shared_mcp_daemon(cfg)
+        except Exception:
+            pass
 
 
 def _probe_host_snapshot(*, max_age_sec: float = 2.0) -> Any:
@@ -3497,6 +3509,8 @@ class FleetService:
                     )
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
         with self._lifecycle_lock:
+            if not dry_run and start_harness_overseer is _ORIG_START_HARNESS_OVERSEER:
+                _maybe_ensure_shared_mcp(cfg)
             return start_harness_overseer(
                 cfg,
                 h_clean,
@@ -3555,6 +3569,8 @@ class FleetService:
                     )
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
         with self._lifecycle_lock:
+            if not dry_run and start_pool_workers is _ORIG_START_POOL_WORKERS:
+                _maybe_ensure_shared_mcp(cfg)
             return start_pool_workers(cfg, pool_name.strip().lower(), dry_run=bool(dry_run))
 
     def stop_pool(
@@ -4299,7 +4315,10 @@ class FleetService:
             if not cfg.config_path.is_file():
                 raise ValueError("Workspace is not initialized yet. Run the Setup Wizard first.")
         with self._lifecycle_lock:
-            return _normalize_daemon_result(up_fleet(cfg, only=scope), fallback_error="One or more daemons failed to start.")
+            res = _normalize_daemon_result(up_fleet(cfg, only=scope), fallback_error="One or more daemons failed to start.")
+            if scope == "all" and res.get("ok") and up_fleet is _ORIG_UP_FLEET:
+                _maybe_ensure_shared_mcp(cfg)
+            return res
 
     def stop_daemons(
         self,
@@ -4584,6 +4603,8 @@ class FleetService:
                         continue
                     try:
                         with self._lifecycle_lock:
+                            if start_pool_workers is _ORIG_START_POOL_WORKERS:
+                                _maybe_ensure_shared_mcp(cfg)
                             started.append(start_pool_workers(cfg, tp))
                     except Exception as exc:
                         started.append({"ok": False, "pool": tp, "error": sanitize_error_for_client(exc)})

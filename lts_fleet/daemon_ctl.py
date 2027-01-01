@@ -11,6 +11,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import errno
+import http.client
 import inspect
 import json
 import math
@@ -23,6 +24,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from urllib.parse import urlparse
 
 from .config import (
     FleetConfig,
@@ -30,6 +32,7 @@ from .config import (
     atomic_write_text,
     file_lock,
     is_link_or_junction,
+    is_loopback_host,
     open_atomic_append_log,
     redact_text_secrets,
     reject_json_constant,
@@ -55,7 +58,7 @@ _MAX_RECORD_BYTES = 1024 * 1024
 _CTL_LOCK_NAME = ".ctl.lock"
 _DISPATCH_LOCK_NAME = ".dispatch.lock"
 _UNVERIFIABLE_LOCK_STALE_SEC = 60.0
-_VALID_ONLY = ("all", "refresher", "submitter", "hygiene")
+_VALID_ONLY = ("all", "refresher", "submitter", "hygiene", "mcp")
 _DETACHED_PROCS: dict[int, subprocess.Popen[bytes]] = {}
 _DETACHED_PROCS_LOCK = threading.Lock()
 
@@ -172,10 +175,136 @@ def _prune_detached_procs() -> None:
 @dataclass(frozen=True)
 class DaemonSpec:
     name: str
-    kind: str  # "refresher" | "submitter" | "hygiene"
+    kind: str  # "refresher" | "submitter" | "hygiene" | "mcp"
     cmd: list[str]
     record_path: Path
     log_path: Path
+
+
+def mcp_endpoint_path(cfg: FleetConfig) -> Path:
+    """Return the path to the private loopback shared HTTP MCP endpoint metadata file."""
+    return cfg.paths.daemons_dir / "mcp_endpoint.json"
+
+
+def _is_valid_loopback_mcp_url(raw_url: Any, expected_path: str) -> bool:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return False
+    try:
+        parsed = urlparse(raw_url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme != "http" or parsed.path != expected_path:
+        return False
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host or not is_loopback_host(host):
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port is not None and 1 <= port <= 65535
+
+
+def read_live_shared_mcp_endpoint(
+    cfg: FleetConfig,
+    *,
+    probe_health: bool = False,
+) -> dict[str, Any] | None:
+    """Return validated live dual-role shared HTTP MCP endpoint metadata, or None."""
+    ep_path = mcp_endpoint_path(cfg)
+    meta = _read_record(ep_path, root=cfg.paths.root)
+    if meta is None:
+        return None
+    pid = _safe_positive_pid(meta.get("pid"))
+    if pid is None or not lock_owner_is_alive(meta):
+        return None
+    host = str(meta.get("host") or "").strip().lower().strip("[]")
+    if not host or not is_loopback_host(host):
+        return None
+    raw_port = meta.get("port")
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (1 <= raw_port <= 65535):
+        return None
+    solver_url = meta.get("solver_url")
+    overseer_url = meta.get("overseer_url")
+    if not _is_valid_loopback_mcp_url(solver_url, "/mcp/solver"):
+        return None
+    if not _is_valid_loopback_mcp_url(overseer_url, "/mcp/overseer"):
+        return None
+    solver_tok = meta.get("solver_token")
+    overseer_tok = meta.get("overseer_token")
+    if (
+        not isinstance(solver_tok, str)
+        or not solver_tok.strip()
+        or not isinstance(overseer_tok, str)
+        or not overseer_tok.strip()
+        or solver_tok.strip() == overseer_tok.strip()
+    ):
+        return None
+    if probe_health:
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection(host, raw_port, timeout=0.5)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            body = resp.read(8192)
+            if resp.status != 200:
+                return None
+            health = json.loads(body.decode("utf-8", errors="replace"), parse_constant=reject_json_constant)
+            if not isinstance(health, dict):
+                return None
+            if health.get("ok") is not True or health.get("shared_roles") is not True:
+                return None
+            if health.get("pid") != pid:
+                return None
+        except (OSError, http.client.HTTPException, ValueError, TypeError):
+            return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+    return {
+        **meta,
+        "pid": pid,
+        "host": host,
+        "port": raw_port,
+        "solver_url": str(solver_url).strip(),
+        "overseer_url": str(overseer_url).strip(),
+        "solver_token": solver_tok.strip(),
+        "overseer_token": overseer_tok.strip(),
+    }
+
+
+def ensure_shared_mcp_daemon(
+    cfg: FleetConfig,
+    *,
+    startup_wait_sec: float = 5.0,
+) -> dict[str, Any] | None:
+    """Ensure the shared loopback dual-role HTTP MCP daemon is running and healthy."""
+    wait_sec = _validate_timeout_sec(startup_wait_sec, allow_zero=True, name="startup_wait_sec")
+    ep = read_live_shared_mcp_endpoint(cfg, probe_health=True)
+    if ep is not None:
+        return ep
+    cfg.paths.ensure_runtime_dirs()
+    with _daemon_ctl_lock(cfg):
+        ep = read_live_shared_mcp_endpoint(cfg, probe_health=True)
+        if ep is not None:
+            return ep
+        up_res = _up_fleet_unlocked(cfg, only="mcp", startup_wait_sec=0.3)
+        if not up_res.get("ok"):
+            return None
+        rec_path = cfg.paths.daemons_dir / "mcp.json"
+        deadline = time.monotonic() + max(0.2, wait_sec)
+        while time.monotonic() < deadline:
+            ep = read_live_shared_mcp_endpoint(cfg, probe_health=True)
+            if ep is not None:
+                return ep
+            rec = _read_record(rec_path, root=cfg.paths.root)
+            if rec is None or not lock_owner_is_alive(rec):
+                return None
+            time.sleep(0.05)
+        return read_live_shared_mcp_endpoint(cfg, probe_health=True)
 
 
 def _safe_positive_pid(raw: Any) -> int | None:
@@ -219,6 +348,8 @@ def classify_daemon_record_name(
         return ("core", "refresher")
     if stem == "hygiene":
         return ("core", "hygiene")
+    if stem == "mcp":
+        return ("core", "mcp")
     if stem == "submitter" or stem.startswith("submitter-"):
         return ("core", "submitter")
     if stem.startswith("pool_"):
@@ -229,6 +360,8 @@ def classify_daemon_record_name(
         mk = str(meta.get("kind") or "").strip().lower()
         if mk == "submitter":
             return ("core", "submitter")
+        if mk == "mcp":
+            return ("core", "mcp")
         if mk == "pool":
             return ("pool", "pool")
         if mk == "overseer":
@@ -522,6 +655,36 @@ def expected_daemons(cfg: FleetConfig, *, only: str = "all") -> list[DaemonSpec]
                 cmd=[*py_prefix, "--config", cfg_arg, "hygiene"],
                 record_path=cfg.paths.daemons_dir / "hygiene.json",
                 log_path=cfg.paths.daemon_logs_dir / "hygiene.log",
+            )
+        )
+
+    if scope == "mcp":
+        ep_file = str(mcp_endpoint_path(cfg))
+        specs.append(
+            DaemonSpec(
+                name="mcp",
+                kind="mcp",
+                cmd=[
+                    *py_prefix,
+                    "--config",
+                    cfg_arg,
+                    "mcp",
+                    "--transport",
+                    "http",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "0",
+                    "--shared-roles",
+                    "--endpoint-file",
+                    ep_file,
+                    "--resume-endpoint-file",
+                    ep_file,
+                    "--daemon-name",
+                    "mcp",
+                ],
+                record_path=cfg.paths.daemons_dir / "mcp.json",
+                log_path=cfg.paths.daemon_logs_dir / "mcp.log",
             )
         )
 
@@ -1416,7 +1579,7 @@ def _up_fleet_unlocked(
         include_overseers=False,
     ):
         rname = str(rec.get("name") or "")
-        if rname in expected_names:
+        if rname in expected_names or rname == "mcp":
             continue
         if rec.get("running"):
             warnings.append(
@@ -2001,6 +2164,15 @@ def _down_fleet_unlocked(
 
     _prune_detached_procs()
     final_results = [r for r in results if r is not None]
+    if scope in ("all", "mcp"):
+        ep_path = mcp_endpoint_path(cfg)
+        if not _is_link_or_parent_link(ep_path, root=cfg.paths.root):
+            mcp_rec = _read_record(cfg.paths.daemons_dir / "mcp.json", root=cfg.paths.root)
+            if mcp_rec is None or not lock_owner_is_alive(mcp_rec):
+                try:
+                    ep_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     err_summary = (
         "" if all_ok else _summarize_daemon_errors(final_results, fallback="One or more daemons failed to stop.")
     )

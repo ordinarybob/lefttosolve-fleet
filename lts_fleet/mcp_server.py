@@ -65,6 +65,7 @@ from .config import (
     DEFAULT_MAX_PROOF_BYTES,
     SERVER_LEASE_CAP,
     FleetConfig,
+    apply_win_private_acl,
     atomic_write_bytes,
     atomic_write_text,
     effective_fallback_local,
@@ -104,7 +105,9 @@ from .reaper import reap_fleet_telemetry
 from .rescue import create_rescue_bundle, list_rescue_bundles
 from .resources import (
     hidden_subprocess_kwargs,
+    host_boot_id,
     is_protected_pid,
+    lock_owner_is_alive,
     process_start_id,
     terminate_process_tree,
 )
@@ -151,7 +154,8 @@ _MAX_FINDING_SUMMARY_BYTES = 2048
 _MAX_WEDGE_TEXT_BYTES = 2048
 _EOF_DRAIN_GRACE_SEC = 2.0
 _DEFAULT_MAX_PROOF_BYTES = DEFAULT_MAX_PROOF_BYTES
-_MAX_HTTP_CONNECTIONS = 32
+_MAX_HTTP_CONNECTIONS = 128
+_MAX_SHARED_HTTP_CONNECTIONS = 256
 _HTTP_HANDLER_TIMEOUT_SEC = 30.0
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 VALID_MCP_ROLES: frozenset[str] = frozenset({"all", "solver", "overseer"})
@@ -5575,7 +5579,7 @@ class _HttpFramingError(Exception):
 
 
 class FleetMcpHttpServer(ThreadingHTTPServer):
-    """Loopback-only ThreadingHTTPServer serving `POST /mcp` and `GET /health`."""
+    """Loopback-only ThreadingHTTPServer serving `POST /mcp` (or dual-role `/mcp/solver` + `/mcp/overseer`) and `GET /health`."""
 
     daemon_threads = True
     allow_reuse_address = sys.platform != "win32"
@@ -5588,6 +5592,10 @@ class FleetMcpHttpServer(ThreadingHTTPServer):
         token: str = "",
         role: str = "all",
         verbose: bool = False,
+        shared_roles: bool = False,
+        solver_token: str = "",
+        overseer_token: str = "",
+        max_connections: int | None = None,
     ):
         raw_host, raw_port = server_address
         clean_host = _normalize_loopback_host(str(raw_host) if raw_host is not None else "127.0.0.1")
@@ -5595,32 +5603,86 @@ class FleetMcpHttpServer(ThreadingHTTPServer):
         if port_int < 0 or port_int > 65535:
             raise ValueError(f"Invalid port {port_int}: must be 0..65535.")
 
-        if token is None:
-            provided_token = ""
-        elif isinstance(token, str):
-            provided_token = token.strip()
-        else:
-            raise ValueError("MCP HTTP token must be a string.")
-
         self._requested_host = clean_host
         self.address_family = socket.AF_INET6 if ":" in clean_host else socket.AF_INET
         self.cfg = cfg
-        self.dispatcher = FleetMcpDispatcher(cfg, capture_stdio=False, role=role)
-        self.role = self.dispatcher.role
-        if provided_token:
-            self.auth_token = provided_token
-            self.token_was_generated = False
-        else:
-            self.auth_token = secrets.token_urlsafe(32)
-            self.token_was_generated = True
+        self.shared_roles = bool(shared_roles)
         self.verbose = verbose
-        self._conn_sem = threading.BoundedSemaphore(_MAX_HTTP_CONNECTIONS)
+
+        if self.shared_roles:
+            if solver_token is None:
+                s_tok = ""
+            elif isinstance(solver_token, str):
+                s_tok = solver_token.strip()
+            else:
+                raise ValueError("MCP HTTP solver_token must be a string.")
+            if overseer_token is None:
+                o_tok = ""
+            elif isinstance(overseer_token, str):
+                o_tok = overseer_token.strip()
+            else:
+                raise ValueError("MCP HTTP overseer_token must be a string.")
+            if s_tok and o_tok and secrets.compare_digest(s_tok, o_tok):
+                raise ValueError("solver_token and overseer_token must be distinct.")
+            gen_s = not bool(s_tok)
+            gen_o = not bool(o_tok)
+            self.solver_token = s_tok if s_tok else secrets.token_urlsafe(32)
+            self.overseer_token = o_tok if o_tok else secrets.token_urlsafe(32)
+            while secrets.compare_digest(self.solver_token, self.overseer_token):
+                self.overseer_token = secrets.token_urlsafe(32)
+                gen_o = True
+            self.auth_token = ""
+            self.token_was_generated = gen_s or gen_o
+            self._dispatchers: dict[str, FleetMcpDispatcher] = {
+                "solver": FleetMcpDispatcher(cfg, capture_stdio=False, role="solver"),
+                "overseer": FleetMcpDispatcher(cfg, capture_stdio=False, role="overseer"),
+            }
+            self.dispatcher = self._dispatchers["solver"]
+            self.role = "shared"
+            default_max_conn = _MAX_SHARED_HTTP_CONNECTIONS
+        else:
+            if token is None:
+                provided_token = ""
+            elif isinstance(token, str):
+                provided_token = token.strip()
+            else:
+                raise ValueError("MCP HTTP token must be a string.")
+            self.dispatcher = FleetMcpDispatcher(cfg, capture_stdio=False, role=role)
+            self._dispatchers = {}
+            self.role = self.dispatcher.role
+            self.solver_token = ""
+            self.overseer_token = ""
+            if provided_token:
+                self.auth_token = provided_token
+                self.token_was_generated = False
+            else:
+                self.auth_token = secrets.token_urlsafe(32)
+                self.token_was_generated = True
+            default_max_conn = _MAX_HTTP_CONNECTIONS
+
+        eff_max_conn = default_max_conn if max_connections is None else max(1, int(max_connections))
+        self._conn_sem = threading.BoundedSemaphore(eff_max_conn)
         super().__init__((clean_host, port_int), _FleetMcpHttpHandler)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not self.verbose:
+            exc = sys.exc_info()[1]
+            if isinstance(
+                exc,
+                (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError, socket.timeout),
+            ):
+                return
+        super().handle_error(request, client_address)
 
     def server_close(self) -> None:
         try:
+            closed: set[int] = set()
+            for disp in list((getattr(self, "_dispatchers", None) or {}).values()):
+                if disp is not None and id(disp) not in closed:
+                    closed.add(id(disp))
+                    disp.close()
             disp = getattr(self, "dispatcher", None)
-            if disp is not None:
+            if disp is not None and id(disp) not in closed:
                 disp.close()
         finally:
             super().server_close()
@@ -5832,8 +5894,32 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
             return False
         return origin in self.server.allowed_origins()
 
-    def _check_auth(self) -> bool:
-        expected = getattr(self.server, "auth_token", "")
+    def _resolve_mcp_route(self, path: str) -> tuple[FleetMcpDispatcher, str] | None:
+        if getattr(self.server, "shared_roles", False):
+            dispatchers = getattr(self.server, "_dispatchers", {})
+            if path == "/mcp/solver" and "solver" in dispatchers:
+                return (dispatchers["solver"], getattr(self.server, "solver_token", ""))
+            if path == "/mcp/overseer" and "overseer" in dispatchers:
+                return (dispatchers["overseer"], getattr(self.server, "overseer_token", ""))
+            return None
+        if path == "/mcp":
+            return (self.server.dispatcher, getattr(self.server, "auth_token", ""))
+        return None
+
+    def _health_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ok": True,
+            "server": SERVER_NAME,
+            "version": __version__,
+            "protocol": "mcp",
+        }
+        if getattr(self.server, "shared_roles", False):
+            payload["shared_roles"] = True
+            payload["pid"] = os.getpid()
+        return payload
+
+    def _check_auth(self, expected_token: str | None = None) -> bool:
+        expected = getattr(self.server, "auth_token", "") if expected_token is None else expected_token
         if not isinstance(expected, str) or not expected:
             return False
         headers_obj = getattr(self, "headers", None)
@@ -5941,15 +6027,12 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         if path == "/health":
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "server": SERVER_NAME, "version": __version__, "protocol": "mcp"},
-            )
+            self._send_json(HTTPStatus.OK, self._health_payload())
             return
-        if path == "/mcp":
+        if self._resolve_mcp_route(path) is not None:
             self._send_json(
                 HTTPStatus.METHOD_NOT_ALLOWED,
-                {"ok": False, "error": "Use POST for /mcp."},
+                {"ok": False, "error": f"Use POST for {path}."},
                 extra_headers={"Allow": "POST"},
                 close_connection=True,
             )
@@ -5962,20 +6045,50 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         if path == "/health":
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "server": SERVER_NAME, "version": __version__, "protocol": "mcp"},
-            )
+            self._send_json(HTTPStatus.OK, self._health_payload())
             return
-        if path == "/mcp":
+        if self._resolve_mcp_route(path) is not None:
             self._send_json(
                 HTTPStatus.METHOD_NOT_ALLOWED,
-                {"ok": False, "error": "Use POST for /mcp."},
+                {"ok": False, "error": f"Use POST for {path}."},
                 extra_headers={"Allow": "POST"},
                 close_connection=True,
             )
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
+
+    def do_DELETE(self) -> None:
+        if not self._check_host():
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid Host header."}, close_connection=True)
+            return
+        if not self._check_origin():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Cross-origin DELETE rejected."},
+                close_connection=True,
+            )
+            return
+        path = urlparse(self.path).path
+        route = self._resolve_mcp_route(path)
+        if route is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."}, close_connection=True)
+            return
+        _dispatcher, expected_token = route
+        if not self._check_auth(expected_token):
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {
+                    "ok": False,
+                    "error": (
+                        "Unauthorized: missing or invalid authentication token "
+                        "(supply X-LTS-Token or Authorization: Bearer)."
+                    ),
+                },
+                extra_headers={"WWW-Authenticate": 'Bearer realm="lefttosolve-fleet"'},
+                close_connection=True,
+            )
+            return
+        self._send_empty(HTTPStatus.NO_CONTENT)
 
     def do_POST(self) -> None:
         if not self._check_host():
@@ -6001,12 +6114,14 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
                 close_connection=True,
             )
             return
-        if path != "/mcp":
+        route = self._resolve_mcp_route(path)
+        if route is None:
             self._drain_small_body_if_safe()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."}, close_connection=True)
             return
+        dispatcher, expected_token = route
 
-        if not self._check_auth():
+        if not self._check_auth(expected_token):
             self._drain_small_body_if_safe()
             self._send_json(
                 HTTPStatus.UNAUTHORIZED,
@@ -6043,11 +6158,42 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
                 self._send_json(exc.status, {"ok": False, "error": str(exc)}, close_connection=True)
             return
 
-        resp = self.server.dispatcher.handle_payload(payload)
+        resp = dispatcher.handle_payload(payload)
         if resp is None:
             self._send_empty(HTTPStatus.ACCEPTED)
             return
         self._send_json(HTTPStatus.OK, resp)
+
+
+def _read_resume_endpoint_meta(path_str: str) -> tuple[int, str, str] | None:
+    if not path_str:
+        return None
+    p = Path(path_str)
+    try:
+        if is_link_or_junction(p.parent) or is_link_or_junction(p) or not p.is_file():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"), parse_constant=_reject_json_constant)
+        if not isinstance(data, dict):
+            return None
+        if lock_owner_is_alive(data):
+            return None
+        prev_port = data.get("port")
+        prev_s = data.get("solver_token")
+        prev_o = data.get("overseer_token")
+        if (
+            isinstance(prev_port, bool)
+            or not isinstance(prev_port, int)
+            or prev_port < 1024
+            or prev_port > 65535
+        ):
+            return None
+        if not isinstance(prev_s, str) or not prev_s.strip() or not isinstance(prev_o, str) or not prev_o.strip():
+            return None
+        if secrets.compare_digest(prev_s.strip(), prev_o.strip()):
+            return None
+        return (prev_port, prev_s.strip(), prev_o.strip())
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def run_mcp_http(
@@ -6057,35 +6203,120 @@ def run_mcp_http(
     port: int = 8766,
     token: str = "",
     role: str = "all",
+    shared_roles: bool = False,
+    endpoint_file: str = "",
+    resume_endpoint_file: str = "",
+    daemon_name: str = "",
 ) -> int:
-    """Serve the MCP JSON-RPC 2.0 endpoint over loopback HTTP (`POST /mcp`, `GET /health`)."""
-    server = FleetMcpHttpServer((host, port), cfg, token=token, role=role)
-    print(
-        f"LeftToSolve Fleet MCP HTTP listening on {server.base_url}/mcp (role={server.role})",
-        flush=True,
-    )
-    if server.token_was_generated:
+    """Serve the MCP JSON-RPC 2.0 endpoint over loopback HTTP (`POST /mcp` or dual-role `/mcp/{solver,overseer}`, `GET /health`)."""
+    server: FleetMcpHttpServer | None = None
+    if shared_roles and resume_endpoint_file:
+        resume_meta = _read_resume_endpoint_meta(resume_endpoint_file)
+        if resume_meta is not None:
+            r_port, r_solver_tok, r_overseer_tok = resume_meta
+            try:
+                server = FleetMcpHttpServer(
+                    (host, r_port),
+                    cfg,
+                    shared_roles=True,
+                    solver_token=r_solver_tok,
+                    overseer_token=r_overseer_tok,
+                )
+            except OSError:
+                server = None
+    if server is None:
+        if shared_roles:
+            server = FleetMcpHttpServer((host, port), cfg, shared_roles=True)
+        else:
+            server = FleetMcpHttpServer((host, port), cfg, token=token, role=role)
+
+    ep_path: Path | None = None
+    my_pid = os.getpid()
+    my_boot = host_boot_id()
+    my_start = process_start_id(my_pid)
+    if endpoint_file:
+        cand_ep = Path(endpoint_file)
+        if is_link_or_junction(cand_ep.parent) or is_link_or_junction(cand_ep):
+            server.server_close()
+            raise OSError(f"Refusing to write MCP endpoint file through symlink/junction: {cand_ep}")
+        cand_ep.parent.mkdir(parents=True, exist_ok=True)
+        if is_link_or_junction(cand_ep.parent) or is_link_or_junction(cand_ep):
+            server.server_close()
+            raise OSError(f"Refusing to write MCP endpoint file through symlink/junction: {cand_ep}")
+        ep_payload = {
+            "version": 1,
+            "pid": my_pid,
+            "boot_id": my_boot,
+            "proc_start": my_start,
+            "host": server.bound_host,
+            "port": server.bound_port,
+            "base_url": server.base_url,
+            "solver_url": f"{server.base_url}/mcp/solver",
+            "overseer_url": f"{server.base_url}/mcp/overseer",
+            "solver_token": server.solver_token,
+            "overseer_token": server.overseer_token,
+            "started_at": utc_now_iso(),
+        }
+        try:
+            atomic_write_text(
+                cand_ep,
+                json.dumps(ep_payload, indent=2) + "\n",
+                mode=0o600 if sys.platform != "win32" else None,
+            )
+            if sys.platform == "win32":
+                apply_win_private_acl(cand_ep)
+        except Exception:
+            server.server_close()
+            raise
+        ep_path = cand_ep
+
+    if shared_roles:
         print(
-            f"Generated ephemeral auth token (X-LTS-Token / Authorization: Bearer): {server.auth_token}",
+            f"LeftToSolve Fleet shared MCP HTTP listening on {server.base_url} (roles=solver,overseer)",
             flush=True,
         )
+    else:
+        print(
+            f"LeftToSolve Fleet MCP HTTP listening on {server.base_url}/mcp (role={server.role})",
+            flush=True,
+        )
+        if server.token_was_generated and not endpoint_file:
+            print(
+                f"Generated ephemeral auth token (X-LTS-Token / Authorization: Bearer): {server.auth_token}",
+                flush=True,
+            )
+
     prev_sigterm: Any = None
     installed_sigterm = False
     stop_flag = threading.Event()
     done_flag = threading.Event()
     stop_thread: threading.Thread | None = None
+    d_name = str(daemon_name or "").strip()
+    need_watcher = bool(d_name) or (
+        hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
+    )
 
-    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+    if need_watcher:
         def _shutdown_watcher() -> None:
-            stop_flag.wait()
+            should_stop_fn = None
+            if d_name:
+                from .daemon_ctl import should_stop_daemon as _ssd
+
+                should_stop_fn = _ssd
+            while not done_flag.is_set() and not stop_flag.is_set():
+                if should_stop_fn is not None:
+                    try:
+                        if should_stop_fn(cfg, d_name):
+                            stop_flag.set()
+                            break
+                    except Exception:
+                        pass
+                stop_flag.wait(0.25)
             if not done_flag.is_set():
                 try:
                     server.shutdown()
                 except Exception:
                     pass
-
-        def _on_sigterm(_signum: int, _frame: Any) -> None:
-            stop_flag.set()
 
         stop_thread = threading.Thread(
             target=_shutdown_watcher,
@@ -6093,15 +6324,16 @@ def run_mcp_http(
             daemon=True,
         )
         stop_thread.start()
+
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            stop_flag.set()
+
         try:
             prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
             installed_sigterm = True
         except (OSError, ValueError):
             installed_sigterm = False
-            done_flag.set()
-            stop_flag.set()
-            stop_thread.join(timeout=1.0)
-            stop_thread = None
 
     try:
         server.serve_forever(poll_interval=0.25)
@@ -6113,6 +6345,17 @@ def run_mcp_http(
         if stop_thread is not None:
             stop_thread.join(timeout=1.0)
         server.server_close()
+        if ep_path is not None and not is_link_or_junction(ep_path.parent) and not is_link_or_junction(ep_path):
+            try:
+                cur_ep = json.loads(ep_path.read_text(encoding="utf-8", errors="replace"))
+                if (
+                    isinstance(cur_ep, dict)
+                    and cur_ep.get("pid") == my_pid
+                    and (not my_start or cur_ep.get("proc_start") == my_start)
+                ):
+                    ep_path.unlink(missing_ok=True)
+            except (OSError, ValueError, TypeError):
+                pass
         if installed_sigterm and hasattr(signal, "SIGTERM"):
             try:
                 signal.signal(signal.SIGTERM, prev_sigterm)

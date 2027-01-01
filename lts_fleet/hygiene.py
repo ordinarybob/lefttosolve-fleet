@@ -5265,6 +5265,37 @@ def run_hygiene_tick(
                             )
                 except Exception as exc:
                     _record_tick_error(tick_errors, warnings, "overseer_auto_restart", exc)
+
+                try:
+                    if any(h in CLI_DISPATCH_HARNESSES for h in cfg.active_harnesses()):
+                        from .daemon_ctl import (
+                            ensure_shared_mcp_daemon,
+                            list_managed_daemon_records,
+                            mcp_endpoint_path,
+                            read_live_shared_mcp_endpoint,
+                        )
+
+                        has_live_cli_rec = any(
+                            rec.get("running")
+                            and rec.get("category") in ("pool", "overseer")
+                            and str(rec.get("harness") or "").strip().lower() in CLI_DISPATCH_HARNESSES
+                            for rec in list_managed_daemon_records(cfg, include_core=False)
+                        )
+                        mcp_rec_exists = (cfg.paths.daemons_dir / "mcp.json").is_file() or mcp_endpoint_path(cfg).is_file()
+                        if has_live_cli_rec or mcp_rec_exists:
+                            if read_live_shared_mcp_endpoint(cfg, probe_health=True) is None:
+                                m_ep = ensure_shared_mcp_daemon(cfg)
+                                if m_ep is not None:
+                                    log_event(
+                                        cfg,
+                                        "hygiene",
+                                        "mcp_auto_restarted",
+                                        touch_hb=False,
+                                        pid=m_ep.get("pid"),
+                                        port=m_ep.get("port"),
+                                    )
+                except Exception as exc:
+                    _record_tick_error(tick_errors, warnings, "mcp_auto_restart", exc)
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "cooldowns_prune", exc)
 

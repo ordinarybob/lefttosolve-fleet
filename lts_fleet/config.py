@@ -2471,7 +2471,7 @@ def open_reg_file_nofollow(path: Path) -> BinaryIO:
 
 
 def apply_win_private_acl(target_dir: Path) -> bool:
-    """Restrict a Windows directory ACL to the current user (removing inherited broad grants)."""
+    """Restrict a Windows directory or file ACL to the current user (removing inherited broad grants)."""
     if sys.platform != "win32":
         return False
     import subprocess
@@ -2485,13 +2485,14 @@ def apply_win_private_acl(target_dir: Path) -> bool:
     principal = f"{domain}\\{user}" if domain and user else user
     if not principal:
         return False
+    grant_spec = f"{principal}:(OI)(CI)F" if target_dir.is_dir() else f"{principal}:F"
     try:
         kwargs: dict[str, Any] = {}
         cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
         if cflags:
             kwargs["creationflags"] = cflags
         proc = subprocess.run(
-            [str(icacls), str(target_dir), "/inheritance:r", "/grant:r", f"{principal}:(OI)(CI)F"],
+            [str(icacls), str(target_dir), "/inheritance:r", "/grant:r", grant_spec],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

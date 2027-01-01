@@ -42,6 +42,7 @@ from ..config import (
     VALID_HARNESSES,
     VALID_POOL_EFFORTS,
     _win_expand_short_names,
+    apply_win_private_acl,
     atomic_write_text,
     build_clean_subprocess_env,
     detect_portable_bin_dir,
@@ -65,7 +66,12 @@ from .codex_home import (
     prepare_fleet_codex_home_with_status,
     resolve_source_codex_home,
 )
-from ..daemon_ctl import list_managed_daemon_records, should_stop_daemon
+from ..daemon_ctl import (
+    ensure_shared_mcp_daemon,
+    list_managed_daemon_records,
+    read_live_shared_mcp_endpoint,
+    should_stop_daemon,
+)
 from ..events import log_event, publish_bus_event, utc_now_iso
 from ..safety_triggers import detect_api_safety_refusal
 from ..resources import (
@@ -2063,7 +2069,17 @@ def _ensure_claude_fleet_mcp(cfg: FleetConfig, *, role: str = "solver") -> Path 
         return None
     try:
         cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
-        entry = build_mcp_server_entry(cfg, role=r)
+        shared_ep = read_live_shared_mcp_endpoint(cfg)
+        if shared_ep is not None:
+            mcp_url = shared_ep["overseer_url"] if r == "overseer" else shared_ep["solver_url"]
+            mcp_tok = shared_ep["overseer_token"] if r == "overseer" else shared_ep["solver_token"]
+            entry: dict[str, Any] = {
+                "type": "http",
+                "url": mcp_url,
+                "headers": {"Authorization": f"Bearer {mcp_tok}"},
+            }
+        else:
+            entry = build_mcp_server_entry(cfg, role=r)
         payload = json.dumps({"mcpServers": {MCP_SERVER_NAME: entry}}, indent=2, allow_nan=False) + "\n"
         lock_path = target.with_name(target.name + ".lock")
         if is_link_or_junction(lock_path):
@@ -2078,6 +2094,8 @@ def _ensure_claude_fleet_mcp(cfg: FleetConfig, *, role: str = "solver") -> Path 
             existing = target.read_text(encoding="utf-8") if target.is_file() else ""
             if existing != payload:
                 atomic_write_text(target, payload, mode=0o600 if sys.platform != "win32" else None)
+                if sys.platform == "win32":
+                    apply_win_private_acl(target)
         return target if _validated_fleet_mcp_config(target) else None
     except (OSError, ValueError) as exc:
         _LOG.warning("Failed writing Fleet Claude MCP config %s: %s", target, exc)
@@ -2099,6 +2117,7 @@ def _build_cli_command(
     bootstrap_instruction: str,
     resolved_bin: str | None,
     role: str = "solver",
+    shared_mcp_ep: dict[str, Any] | None = None,
 ) -> list[str]:
     """Build sanctioned non-interactive CLI argv for a Tier-1 CLI harness."""
     norm_model = validate_pool_model(model)
@@ -2154,11 +2173,24 @@ def _build_cli_command(
         if _codex_supports_flag(binary, "--no-read-memories"):
             cmd.append("--no-read-memories")
         if not _is_cmd_or_bat(cmd_prefix[0]):
-            role_entry = build_mcp_server_entry(cfg, role=norm_role)
-            cmd.extend([
-                "-c",
-                f"mcp_servers.{MCP_SERVER_NAME}.args={_toml_format_value(list(role_entry.get('args') or []))}",
-            ])
+            if shared_mcp_ep is not None:
+                mcp_url = shared_mcp_ep["overseer_url"] if norm_role == "overseer" else shared_mcp_ep["solver_url"]
+                cmd.extend([
+                    "-c",
+                    f"mcp_servers.{MCP_SERVER_NAME}.enabled=false",
+                    "-c",
+                    (
+                        f"mcp_servers.{MCP_SERVER_NAME}-shared="
+                        f'{{url={_toml_format_value(mcp_url)},bearer_token_env_var="LTS_MCP_TOKEN",'
+                        f"startup_timeout_sec=30,tool_timeout_sec=300}}"
+                    ),
+                ])
+            else:
+                role_entry = build_mcp_server_entry(cfg, role=norm_role)
+                cmd.extend([
+                    "-c",
+                    f"mcp_servers.{MCP_SERVER_NAME}.args={_toml_format_value(list(role_entry.get('args') or []))}",
+                ])
         if use_model:
             cmd.extend(["-m", norm_model])
         if use_effort:
@@ -2219,8 +2251,11 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
         env["GIT_CONFIG_PARAMETERS"] = (
             f"{_existing_gcp} 'safe.directory=*'" if _existing_gcp else "'safe.directory=*'"
         )
+    shared_ep = read_live_shared_mcp_endpoint(cfg)
     if harness == "codex":
         env["CODEX_HOME"] = str(fleet_codex_home_dir(cfg))
+        if shared_ep is not None:
+            env["LTS_MCP_TOKEN"] = shared_ep["solver_token"]
 
     effort_supported = _harness_supports_effort(harness)
     bundle_warnings: list[str] = []
@@ -2240,6 +2275,7 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
             bootstrap_instruction=bootstrap_instruction,
             resolved_bin=resolved_bin,
             role="solver",
+            shared_mcp_ep=shared_ep,
         )
     else:
         resolved_bin = None
@@ -2866,6 +2902,9 @@ def start_pool_workers(
         if harness == "codex" and not dry_run:
             has_live_codex = has_live_codex_cli_process(cfg)
             prepare_fleet_codex_home(cfg, prune_sqlite=not has_live_codex)
+            live_ep = read_live_shared_mcp_endpoint(cfg)
+            if live_ep is not None and any("LTS_MCP_TOKEN" not in (b.get("env") or {}) for b in bundles):
+                bundles = [build_worker_launch_bundle(cfg, b["worker_id"]) for b in bundles]
         if harness == "claude-code" and not dry_run:
             fleet_mcp = _ensure_claude_fleet_mcp(cfg, role="solver")
             if fleet_mcp is not None:
@@ -3968,8 +4007,11 @@ def build_overseer_launch_bundle(
         )
     if h == "all":
         env["LTS_RUNNER_HARNESS"] = effective_runner
+    shared_ep = read_live_shared_mcp_endpoint(cfg)
     if effective_runner == "codex":
         env["CODEX_HOME"] = str(fleet_codex_home_dir(cfg))
+        if shared_ep is not None:
+            env["LTS_MCP_TOKEN"] = shared_ep["overseer_token"]
 
     effort_supported = _harness_supports_effort(effective_runner)
     bundle_warnings: list[str] = []
@@ -3989,6 +4031,7 @@ def build_overseer_launch_bundle(
             bootstrap_instruction=bootstrap_instruction,
             resolved_bin=resolved_bin,
             role="overseer",
+            shared_mcp_ep=shared_ep,
         )
     else:
         resolved_bin = None
@@ -4496,6 +4539,15 @@ def run_overseer_loop(
                     _LOG.warning("Overseer revival pass failed for %s: %s", eff_runner, rev_exc)
 
             try:
+                if (
+                    eff_runner in ("claude-code", "codex")
+                    and read_live_shared_mcp_endpoint(cur_cfg) is None
+                    and (cur_cfg.paths.daemons_dir / "mcp.json").is_file()
+                ):
+                    try:
+                        ensure_shared_mcp_daemon(cur_cfg)
+                    except Exception:
+                        pass
                 if eff_runner == "claude-code":
                     _ensure_claude_fleet_mcp(cur_cfg, role="overseer")
                 bundle = build_overseer_launch_bundle(cur_cfg, h, runner_harness=runner_harness)

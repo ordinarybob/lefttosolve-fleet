@@ -75,7 +75,14 @@ from .config import (
     validate_pool_model,
     validate_problem_id,
 )
-from .daemon_ctl import daemon_status, down_fleet, extended_daemon_status, should_stop_daemon, up_fleet
+from .daemon_ctl import (
+    daemon_status,
+    down_fleet,
+    ensure_shared_mcp_daemon,
+    extended_daemon_status,
+    should_stop_daemon,
+    up_fleet,
+)
 from .discover import next_targets
 from .events import (
     ack_inbox,
@@ -1333,15 +1340,18 @@ def _cmd_mcp(cfg: FleetConfig, args: argparse.Namespace) -> int:
         )
         return 2
 
-    try:
-        resolved_token, _token_src = _resolve_cli_secret_token(
-            token_file=raw_token_file,
-            env_var="LTS_MCP_TOKEN",
-            argv_token=raw_argv_token if raw_argv_token else None,
-        )
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+    shared_roles = bool(getattr(args, "shared_roles", False))
+    resolved_token = ""
+    if not shared_roles:
+        try:
+            resolved_token, _token_src = _resolve_cli_secret_token(
+                token_file=raw_token_file,
+                env_var="LTS_MCP_TOKEN",
+                argv_token=raw_argv_token if raw_argv_token else None,
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
 
     try:
         return run_mcp_http(
@@ -1350,6 +1360,10 @@ def _cmd_mcp(cfg: FleetConfig, args: argparse.Namespace) -> int:
             port=args.port,
             token=resolved_token or "",
             role=role,
+            shared_roles=shared_roles,
+            endpoint_file=str(getattr(args, "endpoint_file", "") or ""),
+            resume_endpoint_file=str(getattr(args, "resume_endpoint_file", "") or ""),
+            daemon_name=str(getattr(args, "daemon_name", "") or ""),
         )
     except (OSError, ValueError) as exc:
         print(f"ERROR: Could not start MCP HTTP server on {args.host}:{args.port}: {exc}", file=sys.stderr)
@@ -1843,6 +1857,14 @@ def _cmd_pool(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0
 
     if action == "up":
+        if not args.dry_run:
+            from .harnesses import CLI_DISPATCH_HARNESSES
+
+            if any(h in CLI_DISPATCH_HARNESSES for h in cfg.active_harnesses()):
+                try:
+                    ensure_shared_mcp_daemon(cfg)
+                except Exception:
+                    pass
         rep = start_pool_workers(cfg, args.pool, dry_run=args.dry_run)
         if args.json:
             _print_json(rep)
@@ -3119,6 +3141,14 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
             if not math.isfinite(rev_min) or rev_min <= 0.0:
                 rev_min = 15.0
             interval_sec = max(60, min(7200, int(round(rev_min * 60.0))))
+        if not args.dry_run:
+            from .harnesses import CLI_DISPATCH_HARNESSES
+
+            if any(h in CLI_DISPATCH_HARNESSES for h in cfg.active_harnesses()):
+                try:
+                    ensure_shared_mcp_daemon(cfg)
+                except Exception:
+                    pass
         rep = start_harness_overseer(
             cfg,
             harness=raw_harness.strip(),
@@ -3758,6 +3788,14 @@ def _cmd_up(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0 if (rep["all_running"] or hygiene_disabled) else 1
 
     rep = up_fleet(cfg, only=args.only)
+    if args.only == "all" and rep.get("ok"):
+        from .harnesses import CLI_DISPATCH_HARNESSES
+
+        if any(h in CLI_DISPATCH_HARNESSES for h in cfg.active_harnesses()):
+            try:
+                ensure_shared_mcp_daemon(cfg)
+            except Exception:
+                pass
     if args.json:
         _print_json(rep)
         return 0 if rep["ok"] else 1
@@ -3883,7 +3921,7 @@ def build_parser() -> argparse.ArgumentParser:
     # up / down (detached daemon lifecycle)
     p_up = sub.add_parser("up", help="Start background refresher, hygiene & submitter daemon(s) in detached mode")
     p_up.add_argument("--detach", action="store_true", help="Run detached in background (default behavior)")
-    p_up.add_argument("--only", choices=("all", "refresher", "submitter", "hygiene"), default="all")
+    p_up.add_argument("--only", choices=("all", "refresher", "submitter", "hygiene", "mcp"), default="all")
     p_up.add_argument("--status", action="store_true", help="Inspect managed daemon status without starting")
     p_up.add_argument("--json", action="store_true")
 
@@ -3891,7 +3929,7 @@ def build_parser() -> argparse.ArgumentParser:
         "down",
         help="Stop managed core background daemon(s) (pass --all to also stop CLI overseers and pool workers)",
     )
-    p_dn.add_argument("--only", choices=("all", "refresher", "submitter", "hygiene"), default="all")
+    p_dn.add_argument("--only", choices=("all", "refresher", "submitter", "hygiene", "mcp"), default="all")
     p_dn.add_argument(
         "--all",
         action="store_true",
@@ -4053,6 +4091,26 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("all", "solver", "overseer"),
         default="all",
         help="MCP tool scope: 'solver' (allowlisted solver + read-only tools with sub-action guards), 'overseer'/'all' (full toolset; default: all)",
+    )
+    p_mcp.add_argument(
+        "--shared-roles",
+        action="store_true",
+        help="Serve dual role-isolated HTTP endpoints (/mcp/solver and /mcp/overseer) with distinct tokens",
+    )
+    p_mcp.add_argument(
+        "--endpoint-file",
+        default="",
+        help="Write bound loopback HTTP URLs and per-role tokens atomically to this private JSON file",
+    )
+    p_mcp.add_argument(
+        "--resume-endpoint-file",
+        default="",
+        help="Attempt to reuse port and per-role tokens from a dead server's endpoint JSON file",
+    )
+    p_mcp.add_argument(
+        "--daemon-name",
+        default="",
+        help="Managed daemon name for polling claims/daemons/<name>.stop on shutdown",
     )
 
     # compile-worker server
