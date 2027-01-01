@@ -85,9 +85,6 @@ _REUSE_REDIRECT_CLEANUP_SEC = 2.0
 _REDIRECT_GRACE_SEC = 5.0
 _REOPEN_LAUNCH_GRACE_SEC = 4.5
 _UI_CLIENT_ACTIVE_TTL_SEC = 30.0
-_WINDOW_CLOSE_RELOAD_GRACE_SEC = 2.5
-_WINDOW_ABSENT_CHECK_INTERVAL_SEC = 2.0
-_WINDOW_ABSENT_CONFIRM_SEC = 3.0
 _GUI_ERROR_LOG_MAX_BYTES = 262144
 _MAX_HEADER_COUNT = 64
 _MAX_HEADER_BYTES = 32768
@@ -202,7 +199,6 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/armada/nodes/drain": ("POST",),
     "/api/armada/findings": ("GET",),
     "/api/armada/waves": ("GET",),
-    "/api/ui/client-closing": ("POST",),
     "/api/shutdown": ("POST",),
 }
 _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
@@ -210,7 +206,6 @@ _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
         "/api/auth/exchange",
         "/api/auth/relaunch",
         "/api/ui-prefs",
-        "/api/ui/client-closing",
         "/api/workspace/switch",
         "/api/workspace/browse",
         "/api/wizard/provision",
@@ -1635,36 +1630,12 @@ class FleetGuiServer(ThreadingHTTPServer):
         self._last_ui_activity_ts: float = 0.0
         self._ui_window_managed: bool = False
         self._last_ui_launch_ts: float = 0.0
-        self._ui_state_lock = threading.Lock()
-        self._ui_client_ever_connected: bool = False
-        self._launched_app_window: bool = False
-        self._close_requested_at: float = 0.0
-        self._window_absent_since: float = 0.0
         self.on_workspace_changed: Callable[[Path], None] | None = None
         self.web_dir = _WEB_DIR
         super().__init__((clean_host, port_int), _FleetGuiHandler)
 
-    def mark_ui_activity(self, *, connected: bool = False) -> None:
-        now = time.monotonic()
-        self._last_ui_activity_ts = now
-        with self._ui_state_lock:
-            if connected:
-                self._ui_client_ever_connected = True
-            self._close_requested_at = 0.0
-            self._window_absent_since = 0.0
-
-    def note_ui_client_closing(self) -> None:
-        with self._ui_state_lock:
-            self._close_requested_at = time.monotonic()
-
-    def clear_window_close_pending(self) -> None:
-        with self._ui_state_lock:
-            self._close_requested_at = 0.0
-            self._window_absent_since = 0.0
-
-    def get_close_requested_at(self) -> float:
-        with self._ui_state_lock:
-            return self._close_requested_at
+    def mark_ui_activity(self) -> None:
+        self._last_ui_activity_ts = time.monotonic()
 
     def mark_ui_launch(self, active: bool = True) -> None:
         self._last_ui_launch_ts = time.monotonic() if active else 0.0
@@ -2534,7 +2505,6 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
 
         # Workspace-free static HTML shell (auth happens in JS via POST /api/auth/exchange)
         if path in ("/", "/index.html"):
-            self.server.mark_ui_activity()
             idx_path = self.server.web_dir / "index.html"
             if not idx_path.is_file():
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "UI index.html missing."})
@@ -2568,7 +2538,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         svc = self.server.service
         try:
             if path == "/api/bootstrap":
-                self.server.mark_ui_activity(connected=True)
+                self.server.mark_ui_activity()
                 boot = dict(svc.get_bootstrap())
                 boot["tray_active"] = bool(getattr(self.server, "tray_active", False))
                 self._send_json(HTTPStatus.OK, boot)
@@ -2577,7 +2547,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "ui_prefs": svc.get_ui_prefs()})
                 return
             if path == "/api/overview":
-                self.server.mark_ui_activity(connected=True)
+                self.server.mark_ui_activity()
                 win = _qs_int(qs, "window_minutes", default=20)
                 refresh_prof = _qs_bool(qs, "refresh_profile", default=False)
                 ov = svc.get_overview(window_minutes=win, refresh_profile=refresh_prof)
@@ -2825,11 +2795,6 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": sanitize_error_for_client(exc)})
                     return
             self._send_json(HTTPStatus.OK, {"ok": True, "bootstrap_token": self.server.mint_bootstrap_token()})
-            return
-
-        if path == "/api/ui/client-closing":
-            self.server.note_ui_client_closing()
-            self._send_json(HTTPStatus.OK, {"ok": True})
             return
 
         if path == "/api/shutdown":
@@ -3692,8 +3657,6 @@ def run_gui_server(
                     on_temp_dir=server.register_redirect_dir,
                 )
                 if launched and method != "manual-url":
-                    if method.startswith(("app-window", "wsl-app-window")):
-                        server._launched_app_window = True
                     last_ui_launch_ts_ref[0] = time.monotonic()
                     server.mark_ui_launch(True)
                 else:
@@ -3733,7 +3696,7 @@ def run_gui_server(
                     server.tray_active = True
                     server.tray_error = ""
                     _safe_print(
-                        "System tray: active (closing the window stops the fleet and quits)",
+                        "System tray: active (close window to keep running in tray; Quit stops the fleet and exits)",
                         flush=True,
                     )
                 else:
@@ -3789,8 +3752,6 @@ def run_gui_server(
                         on_temp_dir=server.register_redirect_dir,
                     )
                     if launched and method != "manual-url":
-                        if method.startswith(("app-window", "wsl-app-window")):
-                            server._launched_app_window = True
                         last_ui_launch_ts_ref[0] = time.monotonic()
                         server.mark_ui_launch(True)
                         _safe_print(f"Opened UI via: {method}", flush=True)
@@ -3807,66 +3768,12 @@ def run_gui_server(
 
             threading.Thread(target=_open_browser_bg, name="lts-gui-browser", daemon=True).start()
 
-        def _stop_fleet_and_exit() -> bool:
-            stop_res = _stop_all_fleet_processes(server.service, timeout_sec=10.0)
-            if not stop_res.get("ok", True):
-                err_msg = str(
-                    stop_res.get("error")
-                    or stop_res.get("error_summary")
-                    or "Failed to stop fleet processes."
-                )
-                _report_gui_message(
-                    f"App window closed, but failed to stop fleet: {err_msg}",
-                    server=server,
-                    tray=tray,
-                )
-                if tray is not None:
-                    server.clear_window_close_pending()
-                    return False
-                return True
-            server.stop_event.set()
-            return True
-
         exit_code = 0
-        last_absent_check = 0.0
         while not server.stop_event.wait(timeout=0.25):
             if not serve_thread.is_alive():
                 _report_gui_message("GUI HTTP server thread exited unexpectedly.", server=server, tray=tray)
                 exit_code = 1
                 break
-            if (
-                open_browser
-                and server._ui_client_ever_connected
-                and server.ui_launch_grace_remaining() <= 0.0
-            ):
-                now = time.monotonic()
-                close_at = server.get_close_requested_at()
-                if close_at > 0.0 and (now - close_at) >= _WINDOW_CLOSE_RELOAD_GRACE_SEC:
-                    if (
-                        sys.platform == "win32"
-                        and server._launched_app_window
-                        and _enum_ui_windows(include_tabs=True)
-                    ):
-                        server.clear_window_close_pending()
-                    elif _stop_fleet_and_exit():
-                        break
-                elif (
-                    sys.platform == "win32"
-                    and server._launched_app_window
-                    and (now - last_absent_check) >= _WINDOW_ABSENT_CHECK_INTERVAL_SEC
-                ):
-                    last_absent_check = now
-                    if (
-                        (now - server._last_ui_activity_ts) >= 8.0
-                        and not _enum_ui_windows(include_tabs=True)
-                    ):
-                        if server._window_absent_since <= 0.0:
-                            server._window_absent_since = now
-                        elif (now - server._window_absent_since) >= _WINDOW_ABSENT_CONFIRM_SEC:
-                            if _stop_fleet_and_exit():
-                                break
-                    else:
-                        server._window_absent_since = 0.0
     except KeyboardInterrupt:
         exit_code = 0
         if server is not None:

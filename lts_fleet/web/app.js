@@ -715,7 +715,6 @@
     "/api/wizard/provision",
     "/api/wizard/provision/cancel",
     "/api/dev/client-error",
-    "/api/ui/client-closing",
     "/api/shutdown",
   ]);
 
@@ -18650,7 +18649,12 @@
       state.bootInitialized = Boolean(boot && boot.initialized);
       syncOverviewWideLayout();
       state.trayActive = Boolean(boot && boot.tray_active);
-      setText("footer-bg-note", "Closing this window stops the fleet and quits.");
+      setText(
+        "footer-bg-note",
+        state.trayActive
+          ? "Closing this window hides to the system tray (fleet keeps running). Click Quit to stop the fleet and exit."
+          : "Closing this window keeps the fleet running. Click Quit to stop the fleet and exit."
+      );
       const quitBtnInit = $("btn-quit-gui");
       if (quitBtnInit) {
         quitBtnInit.title = "Stop fleet and quit LeftToSolve Fleet";
@@ -18715,29 +18719,8 @@
     initHelpPopovers();
     initCrossTabSync();
 
-    window.addEventListener("pagehide", (ev) => {
+    window.addEventListener("pagehide", () => {
       flushPendingUiPrefs({ keepalive: true });
-      if (
-        !state.serverStopped &&
-        !state.sessionExpired &&
-        authToken &&
-        !(ev && ev.persisted)
-      ) {
-        try {
-          fetch("/api/ui/client-closing", {
-            method: "POST",
-            keepalive: true,
-            credentials: "same-origin",
-            headers: {
-              "Content-Type": "application/json",
-              "X-LTS-Token": authToken,
-            },
-            body: "{}",
-          }).catch(() => {});
-        } catch (_e) {
-          // Ignore closing notification failures.
-        }
-      }
     });
     window.addEventListener("beforeunload", (ev) => {
       flushPendingUiPrefs({ keepalive: true });

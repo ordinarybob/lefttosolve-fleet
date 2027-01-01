@@ -1,4 +1,4 @@
-"""Regression tests for single-path app close, Quit, and tray stop semantics."""
+"""Regression tests for tray-hide on X, full-fleet stop on Quit, and tray stop semantics."""
 from __future__ import annotations
 
 import contextlib
@@ -166,16 +166,7 @@ class TestAppCloseAndQuit(unittest.TestCase):
         finally:
             self._stop_raw_server(srv, t)
 
-    def _run_managed_server(
-        self,
-        *,
-        grace_sec: float = 0.35,
-    ) -> tuple[
-        threading.Thread,
-        list[gui_server.FleetGuiServer],
-        list[dict[str, object]],
-        contextlib.ExitStack,
-    ]:
+    def test_run_gui_server_stays_alive_in_tray_until_quit(self) -> None:
         orig_create = gui_server.create_gui_server
         srv_box: list[gui_server.FleetGuiServer] = []
         stop_calls: list[dict[str, object]] = []
@@ -191,10 +182,17 @@ class TestAppCloseAndQuit(unittest.TestCase):
             srv_box.append(s)
             return s
 
+        class _FakeTray:
+            def start(self) -> bool:
+                return True
+
+            def stop(self) -> None:
+                return None
+
         stack = contextlib.ExitStack()
         for p in (
-            mock.patch.object(gui_server, "_WINDOW_CLOSE_RELOAD_GRACE_SEC", grace_sec),
             mock.patch.object(gui_server, "create_gui_server", side_effect=_wrap_create),
+            mock.patch.object(gui_server, "create_tray_controller", return_value=_FakeTray()),
             mock.patch.object(gui_server, "launch_ui_window", return_value=(True, "default-browser", None)),
             mock.patch.object(gui_server, "close_existing_ui_windows", return_value=0),
             mock.patch.object(gui_server, "_enum_ui_windows", return_value=[]),
@@ -211,52 +209,38 @@ class TestAppCloseAndQuit(unittest.TestCase):
                 "open_browser": True,
                 "allow_multiple": False,
                 "reuse_existing": False,
-                "enable_tray": False,
+                "enable_tray": True,
             },
             daemon=True,
         )
         t.start()
-        dl = time.monotonic() + 5.0
-        while (not srv_box or not srv_box[0]._serving_event.is_set()) and time.monotonic() < dl:
-            time.sleep(0.02)
-        self.assertEqual(len(srv_box), 1)
-        msrv = srv_box[0]
-        msrv.mark_ui_launch(False)
-        msrv.ui_launch_grace_remaining = lambda ttl_sec=0.0: 0.0  # type: ignore[method-assign]
-        return t, srv_box, stop_calls, stack
-
-    def test_window_close_stops_fleet_and_exits(self) -> None:
-        t, srv_box, stop_calls, stack = self._run_managed_server(grace_sec=0.3)
-        msrv = srv_box[0]
         try:
+            dl = time.monotonic() + 5.0
+            while (not srv_box or not srv_box[0]._serving_event.is_set()) and time.monotonic() < dl:
+                time.sleep(0.02)
+            self.assertEqual(len(srv_box), 1)
+            msrv = srv_box[0]
+
+            # Connect UI client, then confirm no window-close auto-shutdown occurs while running in tray
             st, _ = _get_json(msrv.bound_port, "/api/bootstrap", headers={"X-LTS-Token": msrv.auth_token})
             self.assertEqual(st, 200)
-            st2, d2 = _post_json(msrv.bound_port, "/api/ui/client-closing", {}, headers={"X-LTS-Token": msrv.auth_token})
+            time.sleep(0.5)
+            self.assertTrue(t.is_alive(), "Server must stay alive in tray until Quit is requested")
+            self.assertEqual(stop_calls, [])
+
+            # Explicit Quit (/api/shutdown) stops entire fleet and exits server
+            st2, d2 = _post_json(msrv.bound_port, "/api/shutdown", {}, headers={"X-LTS-Token": msrv.auth_token})
             self.assertEqual(st2, 200)
             self.assertTrue(d2["ok"])
+            self.assertTrue(d2["stopping"])
             t.join(timeout=4.0)
-            self.assertFalse(t.is_alive(), "Expected server to stop fleet and exit after window close")
+            self.assertFalse(t.is_alive(), "Server must exit after Quit (/api/shutdown)")
             self.assertEqual(len(stop_calls), 1)
             self.assertTrue(stop_calls[0].get("include_overseers"))
             self.assertTrue(stop_calls[0].get("include_pools"))
         finally:
-            msrv.stop_event.set()
-            t.join(timeout=3.0)
-            stack.__exit__(None, None, None)
-
-    def test_window_reload_cancels_pending_shutdown(self) -> None:
-        t, srv_box, stop_calls, stack = self._run_managed_server(grace_sec=0.45)
-        msrv = srv_box[0]
-        try:
-            _get_json(msrv.bound_port, "/api/bootstrap", headers={"X-LTS-Token": msrv.auth_token})
-            _post_json(msrv.bound_port, "/api/ui/client-closing", {}, headers={"X-LTS-Token": msrv.auth_token})
-            st, _ = _get_json(msrv.bound_port, "/")
-            self.assertEqual(st, 200)
-            time.sleep(0.8)
-            self.assertTrue(t.is_alive(), "Reload must cancel window-close shutdown")
-            self.assertEqual(stop_calls, [])
-        finally:
-            msrv.stop_event.set()
+            if srv_box:
+                srv_box[0].stop_event.set()
             t.join(timeout=3.0)
             stack.__exit__(None, None, None)
 
