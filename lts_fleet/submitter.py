@@ -7076,6 +7076,7 @@ def run_submitter_daemon(
     flush_min: int | None = None,
     flush_idle: int | None = None,
     once: bool = False,
+    flush_only: bool = False,
 ) -> int:
     """Dedicated background submitter loop draining `handoff/pending` and flushing batches cleanly."""
     cfg.paths.ensure_runtime_dirs()
@@ -7200,7 +7201,8 @@ def run_submitter_daemon(
         last_periodic_maint = last_log_rotate
         last_dead_adopt = last_log_rotate
         batch_dir = sub_oma / ".oma" / "batch"
-        _recover_orphaned_processing(cfg, safe_sub, sub_oma, watchdog_sec=watchdog_sec)
+        if not flush_only:
+            _recover_orphaned_processing(cfg, safe_sub, sub_oma, watchdog_sec=watchdog_sec)
         prune_verify_cache(cfg)
 
         backend = load_backend(cfg)
@@ -7428,6 +7430,17 @@ def run_submitter_daemon(
                     last_periodic_maint = now_maint
                 hb_state["state"] = "idle"
                 _write_hb()
+
+                if flush_only:
+                    q_top = _count_tsv_rows(batch_dir / "queue.tsv")
+                    s_top = _count_tsv_rows(batch_dir / "sending.tsv")
+                    unsent_top = q_top + s_top
+                    if unsent_top < 1:
+                        return 0
+                    _did_flush_top, _lock_busy_top, send_failed_top = _try_flush_batch(
+                        q_top, s_top, unsent_top, wait_lock_sec=30.0
+                    )
+                    return 1 if send_failed_top else 0
 
                 # Drain ready sending/queued backlogs BEFORE claiming more handoffs so busy submitters
                 # do not pile new verifications on top of stranded batches.

@@ -210,7 +210,8 @@ class TestStartupAndCooldownFixes(unittest.TestCase):
         self.assertIn("submitter", cmd)
         self.assertIn("--name", cmd)
         self.assertIn("submitter-11", cmd)
-        self.assertIn("--once", cmd)
+        self.assertIn("--flush-only", cmd)
+        self.assertNotIn("--once", cmd)
         self.assertTrue(first_kwargs.get("below_normal"))
         self.assertEqual(first_kwargs.get("cwd"), self.cfg.paths.root)
         self.assertEqual(first_kwargs.get("log_path"), self.cfg.paths.daemon_logs_dir / "submitter-11.log")
@@ -383,6 +384,40 @@ class TestStartupAndCooldownFixes(unittest.TestCase):
                 self.cfg, sub_oma, sub_fc, watchdog_sec=300, skip_pre_fetch=True, batch_send_limit=4
             )
         self.assertEqual(captured, ["25"])
+
+    def test_run_submitter_daemon_flush_only_drains_queue_without_claiming_pending(self) -> None:
+        from lts_fleet import submitter
+
+        sub_oma = self.cfg.paths.submitter_oma("submitter-13")
+        bdir = sub_oma / ".oma" / "batch"
+        bdir.mkdir(parents=True, exist_ok=True)
+        q_file = bdir / "queue.tsv"
+        q_file.write_text("1700000000\tproofs/stranded.lean\t" + "a" * 40 + "\tstranded\tnone\n", encoding="utf-8")
+
+        pend_dir = self.cfg.paths.handoff_pending
+        pend_dir.mkdir(parents=True, exist_ok=True)
+        pend_ticket = pend_dir / "1700000001_1_abc_solver-a_new_prob.json"
+        pend_ticket.write_text(
+            json.dumps({"problem": "new_prob", "worker": "solver-a", "solver": "a", "kind": "proof"}),
+            encoding="utf-8",
+        )
+
+        def _fake_send(_cfg, _oma, _fc, _wd, **_kwargs):
+            q_file.unlink(missing_ok=True)
+            return 0, "sent ok"
+
+        fake_backend = mock.Mock(name="stub_backend")
+        fake_backend.name = "stub"
+        with (
+            mock.patch("lts_fleet.submitter.load_backend", return_value=fake_backend),
+            mock.patch("lts_fleet.submitter._run_oma_send", side_effect=_fake_send) as m_send,
+        ):
+            rc = submitter.run_submitter_daemon(self.cfg, sub_name="submitter-13", flush_only=True)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(m_send.call_count, 1)
+        self.assertFalse(q_file.exists())
+        self.assertTrue(pend_ticket.exists())
 
 
 if __name__ == "__main__":

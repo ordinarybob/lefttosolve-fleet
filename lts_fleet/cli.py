@@ -4058,6 +4058,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument("--flush-min", type=int, default=None)
     p_sub.add_argument("--flush-idle", type=int, default=None)
     p_sub.add_argument("--once", action="store_true")
+    p_sub.add_argument(
+        "--flush-only",
+        action="store_true",
+        help="Flush existing batch queue/sending rows without claiming new handoffs, then exit",
+    )
 
     # refresher daemon
     p_ref = sub.add_parser("refresher", help="Run periodic background queue refresher daemon")
@@ -5016,6 +5021,7 @@ def main(argv: list[str] | None = None) -> int:
                 flush_min=args.flush_min,
                 flush_idle=args.flush_idle,
                 once=args.once,
+                flush_only=bool(getattr(args, "flush_only", False)),
             )
         if args.command == "refresher":
             return _cmd_refresher(cfg, args)

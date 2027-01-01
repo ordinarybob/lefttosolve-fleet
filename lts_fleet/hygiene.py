@@ -4022,7 +4022,7 @@ def _drain_stranded_offline_submitters(
                 "submitter",
                 "--name",
                 sname,
-                "--once",
+                "--flush-only",
             ]
         )
         proc, _ = daemon_ctl._spawn_detached_with_meta(
