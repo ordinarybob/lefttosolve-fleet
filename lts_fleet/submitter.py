@@ -4133,7 +4133,7 @@ def _find_unmerged_parent_reductions(
     git_bin: str,
     git_env: dict[str, str],
 ) -> tuple[list[str], bool]:
-    """Return `(missing_parent_reductions, has_upstream_main_ref)` for a standalone problem ID."""
+    """Return `(missing_parent_reductions, has_upstream_main_ref)` using tree-only `git ls-tree`."""
     chk = run_managed_subprocess(
         [git_bin, "-C", str(sub_oma), "rev-parse", "--verify", "-q", "refs/remotes/upstream/main"],
         env=git_env,
@@ -4141,8 +4141,8 @@ def _find_unmerged_parent_reductions(
     )
     if chk.returncode != 0:
         return [], False
+    candidates: list[str] = []
     seen: set[str] = set()
-    missing: list[str] = []
     for base_id, branch in all_parent_branches(problem_id):
         if not base_id or not branch:
             continue
@@ -4150,13 +4150,21 @@ def _find_unmerged_parent_reductions(
         if red_id == problem_id or red_id in seen or not is_reduction_id(red_id):
             continue
         seen.add(red_id)
-        ex = run_managed_subprocess(
-            [git_bin, "-C", str(sub_oma), "cat-file", "-e", f"refs/remotes/upstream/main:reductions/{red_id}.lean"],
-            env=git_env,
-            timeout=10,
-        )
-        if ex.returncode != 0:
-            missing.append(red_id)
+        candidates.append(red_id)
+    if not candidates:
+        return [], True
+    rel_paths = [f"reductions/{red_id}.lean" for red_id in candidates]
+    ls_env = dict(git_env)
+    ls_env["GIT_NO_LAZY_FETCH"] = "1"
+    ex = run_managed_subprocess(
+        [git_bin, "-C", str(sub_oma), "ls-tree", "--name-only", "refs/remotes/upstream/main", "--", *rel_paths],
+        env=ls_env,
+        timeout=10,
+    )
+    if ex.returncode != 0:
+        return [], False
+    present = {line.strip().replace("\\", "/") for line in (ex.stdout or "").splitlines() if line.strip()}
+    missing = [red_id for red_id in candidates if f"reductions/{red_id}.lean" not in present]
     return missing, True
 
 

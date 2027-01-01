@@ -302,14 +302,16 @@ class SelfHealingAndProfileTests(unittest.TestCase):
             )
         self.assertEqual((missing, has_ref), ([], False))
 
-        # upstream/main exists and R1.lean is missing while R1.H1.R2 exists
+        # upstream/main exists: ls-tree --name-only runs with GIT_NO_LAZY_FETCH=1 (never cat-file blob fetch)
+        seen_cmds: list[list[str]] = []
+        seen_envs: list[dict[str, str]] = []
+
         def fake_git(cmd, env=None, timeout=10):
+            seen_cmds.append(list(cmd))
+            seen_envs.append(dict(env or {}))
             if "rev-parse" in cmd:
-                return mock.Mock(returncode=0)
-            target = cmd[-1]
-            if target.endswith("oeis-a123.R1.lean"):
-                return mock.Mock(returncode=1)
-            return mock.Mock(returncode=0)
+                return mock.Mock(returncode=0, stdout="abc123\n")
+            return mock.Mock(returncode=0, stdout="reductions/oeis-a123.R1.H1.R2.lean\n")
 
         with mock.patch.object(submitter, "run_managed_subprocess", side_effect=fake_git):
             missing, has_ref = submitter._find_unmerged_parent_reductions(
@@ -317,6 +319,21 @@ class SelfHealingAndProfileTests(unittest.TestCase):
             )
         self.assertTrue(has_ref)
         self.assertEqual(missing, ["oeis-a123.R1"])
+        self.assertIn("ls-tree", seen_cmds[-1])
+        self.assertNotIn("cat-file", seen_cmds[-1])
+        self.assertEqual(seen_envs[-1].get("GIT_NO_LAZY_FETCH"), "1")
+
+        # ls-tree failure returns ([], False) instead of falsely refusing a valid parent
+        def fake_git_fail(cmd, env=None, timeout=10):
+            if "rev-parse" in cmd:
+                return mock.Mock(returncode=0, stdout="abc123\n")
+            return mock.Mock(returncode=128, stdout="")
+
+        with mock.patch.object(submitter, "run_managed_subprocess", side_effect=fake_git_fail):
+            missing_f, has_ref_f = submitter._find_unmerged_parent_reductions(
+                sub_oma, "oeis-a123.R1.H1.R2.H1", git_bin="git", git_env={}
+            )
+        self.assertEqual((missing_f, has_ref_f), ([], False))
 
     def test_python3_shim_fast_upstream_rewrite_and_passthrough(self) -> None:
         bash = self.cfg.resolve_bash()
