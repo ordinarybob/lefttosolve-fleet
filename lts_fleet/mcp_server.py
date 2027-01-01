@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import ctypes
+import gc
 import importlib
 import inspect
 import io
@@ -2857,6 +2858,8 @@ class FleetMcpDispatcher:
                 is_error = True
 
         result = _redact_mcp_result(result, tool_name=tool_name)
+        if tool_name in ("fleet_next_targets", "fleet_hygiene_snapshot", "fleet_overseer_spot_check"):
+            gc.collect()
 
         captured_out = out_buf.getvalue().strip()
         captured_err = err_buf.getvalue().strip()

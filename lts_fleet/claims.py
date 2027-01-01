@@ -195,6 +195,13 @@ _MAX_COOLDOWN_FUTURE_SEC = 604800.0
 _MAX_NOTE_SCAN_SUBSTR_SKIP = True
 _LS_TREE_ROOT_CACHE_LOCK = threading.Lock()
 _LS_TREE_ROOT_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, set[str]], dict[str, set[str]]]] = {}
+_LS_TREE_ROOT_CACHE_MAX_ENTRIES = 2
+_LS_TREE_ROOT_SCOPED_CACHE: dict[
+    tuple[str, str],
+    tuple[str, dict[str, tuple[float, frozenset[str], frozenset[str]]]],
+] = {}
+_LS_TREE_ROOT_SCOPED_MAX_ROOTS = 128
+_LS_TREE_ROOT_SCOPED_MAX_SCOPES = 4
 _LS_TREE_ROOT_CACHE_TTL_SEC = 30.0
 _TWINS_WARNED_SIG: set[tuple[str, int, int]] = set()
 _TWINS_WARN_LOCK = threading.Lock()
@@ -3391,6 +3398,140 @@ def _extract_claim_hyp_names(path: Path) -> list[str]:
     return sorted(bodies.keys(), key=lambda h: int(h[1:]))
 
 
+def _load_ls_tree_for_roots(
+    oma_root: Path,
+    git_bin: str,
+    ref: str,
+    sha: str,
+    rel_roots: set[str] | frozenset[str],
+) -> tuple[set[str], set[str]]:
+    """Stream `git ls-tree` keeping only filenames belonging to `rel_roots` (evicts stale SHAs)."""
+    wanted = {r for r in rel_roots if r}
+    if not wanted:
+        return set(), set()
+    try:
+        root_key = str(oma_root.resolve())
+    except OSError:
+        root_key = str(oma_root)
+    scope_key = (root_key, ref)
+    now_mono = time.monotonic()
+    union_proofs: set[str] = set()
+    union_reds: set[str] = set()
+    missing: list[str] = []
+
+    with _LS_TREE_ROOT_CACHE_LOCK:
+        scope_ent = _LS_TREE_ROOT_SCOPED_CACHE.get(scope_key)
+        if scope_ent is None or scope_ent[0] != sha:
+            entries: dict[str, tuple[float, frozenset[str], frozenset[str]]] = {}
+        else:
+            entries = scope_ent[1]
+        for rt in wanted:
+            hit = entries.get(rt)
+            if hit is not None and (now_mono - hit[0]) < _LS_TREE_ROOT_CACHE_TTL_SEC:
+                union_proofs.update(hit[1])
+                union_reds.update(hit[2])
+            else:
+                missing.append(rt)
+
+    if not missing:
+        return union_proofs, union_reds
+
+    missing_set = set(missing)
+    fetched_proofs: dict[str, set[str]] = {rt: set() for rt in missing}
+    fetched_reds: dict[str, set[str]] = {rt: set() for rt in missing}
+    proof_exact = {f"proofs/{r}.lean".encode("utf-8") for r in missing}
+    proof_prefs = tuple(f"proofs/{r}.".encode("utf-8") for r in missing)
+    red_prefs = tuple(f"reductions/{r}.".encode("utf-8") for r in missing)
+    timed_out = False
+    proc: subprocess.Popen[bytes] | None = None
+    timer: threading.Timer | None = None
+    ok = False
+    try:
+        proc = subprocess.Popen(
+            [git_bin, "-C", str(oma_root), "ls-tree", "-r", "--name-only", ref, "proofs", "reductions"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            **hidden_subprocess_kwargs(),
+        )
+
+        def _kill_proc() -> None:
+            nonlocal timed_out
+            timed_out = True
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+        timer = threading.Timer(15.0, _kill_proc)
+        timer.daemon = True
+        timer.start()
+        if proc.stdout is not None:
+            for raw in proc.stdout:
+                line = raw.rstrip(b"\r\n")
+                if not line.endswith(b".lean"):
+                    continue
+                if line in proof_exact or line.startswith(proof_prefs):
+                    stem = line[7:-5].decode("utf-8", errors="replace")
+                    if not is_reduction_id(stem):
+                        rt = _STRIP_REDUCTION_SUFFIX_RE.sub("", stem)
+                        if rt in missing_set:
+                            fetched_proofs[rt].add(stem)
+                elif line.startswith(red_prefs):
+                    stem = line[11:-5].decode("utf-8", errors="replace")
+                    rt = _STRIP_REDUCTION_SUFFIX_RE.sub("", stem)
+                    if rt in missing_set:
+                        fetched_reds[rt].add(stem)
+        ok = True
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                ok = False
+
+    if ok and not timed_out and proc is not None and proc.returncode == 0:
+        for rt in missing:
+            union_proofs.update(fetched_proofs[rt])
+            union_reds.update(fetched_reds[rt])
+        with _LS_TREE_ROOT_CACHE_LOCK:
+            cur_scope = _LS_TREE_ROOT_SCOPED_CACHE.get(scope_key)
+            if cur_scope is None or cur_scope[0] != sha:
+                cur_entries: dict[str, tuple[float, frozenset[str], frozenset[str]]] = {}
+            else:
+                cur_entries = cur_scope[1]
+            # Drop expired entries before adding new ones so cache stays tiny.
+            expired = [k for k, v in cur_entries.items() if (now_mono - v[0]) >= _LS_TREE_ROOT_CACHE_TTL_SEC]
+            for k in expired:
+                cur_entries.pop(k, None)
+            for rt in missing:
+                cur_entries[rt] = (now_mono, frozenset(fetched_proofs[rt]), frozenset(fetched_reds[rt]))
+            while len(cur_entries) > _LS_TREE_ROOT_SCOPED_MAX_ROOTS:
+                oldest_rt = min(cur_entries, key=lambda k: cur_entries[k][0])
+                cur_entries.pop(oldest_rt, None)
+            while (
+                scope_key not in _LS_TREE_ROOT_SCOPED_CACHE
+                and len(_LS_TREE_ROOT_SCOPED_CACHE) >= _LS_TREE_ROOT_SCOPED_MAX_SCOPES
+            ):
+                first_key = next(iter(_LS_TREE_ROOT_SCOPED_CACHE))
+                _LS_TREE_ROOT_SCOPED_CACHE.pop(first_key, None)
+            _LS_TREE_ROOT_SCOPED_CACHE[scope_key] = (sha, cur_entries)
+    return union_proofs, union_reds
+
+
 def _load_ls_tree_index_by_root(
     oma_root: Path,
     git_bin: str,
@@ -3435,8 +3576,12 @@ def _load_ls_tree_index_by_root(
     except (OSError, subprocess.SubprocessError):
         return proofs_by_root, reds_by_root
     with _LS_TREE_ROOT_CACHE_LOCK:
-        if len(_LS_TREE_ROOT_CACHE) >= 16:
-            _LS_TREE_ROOT_CACHE.clear()
+        stale_keys = [k for k in _LS_TREE_ROOT_CACHE if k[0] == root_key and k[1] == ref]
+        for k in stale_keys:
+            _LS_TREE_ROOT_CACHE.pop(k, None)
+        while len(_LS_TREE_ROOT_CACHE) >= _LS_TREE_ROOT_CACHE_MAX_ENTRIES:
+            oldest_k = min(_LS_TREE_ROOT_CACHE, key=lambda k: _LS_TREE_ROOT_CACHE[k][0])
+            _LS_TREE_ROOT_CACHE.pop(oldest_k, None)
         _LS_TREE_ROOT_CACHE[cache_key] = (now_mono, proofs_by_root, reds_by_root)
     return proofs_by_root, reds_by_root
 
@@ -3473,10 +3618,9 @@ def _check_transitive_parallel_closure(
     pending_solved: set[str] = set()
 
     if ref:
-        p_map, r_map = _load_ls_tree_index_by_root(oma_root, git_bin, ref, sha)
-        for rt in rel_roots:
-            verified_solved.update(p_map.get(rt, ()))
-            root_reds.update(r_map.get(rt, ()))
+        p_set, r_set = _load_ls_tree_for_roots(oma_root, git_bin, ref, sha, rel_roots)
+        verified_solved.update(p_set)
+        root_reds.update(r_set)
     else:
         for subdir, target_set, exact_root in (
             ("proofs", verified_solved, True),

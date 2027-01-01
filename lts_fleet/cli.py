@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import gc
 import inspect
 import io
 import json
@@ -1211,6 +1212,8 @@ def _cmd_refresher(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 safe_err = redact_text_secrets(str(exc))
                 _write_refresher_heartbeat(cfg, backend_name=backend.name, last_error=safe_err)
                 print(f"[refresh] ERROR: {safe_err}", file=sys.stderr, flush=True)
+            finally:
+                gc.collect()
             if args.once:
                 return 1 if had_error else 0
             try:

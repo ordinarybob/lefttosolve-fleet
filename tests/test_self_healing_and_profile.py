@@ -784,6 +784,75 @@ class SelfHealingAndProfileTests(unittest.TestCase):
         third = hygiene._nudge_claim_shopping_workers(self.cfg, audit_report=rep, now=now + 1801.0, state=st)
         self.assertEqual(third, ["a"])
 
+    def test_ls_tree_for_roots_filters_and_evicts_stale_shas(self) -> None:
+        from lts_fleet import claims
+
+        oma_dir = self.root / "oma_ls"
+        oma_dir.mkdir(parents=True, exist_ok=True)
+        raw_lines = [
+            b"proofs/oeis-a1.lean\n",
+            b"proofs/oeis-a1.R1.H1.lean\n",
+            b"proofs/oeis-a1.R1.lean\n",  # reduction id in proofs/ -> ignored
+            b"proofs/oeis-a1.variant.R1.H1.lean\n",  # sibling root prefix -> ignored
+            b"reductions/oeis-a1.R1.lean\n",
+            b"reductions/oeis-a1.variant.R1.lean\n",  # sibling root prefix -> ignored
+            b"proofs/other-root.lean\n",
+        ]
+
+        class _FakeStdout(io.BytesIO):
+            pass
+
+        class _FakeProc:
+            def __init__(self, lines: list[bytes]) -> None:
+                self.stdout = _FakeStdout(b"".join(lines))
+                self.returncode = 0
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+            def kill(self) -> None:
+                pass
+
+        popen_calls: list[list[str]] = []
+
+        def _fake_popen(cmd, **_kw):
+            popen_calls.append(list(cmd))
+            return _FakeProc(raw_lines)
+
+        with claims._LS_TREE_ROOT_CACHE_LOCK:
+            claims._LS_TREE_ROOT_SCOPED_CACHE.clear()
+            claims._LS_TREE_ROOT_CACHE.clear()
+
+        with mock.patch.object(claims.subprocess, "Popen", side_effect=_fake_popen):
+            p1, r1 = claims._load_ls_tree_for_roots(oma_dir, "git", "refs/test", "sha1", {"oeis-a1"})
+            self.assertEqual(p1, {"oeis-a1", "oeis-a1.R1.H1"})
+            self.assertEqual(r1, {"oeis-a1.R1"})
+            self.assertEqual(len(popen_calls), 1)
+
+            # Same SHA + root hits cache without spawning git again
+            p2, r2 = claims._load_ls_tree_for_roots(oma_dir, "git", "refs/test", "sha1", {"oeis-a1"})
+            self.assertEqual((p2, r2), (p1, r1))
+            self.assertEqual(len(popen_calls), 1)
+
+            # Advancing SHA drops stale sha1 entries immediately
+            p3, r3 = claims._load_ls_tree_for_roots(oma_dir, "git", "refs/test", "sha2", {"oeis-a1"})
+            self.assertEqual((p3, r3), (p1, r1))
+            self.assertEqual(len(popen_calls), 2)
+            scope_key = (str(oma_dir.resolve()), "refs/test")
+            self.assertEqual(claims._LS_TREE_ROOT_SCOPED_CACHE[scope_key][0], "sha2")
+
+        # Direct _load_ls_tree_index_by_root also evicts previous SHAs for the same (root, ref)
+        fake_res = mock.Mock(returncode=0, stdout="proofs/oeis-a1.lean\nreductions/oeis-a1.R1.lean\n")
+        with mock.patch.object(claims.subprocess, "run", return_value=fake_res):
+            for i in range(5):
+                claims._load_ls_tree_index_by_root(oma_dir, "git", "refs/test", f"sha_idx_{i}")
+        self.assertEqual(len(claims._LS_TREE_ROOT_CACHE), 1)
+        only_key = next(iter(claims._LS_TREE_ROOT_CACHE))
+        self.assertEqual(only_key[2], "sha_idx_4")
+
 
 if __name__ == "__main__":
     unittest.main()

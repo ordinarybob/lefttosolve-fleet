@@ -137,6 +137,7 @@ _VERIFY_CACHE_MAX_ENTRIES = 500
 _TICKET_PROBE_CACHE_TTL_SEC = 1.5
 _DEFERRED_TICKET_UNLINKS: set[Path] = set()
 _DEFERRED_TICKET_LOCK = threading.Lock()
+_SYNC_STAT_CACHE_MAX = 4096
 _SYNC_STAT_CACHE: dict[tuple[str, str], tuple[int, int, int, int]] = {}
 _TRACKED_STATEMENTS_CACHE: set[tuple[str, str, int, int]] = set()
 _SYNC_CACHE_LOCK = threading.Lock()
@@ -689,12 +690,16 @@ def _atomic_copy_if_changed(src: Path, dst: Path) -> bool:
                 return False
         if dst_st.st_size == src_st.st_size and _sha256_file(src) == _sha256_file(dst):
             with _SYNC_CACHE_LOCK:
+                if len(_SYNC_STAT_CACHE) >= _SYNC_STAT_CACHE_MAX:
+                    _SYNC_STAT_CACHE.clear()
                 _SYNC_STAT_CACHE[cache_key] = sig
             return False
     atomic_write_bytes(dst, src.read_bytes())
     try:
         new_dst_st = dst.stat()
         with _SYNC_CACHE_LOCK:
+            if len(_SYNC_STAT_CACHE) >= _SYNC_STAT_CACHE_MAX:
+                _SYNC_STAT_CACHE.clear()
             _SYNC_STAT_CACHE[cache_key] = (
                 src_st.st_mtime_ns,
                 src_st.st_size,
@@ -875,6 +880,8 @@ def _sync_prereqs_to_submitters(
                 if stmt_changed or not already_tracked:
                     if index_track_upstream_statement(cfg, t_oma, root_id, _holds_checkout_lock=True):
                         with _SYNC_CACHE_LOCK:
+                            if len(_TRACKED_STATEMENTS_CACHE) >= _SYNC_STAT_CACHE_MAX:
+                                _TRACKED_STATEMENTS_CACHE.clear()
                             _TRACKED_STATEMENTS_CACHE.add(t_key)
                     else:
                         ok = False
