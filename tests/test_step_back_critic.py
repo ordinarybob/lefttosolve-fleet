@@ -1,0 +1,303 @@
+"""Regression tests for Blind Step-Back Critic, harvest ban, and rescue caps/guards."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from lts_fleet import claims, overseer, profile_sync, rescue, step_back_critic, systematize
+from lts_fleet.config import FleetConfig
+
+
+class StepBackCriticAndGuardsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        ws = self.root / "ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        cfg_path = ws / "fleet.config.json"
+        self.cfg = FleetConfig(
+            {
+                "schema_version": 2,
+                "github_handle": "demo-user",
+                "aggressiveness": "balanced",
+                "pools": [
+                    {
+                        "name": "default",
+                        "harness": "codex",
+                        "model": "default",
+                        "effort": "high",
+                        "workers": 2,
+                        "tier": "any",
+                        "worker_names": ["a", "b"],
+                    },
+                    {
+                        "name": "claude-code",
+                        "harness": "claude-code",
+                        "model": "claude-opus-5-6",
+                        "effort": "xhigh",
+                        "workers": 2,
+                        "tier": "any",
+                        "worker_names": ["m", "n"],
+                    },
+                ],
+                "discovery": {"statement_auditor": False, "max_depth": 3, "block_depth_gte": 4},
+            },
+            cfg_path,
+        )
+        cfg_path.write_text(json.dumps(self.cfg.data, indent=2), encoding="utf-8")
+        self.cfg.paths.ensure_runtime_dirs()
+        (self.cfg.paths.oma_root / "data").mkdir(parents=True, exist_ok=True)
+        (self.cfg.paths.oma_root / "statements").mkdir(parents=True, exist_ok=True)
+        (self.cfg.paths.oma_root / "reductions").mkdir(parents=True, exist_ok=True)
+        (self.cfg.paths.oma_root / "proofs").mkdir(parents=True, exist_ok=True)
+        profile_sync._OWN_REDS_CACHE.clear()
+        rescue._CATALOG_KIND_CACHE.clear()
+
+    def tearDown(self) -> None:
+        profile_sync._OWN_REDS_CACHE.clear()
+        rescue._CATALOG_KIND_CACHE.clear()
+        self._tmp.cleanup()
+
+    def test_harvest_permanently_blocks_unclosed_reduction_and_allows_closed_and_general(self) -> None:
+        done_dir = self.cfg.paths.handoff_done
+        done_dir.mkdir(parents=True, exist_ok=True)
+        (done_dir / "uncl.json").write_text(
+            json.dumps({
+                "worker": "a",
+                "declared_hyps": {"openfarm.R1": ["H1", "H2", "H3"]},
+                "items": [{"problem": "openfarm.R1", "kind": "reduction"}],
+            }),
+            encoding="utf-8",
+        )
+        (done_dir / "closed.json").write_text(
+            json.dumps({
+                "worker": "a",
+                "declared_hyps": {"goodred.R1": ["H1", "H2"]},
+                "items": [{"problem": "goodred.R1", "kind": "reduction"}],
+            }),
+            encoding="utf-8",
+        )
+        site_fp = self.cfg.paths.submitter_oma("submitter") / ".oma" / "batch" / "site.tsv"
+        site_fp.parent.mkdir(parents=True, exist_ok=True)
+        now_i = int(time.time())
+        site_fp.write_text(
+            "\n".join([
+                f"{now_i}\taaa111\tproofs/openfarm.R1.H1.lean\treceipt 1",
+                f"{now_i}\taaa222\tproofs/goodred.R1.H1.lean\treceipt 2",
+                f"{now_i}\taaa333\tproofs/goodred.R1.H2.lean\treceipt 3",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        profile_sync._OWN_REDS_CACHE.clear()
+
+        with self.assertRaisesRegex(ValueError, "unclosed partial reduction"):
+            systematize.log_sys_harvest(
+                self.cfg,
+                "a",
+                "Bernoulli trick from openfarm.R1",
+                3,
+                ["docs/LOCAL_PATTERNS.md"],
+                "smoke ok",
+            )
+
+        rec_closed = systematize.log_sys_harvest(
+            self.cfg,
+            "a",
+            "Closed helper from goodred.R1",
+            3,
+            ["docs/LOCAL_PATTERNS.md"],
+            "smoke ok",
+        )
+        self.assertEqual(rec_closed["type"], "harvest")
+
+        rec_general = systematize.log_sys_harvest(
+            self.cfg,
+            "a",
+            "Generic omega prepass",
+            3,
+            ["docs/LOCAL_PATTERNS.md"],
+            "smoke ok",
+        )
+        self.assertEqual(rec_general["type"], "harvest")
+
+    def test_rescue_deep_open_guard_cap_eviction_and_36h_ttl(self) -> None:
+        cat_p = self.cfg.paths.oma_root / "data" / "catalog.json"
+        cat_p.write_text(
+            json.dumps({
+                "problems": [
+                    {"id": "open-conj", "kind": "open"},
+                    {"id": "known-prob", "kind": "known"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        draft = self.root / "draft.lean"
+        draft.write_text(
+            "lemma h1 : 1 + 1 = 2 := rfl\ntheorem OMA.solution : 2 + 2 = 4 := by sorry\n",
+            encoding="utf-8",
+        )
+
+        # Depth >= 2 open-conjecture rescue refused
+        r_open = rescue.create_rescue_bundle(self.cfg, "a", "open-conj.R1.H1.R1.H1", draft)
+        self.assertFalse(r_open["ok"])
+        self.assertEqual(r_open["reason"], "deep_open_rescue_blocked")
+
+        # Depth 1 open-conjecture rescue allowed
+        r_open_d1 = rescue.create_rescue_bundle(self.cfg, "a", "open-conj.R1.H1", draft)
+        self.assertTrue(r_open_d1["ok"])
+
+        # Depth >= 2 known-problem rescue allowed
+        r_known_d2 = rescue.create_rescue_bundle(self.cfg, "a", "known-prob.R1.H1.R1.H1", draft)
+        self.assertTrue(r_known_d2["ok"])
+
+        # Cap enforcement: preserve active claim and shallow rescues, evict deep unclaimed oldest
+        self.assertTrue(rescue.create_rescue_bundle(self.cfg, "a", "k2.R1.H1.R1.H1.R1.H1", draft)["ok"])
+        self.assertTrue(rescue.create_rescue_bundle(self.cfg, "a", "k3.R1.H1.R1.H1", draft)["ok"])
+        claims.claim_problem(self.cfg, "a", "k2.R1.H1.R1.H1.R1.H1")
+        evicted = rescue.enforce_rescue_cap(self.cfg, max_open=2)
+        self.assertEqual(evicted, 2)
+        rdir = self.cfg.paths.claims_dir / "rescue"
+        remaining = {p.stem for p in rdir.glob("*.json")}
+        self.assertIn("open-conj.R1.H1", remaining)
+        self.assertIn("k2.R1.H1.R1.H1.R1.H1", remaining)
+
+        # 36h default TTL prune
+        old_p = rdir / "open-conj.R1.H1.json"
+        old_data = json.loads(old_p.read_text(encoding="utf-8"))
+        old_ts = time.time() - 40.0 * 3600.0
+        old_data["created_epoch"] = old_ts
+        old_data["updated_epoch"] = old_ts
+        old_p.write_text(json.dumps(old_data), encoding="utf-8")
+        os.utime(old_p, (old_ts, old_ts))
+        pruned = rescue.prune_stale_rescues(self.cfg)
+        self.assertGreaterEqual(pruned, 1)
+        self.assertFalse(old_p.exists())
+
+    def test_trigger_cadence_and_cooldown(self) -> None:
+        now = 1_800_000_000.0
+        st0 = {"last_step_back_epoch": now - 3000.0, "last_step_back_bundles": 100, "last_step_back_rescues": 50}
+        self.assertFalse(step_back_critic.evaluate_critic_trigger(self.cfg, state=st0, now=now, total_bundles=149, total_rescues_created=149)["due"])
+        self.assertTrue(step_back_critic.evaluate_critic_trigger(self.cfg, state=st0, now=now, total_bundles=150, total_rescues_created=50)["due"])
+        self.assertTrue(step_back_critic.evaluate_critic_trigger(self.cfg, state=st0, now=now, total_bundles=100, total_rescues_created=150)["due"])
+        self.assertTrue(step_back_critic.evaluate_critic_trigger(self.cfg, state=st0, now=now, total_bundles=101, total_rescues_created=50, active_since_last_sec=7200.0)["due"])
+        # 30-min cooldown blocks trigger even when >= 50 bundles landed
+        st_cd = {"last_step_back_epoch": now - 600.0, "last_step_back_bundles": 100, "last_step_back_rescues": 50}
+        self.assertEqual(
+            step_back_critic.evaluate_critic_trigger(self.cfg, state=st_cd, now=now, total_bundles=200, total_rescues_created=200)["reason"],
+            "cooldown",
+        )
+
+    def test_blind_packet_strips_identity_and_python_weights_verdict_deterministically(self) -> None:
+        # Write 10 done bundles: 2 closed + 8 unclosed; include leaky words in rescue notes
+        for i in range(2):
+            pid = f"ClosedRoot{i}"
+            (self.cfg.paths.oma_root / "statements" / f"{pid}.lean").write_text(f"theorem {pid} : True\n", encoding="utf-8")
+            (self.cfg.paths.oma_root / "proofs" / f"{pid}.lean").write_text(f"theorem {pid} : True := trivial\n", encoding="utf-8")
+            (self.cfg.paths.handoff_done / f"cl_{i}.json").write_text(
+                json.dumps({"worker": "solver-a", "problem": pid, "items": [{"problem": pid, "kind": "proof"}]}),
+                encoding="utf-8",
+            )
+        for i in range(8):
+            rid = f"Farm{i}.R1"
+            (self.cfg.paths.oma_root / "statements" / f"Farm{i}.lean").write_text(f"theorem Farm{i} : Nat.Prime 2\n", encoding="utf-8")
+            (self.cfg.paths.oma_root / "reductions" / f"{rid}.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n", encoding="utf-8")
+            (self.cfg.paths.handoff_done / f"un_{i}.json").write_text(
+                json.dumps({
+                    "worker": "solver-a",
+                    "problem": rid,
+                    "is_unclosed_partial": True,
+                    "unclosed_hyps": {rid: ["H2"]},
+                    "items": [{"problem": rid, "kind": "reduction"}, {"problem": f"{rid}.H1", "kind": "proof"}],
+                }),
+                encoding="utf-8",
+            )
+        draft = self.root / "r_draft.lean"
+        draft.write_text("lemma helper1 : 1 = 1 := rfl\ntheorem OMA.solution : 2 = 2 := by sorry\n", encoding="utf-8")
+        rescue.create_rescue_bundle(
+            self.cfg,
+            "a",
+            "Farm0.R1.H2",
+            draft,
+            attempted_notes="solver-a on codex gpt-6.3-astra hit 42 pts/hr and stopped",
+        )
+
+        pkt = step_back_critic.build_blind_evidence_packet(self.cfg, since_epoch=0.0, max_bundles=6, max_rescues=2, rng_seed=7)
+        prompt_low = pkt["prompt"].lower()
+        for forbidden in ("solver-a", "codex", "claude", "opus", "fable", "astra", "pts/hr"):
+            self.assertNotIn(forbidden, prompt_low)
+        self.assertIn('"closed_roots": 2', pkt["prompt"])
+        self.assertIn('"unclosed_reductions": 8', pkt["prompt"])
+        self.assertEqual(pkt["majority_harness"], "codex")
+
+        # Deterministic weighting (Trap #1): same 50/50 bad labels -> RED on 90%-unclosed window, GREEN on 95%-closed window
+        same_raw = {
+            "bundles": [
+                {"id": "B1", "label": "CLOSED_PROGRESS", "reason": "ok"},
+                {"id": "B2", "label": "CLOSED_PROGRESS", "reason": "ok"},
+                {"id": "B3", "label": "LATERAL_SETUP", "reason": "setup"},
+                {"id": "B4", "label": "DEAD_END_OR_SUSPECT_H", "reason": "suspect"},
+            ],
+            "rescues": [{"id": "R1", "label": "STALE_SETUP_NOISE", "reason": "noise"}],
+            "pathology": "open_tail_spray",
+            "summary": "Unclosed setup dominates.",
+            "recommended_adjustments": ["Close roots first."],
+        }
+        meta_90_unclosed = {
+            "window_mix": {"closed_roots": 10, "closed_leaves_and_subtrees": 0, "unclosed_reductions": 90, "rescues_created": 60, "rescues_closed": 0, "open_rescues_total": 60},
+            "bundle_meta": {
+                "B1": {"stratum": "closed", "problem": "c1", "depth": 0},
+                "B2": {"stratum": "closed", "problem": "c2", "depth": 0},
+                "B3": {"stratum": "unclosed", "problem": "u1", "depth": 1},
+                "B4": {"stratum": "unclosed", "problem": "u2", "depth": 1},
+            },
+            "rescue_meta": {"R1": {"problem": "u1.H2", "depth": 1}},
+        }
+        meta_95_closed = dict(meta_90_unclosed, window_mix={"closed_roots": 95, "closed_leaves_and_subtrees": 0, "unclosed_reductions": 5, "rescues_created": 1, "rescues_closed": 1, "open_rescues_total": 1})
+        self.assertEqual(step_back_critic.score_critic_verdict(same_raw, meta_90_unclosed)["health"], "RED")
+        self.assertEqual(step_back_critic.score_critic_verdict(same_raw, meta_90_unclosed)["rescue_bloat"], True)
+        self.assertEqual(step_back_critic.score_critic_verdict(same_raw, meta_95_closed)["health"], "GREEN")
+
+        # Cross-harness runner selection prefers claude-code (claude-fable-5-2) for codex-majority window
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="fake-bin"):
+            runner = step_back_critic.choose_critic_runner(self.cfg, "codex")
+        self.assertEqual(runner["harness"], "claude-code")
+        self.assertEqual(runner["model"], "claude-fable-5-2")
+        self.assertEqual(runner["effort"], "high")
+
+        # End-to-end mocked run writes verdict, history, bus event, acks state, and surfaces flags in run_audit
+        def _fake_invoke(_cfg, _prompt, **_kw):
+            return {
+                "bundles": [
+                    {"id": bid, "label": ("CLOSED_PROGRESS" if meta["stratum"] == "closed" else "LATERAL_SETUP"), "reason": "checked"}
+                    for bid, meta in pkt["bundle_meta"].items()
+                ],
+                "rescues": [
+                    {"id": rid, "label": "STALE_SETUP_NOISE", "reason": "noise"}
+                    for rid in pkt["rescue_meta"]
+                ],
+                "pathology": "open_tail_spray",
+                "summary": "Mostly lateral unclosed setup.",
+                "recommended_adjustments": ["Ship closed work only."],
+            }
+
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="fake-bin"):
+            res = step_back_critic.run_step_back_critic(self.cfg, force=True, invoke_fn=_fake_invoke)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["verdict"]["health"], "RED")
+        self.assertTrue((self.cfg.paths.claims_dir / "step_back_verdict.json").is_file())
+        self.assertTrue((self.cfg.paths.claims_dir / "step_back_history.jsonl").is_file())
+        self.assertIn("STEP_BACK_CRITIC", self.cfg.paths.armada_bus_file.read_text(encoding="utf-8"))
+        st_after = overseer._load_overseer_state(self.cfg)
+        self.assertGreater(st_after["last_step_back_epoch"], 0.0)
+        self.assertEqual(st_after["last_step_back_bundles"], 10)
+        aud = overseer.run_audit(self.cfg, read_only=True)
+        self.assertTrue(any(f.startswith("CRITIC_VERDICT_RED") for f in aud["fleet_flags"]), aud["fleet_flags"])
+
+
+if __name__ == "__main__":
+    unittest.main()

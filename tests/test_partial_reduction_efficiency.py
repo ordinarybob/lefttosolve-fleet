@@ -85,7 +85,7 @@ class PartialReductionEfficiencyTests(unittest.TestCase):
         return p
 
     def test_submitter_depth_gate_and_metadata(self) -> None:
-        # Depth-1 genuine unclosed split (R1 + H1 leaving H2) is allowed and emits metadata
+        # Depth-1 unclosed split (R1 + H1 leaving H2) is now refused (closed work only to LeftToSolve)
         r1_body = (
             "def H1 : Prop := ∀ p : Nat, Nat.Prime p → p ≥ 2\n"
             "def H2 : Prop := ∀ a b : Nat, a + b = b + a\n"
@@ -120,7 +120,19 @@ class PartialReductionEfficiencyTests(unittest.TestCase):
                         verify_only=vo,
                     )
                 self.assertEqual(rc, 2, (vo, err.getvalue()))
-                self.assertIn("DEEP_UNCLOSED_REDUCTION_REFUSED", err.getvalue())
+                self.assertIn("UNCLOSED_REDUCTION_REFUSED", err.getvalue())
+
+            # Depth-1 unclosed also refused when _MAX_UNCLOSED_REDUCTION_DEPTH == 0
+            err_d1 = io.StringIO()
+            with contextlib.redirect_stderr(err_d1):
+                rc_d1 = submitter.run_atomic_submit(
+                    self.cfg,
+                    "a",
+                    ["d1.R1", "d1.R1.H1"],
+                    verify_only=False,
+                )
+            self.assertEqual(rc_d1, 2, err_d1.getvalue())
+            self.assertIn("UNCLOSED_REDUCTION_REFUSED", err_d1.getvalue())
 
             # Depth-2 fully closed (H1, H2, H3 all proved) is allowed
             self._write_item("d2.R1.H2.R1.H3", "proof", p_body)
@@ -134,16 +146,17 @@ class PartialReductionEfficiencyTests(unittest.TestCase):
                 )
             self.assertEqual(rc_closed, 0, out_closed.getvalue())
 
-            # Depth-1 genuine unclosed split is allowed and records declared/unclosed metadata
-            out_d1 = io.StringIO()
-            with contextlib.redirect_stdout(out_d1):
-                rc_d1 = submitter.run_atomic_submit(
+            # Depth-1 fully closed (H1, H2 both proved) is allowed
+            self._write_item("d1.R1.H2", "proof", p_body)
+            out_d1c = io.StringIO()
+            with contextlib.redirect_stdout(out_d1c):
+                rc_d1c = submitter.run_atomic_submit(
                     self.cfg,
                     "a",
-                    ["d1.R1", "d1.R1.H1"],
+                    ["d1.R1", "d1.R1.H1", "d1.R1.H2"],
                     verify_only=False,
                 )
-            self.assertEqual(rc_d1, 0, out_d1.getvalue())
+            self.assertEqual(rc_d1c, 0, out_d1c.getvalue())
 
         pending_jsons = sorted(self.cfg.paths.handoff_pending.glob("*.json"))
         self.assertEqual(len(pending_jsons), 2)
@@ -155,10 +168,9 @@ class PartialReductionEfficiencyTests(unittest.TestCase):
         self.assertFalse(metas["d2.R1.H2.R1"]["is_unclosed_partial"])
         self.assertNotIn("unclosed_hyps", metas["d2.R1.H2.R1"])
         self.assertEqual(metas["d1.R1"]["declared_hyps"], {"d1.R1": ["H1", "H2"]})
-        self.assertTrue(metas["d1.R1"]["is_unclosed_partial"])
-        self.assertEqual(metas["d1.R1"]["unclosed_hyps"], {"d1.R1": ["H2"]})
+        self.assertFalse(metas["d1.R1"]["is_unclosed_partial"])
 
-        # Events carry is_unclosed_partial and unclosed_reductions
+        # Events carry is_unclosed_partial=False for closed bundles
         evs = [
             json.loads(line)
             for line in self.cfg.paths.events_file.read_text(encoding="utf-8").splitlines()
@@ -166,8 +178,7 @@ class PartialReductionEfficiencyTests(unittest.TestCase):
         ]
         ho_by_first = {e["items"][0]: e for e in evs if e.get("kind") == "atomic_handoff"}
         self.assertFalse(ho_by_first["d2.R1.H2.R1"]["is_unclosed_partial"])
-        self.assertTrue(ho_by_first["d1.R1"]["is_unclosed_partial"])
-        self.assertEqual(ho_by_first["d1.R1"]["unclosed_reductions"], {"d1.R1": ["H2"]})
+        self.assertFalse(ho_by_first["d1.R1"]["is_unclosed_partial"])
 
         # Daemon _process_atomic_multi_bundle ALSO rejects a pre-queued depth-2 unclosed split
         rb = r2_body.encode("utf-8")
@@ -199,7 +210,7 @@ class PartialReductionEfficiencyTests(unittest.TestCase):
             )
         self.assertEqual(res, (False, False))
         self.assertIn(
-            "DEEP_UNCLOSED_REDUCTION_REFUSED",
+            "UNCLOSED_REDUCTION_REFUSED",
             (self.cfg.paths.handoff_failed / f"{tag}.log").read_text(encoding="utf-8"),
         )
 

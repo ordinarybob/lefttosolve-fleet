@@ -1839,6 +1839,9 @@ def _default_overseer_state() -> dict[str, Any]:
         "last_verified_total": 0,
         "last_step_back_solves": 0,
         "last_step_back_utc": "",
+        "last_step_back_epoch": 0.0,
+        "last_step_back_bundles": 0,
+        "last_step_back_rescues": 0,
         "halted_intervals": [],
         "workers": {},
     }
@@ -1868,6 +1871,9 @@ def _load_overseer_state(cfg: FleetConfig) -> dict[str, Any]:
     out["last_verified_total"] = max(0, _safe_int(raw.get("last_verified_total"), 0))
     out["last_step_back_solves"] = max(0, _safe_int(raw.get("last_step_back_solves"), 0))
     out["last_step_back_utc"] = str(raw.get("last_step_back_utc") or "")
+    out["last_step_back_epoch"] = max(0.0, _safe_float(raw.get("last_step_back_epoch"), 0.0))
+    out["last_step_back_bundles"] = max(0, _safe_int(raw.get("last_step_back_bundles"), 0))
+    out["last_step_back_rescues"] = max(0, _safe_int(raw.get("last_step_back_rescues"), 0))
     raw_ivs = raw.get("halted_intervals")
     if isinstance(raw_ivs, list):
         out["halted_intervals"] = [iv for iv in raw_ivs if isinstance(iv, dict)]
@@ -1891,8 +1897,13 @@ def _save_overseer_state(cfg: FleetConfig, state: dict[str, Any]) -> None:
         pass
 
 
-def ack_step_back(cfg: FleetConfig) -> dict[str, Any]:
-    """Acknowledge a completed systemic step-back review at the current verified solve total."""
+def ack_step_back(
+    cfg: FleetConfig,
+    *,
+    bundles_total: int | None = None,
+    rescues_created_total: int | None = None,
+) -> dict[str, Any]:
+    """Acknowledge a completed systemic step-back review at the current verified/bundle totals."""
     init_state = _load_overseer_state(cfg)
     velocity = compute_verified_solves_per_hour(cfg, state=init_state)
     total_verified = int(velocity["fleet"]["total_verified"])
@@ -1900,6 +1911,15 @@ def ack_step_back(cfg: FleetConfig) -> dict[str, Any]:
     default_step_back = max(20, len(cfg.worker_names) * 5)
     every_n = max(1, _safe_int(ov.get("step_back_every_n_solves", default_step_back), default_step_back))
     acked_utc = utc_now_iso()
+    acked_epoch = round(time.time(), 2)
+    if bundles_total is None or rescues_created_total is None:
+        from . import step_back_critic
+
+        tb, tr = step_back_critic._count_totals(cfg)
+        if bundles_total is None:
+            bundles_total = tb
+        if rescues_created_total is None:
+            rescues_created_total = tr
 
     if cfg.paths.claims_dir.exists() and _is_link_or_junction(cfg.paths.claims_dir):
         raise ValueError("Refusing to write overseer state through symlink/junction claims dir.")
@@ -1922,6 +1942,9 @@ def ack_step_back(cfg: FleetConfig) -> dict[str, Any]:
         state = _load_overseer_state(cfg)
         state["last_step_back_solves"] = max(int(state.get("last_step_back_solves", 0)), total_verified)
         state["last_step_back_utc"] = acked_utc
+        state["last_step_back_epoch"] = max(float(state.get("last_step_back_epoch", 0.0)), acked_epoch)
+        state["last_step_back_bundles"] = max(int(state.get("last_step_back_bundles", 0)), int(bundles_total))
+        state["last_step_back_rescues"] = max(int(state.get("last_step_back_rescues", 0)), int(rescues_created_total))
         state["last_verified_total"] = max(int(state.get("last_verified_total", 0)), total_verified)
         _save_overseer_state(cfg, state)
         saved_sb = int(state["last_step_back_solves"])
@@ -3842,12 +3865,51 @@ def run_audit(
                         f"WIN_HARVEST_DUE (harvest & systematize top-worker workflow from worker-{best_w})"
                     )
 
-    # SYSTEMIC_STEP_BACK_DUE
+    # SYSTEMIC_STEP_BACK_DUE (bundle/rescue/active-time cadence, with legacy solve fallback when bundles=0)
     last_sb_solves = int(state.get("last_step_back_solves") or 0)
-    if step_back_every > 0 and (total_verified - last_sb_solves) >= step_back_every:
-        fleet_flags.append(
-            f"SYSTEMIC_STEP_BACK_DUE ({total_verified - last_sb_solves} verified solves since last step-back; threshold={step_back_every})"
+    critic_verdict: dict[str, Any] | None = None
+    try:
+        from . import step_back_critic
+
+        critic_verdict = step_back_critic.load_latest_critic_verdict(cfg)
+        tb_cnt, tr_cnt = step_back_critic._count_totals(cfg)
+        sb_trig = step_back_critic.evaluate_critic_trigger(
+            cfg,
+            state=state,
+            now=now,
+            total_bundles=tb_cnt,
+            total_rescues_created=tr_cnt,
         )
+        if sb_trig["due"]:
+            fleet_flags.append(f"SYSTEMIC_STEP_BACK_DUE ({sb_trig['reason']})")
+        elif tb_cnt == 0 and step_back_every > 0 and (total_verified - last_sb_solves) >= step_back_every:
+            fleet_flags.append(
+                f"SYSTEMIC_STEP_BACK_DUE ({total_verified - last_sb_solves} verified solves since last step-back; threshold={step_back_every})"
+            )
+    except Exception:
+        if step_back_every > 0 and (total_verified - last_sb_solves) >= step_back_every:
+            fleet_flags.append(
+                f"SYSTEMIC_STEP_BACK_DUE ({total_verified - last_sb_solves} verified solves since last step-back; threshold={step_back_every})"
+            )
+
+    if isinstance(critic_verdict, dict):
+        cv_health = str(critic_verdict.get("health") or "").upper()
+        cv_path = str(critic_verdict.get("pathology") or "none")
+        cv_bad = float(((critic_verdict.get("metrics") or {}).get("weighted_bad_submit_rate")) or 0.0) * 100.0
+        if cv_health == "RED":
+            fleet_flags.append(
+                f"CRITIC_VERDICT_RED (pathology={cv_path}; weighted_bad={cv_bad:.0f}%)"
+            )
+        elif cv_health == "YELLOW":
+            fleet_flags.append(
+                f"CRITIC_VERDICT_YELLOW (pathology={cv_path}; weighted_bad={cv_bad:.0f}%)"
+            )
+        if critic_verdict.get("rescue_bloat"):
+            r_noise = float(((critic_verdict.get("metrics") or {}).get("rescue_noise_rate")) or 0.0) * 100.0
+            r_open = int(((critic_verdict.get("window_mix") or {}).get("open_rescues_total")) or 0)
+            fleet_flags.append(
+                f"RESCUE_BLOAT (open={r_open}; noise={r_noise:.0f}%)"
+            )
 
     # DOWNSTREAM_LIMIT_PARITY (memory ceiling & near-cap production files)
     mem_parity_warn = _check_lean_memory_parity(cfg, budget=budget)
@@ -3901,10 +3963,25 @@ def run_audit(
                         cur_sb = int(state.get("last_step_back_solves") or 0)
                         disk_sb_utc = str(disk_state.get("last_step_back_utc") or "")
                         cur_sb_utc = str(state.get("last_step_back_utc") or "")
-                        if disk_sb > cur_sb or (disk_sb == cur_sb and disk_sb_utc > cur_sb_utc):
-                            state["last_step_back_solves"] = disk_sb
-                            state["last_step_back_utc"] = disk_sb_utc
-                            last_sb_solves = disk_sb
+                        disk_sb_ep = float(disk_state.get("last_step_back_epoch") or 0.0)
+                        cur_sb_ep = float(state.get("last_step_back_epoch") or 0.0)
+                        if (
+                            disk_sb > cur_sb
+                            or (disk_sb == cur_sb and disk_sb_utc > cur_sb_utc)
+                            or disk_sb_ep > cur_sb_ep
+                        ):
+                            state["last_step_back_solves"] = max(disk_sb, cur_sb)
+                            state["last_step_back_utc"] = disk_sb_utc if disk_sb_utc >= cur_sb_utc else cur_sb_utc
+                            state["last_step_back_epoch"] = max(disk_sb_ep, cur_sb_ep)
+                            state["last_step_back_bundles"] = max(
+                                int(disk_state.get("last_step_back_bundles") or 0),
+                                int(state.get("last_step_back_bundles") or 0),
+                            )
+                            state["last_step_back_rescues"] = max(
+                                int(disk_state.get("last_step_back_rescues") or 0),
+                                int(state.get("last_step_back_rescues") or 0),
+                            )
+                            last_sb_solves = int(state["last_step_back_solves"])
                             if step_back_every > 0 and (total_verified - last_sb_solves) < step_back_every:
                                 fleet_flags = [
                                     f for f in fleet_flags if not f.startswith("SYSTEMIC_STEP_BACK_DUE")
@@ -4083,9 +4160,13 @@ def run_audit(
             "last_verified_total": total_verified,
             "last_step_back_solves": last_sb_solves,
             "last_step_back_utc": str(state.get("last_step_back_utc") or ""),
+            "last_step_back_epoch": float(state.get("last_step_back_epoch") or 0.0),
+            "last_step_back_bundles": int(state.get("last_step_back_bundles") or 0),
+            "last_step_back_rescues": int(state.get("last_step_back_rescues") or 0),
             "step_back_every_n_solves": step_back_every,
             "was_halted": report_was_halted,
         },
+        "step_back_critic": critic_verdict,
         "systematization": sys_summary,
         "reap_insights": reap_insights,
         "host": {

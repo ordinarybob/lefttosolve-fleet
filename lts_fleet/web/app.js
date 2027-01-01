@@ -2947,6 +2947,9 @@
       REPEATED_SEND_FAILURES: ["Repeated upload failures", "badge-err"],
       LOCK_COLLISION: ["Duplicate solver claim", "badge-err"],
       BACKEND_LOAD_ERROR: ["Compute backend error", "badge-err"],
+      CRITIC_VERDICT_RED: ["Blind critic flagged quality issue", "badge-err"],
+      CRITIC_VERDICT_YELLOW: ["Blind critic flagged caution", "badge-warn"],
+      RESCUE_BLOAT: ["Rescue checkpoints accumulating without closing", "badge-warn"],
     };
     if (map[code]) {
       return { text: map[code][0], cls: map[code][1], raw };

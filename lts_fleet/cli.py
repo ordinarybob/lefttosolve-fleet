@@ -3357,6 +3357,32 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
         )
         return 0
 
+    if args.action == "step-back-critic":
+        from .step_back_critic import run_step_back_critic
+
+        res = run_step_back_critic(cfg, force=bool(args.force), dry_run=bool(args.dry_run))
+        if args.json:
+            _print_json(res)
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"STEP_BACK_CRITIC_SKIPPED: {res.get('reason')}")
+            return 0 if res.get("reason") in ("cooldown", "no_new_activity", "below_threshold", "already_running") else 1
+        if res.get("dry_run"):
+            print(
+                f"STEP_BACK_CRITIC_DRY_RUN: runner={res['runner']} "
+                f"mix={res['window_mix']} prompt_bytes={res['prompt_bytes']}"
+            )
+            return 0
+        v = res["verdict"]
+        print(
+            f"STEP_BACK_CRITIC [{v['health']}]: pathology={v['pathology']} "
+            f"rescue_bloat={v['rescue_bloat']} "
+            f"bad_rate={v['metrics']['weighted_bad_submit_rate'] * 100:.0f}% "
+            f"runner={v['runner']['harness']}/{v['runner']['model']}"
+        )
+        print(v["summary"])
+        return 0
+
     if args.action == "sys":
         sa = args.sys_action
         if sa == "nudge":
@@ -4371,6 +4397,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ov_sb = ov_sub.add_parser("ack-step-back", help="Acknowledge a completed systemic step-back review")
     p_ov_sb.add_argument("--json", action="store_true")
+
+    p_ov_cr = ov_sub.add_parser("step-back-critic", help="Run the stateless zero-tool Blind Step-Back Critic")
+    p_ov_cr.add_argument("--force", action="store_true")
+    p_ov_cr.add_argument("--dry-run", action="store_true")
+    p_ov_cr.add_argument("--json", action="store_true")
 
     p_ov_sys = ov_sub.add_parser("sys", help="Manage the 4-rung systematization & Rule-of-Two ledger")
     sys_sub = p_ov_sys.add_subparsers(dest="sys_action", required=True)

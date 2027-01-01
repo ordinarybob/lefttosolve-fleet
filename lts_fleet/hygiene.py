@@ -6017,7 +6017,8 @@ def run_hygiene_tick(
                     _record_tick_error(tick_errors, warnings, "maintenance_batch_quarantine", exc)
                     maint_out["batch_quarantine_error"] = _redact_text(str(exc))[:200]
                 try:
-                    maint_out["stale_rescues_pruned"] = rescue.prune_stale_rescues(cfg, max_age_hours=72.0)
+                    maint_out["stale_rescues_pruned"] = rescue.prune_stale_rescues(cfg, max_age_hours=36.0)
+                    maint_out["rescue_cap_evicted"] = rescue.enforce_rescue_cap(cfg)
                 except Exception as exc:
                     _record_tick_error(tick_errors, warnings, "maintenance_stale_rescues", exc)
                     maint_out["stale_rescues_error"] = _redact_text(str(exc))[:200]
@@ -6259,6 +6260,42 @@ def run_hygiene_tick(
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "claim_shopping_nudge", exc)
 
+        # Spawn stateless Blind Step-Back Critic asynchronously when due (never blocks hygiene tick).
+        step_back_critic_spawned = False
+        try:
+            if not (
+                audit_halt.get("paused")
+                or audit_halt.get("project_paused")
+                or audit_halt.get("blocked_external")
+            ):
+                from . import step_back_critic
+
+                if step_back_critic.should_spawn_critic(cfg, now=now):
+                    py_exe = resolve_console_python()
+                    critic_cmd = [
+                        py_exe,
+                        "-X",
+                        "utf8",
+                        "-m",
+                        "lts_fleet",
+                        "--config",
+                        str(cfg.config_path),
+                        "overseer",
+                        "step-back-critic",
+                    ]
+                    subprocess.Popen(
+                        critic_cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        cwd=str(cfg.paths.root),
+                        **hidden_subprocess_kwargs(),
+                    )
+                    step_back_critic_spawned = True
+                    log_event(cfg, "hygiene", "step_back_critic_spawned", touch_hb=False)
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "step_back_critic_spawn", exc)
+
         # Persist cooldown/dedup updates produced by post-audit maintenance steps.
         _save_persisted_state(cfg, st, tick_errors=tick_errors, warnings=warnings)
 
@@ -6308,6 +6345,7 @@ def run_hygiene_tick(
             **({"stranded_submitters_flushed": stranded_submitters_flushed} if stranded_submitters_flushed else {}),
             **({"auto_bounced_submitters": auto_bounced_submitters} if auto_bounced_submitters else {}),
             **({"failed_handoffs_pruned": failed_handoffs_pruned} if failed_handoffs_pruned else {}),
+            **({"step_back_critic_spawned": True} if step_back_critic_spawned else {}),
             **({"auto_tier_routing": auto_tier_routing} if auto_tier_routing else {}),
             "race_check": race_summary,
             "soundness_checked": soundness_checked,

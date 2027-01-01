@@ -284,6 +284,68 @@ def log_sys_fix(
     return rec
 
 
+_REDUCTION_REF_RE = re.compile(r"\b([A-Za-z0-9_.-]+\.R\d+)\b")
+
+
+def _find_unclosed_reduction_refs(cfg: FleetConfig, texts: list[str]) -> list[str]:
+    """Return any fleet-authored unclosed reduction IDs referenced by harvest text/files."""
+    cand_rids: list[str] = []
+    seen: set[str] = set()
+    for txt in texts:
+        if not txt:
+            continue
+        for raw_rid in _REDUCTION_REF_RE.findall(str(txt)):
+            rid = raw_rid.strip()
+            if rid and rid not in seen:
+                seen.add(rid)
+                cand_rids.append(rid)
+    if not cand_rids:
+        return []
+
+    from . import overseer, profile_sync
+
+    own_declared = profile_sync._collect_own_reduction_declared_hs(cfg)
+    if not own_declared:
+        return []
+    matched = [rid for rid in cand_rids if rid in own_declared]
+    if not matched:
+        return []
+
+    verified_solves = overseer._collect_verified_solves(cfg, [])
+    proved_ids: set[str] = set()
+    our_hs_by_rid: dict[str, set[str]] = {}
+    for s in verified_solves:
+        if not isinstance(s, dict):
+            continue
+        pid = overseer.clean_problem_id(str(s.get("id") or ""))
+        if not pid or pid.startswith(("receipt:", "event:", "atomic:")):
+            continue
+        proved_ids.add(pid)
+        m = profile_sync._STEP_LEAF_ID_RE.match(pid)
+        if m:
+            our_hs_by_rid.setdefault(m.group(1), set()).add(m.group(2))
+
+    proofs_dir = cfg.paths.oma_root / "proofs"
+    has_proofs_dir = proofs_dir.is_dir() and not is_link_or_junction(proofs_dir)
+    children_by_leaf = profile_sync._build_reduction_children_index(own_declared)
+    closed_memo: dict[str, bool | None] = {}
+    bad: list[str] = []
+    for rid in matched:
+        closed_state = profile_sync._is_own_reduction_closed(
+            rid,
+            own_declared,
+            proved_ids,
+            proofs_dir,
+            has_proofs_dir,
+            closed_memo,
+            set(),
+            children_by_leaf,
+        )
+        if closed_state is False or (closed_state is None and len(our_hs_by_rid.get(rid, set())) < 2):
+            bad.append(rid)
+    return bad
+
+
 def log_sys_harvest(
     cfg: FleetConfig,
     source_worker: str,
@@ -313,6 +375,13 @@ def log_sys_harvest(
     if not clean_files:
         raise ValueError(
             "Systematization harvests require at least one non-empty path in files."
+        )
+
+    bad_rids = _find_unclosed_reduction_refs(cfg, [clean_pattern, clean_smoke, summary, *clean_files])
+    if bad_rids:
+        raise ValueError(
+            f"Refusing to harvest pattern from unclosed partial reduction(s) [{', '.join(bad_rids)}]: "
+            "only closed proofs or verified reusable tactics may be harvested into LOCAL_PATTERNS.md."
         )
 
     rec: dict[str, Any] = {

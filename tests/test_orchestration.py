@@ -5814,8 +5814,8 @@ class FleetOrchestrationTests(unittest.TestCase):
         (sub_oma / "proofs").mkdir(parents=True, exist_ok=True)
         sub_fc.mkdir(parents=True, exist_ok=True)
 
-        # 1) Objective degenerate-split gate:
-        #    - Genuine structural partial reduction (R + H1, missing distinct H2) is ALLOWED
+        # 1) Closed-reduction gate:
+        #    - Unclosed depth-1 reduction (gen.R1 + gen.R1.H1 missing H2) is now REFUSED (exit 2, UNCLOSED_REDUCTION_REFUSED)
         #    - Degenerate 1-hyp re-wrap, trivial True split, and small prefix peel-off are REFUSED (exit 2)
         gen_r1 = "def H1 : Prop := ∀ p : Nat, Nat.Prime p → p ≥ 2\ndef H2 : Prop := ∀ a b : Nat, a + b = b + a\n"
         (w_oma / "reductions" / "gen.R1.lean").write_text(gen_r1, encoding="utf-8")
@@ -5834,11 +5834,13 @@ class FleetOrchestrationTests(unittest.TestCase):
         (w_oma / "proofs" / "part.R1.H2.lean").write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8")
 
         stub = _StubBackend(self.cfg)
+        err_gen = io.StringIO()
         with mock.patch("lts_fleet.submitter.load_backend", return_value=stub), \
              mock.patch("lts_fleet.submitter._call_run_upstream_lint", return_value=(0, "")), \
              mock.patch("lts_fleet.submitter._check_upstream_conflicts", return_value=[]), \
-             contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(run_atomic_submit(self.cfg, "a", ["gen.R1", "gen.R1.H1"], verify_only=True), 0)
+             contextlib.redirect_stderr(err_gen):
+            self.assertEqual(run_atomic_submit(self.cfg, "a", ["gen.R1", "gen.R1.H1"], verify_only=True), 2)
+        self.assertIn("UNCLOSED_REDUCTION_REFUSED", err_gen.getvalue())
 
         for bad_items in (["part.R1", "part.R1.H1"], ["peel.R1", "peel.R1.H1"], ["wrap.R1"]):
             for vo in (True, False):

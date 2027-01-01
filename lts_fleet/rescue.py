@@ -7,6 +7,7 @@ import math
 import os
 import re
 import stat
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +35,133 @@ _DEFAULT_CLAIM_STALE_MINUTES = 60.0
 _MAX_DIAGNOSTIC_LINES = 40
 _MAX_DIAGNOSTIC_BYTES = 8192
 _MAX_ATTEMPTED_NOTES_BYTES = 4096
+_MAX_OPEN_RESCUES = 150
+_DEFAULT_RESCUE_PRUNE_HOURS = 36.0
+_ROOT_FROM_RESCUE_RE = re.compile(r"\.R\d+.*$")
+_CATALOG_KIND_CACHE_LOCK = threading.Lock()
+_CATALOG_KIND_CACHE: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
+
+
+def _lookup_root_catalog_kind(cfg: FleetConfig, problem_id: str) -> str:
+    """Return lowercase `catalog.json` kind for `problem_id`'s root (fail-open empty string)."""
+    root_id = _ROOT_FROM_RESCUE_RE.sub("", str(problem_id or "").strip())
+    if not root_id:
+        return ""
+    cat_path = cfg.paths.oma_root / "data" / "catalog.json"
+    if not cat_path.is_file() or is_link_or_junction(cat_path):
+        return ""
+    try:
+        st = cat_path.stat()
+    except OSError:
+        return ""
+    ckey = os.path.normcase(str(cat_path))
+    sig = (int(st.st_mtime_ns), int(st.st_size))
+    with _CATALOG_KIND_CACHE_LOCK:
+        cached = _CATALOG_KIND_CACHE.get(ckey)
+        if cached is not None and cached[0] == sig:
+            kind_map = cached[1]
+        else:
+            kind_map = {}
+            try:
+                raw = json.loads(cat_path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                raw = {}
+            probs = raw.get("problems") if isinstance(raw, dict) else None
+            if isinstance(probs, list):
+                for entry in probs:
+                    if not isinstance(entry, dict):
+                        continue
+                    eid = str(entry.get("id") or entry.get("problem_id") or "").strip()
+                    ekind = str(entry.get("kind") or "").strip().lower()
+                    if eid and ekind:
+                        kind_map[eid] = ekind
+                        kind_map[eid.lower()] = ekind
+            _CATALOG_KIND_CACHE[ckey] = (sig, kind_map)
+    return kind_map.get(root_id) or kind_map.get(root_id.lower()) or ""
+
+
+def _root_has_closed_rescue(rescue_dir: Path, root_id: str) -> bool:
+    """Return True if any solved rescue bundle exists under `root_id` in `closed/`."""
+    closed_dir = _closed_rescue_dir(rescue_dir, create=False)
+    if closed_dir is None or not root_id:
+        return False
+    prefix = f"{root_id}.R"
+    try:
+        with os.scandir(closed_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".json"):
+                    continue
+                stem = entry.name[:-5]
+                if stem != root_id and not stem.startswith(prefix):
+                    continue
+                obj = _read_json_dict(Path(entry.path), skip_path_checks=True)
+                if obj and str(obj.get("status") or "").strip().lower() == "solved":
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _live_open_rescues_unlocked(
+    rescue_dir: Path,
+    closed_resolved_map: dict[str, float],
+) -> list[tuple[str, Path, dict[str, Any]]]:
+    """Return `(safe_id, json_path, meta)` for live open/claimed rescue bundles."""
+    live: list[tuple[str, Path, dict[str, Any]]] = []
+    try:
+        with os.scandir(rescue_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".json"):
+                    continue
+                jp = Path(entry.path)
+                if is_link_or_junction(jp):
+                    continue
+                try:
+                    sid = _validate_problem_id(jp.stem)
+                except ValueError:
+                    continue
+                meta = _read_json_dict(jp, skip_path_checks=True)
+                if meta is None:
+                    continue
+                if str(meta.get("status") or "open").strip().lower() not in _OPEN_STATUSES:
+                    continue
+                if _is_superseded_by_closed(meta, closed_resolved_map.get(sid)):
+                    continue
+                live.append((sid, jp, meta))
+    except OSError:
+        return []
+    return live
+
+
+def _unlink_rescue_pair_unlocked(
+    rescue_dir: Path,
+    rescue_dir_resolved: Path,
+    safe_id: str,
+    json_path: Path,
+    meta: dict[str, Any] | None,
+) -> None:
+    lean_candidates: list[Path] = [rescue_dir / f"{safe_id}.lean"]
+    if meta is not None:
+        resolved_lean = _resolve_bundle_lean_path(
+            rescue_dir, meta, json_path.stem, rescue_dir_resolved=rescue_dir_resolved
+        )
+        if resolved_lean is not None and resolved_lean not in lean_candidates:
+            lean_candidates.append(resolved_lean)
+    for lean_fp in lean_candidates:
+        if (
+            not is_unc_or_network_path(lean_fp)
+            and not is_link_or_junction(lean_fp)
+            and _contained_in_dir(lean_fp, rescue_dir, parent_resolved=rescue_dir_resolved)
+            and lean_fp.exists()
+        ):
+            try:
+                lean_fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    try:
+        json_path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 _SAFE_PROBLEM_ID_RE = SAFE_PROBLEM_ID_RE
 _WIN_RESERVED_NAMES: frozenset[str] = WIN_RESERVED_DEVICE_NAMES
@@ -579,6 +707,18 @@ def create_rescue_bundle(
     rescue_dir = _ensure_safe_rescue_dir(cfg, create=True)
     assert rescue_dir is not None
     rescue_dir_resolved = rescue_dir.resolve()
+    from . import claims as _claims_mod
+
+    depth = _claims_mod.reduction_depth(safe_id)
+    root_id = _ROOT_FROM_RESCUE_RE.sub("", safe_id)
+    if not force and depth >= 2:
+        if _lookup_root_catalog_kind(cfg, safe_id) == "open" and not _root_has_closed_rescue(rescue_dir, root_id):
+            return {
+                "ok": False,
+                "reason": "deep_open_rescue_blocked",
+                "depth": depth,
+                "root": root_id,
+            }
 
     lean_name = f"{safe_id}.lean"
     lean_dst = rescue_dir / lean_name
@@ -621,6 +761,36 @@ def create_rescue_bundle(
 
         prev = _read_json_dict(json_dst)
         prev_is_live = prev is not None and not _is_superseded_by_closed(prev, closed_resolved_ep)
+        prev_status_live = str(prev.get("status") or "open").strip().lower() if (prev and prev_is_live) else ""
+        if not force and prev_status_live not in _OPEN_STATUSES:
+            closed_map = _load_closed_resolved_epochs(rescue_dir)
+            live_open = _live_open_rescues_unlocked(rescue_dir, closed_map)
+            if len(live_open) >= _MAX_OPEN_RESCUES:
+                if depth >= 2:
+                    return {
+                        "ok": False,
+                        "reason": "rescue_cap_reached",
+                        "open_rescues": len(live_open),
+                        "max_open_rescues": _MAX_OPEN_RESCUES,
+                    }
+                stale_sec = _claim_stale_sec(cfg)
+                now_chk = time.time()
+                evict_cands = [
+                    (_bundle_updated_epoch(m), sid, jp, m)
+                    for sid, jp, m in live_open
+                    if _claims_mod.reduction_depth(sid) >= 2
+                    and not _has_active_claim_lock(cfg, sid, stale_sec=stale_sec, now_ts=now_chk)
+                ]
+                if not evict_cands:
+                    return {
+                        "ok": False,
+                        "reason": "rescue_cap_reached",
+                        "open_rescues": len(live_open),
+                        "max_open_rescues": _MAX_OPEN_RESCUES,
+                    }
+                evict_cands.sort(key=lambda t: (t[0], t[1]))
+                _e_ts, e_sid, e_jp, e_meta = evict_cands[0]
+                _unlink_rescue_pair_unlocked(rescue_dir, rescue_dir_resolved, e_sid, e_jp, e_meta)
         prev_lean_to_clean: Path | None = None
         if prev is not None and prev_is_live:
             prev_lean = _resolve_bundle_lean_path(
@@ -1238,7 +1408,7 @@ def resolve_rescue_bundle(
     return True
 
 
-def prune_stale_rescues(cfg: FleetConfig, *, max_age_hours: float = 72.0) -> int:
+def prune_stale_rescues(cfg: FleetConfig, *, max_age_hours: float = _DEFAULT_RESCUE_PRUNE_HOURS) -> int:
     """Unlink stale `.json`/`.lean` rescue pairs older than `max_age_hours` while preserving active claims."""
     hours = _validate_positive_hours(max_age_hours)
     rescue_dir = _ensure_safe_rescue_dir(cfg, create=False)
@@ -1442,3 +1612,52 @@ def prune_stale_rescues(cfg: FleetConfig, *, max_age_hours: float = 72.0) -> int
                         continue
 
     return pruned
+
+
+def enforce_rescue_cap(cfg: FleetConfig, *, max_open: int = _MAX_OPEN_RESCUES) -> int:
+    """Evict excess unclaimed open rescues (deepest, fewest helpers, oldest first) down to `max_open`."""
+    cap = max(0, int(max_open))
+    rescue_dir = _ensure_safe_rescue_dir(cfg, create=False)
+    if rescue_dir is None:
+        return 0
+    rescue_dir_resolved = rescue_dir.resolve()
+    from . import claims as _claims_mod
+
+    lock_path = _rescue_lock_path(cfg)
+    evicted = 0
+    with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+        if not have_lock:
+            return 0
+        closed_map = _load_closed_resolved_epochs(rescue_dir)
+        live = _live_open_rescues_unlocked(rescue_dir, closed_map)
+        excess = len(live) - cap
+        if excess <= 0:
+            return 0
+        now_ts = time.time()
+        stale_sec = _claim_stale_sec(cfg)
+        evictable: list[tuple[tuple[int, int, float, str], str, Path, dict[str, Any]]] = []
+        for sid, jp, meta in live:
+            if _has_active_claim_lock(cfg, sid, stale_sec=stale_sec, now_ts=now_ts):
+                continue
+            helpers = _safe_nonneg_int((meta.get("analysis") or {}).get("proven_helper_count")) if isinstance(meta.get("analysis"), dict) else 0
+            sort_key = (
+                -_claims_mod.reduction_depth(sid),
+                helpers,
+                _bundle_updated_epoch(meta),
+                sid,
+            )
+            evictable.append((sort_key, sid, jp, meta))
+        evictable.sort(key=lambda item: item[0])
+        for _sk, sid, jp, meta in evictable[:excess]:
+            _unlink_rescue_pair_unlocked(rescue_dir, rescue_dir_resolved, sid, jp, meta)
+            evicted += 1
+    if evicted:
+        log_event(
+            cfg,
+            "hygiene",
+            "rescue_cap_evicted",
+            touch_hb=False,
+            evicted=evicted,
+            max_open=cap,
+        )
+    return evicted

@@ -5389,8 +5389,8 @@ def _process_atomic_multi_bundle(
             )
             return False, False
 
-        # 1c. Monotonic-tree gate: allow genuine unclosed partial reductions only at depth 1;
-        # depth >= 2 reductions must close every declared hypothesis in the bundle.
+        # 1c. Closed-reduction gate: every reduction submitted to LeftToSolve must close
+        # all declared H1..Hk; unfinished verified helpers stay local via '--rescue'.
         deep_unclosed = _find_deep_unclosed_reductions(bundle_items_text)
         if deep_unclosed:
             detail = "; ".join(
@@ -5398,10 +5398,9 @@ def _process_atomic_multi_bundle(
                 for rid, missing in deep_unclosed
             )
             msg = (
-                f"DEEP_UNCLOSED_REDUCTION_REFUSED: {detail}. Existing reduction leaves (depth >= 1) "
-                "must be closed (prove directly, or submit a fully closed reduction proving every H1..Hk), "
-                "or checkpoint compiled helper lemmas locally with '--rescue' instead of piling unclosed "
-                "splits onto already-reduced trees.\n"
+                f"UNCLOSED_REDUCTION_REFUSED: {detail}. Every reduction submitted to LeftToSolve "
+                "must close all declared H1..Hk (or inline into proofs/<root>.lean). "
+                "Checkpoint unfinished verified helpers locally with '--rescue' instead.\n"
             )
             _rollback_atomic_stage(release_desk=True, unlink_local_leases=False)
             _move_atomic_bundle_to_dir(cfg.paths.handoff_failed, staged_paths, claimed_json, orig_name, msg)
@@ -5423,7 +5422,7 @@ def _process_atomic_multi_bundle(
                 touch_hb=False,
                 problem=deep_unclosed[0][0],
                 rc=2,
-                reason="DEEP_UNCLOSED_REDUCTION_REFUSED",
+                reason="UNCLOSED_REDUCTION_REFUSED",
             )
             return False, False
 
@@ -8982,7 +8981,7 @@ def _find_degenerate_partial_reductions(
     return degenerate
 
 
-_MAX_UNCLOSED_REDUCTION_DEPTH = 1
+_MAX_UNCLOSED_REDUCTION_DEPTH = 0
 
 
 def _extract_reduction_declared_hyps(raw_text: str) -> list[str]:
@@ -9127,10 +9126,9 @@ def run_atomic_submit(
             for rid, missing in deep_unclosed
         )
         print(
-            f"DEEP_UNCLOSED_REDUCTION_REFUSED: {detail}. Existing reduction leaves (depth >= 1) "
-            "must be closed (prove directly, or submit a fully closed reduction proving every H1..Hk), "
-            "or checkpoint compiled helper lemmas locally with '--rescue' instead of piling unclosed "
-            "splits onto already-reduced trees.",
+            f"UNCLOSED_REDUCTION_REFUSED: {detail}. Every reduction submitted to LeftToSolve "
+            "must close all declared H1..Hk (or inline into proofs/<root>.lean). "
+            "Checkpoint unfinished verified helpers locally with '--rescue' instead.",
             file=sys.stderr,
         )
         return 2
