@@ -306,6 +306,63 @@ class StepBackCriticAndGuardsTests(unittest.TestCase):
         aud = overseer.run_audit(self.cfg, read_only=True)
         self.assertTrue(any(f.startswith("CRITIC_VERDICT_RED") for f in aud["fleet_flags"]), aud["fleet_flags"])
 
+    def test_apply_critic_feedback_prunes_unclaimed_annotates_and_logs_rule_of_two(self) -> None:
+        from lts_fleet import claims, rescue, systematize
+
+        # Create 3 rescue bundles: unclaimed stale noise, claimed stale noise, useful stepping stone
+        for pid in ("noise-open.R1.H1", "noise-claimed.R1.H1", "useful-keep.R1.H1"):
+            pf = self.cfg.paths.worker_base("a") / f"{pid}.lean"
+            pf.parent.mkdir(parents=True, exist_ok=True)
+            pf.write_text("theorem t : True := by trivial\n", encoding="utf-8")
+            rescue.create_rescue_bundle(self.cfg, "a", pid, pf, force=True)
+        claimed_res = rescue.claim_rescue_bundle(self.cfg, "a", "noise-claimed.R1.H1")
+        self.assertIsNotNone(claimed_res)
+
+        verdict = {
+            "health": "RED",
+            "rescue_bloat": True,
+            "pathology": "Open-core parking",
+            "summary": "Unclosed setup parked at open walls.",
+            "metrics": {"weighted_bad_submit_rate": 0.65, "rescue_noise_rate": 0.75},
+            "bundles": [
+                {
+                    "id": "B1",
+                    "problem": "oeis-a999999.R1",
+                    "label": "DEAD_END_OR_SUSPECT_H",
+                    "reason": "H2 demands prime gaps beyond known bounds.",
+                }
+            ],
+            "rescues": [
+                {"id": "R1", "problem": "noise-open.R1.H1", "label": "STALE_SETUP_NOISE"},
+                {"id": "R2", "problem": "noise-claimed.R1.H1", "label": "STALE_SETUP_NOISE"},
+                {"id": "R3", "problem": "useful-keep.R1.H1", "label": "USEFUL_STEPPING_STONE"},
+            ],
+        }
+        fb1 = step_back_critic.apply_critic_feedback(self.cfg, verdict)
+        self.assertEqual(fb1["pruned_rescues"], ["noise-open.R1.H1"])
+        self.assertEqual(fb1["annotated_dead_ends"], ["oeis-a999999.R1"])
+        self.assertIn("critic_red_open-core_parking", fb1["ledger_categories"])
+        self.assertIn("critic_rescue_bloat", fb1["ledger_categories"])
+
+        # Unclaimed noise moved to closed/abandoned; claimed & useful remain open
+        self.assertIsNone(rescue.get_rescue_bundle(self.cfg, "noise-open.R1.H1"))
+        self.assertIsNotNone(rescue.get_rescue_bundle(self.cfg, "noise-claimed.R1.H1"))
+        self.assertIsNotNone(rescue.get_rescue_bundle(self.cfg, "useful-keep.R1.H1"))
+
+        # DEAD_END_OR_SUSPECT_H gets zero-cooldown attempt note (never hard-skipped)
+        notes = claims.get_problem_attempt_notes(self.cfg, "oeis-a999999.R1")
+        self.assertTrue(notes)
+        self.assertIn("[Blind Critic]", notes[0]["note"])
+        self.assertEqual(notes[0]["breaks_at"], "critic_dead_end_or_suspect_h")
+        self.assertIsNone(claims.find_fleet_skip(self.cfg, "oeis-a999999.R1"))
+
+        # Second RED verdict triggers Rule-of-Two UNSYSTEMATIZED_REPEAT in systematize ledger summary
+        step_back_critic.apply_critic_feedback(self.cfg, verdict)
+        led_sum = systematize.summarize_ledger(self.cfg)
+        repeat_cats = [r["category"] for r in (led_sum.get("unsystematized_repeats") or [])]
+        self.assertIn("critic_red_open-core_parking", repeat_cats)
+        self.assertIn("critic_rescue_bloat", repeat_cats)
+
 
 if __name__ == "__main__":
     unittest.main()

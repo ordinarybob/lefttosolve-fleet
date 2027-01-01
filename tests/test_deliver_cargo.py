@@ -351,6 +351,87 @@ class TestCargoGuiEndpointsAndPrefs(unittest.TestCase):
             self.assertNotIn(("LOCAL_PATTERNS.md", "Shipped Tip"), titles)
             self.assertEqual(sum(1 for _, t in titles if t == "Brand New Tip"), 1)
 
+    def test_collect_cargo_surfaces_recurring_and_resolved_critic_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "claims").mkdir(parents=True)
+            (ws / "claims" / "step_back_history.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "ts": "2027-01-01T10:00:00Z",
+                                "health": "RED",
+                                "pathology": "Finite-band grinding",
+                                "recommended_adjustments": ["Stop crediting unbounded band bisection."],
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "ts": "2027-01-01T12:00:00Z",
+                                "health": "RED",
+                                "pathology": "Finite-band grinding",
+                                "recommended_adjustments": ["Reject vacuous cut points outside target range."],
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "ts": "2027-01-01T13:00:00Z",
+                                "health": "RED",
+                                "pathology": "One-off blip",
+                                "recommended_adjustments": ["Should be ignored without repeat or fix."],
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "ts": "2027-01-01T14:00:00Z",
+                                "health": "RED",
+                                "pathology": "Fixed trap",
+                                "recommended_adjustments": ["Check denominator positivity before splitting."],
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (ws / "claims" / "systematization_ledger.jsonl").write_text(
+                json.dumps(
+                    {
+                        "ts": "2027-01-01T15:00:00Z",
+                        "type": "fix",
+                        "rung": 3,
+                        "category": "critic_red_fixed_trap",
+                        "summary": "Added denominator guard.",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                dc, "check_gh_cli_status", return_value={"available": False, "authenticated": False, "login": "", "bin": ""}
+            ):
+                scan = dc.collect_cargo_candidates(ws, cfg=None)
+            by_id = {c["id"]: c for c in scan["candidates"]}
+            src_map = {s["source"]: s for s in scan["sources_checked"]}
+            self.assertIn("step_back_history.jsonl", src_map)
+            self.assertTrue(src_map["step_back_history.jsonl"]["present"])
+            self.assertEqual(src_map["step_back_history.jsonl"]["candidates"], 2)
+
+            self.assertIn("critic_sop:finite-band_grinding", by_id)
+            self.assertFalse(by_id["critic_sop:finite-band_grinding"]["selected"])
+            self.assertIn("critic_sop:fixed_trap", by_id)
+            self.assertTrue(by_id["critic_sop:fixed_trap"]["selected"])
+            self.assertNotIn("critic_sop:one-off_blip", by_id)
+
+            prep = dc.prepare_cargo_bundle(
+                ws,
+                items=[by_id["critic_sop:finite-band_grinding"], by_id["critic_sop:fixed_trap"]],
+                title="Critic SOP updates",
+                notes="From Blind Critic history.",
+            )
+            self.assertTrue(prep["security_scan"]["passed"], prep["security_scan"])
+
 
 if __name__ == "__main__":
     unittest.main()

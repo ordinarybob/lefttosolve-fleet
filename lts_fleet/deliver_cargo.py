@@ -258,6 +258,8 @@ _MAX_DOC_READ_BYTES = 512 * 1024
 _MAX_FAILED_JSON_SCAN = 200
 _MAX_FAILED_JSON_BYTES = 128 * 1024
 _MAX_ANOMALIES_READ_BYTES = 2 * 1024 * 1024
+_MAX_CRITIC_HISTORY_READ_BYTES = 1 * 1024 * 1024
+_MAX_CRITIC_CARGO_DRAFTS = 6
 _MAX_LEDGER_READ_BYTES = 4 * 1024 * 1024
 _ALLOWED_BUNDLE_TYPES: frozenset[str] = frozenset({"single", "atomic", "batch"})
 _ALLOWED_SEVERITIES: frozenset[str] = frozenset({"info", "warn", "error"})
@@ -1372,10 +1374,10 @@ def collect_cargo_candidates(
     led_path = claims_dir / "systematization_ledger.jsonl"
     led_found = 0
     led_ap_found = 0
+    led_cat_stats: dict[str, dict[str, Any]] = {}
     if not is_link_or_junction(claims_dir) and not is_link_or_junction(led_path) and led_path.is_file():
         seen_led: set[tuple[str, str, str]] = set()
         led_type_cat_counts: dict[tuple[str, str], int] = {}
-        led_cat_stats: dict[str, dict[str, Any]] = {}
         for rec in _read_jsonl_regular_bounded(led_path, _MAX_LEDGER_READ_BYTES):
             rtype = str(rec.get("type") or "").strip().lower()
             cat = str(rec.get("category") or rec.get("pattern") or "").strip()
@@ -1462,6 +1464,110 @@ def collect_cargo_candidates(
         )
     else:
         sources_checked.append({"source": "systematization_ledger.jsonl", "present": False, "candidates": 0})
+
+    # Blind Step-Back Critic history (recurring or resolved SOP guardrails)
+    critic_hist_path = claims_dir / "step_back_history.jsonl"
+    critic_found = 0
+    critic_present = (
+        not is_link_or_junction(claims_dir)
+        and not is_link_or_junction(critic_hist_path)
+        and critic_hist_path.is_file()
+    )
+    if critic_present:
+        critic_groups: dict[str, dict[str, Any]] = {}
+        for rec in _read_jsonl_regular_bounded(critic_hist_path, _MAX_CRITIC_HISTORY_READ_BYTES):
+            health_u = str(rec.get("health") or "").strip().upper()
+            if health_u not in ("RED", "YELLOW"):
+                continue
+            raw_path = str(rec.get("pathology") or "").strip()
+            if not raw_path or raw_path.lower() == "none":
+                continue
+            slug = _normalize_sig_token(_scrub_draft(raw_path), max_len=48)
+            if not slug:
+                continue
+            grp = critic_groups.setdefault(
+                slug,
+                {
+                    "pathology": _scrub_draft(raw_path),
+                    "red": 0,
+                    "yellow": 0,
+                    "latest_health": health_u,
+                    "latest_ts": str(rec.get("ts") or ""),
+                    "recs": [],
+                    "recs_seen": set(),
+                },
+            )
+            if health_u == "RED":
+                grp["red"] += 1
+            else:
+                grp["yellow"] += 1
+            grp["latest_health"] = health_u
+            if rec.get("ts"):
+                grp["latest_ts"] = str(rec.get("ts") or "")
+            raw_recs = rec.get("recommended_adjustments")
+            if isinstance(raw_recs, list):
+                for rr in raw_recs:
+                    clean_rr = _scrub_draft(str(rr or "")).strip()
+                    low_rr = clean_rr.lower()[:120]
+                    if clean_rr and low_rr not in grp["recs_seen"] and len(grp["recs"]) < 5:
+                        grp["recs_seen"].add(low_rr)
+                        grp["recs"].append(clean_rr)
+
+        def _critic_slug_has_fix(slug: str) -> bool:
+            target_prefix = f"critic_red_{slug[:44].strip('_')}"
+            for cat_key, st_info in led_cat_stats.items():
+                if int(st_info.get("fix") or 0) <= 0:
+                    continue
+                if cat_key == f"critic_red_{slug}" or (
+                    cat_key.startswith("critic_red_")
+                    and (cat_key.startswith(target_prefix) or target_prefix.startswith(cat_key))
+                ):
+                    return True
+            return False
+
+        qualifying: list[tuple[str, dict[str, Any], bool]] = []
+        for slug, grp in critic_groups.items():
+            total_hits = int(grp["red"]) + int(grp["yellow"])
+            if total_hits <= 0 or not grp["recs"]:
+                continue
+            has_fix = _critic_slug_has_fix(slug)
+            if total_hits >= 2 or has_fix:
+                qualifying.append((slug, grp, has_fix))
+
+        qualifying.sort(key=lambda item: (-(1 if item[2] else 0), -(item[1]["red"] * 2 + item[1]["yellow"]), item[0]))
+        for slug, grp, has_fix in qualifying[:_MAX_CRITIC_CARGO_DRAFTS]:
+            status_lbl = "resolved" if has_fix else "recurring draft"
+            path_disp = str(grp["pathology"])
+            body_lines = [
+                f"### Blind Critic Guardrail: {path_disp}",
+                "",
+                f"- Status: `{status_lbl}` ({'fix logged in systematization ledger' if has_fix else 'review and generalize before promotion'})",
+                "- Origin: `step_back_history.jsonl`",
+                f"- Findings: {grp['red']} RED, {grp['yellow']} YELLOW",
+                "",
+                "Recommendations:",
+            ]
+            for rr in grp["recs"]:
+                body_lines.append(f"- {rr}")
+            title = _scrub_draft(f"[Critic SOP] {path_disp} ({status_lbl})")
+            summary = _scrub_draft(
+                f"Blind Critic {status_lbl} ({grp['red']} RED, {grp['yellow']} YELLOW): {grp['recs'][0][:140]}"
+            )
+            content = _scrub_draft("\n".join(body_lines))
+            if _add_candidate(
+                f"critic_sop:{slug}",
+                "sop_guardrail",
+                title,
+                summary,
+                content,
+                "step_back_history.jsonl",
+                selected=bool(has_fix),
+            ):
+                critic_found += 1
+
+    sources_checked.append(
+        {"source": "step_back_history.jsonl", "present": critic_present, "candidates": critic_found}
+    )
 
     # Recurring dev anomalies (anti_pattern drafts, selected=False, metadata only)
     anom_path = claims_dir / "dev_anomalies.jsonl"

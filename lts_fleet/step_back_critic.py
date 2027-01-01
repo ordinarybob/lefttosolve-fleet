@@ -942,6 +942,117 @@ def should_spawn_critic(
         return bool(got)
 
 
+def _critic_pathology_category(pathology: str) -> str:
+    """Normalize a Blind Critic pathology string into a compact `critic_red_*` ledger category."""
+    from . import systematize
+
+    raw = str(pathology or "").strip()
+    if not raw or raw.lower() == "none":
+        return "critic_red_quality"
+    trimmed = raw[:44].strip()
+    try:
+        return systematize.normalize_category(f"critic_red_{trimmed}")
+    except ValueError:
+        return "critic_red_quality"
+
+
+def apply_critic_feedback(cfg: FleetConfig, verdict: dict[str, Any]) -> dict[str, Any]:
+    """Fold a Blind Critic verdict back into the live pipeline and Rule-of-Two ledger.
+
+    - Prunes unclaimed open rescue bundles labeled `STALE_SETUP_NOISE` (status='abandoned').
+    - Annotates `DEAD_END_OR_SUSPECT_H` targets with zero-cooldown `[Blind Critic]` attempt notes
+      (never hard-skipping valid math).
+    - Logs `RED` pathologies and `rescue_bloat` into `systematization_ledger.jsonl` so repeats
+      trigger `UNSYSTEMATIZED_REPEAT`.
+    """
+    from . import claims, rescue, systematize
+
+    pruned_rescues: list[str] = []
+    annotated_dead_ends: list[str] = []
+    ledger_categories: list[str] = []
+
+    for item in verdict.get("rescues") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("label") or "").strip().upper() != "STALE_SETUP_NOISE":
+            continue
+        pid = claims.clean_problem_id(str(item.get("problem") or ""))
+        if not pid:
+            continue
+        try:
+            bundle = rescue.get_rescue_bundle(cfg, pid)
+            if not isinstance(bundle, dict):
+                continue
+            b_status = str(bundle.get("status") or "").strip().lower()
+            if b_status in ("solved", "abandoned"):
+                continue
+            if b_status == "claimed" or str(bundle.get("claimed_by") or "").strip():
+                continue
+            if rescue.resolve_rescue_bundle(cfg, pid, status="abandoned", worker=""):
+                pruned_rescues.append(pid)
+        except Exception:
+            continue
+
+    for item in verdict.get("bundles") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("label") or "").strip().upper() != "DEAD_END_OR_SUSPECT_H":
+            continue
+        pid = claims.clean_problem_id(str(item.get("problem") or ""))
+        reason = str(item.get("reason") or "").strip()
+        if not pid or not reason:
+            continue
+        try:
+            note_res = claims.add_attempt_note(
+                cfg,
+                pid,
+                "",
+                f"[Blind Critic] {reason}"[:240],
+                cooldown_sec=0.0,
+                breaks_at="critic_dead_end_or_suspect_h",
+            )
+            if isinstance(note_res, dict) and note_res.get("ok"):
+                annotated_dead_ends.append(pid)
+        except Exception:
+            continue
+
+    health = str(verdict.get("health") or "").strip().upper()
+    metrics = verdict.get("metrics") if isinstance(verdict.get("metrics"), dict) else {}
+    summary = str(verdict.get("summary") or "").strip()
+    if health == "RED":
+        try:
+            cat = _critic_pathology_category(str(verdict.get("pathology") or ""))
+            bad_pct = round(float(metrics.get("weighted_bad_submit_rate") or 0.0) * 100.0)
+            pathology_lbl = str(verdict.get("pathology") or "quality issue").strip()
+            systematize.log_sys_nudge(
+                cfg,
+                cat,
+                "",
+                f"Blind Critic RED ({bad_pct}% bad): {pathology_lbl} — {summary}"[:280],
+            )
+            ledger_categories.append(cat)
+        except Exception:
+            pass
+    if bool(verdict.get("rescue_bloat")):
+        try:
+            r_noise = round(float(metrics.get("rescue_noise_rate") or 0.0) * 100.0)
+            systematize.log_sys_nudge(
+                cfg,
+                "critic_rescue_bloat",
+                "",
+                f"Blind Critic rescue bloat ({r_noise}% noise): {summary}"[:280],
+            )
+            ledger_categories.append("critic_rescue_bloat")
+        except Exception:
+            pass
+
+    return {
+        "pruned_rescues": pruned_rescues,
+        "annotated_dead_ends": annotated_dead_ends,
+        "ledger_categories": ledger_categories,
+    }
+
+
 def run_step_back_critic(
     cfg: FleetConfig,
     *,
@@ -1015,6 +1126,9 @@ def run_step_back_critic(
             **scored,
         }
 
+        feedback = apply_critic_feedback(cfg, verdict)
+        verdict["feedback"] = feedback
+
         atomic_write_text(_verdict_path(cfg), json.dumps(verdict, indent=2, allow_nan=False) + "\n")
         hp = _history_path(cfg)
         if not is_link_or_junction(hp):
@@ -1030,7 +1144,9 @@ def run_step_back_critic(
             summary=(
                 f"Blind Critic [{health}] pathology={verdict['pathology']} "
                 f"bad_rate={verdict['metrics']['weighted_bad_submit_rate']*100:.0f}% "
-                f"rescue_bloat={verdict['rescue_bloat']}: {verdict['summary']}"
+                f"rescue_bloat={verdict['rescue_bloat']} "
+                f"pruned={len(feedback['pruned_rescues'])} annotated={len(feedback['annotated_dead_ends'])}: "
+                f"{verdict['summary']}"
             )[:500],
             payload={
                 "health": health,
@@ -1042,6 +1158,7 @@ def run_step_back_critic(
                 "rescue_noise_rate": verdict["metrics"]["rescue_noise_rate"],
                 "runner": verdict["runner"],
                 "recommended_adjustments": verdict["recommended_adjustments"],
+                "feedback": feedback,
             },
         )
         overseer.ack_step_back(
@@ -1060,5 +1177,8 @@ def run_step_back_critic(
             harness=runner["harness"],
             model=runner["model"],
             weighted_bad_submit_rate=verdict["metrics"]["weighted_bad_submit_rate"],
+            pruned_rescues=len(feedback["pruned_rescues"]),
+            annotated_dead_ends=len(feedback["annotated_dead_ends"]),
+            ledger_categories=feedback["ledger_categories"],
         )
         return {"ok": True, "verdict": verdict}
