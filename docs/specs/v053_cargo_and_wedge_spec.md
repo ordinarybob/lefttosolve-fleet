@@ -6,7 +6,7 @@
 
 This spec records three coordinated additions to follow `v0.5.2`:
 
-1. **`ANTI_PATTERNS` Cargo Pack class** — managed knowledge of verified Lean 4 and fleet failure traps, with semi-automated harvesting and automatic claw-back on pack updates.
+1. **`ANTI_PATTERNS` Cargo Pack class** — managed knowledge of verified Lean 4 and fleet failure traps, with semi-automated harvesting and automatic correction and retraction on pack updates.
 2. **Scoped `safety_triggers` Cargo Pack class** — incident-backed, exact `(target_id, harness, model)` blocks for provider content-safety refusals, retiring hardcoded topic keyword lists.
 3. **Systemic Wedge-Theory subroutine (`Wedge Mode`)** — an asynchronous, bounded dossier workflow for breaking pool gridlock and pushing stuck partial trees forward with concrete Lean seams.
 
@@ -20,12 +20,12 @@ Capture recurring, concrete failure traps—both Lean 4 kernel pitfalls and flee
 ### File Layout & Ownership
 | File | Location | Owner | Behavior on Pack Update |
 | --- | --- | --- | --- |
-| `knowledge/ANTI_PATTERNS.md` | Cargo Pack repo (`v1.3.0`) | Managed baseline | Updated atomically; retracted/fixed entries automatically claw back across fleets |
+| `knowledge/ANTI_PATTERNS.md` | Cargo Pack repo (`v1.3.0`) | Managed baseline | Updated atomically; fixes and retractions roll out automatically across fleets |
 | `docs/ANTI_PATTERNS.md` | Workspace | Synced managed copy | Overwritten from pinned/latest Cargo Pack; local edits preserved via split below |
 | `docs/LOCAL_ANTI_PATTERNS.md` | Workspace | Local fleet | Never overwritten by pack updates; appended automatically when serving the MCP resource |
 | `lts://docs/anti-patterns` | MCP resource | Runtime server | Serves managed `docs/ANTI_PATTERNS.md` followed by `docs/LOCAL_ANTI_PATTERNS.md` if present |
 
-### Managed-vs-Local Split & Automatic Claw-Back
+### Managed-vs-Local Split & Automatic Baseline Updates
 Follows the same managed-vs-local contract introduced in `v0.5.1` for `LEAN4_PATTERNS.md` and `FLEET_SOP.md`:
 - On Cargo Pack install/update, local-only headings in `docs/ANTI_PATTERNS.md` are migrated safely into `docs/LOCAL_ANTI_PATTERNS.md` before refreshing the managed baseline.
 - Fixing or retracting a flawed anti-pattern in a new Cargo Pack release removes or corrects it everywhere automatically when `cargo_pack.auto_update` is enabled or on manual refresh.
@@ -126,7 +126,7 @@ Field rules:
 ## 3. Systemic Wedge-Theory Subroutine (`Wedge Mode`)
 
 ### Goal
-Provide a disciplined, bounded escape hatch when normal single-worker solving stops producing progress—either because the active worker pool hits gridlock or because a high-value partial tree is stalled on 1–2 remaining seams—without introducing noisy live chat rooms or open-ended brainstorming loops.
+Provide a disciplined, bounded escape hatch when normal single-worker solving stops producing progress—either because the active worker pool hits gridlock or because a high-value partial tree is stalled on 1–2 remaining seams—without open-ended multi-round brainstorming loops.
 
 ### Durable Artifact
 - One append-only JSONL dossier per problem: `claims/wedges/<problem_id>.jsonl`.
@@ -140,7 +140,7 @@ Provide a disciplined, bounded escape hatch when normal single-worker solving st
    - `attempt_notes.jsonl` records `>= 2` structured `breaks_at` entries on the same target or root.
 
 ### Three-Step Asynchronous Dossier (Aligned with `wedge.py` & `cli.py`)
-All coordination happens through durable files (`claims/wedges/<problem_id>.jsonl`, `attempt_notes.jsonl`, and inbox assignments). There are **no live multi-agent chat rooms**, and every step stays 100% within provider terms and session boundaries.
+All coordination happens through durable files (`claims/wedges/<problem_id>.jsonl`, `attempt_notes.jsonl`, and inbox assignments). Every step is file-driven and asynchronous, staying strictly within provider terms and session boundaries.
 
 - **Step A — Trigger (`lts-fleet wedge open`):**  
   Open a wedge cycle (`trigger_kind`: `"gridlock"` | `"overseer_nomination"`) and dispatch `2–4` workers (`RECON_MIN_WORKERS = 2`, `RECON_MAX_WORKERS = 4`) in parallel via Maildir inbox with disjoint, read-only lenses:
@@ -163,9 +163,9 @@ All coordination happens through durable files (`claims/wedges/<problem_id>.json
   }
   ```
 
-- **Step C — Synthesis & Outcome Exit Ramp (`lts-fleet wedge synthesize` / `outcome`):**  
+- **Step C — Synthesis & Outcome (`lts-fleet wedge synthesize` / `outcome`):**  
   1. **Synthesis:** After recon entries land (or the `600s` window closes), the Overseer reads the dossier plus existing `attempt_notes.jsonl` once, discards duplicates and non-concrete ideas, and appends one `synthesis` entry selecting **`1–2` seams** (`SYNTHESIS_MAX_SEAMS = 2`) with action `"rescue_helper"` or `"r1_reduction"` and assigned worker(s).
-  2. **Outcome (Hard Exit Ramp):** Assigned worker(s) immediately attempt to compile the selected seam into either a reusable `--rescue` helper lemma or a genuine `R1` reduction (passing the `DEGENERATE_REDUCTION_REFUSED` gate), and close the cycle with `"outcome"` (`"compiled_helper"`, `"accepted_reduction"`, or `"new_barrier"` — writing any new `breaks_at` note back to `claims/attempt_notes.jsonl`). Do **not** chain a second recon round on the same problem inside the same cycle.
+  2. **Outcome:** Assigned worker(s) immediately attempt to compile the selected seam into either a reusable `--rescue` helper lemma or a genuine `R1` reduction (passing the `DEGENERATE_REDUCTION_REFUSED` gate), and close the cycle with `"outcome"` (`"compiled_helper"`, `"accepted_reduction"`, or `"new_barrier"` — writing any new `breaks_at` note back to `claims/attempt_notes.jsonl`). Do **not** chain a second recon round on the same problem inside the same cycle.
 
 ---
 
@@ -176,10 +176,10 @@ All coordination happens through durable files (`claims/wedges/<problem_id>.json
    - `pack/rules/safety_triggers.json` + `claims/safety_triggers.jsonl`, structured API-level refusal detection in `lts_fleet/safety_triggers.py` (called from `dispatch.py` and `hygiene.py`), `1..30`-day `"default"` TTL (checking both `updated_utc` and individual incident timestamps), `--allow-tier3` override, and retirement of `NON_MATH_KEYWORDS`.
    - `deliver_cargo.py` and `lts-fleet safety-triggers export-metadata` export strictly the 8 safe metadata keys (`incident_count >= 2`).
    - `claims/wedges/<problem_id>.jsonl` helpers, `AND` auto-wake / independent manual Overseer nomination, scoped `900s` stale-cycle expiry, `Step A/B/C` workflow (`wedge.py` + `cli.py` + `fleet_wedge_action`), and `attempt_notes.jsonl` outcome writeback.
-   - Deferred `v0.5.4` items (full multi-host Armada wiring and Option B headless solver OS sandboxing) are tracked in [`docs/specs/v054_roadmap.md`](v054_roadmap.md).
+   - Deferred `v0.5.4` items (full multi-host Armada wiring and OS-level headless solver sandboxing) are tracked in [`docs/specs/v054_roadmap.md`](v054_roadmap.md).
 
 ## 5. Non-Goals
-- No live multi-agent chat rooms or synchronous cross-worker negotiation loops.
+- No synchronous cross-worker negotiation or open-ended multi-round brainstorming loops.
 - No automatic unreviewed promotion into the public Cargo Pack repo.
 - No heuristic topic/keyword bans replacing exact API-level `safety_triggers`.
 - No subjective scoring language classifying unsolved problems as impossible or low-value.

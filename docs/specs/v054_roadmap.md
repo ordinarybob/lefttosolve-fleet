@@ -1,7 +1,7 @@
 # v0.5.4 Roadmap
 
-**Status:** Planned (deferred from `v0.5.3`)  
-**Scope:** Two owner-deferred runtime and isolation tracks. Core `v0.5.3` behaviors (Cargo Pack `v1.3.0`, exact-scoped `safety_triggers`, bounded Wedge Mode, and Option A solver restrictions) ship independently of this roadmap.
+**Status:** Planned  
+**Scope:** Two runtime and isolation tracks scheduled for `v0.5.4`. Core `v0.5.3` features (Cargo Pack `v1.3.0`, exact-scoped `safety_triggers`, bounded Wedge Mode, and path/tool-scoped solver restrictions) ship independently of this roadmap.
 
 ---
 
@@ -9,7 +9,7 @@
 
 ### Current `v0.5.3` Boundary
 - Setup Wizard **Armada** mode configures `backend.provider = "hybrid"` (`HybridBackend`), which offloads Lean 4 compilation and offline checks across local, SSH, and HTTP workers while keeping claim locks, rescues, handoffs, and uploads local.
-- The SQLite-backed `lts-fleet armada` coordinator, `lts-fleet armada add-node` enrollment flow, and `VirtualPluginNodeAdapter` are shipped as **experimental** and are not wired to `HybridBackend`, `ArmadaClient`, or the local submitter pipeline.
+- The SQLite-backed `lts-fleet armada` coordinator, `lts-fleet armada add-node` enrollment flow, and `VirtualPluginNodeAdapter` are not yet wired to `HybridBackend`, `ArmadaClient`, or the local submitter pipeline.
 
 ### Planned `v0.5.4` Deliverables
 1. **Secret-Safe Node Enrollment & Client Loop:**
@@ -27,17 +27,17 @@
 
 ---
 
-## 2. Headless Solver Isolation: Option A (`v0.5.3`) -> Option B (`v0.5.4`)
+## 2. Headless Solver Isolation (`v0.5.3` Baseline -> `v0.5.4` OS Sandboxing)
 
-### Current `v0.5.3` Baseline (Option A)
+### Current `v0.5.3` Baseline (Path & Tool Restrictions)
 - **Codex:** `sandbox_workspace_write.network_access = false` by default in `lts_fleet/harnesses/codex_home.py` (explicit boolean opt-in required via `sandbox_network_access`).
 - **Claude Code:** Balanced path deny rules (`CLAUDE_WORKSPACE_DENY_RULES` in `lts_fleet/harnesses/registry.py`) denying read/edit/write on `~/.ssh/**`, `~/.codex/**`, `**/.codex_fleet/**`, `**/.env*`, `**/submit.env`, `**/fleet.config*.json`, private key patterns (`*.pem`, `*.key`, `*.ppk`, `*_ed25519`, `*_rsa`, `*_ecdsa`), and edit/write on `PAUSED.flag`, `PROJECT_PAUSED.flag`, and `BLOCKED_EXTERNAL.flag`.
 - **MCP Role Scope:** `--role solver` enforces a 23-tool positive allowlist (`_SOLVER_ALLOWED_TOOLS` in `lts_fleet/mcp_server.py`) plus sub-action guards restricting `fleet_wedge_action` to `{"status", "detect", "recon"}` (`_SOLVER_WEDGE_ALLOWED_ACTIONS`), `fleet_safety_triggers` to `{"list"}` (`_SOLVER_SAFETY_TRIGGERS_ALLOWED_ACTIONS`), and `fleet_worker_cooldown` against pool-scoped `set`/`clear` and `clear_all=true`.
 
-### Planned `v0.5.4` Deliverables (Option B)
+### Planned `v0.5.4` Deliverables (OS-Level Sandboxing)
 1. **Claude Code OS-Level Sandboxing:**
    - Enable OS-native sandboxing (`bubblewrap` on Linux, Seatbelt on macOS, or equivalent host isolation where supported) to constrain filesystem writes and network egress at the process boundary rather than relying solely on tool-level path rules.
 2. **Narrower Solver Command Allowlists:**
    - Replace broad `Bash` / `PowerShell` allow rules with narrower, audited command prefixes scoped to required solver operations (`lts-fleet`, `lake`, `lean`, safe read-only `git`, and worker-local scratch tooling).
 3. **Cross-Platform Verification Matrix:**
-   - Verify Option B profiles across Windows, macOS, and Linux so `lts-fleet` MCP calls, `lake`/`lean` compilation, and worker-local scratch operations succeed without regressions while secret paths, coordinator state, and control flags stay unreachable.
+   - Verify OS-sandboxed solver profiles across Windows, macOS, and Linux so `lts-fleet` MCP calls, `lake`/`lean` compilation, and worker-local scratch operations succeed without regressions while secret paths, coordinator state, and control flags stay unreachable.

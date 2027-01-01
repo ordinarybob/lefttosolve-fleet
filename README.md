@@ -80,13 +80,13 @@ LeftToSolve Fleet lets you run proof checking on one PC, command remote machines
 | **Admiral** | **Other computer(s)** *(SSH or HTTP)* | Command from your laptop or daily driver while one or more remote Windows, macOS, or Linux machines handle the heavy Lean 4 compiles. |
 | **Armada** | **This computer + other computer(s)** | Pool your local PC together with remote machines for maximum parallel proof checking, with automatic fallback. |
 
-### Multi-Computer Offload & Experimental Armada Coordinator
+### Multi-Computer Offload & Armada
 
-In the Setup Wizard, **Armada** configures **`hybrid`** multi-node compile offload (`HybridBackend`), pooling your local PC with SSH/HTTP compile workers. Separately, the repository includes an **experimental** SQLite-backed multi-host coordinator (`lts-fleet armada`) and persistent compute node agent (`lts-fleet node`):
+In the Setup Wizard, **Armada** configures **`hybrid`** multi-node compile offload (`HybridBackend`), pooling your local PC with SSH/HTTP compile workers. The repository also includes a persistent compute node agent (`lts-fleet node`) and the SQLite-backed multi-host coordinator (`lts-fleet armada`):
 
 - **Hybrid compile offload (`backend.provider = "hybrid"`):** Routes Lean 4 compiles and offline checks across local and remote nodes with automatic fallback while keeping claim locks, rescues, handoffs, and uploads local.
 - **Standalone remote node agent (`lts-fleet node`):** Extends `compile-worker` for fast proof checking with optional Linux `/dev/shm` tmpfs scratch slots, double-opt-in `bwrap`-sandboxed search helpers, and warm Lean LSP queries.
-- **Experimental multi-host coordinator (`lts-fleet armada`):** Multi-host enrollment (`lts-fleet armada add-node` -> `lts-fleet node`), coordinator-backed handoff/submit handlers, and remote execution waves are currently **experimental** and scheduled for full runtime wiring in `v0.5.4` (see [`docs/specs/v054_roadmap.md`](docs/specs/v054_roadmap.md)).
+- **Multi-host coordinator (`lts-fleet armada`):** Coordinator APIs for node management, claim leases, findings, and waves; full `lts-fleet node` enrollment and coordinator-backed remote execution are planned for `v0.5.4` (see [`docs/specs/v054_roadmap.md`](docs/specs/v054_roadmap.md)).
 
 Your GitHub credentials and proof uploads stay strictly on your main computer — remote machines only check Lean 4 proofs. See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) for multi-machine setup, node options, and custom backends.
 
@@ -108,9 +108,9 @@ You can switch modes live from the top bar in the app, run `lts-fleet resources 
 
 A **Cargo Pack** is a separate, versioned community knowledge pack ([`ordinarybob/lefttosolve-fleet-pack`](https://github.com/ordinarybob/lefttosolve-fleet-pack)) carrying proven Lean 4 speedup patterns, solver SOPs, anti-patterns (`docs/ANTI_PATTERNS.md`), failure-cluster rules, and exact-scoped API `safety_triggers` (`pack/rules/safety_triggers.json`, blocking only exact `(target_id, harness, model)` tuples after `>= 2` API-level refusals). Keeping it decoupled from app releases lets your fleet get smarter anytime without waiting for a new build.
 
-- **Load Cargo & Auto-Update:** Pulls the latest verified, security-scanned Cargo Pack into your workspace from the top bar (or **Settings**), overwriting managed baseline docs so flawed entries claw back automatically while preserving local addenda (`docs/LOCAL_*.md`). Automatic updates are opt-in (`cargo_pack.auto_update: false` by default).
+- **Load Cargo & Auto-Update:** Pulls the latest verified, security-scanned Cargo Pack into your workspace from the top bar (or **Settings**), refreshing managed baseline docs so fixes and retractions roll out automatically while preserving local addenda (`docs/LOCAL_*.md`). Automatic updates are opt-in (`cargo_pack.auto_update: false` by default).
 - **Deliver Cargo:** Harvests new patterns, anti-patterns, and metadata-only `safety_triggers` your fleet discovers, runs mandatory privacy and security scans with a full review preview, and submits sanitized contributions for automated security and Lean checks before review.
-- **Wedge Mode:** Bounded 3-step asynchronous dossiers (`claims/wedges/<pid>.jsonl`) break pool gridlock and stalled partial trees with disjoint read-only recon and concrete `--rescue` helper or `R1` reduction exit ramps (zero live chat rooms).
+- **Wedge Mode:** Bounded 3-step asynchronous dossiers (`claims/wedges/<pid>.jsonl`) break pool gridlock and stalled partial trees with disjoint read-only recon followed by a concrete `--rescue` helper or `R1` reduction attempt.
 
 ---
 
@@ -210,7 +210,7 @@ lts-fleet doctor
 - [`docs/ANTI_PATTERNS.md`](docs/ANTI_PATTERNS.md) — Managed Lean 4 kernel, verification, and fleet-ops failure traps (`lts://docs/anti-patterns`).
 - [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md) — How RAM and CPU pacing is calibrated from real Mathlib proof runs.
 - [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) — Offloading proof compiles to remote SSH/HTTP servers or writing custom backend plugins.
-- [`docs/specs/v054_roadmap.md`](docs/specs/v054_roadmap.md) — Planned `v0.5.4` multi-host Armada wiring and Option B headless solver sandboxing.
+- [`docs/specs/v054_roadmap.md`](docs/specs/v054_roadmap.md) — Planned `v0.5.4` multi-host Armada wiring and OS-level headless solver sandboxing.
 
 ---
 
@@ -241,7 +241,7 @@ lts-fleet doctor
 | `lts-fleet mcp` | Run the shared `lefttosolve-fleet` MCP server (`stdio` or loopback `http`; supports `--role all\|solver\|overseer`) |
 | `lts-fleet compile-worker` | Run a remote HTTP compile worker on Windows, macOS, or Linux (`LTS_WORKER_TOKEN`, `--token-file`, or `--token-stdin`) |
 | `lts-fleet node` | Run a persistent compute node agent (`compile-worker` + `/dev/shm` tmpfs + opt-in `bwrap` `exec-search` / `lsp-query`) |
-| `lts-fleet armada up\|down\|status\|add-node\|revoke-node\|drain-node\|nodes\|findings\|waves` | Experimental multi-host Armada coordinator and enrolled nodes (full wiring deferred to `v0.5.4`) |
+| `lts-fleet armada up\|down\|status\|add-node\|revoke-node\|drain-node\|nodes\|findings\|waves` | Multi-host Armada coordinator and node management (full remote execution wiring planned for `v0.5.4`) |
 | `lts-fleet discover` / `claim` / `stage` / `compile` / `handoff` | Core solver pipeline commands |
 | `lts-fleet release --rescue` / `rescue` / `inline` | Save partial work, manage rescue bundles, or inline helper lemmas |
 | `lts-fleet atomic-submit` / `audit-statement` | Bundle reduction + leaves uploads or pre-check Lean statements |
@@ -260,7 +260,7 @@ Pure Python 3.10+ with zero third-party runtime dependencies:
 
 - **Coordination & safety (`lts_fleet/claims.py`, `discover.py`, `hygiene.py`):** Atomic file-based claim locks, parallel-branch conflict checks, live race detection, shared skip/raced registries, isolated Git worktrees sharing one Mathlib cache, and background hygiene/cleanup.
 - **Signal convention (`SIGTERM`):** Long-running servers and daemons (`mcp`, `node`, `armada up`, `ui`, `refresher`, `hygiene`, `submitter`) are standardized to exit `0` on graceful `SIGTERM` shutdown; foreground one-shot commands (`stage`, `compile`, `atomic-submit`) exit `143`.
-- **Resource control & remote offload (`lts_fleet/resources.py`, `backend.py`, `backends/`, `node_agent.py`, `armada/`):** Live OS RAM/CPU probes, heartbeated compile-slot queues, hot-reloaded speed modes, built-in `local` / `ssh` / `http` / `hybrid` backends, persistent `lts-fleet node` agents with `/dev/shm` tmpfs slots and opt-in `bwrap` `exec-search` / `lsp-query`, the experimental SQLite-backed Armada coordinator (`lts-fleet armada`), and the experimental `VirtualPluginNodeAdapter` helper for plugin authors (not yet auto-wired into `hybrid` or the coordinator) while keeping upload credentials local.
+- **Resource control & remote offload (`lts_fleet/resources.py`, `backend.py`, `backends/`, `node_agent.py`, `armada/`):** Live OS RAM/CPU probes, heartbeated compile-slot queues, hot-reloaded speed modes, built-in `local` / `ssh` / `http` / `hybrid` backends, persistent `lts-fleet node` agents with `/dev/shm` tmpfs slots and opt-in `bwrap` `exec-search` / `lsp-query`, and the SQLite-backed Armada coordinator (`lts-fleet armada`), while keeping upload credentials local.
 - **Submission pipeline (`lts_fleet/lean_ops.py`, `submitter.py`, `atomic_submit.py`):** Fast lint/race checks, `<1s` handoff queue, SHA-256-cached full verification, and adaptive batch uploading for both `site` (SSH-signed) and `pr` modes.
 - **Desktop GUI, CLI & MCP (`lts_fleet/gui_server.py`, `service.py`, `mcp_server.py`, `web/`):** Localhost-only token-authenticated web UI with vanilla HTML/CSS/JS, unified CLI, and shared MCP tool server.
 - **Knowledge sharing (`lts_fleet/cargo_pack.py`, `deliver_cargo.py`):** Verified, security-scanned Cargo Pack loading and sanitized community deliveries.

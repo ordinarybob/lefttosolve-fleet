@@ -2,7 +2,7 @@
 
 > **Who this guide is for:** By default, `lefttosolve-fleet` runs everything locally on one computer (`"provider": "local"`) with zero extra setup. Use this guide when you want to offload heavy Lean 4 compilation to remote build hosts (cross-platform HTTP `compile-worker` on Windows/macOS/Linux, POSIX/Linux & macOS SSH offload, or a hybrid pool) or plug in a custom `ComputeBackend` while keeping credentials and submissions safely on your local coordinator machine.
 
-Introduced in `v0.4.0` (`schema_version: 2`), `lefttosolve-fleet` isolates **Lean 4 compilation** (`lts-fleet compile` and prerequisite `.olean` builds from `lts-fleet stage`), queue refreshes, and optional verification behind the `ComputeBackend` protocol in `lts_fleet/backend.py`. *(Setup Wizard mapping: **Starfighter** = `"local"`, **Admiral** = remote `"ssh"`/`"http"`, **Armada** = `"hybrid"` compile offload — distinct from the experimental `lts-fleet armada` SQLite multi-host coordinator described below.)*
+Introduced in `v0.4.0` (`schema_version: 2`), `lefttosolve-fleet` isolates **Lean 4 compilation** (`lts-fleet compile` and prerequisite `.olean` builds from `lts-fleet stage`), queue refreshes, and optional verification behind the `ComputeBackend` protocol in `lts_fleet/backend.py`. *(Setup Wizard mapping: **Starfighter** = `"local"`, **Admiral** = remote `"ssh"`/`"http"`, **Armada** = `"hybrid"` compile offload — separate from the SQLite `lts-fleet armada` multi-host coordinator described below.)*
 
 ---
 
@@ -105,17 +105,17 @@ ssh -N -L 127.0.0.1:8790:127.0.0.1:8790 builder@builder.example.net
 
 ---
 
-## Experimental Armada Coordinator & Persistent Node Agent (`lts-fleet armada` / `lts-fleet node`)
+## Armada Coordinator & Persistent Node Agent (`lts-fleet armada` / `lts-fleet node`)
 
-> **Experimental notice:** Choosing **Armada** in the Setup Wizard configures **`hybrid`** compile offload (`HybridBackend`), which does **not** use the SQLite `lts-fleet armada` coordinator. Multi-host coordinator node enrollment (`lts-fleet armada add-node` -> `lts-fleet node` via `ArmadaClient`), coordinator-backed handoff/submit handlers, and remote execution waves are **experimental** and deferred to `v0.5.4` (see [`docs/specs/v054_roadmap.md`](specs/v054_roadmap.md)).
+> **Note:** Choosing **Armada** in the Setup Wizard configures **`hybrid`** compile offload (`HybridBackend`), which runs independently of the SQLite `lts-fleet armada` coordinator. Full `lts-fleet node` enrollment (`lts-fleet armada add-node` -> `lts-fleet node` via `ArmadaClient`), coordinator-backed handoff/submit handlers, and remote execution waves are planned for `v0.5.4` (see [`docs/specs/v054_roadmap.md`](specs/v054_roadmap.md)).
 
-- **Armada coordinator (`lts-fleet armada`, default port `8795`):** SQLite WAL coordinator providing experimental APIs for one-time join-code issuance, drain/revoke node management, claim leases, findings, wave batches, and `account_group` quota federation. Full `lts-fleet node` enrollment CLI wiring (secret-safe `--join-code-file` / env / stdin, never argv secrets) and live `handoff_handler`/`submit_handler` delegation are planned for `v0.5.4`.
+- **Armada coordinator (`lts-fleet armada`, default port `8795`):** SQLite WAL coordinator providing APIs for one-time join-code issuance, drain/revoke node management, claim leases, findings, wave batches, and `account_group` quota federation. Full `lts-fleet node` enrollment CLI wiring (secret-safe `--join-code-file` / env / stdin, never argv secrets) and live `handoff_handler`/`submit_handler` delegation are planned for `v0.5.4`.
 - **Persistent node agent (`lts-fleet node`, default port `8790`):** Extends `compile-worker` (`LTS_WORKER_TOKEN`, `--token-file`, or `--token-stdin`) to serve `stage`, `check-fast`, `verify-full`, and Tier-1.5 `audit-tier15` alongside two optional capabilities:
   - **Linux `/dev/shm` tmpfs scratch slots (`node_agent.tmpfs_enabled`):** Allocates per-compile scratch slots under `/dev/shm/lts-node-<id>/` when free memory meets `node_agent.tmpfs_min_free_gb` (default `8.0` GiB; configurable via `--tmpfs` / `--no-tmpfs` / `--tmpfs-min-free-gb`), automatically falling back to disk and reaping orphan slots.
   - **Double-opt-in `exec-search` & `lsp-query`:**
     - `exec-search` runs only allowlisted runtimes (`python3`, `python`, `g++`, `cadical`, `kissat`) under `ExecGuard` (Linux **bubblewrap** `bwrap --unshare-net` sandbox with PID/IPC/UTS namespace isolation, read-only binds, scrubbed env, and RAM/timeout caps; fails closed when `bwrap` is unavailable). It requires **both** `node_agent.enable_exec_search: true` in config **and** explicit CLI `--enable-exec-search` (or `LTS_ENABLE_EXEC_SEARCH=1` for MCP `fleet_exec_search`, which expects parameter `executable` and enforces `allow_unsandboxed=False`). On `lts-fleet node` only, `--allow-unsandboxed-search` is an explicit opt-in fallback when `bwrap` is absent.
     - `lsp-query` exposes a warm Lean 4 LSP worker pool (`hover`, `diagnostics`, `check`) when `node_agent.lsp_pool_size > 0` (`--lsp-pool N`) and host free RAM meets `node_agent.lsp_min_free_gb` (default `16.0` GiB). Note that MCP `fleet_lsp_query` maintains a separate in-process LSP pool from `lts-fleet node`, so size both pools conservatively against host free RAM.
-- **`VirtualPluginNodeAdapter` (`lts_fleet/backends/plugin_adapter.py`, experimental):** Helper class for plugin authors wrapping a `ComputeBackend` plugin implementing `compile()` and/or `verify()` as an Armada `virtual_plugin` node. It is not currently auto-wired into `HybridBackend` or `lts-fleet armada up`.
+- **`VirtualPluginNodeAdapter` (`lts_fleet/backends/plugin_adapter.py`):** Helper class for plugin authors wrapping a `ComputeBackend` plugin implementing `compile()` and/or `verify()` as an Armada `virtual_plugin` node (manual wiring only in `v0.5.3`).
 
 ---
 
