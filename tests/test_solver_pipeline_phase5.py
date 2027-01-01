@@ -1786,6 +1786,84 @@ class Step4bSolverPipelineRegressions(_FleetTestBase):
             self.assertIsInstance(meta.get("claimed_ns"), int)
             self.assertGreater(meta["claimed_ns"], 10**18)
 
+    def test_submitter_skips_conflicting_atomic_root_to_verify_disjoint_item(self) -> None:
+        from lts_fleet.resources import host_boot_id, process_start_id
+
+        tdir = self.cfg.paths.atomic_tickets_dir
+        tdir.mkdir(parents=True, exist_ok=True)
+        now_ns = time.time_ns()
+        ticket = tdir / f"{now_ns:020d}_{os.getpid()}_deadbeef.ticket"
+        ticket.write_text(
+            json.dumps(
+                {
+                    "label": "atomic:submitter-8:rootA",
+                    "pid": os.getpid(),
+                    "boot_id": host_boot_id(),
+                    "proc_start": process_start_id(os.getpid()),
+                    "ts_ns": now_ns,
+                    "ts_epoch": time.time(),
+                    "conflict_key": "rootA",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertIn("rootA", submitter._active_atomic_conflict_keys(self.cfg))
+
+        # Pending atomic bundle for rootA (older) + disjoint single proof for rootB (newer)
+        pend = self.cfg.paths.handoff_pending
+        pend.mkdir(parents=True, exist_ok=True)
+        a_lean = pend / "1700000001_rootA.lean"
+        a_lean.write_text("theorem a : True := trivial\n", encoding="utf-8")
+        a_json = pend / "1700000001_1_aaa_solver-c_rootA__atomic.json"
+        a_json.write_text(
+            json.dumps(
+                {
+                    "bundle_type": "atomic_multi",
+                    "bundle_root": "rootA",
+                    "worker": "c",
+                    "items": [{"problem_id": "rootA.R1.H1", "rel_path": "proofs/rootA.R1.H1.lean", "stage": a_lean.name}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        b_lean = pend / "1700000002_rootB.lean"
+        b_lean.write_text("theorem b : True := trivial\n", encoding="utf-8")
+        b_json = pend / "1700000002_2_bbb_solver-d_rootB.json"
+        b_json.write_text(
+            json.dumps(
+                {
+                    "problem": "rootB",
+                    "worker": "d",
+                    "proof_stage": b_lean.name,
+                    "rel_path": "proofs/rootB.lean",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        (sub_oma / "tools").mkdir(parents=True, exist_ok=True)
+        (sub_oma / "tools" / "oma.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub = _make_stub_backend()
+        stub.name = "local"
+
+        def _ok_verify(req: object, *args: object, **kwargs: object) -> VerifyResult:
+            bdir = sub_oma / ".oma" / "batch"
+            bdir.mkdir(parents=True, exist_ok=True)
+            (bdir / "local.tsv").write_text("2027-01-01T00:00:00Z\tlocal\tproofs/rootB.lean\n", encoding="utf-8")
+            return VerifyResult(0, 0.01, 0.0, "ok", "local")
+
+        stub.verify.side_effect = _ok_verify
+        with mock.patch.object(submitter, "load_backend", return_value=stub), mock.patch.object(
+            submitter, "check_live_race_status", return_value=({}, True, "")
+        ), mock.patch.object(submitter, "_run_oma_send", return_value=(0, "ok")):
+            submitter.run_submitter_daemon(self.cfg, once=True)
+
+        # rootB was claimed and processed while conflicting atomic bundle rootA stayed in pending/
+        self.assertFalse(b_json.exists())
+        self.assertTrue(a_json.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

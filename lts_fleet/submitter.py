@@ -3684,6 +3684,55 @@ def _read_ticket_conflict_key(ticket_path: Path) -> str | None:
         return None
 
 
+def _handoff_atomic_conflict_keys(cfg: FleetConfig, raw_meta: dict[str, Any]) -> set[str]:
+    """Return conflict root keys for an `atomic_multi` handoff metadata object (empty for non-atomic)."""
+    if raw_meta.get("bundle_type") != "atomic_multi":
+        return set()
+    item_ids: list[str] = []
+    raw_items = raw_meta.get("items")
+    if isinstance(raw_items, list):
+        for it in raw_items:
+            if isinstance(it, dict):
+                pid = str(it.get("problem_id") or it.get("problem") or "").strip()
+                if pid:
+                    item_ids.append(pid)
+    if not item_ids:
+        for key in ("bundle_root", "problem_id", "problem"):
+            val = str(raw_meta.get(key) or "").strip()
+            if val:
+                item_ids.append(val)
+                break
+    if not item_ids:
+        return set()
+    return _conflict_key_set(_bundle_conflict_key(cfg, item_ids))
+
+
+def _active_atomic_conflict_keys(cfg: FleetConfig) -> set[str]:
+    """Collect conflict root keys held by live atomic FIFO tickets or in-flight atomic handoffs."""
+    keys: set[str] = set()
+    tdir = cfg.paths.atomic_tickets_dir
+    if tdir.is_dir():
+        for tp in tdir.glob("*.ticket"):
+            try:
+                if _ticket_released_marker(tp).is_file() or not _atomic_ticket_owner_is_alive(tp):
+                    continue
+                keys.update(_conflict_key_set(_read_ticket_conflict_key(tp)))
+            except OSError:
+                continue
+    pdir = cfg.paths.handoff_processing
+    if pdir.is_dir():
+        for pf in pdir.glob("*.json"):
+            try:
+                if is_link_or_junction(pf):
+                    continue
+                meta = json.loads(pf.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(meta, dict):
+                    keys.update(_handoff_atomic_conflict_keys(cfg, meta))
+            except (OSError, ValueError, TypeError):
+                continue
+    return keys
+
+
 def _acquire_atomic_fifo_ticket(
     cfg: FleetConfig,
     label: str,
@@ -7029,8 +7078,9 @@ def run_submitter_daemon(
                         ),
                         key=lambda p: _pending_handoff_sort_key(p, now_epoch),
                     )
-                    # Prefer immediately ready items first; on explicit `--once`, fall back to a
-                    # non-remote-outage deferred item only when no ready item exists.
+                    # Prefer immediately ready items first; skip atomic bundles whose root is already
+                    # being verified by another submitter so disjoint roots make progress in parallel.
+                    active_atomic_cks = _active_atomic_conflict_keys(cfg)
                     deferred_fallback: list[Path] = []
                     for cand in candidates:
                         try:
@@ -7040,6 +7090,11 @@ def run_submitter_daemon(
                                 is_remote_backoff = bool(raw_meta.get("_remote_retries"))
                                 if math.isfinite(next_retry) and next_retry > now_epoch:
                                     if once and not is_remote_backoff:
+                                        deferred_fallback.append(cand)
+                                    continue
+                                cand_cks = _handoff_atomic_conflict_keys(cfg, raw_meta)
+                                if cand_cks and (cand_cks & active_atomic_cks):
+                                    if once:
                                         deferred_fallback.append(cand)
                                     continue
                         except FileNotFoundError:

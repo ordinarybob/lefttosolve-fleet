@@ -1454,7 +1454,7 @@ body::before {
 .solvers-table {
   table-layout: fixed;
   width: 100%;
-  min-width: 976px;
+  min-width: 1060px;
 }
 .solvers-table th {
   white-space: nowrap;
@@ -1465,30 +1465,27 @@ body::before {
   overflow-wrap: normal;
   word-break: normal;
 }
-.solvers-table col.col-solver { width: 92px; }
-.solvers-table col.col-app { width: 94px; }
-.solvers-table col.col-model { width: 106px; }
+.solvers-table col.col-solver { width: 96px; }
+.solvers-table col.col-app { width: 136px; }
+.solvers-table col.col-model { width: 168px; }
 .solvers-table col.col-problem { width: auto; }
-.solvers-table col.col-activity { width: 108px; }
-.solvers-table col.col-solved { width: 180px; }
-.solvers-table col.col-status { width: 130px; }
-.solvers-table col.col-action { width: 118px; }
+.solvers-table col.col-activity { width: 112px; }
+.solvers-table col.col-solved { width: 184px; }
+.solvers-table col.col-status { width: 134px; }
+.solvers-table col.col-action { width: 120px; }
 
 .solvers-table .solver-id-cell,
-.solvers-table .solver-app-cell {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
+.solvers-table .solver-app-cell,
 .solvers-table .solver-model-cell {
-  white-space: nowrap;
-  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 .solvers-table .solver-model-name,
 .solvers-table .solver-model-effort {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 .solvers-table .solver-problem-cell {
   overflow: hidden;
@@ -1498,7 +1495,7 @@ body::before {
   word-break: normal;
 }
 .solvers-table .solver-problem-age {
-  white-space: nowrap;
+  white-space: normal;
 }
 .solvers-table .solver-activity-cell {
   white-space: normal;
@@ -3143,7 +3140,8 @@ code {
   color: var(--warn) !important;
 }
 .solver-model-cell {
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   line-height: 1.3;
 }
 .solver-model-name {
