@@ -157,7 +157,7 @@ _DEFAULT_CROSS_WINDOW_RETRY_THRESHOLD = 6
 _DEFAULT_MILESTONE_STALL_MINUTES = 90.0
 _MAX_HANDOFF_META_RETENTION_HOURS = 14.0 * 24.0
 _AUDIT_EVENTS_LOOKBACK_SEC = 48.0 * 3600.0
-_AUDIT_EVENTS_MAX_LINES = 10000
+_AUDIT_EVENTS_MAX_LINES = 100000
 _EVENTS_ARCHIVE_SCAN_COUNT = 3
 
 _ORIG_CHECK_LIVE_RACE_STATUS = check_live_race_status
@@ -179,6 +179,8 @@ _BATCH_TSV_CACHE: dict[
 _LEAN_DIGEST_CACHE: dict[tuple[str, int, int], bytes] = {}
 _SPOT_CHECK_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _DONE_PROOF_COUNT_CACHE: dict[str, tuple[int, int, int]] = {}
+_DONE_ATTRIBUTION_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+_DONE_ATTRIBUTION_WORKER_RE = re.compile(r"_solver-([A-Za-z0-9-]+)_")
 
 _SCRIPT_SUFFIXES: frozenset[str] = frozenset(
     {".py", ".sh", ".ps1", ".js", ".ts", ".rb", ".pl", ".cmd", ".bat", ".mjs", ".cjs"}
@@ -1168,10 +1170,81 @@ def _normalize_attribution_worker(raw: Any) -> str:
     return w
 
 
+def _extract_done_file_attribution(path: Path) -> dict[str, str]:
+    """Extract problem_id -> normalized worker IDs from a single `handoff/done/*.json` file."""
+    mapping: dict[str, str] = {}
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError):
+        obj = None
+    m_fn = _DONE_ATTRIBUTION_WORKER_RE.search(path.name)
+    fn_worker = _normalize_attribution_worker(m_fn.group(1)) if m_fn else ""
+    if not isinstance(obj, dict):
+        return mapping
+    top_worker = _normalize_attribution_worker(obj.get("worker") or obj.get("solver")) or fn_worker
+    for k in ("problem", "problem_id"):
+        raw_pid = obj.get(k)
+        if raw_pid and top_worker:
+            pid = clean_problem_id(str(raw_pid))
+            if pid:
+                mapping[pid] = top_worker
+    raw_items = obj.get("items")
+    if isinstance(raw_items, list):
+        for it in raw_items:
+            if isinstance(it, dict):
+                iw = _normalize_attribution_worker(it.get("solver") or it.get("worker")) or top_worker
+                if not iw:
+                    continue
+                raw_pid = it.get("problem") or it.get("problem_id") or it.get("id")
+                if raw_pid:
+                    pid = clean_problem_id(str(raw_pid))
+                    if pid:
+                        mapping[pid] = iw
+            elif it and top_worker:
+                pid = clean_problem_id(str(it))
+                if pid:
+                    mapping[pid] = top_worker
+    return mapping
+
+
 def _load_handoff_worker_attribution(cfg: FleetConfig) -> dict[str, str]:
-    """Map problem_id -> worker from `handoff/results.jsonl` solely to enrich TSV attribution."""
+    """Map problem_id -> worker from `handoff/done/*.json` and `handoff/results.jsonl` for TSV attribution."""
     out: dict[str, str] = {}
-    for obj in _read_results_cached(cfg, max_lines=2000):
+    done_dir = cfg.paths.handoff_done
+    if done_dir.is_dir() and not _is_link_or_junction(done_dir):
+        seen_keys: set[str] = set()
+        try:
+            for p in done_dir.glob("*.json"):
+                if _is_link_or_junction(p):
+                    continue
+                ckey = os.path.normcase(str(p))
+                seen_keys.add(ckey)
+                try:
+                    st = p.stat()
+                    sig = (st.st_size, st.st_mtime_ns)
+                except OSError:
+                    sig = None
+                file_map: dict[str, str] | None = None
+                if sig is not None:
+                    with _CACHE_LOCK:
+                        ent = _DONE_ATTRIBUTION_CACHE.get(ckey)
+                        if ent is not None and ent[0] == sig[0] and ent[1] == sig[1]:
+                            file_map = ent[2]
+                if file_map is None:
+                    file_map = _extract_done_file_attribution(p)
+                    if sig is not None:
+                        with _CACHE_LOCK:
+                            _cache_put(_DONE_ATTRIBUTION_CACHE, ckey, (sig[0], sig[1], file_map), 8192)
+                if file_map:
+                    out.update(file_map)
+        except OSError:
+            pass
+        done_prefix = os.path.normcase(str(done_dir)) + os.sep
+        with _CACHE_LOCK:
+            for stale_k in [k for k in _DONE_ATTRIBUTION_CACHE if k.startswith(done_prefix) and k not in seen_keys]:
+                _DONE_ATTRIBUTION_CACHE.pop(stale_k, None)
+
+    for obj in _read_results_cached(cfg, max_lines=10000):
         ev = str(obj.get("event") or obj.get("kind") or "")
         if ev not in ("submit_ok", "atomic_bundle_ok"):
             continue
@@ -1663,6 +1736,13 @@ def compute_verified_solves_per_hour(
     unclosed_step_ids = _find_unclosed_own_step_ids(cfg, solves)
     closing_solves = [s for s in solves if clean_problem_id(str(s.get("id") or "")) not in unclosed_step_ids]
     unclosed_solves = [s for s in solves if clean_problem_id(str(s.get("id") or "")) in unclosed_step_ids]
+    from .profile_sync import is_reduction_step_id
+
+    def _is_direct_root_solve(s: dict[str, Any]) -> bool:
+        pid = clean_problem_id(str(s.get("id") or ""))
+        return bool(pid) and not pid.startswith(("receipt:", "event:", "atomic:")) and not is_reduction_step_id(pid)
+
+    fleet_direct_roots = sum(1 for s in closing_solves if _is_direct_root_solve(s))
     reductions = _collect_verified_reductions(cfg, events)
     fleet_halts, worker_halts = (
         _halts if _halts is not None else _build_halt_and_cooldown_intervals(cfg, events, state, now)
@@ -1745,6 +1825,7 @@ def compute_verified_solves_per_hour(
             "closing_4h": w_closing_rates["4h"],
             "closing_24h": w_closing_rates["24h"],
             "closing_total": len(w_closing),
+            "direct_roots_total": sum(1 for s in w_closing if _is_direct_root_solve(s)),
             "closing_counts": w_closing_counts,
             "unclosed_partial_total": len(w_unclosed),
             "unclosed_partial_counts": w_unclosed_counts,
@@ -1791,6 +1872,7 @@ def compute_verified_solves_per_hour(
             "closing_4h": p_closing_rates["4h"],
             "closing_24h": p_closing_rates["24h"],
             "closing_total": len(p_closing),
+            "direct_roots_total": sum(1 for s in p_closing if _is_direct_root_solve(s)),
             "closing_counts": p_closing_counts,
             "unclosed_partial_total": len(p_unclosed),
             "unclosed_partial_counts": p_unclosed_counts,
@@ -1808,6 +1890,8 @@ def compute_verified_solves_per_hour(
             "closing_4h": fleet_closing_rates["4h"],
             "closing_24h": fleet_closing_rates["24h"],
             "closing_total": len(closing_solves),
+            "direct_roots_total": fleet_direct_roots,
+            "closed_steps_total": len(closing_solves) - fleet_direct_roots,
             "closing_counts": fleet_closing_counts,
             "unclosed_partial_total": len(unclosed_solves),
             "unclosed_partial_counts": fleet_unclosed_counts,
@@ -2850,9 +2934,22 @@ def _compute_conversion_telemetry(
                     if dp and (dp not in dropped_ts or ev_ts > dropped_ts[dp]):
                         dropped_ts[dp] = float(ev_ts)
 
+    earliest_ev_ts: float | None = None
+    for ev in all_events:
+        if not isinstance(ev, dict):
+            continue
+        ts_e = _parse_iso_epoch(ev.get("ts_epoch")) or _parse_iso_epoch(ev.get("ts"))
+        if ts_e is not None and (earliest_ev_ts is None or ts_e < earliest_ev_ts):
+            earliest_ev_ts = float(ts_e)
+
     out: dict[str, dict[str, Any]] = {}
     for label, horizon_sec in (("6h", 6.0 * 3600.0), ("24h", 24.0 * 3600.0)):
         cutoff = now - horizon_sec
+        events_coverage_hours = (
+            min(horizon_sec, max(0.0, now - earliest_ev_ts)) / 3600.0
+            if earliest_ev_ts is not None
+            else 0.0
+        )
         claims_n = 0
         solves_n = 0
         unclosed_partial_proofs = 0
@@ -3007,6 +3104,7 @@ def _compute_conversion_telemetry(
             "solves": solves_n,
             "unclosed_partial_proofs": unclosed_partial_proofs,
             "conversion_rate": round(solves_n / claims_n, 3) if claims_n > 0 else None,
+            "events_coverage_hours": round(events_coverage_hours, 2),
             "by_depth": by_depth,
             "by_leaf": by_leaf,
             "by_family": top_fams,
@@ -4134,6 +4232,16 @@ def run_audit(
         )
 
     wedge_triggers = eff_wedge_triggers
+    from . import rescue as _rescue_mod
+
+    c6_resc = ((conversion.get("6h") or {}).get("rescues") or {}) if isinstance(conversion, dict) else {}
+    rescue_summary = {
+        "open": len(open_rescues),
+        "cap": int(getattr(_rescue_mod, "_MAX_OPEN_RESCUES", 150)),
+        "created_6h": int(c6_resc.get("created") or 0),
+        "hydrated_6h": int(c6_resc.get("hydrated") or 0),
+        "closed_6h": int(c6_resc.get("solves") or 0),
+    }
 
     return {
         "ts": utc_now_iso(),
@@ -4145,6 +4253,7 @@ def run_audit(
         "blocked_external": ext_blocker,
         "cooldowns": cooldowns,
         "rescue_count": len(open_rescues),
+        "rescue_summary": rescue_summary,
         "window_minutes": window_minutes,
         "backend": backend_name,
         "verified_solves_per_hour": velocity,

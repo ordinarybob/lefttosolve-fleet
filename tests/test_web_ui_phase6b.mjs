@@ -1102,9 +1102,9 @@ test("renderOverview renders stale hygiene, fallback est, graduated count placem
   });
 
   assert.equal(sb.document.getElementById("ov-hygiene-status").textContent, "Health Monitor: Stale");
-  assert.equal(sb.document.getElementById("ov-rt-sub").textContent, "Includes fallback est.");
-  assert.equal(sb.document.getElementById("ov-pending-points-sub").textContent, "8 direct · 4 step-held");
-  assert.match(sb.document.getElementById("ov-local-proofs-sub").textContent, /2 credited/);
+  assert.equal(sb.document.getElementById("ov-rt-sub").textContent, "Closed-only pipeline");
+  assert.equal(sb.document.getElementById("ov-solves-total").textContent, "5");
+  assert.equal(sb.document.getElementById("ov-local-proofs-sub").textContent, "0 direct roots · 5 closed steps");
   assert.equal(sb.document.getElementById("ov-credited-proofs-sub").textContent.includes("credited"), false);
   assert.equal(sb.document.getElementById("ov-ext-sync-meta").textContent, "Sync unavailable");
   assert.equal(sb.document.getElementById("ov-ext-sync-meta").textContent.includes("(stale)"), false);
@@ -1114,26 +1114,29 @@ test("renderOverview renders stale hygiene, fallback est, graduated count placem
   assert.match(sb.document.getElementById("ov-results-list").innerHTML, /badge-err">FAIL</);
   assert.equal(sb.document.getElementById("btn-banner-clear-project-pause").hidden, true);
 
-  // Project-paused flips bare hidden to false; pending_points_stranded displays separately when >0
+  // Project-paused flips bare hidden to false; closed/direct/legacy breakdown renders cleanly
   sb.exports.renderOverview({
     initialized: true,
     has_config: true,
     project_paused: true,
     paused: "PROJECT_PAUSED.flag",
     realtime_metrics: {
-      pending_points_total: 1029,
-      pending_points_direct: 238,
-      pending_points_step_held: 791,
-      pending_points_stranded: 5212,
+      closing_total: 12,
+      direct_roots_total: 3,
+      closed_steps_total: 9,
+      unclosed_partial_total: 40,
+      rescue_summary: { open: 10, cap: 150, hydrated_6h: 4, closed_6h: 1 },
     },
     audit: { halt: { paused: true, project_paused: true }, workers: [], daemons: { daemons: [] } },
     pools: [],
   });
   assert.equal(sb.document.getElementById("btn-banner-clear-project-pause").hidden, false);
+  assert.equal(sb.document.getElementById("ov-solves-total").textContent, "12");
   assert.equal(
-    sb.document.getElementById("ov-pending-points-sub").textContent,
-    "238 direct · 791 step-held · 5,212 stranded"
+    sb.document.getElementById("ov-local-proofs-sub").textContent,
+    "3 direct roots · 9 closed steps · 40 legacy unclosed"
   );
+  assert.match(sb.document.getElementById("ov-local-queue-sub").textContent, /10\/150 rescues \(1\/4 closed\)/);
 });
 
 test("initHelpPopovers switches immediately between tips and hides cleanly on leave", async () => {
@@ -1639,9 +1642,9 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
   assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1, unread_inbox_ids: ["m1"] }), 0);
   assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 2, unread_inbox_ids: ["m1", "m3"] }), 1);
 
-  // Unactionable alert badges are hidden from Overseer Feeds & Overview flags
-  const pill = sb.exports.feedMetricBadge({ alert_count: 3, pending_points: 39, events: [] }, "harness");
-  assert.equal(pill.text, "39 pts");
+  // Unactionable alert badges are hidden from Overseer Feeds & Overview flags; badge uses closing count
+  const pill = sb.exports.feedMetricBadge({ alert_count: 3, closing_total: 5, pending_points: 39, events: [] }, "harness");
+  assert.equal(pill.text, "5 closed");
   assert.notEqual(pill.cls, "is-alert");
   const alertModePill = sb.exports.feedMetricBadge({ alert_count: 3, pending_points: 39, events: [] }, "alerts");
   assert.notEqual(alertModePill.cls, "is-alert");
@@ -2589,8 +2592,10 @@ test("renderOverview displays proof-level submitted/accepted counts, Last 20m la
       ],
     },
   });
-  assert.equal(sb.document.getElementById("ov-ho-done").textContent, "11");
-  assert.equal(sb.document.getElementById("ov-site-receipts").textContent, "11 (+1 split)");
+  assert.equal(sb.document.getElementById("ov-ho-done").textContent, "8");
+  assert.match(sb.document.getElementById("ov-ho-done").title, /11 proof record\(s\) across 8 completed bundle\(s\)/);
+  assert.equal(sb.document.getElementById("ov-site-receipts").textContent, "11");
+  assert.match(sb.document.getElementById("ov-site-receipts").title, /11 proof files accepted \(\+1 reduction files\)/);
   assert.match(sb.document.getElementById("ov-workers-tbody").innerHTML, /Last 20m: 3 checks · .*1 pass.*\(2 err\)/);
   const metaText = sb.document.getElementById("ov-ext-sync-meta").textContent;
   assert.match(metaText, /^Site record /);
@@ -2598,15 +2603,21 @@ test("renderOverview displays proof-level submitted/accepted counts, Last 20m la
   assert.match(sb.document.getElementById("ov-ext-sync-meta").title, /2026-12-30 14:46 UTC/);
 });
 
-test("renderOverview shows live remote compile slots, reduction pill, checks/hr, and feedMetricBadge live states", () => {
+test("renderOverview shows live remote compile slots, checks/hr, critic strip, and feedMetricBadge live states", () => {
   const sb = makeSandbox({
     prefillElements: [
       ["ov-solves-total", "span"],
-      ["ov-reductions-pill", "span"],
       ["ov-local-proofs-sub", "span"],
       ["ov-solves-1h", "span"],
+      ["ov-checks-1h", "span"],
+      ["ov-closing-rate-sub", "span"],
       ["ov-solves-4h", "span"],
       ["ov-solves-24h", "span"],
+      ["ov-tile-quality", "div"],
+      ["ov-quality-val", "span"],
+      ["ov-quality-sec", "span"],
+      ["ov-quality-sub", "span"],
+      ["ov-critic-strip", "div"],
       ["ov-slots-text", "span"],
       ["ov-slot-pips", "div"],
       ["ov-slot-chips", "div"],
@@ -2614,20 +2625,21 @@ test("renderOverview shows live remote compile slots, reduction pill, checks/hr,
     ],
     extraTestExports: ["feedMetricBadge"],
   });
-  const solves4h = sb.document.getElementById("ov-solves-4h");
-  const tpSub = sb.document.createElement("span");
-  tpSub.className = "hero-kv-sub";
-  solves4h.closest = (sel) => (sel === ".hero-kv-sub" ? tpSub : null);
 
   sb.exports.renderOverview({
     initialized: true,
     submission_mode: "site",
     realtime_metrics: {
       local_verified_total: 12,
+      closing_total: 5,
+      direct_roots_total: 2,
+      closed_steps_total: 3,
+      unclosed_partial_total: 7,
       verified_reductions_total: 1,
       checks_1h: 42,
       checks_pass_1h: 19,
       pending_proofs_sent: 12,
+      conversion_6h: { claims: 50, solves: 5, conversion_rate: 0.1, rescues: { hydrated: 4, solves: 1 } },
       by_worker: {
         f: { pending_points: 71, reductions_total: 1 },
         c: { pending_points: 0, reductions_total: 0 },
@@ -2644,6 +2656,18 @@ test("renderOverview shows live remote compile slots, reduction pill, checks/hr,
       window_minutes: 20,
       checks_1h: 42,
       checks_pass_1h: 19,
+      step_back_critic: {
+        ts: "2027-01-01T19:00:00Z",
+        ts_epoch: 1798830000,
+        health: "RED",
+        pathology: "Open-core parking",
+        summary: "Unclosed splits parked in front of open conjectures.",
+        metrics: { weighted_bad_submit_rate: 0.6, weighted_dead_end_rate: 0.36 },
+        runner: { model: "claude-fable-5-2" },
+        recommended_adjustments: ["Stay closed-only"],
+        bundles: [{ id: "B1", problem: "oeis-a1", label: "DEAD_END", reason: "open wall" }],
+        rescues: [],
+      },
       handoff: { done: 12, done_proofs: 12, pending: 0, processing: 0, raced: 0, failed: 0 },
       submitter: {
         handoff: { done: 12, done_proofs: 12, pending: 0, processing: 0, raced: 0, failed: 0 },
@@ -2655,7 +2679,7 @@ test("renderOverview shows live remote compile slots, reduction pill, checks/hr,
           worker: "f",
           state: "ACTIVE",
           harness: "codex",
-          verified_solves_per_hour: { "1h": 0, "4h": 0.5, total: 4, reductions_total: 1 },
+          verified_solves_per_hour: { "1h": 0, "4h": 0.5, total: 4, closing_total: 2, closing_4h: 0.5, unclosed_partial_total: 2, reductions_total: 1 },
           window_stats: { compile: 2, compile_pass: 2, compile_fail: 0, checks_1h: 5, checks_pass_1h: 3, handoff: 0 },
           active_claims: [],
           flags: [],
@@ -2667,7 +2691,7 @@ test("renderOverview shows live remote compile slots, reduction pill, checks/hr,
           active_compile_slot: true,
           active_compile_file: "PaleyFrame.lean",
           active_compile_age_sec: 14,
-          verified_solves_per_hour: { "1h": 0, "4h": 0, total: 0, reductions_total: 0 },
+          verified_solves_per_hour: { "1h": 0, "4h": 0, total: 0, closing_total: 0, reductions_total: 0 },
           window_stats: { compile: 8, compile_pass: 5, compile_fail: 3, checks_1h: 22, checks_pass_1h: 11, handoff: 0 },
           active_claims: [],
           flags: [],
@@ -2676,23 +2700,29 @@ test("renderOverview shows live remote compile slots, reduction pill, checks/hr,
     },
   });
 
-  assert.equal(sb.document.getElementById("ov-reductions-pill").textContent, "+1 red");
-  assert.equal(sb.document.getElementById("ov-reductions-pill").classList.contains("hidden"), false);
-  assert.match(sb.document.getElementById("ov-local-proofs-sub").textContent, /1 reduction/);
-  assert.match(tpSub.innerHTML, /42 checks\/hr/);
+  assert.equal(sb.document.getElementById("ov-solves-total").textContent, "5");
+  assert.equal(sb.document.getElementById("ov-local-proofs-sub").textContent, "2 direct roots · 3 closed steps · 7 legacy unclosed");
+  assert.equal(sb.document.getElementById("ov-checks-1h").textContent, "42 checks/hr");
+  assert.match(sb.document.getElementById("ov-closing-rate-sub").innerHTML, /45% pass/);
+  assert.equal(sb.document.getElementById("ov-quality-val").textContent, "Critic: RED");
+  assert.equal(sb.document.getElementById("ov-quality-sec").textContent, "60% bad");
+  assert.match(sb.document.getElementById("ov-quality-sub").textContent, /10\.0% claim→close \(5\/50\)/);
+  assert.match(sb.document.getElementById("ov-critic-strip").innerHTML, /Blind Critic: RED/);
+  assert.match(sb.document.getElementById("ov-critic-strip").innerHTML, /Open-core parking/);
   assert.equal(sb.document.getElementById("ov-slots-text").textContent, "1 / 10 active (remote)");
   assert.match(sb.document.getElementById("ov-slot-chips").innerHTML, /slot-chip is-live/);
   assert.match(sb.document.getElementById("ov-slot-chips").innerHTML, /solver-c: PaleyFrame\.lean \(14s\)/);
   const tbodyHtml = sb.document.getElementById("ov-workers-tbody").innerHTML;
-  assert.match(tbodyHtml, /4 proofs/);
-  assert.match(tbodyHtml, /1 red/);
-  assert.match(tbodyHtml, /~71 pts/);
+  assert.match(tbodyHtml, /2 closed/);
+  assert.equal(tbodyHtml.includes("solver-red-pill"), false);
+  assert.equal(tbodyHtml.includes("solver-pts-pill"), false);
   assert.match(tbodyHtml, /0\.5\/hr \(4h\)/);
   assert.match(tbodyHtml, /22 checks\/hr/);
   assert.match(tbodyHtml, /Checking PaleyFrame\.lean \(14s\)/);
 
   assert.equal(sb.exports.feedMetricBadge({ state: "compiling", active_compile_file: "A.lean" }, "harness").text, "checking");
-  assert.equal(sb.exports.feedMetricBadge({ state: "active", pending_points: 71, reductions_total: 1 }, "harness").text, "71 pts · 1 red");
+  assert.equal(sb.exports.feedMetricBadge({ state: "active", closing_total: 4, closing_1h: 2.0 }, "harness").text, "2.0/hr · 4 cl");
+  assert.equal(sb.exports.feedMetricBadge({ state: "active", closing_total: 4, closing_1h: 0 }, "harness").text, "4 closed");
   assert.equal(sb.exports.feedMetricBadge({ state: "active", pending_points: 0, reductions_total: 0, checks_1h: 12, checks_pass_1h: 5 }, "harness").text, "5/12 ok");
 });
 
@@ -3352,7 +3382,7 @@ test("Problem Solvers per-harness accordions auto-close/open on cooldown set/cle
   assert.match(html, /solver-group-row is-collapsed is-cooling" data-solver-group="codex"/);
   assert.match(html, /solver-member-row hidden" data-solver-group="codex"/);
   assert.match(html, /Resume All/);
-  assert.match(html, /14 proofs/);
+  assert.match(html, /14 closed/);
   assert.match(html, /solver-group-row" data-solver-group="claude-code"/);
   assert.match(html, /solver-member-row" data-solver-group="claude-code"/);
   assert.equal(sb.exports.state.closedFeedGroups.has("solver:codex"), true);

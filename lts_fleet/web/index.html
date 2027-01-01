@@ -177,8 +177,8 @@
                 <select id="ov-overseer-sort" class="rail-sort-select" aria-label="Sort overseer feeds">
                   <option value="harness">By Harness (Default)</option>
                   <option value="recent">Most Recent</option>
-                  <option value="earners">Highest Pending Points</option>
-                  <option value="productive">Most Productive (/hr)</option>
+                  <option value="earners">Most Closed</option>
+                  <option value="productive">Fastest Closing (/hr)</option>
                   <option value="active">Most Active</option>
                   <option value="alerts">Needs Attention</option>
                 </select>
@@ -199,31 +199,31 @@
                 <span class="scope-pill scope-live">Realtime</span>
               </div>
               <div class="win-head-actions">
-                <span class="small muted" id="ov-rt-sub">Local proof pipeline</span>
+                <span class="small muted" id="ov-rt-sub">Closed-only pipeline</span>
                 <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="hero-internal" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse This Fleet">&#9662;</button>
               </div>
             </div>
             <div class="ov-win-body">
             <div class="hero-kv-grid">
-              <div class="hero-kv-cell" id="ov-tile-pending-pts">
-                <span class="hero-lbl label-with-help">Pending Points<button type="button" class="help-tip" data-help-title="Pending Points (This Fleet, Realtime)" data-help="Sum of direct and viable step-held points for proofs verified locally by Lean in this fleet (before credit appears on lefttosolve.com). Unclosed single-leaf splits and dead/skipped trees are excluded from Pending Points and shown separately as stranded. Values prefixed with ~ are fallback/catalog estimates until exact API point values load." aria-label="Explain Pending Points">?</button></span>
-                <span class="hero-val mono" id="ov-pending-points">0</span>
-                <span class="hero-kv-sub" id="ov-pending-points-sub">0 direct · 0 step-held</span>
+              <div class="hero-kv-cell" id="ov-tile-closed-proofs">
+                <span class="hero-lbl label-with-help">Closed Proofs<button type="button" class="help-tip" data-help-title="Closed Proofs (This Fleet, Realtime)" data-help="Locally verified proofs that close a root or complete a reduction step without leaving unproved hypotheses behind. Legacy unclosed partial splits are excluded from the headline and shown separately." aria-label="Explain Closed Proofs">?</button></span>
+                <span class="hero-val mono" id="ov-solves-total">0</span>
+                <span class="hero-kv-sub" id="ov-local-proofs-sub">0 direct roots · 0 closed steps</span>
               </div>
-              <div class="hero-kv-cell">
-                <span class="hero-lbl label-with-help">Verified Proofs<button type="button" class="help-tip" data-help-title="Verified Proofs (This Fleet)" data-help="Total proofs verified locally by Lean in this fleet across all pipeline stages: to verify, uploading, sent, and credited." aria-label="Explain Verified Proofs">?</button></span>
-                <span class="hero-val mono hero-val-pair"><span id="ov-solves-total">0</span><span class="hero-val-pill hidden" id="ov-reductions-pill"></span></span>
-                <span class="hero-kv-sub" id="ov-local-proofs-sub">0 to verify · 0 uploading · 0 sent</span>
+              <div class="hero-kv-cell" id="ov-tile-closing-rate">
+                <span class="hero-lbl label-with-help">Closing Rate (1h)<button type="button" class="help-tip" data-help-title="Closing Rate (This Fleet, Realtime)" data-help="Closed proofs per active hour across this fleet (paused and cooldown time excluded; active window floored to 60s). Secondary number shows Lean proof checks per hour and pass rate." aria-label="Explain Closing Rate">?</button></span>
+                <span class="hero-val mono hero-val-pair"><span id="ov-solves-1h">--</span><span class="hero-val-secondary" id="ov-checks-1h">0 checks/hr</span></span>
+                <span class="hero-kv-sub" id="ov-closing-rate-sub">4h: <span class="mono" id="ov-solves-4h">--</span> &middot; 24h: <span class="mono" id="ov-solves-24h">--</span></span>
               </div>
-              <div class="hero-kv-cell">
-                <span class="hero-lbl label-with-help">Throughput (1h)<button type="button" class="help-tip" data-help-title="Realtime Throughput (This Fleet)" data-help="Locally verified proofs and pending points per active hour across this fleet (starts counting once Lean verifies a proof locally). Point rates include direct, step-held, and credited points (~ marks estimated values) and clamp active hours to at least 0.05 hr so a single early solve can read high until more time elapses." aria-label="Explain Throughput">?</button></span>
-                <span class="hero-val mono hero-val-pair"><span id="ov-solves-1h">--</span><span class="hero-val-secondary" id="ov-pts-1h">0 pts/hr</span></span>
-                <span class="hero-kv-sub">4h: <span class="mono" id="ov-solves-4h">--</span> &middot; 24h: <span class="mono" id="ov-solves-24h">--</span></span>
-              </div>
-              <div class="hero-kv-cell">
-                <span class="hero-lbl label-with-help">Local Queue &amp; Active<button type="button" class="help-tip" data-help-title="Local Queue & Active (This Fleet)" data-help="Active solvers running in this fleet (CLI worker processes and/or MCP-connected solvers with live claims or compile slots) out of total configured slots, plus proofs waiting in the local pipeline." aria-label="Explain Local Queue and Active">?</button></span>
+              <div class="hero-kv-cell" id="ov-tile-active-rescues">
+                <span class="hero-lbl label-with-help">Active &amp; Rescues<button type="button" class="help-tip" data-help-title="Active &amp; Rescues (This Fleet)" data-help="Active solvers out of configured slots, live problem claims, proofs in the local handoff/upload queue, and open rescue checkpoints (capped at 150)." aria-label="Explain Active and Rescues">?</button></span>
                 <span class="hero-val mono" id="ov-local-active">0 / 0</span>
-                <span class="hero-kv-sub" id="ov-local-queue-sub">0 active claims · 0 in local queue</span>
+                <span class="hero-kv-sub" id="ov-local-queue-sub">0 claims · 0 local queue · 0/150 rescues</span>
+              </div>
+              <div class="hero-kv-cell" id="ov-tile-quality">
+                <span class="hero-lbl label-with-help">Quality &amp; Conversion (6h)<button type="button" class="help-tip" data-help-title="Quality &amp; Conversion (6h)" data-help="Independent Blind Step-Back Critic verdict on recent mathematical progress, plus 6-hour claim-to-closure conversion rate and rescue closure count." aria-label="Explain Quality and Conversion">?</button></span>
+                <span class="hero-val mono hero-val-pair"><span id="ov-quality-val">Pending</span><span class="hero-val-secondary" id="ov-quality-sec"></span></span>
+                <span class="hero-kv-sub" id="ov-quality-sub">Waiting for claims &amp; audit</span>
               </div>
             </div>
             </div>
@@ -346,7 +346,7 @@
             <div class="card-head" data-win-drag-handle="pipeline">
               <div>
                 <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
-                <h2 class="card-title label-with-help">Proofs &amp; Background Services<button type="button" class="help-tip" data-help-title="Proofs & Background Services" data-help="Pipeline flow: Local Handoff → To Verify → Ready to Send → Uploads Accepted / Submitted. Finished proofs are verified locally and uploaded automatically by the background services below." aria-label="Explain Proofs & Background Services">?</button></h2>
+                <h2 class="card-title label-with-help">Proofs &amp; Background Services<button type="button" class="help-tip" data-help-title="Proofs &amp; Background Services" data-help="Top row tracks local handoff bundles (Completed Bundles, To Verify, Checking, Solved Elsewhere, Failed). Bottom strip tracks Site Receipts — individual proof files accepted or rejected on lefttosolve.com." aria-label="Explain Proofs & Background Services">?</button></h2>
                 <p class="card-subtitle"><span id="ov-sub-mode">Fast signed upload</span></p>
               </div>
               <div class="win-head-actions">
@@ -355,7 +355,7 @@
             </div>
             <div class="ov-win-body">
             <div class="stat-grid-5">
-              <div class="stat-tile"><span class="stat-num" id="ov-ho-done">0</span><span class="stat-lbl">Submitted</span></div>
+              <div class="stat-tile"><span class="stat-num" id="ov-ho-done">0</span><span class="stat-lbl">Completed Bundles</span></div>
               <div class="stat-tile"><span class="stat-num" id="ov-ho-pending">0</span><span class="stat-lbl">To Verify</span></div>
               <div class="stat-tile"><span class="stat-num" id="ov-ho-proc">0</span><span class="stat-lbl">Checking</span></div>
               <div class="stat-tile"><span class="stat-num" id="ov-ho-raced">0</span><span class="stat-lbl">Solved Elsewhere</span></div>
@@ -363,7 +363,7 @@
             </div>
 
             <div class="kv-strip kv-strip-3">
-              <div id="ov-tile-site-receipts"><span class="kv-k">Uploads Accepted</span><span class="kv-v mono" id="ov-site-receipts">0</span></div>
+              <div id="ov-tile-site-receipts"><span class="kv-k">Proofs Accepted</span><span class="kv-v mono" id="ov-site-receipts">0</span></div>
               <div id="ov-tile-sent-prs" class="hidden"><span class="kv-k">PRs Sent</span><span class="kv-v mono" id="ov-sent-prs">0</span></div>
               <div><span class="kv-k">Rejected</span><span class="kv-v mono" id="ov-site-rejected">0</span></div>
               <div><span class="kv-k">Ready to Send</span><span class="kv-v mono" id="ov-batch-queue">0 queued</span></div>
@@ -484,6 +484,7 @@
               </div>
             </div>
             <div class="ov-win-body">
+            <div class="critic-strip hidden" id="ov-critic-strip"></div>
             <div class="grid-2 compact-gap">
               <div>
                 <div class="subhead-row">
@@ -563,8 +564,8 @@
                 <select id="ov-solver-sort" class="rail-sort-select" aria-label="Sort solver feeds">
                   <option value="harness">By Harness (Default)</option>
                   <option value="recent">Most Recent</option>
-                  <option value="earners">Highest Pending Points</option>
-                  <option value="productive">Most Productive (/hr)</option>
+                  <option value="earners">Most Closed</option>
+                  <option value="productive">Fastest Closing (/hr)</option>
                   <option value="active">Most Active</option>
                   <option value="alerts">Needs Attention</option>
                 </select>

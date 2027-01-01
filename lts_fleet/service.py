@@ -4086,6 +4086,24 @@ class FleetService:
                     w_metrics.setdefault("active_hours", copy.deepcopy(wv["active_hours"]))
                 w_metrics.setdefault("verified_solves_1h", float(wv.get("1h", 0.0) or 0.0))
                 w_metrics.setdefault("verified_total", int(wv.get("total", 0) or 0))
+                w_metrics.setdefault(
+                    "closing_1h",
+                    float(wv["closing_1h"]) if wv.get("closing_1h") is not None else float(wv.get("1h", 0.0) or 0.0),
+                )
+                w_metrics.setdefault(
+                    "closing_4h",
+                    float(wv["closing_4h"]) if wv.get("closing_4h") is not None else float(wv.get("4h", 0.0) or 0.0),
+                )
+                w_metrics.setdefault(
+                    "closing_24h",
+                    float(wv["closing_24h"]) if wv.get("closing_24h") is not None else float(wv.get("24h", 0.0) or 0.0),
+                )
+                w_metrics.setdefault(
+                    "closing_total",
+                    int(wv["closing_total"]) if wv.get("closing_total") is not None else int(wv.get("total", 0) or 0),
+                )
+                w_metrics.setdefault("direct_roots_total", int(wv.get("direct_roots_total", 0) or 0))
+                w_metrics.setdefault("unclosed_partial_total", int(wv.get("unclosed_partial_total", 0) or 0))
                 w_metrics["reductions_total"] = int(wv.get("reductions_total", 0) or 0)
 
         if snap_valid:
@@ -4158,6 +4176,21 @@ class FleetService:
             "backend_health": backend_health,
             "hygiene": hygiene_summary,
             "rescue_count": int(audit.get("rescue_count", 0) or 0),
+            "rescue_summary": (
+                audit.get("rescue_summary")
+                if isinstance(audit.get("rescue_summary"), dict)
+                else (
+                    realtime_metrics.get("rescue_summary")
+                    if isinstance(realtime_metrics.get("rescue_summary"), dict)
+                    else {
+                        "open": int(audit.get("rescue_count", 0) or 0),
+                        "cap": 150,
+                        "created_6h": 0,
+                        "hydrated_6h": 0,
+                        "closed_6h": 0,
+                    }
+                )
+            ),
             "strategy": audit.get("strategy") or {},
             "systematization": audit.get("systematization", {}),
             "host": audit.get("host", {}),

@@ -306,6 +306,8 @@
     solverAutoCollapsedHarnesses: new Set(),
     solverHarnessPrevCooling: new Map(),
     solverManualOverrides: new Set(),
+    criticDetailsOpen: false,
+    criticStripSig: "",
     feedViewMode: new Map(),
     feedTranscripts: new Map(),
     feedPinnedBottom: new Map(),
@@ -3129,102 +3131,108 @@
       if (typeof syncAllRailGeometry === "function") syncAllRailGeometry();
     }
 
-    // Dual Summary Cards: This Fleet (Realtime) vs. LeftToSolve.com (Attributed)
+    // Dual Summary Cards: This Fleet (Realtime, closed-only) vs. LeftToSolve.com (Attributed)
     const vel = data.verified_solves_per_hour || audit.verified_solves_per_hour || {};
     const fleetVel = vel.fleet || {};
     const rt = data.realtime_metrics && typeof data.realtime_metrics === "object" ? data.realtime_metrics : {};
+    const rtClosing = rt.closing_solves_per_hour && typeof rt.closing_solves_per_hour === "object" ? rt.closing_solves_per_hour : {};
     const rtSolves = rt.solves_per_hour || {};
-    const rtPtsRate = rt.pts_per_hour || {};
-    const rate1h = Number(rtSolves["1h"] ?? fleetVel["1h"] ?? 0);
-    const rate4h = Number(rtSolves["4h"] ?? fleetVel["4h"] ?? 0);
-    const rate24h = Number(rtSolves["24h"] ?? fleetVel["24h"] ?? 0);
-    const ptsRate1h = Number(rtPtsRate["1h"] ?? 0);
-    const pendPts = Number(rt.pending_points_total ?? 0);
-    const pendDirectPts = Number(rt.pending_points_direct ?? 0);
-    const pendStepPts = Number(rt.pending_points_step_held ?? 0);
-    const pendStrandedPts = Number(rt.pending_points_stranded ?? 0);
-    const pendFallbackEst = Boolean(rt.pending_points_has_fallback_estimates);
-    const pendCatalogEst = Boolean(rt.pending_points_has_catalog_estimates);
-    const pendEst = Boolean(rt.pending_points_has_estimates || pendFallbackEst || pendCatalogEst);
-    const localTotal = Number(rt.local_verified_total ?? fleetVel.total_verified ?? 0);
-    const pendQ = Number(rt.pending_proofs_queued ?? 0);
-    const pendUp = Number(rt.pending_proofs_uploading ?? 0);
-    const pendSent = Number(rt.pending_proofs_sent ?? 0);
-    const gradN = Number(rt.graduated_proofs_total ?? 0);
+    const pickRate = (win) => {
+      if (rtClosing[win] !== undefined && rtClosing[win] !== null) return Number(rtClosing[win]);
+      const ck = `closing_${win}`;
+      if (fleetVel[ck] !== undefined && fleetVel[ck] !== null) return Number(fleetVel[ck]);
+      if (rtSolves[win] !== undefined && rtSolves[win] !== null) return Number(rtSolves[win]);
+      return Number(fleetVel[win] ?? 0);
+    };
+    const rate1h = pickRate("1h");
+    const rate4h = pickRate("4h");
+    const rate24h = pickRate("24h");
+    const closingTotal =
+      rt.closing_total !== undefined && rt.closing_total !== null
+        ? Number(rt.closing_total)
+        : fleetVel.closing_total !== undefined && fleetVel.closing_total !== null
+          ? Number(fleetVel.closing_total)
+          : Number(rt.local_verified_total ?? fleetVel.total_verified ?? 0);
+    const directRoots =
+      rt.direct_roots_total !== undefined && rt.direct_roots_total !== null
+        ? Number(rt.direct_roots_total)
+        : Number(fleetVel.direct_roots_total ?? 0);
+    const closedSteps =
+      rt.closed_steps_total !== undefined && rt.closed_steps_total !== null
+        ? Number(rt.closed_steps_total)
+        : fleetVel.closed_steps_total !== undefined && fleetVel.closed_steps_total !== null
+          ? Number(fleetVel.closed_steps_total)
+          : Math.max(0, closingTotal - directRoots);
+    const unclosedLegacy =
+      rt.unclosed_partial_total !== undefined && rt.unclosed_partial_total !== null
+        ? Number(rt.unclosed_partial_total)
+        : Number(fleetVel.unclosed_partial_total ?? 0);
     const activeSolvers = Number(rt.active_solvers_count ?? 0);
     const activeCliSolvers = Number(rt.active_cli_solvers_count ?? 0);
     const activeMcpSolvers = Number(rt.active_mcp_solvers_count ?? 0);
     const cfgWorkers = Number(rt.configured_workers_count ?? 0);
     const activeClaims = Number(rt.active_claims_count ?? 0);
     const localQTotal = Number(rt.local_queue_count ?? 0);
-
-    setText("ov-pending-points", pendPts > 0 && pendEst ? `~${fmtNumber(pendPts)}` : fmtNumber(pendPts));
-    bumpOnIncrease("ov-pending-points", "pending_points", pendPts);
-    const pendSubParts = [
-      `${fmtNumber(pendDirectPts)} direct`,
-      `${fmtNumber(pendStepPts)} step-held`,
-    ];
-    if (pendStrandedPts > 0) pendSubParts.push(`${fmtNumber(pendStrandedPts)} stranded`);
-    setText("ov-pending-points-sub", pendSubParts.join(" · "));
-    const pendTile = $("ov-tile-pending-pts");
-    if (pendTile) pendTile.classList.toggle("hero-ok", pendPts > 0);
-
-    const redTotal = Number(
-      rt.verified_reductions_total !== undefined && rt.verified_reductions_total !== null
-        ? rt.verified_reductions_total
-        : (((audit.verified_solves_per_hour || {}).fleet || {}).total_reductions || 0)
-    );
     const checks1hFleet = Number(
       rt.checks_1h !== undefined && rt.checks_1h !== null ? rt.checks_1h : (audit.checks_1h || 0)
     );
     const checksPass1hFleet = Number(
       rt.checks_pass_1h !== undefined && rt.checks_pass_1h !== null ? rt.checks_pass_1h : (audit.checks_pass_1h || 0)
     );
+    const checksPassPct = checks1hFleet > 0 ? Math.round((checksPass1hFleet / checks1hFleet) * 100) : 0;
 
-    setText("ov-solves-total", fmtNumber(localTotal));
-    bumpOnIncrease("ov-solves-total", "solves_total", localTotal);
-    const redPill = $("ov-reductions-pill");
-    if (redPill) {
-      if (redTotal > 0) {
-        redPill.textContent = `+${fmtNumber(redTotal)} red${redTotal === 1 ? "" : "s"}`;
-        redPill.classList.remove("hidden");
-        bumpOnIncrease(redPill, "reductions_total", redTotal);
-      } else {
-        redPill.textContent = "";
-        redPill.classList.add("hidden");
-      }
-    }
-    const localProofParts = [
-      `${pendQ} queued`,
-      `${pendUp} uploading`,
-      `${pendSent} sent`,
+    // Tile 1: Closed Proofs
+    setText("ov-solves-total", fmtNumber(closingTotal));
+    bumpOnIncrease("ov-solves-total", "solves_total", closingTotal);
+    const closedTile = $("ov-tile-closed-proofs");
+    if (closedTile) closedTile.classList.toggle("hero-ok", closingTotal > 0);
+    const closedSubParts = [
+      `${fmtNumber(directRoots)} direct root${directRoots === 1 ? "" : "s"}`,
+      `${fmtNumber(closedSteps)} closed step${closedSteps === 1 ? "" : "s"}`,
     ];
-    if (redTotal > 0) localProofParts.push(`${fmtNumber(redTotal)} reduction${redTotal === 1 ? "" : "s"}`);
-    if (gradN > 0) localProofParts.push(`${gradN} credited`);
-    setText("ov-local-proofs-sub", localProofParts.join(" · "));
+    if (unclosedLegacy > 0) closedSubParts.push(`${fmtNumber(unclosedLegacy)} legacy unclosed`);
+    setText("ov-local-proofs-sub", closedSubParts.join(" · "));
 
-    const pts1hEstMap = rt.pts_per_hour_has_estimates && typeof rt.pts_per_hour_has_estimates === "object"
-      ? rt.pts_per_hour_has_estimates
-      : null;
-    const pts1hEst = pts1hEstMap && Object.prototype.hasOwnProperty.call(pts1hEstMap, "1h")
-      ? Boolean(pts1hEstMap["1h"])
-      : Boolean(rt.verified_has_fallback_estimates || rt.verified_has_catalog_estimates || pendEst);
+    // Tile 2: Closing Rate (1h)
     setText("ov-solves-1h", fmtRate(rate1h));
-    setText(
-      "ov-pts-1h",
-      `${pts1hEst && ptsRate1h > 0 ? "~" : ""}${ptsRate1h.toFixed(ptsRate1h % 1 === 0 ? 0 : 1)} pts/hr`
-    );
-    setText("ov-solves-4h", fmtRate(rate4h));
-    setText("ov-solves-24h", fmtRate(rate24h));
-    const solves4hEl = $("ov-solves-4h");
-    const tpSub = solves4hEl && typeof solves4hEl.closest === "function" ? solves4hEl.closest(".hero-kv-sub") : null;
-    if (tpSub) {
-      const checkBit = checks1hFleet > 0
-        ? ` · <span class="mono" title="${esc(checksPass1hFleet)} passed in the last hour">${esc(fmtNumber(checks1hFleet))} checks/hr</span>`
-        : "";
-      tpSub.innerHTML = `4h: <span class="mono" id="ov-solves-4h">${esc(fmtRate(rate4h))}</span> &middot; 24h: <span class="mono" id="ov-solves-24h">${esc(fmtRate(rate24h))}</span>${checkBit}`;
+    const checks1hEl = $("ov-checks-1h");
+    if (checks1hEl) {
+      checks1hEl.textContent = `${fmtNumber(checks1hFleet)} checks/hr`;
+      checks1hEl.title = checks1hFleet > 0
+        ? `${fmtNumber(checksPass1hFleet)} of ${fmtNumber(checks1hFleet)} Lean checks passed (${checksPassPct}%) in the last hour`
+        : "No Lean proof checks in the last hour";
+    }
+    const closingRateTile = $("ov-tile-closing-rate");
+    if (closingRateTile) closingRateTile.classList.toggle("hero-ok", Number.isFinite(rate1h) && rate1h > 0);
+    const rateSubEl = $("ov-closing-rate-sub");
+    if (rateSubEl) {
+      const passBit = checks1hFleet > 0 ? ` &middot; <span class="mono">${esc(checksPassPct)}% pass</span>` : "";
+      rateSubEl.innerHTML = `4h: <span class="mono" id="ov-solves-4h">${esc(fmtRate(rate4h))}</span> &middot; 24h: <span class="mono" id="ov-solves-24h">${esc(fmtRate(rate24h))}</span>${passBit}`;
+    } else {
+      setText("ov-solves-4h", fmtRate(rate4h));
+      setText("ov-solves-24h", fmtRate(rate24h));
     }
 
+    // Tile 3: Active & Rescues
+    const rescueCountFallback =
+      data.rescue_count !== undefined
+        ? Number(data.rescue_count || 0)
+        : Number(audit.rescue_count || 0);
+    const rescRaw =
+      (data.rescue_summary && typeof data.rescue_summary === "object" ? data.rescue_summary : null) ||
+      (rt.rescue_summary && typeof rt.rescue_summary === "object" ? rt.rescue_summary : null) ||
+      (audit.rescue_summary && typeof audit.rescue_summary === "object" ? audit.rescue_summary : null) ||
+      null;
+    const conv6 =
+      (rt.conversion_6h && typeof rt.conversion_6h === "object" && Object.keys(rt.conversion_6h).length
+        ? rt.conversion_6h
+        : null) ||
+      ((audit.conversion && typeof audit.conversion === "object" ? audit.conversion["6h"] : null) || {});
+    const resc6 = conv6 && conv6.rescues && typeof conv6.rescues === "object" ? conv6.rescues : {};
+    const rescOpen = rescRaw ? Number(rescRaw.open ?? rescueCountFallback) : rescueCountFallback;
+    const rescCap = rescRaw ? Number(rescRaw.cap ?? 150) : 150;
+    const rescHydr6 = rescRaw && rescRaw.hydrated_6h !== undefined ? Number(rescRaw.hydrated_6h) : Number(resc6.hydrated || 0);
+    const rescClosed6 = rescRaw && rescRaw.closed_6h !== undefined ? Number(rescRaw.closed_6h) : Number(resc6.solves || 0);
     setText("ov-local-active", `${activeSolvers} / ${cfgWorkers} active`);
     const modeBreakdown =
       rt.active_cli_solvers_count !== undefined &&
@@ -3233,21 +3241,62 @@
       activeMcpSolvers > 0
         ? ` (${activeCliSolvers} CLI · ${activeMcpSolvers} MCP)`
         : "";
+    const rescTail = rescHydr6 > 0 ? ` (${rescClosed6}/${rescHydr6} closed)` : "";
     setText(
       "ov-local-queue-sub",
-      `${activeClaims} active claim${activeClaims === 1 ? "" : "s"}${modeBreakdown} · ${localQTotal} in local queue`
+      `${activeClaims} claim${activeClaims === 1 ? "" : "s"}${modeBreakdown} · ${localQTotal} local queue · ${fmtNumber(rescOpen)}/${fmtNumber(rescCap)} rescues${rescTail}`
     );
+
+    // Tile 4: Quality & Conversion (6h)
+    const critic = audit.step_back_critic && typeof audit.step_back_critic === "object" ? audit.step_back_critic : null;
+    const qualityTile = $("ov-tile-quality");
+    const qualitySubEl = $("ov-quality-sub");
+    const c6Claims = Number(conv6.claims || 0);
+    const c6Solves = Number(conv6.solves || 0);
+    const c6Rate = conv6.conversion_rate !== undefined && conv6.conversion_rate !== null
+      ? Number(conv6.conversion_rate)
+      : (c6Claims > 0 ? c6Solves / c6Claims : null);
+    if (qualityTile) {
+      qualityTile.classList.remove("hero-ok", "hero-warn", "hero-err");
+    }
+    if (critic && critic.health) {
+      const ch = String(critic.health).toUpperCase();
+      const badPct = Math.round(Number(((critic.metrics || {}).weighted_bad_submit_rate) || 0) * 100);
+      setText("ov-quality-val", `Critic: ${ch}`);
+      setText("ov-quality-sec", `${badPct}% bad`);
+      if (qualityTile) {
+        if (ch === "GREEN") qualityTile.classList.add("hero-ok");
+        else if (ch === "YELLOW") qualityTile.classList.add("hero-warn");
+        else if (ch === "RED") qualityTile.classList.add("hero-err");
+      }
+    } else if (c6Claims > 0 && c6Rate !== null) {
+      setText("ov-quality-val", `${(c6Rate * 100).toFixed(1)}%`);
+      setText("ov-quality-sec", "claim→close");
+      if (qualityTile && c6Rate >= 0.25) qualityTile.classList.add("hero-ok");
+    } else {
+      setText("ov-quality-val", "Pending");
+      setText("ov-quality-sec", "");
+    }
+    if (qualitySubEl) {
+      const qParts = [];
+      if (c6Claims > 0 && c6Rate !== null) {
+        qParts.push(`${(c6Rate * 100).toFixed(1)}% claim→close (${fmtNumber(c6Solves)}/${fmtNumber(c6Claims)})`);
+      }
+      if (rescHydr6 > 0) {
+        qParts.push(`${fmtNumber(rescClosed6)}/${fmtNumber(rescHydr6)} rescues`);
+      }
+      qualitySubEl.textContent = qParts.length ? qParts.join(" · ") : "Waiting for claims & audit";
+      const qTipParts = [];
+      if (critic && critic.pathology && critic.pathology !== "none") qTipParts.push(`Pathology: ${critic.pathology}`);
+      if (conv6.events_coverage_hours !== undefined && conv6.events_coverage_hours !== null) {
+        qTipParts.push(`Event history coverage: ${conv6.events_coverage_hours}h`);
+      }
+      qualitySubEl.title = qTipParts.join(" · ");
+    }
+
     const rtSub = $("ov-rt-sub");
     if (rtSub) {
-      if (pendPts > 0 && pendFallbackEst && pendCatalogEst) {
-        rtSub.textContent = "Includes catalog & fallback est.";
-      } else if (pendPts > 0 && pendFallbackEst) {
-        rtSub.textContent = "Includes fallback est.";
-      } else if (pendPts > 0 && (pendCatalogEst || pendEst)) {
-        rtSub.textContent = "Includes catalog est.";
-      } else {
-        rtSub.textContent = "Local proof pipeline";
-      }
+      rtSub.textContent = "Closed-only pipeline";
     }
 
     // External (Attributed on lefttosolve.com/a/<handle>)
@@ -3357,20 +3406,10 @@
     setText("ov-ext-leases", ext.desk_leases != null ? fmtNumber(ext.desk_leases) : "--");
     setText("ov-ext-leases-sub", "active on server desk");
 
-    const rescueCount =
-      data.rescue_count !== undefined
-        ? Number(data.rescue_count || 0)
-        : Number(audit.rescue_count || 0);
-
     const sysSummary = data.systematization || audit.systematization || {};
     const unsystematized = Array.isArray(sysSummary.unsystematized_repeats)
       ? sysSummary.unsystematized_repeats
       : [];
-    const solves1hEl = $("ov-solves-1h");
-    if (solves1hEl) {
-      const tile = solves1hEl.closest(".hero-kv-cell");
-      if (tile) tile.classList.toggle("hero-ok", Number.isFinite(rate1h) && rate1h > 0);
-    }
 
     // Card 1: Resources & Proof Checker
     const ramUsed = Number(host.ram_used_gb || 0);
@@ -3483,11 +3522,15 @@
     setText("ov-sub-mode", isPrMode ? "Pull Requests" : "Fast signed upload");
     toggleHidden("ov-tile-site-receipts", isPrMode);
     toggleHidden("ov-tile-sent-prs", !isPrMode);
-    const hoDoneDisplay =
-      handoff.done_proofs !== undefined && handoff.done_proofs !== null
-        ? Number(handoff.done_proofs)
-        : (localTotal > 0 ? localTotal : Number(handoff.done || 0));
-    setText("ov-ho-done", String(hoDoneDisplay));
+    const hoDoneBundles = Number(handoff.done || 0);
+    const hoDoneEl = $("ov-ho-done");
+    if (hoDoneEl) {
+      hoDoneEl.textContent = fmtNumber(hoDoneBundles);
+      hoDoneEl.title =
+        handoff.done_proofs !== undefined && handoff.done_proofs !== null
+          ? `${fmtNumber(handoff.done_proofs)} proof record(s) across ${fmtNumber(hoDoneBundles)} completed bundle(s)`
+          : `${fmtNumber(hoDoneBundles)} completed bundle(s)`;
+    }
     setText("ov-ho-pending", String(handoff.pending || 0));
     setText("ov-ho-proc", String(handoff.processing || 0));
     setText("ov-ho-raced", String(handoff.raced || 0));
@@ -3498,13 +3541,14 @@
         ? Number(batch.site_proof_receipts)
         : Number(batch.site_receipts || 0);
     const redReceiptsN = Number(batch.site_reduction_receipts || 0);
-    setText(
-      "ov-site-receipts",
-      redReceiptsN > 0
-        ? `${proofReceiptsN} (+${redReceiptsN} split${redReceiptsN === 1 ? "" : "s"})`
-        : String(proofReceiptsN)
-    );
-    bumpOnIncrease("ov-site-receipts", "site_receipts", proofReceiptsN + redReceiptsN);
+    const siteRecEl = $("ov-site-receipts");
+    if (siteRecEl) {
+      siteRecEl.textContent = fmtNumber(proofReceiptsN);
+      siteRecEl.title = redReceiptsN > 0
+        ? `${fmtNumber(proofReceiptsN)} proof files accepted (+${fmtNumber(redReceiptsN)} reduction files)`
+        : `${fmtNumber(proofReceiptsN)} proof files accepted`;
+    }
+    bumpOnIncrease("ov-site-receipts", "site_receipts", proofReceiptsN);
     setText("ov-site-rejected", String(batch.site_rejected || 0));
     setText("ov-sent-prs", String(batch.sent_prs || 0));
     const batchSending = Number(batch.sending || 0);
@@ -3617,10 +3661,10 @@
           let coolingCount = 0;
           let activeCount = 0;
           let stoppedCount = 0;
-          let totalProofs = 0;
-          let totalReds = 0;
-          let totalPts = 0;
+          let totalClosing = 0;
+          let totalUnclosed = 0;
           let totalRate1h = 0;
+          let totalRate4h = 0;
           let repCooldown = null;
 
           groupWorkers.forEach((w) => {
@@ -3640,11 +3684,16 @@
               activeCount += 1;
             }
             const wVel = w.verified_solves_per_hour || {};
-            const wRt = rtByWorker[String(w.worker || "")] || {};
-            totalProofs += Number(wVel.total ?? 0);
-            totalReds += Number(wVel.reductions_total ?? wRt.reductions_total ?? 0);
-            totalPts += Number(wRt.pending_points ?? 0);
-            totalRate1h += Number(wVel["1h"] ?? 0);
+            totalClosing += wVel.closing_total !== undefined && wVel.closing_total !== null
+              ? Number(wVel.closing_total)
+              : Number(wVel.total ?? 0);
+            totalUnclosed += Number(wVel.unclosed_partial_total ?? 0);
+            totalRate1h += wVel.closing_1h !== undefined && wVel.closing_1h !== null
+              ? Number(wVel.closing_1h)
+              : Number(wVel["1h"] ?? 0);
+            totalRate4h += wVel.closing_4h !== undefined && wVel.closing_4h !== null
+              ? Number(wVel.closing_4h)
+              : Number(wVel["4h"] ?? 0);
           });
 
           const isGroupCooling = coolingCount > 0 && coolingCount === groupWorkers.length;
@@ -3695,15 +3744,12 @@
             groupBadgeHtml = `<span class="badge badge-ok"><span class="badge-text">${esc(activeCount)} active</span></span>`;
           }
 
-          const groupHasEstPts = groupWorkers.some((gw) => {
-            const gRt = rtByWorker[String(gw.worker || "")] || {};
-            if (Number(gRt.pending_points || 0) <= 0) return false;
-            return gRt.pending_points_has_estimates !== false;
-          });
-          const metricBits = [`${esc(totalProofs)} proof${totalProofs === 1 ? "" : "s"}`];
-          if (totalReds > 0) metricBits.push(`${esc(totalReds)} red${totalReds === 1 ? "" : "s"}`);
-          if (totalPts > 0) metricBits.push(`${groupHasEstPts ? "~" : ""}${esc(fmtNumber(totalPts))} pts`);
+          const metricBits = [`${esc(fmtNumber(totalClosing))} closed`];
           if (totalRate1h > 0) metricBits.push(esc(fmtRate(totalRate1h)));
+          else if (totalRate4h > 0) metricBits.push(`${esc(fmtRate(totalRate4h))} (4h)`);
+          const metricTip = totalUnclosed > 0
+            ? ` title="${esc(fmtNumber(totalUnclosed))} legacy unclosed split proof${totalUnclosed === 1 ? "" : "s"} excluded"`
+            : "";
 
           const coolingPools = Array.from(coolingPoolsSet);
           const groupPoolNames = Array.from(groupPoolNamesSet);
@@ -3735,7 +3781,7 @@
                     <strong class="solver-group-title">${esc(hLabel)}</strong>
                     <span class="solver-group-count mono">${esc(groupWorkers.length)} solver${groupWorkers.length === 1 ? "" : "s"}</span>
                     ${groupBadgeHtml}
-                    <span class="solver-group-metrics mono">${metricBits.join(" &middot; ")}</span>
+                    <span class="solver-group-metrics mono"${metricTip}>${metricBits.join(" &middot; ")}</span>
                   </button>
                   <div class="solver-group-actions">${groupActionHtml}</div>
                 </div>
@@ -3781,12 +3827,16 @@
                   : `<span class="muted">none</span>`;
 
             const wVel = w.verified_solves_per_hour || {};
-            const wRate1hNum = Number(wVel["1h"] ?? 0);
-            const wRate4hNum = Number(wVel["4h"] ?? 0);
-            const wTotal = Number(wVel.total ?? 0);
-            const wRt = rtByWorker[String(w.worker || "")] || {};
-            const wPts = Number(wRt.pending_points ?? 0);
-            const wReds = Number(wVel.reductions_total ?? wRt.reductions_total ?? 0);
+            const wRate1hNum = wVel.closing_1h !== undefined && wVel.closing_1h !== null
+              ? Number(wVel.closing_1h)
+              : Number(wVel["1h"] ?? 0);
+            const wRate4hNum = wVel.closing_4h !== undefined && wVel.closing_4h !== null
+              ? Number(wVel.closing_4h)
+              : Number(wVel["4h"] ?? 0);
+            const wClosing = wVel.closing_total !== undefined && wVel.closing_total !== null
+              ? Number(wVel.closing_total)
+              : Number(wVel.total ?? 0);
+            const wUnclosed = Number(wVel.unclosed_partial_total ?? 0);
             const st = w.window_stats || {};
             const compN = Number(st.compile || 0);
             const failN = Number(st.compile_fail || 0);
@@ -3796,11 +3846,8 @@
             const hoN = Number(st.handoff || 0);
             const winMin = Number(audit.window_minutes || 20);
             const line1Parts = [];
-            if (wTotal > 0 || wReds > 0 || wPts > 0) {
-              const wHasEst = wRt.pending_points_has_estimates !== false;
-              line1Parts.push(`<strong class="mono">${esc(wTotal)} proof${wTotal === 1 ? "" : "s"}</strong>`);
-              if (wReds > 0) line1Parts.push(`<span class="solver-red-pill mono">${esc(wReds)} red${wReds === 1 ? "" : "s"}</span>`);
-              if (wPts > 0) line1Parts.push(`<span class="solver-pts-pill mono">${wHasEst ? "~" : ""}${esc(fmtNumber(wPts))} pts</span>`);
+            if (wClosing > 0) {
+              line1Parts.push(`<strong class="mono">${esc(fmtNumber(wClosing))} closed</strong>`);
               if (wRate1hNum > 0) line1Parts.push(`<span class="muted small mono">${esc(fmtRate(wRate1hNum))}</span>`);
               else if (wRate4hNum > 0) line1Parts.push(`<span class="muted small mono">${esc(fmtRate(wRate4hNum))} (4h)</span>`);
             } else if (checks1h > 0 || compN > 0) {
@@ -3808,9 +3855,13 @@
               const passDisp = checks1h > 0 ? checksPass1h : passN;
               line1Parts.push(`<strong class="mono">${esc(chkDisp)} check${chkDisp === 1 ? "" : "s"}${checks1h > 0 ? "/hr" : ""}</strong>`);
               if (passDisp > 0) line1Parts.push(`<span class="check-pass small mono">${esc(passDisp)} pass</span>`);
+              line1Parts.push(`<span class="muted small">0 closed</span>`);
             } else {
-              line1Parts.push(`<strong class="mono">${esc(fmtRate(wRate1hNum))}</strong> <span class="muted small">(${esc(wTotal)} total)</span>`);
+              line1Parts.push(`<strong class="mono">0 closed</strong>`);
             }
+            const outRowTip = wUnclosed > 0
+              ? ` title="${esc(fmtNumber(wUnclosed))} legacy unclosed split proof${wUnclosed === 1 ? "" : "s"} excluded"`
+              : "";
             const liveCompileHtml =
               w.active_compile_slot && w.active_compile_file
                 ? `<div class="solver-live-compile mono" title="Checking ${esc(w.active_compile_file)} (${esc(w.active_compile_age_sec || 0)}s)"><span class="solver-live-compile-text">Checking ${esc(w.active_compile_file)} (${esc(w.active_compile_age_sec || 0)}s)</span></div>`
@@ -3823,7 +3874,7 @@
               compN > 0 || hoN > 0 || failN > 0
                 ? `<div class="small muted solver-activity-sub">Last ${esc(winMin)}m: ${subBits.join(" · ")}</div>`
                 : "";
-            const solvesHtml = `<div class="solver-out-row">${line1Parts.join(" ")}</div>${liveCompileHtml}${activitySubHtml}`;
+            const solvesHtml = `<div class="solver-out-row"${outRowTip}>${line1Parts.join(" ")}</div>${liveCompileHtml}${activitySubHtml}`;
 
             const realFlags = (w.flags || []).filter((f) => !isClearFlag(f));
             const isStalledFlag = realFlags.some((f) => String(f).startsWith("IDLE_OR_STALLED"));
@@ -4071,6 +4122,87 @@
       }
     }
 
+    const criticStripEl = $("ov-critic-strip");
+    if (criticStripEl) {
+      if (!critic || !critic.health) {
+        criticStripEl.classList.add("hidden");
+        criticStripEl.innerHTML = "";
+        state.criticStripSig = "";
+      } else {
+        const ch = String(critic.health).toUpperCase();
+        const cm = critic.metrics && typeof critic.metrics === "object" ? critic.metrics : {};
+        const recs = Array.isArray(critic.recommended_adjustments) ? critic.recommended_adjustments : [];
+        const bundles = Array.isArray(critic.bundles) ? critic.bundles : [];
+        const cRescues = Array.isArray(critic.rescues) ? critic.rescues : [];
+        const cSig = `${critic.ts || ""}|${ch}|${critic.pathology || ""}|${critic.summary || ""}|${critic.rescue_bloat ? 1 : 0}|${recs.length}|${bundles.length}|${cRescues.length}`;
+        const existingDetails = criticStripEl.querySelector("details.critic-details");
+        if (existingDetails) {
+          state.criticDetailsOpen = Boolean(existingDetails.open);
+        }
+        criticStripEl.classList.remove("hidden", "is-red", "is-yellow", "is-green");
+        criticStripEl.classList.add(ch === "GREEN" ? "is-green" : ch === "YELLOW" ? "is-yellow" : "is-red");
+        const ageSec = critic.ts_epoch ? Math.max(0, Date.now() / 1000 - Number(critic.ts_epoch)) : null;
+        const ageTxt = ageSec !== null && Number.isFinite(ageSec) ? `${fmtSec(ageSec)} ago` : "";
+        if (cSig !== state.criticStripSig) {
+          const badgeCls = ch === "GREEN" ? "badge-ok" : ch === "YELLOW" ? "badge-warn" : "badge-err";
+          const badPct = Math.round(Number(cm.weighted_bad_submit_rate || 0) * 100);
+          const deadPct = Math.round(Number(cm.weighted_dead_end_rate || 0) * 100);
+          const runnerModel = String(((critic.runner || {}).model) || "");
+          const metaBits = [`${badPct}% bad`, `${deadPct}% dead-end`];
+          if (runnerModel) metaBits.push(runnerModel);
+          const bloatBadge = critic.rescue_bloat
+            ? ` <span class="badge badge-warn">Rescue bloat</span>`
+            : "";
+          const recsHtml = recs.length
+            ? `<div class="critic-section-lbl">Recommendations</div><ul class="critic-list">${recs
+                .map((r) => `<li>${esc(String(r))}</li>`)
+                .join("")}</ul>`
+            : "";
+          const bundlesHtml = bundles.length
+            ? `<div class="critic-section-lbl">Sampled Bundles (${esc(bundles.length)})</div><div class="critic-list">${bundles
+                .map(
+                  (b) =>
+                    `<div class="critic-item"><span class="mono">${esc(b.problem || b.id || "")}</span> <span class="badge badge-muted">${esc(b.label || "")}</span><div class="small muted">${esc(b.reason || "")}</div></div>`
+                )
+                .join("")}</div>`
+            : "";
+          const rescHtml = cRescues.length
+            ? `<div class="critic-section-lbl">Sampled Rescues (${esc(cRescues.length)})</div><div class="critic-list">${cRescues
+                .map(
+                  (r) =>
+                    `<div class="critic-item"><span class="mono">${esc(r.problem || r.id || "")}</span> <span class="badge badge-muted">${esc(r.label || "")}</span><div class="small muted">${esc(r.reason || "")}</div></div>`
+                )
+                .join("")}</div>`
+            : "";
+          const detailsHtml = recsHtml || bundlesHtml || rescHtml
+            ? `<details class="critic-details"${state.criticDetailsOpen ? " open" : ""}>
+                <summary>Recommendations (${esc(recs.length)}) &amp; Sampled Items (${esc(bundles.length)} bundles, ${esc(cRescues.length)} rescues)</summary>
+                <div class="critic-details-body">${recsHtml}${bundlesHtml}${rescHtml}</div>
+              </details>`
+            : "";
+          criticStripEl.innerHTML = `<div class="critic-strip-head">
+              <div class="critic-strip-title">
+                <span class="badge ${badgeCls}">Blind Critic: ${esc(ch)}</span>
+                ${critic.pathology && critic.pathology !== "none" ? `<strong>${esc(critic.pathology)}</strong>` : ""}${bloatBadge}
+              </div>
+              <span class="critic-strip-meta mono">${esc(metaBits.join(" · "))}${ageTxt ? ` · <span class="js-critic-age">${esc(ageTxt)}</span>` : ""}</span>
+            </div>
+            ${critic.summary ? `<p class="critic-strip-summary">${esc(critic.summary)}</p>` : ""}
+            ${detailsHtml}`;
+          const newDetails = criticStripEl.querySelector("details.critic-details");
+          if (newDetails) {
+            newDetails.addEventListener("toggle", () => {
+              state.criticDetailsOpen = Boolean(newDetails.open);
+            });
+          }
+          state.criticStripSig = cSig;
+        } else if (ageTxt) {
+          const ageEl = criticStripEl.querySelector(".js-critic-age");
+          if (ageEl) ageEl.textContent = ageTxt;
+        }
+      }
+    }
+
     const feedEl = $("ov-overseer-feed") || $("ov-feed-list");
     if (feedEl) {
       const feed = (data.feed || []).filter((ev) => {
@@ -4167,16 +4299,22 @@
           || String(a.label || "").localeCompare(String(b.label || ""));
       }
       if (mode === "earners") {
-        return Number(b.pending_points || 0) - Number(a.pending_points || 0)
-          || Number(b.total_points || 0) - Number(a.total_points || 0)
-          || Number(b.total_solves || 0) - Number(a.total_solves || 0)
-          || String(a.label || "").localeCompare(String(b.label || ""));
+        const ac = a.closing_total !== undefined ? Number(a.closing_total) : Number(a.total_solves || 0);
+        const bc = b.closing_total !== undefined ? Number(b.closing_total) : Number(b.total_solves || 0);
+        const a1 = a.closing_1h !== undefined ? Number(a.closing_1h) : Number(a.solves_1h || 0);
+        const b1 = b.closing_1h !== undefined ? Number(b.closing_1h) : Number(b.solves_1h || 0);
+        const a4 = a.closing_4h !== undefined ? Number(a.closing_4h) : Number(a.solves_4h || 0);
+        const b4 = b.closing_4h !== undefined ? Number(b.closing_4h) : Number(b.solves_4h || 0);
+        return bc - ac || b1 - a1 || b4 - a4 || String(a.label || "").localeCompare(String(b.label || ""));
       }
       if (mode === "productive") {
-        return Number(b.solves_1h || 0) - Number(a.solves_1h || 0)
-          || Number(b.pts_1h || 0) - Number(a.pts_1h || 0)
-          || Number(b.total_solves || 0) - Number(a.total_solves || 0)
-          || String(a.label || "").localeCompare(String(b.label || ""));
+        const a1 = a.closing_1h !== undefined ? Number(a.closing_1h) : Number(a.solves_1h || 0);
+        const b1 = b.closing_1h !== undefined ? Number(b.closing_1h) : Number(b.solves_1h || 0);
+        const a4 = a.closing_4h !== undefined ? Number(a.closing_4h) : Number(a.solves_4h || 0);
+        const b4 = b.closing_4h !== undefined ? Number(b.closing_4h) : Number(b.solves_4h || 0);
+        const ac = a.closing_total !== undefined ? Number(a.closing_total) : Number(a.total_solves || 0);
+        const bc = b.closing_total !== undefined ? Number(b.closing_total) : Number(b.total_solves || 0);
+        return b1 - a1 || b4 - a4 || bc - ac || String(a.label || "").localeCompare(String(b.label || ""));
       }
       if (mode === "active") {
         return Number(b.activity_score || 0) - Number(a.activity_score || 0)
@@ -4246,26 +4384,43 @@
 
   function feedMetricBadge(item, sortMode) {
     const mode = normalizeFeedSort(sortMode);
-    const hasPtsEst = Boolean(
-      item.pending_points_has_estimates ||
-        item.pending_points_has_fallback_estimates ||
-        item.pending_points_has_catalog_estimates
-    );
+    const closed = item.closing_total !== undefined && item.closing_total !== null
+      ? Number(item.closing_total)
+      : Number(item.total_solves || 0);
+    const unclosed = Number(item.unclosed_partial_total || 0);
+    const r1 = item.closing_1h !== undefined && item.closing_1h !== null
+      ? Number(item.closing_1h)
+      : Number(item.solves_1h || 0);
+    const r4 = item.closing_4h !== undefined && item.closing_4h !== null
+      ? Number(item.closing_4h)
+      : Number(item.solves_4h || 0);
+    const legacyNote = unclosed > 0 ? ` (${fmtNumber(unclosed)} legacy unclosed excluded)` : "";
     if (mode === "earners") {
-      const pts = Number(item.pending_points || 0);
-      const ptsPrefix = pts > 0 && hasPtsEst ? "~" : "";
       return {
-        text: `${ptsPrefix}${fmtNumber(pts)} pend.`,
-        cls: pts > 0 ? "is-ok" : "",
-        title: `${ptsPrefix}${fmtNumber(pts)} pending points (local)`,
+        text: `${fmtNumber(closed)} closed`,
+        cls: closed > 0 ? "is-ok" : "",
+        title: `${fmtNumber(closed)} closed proof${closed === 1 ? "" : "s"}${legacyNote}`,
       };
     }
     if (mode === "productive") {
-      const r = Number(item.solves_1h || 0);
+      if (r1 > 0) {
+        return {
+          text: `${r1.toFixed(1)}/hr`,
+          cls: "is-ok",
+          title: `${r1.toFixed(1)} closed proofs per hour (1h)${legacyNote}`,
+        };
+      }
+      if (r4 > 0) {
+        return {
+          text: `${r4.toFixed(1)}/hr (4h)`,
+          cls: "is-ok",
+          title: `${r4.toFixed(1)} closed proofs per hour (4h)${legacyNote}`,
+        };
+      }
       return {
-        text: `${r.toFixed(1)}/hr`,
-        cls: r > 0 ? "is-ok" : "",
-        title: `${r.toFixed(1)} verified proofs per hour (1h)`,
+        text: "0.0/hr",
+        cls: "",
+        title: `0.0 closed proofs per hour${legacyNote}`,
       };
     }
     if (mode === "active") {
@@ -4296,8 +4451,6 @@
       };
     }
     const stKey = String(item.state || "").toLowerCase();
-    const pts = Number(item.pending_points || 0);
-    const reds = Number(item.reductions_total || 0);
     const checks1h = Number(item.checks_1h || 0);
     const checksPass1h = Number(item.checks_pass_1h || 0);
     const compiles = Number(item.compiles || 0);
@@ -4309,27 +4462,19 @@
         title: item.active_compile_file ? `Checking ${item.active_compile_file}` : "Running Lean proof check",
       };
     }
-    if (pts > 0 && reds > 0) {
-      const pfx = hasPtsEst ? "~" : "";
+    if (r1 > 0) {
       return {
-        text: `${pfx}${fmtNumber(pts)} pts · ${reds} red`,
+        text: `${r1.toFixed(1)}/hr · ${fmtNumber(closed)} cl`,
         cls: "is-ok",
-        title: `${pfx}${fmtNumber(pts)} pending points · ${reds} reduction${reds === 1 ? "" : "s"}`,
+        title: `${r1.toFixed(1)} closed/hr (1h) · ${fmtNumber(closed)} closed total${legacyNote}`,
       };
     }
-    if (pts > 0) {
-      const pfx = hasPtsEst ? "~" : "";
+    if (closed > 0) {
+      const r4Tip = r4 > 0 ? ` · ${r4.toFixed(1)}/hr (4h)` : "";
       return {
-        text: `${pfx}${fmtNumber(pts)} pts`,
+        text: `${fmtNumber(closed)} closed`,
         cls: "is-ok",
-        title: `${pfx}${fmtNumber(pts)} pending points (local)`,
-      };
-    }
-    if (reds > 0) {
-      return {
-        text: `${reds} red${reds === 1 ? "" : "s"}`,
-        cls: "is-ok",
-        title: `${reds} verified reduction${reds === 1 ? "" : "s"}`,
+        title: `${fmtNumber(closed)} closed proof${closed === 1 ? "" : "s"}${r4Tip}${legacyNote}`,
       };
     }
     if (checks1h > 0 || compiles > 0) {
@@ -6217,12 +6362,21 @@
       subText = `${hTag} · ${subText}`;
     }
 
-    const statsParts = [];
-    if (Number(item.pending_points || 0) > 0 || Number(item.total_points || 0) > 0) {
-      const pfx = Number(item.pending_points || 0) > 0 && hasPtsEstItem ? "~" : "";
-      statsParts.push(`<span><strong class="mono">${esc(pfx)}${esc(fmtNumber(item.pending_points || 0))}</strong> pending pts</span>`);
+    const closedVal = item.closing_total !== undefined && item.closing_total !== null
+      ? Number(item.closing_total)
+      : Number(item.total_solves || 0);
+    const rate1Val = item.closing_1h !== undefined && item.closing_1h !== null
+      ? Number(item.closing_1h)
+      : Number(item.solves_1h || 0);
+    const rate4Val = item.closing_4h !== undefined && item.closing_4h !== null
+      ? Number(item.closing_4h)
+      : Number(item.solves_4h || 0);
+    const statsParts = [`<span><strong class="mono">${esc(fmtNumber(closedVal))}</strong> closed</span>`];
+    if (rate1Val > 0 || rate4Val <= 0) {
+      statsParts.push(`<span><strong class="mono">${esc(rate1Val.toFixed(1))}</strong>/hr</span>`);
+    } else {
+      statsParts.push(`<span><strong class="mono">${esc(rate4Val.toFixed(1))}</strong>/hr (4h)</span>`);
     }
-    statsParts.push(`<span><strong class="mono">${esc(Number(item.solves_1h || 0).toFixed(1))}</strong>/hr</span>`);
     if (kind === "solver") {
       statsParts.push(`<span><strong class="mono">${esc(Number(item.compiles || 0))}</strong> checks (${esc(winMinLabel)}m)</span>`);
       if (Number(item.compile_fails || 0) > 0) {
@@ -6341,11 +6495,10 @@
         it.effective_effort || "",
         it.worker_count || 0,
         it.running_workers || 0,
-        it.pending_points || 0,
-        it.pending_points_has_estimates ? 1 : 0,
-        it.total_points || 0,
-        it.reductions_total || 0,
-        it.solves_1h || 0,
+        it.closing_total ?? it.total_solves ?? 0,
+        it.closing_1h ?? it.solves_1h ?? 0,
+        it.closing_4h ?? it.solves_4h ?? 0,
+        it.unclosed_partial_total || 0,
         it.checks_1h || 0,
         it.checks_pass_1h || 0,
         it.compiles || 0,
@@ -6504,6 +6657,49 @@
     if (state._draggingHarnessGroup) {
       state._pendingFeedRenderAfterDrag = true;
       return;
+    }
+    // Overlay closing_* from audit.workers when talking to an older in-memory GUI backend
+    const auditWorkers = data && data.audit && Array.isArray(data.audit.workers) ? data.audit.workers : [];
+    if (data && data.feeds && typeof data.feeds === "object" && auditWorkers.length) {
+      const velByWorker = new Map();
+      auditWorkers.forEach((w) => {
+        if (w && w.worker && w.verified_solves_per_hour) {
+          velByWorker.set(String(w.worker), w.verified_solves_per_hour);
+        }
+      });
+      const solverItems = Array.isArray(data.feeds.solvers) ? data.feeds.solvers : [];
+      const harnessTotals = new Map();
+      solverItems.forEach((it) => {
+        if (!it || !it.worker) return;
+        const wv = velByWorker.get(String(it.worker));
+        if (wv) {
+          if (it.closing_total === undefined && wv.closing_total !== undefined) it.closing_total = Number(wv.closing_total);
+          if (it.closing_1h === undefined && wv.closing_1h !== undefined) it.closing_1h = Number(wv.closing_1h);
+          if (it.closing_4h === undefined && wv.closing_4h !== undefined) it.closing_4h = Number(wv.closing_4h);
+          if (it.unclosed_partial_total === undefined && wv.unclosed_partial_total !== undefined) {
+            it.unclosed_partial_total = Number(wv.unclosed_partial_total);
+          }
+        }
+        const hk = String(it.harness || "").toLowerCase();
+        if (hk) {
+          const cur = harnessTotals.get(hk) || { cl: 0, r1: 0, r4: 0, un: 0 };
+          cur.cl += Number(it.closing_total ?? it.total_solves ?? 0);
+          cur.r1 += Number(it.closing_1h ?? it.solves_1h ?? 0);
+          cur.r4 += Number(it.closing_4h ?? it.solves_4h ?? 0);
+          cur.un += Number(it.unclosed_partial_total ?? 0);
+          harnessTotals.set(hk, cur);
+        }
+      });
+      const overseerItems = Array.isArray(data.feeds.overseers) ? data.feeds.overseers : [];
+      overseerItems.forEach((ov) => {
+        if (!ov) return;
+        const ht = harnessTotals.get(String(ov.harness || "").toLowerCase());
+        if (!ht) return;
+        if (ov.closing_total === undefined) ov.closing_total = ht.cl;
+        if (ov.closing_1h === undefined) ov.closing_1h = Math.round(ht.r1 * 10) / 10;
+        if (ov.closing_4h === undefined) ov.closing_4h = Math.round(ht.r4 * 10) / 10;
+        if (ov.unclosed_partial_total === undefined) ov.unclosed_partial_total = ht.un;
+      });
     }
     const ovSort = normalizeFeedSort(state.overseerFeedSort);
     const svSort = normalizeFeedSort(state.solverFeedSort);

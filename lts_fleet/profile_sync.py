@@ -2189,6 +2189,8 @@ def compute_realtime_metrics(
         comp_act_hrs = comp_fleet.get("active_hours") if isinstance(comp_fleet.get("active_hours"), dict) else {}
 
     solves_per_hour: dict[str, float] = {}
+    closing_solves_per_hour: dict[str, float] = {}
+    raw_solves_per_hour: dict[str, float] = {}
     pts_per_hour: dict[str, float] = {}
     pts_per_hour_has_estimates: dict[str, bool] = {}
     for label, w_hr in (("1h", 1.0), ("4h", 4.0), ("24h", 24.0)):
@@ -2203,8 +2205,59 @@ def compute_realtime_metrics(
         raw_act = _safe_finite_float(audit_act_hrs.get(label))
         if raw_act is None:
             raw_act = _safe_finite_float(comp_act_hrs.get(label))
-        solves_per_hour[label] = float(comp_fleet.get(label) or 0.0)
+        raw_val = float(comp_fleet.get(label) or 0.0)
+        closing_key = f"closing_{label}"
+        closing_val = (
+            float(comp_fleet[closing_key])
+            if (closing_key in comp_fleet and comp_fleet[closing_key] is not None)
+            else raw_val
+        )
+        raw_solves_per_hour[label] = raw_val
+        closing_solves_per_hour[label] = closing_val
+        solves_per_hour[label] = closing_val
         pts_per_hour[label] = _rate_pts_per_hour(v_pts_sum, raw_act, w_hr)
+
+    closing_total = (
+        int(comp_fleet["closing_total"])
+        if comp_fleet.get("closing_total") is not None
+        else len(verified_solves)
+    )
+    direct_roots_total = int(comp_fleet.get("direct_roots_total") or 0)
+    closed_steps_total = (
+        int(comp_fleet["closed_steps_total"])
+        if comp_fleet.get("closed_steps_total") is not None
+        else max(0, closing_total - direct_roots_total)
+    )
+    unclosed_partial_total = int(comp_fleet.get("unclosed_partial_total") or 0)
+    audit_resc_sum = audit.get("rescue_summary")
+    if isinstance(audit_resc_sum, dict):
+        rescue_summary = {
+            "open": int(audit_resc_sum.get("open") or 0),
+            "cap": int(audit_resc_sum.get("cap") or 150),
+            "created_6h": int(audit_resc_sum.get("created_6h") or 0),
+            "hydrated_6h": int(audit_resc_sum.get("hydrated_6h") or 0),
+            "closed_6h": int(audit_resc_sum.get("closed_6h") or 0),
+        }
+    else:
+        rescue_summary = {
+            "open": int(audit.get("rescue_count") or 0),
+            "cap": 150,
+            "created_6h": 0,
+            "hydrated_6h": 0,
+            "closed_6h": 0,
+        }
+    raw_conv_6h = (audit.get("conversion") or {}).get("6h") if isinstance(audit.get("conversion"), dict) else None
+    conversion_6h: dict[str, Any] = {}
+    if isinstance(raw_conv_6h, dict):
+        conversion_6h = {
+            "claims": int(raw_conv_6h.get("claims") or 0),
+            "solves": int(raw_conv_6h.get("solves") or 0),
+            "unclosed_partial_proofs": int(raw_conv_6h.get("unclosed_partial_proofs") or 0),
+            "conversion_rate": raw_conv_6h.get("conversion_rate"),
+            "events_coverage_hours": raw_conv_6h.get("events_coverage_hours"),
+            "rescues": dict(raw_conv_6h.get("rescues") or {}) if isinstance(raw_conv_6h.get("rescues"), dict) else {},
+            "closure_breakdown": dict(raw_conv_6h.get("closure_breakdown") or {}) if isinstance(raw_conv_6h.get("closure_breakdown"), dict) else {},
+        }
 
     sub = audit.get("submitter") if isinstance(audit.get("submitter"), dict) else {}
     ho = sub.get("handoff") if isinstance(sub.get("handoff"), dict) else {}
@@ -2364,6 +2417,32 @@ def compute_realtime_metrics(
             if rpid and rpid not in seen_total_ids:
                 seen_total_ids[rpid] = int(r["points"])
 
+        w_vel_src = (
+            audit_by_worker.get(wid)
+            if isinstance(audit_by_worker.get(wid), dict)
+            else (comp_by_worker.get(wid) if isinstance(comp_by_worker.get(wid), dict) else {})
+        )
+        w_closing_total = (
+            int(w_vel_src["closing_total"])
+            if w_vel_src.get("closing_total") is not None
+            else len(w_verified_rows)
+        )
+        w_closing_1h = (
+            float(w_vel_src["closing_1h"])
+            if w_vel_src.get("closing_1h") is not None
+            else float(w_vel_src.get("1h") or 0.0)
+        )
+        w_closing_4h = (
+            float(w_vel_src["closing_4h"])
+            if w_vel_src.get("closing_4h") is not None
+            else float(w_vel_src.get("4h") or 0.0)
+        )
+        w_closing_24h = (
+            float(w_vel_src["closing_24h"])
+            if w_vel_src.get("closing_24h") is not None
+            else float(w_vel_src.get("24h") or 0.0)
+        )
+
         by_worker[wid] = {
             "pending_points": sum(int(r["points"]) for r in w_live_pending_rows),
             "pending_points_has_estimates": w_pend_has_est,
@@ -2374,6 +2453,12 @@ def compute_realtime_metrics(
             "pts_1h_has_estimates": w_1h_has_est,
             "active_hours_1h": round(w_act_1h, 3),
             "local_verified_total": len(w_verified_rows),
+            "closing_total": w_closing_total,
+            "closing_1h": w_closing_1h,
+            "closing_4h": w_closing_4h,
+            "closing_24h": w_closing_24h,
+            "direct_roots_total": int(w_vel_src.get("direct_roots_total") or 0),
+            "unclosed_partial_total": int(w_vel_src.get("unclosed_partial_total") or 0),
             "pending_proofs": len(w_pending_rows),
             "reductions_total": int(
                 ((audit_by_worker.get(wid) or {}).get("reductions_total"))
@@ -2426,6 +2511,10 @@ def compute_realtime_metrics(
         "pending_proofs_stranded": pending_stranded_n,
         "local_verified_total": len(verified_solves),
         "verified_solves_total": len(verified_solves),
+        "closing_total": closing_total,
+        "direct_roots_total": direct_roots_total,
+        "closed_steps_total": closed_steps_total,
+        "unclosed_partial_total": unclosed_partial_total,
         "verified_reductions_total": int(
             audit_fleet.get("total_reductions")
             if audit_fleet.get("total_reductions") is not None
@@ -2437,6 +2526,10 @@ def compute_realtime_metrics(
         "pts_per_hour": pts_per_hour,
         "pts_per_hour_has_estimates": pts_per_hour_has_estimates,
         "solves_per_hour": solves_per_hour,
+        "closing_solves_per_hour": closing_solves_per_hour,
+        "raw_solves_per_hour": raw_solves_per_hour,
+        "rescue_summary": rescue_summary,
+        "conversion_6h": conversion_6h,
         "local_queue_count": local_queue_count,
         "active_solvers_count": active_solvers,
         "active_cli_solvers_count": active_cli_solvers,
@@ -2857,7 +2950,17 @@ def build_overview_feeds(
         compiles = int(w_stats.get("compile") or 0)
         compile_fails = int(w_stats.get("compile_fail") or 0)
         handoffs = int(w_stats.get("handoff") or 0)
-        total_solves = int(w_vel.get("total") or 0)
+        raw_solves_1h = float(w_vel.get("1h") or 0.0)
+        raw_solves_4h = float(w_vel.get("4h") or 0.0)
+        raw_solves_24h = float(w_vel.get("24h") or 0.0)
+        raw_total_solves = int(w_vel.get("total") or 0)
+        closing_1h = float(w_vel["closing_1h"]) if w_vel.get("closing_1h") is not None else raw_solves_1h
+        closing_4h = float(w_vel["closing_4h"]) if w_vel.get("closing_4h") is not None else raw_solves_4h
+        closing_24h = float(w_vel["closing_24h"]) if w_vel.get("closing_24h") is not None else raw_solves_24h
+        closing_total = int(w_vel["closing_total"]) if w_vel.get("closing_total") is not None else raw_total_solves
+        direct_roots_total = int(w_vel.get("direct_roots_total") or 0)
+        unclosed_partial_total = int(w_vel.get("unclosed_partial_total") or 0)
+        total_solves = closing_total
 
         ev_list = list(solver_events_map.get(w) or [])
 
@@ -2928,10 +3031,18 @@ def build_overview_feeds(
             "flags": real_flags,
             "flag_count": len(real_flags),
             "alert_count": len(real_flags),
-            "solves_1h": float(w_vel.get("1h") or 0.0),
-            "solves_4h": float(w_vel.get("4h") or 0.0),
-            "solves_24h": float(w_vel.get("24h") or 0.0),
-            "total_solves": total_solves,
+            "solves_1h": closing_1h,
+            "solves_4h": closing_4h,
+            "solves_24h": closing_24h,
+            "total_solves": closing_total,
+            "closing_1h": closing_1h,
+            "closing_4h": closing_4h,
+            "closing_24h": closing_24h,
+            "closing_total": closing_total,
+            "direct_roots_total": direct_roots_total,
+            "unclosed_partial_total": unclosed_partial_total,
+            "raw_solves_1h": raw_solves_1h,
+            "raw_total_solves": raw_total_solves,
             "pending_points": int(w_pts.get("pending_points") or 0),
             "pending_points_has_estimates": bool(w_pts.get("pending_points_has_estimates")),
             "total_points": int(w_pts.get("total_points") or 0),
@@ -3105,8 +3216,12 @@ def build_overview_feeds(
                 "last_cycle_rc": ov_last_rc,
                 "worker_count": len(h_workers),
                 "running_workers": running_w,
-                "solves_1h": round(sum(float(x["solves_1h"]) for x in h_workers), 1),
-                "total_solves": sum(int(x["total_solves"]) for x in h_workers),
+                "solves_1h": round(sum(float(x["closing_1h"]) for x in h_workers), 1),
+                "total_solves": sum(int(x["closing_total"]) for x in h_workers),
+                "closing_1h": round(sum(float(x["closing_1h"]) for x in h_workers), 1),
+                "closing_4h": round(sum(float(x["closing_4h"]) for x in h_workers), 1),
+                "closing_total": sum(int(x["closing_total"]) for x in h_workers),
+                "unclosed_partial_total": sum(int(x["unclosed_partial_total"]) for x in h_workers),
                 "pending_points": sum(int(x["pending_points"]) for x in h_workers),
                 "total_points": sum(int(x["total_points"]) for x in h_workers),
                 "pts_1h": round(sum(float(x["pts_1h"]) for x in h_workers), 1),
