@@ -728,27 +728,88 @@ def choose_critic_runner(cfg: FleetConfig, majority_harness: str) -> dict[str, s
     return {"harness": "", "binary": "", "model": "", "effort": ""}
 
 
+_CRITIC_JSON_SCHEMA = json.dumps(
+    {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["bundles", "rescues", "pathology", "summary", "recommended_adjustments"],
+        "properties": {
+            "bundles": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "label", "reason"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "label": {"type": "string", "enum": sorted(BUNDLE_LABELS)},
+                        "reason": {"type": "string"},
+                    },
+                },
+            },
+            "rescues": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "label", "reason"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "label": {"type": "string", "enum": sorted(RESCUE_LABELS)},
+                        "reason": {"type": "string"},
+                    },
+                },
+            },
+            "pathology": {"type": "string"},
+            "summary": {"type": "string"},
+            "recommended_adjustments": {"type": "array", "items": {"type": "string"}},
+        },
+    },
+    separators=(",", ":"),
+)
+_CRITIC_SYSTEM_PROMPT = (
+    "You are an independent, blind mathematical quality critic with no tools. "
+    "Evaluate each Lean item strictly for real mathematical progress toward closing actual problems. "
+    "Respond ONLY with a single raw JSON object matching the required schema."
+)
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     text = str(raw_text or "").strip()
     if not text:
         raise ValueError("Critic returned empty output.")
+
+    def _unwrap(obj: Any) -> dict[str, Any] | None:
+        if not isinstance(obj, dict):
+            return None
+        if obj.get("type") == "result":
+            so = obj.get("structured_output")
+            if isinstance(so, dict):
+                return so
+            res_field = obj.get("result")
+            if isinstance(res_field, dict):
+                return res_field
+            if isinstance(res_field, str) and res_field.strip():
+                return _extract_json_object(res_field)
+        return obj
+
     try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
+        unwrapped = _unwrap(json.loads(text))
+        if unwrapped is not None:
+            return unwrapped
     except json.JSONDecodeError:
         pass
     m = _JSON_FENCE_RE.search(text)
     if m:
-        parsed = json.loads(m.group(1))
-        if isinstance(parsed, dict):
-            return parsed
+        unwrapped = _unwrap(json.loads(m.group(1)))
+        if unwrapped is not None:
+            return unwrapped
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
-        parsed = json.loads(text[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
+        unwrapped = _unwrap(json.loads(text[start : end + 1]))
+        if unwrapped is not None:
+            return unwrapped
     raise ValueError(f"Could not parse JSON object from critic output: {text[:240]}")
 
 
@@ -777,6 +838,10 @@ def invoke_blind_critic_cli(
                 model,
                 "--effort",
                 effort,
+                "--system-prompt",
+                _CRITIC_SYSTEM_PROMPT,
+                "--json-schema",
+                _CRITIC_JSON_SCHEMA,
                 "--tools",
                 "",
                 "--no-session-persistence",
@@ -787,7 +852,7 @@ def invoke_blind_critic_cli(
                 str(empty_mcp),
                 "--strict-mcp-config",
                 "--output-format",
-                "text",
+                "json",
             ]
         elif harness == "codex":
             wrapper = dispatch._resolve_win_cmd_wrapper(binary)
