@@ -781,7 +781,8 @@
                 <div class="form-grid-2 mt-8">
                   <div class="field">
                     <span class="field-label-row label-with-help"><label for="wiz-model">Model Label</label><button type="button" class="help-tip" data-help-title="Model Label" data-help="Optional tag identifying which LLM powers this pool (e.g. 'default', 'sonnet', 'o3'). Leave as 'default' to use your app's default model." aria-label="Explain Model Label">?</button></span>
-                    <input type="text" id="wiz-model" value="default">
+                    <input type="text" id="wiz-model" value="default" list="wiz-model-list" autocomplete="off">
+                    <datalist id="wiz-model-list"></datalist>
                   </div>
                   <div class="field">
                     <span class="field-label-row"><strong>Target Routing</strong></span>

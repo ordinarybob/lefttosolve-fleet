@@ -1879,6 +1879,77 @@ def _cmd_pool(cfg: FleetConfig, args: argparse.Namespace) -> int:
             print(f"  [{st:15s}] pool={w.get('pool')} worker-{w.get('worker')}{pid_note}{err_note}", file=stream)
         return 0 if rep.get("ok") else 1
 
+    if action == "models":
+        from .harnesses.models import discover_harness_models
+
+        catalog = discover_harness_models(cfg, refresh=bool(getattr(args, "refresh", False)))
+        h_filter = str(getattr(args, "harness", "") or "").strip().lower()
+        if h_filter:
+            if h_filter not in catalog:
+                print(f"ERROR: Unknown harness {h_filter!r}.", file=sys.stderr)
+                return 2
+            catalog = {h_filter: catalog[h_filter]}
+        if args.json:
+            _print_json({"ok": True, "harnesses": catalog})
+            return 0
+        for hid, info in catalog.items():
+            models = info.get("models") or []
+            def_m = info.get("default_model") or "app default"
+            def_e = info.get("default_effort") or "app default"
+            print(f"{hid} (source={info.get('source') or 'none'}, default_model={def_m}, default_effort={def_e})")
+            if not models:
+                if info.get("effort_supported"):
+                    print(f"  (no local model catalog found; efforts={', '.join(info.get('supported_efforts') or [])})")
+                else:
+                    print("  (no local model catalog; manual entry / app default)")
+                continue
+            for m in models:
+                effs = ", ".join(m.get("efforts") or []) or "none"
+                def_mark = " *" if m.get("is_default") else ""
+                sec_mark = " [more]" if m.get("section") == "overflow" else ""
+                print(f"  - {m['id']}{def_mark}{sec_mark} ({m.get('label') or m['id']}) | efforts: {effs}")
+        return 0
+
+    if action == "set":
+        from .service import FleetService
+
+        if args.model is None and args.effort is None:
+            print("ERROR: Pass at least one of --model or --effort.", file=sys.stderr)
+            return 2
+        svc = FleetService(cfg.config_path)
+        try:
+            rep = svc.configure_pool(
+                args.pool,
+                model=args.model,
+                effort=args.effort,
+                apply=not bool(args.no_restart),
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            _print_json(rep)
+            return 0 if rep.get("ok") else 1
+        if not rep.get("ok"):
+            err_msg = rep.get("error") or "; ".join(str(v) for v in (rep.get("errors") or {}).values()) or "failed"
+            print(f"ERROR: {err_msg}", file=sys.stderr)
+            return 1
+        msg = f"Pool '{rep['pool']}' set to model={rep['model']}, effort={rep['effort']}."
+        if rep.get("restarted"):
+            msg += " Restarted running solvers automatically."
+        elif rep.get("restart_skipped_reason") == "paused":
+            msg += " Fleet is paused; changes will apply on resume."
+        elif rep.get("restart_skipped_reason") == "pool_stopped":
+            msg += " Pool is stopped; changes will apply on start."
+        elif rep.get("restart_skipped_reason") == "apply_disabled":
+            msg += " Saved without restarting (--no-restart)."
+        if rep.get("overseers_restarted"):
+            msg += f" Restarted overseer(s): {', '.join(rep['overseers_restarted'])}."
+        print(msg)
+        for w in rep.get("warnings") or []:
+            print(f"WARN: {w}", file=sys.stderr)
+        return 0
+
     return 2
 
 
@@ -4082,6 +4153,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_pd.add_argument("--pool", default="", help="Pool name (omit to stop all CLI pool workers)")
     p_pd.add_argument("--timeout", type=float, default=10.0, help="Graceful shutdown timeout in seconds (default: 10.0)")
     p_pd.add_argument("--json", action="store_true")
+
+    p_pm = pool_sub.add_parser("models", help="List locally discovered harness models and reasoning efforts")
+    p_pm.add_argument("--harness", default="", help="Optional harness ID filter")
+    p_pm.add_argument("--refresh", action="store_true", help="Bypass the 30s catalog cache")
+    p_pm.add_argument("--json", action="store_true")
+
+    p_pset = pool_sub.add_parser("set", help="Set a pool's model/effort and automatically restart affected running workers")
+    p_pset.add_argument("--pool", required=True, help="Configured pool name")
+    p_pset.add_argument("--model", default=None, help="Model ID (or 'default' for app default)")
+    p_pset.add_argument("--effort", default=None, help="Reasoning effort (or 'default' for app default)")
+    p_pset.add_argument("--no-restart", action="store_true", help="Save without restarting running workers/overseers")
+    p_pset.add_argument("--json", action="store_true")
 
     # overseer
     p_ov = sub.add_parser(

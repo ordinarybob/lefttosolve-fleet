@@ -250,6 +250,8 @@ VALID_POOL_EFFORTS: tuple[str, ...] = (
     "high",
     "xhigh",
     "max",
+    "ultra",
+    "persistent",
 )
 
 CI_MEMORY_CEILING_MB: int = 16384

@@ -105,15 +105,23 @@ from .events import (
 from .harnesses import (
     CLI_DISPATCH_HARNESSES,
     detect_installed_harnesses,
+    discover_harness_models,
     overseer_runtime_status,
     pool_runtime_status,
     register_harness_mcp,
+    resolve_model_efforts,
     start_harness_overseer,
     start_pool_workers,
     stop_harness_overseer,
     stop_pool_workers,
 )
-from .harnesses.dispatch import clear_harness_auth_recovery_state, stop_all_pool_workers
+from .harnesses.dispatch import (
+    _harness_supports_effort,
+    _resolve_overseer_pool_defaults,
+    _validate_pool_effort,
+    clear_harness_auth_recovery_state,
+    stop_all_pool_workers,
+)
 from .hygiene import HYGIENE_SNAPSHOT_FRESH_SEC, _config_version_hash, read_hygiene_snapshot
 from .overseer import (
     _read_events_cached,
@@ -2874,6 +2882,7 @@ class FleetService:
             "last_auto_recovery_error": self._last_auto_recovery_error,
             "armada": self._safe_armada_summary(cfg),
             "cargo_pack_settings": cargo_pack_settings,
+            "harness_models": discover_harness_models(cfg),
             "cargo_ready": self._get_cargo_ready_cached(cfg, cargo_pack_settings),
         }
 
@@ -3267,6 +3276,164 @@ class FleetService:
         return {
             "harnesses": detect_installed_harnesses(cfg),
             "active_harnesses": cfg.active_harnesses(),
+            "harness_models": discover_harness_models(cfg),
+        }
+
+    def get_harness_models(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Read-only local discovery of harness models and reasoning efforts."""
+        cfg = self.load_config(allow_corrupt=True)
+        return {
+            "ok": True,
+            "harnesses": discover_harness_models(cfg, refresh=bool(refresh)),
+        }
+
+    def configure_pool(
+        self,
+        pool_name: str,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        apply: bool = True,
+        expected_config_version: str = "",
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update one pool's model/effort and restart affected running workers/overseers."""
+        if not isinstance(pool_name, str) or not pool_name.strip():
+            raise ValueError("Pool name is required.")
+        if model is None and effort is None:
+            raise ValueError("At least one of 'model' or 'effort' must be provided.")
+        if model is not None and not isinstance(model, str):
+            raise ValueError("model must be a string.")
+        if effort is not None and not isinstance(effort, str):
+            raise ValueError("effort must be a string.")
+
+        pname = pool_name.strip().lower()
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = self.load_config(allow_corrupt=False)
+            current_pools = copy.deepcopy(cfg.pools)
+
+        target_idx = -1
+        for idx, p in enumerate(current_pools):
+            if str(p.get("name") or "").strip().lower() == pname:
+                target_idx = idx
+                break
+        if target_idx < 0:
+            raise ValueError(f"Pool {pname!r} not found.")
+
+        old_pool = copy.deepcopy(current_pools[target_idx])
+        new_pool = copy.deepcopy(old_pool)
+        harness = str(new_pool.get("harness") or "").strip().lower()
+        effort_supported = _harness_supports_effort(harness)
+        catalog = discover_harness_models(cfg)
+
+        if model is not None:
+            raw_m = model.strip()
+            new_pool["model"] = validate_pool_model(raw_m if raw_m else "default")
+        if effort is not None:
+            if not effort_supported:
+                new_pool["effort"] = "default"
+            else:
+                raw_e = effort.strip().lower()
+                new_pool["effort"] = _validate_pool_effort(raw_e if raw_e else "default")
+        elif model is not None:
+            cur_eff = str(new_pool.get("effort") or "default").strip().lower() or "default"
+            if cur_eff != "default":
+                allowed_effs = resolve_model_efforts(harness, str(new_pool.get("model") or "default"), catalog)
+                if cur_eff not in allowed_effs:
+                    new_pool["effort"] = "default"
+
+        current_pools[target_idx] = new_pool
+        save_res = self.save_settings(
+            {"schema_version": CONFIG_SCHEMA_VERSION, "pools": current_pools},
+            auto_regen_prompts=True,
+            expected_config_version=expected_config_version,
+            expected_workspace=expected_workspace,
+        )
+        if not save_res.get("ok"):
+            return save_res
+
+        changed = old_pool != new_pool
+        impact = save_res.get("reload_impact") if isinstance(save_res.get("reload_impact"), dict) else {}
+        is_halted = bool(
+            save_res.get("paused")
+            or save_res.get("project_paused")
+            or save_res.get("blocked_external")
+        )
+        restarted = False
+        restart_skipped_reason = ""
+        restart_error = ""
+        overseers_restarted: list[str] = []
+        warnings = list(save_res.get("warnings") or [])
+
+        if apply:
+            reloaded_cfg = self.load_config(allow_corrupt=False)
+            aff_pools = [str(x).strip().lower() for x in (impact.get("affected_running_pools") or [])]
+            if pname in aff_pools:
+                if is_halted:
+                    restart_skipped_reason = "paused"
+                else:
+                    try:
+                        stop_res = stop_pool_workers(reloaded_cfg, pname)
+                        if not stop_res.get("ok", False):
+                            restart_error = sanitize_error_for_client(
+                                stop_res.get("error") or f"Failed stopping pool '{pname}'."
+                            )
+                        else:
+                            start_res = start_pool_workers(reloaded_cfg, pname)
+                            if start_res.get("ok", False):
+                                restarted = True
+                            else:
+                                restart_error = sanitize_error_for_client(
+                                    start_res.get("error") or f"Failed restarting pool '{pname}'."
+                                )
+                    except Exception as exc:
+                        restart_error = sanitize_error_for_client(exc)
+            elif changed:
+                restart_skipped_reason = "pool_stopped"
+
+            if not is_halted:
+                for ov_h in (impact.get("affected_running_overseers") or []):
+                    ov_key = str(ov_h or "").strip().lower()
+                    if not ov_key:
+                        continue
+                    try:
+                        ov_stop = stop_harness_overseer(reloaded_cfg, ov_key)
+                        if not ov_stop.get("ok", False):
+                            warnings.append(
+                                f"Could not stop overseer '{ov_key}': "
+                                f"{sanitize_error_for_client(ov_stop.get('error') or 'failed')}"
+                            )
+                            continue
+                        ov_start = start_harness_overseer(reloaded_cfg, ov_key)
+                        if ov_start.get("ok", False):
+                            overseers_restarted.append(ov_key)
+                        else:
+                            warnings.append(
+                                f"Could not restart overseer '{ov_key}': "
+                                f"{sanitize_error_for_client(ov_start.get('error') or 'failed')}"
+                            )
+                    except Exception as exc:
+                        warnings.append(f"Could not restart overseer '{ov_key}': {sanitize_error_for_client(exc)}")
+        elif changed:
+            restart_skipped_reason = "apply_disabled"
+
+        return {
+            "ok": not bool(restart_error),
+            "pool": pname,
+            "harness": harness,
+            "model": str(new_pool.get("model") or "default"),
+            "effort": str(new_pool.get("effort") or "default"),
+            "changed": changed,
+            "restarted": restarted,
+            "restart_skipped_reason": restart_skipped_reason,
+            "overseers_restarted": overseers_restarted,
+            "restart_error": restart_error,
+            "warnings": warnings,
+            "config": save_res.get("config"),
+            "config_version": save_res.get("config_version"),
+            "reload_impact": impact,
+            **({"error": restart_error} if restart_error else {}),
         }
 
     def register_harness(
@@ -3993,6 +4160,7 @@ class FleetService:
             },
             "armada": self._safe_armada_summary(cfg),
             "cargo_pack_settings": cargo_pack_settings,
+            "harness_models": discover_harness_models(cfg),
             "cargo_ready": self._get_cargo_ready_cached(cfg, cargo_pack_settings),
         }
 
@@ -6127,6 +6295,7 @@ class FleetService:
             "valid_pool_efforts": list(VALID_POOL_EFFORTS),
             "valid_pool_tiers": list(VALID_POOL_TIERS),
             "valid_quota_policies": list(VALID_QUOTA_POLICIES),
+            "harness_models": discover_harness_models(cfg),
             "validation_bounds": copy.deepcopy(CONFIG_FIELD_BOUNDS),
             "host": {
                 "platform": snap.platform,
@@ -6386,8 +6555,20 @@ class FleetService:
             )
             if (ov_h in removed_cli_harnesses or superseded_by_toggle) and ov_h not in removed_running_overseers:
                 removed_running_overseers.append(ov_h)
-            elif backend_changed and ov_h not in affected_running_overseers:
-                affected_running_overseers.append(ov_h)
+            else:
+                ov_defaults_changed = False
+                if pools_changed:
+                    if ov_h == "all":
+                        ov_defaults_changed = any(
+                            _resolve_overseer_pool_defaults(old_cfg, ch) != _resolve_overseer_pool_defaults(cfg, ch)
+                            for ch in (old_cli_harnesses | new_cli_harnesses)
+                        )
+                    else:
+                        ov_defaults_changed = (
+                            _resolve_overseer_pool_defaults(old_cfg, ov_h) != _resolve_overseer_pool_defaults(cfg, ov_h)
+                        )
+                if (backend_changed or ov_defaults_changed) and ov_h not in affected_running_overseers:
+                    affected_running_overseers.append(ov_h)
 
         old_pools_by_name = {
             str(p.get("name") or "default").strip().lower(): p

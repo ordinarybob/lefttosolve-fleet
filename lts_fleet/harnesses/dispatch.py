@@ -1936,6 +1936,29 @@ def _codex_supports_trust_flag(binary: str) -> bool:
 
 
 _CLAUDE_FLAGS_CACHE: dict[str, tuple[bool, float, frozenset[str]]] = {}
+_CLAUDE_EFFORTS_CACHE: dict[str, tuple[bool, float, frozenset[str]]] = {}
+_CLAUDE_EFFORT_CHOICES: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+
+
+def _parse_claude_efforts_from_help(text: str) -> frozenset[str]:
+    """Extract supported `--effort` choice tokens from `claude --help` output."""
+    collected: list[str] = []
+    in_effort = False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if re.match(r"^--effort\b", stripped):
+            in_effort = True
+            collected.append(stripped)
+            continue
+        if in_effort:
+            if stripped.startswith("-"):
+                break
+            if stripped:
+                collected.append(stripped)
+            if len(collected) >= 4:
+                break
+    blob = " ".join(collected).lower()
+    return frozenset(e for e in _CLAUDE_EFFORT_CHOICES if re.search(rf"\b{re.escape(e)}\b", blob))
 
 
 def _claude_supported_flags(binary: str) -> frozenset[str]:
@@ -1951,6 +1974,7 @@ def _claude_supported_flags(binary: str) -> frozenset[str]:
             if ok_cached or (now_mono - ts_cached) < _CODEX_NEGATIVE_FLAG_TTL_SEC:
                 return flags_cached
     flags: set[str] = set()
+    efforts: frozenset[str] = frozenset()
     probe_ok = False
     try:
         argv = [*_resolve_win_cmd_wrapper(key), "--help"]
@@ -1974,13 +1998,35 @@ def _claude_supported_flags(binary: str) -> frozenset[str]:
             for cand in ("--setting-sources", "--strict-mcp-config", "--disable-slash-commands"):
                 if cand in combined:
                     flags.add(cand)
+            efforts = _parse_claude_efforts_from_help(combined)
     except (OSError, subprocess.SubprocessError, ValueError):
         flags = set()
+        efforts = frozenset()
         probe_ok = False
     frozen = frozenset(flags)
+    ts_now = time.monotonic()
     with _CODEX_TRUST_CACHE_LOCK:
-        _CLAUDE_FLAGS_CACHE[key] = (probe_ok, time.monotonic(), frozen)
+        _CLAUDE_FLAGS_CACHE[key] = (probe_ok, ts_now, frozen)
+        _CLAUDE_EFFORTS_CACHE[key] = (probe_ok, ts_now, efforts)
     return frozen
+
+
+def _claude_supported_efforts(binary: str) -> frozenset[str]:
+    """Return `--effort` choices parsed from `claude --help` (empty if unknown/unavailable)."""
+    key = str(binary or "").strip()
+    if not key:
+        return frozenset()
+    now_mono = time.monotonic()
+    with _CODEX_TRUST_CACHE_LOCK:
+        cached = _CLAUDE_EFFORTS_CACHE.get(key)
+        if cached is not None:
+            ok_cached, ts_cached, eff_cached = cached
+            if ok_cached or (now_mono - ts_cached) < _CODEX_NEGATIVE_FLAG_TTL_SEC:
+                return eff_cached
+    _claude_supported_flags(key)
+    with _CODEX_TRUST_CACHE_LOCK:
+        cached = _CLAUDE_EFFORTS_CACHE.get(key)
+        return cached[2] if cached is not None else frozenset()
 
 
 def _claude_supports_flag(binary: str, flag: str) -> bool:
@@ -2084,7 +2130,13 @@ def _build_cli_command(
         if use_model:
             cmd.extend(["--model", norm_model])
         if use_effort:
-            claude_effort = "max" if norm_effort == "xhigh" else norm_effort
+            if norm_effort in ("ultra", "persistent"):
+                claude_effort = "max"
+            elif norm_effort == "xhigh":
+                parsed_efforts = _claude_supported_efforts(binary)
+                claude_effort = "max" if (parsed_efforts and "xhigh" not in parsed_efforts) else "xhigh"
+            else:
+                claude_effort = norm_effort
             cmd.extend(["--effort", claude_effort])
         if _claude_supports_flag(binary, "--setting-sources"):
             cmd.extend(["--setting-sources", "project,local"])
@@ -2110,8 +2162,7 @@ def _build_cli_command(
         if use_model:
             cmd.extend(["-m", norm_model])
         if use_effort:
-            codex_effort = "xhigh" if norm_effort == "max" else norm_effort
-            cmd.extend(["-c", f"model_reasoning_effort={codex_effort}"])
+            cmd.extend(["-c", f"model_reasoning_effort={norm_effort}"])
         cmd.extend(["-C", str(cfg.paths.root), "--add-dir", str(workdir), bootstrap_instruction])
     elif harness == "gemini-cli":
         cmd = [*cmd_prefix, "-p", bootstrap_instruction]

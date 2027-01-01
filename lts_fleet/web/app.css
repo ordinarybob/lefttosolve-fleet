@@ -1598,7 +1598,48 @@ body::before {
 }
 
 .solver-group-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
   flex-shrink: 0;
+}
+
+.solver-group-select {
+  appearance: auto;
+  background: rgba(14, 18, 42, 0.92);
+  color: var(--text, #eef2ff);
+  border: 1px solid rgba(130, 152, 220, 0.32);
+  border-radius: 6px;
+  font-size: 0.76rem;
+  line-height: 1.2;
+  padding: 3px 6px;
+  max-width: 196px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.solver-group-select:focus {
+  outline: none;
+  border-color: var(--accent, #6ea8fe);
+}
+
+.solver-group-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.pool-card-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.mt-4 {
+  margin-top: 4px;
 }
 
 .solvers-table tr.solver-member-row.hidden {

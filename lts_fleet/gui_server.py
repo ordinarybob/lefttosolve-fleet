@@ -146,11 +146,13 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/ui-prefs": ("GET", "POST"),
     "/api/overview": ("GET",),
     "/api/harnesses": ("GET",),
+    "/api/harnesses/models": ("GET",),
     "/api/harnesses/register": ("POST",),
     "/api/backend/health": ("GET",),
     "/api/pools/status": ("GET",),
     "/api/pools/start": ("POST",),
     "/api/pools/stop": ("POST",),
+    "/api/pools/configure": ("POST",),
     "/api/pools/cooldown/clear": ("POST",),
     "/api/overseers/start": ("POST",),
     "/api/overseers/stop": ("POST",),
@@ -2471,6 +2473,10 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             if path == "/api/harnesses":
                 self._send_json(HTTPStatus.OK, svc.get_harnesses())
                 return
+            if path == "/api/harnesses/models":
+                refresh = _qs_bool(qs, "refresh", default=False)
+                self._send_json(HTTPStatus.OK, svc.get_harness_models(refresh=refresh))
+                return
             if path == "/api/backend/health":
                 force = _qs_bool(qs, "force", default=False)
                 self._send_json(HTTPStatus.OK, svc.get_backend_health(force=force))
@@ -2923,6 +2929,26 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     timeout_sec=_req_float(body, "timeout_sec", default=10.0, min_val=0.5, max_val=120.0),
                 )
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR
+                self._send_json(status, _sanitize_error_fields(res))
+                return
+            if path == "/api/pools/configure":
+                raw_model = body.get("model") if "model" in body else None
+                raw_effort = body.get("effort") if "effort" in body else None
+                if raw_model is not None and not isinstance(raw_model, str):
+                    raise ValueError("model must be a string.")
+                if raw_effort is not None and not isinstance(raw_effort, str):
+                    raise ValueError("effort must be a string.")
+                res = _ws_call(
+                    svc,
+                    "configure_pool",
+                    ws_hdr,
+                    _req_str(body, "pool", required=True),
+                    model=raw_model,
+                    effort=raw_effort,
+                    apply=_req_bool(body, "apply", default=True),
+                    expected_config_version=_req_str(body, "expected_config_version", default=""),
+                )
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
                 self._send_json(status, _sanitize_error_fields(res))
                 return
             if path == "/api/pools/cooldown/clear":

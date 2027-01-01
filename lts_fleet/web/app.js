@@ -102,6 +102,8 @@
     "high",
     "xhigh",
     "max",
+    "ultra",
+    "persistent",
   ];
   const POOL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
   function getValidPoolEfforts() {
@@ -161,6 +163,8 @@
     high: "High",
     xhigh: "Extra High (xhigh)",
     max: "Max",
+    ultra: "Ultra",
+    persistent: "Persistent",
   };
   function effortLabel(val) {
     const k = String(val || "default").trim().toLowerCase();
@@ -222,6 +226,7 @@
     overview: null,
     doctor: null,
     harnesses: [],
+    harnessModels: {},
     prompts: null,
     settings: null,
     settingsPools: [],
@@ -2128,6 +2133,7 @@
     if (testBeReset) testBeReset.disabled = false;
     state.doctor = null;
     state.harnesses = [];
+    state.harnessModels = {};
     state.poolActionInFlight.clear();
     state.openFeedItems.clear();
     state.closedFeedGroups.clear();
@@ -2375,6 +2381,9 @@
       }
 
       state.overview = data;
+      if (data && data.harness_models && typeof data.harness_models === "object") {
+        state.harnessModels = data.harness_models;
+      }
       renderGlobalBanners(data);
       renderTopbar(data);
       renderOverview(data);
@@ -2587,7 +2596,7 @@
     }
   }
 
-  function renderPoolsList(data) {
+  function renderPoolsList(data, opts = {}) {
     const poolsEl = $("ov-pools-list");
     if (!poolsEl) return;
     const rawPools = Array.isArray(data.pools)
@@ -2630,6 +2639,9 @@
 
     if (hidePoolsCard) {
       poolsEl.innerHTML = "";
+      return;
+    }
+    if (isQuickSelectFocusedIn(poolsEl, opts)) {
       return;
     }
 
@@ -2704,6 +2716,7 @@
           String(p.detected_model || model || "default"),
           String(p.detected_effort || p.effort || "default")
         );
+        const quickControlsHtml = renderPoolQuickControlsHtml(p, { busy });
         return `<div class="pool-card">
           <div class="pool-card-head">
             <div class="btn-row">
@@ -2717,6 +2730,7 @@
             <span class="badge badge-muted">Overseer-managed</span>
             ${showModel ? `<span class="mono small muted">${esc(showModel)}</span>` : ""}
           </div>
+          ${quickControlsHtml ? `<div class="pool-card-controls">${quickControlsHtml}</div>` : ""}
           <div class="btn-row">
             ${controlsHtml}
           </div>
@@ -2902,6 +2916,9 @@
 
   function renderOverview(data, opts = {}) {
     clearBootPending();
+    if (data && data.harness_models && typeof data.harness_models === "object") {
+      state.harnessModels = data.harness_models;
+    }
     if (!(opts && opts.fromCache)) {
       saveOverviewCache(data);
     }
@@ -3442,7 +3459,7 @@
     );
 
     // Card 3: Worker Pools (auto-hidden when single non-CLI pool)
-    renderPoolsList(data);
+    renderPoolsList(data, opts);
     const rawPools = Array.isArray(data.pools)
       ? data.pools
       : data.pools && Array.isArray(data.pools.pools)
@@ -3498,6 +3515,7 @@
 
         groups.forEach((groupWorkers, hk) => {
           const hLabel = harnessLabel(hk);
+          const groupPoolNamesSet = new Set();
           const coolingPoolsSet = new Set();
           let coolingCount = 0;
           let activeCount = 0;
@@ -3510,6 +3528,7 @@
 
           groupWorkers.forEach((w) => {
             const pName = String(w.pool || "default");
+            groupPoolNamesSet.add(pName.trim().toLowerCase());
             const rt = runtimeByWorker.get(String(w.worker || "")) || null;
             const cliRunning = Boolean(rt && rt.running);
             const isCliWorker = Boolean(rt && rt.mode === "cli_dispatch");
@@ -3590,11 +3609,24 @@
           if (totalRate1h > 0) metricBits.push(esc(fmtRate(totalRate1h)));
 
           const coolingPools = Array.from(coolingPoolsSet);
-          let groupActionHtml = "";
+          const groupPoolNames = Array.from(groupPoolNamesSet);
+          let groupQuickHtml = "";
+          if (groupPoolNames.length === 1) {
+            const targetPoolName = groupPoolNames[0];
+            const grpPoolObj = rawPools.find(
+              (p) => p && String(p.name || "default").trim().toLowerCase() === targetPoolName
+            );
+            if (grpPoolObj) {
+              groupQuickHtml = renderPoolQuickControlsHtml(grpPoolObj, {
+                busy: state.poolActionInFlight.has(String(grpPoolObj.name || "default").trim().toLowerCase()),
+              });
+            }
+          }
+          let groupActionHtml = groupQuickHtml;
           if (coolingPools.length === 1) {
-            groupActionHtml = `<button type="button" class="btn btn-primary btn-xs js-clear-cooldown" data-pool="${esc(coolingPools[0])}" title="Clear cooldown and restart ${esc(hLabel)} solvers">Resume All</button>`;
+            groupActionHtml += `<button type="button" class="btn btn-primary btn-xs js-clear-cooldown" data-pool="${esc(coolingPools[0])}" title="Clear cooldown and restart ${esc(hLabel)} solvers">Resume All</button>`;
           } else if (coolingPools.length > 1) {
-            groupActionHtml = `<button type="button" class="btn btn-primary btn-xs js-clear-harness-cooldown" data-pools="${esc(coolingPools.join(","))}" title="Clear cooldown and restart all ${esc(hLabel)} pools">Resume All</button>`;
+            groupActionHtml += `<button type="button" class="btn btn-primary btn-xs js-clear-harness-cooldown" data-pools="${esc(coolingPools.join(","))}" title="Clear cooldown and restart all ${esc(hLabel)} pools">Resume All</button>`;
           }
 
           rowsHtml.push(
@@ -3831,7 +3863,9 @@
         });
 
         if (collapsedChanged) saveCollapsedSolverHarnesses({ skipServer: true });
-        tbody.innerHTML = rowsHtml.join("");
+        if (!isQuickSelectFocusedIn(tbody, opts)) {
+          tbody.innerHTML = rowsHtml.join("");
+        }
       }
     }
 
@@ -10505,7 +10539,11 @@
           ? data.harnesses
           : [];
       state.harnesses = list;
+      if (data && data.harness_models && typeof data.harness_models === "object") {
+        state.harnessModels = data.harness_models;
+      }
       renderWizardHarnesses(list);
+      populateWizardModelDatalist();
     } catch (err) {
       if (reqSeq !== state.harnessesReqSeq || wsEpoch !== state.workspaceEpoch) return;
       wrap.innerHTML = `<div class="small muted">Could not probe harnesses: ${esc(err.message)}</div>`;
@@ -12279,6 +12317,7 @@
     const added = [];
     const resized = [];
     const renamed = [];
+    const tuned = [];
     curList.forEach((p) => {
       const h = String(p.harness || "").trim().toLowerCase();
       const curName = String(p.name || "").trim().toLowerCase();
@@ -12287,11 +12326,23 @@
       if (origName && baseByKey.has(origName)) {
         curOrigKeys.add(origName);
         const prev = baseByKey.get(origName);
+        const origM = String(p._origModel ?? "").trim() || "default";
+        const curM = String(p.model ?? "").trim() || "default";
+        const origE = String(p._origEffort ?? "").trim().toLowerCase() || "default";
+        const curE = String(p.effort ?? "").trim().toLowerCase() || "default";
+        const meChanges = [];
+        if (origM !== curM) meChanges.push(`model: ${origM} → ${curM}`);
+        if (origE !== curE) meChanges.push(`effort: ${origE} → ${curE}`);
         if (curName && curName !== origName) {
           renamed.push(`${prev.label} [${origName}] → [${curName}]`);
           added.push(`${fmtPoolLabel(h, curName)} (${fmtCount(w)})`);
-        } else if (prev.workers !== w) {
-          resized.push(`${fmtPoolLabel(h, curName)} (${prev.workers} → ${w} solvers)`);
+        } else if (prev.workers !== w || meChanges.length) {
+          if (prev.workers !== w) {
+            resized.push(`${fmtPoolLabel(h, curName)} (${prev.workers} → ${w} solvers)`);
+          }
+          if (meChanges.length) {
+            tuned.push(`${fmtPoolLabel(h, curName)} (${meChanges.join(", ")})`);
+          }
         } else {
           kept.push(`${fmtPoolLabel(h, curName)} (${fmtCount(w)})`);
         }
@@ -12306,16 +12357,17 @@
       }
     });
 
-    if (!added.length && !removed.length && !resized.length && !renamed.length) {
+    if (!added.length && !removed.length && !resized.length && !renamed.length && !tuned.length) {
       return null;
     }
     const parts = [];
-    if (added.length && kept.length && !removed.length && !resized.length && !renamed.length) {
+    if (added.length && kept.length && !removed.length && !resized.length && !renamed.length && !tuned.length) {
       parts.push(`Keeps ${kept.join(", ")} and adds ${added.join(", ")}.`);
     } else {
       if (kept.length) parts.push(`Keeps ${kept.join(", ")}.`);
       if (renamed.length) parts.push(`Renames ${renamed.join(", ")} (stops old name and creates new one).`);
       if (resized.length) parts.push(`Updates ${resized.join(", ")}.`);
+      if (tuned.length) parts.push(`Updates ${tuned.join(", ")} (running solvers restart automatically).`);
       if (added.length) parts.push(`Adds ${added.join(", ")}.`);
       if (removed.length) parts.push(`Removes ${removed.join(", ")}.`);
     }
@@ -12547,6 +12599,221 @@
     return ed;
   }
 
+  function getHarnessModelCatalog(harness) {
+    const h = String(harness || "").trim().toLowerCase();
+    const map = state.harnessModels && typeof state.harnessModels === "object" ? state.harnessModels : {};
+    const entry = map[h];
+    if (entry && typeof entry === "object") {
+      return {
+        harness: h,
+        source: String(entry.source || "none"),
+        default_model: String(entry.default_model || ""),
+        default_effort: String(entry.default_effort || ""),
+        effort_supported: Boolean(entry.effort_supported),
+        supported_efforts: Array.isArray(entry.supported_efforts) ? entry.supported_efforts : [],
+        models: Array.isArray(entry.models) ? entry.models : [],
+      };
+    }
+    const effortSupported = !EFFORT_UNSUPPORTED_HARNESSES.has(h);
+    return {
+      harness: h,
+      source: "none",
+      default_model: "",
+      default_effort: "",
+      effort_supported: effortSupported,
+      supported_efforts: effortSupported ? getValidPoolEfforts().filter((e) => e !== "default") : [],
+      models: [],
+    };
+  }
+
+  function getEffortsForHarnessModel(harness, model) {
+    const h = String(harness || "").trim().toLowerCase();
+    if (EFFORT_UNSUPPORTED_HARNESSES.has(h)) return { supported: false, reason: "harness", efforts: [] };
+    const cat = getHarnessModelCatalog(h);
+    if (!cat.effort_supported) return { supported: false, reason: "harness", efforts: [] };
+    const mClean = String(model || "").trim();
+    if (mClean && mClean.toLowerCase() !== "default") {
+      const hit = cat.models.find((m) => m && String(m.id || "") === mClean);
+      if (hit) {
+        const effs = Array.isArray(hit.efforts) ? hit.efforts : [];
+        return effs.length
+          ? { supported: true, reason: "", efforts: effs }
+          : { supported: false, reason: "model", efforts: [] };
+      }
+    }
+    const fallback = cat.supported_efforts.length
+      ? cat.supported_efforts
+      : getValidPoolEfforts().filter((e) => e !== "default");
+    return { supported: true, reason: "", efforts: fallback };
+  }
+
+  function buildModelOptionsHtml(harness, currentModel, opts = {}) {
+    const includeCustom = opts.includeCustom !== false;
+    const detectedModel = String(opts.detectedModel || "").trim();
+    const cat = getHarnessModelCatalog(harness);
+    const cur = String(currentModel || "default").trim() || "default";
+    const curIsDefault = cur.toLowerCase() === "default";
+    let defLabel = cat.default_model || detectedModel;
+    if (cat.default_model) {
+      const defItem = cat.models.find((m) => m && m.id === cat.default_model);
+      if (defItem && defItem.label && defItem.label !== defItem.id) defLabel = defItem.label;
+    }
+    const defSuffix = defLabel ? ` (${defLabel})` : "";
+    const parts = [
+      `<option value="default"${curIsDefault ? " selected" : ""}>App default${esc(defSuffix)}</option>`,
+    ];
+    const mainModels = [];
+    const moreModels = [];
+    let matchedCur = curIsDefault;
+    cat.models.forEach((m) => {
+      if (!m || !m.id) return;
+      if (m.id === cur) matchedCur = true;
+      const lbl = m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id;
+      const optHtml = `<option value="${esc(m.id)}"${m.id === cur ? " selected" : ""}>${esc(lbl)}</option>`;
+      if (String(m.section || "main").toLowerCase() === "overflow") moreModels.push(optHtml);
+      else mainModels.push(optHtml);
+    });
+    parts.push(...mainModels);
+    if (moreModels.length) {
+      parts.push(`<optgroup label="More models">${moreModels.join("")}</optgroup>`);
+    }
+    if (!matchedCur) {
+      parts.push(`<option value="${esc(cur)}" selected>${esc(cur)} (custom)</option>`);
+    }
+    if (includeCustom) {
+      parts.push(`<option value="__custom__">Custom model…</option>`);
+    }
+    return parts.join("");
+  }
+
+  function buildEffortOptionsHtml(harness, model, currentEffort) {
+    const info = getEffortsForHarnessModel(harness, model);
+    const cur = String(currentEffort || "default").trim().toLowerCase() || "default";
+    const opts = [`<option value="default"${cur === "default" ? " selected" : ""}>App default</option>`];
+    const seen = new Set(["default"]);
+    if (info.supported) {
+      info.efforts.forEach((ef) => {
+        const k = String(ef || "").trim().toLowerCase();
+        if (!k || seen.has(k)) return;
+        seen.add(k);
+        opts.push(`<option value="${esc(k)}"${cur === k ? " selected" : ""}>${esc(effortLabel(k))}</option>`);
+      });
+      if (!seen.has(cur)) {
+        opts.push(`<option value="${esc(cur)}" selected>${esc(effortLabel(cur))}</option>`);
+      }
+    }
+    return {
+      html: opts.join(""),
+      disabled: !info.supported,
+      reason: info.reason,
+      efforts: info.efforts,
+    };
+  }
+
+  function isQuickSelectFocusedIn(containerEl, opts = {}) {
+    if (opts && opts.force) return false;
+    if (!containerEl || typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!active || !containerEl.contains(active)) return false;
+    return Boolean(
+      active.matches && active.matches(".js-pool-quick-model, .js-pool-quick-effort")
+    );
+  }
+
+  function renderPoolQuickControlsHtml(pool, opts = {}) {
+    if (!pool || typeof pool !== "object") return "";
+    const pName = String(pool.name || "default").trim().toLowerCase();
+    const hKey = String(pool.harness || "generic-mcp").trim().toLowerCase();
+    if (!CLI_DISPATCH_HARNESSES.has(hKey)) return "";
+    const busy = Boolean(opts.busy);
+    const curModel = String(pool.model || "default").trim() || "default";
+    const curEffort = String(pool.effort || "default").trim().toLowerCase() || "default";
+    const detModel = String(pool.detected_model || "").trim();
+    const modelOpts = buildModelOptionsHtml(hKey, curModel, {
+      includeCustom: true,
+      detectedModel: detModel,
+    });
+    const effInfo = buildEffortOptionsHtml(hKey, curModel, curEffort);
+    const hLabel = harnessLabel(hKey);
+    const effHtml = EFFORT_UNSUPPORTED_HARNESSES.has(hKey)
+      ? ""
+      : `<select class="solver-group-select js-pool-quick-effort" data-pool="${esc(pName)}" data-harness="${esc(hKey)}" data-prev="${esc(curEffort)}" aria-label="${esc(hLabel)} effort" title="Reasoning effort for ${esc(pName)} (changing automatically restarts running solvers)"${busy || effInfo.disabled ? " disabled" : ""}>${effInfo.html}</select>`;
+    return `<select class="solver-group-select js-pool-quick-model" data-pool="${esc(pName)}" data-harness="${esc(hKey)}" data-prev="${esc(curModel)}" aria-label="${esc(hLabel)} model" title="Model for ${esc(pName)} (changing automatically restarts running solvers)"${busy ? " disabled" : ""}>${modelOpts}</select>${effHtml}`;
+  }
+
+  function populateWizardModelDatalist() {
+    const dl = $("wiz-model-list");
+    if (!dl) return;
+    const h = getVal("wiz-harness", "generic-mcp");
+    const cat = getHarnessModelCatalog(h);
+    dl.innerHTML = cat.models
+      .map((m) => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`)
+      .join("");
+  }
+
+  async function quickConfigurePool(poolName, patch = {}) {
+    const pName = String(poolName || "").trim().toLowerCase();
+    if (!pName || state.poolActionInFlight.has(pName)) return;
+    state.poolActionInFlight.add(pName);
+    document.querySelectorAll(".js-pool-quick-model, .js-pool-quick-effort").forEach((el) => {
+      if (String(el.getAttribute("data-pool") || "").trim().toLowerCase() === pName) {
+        el.disabled = true;
+      }
+    });
+    const wsEpoch = state.workspaceEpoch;
+    try {
+      const payload = {
+        pool: pName,
+        apply: true,
+        expected_config_version: String(
+          (state.overview && state.overview.config_version) ||
+          (state.settings && state.settings.config_version) ||
+          ""
+        ).trim(),
+      };
+      if (Object.prototype.hasOwnProperty.call(patch, "model")) payload.model = patch.model;
+      if (Object.prototype.hasOwnProperty.call(patch, "effort")) payload.effort = patch.effort;
+      const { ok, data } = await api("POST", "/api/pools/configure", payload);
+      if (wsEpoch !== state.workspaceEpoch) return;
+      if (!ok || !data || !data.ok) {
+        const errTxt =
+          (data && data.error) ||
+          (data && data.errors && Object.values(data.errors).join("; ")) ||
+          "Could not update pool model/effort.";
+        toast(errTxt, "err");
+      } else {
+        if (!state.settingsDirty && state.settings) {
+          state.settings.config = data.config;
+          if (data.config_version !== undefined) state.settings.config_version = data.config_version;
+          populateSettingsForm(state.settings);
+        } else if (state.settingsDirty) {
+          showSettingsConflictBanner(
+            `Pool '${pName}' was updated from Overview. Your unsaved Settings edits were kept — reload from disk before saving.`
+          );
+        }
+        state.prompts = null;
+        state.doctor = null;
+        broadcastSync("config_saved");
+        const modelShown = String(data.model || "default");
+        const effShown = String(data.effort || "default");
+        let suffix = "";
+        if (data.restarted) suffix = " — restarted solvers automatically.";
+        else if (data.restart_skipped_reason === "paused") suffix = " — paused, applies on Resume.";
+        else if (data.restart_skipped_reason === "pool_stopped") suffix = " — pool is stopped, applies on Start.";
+        else suffix = ".";
+        toast(`Switched ${pName} to ${modelShown} (${effortLabel(effShown)})${suffix}`, "ok");
+      }
+    } catch (err) {
+      if (wsEpoch !== state.workspaceEpoch) return;
+      if (!err.handled) toast(`Update failed: ${err.message}`, "err");
+    } finally {
+      state.poolActionInFlight.delete(pName);
+      if (wsEpoch === state.workspaceEpoch) {
+        await refreshOverview({ silent: true, force: true });
+      }
+    }
+  }
+
   function renderPoolGroupCardHtml(p, idx, opts = {}) {
     const prefix = opts.prefix || "set-pool";
     const keyAttr = opts.keyAttr || "data-pool-key";
@@ -12567,9 +12834,21 @@
     const hKey = String(p.harness || "generic-mcp").trim().toLowerCase();
     const hDisplay = harnessLabel(hKey);
     const isCli = CLI_DISPATCH_HARNESSES.has(hKey);
-    const effortUnsupported = EFFORT_UNSUPPORTED_HARNESSES.has(hKey);
+    const modelCat = getHarnessModelCatalog(hKey);
+    const hasModelChoices = modelCat.models.length > 0;
     const modelVal = String(p.model || "").trim();
     const modelDisplay = modelVal.toLowerCase() === "default" ? "" : modelVal;
+    const modelKnown =
+      !modelDisplay || modelCat.models.some((m) => m && String(m.id || "") === modelDisplay);
+    const modelSelectHtml = hasModelChoices
+      ? `<select id="${prefix}-${idx}-model-select" class="mono" ${idxAttr}="${idx}" ${keyAttr}="model-select">${buildModelOptionsHtml(hKey, modelVal || "default", { includeCustom: true })}</select>`
+      : "";
+    const modelInputClass = hasModelChoices && modelKnown ? "mono mt-4 hidden" : "mono";
+    const effRendered = buildEffortOptionsHtml(hKey, modelVal || "default", p.effort);
+    const effortUnsupported = effRendered.disabled;
+    const effortNoteText = effRendered.disabled
+      ? (effRendered.reason === "model" ? "Not supported by this model" : `Not used by ${hDisplay}`)
+      : "";
 
     const harnessOptions = VALID_HARNESSES.map(
       (h) => `<option value="${esc(h)}"${hKey === h ? " selected" : ""}>${esc(harnessLabel(h))}</option>`
@@ -12580,9 +12859,7 @@
     const quotaOptions = VALID_QUOTA_POLICIES.map(
       (q) => `<option value="${esc(q)}"${p.on_quota_hit === q ? " selected" : ""}>${esc(QUOTA_LABELS[q] || q)}</option>`
     ).join("");
-    const effortOptions = validEfforts.map(
-      (ef) => `<option value="${esc(ef)}"${String(p.effort || "default").toLowerCase() === ef ? " selected" : ""}>${esc(effortLabel(ef))}</option>`
-    ).join("");
+    const effortOptions = effRendered.html;
     const errSpan = (field) => {
       const key = `pools.${idx}.${field}`;
       return `<span class="field-error" data-err="${key}">${esc(errorsMap.get(key) || "")}</span>`;
@@ -12625,14 +12902,15 @@
           ${errSpan("workers")}
         </div>
         <div class="field">
-          ${labelWithHelp(`${prefix}-${idx}-model`, "Model", "Model", "Optional model name for this group (for example sonnet or o3). Leave blank to use the AI app's default model.")}
-          <input type="text" id="${prefix}-${idx}-model" class="mono" ${idxAttr}="${idx}" ${keyAttr}="model" value="${esc(modelDisplay)}" placeholder="App default">
+          ${labelWithHelp(`${prefix}-${idx}-model`, "Model", "Model", "Optional model name for this group. Choose a detected model or pick Custom model to enter any slug; leave as App default to use the AI app's default.")}
+          ${modelSelectHtml}
+          <input type="text" id="${prefix}-${idx}-model" class="${modelInputClass}" ${idxAttr}="${idx}" ${keyAttr}="model" value="${esc(modelDisplay)}" placeholder="${hasModelChoices ? "Enter custom model ID" : "App default"}">
           ${errSpan("model")}
         </div>
         <div class="field">
-          ${labelWithHelp(`${prefix}-${idx}-effort`, "Effort", "Reasoning Effort", "Optional reasoning level for apps that support it (such as Codex and Claude Code). Leave as App default if unsure.")}
+          ${labelWithHelp(`${prefix}-${idx}-effort`, "Effort", "Reasoning Effort", "Optional reasoning level for apps and models that support it (such as Codex and Claude Code). Leave as App default if unsure.")}
           <select id="${prefix}-${idx}-effort" ${idxAttr}="${idx}" ${keyAttr}="effort"${effortUnsupported ? " disabled" : ""}>${effortOptions}</select>
-          <span class="field-help" ${noteAttr}="${idx}">${effortUnsupported ? `Not used by ${esc(hDisplay)}` : ""}</span>
+          <span class="field-help" ${noteAttr}="${idx}">${esc(effortNoteText)}</span>
           ${errSpan("effort")}
         </div>
       </div>
@@ -12672,7 +12950,7 @@
       const item = { ...base };
       row.querySelectorAll("[data-pool-key]").forEach((el) => {
         const key = el.getAttribute("data-pool-key");
-        if (!key) return;
+        if (!key || key === "model-select") return;
         const raw = String(el.value ?? "").trim();
         if (key === "workers") {
           item[key] = raw === "" ? "" : Number(raw);
@@ -12908,6 +13186,10 @@
           const list = Array.isArray(data) ? data : data && Array.isArray(data.harnesses) ? data.harnesses : [];
           if (list.length) {
             state.harnesses = list;
+            if (data && data.harness_models && typeof data.harness_models === "object") {
+              state.harnessModels = data.harness_models;
+              renderFleetModal();
+            }
             renderPoolQuickAddChips($("fleet-modal-add-chips"), "data-fm-add-harness");
           }
         })
@@ -13343,6 +13625,9 @@
       if (state.settingsDirty && !force) return false;
       if (data.workspace_root) state.workspaceRoot = String(data.workspace_root);
       state.settings = data;
+      if (data && data.harness_models && typeof data.harness_models === "object") {
+        state.harnessModels = data.harness_models;
+      }
       renderGlobalBanners(data);
       populateSettingsForm(data);
       setSettingsDirty(false);
@@ -15952,6 +16237,42 @@
           if (decBtn) decBtn.disabled = Number.isFinite(wn) && wn <= bounds.min;
           if (incBtn) incBtn.disabled = Number.isFinite(wn) && wn >= bounds.max;
           syncFleetModalMeta();
+        } else if (key === "model-select") {
+          const row = el.closest(".fleet-group-card");
+          const modelInp = $(`fm-pool-${idx}-model`);
+          const effSel = row && row.querySelector('select[data-fm-key="effort"]');
+          const effNote = row && row.querySelector(`[data-fm-effort-note="${idx}"]`);
+          if (raw === "__custom__") {
+            if (modelInp) {
+              modelInp.classList.remove("hidden");
+              modelInp.focus();
+            }
+          } else {
+            curPool.model = raw || "default";
+            if (modelInp) {
+              modelInp.value = curPool.model === "default" ? "" : curPool.model;
+              modelInp.classList.add("hidden");
+            }
+            if (effSel) {
+              const effRendered = buildEffortOptionsHtml(curPool.harness, curPool.model, curPool.effort);
+              if (effRendered.disabled) {
+                curPool.effort = "default";
+                effSel.innerHTML = effRendered.html;
+                effSel.value = "default";
+              } else {
+                const keep = effRendered.efforts.includes(String(curPool.effort || "").toLowerCase());
+                if (!keep) curPool.effort = "default";
+                effSel.innerHTML = buildEffortOptionsHtml(curPool.harness, curPool.model, curPool.effort).html;
+                effSel.value = curPool.effort;
+              }
+              effSel.disabled = effRendered.disabled;
+              if (effNote) {
+                effNote.textContent = effRendered.disabled
+                  ? (effRendered.reason === "model" ? "Not supported by this model" : `Not used by ${harnessLabel(curPool.harness)}`)
+                  : "";
+              }
+            }
+          }
         } else if (key === "model") {
           curPool.model = raw === "" ? "default" : raw;
         } else if (key === "harness") {
@@ -15960,27 +16281,13 @@
           if (isAutoPoolName(curPool.name, prevHarness)) {
             const others = state.fleetModalPools.filter((_p, j) => j !== idx);
             curPool.name = makeSmartPoolName(nextH, others);
-            const nameInp = $(`fm-pool-${idx}-name`);
-            if (nameInp) nameInp.value = curPool.name;
           }
-          const row = el.closest(".fleet-group-card");
-          const titleEl = row && row.querySelector(".js-pool-card-title");
-          if (titleEl) titleEl.textContent = harnessLabel(nextH);
-          const modeEl = row && row.querySelector(".js-pool-mode-badge");
-          if (modeEl) {
-            const isCli = CLI_DISPATCH_HARNESSES.has(nextH);
-            modeEl.textContent = poolLaunchModeSummary(nextH);
-            modeEl.className = `badge ${isCli ? "badge-ok" : "badge-accent"} pool-mode-hint js-pool-mode-badge`;
-          }
-          const unsupported = EFFORT_UNSUPPORTED_HARNESSES.has(nextH);
-          const effSel = row && row.querySelector('select[data-fm-key="effort"]');
-          if (unsupported) {
+          if (EFFORT_UNSUPPORTED_HARNESSES.has(nextH)) {
             curPool.effort = "default";
-            if (effSel) effSel.value = "default";
           }
-          if (effSel) effSel.disabled = unsupported;
-          const effNote = row && row.querySelector(`[data-fm-effort-note="${idx}"]`);
-          if (effNote) effNote.textContent = unsupported ? `Not used by ${harnessLabel(nextH)}` : "";
+          renderFleetModal();
+          const hSelFocus = $(`fm-pool-${idx}-harness`);
+          if (hSelFocus) hSelFocus.focus();
         } else {
           curPool[key] = raw;
         }
@@ -16025,6 +16332,28 @@
         }
       });
     }
+
+    document.addEventListener("change", (ev) => {
+      const el = ev.target;
+      if (!(el instanceof Element)) return;
+      if (el.matches(".js-pool-quick-model")) {
+        const pName = String(el.getAttribute("data-pool") || "").trim().toLowerCase();
+        const val = String(el.value || "default").trim() || "default";
+        if (val === "__custom__") {
+          const prev = String(el.getAttribute("data-prev") || "default");
+          el.value = prev;
+          openFleetModal();
+          return;
+        }
+        quickConfigurePool(pName, { model: val });
+        return;
+      }
+      if (el.matches(".js-pool-quick-effort")) {
+        const pName = String(el.getAttribute("data-pool") || "").trim().toLowerCase();
+        const val = String(el.value || "default").trim().toLowerCase() || "default";
+        quickConfigurePool(pName, { effort: val });
+      }
+    });
 
     // Quick speed mode toggle
     document.querySelectorAll("#topbar-speed .seg-btn").forEach((btn) => {
@@ -17382,6 +17711,7 @@
     if (wizHarnessEl) {
       wizHarnessEl.addEventListener("change", () => {
         state.wizardTouched.add("harness");
+        populateWizardModelDatalist();
         if (state.wizardStep === 4) renderWizardSummary();
       });
     }
@@ -17733,6 +18063,42 @@
               const wn = Number(curPool.workers);
               if (decBtn) decBtn.disabled = Number.isFinite(wn) && wn <= bounds.min;
               if (incBtn) incBtn.disabled = Number.isFinite(wn) && wn >= bounds.max;
+            } else if (key === "model-select") {
+              const row = ev.target.closest(".pool-row-card");
+              const modelInp = $(`set-pool-${idx}-model`);
+              const effortSel = row && row.querySelector('select[data-pool-key="effort"]');
+              const effortNote = row && row.querySelector(`[data-pool-effort-note="${idx}"]`);
+              if (raw === "__custom__") {
+                if (modelInp) {
+                  modelInp.classList.remove("hidden");
+                  modelInp.focus();
+                }
+              } else {
+                curPool.model = raw || "default";
+                if (modelInp) {
+                  modelInp.value = curPool.model === "default" ? "" : curPool.model;
+                  modelInp.classList.add("hidden");
+                }
+                if (effortSel) {
+                  const effRendered = buildEffortOptionsHtml(curPool.harness, curPool.model, curPool.effort);
+                  if (effRendered.disabled) {
+                    curPool.effort = "default";
+                    effortSel.innerHTML = effRendered.html;
+                    effortSel.value = "default";
+                  } else {
+                    const keep = effRendered.efforts.includes(String(curPool.effort || "").toLowerCase());
+                    if (!keep) curPool.effort = "default";
+                    effortSel.innerHTML = buildEffortOptionsHtml(curPool.harness, curPool.model, curPool.effort).html;
+                    effortSel.value = curPool.effort;
+                  }
+                  effortSel.disabled = effRendered.disabled;
+                  if (effortNote) {
+                    effortNote.textContent = effRendered.disabled
+                      ? (effRendered.reason === "model" ? "Not supported by this model" : `Not used by ${harnessLabel(curPool.harness)}`)
+                      : "";
+                  }
+                }
+              }
             } else if (key === "model") {
               curPool[key] = raw === "" ? "default" : raw;
             } else if (key === "harness") {
@@ -17741,29 +18107,13 @@
               if (isAutoPoolName(curPool.name, prevHarness)) {
                 const others = state.settingsPools.filter((_p, j) => j !== idx);
                 curPool.name = makeSmartPoolName(nextH, others);
-                const nameInp = $(`set-pool-${idx}-name`);
-                if (nameInp) nameInp.value = curPool.name;
               }
-              const row = ev.target.closest(".pool-row-card");
-              const titleEl = row && row.querySelector(".js-pool-card-title");
-              if (titleEl) titleEl.textContent = harnessLabel(nextH);
-              const modeEl = row && row.querySelector(".js-pool-mode-badge");
-              if (modeEl) {
-                const isCli = CLI_DISPATCH_HARNESSES.has(nextH);
-                modeEl.textContent = poolLaunchModeSummary(nextH);
-                modeEl.className = `badge ${isCli ? "badge-ok" : "badge-accent"} pool-mode-hint js-pool-mode-badge`;
-              }
-              const unsupported = EFFORT_UNSUPPORTED_HARNESSES.has(nextH);
-              const effortSel = row && row.querySelector('select[data-pool-key="effort"]');
-              if (unsupported) {
+              if (EFFORT_UNSUPPORTED_HARNESSES.has(nextH)) {
                 curPool.effort = "default";
-                if (effortSel) effortSel.value = "default";
               }
-              if (effortSel) effortSel.disabled = unsupported;
-              const effortNote = row && row.querySelector(`[data-pool-effort-note="${idx}"]`);
-              if (effortNote) {
-                effortNote.textContent = unsupported ? `Not used by ${harnessLabel(nextH)}` : "";
-              }
+              renderSettingsPools();
+              const hSelFocus = $(`set-pool-${idx}-harness`);
+              if (hSelFocus) hSelFocus.focus();
             } else {
               curPool[key] = raw;
             }
