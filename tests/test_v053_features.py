@@ -1121,6 +1121,17 @@ class TestPackBaselineAndIntegrations(unittest.TestCase):
         self.assertIsNone(st.detect_api_safety_refusal(1, "> API Error: Opus 5.5's safeguards flagged this session\n"))
         self.assertIsNone(st.detect_api_safety_refusal(0, opus_cyber))
 
+        opus_cryptanalysis = opus_cyber.replace("Opus 5.5", "Opus 5.6").replace("`[cyber]`", "`[cryptanalysis]`")
+        hit_crypto = st.detect_api_safety_refusal(1, opus_cryptanalysis)
+        self.assertIsNotNone(hit_crypto)
+        self.assertEqual(hit_crypto["trigger_type"], "cyber")
+        hit_crypto_json = st.detect_api_safety_refusal(
+            1, json.dumps({"type": "result", "is_error": True, "result": opus_cryptanalysis})
+        )
+        self.assertIsNotNone(hit_crypto_json)
+        self.assertEqual(hit_crypto_json["trigger_type"], "cyber")
+        self.assertIsNone(st.detect_api_safety_refusal(0, opus_cryptanalysis))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

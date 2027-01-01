@@ -186,7 +186,7 @@ _API_ERROR_POLICY_RE = re.compile(
     r"(?i)(?:\busage\s+policy\b|\bcontent_filter\b|\bcontent\s+policy\b|"
     r"\bsafety_filter\b|\bsafety\s+filter\b|\bpolicy_violation\b|\bcontent_policy_violation\b|"
     r"\bsafeguards?\s+(?:flagged|blocked|refused)\b|"
-    r"\[cyber\]|\bcybersecurity\b[^\n]{0,40}\brefus)"
+    r"\[(?:cyber|cryptanalysis)\]|\bcybersecurity\b[^\n]{0,40}\brefus)"
 )
 _DETAILS_LINE_RE = re.compile(r"(?i)^details\s*:")
 
@@ -198,7 +198,7 @@ _ENVELOPE_LEAD = (
     r"(?:your\s+)?(?:request|prompt|response)\s+)?"
 )
 _PROVIDER_ENVELOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("cyber", re.compile(_ENVELOPE_LEAD + r"flagged\b[^\n]{0,80}\[cyber\]", re.I)),
+    ("cyber", re.compile(_ENVELOPE_LEAD + r"flagged\b[^\n]{0,80}\[(?:cyber|cryptanalysis)\]", re.I)),
     ("safety_filter", re.compile(_ENVELOPE_LEAD + r"blocked\s+by\b[^\n]{0,48}\bsafety\s+filter\b", re.I)),
     (
         "cyber",
@@ -211,7 +211,7 @@ _PROVIDER_ENVELOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-_CYBER_MARKER_RE = re.compile(r"(?i)(?:\[cyber\]|(?<!non-)\bcybersecurity\b)")
+_CYBER_MARKER_RE = re.compile(r"(?i)(?:\[(?:cyber|cryptanalysis)\]|(?<!non-)\bcybersecurity\b)")
 _CONTENT_POLICY_MARKER_RE = re.compile(
     r"(?i)(?:\bcontent\s*policy\b|\bcontent_filter\b|\bpolicy_violation\b|\bcontent_policy_violation\b)"
 )

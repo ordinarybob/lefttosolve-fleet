@@ -4418,6 +4418,46 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertIn("--effort", claude_cmd)
         self.assertEqual(claude_cmd[claude_cmd.index("--effort") + 1], "high")
 
+        from unittest.mock import patch
+
+        all_iso_flags = frozenset({"--setting-sources", "--disable-slash-commands", "--strict-mcp-config"})
+        with (
+            patch("lts_fleet.harnesses.dispatch._claude_supported_flags", return_value=all_iso_flags),
+            patch("lts_fleet.harnesses.dispatch._validated_fleet_mcp_config", return_value=True),
+        ):
+            claude_iso = _build_cli_command(
+                self.cfg,
+                harness="claude-code",
+                model="claude-opus-5-6",
+                effort="default",
+                workdir=self.cfg.paths.worker_base("a"),
+                bootstrap_instruction="run",
+                resolved_bin="claude",
+            )
+        self.assertIn("--setting-sources", claude_iso)
+        self.assertEqual(claude_iso[claude_iso.index("--setting-sources") + 1], "project,local")
+        self.assertIn("--disable-slash-commands", claude_iso)
+        self.assertIn("--mcp-config", claude_iso)
+        self.assertIn("--strict-mcp-config", claude_iso)
+
+        with (
+            patch("lts_fleet.harnesses.dispatch._claude_supported_flags", return_value=frozenset()),
+            patch("lts_fleet.harnesses.dispatch._validated_fleet_mcp_config", return_value=True),
+        ):
+            claude_no_iso = _build_cli_command(
+                self.cfg,
+                harness="claude-code",
+                model="claude-opus-5-6",
+                effort="default",
+                workdir=self.cfg.paths.worker_base("a"),
+                bootstrap_instruction="run",
+                resolved_bin="claude",
+            )
+        self.assertNotIn("--setting-sources", claude_no_iso)
+        self.assertNotIn("--disable-slash-commands", claude_no_iso)
+        self.assertIn("--mcp-config", claude_no_iso)
+        self.assertNotIn("--strict-mcp-config", claude_no_iso)
+
         # 3. Runtime log header detection uses latest session block & falls back cleanly
         log_p = self.cfg.paths.daemon_logs_dir / "pool_default_a.log"
         log_p.write_text(

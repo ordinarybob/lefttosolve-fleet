@@ -1935,6 +1935,58 @@ def _codex_supports_trust_flag(binary: str) -> bool:
     return supported
 
 
+_CLAUDE_FLAGS_CACHE: dict[str, tuple[bool, float, frozenset[str]]] = {}
+
+
+def _claude_supported_flags(binary: str) -> frozenset[str]:
+    """Return known optional isolation flags advertised by `claude --help` (cached per binary)."""
+    key = str(binary or "").strip()
+    if not key:
+        return frozenset()
+    now_mono = time.monotonic()
+    with _CODEX_TRUST_CACHE_LOCK:
+        cached = _CLAUDE_FLAGS_CACHE.get(key)
+        if cached is not None:
+            ok_cached, ts_cached, flags_cached = cached
+            if ok_cached or (now_mono - ts_cached) < _CODEX_NEGATIVE_FLAG_TTL_SEC:
+                return flags_cached
+    flags: set[str] = set()
+    probe_ok = False
+    try:
+        argv = [*_resolve_win_cmd_wrapper(key), "--help"]
+        _validate_cmd_shim_argv(argv)
+        probe_env = _build_worker_env({}, harness="claude-code", resolved_bin=key)
+        res = subprocess.run(
+            argv,
+            env=probe_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=12,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+        combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+        if res.returncode == 0:
+            probe_ok = True
+            for cand in ("--setting-sources", "--strict-mcp-config", "--disable-slash-commands"):
+                if cand in combined:
+                    flags.add(cand)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        flags = set()
+        probe_ok = False
+    frozen = frozenset(flags)
+    with _CODEX_TRUST_CACHE_LOCK:
+        _CLAUDE_FLAGS_CACHE[key] = (probe_ok, time.monotonic(), frozen)
+    return frozen
+
+
+def _claude_supports_flag(binary: str, flag: str) -> bool:
+    return flag in _claude_supported_flags(binary)
+
+
 def _claude_fleet_mcp_path(cfg: FleetConfig, *, role: str = "solver") -> Path:
     r = "overseer" if str(role).strip().lower() == "overseer" else "solver"
     return cfg.paths.claims_dir / f".mcp_fleet_{r}.json"
@@ -2034,9 +2086,15 @@ def _build_cli_command(
         if use_effort:
             claude_effort = "max" if norm_effort == "xhigh" else norm_effort
             cmd.extend(["--effort", claude_effort])
+        if _claude_supports_flag(binary, "--setting-sources"):
+            cmd.extend(["--setting-sources", "project,local"])
+        if _claude_supports_flag(binary, "--disable-slash-commands"):
+            cmd.append("--disable-slash-commands")
         fleet_mcp = _claude_fleet_mcp_path(cfg, role=norm_role)
         if _validated_fleet_mcp_config(fleet_mcp):
             cmd.extend(["--mcp-config", str(fleet_mcp)])
+            if _claude_supports_flag(binary, "--strict-mcp-config"):
+                cmd.append("--strict-mcp-config")
     elif harness == "codex":
         cmd = [*cmd_prefix, "exec", "--skip-git-repo-check", "-s", "workspace-write"]
         if _codex_supports_flag(binary, "--ephemeral"):
