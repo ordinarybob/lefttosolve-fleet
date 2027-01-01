@@ -50,6 +50,7 @@ from .claims import (
     load_twins_map,
     parse_batch_tsv_entries,
     read_external_blocker,
+    reduction_depth,
     reduction_prefix_of,
     release_problem,
     resolve_upstream_sha,
@@ -5356,9 +5357,8 @@ def _process_atomic_multi_bundle(
 
         # 1b. Objective degenerate-split gate: allow genuine multi-lemma incremental reductions,
         # refuse only single-hypothesis wrappers or trivial tautology/prefix-peel splits.
-        degen_reds = _find_degenerate_partial_reductions(
-            [(p, k, fb.decode("utf-8", errors="replace")) for p, k, _d, _l, fb in validated_items]
-        )
+        bundle_items_text = [(p, k, fb.decode("utf-8", errors="replace")) for p, k, _d, _l, fb in validated_items]
+        degen_reds = _find_degenerate_partial_reductions(bundle_items_text)
         if degen_reds:
             detail = "; ".join(f"{rid}: {why}" for rid, why in degen_reds)
             msg = (
@@ -5386,6 +5386,44 @@ def _process_atomic_multi_bundle(
                 problem=degen_reds[0][0],
                 rc=2,
                 reason="DEGENERATE_REDUCTION_REFUSED",
+            )
+            return False, False
+
+        # 1c. Monotonic-tree gate: allow genuine unclosed partial reductions only at depth 1;
+        # depth >= 2 reductions must close every declared hypothesis in the bundle.
+        deep_unclosed = _find_deep_unclosed_reductions(bundle_items_text)
+        if deep_unclosed:
+            detail = "; ".join(
+                f"{rid} (depth {reduction_depth(rid)}) leaves [{', '.join(missing)}] unclosed"
+                for rid, missing in deep_unclosed
+            )
+            msg = (
+                f"DEEP_UNCLOSED_REDUCTION_REFUSED: {detail}. Existing reduction leaves (depth >= 1) "
+                "must be closed (prove directly, or submit a fully closed reduction proving every H1..Hk), "
+                "or checkpoint compiled helper lemmas locally with '--rescue' instead of piling unclosed "
+                "splits onto already-reduced trees.\n"
+            )
+            _rollback_atomic_stage(release_desk=True, unlink_local_leases=False)
+            _move_atomic_bundle_to_dir(cfg.paths.handoff_failed, staged_paths, claimed_json, orig_name, msg)
+            _append_result(
+                cfg,
+                {
+                    "ts": utc_now_iso(),
+                    "event": "atomic_bundle_fail",
+                    "submitter": sub_name,
+                    "failed_item": deep_unclosed[0][0],
+                    "rc": 2,
+                    "tail": msg.strip(),
+                },
+            )
+            log_event(
+                cfg,
+                worker_tag,
+                "submit_fail",
+                touch_hb=False,
+                problem=deep_unclosed[0][0],
+                rc=2,
+                reason="DEEP_UNCLOSED_REDUCTION_REFUSED",
             )
             return False, False
 
@@ -6152,6 +6190,14 @@ def _process_atomic_multi_bundle(
                 "cache_hits": cache_hits,
             },
         )
+        _ok_items_text = [(p, k, fb.decode("utf-8", errors="replace")) for p, k, _d, _l, fb in validated_items]
+        _ok_has_reds = any(k == "reduction" for _p, k, _t in _ok_items_text)
+        _ok_unclosed = _find_unclosed_reduction_hyps(_ok_items_text) if _ok_has_reds else []
+        _ok_red_meta: dict[str, Any] = {}
+        if _ok_has_reds:
+            _ok_red_meta["is_unclosed_partial"] = bool(_ok_unclosed)
+            if _ok_unclosed:
+                _ok_red_meta["unclosed_reductions"] = {rid: missing for rid, missing in _ok_unclosed}
         log_event(
             cfg,
             worker_tag,
@@ -6160,6 +6206,7 @@ def _process_atomic_multi_bundle(
             count=len(item_ids),
             items=item_ids,
             cache_hits=cache_hits,
+            **_ok_red_meta,
         )
         for pid in item_ids:
             _try_resolve_rescue(cfg, pid, status="solved", worker=solver_w)
@@ -8935,6 +8982,18 @@ def _find_degenerate_partial_reductions(
     return degenerate
 
 
+_MAX_UNCLOSED_REDUCTION_DEPTH = 1
+
+
+def _extract_reduction_declared_hyps(raw_text: str) -> list[str]:
+    """Extract sorted declared hypothesis names (`H1`, `H2`, ...) from Lean reduction text."""
+    cleaned = strip_lean_comments(raw_text or "")
+    return sorted(
+        set(_DECLARED_REDUCTION_HYP_RE.findall(cleaned)),
+        key=lambda h: int(h[1:]),
+    )
+
+
 def _find_unclosed_reduction_hyps(
     items_with_text: list[tuple[str, str, str]],
 ) -> list[tuple[str, list[str]]]:
@@ -8945,11 +9004,7 @@ def _find_unclosed_reduction_hyps(
     for pid, kind, raw_text in items_with_text:
         if kind != "reduction":
             continue
-        cleaned = strip_lean_comments(raw_text or "")
-        declared = sorted(
-            set(_DECLARED_REDUCTION_HYP_RE.findall(cleaned)),
-            key=lambda h: int(h[1:]),
-        )
+        declared = _extract_reduction_declared_hyps(raw_text)
         if not declared:
             continue
         missing: list[str] = []
@@ -8964,6 +9019,16 @@ def _find_unclosed_reduction_hyps(
         if missing:
             unclosed.append((pid, missing))
     return unclosed
+
+
+def _find_deep_unclosed_reductions(
+    items_with_text: list[tuple[str, str, str]],
+    *,
+    max_unclosed_depth: int = _MAX_UNCLOSED_REDUCTION_DEPTH,
+) -> list[tuple[str, list[str]]]:
+    """Return `[(rid, missing_hyps)]` for unclosed reductions deeper than `max_unclosed_depth`."""
+    unclosed = _find_unclosed_reduction_hyps(items_with_text)
+    return [(rid, missing) for rid, missing in unclosed if reduction_depth(rid) > max_unclosed_depth]
 
 
 def run_atomic_submit(
@@ -9045,9 +9110,8 @@ def run_atomic_submit(
             if sib_hit:
                 print(f"ATOMIC_HANDOFF_REFUSED: {pid} is ALREADY in {sib_hit}.", file=sys.stderr)
                 return 3
-    degen_reds = _find_degenerate_partial_reductions(
-        [(pid, kind, fpath.read_text(encoding="utf-8", errors="replace")) for pid, kind, fpath in resolved]
-    )
+    items_with_text = [(pid, kind, fpath.read_text(encoding="utf-8", errors="replace")) for pid, kind, fpath in resolved]
+    degen_reds = _find_degenerate_partial_reductions(items_with_text)
     if degen_reds:
         detail = "; ".join(f"{rid}: {why}" for rid, why in degen_reds)
         print(
@@ -9056,6 +9120,27 @@ def run_atomic_submit(
             file=sys.stderr,
         )
         return 2
+    deep_unclosed = _find_deep_unclosed_reductions(items_with_text)
+    if deep_unclosed:
+        detail = "; ".join(
+            f"{rid} (depth {reduction_depth(rid)}) leaves [{', '.join(missing)}] unclosed"
+            for rid, missing in deep_unclosed
+        )
+        print(
+            f"DEEP_UNCLOSED_REDUCTION_REFUSED: {detail}. Existing reduction leaves (depth >= 1) "
+            "must be closed (prove directly, or submit a fully closed reduction proving every H1..Hk), "
+            "or checkpoint compiled helper lemmas locally with '--rescue' instead of piling unclosed "
+            "splits onto already-reduced trees.",
+            file=sys.stderr,
+        )
+        return 2
+    has_reds_meta = any(kind == "reduction" for _, kind, _ in items_with_text)
+    declared_by_rid = {
+        pid: hyps
+        for pid, kind, txt in items_with_text
+        if kind == "reduction" and (hyps := _extract_reduction_declared_hyps(txt))
+    }
+    unclosed_reds = _find_unclosed_reduction_hyps(items_with_text) if has_reds_meta else []
     _heartbeat_atomic_batch_locks(cfg, w, item_ids)
 
     # 2. Pre-verify upstream-conflict guard (fetch upstream on --verify-only git checkouts to stay accurate)
@@ -9335,7 +9420,7 @@ def run_atomic_submit(
                 }
             )
 
-        meta = {
+        meta: dict[str, Any] = {
             "bundle_type": "atomic_multi",
             "problem": resolved[0][0],
             "root": bundle_root,
@@ -9344,6 +9429,11 @@ def run_atomic_submit(
             "handoff_utc": utc_now_iso(),
             "items": bundle_items,
         }
+        if declared_by_rid:
+            meta["declared_hyps"] = declared_by_rid
+            meta["is_unclosed_partial"] = bool(unclosed_reds)
+        if unclosed_reds:
+            meta["unclosed_hyps"] = {rid: missing for rid, missing in unclosed_reds}
         final_json = cfg.paths.handoff_pending / f"{bundle_tag}.json"
         atomic_write_text(final_json, json.dumps(meta, indent=2) + "\n")
         bundle_committed = True
@@ -9374,7 +9464,12 @@ def run_atomic_submit(
         if lp.is_file():
             release_problem(cfg, w, pid)
 
-    log_event(cfg, w, "atomic_handoff", count=len(resolved), items=item_ids)
+    _ho_red_meta: dict[str, Any] = {}
+    if has_reds_meta:
+        _ho_red_meta["is_unclosed_partial"] = bool(unclosed_reds)
+        if unclosed_reds:
+            _ho_red_meta["unclosed_reductions"] = {rid: missing for rid, missing in unclosed_reds}
+    log_event(cfg, w, "atomic_handoff", count=len(resolved), items=item_ids, **_ho_red_meta)
     print(f"ATOMIC_HANDED_OFF: {len(resolved)} ordered item(s) -> submitter daemon ({final_json.name})")
     print("Move immediately to your next target!")
     return 0

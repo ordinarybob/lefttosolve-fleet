@@ -1588,6 +1588,56 @@ def _rate_for_window(count: int, active_sec: float, window_sec: float) -> float:
     return round(count / eff_hours, 2)
 
 
+def _find_unclosed_own_step_ids(
+    cfg: FleetConfig,
+    verified_solves: list[dict[str, Any]],
+) -> set[str]:
+    """Return step proof IDs whose fleet-authored parent reduction still has unproved declared hypotheses."""
+    from . import profile_sync
+
+    own_declared = profile_sync._collect_own_reduction_declared_hs(cfg)
+    if not own_declared:
+        return set()
+    children_by_leaf = profile_sync._build_reduction_children_index(own_declared)
+    proofs_dir = cfg.paths.oma_root / "proofs"
+    has_proofs_dir = proofs_dir.is_dir() and not _is_link_or_junction(proofs_dir)
+    proved_ids: set[str] = set()
+    our_hs_by_rid: dict[str, set[str]] = {}
+    for s in verified_solves:
+        if not isinstance(s, dict):
+            continue
+        pid = clean_problem_id(str(s.get("id") or ""))
+        if not pid or pid.startswith(("receipt:", "event:", "atomic:")):
+            continue
+        proved_ids.add(pid)
+        m = profile_sync._STEP_LEAF_ID_RE.match(pid)
+        if m:
+            our_hs_by_rid.setdefault(m.group(1), set()).add(m.group(2))
+
+    closed_memo: dict[str, bool | None] = {}
+    unclosed_ids: set[str] = set()
+    for pid in proved_ids:
+        m = profile_sync._STEP_LEAF_ID_RE.match(pid)
+        if not m:
+            continue
+        rid = m.group(1)
+        if rid not in own_declared:
+            continue
+        closed_state = profile_sync._is_own_reduction_closed(
+            rid,
+            own_declared,
+            proved_ids,
+            proofs_dir,
+            has_proofs_dir,
+            closed_memo,
+            set(),
+            children_by_leaf,
+        )
+        if (closed_state is False) or (closed_state is None and len(our_hs_by_rid.get(rid, set())) == 1):
+            unclosed_ids.add(pid)
+    return unclosed_ids
+
+
 def compute_verified_solves_per_hour(
     cfg: FleetConfig,
     *,
@@ -1600,8 +1650,8 @@ def compute_verified_solves_per_hour(
     """Compute rolling 1h/4h/24h verified solves/hour normalized by active (non-halted, non-cooldown) hours.
 
     Counts strictly accepted `proofs/*.lean` rows from `site.tsv` (`receipt `) and `sent.tsv`,
-    deduplicated by problem/receipt ID. Local-queue `submit_ok`/`atomic_submit_ok` events are
-    reported separately as `local_queued_total`.
+    deduplicated by problem/receipt ID. Also reports `closing_*` (excluding step proofs under
+    unclosed fleet-authored partial reductions) and `unclosed_partial_*` separately.
     """
     now = float(_now) if _now is not None else time.time()
     events = (
@@ -1610,6 +1660,9 @@ def compute_verified_solves_per_hour(
         else _read_events_cached(cfg, since_epoch=now - _AUDIT_EVENTS_LOOKBACK_SEC, max_lines=_AUDIT_EVENTS_MAX_LINES)
     )
     solves = _solves if _solves is not None else _collect_verified_solves(cfg, events)
+    unclosed_step_ids = _find_unclosed_own_step_ids(cfg, solves)
+    closing_solves = [s for s in solves if clean_problem_id(str(s.get("id") or "")) not in unclosed_step_ids]
+    unclosed_solves = [s for s in solves if clean_problem_id(str(s.get("id") or "")) in unclosed_step_ids]
     reductions = _collect_verified_reductions(cfg, events)
     fleet_halts, worker_halts = (
         _halts if _halts is not None else _build_halt_and_cooldown_intervals(cfg, events, state, now)
@@ -1620,19 +1673,27 @@ def compute_verified_solves_per_hour(
 
     # Fleet-wide counts & active hours
     fleet_counts: dict[str, int] = {}
+    fleet_closing_counts: dict[str, int] = {}
+    fleet_unclosed_counts: dict[str, int] = {}
     fleet_red_counts: dict[str, int] = {}
     fleet_active_hrs: dict[str, float] = {}
     fleet_rates: dict[str, float] = {}
+    fleet_closing_rates: dict[str, float] = {}
     for label, w_sec in windows:
         win_start = now - w_sec
         cnt = sum(1 for s in solves if float(s["ts_epoch"]) >= win_start)
+        cl_cnt = sum(1 for s in closing_solves if float(s["ts_epoch"]) >= win_start)
+        un_cnt = sum(1 for s in unclosed_solves if float(s["ts_epoch"]) >= win_start)
         red_cnt = sum(1 for r in reductions if float(r["ts_epoch"]) >= win_start)
         halted_sec = _overlap_seconds(fleet_halts, win_start, now)
         act_sec = max(0.0, w_sec - halted_sec)
         fleet_counts[label] = cnt
+        fleet_closing_counts[label] = cl_cnt
+        fleet_unclosed_counts[label] = un_cnt
         fleet_red_counts[label] = red_cnt
         fleet_active_hrs[label] = round(act_sec / 3600.0, 3)
         fleet_rates[label] = _rate_for_window(cnt, act_sec, w_sec)
+        fleet_closing_rates[label] = _rate_for_window(cl_cnt, act_sec, w_sec)
 
     # Per-worker counts & active hours
     worker_ids: list[str] = list(cfg.worker_names)
@@ -1647,22 +1708,32 @@ def compute_verified_solves_per_hour(
     worker_active_secs: dict[str, dict[str, float]] = {}
     for w in worker_ids:
         w_solves = [s for s in solves if s.get("worker") == w]
+        w_closing = [s for s in closing_solves if s.get("worker") == w]
+        w_unclosed = [s for s in unclosed_solves if s.get("worker") == w]
         w_reds = [r for r in reductions if r.get("worker") == w]
         w_ivs = worker_halts.get(w, fleet_halts)
         w_counts: dict[str, int] = {}
+        w_closing_counts: dict[str, int] = {}
+        w_unclosed_counts: dict[str, int] = {}
         w_red_counts: dict[str, int] = {}
         w_rates: dict[str, float] = {}
+        w_closing_rates: dict[str, float] = {}
         w_act_map: dict[str, float] = {}
         for label, w_sec in windows:
             win_start = now - w_sec
             cnt = sum(1 for s in w_solves if float(s["ts_epoch"]) >= win_start)
+            cl_cnt = sum(1 for s in w_closing if float(s["ts_epoch"]) >= win_start)
+            un_cnt = sum(1 for s in w_unclosed if float(s["ts_epoch"]) >= win_start)
             rcnt = sum(1 for r in w_reds if float(r["ts_epoch"]) >= win_start)
             halted_sec = _overlap_seconds(w_ivs, win_start, now)
             act_sec = max(0.0, w_sec - halted_sec)
             w_counts[label] = cnt
+            w_closing_counts[label] = cl_cnt
+            w_unclosed_counts[label] = un_cnt
             w_red_counts[label] = rcnt
             w_act_map[label] = act_sec
             w_rates[label] = _rate_for_window(cnt, act_sec, w_sec)
+            w_closing_rates[label] = _rate_for_window(cl_cnt, act_sec, w_sec)
         worker_active_secs[w] = w_act_map
         by_worker[w] = {
             "1h": w_rates["1h"],
@@ -1670,6 +1741,13 @@ def compute_verified_solves_per_hour(
             "24h": w_rates["24h"],
             "total": len(w_solves),
             "counts": w_counts,
+            "closing_1h": w_closing_rates["1h"],
+            "closing_4h": w_closing_rates["4h"],
+            "closing_24h": w_closing_rates["24h"],
+            "closing_total": len(w_closing),
+            "closing_counts": w_closing_counts,
+            "unclosed_partial_total": len(w_unclosed),
+            "unclosed_partial_counts": w_unclosed_counts,
             "reductions_total": len(w_reds),
             "reductions_counts": w_red_counts,
             "active_hours": {label: round(w_act_map[label] / 3600.0, 3) for label, _ in windows},
@@ -1682,23 +1760,40 @@ def compute_verified_solves_per_hour(
         p_workers = [normalize_worker_id(str(wn), allow_empty=False) for wn in pool.get("worker_names", [])]
         p_set = set(p_workers)
         p_solves = [s for s in solves if s.get("worker") in p_set]
+        p_closing = [s for s in closing_solves if s.get("worker") in p_set]
+        p_unclosed = [s for s in unclosed_solves if s.get("worker") in p_set]
         p_counts: dict[str, int] = {}
+        p_closing_counts: dict[str, int] = {}
+        p_unclosed_counts: dict[str, int] = {}
         p_rates: dict[str, float] = {}
+        p_closing_rates: dict[str, float] = {}
         for label, w_sec in windows:
             win_start = now - w_sec
             cnt = sum(1 for s in p_solves if float(s["ts_epoch"]) >= win_start)
+            cl_cnt = sum(1 for s in p_closing if float(s["ts_epoch"]) >= win_start)
+            un_cnt = sum(1 for s in p_unclosed if float(s["ts_epoch"]) >= win_start)
             if p_workers:
                 avg_act_sec = sum(worker_active_secs.get(w, {}).get(label, w_sec) for w in p_workers) / len(p_workers)
             else:
                 avg_act_sec = max(0.0, w_sec - _overlap_seconds(fleet_halts, win_start, now))
             p_counts[label] = cnt
+            p_closing_counts[label] = cl_cnt
+            p_unclosed_counts[label] = un_cnt
             p_rates[label] = _rate_for_window(cnt, avg_act_sec, w_sec)
+            p_closing_rates[label] = _rate_for_window(cl_cnt, avg_act_sec, w_sec)
         by_pool[pname] = {
             "1h": p_rates["1h"],
             "4h": p_rates["4h"],
             "24h": p_rates["24h"],
             "total": len(p_solves),
             "counts": p_counts,
+            "closing_1h": p_closing_rates["1h"],
+            "closing_4h": p_closing_rates["4h"],
+            "closing_24h": p_closing_rates["24h"],
+            "closing_total": len(p_closing),
+            "closing_counts": p_closing_counts,
+            "unclosed_partial_total": len(p_unclosed),
+            "unclosed_partial_counts": p_unclosed_counts,
             "workers": p_workers,
         }
 
@@ -1709,6 +1804,13 @@ def compute_verified_solves_per_hour(
             "4h": fleet_rates["4h"],
             "24h": fleet_rates["24h"],
             "total_verified": len(solves),
+            "closing_1h": fleet_closing_rates["1h"],
+            "closing_4h": fleet_closing_rates["4h"],
+            "closing_24h": fleet_closing_rates["24h"],
+            "closing_total": len(closing_solves),
+            "closing_counts": fleet_closing_counts,
+            "unclosed_partial_total": len(unclosed_solves),
+            "unclosed_partial_counts": fleet_unclosed_counts,
             "total_reductions": len(reductions),
             "reductions_counts": fleet_red_counts,
             "reductions_1h": fleet_red_counts["1h"],
@@ -2647,9 +2749,52 @@ def _compute_conversion_telemetry(
     now: float,
     *,
     verified_solves: list[dict[str, Any]] | None = None,
+    cfg: FleetConfig | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute empirical claims-to-solves conversion telemetry by depth, leaf slot, family, and rescue."""
     from .discover import extract_root_family
+
+    own_declared: dict[str, frozenset[str] | None] = {}
+    unclosed_step_ids: set[str] = set()
+    if cfg is not None:
+        from . import profile_sync
+
+        own_declared = profile_sync._collect_own_reduction_declared_hs(cfg)
+        if verified_solves is not None:
+            unclosed_step_ids = _find_unclosed_own_step_ids(cfg, verified_solves)
+
+    def _classify_bundle_unclosed(ev: dict[str, Any], norm_items_b: list[str]) -> bool:
+        if "is_unclosed_partial" in ev:
+            return bool(ev["is_unclosed_partial"])
+        if "unclosed_reductions" in ev:
+            return bool(ev["unclosed_reductions"])
+        reds_b = [x for x in norm_items_b if is_reduction_id(x)]
+        item_set = set(norm_items_b)
+        if own_declared and reds_b:
+            all_known = True
+            any_missing = False
+            for rid in reds_b:
+                decl = own_declared.get(rid)
+                if not decl:
+                    all_known = False
+                    continue
+                for h in decl:
+                    leaf_id = f"{rid}.{h}"
+                    if leaf_id in item_set:
+                        continue
+                    child_pat = re.compile(rf"^{re.escape(leaf_id)}\.R\d+$")
+                    if any(child_pat.match(crid) for crid in reds_b):
+                        continue
+                    any_missing = True
+                    break
+                if any_missing:
+                    break
+            if any_missing:
+                return True
+            if all_known:
+                return False
+        proof_n_b = sum(1 for x in norm_items_b if not is_reduction_id(x))
+        return proof_n_b <= 1
 
     def _leaf_bucket(pid: str) -> str:
         m = re.search(r"\.H(\d+)$", pid)
@@ -2687,6 +2832,7 @@ def _compute_conversion_telemetry(
         cutoff = now - horizon_sec
         claims_n = 0
         solves_n = 0
+        unclosed_partial_proofs = 0
         direct_root_solves = 0
         atomic_bundles_total = 0
         partial_r_h1_bundles = 0
@@ -2697,11 +2843,50 @@ def _compute_conversion_telemetry(
         resc_hydrated = 0
         hydrated_probs: set[str] = set()
         solved_probs: set[str] = set()
+        unclosed_seen_probs: set[str] = set()
+        event_unclosed_items: set[str] = set()
         seen_red_bundles: set[tuple[str, ...]] = set()
+        bundle_kinds = ("atomic_submit_ok",) if verified_solves is not None else ("atomic_handoff", "atomic_submit_ok")
+
+        if verified_solves is None:
+            for ev in all_events:
+                if not isinstance(ev, dict):
+                    continue
+                ts_ep = _parse_iso_epoch(ev.get("ts_epoch")) or _parse_iso_epoch(ev.get("ts"))
+                if ts_ep is None or ts_ep < cutoff:
+                    continue
+                if str(ev.get("kind") or ev.get("event") or "") not in bundle_kinds:
+                    continue
+                raw_items_p = ev.get("items")
+                if not isinstance(raw_items_p, list):
+                    continue
+                norm_p = [
+                    clean_problem_id(
+                        str(ri.get("problem") or ri.get("problem_id") or "")
+                        if isinstance(ri, dict)
+                        else str(ri or "")
+                    )
+                    for ri in raw_items_p
+                ]
+                norm_p = [x for x in norm_p if x]
+                if any(is_reduction_id(x) for x in norm_p) and _classify_bundle_unclosed(ev, norm_p):
+                    for x in norm_p:
+                        if not is_reduction_id(x):
+                            event_unclosed_items.add(x)
 
         def _record_solve(prob_id: str) -> None:
-            nonlocal solves_n, direct_root_solves
-            if not prob_id or prob_id in solved_probs or is_reduction_id(prob_id):
+            nonlocal solves_n, unclosed_partial_proofs, direct_root_solves
+            if not prob_id or is_reduction_id(prob_id):
+                return
+            if prob_id in unclosed_step_ids or (verified_solves is None and prob_id in event_unclosed_items):
+                if prob_id not in unclosed_seen_probs:
+                    unclosed_seen_probs.add(prob_id)
+                    unclosed_partial_proofs += 1
+                    dk = _depth_key(prob_id)
+                    d_ent = by_depth.setdefault(dk, {"claims": 0, "solves": 0})
+                    d_ent["unclosed_partial_proofs"] = int(d_ent.get("unclosed_partial_proofs") or 0) + 1
+                return
+            if prob_id in solved_probs:
                 return
             solved_probs.add(prob_id)
             solves_n += 1
@@ -2730,7 +2915,7 @@ def _compute_conversion_telemetry(
                 if prob:
                     hydrated_probs.add(prob)
                 continue
-            if kind in (("atomic_submit_ok",) if verified_solves is not None else ("atomic_handoff", "atomic_submit_ok")):
+            if kind in bundle_kinds:
                 raw_items_b = ev.get("items")
                 if isinstance(raw_items_b, list):
                     norm_items_b = [
@@ -2748,8 +2933,7 @@ def _compute_conversion_telemetry(
                         if bkey not in seen_red_bundles:
                             seen_red_bundles.add(bkey)
                             atomic_bundles_total += 1
-                            proof_n_b = sum(1 for x in norm_items_b if not is_reduction_id(x))
-                            if proof_n_b <= 1:
+                            if _classify_bundle_unclosed(ev, norm_items_b):
                                 partial_r_h1_bundles += 1
             if kind == "claim" and prob:
                 claims_n += 1
@@ -2798,6 +2982,7 @@ def _compute_conversion_telemetry(
         out[label] = {
             "claims": claims_n,
             "solves": solves_n,
+            "unclosed_partial_proofs": unclosed_partial_proofs,
             "conversion_rate": round(solves_n / claims_n, 3) if claims_n > 0 else None,
             "by_depth": by_depth,
             "by_leaf": by_leaf,
@@ -2810,6 +2995,8 @@ def _compute_conversion_telemetry(
             "closure_breakdown": {
                 "direct_roots": direct_root_solves,
                 "partial_r_h1_bundles": partial_r_h1_bundles,
+                "unclosed_partial_bundles": partial_r_h1_bundles,
+                "closed_reduction_bundles": atomic_bundles_total - partial_r_h1_bundles,
                 "total_atomic_reduction_bundles": atomic_bundles_total,
                 "partial_split_ratio": (
                     round(partial_r_h1_bundles / atomic_bundles_total, 3)
@@ -3611,18 +3798,24 @@ def run_audit(
             f"{2 * len(active_configured_workers)} for {len(active_configured_workers)} active workers)"
         )
 
-    # THROUGHPUT_ASYMMETRY + WIN_HARVEST_DUE
+    # THROUGHPUT_ASYMMETRY + WIN_HARVEST_DUE (evaluated on closing solves, never unclosed partial splits)
     if len(active_configured_workers) >= 2 and not is_halted and asym_ratio > 0.0:
-        counts_1h = sum(
-            int(velocity["by_worker"].get(w, {}).get("counts", {}).get("1h", 0)) for w in active_configured_workers
-        )
-        counts_4h = sum(
-            int(velocity["by_worker"].get(w, {}).get("counts", {}).get("4h", 0)) for w in active_configured_workers
-        )
+        def _w_closing_count(wid: str, win: str) -> int:
+            rec = velocity["by_worker"].get(wid, {})
+            cc = rec.get("closing_counts") if isinstance(rec.get("closing_counts"), dict) else rec.get("counts", {})
+            return int((cc or {}).get(win, 0))
+
+        def _w_closing_rate(wid: str, win: str) -> float:
+            rec = velocity["by_worker"].get(wid, {})
+            ckey = f"closing_{win}"
+            return float(rec.get(ckey, rec.get(win, 0.0)))
+
+        counts_1h = sum(_w_closing_count(w, "1h") for w in active_configured_workers)
+        counts_4h = sum(_w_closing_count(w, "4h") for w in active_configured_workers)
         eval_win = "1h" if counts_1h >= 3 else ("4h" if counts_4h >= 3 else "")
         if eval_win:
             w_rates = [
-                (w, float(velocity["by_worker"].get(w, {}).get(eval_win, 0.0)))
+                (w, _w_closing_rate(w, eval_win))
                 for w in active_configured_workers
             ]
             best_w, best_rate = max(w_rates, key=lambda pair: (pair[1], pair[0]))
@@ -3764,7 +3957,7 @@ def run_audit(
 
     from .discover import load_fleet_strategy
 
-    conversion = _compute_conversion_telemetry(all_events, now, verified_solves=solves)
+    conversion = _compute_conversion_telemetry(all_events, now, verified_solves=solves, cfg=cfg)
     strategy = load_fleet_strategy(cfg)
     c6 = conversion.get("6h", {})
     c6_claims = int(c6.get("claims") or 0)
@@ -3795,8 +3988,9 @@ def run_audit(
     if not is_halted and cb6_total >= 6 and cb6_ratio >= 0.50:
         fleet_flags.append(
             f"PARTIAL_SPLIT_FARMING ({cb6.get('partial_r_h1_bundles', 0)}/{cb6_total} = {cb6_ratio * 100:.0f}% "
-            f"of 6h reduction bundles were unclosed (R+H1) half-splits; direct_roots={cb6.get('direct_roots', 0)}; "
-            "audit whether unclosed (R+H1) splits are genuine structural progress or need sibling closure / inlining)"
+            f"of 6h reduction bundles left declared hypotheses unclosed; direct_roots={cb6.get('direct_roots', 0)}, "
+            f"closed_reductions={cb6.get('closed_reduction_bundles', 0)}; "
+            "stop piling unclosed splits onto open trees and focus on closing roots, near-closure leaves, or --rescue helpers)"
         )
 
     wedges_active: list[dict[str, Any]] = []

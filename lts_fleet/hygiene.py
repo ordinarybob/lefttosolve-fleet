@@ -4549,9 +4549,18 @@ def _override_effective_sig(entry: dict[str, Any] | None) -> tuple[Any, ...]:
     )
 
 
-def _is_reduction_churn(proofs_4h: int, reds_4h: int, proofs_total: int, reds_total: int) -> bool:
-    return (reds_4h >= 4 and reds_4h >= proofs_4h * 0.85) or (
-        proofs_4h < 4 and reds_total >= 10 and reds_total >= proofs_total * 0.75
+def _is_reduction_churn(
+    proofs_4h: int,
+    reds_4h: int,
+    proofs_total: int,
+    reds_total: int,
+    *,
+    unclosed_4h: int = 0,
+) -> bool:
+    return (
+        (reds_4h >= 4 and reds_4h >= proofs_4h * 0.85)
+        or (unclosed_4h >= 4 and unclosed_4h >= proofs_4h * 1.5)
+        or (proofs_4h < 4 and reds_total >= 10 and reds_total >= proofs_total * 0.75)
     )
 
 
@@ -4644,18 +4653,30 @@ def _reconcile_auto_tier_routing(
             state["last_auto_tier_epoch"] = now
         return {}
 
-    def _w_stats(wid: str) -> tuple[float, float, int, int, int, int]:
+    def _w_stats(wid: str) -> tuple[float, float, int, int, int, int, int]:
         rec = by_worker.get(wid) if isinstance(by_worker.get(wid), dict) else {}
-        counts = rec.get("counts") if isinstance(rec.get("counts"), dict) else {}
+        counts = (
+            rec.get("closing_counts")
+            if isinstance(rec.get("closing_counts"), dict)
+            else (rec.get("counts") if isinstance(rec.get("counts"), dict) else {})
+        )
         red_counts = rec.get("reductions_counts") if isinstance(rec.get("reductions_counts"), dict) else {}
+        unclosed_counts = (
+            rec.get("unclosed_partial_counts")
+            if isinstance(rec.get("unclosed_partial_counts"), dict)
+            else {}
+        )
         act_map = rec.get("active_hours") if isinstance(rec.get("active_hours"), dict) else {}
+        eff_rate = rec.get("closing_4h") if "closing_4h" in rec else rec.get("4h")
+        eff_total = rec.get("closing_total") if "closing_total" in rec else rec.get("total")
         return (
             _finite_float(act_map.get("4h"), 0.0, min_value=0.0),
-            _finite_float(rec.get("4h"), 0.0, min_value=0.0),
+            _finite_float(eff_rate, 0.0, min_value=0.0),
             int(_finite_float(counts.get("4h"), 0.0, min_value=0.0)),
             int(_finite_float(red_counts.get("4h"), 0.0, min_value=0.0)),
-            int(_finite_float(rec.get("total"), 0.0, min_value=0.0)),
+            int(_finite_float(eff_total, 0.0, min_value=0.0)),
             int(_finite_float(rec.get("reductions_total"), 0.0, min_value=0.0)),
+            int(_finite_float(unclosed_counts.get("4h"), 0.0, min_value=0.0)),
         )
 
     raw_stats = {w: _w_stats(w) for w in workers}
@@ -4681,7 +4702,7 @@ def _reconcile_auto_tier_routing(
             pool_by_worker[w_norm] = pname
             pool_members.setdefault(pname, []).append(w_norm)
 
-    pool_fallback: dict[str, tuple[float, int, int, int, int]] = {}
+    pool_fallback: dict[str, tuple[float, int, int, int, int, int]] = {}
     for pname, members in pool_members.items():
         q_mems = [m for m in members if m in raw_stats and raw_stats[m][0] >= _AUTO_TIER_MIN_ACTIVE_HRS]
         if not q_mems:
@@ -4692,6 +4713,7 @@ def _reconcile_auto_tier_routing(
             sum(raw_stats[m][3] for m in q_mems),
             sum(raw_stats[m][4] for m in q_mems),
             sum(raw_stats[m][5] for m in q_mems),
+            sum(raw_stats[m][6] for m in q_mems),
         )
 
     strategy = discover.load_fleet_strategy(cfg)
@@ -4708,16 +4730,16 @@ def _reconcile_auto_tier_routing(
                 eff_pref_by_worker[w] = cur_pt
             continue
 
-        act_4h, rate_4h, p4, r4, ptot, rtot = raw_stats[w]
+        act_4h, rate_4h, p4, r4, ptot, rtot, unclosed_4h = raw_stats[w]
         basis = "worker"
         if act_4h < _AUTO_TIER_MIN_ACTIVE_HRS:
             pf = pool_fallback.get(pool_by_worker.get(w, ""))
             if pf is None:
                 continue
-            rate_4h, p4, r4, ptot, rtot = pf
+            rate_4h, p4, r4, ptot, rtot, unclosed_4h = pf
             basis = "pool"
 
-        red_churn = _is_reduction_churn(p4, r4, ptot, rtot)
+        red_churn = _is_reduction_churn(p4, r4, ptot, rtot, unclosed_4h=unclosed_4h)
         prev_pt = [str(t).upper() for t in (cur.get("prefer_tiers") or ())] if cur else []
         prev_up = _finite_float(cur.get("auto_updated_epoch"), 0.0, min_value=0.0) if cur else 0.0
         elapsed = max(0.0, now - prev_up) if prev_up > 0.0 else _AUTO_TIER_HYSTERESIS_SEC
@@ -4769,12 +4791,12 @@ def _reconcile_auto_tier_routing(
     any_t1_routed = any(pt == ["T1"] for pt in eff_pref_by_worker.values())
     for w, rate_4h, cur, elapsed, basis in pending_top_candidates:
         prev_pt = [str(t).upper() for t in (cur.get("prefer_tiers") or ())] if cur else []
-        _, _, p4, r4, ptot, rtot = raw_stats[w]
+        _, _, p4, r4, ptot, rtot, unclosed_4h = raw_stats[w]
         if basis == "pool":
             pf = pool_fallback.get(pool_by_worker.get(w, ""))
             if pf is not None:
-                _, p4, r4, ptot, rtot = pf
-        red_churn = _is_reduction_churn(p4, r4, ptot, rtot)
+                _, p4, r4, ptot, rtot, unclosed_4h = pf
+        red_churn = _is_reduction_churn(p4, r4, ptot, rtot, unclosed_4h=unclosed_4h)
         if any_t1_routed and rate_4h >= 1.15 * fleet_median and rate_4h >= 4.0 and not red_churn:
             desired_top = {
                 "prefer_tiers": ["T2", "T3"],

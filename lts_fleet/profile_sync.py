@@ -1556,50 +1556,201 @@ def _scan_handoff_dir(directory: Path, stage: str) -> list[dict[str, Any]]:
 
 
 _OWN_REDS_CACHE_LOCK = threading.Lock()
-_OWN_REDS_CACHE: dict[str, tuple[tuple[int, int], set[str]]] = {}
+_OWN_REDS_CACHE: dict[str, tuple[tuple[int, int], dict[str, frozenset[str] | None]]] = {}
+_OWN_REDS_FILE_CACHE: dict[tuple[str, str, int, int], dict[str, frozenset[str] | None]] = {}
 _STEP_LEAF_ID_RE = re.compile(r"^(.*\.R\d+)\.(H\d+)$")
+_CHILD_RED_ID_RE = re.compile(r"^(.*\.R\d+\.H\d+)\.R\d+$")
 _ROOT_FROM_STEP_RE = re.compile(r"\.R\d+.*$")
+
+
+def _read_own_reduction_declared_hyps(
+    cfg: FleetConfig,
+    done_dir: Path,
+    pid: str,
+    stage_file: str,
+    raw_worker: str,
+) -> frozenset[str] | None:
+    """Resolve declared `H1..Hk` names for one fleet-authored reduction `.lean` file."""
+    from . import submitter
+
+    candidates: list[Path] = []
+    if stage_file and Path(stage_file).name == stage_file:
+        candidates.append(done_dir / stage_file)
+    candidates.append(cfg.paths.oma_root / "reductions" / f"{pid}.lean")
+    if raw_worker:
+        try:
+            wid = normalize_worker_id(raw_worker, allow_empty=True)
+        except Exception:
+            wid = ""
+        if wid:
+            try:
+                candidates.append(cfg.paths.worker_oma(wid) / "reductions" / f"{pid}.lean")
+            except Exception:
+                pass
+    for sname in cfg.submitter_names:
+        try:
+            candidates.append(cfg.paths.submitter_oma(sname) / "reductions" / f"{pid}.lean")
+        except Exception:
+            pass
+
+    for cand in candidates:
+        if not cand.is_file() or is_link_or_junction(cand):
+            continue
+        try:
+            txt = cand.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        hyps = submitter._extract_reduction_declared_hyps(txt)
+        if hyps:
+            return frozenset(hyps)
+    return None
+
+
+def _collect_own_reduction_declared_hs(cfg: FleetConfig) -> dict[str, frozenset[str] | None]:
+    """Return `{rid: frozenset(declared Hk) | None}` for reductions authored by this fleet."""
+    done_dir = cfg.paths.handoff_dir / "done"
+    done_entries: list[tuple[str, Path, int, int]] = []
+    done_mt = 0
+    if done_dir.is_dir() and not is_link_or_junction(done_dir):
+        try:
+            done_mt = int(done_dir.stat().st_mtime_ns)
+            with os.scandir(done_dir) as it:
+                for entry in it:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not st.st_size:
+                        continue
+                    done_entries.append((entry.name, Path(entry.path), int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            done_mt = 0
+            done_entries = []
+
+    cache_key = os.path.normcase(str(cfg.paths.root))
+    done_dir_key = os.path.normcase(str(done_dir))
+    sig = (done_mt, len(done_entries))
+    with _OWN_REDS_CACHE_LOCK:
+        if not _OWN_REDS_CACHE:
+            _OWN_REDS_FILE_CACHE.clear()
+        cached = _OWN_REDS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+
+    own_declared: dict[str, frozenset[str] | None] = {}
+    if done_mt and done_entries:
+        for fname, fp, mt_ns, fsize in done_entries:
+            fkey = (done_dir_key, fname, mt_ns, fsize)
+            with _OWN_REDS_CACHE_LOCK:
+                fcached = _OWN_REDS_FILE_CACHE.get(fkey)
+            if fcached is None:
+                parsed: dict[str, frozenset[str] | None] = {}
+                obj = _safe_read_json(fp)
+                if obj:
+                    raw_declared = obj.get("declared_hyps")
+                    declared_meta = raw_declared if isinstance(raw_declared, dict) else {}
+                    raw_worker = str(obj.get("solver") or obj.get("worker") or "").strip()
+                    items = obj.get("items")
+                    seq = items if (isinstance(items, list) and items) else [obj]
+                    for it in seq:
+                        if not isinstance(it, dict):
+                            continue
+                        it_kind = str(it.get("kind") or "").strip().lower()
+                        it_rel = str(it.get("rel_path") or it.get("path") or "")
+                        pid = clean_problem_id(str(it.get("problem") or it.get("problem_id") or it.get("id") or ""))
+                        if not (pid and (it_kind == "reduction" or _is_reduction_rel_path(it_rel) or re.search(r"\.R\d+$", pid))):
+                            continue
+                        hyps_set: frozenset[str] | None = None
+                        meta_hyps = declared_meta.get(pid)
+                        if isinstance(meta_hyps, list):
+                            cleaned_meta = frozenset(str(h).strip() for h in meta_hyps if re.match(r"^H\d+$", str(h).strip()))
+                            if cleaned_meta:
+                                hyps_set = cleaned_meta
+                        if hyps_set is None:
+                            stage_file = str(it.get("stage_file") or "").strip()
+                            it_worker = str(it.get("solver") or it.get("worker") or raw_worker).strip()
+                            hyps_set = _read_own_reduction_declared_hyps(cfg, done_dir, pid, stage_file, it_worker)
+                        prev = parsed.get(pid)
+                        if prev is None or (hyps_set is not None):
+                            parsed[pid] = hyps_set if hyps_set is not None else prev
+                with _OWN_REDS_CACHE_LOCK:
+                    _OWN_REDS_FILE_CACHE[fkey] = parsed
+                fcached = parsed
+            for rid, hyps_set in fcached.items():
+                prev = own_declared.get(rid)
+                if rid not in own_declared or (prev is None and hyps_set is not None):
+                    own_declared[rid] = hyps_set
+
+    with _OWN_REDS_CACHE_LOCK:
+        _OWN_REDS_CACHE[cache_key] = (sig, dict(own_declared))
+    return own_declared
 
 
 def _collect_own_reduction_rids(cfg: FleetConfig) -> set[str]:
     """Return reduction IDs (`*.R<n>`) authored by this fleet (cached by done dir stats)."""
-    done_dir = cfg.paths.handoff_dir / "done"
+    return set(_collect_own_reduction_declared_hs(cfg).keys())
+
+
+def _build_reduction_children_index(own_declared: dict[str, frozenset[str] | None]) -> dict[str, list[str]]:
+    children: dict[str, list[str]] = {}
+    for crid in own_declared:
+        m = _CHILD_RED_ID_RE.match(crid)
+        if m:
+            children.setdefault(m.group(1), []).append(crid)
+    return children
+
+
+def _is_own_reduction_closed(
+    rid: str,
+    own_declared: dict[str, frozenset[str] | None],
+    proved_ids: set[str],
+    proofs_dir: Path,
+    has_proofs_dir: bool,
+    _memo: dict[str, bool | None],
+    _visiting: set[str],
+    _children_by_leaf: dict[str, list[str]] | None = None,
+) -> bool | None:
+    """Return True if all declared Hk are proved/recursively closed, False if any is open, None if unknown."""
+    if rid in _memo:
+        return _memo[rid]
+    if rid in _visiting:
+        return False
+    decl_hs = own_declared.get(rid)
+    if not decl_hs:
+        _memo[rid] = None
+        return None
+    children_map = _children_by_leaf if _children_by_leaf is not None else _build_reduction_children_index(own_declared)
+    _visiting.add(rid)
     try:
-        done_mt = int(done_dir.stat().st_mtime_ns) if (done_dir.is_dir() and not is_link_or_junction(done_dir)) else 0
-        done_cnt = sum(1 for _ in done_dir.glob("*.json")) if done_mt else 0
-    except OSError:
-        done_mt, done_cnt = 0, 0
-
-    cache_key = os.path.normcase(str(cfg.paths.root))
-    sig = (done_mt, done_cnt)
-    with _OWN_REDS_CACHE_LOCK:
-        cached = _OWN_REDS_CACHE.get(cache_key)
-        if cached is not None and cached[0] == sig:
-            return set(cached[1])
-
-    own_rids: set[str] = set()
-    if done_mt:
-        try:
-            for fp in done_dir.glob("*.json"):
-                obj = _safe_read_json(fp)
-                if not obj:
-                    continue
-                items = obj.get("items")
-                seq = items if (isinstance(items, list) and items) else [obj]
-                for it in seq:
-                    if not isinstance(it, dict):
-                        continue
-                    it_kind = str(it.get("kind") or "").strip().lower()
-                    it_rel = str(it.get("rel_path") or it.get("path") or "")
-                    pid = clean_problem_id(str(it.get("problem") or it.get("problem_id") or it.get("id") or ""))
-                    if pid and (it_kind == "reduction" or _is_reduction_rel_path(it_rel) or re.search(r"\.R\d+$", pid)):
-                        own_rids.add(pid)
-        except OSError:
-            pass
-
-    with _OWN_REDS_CACHE_LOCK:
-        _OWN_REDS_CACHE[cache_key] = (sig, set(own_rids))
-    return own_rids
+        for h in decl_hs:
+            leaf_id = f"{rid}.{h}"
+            if leaf_id in proved_ids:
+                continue
+            if has_proofs_dir and (proofs_dir / f"{leaf_id}.lean").is_file():
+                continue
+            child_rids = children_map.get(leaf_id) or ()
+            if any(
+                _is_own_reduction_closed(
+                    crid,
+                    own_declared,
+                    proved_ids,
+                    proofs_dir,
+                    has_proofs_dir,
+                    _memo,
+                    _visiting,
+                    children_map,
+                ) is True
+                for crid in child_rids
+            ):
+                continue
+            _memo[rid] = False
+            return False
+        _memo[rid] = True
+        return True
+    finally:
+        _visiting.discard(rid)
 
 
 def _find_stranded_step_ids(
@@ -1612,7 +1763,8 @@ def _find_stranded_step_ids(
     """Identify step proofs that are unattributable (dead/skipped tree or unclosed split with no active sibling)."""
     from . import claims, discover
 
-    own_rids = _collect_own_reduction_rids(cfg)
+    own_declared = _collect_own_reduction_declared_hs(cfg)
+    children_by_leaf = _build_reduction_children_index(own_declared)
     skip_idx = claims.load_skip_index(cfg)
     try:
         twins_map = discover.load_twins_map(cfg.paths.oma_root)
@@ -1638,8 +1790,11 @@ def _find_stranded_step_ids(
         if _STEP_LEAF_ID_RE.match(k) and _entry_is_dead_tree(val)
     }
     our_hs_by_rid: dict[str, set[str]] = {}
+    proved_ids: set[str] = set(credited_ids)
     for p in proofs:
         pid = str(p.get("problem_id") or "")
+        if pid:
+            proved_ids.add(pid)
         m = _STEP_LEAF_ID_RE.match(pid)
         if m:
             our_hs_by_rid.setdefault(m.group(1), set()).add(m.group(2))
@@ -1666,6 +1821,7 @@ def _find_stranded_step_ids(
 
     proofs_dir = cfg.paths.oma_root / "proofs"
     has_proofs_dir = proofs_dir.is_dir() and not is_link_or_junction(proofs_dir)
+    closed_memo: dict[str, bool | None] = {}
     stranded: set[str] = set()
     for p in proofs:
         if not p.get("is_step"):
@@ -1678,8 +1834,19 @@ def _find_stranded_step_ids(
         root = _ROOT_FROM_STEP_RE.sub("", pid)
         if has_proofs_dir and root and (proofs_dir / f"{root}.lean").is_file():
             continue
-        if rid and rid in own_rids and len(our_hs_by_rid.get(rid, set())) == 1:
-            if rid not in active_rids:
+        if rid and rid in own_declared:
+            closed_state = _is_own_reduction_closed(
+                rid,
+                own_declared,
+                proved_ids,
+                proofs_dir,
+                has_proofs_dir,
+                closed_memo,
+                set(),
+                children_by_leaf,
+            )
+            is_unclosed = (closed_state is False) or (closed_state is None and len(our_hs_by_rid.get(rid, set())) == 1)
+            if is_unclosed and rid not in active_rids:
                 stranded.add(pid)
                 continue
         if root and claims.is_problem_skipped(cfg, root, skip_index=skip_idx, twins_map=twins_map):
