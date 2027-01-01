@@ -375,32 +375,35 @@ def _query_runtime_contracts(
     isolated: bool,
 ) -> dict[str, Any]:
     """Dynamically derive MCP tools, expected daemons, static web assets, version, and data prefix."""
-    script = (
-        "import importlib, json, pkgutil, sys, sysconfig; "
-        "from pathlib import Path; "
-        "import lts_fleet; "
-        "imported_mods = []; "
-        "for _mod in pkgutil.walk_packages(lts_fleet.__path__, prefix='lts_fleet.'): "
-        "  importlib.import_module(_mod.name); imported_mods.append(_mod.name); "
-        "from lts_fleet.config import FleetConfig; "
-        "from lts_fleet.daemon_ctl import expected_daemons; "
-        "from lts_fleet.gui_server import _STATIC_ASSETS, _WEB_DIR; "
-        "from lts_fleet.mcp_server import _build_tool_definitions, SERVER_NAME; "
-        "cfg = FleetConfig.load(explicit_path=sys.argv[1]); "
-        "tools = [t['name'] for t in _build_tool_definitions()]; "
-        "daemons = [d.name for d in expected_daemons(cfg)]; "
-        "static_sizes = {k: (Path(_WEB_DIR) / v[0]).stat().st_size for k, v in _STATIC_ASSETS.items()}; "
-        "print(json.dumps({"
-        "'version': lts_fleet.__version__, "
-        "'file': str(Path(lts_fleet.__file__).resolve()), "
-        "'data_prefix': str(Path(sysconfig.get_path('data')).resolve()), "
-        "'server_name': SERVER_NAME, "
-        "'imported_module_count': len(imported_mods), "
-        "'mcp_tools': tools, "
-        "'expected_daemons': daemons, "
-        "'static_assets': sorted(_STATIC_ASSETS.keys()), "
-        "'static_sizes': static_sizes"
-        "}))"
+    script = "\n".join(
+        [
+            "import importlib, json, pkgutil, sys, sysconfig",
+            "from pathlib import Path",
+            "import lts_fleet",
+            "imported_mods = []",
+            "for _mod in pkgutil.walk_packages(lts_fleet.__path__, prefix='lts_fleet.'):",
+            "    importlib.import_module(_mod.name)",
+            "    imported_mods.append(_mod.name)",
+            "from lts_fleet.config import FleetConfig",
+            "from lts_fleet.daemon_ctl import expected_daemons",
+            "from lts_fleet.gui_server import _STATIC_ASSETS, _WEB_DIR",
+            "from lts_fleet.mcp_server import _build_tool_definitions, SERVER_NAME",
+            "cfg = FleetConfig.load(explicit_path=sys.argv[1])",
+            "tools = [t['name'] for t in _build_tool_definitions()]",
+            "daemons = [d.name for d in expected_daemons(cfg)]",
+            "static_sizes = {k: (Path(_WEB_DIR) / v[0]).stat().st_size for k, v in _STATIC_ASSETS.items()}",
+            "print(json.dumps({",
+            "    'version': lts_fleet.__version__,",
+            "    'file': str(Path(lts_fleet.__file__).resolve()),",
+            "    'data_prefix': str(Path(sysconfig.get_path('data')).resolve()),",
+            "    'server_name': SERVER_NAME,",
+            "    'imported_module_count': len(imported_mods),",
+            "    'mcp_tools': tools,",
+            "    'expected_daemons': daemons,",
+            "    'static_assets': sorted(_STATIC_ASSETS.keys()),",
+            "    'static_sizes': static_sizes,",
+            "}))",
+        ]
     )
     flags = ["-I", "-X", "utf8"] if isolated else ["-X", "utf8"]
     out = subprocess.check_output(
