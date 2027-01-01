@@ -281,8 +281,8 @@ def build_blind_evidence_packet(
     cfg: FleetConfig,
     *,
     since_epoch: float = 0.0,
-    max_bundles: int = 10,
-    max_rescues: int = 5,
+    max_bundles: int = 8,
+    max_rescues: int = 4,
     max_bytes: int = 36000,
     rng_seed: int | None = None,
 ) -> dict[str, Any]:
@@ -394,7 +394,7 @@ def build_blind_evidence_packet(
             "depth": rec["depth"],
             "items_count": len(rec["item_ids"]),
         }
-        stmt = _read_parent_statement(cfg, primary_id, worker_raw=rec["solver_raw"], max_chars=900)
+        stmt = _read_parent_statement(cfg, primary_id, worker_raw=rec["solver_raw"], max_chars=700)
         parts = [
             f"### {bid} (depth={rec['depth']}, status={'UNCLOSED_REDUCTION' if rec['stratum'] == 'unclosed' else 'CLOSED'}, files={len(rec['item_ids'])})"
         ]
@@ -402,12 +402,12 @@ def build_blind_evidence_packet(
             parts.append(f"Unproved hypotheses: {'; '.join(rec['unclosed_desc'])}")
         parts.append(f"Parent statement:\n```lean\n{stmt}\n```")
         if rec["reds"]:
-            r_code = _read_lean_snippet(cfg, f"reductions/{rec['reds'][0]}.lean", worker_raw=rec["solver_raw"], max_chars=1500)
+            r_code = _read_lean_snippet(cfg, f"reductions/{rec['reds'][0]}.lean", worker_raw=rec["solver_raw"], max_chars=1200)
             if r_code:
                 parts.append(f"Submitted reduction:\n```lean\n{r_code}\n```")
         proof_ids = [p for p in rec["item_ids"] if p not in rec["reds"]]
         if proof_ids:
-            p_code = _read_lean_snippet(cfg, f"proofs/{proof_ids[0]}.lean", worker_raw=rec["solver_raw"], max_chars=1200)
+            p_code = _read_lean_snippet(cfg, f"proofs/{proof_ids[0]}.lean", worker_raw=rec["solver_raw"], max_chars=900)
             if p_code:
                 parts.append(f"Submitted proof ({len(proof_ids)} proof file(s) in bundle; showing first):\n```lean\n{p_code}\n```")
         bundle_blocks.append("\n".join(parts))
@@ -478,7 +478,7 @@ def build_blind_evidence_packet(
             lp = rescue_dir / lean_name
             if lp.is_file() and not is_link_or_junction(lp):
                 try:
-                    lean_snip = _anonymize_text(lp.read_text(encoding="utf-8", errors="replace"), max_chars=900)
+                    lean_snip = _anonymize_text(lp.read_text(encoding="utf-8", errors="replace"), max_chars=700)
                 except OSError:
                     lean_snip = ""
         rparts = [
@@ -505,7 +505,7 @@ def build_blind_evidence_packet(
         "open_rescues_total": open_rescues_total,
     }
 
-    header = (
+    preamble = (
         "You are an independent, blind mathematical quality critic.\n"
         "You have NO tools and NO fleet throughput, points, worker, or model metadata.\n"
         "Evaluate ONLY whether each sampled Lean submission and saved rescue makes real mathematical "
@@ -513,11 +513,15 @@ def build_blind_evidence_packet(
         "unproved hypotheses, or dead-end open-wall parking.\n\n"
         "## Raw Window Structural Mix\n"
         f"{json.dumps(window_mix, indent=2)}\n\n"
+    )
+    body = (
         "## Sampled Submissions\n"
         + ("\n\n".join(bundle_blocks) if bundle_blocks else "(none)")
         + "\n\n## Sampled Open Rescue Checkpoints\n"
         + ("\n\n".join(rescue_blocks) if rescue_blocks else "(none)")
-        + "\n\n## Output Format (STRICT JSON ONLY, no prose outside JSON)\n"
+    )
+    footer = (
+        "\n\n## Output Format (STRICT JSON ONLY, no prose outside JSON)\n"
         "Return a single JSON object matching:\n"
         "{\n"
         '  "bundles": [{"id": "B1", "label": "CLOSED_PROGRESS|GENUINE_PARTIAL|LATERAL_SETUP|DEAD_END_OR_SUSPECT_H", "reason": "1 concise sentence"}],\n'
@@ -527,8 +531,13 @@ def build_blind_evidence_packet(
         '  "recommended_adjustments": ["1-3 concrete adjustments"]\n'
         "}\n"
     )
-    if len(header.encode("utf-8")) > max_bytes:
-        header = header.encode("utf-8")[: max_bytes - 32].decode("utf-8", errors="ignore") + "\n... [packet capped]\n"
+    preamble_b = preamble.encode("utf-8")
+    body_b = body.encode("utf-8")
+    footer_b = footer.encode("utf-8")
+    if len(preamble_b) + len(body_b) + len(footer_b) > max_bytes:
+        body_budget = max(512, max_bytes - len(preamble_b) - len(footer_b) - 64)
+        body = body_b[:body_budget].decode("utf-8", errors="ignore").rstrip() + "\n... [evidence body capped]"
+    header = preamble + body + footer
 
     return {
         "prompt": header,
@@ -821,7 +830,7 @@ def invoke_blind_critic_cli(
     binary: str,
     model: str,
     effort: str = DEFAULT_CRITIC_EFFORT,
-    timeout_sec: float = 180.0,
+    timeout_sec: float = 360.0,
 ) -> dict[str, Any]:
     """Run one stateless zero-tool CLI call in an isolated empty temp dir and parse its JSON."""
     from .harnesses import dispatch

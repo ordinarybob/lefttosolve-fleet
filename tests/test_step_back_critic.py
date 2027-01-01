@@ -234,6 +234,14 @@ class StepBackCriticAndGuardsTests(unittest.TestCase):
         self.assertIn('"unclosed_reductions": 8', pkt["prompt"])
         self.assertEqual(pkt["majority_harness"], "codex")
 
+        # Tight max_bytes must never truncate the Output Format JSON schema footer
+        pkt_tight = step_back_critic.build_blind_evidence_packet(
+            self.cfg, since_epoch=0.0, max_bundles=6, max_rescues=2, max_bytes=2500, rng_seed=7
+        )
+        self.assertIn("## Output Format (STRICT JSON ONLY, no prose outside JSON)", pkt_tight["prompt"])
+        self.assertIn('"recommended_adjustments"', pkt_tight["prompt"])
+        self.assertIn("[evidence body capped]", pkt_tight["prompt"])
+
         # Deterministic weighting (Trap #1): same 50/50 bad labels -> RED on 90%-unclosed window, GREEN on 95%-closed window
         same_raw = {
             "bundles": [
