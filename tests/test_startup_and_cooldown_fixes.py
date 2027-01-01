@@ -339,6 +339,51 @@ class TestStartupAndCooldownFixes(unittest.TestCase):
         self.assertEqual(r3.get("status"), "cooldown")
         self.assertEqual(m_sync.call_count, 1)
 
+    def test_run_oma_send_sets_adaptive_batch_send_limit_and_respects_env_override(self) -> None:
+        from lts_fleet import submitter
+        from lts_fleet.resources import ManagedProcResult
+
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        sub_fc = self.cfg.paths.submitter_fc("submitter")
+        (sub_oma / "tools").mkdir(parents=True, exist_ok=True)
+        (sub_oma / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        captured: list[str | None] = []
+
+        def _fake_send(cmd, **kwargs):
+            if "send" in cmd:
+                captured.append((kwargs.get("env") or {}).get("OMA_BATCH_SEND_LIMIT"))
+            return ManagedProcResult(0, "ok", "")
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "OMA_BATCH_SEND_LIMIT"}
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(FleetConfig, "resolve_bash", return_value="bash"),
+            mock.patch("lts_fleet.submitter.run_managed_subprocess", side_effect=_fake_send),
+            mock.patch("lts_fleet.submitter.seed_oma_upstream_ref"),
+            mock.patch("lts_fleet.submitter._try_sync_fork_upstream"),
+        ):
+            submitter._run_oma_send(self.cfg, sub_oma, sub_fc, watchdog_sec=300, skip_pre_fetch=True)
+            submitter._run_oma_send(
+                self.cfg, sub_oma, sub_fc, watchdog_sec=300, skip_pre_fetch=True, batch_send_limit=8
+            )
+            submitter._run_oma_send(
+                self.cfg, sub_oma, sub_fc, watchdog_sec=300, skip_pre_fetch=True, batch_send_limit=4
+            )
+        self.assertEqual(captured, ["15", "8", "4"])
+
+        captured.clear()
+        with (
+            mock.patch.dict(os.environ, {"OMA_BATCH_SEND_LIMIT": "25"}, clear=False),
+            mock.patch.object(FleetConfig, "resolve_bash", return_value="bash"),
+            mock.patch("lts_fleet.submitter.run_managed_subprocess", side_effect=_fake_send),
+            mock.patch("lts_fleet.submitter.seed_oma_upstream_ref"),
+            mock.patch("lts_fleet.submitter._try_sync_fork_upstream"),
+        ):
+            submitter._run_oma_send(
+                self.cfg, sub_oma, sub_fc, watchdog_sec=300, skip_pre_fetch=True, batch_send_limit=4
+            )
+        self.assertEqual(captured, ["25"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4221,6 +4221,7 @@ def _run_oma_send(
     *,
     sync_fork: bool = False,
     skip_pre_fetch: bool = False,
+    batch_send_limit: int | None = None,
 ) -> tuple[int, str]:
     """Run upstream `oma.sh send` with process-tree timeout cleanup, dual lockdir cleanup, fork sync, and CRLF fix."""
     reload_fn = getattr(cfg, "reload_if_changed", None)
@@ -4346,6 +4347,9 @@ def _run_oma_send(
     if "OMA_GIT_TIMEOUT" not in os.environ:
         env["OMA_GIT_TIMEOUT"] = str(max(180, min(240, int(watchdog_sec) - 30)))
     env.setdefault("OMA_HINT_SECONDS", "15")
+    if "OMA_BATCH_SEND_LIMIT" not in os.environ:
+        eff_batch_limit = 15 if batch_send_limit is None else max(4, min(50, int(batch_send_limit)))
+        env["OMA_BATCH_SEND_LIMIT"] = str(eff_batch_limit)
     if pre_rem_url and pre_rem_url.startswith("https://") and (sub_is_shallow or sub_is_blobless):
         norm_url = pre_rem_url if pre_rem_url.endswith(".git") else f"{pre_rem_url}.git"
         env["LTS_OMA_FAST_UPSTREAM_URL"] = norm_url
@@ -7339,13 +7343,25 @@ def run_submitter_daemon(
                     )
                     print(f"[{utc_now_iso()}] [{safe_sub}] FLUSHING {unsent} file(s) (queue={q_cnt}, sending={s_cnt})...", flush=True)
                     t0 = time.monotonic()
+                    adaptive_limit = 15 if send_consec_fails <= 0 else (8 if send_consec_fails == 1 else 4)
                     if need_fork_sync:
                         src_rc, send_out = _run_oma_send(
-                            cfg, sub_oma, sub_fc, watchdog_sec, sync_fork=True, skip_pre_fetch=skip_pf
+                            cfg,
+                            sub_oma,
+                            sub_fc,
+                            watchdog_sec,
+                            sync_fork=True,
+                            skip_pre_fetch=skip_pf,
+                            batch_send_limit=adaptive_limit,
                         )
                     else:
                         src_rc, send_out = _run_oma_send(
-                            cfg, sub_oma, sub_fc, watchdog_sec, skip_pre_fetch=skip_pf
+                            cfg,
+                            sub_oma,
+                            sub_fc,
+                            watchdog_sec,
+                            skip_pre_fetch=skip_pf,
+                            batch_send_limit=adaptive_limit,
                         )
                     el = round(time.monotonic() - t0, 1)
                     post_digest = _batch_state_digest(batch_dir)
