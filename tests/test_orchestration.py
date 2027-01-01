@@ -5666,7 +5666,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         from lts_fleet.config import MAX_SUBMITTERS
         from lts_fleet.hygiene import _reconcile_elastic_submitters
 
-        self.assertEqual(MAX_SUBMITTERS, 16)
+        self.assertEqual(MAX_SUBMITTERS, MAX_WORKERS)
         rem_24 = FleetConfig(
             {
                 "schema_version": 2,
@@ -5678,21 +5678,21 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.ws / "rem24" / "fleet.config.json",
         )
         rem_24.paths.ensure_runtime_dirs()
-        self.assertEqual(rem_24.submitter_auto_bounds, (8, 16))
-        self.assertEqual(rem_24.submitter_count, 8)
+        self.assertEqual(rem_24.submitter_auto_bounds, (6, 24))
+        self.assertEqual(rem_24.submitter_count, 6)
 
-        loc_24 = FleetConfig(
-            {
-                "schema_version": 2,
-                "workspace_dir": str(self.ws / "loc24"),
-                "pools": [{"name": "p1", "workers": 24}],
-                "backend": {"provider": "local"},
-                "submission": {"submitters": "auto"},
-            },
-            self.ws / "loc24" / "fleet.config.json",
-        )
-        self.assertLessEqual(loc_24.submitter_auto_bounds[0], 4)
-        self.assertLessEqual(loc_24.submitter_auto_bounds[1], 4)
+        with mock.patch("lts_fleet.resources.compute_budget", return_value=mock.Mock(max_concurrent_compiles=4)):
+            loc_24 = FleetConfig(
+                {
+                    "schema_version": 2,
+                    "workspace_dir": str(self.ws / "loc24"),
+                    "pools": [{"name": "p1", "workers": 24}],
+                    "backend": {"provider": "local"},
+                    "submission": {"submitters": "auto"},
+                },
+                self.ws / "loc24" / "fleet.config.json",
+            )
+            self.assertEqual(loc_24.submitter_auto_bounds, (4, 4))
 
         def _recs(n: int) -> list[dict[str, Any]]:
             return [
@@ -5700,33 +5700,58 @@ class FleetOrchestrationTests(unittest.TestCase):
                 for i in range(1, n + 1)
             ]
 
-        # 1) Scale UP on pending >= 10 (10 -> +1 => 9)
         now_t = 1799100000.0
-        for idx in range(10):
-            (rem_24.paths.handoff_pending / f"{int(now_t) - 60}_{idx}_a_solver-a_p{idx}.json").write_text("{}", encoding="utf-8")
+        # 0) Same-root chained pending tickets behind active processing root must NOT scale up
+        (rem_24.paths.handoff_processing / f"submitter__{int(now_t) - 60}_0_a_solver-a_oeis-a999__atomic.json").write_text(
+            json.dumps({"problem_id": "oeis-a999.R1.H1"}), encoding="utf-8"
+        )
+        for idx in range(8):
+            (rem_24.paths.handoff_pending / f"{int(now_t) - 20}_{idx}_a_solver-a_oeis-a999.R1.H{idx + 2}.json").write_text(
+                json.dumps({"problem_id": f"oeis-a999.R1.H{idx + 2}"}), encoding="utf-8"
+            )
+        with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(6)), \
+             mock.patch("lts_fleet.daemon_ctl.up_fleet", return_value={"ok": True}) as m_up_same:
+            r_same = _reconcile_elastic_submitters(rem_24, now=now_t, halt={}, prov_live=False)
+        self.assertNotEqual(r_same.get("action"), "scale_up")
+        m_up_same.assert_not_called()
+        for pf in list(rem_24.paths.handoff_pending.glob("*.json")) + list(rem_24.paths.handoff_processing.glob("*.json")):
+            pf.unlink()
 
-        with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(8)), \
-             mock.patch("lts_fleet.daemon_ctl.up_fleet", return_value={"ok": True}) as m_up:
+        # 1) Scale UP proportionally on distinct-root actionable backlog (6 processing + 6 pending -> step=3 => 9)
+        for idx in range(6):
+            (rem_24.paths.handoff_processing / f"submitter__{int(now_t) - 60}_{idx}_a_solver-a_busy{idx}.json").write_text(
+                json.dumps({"problem_id": f"oeis-b100{idx}"}), encoding="utf-8"
+            )
+            (rem_24.paths.handoff_pending / f"{int(now_t) - 60}_{idx}_a_solver-a_p{idx}.json").write_text(
+                json.dumps({"problem_id": f"oeis-a100{idx}"}), encoding="utf-8"
+            )
+
+        fake_host = mock.Mock(avail_ram_gb=40.0, total_ram_gb=64.0)
+        fake_budget = mock.Mock(reserve_ram_gb=8.0)
+        with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(6)), \
+             mock.patch("lts_fleet.daemon_ctl.up_fleet", return_value={"ok": True}) as m_up, \
+             mock.patch("lts_fleet.resources.probe_host", return_value=fake_host), \
+             mock.patch("lts_fleet.hygiene.compute_budget", return_value=fake_budget):
             r_up = _reconcile_elastic_submitters(rem_24, now=now_t, halt={}, prov_live=False)
         self.assertEqual(r_up["action"], "scale_up")
-        self.assertEqual((r_up["from"], r_up["to"]), (8, 9))
+        self.assertEqual((r_up["from"], r_up["to"]), (6, 9))
         self.assertEqual(rem_24.submitter_count, 9)
         m_up.assert_called_once()
 
         # 2) Clear pending & processing, start idle timer
-        for pf in rem_24.paths.handoff_pending.glob("*.json"):
+        for pf in list(rem_24.paths.handoff_pending.glob("*.json")) + list(rem_24.paths.handoff_processing.glob("*.json")):
             pf.unlink()
         with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(9)):
             r_idle = _reconcile_elastic_submitters(rem_24, now=now_t + 100.0, halt={}, prov_live=False)
         self.assertEqual(r_idle["action"], "idle_timer_started")
 
-        # 3) Defer scale DOWN when submitter-9 has an unsent row in queue.tsv
+        # 3) Defer scale DOWN when submitter-9 has an unsent row in queue.tsv (after 5m idle)
         s9_batch = rem_24.paths.submitter_oma("submitter-9") / ".oma" / "batch"
         s9_batch.mkdir(parents=True, exist_ok=True)
         (s9_batch / "queue.tsv").write_text("1000\tproofs/x.lean\t" + ("a" * 40) + "\tx\tnone\n", encoding="utf-8")
         with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(9)), \
              mock.patch("lts_fleet.daemon_ctl.stop_named_daemon") as m_stop:
-            r_def = _reconcile_elastic_submitters(rem_24, now=now_t + 800.0, halt={}, prov_live=False)
+            r_def = _reconcile_elastic_submitters(rem_24, now=now_t + 450.0, halt={}, prov_live=False)
         self.assertEqual(r_def["action"], "scale_down_deferred_unsent")
         self.assertEqual(r_def["submitter"], "submitter-9")
         m_stop.assert_not_called()
@@ -5735,7 +5760,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         (s9_batch / "queue.tsv").write_text("", encoding="utf-8")
         with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=_recs(9)), \
              mock.patch("lts_fleet.daemon_ctl.stop_named_daemon", return_value={"ok": True}) as m_stop2:
-            r_dn = _reconcile_elastic_submitters(rem_24, now=now_t + 850.0, halt={}, prov_live=False)
+            r_dn = _reconcile_elastic_submitters(rem_24, now=now_t + 500.0, halt={}, prov_live=False)
         self.assertEqual(r_dn["action"], "scale_down")
         self.assertEqual((r_dn["from"], r_dn["to"], r_dn["stopped"]), (9, 8, "submitter-9"))
         self.assertEqual(rem_24.submitter_count, 8)
@@ -5753,7 +5778,7 @@ class FleetOrchestrationTests(unittest.TestCase):
 
         # 6) Orphaned excess submitters above elastic count=10 skip busy submitter-12, reap idle submitter-11, then reap submitter-12 once empty
         es_path = rem_24.paths.elastic_submitters_file
-        es_path.write_text(json.dumps({"count": 10, "base": 8, "ceiling": 12, "last_scale_epoch": now_t, "idle_since_epoch": now_t}), encoding="utf-8")
+        es_path.write_text(json.dumps({"count": 10, "base": 6, "ceiling": 24, "last_scale_epoch": now_t, "idle_since_epoch": now_t}), encoding="utf-8")
         s12_batch = rem_24.paths.submitter_oma("submitter-12") / ".oma" / "batch"
         s12_batch.mkdir(parents=True, exist_ok=True)
         (s12_batch / "queue.tsv").write_text("1000\tproofs/y.lean\t" + ("b" * 40) + "\ty\tnone\n", encoding="utf-8")

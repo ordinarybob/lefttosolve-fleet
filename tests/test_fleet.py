@@ -1604,36 +1604,66 @@ class FleetCoreTests(unittest.TestCase):
             normalize_pools([{"name": "p1", "tier": "invalid_tier", "workers": 1}])
         with self.assertRaises(ValueError):
             normalize_pools([{"name": "p1", "on_quota_hit": "ignore_quota", "workers": 1}])
+        from lts_fleet.config import MAX_SUBMITTERS
+
         with self.assertRaises(ValueError):
-            FleetConfig({"schema_version": 2, "submission": {"submitters": 17}}, self.ws / "bad_sub.json")
+            FleetConfig({"schema_version": 2, "submission": {"submitters": MAX_SUBMITTERS + 1}}, self.ws / "bad_sub.json")
         ok_16 = FleetConfig({"schema_version": 2, "submission": {"submitters": 16}}, self.ws / "ok_sub_16.json")
         self.assertEqual(ok_16.submitter_count, 16)
+        ok_max = FleetConfig({"schema_version": 2, "submission": {"submitters": MAX_SUBMITTERS}}, self.ws / "ok_sub_max.json")
+        self.assertEqual(ok_max.submitter_count, MAX_SUBMITTERS)
         with self.assertRaises(ValueError):
             FleetConfig({"schema_version": 2, "submission": {"submitters": True}}, self.ws / "bad_sub_b.json")
         with self.assertRaises(ValueError):
             FleetConfig({"schema_version": 2, "submission": {"submitters": "bogus"}}, self.ws / "bad_sub_s.json")
 
-        # submission.submitters = "auto" scales by worker count & backend locality
-        for provider, workers, expected in (
-            ("local", 4, 1),
-            ("local", 6, 2),
-            ("local", 16, 3),
-            ("local", 20, 4),
-            ("ssh", 4, 1),
-            ("ssh", 5, 2),
-            ("ssh", 12, 4),
-            ("ssh", 24, 8),
+        # submission.submitters = "auto" scales continuously by worker count & capacity
+        self.assertEqual(MAX_SUBMITTERS, MAX_WORKERS)
+        for workers, exp_bounds in (
+            (1, (1, 1)),
+            (4, (1, 4)),
+            (8, (2, 8)),
+            (12, (3, 12)),
+            (24, (6, 24)),
+            (48, (12, 48)),
+            (64, (16, 64)),
         ):
             auto_cfg = FleetConfig(
                 {
                     "schema_version": 2,
                     "pools": [{"name": "default", "workers": workers}],
-                    "backend": {"provider": provider},
+                    "backend": {"provider": "ssh"},
                     "submission": {"submitters": "auto"},
                 },
-                self.ws / f"auto_{provider}_{workers}.json",
+                self.ws / f"auto_ssh_{workers}.json",
             )
-            self.assertEqual(auto_cfg.submitter_count, expected)
+            self.assertEqual(auto_cfg.submitter_auto_bounds, exp_bounds)
+            self.assertEqual(auto_cfg.submitter_count, exp_bounds[0])
+
+        capped_cfg = FleetConfig(
+            {
+                "schema_version": 2,
+                "pools": [{"name": "default", "workers": 48}],
+                "backend": {"provider": "ssh", "options": {"max_slots": 10}},
+                "submission": {"submitters": "auto"},
+            },
+            self.ws / "auto_ssh_capped.json",
+        )
+        self.assertEqual(capped_cfg.submitter_auto_bounds, (10, 10))
+
+        # Local backend derives bounds from local compile slots with no hardcoded cap of 4
+        fake_budget = mock.Mock(max_concurrent_compiles=10)
+        with mock.patch("lts_fleet.resources.compute_budget", return_value=fake_budget):
+            loc_cfg = FleetConfig(
+                {
+                    "schema_version": 2,
+                    "pools": [{"name": "default", "workers": 24}],
+                    "backend": {"provider": "local"},
+                    "submission": {"submitters": "auto"},
+                },
+                self.ws / "auto_local_24.json",
+            )
+            self.assertEqual(loc_cfg.submitter_auto_bounds, (4, 10))
         with self.assertRaises(ValueError):
             FleetConfig({"schema_version": 1, "pools": [{"name": "default", "workers": 1}]}, self.ws / "bad_sv.json")
 

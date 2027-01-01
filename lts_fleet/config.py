@@ -98,7 +98,7 @@ safe_finite_float = _safe_finite_float
 
 DEFAULT_COMPILE_WORKER_PORT: int = 8790
 DEFAULT_ARMADA_PORT: int = 8795
-MAX_SUBMITTERS: int = 16
+MAX_SUBMITTERS: int = MAX_WORKERS
 STALE_LOCK_SEC: float = 1800.0
 _MIN_PIDLESS_GIT_LOCK_STALE_SEC: float = 600.0
 VALID_ARMADA_ROLES: tuple[str, ...] = (
@@ -4324,33 +4324,34 @@ class FleetConfig:
                 if isinstance(backend, dict)
                 else "local"
             )
-            workers = self.worker_count
+            workers = max(1, int(self.worker_count))
             if provider == "local":
-                if workers >= 20:
-                    base = 4
-                elif workers >= 16:
-                    base = 3
-                elif workers >= 6:
-                    base = 2
+                res_cfg = self.data.get("resources") if isinstance(self.data.get("resources"), dict) else {}
+                raw_slots = res_cfg.get("max_concurrent_compiles")
+                if _is_real_int(raw_slots) and int(raw_slots) > 0:
+                    local_slots = int(raw_slots)
                 else:
-                    base = 1
-                ceiling = min(4, max(base, workers // 4))
-                return (base, ceiling)
-            if workers < 5:
-                base = 1
-            else:
-                base = max(2, min(12, int((workers + 1) // 3)))
-            ceiling = min(
-                MAX_SUBMITTERS,
-                max(base, (workers * 2) // 3 if workers >= 16 else (workers + 1) // 2),
-            )
+                    try:
+                        from .resources import compute_budget
+
+                        local_slots = max(
+                            1,
+                            int(
+                                compute_budget(
+                                    self.aggressiveness,
+                                    overrides=res_cfg,
+                                ).max_concurrent_compiles
+                            ),
+                        )
+                    except Exception:
+                        local_slots = max(1, math.ceil(workers / 4))
+                local_cap = max(1, min(MAX_SUBMITTERS, workers, local_slots))
+                base = max(1, min(local_cap, math.ceil(workers / 6)))
+                return (base, local_cap)
             remote_slots = self._known_remote_slot_count()
-            if remote_slots is not None:
-                cap = max(1, min(MAX_SUBMITTERS, remote_slots))
-                base = min(base, cap)
-                ceiling = min(ceiling, cap)
-                if ceiling < base:
-                    ceiling = base
+            hard_cap = max(1, min(MAX_SUBMITTERS, remote_slots)) if remote_slots is not None else MAX_SUBMITTERS
+            base = max(1, min(hard_cap, math.ceil(workers / 4)))
+            ceiling = max(base, min(hard_cap, workers))
             return (base, ceiling)
 
     @property

@@ -649,7 +649,7 @@ class SelfHealingAndProfileTests(unittest.TestCase):
         rep_chain = overseer.run_audit(self.cfg, read_only=True)
         self.assertFalse(any(f.startswith("BACKLOG_PRESSURE") for f in rep_chain["fleet_flags"]), rep_chain["fleet_flags"])
 
-        # 24-worker remote config allows auto submitter ceiling up to 16
+        # Remote configs scale continuously with worker count (no hardcoded ceiling of 16)
         big_cfg = FleetConfig(
             {
                 "schema_version": 2,
@@ -663,7 +663,21 @@ class SelfHealingAndProfileTests(unittest.TestCase):
             },
             self.root / "big.json",
         )
-        self.assertEqual(big_cfg.submitter_auto_bounds[1], 16)
+        self.assertEqual(big_cfg.submitter_auto_bounds, (6, 24))
+        huge_cfg = FleetConfig(
+            {
+                "schema_version": 2,
+                "github_handle": "demo-user",
+                "backend": {"provider": "ssh"},
+                "submission": {"submitters": "auto"},
+                "pools": [
+                    {"name": "p1", "harness": "codex", "workers": 24},
+                    {"name": "p2", "harness": "claude-code", "workers": 24},
+                ],
+            },
+            self.root / "huge.json",
+        )
+        self.assertEqual(huge_cfg.submitter_auto_bounds, (12, 48))
 
     def test_claude_session_match_headless_bootstrap_and_workspace_priority(self) -> None:
         from lts_fleet import transcript_feed
@@ -701,11 +715,12 @@ class SelfHealingAndProfileTests(unittest.TestCase):
         os.utime(target_jsonl, (now - 100.0, now - 100.0))
 
         # Create 25 newer JSONL files in an unrelated project dir (must NOT crowd out ws_proj!)
-        other_proj = proj_root / "C--Unrelated-Project"
+        other_proj = proj_root / "Unrelated-Project"
         other_proj.mkdir(parents=True, exist_ok=True)
+        other_ws = str(self.root / "unrelated_project")
         for i in range(25):
             fp = other_proj / f"other-{i}.jsonl"
-            fp.write_text(json.dumps({"type": "user", "cwd": "C:\\Unrelated\\Project"}) + "\n", encoding="utf-8")
+            fp.write_text(json.dumps({"type": "user", "cwd": other_ws}) + "\n", encoding="utf-8")
             os.utime(fp, (now - i, now - i))
 
         with (

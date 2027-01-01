@@ -3692,9 +3692,61 @@ def _reconcile_elastic_submitters(
         pending_files, processing_cnt, scan_ok = _read_pending_and_processing()
         if not scan_ok:
             return {"skipped": "handoff_scan_failed"}
+
+        def _ticket_root_id(pf: Path, meta: dict[str, Any] | None) -> str:
+            pid = ""
+            if isinstance(meta, dict):
+                pid = str(meta.get("problem_id") or meta.get("problem") or "").strip()
+                if not pid:
+                    raw_items = meta.get("items")
+                    if isinstance(raw_items, list) and raw_items:
+                        first = raw_items[0]
+                        pid = (
+                            str(first.get("problem_id") or first.get("problem") or "").strip()
+                            if isinstance(first, dict)
+                            else str(first or "").strip()
+                        )
+            if not pid:
+                stem = pf.stem
+                if "__" in stem:
+                    parts = stem.split("__")
+                    if len(parts) >= 2 and parts[-1] == "atomic":
+                        stem = parts[-2]
+                    elif len(parts) >= 2:
+                        stem = parts[1]
+                m_sol = re.search(r"solver-[a-z0-9_-]+_(.+)$", stem, re.I)
+                pid = m_sol.group(1) if m_sol else stem
+            ancs = claims.ancestor_ids(pid)
+            if ancs:
+                return ancs[-1]
+            return claims.clean_problem_id(pid) or pf.stem
+
+        processing_roots: set[str] = set()
+        pr_dir = cfg.paths.handoff_processing
+        if pr_dir.is_dir() and not is_link_or_junction(cfg.paths.handoff_dir) and not is_link_or_junction(pr_dir):
+            try:
+                for prf in pr_dir.glob("*.json"):
+                    if is_link_or_junction(prf):
+                        continue
+                    processing_roots.add(_ticket_root_id(prf, _read_json_dict(prf)))
+            except OSError:
+                pass
+
         pending_cnt = len(pending_files)
-        oldest_pending_sec = 0.0
+        actionable_pending_cnt = 0
+        actionable_pending_roots: set[str] = set()
+        oldest_actionable_pending_sec = 0.0
         for pf in pending_files:
+            meta = _read_json_dict(pf)
+            if isinstance(meta, dict):
+                retry_after = _finite_float(meta.get("_next_retry_epoch"), 0.0, min_value=0.0)
+                if retry_after > now:
+                    continue
+            root_id = _ticket_root_id(pf, meta)
+            if root_id in processing_roots:
+                continue
+            actionable_pending_cnt += 1
+            actionable_pending_roots.add(root_id)
             lead = pf.name.split("_", 1)[0]
             p_ts: float | None = None
             if lead.isdigit():
@@ -3706,8 +3758,8 @@ def _reconcile_elastic_submitters(
                     p_ts = None
             if p_ts is not None:
                 age_s = max(0.0, now - p_ts)
-                if age_s > oldest_pending_sec:
-                    oldest_pending_sec = age_s
+                if age_s > oldest_actionable_pending_sec:
+                    oldest_actionable_pending_sec = age_s
 
         excess_running = [
             s for s in sorted(running_subs, key=_submitter_index, reverse=True)
@@ -3739,26 +3791,68 @@ def _reconcile_elastic_submitters(
             daemon_ctl.up_fleet(cfg, only="submitter", startup_wait_sec=0.5)
             return {"action": "reconcile_up", "target": cur_count}
 
-        if (pending_cnt >= 10 or oldest_pending_sec >= 300.0) and cur_count < ceiling and (now - last_scale_epoch) >= 90.0:
-            step = 2 if pending_cnt >= 25 else 1
-            new_count = min(ceiling, cur_count + step)
-            _save_state_unlocked(
-                new_count,
-                last_scale=now,
-                idle_since=0.0,
-                reason=f"backlog pending={pending_cnt} oldest={round(oldest_pending_sec / 60.0, 1)}m",
-            )
-            daemon_ctl.up_fleet(cfg, only="submitter", startup_wait_sec=0.5)
-            log_event(
-                cfg,
-                "hygiene",
-                "elastic_submitters_scaled_up",
-                touch_hb=False,
-                from_count=cur_count,
-                to_count=new_count,
-                pending=pending_cnt,
-            )
-            return {"action": "scale_up", "from": cur_count, "to": new_count, "pending": pending_cnt}
+        if (
+            cur_count < ceiling
+            and (now - last_scale_epoch) >= 90.0
+            and actionable_pending_roots
+            and (actionable_pending_cnt >= max(2, cur_count) or oldest_actionable_pending_sec >= 180.0)
+        ):
+            ram_ok = True
+            try:
+                from .resources import probe_host
+
+                hsnap = probe_host()
+                hbud = compute_budget(cfg.aggressiveness, host=hsnap, overrides=cfg.data.get("resources"))
+                if hsnap.avail_ram_gb > 0.0 and hsnap.avail_ram_gb < hbud.reserve_ram_gb:
+                    ram_ok = False
+            except Exception:
+                ram_ok = True
+            if ram_ok:
+                step = max(
+                    1,
+                    min(
+                        4,
+                        ceiling - cur_count,
+                        max(1, (len(actionable_pending_roots) + 1) // 2)
+                        if actionable_pending_cnt >= max(2, cur_count)
+                        else 1,
+                    ),
+                )
+                new_count = min(ceiling, cur_count + step)
+                if oldest_actionable_pending_sec < 180.0:
+                    root_cap = max(cur_count, len(processing_roots) + len(actionable_pending_roots))
+                    new_count = min(new_count, ceiling, root_cap)
+                if new_count > cur_count:
+                    _save_state_unlocked(
+                        new_count,
+                        last_scale=now,
+                        idle_since=0.0,
+                        reason=(
+                            f"backlog actionable={actionable_pending_cnt} "
+                            f"roots={len(actionable_pending_roots)} "
+                            f"oldest={round(oldest_actionable_pending_sec / 60.0, 1)}m"
+                        ),
+                    )
+                    daemon_ctl.up_fleet(cfg, only="submitter", startup_wait_sec=0.5)
+                    log_event(
+                        cfg,
+                        "hygiene",
+                        "elastic_submitters_scaled_up",
+                        touch_hb=False,
+                        from_count=cur_count,
+                        to_count=new_count,
+                        pending=pending_cnt,
+                        actionable_pending=actionable_pending_cnt,
+                        actionable_roots=len(actionable_pending_roots),
+                    )
+                    return {
+                        "action": "scale_up",
+                        "from": cur_count,
+                        "to": new_count,
+                        "pending": pending_cnt,
+                        "actionable_pending": actionable_pending_cnt,
+                        "actionable_roots": len(actionable_pending_roots),
+                    }
 
         if cur_count > base:
             if pending_cnt == 0 and processing_cnt == 0:
@@ -3770,7 +3864,7 @@ def _reconcile_elastic_submitters(
                         reason="drained_waiting_idle_window",
                     )
                     return {"action": "idle_timer_started", "count": cur_count}
-                if (now - idle_since_epoch) >= 600.0 and (now - last_scale_epoch) >= 120.0:
+                if (now - idle_since_epoch) >= 300.0 and (now - last_scale_epoch) >= 120.0:
                     sname = f"submitter-{cur_count}"
                     if _submitter_has_unsent(sname):
                         return {"action": "scale_down_deferred_unsent", "submitter": sname}

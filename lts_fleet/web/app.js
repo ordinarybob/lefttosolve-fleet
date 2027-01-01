@@ -10371,13 +10371,13 @@
     const rawSub = String(getVal("wiz-submitters", "1") || "").trim().toLowerCase();
     const subIsAuto = rawSub === "auto" || Boolean(state.wizardSubmittersAuto && !state.wizardTouched.has("submitters"));
     const subNum = Number(rawSub);
-    const subValid = subIsAuto || (rawSub !== "" && Number.isInteger(subNum) && subNum >= 1 && subNum <= 16);
+    const subValid = subIsAuto || (rawSub !== "" && Number.isInteger(subNum) && subNum >= 1 && subNum <= 64);
     const s3Valid = wValid && subValid;
     let s3 = !s3Valid ? "err" : (state.wizardVisitedSteps.has(3) || isInit ? "done" : "pending");
     let s3Msg = !wValid
       ? "Enter an integer between 1 and 64 parallel solvers."
       : !subValid
-        ? "Enter an integer between 1 and 16 background submitters (or auto)."
+        ? "Enter an integer between 1 and 64 background submitters (or auto)."
         : `✓ ${wNum} solver(s) on ${state.wizardSpeed} mode — ready to review.`;
 
     // Step 4 status
