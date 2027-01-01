@@ -488,6 +488,8 @@ def _is_missing_path_oserror(exc: OSError) -> bool:
 
 def _win32_extended_path(path: Path) -> str:
     raw = os.fspath(path)
+    if os.name != "nt":
+        return raw
     if raw.startswith("\\\\?\\"):
         return raw
     abs_p = os.path.abspath(raw)
@@ -499,7 +501,7 @@ def _win32_extended_path(path: Path) -> str:
 
 
 def _win32_get_file_attributes_reparse(path: Path) -> bool | None:
-    if sys.platform != "win32":
+    if os.name != "nt":
         return None
     try:
         import ctypes
@@ -1519,7 +1521,7 @@ def cleanup_stale_git_and_batch_locks(
 
 
 def _fsync_dir_posix(directory: Path) -> None:
-    if sys.platform == "win32":
+    if os.name == "nt":
         return
     dir_fd: int | None = None
     try:
@@ -1555,7 +1557,7 @@ def replace_with_retry(
     """Replace `dst` with `src`, retrying PermissionError and Windows sharing violations."""
     total_attempts = max(1, int(attempts))
     sleep_base = max(0.0, float(base_sleep_sec))
-    use_ext = sys.platform == "win32" and (len(str(src)) >= 248 or len(str(dst)) >= 248)
+    use_ext = os.name == "nt" and (len(str(src)) >= 248 or len(str(dst)) >= 248)
     src_p = Path(_win32_extended_path(src)) if use_ext else src
     dst_p = Path(_win32_extended_path(dst)) if use_ext else dst
     last_err: OSError | None = None
@@ -1588,7 +1590,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
     open_mode = 0o666 if mode is None else mode
     try:
         fd = os.open(
-            _win32_extended_path(tmp) if sys.platform == "win32" else str(tmp),
+            _win32_extended_path(tmp) if os.name == "nt" else str(tmp),
             open_flags,
             open_mode,
         )
@@ -1599,7 +1601,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
                 os.fsync(f.fileno())
             except OSError:
                 pass
-        if mode is not None and sys.platform != "win32":
+        if mode is not None and os.name != "nt":
             os.chmod(tmp, mode)
         replace_with_retry(tmp, path)
         _fsync_dir_posix(path.parent)
@@ -1627,7 +1629,7 @@ def open_atomic_append_log(path: Path) -> BinaryIO:
     if is_link_or_junction(lp):
         raise OSError(f"Refusing to write log through symlink/junction: {lp}")
 
-    if sys.platform == "win32":
+    if os.name == "nt":
         import ctypes
         from ctypes import wintypes
 
@@ -1710,7 +1712,7 @@ def file_lock(
         raise ValueError(f"Refusing to lock symlink/junction: {lp}")
 
     flags = os.O_CREAT | os.O_RDWR
-    if sys.platform != "win32":
+    if os.name != "nt":
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         fd = os.open(str(lp), flags, 0o600)
@@ -1719,7 +1721,7 @@ def file_lock(
 
     acquired = False
     try:
-        if sys.platform == "win32":
+        if os.name == "nt":
             try:
                 if os.fstat(fd).st_size == 0:
                     os.lseek(fd, 0, os.SEEK_SET)
@@ -1731,7 +1733,7 @@ def file_lock(
         deadline = time.monotonic() + timeout
         while True:
             try:
-                if sys.platform == "win32":
+                if os.name == "nt":
                     os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 else:
@@ -1739,7 +1741,7 @@ def file_lock(
                 acquired = True
                 break
             except (BlockingIOError, PermissionError, OSError) as exc:
-                if sys.platform != "win32":
+                if os.name != "nt":
                     if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                         raise
                 else:
@@ -1756,7 +1758,7 @@ def file_lock(
     finally:
         if acquired:
             try:
-                if sys.platform == "win32":
+                if os.name == "nt":
                     os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
                 else:

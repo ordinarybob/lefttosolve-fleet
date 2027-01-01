@@ -3083,6 +3083,8 @@ class GuiAndPackagingTests(unittest.TestCase):
         # Create local key + .pub
         key_p = ws_dir / "alice_ed25519"
         key_p.write_text("PRIVATE-KEY-PLACEHOLDER\n", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(key_p, 0o600)
         pub_blob = "AAAAC3NzaC1lZDI1NTE5AAAAITestWizardVerifyKeyBlob123456"
         Path(str(key_p) + ".pub").write_text(f"ssh-ed25519 {pub_blob} alice@workstation\n", encoding="utf-8")
 

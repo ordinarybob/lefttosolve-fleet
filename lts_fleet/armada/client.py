@@ -473,6 +473,12 @@ class ArmadaClient:
             raise OSError(f"Refusing to use network/UNC spool_dir: {self.spool_dir}")
         for anc in (self.spool_dir, *self.spool_dir.parents):
             if anc.exists() and is_link_or_junction(anc):
+                if (
+                    sys.platform == "darwin"
+                    and str(anc) in ("/var", "/tmp", "/etc")
+                    and str(anc.resolve()) == f"/private{anc}"
+                ):
+                    continue
                 raise OSError(f"Refusing to use symlink/junction in spool_dir path: {anc}")
         self.spool_dir.mkdir(parents=True, exist_ok=True)
         if is_link_or_junction(self.spool_dir) or is_link_or_junction(self.spool_dir.parent):

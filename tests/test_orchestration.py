@@ -4460,7 +4460,10 @@ class FleetOrchestrationTests(unittest.TestCase):
         (sub_oma / ".git").mkdir(parents=True, exist_ok=True)
 
         corrupt_cfg = FleetConfig.load(explicit_path=self.cfg.config_path, allow_corrupt=True)
-        with mock.patch.object(FleetConfig, "resolve_lake", return_value=None):
+        with (
+            mock.patch.object(FleetConfig, "resolve_lake", return_value=None),
+            mock.patch("lts_fleet.setup_init._bwrap_is_usable", return_value=(False, "disabled")),
+        ):
             rep_ro = collect_doctor_report(corrupt_cfg)
             self.assertEqual(rep_ro["healed"], [])
             rep = collect_doctor_report(corrupt_cfg, auto_heal=True)
@@ -4901,7 +4904,9 @@ class FleetOrchestrationTests(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             th = threading.Thread(target=_waiter, daemon=True)
             th.start()
-            time.sleep(0.1)
+            hb_deadline = time.monotonic() + 1.5
+            while not hb_calls and time.monotonic() < hb_deadline:
+                time.sleep(0.02)
             _release_atomic_fifo_ticket(holder)
             self.assertTrue(done_ev.wait(timeout=3.0))
             th.join(timeout=2.0)
