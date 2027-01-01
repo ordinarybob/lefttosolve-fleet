@@ -1,43 +1,42 @@
 # Roadmap
 
 **Status:** Planned  
-**Scope:** Upcoming runtime and isolation tracks for multi-host Armada execution and OS-level headless solver sandboxing.
+**Scope:** Upcoming work for multi-host Armada execution and OS-level isolation for headless solvers.
 
 ---
 
-## 1. Full Multi-Host Armada Wiring (`lts-fleet node` <-> `ArmadaClient` & Remote Verification Waves)
+## 1. Full Multi-Host Armada Wiring (`lts-fleet node` & Remote Verification)
 
 ### Current Boundary
-- Setup Wizard **Armada** mode configures `backend.provider = "hybrid"` (`HybridBackend`), which offloads Lean 4 compilation and offline checks across local, SSH, and HTTP workers while keeping claim locks, rescues, handoffs, and uploads local.
-- The SQLite-backed `lts-fleet armada` coordinator, `lts-fleet armada add-node` enrollment flow, and `VirtualPluginNodeAdapter` are not yet wired to `HybridBackend`, `ArmadaClient`, or the local submitter pipeline.
+- Choosing **Armada** in the Setup Wizard enables hybrid compile offload across local, SSH, and HTTP workers, while keeping claims, rescues, handoffs, and uploads local.
+- The standalone coordinator (`lts-fleet armada`) and node enrollment flow are not yet connected to hybrid offload, the node client loop, or the local submitter pipeline.
 
 ### Planned Deliverables
 1. **Secret-Safe Node Enrollment & Client Loop:**
-   - Add `--coordinator` and secret-safe join-code input (`--join-code-file`, environment variable, or `--join-code-stdin` — never argv secrets) to `lts-fleet node`.
-   - Wire `ArmadaClient.enroll()`, persistent node bearer token storage (`X-LTS-Node-Token`), heartbeat loop, and spool flushing using `armada.token_env`, `armada.token_file`, `armada.grace_disconnect_sec`, `armada.heartbeat_interval_sec`, `armada.claim_lease_sec`, and `armada.shared_prefix_packets`.
-   - Fall back to the active coordinator URL recorded in coordinator state when `armada.coordinator_url` is empty.
+   - Add coordinator enrollment flags to `lts-fleet node` using a join-code file, environment variable, or stdin (never command-line arguments).
+   - Connect persistent node token storage, heartbeats, and spool flushing using the existing Armada configuration fields.
+   - Fall back to the active coordinator URL saved in local coordinator state when no explicit URL is configured.
 2. **Unified Coordinator Lifecycle & Submission Bridge:**
-   - Move `lts-fleet armada up|down` onto `daemon_ctl.py` (or equivalent `boot_id` + `proc_start` + ownership-token fail-closed shutdown).
-   - Wire `ArmadaCoordinatorServer` `handoff_handler` and `submit_handler` to the local submitter pipeline so `/v1/armada/handoff` and `/v1/armada/submit-atomic` perform real verified submission work rather than advisory-only or null responses.
-   - Define an explicit single-owner failover boundary between standalone `claims/` state and `armada.db` so multi-host mode avoids split-brain state.
-3. **Safe `VirtualPluginNodeAdapter` Wiring:**
-   - Respect `capacity()["ok"]`, bound `health_check()`/`capacity()` calls with timeouts, clamp `slots_active <= slots_total`, include `toolchain_sha256`/RAM/CPU metadata, translate RPC payloads into typed `CompileRequest`/`VerifyRequest`, and enforce `check_only=True` when `offline_check_only_verify` is enabled.
-4. **HTTP Verification Waves & Integration Coverage:**
-   - Wire remote HTTP verification wave dispatch and completion tracking across enrolled nodes with end-to-end multi-host tests covering join, heartbeat loss/grace expiry, drain/revoke, handoff, and recovery.
+   - Manage `lts-fleet armada up|down` with the same restart-safe ownership checks used by the other background daemons.
+   - Connect coordinator handoff and submission endpoints to the local submitter pipeline so enrolled nodes trigger real verified submissions.
+   - Define a clear single-owner failover boundary between standalone workspace claims and the coordinator database to avoid split-brain state.
+3. **Safer Remote Node Adapter & Verification Waves:**
+   - Enforce bounded timeouts on health and capacity checks, respect reported slot limits, carry toolchain/CPU/RAM metadata, and honor check-only verification settings.
+   - Dispatch and track remote HTTP verification waves across enrolled nodes with end-to-end tests covering enrollment, disconnect grace periods, draining, revocation, handoff, and recovery.
 
 ---
 
 ## 2. Headless Solver Isolation
 
 ### Current Baseline (Path & Tool Restrictions)
-- **Codex:** `sandbox_workspace_write.network_access = false` by default in `lts_fleet/harnesses/codex_home.py` (explicit boolean opt-in required via `sandbox_network_access`).
-- **Claude Code:** Balanced path deny rules (`CLAUDE_WORKSPACE_DENY_RULES` in `lts_fleet/harnesses/registry.py`) denying `Read(...)`/`Edit(...)` on `~/.ssh/**`, `~/.codex/**`, `**/.codex_fleet/**`, `**/.env*`, `**/submit.env`, `**/fleet.config*.json`, private key patterns (`*.pem`, `*.key`, `*.ppk`, `*_ed25519`, `*_rsa`, `*_ecdsa`), and `Edit(...)` on `PAUSED.flag`, `PROJECT_PAUSED.flag`, `BLOCKED_EXTERNAL.flag`, `claims/armada_bus.jsonl`, and `claims/strategy.json`.
-- **MCP Role Scope:** `--role solver` enforces a 23-tool positive allowlist (`_SOLVER_ALLOWED_TOOLS` in `lts_fleet/mcp_server.py`) plus sub-action guards restricting `fleet_wedge_action` to `{"status", "detect", "recon"}` (`_SOLVER_WEDGE_ALLOWED_ACTIONS`), `fleet_safety_triggers` to `{"list"}` (`_SOLVER_SAFETY_TRIGGERS_ALLOWED_ACTIONS`), and `fleet_worker_cooldown` against pool-scoped `set`/`clear` and `clear_all=true`.
+- **Codex:** Runs with workspace-write sandboxing and outbound network access turned off by default unless explicitly opted in.
+- **Claude Code:** Blocks reading and editing sensitive credentials, configuration files, and sibling harness folders, and blocks editing pause flags and shared coordinator files.
+- **MCP Role Scope:** Solver sessions receive only the solver tool allowlist and cannot invoke overseer-only actions, modify safety triggers globally, or clear pool-wide cooldowns.
 
 ### Planned Deliverables (OS-Level Sandboxing)
-1. **Claude Code OS-Level Sandboxing:**
-   - Enable OS-native sandboxing (`bubblewrap` on Linux, Seatbelt on macOS, or equivalent host isolation where supported) to constrain filesystem writes and network egress at the process boundary rather than relying solely on tool-level path rules.
-2. **Narrower Solver Command Allowlists:**
-   - Replace broad `Bash` / `PowerShell` allow rules with narrower, audited command prefixes scoped to required solver operations (`lts-fleet`, `lake`, `lean`, safe read-only `git`, and worker-local scratch tooling).
-3. **Cross-Platform Verification Matrix:**
-   - Verify OS-sandboxed solver profiles across Windows, macOS, and Linux so `lts-fleet` MCP calls, `lake`/`lean` compilation, and worker-local scratch operations succeed without regressions while secret paths, coordinator state, and control flags stay unreachable.
+1. **OS-Native Process Sandboxing:**
+   - Constrain filesystem writes and network access at the operating-system boundary (such as `bubblewrap` on Linux, Seatbelt on macOS, or equivalent host isolation where available) rather than relying solely on tool-level deny rules.
+2. **Narrower Shell Command Allowlists:**
+   - Replace broad shell tool access with narrower command prefixes scoped to solver work (`lts-fleet`, `lake`, `lean`, safe read-only `git`, and local scratch scripts).
+3. **Cross-Platform Verification:**
+   - Test sandboxed solver profiles on Windows, macOS, and Linux so MCP calls, Lean compilation, and local scratch work run cleanly while secret paths, coordinator state, and control flags stay unreachable.

@@ -186,7 +186,128 @@ _CODEX_APPX_CACHE: dict[str, tuple[float, str | None]] = {}
 _CODEX_APPX_CACHE_LOCK = threading.Lock()
 _CODEX_APPX_CACHE_TTL_SEC = 3600.0
 _CODEX_APPX_NEGATIVE_TTL_SEC = 600.0
+_CLAUDE_DESKTOP_CACHE: dict[str, tuple[float, str | None]] = {}
+_CLAUDE_DESKTOP_CACHE_LOCK = threading.Lock()
+_CLAUDE_VER_CACHE: dict[tuple[str, int, int], tuple[int, ...]] = {}
+_CLAUDE_VER_RE = re.compile(r"(\d+(?:\.\d+)+)")
 _MSIX_VERSION_RE = re.compile(r"^[^_]+_(\d+(?:\.\d+)*)")
+
+
+def _parse_ver_tuple(text: str) -> tuple[int, ...]:
+    m = _SEMVER_DIR_RE.match((text or "").strip())
+    if not m:
+        return ()
+    try:
+        return tuple(int(part) for part in m.group(1).split("."))
+    except ValueError:
+        return ()
+
+
+def _resolve_claude_desktop_binary(*, refresh: bool = False) -> str | None:
+    """Locate the highest-version bundled Claude Code CLI inside Claude Desktop app data (Windows only)."""
+    if sys.platform != "win32":
+        return None
+    local_app = os.environ.get("LOCALAPPDATA")
+    if not local_app:
+        return None
+    claude_data = Path(local_app) / "Claude-Data"
+    cache_key = str(claude_data)
+
+    with _CLAUDE_DESKTOP_CACHE_LOCK:
+        now = time.monotonic()
+        if not refresh:
+            cached = _CLAUDE_DESKTOP_CACHE.get(cache_key)
+            if cached is not None:
+                ttl = _CODEX_APPX_CACHE_TTL_SEC if cached[1] is not None else _CODEX_APPX_NEGATIVE_TTL_SEC
+                if (now - cached[0]) < ttl:
+                    if cached[1] is None or Path(cached[1]).is_file():
+                        return cached[1]
+
+        best: tuple[tuple[int, ...], float, str] | None = None
+        try:
+            if claude_data.is_dir():
+                cands = list(claude_data.glob("*/claude-code/*/*/claude.exe"))
+                cands.extend(claude_data.glob("*/claude-code/*/claude.exe"))
+                for cand in cands:
+                    try:
+                        st = cand.stat()
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                    except OSError:
+                        continue
+                    low_parts = [p.lower() for p in cand.parts]
+                    ver_t: tuple[int, ...] = ()
+                    if "claude-code" in low_parts:
+                        idx = low_parts.index("claude-code")
+                        if idx + 1 < len(cand.parts):
+                            ver_t = _parse_ver_tuple(cand.parts[idx + 1])
+                    item = (ver_t, float(st.st_mtime), str(cand))
+                    if best is None or item[:2] > best[:2]:
+                        best = item
+        except OSError:
+            best = None
+
+        result = best[2] if best is not None else None
+        _CLAUDE_DESKTOP_CACHE[cache_key] = (time.monotonic(), result)
+        return result
+
+
+def _claude_binary_version_tuple(bin_path: str) -> tuple[int, ...]:
+    """Return numeric version tuple for a Claude CLI binary (path fast-path, cached `--version` fallback)."""
+    p = Path(bin_path)
+    low_parts = [part.lower() for part in p.parts]
+    if "claude-code" in low_parts:
+        idx = low_parts.index("claude-code")
+        if idx + 1 < len(p.parts):
+            vt = _parse_ver_tuple(p.parts[idx + 1])
+            if vt:
+                return vt
+    try:
+        st = p.stat()
+        key = (os.path.normcase(os.path.abspath(bin_path)), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return ()
+    with _CLAUDE_DESKTOP_CACHE_LOCK:
+        cached = _CLAUDE_VER_CACHE.get(key)
+        if cached is not None:
+            return cached
+    ver_t: tuple[int, ...] = ()
+    try:
+        proc = subprocess.run(
+            [bin_path, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
+            stdin=subprocess.DEVNULL,
+            **hidden_subprocess_kwargs(),
+        )
+        if proc.returncode == 0:
+            m = _CLAUDE_VER_RE.search(proc.stdout or "")
+            if m:
+                ver_t = tuple(int(part) for part in m.group(1).split("."))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        ver_t = ()
+    with _CLAUDE_DESKTOP_CACHE_LOCK:
+        _CLAUDE_VER_CACHE[key] = ver_t
+    return ver_t
+
+
+def _pick_newer_claude_binary(found_bin: str | None) -> str | None:
+    """Prefer a newer Claude Desktop bundled CLI over an older standalone `PATH` binary on Windows."""
+    if sys.platform != "win32" or shutil.which is not _ORIG_SHUTIL_WHICH:
+        return found_bin
+    desktop_bin = _resolve_claude_desktop_binary()
+    if not desktop_bin:
+        return found_bin
+    if not found_bin:
+        return desktop_bin
+    if os.path.normcase(os.path.abspath(desktop_bin)) == os.path.normcase(os.path.abspath(found_bin)):
+        return found_bin
+    if _claude_binary_version_tuple(desktop_bin) > _claude_binary_version_tuple(found_bin):
+        return desktop_bin
+    return found_bin
 
 
 def _msix_version_key(name: str) -> tuple[tuple[int, ...], str]:
@@ -302,10 +423,11 @@ def _nvm_node_bin_dirs(home: Path) -> list[Path]:
 
 
 def _resolve_first_binary(candidates: tuple[str, ...]) -> str | None:
+    is_claude = "claude" in candidates
     for name in candidates:
         found = _safe_which(name)
         if found:
-            return found
+            return _pick_newer_claude_binary(found) if is_claude else found
     # Check common per-user CLI directories that may not be on inherited PATH yet
     extra_dirs: list[Path] = []
     home = Path.home()
@@ -345,9 +467,11 @@ def _resolve_first_binary(candidates: tuple[str, ...]) -> str | None:
                 cand = d / f"{name}{ext}"
                 try:
                     if cand.is_file() and (sys.platform == "win32" or os.access(cand, os.X_OK)):
-                        return str(cand)
+                        return _pick_newer_claude_binary(str(cand)) if is_claude else str(cand)
                 except OSError:
                     continue
+    if sys.platform == "win32" and is_claude:
+        return _pick_newer_claude_binary(None)
     if sys.platform == "win32" and "codex" in candidates:
         return _resolve_windowsapps_codex_binary()
     return None

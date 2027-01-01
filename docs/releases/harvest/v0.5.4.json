@@ -206,7 +206,8 @@
     "Disabled dry-pool idle-sleep backoff and blocked/filtered POOL_DRY/SUPPLY_EXHAUSTED bus posts while open queue targets remain",
     "Fixed Anthropic multi-line and JSON safeguard refusal detection and pinned Cargo Pack v1.3.1 (mo-104444 scoped strictly to claude-code)",
     "Removed invalid Write(...) Claude Code deny rules, protected shared bus/strategy files, added Windows sibling-workspace launcher fallback, and fixed Windows profile_snapshot test teardown flake",
-    "Recorded backend_provider in hygiene snapshots and matched plugin backend specs during overview validation to fix perpetual Health Monitor: Stale"
+    "Recorded backend_provider in hygiene snapshots and matched plugin backend specs during overview validation to fix perpetual Health Monitor: Stale",
+    "Preferred newer Claude Desktop CLI on Windows, surfaced live Claude session models in dashboard status, simplified user docs, and fixed tray startup-vs-shutdown test race"
   ],
   "deferred": [
     "Full multi-host Armada remote execution wiring & HTTP verification waves (tracked in docs/ROADMAP.md)",

@@ -1547,6 +1547,98 @@ def _is_json_log_path(log_path: Path) -> bool:
 
 read_latest_session_header = _read_latest_session_header
 
+_CLAUDE_SESSION_META_CACHE: dict[tuple[str, str, str], tuple[float, str, str]] = {}
+_CLAUDE_SESSION_META_CACHE_LOCK = threading.Lock()
+_CLAUDE_SESSION_META_TTL_SEC = 15.0
+
+
+def _extract_claude_model_effort_from_chunk(raw_bytes: bytes) -> tuple[str, str]:
+    det_m = ""
+    det_e = ""
+    for line in reversed(raw_bytes.decode("utf-8", errors="replace").splitlines()):
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        if not det_m:
+            cand_m = msg.get("model") if isinstance(msg.get("model"), str) else obj.get("model")
+            if isinstance(cand_m, str):
+                cm = cand_m.strip()
+                if cm and cm.lower() != "<synthetic>" and len(cm) <= 80:
+                    det_m = cm
+        if not det_e:
+            for raw_e in (obj.get("effort"), obj.get("reasoning_effort"), msg.get("effort")):
+                if isinstance(raw_e, str) and raw_e.strip() and len(raw_e.strip()) <= 32:
+                    det_e = raw_e.strip().lower()
+                    break
+        if det_m and det_e:
+            break
+    return det_m, det_e
+
+
+def _detect_claude_session_model_effort(
+    cfg: FleetConfig,
+    *,
+    role: str,
+    worker: str,
+) -> tuple[str, str]:
+    """Read live Claude model/effort from the matched local session JSONL (15s TTL cached)."""
+    if os.environ.get("LTS_FLEET_NO_EXTERNAL_SESSION_PROBE") == "1":
+        return "", ""
+    key = (os.path.normcase(str(cfg.paths.root)), str(role or ""), str(worker or ""))
+    now = time.monotonic()
+    with _CLAUDE_SESSION_META_CACHE_LOCK:
+        cached = _CLAUDE_SESSION_META_CACHE.get(key)
+        if cached is not None and (now - cached[0]) < _CLAUDE_SESSION_META_TTL_SEC:
+            return cached[1], cached[2]
+
+    det_m = ""
+    det_e = ""
+    try:
+        from .. import transcript_feed
+
+        matched, _stats = transcript_feed._match_claude_session(
+            str(cfg.paths.root),
+            role=role,
+            worker=worker,
+        )
+        if matched is not None and matched[0] == "claude_jsonl":
+            fp = Path(matched[1])
+            st = fp.stat()
+            size = int(st.st_size)
+            with fp.open("rb") as fh:
+                if size > 65536:
+                    fh.seek(size - 65536)
+                tail_bytes = fh.read(65536)
+            det_m, det_e = _extract_claude_model_effort_from_chunk(tail_bytes)
+            if not det_m and size > 65536:
+                with fp.open("rb") as fh:
+                    head_bytes = fh.read(32768)
+                hm, he = _extract_claude_model_effort_from_chunk(head_bytes)
+                det_m = det_m or hm
+                det_e = det_e or he
+    except Exception:
+        det_m, det_e = "", ""
+
+    res_m = det_m[:80]
+    res_e = det_e.lower()[:32]
+    with _CLAUDE_SESSION_META_CACHE_LOCK:
+        if len(_CLAUDE_SESSION_META_CACHE) >= 256:
+            expired = [k for k, v in _CLAUDE_SESSION_META_CACHE.items() if (now - v[0]) >= _CLAUDE_SESSION_META_TTL_SEC]
+            for k in expired:
+                _CLAUDE_SESSION_META_CACHE.pop(k, None)
+            if len(_CLAUDE_SESSION_META_CACHE) >= 256:
+                oldest_k = min(_CLAUDE_SESSION_META_CACHE, key=lambda k: _CLAUDE_SESSION_META_CACHE[k][0])
+                _CLAUDE_SESSION_META_CACHE.pop(oldest_k, None)
+        _CLAUDE_SESSION_META_CACHE[key] = (now, res_m, res_e)
+    return res_m, res_e
+
 
 def _detect_runtime_model_effort(
     log_path: Path,
@@ -2152,6 +2244,16 @@ def pool_runtime_status(cfg: FleetConfig, *, pool_name: str = "") -> dict[str, A
                 configured_model=str((meta or {}).get("model") or model),
                 configured_effort=str((meta or {}).get("effort") or effort),
             )
+            if harness == "claude-code" and not me["detected_model"]:
+                cm, ce = _detect_claude_session_model_effort(cfg, role="solver", worker=w)
+                if cm:
+                    me["detected_model"] = cm
+                    me["effective_model"] = cm
+                    me["model_source"] = "live"
+                if ce and not me["detected_effort"]:
+                    me["detected_effort"] = ce
+                    me["effective_effort"] = ce
+                    me["effort_source"] = "live"
             if is_alive or (not pool_det_model and me["detected_model"]):
                 if not pool_det_model and me["detected_model"]:
                     pool_det_model = me["detected_model"]
@@ -3902,6 +4004,16 @@ def overseer_runtime_status(cfg: FleetConfig, *, harness: str = "") -> dict[str,
             configured_model=cfg_model,
             configured_effort=cfg_effort,
         )
+        if runner_h == "claude-code" and not me["detected_model"]:
+            cm, ce = _detect_claude_session_model_effort(cfg, role="overseer", worker="")
+            if cm:
+                me["detected_model"] = cm
+                me["effective_model"] = cm
+                me["model_source"] = "live"
+            if ce and not me["detected_effort"]:
+                me["detected_effort"] = ce
+                me["effective_effort"] = ce
+                me["effort_source"] = "live"
         entry: dict[str, Any] = {
             "harness": h,
             "runner_harness": runner_h,

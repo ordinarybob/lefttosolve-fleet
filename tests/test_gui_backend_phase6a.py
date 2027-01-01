@@ -2493,6 +2493,47 @@ class TestStep4bPhase6ARegressions(_Phase6ABase):
         combined = " | ".join(msg for _t, msg, err in balloons if err)
         self.assertIn("daemon rpc exploded", combined)
 
+    def test_claude_session_model_detection_skips_synthetic(self) -> None:
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+        from lts_fleet import transcript_feed
+
+        sess_file = Path(self._tmp.name) / "claude_sess.jsonl"
+        sess_file.write_text(
+            "\n".join(
+                [
+                    json.dumps({"message": {"model": "claude-opus-5-6"}, "effort": "xhigh"}),
+                    json.dumps({"message": {"model": "<synthetic>"}}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        dispatch_mod._CLAUDE_SESSION_META_CACHE.clear()
+        with mock.patch.dict(os.environ, {"LTS_FLEET_NO_EXTERNAL_SESSION_PROBE": "0"}, clear=False):
+            with mock.patch.object(
+                transcript_feed,
+                "_match_claude_session",
+                return_value=(("claude_jsonl", sess_file), {}),
+            ):
+                cm, ce = dispatch_mod._detect_claude_session_model_effort(self.cfg, role="solver", worker="m")
+        self.assertEqual(cm, "claude-opus-5-6")
+        self.assertEqual(ce, "xhigh")
+
+    def test_resolve_claude_desktop_binary_picks_highest_semver(self) -> None:
+        from lts_fleet.harnesses import registry as reg_mod
+
+        fake_local = Path(self._tmp.name) / "LocalAppData"
+        bins = []
+        for ver in ("2.1.99", "2.1.321", "2.1.358"):
+            b = fake_local / "Claude-Data" / "pkg" / "claude-code" / ver / "hash" / "claude.exe"
+            b.parent.mkdir(parents=True, exist_ok=True)
+            b.write_bytes(b"stub")
+            bins.append(b)
+        with mock.patch.object(reg_mod.sys, "platform", "win32"):
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_local)}, clear=False):
+                picked = reg_mod._resolve_claude_desktop_binary(refresh=True)
+        self.assertEqual(picked, str(bins[2]))
+
 
 if __name__ == "__main__":
     unittest.main()

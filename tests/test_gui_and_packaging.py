@@ -6328,12 +6328,17 @@ class GuiAndPackagingTests(unittest.TestCase):
                         return None
                 return _Tray2()
 
+            launched_ev = threading.Event()
             with (
                 mock.patch.object(sys, "platform", "win32"),
                 mock.patch.dict(os.environ, {"LTS_GUI_INSTANCE_DIR": str(tmp_inst_dir), "LOCALAPPDATA": str(tmp_inst_dir)}),
                 mock.patch.object(gui_server, "create_gui_server", side_effect=_wrap_create),
                 mock.patch.object(gui_server, "create_tray_controller", side_effect=_fake_create_tray2),
-                mock.patch.object(gui_server, "launch_ui_window", return_value=(True, "mock-app", None)),
+                mock.patch.object(
+                    gui_server,
+                    "launch_ui_window",
+                    side_effect=lambda *a, **kw: (launched_ev.set(), (True, "mock-app", None))[1],
+                ),
                 mock.patch.object(
                     gui_server,
                     "close_existing_ui_windows",
@@ -6364,6 +6369,11 @@ class GuiAndPackagingTests(unittest.TestCase):
                     dl_tray = time.monotonic() + 2.0
                     while not getattr(msrv, "tray_active", False) and time.monotonic() < dl_tray:
                         time.sleep(0.01)
+                if open_browser:
+                    self.assertTrue(
+                        launched_ev.wait(timeout=3.0),
+                        "Expected startup _open_browser_bg launch to complete before shutdown",
+                    )
                 c2 = http.client.HTTPConnection("127.0.0.1", msrv.bound_port, timeout=5.0)
                 try:
                     c2.request(
