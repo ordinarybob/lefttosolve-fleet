@@ -86,7 +86,7 @@ In the Setup Wizard, **Armada** configures **`hybrid`** multi-node compile offlo
 
 - **Hybrid compile offload (`backend.provider = "hybrid"`):** Routes Lean 4 compiles and offline checks across local and remote nodes with automatic fallback while keeping claim locks, rescues, handoffs, and uploads local.
 - **Standalone remote node agent (`lts-fleet node`):** Extends `compile-worker` for fast proof checking with optional Linux `/dev/shm` tmpfs scratch slots, double-opt-in `bwrap`-sandboxed search helpers, and warm Lean LSP queries.
-- **Multi-host coordinator (`lts-fleet armada`):** Coordinator APIs for node management, claim leases, findings, and waves; full `lts-fleet node` enrollment and coordinator-backed remote execution are planned for `v0.5.5` (see [`docs/specs/v055_roadmap.md`](docs/specs/v055_roadmap.md)).
+- **Multi-host coordinator (`lts-fleet armada`):** Coordinator APIs for node management, claim leases, findings, and waves; full `lts-fleet node` enrollment and coordinator-backed remote execution are on the roadmap (see [`docs/ROADMAP.md`](docs/ROADMAP.md)).
 
 Your GitHub credentials and proof uploads stay strictly on your main computer — remote machines only check Lean 4 proofs. See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) for multi-machine setup, node options, and custom backends.
 
@@ -210,7 +210,7 @@ lts-fleet doctor
 - [`docs/ANTI_PATTERNS.md`](docs/ANTI_PATTERNS.md) — Managed Lean 4 kernel, verification, and fleet-ops failure traps (`lts://docs/anti-patterns`).
 - [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md) — How RAM and CPU pacing is calibrated from real Mathlib proof runs.
 - [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) — Offloading proof compiles to remote SSH/HTTP servers or writing custom backend plugins.
-- [`docs/specs/v055_roadmap.md`](docs/specs/v055_roadmap.md) — Planned `v0.5.5` multi-host Armada wiring and OS-level headless solver sandboxing.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Planned multi-host Armada wiring and OS-level headless solver sandboxing.
 
 ---
 
@@ -241,7 +241,7 @@ lts-fleet doctor
 | `lts-fleet mcp` | Run the shared `lefttosolve-fleet` MCP server (`stdio` or loopback `http`; supports `--role all\|solver\|overseer`) |
 | `lts-fleet compile-worker` | Run a remote HTTP compile worker on Windows, macOS, or Linux (`LTS_WORKER_TOKEN`, `--token-file`, or `--token-stdin`) |
 | `lts-fleet node` | Run a persistent compute node agent (`compile-worker` + `/dev/shm` tmpfs + opt-in `bwrap` `exec-search` / `lsp-query`) |
-| `lts-fleet armada up\|down\|status\|add-node\|revoke-node\|drain-node\|nodes\|findings\|waves` | Multi-host Armada coordinator and node management (full remote execution wiring planned for `v0.5.5`) |
+| `lts-fleet armada up\|down\|status\|add-node\|revoke-node\|drain-node\|nodes\|findings\|waves` | Multi-host Armada coordinator and node management (full remote execution wiring on the roadmap) |
 | `lts-fleet discover` / `claim` / `stage` / `compile` / `handoff` | Core solver pipeline commands |
 | `lts-fleet release --rescue` / `rescue` / `inline` | Save partial work, manage rescue bundles, or inline helper lemmas |
 | `lts-fleet atomic-submit` / `audit-statement` | Bundle reduction + leaves uploads or pre-check Lean statements |

@@ -209,7 +209,7 @@
     "Recorded backend_provider in hygiene snapshots and matched plugin backend specs during overview validation to fix perpetual Health Monitor: Stale"
   ],
   "deferred": [
-    "Full multi-host Armada remote execution wiring & HTTP verification waves (tracked in docs/specs/v055_roadmap.md)",
-    "OS-level Claude Code sandboxing & narrower shell command allowlists (tracked in docs/specs/v055_roadmap.md)"
+    "Full multi-host Armada remote execution wiring & HTTP verification waves (tracked in docs/ROADMAP.md)",
+    "OS-level Claude Code sandboxing & narrower shell command allowlists (tracked in docs/ROADMAP.md)"
   ]
 }
