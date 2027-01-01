@@ -5980,6 +5980,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertRegex(cmd_txt, r"(?i)--no-browser.*:flag_noninteractive")
         self.assertIn('set "LTS_NO_PAUSE_FLAG=1"', cmd_txt)
         self.assertIn('set "LTS_USE_CONSOLE=1"', cmd_txt)
+        self.assertIn(r"..\workspace\fleet.config.json", cmd_txt)
 
     def test_portable_runtime_detection_env_mcp_and_binary_probing(self) -> None:
         from lts_fleet.config import detect_portable_bin_dir, ensure_portable_path_in_env

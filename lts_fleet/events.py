@@ -1171,6 +1171,23 @@ def surface_unread_notices(cfg: FleetConfig, worker: str) -> int:
     return len(msgs)
 
 
+_DRY_BUS_EVENT_TYPES: frozenset[str] = frozenset({"POOL_DRY", "SUPPLY_EXHAUSTED", "QUEUE_EXHAUSTED"})
+
+
+def _queues_have_open_targets(cfg: FleetConfig) -> bool:
+    """Return True when tree_queue or root_queue contains at least one item."""
+    for qp in (cfg.paths.tree_queue, cfg.paths.root_queue):
+        if is_link_or_junction(qp) or not qp.is_file():
+            continue
+        try:
+            data = json.loads(qp.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("items"), list) and len(data["items"]) > 0:
+            return True
+    return False
+
+
 def publish_bus_event(
     cfg: FleetConfig,
     source_harness: str,
@@ -1188,6 +1205,8 @@ def publish_bus_event(
         redact_text_secrets(str(event_type or "advisory").strip().upper()),
         _BUS_MAX_META_BYTES,
     )
+    if clean_event_type in _DRY_BUS_EVENT_TYPES and _queues_have_open_targets(cfg):
+        raise ValueError(f"Refusing to publish {clean_event_type} while open targets remain in the queue.")
     clean_summary = _truncate_utf8_text(
         redact_text_secrets(str(summary or "").strip()),
         _BUS_MAX_SUMMARY_BYTES,
@@ -1249,12 +1268,18 @@ def read_bus_events(
         return []
     allowed = {str(t).upper() for t in event_types} if event_types else None
     cursor_id = after_id.strip() if isinstance(after_id, str) and after_id.strip() else ""
+    hide_dry = bool(
+        _queues_have_open_targets(cfg)
+        and (allowed is None or not allowed.issubset(_DRY_BUS_EVENT_TYPES))
+    )
 
     def _matches(obj: dict[str, Any]) -> bool:
-        if allowed is not None:
-            et = obj.get("event_type")
-            if not isinstance(et, str) or et.upper() not in allowed:
-                return False
+        et = obj.get("event_type")
+        et_up = et.upper() if isinstance(et, str) else ""
+        if hide_dry and et_up in _DRY_BUS_EVENT_TYPES:
+            return False
+        if allowed is not None and et_up not in allowed:
+            return False
         return True
 
     max_lines = limit if limit > 0 else 10000
@@ -1264,7 +1289,7 @@ def read_bus_events(
         max_lines=max_lines + (1 if cursor_id else 0),
         since_epoch=since_epoch,
         strict_gt=eff_strict,
-        predicate=_matches if allowed is not None else None,
+        predicate=_matches if (allowed is not None or hide_dry) else None,
         max_archives=_BUS_KEEP_ARCHIVES,
     )
     if cursor_id:
@@ -1307,6 +1332,7 @@ def _filter_bus_lines(
     *,
     dry_cutoff: float,
     max_cutoff: float,
+    drop_dry_events: bool = False,
 ) -> list[bytes]:
     kept: list[bytes] = []
     for raw_ln in raw_lines:
@@ -1323,8 +1349,8 @@ def _filter_bus_lines(
         if ep_f is None:
             continue
         et = str(obj.get("event_type") or "").upper()
-        if et in ("POOL_DRY", "QUEUE_EXHAUSTED"):
-            if ep_f < dry_cutoff:
+        if et in _DRY_BUS_EVENT_TYPES:
+            if drop_dry_events or ep_f < dry_cutoff:
                 continue
         elif ep_f < max_cutoff:
             continue
@@ -1378,8 +1404,19 @@ def compact_armada_bus(
             n_before_active = len(active_raw)
             n_before_backup = len(backup_raw)
 
-            kept_active = _filter_bus_lines(active_raw, dry_cutoff=dry_cutoff, max_cutoff=max_cutoff)
-            kept_backup = _filter_bus_lines(backup_raw, dry_cutoff=dry_cutoff, max_cutoff=max_cutoff)
+            drop_dry = _queues_have_open_targets(cfg)
+            kept_active = _filter_bus_lines(
+                active_raw,
+                dry_cutoff=dry_cutoff,
+                max_cutoff=max_cutoff,
+                drop_dry_events=drop_dry,
+            )
+            kept_backup = _filter_bus_lines(
+                backup_raw,
+                dry_cutoff=dry_cutoff,
+                max_cutoff=max_cutoff,
+                drop_dry_events=drop_dry,
+            )
             if max_lines > 0:
                 if len(kept_active) > max_lines:
                     kept_active = kept_active[-max_lines:]

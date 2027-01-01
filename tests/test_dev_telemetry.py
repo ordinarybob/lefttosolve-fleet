@@ -2264,33 +2264,39 @@ class TestDevTelemetry(unittest.TestCase):
             os.utime(path, (mtime, mtime))
 
         try:
-            _write_q(rq, {"refreshed_epoch": 1, "items": [{"id": "root-1", "has_reductions": False}]}, base_t + 10.0)
-            _write_q(tq, {"refreshed_epoch": 1, "items": [{"rid": "T1.R1", "open_hs": ["H1"]}]}, base_t + 10.0)
+            # Empty queues allow idle-exit backoff and fingerprint initialization
+            _write_q(rq, {"refreshed_epoch": 1, "items": []}, base_t + 10.0)
+            _write_q(tq, {"refreshed_epoch": 1, "items": []}, base_t + 10.0)
 
-            # First sight initializes fingerprint without falsely waking idle worker
             self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 200.0), 600.0)
 
-            # Cosmetic strategy.json rewrite (rationale/updated_utc only) keeps backoff active
+            # Cosmetic strategy.json rewrite (rationale/updated_utc only) keeps backoff active on empty queues
             strat_p.write_text(json.dumps({"primary_mode": "tree", "max_depth": 3, "rationale": "v2", "updated_utc": "t2"}), encoding="utf-8")
             os.utime(strat_p, (base_t + 150.0, base_t + 150.0))
             self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 205.0), 600.0)
 
-            # Identical rewrite (only refreshed_epoch changes) keeps backoff active after 180s
-            _write_q(rq, {"refreshed_epoch": 2, "items": [{"id": "root-1", "has_reductions": False}]}, base_t + 210.0)
+            # Identical empty rewrite (only refreshed_epoch changes) keeps backoff active after 180s
+            _write_q(rq, {"refreshed_epoch": 2, "items": []}, base_t + 210.0)
             self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 220.0), 600.0)
 
-            # Even during steps_paused=True, changing tree_queue IS actionable and wakes sleeping solver after 180s
+            # Non-empty tree_queue immediately disables idle-exit backoff even during steps_paused=True
             _write_q(tq, {"refreshed_epoch": 2, "items": [{"rid": "T2.R1", "open_hs": ["H1"]}]}, base_t + 225.0)
             self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 230.0), 0.0)
 
-            # Real operational strategy.json change clears backoff immediately
+            # Non-empty root_queue alone also immediately disables idle-exit backoff
+            _write_q(tq, {"refreshed_epoch": 3, "items": []}, base_t + 232.0)
+            _write_q(rq, {"refreshed_epoch": 3, "items": [{"id": "root-1", "has_reductions": False}]}, base_t + 232.0)
+            self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 235.0), 0.0)
+
+            # Back to empty queues: real operational strategy.json change clears backoff immediately
+            _write_q(rq, {"refreshed_epoch": 4, "items": []}, base_t + 236.0)
             os.utime(idle_log, (base_t + 240.0, base_t + 240.0))
             self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 250.0), 800.0)
             strat_p.write_text(json.dumps({"primary_mode": "both", "max_depth": 4, "rationale": "v3", "updated_utc": "t3"}), encoding="utf-8")
             os.utime(strat_p, (base_t + 255.0, base_t + 255.0))
             self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 260.0), 0.0)
 
-            # Clearing steps_paused alone does not bypass active idle-exit backoff (both queues stay actionable during steps_paused)
+            # Clearing steps_paused alone does not bypass active idle-exit backoff when queues are empty
             os.utime(idle_log, (base_t + 275.0, base_t + 275.0))
             self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 300.0), 800.0)
             http_util.clear_desk_steps_paused(self.cfg)
@@ -2298,6 +2304,89 @@ class TestDevTelemetry(unittest.TestCase):
         finally:
             http_util.clear_desk_steps_paused(self.cfg)
             dispatch_mod._QUEUE_SUPPLY_STATE.clear()
+
+    def test_dry_bus_blocked_and_no_suppression_when_queues_nonempty(self) -> None:
+        import os
+        from lts_fleet import events, hygiene
+        from lts_fleet.harnesses import dispatch as dispatch_mod
+        from lts_fleet.harnesses.registry import CLAUDE_WORKSPACE_DENY_RULES
+
+        # 1) CLAUDE_WORKSPACE_DENY_RULES uses Edit(...), zero Write(...) rules
+        self.assertFalse(any(r.startswith("Write(") for r in CLAUDE_WORKSPACE_DENY_RULES))
+        for req in (
+            "Read(~/.ssh/**)",
+            "Edit(**/PAUSED.flag)",
+            "Edit(**/fleet.config.json)",
+            "Edit(**/claims/armada_bus.jsonl)",
+            "Edit(**/claims/strategy.json)",
+        ):
+            self.assertIn(req, CLAUDE_WORKSPACE_DENY_RULES)
+
+        # 2) Launch bundle removes POOL_DRY / idle-backoff escape hatch
+        wb = dispatch_mod.build_worker_launch_bundle(self.cfg, "a")
+        self.assertNotIn("idle backoff", wb["bootstrap_instruction"].lower())
+        self.assertIn("NEVER publish `POOL_DRY`", wb["bootstrap_instruction"])
+
+        # 3) Empty queues allow POOL_DRY / SUPPLY_EXHAUSTED
+        self.cfg.paths.tree_queue.parent.mkdir(parents=True, exist_ok=True)
+        self.cfg.paths.tree_queue.write_text(json.dumps({"items": []}), encoding="utf-8")
+        self.cfg.paths.root_queue.write_text(json.dumps({"items": []}), encoding="utf-8")
+        ev_empty = events.publish_bus_event(self.cfg, "claude-code", "POOL_DRY", summary="truly empty")
+        self.assertEqual(ev_empty["event_type"], "POOL_DRY")
+
+        # 4) Non-empty queue refuses publish, hides raw-injected dry rows, and purges on compact
+        self.cfg.paths.tree_queue.write_text(json.dumps({"items": [{"rid": "T1.R1"}]}), encoding="utf-8")
+        for et in ("POOL_DRY", "SUPPLY_EXHAUSTED", "QUEUE_EXHAUSTED"):
+            with self.assertRaises(ValueError):
+                events.publish_bus_event(self.cfg, "claude-code", et, summary="false dry")
+        now = time.time()
+        self.cfg.paths.armada_bus_file.write_text(
+            "\n".join(
+                [
+                    json.dumps({"id": "d1", "event_type": "POOL_DRY", "ts_epoch": now, "summary": "bad dry"}),
+                    json.dumps({"id": "d2", "event_type": "SUPPLY_EXHAUSTED", "ts_epoch": now, "summary": "bad supply"}),
+                    json.dumps({"id": "a1", "event_type": "ADVISORY", "ts_epoch": now, "summary": "keep advisory"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        visible = events.read_bus_events(self.cfg)
+        self.assertEqual([r["id"] for r in visible], ["a1"])
+        c_res = events.compact_armada_bus(self.cfg, now=now)
+        self.assertEqual(c_res["dropped"], 2)
+        self.assertEqual(c_res["after"], 1)
+
+        # 5) hygiene revives worker that wrote dry-pool prose when queues are non-empty
+        idle_log = self.cfg.paths.root / "solver_q_dry.log"
+        idle_log.write_text(
+            "=== lts-fleet pool start @ 2026-12-31T16:00:00Z | cwd=ws ===\n"
+            "Stopped rather than keep re-scanning the same exhausted queues.\n",
+            encoding="utf-8",
+        )
+        os.utime(idle_log, (now - 30.0, now - 30.0))
+        rt = {
+            "pools": [
+                {
+                    "name": "default",
+                    "harness": "claude-code",
+                    "paused": False,
+                    "cooling_down": False,
+                    "binary_available": True,
+                    "running_count": 0,
+                    "workers": [
+                        {"worker": "a", "running": False, "cooling_down": False, "stale": True, "log_path": str(idle_log)},
+                    ],
+                }
+            ]
+        }
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=rt),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value={"overseers": []}),
+            mock.patch.object(dispatch_mod, "start_pool_workers", return_value={"ok": True, "workers": [{"worker": "a", "status": "started"}]}) as m_start,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start.assert_called_once_with(self.cfg, "default", workers={"a"})
 
     def test_idle_exit_backoff_worker_bus_and_zero_compile_fallback(self) -> None:
         import os

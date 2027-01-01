@@ -185,8 +185,10 @@ _API_ERROR_BARE_PREFIX_RE = re.compile(
 _API_ERROR_POLICY_RE = re.compile(
     r"(?i)(?:\busage\s+policy\b|\bcontent_filter\b|\bcontent\s+policy\b|"
     r"\bsafety_filter\b|\bsafety\s+filter\b|\bpolicy_violation\b|\bcontent_policy_violation\b|"
+    r"\bsafeguards?\s+(?:flagged|blocked|refused)\b|"
     r"\[cyber\]|\bcybersecurity\b[^\n]{0,40}\brefus)"
 )
+_DETAILS_LINE_RE = re.compile(r"(?i)^details\s*:")
 
 # 3. Provider API refusal envelopes (anchored to structured error/provider envelope prefixes).
 _ENVELOPE_LEAD = (
@@ -209,7 +211,7 @@ _PROVIDER_ENVELOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-_CYBER_MARKER_RE = re.compile(r"(?i)(?:\[cyber\]|\bcybersecurity\b)")
+_CYBER_MARKER_RE = re.compile(r"(?i)(?:\[cyber\]|(?<!non-)\bcybersecurity\b)")
 _CONTENT_POLICY_MARKER_RE = re.compile(
     r"(?i)(?:\bcontent\s*policy\b|\bcontent_filter\b|\bpolicy_violation\b|\bcontent_policy_violation\b)"
 )
@@ -653,9 +655,14 @@ def _match_json_refusal_dict(
     if isinstance(err_val, str) and _API_ERROR_POLICY_RE.search(err_val) and not _QUOTA_429_RE.search(err_val):
         return _classify_error_line_trigger_type(err_val)
 
-    local_err_ctx = in_error_ctx or ("error" in low_map) or (
-        isinstance(low_map.get("type"), str)
-        and low_map["type"].strip().lower() in ("invalid_request_error", "api_error", "error")
+    local_err_ctx = (
+        in_error_ctx
+        or ("error" in low_map)
+        or (low_map.get("is_error") is True)
+        or (
+            isinstance(low_map.get("type"), str)
+            and low_map["type"].strip().lower() in ("invalid_request_error", "api_error", "error")
+        )
     )
     if local_err_ctx:
         msg_val = low_map.get("message")
@@ -666,6 +673,26 @@ def _match_json_refusal_dict(
             for item in msgs_val[:8]:
                 if isinstance(item, str) and _API_ERROR_POLICY_RE.search(item) and not _QUOTA_429_RE.search(item):
                     return _classify_error_line_trigger_type(item)
+        res_val = low_map.get("result")
+        if (
+            (low_map.get("is_error") is True or in_error_ctx)
+            and isinstance(res_val, str)
+            and _API_ERROR_PREFIX_RE.search(res_val)
+            and _API_ERROR_POLICY_RE.search(res_val)
+            and not _QUOTA_429_RE.search(res_val)
+        ):
+            return _classify_error_line_trigger_type(res_val)
+        content_val = low_map.get("content")
+        if in_error_ctx and isinstance(content_val, list):
+            for item in content_val[:8]:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    txt = item["text"]
+                    if (
+                        _API_ERROR_PREFIX_RE.search(txt)
+                        and _API_ERROR_POLICY_RE.search(txt)
+                        and not _QUOTA_429_RE.search(txt)
+                    ):
+                        return _classify_error_line_trigger_type(txt)
 
     for nested_key in ("error", "response", "data", "delta", "message", "promptfeedback", "prompt_feedback"):
         nested = low_map.get(nested_key)
@@ -1151,9 +1178,21 @@ def detect_api_safety_refusal(returncode: int | None, output_text: str) -> dict[
 
         if _API_ERROR_PREFIX_RE.search(line):
             if _API_ERROR_POLICY_RE.search(line):
+                combined = line
+                for j in range(idx + 1, min(len(tail_entries), idx + 7)):
+                    nxt, nxt_kind = tail_entries[j]
+                    if nxt_kind not in ("normal", "unclosed_fence"):
+                        break
+                    if _API_ERROR_PREFIX_RE.search(nxt) or nxt.startswith("{") or _JSON_KV_LINE_RE.match(nxt):
+                        break
+                    if _QUOTA_429_RE.search(nxt):
+                        break
+                    if _DETAILS_LINE_RE.match(nxt):
+                        combined = f"{line} {nxt}"
+                        break
                 return {
-                    "trigger_type": _classify_error_line_trigger_type(line),
-                    "detail": sanitize_error_for_client(line, max_len=MAX_DETAIL_LEN),
+                    "trigger_type": _classify_error_line_trigger_type(combined),
+                    "detail": sanitize_error_for_client(combined, max_len=MAX_DETAIL_LEN),
                 }
             if _API_ERROR_BARE_PREFIX_RE.search(line) and idx + 1 < len(tail_entries):
                 nxt, nxt_kind = tail_entries[idx + 1]

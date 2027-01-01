@@ -88,7 +88,7 @@ Pack baseline and `deliver_cargo.py` exports use strictly the 8 safe metadata ke
 {
   "target_id": "mo-104444",
   "scope": "exact",
-  "harness": "codex",
+  "harness": "claude-code",
   "model": "default",
   "trigger_type": "cyber",
   "incident_count": 2,

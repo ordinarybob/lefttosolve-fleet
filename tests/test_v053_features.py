@@ -1072,6 +1072,55 @@ class TestPackBaselineAndIntegrations(unittest.TestCase):
                 self.assertTrue((slot_path / "work.lean").is_file())
             self.assertFalse(slot_path.exists())
 
+    def test_detect_opus_55_multiline_and_json_safeguard_refusals(self) -> None:
+        from lts_fleet import safety_triggers as st
+
+        opus_cyber = (
+            "API Error: Opus 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup). "
+            "You may be seeing this for the first time: Opus 5.5 is more capable and has stronger safeguards as a result, "
+            "which can sometimes flag non-cybersecurity work. We're improving these safeguards to reduce the amount of "
+            "incorrectly flagged messages. Claude Code can't respond to your last message with Opus 5.5.\n\n"
+            "Try rephrasing the request in a new session or change your model.\n\n"
+            "Learn more: https://support.claude.com/en/articles/8106465\n\n"
+            "Details: `[cyber]`\n\n"
+            "Request ID: req_011TestCyber\n"
+        )
+        opus_no_cyber = (
+            "API Error: Opus 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup). "
+            "which can sometimes flag non-cybersecurity work.\n\n"
+            "Try rephrasing the request in a new session or change your model.\n"
+        )
+        hit_plain = st.detect_api_safety_refusal(1, opus_cyber)
+        self.assertIsNotNone(hit_plain)
+        self.assertEqual(hit_plain["trigger_type"], "cyber")
+
+        hit_non_cyber = st.detect_api_safety_refusal(1, opus_no_cyber)
+        self.assertIsNotNone(hit_non_cyber)
+        self.assertEqual(hit_non_cyber["trigger_type"], "safety_filter")
+
+        stream_json = json.dumps({
+            "type": "assistant",
+            "message": {
+                "model": "<synthetic>",
+                "content": [{"type": "text", "text": opus_cyber}],
+            },
+            "error": "invalid_request",
+        })
+        hit_stream = st.detect_api_safety_refusal(1, stream_json)
+        self.assertIsNotNone(hit_stream)
+        self.assertEqual(hit_stream["trigger_type"], "cyber")
+
+        result_err_json = json.dumps({"type": "result", "is_error": True, "result": opus_cyber})
+        hit_res = st.detect_api_safety_refusal(1, result_err_json)
+        self.assertIsNotNone(hit_res)
+        self.assertEqual(hit_res["trigger_type"], "cyber")
+
+        # False-positive guards
+        self.assertIsNone(st.detect_api_safety_refusal(1, json.dumps({"type": "result", "is_error": False, "result": opus_cyber})))
+        self.assertIsNone(st.detect_api_safety_refusal(1, json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": opus_cyber}]}})))
+        self.assertIsNone(st.detect_api_safety_refusal(1, "> API Error: Opus 5.5's safeguards flagged this session\n"))
+        self.assertIsNone(st.detect_api_safety_refusal(0, opus_cyber))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

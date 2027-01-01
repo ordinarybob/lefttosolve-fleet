@@ -721,6 +721,7 @@ def _write_portable_launchers(
             'if defined USERPROFILE set "LTS_WS_PATH=%USERPROFILE%\\lefttosolve-fleet"\n'
             'if not defined LTS_WS_PATH if defined HOMEDRIVE if defined HOMEPATH set "LTS_WS_PATH=%HOMEDRIVE%%HOMEPATH%\\lefttosolve-fleet"\n'
             'if "%LTS_WS_PATH%"=="\\lefttosolve-fleet" set "LTS_WS_PATH="\n'
+            'if exist "%LTS_ROOT%..\\workspace\\fleet.config.json" set "LTS_WS_PATH=%LTS_ROOT%..\\workspace"\n'
             'rem Zero batch arg expansion: Python reads parent cmdline and classifies --version/-h/--help/--no-browser -> :flag_noninteractive, --no-tray/--verbose -> console\n'
             'if not exist "%LTS_ROOT%runtime\\python.exe" goto :run_tray\n'
             f'"%LTS_ROOT%runtime\\python.exe" -I -X utf8 -c "{_win_bootstrap_py}"\n'

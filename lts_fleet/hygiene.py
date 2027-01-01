@@ -4400,16 +4400,15 @@ def run_hygiene_tick(
                                 # 4. Prose idle-no-supply detection last
                                 if detect_idle_no_supply_exit(clean_tail):
                                     rem_idle = idle_exit_backoff_remaining_sec(cfg, lp, now=now, worker=wid)
-                                    if rem_idle <= 0.0:
-                                        rem_idle = 900.0
-                                    suppressed_workers[rkey] = {
-                                        "identity": identity,
-                                        "reason": "idle_no_supply",
-                                        "retry_after_epoch": round(now + rem_idle, 2),
-                                        "recorded_epoch": round(now, 2),
-                                    }
-                                    clean_or_idle_workers.add(wid)
-                                    continue
+                                    if rem_idle > 0.0:
+                                        suppressed_workers[rkey] = {
+                                            "identity": identity,
+                                            "reason": "idle_no_supply",
+                                            "retry_after_epoch": round(now + rem_idle, 2),
+                                            "recorded_epoch": round(now, 2),
+                                        }
+                                        clean_or_idle_workers.add(wid)
+                                        continue
                         if auth_wait_found or quota_hit_found:
                             continue
 

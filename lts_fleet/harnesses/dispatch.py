@@ -939,6 +939,20 @@ def detect_idle_no_supply_exit(output_text: str) -> bool:
     return bool(_IDLE_NO_SUPPLY_EXIT_RE.search("\n".join(tail_lines)))
 
 
+def _has_nonempty_queue_supply(cfg: FleetConfig) -> bool:
+    """Return True when either tree_queue or root_queue currently holds at least one item."""
+    for qp in (cfg.paths.tree_queue, cfg.paths.root_queue):
+        if is_link_or_junction(qp) or not qp.is_file():
+            continue
+        try:
+            data = json.loads(qp.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("items"), list) and len(data["items"]) > 0:
+            return True
+    return False
+
+
 def idle_exit_backoff_remaining_sec(
     cfg: FleetConfig,
     log_path: Path | None,
@@ -952,6 +966,8 @@ def idle_exit_backoff_remaining_sec(
         return 0.0
     lp = Path(log_path)
     if is_link_or_junction(lp) or not lp.is_file():
+        return 0.0
+    if _has_nonempty_queue_supply(cfg):
         return 0.0
     try:
         st = lp.stat()
@@ -1986,8 +2002,9 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
         f"Read `{prompt_file}` (or fetch MCP prompt `{mcp_prompt_name}` from `{MCP_SERVER_NAME}`) "
         f"and run as solver worker `{w}` (pool `{pool_name}`, tier `{tier}`, isolated directory `{workdir}`) using `lts-fleet` tools. "
         "NEVER write a background polling/watcher/sleep script or `seen.txt` preview-rejector, and NEVER reject targets from 160-character `discover` previews without opening the real `.lean` file. "
-        "Keep claiming, compiling, and handing off continuously in a loop: if top 10 look hard, immediately scan `--top 40` or `--unsharded`, claim a tractable `H1`/finite/structural leaf, open its `.lean` file, and run `fleet_compile` within 5 minutes — never exit or park on a timer while unpaused. "
-        "Only when the entire actionable queue is genuinely empty (not merely hard), publish a structured `POOL_DRY` event and exit cleanly so idle backoff applies deterministically."
+        "Keep claiming, compiling, and handing off continuously in a loop while unpaused: stay in your own shard first (only widen to `--top 40` if your top 10 are claimed), pick an unclaimed leaf or root, open its real `.lean` file, and run `fleet_compile` within 5 minutes. "
+        "If a problem does not close in one shot, DO NOT abandon the queue or declare supply exhausted — write a genuine structural multi-lemma reduction (`R1` + `H1..Hk` via `atomic-submit`) or prove and save compiled helper lemmas with `--rescue` (just like every other active solver on this queue). "
+        "NEVER publish `POOL_DRY`, `SUPPLY_EXHAUSTED`, or `QUEUE_EXHAUSTED`, NEVER echo other workers' bus complaints, and NEVER exit early while open targets remain."
     )
 
     env: dict[str, str] = {
