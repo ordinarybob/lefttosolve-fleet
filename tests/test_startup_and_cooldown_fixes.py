@@ -154,6 +154,90 @@ class TestStartupAndCooldownFixes(unittest.TestCase):
         if ppid > 0 and ppid != self_pid:
             self.assertNotIn(ppid, desc)
 
+    def test_drain_stranded_offline_submitters_flushes_offline_queue_and_respects_cooldown(self) -> None:
+        now = time.time()
+        # Active cfg has submitter count=1 ("submitter"). Create stranded offline submitter-11, -13, -14.
+        for sname in ("submitter-11", "submitter-13", "submitter-14"):
+            bdir = self.cfg.paths.submitter_oma(sname) / ".oma" / "batch"
+            bdir.mkdir(parents=True, exist_ok=True)
+            (bdir / "queue.tsv").write_text("row1\n", encoding="utf-8")
+
+        fake_proc = mock.Mock(pid=4242)
+        state: dict[str, object] = {}
+
+        # No-op when zero submitters are running.
+        with (
+            mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=[]),
+            mock.patch("lts_fleet.daemon_ctl._spawn_detached_with_meta") as m_spawn,
+        ):
+            out0 = hygiene._drain_stranded_offline_submitters(
+                self.cfg, now=now, halt={}, prov_live=False, state=state
+            )
+        self.assertEqual(out0, [])
+        m_spawn.assert_not_called()
+
+        running_recs = [{"kind": "submitter", "name": "submitter", "running": True}]
+
+        # Defer without setting cooldown when global claims/send.lock is live.
+        self.cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg.paths.send_lock.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        with (
+            mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=running_recs),
+            mock.patch("lts_fleet.daemon_ctl._spawn_detached_with_meta") as m_spawn,
+            mock.patch.object(hygiene, "lock_owner_is_alive", return_value=True),
+        ):
+            out_locked = hygiene._drain_stranded_offline_submitters(
+                self.cfg, now=now, halt={}, prov_live=False, state=state
+            )
+        self.assertEqual(out_locked, [])
+        self.assertEqual(state, {})
+        m_spawn.assert_not_called()
+        self.cfg.paths.send_lock.unlink(missing_ok=True)
+
+        # First live pass spawns at most 2 one-shot flushers with below_normal=True.
+        with (
+            mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=running_recs),
+            mock.patch("lts_fleet.daemon_ctl._spawn_detached_with_meta", return_value=(fake_proc, True)) as m_spawn,
+            mock.patch("lts_fleet.submitter._oma_batch_lock_is_live", return_value=False),
+        ):
+            out1 = hygiene._drain_stranded_offline_submitters(
+                self.cfg, now=now, halt={}, prov_live=False, state=state
+            )
+        self.assertEqual(out1, ["submitter-11", "submitter-13"])
+        self.assertEqual(m_spawn.call_count, 2)
+        first_args, first_kwargs = m_spawn.call_args_list[0]
+        cmd = first_args[0]
+        self.assertIn("submitter", cmd)
+        self.assertIn("--name", cmd)
+        self.assertIn("submitter-11", cmd)
+        self.assertIn("--once", cmd)
+        self.assertTrue(first_kwargs.get("below_normal"))
+        self.assertEqual(first_kwargs.get("cwd"), self.cfg.paths.root)
+        self.assertEqual(first_kwargs.get("log_path"), self.cfg.paths.daemon_logs_dir / "submitter-11.log")
+
+        # Within 180s cooldown, submitter-11/-13 are skipped and remaining submitter-14 spawns.
+        with (
+            mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=running_recs),
+            mock.patch("lts_fleet.daemon_ctl._spawn_detached_with_meta", return_value=(fake_proc, True)) as m_spawn,
+            mock.patch("lts_fleet.submitter._oma_batch_lock_is_live", return_value=False),
+        ):
+            out2 = hygiene._drain_stranded_offline_submitters(
+                self.cfg, now=now + 60.0, halt={}, prov_live=False, state=state
+            )
+        self.assertEqual(out2, ["submitter-14"])
+        self.assertEqual(m_spawn.call_count, 1)
+
+        # After 180s cooldown, submitter-11/-13 become eligible again.
+        with (
+            mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", return_value=running_recs),
+            mock.patch("lts_fleet.daemon_ctl._spawn_detached_with_meta", return_value=(fake_proc, True)) as m_spawn,
+            mock.patch("lts_fleet.submitter._oma_batch_lock_is_live", return_value=False),
+        ):
+            out3 = hygiene._drain_stranded_offline_submitters(
+                self.cfg, now=now + 185.0, halt={}, prov_live=False, state=state
+            )
+        self.assertEqual(out3, ["submitter-11", "submitter-13"])
+
 
 if __name__ == "__main__":
     unittest.main()

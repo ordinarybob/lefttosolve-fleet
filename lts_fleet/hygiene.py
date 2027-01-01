@@ -51,6 +51,7 @@ from .config import (
     redact_text_secrets,
     release_reapable_lock,
     replace_with_retry,
+    resolve_console_python,
     resolve_git_dir_confined,
 )
 from .daemon_ctl import should_stop_daemon
@@ -3927,6 +3928,125 @@ def _reconcile_elastic_submitters(
     return {"action": "steady", "count": cur_count, "base": base, "ceiling": ceiling, "pending": pending_cnt}
 
 
+_STRANDED_OFFLINE_FLUSH_COOLDOWN_SEC = 180.0
+_MAX_STRANDED_OFFLINE_FLUSH_PER_TICK = 2
+
+
+def _drain_stranded_offline_submitters(
+    cfg: FleetConfig,
+    *,
+    now: float,
+    halt: dict[str, Any],
+    prov_live: bool,
+    state: dict[str, Any],
+) -> list[str]:
+    """Spawn bounded one-shot flushers for offline elastic submitters with stranded queue/sending rows."""
+    if prov_live or halt.get("paused") or halt.get("project_paused") or halt.get("blocked_external"):
+        return []
+    workers_dir = cfg.paths.workers_dir
+    if not workers_dir.is_dir() or is_link_or_junction(workers_dir):
+        return []
+
+    from . import daemon_ctl
+    from .submitter import _oma_batch_lock_is_live
+
+    recs = daemon_ctl.list_managed_daemon_records(
+        cfg,
+        include_core=True,
+        include_pools=False,
+        include_overseers=False,
+    )
+    sub_recs = [r for r in recs if isinstance(r, dict) and r.get("kind") == "submitter"]
+    running_subs = {str(r.get("name") or "") for r in sub_recs if r.get("running")}
+    if not running_subs:
+        return []
+
+    # One-shot submitter runs use wait_lock_sec=0.0; defer without burning cooldown if send.lock is live.
+    send_meta = _read_json_dict(cfg.paths.send_lock)
+    if isinstance(send_meta, dict) and lock_owner_is_alive(send_meta):
+        return []
+
+    active_names = set(cfg.submitter_names)
+    raw_last = state.get("last_stranded_flush")
+    last_flush: dict[str, float] = {}
+    if isinstance(raw_last, dict):
+        for k, v in raw_last.items():
+            if isinstance(k, str):
+                fv = _finite_float(v, 0.0, min_value=0.0)
+                if fv > 0.0:
+                    last_flush[k] = fv
+
+    def _has_nonblank_rows(path: Path) -> bool:
+        if not path.is_file() or is_link_or_junction(path):
+            return False
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                return any(line.strip() for line in fh)
+        except OSError:
+            return False
+
+    flushed: list[str] = []
+    for sub_dir in sorted(workers_dir.glob("submitter-*")):
+        if len(flushed) >= _MAX_STRANDED_OFFLINE_FLUSH_PER_TICK:
+            break
+        sname = sub_dir.name
+        if not _SUBMITTER_NAME_RE.fullmatch(sname) or sname in running_subs or sname in active_names:
+            continue
+        if not sub_dir.is_dir() or is_link_or_junction(sub_dir):
+            continue
+        sub_oma = cfg.paths.submitter_oma(sname)
+        if not sub_oma.is_dir() or is_link_or_junction(sub_oma):
+            continue
+        batch_dir = sub_oma / ".oma" / "batch"
+        if not batch_dir.is_dir() or is_link_or_junction(batch_dir):
+            continue
+        if _oma_batch_lock_is_live(batch_dir / "lock") or _oma_batch_lock_is_live(batch_dir / "send.lock"):
+            continue
+        if not (_has_nonblank_rows(batch_dir / "queue.tsv") or _has_nonblank_rows(batch_dir / "sending.tsv")):
+            continue
+        prev = last_flush.get(sname, 0.0)
+        if prev > 0.0 and (now - prev) < _STRANDED_OFFLINE_FLUSH_COOLDOWN_SEC:
+            continue
+
+        cmd = [resolve_console_python(sys.executable)]
+        if getattr(sys.flags, "isolated", 0):
+            cmd.append("-I")
+        cmd.extend(
+            [
+                "-X",
+                "utf8",
+                "-m",
+                "lts_fleet",
+                "--config",
+                str(cfg.config_path),
+                "submitter",
+                "--name",
+                sname,
+                "--once",
+            ]
+        )
+        proc, _ = daemon_ctl._spawn_detached_with_meta(
+            cmd,
+            cwd=cfg.paths.root,
+            log_path=cfg.paths.daemon_logs_dir / f"{sname}.log",
+            root=cfg.paths.root,
+            below_normal=True,
+        )
+        last_flush[sname] = round(now, 2)
+        flushed.append(sname)
+        log_event(
+            cfg,
+            "hygiene",
+            "stranded_submitter_auto_flushed",
+            touch_hb=False,
+            submitter=sname,
+            pid=getattr(proc, "pid", None),
+        )
+
+    state["last_stranded_flush"] = last_flush
+    return flushed
+
+
 _SCRATCH_HOG_NUDGE_COOLDOWN_SEC = 1800.0
 _SCRATCH_WORKER_RE = re.compile(r"workers[\\/]+solver-([a-z0-9_-]+)[\\/]+scratch[\\/]", re.I)
 
@@ -6063,6 +6183,18 @@ def run_hygiene_tick(
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "elastic_submitters", exc)
 
+        stranded_submitters_flushed: list[str] = []
+        try:
+            stranded_submitters_flushed = _drain_stranded_offline_submitters(
+                cfg,
+                now=now,
+                halt=audit_halt,
+                prov_live=prov_live,
+                state=st,
+            )
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "stranded_submitters_flush", exc)
+
         failed_handoffs_pruned = 0
         try:
             failed_handoffs_pruned = _prune_old_failed_handoffs(cfg, max_age_hours=6.0)
@@ -6104,6 +6236,9 @@ def run_hygiene_tick(
             )
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "claim_shopping_nudge", exc)
+
+        # Persist cooldown/dedup updates produced by post-audit maintenance steps.
+        _save_persisted_state(cfg, st, tick_errors=tick_errors, warnings=warnings)
 
         tick_ts = utc_now_iso()
         cfg_version = _config_version_hash(cfg)
@@ -6148,6 +6283,7 @@ def run_hygiene_tick(
             **({"auto_recycled_hung_workers": auto_recycled_hung_workers} if auto_recycled_hung_workers else {}),
             **({"interrupted_recovery": interrupted_recovery} if interrupted_recovery else {}),
             **({"elastic_submitters": elastic_submitters} if elastic_submitters else {}),
+            **({"stranded_submitters_flushed": stranded_submitters_flushed} if stranded_submitters_flushed else {}),
             **({"auto_bounced_submitters": auto_bounced_submitters} if auto_bounced_submitters else {}),
             **({"failed_handoffs_pruned": failed_handoffs_pruned} if failed_handoffs_pruned else {}),
             **({"auto_tier_routing": auto_tier_routing} if auto_tier_routing else {}),
