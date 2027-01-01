@@ -157,6 +157,13 @@ from .resources import (
     snapshot_remote_compile_slots,
     terminate_process_tree,
 )
+from .step_back_critic import (
+    DEFAULT_CLAUDE_CRITIC_MODEL,
+    DEFAULT_CRITIC_EFFORT,
+    TRIGGER_ACTIVE_SEC,
+    TRIGGER_BUNDLES,
+    TRIGGER_RESCUES,
+)
 
 probe_host = _orig_probe_host
 _ORIG_UP_FLEET = up_fleet
@@ -1636,6 +1643,41 @@ def validate_settings_payload(
                             ov_out["nudge_command_argv"] = cleaned
                 else:
                     errors["overseer.nudge_command_argv"] = "Must be a JSON array of command arguments (shell=False)."
+            for ov_map_key, is_effort_map in (
+                ("models", False),
+                ("efforts", True),
+                ("critic_models", False),
+                ("critic_efforts", True),
+            ):
+                if ov_map_key not in ov_in:
+                    continue
+                raw_map = ov_in[ov_map_key]
+                if not isinstance(raw_map, dict):
+                    errors[f"overseer.{ov_map_key}"] = "Must be a JSON object mapping harness names to values."
+                    continue
+                cleaned_map: dict[str, str] = {}
+                for raw_hk, raw_val in raw_map.items():
+                    hk = str(raw_hk or "").strip().lower()
+                    if not hk or _CONTROL_CHAR_RE.search(hk):
+                        errors[f"overseer.{ov_map_key}"] = "Harness keys must be non-empty strings without control characters."
+                        break
+                    if raw_val is None:
+                        continue
+                    if not isinstance(raw_val, str):
+                        errors[f"overseer.{ov_map_key}.{hk}"] = "Must be a string."
+                        continue
+                    val_s = raw_val.strip()
+                    if not val_s:
+                        continue
+                    try:
+                        cleaned_map[hk] = (
+                            _validate_pool_effort(val_s.lower())
+                            if is_effort_map
+                            else validate_pool_model(val_s)
+                        )
+                    except ValueError as exc:
+                        errors[f"overseer.{ov_map_key}.{hk}"] = str(exc)
+                ov_out[ov_map_key] = cleaned_map
 
     # Backend
     if "backend" in payload:
@@ -2508,8 +2550,40 @@ class FleetService:
         self._shutdown_event = threading.Event()
         self._last_auto_recovery: dict[str, Any] | None = None
         self._last_auto_recovery_error: str = ""
+        self._pkg_root = Path(__file__).resolve().parent
+        self._boot_code_mtime = self._scan_package_code_mtime()
+        self._stale_code_cache: tuple[float, bool] = (time.monotonic(), False)
         if run_recovery and self.config_path.parent.is_dir():
             self._run_passive_recovery()
+
+    def _scan_package_code_mtime(self) -> float:
+        latest = 0.0
+        for scan_dir in (self._pkg_root, self._pkg_root / "harnesses"):
+            try:
+                if not scan_dir.is_dir():
+                    continue
+                for entry in os.scandir(scan_dir):
+                    if not entry.name.endswith(".py"):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_mtime > latest:
+                            latest = float(st.st_mtime)
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+        return latest
+
+    def _is_server_code_stale(self) -> bool:
+        now_m = time.monotonic()
+        cached_at, cached_val = self._stale_code_cache
+        if (now_m - cached_at) < 30.0:
+            return cached_val
+        cur_mtime = self._scan_package_code_mtime()
+        stale = bool(self._boot_code_mtime > 0.0 and cur_mtime > (self._boot_code_mtime + 0.5))
+        self._stale_code_cache = (now_m, stale)
+        return stale
 
     def _emit_workspace_changed(self, old_root: Path, new_root: Path) -> None:
         cb = self._on_workspace_changed
@@ -4145,10 +4219,35 @@ class FleetService:
             overseers_runtime=ov_rt.get("overseers") or [],
         )
 
+        ov_cfg_raw = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
+        cm_raw = ov_cfg_raw.get("critic_models") if isinstance(ov_cfg_raw.get("critic_models"), dict) else {}
+        ce_raw = ov_cfg_raw.get("critic_efforts") if isinstance(ov_cfg_raw.get("critic_efforts"), dict) else {}
+        step_back_critic_config = {
+            "pairing": "opposite_harness",
+            "models": {
+                "claude-code": str(cm_raw.get("claude-code") or DEFAULT_CLAUDE_CRITIC_MODEL).strip()
+                or DEFAULT_CLAUDE_CRITIC_MODEL,
+                "codex": str(cm_raw.get("codex") or "default").strip() or "default",
+            },
+            "efforts": {
+                "claude-code": str(ce_raw.get("claude-code") or DEFAULT_CRITIC_EFFORT).strip().lower()
+                or DEFAULT_CRITIC_EFFORT,
+                "codex": str(ce_raw.get("codex") or DEFAULT_CRITIC_EFFORT).strip().lower()
+                or DEFAULT_CRITIC_EFFORT,
+            },
+            "thresholds": {
+                "bundles": int(TRIGGER_BUNDLES),
+                "rescues": int(TRIGGER_RESCUES),
+                "active_hours": round(float(TRIGGER_ACTIVE_SEC) / 3600.0, 2),
+            },
+            "trigger": audit.get("step_back_trigger") if isinstance(audit.get("step_back_trigger"), dict) else {},
+        }
+
         cargo_pack_settings = self._get_cargo_pack_settings(cfg)
         return {
             "ts": utc_now_iso(),
             "version": __version__,
+            "server_code_stale": self._is_server_code_stale(),
             "workspace_root": str(cfg.paths.root),
             "active_workspace": str(cfg.paths.root),
             "config_path": str(cfg.config_path),
@@ -4172,6 +4271,7 @@ class FleetService:
             "external_profile": ext_profile,
             "feeds": feeds,
             "overseers_runtime": ov_rt,
+            "step_back_critic_config": step_back_critic_config,
             "pools": enriched_pools,
             "backend_health": backend_health,
             "hygiene": hygiene_summary,
@@ -6459,6 +6559,49 @@ class FleetService:
                     return {"ok": False, "errors": {"_config": "; ".join(vc.get("errors") or ["Invalid configuration."])}}
                 config_warnings = list(vc.get("warnings") or [])
 
+                if not corrupt_primary and validated == old_data:
+                    disk_halt = halt_state(candidate_cfg)
+                    noop_cfg_ver = _config_version(self.config_path)
+                    snap = _probe_host_snapshot(max_age_sec=2.0)
+                    budget = compute_budget(candidate_cfg.aggressiveness, host=snap, overrides=validated.get("resources"))
+                    return {
+                        "ok": True,
+                        "no_changes": True,
+                        "errors": {},
+                        "warnings": config_warnings,
+                        "backup_written": False,
+                        "paused": bool(disk_halt.get("paused", False)),
+                        "project_paused": bool(disk_halt.get("project_paused", False)),
+                        "blocked_external": bool(disk_halt.get("blocked_external", False)),
+                        "removed_running_overseers": [],
+                        "config": redact_mapping(validated, mark_has_secret=True),
+                        "config_version": noop_cfg_ver,
+                        "env_overrides": _active_env_overrides(),
+                        "budget": budget.to_dict(),
+                        "reload_impact": {
+                            "hot_reloaded": [],
+                            "will_apply_on_start": [],
+                            "notes": [],
+                            "restart_required": False,
+                            "reprovision_required": False,
+                            "needs_daemon_restart": False,
+                            "daemons_to_restart": [],
+                            "needs_worktree_provision": False,
+                            "missing_workers": [],
+                            "missing_submitters": [],
+                            "bwrap_incompatible_submitters": [],
+                            "prompts_regenerated": False,
+                            "affected_running_pools": [],
+                            "affected_running_overseers": [],
+                            "removed_running_pools": [],
+                            "removed_running_overseers": [],
+                            "added_pools_to_start": [],
+                            "added_overseers_to_start": [],
+                            "warnings": config_warnings,
+                            "backup_written": False,
+                        },
+                    }
+
                 if corrupt_primary and self.config_path.is_file() and not is_link_or_junction(self.config_path):
                     corrupt_copy = self.config_path.with_name(f"{self.config_path.name}.corrupt.{int(time.time())}")
                     if not is_link_or_junction(corrupt_copy):
@@ -6561,7 +6704,7 @@ class FleetService:
         hot_reloaded: list[str] = []
         will_apply_on_start: list[str] = []
         reload_notes: list[str] = []
-        if is_local_backend and not backend_changed:
+        if not backend_changed:
             if agg_changed:
                 (hot_reloaded if any_daemon_running else will_apply_on_start).append("aggressiveness")
             if res_changed:
@@ -6579,14 +6722,38 @@ class FleetService:
         if hygiene_changed and not hygiene_enabled_changed and bool(new_hyg.get("enabled", True)):
             (hot_reloaded if hyg_live else will_apply_on_start).append("hygiene")
 
+        handle_changed = old_data.get("github_handle") != validated.get("github_handle")
+        tools_changed = old_data.get("tools") != validated.get("tools")
+        sub_changed = old_sub != new_sub
+        disc_changed = old_data.get("discovery") != validated.get("discovery")
+        ref_running = any(
+            str(d.get("name") or "") == "refresher" and bool(d.get("running"))
+            for d in daemons_list
+        )
+        sub_running = any(
+            (str(d.get("name") or "") == "submitter" or str(d.get("name") or "").startswith("submitter-"))
+            and bool(d.get("running"))
+            for d in daemons_list
+        )
+        daemons_to_restart: list[str] = []
+        if any_daemon_running:
+            if handle_changed or tools_changed or backend_changed:
+                daemons_to_restart = ["all"]
+            else:
+                if sub_changed and (sub_running or old_submitters != new_submitters):
+                    daemons_to_restart.append("submitter")
+                if disc_changed and ref_running:
+                    daemons_to_restart.append("refresher")
+                if hygiene_enabled_changed and (hyg_running_live or bool(new_hyg.get("enabled", True))):
+                    daemons_to_restart.append("hygiene")
         daemon_sensitive_changed = (
-            old_data.get("github_handle") != validated.get("github_handle")
-            or old_sub != new_sub
-            or old_data.get("discovery") != validated.get("discovery")
-            or old_data.get("tools") != validated.get("tools")
-            or backend_changed
-            or hygiene_enabled_changed
-            or ((not is_local_backend) and (agg_changed or res_changed))
+            bool(daemons_to_restart)
+            if any_daemon_running
+            else (handle_changed or tools_changed or backend_changed or sub_changed or disc_changed or hygiene_enabled_changed)
+        )
+        ov_interval_changed = (
+            old_ov.get("review_interval_minutes", DEFAULT_CONFIG["overseer"]["review_interval_minutes"])
+            != new_ov.get("review_interval_minutes", DEFAULT_CONFIG["overseer"]["review_interval_minutes"])
         )
         old_cfg = FleetConfig(old_data, cfg.config_path)
         old_rt = pool_runtime_status(old_cfg)
@@ -6621,7 +6788,7 @@ class FleetService:
                         ov_defaults_changed = (
                             _resolve_overseer_model_effort(old_cfg, ov_h) != _resolve_overseer_model_effort(cfg, ov_h)
                         )
-                if (backend_changed or ov_defaults_changed) and ov_h not in affected_running_overseers:
+                if (backend_changed or handle_changed or ov_interval_changed or ov_defaults_changed) and ov_h not in affected_running_overseers:
                     affected_running_overseers.append(ov_h)
 
         old_pools_by_name = {
@@ -6634,12 +6801,7 @@ class FleetService:
             for p in new_pools
             if isinstance(p, dict)
         }
-        global_pool_sensitive = bool(
-            backend_changed
-            or old_data.get("github_handle") != validated.get("github_handle")
-            or old_sub != new_sub
-            or ((not is_local_backend) and (agg_changed or res_changed))
-        )
+        global_pool_sensitive = bool(backend_changed or handle_changed)
         affected_running_pools: list[str] = []
         removed_running_pools: list[str] = []
         for rt_p in (old_rt.get("pools") or []):
@@ -6681,8 +6843,10 @@ class FleetService:
             )
         else:
             added_overseers_to_start = []
-        restart_required = bool(daemon_sensitive_changed or (pools_changed and any_pool_running))
-        needs_daemon_restart = bool(daemon_sensitive_changed and any_daemon_running)
+        restart_required = bool(
+            daemons_to_restart or affected_running_pools or affected_running_overseers
+        )
+        needs_daemon_restart = bool(daemons_to_restart)
 
         prompts_changed = (
             pools_changed
@@ -6752,6 +6916,7 @@ class FleetService:
                 "restart_required": restart_required,
                 "reprovision_required": reprovision_required,
                 "needs_daemon_restart": needs_daemon_restart,
+                "daemons_to_restart": daemons_to_restart,
                 "needs_worktree_provision": needs_worktree_provision,
                 "missing_workers": missing_workers,
                 "missing_submitters": missing_submitters,

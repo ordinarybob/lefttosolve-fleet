@@ -3968,6 +3968,7 @@ def run_audit(
     # SYSTEMIC_STEP_BACK_DUE (bundle/rescue/active-time cadence, with legacy solve fallback when bundles=0)
     last_sb_solves = int(state.get("last_step_back_solves") or 0)
     critic_verdict: dict[str, Any] | None = None
+    sb_trig: dict[str, Any] = {}
     try:
         from . import step_back_critic
 
@@ -4278,6 +4279,7 @@ def run_audit(
             "was_halted": report_was_halted,
         },
         "step_back_critic": critic_verdict,
+        "step_back_trigger": sb_trig,
         "systematization": sys_summary,
         "reap_insights": reap_insights,
         "host": {

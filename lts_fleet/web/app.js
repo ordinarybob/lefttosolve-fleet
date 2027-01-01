@@ -1237,6 +1237,10 @@
       }
     }
 
+    if ("server_code_stale" in data) {
+      toggleHidden("server-stale-banner", !data.server_code_stale);
+    }
+
     if (
       "blocked_external" in data ||
       (data.audit && ("blocked_external" in data.audit || "halt" in data.audit))
@@ -2698,6 +2702,10 @@
       : data.pools && Array.isArray(data.pools.pools)
         ? data.pools.pools
         : [];
+    const ovRuntimeList =
+      data.overseers_runtime && Array.isArray(data.overseers_runtime.overseers)
+        ? data.overseers_runtime.overseers
+        : [];
     const hasConfig = Boolean(data.has_config);
     const initialized = Boolean(data.initialized);
     const auditWorkers =
@@ -2810,6 +2818,21 @@
           String(p.detected_model || model || "default"),
           String(p.detected_effort || p.effort || "default")
         );
+        const ovMatch =
+          ovRuntimeList.find((o) => o && String(o.harness || "").toLowerCase() === harness) ||
+          ovRuntimeList.find((o) => o && String(o.harness || "").toLowerCase() === "all") ||
+          null;
+        const ovModelStr = ovMatch
+          ? String(ovMatch.effective_model || ovMatch.detected_model || ovMatch.model || "default")
+          : "";
+        const ovEffortStr = ovMatch
+          ? String(ovMatch.effective_effort || ovMatch.detected_effort || ovMatch.effort || "default")
+          : "";
+        const ovMeSummary = ovMatch ? formatModelEffortSummary(ovModelStr, ovEffortStr) : "";
+        const ovStateTxt = ovMatch ? (ovMatch.running ? "" : " · stopped") : "";
+        const ovLineHtml = ovMatch && ovMeSummary
+          ? `<div class="pool-overseer-line small muted">Overseer: <span class="mono">${esc(ovMeSummary)}</span>${esc(ovStateTxt)} <span class="badge badge-muted">independent</span></div>`
+          : "";
         const quickControlsHtml = renderPoolQuickControlsHtml(p, { busy });
         return `<div class="pool-card">
           <div class="pool-card-head">
@@ -2824,6 +2847,7 @@
             <span class="badge badge-muted">Overseer-managed</span>
             ${showModel ? `<span class="mono small muted">${esc(showModel)}</span>` : ""}
           </div>
+          ${ovLineHtml}
           ${quickControlsHtml ? `<div class="pool-card-controls">${quickControlsHtml}</div>` : ""}
           <div class="btn-row">
             ${controlsHtml}
@@ -3288,10 +3312,31 @@
       qualitySubEl.textContent = qParts.length ? qParts.join(" · ") : "Waiting for claims & audit";
       const qTipParts = [];
       if (critic && critic.pathology && critic.pathology !== "none") qTipParts.push(`Pathology: ${critic.pathology}`);
+      const cRunner = critic && critic.runner && typeof critic.runner === "object" ? critic.runner : null;
+      if (cRunner && (cRunner.model || cRunner.effort)) {
+        const rModel = String(cRunner.model || "default");
+        const rEffort = String(cRunner.effort || "high");
+        const rHarness = cRunner.harness ? `${harnessLabel(cRunner.harness)} · ` : "";
+        qTipParts.push(`Critic runner: ${rHarness}${rModel} (${rEffort})`);
+      }
       if (conv6.events_coverage_hours !== undefined && conv6.events_coverage_hours !== null) {
         qTipParts.push(`Event history coverage: ${conv6.events_coverage_hours}h`);
       }
       qualitySubEl.title = qTipParts.join(" · ");
+    }
+    if (qualityTile && !qualityTile._criticScrollBound && typeof qualityTile.addEventListener === "function") {
+      qualityTile._criticScrollBound = true;
+      qualityTile.style.cursor = "pointer";
+      qualityTile.title = "Jump to Blind Step-Back Critic details";
+      qualityTile.addEventListener("click", () => {
+        const targetStrip = $("ov-critic-strip");
+        if (targetStrip && typeof targetStrip.scrollIntoView === "function") {
+          targetStrip.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      });
+    }
+    if ("server_code_stale" in data) {
+      toggleHidden("server-stale-banner", !data.server_code_stale);
     }
 
     const rtSub = $("ov-rt-sub");
@@ -4124,35 +4169,115 @@
 
     const criticStripEl = $("ov-critic-strip");
     if (criticStripEl) {
-      if (!critic || !critic.health) {
+      const criticCfg =
+        data.step_back_critic_config && typeof data.step_back_critic_config === "object"
+          ? data.step_back_critic_config
+          : null;
+      const trig =
+        (criticCfg && criticCfg.trigger && typeof criticCfg.trigger === "object"
+          ? criticCfg.trigger
+          : null) ||
+        (audit && audit.step_back_trigger && typeof audit.step_back_trigger === "object"
+          ? audit.step_back_trigger
+          : {});
+      const th =
+        criticCfg && criticCfg.thresholds && typeof criticCfg.thresholds === "object"
+          ? criticCfg.thresholds
+          : { bundles: 50, rescues: 100, active_hours: 2 };
+      const cfgModels =
+        criticCfg && criticCfg.models && typeof criticCfg.models === "object"
+          ? criticCfg.models
+          : { "claude-code": "claude-fable-5-2", codex: "default" };
+      const cfgEfforts =
+        criticCfg && criticCfg.efforts && typeof criticCfg.efforts === "object"
+          ? criticCfg.efforts
+          : { "claude-code": "high", codex: "high" };
+      const hasVerdict = Boolean(critic && critic.health);
+      if (!isInit && !hasVerdict && !criticCfg) {
         criticStripEl.classList.add("hidden");
         criticStripEl.innerHTML = "";
         state.criticStripSig = "";
       } else {
-        const ch = String(critic.health).toUpperCase();
-        const cm = critic.metrics && typeof critic.metrics === "object" ? critic.metrics : {};
-        const recs = Array.isArray(critic.recommended_adjustments) ? critic.recommended_adjustments : [];
-        const bundles = Array.isArray(critic.bundles) ? critic.bundles : [];
-        const cRescues = Array.isArray(critic.rescues) ? critic.rescues : [];
-        const cSig = `${critic.ts || ""}|${ch}|${critic.pathology || ""}|${critic.summary || ""}|${critic.rescue_bloat ? 1 : 0}|${recs.length}|${bundles.length}|${cRescues.length}`;
+        const ch = hasVerdict ? String(critic.health).toUpperCase() : "PENDING";
+        const cm = hasVerdict && critic.metrics && typeof critic.metrics === "object" ? critic.metrics : {};
+        const mix = hasVerdict && critic.window_mix && typeof critic.window_mix === "object" ? critic.window_mix : {};
+        const runner = hasVerdict && critic.runner && typeof critic.runner === "object" ? critic.runner : {};
+        const recs = hasVerdict && Array.isArray(critic.recommended_adjustments) ? critic.recommended_adjustments : [];
+        const bundles = hasVerdict && Array.isArray(critic.bundles) ? critic.bundles : [];
+        const cRescues = hasVerdict && Array.isArray(critic.rescues) ? critic.rescues : [];
+        const runnerHarness = String(runner.harness || "");
+        const runnerModel = String(runner.model || "");
+        const runnerEffort = String(runner.effort || "");
+        const majHarness = String((critic && critic.majority_harness) || "");
+        const deltaBundles = Number(trig.delta_bundles ?? 0);
+        const deltaRescues = Number(trig.delta_rescues ?? 0);
+        const activeHr = Number(trig.active_since_last_sec || 0) / 3600;
+        const trigDue = Boolean(trig.due);
+        const cfgStr = `${cfgModels["claude-code"] || "claude-fable-5-2"}:${cfgEfforts["claude-code"] || "high"}|${cfgModels.codex || "default"}:${cfgEfforts.codex || "high"}`;
+        const trigSig = `${deltaBundles}/${th.bundles ?? 50}|${deltaRescues}/${th.rescues ?? 100}|${activeHr.toFixed(1)}/${th.active_hours ?? 2}|${trigDue ? 1 : 0}`;
+        const cSig = `${(critic && critic.ts) || ""}|${ch}|${(critic && critic.pathology) || ""}|${(critic && critic.summary) || ""}|${critic && critic.rescue_bloat ? 1 : 0}|${recs.length}|${bundles.length}|${cRescues.length}|${runnerHarness}:${runnerModel}:${runnerEffort}|${majHarness}|${cfgStr}|${trigSig}`;
         const existingDetails = criticStripEl.querySelector("details.critic-details");
         if (existingDetails) {
           state.criticDetailsOpen = Boolean(existingDetails.open);
         }
-        criticStripEl.classList.remove("hidden", "is-red", "is-yellow", "is-green");
-        criticStripEl.classList.add(ch === "GREEN" ? "is-green" : ch === "YELLOW" ? "is-yellow" : "is-red");
-        const ageSec = critic.ts_epoch ? Math.max(0, Date.now() / 1000 - Number(critic.ts_epoch)) : null;
+        criticStripEl.classList.remove("hidden", "is-red", "is-yellow", "is-green", "is-pending");
+        criticStripEl.classList.add(
+          ch === "GREEN" ? "is-green" : ch === "YELLOW" ? "is-yellow" : ch === "RED" ? "is-red" : "is-pending"
+        );
+        const ageSec = hasVerdict && critic.ts_epoch ? Math.max(0, Date.now() / 1000 - Number(critic.ts_epoch)) : null;
         const ageTxt = ageSec !== null && Number.isFinite(ageSec) ? `${fmtSec(ageSec)} ago` : "";
         if (cSig !== state.criticStripSig) {
-          const badgeCls = ch === "GREEN" ? "badge-ok" : ch === "YELLOW" ? "badge-warn" : "badge-err";
+          const badgeCls =
+            ch === "GREEN" ? "badge-ok" : ch === "YELLOW" ? "badge-warn" : ch === "RED" ? "badge-err" : "badge-muted";
+          const badgeLabel = hasVerdict ? `Blind Critic: ${ch}` : "Blind Critic: Awaiting Audit";
           const badPct = Math.round(Number(cm.weighted_bad_submit_rate || 0) * 100);
+          const closedBadPct = Math.round(Number(cm.closed_stratum_bad_rate || 0) * 100);
+          const unclosedBadPct = Math.round(Number(cm.unclosed_stratum_bad_rate || 0) * 100);
           const deadPct = Math.round(Number(cm.weighted_dead_end_rate || 0) * 100);
-          const runnerModel = String(((critic.runner || {}).model) || "");
-          const metaBits = [`${badPct}% bad`, `${deadPct}% dead-end`];
-          if (runnerModel) metaBits.push(runnerModel);
-          const bloatBadge = critic.rescue_bloat
-            ? ` <span class="badge badge-warn">Rescue bloat</span>`
-            : "";
+          const noisePct = Math.round(Number(cm.rescue_noise_rate || 0) * 100);
+          const bloatBadge =
+            hasVerdict && critic.rescue_bloat
+              ? ` <span class="badge badge-warn">Rescue bloat</span>`
+              : "";
+          const dueBadge = trigDue ? ` <span class="badge badge-warn">Due now</span>` : "";
+          const runnerBits = [];
+          if (hasVerdict) {
+            const rParts = [];
+            if (runnerHarness) rParts.push(harnessLabel(runnerHarness));
+            if (runnerModel || runnerEffort) rParts.push(`${runnerModel || "default"} (${runnerEffort || "high"})`);
+            if (ageTxt) rParts.push(`<span class="js-critic-age">${esc(ageTxt)}</span>`);
+            if (rParts.length) {
+              const majTxt = majHarness ? ` · audited majority: ${esc(harnessLabel(majHarness))}` : "";
+              runnerBits.push(`<span><strong>Last run:</strong> ${rParts.map((p) => (p.startsWith("<span") ? p : esc(p))).join(" · ")}${majTxt}</span>`);
+            }
+          }
+          const cfgTxt = `Claude → ${cfgModels["claude-code"] || "claude-fable-5-2"} (${cfgEfforts["claude-code"] || "high"}) · Codex → ${cfgModels.codex || "default"} (${cfgEfforts.codex || "high"})`;
+          runnerBits.push(`<span><strong>Configured (opposite-harness):</strong> <span class="mono">${esc(cfgTxt)}</span></span>`);
+          const windowSub = hasVerdict
+            ? `${Number(mix.closed_roots || 0)} roots · ${Number(mix.closed_leaves_and_subtrees || 0)} closed · ${Number(mix.unclosed_reductions || 0)} unclosed`
+            : "Awaiting first sample";
+          const metricsGridHtml = `<div class="critic-metrics-grid">
+              <div class="critic-metric-cell">
+                <span class="critic-metric-lbl">Weighted Bad</span>
+                <span class="critic-metric-val mono">${hasVerdict ? `${esc(badPct)}%` : "--"}</span>
+                <span class="critic-metric-sub">${hasVerdict ? `closed ${esc(closedBadPct)}% · unclosed ${esc(unclosedBadPct)}%` : "No verdict yet"}</span>
+              </div>
+              <div class="critic-metric-cell">
+                <span class="critic-metric-lbl">Dead-End Rate</span>
+                <span class="critic-metric-val mono">${hasVerdict ? `${esc(deadPct)}%` : "--"}</span>
+                <span class="critic-metric-sub">${hasVerdict ? `rescue noise ${esc(noisePct)}%` : "No verdict yet"}</span>
+              </div>
+              <div class="critic-metric-cell">
+                <span class="critic-metric-lbl">Sampled Window</span>
+                <span class="critic-metric-val mono">${hasVerdict ? `${esc(bundles.length)}b / ${esc(cRescues.length)}r` : "--"}</span>
+                <span class="critic-metric-sub">${esc(windowSub)}</span>
+              </div>
+              <div class="critic-metric-cell">
+                <span class="critic-metric-lbl">Next Audit Trigger</span>
+                <span class="critic-metric-val mono">${esc(deltaBundles)}/${esc(th.bundles ?? 50)}b · ${esc(deltaRescues)}/${esc(th.rescues ?? 100)}r</span>
+                <span class="critic-metric-sub">${esc(activeHr.toFixed(1))}/${esc(th.active_hours ?? 2)}h active${dueBadge}</span>
+              </div>
+            </div>`;
           const recsHtml = recs.length
             ? `<div class="critic-section-lbl">Recommendations</div><ul class="critic-list">${recs
                 .map((r) => `<li>${esc(String(r))}</li>`)
@@ -4180,14 +4305,19 @@
                 <div class="critic-details-body">${recsHtml}${bundlesHtml}${rescHtml}</div>
               </details>`
             : "";
+          const summaryTxt = hasVerdict && critic.summary
+            ? critic.summary
+            : `Independent blind audit runs automatically every ${th.bundles ?? 50} bundles, ${th.rescues ?? 100} rescues, or ${th.active_hours ?? 2} active hours using the opposite harness.`;
           criticStripEl.innerHTML = `<div class="critic-strip-head">
               <div class="critic-strip-title">
-                <span class="badge ${badgeCls}">Blind Critic: ${esc(ch)}</span>
-                ${critic.pathology && critic.pathology !== "none" ? `<strong>${esc(critic.pathology)}</strong>` : ""}${bloatBadge}
+                <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
+                ${hasVerdict && critic.pathology && critic.pathology !== "none" ? `<strong>${esc(critic.pathology)}</strong>` : ""}${bloatBadge}
               </div>
-              <span class="critic-strip-meta mono">${esc(metaBits.join(" · "))}${ageTxt ? ` · <span class="js-critic-age">${esc(ageTxt)}</span>` : ""}</span>
+              <button type="button" class="btn btn-ghost btn-xs js-open-overseer-settings">Configure</button>
             </div>
-            ${critic.summary ? `<p class="critic-strip-summary">${esc(critic.summary)}</p>` : ""}
+            <div class="critic-runner-row">${runnerBits.join("")}</div>
+            ${metricsGridHtml}
+            <p class="critic-strip-summary">${esc(summaryTxt)}</p>
             ${detailsHtml}`;
           const newDetails = criticStripEl.querySelector("details.critic-details");
           if (newDetails) {
@@ -13531,6 +13661,7 @@
       worktreesError: "",
       needsFullProvision: false,
       servicesRestarted: false,
+      daemonsRestarted: [],
       servicesError: "",
       daemonRestartSkipped: false,
       poolsRestarted: [],
@@ -13568,25 +13699,40 @@
       }
     }
 
-    if (impact.needs_daemon_restart) {
+    const daemonsToRestart = Array.isArray(impact.daemons_to_restart)
+      ? impact.daemons_to_restart.filter(Boolean)
+      : impact.needs_daemon_restart
+        ? ["all"]
+        : [];
+    if (daemonsToRestart.length > 0) {
       if (autoApply.needsFullProvision || autoApply.worktreesError) {
         autoApply.daemonRestartSkipped = true;
       } else {
-        setStatusText("Restarting services...");
+        const scopes = daemonsToRestart.includes("all") ? ["all"] : daemonsToRestart;
+        setStatusText(scopes[0] === "all" ? "Restarting services..." : `Restarting ${scopes.join(", ")}...`);
         state.overviewReqSeq += 1;
-        try {
-          const { ok: rOk, data: rData } = await api("POST", "/api/daemons/restart", { only: "all" });
-          if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
-          if (!rOk || !rData || !rData.ok) {
-            autoApply.servicesError = formatDaemonFailure("Service restart failed", rData);
-          } else {
-            autoApply.servicesRestarted = true;
+        const svcErrs = [];
+        for (const scope of scopes) {
+          try {
+            const { ok: rOk, data: rData } = await api("POST", "/api/daemons/restart", { only: scope });
+            if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+            if (!rOk || !rData || !rData.ok) {
+              svcErrs.push(formatDaemonFailure(`Restart ${scope} failed`, rData));
+            } else {
+              autoApply.daemonsRestarted.push(scope);
+            }
+          } catch (rErr) {
+            if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+            svcErrs.push(
+              rErr.data
+                ? formatDaemonFailure(`Restart ${scope} failed`, rErr.data)
+                : rErr.message || `Restart ${scope} failed.`
+            );
           }
-        } catch (rErr) {
-          if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
-          autoApply.servicesError = rErr.data
-            ? formatDaemonFailure("Service restart failed", rErr.data)
-            : rErr.message || "Service restart failed.";
+        }
+        autoApply.servicesRestarted = autoApply.daemonsRestarted.length > 0;
+        if (svcErrs.length) {
+          autoApply.servicesError = svcErrs.join("; ");
         }
       }
     }
@@ -14312,6 +14458,7 @@
       aggressiveness: getVal("set-agg", curCfg.aggressiveness || "balanced"),
       pools: collectedPools,
       resources: {
+        ...cloneJson(curRes),
         max_concurrent_compiles: getVal(
           "set-res-slots",
           String(curRes.max_concurrent_compiles ?? "auto")
@@ -14324,6 +14471,7 @@
         poll_interval_sec: numOrRaw("set-res-poll", curRes.poll_interval_sec ?? 2.0),
       },
       submission: {
+        ...cloneJson(curSub),
         mode: getVal("set-sub-mode", curSub.mode || "site"),
         submitters:
           getVal("set-sub-count", String(curSub.submitters ?? "auto")).trim().toLowerCase() === "auto"
@@ -14337,11 +14485,13 @@
         send_watchdog_sec: numOrRaw("set-sub-wd", curSub.send_watchdog_sec ?? 300),
       },
       discovery: {
+        ...cloneJson(curDisc),
         refresh_interval_sec: numOrRaw("set-disc-int", curDisc.refresh_interval_sec ?? 480),
         max_depth: curDisc.max_depth ?? 3,
         block_depth_gte: curDisc.block_depth_gte ?? 4,
       },
       hygiene: {
+        ...cloneJson(curHyg),
         enabled: getChecked("set-hyg-enabled", curHyg.enabled !== false),
         interval_sec: numOrRaw("set-hyg-int", curHyg.interval_sec ?? 60),
         race_check_interval_sec: numOrRaw("set-hyg-race-int", curHyg.race_check_interval_sec ?? 90),
@@ -14352,6 +14502,7 @@
         ),
       },
       overseer: {
+        ...cloneJson(curOv),
         claim_warn_minutes: numOrRaw("set-ov-warn", curOv.claim_warn_minutes ?? 20),
         claim_stale_minutes: numOrRaw("set-ov-stale", curOv.claim_stale_minutes ?? 60),
         idle_warn_minutes: curOv.idle_warn_minutes ?? 10,
@@ -14360,20 +14511,38 @@
         models: curOv.models && typeof curOv.models === "object" ? cloneJson(curOv.models) : {},
         efforts: (() => {
           const base = curOv.efforts && typeof curOv.efforts === "object" ? cloneJson(curOv.efforts) : {};
-          if (hasEl("set-ov-effort-codex")) base.codex = getVal("set-ov-effort-codex", base.codex || "xhigh").trim().toLowerCase() || "xhigh";
-          if (hasEl("set-ov-effort-claude")) base["claude-code"] = getVal("set-ov-effort-claude", base["claude-code"] || "xhigh").trim().toLowerCase() || "xhigh";
+          if (hasEl("set-ov-effort-codex")) {
+            const v = getVal("set-ov-effort-codex", base.codex || "xhigh").trim().toLowerCase() || "xhigh";
+            if ("codex" in base || v !== "xhigh") base.codex = v;
+          }
+          if (hasEl("set-ov-effort-claude")) {
+            const v = getVal("set-ov-effort-claude", base["claude-code"] || "xhigh").trim().toLowerCase() || "xhigh";
+            if ("claude-code" in base || v !== "xhigh") base["claude-code"] = v;
+          }
           return base;
         })(),
         critic_models: (() => {
           const base = curOv.critic_models && typeof curOv.critic_models === "object" ? cloneJson(curOv.critic_models) : {};
-          if (hasEl("set-critic-model-claude")) base["claude-code"] = getVal("set-critic-model-claude", base["claude-code"] || "claude-fable-5-2").trim() || "claude-fable-5-2";
-          if (hasEl("set-critic-model-codex")) base.codex = getVal("set-critic-model-codex", base.codex || "default").trim() || "default";
+          if (hasEl("set-critic-model-claude")) {
+            const v = getVal("set-critic-model-claude", base["claude-code"] || "claude-fable-5-2").trim() || "claude-fable-5-2";
+            if ("claude-code" in base || v !== "claude-fable-5-2") base["claude-code"] = v;
+          }
+          if (hasEl("set-critic-model-codex")) {
+            const v = getVal("set-critic-model-codex", base.codex || "default").trim() || "default";
+            if ("codex" in base || v !== "default") base.codex = v;
+          }
           return base;
         })(),
         critic_efforts: (() => {
           const base = curOv.critic_efforts && typeof curOv.critic_efforts === "object" ? cloneJson(curOv.critic_efforts) : {};
-          if (hasEl("set-critic-effort-claude")) base["claude-code"] = getVal("set-critic-effort-claude", base["claude-code"] || "high").trim().toLowerCase() || "high";
-          if (hasEl("set-critic-effort-codex")) base.codex = getVal("set-critic-effort-codex", base.codex || "high").trim().toLowerCase() || "high";
+          if (hasEl("set-critic-effort-claude")) {
+            const v = getVal("set-critic-effort-claude", base["claude-code"] || "high").trim().toLowerCase() || "high";
+            if ("claude-code" in base || v !== "high") base["claude-code"] = v;
+          }
+          if (hasEl("set-critic-effort-codex")) {
+            const v = getVal("set-critic-effort-codex", base.codex || "high").trim().toLowerCase() || "high";
+            if ("codex" in base || v !== "high") base.codex = v;
+          }
           return base;
         })(),
         nudge_command_argv: argvParsed,
@@ -14398,6 +14567,7 @@
                 : {},
           },
       tools: {
+        ...cloneJson(curTools),
         elan_home: getVal("set-tool-elan", curTools.elan_home || "").trim(),
         git_bin: getVal("set-tool-git", curTools.git_bin || "git").trim(),
         gh_bin: getVal("set-tool-gh", curTools.gh_bin || "gh").trim(),
@@ -14612,7 +14782,12 @@
       notes.push(`Created solver folders: ${aa.worktreesSynced.join(", ")}.`);
     }
     if (aa.servicesRestarted) {
-      notes.push("Background services restarted automatically.");
+      const dr = Array.isArray(aa.daemonsRestarted) ? aa.daemonsRestarted.filter(Boolean) : [];
+      if (dr.length && !dr.includes("all")) {
+        notes.push(`Restarted background service(s): ${dr.join(", ")}.`);
+      } else {
+        notes.push("Background services restarted automatically.");
+      }
     }
     if (aa.poolsRestarted && aa.poolsRestarted.length) {
       notes.push(`Restarted active solver pool${aa.poolsRestarted.length === 1 ? "" : "s"}: ${aa.poolsRestarted.join(", ")}.`);
@@ -17276,6 +17451,24 @@
         return;
       }
 
+      const ovSettingsBtn = target.closest(".js-open-overseer-settings");
+      if (ovSettingsBtn) {
+        switchTab("settings");
+        const det = $("set-details-overseer");
+        if (det) {
+          det.open = true;
+          let parentDet = det.parentElement ? det.parentElement.closest("details") : null;
+          while (parentDet) {
+            parentDet.open = true;
+            parentDet = parentDet.parentElement ? parentDet.parentElement.closest("details") : null;
+          }
+          if (typeof det.scrollIntoView === "function") {
+            det.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+        }
+        return;
+      }
+
       const csBtn = target.closest(".js-copy-solver");
       if (csBtn) {
         const wid = String(csBtn.getAttribute("data-worker") || "");
@@ -18491,6 +18684,11 @@
 
       settingsForm.addEventListener("submit", async (ev) => {
         ev.preventDefault();
+        if (!state.settingsDirty) {
+          toggleHidden("settings-reload-banner", true);
+          toast("No settings changed.", "info");
+          return;
+        }
         const payload = readSettingsFormPayload();
         if (!payload) return;
         const wsEpoch = state.workspaceEpoch;
@@ -18526,6 +18724,11 @@
           if (!editedMidSave) {
             setSettingsDirty(false);
             populateSettingsForm(state.settings);
+          }
+          if (data.no_changes) {
+            toggleHidden("settings-reload-banner", true);
+            toast("No settings changed.", "info");
+            return;
           }
 
           const impact = (data && data.reload_impact) || {};

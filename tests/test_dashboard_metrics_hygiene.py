@@ -303,6 +303,11 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
 
         self.assertIn(".hero-kv-cell.hero-err", css)
         self.assertIn(".critic-strip.is-red", css)
+        self.assertIn('id="server-stale-banner"', html)
+        self.assertIn('id="set-details-overseer"', html)
+        self.assertIn("daemons_to_restart", js)
+        self.assertIn("pool-overseer-line", js)
+        self.assertIn("critic-metrics-grid", css)
 
     def test_session_header_detection_large_logs_no_stale_fallback(self) -> None:
         from unittest import mock
@@ -530,7 +535,7 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                 cx_o = dispatch.build_overseer_launch_bundle(cfg, "codex")
             for b in (cl_w, cl_o):
                 self.assertEqual(b["env"].get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"), "1")
-                self.assertEqual(b["env"].get("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"), "1")
+                self.assertNotIn("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", b["env"])
             for b in (cx_w, cx_o):
                 self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", b["env"])
                 self.assertNotIn("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", b["env"])
@@ -601,6 +606,216 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                 # Immediate 2nd tick -> skipped by 600s cooldown
                 hygiene.run_hygiene_tick(cfg, force_all=False)
                 self.assertEqual(m_stop.call_count, 1)
+
+    def test_validate_and_save_settings_overseer_critic_and_surgical_restarts(self) -> None:
+        from unittest import mock
+        from lts_fleet.service import FleetService
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.data["pools"] = [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "model": "default",
+                    "effort": "xhigh",
+                    "workers": 1,
+                    "worker_names": ["a"],
+                    "tier": "any",
+                },
+                {
+                    "name": "claude-code",
+                    "harness": "claude-code",
+                    "model": "claude-opus-5-6",
+                    "effort": "high",
+                    "workers": 1,
+                    "worker_names": ["m"],
+                    "tier": "any",
+                },
+            ]
+            cfg.data["backend"] = {"provider": "local", "fallback_local": True, "nodes": [], "options": {}}
+            cfg.data["overseer"] = {
+                **(cfg.data.get("overseer") or {}),
+                "per_harness": True,
+                "review_interval_minutes": 10,
+                "models": {"codex": "default", "claude-code": "claude-opus-5-6"},
+                "efforts": {"codex": "xhigh", "claude-code": "xhigh"},
+                "critic_models": {"claude-code": "claude-fable-5-2", "codex": "default"},
+                "critic_efforts": {"claude-code": "high", "codex": "high"},
+            }
+            cfg.config_path.write_text(json.dumps(cfg.data, indent=2), encoding="utf-8")
+
+            svc = FleetService(config_path=cfg.config_path, run_recovery=False)
+            fake_daemons = {
+                "running_total": 4,
+                "running_count": 4,
+                "daemons": [
+                    {"name": "refresher", "running": True},
+                    {"name": "hygiene", "running": True},
+                    {"name": "submitter", "running": True},
+                    {"name": "mcp", "running": True},
+                ],
+            }
+            fake_pool_rt = {
+                "running_workers": 2,
+                "pools": [
+                    {"name": "default", "harness": "codex", "running_count": 1, "workers": [{"worker": "a", "running": True}]},
+                    {"name": "claude-code", "harness": "claude-code", "running_count": 1, "workers": [{"worker": "m", "running": True}]},
+                ],
+            }
+            fake_ov_rt = {
+                "running_overseers": 2,
+                "overseers": [
+                    {"harness": "codex", "running": True},
+                    {"harness": "claude-code", "running": True},
+                ],
+                "stray_records": [],
+            }
+
+            with mock.patch("lts_fleet.service.daemon_status", return_value=fake_daemons), \
+                 mock.patch("lts_fleet.service.pool_runtime_status", return_value=fake_pool_rt), \
+                 mock.patch("lts_fleet.service.overseer_runtime_status", return_value=fake_ov_rt):
+                # 1) Save overseer/critic maps explicitly -> persisted, not dropped
+                res_maps = svc.save_settings(
+                    {
+                        "schema_version": 2,
+                        "overseer": {
+                            "models": {"codex": "default", "claude-code": "claude-opus-5-6"},
+                            "efforts": {"codex": "xhigh", "claude-code": "xhigh"},
+                            "critic_models": {"claude-code": "claude-fable-5-2", "codex": "default"},
+                            "critic_efforts": {"claude-code": "high", "codex": "high"},
+                        },
+                    },
+                    auto_regen_prompts=False,
+                )
+                self.assertTrue(res_maps["ok"], res_maps)
+                ov_saved = res_maps["config"]["overseer"]
+                self.assertEqual(ov_saved["models"], {"codex": "default", "claude-code": "claude-opus-5-6"})
+                self.assertEqual(ov_saved["efforts"], {"codex": "xhigh", "claude-code": "xhigh"})
+                self.assertEqual(ov_saved["critic_models"], {"claude-code": "claude-fable-5-2", "codex": "default"})
+                self.assertEqual(ov_saved["critic_efforts"], {"claude-code": "high", "codex": "high"})
+
+                # 2) Identical save -> no-op short-circuit
+                res_noop = svc.save_settings(
+                    {
+                        "schema_version": 2,
+                        "overseer": {
+                            "models": {"codex": "default", "claude-code": "claude-opus-5-6"},
+                            "efforts": {"codex": "xhigh", "claude-code": "xhigh"},
+                            "critic_models": {"claude-code": "claude-fable-5-2", "codex": "default"},
+                            "critic_efforts": {"claude-code": "high", "codex": "high"},
+                        },
+                    },
+                    auto_regen_prompts=False,
+                )
+                self.assertTrue(res_noop["ok"], res_noop)
+                self.assertTrue(res_noop.get("no_changes"))
+                self.assertFalse(res_noop.get("backup_written"))
+                imp_noop = res_noop["reload_impact"]
+                self.assertFalse(imp_noop["needs_daemon_restart"])
+                self.assertEqual(imp_noop["daemons_to_restart"], [])
+                self.assertEqual(imp_noop["affected_running_pools"], [])
+                self.assertEqual(imp_noop["affected_running_overseers"], [])
+
+                # 3) Change only submission.flush_min_files -> only submitter restarts, no pools or overseers
+                res_sub = svc.save_settings(
+                    {"schema_version": 2, "submission": {"flush_min_files": 8}},
+                    auto_regen_prompts=False,
+                )
+                self.assertTrue(res_sub["ok"], res_sub)
+                imp_sub = res_sub["reload_impact"]
+                self.assertTrue(imp_sub["needs_daemon_restart"])
+                self.assertEqual(imp_sub["daemons_to_restart"], ["submitter"])
+                self.assertEqual(imp_sub["affected_running_pools"], [])
+                self.assertEqual(imp_sub["affected_running_overseers"], [])
+
+                # 4) Change only discovery.refresh_interval_sec -> only refresher restarts
+                res_disc = svc.save_settings(
+                    {"schema_version": 2, "discovery": {"refresh_interval_sec": 600}},
+                    auto_regen_prompts=False,
+                )
+                self.assertTrue(res_disc["ok"], res_disc)
+                imp_disc = res_disc["reload_impact"]
+                self.assertEqual(imp_disc["daemons_to_restart"], ["refresher"])
+                self.assertEqual(imp_disc["affected_running_pools"], [])
+
+                # 5) Change resources on a non-local backend -> hot_reloaded, zero daemon or pool restarts
+                cur_on_disk = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+                cur_on_disk["backend"] = {"provider": "ssh", "fallback_local": False, "nodes": [], "options": {}}
+                cfg.config_path.write_text(json.dumps(cur_on_disk, indent=2), encoding="utf-8")
+                res_res = svc.save_settings(
+                    {"schema_version": 2, "resources": {"compile_timeout_sec": 720}},
+                    auto_regen_prompts=False,
+                )
+                self.assertTrue(res_res["ok"], res_res)
+                imp_res = res_res["reload_impact"]
+                self.assertIn("resources", imp_res["hot_reloaded"])
+                self.assertEqual(imp_res["daemons_to_restart"], [])
+                self.assertEqual(imp_res["affected_running_pools"], [])
+
+                # 6) Change Codex solver pool effort -> only default pool restarts, zero overseers or daemons
+                pools_edit = json.loads(cfg.config_path.read_text(encoding="utf-8"))["pools"]
+                pools_edit[0]["effort"] = "high"
+                res_eff = svc.save_settings(
+                    {"schema_version": 2, "pools": pools_edit},
+                    auto_regen_prompts=False,
+                )
+                self.assertTrue(res_eff["ok"], res_eff)
+                imp_eff = res_eff["reload_impact"]
+                self.assertEqual(imp_eff["affected_running_pools"], ["default"])
+                self.assertEqual(imp_eff["affected_running_overseers"], [])
+                self.assertEqual(imp_eff["daemons_to_restart"], [])
+
+    def test_overview_exposes_blind_critic_config_trigger_and_stale_flag(self) -> None:
+        from unittest import mock
+        from lts_fleet.service import FleetService
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.data["overseer"] = {
+                **(cfg.data.get("overseer") or {}),
+                "critic_models": {"claude-code": "claude-fable-5-2", "codex": "default"},
+                "critic_efforts": {"claude-code": "high", "codex": "medium"},
+            }
+            cfg.config_path.write_text(json.dumps(cfg.data, indent=2), encoding="utf-8")
+            svc = FleetService(config_path=cfg.config_path, run_recovery=False)
+            fake_audit = {
+                "backend": "local",
+                "host": {},
+                "daemons": {"daemons": []},
+                "submitter": {"handoff": {}, "batch": {}},
+                "refresher": {},
+                "workers": [],
+                "step_back_critic": None,
+                "step_back_trigger": {
+                    "due": False,
+                    "reason": "below_threshold",
+                    "delta_bundles": 12,
+                    "delta_rescues": 34,
+                    "active_since_last_sec": 1800.0,
+                },
+                "verified_solves_per_hour": {"fleet": {}, "by_worker": {}},
+            }
+            with mock.patch("lts_fleet.service.run_audit", return_value=fake_audit), \
+                 mock.patch("lts_fleet.service.pool_runtime_status", return_value={"pools": []}), \
+                 mock.patch("lts_fleet.service.overseer_runtime_status", return_value={"overseers": []}), \
+                 mock.patch("lts_fleet.service.daemon_status", return_value={"daemons": []}), \
+                 mock.patch.object(svc, "_get_backend_health_for_cfg", return_value={"ok": True, "backend_name": "local"}):
+                ov = svc.get_overview()
+            cc = ov["step_back_critic_config"]
+            self.assertEqual(cc["pairing"], "opposite_harness")
+            self.assertEqual(cc["models"]["claude-code"], "claude-fable-5-2")
+            self.assertEqual(cc["efforts"]["codex"], "medium")
+            self.assertEqual(cc["thresholds"], {"bundles": 50, "rescues": 100, "active_hours": 2.0})
+            self.assertEqual(cc["trigger"]["delta_bundles"], 12)
+            self.assertFalse(ov["server_code_stale"])
+
+            # Simulate a newer .py file on disk past cache interval
+            svc._stale_code_cache = (0.0, False)
+            with mock.patch.object(svc, "_scan_package_code_mtime", return_value=svc._boot_code_mtime + 5.0):
+                self.assertTrue(svc._is_server_code_stale())
 
 
 if __name__ == "__main__":

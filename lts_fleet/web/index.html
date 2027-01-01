@@ -92,6 +92,7 @@
       <div class="banner banner-err hidden" id="disconnect-banner"><div><strong id="disconnect-banner-title">GUI Server Disconnected</strong> <span id="disconnect-banner-text"></span></div><button type="button" class="btn btn-secondary btn-sm" id="btn-reconnect-retry">Retry</button></div>
       <div class="banner banner-err hidden" id="config-error-banner"><div><strong>Configuration Error</strong> <span id="config-error-text"></span></div><button type="button" class="btn btn-secondary btn-xs" id="btn-repair-workspace">Restore Backup / Repair</button></div>
       <div class="banner banner-warn hidden" id="env-override-banner"><div><strong>Environment Override Active</strong> <span id="env-override-text"></span></div></div>
+      <div class="banner banner-warn hidden" id="server-stale-banner"><div><strong>Fleet App Updated on Disk</strong> <span id="server-stale-text">Close and reopen LeftToSolve Fleet to load the latest backend fixes (running solvers and services keep working).</span></div></div>
       <div class="banner banner-warn hidden" id="blocked-external-banner"><div><strong>External Blocker Active</strong> <span id="blocked-external-text"></span></div><button type="button" class="btn btn-secondary btn-xs" id="btn-unblock-external">Clear External Blocker</button></div>
 
       <!-- ==================== TAB 1: OVERVIEW ==================== -->
@@ -1364,7 +1365,7 @@
                   </div>
                 </details>
 
-                <details class="settings-advanced settings-sub-advanced mt-8">
+                <details class="settings-advanced settings-sub-advanced mt-8" id="set-details-overseer">
                   <summary>Overseer Rules &amp; Alerts</summary>
                   <div class="mt-12">
                     <div class="small muted mb-6"><strong>Overseer &amp; Blind Critic Effort / Models (Independent of Solvers)</strong> — changing solver effort never changes Overseers or Blind Critics.</div>
