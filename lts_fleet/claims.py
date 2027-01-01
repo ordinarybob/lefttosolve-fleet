@@ -4067,6 +4067,7 @@ def build_active_lock_conflict_index(
 ) -> dict[str, Any]:
     """Precompute O(1) conflict sets across all active locks for fast discovery filtering."""
     blocked_lineage: dict[str, str] = {}
+    held_pids: dict[str, str] = {}
     held_branches: dict[str, list[tuple[str, str, str]]] = {}
     unreadable_pids: set[str] = set()
     for a in active:
@@ -4076,6 +4077,7 @@ def build_active_lock_conflict_index(
             continue
         if a.get("unreadable"):
             unreadable_pids.add(other_pid)
+        held_pids.setdefault(other_pid, f"{solver}:{other_pid}")
         for cid in lineage_ids(cfg, other_pid, twins_map=twins_map):
             blocked_lineage.setdefault(cid, f"{solver}:{other_pid}")
         for o_parent, o_branch in all_parent_branches(other_pid):
@@ -4085,6 +4087,7 @@ def build_active_lock_conflict_index(
                     held_branches.setdefault(tp, []).append((f"__twin__:{o_branch}", solver, other_pid))
     return {
         "blocked_lineage": blocked_lineage,
+        "held_pids": held_pids,
         "held_branches": held_branches,
         "unreadable_pids": unreadable_pids,
     }
@@ -4097,21 +4100,26 @@ def check_conflict_against_index(
     *,
     twins_map: dict[str, set[str]],
 ) -> ClaimResult | None:
-    """O(depth) conflict check against a precomputed `build_active_lock_conflict_index` snapshot."""
+    """O(depth) conflict check matching `_check_active_lock_conflicts` (allows same-branch siblings)."""
     clean_pid = clean_problem_id(pid)
     if not clean_pid:
         return None
     blocked_lineage = conflict_index.get("blocked_lineage") or {}
+    held_pids = conflict_index.get("held_pids") or {}
     held_branches = conflict_index.get("held_branches") or {}
-    for cid in lineage_ids(cfg, clean_pid, twins_map=twins_map):
-        hit = blocked_lineage.get(cid)
-        if hit:
-            solver, other_pid = hit.split(":", 1) if ":" in hit else ("unknown", cid)
-            return ClaimResult(
-                False,
-                RC_ALREADY_CLAIMED,
-                f"ALREADY_CLAIMED: worker '{solver}' holds overlapping ancestor/descendant/twin {other_pid}.",
-            )
+    hit = blocked_lineage.get(clean_pid)
+    if not hit:
+        for cid in lineage_ids(cfg, clean_pid, twins_map=twins_map):
+            hit = held_pids.get(cid)
+            if hit:
+                break
+    if hit:
+        solver, other_pid = hit.split(":", 1) if ":" in hit else ("unknown", clean_pid)
+        return ClaimResult(
+            False,
+            RC_ALREADY_CLAIMED,
+            f"ALREADY_CLAIMED: worker '{solver}' holds overlapping ancestor/descendant/twin {other_pid}.",
+        )
     my_branches = all_parent_branches(clean_pid)
     for mp, mb in my_branches:
         for o_branch, solver, other_pid in held_branches.get(mp, ()):

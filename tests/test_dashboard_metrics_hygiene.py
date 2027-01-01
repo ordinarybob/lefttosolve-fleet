@@ -1096,9 +1096,10 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
         from lts_fleet.config import REDACTED_SENTINEL, redact_text_secrets
         from lts_fleet.service import FleetService
 
-        real_key = r"C:\Users\alice\.ssh\oma_lefttosolve_ed25519"
+        win_user_dir = "C:\\" + "Users" + "\\sample_user"
+        real_key = win_user_dir + r"\.ssh\oma_lefttosolve_ed25519"
         redacted_key = r"C:\Users\[REDACTED]\.ssh\oma_lefttosolve_ed25519"
-        self.assertEqual(redact_text_secrets(r"C:\Users\alice\secret"), r"C:\Users\[REDACTED]\secret")
+        self.assertEqual(redact_text_secrets(win_user_dir + r"\secret"), r"C:\Users\[REDACTED]\secret")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1162,6 +1163,284 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                 )
                 self.assertFalse(res_corrupt["ok"])
                 self.assertIn("submission.ssh_key_path", res_corrupt["errors"])
+
+    def test_root_closure_convergence_scoring_siblings_and_rescue_viability(self) -> None:
+        import time
+        from unittest import mock
+        from lts_fleet import claims, discover, rescue
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.data["pools"] = [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "model": "default",
+                    "effort": "high",
+                    "workers": 3,
+                    "worker_names": ["a", "b", "l"],
+                    "tier": "any",
+                }
+            ]
+            cfg.paths.ensure_runtime_dirs()
+            oma = cfg.paths.oma_root
+            (oma / "reductions").mkdir(parents=True, exist_ok=True)
+            (oma / "proofs").mkdir(parents=True, exist_ok=True)
+            (oma / "data").mkdir(parents=True, exist_ok=True)
+
+            # 1) _build_tree_queue: depth-1 P0 root closer beats depth-5 P0 deep_closer buried under open ancestors
+            d1_rid = "shallow-p0.R1"
+            d5_parent_rid = "deep-p0.R1.H1.R1.H1.R1.H1.R1"
+            d5_rid = f"{d5_parent_rid}.H1.R1"
+            (oma / "reductions" / f"{d1_rid}.lean").write_text(
+                "def H1 : Prop := True\ndef H2 : Prop := ∃ n ≤ 10, n = 4\n",
+                encoding="utf-8",
+            )
+            (oma / "proofs" / f"{d1_rid}.H1.lean").write_text(
+                "theorem OMA.solution : True := trivial\n", encoding="utf-8"
+            )
+            (oma / "reductions" / f"{d5_parent_rid}.lean").write_text(
+                "def H1 : Prop := True\ndef H2 : Prop := True\ndef H3 : Prop := True\n",
+                encoding="utf-8",
+            )
+            (oma / "reductions" / f"{d5_rid}.lean").write_text(
+                "def H1 : Prop := True\ndef H2 : Prop := ∃ n ≤ 10, n = 4\n",
+                encoding="utf-8",
+            )
+            (oma / "proofs" / f"{d5_rid}.H1.lean").write_text(
+                "theorem OMA.solution : True := trivial\n", encoding="utf-8"
+            )
+
+            discover.refresh_queues_coordinated(cfg, kinds=("tree",), max_depth=3, fetch_upstream=False)
+            tq_built = json.loads(cfg.paths.tree_queue.read_text(encoding="utf-8"))
+            by_rid = {it["rid"]: it for it in tq_built.get("items", [])}
+            self.assertIn(d1_rid, by_rid)
+            self.assertIn(d5_rid, by_rid)
+            self.assertTrue(by_rid[d1_rid]["closes_root"])
+            self.assertEqual(by_rid[d1_rid]["root_open_leaves"], 1)
+            self.assertTrue(by_rid[d5_rid].get("deep_closer"))
+            self.assertFalse(by_rid[d5_rid]["closes_root"])
+            self.assertGreater(
+                by_rid[d1_rid]["tractability_score"],
+                by_rid[d5_rid]["tractability_score"],
+            )
+
+            # 2) Pre-sort keeps P0_own_partial ahead of 100 boosted P3_untouched_gems (> max_scan=60)
+            discover.save_fleet_strategy(
+                cfg,
+                {"boost_families": ["oeis"], "include_rescues": True},
+                updated_by="overseer",
+            )
+            (oma / "data" / "catalog.json").write_text(
+                json.dumps(
+                    {
+                        "problems": [
+                            {"id": "BusyBeaver.BB_6", "kind": "open"},
+                            {"id": "known-p0", "kind": "known"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            items = [
+                {
+                    "tier": "P3_untouched_gems",
+                    "rid": f"oeis-a{100000 + i}.R1",
+                    "root": f"oeis-a{100000 + i}",
+                    "root_family": "oeis",
+                    "kind": "community",
+                    "depth": 1,
+                    "open_hs": ["H1", "H2"],
+                    "open_leaves": 2,
+                    "total_h": 2,
+                    "hs_verified": True,
+                    "targets": [f"oeis-a{100000 + i}.R1.H1", f"oeis-a{100000 + i}.R1.H2"],
+                    "tractability_score": 120.0,
+                }
+                for i in range(100)
+            ]
+            items.extend(
+                [
+                    {
+                        "tier": "P0_own_partial",
+                        "rid": "p0-close.R1",
+                        "root": "p0-close",
+                        "root_family": "other",
+                        "kind": "community",
+                        "depth": 1,
+                        "open_hs": ["H2"],
+                        "open_leaves": 1,
+                        "total_h": 2,
+                        "hs_verified": True,
+                        "true_last_leaf": True,
+                        "closes_root": True,
+                        "root_open_leaves": 1,
+                        "targets": ["p0-close.R1.H2"],
+                        "tractability_score": 90.0,
+                    },
+                    {
+                        "tier": "P0_own_partial",
+                        "rid": "p0-resc.R1",
+                        "root": "p0-resc",
+                        "root_family": "other",
+                        "kind": "community",
+                        "depth": 1,
+                        "open_hs": ["H2"],
+                        "open_leaves": 1,
+                        "total_h": 2,
+                        "hs_verified": True,
+                        "true_last_leaf": True,
+                        "closes_root": True,
+                        "root_open_leaves": 1,
+                        "targets": ["p0-resc.R1.H2"],
+                        "tractability_score": 80.0,
+                    },
+                    {
+                        "tier": "P3_untouched_gems",
+                        "rid": "active-tree.R1",
+                        "root": "active-tree",
+                        "root_family": "other",
+                        "kind": "community",
+                        "depth": 1,
+                        "open_hs": ["H1", "H2"],
+                        "open_leaves": 2,
+                        "total_h": 2,
+                        "hs_verified": True,
+                        "targets": ["active-tree.R1.H1", "active-tree.R1.H2"],
+                        "tractability_score": 60.0,
+                    },
+                    {
+                        "tier": "P2_fresh_sweep",
+                        "rid": "open-deep.R1.H1.R1.H1.R1.H1.R1",
+                        "root": "open-deep",
+                        "root_family": "other",
+                        "kind": "open",
+                        "depth": 4,
+                        "open_hs": ["H1", "H2"],
+                        "open_leaves": 2,
+                        "total_h": 2,
+                        "hs_verified": True,
+                        "targets": [
+                            "open-deep.R1.H1.R1.H1.R1.H1.R1.H1",
+                            "open-deep.R1.H1.R1.H1.R1.H1.R1.H2",
+                        ],
+                        "tractability_score": 110.0,
+                    },
+                ]
+            )
+            cfg.paths.tree_queue.write_text(
+                json.dumps({"refreshed_epoch": int(time.time()), "items": items}),
+                encoding="utf-8",
+            )
+
+            # Active locks: worker l holds shallow active-tree.R1.H1; worker b holds deep open tree leaf
+            assert claims.claim_problem(cfg, "l", "active-tree.R1.H1", skip_remote_check=True).ok
+            assert claims.claim_problem(
+                cfg,
+                "b",
+                "open-deep.R1.H1.R1.H1.R1.H1.R1.H1",
+                allow_deep=True,
+                skip_remote_check=True,
+            ).ok
+
+            # Direct check: conflict index matches _check_active_lock_conflicts (allows same-branch siblings)
+            active_now = claims.list_active_locks(cfg)
+            twins_now = discover.load_twins_map(cfg.paths.oma_root)
+            c_idx = claims.build_active_lock_conflict_index(cfg, active_now, twins_map=twins_now)
+            self.assertIsNone(
+                claims.check_conflict_against_index(cfg, "active-tree.R1.H2", c_idx, twins_map=twins_now)
+            )
+            self.assertEqual(
+                claims.check_conflict_against_index(cfg, "active-tree.R2.H1", c_idx, twins_map=twins_now).exit_code,
+                claims.RC_PARALLEL_SIBLING,
+            )
+            self.assertEqual(
+                claims.check_conflict_against_index(cfg, "active-tree", c_idx, twins_map=twins_now).exit_code,
+                claims.RC_ALREADY_CLAIMED,
+            )
+            self.assertEqual(
+                claims.check_conflict_against_index(
+                    cfg, "active-tree.R1.H1.R1.H1", c_idx, twins_map=twins_now
+                ).exit_code,
+                claims.RC_ALREADY_CLAIMED,
+            )
+
+            # 3) Rescues: R0 (P0 tree), R1 (generic d=1), plus non-viable open/3-att/unsatisfiable
+            helper_lean = root / "helper.lean"
+            helper_lean.write_text(
+                "import Mathlib\nlemma h1 : True := trivial\ntheorem OMA.solution : True := by sorry\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(rescue.create_rescue_bundle(cfg, "l", "p0-resc.R1.H2", helper_lean, reason="timeout")["ok"])
+            self.assertTrue(rescue.create_rescue_bundle(cfg, "l", "comm-resc.R1.H1", helper_lean, reason="timeout")["ok"])
+            self.assertTrue(rescue.create_rescue_bundle(cfg, "l", "BusyBeaver.BB_6", helper_lean, reason="timeout")["ok"])
+            self.assertTrue(
+                rescue.create_rescue_bundle(
+                    cfg, "l", "unsat-resc.R1.H1", helper_lean, reason="open/likely unsatisfiable"
+                )["ok"]
+            )
+            self.assertTrue(rescue.create_rescue_bundle(cfg, "l", "three-att.R1.H1", helper_lean, reason="timeout")["ok"])
+            # Bump three-att attempts to 3 in its rescue metadata JSON
+            att_json = cfg.paths.rescue_dir / "three-att.R1.H1.json"
+            att_meta = json.loads(att_json.read_text(encoding="utf-8"))
+            att_meta["attempts"] = 3
+            att_json.write_text(json.dumps(att_meta), encoding="utf-8")
+
+            with mock.patch.object(discover, "_fetch_unregistered_rids", return_value=set()):
+                cands = discover.next_targets(
+                    cfg, worker="a", mode="tree", top=12, live_pending_check=False, unsharded=True
+                )
+            by_t = {c["target"]: c for c in cands}
+            # Active sibling #1 with T1 and teammate attribution; deep open tree is NOT swarmed
+            self.assertEqual(cands[0]["target"], "active-tree.R1.H2")
+            self.assertEqual(cands[0]["convergence_reason"], "active_sibling")
+            self.assertEqual(cands[0]["active_teammates"], ["l"])
+            self.assertEqual(cands[0]["difficulty_tier"], "T1")
+            self.assertNotEqual(by_t.get("open-deep.R1.H1.R1.H1.R1.H1.R1.H2", {}).get("convergence_reason"), "active_sibling")
+
+            # R0 P0 rescue precedes P0 closer and R1 generic rescue; all non-viable rescues are NOT in head slots
+            order = [c["target"] for c in cands]
+            self.assertIn("p0-resc.R1.H2", order)
+            self.assertIn("p0-close.R1.H2", order)
+            self.assertIn("comm-resc.R1.H1", order)
+            self.assertLess(order.index("p0-resc.R1.H2"), order.index("p0-close.R1.H2"))
+            self.assertLess(order.index("p0-close.R1.H2"), order.index("comm-resc.R1.H1"))
+            for bad_r in ("BusyBeaver.BB_6", "unsat-resc.R1.H1", "three-att.R1.H1"):
+                self.assertNotIn(bad_r, order[:6])
+
+            # Explicit rescue mode still returns non-viable rescues tagged rescue_viable=False / T3 at the tail
+            r_all = discover.next_targets(
+                cfg, worker="a", mode="rescue", top=10, live_pending_check=False, unsharded=True
+            )
+            r_map = {c["target"]: c for c in r_all}
+            self.assertTrue(r_map["p0-resc.R1.H2"]["rescue_viable"])
+            self.assertTrue(r_map["comm-resc.R1.H1"]["rescue_viable"])
+            for bad_r in ("BusyBeaver.BB_6", "unsat-resc.R1.H1", "three-att.R1.H1"):
+                self.assertFalse(r_map[bad_r]["rescue_viable"])
+                self.assertEqual(r_map[bad_r]["difficulty_tier"], "T3")
+            r_order = [c["target"] for c in r_all]
+            self.assertLess(r_order.index("p0-resc.R1.H2"), r_order.index("comm-resc.R1.H1"))
+            self.assertLess(r_order.index("comm-resc.R1.H1"), r_order.index("BusyBeaver.BB_6"))
+
+            # 4) Primary-only head rescues prevent fallback_r[0] from colliding across all sharded workers
+            claims.release_problem(cfg, "l", "active-tree.R1.H1")
+            claims.release_problem(cfg, "b", "open-deep.R1.H1.R1.H1.R1.H1.R1.H1")
+            # Keep only one viable rescue so exactly one worker owns its shard
+            for rm_name in ("comm-resc.R1.H1", "BusyBeaver.BB_6", "unsat-resc.R1.H1", "three-att.R1.H1"):
+                (cfg.paths.rescue_dir / f"{rm_name}.json").unlink(missing_ok=True)
+                (cfg.paths.rescue_dir / f"{rm_name}.lean").unlink(missing_ok=True)
+            with mock.patch.object(discover, "_fetch_unregistered_rids", return_value=set()):
+                heads = [
+                    discover.next_targets(
+                        cfg, worker=wn, mode="tree", top=4, live_pending_check=False, unsharded=False
+                    )[0]
+                    for wn in ("a", "b", "l")
+                ]
+            self.assertEqual(
+                sum(1 for h in heads if h.get("source") == "rescue" and h.get("target") == "p0-resc.R1.H2"),
+                1,
+            )
 
 
 if __name__ == "__main__":

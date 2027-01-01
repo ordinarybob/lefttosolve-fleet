@@ -330,7 +330,7 @@ def grade_candidate_tier(cand: dict[str, Any]) -> str:
     has_reductions = bool(cand.get("has_reductions"))
 
     if (
-        (src == "rescue" and proven_helpers >= 1)
+        (src == "rescue" and proven_helpers >= 1 and cand.get("rescue_viable", True))
         or (
             prior_attempts < 2
             and (
@@ -344,6 +344,11 @@ def grade_candidate_tier(cand: dict[str, Any]) -> str:
                     src == "tree"
                     and (bool(cand.get("true_last_leaf")) or bool(cand.get("has_urgent_fast_win")))
                     and depth <= 3
+                )
+                or (
+                    src == "tree"
+                    and cand.get("convergence_reason") == "active_sibling"
+                    and depth <= 2
                 )
                 or (
                     kind in ("warmup", "known", "settled_known")
@@ -371,7 +376,8 @@ def grade_candidate_tier(cand: dict[str, Any]) -> str:
     ):
         return "T1"
     if (
-        (difficulty is not None and difficulty > 60)
+        (src == "rescue" and cand.get("rescue_viable") is False)
+        or (difficulty is not None and difficulty > 60)
         or (
             src == "tree"
             and depth >= 4
@@ -390,6 +396,79 @@ def grade_candidate_tier(cand: dict[str, Any]) -> str:
     ):
         return "T3"
     return "T2"
+_NON_VIABLE_RESCUE_REASON_RE = re.compile(
+    r"(?i)\b(?:open\s+barrier|open\s+research\s+core|likely\s+unsatisfiable|unsatisfiable|"
+    r"unprovable|reported\s+solved\s+elsewhere|already\s+solved|false\s+statement|counterexample)\b"
+)
+_MAX_VIABLE_RESCUE_BYTES = 65536
+_MAX_VIABLE_RESCUE_ATTEMPTS = 2
+_REDUCTION_PARENT_NODE_RE = re.compile(r"^(.+)\.R\d+$")
+_LEAF_PARENT_SPLIT_RE = re.compile(r"^(.+)\.(H\d+)$")
+
+
+def _compute_root_open_leaves(
+    rid: str,
+    open_hs_len: int,
+    rid_open_hs_map: dict[str, set[str]],
+) -> tuple[int | None, int]:
+    """Return `(root_open_leaves, ancestor_open_siblings)` for reduction `rid`."""
+    cur = rid
+    ancestor_open = 0
+    while True:
+        mr = _REDUCTION_PARENT_NODE_RE.match(cur)
+        if not mr:
+            return None, ancestor_open
+        parent_node = mr.group(1)
+        mh = _LEAF_PARENT_SPLIT_RE.match(parent_node)
+        if not mh:
+            return open_hs_len + ancestor_open, ancestor_open
+        prid, phyp = mh.group(1), mh.group(2)
+        p_open = rid_open_hs_map.get(prid)
+        if p_open is None:
+            return None, ancestor_open
+        ancestor_open += sum(1 for h in p_open if h != phyp)
+        cur = prid
+
+
+def _classify_rescue_viability(
+    bundle: dict[str, Any],
+    *,
+    root_kind: str = "",
+    tq_item: dict[str, Any] | None = None,
+) -> tuple[bool, int, str]:
+    """Classify a rescue bundle into `(viable, rank, tag)` where lower rank converges faster."""
+    pid = clean_problem_id(str(bundle.get("problem_id") or ""))
+    depth = reduction_depth(pid)
+    attempts = _safe_int(bundle.get("attempts"), 0)
+    reason = str(bundle.get("reason") or "")
+    analysis = bundle.get("analysis") if isinstance(bundle.get("analysis"), dict) else {}
+    byte_size = _safe_int(analysis.get("byte_size", bundle.get("lean_size")), 0)
+    helpers = _safe_int(analysis.get("proven_helper_count"), 0)
+
+    tq_tier = str(tq_item.get("tier") or "") if isinstance(tq_item, dict) else ""
+    tq_root_open = tq_item.get("root_open_leaves") if isinstance(tq_item, dict) else None
+    is_p0_closer = tq_tier in ("P0_own_partial", "P0a_known_closers") and (
+        depth <= 2 or (isinstance(tq_root_open, int) and not isinstance(tq_root_open, bool) and tq_root_open <= 2)
+    )
+
+    if root_kind == "open":
+        return False, 3, "open_conjecture"
+    if _NON_VIABLE_RESCUE_REASON_RE.search(reason):
+        return False, 3, "non_viable_reason"
+    if attempts > _MAX_VIABLE_RESCUE_ATTEMPTS:
+        return False, 3, "repeated_failures"
+    if byte_size > _MAX_VIABLE_RESCUE_BYTES:
+        return False, 3, "oversized_draft"
+    if depth > 1 and not is_p0_closer:
+        return False, 3, "deep_branch"
+
+    if is_p0_closer or root_kind in ("known", "settled_known", "warmup"):
+        return True, 0, "p0_or_known_rescue"
+    if depth <= 1 and attempts <= 1 and 1 <= helpers <= 40 and byte_size <= 32768:
+        return True, 1, "viable_shallow_rescue"
+    return True, 2, "viable_rescue_retry"
+
+
 _VALID_FAMILY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _HIGH_YIELD_ROOT_FAMILIES: frozenset[str] = frozenset(
     {"mo", "mse", "arxiv", "opg", "oeis", "erdos", "wp", "burdzy", "aist"}
@@ -3260,6 +3339,8 @@ def _build_tree_queue(
         "P3_untouched_gems": 0,
     }
     seen_roots_non_p0: dict[str, int] = {}
+    rid_open_hs_map: dict[str, set[str]] = {}
+    rec_meta: dict[str, tuple[bool, bool, bool]] = {}
 
     for rid in reds:
         try:
@@ -3319,6 +3400,7 @@ def _build_tree_queue(
         needs_fetch = not hs_verified
         if not open_hs and hs_verified:
             continue
+        rid_open_hs_map[rid] = set(open_hs)
 
         kind = str(cat_entry.get("kind") or ("settled_known" if root in settled_known else "community"))
         is_known = kind in ("known", "warmup", "settled_known")
@@ -3470,10 +3552,9 @@ def _build_tree_queue(
             item_score += 20.0
         if root_fam in suppress_fams:
             item_score -= 25.0
-        if is_deep_closer:
-            item_score += 12.0 if len(open_hs) == 1 else 6.0
         item_score += eff_family_adj.get(root_fam, 0.0)
         item_score = round(item_score, 2)
+        rec_meta[rid] = (closer_eligible, bool(ours_hs or held_hs), is_known)
 
         if tier != "P0_own_partial":
             seen_roots_non_p0[root] = seen_roots_non_p0.get(root, 0) + 1
@@ -3526,6 +3607,36 @@ def _build_tree_queue(
                 tier_buckets["P3_other_gems"].append(rec)
         else:
             tier_buckets[tier].append(rec)
+
+    # Compute root-closure distance and re-score depth/convergence before live-probe sorting.
+    for recs in tier_buckets.values():
+        for rec in recs:
+            rid_k = rec["rid"]
+            d_k = _safe_int(rec.get("depth"), 0)
+            root_open, anc_open = _compute_root_open_leaves(
+                rid_k, _safe_int(rec.get("open_leaves"), 0), rid_open_hs_map
+            )
+            closes_root = bool(rec.get("true_last_leaf") and root_open == 1)
+            rec["closes_root"] = closes_root
+            if root_open is not None:
+                rec["root_open_leaves"] = root_open
+            closer_ok, has_ours_held, is_kn = rec_meta.get(rid_k, (False, False, False))
+            adj = 0.0
+            if d_k == 1:
+                adj += 14.0
+            elif d_k == 2:
+                adj += 4.0 if (root_open is not None and anc_open == 0) else -4.0
+            elif d_k >= 3:
+                adj -= 8.0 * (d_k - 2)
+            if closes_root and closer_ok:
+                adj += 28.0
+            elif root_open is not None and root_open <= 2 and (
+                has_ours_held or is_kn or len(rec.get("done_hs") or ()) > 0
+            ):
+                adj += 16.0
+            elif root_open is not None and root_open <= 3 and has_ours_held:
+                adj += 8.0
+            rec["tractability_score"] = round(_safe_float(rec.get("tractability_score"), 0.0) + adj, 2)
 
     # Sort buckets before live probing so budgets vet highest-urgency/tractability roots first.
     for b_key in list(tier_buckets.keys()):
@@ -3626,6 +3737,7 @@ def _build_tree_queue(
                             and new_top not in set(it.get("reduced_hs") or ())
                             and (set(it.get("all_hs") or ()) - set(it.get("done_hs") or ()) == {new_top})
                         )
+                        it["closes_root"] = bool(it["true_last_leaf"] and it.get("root_open_leaves") == 1)
                         kept.append(it)
                         continue
                     pts = m.get("points")
@@ -3704,7 +3816,7 @@ def _build_tree_queue(
                 unver_nonempty.append(it)
         return ver, unver_nonempty, unver_empty
 
-    p3_hi_w = 4 if prefer_untouched else 2
+    p3_hi_w = 3 if prefer_untouched else 2
     split_map = {k: _split_bucket(tier_buckets[k]) for k in ("P3_high_gems", "P0_own_partial", "P0a_known_closers", "P1_curated_catalog", "P2_fresh_sweep", "P3_other_gems")}
 
     _blend_cache: dict[int, list[dict[str, Any]]] = {}
@@ -3716,8 +3828,8 @@ def _build_tree_queue(
         if full is None:
             full = _blend_weighted_slates(
                 [
-                    (4, _rr_urgent_first(split_map["P0_own_partial"][part_idx])),
-                    (3, _rr_urgent_first(split_map["P0a_known_closers"][part_idx])),
+                    (5, _rr_urgent_first(split_map["P0_own_partial"][part_idx])),
+                    (4, _rr_urgent_first(split_map["P0a_known_closers"][part_idx])),
                     (p3_hi_w, _rr_urgent_first(split_map["P3_high_gems"][part_idx])),
                     (2, _rr_urgent_first(split_map["P2_fresh_sweep"][part_idx])),
                     (2, _rr_urgent_first(split_map["P1_curated_catalog"][part_idx])),
@@ -4361,15 +4473,35 @@ def _worker_shard_match(key: str, worker: str, worker_names: list[str]) -> bool:
     return (h % len(worker_names)) == idx
 
 
-def _rescue_bundle_to_candidate(bundle: dict[str, Any]) -> dict[str, Any]:
+def _rescue_bundle_to_candidate(
+    bundle: dict[str, Any],
+    *,
+    root_kind: str = "",
+    tq_item: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     pid = clean_problem_id(str(bundle.get("problem_id") or ""))
     analysis = bundle.get("analysis") if isinstance(bundle.get("analysis"), dict) else {}
     helpers = _safe_int(analysis.get("proven_helper_count"), 0)
     sorries = _safe_int(analysis.get("sorry_count"), 0)
     total_decls = _safe_int(analysis.get("total_theorems_lemmas"), 0)
+    attempts = _safe_int(bundle.get("attempts"), 0)
+    byte_size = _safe_int(analysis.get("byte_size", bundle.get("lean_size")), 0)
     depth = reduction_depth(pid)
-    score = round(min(90.0, max(20.0, 45.0 + helpers * 3.0 - sorries * 8.0)), 2)
-    cand_r = {
+    viable, r_rank, r_tag = _classify_rescue_viability(bundle, root_kind=root_kind, tq_item=tq_item)
+    score = min(75.0, max(20.0, 42.0 + min(helpers, 20) * 1.5 - sorries * 8.0))
+    if viable:
+        if r_rank == 0:
+            score += 18.0
+        elif r_rank == 1:
+            score += 8.0
+        if attempts > 1:
+            score -= 6.0 * (attempts - 1)
+        if depth > 1:
+            score -= 10.0
+    else:
+        score = min(score, 25.0)
+    score = round(max(1.0, score), 2)
+    cand_r: dict[str, Any] = {
         "target": pid,
         "tier": "RESCUE",
         "depth": depth,
@@ -4384,7 +4516,15 @@ def _rescue_bundle_to_candidate(bundle: dict[str, Any]) -> dict[str, Any]:
         "sorry_count": sorries,
         "source_worker": str(bundle.get("source_worker") or ""),
         "rescue_reason": str(bundle.get("reason") or ""),
+        "rescue_viable": viable,
+        "_rescue_rank": r_rank,
+        "_rescue_attempts": attempts,
+        "_rescue_bytes": byte_size,
     }
+    if root_kind:
+        cand_r["root_kind"] = root_kind
+    if r_rank == 0:
+        cand_r["convergence_reason"] = r_tag
     cand_r["difficulty_tier"] = grade_candidate_tier(cand_r)
     return cand_r
 
@@ -4801,10 +4941,30 @@ def next_targets(
 
     # Load open rescue bundles (default: helper-bearing checkpoints only; explicit rescue mode includes all).
     rescue_candidates: list[dict[str, Any]] = []
+    viable_primary_rescues: list[dict[str, Any]] = []
     if want_rescues_in_slate:
+        tq_by_target: dict[str, dict[str, Any]] = {}
+        if isinstance(tree_data, dict):
+            for tq_it in tree_data.get("items", []):
+                if not isinstance(tq_it, dict):
+                    continue
+                for tq_tid in tq_it.get("targets", []):
+                    clean_tq_tid = clean_problem_id(str(tq_tid))
+                    if clean_tq_tid:
+                        tq_by_target[clean_tq_tid] = tq_it
+        cat_map_r, _ = _ensure_lazy_metadata() if raw_rescues else ({}, {})
         filtered_rescues: list[dict[str, Any]] = []
         for bundle in raw_rescues:
-            cand = _rescue_bundle_to_candidate(bundle)
+            b_pid_clean = clean_problem_id(str(bundle.get("problem_id") or ""))
+            b_root = re.sub(r"\.R\d+.*$", "", b_pid_clean)
+            cat_r_entry = cat_map_r.get(b_root) if isinstance(cat_map_r, dict) else None
+            tq_it = tq_by_target.get(b_pid_clean)
+            r_kind = (
+                str(cat_r_entry.get("kind") or "")
+                if isinstance(cat_r_entry, dict) and cat_r_entry.get("kind")
+                else (str(tq_it.get("kind") or "") if isinstance(tq_it, dict) else "")
+            )
+            cand = _rescue_bundle_to_candidate(bundle, root_kind=r_kind, tq_item=tq_it)
             if not explicit_rescue and _safe_int(cand.get("proven_helpers"), 0) < 1:
                 continue
             if _target_is_eligible(cand["target"]):
@@ -4817,21 +4977,40 @@ def next_targets(
                 cand["_hs_verified"] = True
                 filtered_rescues.append(cand)
 
-        if not unsharded and w and len(filtered_rescues) > 1:
+        filtered_rescues.sort(
+            key=lambda c: (
+                _safe_int(c.get("_rescue_rank"), 9),
+                _safe_int(c.get("depth"), 9),
+                _safe_int(c.get("_rescue_attempts"), 0),
+                -_safe_float(c.get("tractability_score"), 0.0),
+                _safe_int(c.get("_rescue_bytes"), 0),
+                str(c.get("target") or ""),
+            )
+        )
+        viable_rescues = [c for c in filtered_rescues if c.get("rescue_viable") is True]
+        non_viable_rescues = [c for c in filtered_rescues if c.get("rescue_viable") is not True]
+
+        if not unsharded and w and viable_rescues:
             active_rescue_workers = [
                 wn
                 for wn in _active_shard_workers(cfg, exclude_rescue_only=False, cooling_ids=cooling_ids)
                 if cfg.worker_tier(wn) in ("rescue_only", "deep_and_rescue", "any")
             ]
             if len(active_rescue_workers) > 1 and w in active_rescue_workers:
-                # Prefer worker's shard first, keeping remaining open rescues as fallback so rescue workers never starve
-                primary_r = [c for c in filtered_rescues if _worker_shard_match(c["target"], w, active_rescue_workers)]
-                fallback_r = [c for c in filtered_rescues if not _worker_shard_match(c["target"], w, active_rescue_workers)]
-                rescue_candidates = primary_r + fallback_r
+                # Prefer worker's shard first; only primary viable rescues may surface in pool_tier=="any" head slots.
+                viable_primary_rescues = [
+                    c for c in viable_rescues if _worker_shard_match(c["target"], w, active_rescue_workers)
+                ]
+                viable_fallback_rescues = [
+                    c for c in viable_rescues if not _worker_shard_match(c["target"], w, active_rescue_workers)
+                ]
+                rescue_candidates = viable_primary_rescues + viable_fallback_rescues + non_viable_rescues
             else:
-                rescue_candidates = filtered_rescues
+                viable_primary_rescues = viable_rescues
+                rescue_candidates = viable_rescues + non_viable_rescues
         else:
-            rescue_candidates = filtered_rescues
+            viable_primary_rescues = viable_rescues
+            rescue_candidates = viable_rescues + non_viable_rescues
 
     # Dynamic active-pool sharding for queue candidates (excludes cooling & rescue_only workers)
     active_queue_workers = _active_shard_workers(cfg, exclude_rescue_only=True, cooling_ids=cooling_ids)
@@ -4913,12 +5092,15 @@ def next_targets(
                     "kind": item.get("kind"),
                     "source": "tree",
                     "true_last_leaf": bool(item.get("true_last_leaf")),
+                    "closes_root": bool(item.get("closes_root")),
                     "has_urgent_fast_win": t_urgent,
                     "fast_tags": t_tags,
                     "body_preview": t_preview,
                     "root_family": item.get("root_family") or extract_root_family(str(tid)),
                     "tractability_score": t_score,
                 }
+                if isinstance(item.get("root_open_leaves"), int) and not isinstance(item.get("root_open_leaves"), bool):
+                    cand["root_open_leaves"] = int(item["root_open_leaves"])
                 if "points" in item:
                     cand["points"] = item["points"]
                 if item_diff is not None:
@@ -5035,6 +5217,186 @@ def next_targets(
             return seq
         return sorted(seq, key=_family_and_leftover_key)
 
+    def _convergence_tier_rank(it: dict[str, Any]) -> int:
+        t_str = str(it.get("tier") or "")
+        d_val = _safe_int(it.get("depth"), 0)
+        open_cnt = _safe_int(
+            it.get("open_leaves"),
+            len(it.get("open_hs") or ()) if isinstance(it.get("open_hs"), list) else 0,
+        )
+        root_open = it.get("root_open_leaves")
+        has_close_root_open = (
+            isinstance(root_open, int) and not isinstance(root_open, bool) and root_open <= 2
+        )
+        closes_root = bool(it.get("closes_root"))
+        if t_str in ("P0_own_partial", "P0a_known_closers") and (
+            closes_root or has_close_root_open or (d_val <= 2 and open_cnt <= 2)
+        ):
+            return 0
+        if (t_str in ("P0_own_partial", "P0a_known_closers") and d_val <= 3) or (
+            bool(it.get("has_urgent_fast_win")) and d_val <= 2
+        ):
+            return 1
+        if (t_str == "P1_curated_catalog" and d_val <= 3) or (
+            t_str == "P2_fresh_sweep" and d_val <= 1 and open_cnt <= 2
+        ):
+            return 2
+        if (
+            (t_str == "P2_fresh_sweep" and d_val <= 3)
+            or (t_str in ("P0_own_partial", "P0a_known_closers") and d_val >= 4)
+            or t_str == "P1_curated_catalog"
+        ):
+            return 3
+        if t_str == "P3_untouched_gems" and d_val <= 2:
+            return 4
+        return 5
+
+    sib_cap = min(2, max(1, top // 4))
+
+    def _collect_active_sibling_candidates(data_obj: dict[str, Any] | None) -> list[dict[str, Any]]:
+        if not active_list or not data_obj or mode_norm in ("root", "rescue") or pool_tier == "rescue_only":
+            return []
+        raw_items = data_obj.get("items", [])
+        if not isinstance(raw_items, list) or not raw_items:
+            return []
+        other_active_rids: dict[str, set[str]] = {}
+        busy_solvers: set[str] = set()
+        for a in active_list:
+            solver_id = str(a.get("solver") or "").strip()
+            if solver_id:
+                busy_solvers.add(solver_id)
+            if w and solver_id == w:
+                continue
+            prob_id = clean_problem_id(str(a.get("problem") or ""))
+            a_rid = reduction_prefix_of(prob_id) if prob_id else None
+            if a_rid and solver_id:
+                other_active_rids.setdefault(a_rid, set()).add(solver_id)
+        if not other_active_rids:
+            return []
+        idle_queue_workers = [wn for wn in active_queue_workers if wn not in busy_solvers]
+        sib_workers = (
+            idle_queue_workers
+            if (w and w not in busy_solvers and idle_queue_workers)
+            else active_queue_workers
+        )
+        cat_map_s, _ = _ensure_lazy_metadata()
+        sib_cands: list[dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            rid = clean_problem_id(str(item.get("rid") or ""))
+            if rid not in other_active_rids:
+                continue
+            item_tier = str(item.get("tier") or "")
+            if tier != "all" and not item_tier.lower().startswith(tier.lower()):
+                continue
+            d_val = _safe_int(item.get("depth"), reduction_depth(rid))
+            item_kind = str(item.get("kind") or "")
+            open_hs = item.get("open_hs", [])
+            open_cnt = len(open_hs) if isinstance(open_hs, list) else _safe_int(item.get("open_leaves"), 0)
+            root_open = item.get("root_open_leaves")
+            has_close_root_open = (
+                isinstance(root_open, int) and not isinstance(root_open, bool) and root_open <= 2
+            )
+            if item_kind == "open" and d_val >= 3:
+                continue
+            if not (
+                d_val <= 2
+                or (d_val <= 3 and item_tier in ("P0_own_partial", "P0a_known_closers") and open_cnt <= 3)
+                or has_close_root_open
+            ):
+                continue
+            targets = item.get("targets", [])
+            if not isinstance(targets, list):
+                continue
+            hint = _audit_hint_for_item(item)
+            item_root = clean_problem_id(str(item.get("root") or re.sub(r"\.R\d+.*$", "", rid)))
+            cat_entry = cat_map_s.get(item_root) if isinstance(cat_map_s, dict) else None
+            item_diff = (
+                _safe_int(cat_entry.get("difficulty"), 50)
+                if isinstance(cat_entry, dict) and cat_entry.get("difficulty") is not None
+                else None
+            )
+            item_fs = item.get("file_size")
+            h_previews = item.get("h_previews") if isinstance(item.get("h_previews"), dict) else None
+            h_tags = item.get("h_tags") if isinstance(item.get("h_tags"), dict) else {}
+            h_urgent = item.get("h_urgent") if isinstance(item.get("h_urgent"), dict) else {}
+            hyp_scores = item.get("hypothesis_scores") if isinstance(item.get("hypothesis_scores"), dict) else {}
+            top_target_h = str(targets[0]).rsplit(".", 1)[-1] if targets else ""
+            item_base_score = _safe_float(item.get("tractability_score"), 0.0)
+            best_hyp_score = max((_safe_float(v, 0.0) for v in hyp_scores.values()), default=0.0)
+            teammates = sorted(other_active_rids[rid])
+            for tid in targets:
+                clean_tt = clean_problem_id(str(tid))
+                if not _target_is_eligible(clean_tt, audit_hint=hint):
+                    continue
+                if not unsharded and w and len(sib_workers) > 1:
+                    if not _worker_shard_match(f"sib:{clean_tt}", w, sib_workers):
+                        continue
+                t_h = str(tid).rsplit(".", 1)[-1]
+                if h_previews is not None and t_h in h_previews:
+                    t_preview = str(h_previews.get(t_h) or "")
+                    t_tags = list(h_tags.get(t_h) or [])
+                    t_urgent = bool(h_urgent.get(t_h))
+                elif h_previews is None or t_h == top_target_h:
+                    t_preview = str(item.get("body_preview") or "")
+                    t_tags = list(item.get("fast_tags") or [])
+                    t_urgent = bool(item.get("has_urgent_fast_win"))
+                else:
+                    t_preview = ""
+                    t_tags = []
+                    t_urgent = False
+                if t_h in hyp_scores:
+                    t_score = round(item_base_score + (_safe_float(hyp_scores.get(t_h), 0.0) - best_hyp_score), 2)
+                else:
+                    t_score = item_base_score
+                cand: dict[str, Any] = {
+                    "target": str(tid),
+                    "tier": item.get("tier"),
+                    "depth": d_val,
+                    "open_leaves": open_cnt,
+                    "total_leaves": item.get("total_h"),
+                    "kind": item.get("kind"),
+                    "source": "tree",
+                    "true_last_leaf": bool(item.get("true_last_leaf")),
+                    "closes_root": bool(item.get("closes_root")),
+                    "has_urgent_fast_win": t_urgent,
+                    "fast_tags": t_tags,
+                    "body_preview": t_preview,
+                    "root_family": item.get("root_family") or extract_root_family(str(tid)),
+                    "tractability_score": t_score,
+                    "convergence_reason": "active_sibling",
+                    "active_teammates": teammates,
+                }
+                if isinstance(root_open, int) and not isinstance(root_open, bool):
+                    cand["root_open_leaves"] = int(root_open)
+                if "points" in item:
+                    cand["points"] = item["points"]
+                if item_diff is not None:
+                    cand["difficulty"] = item_diff
+                if item_fs is not None and not isinstance(item_fs, bool):
+                    cand["file_size"] = _safe_int(item_fs, 0)
+                att_n, tried_self = _attempt_meta_for_target(clean_tt)
+                if att_n > 0:
+                    cand["prior_attempts"] = att_n
+                cand["_tried_by_self"] = tried_self
+                cand["_has_fresh_rescue"] = clean_tt in helper_rescue_ids
+                cand["_hs_verified"] = bool(item.get("hs_verified", True))
+                cand["difficulty_tier"] = grade_candidate_tier(cand)
+                sib_cands.append(cand)
+        sib_cands.sort(
+            key=lambda c: (
+                0 if c.get("closes_root") else 1,
+                c.get("root_open_leaves")
+                if isinstance(c.get("root_open_leaves"), int) and not isinstance(c.get("root_open_leaves"), bool)
+                else 99,
+                _safe_int(c.get("depth"), 9),
+                _safe_int(c.get("open_leaves"), 99),
+                -_safe_float(c.get("tractability_score"), 0.0),
+            )
+        )
+        return sib_cands[:sib_cap]
+
     # Assemble candidate slate according to worker pool_tier
     if pool_tier == "rescue_only":
         candidates = _dedup_candidates(rescue_candidates)
@@ -5111,35 +5473,58 @@ def next_targets(
             prioritized_front = _blend_weighted_slates([(1, root_cands), (1, compact_p3)], limit=max_scan)
             candidates = _dedup_candidates(prioritized_front + other_d1 + deeper)
     else:
-        # pool_tier == "any": empirical order steered dynamically by Overseer `claims/strategy.json`.
-        # Defaults `include_rescues` to True so helper-bearing rescues surface alongside urgent fast-wins
-        # and untouched H1/H2 gems ahead of survivorship-biased H3/H4 leftovers.
-        def _strategy_item_key(it: dict[str, Any]) -> tuple[int, int, int, int, int]:
+        # pool_tier == "any": convergence-first order steered dynamically by Overseer `claims/strategy.json`.
+        # Prioritizes active-tree siblings, viable shallow P0/known rescues, and root-closing P0 trees
+        # ahead of cold deep branches and non-viable rescues.
+        def _strategy_item_key(it: dict[str, Any]) -> tuple[int, int, int, int, int, int, int, int, int, float]:
             fam_rank, h4_rank = _family_and_leftover_key(it)
+            root_split_rank = 1 if (it.get("source") == "root" and it.get("has_reductions") is True) else 0
+            conv_rank = _convergence_tier_rank(it)
             urg_rank = 0 if it.get("has_urgent_fast_win") else 1
-            t_str = str(it.get("tier") or "")
-            if t_str == "P0_own_partial":
-                tier_rank = 0
-            elif t_str == "P0a_known_closers":
-                tier_rank = 1
-            elif t_str == "P1_curated_catalog":
-                tier_rank = 2
-            elif t_str == "P2_fresh_sweep":
-                tier_rank = 3
-            else:
-                tier_rank = 4
-            tgts = it.get("targets") if isinstance(it.get("targets"), list) else ([it.get("target")] if it.get("target") else [])
+            closes_rank = 0 if it.get("closes_root") else 1
+            d_rank = _safe_int(it.get("depth"), 9)
+            open_rank = _safe_int(
+                it.get("open_leaves"),
+                len(it.get("open_hs") or ()) if isinstance(it.get("open_hs"), list) else 9,
+            )
+            tgts = (
+                it.get("targets")
+                if isinstance(it.get("targets"), list)
+                else ([it.get("target")] if it.get("target") else [])
+            )
             h1_rank = 0 if any(str(t).endswith(".H1") for t in tgts) else 1
-            return (fam_rank, h4_rank, urg_rank, tier_rank, h1_rank)
+            return (
+                h4_rank,
+                root_split_rank,
+                conv_rank,
+                fam_rank,
+                urg_rank,
+                closes_rank,
+                d_rank,
+                open_rank,
+                h1_rank,
+                -_safe_float(it.get("tractability_score"), 0.0),
+            )
 
         def _order_by_strategy(items_seq: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return sorted(items_seq, key=_strategy_item_key)
+
+        head_sibs = _collect_active_sibling_candidates(tree_data) if tier == "all" else []
+        rescue_head_cap = min(2, max(1, top // 4))
+        if eff_include_rescues and viable_primary_rescues and tier == "all":
+            r0_head = [c for c in viable_primary_rescues if _safe_int(c.get("_rescue_rank"), 9) == 0][:rescue_head_cap]
+            rem_rcap = max(0, rescue_head_cap - len(r0_head))
+            other_r_head = [c for c in viable_primary_rescues if _safe_int(c.get("_rescue_rank"), 9) > 0][:rem_rcap]
+            r_head_set = {c["target"] for c in (*r0_head, *other_r_head)}
+            rem_rescues = [c for c in rescue_candidates if c["target"] not in r_head_set]
+        else:
+            r0_head, other_r_head, rem_rescues = [], [], []
 
         if tier.lower().startswith("rescue") or mode_norm == "rescue":
             candidates = _dedup_candidates(rescue_candidates)
         elif want_both:
             raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
-            ordered_any_items = sorted(raw_tree_items, key=_family_and_leftover_key)
+            ordered_any_items = sorted(raw_tree_items, key=_strategy_item_key)
             root_slate = _order_by_strategy(_collect_root_candidates(root_data, respect_tier_filter=True))
             tree_slate = _order_by_strategy(
                 _collect_tree_candidates(
@@ -5148,25 +5533,20 @@ def next_targets(
                     item_order=ordered_any_items,
                 )
             )
-            slate = _blend_weighted_slates([(1, root_slate), (2, tree_slate)], limit=max_scan)
-            if eff_include_rescues and rescue_candidates and tier == "all":
-                head_cap = max(1, top // 3)
-                candidates = _dedup_candidates(
-                    rescue_candidates[:head_cap] + slate + rescue_candidates[head_cap:]
-                )
-            else:
-                candidates = _dedup_candidates(slate)
+            p0_closers = [c for c in tree_slate if _convergence_tier_rank(c) == 0]
+            p0_head_cap = max(2, top // 2)
+            p0_head = p0_closers[:p0_head_cap]
+            p0_head_ids = {c["target"] for c in p0_head}
+            rest_tree = [c for c in tree_slate if c["target"] not in p0_head_ids]
+            body_slate = _blend_weighted_slates([(1, root_slate), (2, rest_tree)], limit=max_scan)
+            candidates = _dedup_candidates(head_sibs + r0_head + p0_head + other_r_head + body_slate + rem_rescues)
         else:
             if mode_norm == "root":
                 slate = _order_by_strategy(_collect_root_candidates(root_data, respect_tier_filter=True))
-                if eff_include_rescues and rescue_candidates and tier == "all":
-                    head_cap = max(1, top // 3)
-                    candidates = _dedup_candidates(rescue_candidates[:head_cap] + slate + rescue_candidates[head_cap:])
-                else:
-                    candidates = _dedup_candidates(slate)
+                candidates = _dedup_candidates(r0_head + other_r_head + slate + rem_rescues)
             else:
                 raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
-                ordered_any_items = sorted(raw_tree_items, key=_family_and_leftover_key)
+                ordered_any_items = sorted(raw_tree_items, key=_strategy_item_key)
                 tree_slate = _order_by_strategy(
                     _collect_tree_candidates(
                         tree_data,
@@ -5174,13 +5554,12 @@ def next_targets(
                         item_order=ordered_any_items,
                     )
                 )
-                if eff_include_rescues and rescue_candidates and tier == "all":
-                    head_cap = max(1, top // 3)
-                    head_rescues = rescue_candidates[:head_cap]
-                    tail_rescues = rescue_candidates[head_cap:]
-                    candidates = _dedup_candidates(head_rescues + tree_slate + tail_rescues)
-                else:
-                    candidates = _dedup_candidates(tree_slate)
+                p0_closers = [c for c in tree_slate if _convergence_tier_rank(c) == 0]
+                p0_head_cap = max(2, top // 2)
+                p0_head = p0_closers[:p0_head_cap]
+                p0_head_ids = {c["target"] for c in p0_head}
+                rest_tree = [c for c in tree_slate if c["target"] not in p0_head_ids]
+                candidates = _dedup_candidates(head_sibs + r0_head + p0_head + other_r_head + rest_tree + rem_rescues)
 
     if candidates:
         pref_set = set(eff_prefer_tiers)
@@ -5197,7 +5576,7 @@ def next_targets(
 
         def _attempt_priority_bucket(c: dict[str, Any]) -> int:
             if (
-                c.get("source") == "rescue"
+                (c.get("source") == "rescue" and c.get("rescue_viable", True))
                 or c.get("_has_fresh_rescue")
                 or c.get("has_urgent_fast_win")
             ):
