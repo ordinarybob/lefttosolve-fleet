@@ -238,6 +238,107 @@ class TestStartupAndCooldownFixes(unittest.TestCase):
             )
         self.assertEqual(out3, ["submitter-11", "submitter-13"])
 
+    def test_run_oma_send_skips_429_retry_when_budget_half_spent_and_retries_shallow_lock(self) -> None:
+        from lts_fleet import submitter
+        from lts_fleet.resources import ManagedProcResult
+
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        sub_fc = self.cfg.paths.submitter_fc("submitter")
+        (sub_oma / "tools").mkdir(parents=True, exist_ok=True)
+        (sub_oma / "tools" / "oma.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        bdir = sub_oma / ".oma" / "batch"
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "sending.tsv").write_bytes(b"1700000000\tproofs/mo-1.lean\t" + b"a" * 40 + b"\tmo-1\tnone\n")
+        self.cfg.data["submission"]["send_retry_backoff_sec"] = 0.0
+
+        # Sub-case 1: attempt 0 burns >50% of 300s budget on HTTP 429 -> must return immediately without retrying.
+        calls = {"n": 0}
+        mono = {"t": 100.0}
+
+        def _fake_slow_429(cmd, **kwargs):
+            if "send" not in cmd:
+                return ManagedProcResult(0, "", "")
+            calls["n"] += 1
+            mono["t"] += 160.0
+            return ManagedProcResult(1, "", "HTTP 429 rate_limited")
+
+        with (
+            mock.patch.object(FleetConfig, "resolve_bash", return_value="bash"),
+            mock.patch("lts_fleet.submitter.time.monotonic", side_effect=lambda: mono["t"]),
+            mock.patch("lts_fleet.submitter.run_managed_subprocess", side_effect=_fake_slow_429),
+            mock.patch("lts_fleet.submitter.seed_oma_upstream_ref"),
+            mock.patch("lts_fleet.submitter._try_sync_fork_upstream"),
+        ):
+            rc, out = submitter._run_oma_send(
+                self.cfg, sub_oma, sub_fc, watchdog_sec=300, skip_pre_fetch=True
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("429", out)
+        self.assertEqual(calls["n"], 1)
+
+        # Sub-case 2: fast shallow.lock contention retries once and succeeds.
+        calls["n"] = 0
+        mono["t"] = 100.0
+
+        def _fake_shallow_lock(cmd, **kwargs):
+            if "send" not in cmd:
+                return ManagedProcResult(0, "", "")
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ManagedProcResult(
+                    1, "", "fatal: Unable to create 'G:/ws/.git/shallow.lock': File exists."
+                )
+            return ManagedProcResult(0, "submitted ok", "")
+
+        with (
+            mock.patch.object(FleetConfig, "resolve_bash", return_value="bash"),
+            mock.patch("lts_fleet.submitter.time.monotonic", side_effect=lambda: mono["t"]),
+            mock.patch("lts_fleet.submitter.run_managed_subprocess", side_effect=_fake_shallow_lock),
+            mock.patch("lts_fleet.submitter.seed_oma_upstream_ref"),
+            mock.patch("lts_fleet.submitter._try_sync_fork_upstream"),
+            mock.patch("lts_fleet.submitter._cleanup_stale_git_and_batch_locks"),
+        ):
+            rc2, out2 = submitter._run_oma_send(
+                self.cfg, sub_oma, sub_fc, watchdog_sec=300, skip_pre_fetch=True
+            )
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual(calls["n"], 2)
+
+    def test_try_sync_fork_upstream_backs_off_long_on_http_422_workflow_scope(self) -> None:
+        from lts_fleet import submitter
+
+        cd_key = os.path.normcase(os.path.abspath(str(self.cfg.paths.api_backoff_file)))
+        self.addCleanup(lambda: submitter._FORK_SYNC_BLOCKED_UNTIL_MONO.pop(cd_key, None))
+        self.addCleanup(lambda: submitter._FORK_SYNC_LAST_MONO.pop(cd_key, None))
+
+        err_res = {
+            "ok": False,
+            "status": "http_422",
+            "message": "refusing to allow an OAuth App to create or update workflow `.github/workflows/backlog.yml` without `workflow` scope",
+        }
+        with (
+            mock.patch("lts_fleet.submitter.sync_github_fork_upstream", return_value=err_res) as m_sync,
+            mock.patch("lts_fleet.submitter._read_api_backoff_until", return_value=0.0),
+        ):
+            r1 = submitter._try_sync_fork_upstream(
+                self.cfg, reason="site_cap_or_pr_fallback", cooldown_sec=0.0
+            )
+            r2 = submitter._try_sync_fork_upstream(
+                self.cfg, reason="site_cap_or_pr_fallback", cooldown_sec=0.0
+            )
+            # Clear in-memory map to verify disk persistence in fork_sync_state.json as well.
+            submitter._FORK_SYNC_BLOCKED_UNTIL_MONO.pop(cd_key, None)
+            r3 = submitter._try_sync_fork_upstream(
+                self.cfg, reason="site_cap_or_pr_fallback", cooldown_sec=0.0
+            )
+
+        self.assertEqual(r1.get("status"), "http_422")
+        self.assertTrue(r2.get("skipped"))
+        self.assertEqual(r2.get("status"), "cooldown")
+        self.assertTrue(r3.get("skipped"))
+        self.assertEqual(r3.get("status"), "cooldown")
+        self.assertEqual(m_sync.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

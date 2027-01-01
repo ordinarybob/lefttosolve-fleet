@@ -128,7 +128,9 @@ _UPSTREAM_FETCH_LAST_MONO: dict[tuple[str, str, str], float] = {}
 _UPSTREAM_FETCH_BACKOFF_UNTIL: dict[tuple[str, str, str], float] = {}
 _UPSTREAM_FETCH_LOCK = threading.Lock()
 _FORK_SYNC_COOLDOWN_SEC = 300.0
+_FORK_SYNC_WORKFLOW_SCOPE_COOLDOWN_SEC = 21600.0
 _FORK_SYNC_LAST_MONO: dict[str, float] = {}
+_FORK_SYNC_BLOCKED_UNTIL_MONO: dict[str, float] = {}
 _FORK_SYNC_LOCK = threading.Lock()
 _GIT_STALE_LOCK_MIN_SEC = 1800.0
 _BATCH_STALE_LOCK_SEC = 300.0
@@ -3962,33 +3964,43 @@ def _try_sync_fork_upstream(
         pass
 
     cd_key = os.path.normcase(os.path.abspath(str(cfg.paths.api_backoff_file)))
+    blocked_key = f"{cd_key}::blocked_until"
     now_m = time.monotonic()
     now_e = time.time()
     with _FORK_SYNC_LOCK:
+        blocked_until_m = _FORK_SYNC_BLOCKED_UNTIL_MONO.get(cd_key, 0.0)
+        if blocked_until_m > now_m:
+            return {"ok": False, "skipped": True, "status": "cooldown", "message": "fork sync scope-blocked cooldown active"}
         last_m = _FORK_SYNC_LAST_MONO.get(cd_key)
         if eff_cd > 0.0 and last_m is not None and (now_m - last_m) < eff_cd:
             return {"ok": False, "skipped": True, "status": "cooldown", "message": "fork sync cooldown active"}
 
     fs_file = cfg.paths.claims_dir / "fork_sync_state.json"
     fs_lock = fs_file.with_name(fs_file.name + ".lock")
-    if eff_cd > 0.0 and not is_link_or_junction(fs_file) and fs_file.is_file():
+    if not is_link_or_junction(fs_file) and fs_file.is_file():
         try:
             fs_data = json.loads(fs_file.read_text(encoding="utf-8", errors="replace"))
             if isinstance(fs_data, dict):
-                prev_e = float(fs_data.get(cd_key) or 0.0)
-                if math.isfinite(prev_e) and prev_e > 0.0 and prev_e <= (now_e + 60.0) and (now_e - prev_e) < eff_cd:
-                    return {"ok": False, "skipped": True, "status": "cooldown", "message": "fork sync cooldown active"}
+                raw_blocked_e = float(fs_data.get(blocked_key) or 0.0)
+                if math.isfinite(raw_blocked_e) and raw_blocked_e > now_e and raw_blocked_e <= (now_e + _FORK_SYNC_WORKFLOW_SCOPE_COOLDOWN_SEC + 60.0):
+                    with _FORK_SYNC_LOCK:
+                        _FORK_SYNC_BLOCKED_UNTIL_MONO[cd_key] = now_m + (raw_blocked_e - now_e)
+                    return {"ok": False, "skipped": True, "status": "cooldown", "message": "fork sync scope-blocked cooldown active"}
+                if eff_cd > 0.0:
+                    prev_e = float(fs_data.get(cd_key) or 0.0)
+                    if math.isfinite(prev_e) and prev_e > 0.0 and prev_e <= (now_e + 60.0) and (now_e - prev_e) < eff_cd:
+                        return {"ok": False, "skipped": True, "status": "cooldown", "message": "fork sync cooldown active"}
         except (OSError, ValueError, TypeError):
             pass
 
-    with _FORK_SYNC_LOCK:
-        _FORK_SYNC_LAST_MONO[cd_key] = now_m
-    if not is_link_or_junction(cfg.paths.claims_dir) and not is_link_or_junction(fs_file) and not is_link_or_junction(fs_lock):
+    def _persist_fs_fields(updates: dict[str, float]) -> None:
+        if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(fs_file) or is_link_or_junction(fs_lock):
+            return
         try:
             fs_file.parent.mkdir(parents=True, exist_ok=True)
             with file_lock(fs_lock, timeout_sec=5.0) as have_lock:
                 if have_lock and not is_link_or_junction(fs_file):
-                    fs_data = {}
+                    fs_data: dict[str, Any] = {}
                     if fs_file.is_file():
                         try:
                             parsed = json.loads(fs_file.read_text(encoding="utf-8", errors="replace"))
@@ -3996,17 +4008,25 @@ def _try_sync_fork_upstream(
                                 fs_data = parsed
                         except (OSError, ValueError, TypeError):
                             fs_data = {}
-                    fs_data[cd_key] = round(now_e, 3)
+                    fs_data.update(updates)
                     atomic_write_text(fs_file, json.dumps(fs_data, sort_keys=True, separators=(",", ":")) + "\n")
         except OSError:
             pass
+
+    with _FORK_SYNC_LOCK:
+        _FORK_SYNC_LAST_MONO[cd_key] = now_m
+    _persist_fs_fields({cd_key: round(now_e, 3)})
 
     try:
         res = sync_github_fork_upstream(cfg)
         st = str(res.get("status") or "")
         msg = str(res.get("message") or "")
         if not res.get("ok") and not res.get("skipped"):
-            if st == "http_429" or (st == "http_403" and re.search(r"rate\s*limit|secondary|abuse", msg, re.I)):
+            if st == "http_422" and "workflow" in msg.lower():
+                with _FORK_SYNC_LOCK:
+                    _FORK_SYNC_BLOCKED_UNTIL_MONO[cd_key] = now_m + _FORK_SYNC_WORKFLOW_SCOPE_COOLDOWN_SEC
+                _persist_fs_fields({blocked_key: round(now_e + _FORK_SYNC_WORKFLOW_SCOPE_COOLDOWN_SEC, 3)})
+            elif st == "http_429" or (st == "http_403" and re.search(r"rate\s*limit|secondary|abuse", msg, re.I)):
                 _record_api_backoff(cfg, 60.0, f"merge-upstream {st}: {msg[:120]}", host="api.github.com")
             print(
                 f"[warn] fork sync ({reason}) did not succeed ({st}): "
@@ -4343,14 +4363,21 @@ def _run_oma_send(
     except (TypeError, ValueError):
         backoff_unit = 15.0
 
+    overall_budget = max(10.0, float(watchdog_sec))
+    deadline = time.monotonic() + overall_budget
     try:
         for attempt in range(3):
+            rem_timeout = deadline - time.monotonic()
+            if rem_timeout <= 0.0:
+                cleaned = _cleanup_dead_batch_locks(sub_oma, after_kill=True)
+                clean_note = f" [cleaned {', '.join(cleaned)}]" if cleaned else ""
+                return 124, f"WATCHDOG_TIMEOUT: oma.sh send exceeded {watchdog_sec}s{clean_note}".strip()
             normalize_batch_tsv_crlf(batch_dir, cfg=cfg, holds_checkout_lock=True)
             proc = run_managed_subprocess(
                 [bash, str(oma_sh), "send"],
                 cwd=sub_oma,
                 env=env,
-                timeout=watchdog_sec,
+                timeout=max(1.0, rem_timeout),
             )
             out = (proc.stdout + "\n" + proc.stderr).strip()
             if proc.timed_out:
@@ -4394,25 +4421,31 @@ def _run_oma_send(
                 except (OSError, subprocess.SubprocessError):
                     pass
                 return 0, out
-            # Retry AT MOST ONCE for local ref/index lock contention
-            if attempt == 0 and re.search(r"cannot lock ref|index\.lock|Another git process", out, re.I):
+            # Retry AT MOST ONCE for local ref/index/shallow lock contention when sufficient budget remains
+            sleep_s = min(3.0, backoff_unit)
+            if (
+                attempt == 0
+                and re.search(r"cannot lock ref|index\.lock|shallow\.lock|Another git process", out, re.I)
+                and (deadline - time.monotonic()) > min(30.0, overall_budget * 0.5) + sleep_s
+            ):
                 _cleanup_stale_git_and_batch_locks(
                     cfg,
                     sub_oma,
                     holds_sub_checkout_lock=True,
                     include_oma_root=False,
                 )
-                time.sleep(min(3.0, backoff_unit))
+                time.sleep(sleep_s)
                 continue
-            # Bounded LF-normalized retry (up to 3 total attempts) strictly for HTTP 429 rate-limits
-            # while sending.tsv / queue.tsv still holds unsent rows (other transient errors back off outside send.lock).
+            # Bounded LF-normalized retry (up to 3 total attempts) strictly for fast HTTP 429 rate-limits
+            # while sending.tsv / queue.tsv still holds unsent rows (slow 429s release claims/send.lock immediately).
             has_pending = (_count_tsv_rows(batch_dir / "sending.tsv") > 0) or (_count_tsv_rows(batch_dir / "queue.tsv") > 0)
             if attempt < 2 and has_pending and re.search(r"http\s*429|too many requests|rate limit", out, re.I):
-                normalize_batch_tsv_crlf(batch_dir, cfg=cfg, holds_checkout_lock=True)
                 delay = backoff_unit * (attempt + 1)
-                if delay > 0:
-                    time.sleep(delay)
-                continue
+                if (deadline - time.monotonic() - delay) >= (overall_budget * 0.5):
+                    normalize_batch_tsv_crlf(batch_dir, cfg=cfg, holds_checkout_lock=True)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
             return proc.returncode, out
     finally:
         normalize_batch_tsv_crlf(batch_dir, cfg=cfg, holds_checkout_lock=True)
