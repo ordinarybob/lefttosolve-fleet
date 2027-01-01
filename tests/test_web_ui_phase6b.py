@@ -43,7 +43,7 @@ def _make_workspace_config(ws: Path, *, workers: int = 2, harness: str = "codex"
             {
                 "name": "default",
                 "harness": harness,
-                "mode": "cli_dispatch" if harness in ("codex", "claude-code", "gemini-cli", "grok-build") else "mcp_attached",
+                "mode": "cli_dispatch" if harness in ("antigravity", "codex", "claude-code", "gemini-cli", "grok-build") else "mcp_attached",
                 "workers": workers,
                 "worker_names": wnames,
                 "tier": "any",

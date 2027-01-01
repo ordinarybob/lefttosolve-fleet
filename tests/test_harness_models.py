@@ -542,6 +542,153 @@ class HarnessModelsAndTurnoverTests(unittest.TestCase):
         self.assertEqual(missing_res["models"], [])
         self.assertFalse(missing_res["effort_supported"])
 
+    def test_antigravity_cli_dispatch_settings_mcp_and_stream_json_parsing(self) -> None:
+        from lts_fleet.config import FleetConfig
+        from lts_fleet.harnesses import dispatch, registry
+        from lts_fleet.transcript_feed import parse_cli_session_log
+
+        ws = self.root / "agy_ws"
+        ws.mkdir()
+        cfg = FleetConfig(
+            {
+                "schema_version": 2,
+                "github_handle": "tester",
+                "workspace_dir": str(ws),
+                "pools": [
+                    {
+                        "name": "antigravity",
+                        "harness": "antigravity",
+                        "model": "gemini-4-neon",
+                        "effort": "xhigh",
+                        "workers": 1,
+                        "worker_names": ["y"],
+                        "tier": "any",
+                    }
+                ],
+                "submission": {"mode": "site", "submitters": 1},
+            },
+            ws / "fleet.config.json",
+        )
+        cfg.save()
+        cfg.paths.ensure_runtime_dirs()
+
+        fake_bin = self.root / "fake_agy.exe"
+        fake_bin.write_bytes(b"stub")
+        fake_cat = {
+            "harness": "antigravity",
+            "source": "agy-cli:models",
+            "effort_supported": True,
+            "supported_efforts": ["low", "medium", "high", "xhigh"],
+            "models": [
+                {"id": "gemini-4-neon", "label": "Gemini Neon", "efforts": ["low", "medium", "high", "xhigh"]},
+                {"id": "gemini-4-carbon", "label": "Gemini Carbon", "efforts": ["low", "medium", "high"]},
+                {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)", "efforts": []},
+            ],
+        }
+        with mock.patch("lts_fleet.harnesses.models.discover_antigravity_models", return_value=fake_cat):
+            self.assertEqual(
+                dispatch._resolve_antigravity_model_effort("gemini-4-neon", "xhigh", resolved_bin=str(fake_bin)),
+                ("gemini-4-neon-xhigh", ""),
+            )
+            self.assertEqual(
+                dispatch._resolve_antigravity_model_effort("gemini-4-neon", "default", resolved_bin=str(fake_bin)),
+                ("gemini-4-neon-high", ""),
+            )
+            self.assertEqual(
+                dispatch._resolve_antigravity_model_effort("gemini-4-neon", "ultra", resolved_bin=str(fake_bin)),
+                ("gemini-4-neon-xhigh", ""),
+            )
+            self.assertEqual(
+                dispatch._resolve_antigravity_model_effort("gemini-4-carbon", "xhigh", resolved_bin=str(fake_bin)),
+                ("gemini-4-carbon-high", ""),
+            )
+            self.assertEqual(
+                dispatch._resolve_antigravity_model_effort("gemini-pro-orchestrator-neon", "xhigh", resolved_bin=str(fake_bin)),
+                ("gemini-pro-orchestrator-neon", ""),
+            )
+            self.assertEqual(
+                dispatch._resolve_antigravity_model_effort("default", "high", resolved_bin=str(fake_bin)),
+                ("", "high"),
+            )
+
+        settings_p = dispatch._ensure_antigravity_fleet_files(cfg)
+        self.assertIsNotNone(settings_p)
+        assert settings_p is not None
+        self.assertTrue(settings_p.is_file())
+        settings_doc = json.loads(settings_p.read_text(encoding="utf-8"))
+        self.assertEqual(settings_doc["toolPermission"], "always-proceed")
+        self.assertIn(str(cfg.paths.root), settings_doc["trustedWorkspaces"])
+
+        mcp_path = ws / ".agents" / "mcp_config.json"
+        self.assertTrue(mcp_path.is_file())
+        mcp_doc = json.loads(mcp_path.read_text(encoding="utf-8"))
+        self.assertEqual(mcp_doc["mcpServers"][registry.MCP_SERVER_NAME]["timeoutSeconds"], 600)
+
+        with mock.patch("lts_fleet.harnesses.models.discover_antigravity_models", return_value=fake_cat):
+            cmd = dispatch._build_cli_command(
+                cfg,
+                harness="antigravity",
+                model="gemini-4-neon",
+                effort="xhigh",
+                workdir=cfg.paths.worker_base("y"),
+                bootstrap_instruction="Solve target.",
+                resolved_bin=str(fake_bin),
+                role="solver",
+            )
+        self.assertEqual(cmd[0], str(fake_bin))
+        for tok in (
+            "-p",
+            "Solve target.",
+            "--output-format",
+            "stream-json",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--no-server",
+            "--print-timeout",
+            "0",
+            "--model",
+            "gemini-4-neon-xhigh",
+            "--settings",
+            str(settings_p),
+        ):
+            self.assertIn(tok, cmd)
+        self.assertNotIn("--effort", cmd)
+
+        # Runtime model/effort detection & transcript_feed stream-json parsing
+        log_path = cfg.paths.daemon_logs_dir / "pool_antigravity_y.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stream_txt = "\n".join(
+            [
+                "=== lts-fleet pool start @ 2027-01-01T23:40:00Z | cwd=ws ===",
+                json.dumps({"event": "init", "conversation_id": "conv-123", "init": {"model": "gemini-4-neon-xhigh", "tools": ["run_command"]}}),
+                json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Checking "}}),
+                json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "target.", "duration_seconds": 1.2}}),
+                json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "duration_seconds": 0.4, "tool_info": {"name": "run_command", "parameters": {"CommandLine": "echo ok"}, "output": "ok"}}}),
+                json.dumps({"event": "result", "result": {"conversation_id": "conv-123", "status": "SUCCESS", "response": "Checking target."}}),
+            ]
+        ) + "\n"
+        log_path.write_text(stream_txt, encoding="utf-8")
+
+        det = dispatch._detect_runtime_model_effort(
+            log_path,
+            harness="antigravity",
+            configured_model="gemini-4-neon",
+            configured_effort="xhigh",
+        )
+        self.assertEqual(det["detected_model"], "gemini-4-neon")
+        self.assertEqual(det["detected_effort"], "xhigh")
+        self.assertEqual(det["model_source"], "live")
+        self.assertEqual(det["effort_source"], "live")
+
+        entries, meta = parse_cli_session_log(stream_txt, harness="antigravity", max_entries=20)
+        self.assertEqual(meta["session_id"], "conv-123")
+        self.assertEqual(meta["model"], "gemini-4-neon")
+        self.assertEqual(meta["effort"], "xhigh")
+        kinds = [e["kind"] for e in entries]
+        self.assertEqual(kinds, ["session", "assistant", "tool"])
+        self.assertEqual(entries[1]["body"], "Checking target.")
+        self.assertEqual(entries[2]["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

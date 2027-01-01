@@ -1739,9 +1739,15 @@ test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto
             needs_worktree_provision: true,
             needs_daemon_restart: false,
             added_pools_to_start: body.pools
-              .filter((p) => p.name !== "default" && ["codex", "claude-code", "gemini-cli", "grok-build"].includes(p.harness))
+              .filter((p) => p.name !== "default" && ["antigravity", "codex", "claude-code", "gemini-cli", "grok-build"].includes(p.harness))
               .map((p) => p.name),
-            added_overseers_to_start: body.pools.some((p) => p.harness === "claude-code") ? ["claude-code"] : [],
+            added_overseers_to_start: Array.from(
+              new Set(
+                body.pools
+                  .filter((p) => ["antigravity", "claude-code"].includes(p.harness))
+                  .map((p) => p.harness)
+              )
+            ),
             affected_running_pools: [],
             removed_running_pools: [],
           },
@@ -1751,7 +1757,7 @@ test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto
         return jsonResponse(200, { ok: true, created_workers: ["b"], created_submitters: [] });
       }
       if (url === "/api/pools/start") {
-        const isMcp = body.pool.startsWith("antigravity");
+        const isMcp = body.pool.startsWith("mcp");
         return jsonResponse(200, { ok: true, mode: isMcp ? "mcp_attached" : "cli_dispatch" });
       }
       if (url === "/api/overseers/start") {
@@ -1785,17 +1791,25 @@ test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto
   assert.ok(calls.some((c) => c.url === "/api/overseers/start" && c.body.harness === "claude-code"));
   assert.equal(sb.document.getElementById("modal-fleet").classList.contains("hidden"), true);
 
-  // Reopen, add Antigravity (manual chat tab), and save -> keeps modal open with Open Prompts handoff
+  // Reopen, add Antigravity (CLI auto-dispatch), and save -> auto-starts pool + overseer and closes modal
   await sb.exports.openFleetModal();
   sb.exports.addFleetModalPool("antigravity");
   await sb.exports.saveFleetModal();
+  assert.ok(calls.some((c) => c.url === "/api/pools/start" && c.body.pool === "antigravity"));
+  assert.ok(calls.some((c) => c.url === "/api/overseers/start" && c.body.harness === "antigravity"));
+  assert.equal(sb.document.getElementById("modal-fleet").classList.contains("hidden"), true);
+
+  // Reopen, add Generic MCP (manual chat tab), and save -> keeps modal open with Open Prompts handoff
+  await sb.exports.openFleetModal();
+  sb.exports.addFleetModalPool("generic-mcp");
+  await sb.exports.saveFleetModal();
   assert.equal(sb.document.getElementById("modal-fleet").classList.contains("hidden"), false);
   assert.equal(sb.document.getElementById("fleet-modal-handoff").classList.contains("hidden"), false);
-  assert.match(sb.document.getElementById("fleet-modal-handoff-text").textContent, /Antigravity/);
+  assert.match(sb.document.getElementById("fleet-modal-handoff-text").textContent, /Any AI App \(MCP\)/);
 
   // Explicit Overseer ownership badges + live replace-vs-add warning & 1-click split recovery
   assert.match(sb.exports.poolLaunchModeSummary("claude-code"), /Own Claude Code Overseer/);
-  assert.match(sb.exports.poolLaunchModeSummary("antigravity"), /Own Antigravity \(agy\) Overseer/);
+  assert.match(sb.exports.poolLaunchModeSummary("antigravity"), /Runs automatically · Own Antigravity \(agy\) Overseer/);
   await sb.exports.openFleetModal();
   const basePools = sb.exports.state.fleetModalBaseSettings.config.pools;
   sb.exports.state.fleetModalPools[0].harness = "claude-code";
@@ -3971,4 +3985,173 @@ test("Save Layout button sits left of Reset Layout, saves preference, and Reset 
   });
   assert.equal(sb.exports.state.savedOverviewLayout.rail_left_w, 380);
   assert.equal(sb.exports.state.savedOverviewLayout.rail_right_w, 410);
+});
+
+test("Prompts page shows all-auto banner and collapses CLI prompts; mixed mode isolates manual items and expands details on jump", async () => {
+  const prefill = [
+    ["prompts-uninit-card", "div"],
+    ["prompts-live-content", "article"],
+    ["prompts-all-auto-banner", "div"],
+    ["prompts-all-auto-title", "strong"],
+    ["prompts-all-auto-desc", "span"],
+    ["btn-prompts-all-auto-start", "button"],
+    ["btn-prompts-goto-overview", "button"],
+    ["prompts-launch-guide", "div"],
+    ["prompts-guide-folder-title", "strong"],
+    ["prompts-guide-folder-desc", "p"],
+    ["prompts-launch-steps", "div"],
+    ["prompts-guide-overseer-title", "strong"],
+    ["prompts-guide-overseer-text", "p"],
+    ["prompts-guide-solvers-text", "p"],
+    ["prompts-dir-path", "div"],
+    ["prompts-workspace-path", "code"],
+    ["btn-prompts-copy-ws", "button"],
+    ["prompts-card-subtitle", "p"],
+    ["prompt-overseer-card", "div"],
+    ["prompts-overseer-badge", "span"],
+    ["prompts-overseer-desc", "p"],
+    ["btn-copy-overseer", "button"],
+    ["btn-toggle-overseer-preview", "button"],
+    ["overseer-prompt-preview", "pre"],
+    ["prompts-overseer-by-harness", "div"],
+    ["prompts-auto-launch-bar", "div"],
+    ["prompts-auto-status", "span"],
+    ["prompts-auto-desc", "p"],
+    ["btn-prompts-start-solvers", "button"],
+    ["btn-prompts-stop-solvers", "button"],
+    ["prompts-solvers-header", "div"],
+    ["prompts-solvers-heading", "span"],
+    ["prompts-solvers-subtext", "span"],
+    ["prompts-solver-grid", "div"],
+    ["prompts-cli-reference-details", "details"],
+    ["prompts-cli-reference-summary", "summary"],
+    ["prompts-cli-overseer-grid", "div"],
+    ["prompts-cli-solver-grid", "div"],
+  ];
+  const sb = makeSandbox({ prefillElements: prefill });
+  sb.exports.state.overview = {
+    initialized: true,
+    pools: [
+      { name: "default", harness: "codex", mode: "cli_dispatch", configured_workers: 1, running_count: 1, worker_names: ["a"] },
+      { name: "antigravity", harness: "antigravity", mode: "cli_dispatch", configured_workers: 1, running_count: 0, worker_names: ["y"] },
+    ],
+    audit: {
+      workers: [
+        { worker: "a", pool: "default", harness: "codex", running: true },
+        { worker: "y", pool: "antigravity", harness: "antigravity", running: false },
+      ],
+      daemons: [],
+    },
+  };
+  sb.exports.state.prompts = {
+    out_dir: "ws/prompts/ready",
+    aggressiveness: "balanced",
+    overseer: { exists: true, content: "combined" },
+    overseer_by_harness: {
+      codex: { exists: true, name: "overseer-codex.md", workers: ["a"], content: "ov codex" },
+      antigravity: { exists: true, name: "overseer-antigravity.md", workers: ["y"], content: "ov agy" },
+    },
+    solvers: [
+      { worker: "a", pool: "default", harness: "codex", exists: true, content: "solve a" },
+      { worker: "y", pool: "antigravity", harness: "antigravity", exists: true, content: "solve y" },
+    ],
+  };
+  const cliDet = sb.document.getElementById("prompts-cli-reference-details");
+  cliDet.open = false;
+
+  // All-auto mode: banner visible, combined overseer hidden, manual grid empty, CLI templates collapsed
+  sb.exports.renderPrompts(sb.exports.state.prompts);
+  assert.equal(sb.document.getElementById("prompts-all-auto-banner").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("prompt-overseer-card").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("prompts-launch-steps").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("prompts-solver-grid").innerHTML, "");
+  assert.equal(cliDet.classList.contains("hidden"), false);
+  assert.equal(cliDet.open, false);
+  assert.match(sb.document.getElementById("prompts-cli-reference-summary").textContent, /2 CLI solvers/);
+  assert.match(sb.document.getElementById("prompts-cli-solver-grid").innerHTML, /solver-y\.md/);
+
+  // Mixed mode (codex CLI + generic-mcp manual): manual only at top, combined hidden, CLI collapsed
+  sb.exports.state.overview.pools.push({
+    name: "mcp",
+    harness: "generic-mcp",
+    mode: "mcp_attached",
+    configured_workers: 1,
+    running_count: 0,
+    worker_names: ["z"],
+  });
+  sb.exports.state.prompts.overseer_by_harness["generic-mcp"] = {
+    exists: true,
+    name: "overseer-generic-mcp.md",
+    workers: ["z"],
+    content: "ov mcp",
+  };
+  sb.exports.state.prompts.solvers.push({
+    worker: "z",
+    pool: "mcp",
+    harness: "generic-mcp",
+    exists: true,
+    content: "solve z",
+  });
+  sb.exports.renderPrompts(sb.exports.state.prompts);
+  assert.equal(sb.document.getElementById("prompts-all-auto-banner").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("prompt-overseer-card").classList.contains("hidden"), true);
+  assert.match(sb.document.getElementById("prompts-overseer-by-harness").innerHTML, /overseer-generic-mcp\.md/);
+  assert.doesNotMatch(sb.document.getElementById("prompts-overseer-by-harness").innerHTML, /overseer-codex\.md/);
+  assert.match(sb.document.getElementById("prompts-solver-grid").innerHTML, /solver-z\.md/);
+  assert.doesNotMatch(sb.document.getElementById("prompts-solver-grid").innerHTML, /solver-a\.md/);
+  assert.match(sb.document.getElementById("prompts-cli-solver-grid").innerHTML, /solver-a\.md/);
+  assert.match(sb.document.getElementById("prompts-cli-reference-summary").textContent, /Automatic CLI Pools/);
+  assert.equal(sb.document.getElementById("prompts-launch-steps").classList.contains("hidden"), false);
+});
+
+test("Settings Antigravity Overseer model and effort pair populates and serializes independently", () => {
+  const prefill = [
+    ["set-ov-model-codex", "select"],
+    ["set-ov-effort-codex", "select"],
+    ["set-ov-model-claude", "select"],
+    ["set-ov-effort-claude", "select"],
+    ["set-ov-model-antigravity", "select"],
+    ["set-ov-effort-antigravity", "select"],
+    ["set-critic-model-claude", "select"],
+    ["set-critic-effort-claude", "select"],
+    ["set-critic-model-codex", "select"],
+    ["set-critic-effort-codex", "select"],
+    ["set-pools-list", "div"],
+  ];
+  const sb = makeSandbox({ prefillElements: prefill });
+  sb.exports.state.harnessModels = {
+    antigravity: {
+      harness: "antigravity",
+      source: "agy-cli:models",
+      effort_supported: true,
+      supported_efforts: ["low", "medium", "high", "xhigh"],
+      models: [
+        { id: "gemini-4-neon", label: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"] },
+        { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+      ],
+    },
+  };
+  const cfgData = {
+    config: {
+      schema_version: 2,
+      pools: [{ name: "default", harness: "antigravity", model: "gemini-4-neon", effort: "high", workers: 2, tier: "any" }],
+      overseer: {
+        models: { antigravity: "gemini-4-neon" },
+        efforts: { antigravity: "xhigh" },
+      },
+      backend: { provider: "local", fallback_local: true, nodes: [] },
+      tools: {},
+      resources: {},
+      submission: {},
+      discovery: {},
+      hygiene: {},
+    },
+  };
+  sb.exports.state.settings = cfgData;
+  sb.exports.populateSettingsForm(cfgData);
+  assert.equal(sb.document.getElementById("set-ov-model-antigravity").value, "gemini-4-neon");
+  assert.equal(sb.document.getElementById("set-ov-effort-antigravity").value, "xhigh");
+  const payload = sb.exports.readSettingsFormPayload();
+  assert.equal(payload.overseer.models.antigravity, "gemini-4-neon");
+  assert.equal(payload.overseer.efforts.antigravity, "xhigh");
 });

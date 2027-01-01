@@ -1030,6 +1030,17 @@
             </div>
           </div>
 
+          <div class="banner banner-ok hidden mb-12" id="prompts-all-auto-banner">
+            <div>
+              <strong id="prompts-all-auto-title">All configured pools launch automatically — no manual prompts needed.</strong>
+              <span id="prompts-all-auto-desc">Open Overview to start or monitor your solvers and Active Overseers in the background.</span>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary btn-sm hidden" id="btn-prompts-all-auto-start">Start Missing Solvers</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-prompts-goto-overview">Go to Overview</button>
+            </div>
+          </div>
+
           <div class="launch-guide-box" id="prompts-launch-guide">
             <div class="launch-guide-folder">
               <div class="launch-guide-folder-copy">
@@ -1089,11 +1100,19 @@
             </div>
           </div>
 
-          <div class="subhead-row mt-16">
+          <div class="subhead-row mt-16" id="prompts-solvers-header">
             <span class="metric-label" id="prompts-solvers-heading">Solver Prompts</span>
             <span class="small muted" id="prompts-solvers-subtext">Open one chat tab per solver inside the same workspace folder above — worker ID is already filled in.</span>
           </div>
           <div class="prompt-grid" id="prompts-solver-grid"></div>
+
+          <details class="subtle-disclosure mt-16 hidden" id="prompts-cli-reference-details">
+            <summary id="prompts-cli-reference-summary">Inspect prompt templates (optional)</summary>
+            <div class="mt-12">
+              <div id="prompts-cli-overseer-grid"></div>
+              <div class="prompt-grid mt-12" id="prompts-cli-solver-grid"></div>
+            </div>
+          </details>
         </article>
       </section>
 
@@ -1400,6 +1419,18 @@
                       <div class="field">
                         <span class="field-label-row"><label for="set-ov-effort-claude">Claude Overseer Effort</label></span>
                         <select id="set-ov-effort-claude" data-field="overseer.efforts.claude-code">
+                          <option value="default">App default</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <span class="field-label-row"><label for="set-ov-model-antigravity">Antigravity Overseer Model</label></span>
+                        <select id="set-ov-model-antigravity" data-field="overseer.models.antigravity" data-model-effort-harness="antigravity" data-effort-target="set-ov-effort-antigravity">
+                          <option value="default">App default</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <span class="field-label-row"><label for="set-ov-effort-antigravity">Antigravity Overseer Effort</label></span>
+                        <select id="set-ov-effort-antigravity" data-field="overseer.efforts.antigravity">
                           <option value="default">App default</option>
                         </select>
                       </div>

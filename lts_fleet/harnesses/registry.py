@@ -145,8 +145,8 @@ _HARNESS_SPECS: dict[str, dict[str, Any]] = {
         "mode": "cli+ide",
         "binaries": ("agy", "antigravity"),
         "format": "json",
-        "workspace_rel": Path(".antigravity") / "mcp.json",
-        "user_rel": Path(".gemini") / "antigravity" / "mcp_config.json",
+        "workspace_rel": Path(".agents") / "mcp_config.json",
+        "user_rel": Path(".gemini") / "config" / "mcp_config.json",
         "user_writable": False,
     },
     "claude-code": {
@@ -489,6 +489,10 @@ def _detect_desktop_or_config_install(hid: str, user_path: Path) -> tuple[bool, 
     if hid == "antigravity":
         if (home / ".gemini" / "antigravity").is_dir():
             return True, "Antigravity config (~/.gemini/antigravity)"
+        if (home / ".gemini" / "antigravity-cli").is_dir():
+            return True, "Antigravity CLI config (~/.gemini/antigravity-cli)"
+        if (home / ".gemini" / "config" / "mcp_config.json").is_file():
+            return True, "Antigravity config (~/.gemini/config/mcp_config.json)"
         return False, ""
     if hid == "codex":
         if sys.platform == "win32":
@@ -1664,6 +1668,7 @@ def register_harness_mcp(
         if not norm_role and preserve_existing_role:
             norm_role = _read_existing_mcp_role(user_path, fmt, cfg)
         entry = build_mcp_server_entry(cfg, role=norm_role)
+        entry["timeoutSeconds"] = 600
         json_snippet = {"mcpServers": {MCP_SERVER_NAME: copy.deepcopy(entry)}}
         user_already = _json_has_mcp_server(user_path, MCP_SERVER_NAME)
         return {
@@ -1687,7 +1692,7 @@ def register_harness_mcp(
             "snippet": json_snippet,
             "message": (
                 "Paste the JSON configuration below into your Antigravity user MCP settings "
-                "(or run with scope='workspace' to write `.antigravity/mcp.json`)."
+                "(~/.gemini/config/mcp_config.json), or run with scope='workspace' to write `.agents/mcp_config.json`."
             ),
         }
 
@@ -1696,6 +1701,8 @@ def register_harness_mcp(
     if not norm_role and preserve_existing_role:
         norm_role = _read_existing_mcp_role(target_path, fmt, cfg)
     entry = build_mcp_server_entry(cfg, role=norm_role)
+    if h == "antigravity":
+        entry["timeoutSeconds"] = 600
     json_snippet = {"mcpServers": {MCP_SERVER_NAME: copy.deepcopy(entry)}}
 
     if fmt == "toml":
@@ -1730,13 +1737,13 @@ def register_harness_mcp(
         "snippet": snippet,
     }
     if h == "antigravity":
-        result["manual_paste"] = True
+        result["manual_paste"] = False
         result["message"] = (
-            "Wrote workspace manifest `.antigravity/mcp.json`; also paste the JSON configuration below into "
-            "Antigravity user MCP settings if needed."
+            "Wrote workspace manifest `.agents/mcp_config.json` (used automatically by Antigravity CLI/IDE); "
+            "optionally paste into `~/.gemini/config/mcp_config.json` if using global MCP settings."
             if merge_res["written"]
-            else "Workspace manifest `.antigravity/mcp.json` ready; paste the JSON configuration below into "
-            "Antigravity user MCP settings if needed."
+            else "Workspace manifest `.agents/mcp_config.json` ready (used automatically by Antigravity CLI/IDE); "
+            "optionally paste into `~/.gemini/config/mcp_config.json` if using global MCP settings."
         )
     return result
 

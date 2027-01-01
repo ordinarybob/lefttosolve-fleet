@@ -2294,7 +2294,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(ps["total_pools"], 2)
             self.assertEqual(ps["total_workers"], 3)
             by_name = {p["name"]: p for p in ps["pools"]}
-            self.assertEqual(by_name["ag-main"]["mode"], "mcp_attached")
+            self.assertEqual(by_name["ag-main"]["mode"], "cli_dispatch")
             self.assertEqual(by_name["cli-rescue"]["mode"], "cli_dispatch")
 
             st, _, raw = client.request("GET", "/api/pools/status?pool=ag-main", headers={"X-LTS-Token": tok})
@@ -2305,13 +2305,17 @@ class GuiAndPackagingTests(unittest.TestCase):
 
             # 5) POST /api/pools/start & POST /api/pools/stop
             st, _, raw = client.request(
-                "POST", "/api/pools/start", headers=auth_h, body=json.dumps({"pool": "ag-main"}).encode()
+                "POST",
+                "/api/pools/start",
+                headers=auth_h,
+                body=json.dumps({"pool": "ag-main", "dry_run": True}).encode(),
             )
             self.assertEqual(st, 200, raw)
-            sp_ide = json.loads(raw)
-            self.assertTrue(sp_ide["ok"])
-            self.assertEqual(sp_ide["mode"], "mcp_attached")
-            self.assertEqual([b["mcp_prompt_name"] for b in sp_ide["bundles"]], ["solver-a", "solver-b"])
+            sp_ag = json.loads(raw)
+            self.assertTrue(sp_ag["ok"])
+            self.assertEqual(sp_ag["mode"], "cli_dispatch")
+            self.assertTrue(sp_ag["dry_run"])
+            self.assertEqual([b["mcp_prompt_name"] for b in sp_ag["bundles"]], ["solver-a", "solver-b"])
 
             st, _, raw = client.request(
                 "POST",
@@ -4283,8 +4287,9 @@ class GuiAndPackagingTests(unittest.TestCase):
             "function computePoolLaunchSummary()",
             "function renderPromptsRuntimeState()",
             "manualSolvers",
-            "No manual chat sessions needed",
-            "Manual Solver Prompts — Optional",
+            "All configured pools launch automatically — no manual prompts needed.",
+            "Manual Solver Prompts — Action Required",
+            "Inspect prompt templates (optional",
             '"btn-prompts-copy-ws"',
             '"btn-wiz-copy-ws-path"',
             '"btn-prompts-start-solvers"',

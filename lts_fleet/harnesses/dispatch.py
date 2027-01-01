@@ -1,9 +1,9 @@
 """Worker launch bundles and sanctioned CLI pool runner for lts-fleet.
 
 Respects strict provider boundaries:
-  - IDE/MCP-attached harnesses (e.g. `antigravity`, `generic-mcp`) are never UI-automated;
+  - IDE/MCP-attached harnesses (e.g. `generic-mcp`) are never UI-automated;
     they return structured MCP launch bundles for attaching via the registered MCP server.
-  - Sanctioned CLI harnesses (`claude-code`, `codex`, `gemini-cli`, `grok-build`) run as
+  - Sanctioned CLI harnesses (`antigravity`, `claude-code`, `codex`, `gemini-cli`, `grok-build`) run as
     isolated per-worker background sessions inside their own `workers/solver-<id>` directories
     with bounded logs and atomic `{pid, boot_id, proc_start}` records.
   - Stopping pool workers strictly verifies `{pid, boot_id, proc_start}` identity before
@@ -90,6 +90,7 @@ from .registry import (
     _resolve_first_binary,
     _toml_format_value,
     build_mcp_server_entry,
+    register_harness_mcp,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ def _safe_which(cmd: str) -> str | None:
 
 CLI_DISPATCH_HARNESSES: frozenset[str] = frozenset(
     {
+        "antigravity",
         "claude-code",
         "codex",
         "gemini-cli",
@@ -120,16 +122,19 @@ CLI_DISPATCH_HARNESSES: frozenset[str] = frozenset(
 )
 
 _CLI_BINARY_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "antigravity": ("agy",),
     "claude-code": ("claude",),
     "codex": ("codex",),
     "gemini-cli": ("gemini",),
     "grok-build": ("grok-build", "grok"),
 }
 
-_EFFORT_SUPPORTED_HARNESSES: frozenset[str] = frozenset({"claude-code", "codex"})
+_EFFORT_SUPPORTED_HARNESSES: frozenset[str] = frozenset({"antigravity", "claude-code", "codex"})
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"^(.*?)-(low|medium|high|xhigh|max)$", re.I)
 _CLAUDE_ALLOWED_TOOLS: str = ",".join(CLAUDE_WORKSPACE_ALLOWED_TOOLS)
 _CLAUDE_DISALLOWED_TOOLS: str = ",".join(CLAUDE_WORKSPACE_DENY_RULES)
 _HARNESS_API_KEY_ENV: dict[str, tuple[str, ...]] = {
+    "antigravity": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "codex": ("OPENAI_API_KEY",),
     "claude-code": ("ANTHROPIC_API_KEY",),
     "gemini-cli": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
@@ -1766,13 +1771,31 @@ def _detect_runtime_model_effort(
     det_m = ""
     det_e = ""
 
-    # Only parse CLI session startup headers (e.g., Codex prints `model:` & `reasoning effort:`).
+    # Parse CLI session startup headers (Codex prints `model:` / `reasoning effort:`;
+    # Antigravity `stream-json` emits an `init` event containing `init.model`).
     if harness in CLI_DISPATCH_HARNESSES:
         lines = _read_latest_session_header(log_path, min_offset=log_start_offset)
         for ln in lines:
             s = ln.strip()
             if not s:
                 continue
+            if harness == "antigravity" and s.startswith('{"event"'):
+                try:
+                    ev = json.loads(s)
+                except ValueError:
+                    ev = None
+                if isinstance(ev, dict) and ev.get("event") == "init":
+                    init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else {}
+                    raw_m = init_obj.get("model")
+                    if isinstance(raw_m, str) and raw_m.strip() and len(raw_m.strip()) <= 80:
+                        rm = raw_m.strip()
+                        m_suf = _AGY_EFFORT_SUFFIX_RE.match(rm)
+                        if m_suf and m_suf.group(1).strip():
+                            det_m = m_suf.group(1).strip()
+                            det_e = m_suf.group(2).strip().lower()
+                        else:
+                            det_m = rm
+                        break
             if not det_m:
                 mm = _MODEL_HEADER_RE.match(s)
                 if mm:
@@ -2220,6 +2243,142 @@ def _ensure_claude_workspace_mcp(cfg: FleetConfig, *, role: str = "solver") -> P
     return _ensure_claude_fleet_mcp(cfg, role=role)
 
 
+def _antigravity_fleet_settings_path(cfg: FleetConfig) -> Path:
+    return cfg.paths.claims_dir / ".agy_settings_fleet.json"
+
+
+def _validated_antigravity_settings(path: Path) -> bool:
+    """Return True iff `path` is a non-link JSON file enabling unattended Fleet tool execution."""
+    if is_link_or_junction(path.parent) or is_link_or_junction(path) or not path.is_file():
+        return False
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("toolPermission") == "always-proceed"
+
+
+def _ensure_antigravity_fleet_files(cfg: FleetConfig) -> Path | None:
+    """Idempotently provision `<ws>/.agents/mcp_config.json` and `claims/.agy_settings_fleet.json`."""
+    try:
+        register_harness_mcp(cfg, "antigravity", scope="workspace", dry_run=False)
+    except (OSError, ValueError, TimeoutError) as exc:
+        _LOG.warning("Failed registering Antigravity workspace MCP config: %s", exc)
+    target = _antigravity_fleet_settings_path(cfg)
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(target):
+        _LOG.warning("Refusing symlink/junction Antigravity settings path: %s", target)
+        return None
+    try:
+        cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        settings_obj = {
+            "toolPermission": "always-proceed",
+            "artifactReviewPolicy": "always-proceed",
+            "allowNonWorkspaceAccess": True,
+            "disableSlashCommands": True,
+            "notifications": False,
+            "trustedWorkspaces": [str(cfg.paths.root)],
+        }
+        payload = json.dumps(settings_obj, indent=2, allow_nan=False) + "\n"
+        lock_path = target.with_name(target.name + ".lock")
+        if is_link_or_junction(lock_path):
+            _LOG.warning("Refusing symlink/junction lock path: %s", lock_path)
+            return None
+        with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+            if not have_lock:
+                _LOG.warning("Timed out locking Antigravity settings file: %s", target)
+                return None
+            if is_link_or_junction(target):
+                return None
+            existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+            if existing != payload:
+                atomic_write_text(target, payload, mode=0o600 if sys.platform != "win32" else None)
+                if sys.platform == "win32":
+                    apply_win_private_acl(target)
+        return target if _validated_antigravity_settings(target) else None
+    except (OSError, ValueError) as exc:
+        _LOG.warning("Failed writing Fleet Antigravity settings %s: %s", target, exc)
+        return None
+
+
+def _resolve_antigravity_model_effort(
+    model: str,
+    effort: str,
+    *,
+    resolved_bin: str | None = None,
+) -> tuple[str, str]:
+    """Resolve `(agy_model_flag, agy_effort_flag)` avoiding unknown slugs and Orchestrator `--effort` errors."""
+    norm_m = (model or "default").strip()
+    norm_e = (effort or "default").strip().lower() or "default"
+    if not norm_m or norm_m.lower() == "default":
+        if norm_e == "default":
+            return "", ""
+        return "", ("max" if norm_e in ("ultra", "persistent") else norm_e)
+
+    cat_models: list[dict[str, Any]] = []
+    if resolved_bin:
+        bin_path = Path(resolved_bin)
+        try:
+            if not is_link_or_junction(bin_path) and bin_path.is_file():
+                from .models import discover_antigravity_models
+
+                cat = discover_antigravity_models(agy_bin=bin_path)
+                raw_models = cat.get("models")
+                if isinstance(raw_models, list):
+                    cat_models = [m for m in raw_models if isinstance(m, dict)]
+        except Exception:
+            cat_models = []
+
+    if cat_models:
+        m_suf = _AGY_EFFORT_SUFFIX_RE.match(norm_m)
+        base_cand = m_suf.group(1).strip() if (m_suf and m_suf.group(1).strip()) else ""
+        suf_eff = m_suf.group(2).strip().lower() if (m_suf and m_suf.group(1).strip()) else ""
+        matched: dict[str, Any] | None = None
+        for entry in cat_models:
+            eid = str(entry.get("id") or "").strip()
+            if eid == norm_m:
+                matched = entry
+                break
+        if matched is None and base_cand:
+            for entry in cat_models:
+                eid = str(entry.get("id") or "").strip()
+                if eid == base_cand:
+                    matched = entry
+                    break
+        if matched is not None:
+            matched_id = str(matched.get("id") or "").strip()
+            efforts = [str(e).strip().lower() for e in (matched.get("efforts") or []) if str(e).strip()]
+            if not efforts:
+                return matched_id, ""
+            if norm_e == "default":
+                if suf_eff and suf_eff in efforts:
+                    chosen_e = suf_eff
+                elif "high" in efforts:
+                    chosen_e = "high"
+                elif "medium" in efforts:
+                    chosen_e = "medium"
+                else:
+                    chosen_e = efforts[-1]
+            elif norm_e in efforts:
+                chosen_e = norm_e
+            elif norm_e in ("max", "ultra", "persistent"):
+                chosen_e = efforts[-1]
+            elif norm_e == "xhigh" and "high" in efforts:
+                chosen_e = "high"
+            elif "high" in efforts:
+                chosen_e = "high"
+            else:
+                chosen_e = efforts[-1]
+            return f"{matched_id}-{chosen_e}", ""
+
+    if "orchestrator" in norm_m.lower():
+        return norm_m, ""
+    if _AGY_EFFORT_SUFFIX_RE.match(norm_m):
+        return norm_m, ""
+    if norm_e == "default":
+        return norm_m, ""
+    return norm_m, ("max" if norm_e in ("ultra", "persistent") else norm_e)
+
+
 def _build_cli_command(
     cfg: FleetConfig,
     *,
@@ -2309,6 +2468,35 @@ def _build_cli_command(
         if use_effort:
             cmd.extend(["-c", f"model_reasoning_effort={norm_effort}"])
         cmd.extend(["-C", str(cfg.paths.root), "--add-dir", str(workdir), bootstrap_instruction])
+    elif harness == "antigravity":
+        cmd = [
+            *cmd_prefix,
+            "-p",
+            bootstrap_instruction,
+            "--output-format",
+            "stream-json",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--no-server",
+            "--print-timeout",
+            "0",
+            "--add-dir",
+            str(cfg.paths.root),
+        ]
+        if str(workdir) and str(workdir) != str(cfg.paths.root):
+            cmd.extend(["--add-dir", str(workdir)])
+        agy_model, agy_effort = _resolve_antigravity_model_effort(
+            norm_model,
+            norm_effort,
+            resolved_bin=resolved_bin,
+        )
+        if agy_model:
+            cmd.extend(["--model", agy_model])
+        if agy_effort:
+            cmd.extend(["--effort", agy_effort])
+        agy_settings = _antigravity_fleet_settings_path(cfg)
+        if _validated_antigravity_settings(agy_settings):
+            cmd.extend(["--settings", str(agy_settings)])
     elif harness == "gemini-cli":
         cmd = [*cmd_prefix, "-p", bootstrap_instruction]
         if use_model:
@@ -3065,6 +3253,22 @@ def start_pool_workers(
                         break
                     idx = b_cmd.index("--mcp-config")
                     if idx + 1 >= len(b_cmd) or b_cmd[idx + 1] != fleet_mcp_s:
+                        needs_refresh = True
+                        break
+                if needs_refresh:
+                    bundles = [build_worker_launch_bundle(cfg, b["worker_id"]) for b in bundles]
+        if harness == "antigravity" and not dry_run:
+            agy_settings = _ensure_antigravity_fleet_files(cfg)
+            if agy_settings is not None:
+                agy_settings_s = str(agy_settings)
+                needs_refresh = False
+                for b in bundles:
+                    b_cmd = b.get("command") or []
+                    if "--settings" not in b_cmd:
+                        needs_refresh = True
+                        break
+                    idx = b_cmd.index("--settings")
+                    if idx + 1 >= len(b_cmd) or b_cmd[idx + 1] != agy_settings_s:
                         needs_refresh = True
                         break
                 if needs_refresh:
@@ -4772,6 +4976,8 @@ def run_overseer_loop(
                         pass
                 if eff_runner == "claude-code":
                     _ensure_claude_fleet_mcp(cur_cfg, role="overseer")
+                elif eff_runner == "antigravity":
+                    _ensure_antigravity_fleet_files(cur_cfg)
                 bundle = build_overseer_launch_bundle(cur_cfg, h, runner_harness=runner_harness)
                 if eff_runner == "codex":
                     sync_pre = prepare_fleet_codex_home_with_status(cur_cfg, prune_sqlite=False)

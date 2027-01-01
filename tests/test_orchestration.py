@@ -2983,12 +2983,17 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertFalse(t2["changed"])
 
         # 4. build_worker_launch_bundle, start_pool_workers(dry_run=True), pool_runtime_status
-        b_ag = build_worker_launch_bundle(self.cfg, "a")
-        self.assertEqual(b_ag["mode"], "mcp_attached")
-        self.assertEqual(b_ag["command"], [])
-        self.assertEqual(b_ag["mcp_prompt_name"], "solver-a")
+        def _fake_which_dispatch(name: str) -> str | None:
+            return f"/usr/local/bin/{name}" if name in ("agy", "codex", "claude") else None
 
-        with mock.patch("lts_fleet.harnesses.dispatch.shutil.which", side_effect=_fake_which):
+        with mock.patch("lts_fleet.harnesses.dispatch.shutil.which", side_effect=_fake_which_dispatch):
+            b_ag = build_worker_launch_bundle(self.cfg, "a")
+            self.assertEqual(b_ag["mode"], "cli_dispatch")
+            self.assertEqual(b_ag["command"][0], "/usr/local/bin/agy")
+            for tok in ("-p", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands", "--no-server", "--print-timeout", "0"):
+                self.assertIn(tok, b_ag["command"])
+            self.assertEqual(b_ag["mcp_prompt_name"], "solver-a")
+
             b_cx = build_worker_launch_bundle(self.cfg, "c")
             self.assertEqual(b_cx["mode"], "cli_dispatch")
             self.assertIn("exec", b_cx["command"])
@@ -2996,13 +3001,37 @@ class FleetOrchestrationTests(unittest.TestCase):
 
             st_ag = start_pool_workers(self.cfg, "pool_ag", dry_run=True)
             self.assertTrue(st_ag["ok"])
-            self.assertEqual(st_ag["mode"], "mcp_attached")
+            self.assertEqual(st_ag["mode"], "cli_dispatch")
+            self.assertTrue(st_ag["dry_run"])
+            self.assertEqual(st_ag["workers"][0]["status"], "planned")
 
             st_cx = start_pool_workers(self.cfg, "pool_cx", dry_run=True)
             self.assertTrue(st_cx["ok"])
             self.assertEqual(st_cx["mode"], "cli_dispatch")
             self.assertTrue(st_cx["dry_run"])
             self.assertEqual(st_cx["workers"][0]["status"], "planned")
+
+        # Verify generic-mcp remains manual mcp_attached
+        saved_pools = list(self.cfg.data["pools"])
+        try:
+            self.cfg.data["pools"] = [
+                {
+                    "name": "pool_mcp",
+                    "harness": "generic-mcp",
+                    "model": "default",
+                    "workers": 1,
+                    "worker_names": ["m"],
+                    "tier": "any",
+                }
+            ]
+            b_mcp = build_worker_launch_bundle(self.cfg, "m")
+            self.assertEqual(b_mcp["mode"], "mcp_attached")
+            self.assertEqual(b_mcp["command"], [])
+            st_mcp = start_pool_workers(self.cfg, "pool_mcp", dry_run=True)
+            self.assertTrue(st_mcp["ok"])
+            self.assertEqual(st_mcp["mode"], "mcp_attached")
+        finally:
+            self.cfg.data["pools"] = saved_pools
 
         ps = pool_runtime_status(self.cfg)
         self.assertEqual(ps["total_pools"], 2)

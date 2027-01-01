@@ -28,6 +28,7 @@
     "generic-mcp",
   ];
   const CLI_DISPATCH_HARNESSES = new Set([
+    "antigravity",
     "claude-code",
     "codex",
     "gemini-cli",
@@ -8895,6 +8896,15 @@
     };
   }
 
+  function formatWorkerRangeLabel(workers) {
+    const ids = (Array.isArray(workers) ? workers : [])
+      .map((w) => String(w || "").trim().toUpperCase())
+      .filter(Boolean);
+    if (!ids.length) return "";
+    if (ids.length <= 4) return ids.join(", ");
+    return `${ids[0]}–${ids[ids.length - 1]} (${ids.length})`;
+  }
+
   function renderPromptsRuntimeState() {
     if (!state.prompts) return;
     const liveEl = $("prompts-live-content");
@@ -8911,10 +8921,14 @@
     if (copyWsBtn) copyWsBtn.disabled = !wsPath;
 
     const hasAuto = summary.autoLaunchPools.length > 0;
-    const manualSolvers = solvers.filter((s) => {
+    const isManualSolver = (s) => {
       const pName = String(s.pool || lookupSolverMeta(s.worker).pool || "default").toLowerCase();
-      return !summary.autoLaunchPoolNames.has(pName);
-    });
+      if (summary.pools.length > 0) return !summary.autoLaunchPoolNames.has(pName);
+      const hName = String(s.harness || lookupSolverMeta(s.worker).harness || "generic-mcp").toLowerCase();
+      return !CLI_DISPATCH_HARNESSES.has(hName);
+    };
+    const manualSolvers = solvers.filter(isManualSolver);
+    const cliSolvers = solvers.filter((s) => !isManualSolver(s));
     const hasManual = summary.pools.length === 0 ? (!hasAuto && solvers.length > 0) : manualSolvers.length > 0;
     const allAuto = hasAuto && !hasManual && solvers.length > 0;
     const ovCounts = getCliOverseerCounts(state.overview);
@@ -8937,18 +8951,62 @@
         ? "Start Missing"
         : "Start Fleet";
 
+    toggleHidden("prompts-all-auto-banner", !allAuto);
+    if (allAuto) {
+      const poolSummary = summary.autoLaunchPools
+        .map((p) => {
+          const pn = p.name || "default";
+          const hl = harnessLabel(p.harness);
+          const tot = Array.isArray(p.worker_names) ? p.worker_names.length : Number(p.configured_workers || p.workers || 0);
+          const run = Number(p.running_count || 0);
+          return `${pn} (${hl}: ${run}/${tot})`;
+        })
+        .join(" · ");
+      setText("prompts-all-auto-title", "All configured pools launch automatically — no manual prompts needed.");
+      setText(
+        "prompts-all-auto-desc",
+        poolSummary
+          ? `Active CLI pools: ${poolSummary}. Start or monitor them from Overview — prompts below are optional read-only templates.`
+          : "Start or monitor your solvers and Active Overseers from Overview — prompts below are optional read-only templates."
+      );
+      const aaStartBtn = $("btn-prompts-all-auto-start");
+      if (aaStartBtn) {
+        const showStart = summary.isInit && !summary.allAutoRunning && !summary.isPaused;
+        toggleHidden("btn-prompts-all-auto-start", !showStart);
+        aaStartBtn.disabled = summary.busy || !showStart;
+        aaStartBtn.textContent = summary.autoLaunchRunning > 0 ? "Start Missing Solvers" : "Start Fleet Solvers";
+      }
+    }
+
+    const manualApps = Array.from(
+      new Set(manualSolvers.map((s) => harnessLabel(s.harness || lookupSolverMeta(s.worker).harness)))
+    );
+    const manualRangeTxt = formatWorkerRangeLabel(manualSolvers.map((s) => s.worker));
+    const manualAppTxt = manualApps.join(", ") || aiLabel;
+
     if (allAuto) {
       setText("prompts-guide-folder-title", "Workspace Folder");
       setText(
         "prompts-guide-folder-desc",
-        `Your ${aiLabel} solvers and Active Overseer run automatically from this folder ${fleetActionPhrase} (CLI pool = runs in the background without chat tabs). Open it in an AI app only if you want to run a manual chat session.`
+        `Your ${aiLabel} solvers and Active Overseer run automatically from this folder ${fleetActionPhrase}. No manual chat tabs are required.`
       );
       toggleHidden("prompts-launch-steps", true);
-    } else {
-      setText("prompts-guide-folder-title", `1. Open this single workspace folder in ${aiLabel}`);
+    } else if (hasAuto && hasManual) {
+      setText("prompts-guide-folder-title", `1. Open this single workspace folder in ${manualAppTxt}`);
       setText(
         "prompts-guide-folder-desc",
-        "Both your Active Overseer and all manual Solvers use this same folder — do not open separate projects. MCP (Model Context Protocol, connecting your AI app directly to the fleet) is wired here and each solver is isolated inside workers/solver-<id>/ automatically."
+        "Only your manual MCP pool(s) below need chat tabs inside this folder. CLI pools launch automatically in the background."
+      );
+      toggleHidden("prompts-launch-steps", false);
+      setText(
+        "prompts-guide-overseer-title",
+        usePerHarnessOverseers ? "2. Manual Overseer (1 chat per manual AI app)" : "2. Active Overseer"
+      );
+    } else {
+      setText("prompts-guide-folder-title", `1. Open this single workspace folder in ${manualAppTxt}`);
+      setText(
+        "prompts-guide-folder-desc",
+        "Both your Active Overseer and all Solvers use this same folder — do not open separate projects. MCP (Model Context Protocol, connecting your AI app directly to the fleet) is wired here and each solver is isolated inside workers/solver-<id>/ automatically."
       );
       toggleHidden("prompts-launch-steps", false);
       setText(
@@ -8957,90 +9015,71 @@
       );
     }
 
+    // Hide the combined reference overseer card whenever per-app overseers are active or all pools are auto CLI
+    const hideCombinedOv = allAuto || usePerHarnessOverseers;
+    toggleHidden("prompt-overseer-card", hideCombinedOv);
     const ovBadge = $("prompts-overseer-badge");
     const copyOvBtn = $("btn-copy-overseer");
-    if (allAuto) {
+    if (!hideCombinedOv) {
       if (ovBadge) {
-        ovBadge.textContent = cliOvRunning ? "Auto-Launched · Running" : "Auto-Launched";
-        ovBadge.className = cliOvRunning ? "badge badge-ok" : "badge badge-muted";
+        if (allAuto) {
+          ovBadge.textContent = cliOvRunning ? "Auto-Launched · Running" : "Auto-Launched";
+          ovBadge.className = cliOvRunning ? "badge badge-ok" : "badge badge-muted";
+        } else {
+          ovBadge.textContent = "Start First";
+          ovBadge.className = "badge badge-accent";
+        }
       }
-      if (copyOvBtn) copyOvBtn.className = "btn btn-secondary btn-sm";
-    } else if (usePerHarnessOverseers) {
-      if (ovBadge) {
-        ovBadge.textContent = "Combined reference";
-        ovBadge.className = "badge badge-muted";
-      }
-      if (copyOvBtn) copyOvBtn.className = "btn btn-secondary btn-sm";
-    } else {
-      if (ovBadge) {
-        ovBadge.textContent = "Start First";
-        ovBadge.className = "badge badge-accent";
-      }
-      if (copyOvBtn) copyOvBtn.className = "btn btn-primary btn-sm";
+      if (copyOvBtn) copyOvBtn.className = allAuto ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm";
     }
 
     if (allAuto) {
       setText(
         "prompts-card-subtitle",
-        `Your configured ${aiLabel} solvers and Active Overseer launch automatically with ${fleetActionBtnLabel} in the top bar — use these prompts only if you want to inspect them or run a manual chat session.`
+        `All configured ${aiLabel} pools and Active Overseers launch automatically with ${fleetActionBtnLabel} in the top bar.`
       );
     } else if (hasAuto && hasManual) {
       setText(
         "prompts-card-subtitle",
-        `CLI pools (background runners) launch automatically with ${fleetActionBtnLabel} in the top bar; open the workspace folder below in ${aiLabel} for any manual MCP chat sessions.`
+        `Action needed only for ${manualAppTxt} (${manualRangeTxt}). CLI pools (${cliSolvers.length} solver${cliSolvers.length === 1 ? "" : "s"}) launch automatically and are collapsed below.`
       );
     } else {
       setText(
         "prompts-card-subtitle",
-        `Open the same workspace folder in ${aiLabel} for your Active Overseer and each Solver session.`
+        `Open the same workspace folder in ${manualAppTxt} for your Active Overseer and each Solver session.`
       );
     }
 
     if (allAuto) {
       setText(
         "prompts-guide-overseer-text",
-        `Your Active Overseer launches automatically alongside your solvers ${fleetActionPhrase}. Only copy overseer.md below if you want to run an interactive chat session.`
+        `Your Active Overseer launches automatically alongside your solvers ${fleetActionPhrase}.`
       );
       setText(
         "prompts-overseer-desc",
         "Auto-loaded by your Active Overseer on a recurring audit cycle. Copy below only if you prefer running it manually in an interactive AI chat."
       );
-    } else if (usePerHarnessOverseers) {
+    } else if (usePerHarnessOverseers && hasManual) {
       setText(
         "prompts-guide-overseer-text",
-        "Open 1 Overseer chat per configured AI app inside that same folder and paste each app's overseer-<app>.md prompt below. Run each on a 15–20 min check-in using your AI app's scheduler if it supports one."
-      );
-      setText(
-        "prompts-overseer-desc",
-        "Combined reference prompt — use the per-AI-app cards below instead so each AI app's Overseer only supervises its own solvers."
+        `Open 1 Overseer chat inside this folder for ${manualAppTxt} and paste its overseer-<app>.md card below (run on a 15–20 min check-in if supported).`
       );
     } else {
       setText(
         "prompts-guide-overseer-text",
-        `Open 1 chat in ${aiLabel} inside that folder, paste overseer.md below, and run it on a 15–20 min check-in using your AI app's scheduler if it supports one so it audits finished proofs and stops stuck loops.`
+        `Open 1 chat in ${manualAppTxt} inside that folder, paste overseer.md below, and run it on a 15–20 min check-in using your AI app's scheduler if it supports one so it audits finished proofs and stops stuck loops.`
       );
       setText(
         "prompts-overseer-desc",
-        `Open 1 chat in ${aiLabel} inside the workspace folder above and paste this prompt first — it audits .lean files on disk, stops stuck loops & online races, and compounds fleet speed.`
+        `Open 1 chat in ${manualAppTxt} inside the workspace folder above and paste this prompt first — it audits .lean files on disk, stops stuck loops & online races, and compounds fleet speed.`
       );
     }
 
-    if (allAuto) {
+    if (hasManual) {
+      const rangeClause = manualRangeTxt ? ` (${manualRangeTxt})` : "";
       setText(
         "prompts-guide-solvers-text",
-        summary.allAutoRunning
-          ? "Running in the background inside isolated workers/solver-<id>/ folders. Only copy a solver prompt below if you prefer interactive chat."
-          : `No manual chat sessions needed. Click ${fleetActionBtnLabel} in the top bar to launch in the background inside isolated workers/solver-<id>/ folders. Only copy a solver prompt below if you prefer interactive chat.`
-      );
-    } else if (hasAuto && hasManual) {
-      setText(
-        "prompts-guide-solvers-text",
-        `CLI pools (background runners) launch automatically with ${fleetActionBtnLabel} in the top bar. For manual chat pools, open 1 separate chat tab per solver inside that same folder and paste its matching prompt below.`
-      );
-    } else {
-      setText(
-        "prompts-guide-solvers-text",
-        `Open 1 separate chat tab per solver in ${aiLabel} inside that same folder and paste solver-a.md, solver-b.md, etc. (1 prompt per tab).`
+        `Open 1 separate chat tab per solver for ${manualAppTxt}${rangeClause} inside this same folder and paste its matching card below.`
       );
     }
 
@@ -9092,29 +9131,26 @@
       }
     }
 
-    if (allAuto) {
-      setText("prompts-solvers-heading", `Manual Solver Prompts — Optional (${solvers.length} configured)`);
+    toggleHidden("prompts-solvers-header", allAuto);
+    toggleHidden("prompts-solver-grid", allAuto);
+    if (hasManual) {
       setText(
-        "prompts-solvers-subtext",
-        "Only needed if you prefer running a solver interactively in a chat tab (open inside the same workspace folder above)."
+        "prompts-solvers-heading",
+        hasAuto
+          ? `Manual Solver Prompts — Action Required (${manualSolvers.length})`
+          : `Solver Prompts (${manualSolvers.length} configured)`
       );
-    } else if (hasAuto && hasManual) {
-      setText("prompts-solvers-heading", `Solver Prompts (${solvers.length} configured)`);
       setText(
         "prompts-solvers-subtext",
-        "Open 1 chat tab per manual solver inside the same workspace folder above (CLI pools can launch automatically above)."
-      );
-    } else {
-      setText("prompts-solvers-heading", `Solver Prompts (${solvers.length} configured)`);
-      setText(
-        "prompts-solvers-subtext",
-        "Open 1 separate chat tab per solver inside the same workspace folder above — worker ID is already filled in."
+        hasAuto
+          ? `Open 1 separate chat tab per ${manualAppTxt} solver inside the workspace folder above. CLI solvers are collapsed below.`
+          : "Open 1 separate chat tab per solver inside the same workspace folder above — worker ID is already filled in."
       );
     }
 
     solvers.forEach((s) => {
       const wid = String(s.worker || "");
-      const badgeEl = document.querySelector(`[data-worker-mode="${CSS.escape ? CSS.escape(wid) : wid}"]`);
+      const badgeEl = document.querySelector(`[data-worker-mode="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(wid) : wid}"]`);
       if (!badgeEl) return;
       const pName = String(s.pool || lookupSolverMeta(wid).pool || "default").toLowerCase();
       if (summary.runningWorkers.has(wid)) {
@@ -9125,9 +9161,73 @@
         badgeEl.className = "badge badge-muted";
       } else {
         badgeEl.textContent = "Manual chat tab";
-        badgeEl.className = "badge badge-muted";
+        badgeEl.className = "badge badge-accent";
       }
     });
+  }
+
+  function renderHarnessOverseerCardHtml(h, opts = {}) {
+    const emptyMsg = opts.emptyMsg || "(Complete Setup Step 4 to generate workspace prompts.)";
+    const openHarnessPreviews = opts.openHarnessPreviews || new Set();
+    const copyHoCls = opts.copyHoCls || "btn btn-secondary btn-xs";
+    const hid = String(h.harness || "generic-mcp");
+    const fname = h.name || `overseer-${hid}.md`;
+    const hWorkers = Array.isArray(h.workers) && h.workers.length
+      ? `workers: ${h.workers.join(", ")}`
+      : h.exists
+        ? "Ready to paste"
+        : "Pending generation";
+    const isOpen = openHarnessPreviews.has(hid);
+    return `<div class="prompt-card" data-overseer-harness="${esc(hid)}">
+      <div class="prompt-card-head">
+        <div>
+          <div class="btn-row">
+            <strong class="mono">${esc(fname)}</strong>
+            <span class="badge badge-accent">${esc(harnessLabel(hid))}</span>
+          </div>
+          <div class="small muted mono mt-8">${esc(hWorkers)}</div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary btn-xs js-preview-overseer-harness" data-harness="${esc(hid)}">${isOpen ? "Hide" : "Preview"}</button>
+          <button type="button" class="${copyHoCls} js-copy-overseer-harness" data-harness="${esc(hid)}">Copy Prompt</button>
+        </div>
+      </div>
+      <pre class="code-box mono${isOpen ? "" : " hidden"} mt-8" id="overseer-harness-preview-${esc(hid)}">${esc(h.content || emptyMsg)}</pre>
+    </div>`;
+  }
+
+  function renderSolverCardHtml(s, opts = {}) {
+    const emptyMsg = opts.emptyMsg || "(Complete Setup Step 4 to generate workspace prompts.)";
+    const openSolverPreviews = opts.openSolverPreviews || new Set();
+    const isSinglePool = Boolean(opts.isSinglePool);
+    const copyCls = opts.primaryCopy ? "btn btn-primary btn-xs" : "btn btn-secondary btn-xs";
+    const wid = String(s.worker || "");
+    const fallbackMeta = lookupSolverMeta(wid);
+    const poolName = s.pool || fallbackMeta.pool;
+    const harness = s.harness || fallbackMeta.harness;
+    const model = s.model || fallbackMeta.model;
+    const isOpen = openSolverPreviews.has(wid);
+    const showPoolMeta = !(isSinglePool && String(poolName || "").toLowerCase() === "default");
+    const metaParts = [harnessLabel(harness), "Overseer-managed"];
+    if (showPoolMeta) metaParts.push(`pool: ${poolName}`);
+    if (model && model !== "default") metaParts.push(model);
+    return `<div class="prompt-card" data-worker-card="${esc(wid)}">
+      <div class="prompt-card-head">
+        <div>
+          <div class="prompt-title-row">
+            <strong>Solver ${esc(wid.toUpperCase())}</strong>
+            <span class="badge badge-muted" data-worker-mode="${esc(wid)}"></span>
+          </div>
+          <div class="small muted mono">solver-${esc(wid)}.md &middot; workers/solver-${esc(wid)}/</div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary btn-xs js-preview-solver" data-worker="${esc(wid)}">${isOpen ? "Hide" : "Preview"}</button>
+          <button type="button" class="${copyCls} js-copy-solver" data-worker="${esc(wid)}">Copy Prompt</button>
+        </div>
+      </div>
+      <div class="small muted mt-8">${metaParts.map((m) => esc(m)).join(" &middot; ")}</div>
+      <pre class="code-box mono${isOpen ? "" : " hidden"} mt-8" id="solver-preview-${esc(wid)}">${esc(s.content || emptyMsg)}</pre>
+    </div>`;
   }
 
   function renderPrompts(data) {
@@ -9168,13 +9268,18 @@
       }
     });
 
-    // Per-harness Overseer prompts (only show when >1 harness is configured so single-pool users don't see duplicate Overseer cards)
     const harnessOverseers = normalizeHarnessOverseers(data.overseer_by_harness);
     const summary = computePoolLaunchSummary();
-    const isAllAuto =
-      summary.autoLaunchPools.length > 0 &&
-      summary.manualPools.length === 0 &&
-      solvers.length > 0;
+    const isManualSolver = (s) => {
+      const pName = String(s.pool || lookupSolverMeta(s.worker).pool || "default").toLowerCase();
+      if (summary.pools.length > 0) return !summary.autoLaunchPoolNames.has(pName);
+      const hName = String(s.harness || lookupSolverMeta(s.worker).harness || "generic-mcp").toLowerCase();
+      return !CLI_DISPATCH_HARNESSES.has(hName);
+    };
+    const manualSolvers = solvers.filter(isManualSolver);
+    const cliSolvers = solvers.filter((s) => !isManualSolver(s));
+    const hasManual = summary.pools.length === 0 ? (summary.autoLaunchPools.length === 0 && solvers.length > 0) : manualSolvers.length > 0;
+    const isAllAuto = summary.autoLaunchPools.length > 0 && !hasManual && solvers.length > 0;
     const isSinglePool =
       (summary.pools.length || (state.overview && Array.isArray(state.overview.pools) ? state.overview.pools.length : 1)) <= 1;
     const perHarnessEnabled = !(
@@ -9183,94 +9288,122 @@
       state.settings.config.overseer &&
       state.settings.config.overseer.per_harness === false
     );
-    const perHarnessNote = perHarnessEnabled
-      ? "One Overseer per AI app — each supervises only its own solvers."
-      : "Unified Overseer mode active — use overseer.md above for the single shared Overseer; per-app prompts remain available as optional templates.";
+    const usePerHarnessOverseers = harnessOverseers.length > 1 && perHarnessEnabled;
+    const manualHarnessSet = new Set(
+      manualSolvers.map((s) => String(s.harness || lookupSolverMeta(s.worker).harness || "generic-mcp").toLowerCase())
+    );
+    const manualOverseers = harnessOverseers.filter((h) =>
+      manualHarnessSet.has(String(h.harness || "").toLowerCase())
+    );
+    const cliOverseers = harnessOverseers.filter(
+      (h) => !manualHarnessSet.has(String(h.harness || "").toLowerCase())
+    );
+
     const hoWrap = ensureHarnessOverseerContainer();
     if (hoWrap) {
-      if (harnessOverseers.length <= 1) {
+      if (!usePerHarnessOverseers || isAllAuto || !manualOverseers.length) {
         hoWrap.innerHTML = "";
         hoWrap.classList.add("hidden");
       } else {
         hoWrap.classList.remove("hidden");
-        const copyHoCls = !isAllAuto && perHarnessEnabled ? "btn btn-primary btn-xs" : "btn btn-secondary btn-xs";
         hoWrap.innerHTML = `<div class="subhead-row">
-            <span class="metric-label">Per-App Overseer Prompts (${esc(harnessOverseers.length)})</span>
-            <span class="small muted">${esc(perHarnessNote)}</span>
+            <span class="metric-label">Manual Overseer Prompt${manualOverseers.length === 1 ? "" : "s"} (${esc(manualOverseers.length)})</span>
+            <span class="small muted">Action required — open 1 Overseer chat per manual AI app listed here.</span>
           </div>
           <div class="prompt-grid">
-            ${harnessOverseers
-              .map((h) => {
-                const hid = String(h.harness || "generic-mcp");
-                const fname = h.name || `overseer-${hid}.md`;
-                const hWorkers = Array.isArray(h.workers) && h.workers.length
-                  ? `workers: ${h.workers.join(", ")}`
-                  : h.exists
-                    ? "Ready to paste"
-                    : "Pending generation";
-                const isOpen = openHarnessPreviews.has(hid);
-                return `<div class="prompt-card" data-overseer-harness="${esc(hid)}">
-                  <div class="prompt-card-head">
-                    <div>
-                      <div class="btn-row">
-                        <strong class="mono">${esc(fname)}</strong>
-                        <span class="badge badge-accent">${esc(harnessLabel(hid))}</span>
-                      </div>
-                      <div class="small muted mono mt-8">${esc(hWorkers)}</div>
-                    </div>
-                    <div class="btn-row">
-                      <button type="button" class="btn btn-secondary btn-xs js-preview-overseer-harness" data-harness="${esc(hid)}">${isOpen ? "Hide" : "Preview"}</button>
-                      <button type="button" class="${copyHoCls} js-copy-overseer-harness" data-harness="${esc(hid)}">Copy Prompt</button>
-                    </div>
-                  </div>
-                  <pre class="code-box mono${isOpen ? "" : " hidden"} mt-8" id="overseer-harness-preview-${esc(hid)}">${esc(h.content || emptyMsg)}</pre>
-                </div>`;
-              })
+            ${manualOverseers
+              .map((h) =>
+                renderHarnessOverseerCardHtml(h, {
+                  emptyMsg,
+                  openHarnessPreviews,
+                  copyHoCls: "btn btn-primary btn-xs",
+                })
+              )
               .join("")}
           </div>`;
       }
     }
 
     const grid = $("prompts-solver-grid");
-    if (!grid) return;
-    if (!solvers.length) {
-      grid.innerHTML = `<div class="muted">No solver prompts generated yet.</div>`;
-      renderPromptsRuntimeState();
-      return;
+    if (grid) {
+      if (isAllAuto) {
+        grid.innerHTML = "";
+      } else if (!solvers.length) {
+        grid.innerHTML = `<div class="muted">No solver prompts generated yet.</div>`;
+      } else {
+        grid.innerHTML = manualSolvers
+          .map((s) =>
+            renderSolverCardHtml(s, {
+              emptyMsg,
+              openSolverPreviews,
+              isSinglePool,
+              primaryCopy: true,
+            })
+          )
+          .join("");
+      }
     }
-    grid.innerHTML = solvers
-      .map((s) => {
-        const wid = String(s.worker || "");
-        const fallbackMeta = lookupSolverMeta(wid);
-        const poolName = s.pool || fallbackMeta.pool;
-        const harness = s.harness || fallbackMeta.harness;
-        const model = s.model || fallbackMeta.model;
-        const tier = s.tier || fallbackMeta.tier;
-        const isOpen = openSolverPreviews.has(wid);
-        const showPoolMeta = !(isSinglePool && String(poolName || "").toLowerCase() === "default");
-        const metaParts = [harnessLabel(harness), "Overseer-managed"];
-        if (showPoolMeta) metaParts.push(`pool: ${poolName}`);
-        if (model && model !== "default") metaParts.push(model);
-        return `<div class="prompt-card" data-worker-card="${esc(wid)}">
-          <div class="prompt-card-head">
-            <div>
-              <div class="prompt-title-row">
-                <strong>Solver ${esc(wid.toUpperCase())}</strong>
-                <span class="badge badge-muted" data-worker-mode="${esc(wid)}"></span>
-              </div>
-              <div class="small muted mono">solver-${esc(wid)}.md &middot; workers/solver-${esc(wid)}/</div>
-            </div>
-            <div class="btn-row">
-              <button type="button" class="btn btn-secondary btn-xs js-preview-solver" data-worker="${esc(wid)}">${isOpen ? "Hide" : "Preview"}</button>
-              <button type="button" class="btn btn-secondary btn-xs js-copy-solver" data-worker="${esc(wid)}">Copy Prompt</button>
-            </div>
+
+    const cliDet = $("prompts-cli-reference-details");
+    const cliOvGrid = $("prompts-cli-overseer-grid");
+    const cliSolverGrid = $("prompts-cli-solver-grid");
+    const cliOvList = isAllAuto ? harnessOverseers : cliOverseers;
+    const hasCliRef = cliSolvers.length > 0 || (isAllAuto && cliOvList.length > 0);
+    if (cliDet) {
+      toggleHidden("prompts-cli-reference-details", !hasCliRef);
+      if (hasCliRef) {
+        const ovCountLabel = cliOvList.length
+          ? `, ${cliOvList.length} overseer${cliOvList.length === 1 ? "" : "s"}`
+          : "";
+        const sumTxt = isAllAuto
+          ? `Inspect prompt templates (optional — ${cliSolvers.length} CLI solver${cliSolvers.length === 1 ? "" : "s"}${ovCountLabel})`
+          : `Automatic CLI Pools — no manual copy-paste needed (${cliSolvers.length} solver${cliSolvers.length === 1 ? "" : "s"}${ovCountLabel})`;
+        setText("prompts-cli-reference-summary", sumTxt);
+      }
+    }
+    if (cliOvGrid) {
+      if (hasCliRef && cliOvList.length > 0) {
+        cliOvGrid.innerHTML = `<div class="subhead-row">
+            <span class="metric-label">Auto-Launched Overseer Templates (${esc(cliOvList.length)})</span>
+            <span class="small muted">Reference only — these run automatically in the background.</span>
           </div>
-          <div class="small muted mt-8">${metaParts.map((m) => esc(m)).join(" &middot; ")}</div>
-          <pre class="code-box mono${isOpen ? "" : " hidden"} mt-8" id="solver-preview-${esc(wid)}">${esc(s.content || emptyMsg)}</pre>
-        </div>`;
-      })
-      .join("");
+          <div class="prompt-grid">
+            ${cliOvList
+              .map((h) =>
+                renderHarnessOverseerCardHtml(h, {
+                  emptyMsg,
+                  openHarnessPreviews,
+                  copyHoCls: "btn btn-secondary btn-xs",
+                })
+              )
+              .join("")}
+          </div>`;
+      } else {
+        cliOvGrid.innerHTML = "";
+      }
+    }
+    if (cliSolverGrid) {
+      cliSolverGrid.innerHTML = hasCliRef
+        ? cliSolvers
+            .map((s) =>
+              renderSolverCardHtml(s, {
+                emptyMsg,
+                openSolverPreviews,
+                isSinglePool,
+                primaryCopy: false,
+              })
+            )
+            .join("")
+        : "";
+    }
+
     renderPromptsRuntimeState();
+  }
+
+  function expandParentDetails(el) {
+    if (!el || typeof el.closest !== "function") return;
+    const det = el.closest("details");
+    if (det) det.open = true;
   }
 
   async function jumpToOverseerPrompt(harness) {
@@ -9286,8 +9419,9 @@
     if (hid) {
       const pre = $(`overseer-harness-preview-${hid}`);
       if (pre) {
+        expandParentDetails(pre);
         pre.classList.remove("hidden");
-        const card = pre.closest(".prompt-card");
+        const card = typeof pre.closest === "function" ? pre.closest(".prompt-card") : null;
         if (card) {
           const prevBtn = card.querySelector(".js-preview-overseer-harness");
           if (prevBtn) prevBtn.textContent = "Hide";
@@ -9300,7 +9434,26 @@
         return;
       }
     }
-    const el = $("prompt-overseer-card") || $("btn-copy-overseer");
+    const ovCard = $("prompt-overseer-card");
+    if (ovCard && ovCard.classList.contains("hidden")) {
+      const firstHarnessPre = document.querySelector('[id^="overseer-harness-preview-"]');
+      if (firstHarnessPre) {
+        expandParentDetails(firstHarnessPre);
+        firstHarnessPre.classList.remove("hidden");
+        const card = typeof firstHarnessPre.closest === "function" ? firstHarnessPre.closest(".prompt-card") : null;
+        if (card) {
+          const prevBtn = card.querySelector(".js-preview-overseer-harness");
+          if (prevBtn) prevBtn.textContent = "Hide";
+          try {
+            card.scrollIntoView({ behavior: "smooth", block: "center" });
+          } catch (_e) {
+            card.scrollIntoView();
+          }
+          return;
+        }
+      }
+    }
+    const el = ovCard || $("btn-copy-overseer");
     if (el) {
       try {
         el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -9322,8 +9475,9 @@
     }
     const pre = $(`solver-preview-${worker}`);
     if (pre) {
+      expandParentDetails(pre);
       pre.classList.remove("hidden");
-      const card = pre.closest(".prompt-card");
+      const card = typeof pre.closest === "function" ? pre.closest(".prompt-card") : null;
       if (card) {
         const prevBtn = card.querySelector(".js-preview-solver");
         if (prevBtn) prevBtn.textContent = "Hide";
@@ -14043,7 +14197,7 @@
       </div>
       <div class="form-grid-4">
         <div class="field">
-          ${labelWithHelp(`${prefix}-${idx}-harness`, "AI App", "AI App", "Which AI coding app runs these solvers. CLI apps start and stop automatically; Antigravity and Other MCP connect via chat tabs using Prompts.")}
+          ${labelWithHelp(`${prefix}-${idx}-harness`, "AI App", "AI App", "Which AI coding app runs these solvers. CLI apps (Codex, Claude Code, Antigravity, Gemini CLI, Grok Build) start and stop automatically; Other MCP connects via chat tabs using Prompts.")}
           <select id="${prefix}-${idx}-harness" ${idxAttr}="${idx}" ${keyAttr}="harness">${harnessOptions}</select>
           ${errSpan("harness")}
         </div>
@@ -14972,6 +15126,7 @@
     const ovCritE = ov.critic_efforts && typeof ov.critic_efforts === "object" ? ov.critic_efforts : {};
     syncHarnessModelEffortPair($("set-ov-model-codex"), $("set-ov-effort-codex"), "codex", ovModels.codex || "default", ovEff.codex || "xhigh");
     syncHarnessModelEffortPair($("set-ov-model-claude"), $("set-ov-effort-claude"), "claude-code", ovModels["claude-code"] || "default", ovEff["claude-code"] || "xhigh");
+    syncHarnessModelEffortPair($("set-ov-model-antigravity"), $("set-ov-effort-antigravity"), "antigravity", ovModels.antigravity || "default", ovEff.antigravity || "xhigh");
     syncHarnessModelEffortPair($("set-critic-model-claude"), $("set-critic-effort-claude"), "claude-code", ovCritM["claude-code"] || "claude-fable-5-2", ovCritE["claude-code"] || "high");
     syncHarnessModelEffortPair($("set-critic-model-codex"), $("set-critic-effort-codex"), "codex", ovCritM.codex || "default", ovCritE.codex || "high");
     setVal("set-ov-warn", ov.claim_warn_minutes ?? 20);
@@ -15221,6 +15376,10 @@
             const v = getVal("set-ov-model-claude", base["claude-code"] || "default").trim() || "default";
             if ("claude-code" in base || v !== "default") base["claude-code"] = v;
           }
+          if (hasEl("set-ov-model-antigravity")) {
+            const v = getVal("set-ov-model-antigravity", base.antigravity || "default").trim() || "default";
+            if ("antigravity" in base || v !== "default") base.antigravity = v;
+          }
           return base;
         })(),
         efforts: (() => {
@@ -15232,6 +15391,10 @@
           if (hasEl("set-ov-effort-claude")) {
             const v = getVal("set-ov-effort-claude", base["claude-code"] || "xhigh").trim().toLowerCase() || "xhigh";
             if ("claude-code" in base || v !== "xhigh") base["claude-code"] = v;
+          }
+          if (hasEl("set-ov-effort-antigravity")) {
+            const v = getVal("set-ov-effort-antigravity", base.antigravity || "xhigh").trim().toLowerCase() || "xhigh";
+            if ("antigravity" in base || v !== "xhigh") base.antigravity = v;
           }
           return base;
         })(),
@@ -18594,6 +18757,25 @@
         }
       });
     }
+    const promptsAllAutoStartBtn = $("btn-prompts-all-auto-start");
+    if (promptsAllAutoStartBtn) {
+      promptsAllAutoStartBtn.addEventListener("click", async () => {
+        const summary = computePoolLaunchSummary();
+        if (!summary.autoLaunchPools.length) return;
+        promptsAllAutoStartBtn.disabled = true;
+        try {
+          await launchAutoSolversWithServices();
+        } finally {
+          renderPromptsRuntimeState();
+        }
+      });
+    }
+    const promptsGotoOvBtn = $("btn-prompts-goto-overview");
+    if (promptsGotoOvBtn) {
+      promptsGotoOvBtn.addEventListener("click", () => {
+        switchTab("overview");
+      });
+    }
     const promptsStopBtn = $("btn-prompts-stop-solvers");
     if (promptsStopBtn) {
       promptsStopBtn.addEventListener("click", async () => {
@@ -19994,6 +20176,11 @@
       resetOverviewLayout,
       renderSideFeeds,
       readSettingsFormPayload,
+      populateSettingsForm,
+      renderPrompts,
+      renderPromptsRuntimeState,
+      jumpToWorkerPrompt,
+      jumpToOverseerPrompt,
       normalizePoolForEditor,
       makeSmartPoolName,
       poolLaunchModeSummary,

@@ -3853,10 +3853,15 @@ class FleetService:
                         code="provision_running",
                     )
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
+        p_key = pool_name.strip().lower()
+        p_cfg = next(
+            (pl for pl in cfg.pools if isinstance(pl, dict) and str(pl.get("name") or "").strip().lower() == p_key),
+            None,
+        )
         with self._lifecycle_lock:
-            if not dry_run and start_pool_workers is _ORIG_START_POOL_WORKERS:
+            if p_cfg is not None and not dry_run and start_pool_workers is _ORIG_START_POOL_WORKERS:
                 _maybe_ensure_shared_mcp(cfg)
-            return start_pool_workers(cfg, pool_name.strip().lower(), dry_run=bool(dry_run))
+            return start_pool_workers(cfg, p_key, dry_run=bool(dry_run))
 
     def stop_pool(
         self,

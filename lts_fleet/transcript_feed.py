@@ -663,6 +663,196 @@ def _extract_header_metadata_from_lines(lines: list[str], meta: dict[str, str]) 
             break
 
 
+_AGY_CLI_EFFORT_SUFFIX_RE = re.compile(r"^(.*?)-(low|medium|high|xhigh|max)$", re.I)
+
+
+def _parse_agy_stream_json_log(
+    lines: list[str],
+    *,
+    h_label: str,
+    max_entries: int,
+    match_session_banner: Any,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Parse `agy -p --output-format stream-json` NDJSON logs (with interleaved banners/stderr)."""
+    entries: list[dict[str, Any]] = []
+    meta: dict[str, str] = {"model": "", "effort": "", "session_id": ""}
+    resp_bufs: dict[str, list[str]] = {}
+    tool_entries: dict[str, dict[str, Any]] = {}
+    saw_resp_in_session = False
+
+    def _flush_pending_responses() -> None:
+        nonlocal saw_resp_in_session
+        for key in list(resp_bufs.keys()):
+            txt = "".join(resp_bufs.pop(key)).strip()
+            if txt:
+                entries.append(
+                    {
+                        "kind": "assistant",
+                        "ts": "",
+                        "title": h_label,
+                        "body": txt[:2400],
+                        "meta": "",
+                        "status": "",
+                    }
+                )
+                saw_resp_in_session = True
+
+    def _fmt_dur(raw_dur: Any) -> str:
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur >= 0:
+            return f"{float(raw_dur):.1f}s" if float(raw_dur) < 60 else f"{float(raw_dur) / 60.0:.1f}m"
+        return ""
+
+    for raw_ln in lines:
+        st = raw_ln.strip()
+        if not st:
+            continue
+        banner = match_session_banner(st)
+        if banner is not None:
+            _flush_pending_responses()
+            tool_entries.clear()
+            saw_resp_in_session = False
+            entries.append(banner)
+            continue
+        if st.startswith("{"):
+            try:
+                obj = json.loads(st)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict) and obj.get("event") in ("init", "step_update", "result"):
+                ev_type = obj.get("event")
+                if ev_type == "init":
+                    cid = obj.get("conversation_id")
+                    if isinstance(cid, str) and cid.strip():
+                        meta["session_id"] = cid.strip()[:80]
+                    init_obj = obj.get("init") if isinstance(obj.get("init"), dict) else {}
+                    raw_m = init_obj.get("model")
+                    if isinstance(raw_m, str) and raw_m.strip():
+                        rm = raw_m.strip()[:80]
+                        m_suf = _AGY_CLI_EFFORT_SUFFIX_RE.match(rm)
+                        if m_suf and m_suf.group(1).strip():
+                            meta["model"] = m_suf.group(1).strip()[:80]
+                            meta["effort"] = m_suf.group(2).strip().lower()[:32]
+                        else:
+                            meta["model"] = rm
+                    continue
+                if ev_type == "step_update":
+                    su = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else {}
+                    step_type = str(su.get("step_type") or "").strip().lower()
+                    state_tok = str(su.get("state") or "").strip().upper()
+                    step_key = str(su.get("step_index") if su.get("step_index") is not None else "")
+                    if step_type == "agent_response":
+                        delta = su.get("text_delta")
+                        if isinstance(delta, str) and delta:
+                            resp_bufs.setdefault(step_key, []).append(delta)
+                        if state_tok == "DONE":
+                            txt = "".join(resp_bufs.pop(step_key, [])).strip()
+                            if txt:
+                                dur_s = _fmt_dur(su.get("duration_seconds"))
+                                entries.append(
+                                    {
+                                        "kind": "assistant",
+                                        "ts": "",
+                                        "title": h_label,
+                                        "body": txt[:2400],
+                                        "meta": dur_s,
+                                        "status": "",
+                                    }
+                                )
+                                saw_resp_in_session = True
+                    elif step_type == "tool":
+                        tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                        tname = str(su.get("tool_name") or tinfo.get("name") or "tool").strip()
+                        params = tinfo.get("parameters")
+                        params_s = params if isinstance(params, str) else (
+                            json.dumps(params, ensure_ascii=False) if params is not None else ""
+                        )
+                        out_raw = str(tinfo.get("output") or "")
+                        err_obj = tinfo.get("error") if isinstance(tinfo.get("error"), dict) else None
+                        if err_obj and not out_raw:
+                            err_msg = str(err_obj.get("message") or err_obj.get("type") or "error")
+                            out_raw = err_msg
+                        meta_parts: list[str] = []
+                        dur_s = _fmt_dur(su.get("duration_seconds"))
+                        if dur_s:
+                            meta_parts.append(dur_s)
+                        if err_obj:
+                            status = "err"
+                            etype = str(err_obj.get("type") or "").strip()
+                            if etype:
+                                meta_parts.append(etype[:40])
+                        elif state_tok == "DONE":
+                            status = "ok"
+                        else:
+                            status = "running"
+                        rec = {
+                            "kind": "tool",
+                            "ts": "",
+                            "title": _summarize_exec_command(f"{tname}: {params_s}" if params_s else tname),
+                            "command": params_s[:1500],
+                            "output": _clean_tool_output(out_raw),
+                            "body": "",
+                            "meta": " · ".join(meta_parts),
+                            "status": status,
+                        }
+                        if step_key and step_key in tool_entries:
+                            tool_entries[step_key].update(rec)
+                        else:
+                            entries.append(rec)
+                            if step_key:
+                                tool_entries[step_key] = rec
+                    continue
+                if ev_type == "result":
+                    _flush_pending_responses()
+                    res_obj = obj.get("result") if isinstance(obj.get("result"), dict) else {}
+                    cid = res_obj.get("conversation_id")
+                    if isinstance(cid, str) and cid.strip() and not meta["session_id"]:
+                        meta["session_id"] = cid.strip()[:80]
+                    res_status = str(res_obj.get("status") or "").strip().upper()
+                    err_txt = str(res_obj.get("error") or "").strip()
+                    resp_txt = str(res_obj.get("response") or "").strip()
+                    if res_status and res_status != "SUCCESS":
+                        entries.append(
+                            {
+                                "kind": "assistant",
+                                "ts": "",
+                                "title": f"{h_label} error",
+                                "body": (err_txt or f"Session ended with status {res_status}")[:2400],
+                                "meta": res_status,
+                                "status": "err",
+                            }
+                        )
+                    elif resp_txt and not saw_resp_in_session:
+                        entries.append(
+                            {
+                                "kind": "assistant",
+                                "ts": "",
+                                "title": h_label,
+                                "body": resp_txt[:2400],
+                                "meta": _fmt_dur(res_obj.get("duration_seconds")),
+                                "status": "",
+                            }
+                        )
+                        saw_resp_in_session = True
+                    continue
+        if _is_noise_line(st):
+            continue
+        low_st = st.lower()
+        is_err_ln = any(tok in low_st for tok in ("error:", "failed", "authentication required", "rate limit", "quota", "429"))
+        entries.append(
+            {
+                "kind": "assistant",
+                "ts": "",
+                "title": f"{h_label} error" if is_err_ln else h_label,
+                "body": st[:2400],
+                "meta": "",
+                "status": "err" if is_err_ln else "",
+            }
+        )
+
+    _flush_pending_responses()
+    return _redact_entries_and_meta(entries[-max_entries:], meta)
+
+
 def parse_cli_session_log(
     text: str,
     *,
@@ -812,6 +1002,22 @@ def parse_cli_session_log(
                 "status": st_kind,
             }
         return None
+
+    if h_low == "antigravity":
+        for ln in lines:
+            st = ln.strip()
+            if st.startswith('{"event"'):
+                try:
+                    ev_obj = json.loads(st)
+                except ValueError:
+                    continue
+                if isinstance(ev_obj, dict) and ev_obj.get("event") in ("init", "step_update", "result"):
+                    return _parse_agy_stream_json_log(
+                        lines,
+                        h_label=h_label,
+                        max_entries=max_entries,
+                        match_session_banner=_match_session_banner,
+                    )
 
     if not has_structured:
         # Plain streaming CLI output (e.g. `claude -p`, `gemini -p`, `grok-build -p`)
