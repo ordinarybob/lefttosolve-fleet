@@ -3795,6 +3795,23 @@
                 `<span class="badge badge-ok" title="No automatic flags">Healthy</span>`
               );
             }
+            const stratWov =
+              (((data.strategy || audit.strategy || {}).worker_overrides) || {})[
+                String(w.worker || "").toLowerCase()
+              ] || {};
+            const prefTiers = Array.isArray(stratWov.prefer_tiers)
+              ? stratWov.prefer_tiers.filter(Boolean)
+              : [];
+            if (prefTiers.length) {
+              const tSrc = stratWov.source === "auto" ? "Auto-routed" : "Overseer-routed";
+              const tBits = [`${tSrc}: ${prefTiers.join("/")}`];
+              if (stratWov.mode) tBits.push(`mode=${stratWov.mode}`);
+              if (stratWov.auto_reason) tBits.push(String(stratWov.auto_reason));
+              const tCls = prefTiers.length === 1 && prefTiers[0] === "T1" ? "badge-muted" : "badge-accent";
+              statusParts.push(
+                `<span class="badge ${tCls}" title="${esc(tBits.join(" · "))}"><span class="badge-text">${esc(prefTiers.join("/"))}</span></span>`
+              );
+            }
 
             const actionParts = [];
             if (isWorkerCooling) {

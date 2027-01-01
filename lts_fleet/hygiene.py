@@ -21,6 +21,7 @@ import shlex
 import shutil
 import signal
 import stat
+import statistics
 import subprocess
 import sys
 import threading
@@ -30,7 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import claims, rescue, wedge
+from . import claims, discover, rescue, wedge
 from .config import (
     CONFIG_FIELD_BOUNDS,
     DEFAULT_MAX_PROOF_BYTES,
@@ -160,6 +161,7 @@ _PERSISTED_STATE_KEYS: tuple[str, ...] = (
     "codex_auth_sync_failed",
     "emitted_refusal_sessions",
     "submitter_auto_bounces",
+    "last_auto_tier_epoch",
 )
 _PERSISTED_DICT_KEYS: frozenset[str] = frozenset(
     {
@@ -4024,6 +4026,230 @@ def _recover_wedged_submitters(
     return recovered
 
 
+_AUTO_TIER_INTERVAL_SEC = 900.0
+_AUTO_TIER_MIN_ACTIVE_HRS = 1.5
+_AUTO_TIER_HYSTERESIS_SEC = 5400.0
+
+
+def _override_effective_sig(entry: dict[str, Any] | None) -> tuple[Any, ...]:
+    if not isinstance(entry, dict):
+        return ()
+    return (
+        tuple(str(t).upper() for t in (entry.get("prefer_tiers") or ())),
+        str(entry.get("mode") or ""),
+        entry.get("include_rescues"),
+        str(entry.get("source") or "overseer"),
+    )
+
+
+def _is_reduction_churn(proofs_4h: int, reds_4h: int, proofs_total: int, reds_total: int) -> bool:
+    return (reds_4h >= 4 and reds_4h >= proofs_4h * 0.85) or (
+        proofs_4h < 4 and reds_total >= 10 and reds_total >= proofs_total * 0.75
+    )
+
+
+def _reconcile_auto_tier_routing(
+    cfg: FleetConfig,
+    *,
+    now: float,
+    halt: dict[str, Any],
+    audit_report: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Deterministically grade rolling worker conversion and maintain `source='auto'` tier overrides."""
+    if halt.get("paused") or halt.get("project_paused") or halt.get("blocked_external"):
+        return {}
+    workers = list(cfg.worker_names)
+    if len(workers) < 2:
+        return {}
+    last_ep = _finite_float(state.get("last_auto_tier_epoch"), 0.0, min_value=0.0) if state is not None else 0.0
+    if last_ep > 0.0 and (now - last_ep) < _AUTO_TIER_INTERVAL_SEC:
+        return {}
+
+    from . import overseer
+
+    vel = audit_report.get("verified_solves_per_hour") if isinstance(audit_report, dict) else None
+    if not isinstance(vel, dict):
+        vel = overseer.compute_verified_solves_per_hour(cfg, _now=now)
+    by_worker = vel.get("by_worker") if isinstance(vel.get("by_worker"), dict) else vel.get("workers")
+    if not isinstance(by_worker, dict):
+        if state is not None:
+            state["last_auto_tier_epoch"] = now
+        return {}
+
+    def _w_stats(wid: str) -> tuple[float, float, int, int, int, int]:
+        rec = by_worker.get(wid) if isinstance(by_worker.get(wid), dict) else {}
+        counts = rec.get("counts") if isinstance(rec.get("counts"), dict) else {}
+        red_counts = rec.get("reductions_counts") if isinstance(rec.get("reductions_counts"), dict) else {}
+        act_map = rec.get("active_hours") if isinstance(rec.get("active_hours"), dict) else {}
+        return (
+            _finite_float(act_map.get("4h"), 0.0, min_value=0.0),
+            _finite_float(rec.get("4h"), 0.0, min_value=0.0),
+            int(_finite_float(counts.get("4h"), 0.0, min_value=0.0)),
+            int(_finite_float(red_counts.get("4h"), 0.0, min_value=0.0)),
+            int(_finite_float(rec.get("total"), 0.0, min_value=0.0)),
+            int(_finite_float(rec.get("reductions_total"), 0.0, min_value=0.0)),
+        )
+
+    raw_stats = {w: _w_stats(w) for w in workers}
+    qualified_rates = [raw_stats[w][1] for w in workers if raw_stats[w][0] >= _AUTO_TIER_MIN_ACTIVE_HRS]
+    if len(qualified_rates) < 2:
+        if state is not None:
+            state["last_auto_tier_epoch"] = now
+        return {}
+    fleet_median = float(statistics.median(qualified_rates))
+    if fleet_median < 1.0:
+        if state is not None:
+            state["last_auto_tier_epoch"] = now
+        return {}
+
+    pool_by_worker: dict[str, str] = {}
+    pool_members: dict[str, list[str]] = {}
+    for pool in cfg.pools:
+        if not isinstance(pool, dict):
+            continue
+        pname = str(pool.get("name") or "default").strip().lower()
+        for wn in pool.get("worker_names") or ():
+            w_norm = str(wn).strip().lower()
+            pool_by_worker[w_norm] = pname
+            pool_members.setdefault(pname, []).append(w_norm)
+
+    pool_fallback: dict[str, tuple[float, int, int, int, int]] = {}
+    for pname, members in pool_members.items():
+        q_mems = [m for m in members if m in raw_stats and raw_stats[m][0] >= _AUTO_TIER_MIN_ACTIVE_HRS]
+        if not q_mems:
+            continue
+        pool_fallback[pname] = (
+            float(statistics.median([raw_stats[m][1] for m in q_mems])),
+            sum(raw_stats[m][2] for m in q_mems),
+            sum(raw_stats[m][3] for m in q_mems),
+            sum(raw_stats[m][4] for m in q_mems),
+            sum(raw_stats[m][5] for m in q_mems),
+        )
+
+    strategy = discover.load_fleet_strategy(cfg)
+    existing_wov = dict(strategy.get("worker_overrides") or {})
+    delta: dict[str, dict[str, Any] | None] = {}
+    eff_pref_by_worker: dict[str, list[str]] = {}
+    pending_top_candidates: list[tuple[str, float, dict[str, Any] | None, float, str]] = []
+
+    for w in workers:
+        cur = existing_wov.get(w) if isinstance(existing_wov.get(w), dict) else None
+        if cur is not None and str(cur.get("source") or "overseer").strip().lower() != "auto":
+            cur_pt = list(cur.get("prefer_tiers") or ())
+            if cur_pt:
+                eff_pref_by_worker[w] = cur_pt
+            continue
+
+        act_4h, rate_4h, p4, r4, ptot, rtot = raw_stats[w]
+        basis = "worker"
+        if act_4h < _AUTO_TIER_MIN_ACTIVE_HRS:
+            pf = pool_fallback.get(pool_by_worker.get(w, ""))
+            if pf is None:
+                continue
+            rate_4h, p4, r4, ptot, rtot = pf
+            basis = "pool"
+
+        red_churn = _is_reduction_churn(p4, r4, ptot, rtot)
+        prev_pt = [str(t).upper() for t in (cur.get("prefer_tiers") or ())] if cur else []
+        prev_up = _finite_float(cur.get("auto_updated_epoch"), 0.0, min_value=0.0) if cur else 0.0
+        elapsed = max(0.0, now - prev_up) if prev_up > 0.0 else _AUTO_TIER_HYSTERESIS_SEC
+
+        desired: dict[str, Any] | None = None
+        should_clear = False
+        if rate_4h < 0.40 * fleet_median or (red_churn and rate_4h < 0.75 * fleet_median):
+            reason = (
+                f"{basis} 4h={rate_4h:.1f}/hr vs med {fleet_median:.1f}"
+                + (f", red churn {r4}/{max(p4, 1)}" if red_churn else "")
+            )
+            desired = {
+                "prefer_tiers": ["T1"],
+                "include_rescues": True,
+                "source": "auto",
+                "auto_reason": reason[:200],
+                "auto_updated_epoch": round(now, 1),
+            }
+            if red_churn:
+                desired["mode"] = "tree"
+        elif prev_pt == ["T1"]:
+            if elapsed >= _AUTO_TIER_HYSTERESIS_SEC and rate_4h >= 0.55 * fleet_median and not red_churn:
+                desired = {
+                    "prefer_tiers": ["T1", "T2"],
+                    "include_rescues": True,
+                    "source": "auto",
+                    "auto_reason": f"graduating: {basis} 4h={rate_4h:.1f}/hr vs med {fleet_median:.1f}"[:200],
+                    "auto_updated_epoch": round(now, 1),
+                }
+            else:
+                desired = dict(cur)
+        elif prev_pt == ["T1", "T2"]:
+            if elapsed >= _AUTO_TIER_HYSTERESIS_SEC and rate_4h >= 0.70 * fleet_median and not red_churn:
+                should_clear = True
+                pending_top_candidates.append((w, rate_4h, cur, elapsed, basis))
+            else:
+                desired = dict(cur)
+        else:
+            pending_top_candidates.append((w, rate_4h, cur, elapsed, basis))
+            continue
+
+        if desired is not None:
+            eff_pref_by_worker[w] = list(desired.get("prefer_tiers") or ())
+            if _override_effective_sig(desired) != _override_effective_sig(cur):
+                delta[w] = desired
+        elif should_clear and cur is not None:
+            delta[w] = None
+
+    any_t1_routed = any(pt == ["T1"] for pt in eff_pref_by_worker.values())
+    for w, rate_4h, cur, elapsed, basis in pending_top_candidates:
+        prev_pt = [str(t).upper() for t in (cur.get("prefer_tiers") or ())] if cur else []
+        _, _, p4, r4, ptot, rtot = raw_stats[w]
+        if basis == "pool":
+            pf = pool_fallback.get(pool_by_worker.get(w, ""))
+            if pf is not None:
+                _, p4, r4, ptot, rtot = pf
+        red_churn = _is_reduction_churn(p4, r4, ptot, rtot)
+        if any_t1_routed and rate_4h >= 1.15 * fleet_median and rate_4h >= 4.0 and not red_churn:
+            desired_top = {
+                "prefer_tiers": ["T2", "T3"],
+                "source": "auto",
+                "auto_reason": f"focus T2/T3: {basis} 4h={rate_4h:.1f}/hr vs med {fleet_median:.1f}"[:200],
+                "auto_updated_epoch": round(now, 1),
+            }
+            eff_pref_by_worker[w] = ["T2", "T3"]
+            if _override_effective_sig(desired_top) != _override_effective_sig(cur):
+                delta[w] = desired_top
+        elif prev_pt == ["T2", "T3"]:
+            if (not any_t1_routed or rate_4h < 0.90 * fleet_median) and elapsed >= _AUTO_TIER_HYSTERESIS_SEC:
+                delta[w] = None
+            else:
+                eff_pref_by_worker[w] = ["T2", "T3"]
+        elif prev_pt == ["T1", "T2"]:
+            delta[w] = None
+
+    if delta:
+        discover.save_fleet_strategy(cfg, {"worker_overrides": delta}, updated_by="hygiene_auto_tier")
+        log_event(
+            cfg,
+            "hygiene",
+            "auto_tier_update",
+            touch_hb=False,
+            fleet_median_4h=round(fleet_median, 2),
+            updated=sorted(k for k, v in delta.items() if v is not None),
+            cleared=sorted(k for k, v in delta.items() if v is None),
+        )
+
+    if state is not None:
+        state["last_auto_tier_epoch"] = now
+    return {
+        "fleet_median_4h": round(fleet_median, 2),
+        "changed_count": len(delta),
+        "updated": sorted(k for k, v in delta.items() if v is not None),
+        "cleared": sorted(k for k, v in delta.items() if v is None),
+        "t1_workers": sorted(w for w, pt in eff_pref_by_worker.items() if pt == ["T1"]),
+        "top_workers": sorted(w for w, pt in eff_pref_by_worker.items() if pt == ["T2", "T3"]),
+    }
+
+
 def _trim_snapshot_for_size(snapshot: dict[str, Any]) -> None:
     """Cap closed wedge dossiers and trim verbose harvest fields on snapshot copies."""
     wedges = snapshot.get("wedges")
@@ -5306,6 +5532,18 @@ def run_hygiene_tick(
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "wedged_submitters", exc)
 
+        auto_tier_routing: dict[str, Any] = {}
+        try:
+            auto_tier_routing = _reconcile_auto_tier_routing(
+                cfg,
+                now=now,
+                halt=audit_halt,
+                audit_report=audit_report,
+                state=st,
+            )
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "auto_tier_routing", exc)
+
         tick_ts = utc_now_iso()
         cfg_version = _config_version_hash(cfg)
         cfg_mtime_ns = _config_mtime_ns(cfg)
@@ -5349,6 +5587,7 @@ def run_hygiene_tick(
             **({"interrupted_recovery": interrupted_recovery} if interrupted_recovery else {}),
             **({"elastic_submitters": elastic_submitters} if elastic_submitters else {}),
             **({"auto_bounced_submitters": auto_bounced_submitters} if auto_bounced_submitters else {}),
+            **({"auto_tier_routing": auto_tier_routing} if auto_tier_routing else {}),
             "race_check": race_summary,
             "soundness_checked": soundness_checked,
             "soundness_alerts": soundness_alerts,

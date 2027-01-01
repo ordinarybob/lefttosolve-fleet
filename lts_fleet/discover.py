@@ -305,7 +305,62 @@ def is_famous_or_filtered_target(
 
 
 STRATEGY_FILENAME = "strategy.json"
+VALID_DIFFICULTY_TIERS: tuple[str, ...] = ("T1", "T2", "T3")
 _VALID_STRATEGY_MODES: tuple[str, ...] = ("tree", "root", "both")
+_VALID_OVERRIDE_SOURCES: tuple[str, ...] = ("overseer", "auto")
+
+
+def grade_candidate_tier(cand: dict[str, Any]) -> str:
+    """Objectively grade a target candidate into T1 (high-closure/easier), T2 (standard), or T3 (hard)."""
+    src = str(cand.get("source") or "").strip().lower()
+    kind = str(cand.get("kind") or "").strip().lower()
+    tier_str = str(cand.get("tier") or "")
+    open_leaves = _safe_int(cand.get("open_leaves"), 0)
+    depth = _safe_int(cand.get("depth"), 0)
+    diff_raw = cand.get("difficulty")
+    difficulty: int | None = (
+        None if diff_raw is None or isinstance(diff_raw, bool) else _safe_int(diff_raw, 50)
+    )
+    fs_raw = cand.get("file_size")
+    file_size: int | None = (
+        None if fs_raw is None or isinstance(fs_raw, bool) else _safe_int(fs_raw, 0)
+    )
+    proven_helpers = _safe_int(cand.get("proven_helpers", cand.get("proven_helper_count")), 0)
+    has_reductions = bool(cand.get("has_reductions"))
+
+    if (
+        (src == "rescue" and proven_helpers >= 1)
+        or (src == "tree" and tier_str in ("P0_own_partial", "P0a_known_closers") and 1 <= open_leaves <= 2)
+        or (src == "tree" and (bool(cand.get("true_last_leaf")) or bool(cand.get("has_urgent_fast_win"))) and depth <= 3)
+        or (
+            kind in ("warmup", "known", "settled_known")
+            and (difficulty is None or difficulty <= 35)
+            and (file_size is None or file_size <= 12288)
+        )
+        or (
+            src == "root"
+            and difficulty is not None
+            and difficulty <= 25
+            and (file_size is None or file_size <= 12288)
+        )
+    ):
+        return "T1"
+    if (
+        (difficulty is not None and difficulty > 60)
+        or (src == "tree" and depth >= 4)
+        or (
+            src == "root"
+            and kind == "open"
+            and (
+                (difficulty is not None and difficulty > 50)
+                or (file_size is not None and file_size > 12288)
+                or not has_reductions
+            )
+        )
+        or (src == "root" and file_size is not None and file_size > 32768)
+    ):
+        return "T3"
+    return "T2"
 _VALID_FAMILY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _HIGH_YIELD_ROOT_FAMILIES: frozenset[str] = frozenset(
     {"mo", "mse", "arxiv", "opg", "oeis", "erdos", "wp", "burdzy", "aist"}
@@ -448,6 +503,38 @@ def _normalize_strategy_dict(cfg: FleetConfig, raw: Any, *, existing: dict[str, 
                 if not isinstance(wv["include_rescues"], bool):
                     raise ValueError(f"worker_overrides[{wk!r}].include_rescues must be a boolean.")
                 entry["include_rescues"] = wv["include_rescues"]
+            if "prefer_tiers" in wv and wv["prefer_tiers"] is not None:
+                raw_pt = wv["prefer_tiers"]
+                if not isinstance(raw_pt, (list, tuple)):
+                    raise ValueError(f"worker_overrides[{wk!r}].prefer_tiers must be a list of difficulty tiers.")
+                norm_pt: list[str] = []
+                for t_item in raw_pt:
+                    t_norm = str(t_item or "").strip().upper()
+                    if t_norm not in VALID_DIFFICULTY_TIERS:
+                        raise ValueError(
+                            f"worker_overrides[{wk!r}].prefer_tiers entries must be in {VALID_DIFFICULTY_TIERS}, got {t_item!r}."
+                        )
+                    if t_norm not in norm_pt:
+                        norm_pt.append(t_norm)
+                if norm_pt:
+                    entry["prefer_tiers"] = norm_pt
+            if "source" in wv and wv["source"] is not None:
+                src_norm = str(wv["source"]).strip().lower()
+                if src_norm not in _VALID_OVERRIDE_SOURCES:
+                    raise ValueError(
+                        f"worker_overrides[{wk!r}].source must be one of {_VALID_OVERRIDE_SOURCES}, got {wv['source']!r}."
+                    )
+                entry["source"] = src_norm
+            if "auto_reason" in wv and wv["auto_reason"] is not None:
+                ar = str(wv["auto_reason"]).strip()[:200]
+                if ar:
+                    entry["auto_reason"] = ar
+            if "auto_updated_epoch" in wv and wv["auto_updated_epoch"] is not None:
+                if isinstance(wv["auto_updated_epoch"], bool):
+                    raise ValueError(f"worker_overrides[{wk!r}].auto_updated_epoch must be a number.")
+                aue = _safe_float(wv["auto_updated_epoch"], -1.0)
+                if aue >= 0.0:
+                    entry["auto_updated_epoch"] = round(aue, 2)
             if entry:
                 norm_wov[nw] = entry
         out["worker_overrides"] = norm_wov
@@ -4253,7 +4340,7 @@ def _rescue_bundle_to_candidate(bundle: dict[str, Any]) -> dict[str, Any]:
     total_decls = _safe_int(analysis.get("total_theorems_lemmas"), 0)
     depth = reduction_depth(pid)
     score = round(min(90.0, max(20.0, 45.0 + helpers * 3.0 - sorries * 8.0)), 2)
-    return {
+    cand_r = {
         "target": pid,
         "tier": "RESCUE",
         "depth": depth,
@@ -4269,6 +4356,8 @@ def _rescue_bundle_to_candidate(bundle: dict[str, Any]) -> dict[str, Any]:
         "source_worker": str(bundle.get("source_worker") or ""),
         "rescue_reason": str(bundle.get("reason") or ""),
     }
+    cand_r["difficulty_tier"] = grade_candidate_tier(cand_r)
+    return cand_r
 
 
 def _read_queue_json_if_present(path: Path) -> dict[str, Any] | None:
@@ -4476,12 +4565,18 @@ def next_targets(
     eff_include_rescues = bool(w_ov.get("include_rescues", strategy.get("include_rescues", False)))
     avoid_h4_leftovers = bool(strategy.get("avoid_h4_leftovers", True))
 
+    eff_prefer_tiers = [
+        str(t).strip().upper()
+        for t in (w_ov.get("prefer_tiers") or ())
+        if str(t).strip().upper() in VALID_DIFFICULTY_TIERS
+    ]
+
     tree_data: dict[str, Any] | None = None
     root_data: dict[str, Any] | None = None
     mode_norm = (mode or "tree").strip().lower()
     if mode_norm == "auto":
         mode_norm = str(w_ov.get("mode") or strategy.get("primary_mode") or "tree").strip().lower()
-    elif mode_norm == "tree" and w_ov.get("mode"):
+    elif mode_norm in ("tree", "both") and w_ov.get("mode"):
         mode_norm = str(w_ov["mode"]).strip().lower()
     want_both = mode_norm in ("both", "all")
 
@@ -4691,6 +4786,7 @@ def next_targets(
         raw_seq = item_order if item_order is not None else (data_obj.get("items", []) if data_obj else [])
         if not isinstance(raw_seq, list) or not raw_seq:
             return []
+        cat_map_t, _ = _ensure_lazy_metadata()
         primary: list[dict[str, Any]] = []
         fallback: list[dict[str, Any]] = []
         for item in raw_seq:
@@ -4699,6 +4795,14 @@ def next_targets(
             if respect_tier_filter and tier != "all" and not str(item.get("tier", "")).lower().startswith(tier.lower()):
                 continue
             key = str(item.get("rid", ""))
+            item_root = clean_problem_id(str(item.get("root") or re.sub(r"\.R\d+.*$", "", key)))
+            cat_entry = cat_map_t.get(item_root) if isinstance(cat_map_t, dict) else None
+            item_diff = (
+                _safe_int(cat_entry.get("difficulty"), 50)
+                if isinstance(cat_entry, dict) and cat_entry.get("difficulty") is not None
+                else None
+            )
+            item_fs = item.get("file_size")
             is_mine = unsharded or (not w) or _worker_shard_match(key, w, active_queue_workers)
             targets = item.get("targets", [])
             if not isinstance(targets, list):
@@ -4756,6 +4860,11 @@ def next_targets(
                 }
                 if "points" in item:
                     cand["points"] = item["points"]
+                if item_diff is not None:
+                    cand["difficulty"] = item_diff
+                if item_fs is not None and not isinstance(item_fs, bool):
+                    cand["file_size"] = _safe_int(item_fs, 0)
+                cand["difficulty_tier"] = grade_candidate_tier(cand)
                 att_n = _safe_int((attempt_idx.get(clean_problem_id(str(tid))) or {}).get("attempts"), 0)
                 if att_n > 0:
                     cand["prior_attempts"] = att_n
@@ -4805,6 +4914,12 @@ def next_targets(
             }
             if "points" in item:
                 cand["points"] = item["points"]
+            if item.get("difficulty") is not None and not isinstance(item.get("difficulty"), bool):
+                cand["difficulty"] = _safe_int(item.get("difficulty"), 50)
+            if item.get("file_size") is not None and not isinstance(item.get("file_size"), bool):
+                cand["file_size"] = _safe_int(item.get("file_size"), 0)
+            cand["has_reductions"] = bool(item.get("has_reductions") is True)
+            cand["difficulty_tier"] = grade_candidate_tier(cand)
             att_n = _safe_int((attempt_idx.get(clean_problem_id(tid)) or {}).get("attempts"), 0)
             if att_n > 0:
                 cand["prior_attempts"] = att_n
@@ -4998,6 +5113,22 @@ def next_targets(
                 else:
                     candidates = _dedup_candidates(tree_slate)
 
+    if eff_prefer_tiers and candidates:
+        pref_set = set(eff_prefer_tiers)
+
+        def _tier_pref_rank(c: dict[str, Any]) -> int:
+            dt = str(c.get("difficulty_tier") or grade_candidate_tier(c))
+            if dt in pref_set:
+                return 0
+            if eff_prefer_tiers == ["T1"]:
+                return 1 if dt == "T2" else 2
+            if eff_prefer_tiers == ["T3"]:
+                return 1 if dt == "T2" else 2
+            return 1
+
+        # Stable sort puts preferred tiers first while keeping all fallback tiers reachable (no starvation).
+        candidates = sorted(candidates, key=_tier_pref_rank)
+
     if persisted_audit_dirty[0] and persisted_audit_cache is not None:
         _save_stmt_audit_cache(cfg, persisted_audit_cache)
 
@@ -5153,5 +5284,6 @@ def next_targets(
         pool_tier=pool_tier,
         returned=len(result),
         live_race_ok=live_race_ok,
+        **({"worker_prefer_tiers": eff_prefer_tiers} if eff_prefer_tiers else {}),
     )
     return result
