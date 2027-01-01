@@ -384,6 +384,16 @@
         return {};
       }
     })(),
+    savedOverviewLayout: (() => {
+      try {
+        const raw = window.localStorage.getItem("lts_saved_overview_layout");
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+      } catch (_e) {
+        return null;
+      }
+    })(),
     _draggingHarnessGroup: null,
     _draggingOverviewWindow: null,
     _pendingFeedRenderAfterDrag: false,
@@ -1755,6 +1765,25 @@
       applyRailGeometry("right", { persist: false, skipServer: true });
       layoutChanged = true;
     }
+    if (canApply("saved_overview_layout", false)) {
+      const kTs = tsForKey("saved_overview_layout");
+      if (kTs > 0) uiPrefsKeyTs.set("saved_overview_layout", kTs);
+      state.savedOverviewLayout = normalizeSavedLayoutPref(prefs.saved_overview_layout);
+      safeStorageSet(
+        window.localStorage,
+        "lts_saved_overview_layout",
+        state.savedOverviewLayout ? JSON.stringify(state.savedOverviewLayout) : ""
+      );
+      const resetBtn = $("btn-reset-layout");
+      if (resetBtn) {
+        const hasDiffSaved = Boolean(
+          state.savedOverviewLayout && !isSameLayoutPref(captureCurrentLayoutPref(), state.savedOverviewLayout)
+        );
+        resetBtn.title = hasDiffSaved
+          ? "Restore your saved preferred layout (click again for app default)"
+          : "Reset Overview window positions, sizes, collapse states, and gutter harness groups to default";
+      }
+    }
     if ((feedsChanged || layoutChanged) && state.overview) renderSideFeeds(state.overview);
   }
 
@@ -2294,6 +2323,7 @@
     hideHelpPopover();
     state.activeTab = tab;
     document.body.classList.toggle("tab-wizard-active", tab === "wizard");
+    toggleHidden("btn-save-layout", tab !== "overview");
     toggleHidden("btn-reset-layout", tab !== "overview");
     syncOverviewWideLayout();
     document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -5740,6 +5770,12 @@
     const resetBtn = $("btn-reset-layout");
     if (resetBtn) {
       resetBtn.classList.toggle("has-custom-layout", isOverviewLayoutCustomized(layout));
+      const hasDiffSaved = Boolean(
+        state.savedOverviewLayout && !isSameLayoutPref(captureCurrentLayoutPref(), state.savedOverviewLayout)
+      );
+      resetBtn.title = hasDiffSaved
+        ? "Restore your saved preferred layout (click again for app default)"
+        : "Reset Overview window positions, sizes, collapse states, and gutter harness groups to default";
     }
 
     if (persist) {
@@ -5873,7 +5909,156 @@
     return layout.gutter_groups;
   }
 
-  function resetOverviewLayout({ persist = true } = {}) {
+  let _saveLayoutBadgeTimer = null;
+
+  function _clampSavedRailDim(val, minV, maxV, allowNull = true) {
+    if (val === null || val === undefined || val === "") return allowNull ? null : minV;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return allowNull ? null : minV;
+    return Math.max(minV, Math.min(maxV, Math.round(n)));
+  }
+
+  function normalizeSavedLayoutPref(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    return {
+      overview_layout: normalizeOverviewLayout(raw.overview_layout),
+      rail_left_w: _clampSavedRailDim(raw.rail_left_w, 240, 1600, true),
+      rail_left_gap: _clampSavedRailDim(raw.rail_left_gap, 0, 1600, false),
+      rail_left_h: _clampSavedRailDim(raw.rail_left_h, 220, 3000, true),
+      rail_right_w: _clampSavedRailDim(raw.rail_right_w, 240, 1600, true),
+      rail_right_gap: _clampSavedRailDim(raw.rail_right_gap, 0, 1600, false),
+      rail_right_h: _clampSavedRailDim(raw.rail_right_h, 220, 3000, true),
+    };
+  }
+
+  function captureCurrentLayoutPref() {
+    return normalizeSavedLayoutPref({
+      overview_layout: state.overviewLayout || {},
+      rail_left_w: state.railLeftW,
+      rail_left_gap: state.railLeftGap,
+      rail_left_h: state.railLeftH,
+      rail_right_w: state.railRightW,
+      rail_right_gap: state.railRightGap,
+      rail_right_h: state.railRightH,
+    });
+  }
+
+  function isSameLayoutPref(cur, saved) {
+    const na = normalizeSavedLayoutPref(cur);
+    const nb = normalizeSavedLayoutPref(saved);
+    if (!na && !nb) return true;
+    if (!na || !nb) return false;
+    for (const k of ["rail_left_w", "rail_left_gap", "rail_left_h", "rail_right_w", "rail_right_gap", "rail_right_h"]) {
+      if (na[k] !== nb[k]) return false;
+    }
+    const ao = na.overview_layout || {};
+    const bo = nb.overview_layout || {};
+    if ((ao.mode || "") !== (bo.mode || "")) return false;
+    if (JSON.stringify(ao.collapsed || {}) !== JSON.stringify(bo.collapsed || {})) return false;
+    if (JSON.stringify(ao.gutter_groups || {}) !== JSON.stringify(bo.gutter_groups || {})) return false;
+    const aW = ao.windows && typeof ao.windows === "object" ? ao.windows : {};
+    const bW = bo.windows && typeof bo.windows === "object" ? bo.windows : {};
+    for (const wk of Object.keys(bW)) {
+      const bw = bW[wk];
+      const aw = aW[wk];
+      if (!aw || !bw) return false;
+      if (aw.x !== bw.x || aw.y !== bw.y || aw.w !== bw.w || (aw.h ?? null) !== (bw.h ?? null)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function saveOverviewLayout({ persist = true } = {}) {
+    if (state.overviewLayout && state.overviewLayout.mode === "free") {
+      applyOverviewLayout({ persist: false, skipServer: true });
+    }
+    const snap = captureCurrentLayoutPref();
+    state.savedOverviewLayout = snap;
+    state.overviewLayout = normalizeOverviewLayout(snap.overview_layout);
+    safeStorageSet(window.localStorage, "lts_saved_overview_layout", JSON.stringify(snap));
+    safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
+    if (persist) {
+      saveUiPrefsToServer(
+        {
+          overview_layout: snap.overview_layout,
+          _replace_overview_layout: true,
+          rail_left_w: snap.rail_left_w,
+          rail_left_gap: snap.rail_left_gap,
+          rail_left_h: snap.rail_left_h,
+          rail_right_w: snap.rail_right_w,
+          rail_right_gap: snap.rail_right_gap,
+          rail_right_h: snap.rail_right_h,
+          saved_overview_layout: snap,
+        },
+        { immediate: true }
+      );
+    }
+    const saveBtn = $("btn-save-layout");
+    if (saveBtn) {
+      saveBtn.textContent = "Saved ✓";
+      saveBtn.classList.add("is-saved");
+      if (_saveLayoutBadgeTimer) clearTimeout(_saveLayoutBadgeTimer);
+      _saveLayoutBadgeTimer = setTimeout(() => {
+        _saveLayoutBadgeTimer = null;
+        const b = $("btn-save-layout");
+        if (b) {
+          b.textContent = "Save Layout";
+          b.classList.remove("is-saved");
+        }
+      }, 1600);
+    }
+    const resetBtn = $("btn-reset-layout");
+    if (resetBtn) {
+      resetBtn.title = "Reset Overview window positions, sizes, collapse states, and gutter harness groups to default";
+    }
+    if (persist && typeof toast === "function") {
+      toast("Saved current layout as your preference", "ok");
+    }
+    return snap;
+  }
+
+  function resetOverviewLayout({ persist = true, forceDefault = false } = {}) {
+    const saved = normalizeSavedLayoutPref(state.savedOverviewLayout);
+    if (!forceDefault && saved && !isSameLayoutPref(captureCurrentLayoutPref(), saved)) {
+      state.overviewLayout = normalizeOverviewLayout(saved.overview_layout);
+      state.railLeftW = saved.rail_left_w;
+      state.railLeftGap = saved.rail_left_gap;
+      state.railLeftH = saved.rail_left_h;
+      state.railRightW = saved.rail_right_w;
+      state.railRightGap = saved.rail_right_gap;
+      state.railRightH = saved.rail_right_h;
+      safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
+      safeStorageSet(window.localStorage, "lts_rail_left_w", saved.rail_left_w === null ? "" : String(saved.rail_left_w));
+      safeStorageSet(window.localStorage, "lts_rail_left_gap", String(saved.rail_left_gap));
+      safeStorageSet(window.localStorage, "lts_rail_left_h", saved.rail_left_h === null ? "" : String(saved.rail_left_h));
+      safeStorageSet(window.localStorage, "lts_rail_right_w", saved.rail_right_w === null ? "" : String(saved.rail_right_w));
+      safeStorageSet(window.localStorage, "lts_rail_right_gap", String(saved.rail_right_gap));
+      safeStorageSet(window.localStorage, "lts_rail_right_h", saved.rail_right_h === null ? "" : String(saved.rail_right_h));
+      applyOverviewLayout({ persist: false, skipServer: true });
+      applyRailGeometry("left", { persist: false, skipServer: true });
+      applyRailGeometry("right", { persist: false, skipServer: true });
+      if (persist) {
+        saveUiPrefsToServer(
+          {
+            overview_layout: state.overviewLayout,
+            _replace_overview_layout: true,
+            rail_left_w: saved.rail_left_w,
+            rail_left_gap: saved.rail_left_gap,
+            rail_left_h: saved.rail_left_h,
+            rail_right_w: saved.rail_right_w,
+            rail_right_gap: saved.rail_right_gap,
+            rail_right_h: saved.rail_right_h,
+          },
+          { immediate: true }
+        );
+      }
+      if (state.overview) renderSideFeeds(state.overview);
+      if (persist && typeof toast === "function") {
+        toast("Restored your saved layout (click Reset Layout again for app default)", "info");
+      }
+      return "saved";
+    }
     state.overviewLayout = {};
     applyOverviewLayout({ persist: false, skipServer: true });
     applyRailGeometry("left", { width: null, gap: 0, height: null, persist: true, skipServer: true });
@@ -5882,6 +6067,7 @@
       saveUiPrefsToServer(
         {
           overview_layout: {},
+          _replace_overview_layout: true,
           rail_left_w: null,
           rail_left_gap: 0,
           rail_left_h: null,
@@ -5896,6 +6082,7 @@
     if (persist && typeof toast === "function") {
       toast("Overview layout reset to default", "info");
     }
+    return "default";
   }
 
   // Optional 12px grid snap when holding Shift (1:1 free pixels by default)
@@ -6212,8 +6399,13 @@
   function initOverviewComposability() {
     applyOverviewLayout({ persist: false });
     syncOverviewWideLayout();
+    toggleHidden("btn-save-layout", state.activeTab !== "overview");
     toggleHidden("btn-reset-layout", state.activeTab !== "overview");
 
+    const saveBtn = $("btn-save-layout");
+    if (saveBtn) {
+      saveBtn.addEventListener("click", () => saveOverviewLayout({ persist: true }));
+    }
     const resetBtn = $("btn-reset-layout");
     if (resetBtn) {
       resetBtn.addEventListener("click", () => resetOverviewLayout({ persist: true }));
@@ -19763,6 +19955,7 @@
       renderPoolsList,
       toggleOverviewWindowCollapse,
       moveHarnessGroupToGutter,
+      saveOverviewLayout,
       resetOverviewLayout,
       renderSideFeeds,
       readSettingsFormPayload,

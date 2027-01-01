@@ -2475,6 +2475,24 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
         ov_layout = _sanitize_overview_layout(raw["overview_layout"])
         if ov_layout is not None:
             out["overview_layout"] = ov_layout
+    if "saved_overview_layout" in raw:
+        raw_saved = raw["saved_overview_layout"]
+        if raw_saved is None:
+            out["saved_overview_layout"] = None
+        elif isinstance(raw_saved, dict):
+            saved_out: dict[str, Any] = {
+                "overview_layout": _sanitize_overview_layout(raw_saved.get("overview_layout")) or {},
+            }
+            for k in ("rail_left_w", "rail_right_w"):
+                rv = raw_saved.get(k)
+                saved_out[k] = None if rv is None or rv == "" else _clamp_pref_int(rv, 240, 1600)
+            for k in ("rail_left_gap", "rail_right_gap"):
+                gv = _clamp_pref_int(raw_saved.get(k), 0, 1600)
+                saved_out[k] = gv if gv is not None else 0
+            for k in ("rail_left_h", "rail_right_h"):
+                hv = raw_saved.get(k)
+                saved_out[k] = None if hv is None or hv == "" else _clamp_pref_int(hv, 220, 3000)
+            out["saved_overview_layout"] = saved_out
     if "solver_collapsed_harnesses" in raw:
         raw_ch = raw["solver_collapsed_harnesses"]
         if isinstance(raw_ch, list):
@@ -2493,7 +2511,7 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def _merge_overview_layout(base_layout: Any, patch_layout: dict[str, Any], *, replace: bool = False) -> dict[str, Any]:
-    if replace or not isinstance(base_layout, dict):
+    if replace or not isinstance(base_layout, dict) or not patch_layout:
         return copy.deepcopy(patch_layout)
     merged = copy.deepcopy(base_layout)
     if "mode" in patch_layout:

@@ -3820,3 +3820,78 @@ test("Overview free canvas auto-reflows collisions on open/resize and magnetical
   assert.match(poolsHtml, /js-overseer-quick-effort"[^>]*data-overseer-harness="claude-code"/);
   assert.match(poolsHtml, /data-overseer-harness="codex"[^>]*data-prev="xhigh"[^>]*>[\s\S]*?<option value="xhigh" selected>/);
 });
+
+test("Save Layout button sits left of Reset Layout, saves preference, and Reset restores saved before app default", () => {
+  const indexHtml = fs.readFileSync(path.join(path.dirname(APP_JS_PATH), "index.html"), "utf8");
+  const saveIdx = indexHtml.indexOf('id="btn-save-layout"');
+  const resetIdx = indexHtml.indexOf('id="btn-reset-layout"');
+  assert.ok(saveIdx > 0 && resetIdx > saveIdx, "btn-save-layout must appear left of btn-reset-layout");
+
+  const posted = [];
+  const sb = makeSandbox({
+    prefillElements: [
+      ["ov-live-content", "div"],
+      ["ov-center-deck", "div"],
+      ["ov-rail-overseers", "aside"],
+      ["ov-rail-solvers", "aside"],
+      ["btn-save-layout", "button"],
+      ["btn-reset-layout", "button"],
+    ],
+    fetchImpl: async (url, opts = {}) => {
+      if (String(url).includes("/api/ui-prefs") && opts.method === "POST") {
+        const body = JSON.parse(opts.body || "{}");
+        posted.push(body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, ui_prefs: body }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  });
+  const liveLayout = {
+    mode: "free",
+    windows: {
+      health: { x: 516, y: 596, w: 1480, h: null, z: 21 },
+      solvers: { x: 516, y: 1146, w: 1480, h: null, z: 27 },
+    },
+  };
+  sb.exports.state.overviewLayout = liveLayout;
+  sb.exports.state.railLeftW = 360;
+  sb.exports.state.railRightW = 420;
+  const snap = sb.exports.saveOverviewLayout({ persist: true });
+  assert.equal(snap.rail_left_w, 360);
+  assert.equal(snap.rail_right_w, 420);
+  assert.equal(snap.overview_layout.windows.health.y, 596);
+  assert.equal(sb.document.getElementById("btn-save-layout").classList.contains("is-saved"), true);
+  assert.equal(sb.document.getElementById("btn-save-layout").textContent, "Saved ✓");
+
+  // Mutate layout, then first Reset restores saved layout
+  sb.exports.state.overviewLayout = {
+    mode: "free",
+    windows: { health: { x: 100, y: 200, w: 900, h: null, z: 5 } },
+  };
+  sb.exports.state.railLeftW = 500;
+  const firstReset = sb.exports.resetOverviewLayout({ persist: true });
+  assert.equal(firstReset, "saved");
+  assert.equal(sb.exports.state.overviewLayout.windows.health.x, 516);
+  assert.equal(sb.exports.state.railLeftW, 360);
+
+  // Second Reset (when current already matches saved) resets to built-in default {}
+  const secondReset = sb.exports.resetOverviewLayout({ persist: true });
+  assert.equal(secondReset, "default");
+  assert.deepEqual(JSON.parse(JSON.stringify(sb.exports.state.overviewLayout)), {});
+  assert.equal(sb.exports.state.railLeftW, null);
+
+  // Server hydration restores saved_overview_layout cleanly
+  sb.exports.applyServerUiPrefs({
+    saved_overview_layout: {
+      overview_layout: liveLayout,
+      rail_left_w: 380,
+      rail_left_gap: 0,
+      rail_left_h: null,
+      rail_right_w: 410,
+      rail_right_gap: 0,
+      rail_right_h: null,
+    },
+  });
+  assert.equal(sb.exports.state.savedOverviewLayout.rail_left_w, 380);
+  assert.equal(sb.exports.state.savedOverviewLayout.rail_right_w, 410);
+});

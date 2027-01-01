@@ -1045,6 +1045,52 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
             self.assertEqual(on_disk_m["pools"][1]["model"], "claude-opus-5-6")
             self.assertEqual(on_disk_m["pools"][1]["effort"], "high")
 
+    def test_save_ui_prefs_persists_saved_overview_layout_and_clears_empty_reset(self) -> None:
+        from unittest import mock
+        from lts_fleet.service import FleetService
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            prefs_file = root / "ui_prefs.json"
+            svc = FleetService(config_path=cfg.config_path, run_recovery=False)
+            with mock.patch("lts_fleet.service.user_ui_prefs_path", return_value=prefs_file):
+                saved_res = svc.save_ui_prefs(
+                    {
+                        "overview_layout": {
+                            "mode": "free",
+                            "windows": {"health": {"x": 516, "y": 596, "w": 1480, "h": None, "z": 21}},
+                        },
+                        "saved_overview_layout": {
+                            "overview_layout": {
+                                "mode": "free",
+                                "windows": {"health": {"x": 516, "y": 596, "w": 1480, "h": None, "z": 21}},
+                            },
+                            "rail_left_w": 9999,
+                            "rail_left_gap": -5,
+                            "rail_left_h": 1120,
+                            "rail_right_w": None,
+                            "rail_right_gap": 12,
+                            "rail_right_h": 80,
+                        },
+                    }
+                )
+                self.assertTrue(saved_res["ok"])
+                sl = saved_res["ui_prefs"]["saved_overview_layout"]
+                self.assertEqual(sl["overview_layout"]["mode"], "free")
+                self.assertEqual(sl["rail_left_w"], 1600)
+                self.assertEqual(sl["rail_left_gap"], 0)
+                self.assertEqual(sl["rail_left_h"], 1120)
+                self.assertIsNone(sl["rail_right_w"])
+                self.assertEqual(sl["rail_right_gap"], 12)
+                self.assertEqual(sl["rail_right_h"], 220)
+
+                # Sending overview_layout: {} must clear saved windows instead of keeping stale keys
+                reset_res = svc.save_ui_prefs({"overview_layout": {}})
+                self.assertTrue(reset_res["ok"])
+                self.assertEqual(reset_res["ui_prefs"]["overview_layout"], {})
+                self.assertEqual(reset_res["ui_prefs"]["saved_overview_layout"], sl)
+
 
 if __name__ == "__main__":
     unittest.main()

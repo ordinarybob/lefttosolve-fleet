@@ -4295,6 +4295,11 @@ body.is-resizing-win * {
   cursor: var(--win-drag-pointer, nwse-resize) !important;
 }
 
+#btn-save-layout.is-saved {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
 #btn-reset-layout.has-custom-layout {
   color: var(--accent-hover);
   border-color: var(--border-strong);
