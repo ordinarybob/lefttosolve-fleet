@@ -4076,6 +4076,80 @@ def seed_oma_upstream_ref(
     return stamp_sha
 
 
+def _resolve_send_credit_identity(cfg: FleetConfig) -> tuple[str, str]:
+    """Derive clean non-empty `(OMA_AGENT, OMA_MODEL)` attribution for `oma.sh send`."""
+    harnesses = sorted({str(p.get("harness") or "").strip().lower() for p in cfg.pools if isinstance(p, dict) and p.get("harness")})
+    models = sorted(
+        {
+            str(p.get("model") or "").strip()
+            for p in cfg.pools
+            if isinstance(p, dict) and str(p.get("model") or "").strip() and str(p.get("model") or "").strip().lower() != "default"
+        }
+    )
+    agent = harnesses[0] if len(harnesses) == 1 else "lts-fleet"
+    if len(models) == 1:
+        model = models[0]
+    elif models:
+        model = "+".join(models[:3])
+    elif len(harnesses) == 1:
+        model = f"{harnesses[0]}-default"
+    else:
+        model = "+".join(harnesses[:3]) or "lts-fleet"
+    return agent, model
+
+
+def _find_unmerged_parent_reductions(
+    sub_oma: Path,
+    problem_id: str,
+    *,
+    git_bin: str,
+    git_env: dict[str, str],
+) -> tuple[list[str], bool]:
+    """Return `(missing_parent_reductions, has_upstream_main_ref)` for a standalone problem ID."""
+    chk = run_managed_subprocess(
+        [git_bin, "-C", str(sub_oma), "rev-parse", "--verify", "-q", "refs/remotes/upstream/main"],
+        env=git_env,
+        timeout=10,
+    )
+    if chk.returncode != 0:
+        return [], False
+    seen: set[str] = set()
+    missing: list[str] = []
+    for base_id, branch in all_parent_branches(problem_id):
+        if not base_id or not branch:
+            continue
+        red_id = f"{base_id}.{branch}"
+        if red_id == problem_id or red_id in seen or not is_reduction_id(red_id):
+            continue
+        seen.add(red_id)
+        ex = run_managed_subprocess(
+            [git_bin, "-C", str(sub_oma), "cat-file", "-e", f"refs/remotes/upstream/main:reductions/{red_id}.lean"],
+            env=git_env,
+            timeout=10,
+        )
+        if ex.returncode != 0:
+            missing.append(red_id)
+    return missing, True
+
+
+def _parent_reductions_accepted_locally(cfg: FleetConfig, parent_ids: list[str]) -> bool:
+    """Return True iff every `parent_id` already appears in local `site.tsv` or `sent.tsv`."""
+    if not parent_ids:
+        return True
+    accepted_rels: set[str] = set()
+    for oma_repo in cfg.paths.all_oma_repos():
+        bdir = oma_repo / ".oma" / "batch"
+        if not bdir.is_dir() or is_link_or_junction(bdir):
+            continue
+        for bf in ("site.tsv", "sent.tsv"):
+            fp = bdir / bf
+            if not fp.is_file() or is_link_or_junction(fp):
+                continue
+            rels, _ = parse_batch_tsv_entries(fp, is_site_tsv=(bf == "site.tsv"))
+            accepted_rels.update(rels)
+    return all(f"reductions/{pid}.lean" in accepted_rels for pid in parent_ids)
+
+
 def _run_oma_send(
     cfg: FleetConfig,
     sub_oma: Path,
@@ -4196,7 +4270,14 @@ def _run_oma_send(
 
     seed_oma_upstream_ref(sub_oma, git_bin=git_bin, git_env=_github_git_env(cfg), cfg=cfg, holds_send_lock=True)
 
-    env = cfg.resolve_oma_env(sub_fc, bash_bin=bash, disable_auto_send=False)
+    send_agent, send_model = _resolve_send_credit_identity(cfg)
+    env = cfg.resolve_oma_env(
+        sub_fc,
+        bash_bin=bash,
+        disable_auto_send=False,
+        agent=send_agent,
+        model=send_model,
+    )
     oma_sh = sub_oma / "tools" / "oma.sh"
     if not oma_sh.is_file():
         return 2, f"ERROR: tools/oma.sh not found at {oma_sh}"
@@ -7452,6 +7533,71 @@ def run_submitter_daemon(
                                                 )
                                                 claimed_json = None
                                             continue
+                                    _git_bin_up = cfg.tool_bin("git_bin", ("git",)) or "git"
+                                    missing_parents, has_up_ref = _find_unmerged_parent_reductions(
+                                        sub_oma,
+                                        prob,
+                                        git_bin=_git_bin_up,
+                                        git_env=_github_git_env(cfg),
+                                    )
+                                    if has_up_ref and missing_parents:
+                                        if _parent_reductions_accepted_locally(cfg, missing_parents):
+                                            retries = int(meta.get("_retries", 0)) + 1
+                                            if retries <= _MAX_TRANSIENT_RETRIES:
+                                                backoff_sec = min(600, 180 * retries)
+                                                meta["_retries"] = retries
+                                                meta["_next_retry_epoch"] = round(time.time() + backoff_sec, 2)
+                                                _commit_requeue_or_quarantine(claimed_json, cfg.paths.handoff_pending / orig_name, meta)
+                                                claimed_json = None
+                                                log_event(
+                                                    cfg,
+                                                    "fleet",
+                                                    "submit_infra_requeue",
+                                                    touch_hb=False,
+                                                    problem=prob,
+                                                    retries=retries,
+                                                    reason="WAIT_PARENT_MERGE",
+                                                    missing_parents=missing_parents,
+                                                )
+                                                print(
+                                                    f"[{utc_now_iso()}] [{safe_sub}] DEFERRED {prob} "
+                                                    f"(WAIT_PARENT_MERGE {missing_parents}, retry {retries}/{_MAX_TRANSIENT_RETRIES}, backoff={backoff_sec}s)",
+                                                    flush=True,
+                                                )
+                                                continue
+                                        reason_txt = f"UNMERGED_PARENT_REDUCTION: {missing_parents}"
+                                        print(f"[{utc_now_iso()}] [{safe_sub}] BLOCKED {prob}: {reason_txt}", flush=True)
+                                        _cleanup_lease_on_drop(cfg, sub_oma, prob, lease_uuid)
+                                        replace_with_retry(claimed_json, cfg.paths.handoff_failed / orig_name)
+                                        if stage_lean.is_file():
+                                            replace_with_retry(stage_lean, cfg.paths.handoff_failed / stage_lean.name)
+                                        atomic_write_text(
+                                            cfg.paths.handoff_failed / f"{Path(orig_name).stem}.log",
+                                            f"{reason_txt}\n",
+                                        )
+                                        _append_result(
+                                            cfg,
+                                            {
+                                                "ts": utc_now_iso(),
+                                                "event": "submit_fail",
+                                                "submitter": safe_sub,
+                                                "problem": prob,
+                                                "worker": worker_tag,
+                                                "reason": "UNMERGED_PARENT_REDUCTION",
+                                                "missing_parents": missing_parents,
+                                            },
+                                        )
+                                        log_event(
+                                            cfg,
+                                            worker_tag,
+                                            "submit_fail",
+                                            touch_hb=False,
+                                            problem=prob,
+                                            reason="UNMERGED_PARENT_REDUCTION",
+                                            missing_parents=missing_parents,
+                                        )
+                                        claimed_json = None
+                                        continue
                                     prev_dst_bytes = dst_proof.read_bytes() if dst_proof.is_file() else None
                                     local_lease_file = sub_oma / ".oma" / "leases" / lease_target_id(prob)
                                     prev_lease_bytes = (

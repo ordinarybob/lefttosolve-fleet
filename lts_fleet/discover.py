@@ -1155,6 +1155,21 @@ def _ours_done_and_held_problems(cfg: FleetConfig) -> tuple[set[str], set[str]]:
             pid = clean_problem_id(raw_id)
             if pid and not is_reduction_id(pid):
                 ours.add(pid)
+    held_priority_path = cfg.paths.claims_dir / "held_priority.json"
+    if held_priority_path.is_file() and not is_link_or_junction(held_priority_path):
+        try:
+            raw_hp = json.loads(held_priority_path.read_text(encoding="utf-8", errors="replace"))
+            hp_ids = raw_hp.get("ids") if isinstance(raw_hp, dict) else (raw_hp if isinstance(raw_hp, list) else None)
+            if isinstance(hp_ids, list):
+                for raw_id in hp_ids:
+                    if not isinstance(raw_id, str):
+                        continue
+                    pid = clean_problem_id(raw_id)
+                    if pid and not is_reduction_id(pid):
+                        held.add(pid)
+        except Exception:
+            pass
+
     held.difference_update(ours)
     return ours, held
 

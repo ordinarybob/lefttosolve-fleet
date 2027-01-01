@@ -66,11 +66,11 @@ _PROOFS_PARTIAL_BACKOFF_SEC = 30.0
 _CACHE_LOCK_TIMEOUT_SEC = 5.0
 _WRITE_WARN_INTERVAL_SEC = 60.0
 _MAX_FUTURE_SKEW_SEC = 60.0
-_MAX_PROOFS_PAGES = 5
+_MAX_PROOFS_PAGES = 30
 MAX_KNOWN_CREDITED_IDS = 5000
 MAX_ARCHIVED_CREDITED_IDS = 100000
 MAX_POINTS_CACHE_ENTRIES = 5000
-_PROFILE_OVERALL_DEADLINE_SEC = 25.0
+_PROFILE_OVERALL_DEADLINE_SEC = 45.0
 _CREDITED_ARCHIVE_NAME = "credited_archive.json"
 
 _REDUCTION_STEP_RE = re.compile(r"\.R\d+(?:\.H\d+)?", re.I)
@@ -896,6 +896,76 @@ def load_cached_profile(cfg: FleetConfig) -> dict[str, Any] | None:
     return out
 
 
+_OPEN_REJECTION_PERMANENT_RE = re.compile(
+    r"(?i)(?:already\s+on\s+main|already\s+proved|already\s+merged|on_main)"
+)
+
+
+def _sync_open_rejections_to_raced_cache(
+    cfg: FleetConfig,
+    handle: str,
+    *,
+    timeout: int = 8,
+    respect_backoff: bool = True,
+    max_pages: int = 3,
+) -> dict[str, Any]:
+    """Best-effort sync of public `/api/pending?handle=<h>&view=open-rejections` into `raced_cache.jsonl`."""
+    from .claims import add_raced_cache
+
+    enc_h = urllib.parse.quote(handle, safe="")
+    next_url = f"{SITE_BASE}/api/pending?handle={enc_h}&view=open-rejections"
+    visited: set[str] = set()
+    synced = 0
+    err_str = ""
+    site_parts = urllib.parse.urlsplit(SITE_BASE)
+
+    for _ in range(max(1, int(max_pages))):
+        if not next_url or next_url in visited:
+            break
+        visited.add(next_url)
+        code, body = http_get_text(next_url, timeout=timeout, cfg=cfg, respect_backoff=respect_backoff)
+        if code != 200 or not body:
+            err_str = f"open_rejections_http_{code}" if code else "open_rejections_network_error"
+            break
+        try:
+            data = json.loads(body)
+        except ValueError:
+            err_str = "open_rejections_invalid_json"
+            break
+        if not isinstance(data, dict):
+            break
+        subs = data.get("submissions")
+        if isinstance(subs, list):
+            for item in subs:
+                if not isinstance(item, dict):
+                    continue
+                st = str(item.get("state") or "rejected").strip().lower()
+                if st and st != "rejected":
+                    continue
+                reason = str(item.get("reason") or "").strip()
+                if not reason or not _OPEN_REJECTION_PERMANENT_RE.search(reason):
+                    continue
+                pid = clean_problem_id(str(item.get("id") or ""))
+                if not pid:
+                    continue
+                try:
+                    add_raced_cache(cfg, pid, f"site open-rejection: {reason[:120]}", permanent=True)
+                    synced += 1
+                except Exception:
+                    continue
+        raw_next = data.get("next")
+        if isinstance(raw_next, str) and raw_next.strip():
+            cand = urllib.parse.urljoin(SITE_BASE, raw_next.strip())
+            cp = urllib.parse.urlsplit(cand)
+            if cp.scheme == site_parts.scheme and cp.netloc == site_parts.netloc and cp.path == "/api/pending":
+                next_url = cand
+            else:
+                next_url = ""
+        else:
+            next_url = ""
+    return {"synced": synced, "error": err_str}
+
+
 def fetch_external_profile(
     cfg: FleetConfig,
     *,
@@ -1043,6 +1113,17 @@ def fetch_external_profile(
     else:
         clear_profile_backoff(cfg, handle)
 
+    open_rejections_synced = 0
+    if cfg.paths.claims_dir.is_dir() and time.monotonic() < deadline - 2.0:
+        try:
+            rej_t = max(1, int(min(timeout, deadline - time.monotonic())))
+            rej_res = _sync_open_rejections_to_raced_cache(
+                cfg, handle, timeout=rej_t, respect_backoff=respect_backoff
+            )
+            open_rejections_synced = int(rej_res.get("synced") or 0)
+        except Exception:
+            open_rejections_synced = 0
+
     snapshot: dict[str, Any] = {
         "status": "stale" if is_partial_error else "ok",
         "handle": handle,
@@ -1070,6 +1151,7 @@ def fetch_external_profile(
         "known_credited_ids": merged_all,
         "known_held_ids": merged_held,
         "archived_credited_count": int(cached.get("archived_credited_count") or 0) if cached else 0,
+        "open_rejections_synced": open_rejections_synced,
         "fetched_at": utc_now_iso(),
         "fetched_epoch": round(now, 2),
         "age_sec": 0.0,

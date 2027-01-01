@@ -93,6 +93,11 @@ _ORPHAN_GUARD_INTERVAL_SEC = 180.0
 _MAINTENANCE_INTERVAL_SEC = 1800.0
 HYGIENE_SNAPSHOT_FRESH_SEC = 120.0
 _MAX_WORKERS_WAKE_PER_TICK = 3
+_WEDGED_SUBMITTER_PROCESSING_SEC = 1200.0
+_WEDGED_SUBMITTER_SILENT_LOG_SEC = 900.0
+_WEDGED_SUBMITTER_HARD_AGE_SEC = 2400.0
+_SUBMITTER_BOUNCE_COOLDOWN_SEC = 900.0
+_SUBMITTER_NAME_RE = re.compile(r"^submitter(?:-\d+)?$")
 _CORE_STATIC_LOCK_NAMES: frozenset[str] = frozenset(
     {
         "send.lock",
@@ -154,6 +159,7 @@ _PERSISTED_STATE_KEYS: tuple[str, ...] = (
     "last_revive_overseer_wake_epoch",
     "codex_auth_sync_failed",
     "emitted_refusal_sessions",
+    "submitter_auto_bounces",
 )
 _PERSISTED_DICT_KEYS: frozenset[str] = frozenset(
     {
@@ -167,6 +173,7 @@ _PERSISTED_DICT_KEYS: frozenset[str] = frozenset(
         "last_revive_overseer_wake_epoch",
         "codex_auth_sync_failed",
         "emitted_refusal_sessions",
+        "submitter_auto_bounces",
     }
 )
 _URL_QUERY_SECRET_RE = re.compile(
@@ -3826,6 +3833,18 @@ def _scan_expired_cooldown_targets(cfg: FleetConfig, *, now: float) -> tuple[set
     return exp_pools, exp_workers
 
 
+def _is_legacy_permanent_suppression_expired(ent: dict[str, Any], *, now: float) -> bool:
+    """Expire legacy permanent `retry_after_epoch == 0.0` blocks for safety_refusal / clean_exit_rc0 after 60s."""
+    reason = str(ent.get("reason") or "").strip().lower()
+    if reason not in ("safety_refusal", "clean_exit_rc0"):
+        return False
+    retry_after = _finite_float(ent.get("retry_after_epoch"), 0.0, min_value=0.0)
+    if retry_after != 0.0:
+        return False
+    recorded = _finite_float(ent.get("recorded_epoch"), 0.0, min_value=0.0)
+    return (now - recorded) >= 60.0
+
+
 def _is_worker_suppressed(
     suppressed_map: dict[str, dict[str, Any]],
     p_name: str,
@@ -3839,8 +3858,170 @@ def _is_worker_suppressed(
         return False
     if str(ent.get("identity") or "") != identity:
         return False
+    if _is_legacy_permanent_suppression_expired(ent, now=now):
+        return False
     retry_after = _finite_float(ent.get("retry_after_epoch"), 0.0, min_value=0.0)
     return retry_after == 0.0 or now < retry_after
+
+
+def _active_submitter_compile_workers(cfg: FleetConfig) -> set[str]:
+    """Return normalized worker labels holding an active local or remote compile slot."""
+    active: set[str] = set()
+    slots_dir = cfg.paths.slots_dir
+    if slots_dir.is_dir() and not is_link_or_junction(slots_dir):
+        for lf in slots_dir.glob("slot_*.lock"):
+            if is_link_or_junction(lf):
+                continue
+            obj = _read_json_dict(lf)
+            if not isinstance(obj, dict):
+                continue
+            if not lock_owner_is_alive(obj):
+                continue
+            w = str(obj.get("worker") or "").strip().lower()
+            if w:
+                active.add(w)
+                if w.startswith("solver-"):
+                    active.add(w[7:])
+    try:
+        for rslot in snapshot_remote_compile_slots(cfg, reap=False):
+            if not isinstance(rslot, dict):
+                continue
+            w = str(rslot.get("worker") or "").strip().lower()
+            if w:
+                active.add(w)
+                if w.startswith("solver-"):
+                    active.add(w[7:])
+    except Exception:
+        pass
+    return active
+
+
+def _recover_wedged_submitters(
+    cfg: FleetConfig,
+    *,
+    now: float,
+    halt: dict[str, Any],
+    prov_live: bool,
+    state: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Detect submitters wedged in `handoff/processing/` with no active compile slot, bounce, and requeue."""
+    if prov_live or halt.get("paused") or halt.get("project_paused") or halt.get("blocked_external"):
+        return []
+    proc_dir = cfg.paths.handoff_processing
+    pend_dir = cfg.paths.handoff_pending
+    if not proc_dir.is_dir() or is_link_or_junction(proc_dir) or is_link_or_junction(pend_dir):
+        return []
+
+    stale_by_sub: dict[str, list[tuple[Path, str, float]]] = {}
+    for pf in sorted(proc_dir.glob("*.json")):
+        if is_link_or_junction(pf) or "__" not in pf.name:
+            continue
+        sname_raw, orig_name = pf.name.split("__", 1)
+        sname = sname_raw.strip().lower()
+        if not orig_name or not _SUBMITTER_NAME_RE.fullmatch(sname):
+            continue
+        try:
+            age_sec = max(0.0, now - pf.stat().st_mtime)
+        except OSError:
+            continue
+        if age_sec < _WEDGED_SUBMITTER_PROCESSING_SEC:
+            continue
+        stale_by_sub.setdefault(sname, []).append((pf, orig_name, age_sec))
+
+    if not stale_by_sub:
+        return []
+
+    from . import daemon_ctl
+
+    active_workers = _active_submitter_compile_workers(cfg)
+    dstat = daemon_ctl.daemon_status(cfg)
+    running_subs: set[str] = set()
+    for d in dstat.get("daemons") or []:
+        if isinstance(d, dict) and d.get("running"):
+            dname = str(d.get("name") or "").strip().lower()
+            if _SUBMITTER_NAME_RE.fullmatch(dname):
+                running_subs.add(dname)
+
+    bounces_raw = state.get("submitter_auto_bounces")
+    bounces: dict[str, float] = {}
+    if isinstance(bounces_raw, dict):
+        for bk, bv in bounces_raw.items():
+            if isinstance(bk, str):
+                bounces[bk] = _finite_float(bv, 0.0, min_value=0.0)
+    state["submitter_auto_bounces"] = bounces
+
+    recovered: list[dict[str, Any]] = []
+    need_up = False
+    for sname, items in stale_by_sub.items():
+        if sname in active_workers or f"solver-{sname}" in active_workers:
+            continue
+        last_bounce = bounces.get(sname, 0.0)
+        if last_bounce > 0.0 and (now - last_bounce) < _SUBMITTER_BOUNCE_COOLDOWN_SEC:
+            continue
+        max_age = max(it[2] for it in items)
+        is_running = sname in running_subs
+        log_path = cfg.paths.daemon_logs_dir / f"{sname}.log"
+        log_silent_sec = float("inf")
+        if log_path.is_file() and not is_link_or_junction(log_path):
+            try:
+                log_silent_sec = max(0.0, now - log_path.stat().st_mtime)
+            except OSError:
+                log_silent_sec = float("inf")
+        wedged_reason = ""
+        if not is_running:
+            wedged_reason = "submitter_stopped"
+        elif log_silent_sec >= _WEDGED_SUBMITTER_SILENT_LOG_SEC:
+            wedged_reason = f"log_silent_{int(log_silent_sec)}s"
+        elif max_age >= _WEDGED_SUBMITTER_HARD_AGE_SEC:
+            wedged_reason = f"processing_age_{int(max_age)}s_no_compile_slot"
+        if not wedged_reason:
+            continue
+
+        stopped_ok = True
+        if is_running:
+            stop_res = daemon_ctl.stop_named_daemon(cfg, sname, timeout_sec=15.0)
+            stopped_ok = isinstance(stop_res, dict) and bool(stop_res.get("ok"))
+        if not stopped_ok:
+            continue
+
+        pend_dir.mkdir(parents=True, exist_ok=True)
+        requeued: list[str] = []
+        for pf, orig_name, _age in items:
+            dst = pend_dir / orig_name
+            if dst.exists() or is_link_or_junction(dst) or is_link_or_junction(pf):
+                continue
+            try:
+                pf.replace(dst)
+                requeued.append(orig_name)
+            except OSError:
+                continue
+
+        need_up = True
+        bounces[sname] = round(now, 2)
+        entry = {
+            "submitter": sname,
+            "reason": wedged_reason,
+            "stopped": is_running,
+            "requeued": requeued,
+        }
+        recovered.append(entry)
+        log_event(
+            cfg,
+            "hygiene",
+            "submitter_auto_bounced_wedged",
+            touch_hb=False,
+            submitter=sname,
+            reason=wedged_reason,
+            requeued=requeued,
+            stopped=is_running,
+        )
+
+    if need_up:
+        try:
+            daemon_ctl.up_fleet(cfg, only="submitter", startup_wait_sec=0.5)
+        except Exception:
+            pass
+    return recovered
 
 
 def _trim_snapshot_for_size(snapshot: dict[str, Any]) -> None:
@@ -3920,6 +4101,7 @@ def run_hygiene_tick(
                     "last_revive_overseer_wake_epoch",
                     "codex_auth_sync_failed",
                     "emitted_refusal_sessions",
+                    "submitter_auto_bounces",
                 ):
                     if isinstance(val, dict) and isinstance(state[key], dict):
                         merged = dict(val)
@@ -4248,6 +4430,13 @@ def run_hygiene_tick(
                                     rec_obj = _read_json_dict(Path(rec_raw))
                                 identity = _worker_record_identity(we, rec_obj)
                                 w_cd_expired = pool_cd_expired or (wid in expired_cd_workers)
+                                prev_sup = suppressed_workers.get(rkey)
+                                expired_same_identity_refusal = (
+                                    isinstance(prev_sup, dict)
+                                    and str(prev_sup.get("identity") or "") == identity
+                                    and str(prev_sup.get("reason") or "") == "safety_refusal"
+                                    and not _is_worker_suppressed(suppressed_workers, p_name, wid, identity, now=now)
+                                )
                                 if not w_cd_expired and _is_worker_suppressed(suppressed_workers, p_name, wid, identity, now=now):
                                     clean_or_idle_workers.add(wid)
                                     continue
@@ -4264,13 +4453,30 @@ def run_hygiene_tick(
                                             recorded_rc = rv
                                             break
                                 if recorded_rc == 0:
-                                    suppressed_workers[rkey] = {
-                                        "identity": identity,
-                                        "reason": "clean_exit_rc0",
-                                        "retry_after_epoch": 0.0,
-                                        "recorded_epoch": round(now, 2),
-                                    }
-                                    clean_or_idle_workers.add(wid)
+                                    lp_rc0_raw = str(we.get("log_path") or "").strip()
+                                    if lp_rc0_raw:
+                                        lp_rc0 = Path(lp_rc0_raw)
+                                        if not is_link_or_junction(lp_rc0) and lp_rc0.is_file():
+                                            try:
+                                                rc0_st = lp_rc0.stat()
+                                                with lp_rc0.open("rb") as fh0:
+                                                    if rc0_st.st_size > _DEAD_WORKER_TAIL_BYTES:
+                                                        fh0.seek(rc0_st.st_size - _DEAD_WORKER_TAIL_BYTES)
+                                                    rc0_tail = _strip_ansi(
+                                                        fh0.read(_DEAD_WORKER_TAIL_BYTES).decode("utf-8", errors="replace")
+                                                    )
+                                            except OSError:
+                                                rc0_tail = ""
+                                            if rc0_tail and detect_idle_no_supply_exit(rc0_tail):
+                                                rem_idle0 = idle_exit_backoff_remaining_sec(cfg, lp_rc0, now=now, worker=wid)
+                                                if rem_idle0 > 0.0:
+                                                    suppressed_workers[rkey] = {
+                                                        "identity": identity,
+                                                        "reason": "idle_no_supply",
+                                                        "retry_after_epoch": round(now + rem_idle0, 2),
+                                                        "recorded_epoch": round(now, 2),
+                                                    }
+                                                    clean_or_idle_workers.add(wid)
                                     continue
                                 lp_raw = str(we.get("log_path") or "").strip()
                                 if not lp_raw:
@@ -4318,13 +4524,17 @@ def run_hygiene_tick(
                                 # 3. Structured API safety refusals BEFORE prose idle detection.
                                 safety_refusal = detect_api_safety_refusal(inspect_rc, tail_txt)
                                 if safety_refusal:
+                                    if expired_same_identity_refusal:
+                                        # Backoff elapsed for this already-handled refusal session; allow revival.
+                                        continue
                                     if wid:
                                         refused_workers.add(wid)
                                     sid = _safety_refusal_session_id(p_name, wid, we, rec_obj, clean_tail, safety_refusal)
+                                    refusal_backoff = max(60.0, _worker_restart_backoff_sec(len(restarts_map.get(rkey, [])) + 1))
                                     suppressed_workers[rkey] = {
                                         "identity": identity,
                                         "reason": "safety_refusal",
-                                        "retry_after_epoch": 0.0,
+                                        "retry_after_epoch": round(now + refusal_backoff, 2),
                                         "session_id": sid,
                                         "recorded_epoch": round(now, 2),
                                     }
@@ -5084,6 +5294,18 @@ def run_hygiene_tick(
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "elastic_submitters", exc)
 
+        auto_bounced_submitters: list[dict[str, Any]] = []
+        try:
+            auto_bounced_submitters = _recover_wedged_submitters(
+                cfg,
+                now=now,
+                halt=audit_halt,
+                prov_live=prov_live,
+                state=st,
+            )
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "wedged_submitters", exc)
+
         tick_ts = utc_now_iso()
         cfg_version = _config_version_hash(cfg)
         cfg_mtime_ns = _config_mtime_ns(cfg)
@@ -5126,6 +5348,7 @@ def run_hygiene_tick(
             **({"auto_recycled_hung_workers": auto_recycled_hung_workers} if auto_recycled_hung_workers else {}),
             **({"interrupted_recovery": interrupted_recovery} if interrupted_recovery else {}),
             **({"elastic_submitters": elastic_submitters} if elastic_submitters else {}),
+            **({"auto_bounced_submitters": auto_bounced_submitters} if auto_bounced_submitters else {}),
             "race_check": race_summary,
             "soundness_checked": soundness_checked,
             "soundness_alerts": soundness_alerts,

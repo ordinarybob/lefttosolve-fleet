@@ -68,6 +68,7 @@ from .config import (
     atomic_write_text,
     effective_fallback_local,
     ensure_contained_path,
+    file_lock,
     is_link_or_junction,
     is_loopback_host,
     is_reserved_worker_id,
@@ -82,6 +83,7 @@ from .config import (
 from .discover import next_targets
 from .events import (
     ack_inbox,
+    log_event,
     post_inbox_message,
     publish_bus_event,
     read_bus_events,
@@ -1960,6 +1962,53 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "fleet_worker_restart",
+            "description": (
+                "Overseer-only operational recovery: clear hygiene suppression and restart dead (or up to 4 explicit "
+                "running) CLI solver workers in a pool belonging to your own harness."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pool": {"type": "string", "description": "Configured pool name matching your harness."},
+                    "workers": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional worker IDs (required, 1..4 items, when restart_running=true).",
+                    },
+                    "restart_running": {
+                        "type": "boolean",
+                        "description": "Stop and restart the explicitly named running workers (default false).",
+                    },
+                    "reason": {"type": "string", "description": "Concise operational reason for restarting."},
+                },
+                "required": ["pool", "reason"],
+            },
+        },
+        {
+            "name": "fleet_submitter_bounce",
+            "description": (
+                "Overseer-only operational recovery: bounce a wedged submitter daemon, optionally requeue its "
+                "stuck handoff/processing/*.json items back to pending/, and ensure submitters are running."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "submitter": {"type": "string", "description": "Submitter daemon name (e.g. 'submitter' or 'submitter-8')."},
+                    "requeue_processing": {
+                        "type": "boolean",
+                        "description": "Move processing/<submitter>__*.json back to pending/ (default true).",
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Bounce even if the submitter holds a recent compile slot (default false).",
+                    },
+                    "reason": {"type": "string", "description": "Concise operational reason for bouncing."},
+                },
+                "required": ["submitter", "reason"],
+            },
+        },
+        {
             "name": "fleet_bus_read",
             "description": "Read recent neutral cross-harness coordination events from claims/armada_bus.jsonl.",
             "inputSchema": {
@@ -2365,6 +2414,8 @@ class FleetMcpDispatcher:
             "fleet_reap_insights": self._tool_reap_insights,
             "fleet_block_external": self._tool_block_external,
             "fleet_unblock_external": self._tool_unblock_external,
+            "fleet_worker_restart": self._tool_worker_restart,
+            "fleet_submitter_bounce": self._tool_submitter_bounce,
             "fleet_bus_read": self._tool_bus_read,
             "fleet_bus_publish": self._tool_bus_publish,
             "fleet_armada_status": self._tool_armada_status,
@@ -4167,6 +4218,245 @@ class FleetMcpDispatcher:
             "ok": True,
             "removed": bool(removed),
             "halt_state": halt_state(cfg),
+        }
+
+    def _tool_worker_restart(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self.role == "solver":
+            raise ValueError(
+                "Tool 'fleet_worker_restart' is not permitted when MCP server runs with role='solver'."
+            )
+        cfg = self._active_cfg()
+        hs = halt_state(cfg)
+        if hs.get("paused") or hs.get("project_paused") or hs.get("blocked_external"):
+            raise ValueError("Cannot restart workers while fleet is paused or externally blocked.")
+
+        pool_name = _req_str(args, "pool").strip().lower()
+        reason = " ".join(_req_str(args, "reason").splitlines()).strip()[:240]
+        if not reason:
+            raise ValueError("Argument 'reason' cannot be empty.")
+        restart_running = _opt_bool(args, "restart_running", False)
+        raw_workers = args.get("workers")
+
+        pool_cfg = next(
+            (p for p in cfg.pools if isinstance(p, dict) and str(p.get("name") or "").strip().lower() == pool_name),
+            None,
+        )
+        if pool_cfg is None:
+            raise ValueError(f"Unknown pool {pool_name!r}.")
+        pool_harness = str(pool_cfg.get("harness") or "").strip().lower()
+        own_harness = str(os.environ.get("LTS_HARNESS") or "").strip().lower()
+        if own_harness and own_harness != "all" and pool_harness != own_harness:
+            raise ValueError(
+                f"Provider-boundary violation: overseer for '{own_harness}' cannot restart pool '{pool_name}' ({pool_harness})."
+            )
+
+        pool_member_ids = [str(w).strip().lower() for w in (pool_cfg.get("worker_names") or []) if str(w).strip()]
+        pool_member_set = set(pool_member_ids)
+        requested_ids: list[str] = []
+        if raw_workers is not None:
+            if not isinstance(raw_workers, list) or not raw_workers:
+                raise ValueError("Argument 'workers' must be a non-empty array of worker IDs.")
+            for item in raw_workers:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError("Entries in 'workers' must be non-empty strings.")
+                wid = item.strip().lower()
+                if wid not in pool_member_set:
+                    raise ValueError(f"Worker {wid!r} is not a member of pool '{pool_name}'.")
+                if wid not in requested_ids:
+                    requested_ids.append(wid)
+        if restart_running and (not requested_ids or len(requested_ids) > 4):
+            raise ValueError("When restart_running=true, specify 1..4 explicit worker IDs in 'workers'.")
+
+        from .harnesses.dispatch import pool_runtime_status, start_pool_workers, stop_pool_workers
+
+        rt = pool_runtime_status(cfg, pool_name=pool_name)
+        rt_pool = next(
+            (p for p in (rt.get("pools") or []) if isinstance(p, dict) and str(p.get("name") or "").strip().lower() == pool_name),
+            {},
+        )
+        rt_by_w = {
+            str(we.get("worker") or "").strip().lower(): we
+            for we in (rt_pool.get("workers") or [])
+            if isinstance(we, dict)
+        }
+        candidates = requested_ids if requested_ids else pool_member_ids
+        target_ids: list[str] = []
+        skipped: list[dict[str, str]] = []
+        for wid in candidates:
+            we = rt_by_w.get(wid) or {}
+            if we.get("cooling_down"):
+                skipped.append({"worker": wid, "reason": "quota_cooldown"})
+                continue
+            if we.get("running") and not restart_running:
+                skipped.append({"worker": wid, "reason": "already_running"})
+                continue
+            target_ids.append(wid)
+
+        errors: list[str] = []
+        restarted: list[str] = []
+        if target_ids:
+            target_set = set(target_ids)
+            if restart_running:
+                stop_res = stop_pool_workers(cfg, pool_name, workers=target_set, timeout_sec=10.0)
+                if not stop_res.get("ok", False):
+                    errors.append(str(stop_res.get("error") or f"Failed stopping workers {sorted(target_set)}"))
+            # Clear matching hygiene suppression entries under lock so hygiene respects the restart.
+            hyg_state_path = cfg.paths.claims_dir / ".hygiene_state.json"
+            hyg_lock_path = hyg_state_path.with_name(hyg_state_path.name + ".lock")
+            try:
+                if not is_link_or_junction(cfg.paths.claims_dir) and not is_link_or_junction(hyg_state_path):
+                    with file_lock(hyg_lock_path, timeout_sec=5.0) as have_lk:
+                        if have_lk and hyg_state_path.is_file():
+                            st_obj = json.loads(hyg_state_path.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(st_obj, dict) and isinstance(st_obj.get("suppressed_workers"), dict):
+                                changed = False
+                                for wid in target_ids:
+                                    if st_obj["suppressed_workers"].pop(f"{pool_name}:{wid}", None) is not None:
+                                        changed = True
+                                if changed:
+                                    atomic_write_text(
+                                        hyg_state_path,
+                                        json.dumps(st_obj, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                                    )
+            except (OSError, ValueError):
+                pass
+            start_res = start_pool_workers(cfg, pool_name, workers=target_set)
+            if start_res.get("ok", False):
+                restarted = [
+                    str(wr.get("worker") or "").strip().lower()
+                    for wr in (start_res.get("workers") or [])
+                    if isinstance(wr, dict) and wr.get("status") == "started"
+                ] or list(target_ids)
+            else:
+                errors.append(str(start_res.get("error") or "start_pool_workers failed"))
+
+        log_event(
+            cfg,
+            "overseer",
+            "overseer_worker_restart",
+            touch_hb=False,
+            pool=pool_name,
+            harness=pool_harness,
+            restarted=restarted,
+            skipped=skipped,
+            reason=reason,
+        )
+        return {
+            "ok": not bool(errors),
+            "pool": pool_name,
+            "harness": pool_harness,
+            "restarted": restarted,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    def _tool_submitter_bounce(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self.role == "solver":
+            raise ValueError(
+                "Tool 'fleet_submitter_bounce' is not permitted when MCP server runs with role='solver'."
+            )
+        cfg = self._active_cfg()
+        sname = _req_str(args, "submitter").strip().lower()
+        if not re.fullmatch(r"submitter(?:-\d+)?", sname):
+            raise ValueError("Argument 'submitter' must match 'submitter' or 'submitter-<N>'.")
+        reason = " ".join(_req_str(args, "reason").splitlines()).strip()[:240]
+        if not reason:
+            raise ValueError("Argument 'reason' cannot be empty.")
+        requeue_processing = _opt_bool(args, "requeue_processing", True)
+        force = _opt_bool(args, "force", False)
+
+        from . import daemon_ctl
+        from .resources import snapshot_remote_compile_slots
+
+        if not force:
+            now = time.time()
+            recent_slot_found = False
+            slots_dir = cfg.paths.slots_dir
+            if slots_dir.is_dir() and not is_link_or_junction(slots_dir):
+                for lf in slots_dir.glob("slot_*.lock"):
+                    if is_link_or_junction(lf):
+                        continue
+                    try:
+                        obj = json.loads(lf.read_text(encoding="utf-8", errors="replace"))
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    w = str(obj.get("worker") or "").strip().lower()
+                    if w in (sname, f"solver-{sname}"):
+                        age_s = now - lf.stat().st_mtime
+                        if age_s < 1200.0:
+                            recent_slot_found = True
+                            break
+            if not recent_slot_found:
+                try:
+                    for rslot in snapshot_remote_compile_slots(cfg, reap=False):
+                        if not isinstance(rslot, dict):
+                            continue
+                        w = str(rslot.get("worker") or "").strip().lower()
+                        age_min = float(rslot.get("age_min") or 0.0)
+                        if w in (sname, f"solver-{sname}") and age_min < 20.0:
+                            recent_slot_found = True
+                            break
+                except Exception:
+                    pass
+            if recent_slot_found:
+                raise ValueError(
+                    f"Refusing to bounce '{sname}' while it holds an active compile slot (<20m old); pass force=true to override."
+                )
+
+        stop_res = daemon_ctl.stop_named_daemon(cfg, sname, timeout_sec=15.0)
+        stopped = isinstance(stop_res, dict) and bool(stop_res.get("ok"))
+        if not stopped:
+            return {
+                "ok": False,
+                "submitter": sname,
+                "stopped": False,
+                "requeued": [],
+                "restarted": False,
+                "error": str((stop_res or {}).get("error") or f"Failed stopping '{sname}'."),
+            }
+
+        requeued: list[str] = []
+        if requeue_processing:
+            proc_dir = cfg.paths.handoff_processing
+            pend_dir = cfg.paths.handoff_pending
+            if proc_dir.is_dir() and not is_link_or_junction(proc_dir) and not is_link_or_junction(pend_dir):
+                pend_dir.mkdir(parents=True, exist_ok=True)
+                prefix = f"{sname}__"
+                for pf in sorted(proc_dir.glob(f"{prefix}*.json")):
+                    if is_link_or_junction(pf):
+                        continue
+                    orig_name = pf.name[len(prefix) :]
+                    if not orig_name:
+                        continue
+                    dst = pend_dir / orig_name
+                    if dst.exists() or is_link_or_junction(dst):
+                        continue
+                    try:
+                        pf.replace(dst)
+                        requeued.append(orig_name)
+                    except OSError:
+                        continue
+
+        up_res = daemon_ctl.up_fleet(cfg, only="submitter", startup_wait_sec=0.5)
+        restarted = isinstance(up_res, dict) and bool(up_res.get("ok", True))
+        log_event(
+            cfg,
+            "overseer",
+            "overseer_submitter_bounce",
+            touch_hb=False,
+            submitter=sname,
+            requeued=requeued,
+            force=force,
+            reason=reason,
+        )
+        return {
+            "ok": restarted,
+            "submitter": sname,
+            "stopped": stopped,
+            "requeued": requeued,
+            "restarted": restarted,
         }
 
     def _tool_bus_read(self, args: dict[str, Any]) -> dict[str, Any]:

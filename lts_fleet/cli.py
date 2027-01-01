@@ -2896,6 +2896,76 @@ def _cmd_wedge(cfg: FleetConfig, args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_profile(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    import re as _re
+    from .config import atomic_write_text, is_link_or_junction
+
+    action = getattr(args, "profile_action", "")
+    if action != "import-held":
+        return 2
+    src_path = Path(args.file)
+    if is_link_or_junction(src_path) or not src_path.is_file():
+        print(f"ERROR: Input file not found or is a symlink/junction: {src_path}", file=sys.stderr)
+        return 2
+    if src_path.stat().st_size > 16 * 1024 * 1024:
+        print(f"ERROR: Input file exceeds 16 MiB safety limit: {src_path}", file=sys.stderr)
+        return 2
+    raw_text = src_path.read_text(encoding="utf-8", errors="replace")
+    id_re = _re.compile(r"\b[A-Za-z0-9_.'-]+\.R\d+(?:\.H\d+)?(?:\.R\d+(?:\.H\d+)?)*\b")
+    extracted: list[str] = []
+    seen: set[str] = set()
+    candidates: list[str] = []
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list):
+        candidates = [str(x) for x in parsed if isinstance(x, str)]
+    elif isinstance(parsed, dict):
+        raw_ids = parsed.get("ids") or parsed.get("held_ids") or parsed.get("submissions")
+        if isinstance(raw_ids, list):
+            for x in raw_ids:
+                if isinstance(x, str):
+                    candidates.append(x)
+                elif isinstance(x, dict) and isinstance(x.get("id"), str):
+                    candidates.append(x["id"])
+    else:
+        candidates = id_re.findall(raw_text)
+    for cand in candidates:
+        c = cand.strip().removesuffix(".lean")
+        if c and id_re.fullmatch(c) and c not in seen:
+            seen.add(c)
+            extracted.append(c)
+
+    dst = cfg.paths.claims_dir / "held_priority.json"
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(dst):
+        print(f"ERROR: Refusing symlink/junction destination: {dst}", file=sys.stderr)
+        return 2
+    existing: list[str] = []
+    if dst.is_file():
+        try:
+            old_obj = json.loads(dst.read_text(encoding="utf-8", errors="replace"))
+            old_ids = old_obj.get("ids") if isinstance(old_obj, dict) else (old_obj if isinstance(old_obj, list) else [])
+            if isinstance(old_ids, list):
+                existing = [str(x) for x in old_ids if isinstance(x, str) and x.strip()]
+        except (OSError, ValueError):
+            existing = []
+    merged: list[str] = []
+    m_seen: set[str] = set()
+    for pid in (*extracted, *existing):
+        if pid not in m_seen:
+            m_seen.add(pid)
+            merged.append(pid)
+    added = len(merged) - len(set(existing))
+    cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(dst, json.dumps({"ids": merged, "count": len(merged)}, indent=2) + "\n")
+    if args.json:
+        _print_json({"ok": True, "path": str(dst), "imported": len(extracted), "added": added, "total": len(merged)})
+    else:
+        print(f"Imported {len(extracted)} held ID(s) ({added} new, {len(merged)} total) into {dst}.")
+    return 0
+
+
 def _cmd_safety_triggers(cfg: FleetConfig, args: argparse.Namespace) -> int:
     from . import safety_triggers
 
@@ -4403,6 +4473,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_wdg_out.add_argument("--cycle-id", default="", help="Optional explicit cycle ID")
     p_wdg_out.add_argument("--json", action="store_true")
 
+    # profile
+    p_prof = sub.add_parser("profile", help="Manage local profile priority helpers")
+    prof_sub = p_prof.add_subparsers(dest="profile_action", required=True)
+    p_imp = prof_sub.add_parser("import-held", help="Import held problem/reduction IDs (JSON, text, or HTML) into claims/held_priority.json")
+    p_imp.add_argument("file", help="Path to exported JSON, text, or saved HTML file")
+    p_imp.add_argument("--json", action="store_true")
+
     # safety-triggers
     p_st = sub.add_parser("safety-triggers", help="Inspect exact-scoped API safety triggers or export safe metadata")
     st_sub = p_st.add_subparsers(dest="st_action", required=True)
@@ -4895,6 +4972,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_pack(args)
         if args.command == "wedge":
             return _cmd_wedge(cfg, args)
+        if args.command == "profile":
+            return _cmd_profile(cfg, args)
         if args.command == "safety-triggers":
             return _cmd_safety_triggers(cfg, args)
         if args.command == "worker":

@@ -2660,8 +2660,10 @@ class FleetOrchestrationTests(unittest.TestCase):
 
         tools_r = disp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tool_names = [t["name"] for t in tools_r["result"]["tools"]]
-        self.assertEqual(len(tool_names), 33)
+        self.assertEqual(len(tool_names), 35)
         self.assertIn("fleet_wedge_action", tool_names)
+        self.assertIn("fleet_worker_restart", tool_names)
+        self.assertIn("fleet_submitter_bounce", tool_names)
         self.assertIn("fleet_safety_triggers", tool_names)
         self.assertIn("fleet_next_targets", tool_names)
         self.assertIn("fleet_overseer_strategy_get", tool_names)
@@ -2821,7 +2823,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(out_lines[0]["id"], 101)
         self.assertEqual(out_lines[1]["id"], 102)
         self.assertEqual(out_lines[2]["id"], 103)
-        self.assertEqual(len(out_lines[2]["result"]["tools"]), 33)
+        self.assertEqual(len(out_lines[2]["result"]["tools"]), 35)
         self.assertEqual(out_lines[3]["error"]["code"], -32700)
 
         # 6. FleetMcpHttpServer loopback-only guard, /health, auth, Host/Origin checks & JSON-RPC POST

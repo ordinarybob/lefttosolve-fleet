@@ -4999,6 +4999,8 @@ class FleetConfig:
         create_shims: bool = True,
         shim_dir: Path | None = None,
         clear_credentials: bool = False,
+        agent: str = "",
+        model: str = "",
     ) -> dict[str, str]:
         """Build clean environment for invoking upstream `tools/oma.sh` across all OSes."""
         env = self.resolve_elan_env(clean_secrets=clear_credentials)
@@ -5051,6 +5053,41 @@ class FleetConfig:
         sandbox = str(sub.get("oma_sandbox") or "auto").strip().lower()
         if sandbox in ("on", "off"):
             env["OMA_SANDBOX"] = sandbox
+        if not clear_credentials:
+            def _clean_credit(val: str) -> str:
+                return re.sub(r"[^A-Za-z0-9_.,:+/@-]", "", str(val or "").strip())[:80]
+
+            eff_agent = _clean_credit(agent)
+            if not eff_agent:
+                prev_a = _clean_credit(env.get("OMA_AGENT", ""))
+                if prev_a and prev_a.lower() != "unknown":
+                    eff_agent = prev_a
+                else:
+                    harnesses = sorted({h for h in self.active_harnesses() if h})
+                    eff_agent = _clean_credit(harnesses[0] if len(harnesses) == 1 else "lts-fleet") or "lts-fleet"
+            eff_model = _clean_credit(model)
+            if not eff_model:
+                prev_m = _clean_credit(env.get("OMA_MODEL", ""))
+                if prev_m and prev_m.lower() != "unknown":
+                    eff_model = prev_m
+                else:
+                    pool_models = sorted(
+                        {
+                            str(p.get("model") or "").strip()
+                            for p in self.pools
+                            if isinstance(p, dict)
+                            and str(p.get("model") or "").strip()
+                            and str(p.get("model") or "").strip().lower() != "default"
+                        }
+                    )
+                    if len(pool_models) == 1:
+                        eff_model = _clean_credit(pool_models[0]) or "lts-fleet"
+                    elif pool_models:
+                        eff_model = _clean_credit("+".join(pool_models[:3])) or "lts-fleet"
+                    else:
+                        eff_model = "lts-fleet"
+            env["OMA_AGENT"] = eff_agent
+            env["OMA_MODEL"] = eff_model
         return env
 
 
