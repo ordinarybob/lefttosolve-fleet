@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -13,27 +14,34 @@ from ..config import (
     VALID_POOL_EFFORTS,
     FleetConfig,
     is_link_or_junction,
+    safe_which_no_cwd,
     validate_pool_model,
 )
+from ..resources import hidden_subprocess_kwargs
 
 _EFFORT_ORDER: tuple[str, ...] = tuple(e for e in VALID_POOL_EFFORTS if e != "default")
 _EFFORT_SET: frozenset[str] = frozenset(_EFFORT_ORDER)
 _DEFAULT_FALLBACK_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 _MODEL_CATALOG_TTL_SEC: float = 30.0
+_AGY_CLI_CACHE_TTL_SEC: float = 300.0
 _MAX_CATALOG_BYTES: int = 4 * 1024 * 1024
 _MAX_TOML_BYTES: int = 256 * 1024
 
 _TOML_TABLE_RE = re.compile(r"^\s*\[")
 _TOML_KV_RE = re.compile(r"""^\s*(model|model_reasoning_effort)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+_AGY_EFFORT_ID_RE = re.compile(r"^(.+)-(low|medium|high|xhigh|max)$", re.I)
+_AGY_EFFORT_LABEL_RE = re.compile(r"^(.+?)\s*\((low|medium|high|xhigh|max)\)$", re.I)
 
 _CATALOG_CACHE_LOCK = threading.Lock()
 _MODEL_CATALOG_CACHE: dict[tuple[str, str], tuple[float, dict[str, dict[str, Any]]]] = {}
+_AGY_CLI_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 
 def clear_harness_models_cache() -> None:
     """Clear the in-process harness model catalog cache."""
     with _CATALOG_CACHE_LOCK:
         _MODEL_CATALOG_CACHE.clear()
+        _AGY_CLI_CACHE.clear()
 
 
 def _safe_model_id(raw: Any) -> str:
@@ -408,6 +416,162 @@ def discover_codex_models(cfg: FleetConfig | None = None, home: Path | None = No
     }
 
 
+def _resolve_agy_binary(home_dir: Path) -> Path | None:
+    """Resolve a non-symlink `agy` executable without probing the current working directory."""
+    candidates: list[Path] = []
+    which_hit = safe_which_no_cwd("agy")
+    if which_hit:
+        candidates.append(Path(which_hit))
+    candidates.append(home_dir / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
+    candidates.append(home_dir / ".local" / "bin" / "agy")
+    for cand in candidates:
+        try:
+            if is_link_or_junction(cand) or not cand.is_file():
+                continue
+            return cand
+        except OSError:
+            continue
+    return None
+
+
+def _parse_agy_models_output(raw_stdout: str) -> list[dict[str, Any]]:
+    """Parse tab-separated `agy models` stdout and group per-effort variants cleanly."""
+    order: list[str] = []
+    grouped: dict[str, tuple[str, set[str]]] = {}
+    for raw_line in str(raw_stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or "\t" not in line:
+            continue
+        raw_id, raw_label = line.split("\t", 1)
+        mid = _safe_model_id(raw_id)
+        if not mid:
+            continue
+        label = raw_label.strip() or mid
+        m_id = _AGY_EFFORT_ID_RE.match(mid)
+        m_lbl = _AGY_EFFORT_LABEL_RE.match(label)
+        if m_id and m_lbl and m_id.group(2).lower() == m_lbl.group(2).lower():
+            eff = m_id.group(2).lower()
+            base_id = _safe_model_id(m_id.group(1))
+            if base_id and eff in _EFFORT_SET:
+                base_lbl = m_lbl.group(1).strip() or base_id
+                if base_id not in grouped:
+                    order.append(base_id)
+                    grouped[base_id] = (base_lbl, set())
+                grouped[base_id][1].add(eff)
+                continue
+        if mid not in grouped:
+            order.append(mid)
+            grouped[mid] = (label, set())
+    return [
+        {
+            "id": mid,
+            "label": grouped[mid][0],
+            "section": "main",
+            "efforts": _order_efforts(grouped[mid][1]),
+            "default_effort": "",
+            "is_default": False,
+        }
+        for mid in order
+    ]
+
+
+def discover_antigravity_models(
+    *,
+    home: Path | None = None,
+    agy_bin: str | Path | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Discover available Antigravity (`agy`) models and reasoning efforts via `agy models`."""
+    home_dir = home if home is not None else Path.home()
+    cli_settings = _read_json_safe(home_dir / ".gemini" / "antigravity-cli" / "settings.json") or {}
+    default_model = _safe_model_id(cli_settings.get("model"))
+    default_effort = ""
+    for ekey in ("effort", "reasoningEffort", "thinkingLevel"):
+        raw_eff = cli_settings.get(ekey)
+        if isinstance(raw_eff, str) and raw_eff.strip().lower() in _EFFORT_SET:
+            default_effort = raw_eff.strip().lower()
+            break
+
+    # Keep isolated tmp-home tests fast and offline unless agy config dirs or explicit binary exist.
+    if (
+        home is not None
+        and agy_bin is None
+        and not (home_dir / ".gemini" / "antigravity").is_dir()
+        and not (home_dir / ".gemini" / "antigravity-cli").is_dir()
+    ):
+        return _empty_catalog("antigravity", effort_supported=False)
+
+    exe: Path | None
+    if agy_bin is not None:
+        cand = Path(agy_bin)
+        try:
+            exe = None if (is_link_or_junction(cand) or not cand.is_file()) else cand
+        except OSError:
+            exe = None
+    else:
+        exe = _resolve_agy_binary(home_dir)
+    if exe is None:
+        return _empty_catalog("antigravity", effort_supported=False)
+
+    cache_key = str(exe)
+    now_mono = time.monotonic()
+    models: list[dict[str, Any]] = []
+    if not refresh:
+        with _CATALOG_CACHE_LOCK:
+            cached = _AGY_CLI_CACHE.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) < _AGY_CLI_CACHE_TTL_SEC:
+                models = json.loads(json.dumps(cached[1]))
+
+    if not models:
+        try:
+            proc = subprocess.run(
+                [str(exe), "models"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=6.0,
+                **hidden_subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                parsed = _parse_agy_models_output(proc.stdout)
+                if parsed:
+                    models = parsed
+                    with _CATALOG_CACHE_LOCK:
+                        _AGY_CLI_CACHE[cache_key] = (
+                            time.monotonic(),
+                            json.loads(json.dumps(parsed)),
+                        )
+        except (OSError, subprocess.SubprocessError):
+            models = []
+
+    if default_model and models:
+        model_ids = {m["id"] for m in models}
+        if default_model not in model_ids:
+            m_def = _AGY_EFFORT_ID_RE.match(default_model)
+            if m_def and m_def.group(1) in model_ids and m_def.group(2).lower() in _EFFORT_SET:
+                default_model = m_def.group(1)
+                if not default_effort:
+                    default_effort = m_def.group(2).lower()
+        for m in models:
+            m["is_default"] = m["id"] == default_model
+
+    eff_union: set[str] = set()
+    for m in models:
+        eff_union.update(m["efforts"])
+    supported_efforts = _order_efforts(eff_union)
+
+    return {
+        "harness": "antigravity",
+        "source": "agy-cli:models" if models else "none",
+        "default_model": default_model,
+        "default_effort": default_effort,
+        "effort_supported": bool(supported_efforts),
+        "supported_efforts": supported_efforts,
+        "models": models,
+    }
+
+
 def discover_harness_models(
     cfg: FleetConfig | None = None,
     *,
@@ -432,6 +596,8 @@ def discover_harness_models(
             catalog[h] = discover_claude_models(home=home_dir)
         elif h == "codex":
             catalog[h] = discover_codex_models(cfg=cfg, home=home_dir)
+        elif h == "antigravity":
+            catalog[h] = discover_antigravity_models(home=home, refresh=refresh)
         else:
             catalog[h] = _empty_catalog(h, effort_supported=False)
 

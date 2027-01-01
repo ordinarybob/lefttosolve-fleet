@@ -479,6 +479,69 @@ class HarnessModelsAndTurnoverTests(unittest.TestCase):
         except FileNotFoundError:
             pass
 
+    def test_discover_antigravity_models_parses_cli_output_and_groups_efforts(self) -> None:
+        from lts_fleet.harnesses.models import discover_antigravity_models
+
+        home = self.root / "agy_home"
+        cli_dir = home / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        (cli_dir / "settings.json").write_text(
+            json.dumps({"model": "gemini-4-neon-xhigh"}),
+            encoding="utf-8",
+        )
+        fake_bin = home / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+        fake_bin.parent.mkdir(parents=True)
+        fake_bin.write_bytes(b"stub")
+
+        sample_stdout = "\n".join(
+            [
+                "gemini-4-neon-high\tGemini Neon (High)",
+                "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+                "gemini-4-neon-medium\tGemini Neon (Medium)",
+                "gemini-4-neon-low\tGemini Neon (Low)",
+                "gemini-4-carbon-low\tGemini Carbon (Low)",
+                "gemini-4-carbon-medium\tGemini Carbon (Medium)",
+                "gemini-4-carbon-high\tGemini Carbon (High)",
+                "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+                "claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+                "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)",
+                "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+            ]
+        )
+        fake_ok = mock.Mock(returncode=0, stdout=sample_stdout, stderr="")
+        with mock.patch("lts_fleet.harnesses.models.subprocess.run", return_value=fake_ok) as m_run:
+            res = discover_antigravity_models(home=home, agy_bin=fake_bin, refresh=True)
+            cat = {"antigravity": res}
+            self.assertEqual(res["source"], "agy-cli:models")
+            self.assertTrue(res["effort_supported"])
+            self.assertEqual(res["default_model"], "gemini-4-neon")
+            self.assertEqual(res["default_effort"], "xhigh")
+            self.assertEqual(
+                [m["id"] for m in res["models"]],
+                ["gemini-4-neon", "gemini-4-carbon", "gemini-pro-orchestrator-neon", "claude-opus-5-5"],
+            )
+            self.assertTrue(res["models"][0]["is_default"])
+            self.assertEqual(resolve_model_efforts("antigravity", "gemini-4-neon", cat), ["low", "medium", "high", "xhigh"])
+            self.assertEqual(resolve_model_efforts("antigravity", "gemini-4-carbon", cat), ["low", "medium", "high"])
+            self.assertEqual(resolve_model_efforts("antigravity", "gemini-pro-orchestrator-neon", cat), [])
+            self.assertEqual(resolve_model_efforts("antigravity", "claude-opus-5-5", cat), ["low", "medium", "high"])
+            self.assertEqual(m_run.call_count, 1)
+
+            # Cached call skips subprocess invocation
+            res2 = discover_antigravity_models(home=home, agy_bin=fake_bin, refresh=False)
+            self.assertEqual(res2["models"], res["models"])
+            self.assertEqual(m_run.call_count, 1)
+
+        # Non-zero exit and missing binary return safe empty catalogs without raising
+        fake_fail = mock.Mock(returncode=1, stdout="", stderr="boom")
+        with mock.patch("lts_fleet.harnesses.models.subprocess.run", return_value=fake_fail):
+            err_res = discover_antigravity_models(home=home, agy_bin=fake_bin, refresh=True)
+            self.assertEqual(err_res["models"], [])
+            self.assertFalse(err_res["effort_supported"])
+        missing_res = discover_antigravity_models(home=home, agy_bin=home / "nope.exe", refresh=True)
+        self.assertEqual(missing_res["models"], [])
+        self.assertFalse(missing_res["effort_supported"])
+
 
 if __name__ == "__main__":
     unittest.main()
