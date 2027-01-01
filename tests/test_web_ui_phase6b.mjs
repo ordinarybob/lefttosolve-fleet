@@ -1098,6 +1098,8 @@ test("renderOverview renders stale hygiene, fallback est, graduated count placem
     feed: [],
     recent_results: [
       { event: "submit_fail_no_transfer", rc: 0, problem: "prob_xyz", ts: "2026-12-29T10:00:00Z" },
+      { event: "send", submitter: "submitter-2", files: 3, rc: 1, defer_reason: "site_pending_cap", ts: "2026-12-29T10:01:00Z" },
+      { event: "send", submitter: "submitter-3", files: 1, rc: 1, output: "network error", ts: "2026-12-29T10:02:00Z" },
     ],
   });
 
@@ -1111,7 +1113,11 @@ test("renderOverview renders stale hygiene, fallback est, graduated count placem
   const tbodyHtml = sb.document.getElementById("ov-workers-tbody").innerHTML;
   assert.match(tbodyHtml, />Blocked</);
   assert.match(tbodyHtml, />Paused</);
-  assert.match(sb.document.getElementById("ov-results-list").innerHTML, /badge-err">FAIL</);
+  const resultsHtml = sb.document.getElementById("ov-results-list").innerHTML;
+  assert.match(resultsHtml, /badge-err">FAIL</);
+  assert.match(resultsHtml, /badge-warn">WAIT</);
+  assert.match(resultsHtml, /Site 100 MB pending cap \(paused\)/);
+  assert.match(resultsHtml, /Batch upload \(submitter-3\) 1 file\(s\) · Failed \(code 1\)/);
   assert.equal(sb.document.getElementById("btn-banner-clear-project-pause").hidden, true);
 
   // Project-paused flips bare hidden to false; closed/direct/legacy breakdown renders cleanly

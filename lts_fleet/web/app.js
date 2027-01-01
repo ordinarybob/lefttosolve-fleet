@@ -4472,14 +4472,23 @@
             const hasRc = r.rc !== undefined && r.rc !== null;
             const rcNum = hasRc ? Number(r.rc) : 0;
             const isFail = (hasRc && rcNum !== 0) || evName.includes("_fail");
+            const isSiteCapWait =
+              evName === "send" &&
+              isFail &&
+              (String(r.defer_reason || "") === "site_pending_cap" ||
+                /at\s+most\s+\d+\s*MB|"error"\s*:\s*"rate_limited"/i.test(String(r.output || "")));
             let label = "";
             if (evName === "send") {
               const filesPart =
                 r.files !== undefined && r.files !== null ? ` ${r.files} file(s)` : "";
-              const statusTxt = isFail
-                ? `Failed${hasRc ? ` (code ${r.rc})` : ""}`
-                : "OK";
-              label = `Batch upload (${r.submitter || "submitter"})${filesPart} · ${statusTxt}`;
+              if (isSiteCapWait) {
+                label = `Batch upload (${r.submitter || "submitter"})${filesPart} · Site 100 MB pending cap (paused)`;
+              } else {
+                const statusTxt = isFail
+                  ? `Failed${hasRc ? ` (code ${r.rc})` : ""}`
+                  : "OK";
+                label = `Batch upload (${r.submitter || "submitter"})${filesPart} · ${statusTxt}`;
+              }
             } else if (evName === "atomic_bundle_fail") {
               label = `Bundle failed: ${r.failed_item || r.problem || "bundle"}${hasRc && rcNum !== 0 ? ` (code ${r.rc})` : ""}`;
             } else if (evName === "submit_fail_no_transfer") {
@@ -4495,7 +4504,11 @@
               const rcTxt = hasRc && rcNum !== 0 ? ` (code ${r.rc})` : !isFail && hasRc ? " · OK" : "";
               label = `${niceEv}${itemTxt ? ": " + itemTxt : ""}${rcTxt}`;
             }
-            const badgeHtml = isFail ? `<span class="badge badge-err">FAIL</span> ` : "";
+            const badgeHtml = isSiteCapWait
+              ? `<span class="badge badge-warn">WAIT</span> `
+              : isFail
+              ? `<span class="badge badge-err">FAIL</span> `
+              : "";
             return `<div class="feed-item">
               <div class="mono">${badgeHtml}${esc(label)}</div>
               <span class="feed-ts mono">${esc(fmtTimeShort(r.ts))}</span>

@@ -216,6 +216,73 @@ _SITE_PENDING_CAP_429_RE = re.compile(
     r"at\s+most\s+\d+\s*MB|\"error\"\s*:\s*\"rate_limited\"",
     re.I,
 )
+_SITE_UPLOAD_BACKOFF_NAME = "site_upload_backoff.json"
+
+
+def _site_upload_backoff_path(cfg: FleetConfig) -> Path:
+    return cfg.paths.claims_dir / _SITE_UPLOAD_BACKOFF_NAME
+
+
+def _read_site_upload_backoff(cfg: FleetConfig, *, now: float | None = None) -> dict[str, Any] | None:
+    """Return active shared site-pending-cap backoff metadata, or `None` if absent/expired/unsafe."""
+    bp = _site_upload_backoff_path(cfg)
+    if is_link_or_junction(bp.parent) or is_link_or_junction(bp) or not bp.is_file():
+        return None
+    try:
+        raw = json.loads(bp.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    until_raw = raw.get("until_epoch")
+    if isinstance(until_raw, bool) or not isinstance(until_raw, (int, float)):
+        return None
+    until_ep = float(until_raw)
+    cur_now = time.time() if now is None else float(now)
+    if not (cur_now < until_ep <= cur_now + 7200.0):
+        return None
+    return raw
+
+
+def _record_site_upload_backoff(
+    cfg: FleetConfig,
+    *,
+    backoff_sec: float,
+    reason: str,
+    submitter_name: str,
+    now: float | None = None,
+) -> float:
+    """Persist a workspace-wide shared backoff window for LeftToSolve HTTP 429 pending-size caps."""
+    cur_now = time.time() if now is None else float(now)
+    sec = max(60.0, min(3600.0, float(backoff_sec)))
+    until_ep = round(cur_now + sec, 2)
+    bp = _site_upload_backoff_path(cfg)
+    if is_link_or_junction(bp.parent) or is_link_or_junction(bp):
+        return until_ep
+    payload = {
+        "until_epoch": until_ep,
+        "backoff_sec": round(sec, 1),
+        "reason": str(reason or "site_pending_cap"),
+        "submitter": str(submitter_name or ""),
+        "recorded_utc": utc_now_iso(),
+    }
+    try:
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(bp, json.dumps(payload, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+    return until_ep
+
+
+def _clear_site_upload_backoff(cfg: FleetConfig) -> None:
+    """Clear the shared site-pending-cap backoff file safely once a site send succeeds."""
+    bp = _site_upload_backoff_path(cfg)
+    if is_link_or_junction(bp.parent) or is_link_or_junction(bp):
+        return
+    try:
+        bp.unlink(missing_ok=True)
+    except OSError:
+        pass
 _FORK_STALE_RETRY_RE = re.compile(r"could not read .*fork|fork.*behind|non-fast-forward", re.I)
 _PROOF_RACED_RE = re.compile(r"is already on upstream main|already solved on main|already proved:", re.I)
 _INFRA_REQUEUE_RE = re.compile(
@@ -7343,6 +7410,12 @@ def run_submitter_daemon(
             nonlocal f_min, f_idle, watchdog_sec, force_flush_next, need_atomic_flush
             nonlocal last_unsent_digest, site_hold_active, send_cooldown, send_consec_fails
             nonlocal need_fork_sync, last_queue_activity, last_send_attempt
+            active_cap = _read_site_upload_backoff(cfg)
+            if active_cap is not None:
+                rem_cap = float(active_cap["until_epoch"]) - time.time()
+                send_cooldown = max(send_cooldown, min(300.0, max(30.0, rem_cap)))
+                last_send_attempt = time.monotonic()
+                return False, False, False
             deadline = time.monotonic() + max(0.0, float(wait_lock_sec))
             lock_tok: str | None = None
             while True:
@@ -7356,6 +7429,12 @@ def run_submitter_daemon(
                     raise _ShutdownSignal("Stop sentinel requested shutdown")
             send_failed = False
             try:
+                active_cap_post = _read_site_upload_backoff(cfg)
+                if active_cap_post is not None:
+                    rem_cap = float(active_cap_post["until_epoch"]) - time.time()
+                    send_cooldown = max(send_cooldown, min(300.0, max(30.0, rem_cap)))
+                    last_send_attempt = time.monotonic()
+                    return False, False, False
                 with file_lock(checkout_sync_lock_path(cfg, sub_oma), timeout_sec=30.0) as have_send_sync_lock:
                     if not have_send_sync_lock:
                         print(
@@ -7444,7 +7523,9 @@ def run_submitter_daemon(
                         not _SITE_PENDING_CAP_429_RE.search(send_out)
                         and _SITE_CAP_OR_PR_FALLBACK_RE.search(send_out)
                     )
+                    is_site_cap = False
                     if src_rc == 0:
+                        _clear_site_upload_backoff(cfg)
                         send_consec_fails = 0
                         if post_unsent == 0:
                             site_hold_active = False
@@ -7464,17 +7545,33 @@ def run_submitter_daemon(
                     else:
                         send_failed = True
                         send_consec_fails += 1
-                        if _SITE_PENDING_CAP_429_RE.search(send_out):
+                        is_site_cap = bool(_SITE_PENDING_CAP_429_RE.search(send_out))
+                        if is_site_cap:
                             base_cd = min(1800.0, 600.0 * (2 ** min(1, max(0, send_consec_fails - 1))))
                         else:
                             base_cd = min(240.0, 30.0 * (2 ** min(3, send_consec_fails)))
                         send_cooldown = round(base_cd * random.uniform(0.85, 1.15), 1)
+                        if is_site_cap:
+                            _record_site_upload_backoff(
+                                cfg,
+                                backoff_sec=send_cooldown,
+                                reason="site_pending_cap",
+                                submitter_name=safe_sub,
+                            )
                     summary = re.sub(r"\r?\n", " | ", send_out_safe)[:240]
                     print(f"[{utc_now_iso()}] [{safe_sub}] SEND rc={src_rc} ({el}s, next_cooldown={int(send_cooldown)}s): {summary}", flush=True)
-                    _append_result(
-                        cfg,
-                        {"ts": utc_now_iso(), "event": "send", "submitter": safe_sub, "files": unsent, "rc": src_rc, "elapsed_s": el, "output": send_out_safe[:500]},
-                    )
+                    result_rec: dict[str, Any] = {
+                        "ts": utc_now_iso(),
+                        "event": "send",
+                        "submitter": safe_sub,
+                        "files": unsent,
+                        "rc": src_rc,
+                        "elapsed_s": el,
+                        "output": send_out_safe[:500],
+                    }
+                    if is_site_cap:
+                        result_rec["defer_reason"] = "site_pending_cap"
+                    _append_result(cfg, result_rec)
                     last_queue_activity = time.monotonic()
                     last_send_attempt = time.monotonic()
                     return True, False, send_failed

@@ -1442,6 +1442,86 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                 1,
             )
 
+    def test_submitter_shared_site_pending_cap_backoff(self) -> None:
+        import time
+        from unittest import mock
+        from lts_fleet import submitter
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.paths.ensure_runtime_dirs()
+
+            # 1) Helpers clamp, read, expire, and clear safely
+            now = time.time()
+            until = submitter._record_site_upload_backoff(
+                cfg,
+                backoff_sec=10.0,  # clamped up to 60s minimum
+                reason="site_pending_cap",
+                submitter_name="submitter",
+                now=now,
+            )
+            self.assertGreaterEqual(until - now, 59.0)
+            active = submitter._read_site_upload_backoff(cfg, now=now + 10.0)
+            self.assertIsNotNone(active)
+            self.assertEqual(active["reason"], "site_pending_cap")
+            self.assertIsNone(submitter._read_site_upload_backoff(cfg, now=until + 1.0))
+            submitter._clear_site_upload_backoff(cfg)
+            self.assertIsNone(submitter._read_site_upload_backoff(cfg, now=now))
+
+            # 2) Submitter 1 hitting HTTP 429 pending cap writes shared backoff + defer_reason;
+            #    submitter-2 skips _run_oma_send while active; rc=0 clears backoff.
+            for sname in ("submitter", "submitter-2"):
+                s_oma = cfg.paths.submitter_oma(sname)
+                s_fc = cfg.paths.submitter_fc(sname)
+                (s_oma / ".oma" / "batch").mkdir(parents=True, exist_ok=True)
+                s_fc.mkdir(parents=True, exist_ok=True)
+                (s_oma / ".oma" / "batch" / "queue.tsv").write_text(
+                    "1\tproofs/x.lean\tabc\tx\tnone\n", encoding="utf-8"
+                )
+            cfg.data["submission"] = {
+                **(cfg.data.get("submission") or {}),
+                "mode": "site",
+                "flush_min_files": 1,
+                "flush_idle_sec": 0,
+            }
+            fake_backend = mock.Mock(name="stub")
+            fake_backend.name = "stub"
+            with mock.patch.object(submitter, "load_backend", return_value=fake_backend), \
+                 mock.patch.object(submitter, "_prune_conflicted_atomic_rows_before_send", return_value=[]), \
+                 mock.patch.object(
+                     submitter,
+                     "_run_oma_send",
+                     return_value=(1, 'oma: HTTP 429 ({"ok":false,"error":"rate_limited","hint":"at most 100 MB of pending proofs"})'),
+                 ) as m_send:
+                submitter.run_submitter_daemon(cfg, sub_name="submitter", once=True, flush_only=True)
+                self.assertEqual(m_send.call_count, 1)
+                self.assertIsNotNone(submitter._read_site_upload_backoff(cfg))
+
+                # Second submitter must defer silently without hitting _run_oma_send
+                submitter.run_submitter_daemon(cfg, sub_name="submitter-2", once=True, flush_only=True)
+                self.assertEqual(m_send.call_count, 1)
+
+            res_lines = [
+                json.loads(ln)
+                for ln in cfg.paths.handoff_results.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            send_recs = [r for r in res_lines if r.get("event") == "send"]
+            self.assertEqual(len(send_recs), 1)
+            self.assertEqual(send_recs[0].get("defer_reason"), "site_pending_cap")
+
+            # After clearing/expiry, rc=0 succeeds and keeps shared backoff cleared
+            submitter._record_site_upload_backoff(
+                cfg, backoff_sec=60.0, reason="site_pending_cap", submitter_name="submitter", now=time.time() - 120.0
+            )
+            with mock.patch.object(submitter, "load_backend", return_value=fake_backend), \
+                 mock.patch.object(submitter, "_prune_conflicted_atomic_rows_before_send", return_value=[]), \
+                 mock.patch.object(submitter, "_run_oma_send", return_value=(0, "sent ok")) as m_send_ok:
+                submitter.run_submitter_daemon(cfg, sub_name="submitter-2", once=True, flush_only=True)
+                self.assertEqual(m_send_ok.call_count, 1)
+                self.assertIsNone(submitter._read_site_upload_backoff(cfg))
+
 
 if __name__ == "__main__":
     unittest.main()
