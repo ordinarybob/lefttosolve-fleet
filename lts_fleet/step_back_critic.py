@@ -884,6 +884,36 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     raise ValueError(f"Could not parse JSON object from critic output: {text[:240]}")
 
 
+def _codex_windows_sandbox_overrides() -> list[str]:
+    """Preserve host Windows sandbox overrides when running Codex with `--ignore-user-config`."""
+    if os.name != "nt":
+        return []
+    roots: list[Path] = []
+    env_home = os.environ.get("CODEX_HOME", "").strip()
+    if env_home:
+        roots.append(Path(env_home))
+    roots.append(Path.home() / ".codex")
+    overrides: list[str] = []
+    for root in roots:
+        cfg_file = root / "config.toml"
+        try:
+            if not cfg_file.is_file() or is_link_or_junction(cfg_file):
+                continue
+            txt = cfg_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if re.search(r'(?m)^\s*prefer_mxc\s*=\s*false\b', txt) and "prefer_mxc=false" not in overrides:
+            overrides.extend(["-c", "prefer_mxc=false"])
+        if re.search(
+            r'(?ms)^\[windows\]\s*(?:[^[]*?)^\s*sandbox\s*=\s*["\']elevated["\']',
+            txt,
+        ) and "windows.sandbox=elevated" not in overrides:
+            overrides.extend(["-c", "windows.sandbox=elevated"])
+        if overrides:
+            break
+    return overrides
+
+
 def invoke_blind_critic_cli(
     cfg: FleetConfig,
     prompt_text: str,
@@ -940,6 +970,7 @@ def invoke_blind_critic_cli(
                 cmd.append("--no-read-memories")
             if dispatch._codex_supports_flag(binary, "--ignore-user-config"):
                 cmd.append("--ignore-user-config")
+                cmd.extend(_codex_windows_sandbox_overrides())
             else:
                 cmd.extend(["-c", "mcp_servers={}"])
             if dispatch._codex_supports_flag(binary, "--effort"):
