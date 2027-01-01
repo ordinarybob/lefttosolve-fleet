@@ -1010,6 +1010,31 @@ def prepare_fleet_codex_home(
     return Path(res["target_home"])
 
 
+def _prune_old_sandbox_logs(target_home: Path, max_age_hours: float = 24.0) -> list[str]:
+    """Delete aged non-symlink `sandbox.*.log` files inside `.codex_fleet/.sandbox/` (never active/JSON files)."""
+    pruned: list[str] = []
+    sb_dir = target_home / ".sandbox"
+    if not sb_dir.is_dir() or is_link_or_junction(sb_dir):
+        return pruned
+    cutoff = time.time() - max(1.0, float(max_age_hours)) * 3600.0
+    try:
+        for fp in sorted(sb_dir.glob("sandbox.*.log")):
+            if is_link_or_junction(fp):
+                continue
+            try:
+                if not fp.is_file():
+                    continue
+                if fp.stat().st_mtime >= cutoff:
+                    continue
+                fp.unlink(missing_ok=True)
+                pruned.append(fp.name)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return pruned
+
+
 def maintain_fleet_codex_home(
     cfg: FleetConfig,
     *,
@@ -1034,6 +1059,7 @@ def maintain_fleet_codex_home(
         cfg_updated = _write_lean_config_if_changed(cfg, src, dst)
         should_prune = (not has_live_codex_cli_process(cfg)) if prune_sqlite is None else bool(prune_sqlite)
         pruned = _prune_oversized_sqlite_files(dst) if should_prune else []
+        pruned_logs = _prune_old_sandbox_logs(dst)
     return {
         "skipped": False,
         "auth_updated": sync_res["auth_updated"],
@@ -1044,4 +1070,5 @@ def maintain_fleet_codex_home(
         "synced_files": sync_res["synced_files"],
         "removed_files": sync_res["removed_files"],
         "pruned_sqlite": pruned,
+        "pruned_sandbox_logs": pruned_logs,
     }

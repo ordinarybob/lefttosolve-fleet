@@ -55,6 +55,7 @@ from ..config import (
     open_atomic_append_log,
     redact_text_secrets,
     resolve_console_python,
+    resolve_windowless_python,
     validate_pool_model,
     which_no_cwd,
 )
@@ -2235,6 +2236,7 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
         f"Read `{prompt_file}` (or fetch MCP prompt `{mcp_prompt_name}` from `{MCP_SERVER_NAME}`) "
         f"and run as solver worker `{w}` (pool `{pool_name}`, tier `{tier}`, isolated directory `{workdir}`) using `lts-fleet` tools. "
         "NEVER write or copy catalog-wide target scanners, batch claim/release scripts, background polling/watcher/sleep scripts, or `seen.txt` preview-rejectors; NEVER reject targets from 160-character `discover` previews without opening the real `.lean` file; and ALWAYS call `fleet_claim` before running scratch micro-benchmarks or generating certificates for a target. "
+        "NEVER create local Python virtualenvs (`venv`/`pip install`) or run multi-core / `multiprocessing` brute-force scripts on the host PC; keep any local scratch helper script single-process and under 15 seconds. "
         "Keep claiming, compiling, and handing off continuously in a loop while unpaused: stay in your own shard first (only widen to `--top 40` if your top 10 are claimed), pick an unclaimed leaf or root, open its real `.lean` file, and run `fleet_compile` within 5 minutes. "
         "If a problem does not close in one shot, DO NOT abandon the queue or declare supply exhausted — write a genuine structural multi-lemma reduction (`R1` + `H1..Hk` via `atomic-submit`) or prove and save compiled helper lemmas with `--rescue` (just like every other active solver on this queue). "
         "NEVER publish `POOL_DRY`, `SUPPLY_EXHAUSTED`, or `QUEUE_EXHAUSTED`, NEVER echo other workers' bus complaints, and NEVER exit early while open targets remain."
@@ -2252,6 +2254,8 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
             f"{_existing_gcp} 'safe.directory=*'" if _existing_gcp else "'safe.directory=*'"
         )
     shared_ep = read_live_shared_mcp_endpoint(cfg)
+    cpu_cap_pct = {"quiet": 5, "balanced": 8, "max": 12}.get(cfg.aggressiveness, 8)
+    env["LTS_WORKER_CPU_CAP_PCT"] = str(cpu_cap_pct)
     if harness == "codex":
         env["CODEX_HOME"] = str(fleet_codex_home_dir(cfg))
         if shared_ep is not None:
@@ -2619,9 +2623,10 @@ def _popen_detached(cmd: list[str], kwargs: dict[str, Any]) -> subprocess.Popen[
     cflags = 0
     breakaway_flag = 0
     if sys.platform == "win32":
-        cflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(
-            subprocess, "CREATE_NO_WINDOW", 0x08000000
-        )
+        use_windowless = bool(cmd) and Path(cmd[0]).name.lower() == "pythonw.exe"
+        cflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        if not use_windowless:
+            cflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
         spawn_kwargs["creationflags"] = cflags | breakaway_flag
     else:
@@ -2677,7 +2682,10 @@ def _spawn_pool_worker(
             log_fh.flush()
         kwargs["stdout"] = log_fh
         kwargs["stderr"] = subprocess.STDOUT
-        proc = _popen_detached(cmd, kwargs)
+        spawn_cmd = list(cmd)
+        if sys.platform == "win32" and "--worker-exec" in spawn_cmd and spawn_cmd:
+            spawn_cmd[0] = resolve_windowless_python(spawn_cmd[0])
+        proc = _popen_detached(spawn_cmd, kwargs)
     return proc
 
 
@@ -3827,15 +3835,28 @@ def _unlink_owned_overseer_record(rec_path: Path) -> None:
         pass
 
 
-def _attach_win_kill_on_close_job(proc: subprocess.Popen[bytes]) -> Any:
-    """Bind a child process handle to a Windows Job Object with KILL_ON_JOB_CLOSE when possible."""
+def _attach_win_kill_on_close_job(
+    proc: subprocess.Popen[bytes],
+    *,
+    cpu_rate_pct: int | None = None,
+    below_normal: bool = True,
+) -> Any:
+    """Bind a child process tree to a Windows Job Object (KILL_ON_JOB_CLOSE + optional BELOW_NORMAL + CPU hard cap)."""
     if sys.platform != "win32":
         return None
     handle_val = getattr(proc, "_handle", None)
     if not isinstance(handle_val, int) or handle_val <= 0:
         return None
     try:
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             return None
@@ -3873,8 +3894,18 @@ def _attach_win_kill_on_close_job(proc: subprocess.Popen[bytes]) -> Any:
                 ("PeakJobMemoryUsed", ctypes.c_size_t),
             ]
 
+        class _JOBOBJECT_CPU_RATE_CONTROL_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("ControlFlags", ctypes.c_uint32),
+                ("CpuRate", ctypes.c_uint32),
+            ]
+
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        limit_flags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if below_normal:
+            limit_flags |= 0x00000020  # JOB_OBJECT_LIMIT_PRIORITY_CLASS
+            info.BasicLimitInformation.PriorityClass = 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+        info.BasicLimitInformation.LimitFlags = limit_flags
         ok_set = kernel32.SetInformationJobObject(
             job,
             9,  # JobObjectExtendedLimitInformation
@@ -3884,6 +3915,21 @@ def _attach_win_kill_on_close_job(proc: subprocess.Popen[bytes]) -> Any:
         if not ok_set:
             kernel32.CloseHandle(job)
             return None
+        if cpu_rate_pct is not None and 1 <= int(cpu_rate_pct) <= 100:
+            cpu_info = _JOBOBJECT_CPU_RATE_CONTROL_INFORMATION(
+                ControlFlags=0x1 | 0x4,  # JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | HARD_CAP
+                CpuRate=int(cpu_rate_pct) * 100,
+            )
+            if not kernel32.SetInformationJobObject(
+                job,
+                15,  # JobObjectCpuRateControlInformation
+                ctypes.byref(cpu_info),
+                ctypes.sizeof(cpu_info),
+            ):
+                _LOG.debug(
+                    "JobObjectCpuRateControlInformation failed (err=%s); keeping KILL_ON_JOB_CLOSE.",
+                    ctypes.get_last_error(),
+                )
         if not kernel32.AssignProcessToJobObject(job, ctypes.c_void_p(handle_val)):
             kernel32.CloseHandle(job)
             return None
@@ -5159,7 +5205,10 @@ def start_harness_overseer(
                     log_fh.flush()
                     kwargs["stdout"] = log_fh
                     kwargs["stderr"] = subprocess.STDOUT
-                    proc = _popen_detached(sup_cmd, kwargs)
+                    spawn_sup_cmd = list(sup_cmd)
+                    if sys.platform == "win32" and spawn_sup_cmd:
+                        spawn_sup_cmd[0] = resolve_windowless_python(spawn_sup_cmd[0])
+                    proc = _popen_detached(spawn_sup_cmd, kwargs)
             except OSError as exc:
                 all_ok = False
                 results.append(
@@ -5437,7 +5486,25 @@ def _run_worker_exec_wrapper(rec_path: Path, cmd: list[str]) -> int:
             if preexec is not None:
                 kwargs["preexec_fn"] = preexec
         child_proc = subprocess.Popen(cmd, **kwargs)
-        job_handle = _attach_win_kill_on_close_job(child_proc)
+        cap_pct: int | None = None
+        if sys.platform == "win32":
+            raw_cap = (os.environ.get("LTS_WORKER_CPU_CAP_PCT") or "").strip()
+            if raw_cap == "":
+                cap_pct = 8
+            else:
+                try:
+                    parsed_cap = int(raw_cap)
+                except ValueError:
+                    parsed_cap = 8
+                if parsed_cap <= 0:
+                    cap_pct = None
+                else:
+                    cap_pct = max(3, min(50, parsed_cap))
+        job_handle = _attach_win_kill_on_close_job(
+            child_proc,
+            cpu_rate_pct=cap_pct,
+            below_normal=True,
+        )
         child_start = _wait_process_start_id(child_proc.pid)
         rc = int(child_proc.wait())
     except OSError:

@@ -27,6 +27,7 @@ Use the attached **`lefttosolve-fleet` MCP server** (invoked via `lts-fleet mcp`
 2. **Banned Git Operations & Safe Resource Caps:**
    - **NEVER** run `git log -- <path>`, `git show upstream/main:...`, or `git ls-tree -l` on partial clones. Never run `git fetch upstream`, `oma.sh sync`, or `oma.sh send` from a solver worktree while the background submitter is running.
    - Cap any local Python/C++/Rust helper search at `<= 4` threads and bounded memory; never kill processes by generic name (`lean`, `lake`, `python`, `git`, `bash`).
+   - **No local host CPU hogs:** NEVER create local Python virtualenvs (`venv`/`pip install`) or run multi-core / `multiprocessing` brute-force scripts on the host PC; keep any local scratch helper script single-process and `<= 15s`.
 3. **Check Pre-Crash Claims First, Then Claim BEFORE >60s of Work:**
    - On startup or restart, run `lts-fleet claim list` first: if `<WORKER_ID>` already holds a pre-crash claim lock, either resume it or release it cleanly before claiming anything new.
    - Pull uncontested targets and lock atomically (`<= 1` active claim at a time), following the active Overseer strategy (`claims/strategy.json`: mode, depth, family priorities, helper-bearing rescues, and per-worker overrides):

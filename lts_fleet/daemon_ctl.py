@@ -38,6 +38,7 @@ from .config import (
     reject_json_constant,
     release_reapable_lock,
     resolve_console_python,
+    resolve_windowless_python,
     sanitize_error_for_client,
 )
 from .events import log_event, utc_now_iso
@@ -900,6 +901,7 @@ def _spawn_detached_with_meta(
     log_path: Path,
     root: Path | None = None,
     managed_token: str | None = None,
+    below_normal: bool = False,
 ) -> tuple[subprocess.Popen[bytes], bool]:
     """Spawn a detached background process surviving terminal exit across Windows, Linux, and macOS.
 
@@ -935,15 +937,27 @@ def _spawn_detached_with_meta(
         "stdin": subprocess.DEVNULL,
         "close_fds": True,
     }
+    spawn_cmd = list(cmd)
+    use_windowless = False
+    if sys.platform == "win32" and spawn_cmd and Path(spawn_cmd[0]).name.lower() == "python.exe":
+        pyw = resolve_windowless_python(spawn_cmd[0])
+        if pyw != spawn_cmd[0]:
+            spawn_cmd[0] = pyw
+            use_windowless = True
+    elif sys.platform == "win32" and spawn_cmd and Path(spawn_cmd[0]).name.lower() == "pythonw.exe":
+        use_windowless = True
+
     cflags = 0
     breakaway_flag = 0
     job_breakaway_ok = True
     if sys.platform == "win32":
-        # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW detaches Ctrl-C without spawning a console window.
+        # CREATE_NEW_PROCESS_GROUP detaches Ctrl-C; GUI-subsystem pythonw.exe needs no hidden console (0 conhost.exe).
         # (Never combine DETACHED_PROCESS with CREATE_NO_WINDOW; Win32 treats them as mutually exclusive.)
-        cflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(
-            subprocess, "CREATE_NO_WINDOW", 0x08000000
-        )
+        cflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        if not use_windowless:
+            cflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if below_normal:
+            cflags |= 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
         breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
         kwargs["creationflags"] = cflags | breakaway_flag
     else:
@@ -957,7 +971,7 @@ def _spawn_detached_with_meta(
         kwargs["stdout"] = log_fh
         kwargs["stderr"] = subprocess.STDOUT
         try:
-            proc = subprocess.Popen(cmd, **kwargs)
+            proc = subprocess.Popen(spawn_cmd, **kwargs)
         except OSError as exc:
             if (
                 sys.platform == "win32"
@@ -970,7 +984,7 @@ def _spawn_detached_with_meta(
                 )
             ):
                 kwargs["creationflags"] = cflags
-                proc = subprocess.Popen(cmd, **kwargs)
+                proc = subprocess.Popen(spawn_cmd, **kwargs)
                 job_breakaway_ok = False
             else:
                 raise
@@ -1360,6 +1374,7 @@ def _up_fleet_unlocked(
                 log_path=spec.log_path,
                 root=cfg.paths.root,
                 managed_token=spawn_token,
+                below_normal=(spec.kind in ("refresher", "submitter")),
             )
         except OSError as exc:
             try:

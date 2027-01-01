@@ -73,6 +73,7 @@ from .resources import (
     process_start_id,
     run_managed_subprocess,
     snapshot_remote_compile_slots,
+    terminate_process_tree,
 )
 
 _HARD_SOUNDNESS_PREFIXES: tuple[str, ...] = (
@@ -163,6 +164,7 @@ _PERSISTED_STATE_KEYS: tuple[str, ...] = (
     "submitter_auto_bounces",
     "last_auto_tier_epoch",
     "last_shopping_nudge",
+    "last_scratch_hog_nudge",
 )
 _PERSISTED_DICT_KEYS: frozenset[str] = frozenset(
     {
@@ -178,6 +180,7 @@ _PERSISTED_DICT_KEYS: frozenset[str] = frozenset(
         "emitted_refusal_sessions",
         "submitter_auto_bounces",
         "last_shopping_nudge",
+        "last_scratch_hog_nudge",
     }
 )
 _URL_QUERY_SECRET_RE = re.compile(
@@ -3721,57 +3724,70 @@ def _reconcile_elastic_submitters(
                 return ancs[-1]
             return claims.clean_problem_id(pid) or pf.stem
 
-        processing_roots: set[str] = set()
-        pr_dir = cfg.paths.handoff_processing
-        if pr_dir.is_dir() and not is_link_or_junction(cfg.paths.handoff_dir) and not is_link_or_junction(pr_dir):
-            try:
-                for prf in pr_dir.glob("*.json"):
-                    if is_link_or_junction(prf):
+        def _count_needed_submitters(
+            p_files: list[Path],
+            proc_roots: set[str],
+        ) -> tuple[int, int, set[str], float]:
+            act_cnt = 0
+            act_roots: set[str] = set()
+            oldest_s = 0.0
+            for pf in p_files:
+                meta = _read_json_dict(pf)
+                if isinstance(meta, dict):
+                    retry_after = _finite_float(meta.get("_next_retry_epoch"), 0.0, min_value=0.0)
+                    if retry_after > now:
                         continue
-                    processing_roots.add(_ticket_root_id(prf, _read_json_dict(prf)))
-            except OSError:
-                pass
-
-        pending_cnt = len(pending_files)
-        actionable_pending_cnt = 0
-        actionable_pending_roots: set[str] = set()
-        oldest_actionable_pending_sec = 0.0
-        for pf in pending_files:
-            meta = _read_json_dict(pf)
-            if isinstance(meta, dict):
-                retry_after = _finite_float(meta.get("_next_retry_epoch"), 0.0, min_value=0.0)
-                if retry_after > now:
+                root_id = _ticket_root_id(pf, meta)
+                if root_id in proc_roots:
                     continue
-            root_id = _ticket_root_id(pf, meta)
-            if root_id in processing_roots:
-                continue
-            actionable_pending_cnt += 1
-            actionable_pending_roots.add(root_id)
-            lead = pf.name.split("_", 1)[0]
-            p_ts: float | None = None
-            if lead.isdigit():
-                p_ts = float(int(lead))
-            else:
+                act_cnt += 1
+                act_roots.add(root_id)
+                lead = pf.name.split("_", 1)[0]
+                p_ts: float | None = None
+                if lead.isdigit():
+                    p_ts = float(int(lead))
+                else:
+                    try:
+                        p_ts = pf.stat().st_mtime
+                    except OSError:
+                        p_ts = None
+                if p_ts is not None:
+                    age_s = max(0.0, now - p_ts)
+                    if age_s > oldest_s:
+                        oldest_s = age_s
+            needed_val = max(base, len(proc_roots) + len(act_roots))
+            return act_cnt, needed_val, act_roots, oldest_s
+
+        def _read_processing_roots() -> set[str]:
+            roots: set[str] = set()
+            pr_d = cfg.paths.handoff_processing
+            if pr_d.is_dir() and not is_link_or_junction(cfg.paths.handoff_dir) and not is_link_or_junction(pr_d):
                 try:
-                    p_ts = pf.stat().st_mtime
+                    for prf in pr_d.glob("*.json"):
+                        if is_link_or_junction(prf):
+                            continue
+                        roots.add(_ticket_root_id(prf, _read_json_dict(prf)))
                 except OSError:
-                    p_ts = None
-            if p_ts is not None:
-                age_s = max(0.0, now - p_ts)
-                if age_s > oldest_actionable_pending_sec:
-                    oldest_actionable_pending_sec = age_s
+                    pass
+            return roots
+
+        processing_roots = _read_processing_roots()
+        pending_cnt = len(pending_files)
+        (
+            actionable_pending_cnt,
+            needed_count,
+            actionable_pending_roots,
+            oldest_actionable_pending_sec,
+        ) = _count_needed_submitters(pending_files, processing_roots)
 
         excess_running = [
             s for s in sorted(running_subs, key=_submitter_index, reverse=True)
             if _submitter_index(s) > cur_count
         ]
-        if excess_running and processing_cnt == 0 and not pending_files:
+        if excess_running:
             stopped_orphans: list[str] = []
             for sname in excess_running:
                 if _submitter_has_unsent(sname):
-                    continue
-                fresh_pending, fresh_proc_cnt, fresh_ok = _read_pending_and_processing()
-                if not fresh_ok or fresh_pending or fresh_proc_cnt > 0 or _submitter_has_unsent(sname):
                     continue
                 stop_res = daemon_ctl.stop_named_daemon(cfg, sname, timeout_sec=15.0)
                 if isinstance(stop_res, dict) and stop_res.get("ok"):
@@ -3819,9 +3835,8 @@ def _reconcile_elastic_submitters(
                     ),
                 )
                 new_count = min(ceiling, cur_count + step)
-                if oldest_actionable_pending_sec < 180.0:
-                    root_cap = max(cur_count, len(processing_roots) + len(actionable_pending_roots))
-                    new_count = min(new_count, ceiling, root_cap)
+                root_cap = max(cur_count, len(processing_roots) + len(actionable_pending_roots))
+                new_count = min(new_count, ceiling, root_cap)
                 if new_count > cur_count:
                     _save_state_unlocked(
                         new_count,
@@ -3855,28 +3870,32 @@ def _reconcile_elastic_submitters(
                     }
 
         if cur_count > base:
-            if pending_cnt == 0 and processing_cnt == 0:
+            if cur_count > needed_count:
                 if idle_since_epoch <= 0.0:
                     _save_state_unlocked(
                         cur_count,
                         last_scale=last_scale_epoch,
                         idle_since=now,
-                        reason="drained_waiting_idle_window",
+                        reason=f"overprovisioned count={cur_count} needed={needed_count}",
                     )
                     return {"action": "idle_timer_started", "count": cur_count}
-                if (now - idle_since_epoch) >= 300.0 and (now - last_scale_epoch) >= 120.0:
+                if (now - idle_since_epoch) >= 180.0 and (now - last_scale_epoch) >= 60.0:
                     sname = f"submitter-{cur_count}"
                     if _submitter_has_unsent(sname):
                         return {"action": "scale_down_deferred_unsent", "submitter": sname}
-                    fresh_pending, fresh_proc_cnt, fresh_ok = _read_pending_and_processing()
-                    if not fresh_ok or fresh_pending or fresh_proc_cnt > 0 or _submitter_has_unsent(sname):
+                    fresh_pending, _fresh_proc_cnt, fresh_ok = _read_pending_and_processing()
+                    if not fresh_ok or _submitter_has_unsent(sname):
+                        return {"action": "scale_down_deferred_busy", "submitter": sname}
+                    fresh_roots = _read_processing_roots()
+                    _, fresh_needed, _, _ = _count_needed_submitters(fresh_pending, fresh_roots)
+                    if cur_count <= fresh_needed:
                         return {"action": "scale_down_deferred_busy", "submitter": sname}
                     new_count = cur_count - 1
                     _save_state_unlocked(
                         new_count,
                         last_scale=now,
                         idle_since=now,
-                        reason="drained_idle",
+                        reason=f"scaled_down needed={fresh_needed}",
                     )
                     stop_res = daemon_ctl.stop_named_daemon(cfg, sname, timeout_sec=15.0)
                     if not (isinstance(stop_res, dict) and stop_res.get("ok")):
@@ -3906,6 +3925,177 @@ def _reconcile_elastic_submitters(
                 )
 
     return {"action": "steady", "count": cur_count, "base": base, "ceiling": ceiling, "pending": pending_cnt}
+
+
+_SCRATCH_HOG_NUDGE_COOLDOWN_SEC = 1800.0
+_SCRATCH_WORKER_RE = re.compile(r"workers[\\/]+solver-([a-z0-9_-]+)[\\/]+scratch[\\/]", re.I)
+
+
+def _list_procs_with_cpu() -> list[dict[str, Any]]:
+    """Enumerate processes with cumulative CPU seconds (best-effort across Win32/Linux/macOS)."""
+    if sys.platform == "win32":
+        ps_bin = shutil.which("powershell") or shutil.which("pwsh") or "powershell"
+        ps_cmd = (
+            "$ErrorActionPreference='Stop'; "
+            "@(Get-CimInstance Win32_Process | "
+            "Select-Object ProcessId,ParentProcessId,Name,KernelModeTime,UserModeTime,"
+            r"@{Name='CommandLine';Expression={if($null -ne $_.CommandLine){$_.CommandLine -replace '[\x00-\x1f]',' '}else{''}}}) | "
+            "ConvertTo-Json -Compress"
+        )
+        try:
+            res = subprocess.run(
+                [ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if res.returncode != 0 or not (res.stdout or "").strip():
+                return []
+            parsed = json.loads(res.stdout.strip(), strict=False)
+            items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+            out: list[dict[str, Any]] = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                try:
+                    pid = int(it.get("ProcessId"))
+                    ppid = int(it.get("ParentProcessId") or 0)
+                    cpu_s = (float(it.get("KernelModeTime") or 0) + float(it.get("UserModeTime") or 0)) / 1e7
+                except (TypeError, ValueError):
+                    continue
+                out.append({
+                    "pid": pid,
+                    "ppid": ppid,
+                    "name": str(it.get("Name") or ""),
+                    "cpu_sec": cpu_s,
+                    "cmdline": str(it.get("CommandLine") or ""),
+                })
+            return out
+        except Exception:
+            return []
+    procs, err = _enumerate_processes()
+    if err:
+        return []
+    cpu_by_pid: dict[int, float] = {}
+    if sys.platform.startswith("linux") and Path("/proc").is_dir():
+        clk = float(os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100)
+        for p in procs:
+            pid = int(p["pid"])
+            try:
+                st_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+                rp = st_txt.rfind(")")
+                if rp > 0:
+                    flds = st_txt[rp + 2 :].split()
+                    cpu_by_pid[pid] = (float(flds[11]) + float(flds[12])) / clk
+            except (OSError, ValueError, IndexError):
+                continue
+    return [
+        {
+            "pid": int(p["pid"]),
+            "ppid": int(p["ppid"]),
+            "name": "",
+            "cpu_sec": cpu_by_pid.get(int(p["pid"]), 0.0),
+            "cmdline": str(p.get("cmdline") or ""),
+        }
+        for p in procs
+    ]
+
+
+def _reap_runaway_solver_scratch_procs(
+    cfg: FleetConfig,
+    *,
+    max_cpu_sec: float = 60.0,
+    state: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Terminate verified runaway multiprocessing/scratch Python scripts strictly under workers/solver-*/."""
+    ws_workers = os.path.normcase(os.path.abspath(str(cfg.paths.workers_dir)))
+    procs = _list_procs_with_cpu()
+    if not procs:
+        return []
+    by_pid = {int(p["pid"]): p for p in procs}
+    my_pid = os.getpid()
+    cur_now = time.time() if now is None else float(now)
+    reaped: list[dict[str, Any]] = []
+    nudged_workers: set[str] = set()
+    nudge_map = state.setdefault("last_scratch_hog_nudge", {}) if isinstance(state, dict) else {}
+
+    for p in procs:
+        pid = int(p["pid"])
+        if pid <= 0 or pid == my_pid:
+            continue
+        cmd = str(p.get("cmdline") or "")
+        low_cmd = cmd.lower()
+        is_mp = "multiprocessing.spawn" in low_cmd
+        is_py_scratch = ("python" in str(p.get("name") or "").lower() or "python" in low_cmd) and bool(
+            _SCRATCH_WORKER_RE.search(cmd)
+        )
+        if not (is_mp or is_py_scratch):
+            continue
+        cpu_sec = float(p.get("cpu_sec") or 0.0)
+        if cpu_sec < max_cpu_sec:
+            continue
+        # Strictly verify ancestry/path belongs to this workspace's workers/solver-<w>/ tree.
+        worker_id = ""
+        cur: dict[str, Any] | None = p
+        for _ in range(8):
+            if cur is None:
+                break
+            c_cmd = str(cur.get("cmdline") or "")
+            m_w = _SCRATCH_WORKER_RE.search(c_cmd)
+            if m_w and ws_workers in os.path.normcase(c_cmd):
+                worker_id = m_w.group(1).lower()
+                break
+            ppid = int(cur.get("ppid") or 0)
+            cur = by_pid.get(ppid) if ppid and ppid != int(cur["pid"]) else None
+        if not worker_id:
+            continue
+        start_id = process_start_id(pid)
+        if not start_id:
+            continue
+        try:
+            terminate_process_tree(pid, expected_start_id=start_id, grace_sec=1.0)
+        except Exception:
+            continue
+        entry = {"pid": pid, "worker": worker_id, "cpu_sec": round(cpu_sec, 1), "kind": "mp_spawn" if is_mp else "scratch_py"}
+        reaped.append(entry)
+        try:
+            log_event(
+                cfg,
+                "hygiene",
+                "hygiene_reap_scratch_hog",
+                touch_hb=False,
+                target_worker=worker_id,
+                pid=pid,
+                cpu_sec=entry["cpu_sec"],
+                kind=entry["kind"],
+            )
+        except Exception:
+            pass
+        if worker_id in cfg.worker_names and worker_id not in nudged_workers:
+            last_n = _finite_float(nudge_map.get(worker_id), 0.0, min_value=0.0)
+            if (cur_now - last_n) >= _SCRATCH_HOG_NUDGE_COOLDOWN_SEC:
+                try:
+                    post_inbox_message(
+                        cfg,
+                        worker_id,
+                        (
+                            f"Hygiene stopped a local Python scratch process (PID {pid}, {entry['cpu_sec']:.0f}s CPU). "
+                            "Do NOT create local virtualenvs or run multi-core/multiprocessing brute-force scripts on the host PC; "
+                            "keep local scratch checks single-process and under 15 seconds."
+                        ),
+                        sender="hygiene",
+                        severity="warn",
+                    )
+                    nudge_map[worker_id] = round(cur_now, 2)
+                    nudged_workers.add(worker_id)
+                except Exception:
+                    pass
+    return reaped
 
 
 def _worker_record_identity(we: dict[str, Any], rec_obj: dict[str, Any] | None) -> str:
@@ -5296,6 +5486,17 @@ def run_hygiene_tick(
                                     )
                 except Exception as exc:
                     _record_tick_error(tick_errors, warnings, "mcp_auto_restart", exc)
+
+                try:
+                    from .daemon_ctl import list_managed_daemon_records as _list_recs
+
+                    if any(
+                        rec.get("running") and rec.get("category") == "pool"
+                        for rec in _list_recs(cfg, include_core=False, include_overseers=False)
+                    ):
+                        _reap_runaway_solver_scratch_procs(cfg, max_cpu_sec=60.0, state=st, now=now)
+                except Exception as exc:
+                    _record_tick_error(tick_errors, warnings, "scratch_hog_reap", exc)
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "cooldowns_prune", exc)
 

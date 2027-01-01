@@ -2815,6 +2815,21 @@ def resolve_console_python(executable: str | None = None) -> str:
     return exe
 
 
+def resolve_windowless_python(executable: str | None = None) -> str:
+    """Return windowless Python executable (maps Windows `python.exe` to sibling `pythonw.exe` when safe)."""
+    exe = str(executable or sys.executable or "python")
+    if sys.platform == "win32":
+        p = Path(exe)
+        if p.name.lower() == "python.exe":
+            sibling = p.with_name("pythonw.exe")
+            try:
+                if sibling.is_file() and not is_link_or_junction(sibling):
+                    return str(sibling)
+            except OSError:
+                pass
+    return exe
+
+
 def _is_bundle_runtime_layout(raw_exe: str) -> bool:
     """Return True if `raw_exe` sits inside a portable bundle runtime layout without dereferencing symlinks."""
     if not raw_exe:
