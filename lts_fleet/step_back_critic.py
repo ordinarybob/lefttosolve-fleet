@@ -23,11 +23,13 @@ from .resources import hidden_subprocess_kwargs
 VERDICT_FILENAME = "step_back_verdict.json"
 HISTORY_FILENAME = "step_back_history.jsonl"
 CRITIC_LOCK_FILENAME = ".step_back_critic.lock"
+FAILURE_FILENAME = "step_back_failure.json"
 
 TRIGGER_BUNDLES = 50
 TRIGGER_RESCUES = 100
 TRIGGER_ACTIVE_SEC = 7200.0
 MIN_COOLDOWN_SEC = 1800.0
+FAILURE_COOLDOWN_SEC = 900.0
 
 DEFAULT_CLAUDE_CRITIC_MODEL = "claude-fable-5-2"
 DEFAULT_CRITIC_EFFORT = "high"
@@ -71,6 +73,57 @@ def _history_path(cfg: FleetConfig) -> Path:
 
 def _critic_lock_path(cfg: FleetConfig) -> Path:
     return cfg.paths.claims_dir / CRITIC_LOCK_FILENAME
+
+
+def _failure_path(cfg: FleetConfig) -> Path:
+    return cfg.paths.claims_dir / FAILURE_FILENAME
+
+
+def _load_critic_failure_state(cfg: FleetConfig) -> dict[str, Any]:
+    fp = _failure_path(cfg)
+    if not fp.is_file() or is_link_or_junction(fp):
+        return {}
+    try:
+        obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _record_critic_failure(
+    cfg: FleetConfig,
+    error: Exception | str,
+    *,
+    runner: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    prev = _load_critic_failure_state(cfg)
+    prev_count = int(prev.get("fail_count") or 0)
+    err_txt = str(error or "unknown error").strip()[:500]
+    rec = {
+        "ts": utc_now_iso(),
+        "ts_epoch": round(float(now if now is not None else time.time()), 2),
+        "fail_count": prev_count + 1,
+        "error": err_txt,
+        "runner": {
+            "harness": str((runner or {}).get("harness") or ""),
+            "model": str((runner or {}).get("model") or ""),
+            "effort": str((runner or {}).get("effort") or ""),
+        },
+    }
+    fp = _failure_path(cfg)
+    if not is_link_or_junction(fp):
+        atomic_write_text(fp, json.dumps(rec, indent=2, allow_nan=False) + "\n")
+    return rec
+
+
+def _clear_critic_failure(cfg: FleetConfig) -> None:
+    fp = _failure_path(cfg)
+    if fp.is_file() and not is_link_or_junction(fp):
+        try:
+            fp.unlink()
+        except OSError:
+            pass
 
 
 def _anonymize_text(text: str, *, max_chars: int = 1200) -> str:
@@ -944,6 +997,10 @@ def should_spawn_critic(
         return False
     eff_state = state if isinstance(state, dict) else overseer._load_overseer_state(cfg)
     eff_now = float(now) if now is not None else time.time()
+    fail_st = _load_critic_failure_state(cfg)
+    fail_ep = float(fail_st.get("ts_epoch") or 0.0)
+    if fail_ep > 0.0 and (eff_now - fail_ep) < FAILURE_COOLDOWN_SEC:
+        return False
     trig = evaluate_critic_trigger(cfg, state=eff_state, now=eff_now)
     if not trig["due"]:
         return False
@@ -1082,6 +1139,12 @@ def run_step_back_critic(
             return {"ok": False, "reason": "already_running"}
 
         now = time.time()
+        if not force and not dry_run:
+            fail_st = _load_critic_failure_state(cfg)
+            fail_ep = float(fail_st.get("ts_epoch") or 0.0)
+            if fail_ep > 0.0 and (now - fail_ep) < FAILURE_COOLDOWN_SEC:
+                return {"ok": False, "reason": "failure_cooldown", "last_failure": fail_st}
+
         state = overseer._load_overseer_state(cfg)
         total_b, total_r = _count_totals(cfg)
         trig = evaluate_critic_trigger(
@@ -1111,40 +1174,58 @@ def run_step_back_critic(
             }
 
         if not runner["harness"]:
+            _record_critic_failure(cfg, "no_critic_harness_available", runner=runner, now=now)
+            log_event(cfg, "step_back_critic", "step_back_critic_failed", touch_hb=False, error="no_critic_harness_available")
             return {"ok": False, "reason": "no_critic_harness_available", "trigger": trig}
 
         caller = invoke_fn or invoke_blind_critic_cli
-        raw_verdict = caller(
-            cfg,
-            packet["prompt"],
-            harness=runner["harness"],
-            binary=runner["binary"],
-            model=runner["model"],
-            effort=runner["effort"],
-        )
-        scored = score_critic_verdict(raw_verdict, packet)
-        verdict: dict[str, Any] = {
-            "ts": utc_now_iso(),
-            "ts_epoch": round(now, 2),
-            "trigger": trig,
-            "majority_harness": packet.get("majority_harness", ""),
-            "harness_counts": packet.get("harness_counts") or {},
-            "runner": {
-                "harness": runner["harness"],
-                "model": runner["model"],
-                "effort": runner["effort"],
-            },
-            **scored,
-        }
+        try:
+            raw_verdict = caller(
+                cfg,
+                packet["prompt"],
+                harness=runner["harness"],
+                binary=runner["binary"],
+                model=runner["model"],
+                effort=runner["effort"],
+            )
+            scored = score_critic_verdict(raw_verdict, packet)
+            verdict: dict[str, Any] = {
+                "ts": utc_now_iso(),
+                "ts_epoch": round(now, 2),
+                "trigger": trig,
+                "majority_harness": packet.get("majority_harness", ""),
+                "harness_counts": packet.get("harness_counts") or {},
+                "runner": {
+                    "harness": runner["harness"],
+                    "model": runner["model"],
+                    "effort": runner["effort"],
+                },
+                **scored,
+            }
 
-        feedback = apply_critic_feedback(cfg, verdict)
-        verdict["feedback"] = feedback
+            feedback = apply_critic_feedback(cfg, verdict)
+            verdict["feedback"] = feedback
 
-        atomic_write_text(_verdict_path(cfg), json.dumps(verdict, indent=2, allow_nan=False) + "\n")
-        hp = _history_path(cfg)
-        if not is_link_or_junction(hp):
-            with hp.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(verdict, allow_nan=False) + "\n")
+            atomic_write_text(_verdict_path(cfg), json.dumps(verdict, indent=2, allow_nan=False) + "\n")
+            hp = _history_path(cfg)
+            if not is_link_or_junction(hp):
+                with hp.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(verdict, allow_nan=False) + "\n")
+        except Exception as exc:
+            _record_critic_failure(cfg, exc, runner=runner, now=now)
+            err_msg = str(exc)[:400]
+            log_event(
+                cfg,
+                "step_back_critic",
+                "step_back_critic_failed",
+                touch_hb=False,
+                harness=runner.get("harness", ""),
+                model=runner.get("model", ""),
+                error=err_msg,
+            )
+            return {"ok": False, "reason": "critic_failed", "error": err_msg, "trigger": trig}
+
+        _clear_critic_failure(cfg)
 
         health = str(verdict.get("health") or "GREEN")
         severity = "urgent" if health == "RED" else ("warn" if health == "YELLOW" else "info")

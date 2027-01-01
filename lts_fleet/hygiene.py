@@ -6347,14 +6347,26 @@ def run_hygiene_tick(
                         "overseer",
                         "step-back-critic",
                     ]
-                    subprocess.Popen(
-                        critic_cmd,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        cwd=str(cfg.paths.root),
-                        **hidden_subprocess_kwargs(),
-                    )
+                    cfg.paths.daemon_logs_dir.mkdir(parents=True, exist_ok=True)
+                    critic_log_path = cfg.paths.daemon_logs_dir / "step_back_critic.log"
+                    log_fh = None
+                    try:
+                        if not is_link_or_junction(critic_log_path):
+                            mode = "w" if (critic_log_path.is_file() and critic_log_path.stat().st_size > 1_048_576) else "a"
+                            log_fh = critic_log_path.open(mode, encoding="utf-8", errors="replace")
+                            log_fh.write(f"\n=== step-back-critic spawn @ {utc_now_iso()} ===\n")
+                            log_fh.flush()
+                        subprocess.Popen(
+                            critic_cmd,
+                            stdin=subprocess.DEVNULL,
+                            stdout=(log_fh if log_fh is not None else subprocess.DEVNULL),
+                            stderr=(subprocess.STDOUT if log_fh is not None else subprocess.DEVNULL),
+                            cwd=str(cfg.paths.root),
+                            **hidden_subprocess_kwargs(),
+                        )
+                    finally:
+                        if log_fh is not None:
+                            log_fh.close()
                     step_back_critic_spawned = True
                     log_event(cfg, "hygiene", "step_back_critic_spawned", touch_hb=False)
         except Exception as exc:

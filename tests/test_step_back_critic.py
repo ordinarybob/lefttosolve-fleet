@@ -382,6 +382,50 @@ class StepBackCriticAndGuardsTests(unittest.TestCase):
         self.assertIn("critic_red_open-core_parking", repeat_cats)
         self.assertIn("critic_rescue_bloat", repeat_cats)
 
+    def test_critic_failure_records_cooldown_event_and_prevents_respawn_loop(self) -> None:
+        from unittest import mock
+
+        def _boom(_cfg, _prompt, **_kw):
+            raise RuntimeError("cli exited 2: bad flag")
+
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="fake-bin"):
+            res = step_back_critic.run_step_back_critic(self.cfg, force=True, invoke_fn=_boom)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "critic_failed")
+        self.assertIn("bad flag", res["error"])
+        fp = self.cfg.paths.claims_dir / "step_back_failure.json"
+        self.assertTrue(fp.is_file())
+        fail_obj = json.loads(fp.read_text(encoding="utf-8"))
+        self.assertEqual(fail_obj["fail_count"], 1)
+        self.assertIn("bad flag", fail_obj["error"])
+        ev_text = self.cfg.paths.events_file.read_text(encoding="utf-8")
+        self.assertIn("step_back_critic_failed", ev_text)
+
+        # Suppress immediate respawns during failure cooldown
+        self.assertFalse(
+            step_back_critic.should_spawn_critic(self.cfg, now=float(fail_obj["ts_epoch"]) + 60.0)
+        )
+        # Non-forced call also refuses during failure cooldown
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="fake-bin"):
+            res_cd = step_back_critic.run_step_back_critic(self.cfg, force=False, invoke_fn=_boom)
+        self.assertFalse(res_cd["ok"])
+        self.assertEqual(res_cd["reason"], "failure_cooldown")
+
+        # Successful forced run clears the failure state
+        def _ok(_cfg, _prompt, **_kw):
+            return {
+                "bundles": [],
+                "rescues": [],
+                "pathology": "none",
+                "summary": "Clean.",
+                "recommended_adjustments": [],
+            }
+
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="fake-bin"):
+            res_ok = step_back_critic.run_step_back_critic(self.cfg, force=True, invoke_fn=_ok)
+        self.assertTrue(res_ok["ok"])
+        self.assertFalse(fp.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
