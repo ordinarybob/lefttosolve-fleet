@@ -2211,6 +2211,11 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             )
         length = int(raw_len)
         if length > max_bytes:
+            if length <= 65536:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
             raise _HttpRequestError(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 f"Request body exceeds {max_bytes} byte limit.",

@@ -1406,7 +1406,7 @@ class TestDevTelemetry(unittest.TestCase):
 
         # 3. Real HTTP 429 in dead worker log -> enforce_quota_policy instead of blind restart
         with (
-            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True, log_p=quota_log)),
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True, e_stale=True, log_p=quota_log)),
             mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
             mock.patch.object(dispatch_mod, "start_pool_workers") as m_start3,
             mock.patch.object(dispatch_mod, "enforce_quota_policy", return_value={"ok": True}) as m_quota3,

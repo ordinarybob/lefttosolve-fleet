@@ -201,7 +201,7 @@ class TestResourceGovernance(unittest.TestCase):
     def test_reap_runaway_solver_scratch_procs_is_strictly_scoped(self) -> None:
         w = self.cfg.worker_names[0]
         ws_script = str(self.cfg.paths.workers_dir / f"solver-{w}" / "scratch" / "gp" / "pairs.py")
-        other_script = r"C:\OtherWorkspace\workers\solver-a\scratch\job.py"
+        other_script = r"C:\ws\other\workers\solver-a\scratch\job.py"
         fake_procs = [
             {"pid": 50001, "ppid": 49999, "name": "python.exe", "cpu_sec": 120.0, "cmdline": 'python.exe -c "from multiprocessing.spawn import spawn_main"'},
             {"pid": 49999, "ppid": 100, "name": "python.exe", "cpu_sec": 5.0, "cmdline": f"python.exe {ws_script}"},

@@ -332,10 +332,16 @@ class FleetCoreTests(unittest.TestCase):
         with mock.patch("lts_fleet.resources.sys.platform", "linux"):
             self.assertNotIn("preexec_fn", subprocess_priority_kwargs(b_bal))
         with mock.patch("lts_fleet.resources.sys.platform", "win32"):
+            kw = subprocess_priority_kwargs(b_max)
             self.assertEqual(
-                subprocess_priority_kwargs(b_max),
-                {"creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))},
+                kw.get("creationflags"),
+                int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)),
             )
+            if hasattr(subprocess, "STARTUPINFO"):
+                si = kw.get("startupinfo")
+                self.assertIsNotNone(si)
+                self.assertTrue(si.dwFlags & int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)))
+                self.assertEqual(si.wShowWindow, 0)
 
         # run_managed_subprocess kills grandchild tree promptly on timeout without hanging
         script = (

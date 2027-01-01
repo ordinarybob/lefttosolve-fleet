@@ -923,7 +923,7 @@ def lock_owner_status(
     pid = _parse_meta_pid(meta)
     if pid <= 0:
         return "dead"
-    if require_verified_identity and is_protected_pid(pid):
+    if require_verified_identity and pid <= 1:
         return "dead"
 
     rec_boot = str(meta.get("boot_id") or "").strip()
