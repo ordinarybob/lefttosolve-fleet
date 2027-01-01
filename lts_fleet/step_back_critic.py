@@ -933,15 +933,23 @@ def invoke_blind_critic_cli(
                 "--skip-git-repo-check",
                 "-s",
                 "read-only",
-                "--ephemeral",
-                "--no-read-memories",
-                "-c",
-                "mcp_servers.lefttosolve-fleet.enabled=false",
-                "-c",
-                "mcp_servers.lefttosolve-fleet-shared.enabled=false",
-                "-c",
-                f"model_reasoning_effort={effort}",
             ]
+            if dispatch._codex_supports_flag(binary, "--ephemeral"):
+                cmd.append("--ephemeral")
+            if dispatch._codex_supports_flag(binary, "--no-read-memories"):
+                cmd.append("--no-read-memories")
+            if dispatch._codex_supports_flag(binary, "--ignore-user-config"):
+                cmd.append("--ignore-user-config")
+            else:
+                cmd.extend(["-c", "mcp_servers={}"])
+            if dispatch._codex_supports_flag(binary, "--effort"):
+                cmd.extend(["--effort", effort])
+            else:
+                cmd.extend(["-c", f"model_reasoning_effort={effort}"])
+            if dispatch._codex_supports_flag(binary, "--output-schema"):
+                schema_path = empty_dir / "critic_schema.json"
+                schema_path.write_text(_CRITIC_JSON_SCHEMA, encoding="utf-8")
+                cmd.extend(["--output-schema", str(schema_path)])
             if model and model.lower() != "default":
                 cmd.extend(["-m", model])
             cmd.extend(["-C", str(empty_dir), "-"])

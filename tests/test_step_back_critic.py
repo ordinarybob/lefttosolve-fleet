@@ -426,6 +426,61 @@ class StepBackCriticAndGuardsTests(unittest.TestCase):
         self.assertTrue(res_ok["ok"])
         self.assertFalse(fp.exists())
 
+    def test_invoke_blind_critic_cli_codex_uses_ignore_user_config_and_no_broken_mcp_keys(self) -> None:
+        from unittest import mock
+        from pathlib import Path
+        from lts_fleet.harnesses import dispatch
+
+        valid_out = json.dumps(
+            {
+                "bundles": [],
+                "rescues": [],
+                "pathology": "none",
+                "summary": "ok",
+                "recommended_adjustments": [],
+            }
+        )
+        seen_cmds: list[list[str]] = []
+        schema_exists_at_call: list[bool] = []
+
+        def _fake_run(cmd, **_kw):
+            seen_cmds.append(list(cmd))
+            if "--output-schema" in cmd:
+                sp = Path(cmd[cmd.index("--output-schema") + 1])
+                schema_exists_at_call.append(sp.is_file())
+            return mock.Mock(returncode=0, stdout=valid_out, stderr="")
+
+        with mock.patch.object(dispatch, "_resolve_win_cmd_wrapper", return_value=["codex.exe"]), \
+             mock.patch.object(dispatch, "_codex_supports_flag", return_value=True), \
+             mock.patch("lts_fleet.step_back_critic.subprocess.run", side_effect=_fake_run):
+            out = step_back_critic.invoke_blind_critic_cli(
+                self.cfg, "prompt", harness="codex", binary="codex.exe", model="default", effort="xhigh"
+            )
+        self.assertEqual(out["pathology"], "none")
+        cmd1 = seen_cmds[0]
+        for flag in ("--ephemeral", "--no-read-memories", "--ignore-user-config", "--effort", "--output-schema"):
+            self.assertIn(flag, cmd1)
+        self.assertEqual(cmd1[cmd1.index("--effort") + 1], "xhigh")
+        self.assertEqual(schema_exists_at_call, [True])
+        joined1 = " ".join(cmd1)
+        self.assertNotIn("mcp_servers.lefttosolve-fleet", joined1)
+        self.assertNotIn("model_reasoning_effort", joined1)
+
+        with mock.patch.object(dispatch, "_resolve_win_cmd_wrapper", return_value=["codex.exe"]), \
+             mock.patch.object(dispatch, "_codex_supports_flag", return_value=False), \
+             mock.patch("lts_fleet.step_back_critic.subprocess.run", side_effect=_fake_run):
+            step_back_critic.invoke_blind_critic_cli(
+                self.cfg, "prompt", harness="codex", binary="codex.exe", model="gpt-6.3-astra", effort="high"
+            )
+        cmd2 = seen_cmds[1]
+        joined2 = " ".join(cmd2)
+        self.assertIn("mcp_servers={}", joined2)
+        self.assertIn("model_reasoning_effort=high", joined2)
+        self.assertNotIn("mcp_servers.lefttosolve-fleet", joined2)
+        self.assertNotIn("--ignore-user-config", cmd2)
+        self.assertNotIn("--output-schema", cmd2)
+        self.assertIn("-m", cmd2)
+
 
 if __name__ == "__main__":
     unittest.main()

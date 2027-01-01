@@ -2014,7 +2014,14 @@ def _codex_supported_exec_flags(binary: str) -> frozenset[str]:
         combined = f"{res.stdout or ''}\n{res.stderr or ''}"
         if res.returncode == 0:
             probe_ok = True
-            for cand in ("--trust", "--ephemeral", "--no-read-memories"):
+            for cand in (
+                "--trust",
+                "--ephemeral",
+                "--no-read-memories",
+                "--ignore-user-config",
+                "--effort",
+                "--output-schema",
+            ):
                 if cand in combined:
                     flags.add(cand)
     except (OSError, subprocess.SubprocessError, ValueError):
