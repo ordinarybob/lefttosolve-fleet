@@ -120,13 +120,37 @@
     const max = spec && Number.isFinite(Number(spec.max)) ? Number(spec.max) : fallbackMax;
     return { min, max };
   }
+  function effectiveFallbackLocal(be) {
+    if (!be || typeof be !== "object") return true;
+    const opts = be.options && typeof be.options === "object" && !Array.isArray(be.options) ? be.options : null;
+    if (opts && typeof opts.fallback_local === "boolean") {
+      return opts.fallback_local;
+    }
+    if (typeof be.fallback_local === "boolean") {
+      return be.fallback_local;
+    }
+    return true;
+  }
   function isBackendRemoteOnly(be) {
     if (!be || typeof be !== "object") return false;
     const prov = String(be.provider || "local").trim().toLowerCase();
-    if (prov === "local") return false;
-    const nodes = Array.isArray(be.nodes) ? be.nodes : [];
-    if (nodes.length > 0) {
-      return !nodes.some((n) => n && String(n.transport || "").trim().toLowerCase() === "local");
+    if (!prov || prov === "local") return false;
+    if (effectiveFallbackLocal(be)) return false;
+    if (prov === "hybrid") {
+      const nodes = be.nodes;
+      if (!Array.isArray(nodes)) return false;
+      if (nodes.length === 0) return true;
+      for (const n of nodes) {
+        if (!n || typeof n !== "object") continue;
+        const tr = n.transport;
+        if (tr === null || tr === undefined || (typeof tr === "string" && !tr.trim())) {
+          return false;
+        }
+        if (typeof tr === "string" && tr.trim().toLowerCase() === "local") {
+          return false;
+        }
+      }
+      return true;
     }
     return true;
   }
@@ -224,6 +248,7 @@
       status: null,
       check: null,
       settings: null,
+      pendingSettings: {},
       loading: false,
       syncing: false,
       error: "",
@@ -273,6 +298,7 @@
     closedFeedGroups: new Set(),
     solversAutoCollapseCooldown: true,
     solverCollapsedHarnesses: new Set(),
+    solverAutoCollapsedHarnesses: new Set(),
     solverHarnessPrevCooling: new Map(),
     solverManualOverrides: new Set(),
     feedViewMode: new Map(),
@@ -361,6 +387,7 @@
     provTimer: null,
     provLogOffset: 0,
     provJobId: "",
+    provTargetWorkspace: "",
     provPollErrors: 0,
     provPollSeq: 0,
     provCheckReqSeq: 0,
@@ -389,7 +416,11 @@
     backendHealthReqSeq: 0,
     promptsReqSeq: 0,
     settingsReqSeq: 0,
+    settingsSaveSeq: 0,
     inboxReqSeq: 0,
+    cargoReqSeq: 0,
+    cargoPackReqSeq: 0,
+    armadaReqSeq: 0,
   };
 
   // ---------- Helpers ----------
@@ -551,15 +582,20 @@
     }
   }
 
-  function tryHydrateCachedOverview() {
+  function tryHydrateCachedOverview(expectedWorkspace = "") {
     try {
       const raw = safeStorageGet(window.sessionStorage, OVERVIEW_CACHE_KEY);
       if (!raw) return false;
       const parsed = JSON.parse(raw);
       if (!parsed || !parsed.data || typeof parsed.data !== "object") return false;
       if (Date.now() - Number(parsed.ts || 0) > 10 * 60 * 1000) return false;
-      if (parsed.data.workspace_root && !state.workspaceRoot) {
-        state.workspaceRoot = String(parsed.data.workspace_root);
+      const cachedWs = String(parsed.data.workspace_root || "").trim();
+      const wantWs = String(expectedWorkspace || "").trim();
+      if (wantWs && (!cachedWs || cachedWs.toLowerCase() !== wantWs.toLowerCase())) {
+        return false;
+      }
+      if (cachedWs && !state.workspaceRoot) {
+        state.workspaceRoot = cachedWs;
       }
       state.overview = parsed.data;
       renderOverview(parsed.data, { fromCache: true });
@@ -574,6 +610,7 @@
     const wasExpired = state.sessionExpired;
     authToken = "";
     safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
+    safeStorageRemove(window.sessionStorage, OVERVIEW_CACHE_KEY);
     state.sessionExpired = true;
     state.disconnected = true;
     clearBootPending();
@@ -671,8 +708,18 @@
     "/api/auth/exchange",
     "/api/workspace/switch",
     "/api/wizard/provision",
+    "/api/wizard/provision/cancel",
     "/api/dev/client-error",
     "/api/shutdown",
+  ]);
+
+  const WORKSPACE_SCOPED_GET_ROUTES = new Set([
+    "/api/cargo/scan",
+    "/api/cargo-pack/status",
+    "/api/cargo-pack/check",
+    "/api/armada/topology",
+    "/api/armada/findings",
+    "/api/armada/waves",
   ]);
 
   const AUTH_EXEMPT_ROUTES = new Set([
@@ -697,12 +744,12 @@
     if (needsAuth) {
       headers["X-LTS-Token"] = authToken;
     }
-    if (
-      upperMethod === "POST" &&
+    const sendWorkspaceHeader =
       state.workspaceRoot &&
-      !WORKSPACE_EXEMPT_POST_ROUTES.has(routePath)
-    ) {
-      headers["X-LTS-Workspace"] = state.workspaceRoot;
+      ((upperMethod === "POST" && !WORKSPACE_EXEMPT_POST_ROUTES.has(routePath)) ||
+        (upperMethod === "GET" && WORKSPACE_SCOPED_GET_ROUTES.has(routePath)));
+    if (sendWorkspaceHeader) {
+      headers["X-LTS-Workspace"] = encodeURIComponent(state.workspaceRoot);
     }
 
     const opts = {
@@ -810,11 +857,16 @@
       if (state.activeTab === "wizard") await loadWizardData();
       else if (state.activeTab === "prompts") await loadPrompts(false);
       else if (state.activeTab === "settings") await loadSettings(true);
+      else if (state.activeTab === "armada") await refreshArmadaTab();
       await checkActiveProvisionJob();
     } else if (kind === "config") {
       state.doctor = null;
       if (!state.settingsDirty) {
-        await loadSettings(true);
+        await loadSettings(true, { respectEditSeq: true });
+      } else {
+        showSettingsConflictBanner(
+          "Configuration changed elsewhere — your unsaved edits were kept. Reload from disk before saving."
+        );
       }
       if (state.activeTab === "wizard") {
         await loadWizardData();
@@ -1263,9 +1315,12 @@
     }
     authToken = "";
     safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
+    safeStorageRemove(window.sessionStorage, OVERVIEW_CACHE_KEY);
     safeStorageRemove(window.localStorage, SYNC_CHANNEL_NAME);
     const qBtn = $("btn-quit-gui");
     if (qBtn) qBtn.disabled = true;
+    const rBtn = $("btn-refresh-now");
+    if (rBtn) rBtn.disabled = true;
     setText("sync-indicator", "Server stopped");
     showDisconnectBanner(SERVER_STOPPED_MSG, {
       title: "GUI Server Stopped",
@@ -1305,6 +1360,7 @@
         if (state.activeTab === "wizard") await loadWizardData();
         else if (state.activeTab === "prompts") await loadPrompts(false);
         else if (state.activeTab === "settings") await loadSettings(true);
+        else if (state.activeTab === "armada") await refreshArmadaTab();
         await checkActiveProvisionJob();
       }
       return;
@@ -1317,12 +1373,16 @@
         if (!state.settingsDirty && state.settings && state.settings.config) {
           state.settings.config.aggressiveness = msg.aggressiveness;
         }
-        if (state.settingsDirty && !state.settingsTouchedAgg) {
-          setVal("set-agg", msg.aggressiveness);
-        }
+      }
+      if (state.settingsDirty) {
+        showSettingsConflictBanner(
+          "Speed mode changed in another tab — your unsaved edits were kept. Reload from disk before saving."
+        );
       }
       await refreshOverview({ silent: true, force: true });
-      if (state.activeTab === "settings" && !state.settingsDirty) await loadSettings(true);
+      if (state.activeTab === "settings" && !state.settingsDirty) {
+        await loadSettings(true, { respectEditSeq: true });
+      }
       if (state.activeTab === "prompts") await loadPrompts(false);
       return;
     }
@@ -1330,11 +1390,19 @@
     if (msg.kind === "config_saved" || msg.kind === "provision_done") {
       state.prompts = null;
       state.doctor = null;
-      if (msg.kind === "provision_done") {
+      if (!state.settingsDirty && msg.kind === "provision_done") {
         toggleHidden("settings-reload-banner", true);
+      } else if (state.settingsDirty) {
+        showSettingsConflictBanner(
+          msg.kind === "provision_done"
+            ? "Workspace setup completed in another tab — your unsaved Settings edits were kept. Reload from disk before saving."
+            : "Settings were saved in another tab — your unsaved edits were kept. Reload from disk before saving."
+        );
       }
       await refreshOverview({ silent: true, force: true });
-      if (state.activeTab === "settings" && !state.settingsDirty) await loadSettings(true);
+      if (state.activeTab === "settings" && !state.settingsDirty) {
+        await loadSettings(true, { respectEditSeq: true });
+      }
       if (state.activeTab === "prompts") await loadPrompts(false);
       if (state.activeTab === "wizard") await loadWizardData();
       return;
@@ -1354,6 +1422,7 @@
         applyServerUiPrefs(incoming, {
           respectPending: true,
           msgTs: Number(msg.ts || 0),
+          keyTs: msg.key_ts && typeof msg.key_ts === "object" ? msg.key_ts : null,
         });
       }
     }
@@ -1388,6 +1457,7 @@
   const UI_PREFS_RETRY_MS = 5000;
   const UI_PREFS_MAX_RETRIES = 3;
   let pendingUiPrefs = {};
+  let pendingUiPrefsTs = {};
   let uiPrefsSaveTimer = null;
   let uiPrefsRetryTimer = null;
   let uiPrefsRetryCount = 0;
@@ -1400,6 +1470,15 @@
   function nextUiPrefsTs() {
     uiPrefsLastTs = Math.max(Date.now(), uiPrefsLastTs + 1);
     return uiPrefsLastTs;
+  }
+
+  function mergeFailedUiPrefs(payload, payloadTs) {
+    Object.keys(payload).forEach((k) => {
+      if (!Object.prototype.hasOwnProperty.call(pendingUiPrefs, k)) {
+        pendingUiPrefs[k] = payload[k];
+        pendingUiPrefsTs[k] = payloadTs[k] || nextUiPrefsTs();
+      }
+    });
   }
 
   async function flushPendingUiPrefs({ keepalive = false } = {}) {
@@ -1416,8 +1495,10 @@
     if (uiPrefsInFlight && !keepalive) return;
 
     const payload = { ...pendingUiPrefs };
+    const payloadTs = { ...pendingUiPrefsTs };
     pendingUiPrefs = {};
-    const sendTs = nextUiPrefsTs();
+    pendingUiPrefsTs = {};
+    const maxKeyTs = keys.reduce((m, k) => Math.max(m, Number(payloadTs[k] || 0)), 0) || nextUiPrefsTs();
     const trackInFlight = !uiPrefsInFlight;
     if (trackInFlight) uiPrefsInFlight = true;
     let succeeded = false;
@@ -1429,7 +1510,7 @@
         keepalive ? { keepalive: true } : {}
       );
       if (!ok || !data || data.ok === false) {
-        pendingUiPrefs = { ...payload, ...pendingUiPrefs };
+        mergeFailedUiPrefs(payload, payloadTs);
       } else {
         succeeded = true;
         uiPrefsRetryCount = 0;
@@ -1442,13 +1523,13 @@
         broadcastSync("ui_prefs_changed", {
           patch,
           seq: ++uiPrefsSeq,
-          ts: sendTs,
+          ts: maxKeyTs,
+          key_ts: payloadTs,
           ui_prefs: data.ui_prefs,
         });
       }
     } catch (_e) {
-      // Re-merge failed keys underneath any newer local edits so next save retries them
-      pendingUiPrefs = { ...payload, ...pendingUiPrefs };
+      mergeFailedUiPrefs(payload, payloadTs);
     } finally {
       if (trackInFlight) uiPrefsInFlight = false;
       if (
@@ -1478,6 +1559,7 @@
     Object.keys(patch).forEach((k) => {
       localUiPrefsDirty.add(k);
       uiPrefsKeyTs.set(k, ts);
+      pendingUiPrefsTs[k] = ts;
     });
     Object.assign(pendingUiPrefs, patch);
     uiPrefsRetryCount = 0;
@@ -1502,7 +1584,12 @@
     const respectLocalDirty = Boolean(opts.respectLocalDirty);
     const respectPending = Boolean(opts.respectPending);
     const msgTs = Number(opts.msgTs || 0);
-    const canApply = (key) => {
+    const keyTsMap = opts.keyTs && typeof opts.keyTs === "object" ? opts.keyTs : null;
+    const tsForKey = (key) => {
+      const kt = keyTsMap ? Number(keyTsMap[key] || 0) : 0;
+      return kt > 0 ? kt : msgTs;
+    };
+    const canApply = (key, commitTs = true) => {
       if (!Object.prototype.hasOwnProperty.call(prefs, key)) return false;
       if (
         respectLocalDirty &&
@@ -1513,10 +1600,11 @@
       if (respectPending && Object.prototype.hasOwnProperty.call(pendingUiPrefs, key)) {
         return false;
       }
-      if (msgTs > 0) {
+      const kTs = tsForKey(key);
+      if (kTs > 0) {
         const prevTs = uiPrefsKeyTs.get(key) || 0;
-        if (msgTs < prevTs) return false;
-        uiPrefsKeyTs.set(key, msgTs);
+        if (kTs < prevTs) return false;
+        if (commitTs) uiPrefsKeyTs.set(key, kTs);
       }
       return true;
     };
@@ -1539,7 +1627,20 @@
       applyHighContrast(prefs.high_contrast, { persist: true, skipServer: true });
     }
     if (canApply("solvers_auto_collapse_cooldown") && typeof prefs.solvers_auto_collapse_cooldown === "boolean") {
-      applySolversAutoCollapse(prefs.solvers_auto_collapse_cooldown, { persist: true, skipServer: true });
+      applySolversAutoCollapse(prefs.solvers_auto_collapse_cooldown, {
+        persist: true,
+        skipServer: true,
+        applyNow: prefs.solvers_auto_collapse_cooldown === true,
+      });
+    }
+    if (canApply("solver_collapsed_harnesses") && Array.isArray(prefs.solver_collapsed_harnesses)) {
+      state.solverCollapsedHarnesses.clear();
+      prefs.solver_collapsed_harnesses.forEach((hk) => {
+        const clean = String(hk || "").trim().toLowerCase();
+        if (clean) state.solverCollapsedHarnesses.add(clean);
+      });
+      saveCollapsedSolverHarnesses({ skipServer: true });
+      if (state.overview) renderOverview(state.overview);
     }
     let feedsChanged = false;
     if (canApply("overseer_feed_sort") && typeof prefs.overseer_feed_sort === "string") {
@@ -1626,7 +1727,9 @@
     }
     if (rightChanged) applyRailGeometry("right", { persist: false, skipServer: true });
     let layoutChanged = false;
-    if (canApply("overview_layout") && !state._draggingOverviewWindow) {
+    if (canApply("overview_layout", false) && !state._draggingOverviewWindow) {
+      const kTs = tsForKey("overview_layout");
+      if (kTs > 0) uiPrefsKeyTs.set("overview_layout", kTs);
       state.overviewLayout = normalizeOverviewLayout(prefs.overview_layout);
       safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
       applyOverviewLayout({ persist: false, skipServer: true });
@@ -1804,30 +1907,62 @@
     applyHighContrast(!cur, { persist: true });
   }
 
+  function collapsedHarnessesStorageKey() {
+    const ws = String(state.workspaceRoot || "").trim().toLowerCase();
+    return ws ? `lts_solvers_collapsed_harnesses:${shortHash(ws)}` : "lts_solvers_collapsed_harnesses";
+  }
+
   function loadCollapsedSolverHarnesses() {
     state.solverCollapsedHarnesses.clear();
+    state.solverAutoCollapsedHarnesses.clear();
     try {
-      const raw = safeStorageGet(window.localStorage, "lts_solvers_collapsed_harnesses");
-      if (!raw) return;
-      const arr = JSON.parse(raw);
-      if (Array.isArray(arr)) {
-        arr.forEach((hk) => {
-          const clean = String(hk || "").trim().toLowerCase();
-          if (clean) state.solverCollapsedHarnesses.add(clean);
-        });
+      const scopedKey = collapsedHarnessesStorageKey();
+      const raw =
+        safeStorageGet(window.localStorage, scopedKey) ||
+        safeStorageGet(window.localStorage, "lts_solvers_collapsed_harnesses");
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          arr.forEach((hk) => {
+            const clean = String(hk || "").trim().toLowerCase();
+            if (clean) state.solverCollapsedHarnesses.add(clean);
+          });
+        }
+      }
+      const autoRaw = safeStorageGet(window.localStorage, `${scopedKey}:auto`);
+      if (autoRaw) {
+        const autoArr = JSON.parse(autoRaw);
+        if (Array.isArray(autoArr)) {
+          autoArr.forEach((hk) => {
+            const clean = String(hk || "").trim().toLowerCase();
+            if (clean) state.solverAutoCollapsedHarnesses.add(clean);
+          });
+        }
       }
     } catch (_e) {
       // Ignore malformed storage entries
     }
   }
 
-  function saveCollapsedSolverHarnesses() {
+  function saveCollapsedSolverHarnesses(opts = {}) {
     try {
+      const scopedKey = collapsedHarnessesStorageKey();
+      const manualList = Array.from(state.solverCollapsedHarnesses).filter(
+        (hk) => !state.solverAutoCollapsedHarnesses.has(hk)
+      );
       safeStorageSet(
         window.localStorage,
-        "lts_solvers_collapsed_harnesses",
+        scopedKey,
         JSON.stringify(Array.from(state.solverCollapsedHarnesses))
       );
+      safeStorageSet(
+        window.localStorage,
+        `${scopedKey}:auto`,
+        JSON.stringify(Array.from(state.solverAutoCollapsedHarnesses))
+      );
+      // Keep manual collapse list workspace-scoped locally until ui_prefs backend schema supports syncing it.
+      void manualList;
+      void opts;
     } catch (_e) {
       // Ignore storage quota errors
     }
@@ -1854,13 +1989,14 @@
         if (isCooling) {
           if (!state.solverCollapsedHarnesses.has(hk)) {
             state.solverCollapsedHarnesses.add(hk);
+            state.solverAutoCollapsedHarnesses.add(hk);
             changed = true;
           }
           state.solverManualOverrides.delete(hk);
           state.closedFeedGroups.add(`solver:${hk}`);
         }
       });
-      if (changed) saveCollapsedSolverHarnesses();
+      if (changed) saveCollapsedSolverHarnesses({ skipServer: true });
       if (state.overview) renderOverview(state.overview);
     }
   }
@@ -1879,8 +2015,13 @@
     const hk = String(harnessKey || "").trim().toLowerCase();
     if (!hk) return;
     const nowCollapsed = !state.solverCollapsedHarnesses.has(hk);
-    if (nowCollapsed) state.solverCollapsedHarnesses.add(hk);
-    else state.solverCollapsedHarnesses.delete(hk);
+    if (nowCollapsed) {
+      state.solverCollapsedHarnesses.add(hk);
+      state.solverAutoCollapsedHarnesses.delete(hk);
+    } else {
+      state.solverCollapsedHarnesses.delete(hk);
+      state.solverAutoCollapsedHarnesses.delete(hk);
+    }
     state.solverManualOverrides.add(hk);
     saveCollapsedSolverHarnesses();
 
@@ -1908,13 +2049,18 @@
     state.backendHealthReqSeq += 1;
     state.promptsReqSeq += 1;
     state.settingsReqSeq += 1;
+    state.settingsSaveSeq += 1;
     state.logReqSeq += 1;
     state.inboxReqSeq += 1;
+    state.cargoReqSeq += 1;
+    state.cargoPackReqSeq += 1;
+    state.armadaReqSeq += 1;
     if (state.provTimer) {
       clearTimeout(state.provTimer);
       state.provTimer = null;
     }
     state.provJobId = "";
+    state.provTargetWorkspace = "";
     state.provLogOffset = 0;
     state.provPollErrors = 0;
     state.provPollSeq += 1;
@@ -1934,11 +2080,59 @@
     state.settingsEditSeq = 0;
     state.settingsRedactedNodeIds = new Set();
     state.settingsTouchedBackendNodes = false;
+    state.cargo = {
+      step: 1,
+      loading: false,
+      scan: null,
+      items: [],
+      title: "",
+      notes: "",
+      prepared: null,
+      reviewMode: "issue",
+      uploading: false,
+      uploadResult: null,
+      error: "",
+      targetRepo: "ordinarybob/lefttosolve-fleet-pack",
+    };
+    state.cargoPack = {
+      status: null,
+      check: null,
+      settings: null,
+      pendingSettings: {},
+      loading: false,
+      syncing: false,
+      error: "",
+    };
+    state.armada = {
+      active: false,
+      topology: null,
+      findings: [],
+      waves: [],
+      loading: false,
+      error: "",
+      lastEnroll: "",
+    };
+    setText("armada-join-code-text", "");
+    setText("armada-join-note", "");
+    toggleHidden("armada-join-note", true);
+    toggleHidden("armada-join-code-box", true);
+    const armJoinBox = $("armada-join-code-box");
+    if (armJoinBox) armJoinBox.hidden = true;
+    renderArmadaTab({}, [], []);
+    const settingsSaveReset = $("btn-settings-save");
+    if (settingsSaveReset) {
+      settingsSaveReset.disabled = false;
+      settingsSaveReset.textContent = "Save Settings";
+    }
+    const testBeReset = $("btn-test-backend");
+    if (testBeReset) testBeReset.disabled = false;
     state.doctor = null;
     state.harnesses = [];
     state.poolActionInFlight.clear();
     state.openFeedItems.clear();
     state.closedFeedGroups.clear();
+    state.solverCollapsedHarnesses.clear();
+    state.solverAutoCollapsedHarnesses.clear();
     state.solverHarnessPrevCooling.clear();
     state.solverManualOverrides.clear();
     state.feedViewMode.clear();
@@ -1951,7 +2145,9 @@
     if (
       state.activeModalId === "modal-log" ||
       state.activeModalId === "modal-inbox" ||
-      state.activeModalId === "modal-fleet"
+      state.activeModalId === "modal-fleet" ||
+      state.activeModalId === "modal-cargo" ||
+      state.activeModalId === "modal-load-cargo"
     ) {
       closeModal(state.activeModalId);
     }
@@ -1960,6 +2156,7 @@
     state.wizardSshReady = false;
     state.wizardSpeed = "balanced";
     state.wizardCompileMode = "local";
+    state.wizardSubmittersAuto = false;
     state.wizardElanHome = "";
     state.wizardSavedElanHome = "";
     state.wizardSavingStep1 = false;
@@ -2083,7 +2280,12 @@
       btn.classList.toggle("active", btn.dataset.tab === tab);
     });
     document.querySelectorAll(".tab-panel").forEach((panel) => {
-      panel.classList.toggle("active", panel.id === `panel-${tab}`);
+      const isActivePanel = panel.id === `panel-${tab}`;
+      panel.classList.toggle("active", isActivePanel);
+      if (isActivePanel && panel.id === "panel-armada") {
+        panel.classList.remove("hidden");
+        panel.hidden = false;
+      }
     });
     if (tab === "overview") refreshOverview({ silent: true, force: true });
     if (tab === "wizard") {
@@ -2124,8 +2326,7 @@
   }
 
   async function refreshOverview(opts = {}) {
-    if (state.sessionExpired || !authToken) return false;
-    if (state.serverStopped && !opts.allowWhenStopped) return false;
+    if (state.sessionExpired || state.serverStopped || !authToken) return false;
     if (state.pollInFlight && opts.silent && !opts.manual && !opts.force) return false;
 
     const reqSeq = ++state.overviewReqSeq;
@@ -2150,10 +2351,12 @@
       if (prevWs && state.workspaceRoot && prevWs !== state.workspaceRoot) {
         resetWorkspaceUiState();
         state.workspaceRoot = String(data.workspace_root);
+        loadCollapsedSolverHarnesses();
         toast(`Active workspace changed to ${state.workspaceRoot}`, "info");
         if (state.activeTab === "wizard") loadWizardData();
         else if (state.activeTab === "prompts") loadPrompts(false);
         else if (state.activeTab === "settings") loadSettings(true);
+        else if (state.activeTab === "armada") refreshArmadaTab();
       }
 
       const wasDisconnected = state.disconnected;
@@ -2260,51 +2463,54 @@
     const allFleetUp = allServicesUp && allCliUp && allOvUp;
 
     if (statusEl) {
+      const setStatusPillText = (txt) => {
+        statusEl.innerHTML = `<span class="status-pill-text">${esc(txt)}</span>`;
+      };
       statusEl.title = "";
       if (!readyForDashboard) {
-        statusEl.textContent = "Setup";
+        setStatusPillText("Setup");
         statusEl.title = "Open Setup";
         statusEl.className = "status-pill status-warn hidden";
       } else if (isBlockedExternal) {
-        statusEl.textContent = "Externally Blocked";
+        setStatusPillText("Externally Blocked");
         statusEl.title = blockedText;
         statusEl.className = "status-pill status-err";
       } else if (isPaused) {
-        statusEl.textContent = isProjectPaused ? "Project Paused" : "Paused";
+        setStatusPillText(isProjectPaused ? "Project Paused" : "Paused");
         statusEl.title = pauseReason;
         statusEl.className = "status-pill status-warn";
       } else if (allFleetUp) {
-        statusEl.textContent = hasAutoPools
+        setStatusPillText(hasAutoPools
           ? `Running (${d.running_count}/${d.expected_count} services · ${cliRunning}/${cliTotal} solver${cliTotal === 1 ? "" : "s"}${ovCounts.expected > 0 ? ` · ${ovCounts.running}/${ovCounts.expected} overseer` : ""})`
-          : `Running (${d.running_count}/${d.expected_count} services)`;
+          : `Running (${d.running_count}/${d.expected_count} services)`);
         statusEl.className = "status-pill status-ok";
       } else if (allServicesUp && hasAutoPools && cliRunning === 0) {
-        statusEl.textContent = `Services Running (${d.running_count}/${d.expected_count}) · Solvers Stopped (0/${cliTotal})`;
+        setStatusPillText(`Services Running (${d.running_count}/${d.expected_count}) · Solvers Stopped (0/${cliTotal})`);
         statusEl.className = "status-pill status-warn";
       } else if (allServicesUp && hasAutoPools) {
         const parts = [`${d.running_count}/${d.expected_count} services`, `${cliRunning}/${cliTotal} solver${cliTotal === 1 ? "" : "s"}`];
         if (ovCounts.expected > 0 && !allOvUp) {
           parts.push(`${ovCounts.running}/${ovCounts.expected} overseer`);
         }
-        statusEl.textContent = `Partial (${parts.join(" · ")})`;
+        setStatusPillText(`Partial (${parts.join(" · ")})`);
         statusEl.className = "status-pill status-warn";
       } else if (!anyRunning && cliRunning > 0) {
-        statusEl.textContent = `Solvers Running (${cliRunning}/${cliTotal}) · Services Stopped`;
+        setStatusPillText(`Solvers Running (${cliRunning}/${cliTotal}) · Services Stopped`);
         if (ovCounts.expected > 0 && !allOvUp) {
           statusEl.title = "Background services and CLI overseer are stopped";
         }
         statusEl.className = "status-pill status-warn";
       } else if (!anyRunning && ovCounts.running > 0) {
-        statusEl.textContent = `Overseer Running (${ovCounts.running}/${ovCounts.expected}) · Services Stopped`;
+        setStatusPillText(`Overseer Running (${ovCounts.running}/${ovCounts.expected}) · Services Stopped`);
         statusEl.className = "status-pill status-warn";
       } else if (d.running_count > 0) {
-        statusEl.textContent = `Partial (${d.running_count}/${d.expected_count} services)`;
+        setStatusPillText(`Partial (${d.running_count}/${d.expected_count} services)`);
         statusEl.className = "status-pill status-warn";
       } else if (anyRunning) {
-        statusEl.textContent = "Extra Service Running";
+        setStatusPillText("Extra Service Running");
         statusEl.className = "status-pill status-warn";
       } else {
-        statusEl.textContent = hasAutoPools ? "Fleet Stopped" : "Services Stopped";
+        setStatusPillText(hasAutoPools ? "Fleet Stopped" : "Services Stopped");
         statusEl.className = "status-pill status-muted";
       }
     }
@@ -2637,7 +2843,13 @@
     if (map[code]) {
       return { text: map[code][0], cls: map[code][1], raw };
     }
-    return null;
+    if (code.includes("_INTERNAL_")) return null;
+    const pretty = code.toLowerCase().replace(/_/g, " ");
+    return {
+      text: pretty ? pretty.charAt(0).toUpperCase() + pretty.slice(1) : raw,
+      cls: "badge-warn",
+      raw,
+    };
   }
 
   const _INTERNAL_OVERSEER_FLAGS = new Set([
@@ -2665,7 +2877,11 @@
     if (code === "UNCONFIGURED_WORKER") {
       return { text: "Not configured", raw };
     }
-    return null;
+    if (code.includes("_INTERNAL_")) return null;
+    const pretty = code.toLowerCase().replace(/_/g, " ");
+    return pretty
+      ? { text: pretty.charAt(0).toUpperCase() + pretty.slice(1), raw }
+      : null;
   }
 
   function formatFeedAuthor(ev) {
@@ -2737,7 +2953,15 @@
     if (liveStatusBanner) {
       const rtBanner = data.realtime_metrics && typeof data.realtime_metrics === "object" ? data.realtime_metrics : {};
       const servicesUpNow = Number((audit.daemons && audit.daemons.running_count) || 0) > 0;
-      const anyCliActiveNow = Number(rtBanner.active_cli_solvers_count ?? 0) > 0;
+      const anyCliActiveNow =
+        Number(rtBanner.active_cli_solvers_count ?? 0) > 0 ||
+        (Array.isArray(data.pools) &&
+          data.pools.some(
+            (p) =>
+              p &&
+              (Array.isArray(p.workers) &&
+                p.workers.some((w) => w && w.running && w.mode === "cli_dispatch"))
+          ));
       const idleNoSolvers =
         !isPaused &&
         !fleetBlockedExt &&
@@ -2769,14 +2993,26 @@
           "Account sign-in expired or switched. Solvers and Overseer will resume automatically within seconds after you sign in."
         );
         toggleHidden("ov-live-status-banner", false);
-      } else if (idleNoSolvers && coolingWorkers.length === 0) {
+      } else if (idleNoSolvers && (coolingWorkers.length === 0 || coolingWorkers.length < workersForBanner.length)) {
+        const daemonsBtnLive = $("btn-daemons-toggle");
+        const startLbl =
+          daemonsBtnLive && daemonsBtnLive.dataset && daemonsBtnLive.dataset.action === "start_fleet" && daemonsBtnLive.textContent
+            ? daemonsBtnLive.textContent.trim()
+            : "";
+        const partialCoolNote = coolingWorkers.length > 0
+          ? ` (${coolingWorkers.length} solver${coolingWorkers.length === 1 ? "" : "s"} currently cooling down)`
+          : "";
+        const actionHint = startLbl
+          ? `Click ${startLbl} to begin solving.`
+          : "Start a solver pool or open Prompts to begin solving.";
         liveStatusBanner.className = "banner banner-info";
         setText("ov-live-status-title", "No solvers running");
-        setText("ov-live-status-detail", "Background services are live, but no solver is currently running. Click Start Fleet to begin solving.");
+        setText("ov-live-status-detail", `Background services are live, but no solver is currently running${partialCoolNote}. ${actionHint}`);
         toggleHidden("ov-live-status-banner", false);
       } else {
         toggleHidden("ov-live-status-banner", true);
       }
+      if (typeof syncAllRailGeometry === "function") syncAllRailGeometry();
     }
 
     // Dual Summary Cards: This Fleet (Realtime) vs. LeftToSolve.com (Attributed)
@@ -2853,10 +3089,16 @@
     if (gradN > 0) localProofParts.push(`${gradN} credited`);
     setText("ov-local-proofs-sub", localProofParts.join(" · "));
 
+    const pts1hEstMap = rt.pts_per_hour_has_estimates && typeof rt.pts_per_hour_has_estimates === "object"
+      ? rt.pts_per_hour_has_estimates
+      : null;
+    const pts1hEst = pts1hEstMap && Object.prototype.hasOwnProperty.call(pts1hEstMap, "1h")
+      ? Boolean(pts1hEstMap["1h"])
+      : Boolean(rt.verified_has_fallback_estimates || rt.verified_has_catalog_estimates || pendEst);
     setText("ov-solves-1h", fmtRate(rate1h));
     setText(
       "ov-pts-1h",
-      `${pendEst && ptsRate1h > 0 ? "~" : ""}${ptsRate1h.toFixed(ptsRate1h % 1 === 0 ? 0 : 1)} pts/hr`
+      `${pts1hEst && ptsRate1h > 0 ? "~" : ""}${ptsRate1h.toFixed(ptsRate1h % 1 === 0 ? 0 : 1)} pts/hr`
     );
     setText("ov-solves-4h", fmtRate(rate4h));
     setText("ov-solves-24h", fmtRate(rate24h));
@@ -2869,22 +3111,17 @@
       tpSub.innerHTML = `4h: <span class="mono" id="ov-solves-4h">${esc(fmtRate(rate4h))}</span> &middot; 24h: <span class="mono" id="ov-solves-24h">${esc(fmtRate(rate24h))}</span>${checkBit}`;
     }
 
-    if (
+    setText("ov-local-active", `${activeSolvers} / ${cfgWorkers} active`);
+    const modeBreakdown =
       rt.active_cli_solvers_count !== undefined &&
       rt.active_mcp_solvers_count !== undefined &&
       activeCliSolvers > 0 &&
       activeMcpSolvers > 0
-    ) {
-      setText(
-        "ov-local-active",
-        `${activeSolvers} / ${cfgWorkers} active (${activeCliSolvers} CLI · ${activeMcpSolvers} MCP)`
-      );
-    } else {
-      setText("ov-local-active", `${activeSolvers} / ${cfgWorkers} active`);
-    }
+        ? ` (${activeCliSolvers} CLI · ${activeMcpSolvers} MCP)`
+        : "";
     setText(
       "ov-local-queue-sub",
-      `${activeClaims} active claim${activeClaims === 1 ? "" : "s"} · ${localQTotal} in local queue`
+      `${activeClaims} active claim${activeClaims === 1 ? "" : "s"}${modeBreakdown} · ${localQTotal} in local queue`
     );
     const rtSub = $("ov-rt-sub");
     if (rtSub) {
@@ -2991,8 +3228,10 @@
     );
     const credSubParts = [];
     if (ext.open_solved != null) credSubParts.push(`${fmtNumber(ext.open_solved)} open solved`);
-    if (ext.points_on_hold_proofs != null) credSubParts.push(`${fmtNumber(ext.points_on_hold_proofs)} on hold`);
-    else if (ext.points_awarded_proofs != null) credSubParts.push(`${fmtNumber(ext.points_awarded_proofs)} awarded`);
+    if (ext.points_awarded_proofs != null) credSubParts.push(`${fmtNumber(ext.points_awarded_proofs)} awarded`);
+    if (ext.points_on_hold_proofs != null && (Number(ext.points_on_hold_proofs) > 0 || ext.points_awarded_proofs == null)) {
+      credSubParts.push(`${fmtNumber(ext.points_on_hold_proofs)} on hold`);
+    }
     setText(
       "ov-credited-proofs-sub",
       credSubParts.length ? credSubParts.join(" · ") : "Official profile total"
@@ -3301,24 +3540,29 @@
             if (!hadPrev && isGroupCooling && !state.solverManualOverrides.has(hk)) {
               if (!state.solverCollapsedHarnesses.has(hk)) {
                 state.solverCollapsedHarnesses.add(hk);
+                state.solverAutoCollapsedHarnesses.add(hk);
                 collapsedChanged = true;
               }
               state.closedFeedGroups.add(`solver:${hk}`);
             } else if (hadPrev && !prevCooling && isGroupCooling) {
               if (!state.solverCollapsedHarnesses.has(hk)) {
                 state.solverCollapsedHarnesses.add(hk);
+                state.solverAutoCollapsedHarnesses.add(hk);
                 collapsedChanged = true;
               }
               state.solverManualOverrides.delete(hk);
               state.closedFeedGroups.add(`solver:${hk}`);
-            } else if (hadPrev && prevCooling && !isGroupCooling) {
-              if (state.solverCollapsedHarnesses.has(hk)) {
+            } else if (!isGroupCooling && (state.solverAutoCollapsedHarnesses.has(hk) || (hadPrev && prevCooling))) {
+              if (state.solverCollapsedHarnesses.has(hk) || state.solverAutoCollapsedHarnesses.has(hk)) {
                 state.solverCollapsedHarnesses.delete(hk);
+                state.solverAutoCollapsedHarnesses.delete(hk);
                 collapsedChanged = true;
               }
               state.solverManualOverrides.delete(hk);
               state.closedFeedGroups.delete(`solver:${hk}`);
             }
+          } else if (!state.solversAutoCollapseCooldown) {
+            // Respect user turning Auto-Hide off: do not auto-collapse or auto-expand.
           }
 
           const isCollapsed = state.solverCollapsedHarnesses.has(hk);
@@ -3326,18 +3570,23 @@
           if (isGroupCooling) {
             const cdInfo = formatCooldownSummary(repCooldown);
             const cdTip = cdInfo.reason ? `Reason: ${cdInfo.reason}` : "All solvers in this harness are on cooldown";
-            groupBadgeHtml = `<span class="badge badge-warn" title="${esc(cdTip)}">Cooldown &middot; ${esc(cdInfo.detail)}</span>`;
+            groupBadgeHtml = `<span class="badge badge-warn" title="${esc(cdTip)}"><span class="badge-text">Cooldown &middot; ${esc(cdInfo.detail)}</span></span>`;
           } else if (coolingCount > 0) {
-            groupBadgeHtml = `<span class="badge badge-warn">${esc(coolingCount)} cooling</span>`;
+            groupBadgeHtml = `<span class="badge badge-warn"><span class="badge-text">${esc(coolingCount)} cooling</span></span>`;
           } else if (stoppedCount === groupWorkers.length) {
-            groupBadgeHtml = `<span class="badge badge-muted">Stopped</span>`;
+            groupBadgeHtml = `<span class="badge badge-muted"><span class="badge-text">Stopped</span></span>`;
           } else {
-            groupBadgeHtml = `<span class="badge badge-ok">${esc(activeCount)} active</span>`;
+            groupBadgeHtml = `<span class="badge badge-ok"><span class="badge-text">${esc(activeCount)} active</span></span>`;
           }
 
+          const groupHasEstPts = groupWorkers.some((gw) => {
+            const gRt = rtByWorker[String(gw.worker || "")] || {};
+            if (Number(gRt.pending_points || 0) <= 0) return false;
+            return gRt.pending_points_has_estimates !== false;
+          });
           const metricBits = [`${esc(totalProofs)} proof${totalProofs === 1 ? "" : "s"}`];
           if (totalReds > 0) metricBits.push(`${esc(totalReds)} red${totalReds === 1 ? "" : "s"}`);
-          if (totalPts > 0) metricBits.push(`~${esc(fmtNumber(totalPts))} pts`);
+          if (totalPts > 0) metricBits.push(`${groupHasEstPts ? "~" : ""}${esc(fmtNumber(totalPts))} pts`);
           if (totalRate1h > 0) metricBits.push(esc(fmtRate(totalRate1h)));
 
           const coolingPools = Array.from(coolingPoolsSet);
@@ -3417,9 +3666,10 @@
             const winMin = Number(audit.window_minutes || 20);
             const line1Parts = [];
             if (wTotal > 0 || wReds > 0 || wPts > 0) {
+              const wHasEst = wRt.pending_points_has_estimates !== false;
               line1Parts.push(`<strong class="mono">${esc(wTotal)} proof${wTotal === 1 ? "" : "s"}</strong>`);
               if (wReds > 0) line1Parts.push(`<span class="solver-red-pill mono">${esc(wReds)} red${wReds === 1 ? "" : "s"}</span>`);
-              if (wPts > 0) line1Parts.push(`<span class="solver-pts-pill mono">~${esc(fmtNumber(wPts))} pts</span>`);
+              if (wPts > 0) line1Parts.push(`<span class="solver-pts-pill mono">${wHasEst ? "~" : ""}${esc(fmtNumber(wPts))} pts</span>`);
               if (wRate1hNum > 0) line1Parts.push(`<span class="muted small mono">${esc(fmtRate(wRate1hNum))}</span>`);
               else if (wRate4hNum > 0) line1Parts.push(`<span class="muted small mono">${esc(fmtRate(wRate4hNum))} (4h)</span>`);
             } else if (checks1h > 0 || compN > 0) {
@@ -3467,29 +3717,29 @@
             if (isWorkerCooling) {
               const cdInfo = formatCooldownSummary(w.cooldown);
               const cdTip = cdInfo.reason ? `Reason: ${cdInfo.reason}` : "Worker is temporarily paused on cooldown";
-              statusParts.push(`<span class="badge badge-warn" title="${esc(cdTip)}">Cooldown &middot; ${esc(cdInfo.detail)}</span>`);
+              statusParts.push(`<span class="badge badge-warn" title="${esc(cdTip)}"><span class="badge-text">Cooldown &middot; ${esc(cdInfo.detail)}</span></span>`);
             } else if (isStoppedCli) {
               statusParts.push(
                 !hasEverRun
-                  ? `<span class="badge badge-muted">Not Started</span>`
-                  : `<span class="badge badge-muted">Stopped</span>`
+                  ? `<span class="badge badge-muted"><span class="badge-text">Not Started</span></span>`
+                  : `<span class="badge badge-muted"><span class="badge-text">Stopped</span></span>`
               );
             } else if (w.state === "BLOCKED_EXTERNAL" || fleetBlockedExt) {
-              statusParts.push(`<span class="badge badge-err">Blocked</span>`);
+              statusParts.push(`<span class="badge badge-err"><span class="badge-text">Blocked</span></span>`);
             } else if (w.state === "PAUSED" || isPaused) {
-              statusParts.push(`<span class="badge badge-warn">Paused</span>`);
+              statusParts.push(`<span class="badge badge-warn"><span class="badge-text">Paused</span></span>`);
             } else if (w.state === "COMPILING" || w.active_compile_slot) {
-              statusParts.push(`<span class="badge badge-accent">Compiling</span>`);
+              statusParts.push(`<span class="badge badge-accent"><span class="badge-text">Compiling</span></span>`);
             } else if (claims.length > 0 && isStalledFlag) {
-              statusParts.push(`<span class="badge badge-warn">Stalled</span>`);
+              statusParts.push(`<span class="badge badge-warn"><span class="badge-text">Stalled</span></span>`);
             } else if (claims.length > 0) {
-              statusParts.push(`<span class="badge badge-ok">Working</span>`);
+              statusParts.push(`<span class="badge badge-ok"><span class="badge-text">Working</span></span>`);
             } else if (cliRunning) {
-              statusParts.push(`<span class="badge badge-ok" title="Running — scanning problem queues before claiming a target">Screening</span>`);
+              statusParts.push(`<span class="badge badge-ok" title="Running — scanning problem queues before claiming a target"><span class="badge-text">Screening</span></span>`);
             } else if (!hasEverRun) {
-              statusParts.push(`<span class="badge badge-muted">Not Started</span>`);
+              statusParts.push(`<span class="badge badge-muted"><span class="badge-text">Not Started</span></span>`);
             } else {
-              statusParts.push(`<span class="badge badge-muted">Idle</span>`);
+              statusParts.push(`<span class="badge badge-muted"><span class="badge-text">Idle</span></span>`);
             }
 
             const isUnconfigured = realFlags.includes("UNCONFIGURED_WORKER");
@@ -3580,7 +3830,7 @@
           });
         });
 
-        if (collapsedChanged) saveCollapsedSolverHarnesses();
+        if (collapsedChanged) saveCollapsedSolverHarnesses({ skipServer: true });
         tbody.innerHTML = rowsHtml.join("");
       }
     }
@@ -3808,6 +4058,9 @@
     compiling: "Compiling",
     ready: "Ready",
     idle: "Idle",
+    degraded: "Degraded",
+    error: "Error",
+    failed: "Failed",
     paused: "Paused",
     blocked_external: "Blocked",
     stalled: "Stalled",
@@ -3827,27 +4080,34 @@
   function feedDotClass(item, kind) {
     if (kind === "overseer") {
       const st = String(item.status || "idle").toLowerCase();
+      if (st === "error" || st === "failed") return "dot-err";
       if (st === "live" || st === "active") return "dot-ok";
-      if (st === "stale" || st === "stopped") return "dot-warn";
+      if (st === "degraded" || st === "stale" || st === "stopped") return "dot-warn";
       if (st === "ready") return "dot-accent";
       return "";
     }
     const st = String(item.state || "idle").toLowerCase();
-    if (st === "blocked_external") return "dot-err";
+    if (st === "blocked_external" || st === "error" || st === "failed") return "dot-err";
     if (st === "working" || st === "running") return "dot-ok";
     if (st === "compiling") return "dot-accent";
-    if (st === "stalled" || st === "cooldown" || st === "paused" || st === "stopped") return "dot-warn";
+    if (st === "degraded" || st === "stalled" || st === "cooldown" || st === "paused" || st === "stopped") return "dot-warn";
     return "";
   }
 
   function feedMetricBadge(item, sortMode) {
     const mode = normalizeFeedSort(sortMode);
+    const hasPtsEst = Boolean(
+      item.pending_points_has_estimates ||
+        item.pending_points_has_fallback_estimates ||
+        item.pending_points_has_catalog_estimates
+    );
     if (mode === "earners") {
       const pts = Number(item.pending_points || 0);
+      const ptsPrefix = pts > 0 && hasPtsEst ? "~" : "";
       return {
-        text: `${fmtNumber(pts)} pend.`,
+        text: `${ptsPrefix}${fmtNumber(pts)} pend.`,
         cls: pts > 0 ? "is-ok" : "",
-        title: `${fmtNumber(pts)} pending points (local)`,
+        title: `${ptsPrefix}${fmtNumber(pts)} pending points (local)`,
       };
     }
     if (mode === "productive") {
@@ -3900,17 +4160,19 @@
       };
     }
     if (pts > 0 && reds > 0) {
+      const pfx = hasPtsEst ? "~" : "";
       return {
-        text: `${fmtNumber(pts)} pts · ${reds} red`,
+        text: `${pfx}${fmtNumber(pts)} pts · ${reds} red`,
         cls: "is-ok",
-        title: `${fmtNumber(pts)} pending points · ${reds} reduction${reds === 1 ? "" : "s"}`,
+        title: `${pfx}${fmtNumber(pts)} pending points · ${reds} reduction${reds === 1 ? "" : "s"}`,
       };
     }
     if (pts > 0) {
+      const pfx = hasPtsEst ? "~" : "";
       return {
-        text: `${fmtNumber(pts)} pts`,
+        text: `${pfx}${fmtNumber(pts)} pts`,
         cls: "is-ok",
-        title: `${fmtNumber(pts)} pending points (local)`,
+        title: `${pfx}${fmtNumber(pts)} pending points (local)`,
       };
     }
     if (reds > 0) {
@@ -4009,7 +4271,6 @@
     const h = state[hKey] === null ? null : Math.max(RAIL_MIN_H, Math.min(maxH, Number(state[hKey])));
 
     const rootStyle = document.documentElement.style;
-    const visuallyLeft = isLeft !== Boolean(state.overviewLayout && state.overviewLayout.rails_swapped);
     if (isAutoW) {
       rootStyle.removeProperty(isLeft ? "--rail-left-w" : "--rail-right-w");
       rootStyle.setProperty(isLeft ? "--rail-left-ml" : "--rail-right-ml", "0px");
@@ -4017,12 +4278,12 @@
     } else {
       rootStyle.setProperty(isLeft ? "--rail-left-w" : "--rail-right-w", `${w}px`);
       if (hasGutter) {
-        if (visuallyLeft) {
-          rootStyle.setProperty(isLeft ? "--rail-left-mr" : "--rail-right-mr", `${g}px`);
-          rootStyle.setProperty(isLeft ? "--rail-left-ml" : "--rail-right-ml", `${Math.max(0, gutterW - w - g)}px`);
+        if (isLeft) {
+          rootStyle.setProperty("--rail-left-mr", `${g}px`);
+          rootStyle.setProperty("--rail-left-ml", `${Math.max(0, gutterW - w - g)}px`);
         } else {
-          rootStyle.setProperty(isLeft ? "--rail-left-ml" : "--rail-right-ml", `${g}px`);
-          rootStyle.setProperty(isLeft ? "--rail-left-mr" : "--rail-right-mr", `${Math.max(0, gutterW - w - g)}px`);
+          rootStyle.setProperty("--rail-right-ml", `${g}px`);
+          rootStyle.setProperty("--rail-right-mr", `${Math.max(0, gutterW - w - g)}px`);
         }
       } else {
         rootStyle.removeProperty(isLeft ? "--rail-left-ml" : "--rail-right-ml");
@@ -4070,6 +4331,16 @@
   }
 
   function syncAllRailGeometry() {
+    const leftEl = getRailElements("left").rail;
+    const rightEl = getRailElements("right").rail;
+    const sample = leftEl || rightEl;
+    if (sample && typeof sample.getBoundingClientRect === "function" && document.documentElement && document.documentElement.style) {
+      const rect = sample.getBoundingClientRect();
+      if (rect && Number.isFinite(rect.top) && rect.top >= 40) {
+        const chromeH = Math.max(136, Math.min(360, Math.round(rect.top + 16)));
+        document.documentElement.style.setProperty("--ov-chrome-h", `${chromeH}px`);
+      }
+    }
     applyRailGeometry("left", { persist: false });
     applyRailGeometry("right", { persist: false });
   }
@@ -4183,6 +4454,13 @@
       });
 
       handle.addEventListener("dblclick", () => {
+        if (state.overviewLayout && state.overviewLayout.mode === "free") {
+          const winId = side === "left" ? "rail-overseers" : "rail-solvers";
+          if (dir.includes("n") || dir.includes("s")) {
+            setOverviewWindowGeometry(winId, { h: null, persist: true });
+          }
+          return;
+        }
         const { gutterW, maxH } = getRailBounds(side);
         if (gutterW < RAIL_MIN_W) return;
         const curW = Math.round(shell.getBoundingClientRect().width);
@@ -4223,6 +4501,46 @@
       });
 
       handle.addEventListener("keydown", (ev) => {
+        const step = ev.shiftKey ? 64 : 24;
+        if (state.overviewLayout && state.overviewLayout.mode === "free") {
+          const winId = side === "left" ? "rail-overseers" : "rail-solvers";
+          const curG = state.overviewLayout.windows && state.overviewLayout.windows[winId];
+          if (!curG) return;
+          if (ev.key === "Home") {
+            ev.preventDefault();
+            if (dir.includes("n") || dir.includes("s")) {
+              setOverviewWindowGeometry(winId, { h: null, persist: true });
+            }
+            return;
+          }
+          const minW = minWidthForWin(winId);
+          const el = getOverviewWindowEl(winId);
+          const r = el && typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+          const curH = curG.h !== null && curG.h !== undefined ? curG.h : Math.round((r && r.height) || 420);
+          let patch = null;
+          if (dir.includes("e") && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+            patch = { w: Math.max(minW, curG.w + (ev.key === "ArrowRight" ? step : -step)) };
+          } else if (dir.includes("w") && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+            const dx = ev.key === "ArrowRight" ? step : -step;
+            const rightEdge = curG.x + curG.w;
+            const clamped = Math.max(minW, curG.w - dx);
+            const nx = Math.max(0, rightEdge - clamped);
+            patch = { x: nx, w: rightEdge - nx };
+          } else if (dir.includes("s") && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+            patch = { h: Math.max(CANVAS_MIN_H, curH + (ev.key === "ArrowDown" ? step : -step)) };
+          } else if (dir.includes("n") && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+            const dy = ev.key === "ArrowDown" ? step : -step;
+            const bottomEdge = curG.y + curH;
+            const clampedH = Math.max(CANVAS_MIN_H, curH - dy);
+            const ny = Math.max(0, bottomEdge - clampedH);
+            patch = { y: ny, h: bottomEdge - ny };
+          }
+          if (patch) {
+            ev.preventDefault();
+            setOverviewWindowGeometry(winId, { ...patch, persist: true });
+          }
+          return;
+        }
         const { gutterW, maxH } = getRailBounds(side);
         if (gutterW < RAIL_MIN_W) return;
         if (ev.key === "Home") {
@@ -4236,7 +4554,6 @@
           }
           return;
         }
-        const step = ev.shiftKey ? 64 : 24;
         const railRect = rail.getBoundingClientRect();
         const shellRect = shell.getBoundingClientRect();
         const startLeft = Math.max(0, Math.round(shellRect.left - railRect.left));
@@ -4428,11 +4745,11 @@
     return false;
   }
 
-  function persistOverviewLayout({ skipServer = false } = {}) {
+  function persistOverviewLayout({ skipServer = false, serverPatch = null } = {}) {
     state.overviewLayout = normalizeOverviewLayout(state.overviewLayout);
     safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
     if (!skipServer) {
-      saveUiPrefsToServer({ overview_layout: state.overviewLayout }, { immediate: true });
+      saveUiPrefsToServer({ overview_layout: serverPatch || state.overviewLayout }, { immediate: true });
     }
   }
 
@@ -4452,11 +4769,21 @@
       if (!isOverviewWindowVisible(el) || typeof el.getBoundingClientRect !== "function") return;
       const r = el.getBoundingClientRect();
       if (r.width <= 0) return;
+      let seededH = null;
+      if (RAIL_WIN_SET.has(id)) {
+        const isCollapsedRail = Boolean(layout.collapsed && layout.collapsed[id]);
+        if (isCollapsedRail) {
+          const savedH = id === "rail-overseers" ? state.railLeftH : state.railRightH;
+          seededH = savedH && Number.isFinite(Number(savedH)) ? Math.max(220, Math.round(Number(savedH))) : 520;
+        } else {
+          seededH = Math.max(220, Math.round(r.height));
+        }
+      }
       snap[id] = clampWinGeom(id, {
         x: Math.round(r.left - canvasRect.left),
         y: Math.round(r.top - canvasRect.top),
         w: Math.round(r.width),
-        h: RAIL_WIN_SET.has(id) ? Math.max(220, Math.round(r.height)) : null,
+        h: seededH,
         z: idx + 1,
       });
     });
@@ -4474,8 +4801,8 @@
       const z = Number(wins[k] && wins[k].z) || 1;
       if (z > maxZ) maxZ = z;
     });
-    if (maxZ >= 990) {
-      // Renumber cleanly to stay well below overlay z-index
+    if (maxZ >= 200) {
+      // Renumber cleanly to stay well below chrome and overlay z-indexes
       const entries = Object.keys(wins).sort((a, b) => (Number(wins[a].z) || 1) - (Number(wins[b].z) || 1));
       entries.forEach((k, idx) => {
         wins[k].z = idx + 1;
@@ -4572,9 +4899,16 @@
       if (isFree && layout.windows && layout.windows[id]) {
         const g = layout.windows[id];
         if (el.style && typeof el.style.setProperty === "function") {
-          el.style.setProperty("--wx", `${g.x}px`);
+          const canvasW =
+            canvas && typeof canvas.getBoundingClientRect === "function"
+              ? Math.round(canvas.getBoundingClientRect().width || 0)
+              : 0;
+          const hasBounds = canvasW >= 480 && canvasW <= 1679;
+          const renderW = hasBounds ? Math.min(g.w, Math.max(220, canvasW)) : g.w;
+          const renderX = hasBounds ? Math.max(0, Math.min(g.x, Math.max(0, canvasW - renderW))) : g.x;
+          el.style.setProperty("--wx", `${renderX}px`);
           el.style.setProperty("--wy", `${g.y}px`);
-          el.style.setProperty("--ww", `${g.w}px`);
+          el.style.setProperty("--ww", `${renderW}px`);
           el.style.setProperty("--wz", String(g.z || 2));
           if (!isCol && g.h !== null && g.h !== undefined) {
             el.style.setProperty("--wh", `${g.h}px`);
@@ -4749,9 +5083,23 @@
 
   function resetOverviewLayout({ persist = true } = {}) {
     state.overviewLayout = {};
-    applyOverviewLayout({ persist });
-    applyRailGeometry("left", { width: null, gap: 0, height: null, persist });
-    applyRailGeometry("right", { width: null, gap: 0, height: null, persist });
+    applyOverviewLayout({ persist: false, skipServer: true });
+    applyRailGeometry("left", { width: null, gap: 0, height: null, persist: true, skipServer: true });
+    applyRailGeometry("right", { width: null, gap: 0, height: null, persist: true, skipServer: true });
+    if (persist) {
+      saveUiPrefsToServer(
+        {
+          overview_layout: {},
+          rail_left_w: null,
+          rail_left_gap: 0,
+          rail_left_h: null,
+          rail_right_w: null,
+          rail_right_gap: 0,
+          rail_right_h: null,
+        },
+        { immediate: true }
+      );
+    }
     if (state.overview) renderSideFeeds(state.overview);
     if (persist && typeof toast === "function") {
       toast("Overview layout reset to default", "info");
@@ -4800,6 +5148,7 @@
 
     const el = getOverviewWindowEl(winId);
     if (!el) return;
+    const prevLayout = cloneJson(state.overviewLayout);
     promoteToFreeCanvas();
     bringOverviewWindowToFront(winId, { persist: false });
     const g = state.overviewLayout.windows[winId];
@@ -4848,16 +5197,16 @@
       }
       if (dir.includes("w")) {
         const clamped = Math.max(minW, maybeGridSnap(origW - dx, gridOn));
-        nx = Math.max(0, origX + (origW - clamped));
-        nw = clamped;
+        nx = Math.max(0, origX + origW - clamped);
+        nw = origX + origW - nx;
       }
       if (dir.includes("s")) {
         nh = Math.max(CANVAS_MIN_H, maybeGridSnap(origH + dy, gridOn));
       }
       if (dir.includes("n")) {
         const clampedH = Math.max(CANVAS_MIN_H, maybeGridSnap(origH - dy, gridOn));
-        ny = Math.max(0, origY + (origH - clampedH));
-        nh = clampedH;
+        ny = Math.max(0, origY + origH - clampedH);
+        nh = origY + origH - ny;
       }
       state.overviewLayout.windows[winId] = clampWinGeom(
         winId,
@@ -4905,10 +5254,7 @@
       hideWinSizeBadge();
       state._draggingOverviewWindow = null;
       if (cancelled === true) {
-        state.overviewLayout.windows[winId] = clampWinGeom(
-          winId,
-          Object.assign({}, g, { x: origX, y: origY, w: origW, h: origCustomH })
-        );
+        state.overviewLayout = prevLayout && typeof prevLayout === "object" ? prevLayout : {};
         applyOverviewLayout({ persist: false });
       } else if (moved) {
         applyOverviewLayout({ persist: true });
@@ -4937,6 +5283,7 @@
     const startY = ev.clientY;
     let active = false;
     let ended = false;
+    let prevLayout = null;
     let origX = 0;
     let origY = 0;
     let grabOffsetX = 0;
@@ -4953,6 +5300,7 @@
       if (!active) {
         if (Math.hypot(dx, dy) < 3) return;
         active = true;
+        prevLayout = cloneJson(state.overviewLayout);
         promoteToFreeCanvas();
         bringOverviewWindowToFront(winId, { persist: false });
         state._draggingOverviewWindow = winId;
@@ -5021,9 +5369,8 @@
       document.body.classList.remove("is-resizing-win");
       document.documentElement.style.removeProperty("--win-drag-pointer");
       state._draggingOverviewWindow = null;
-      if (cancelled === true && state.overviewLayout.windows && state.overviewLayout.windows[winId]) {
-        state.overviewLayout.windows[winId].x = origX;
-        state.overviewLayout.windows[winId].y = origY;
+      if (cancelled === true && prevLayout && typeof prevLayout === "object") {
+        state.overviewLayout = prevLayout;
         applyOverviewLayout({ persist: false });
       } else {
         applyOverviewLayout({ persist: true });
@@ -5098,8 +5445,61 @@
             }
           }
         });
+        handle.addEventListener("keydown", (ev) => {
+          const step = ev.shiftKey ? 64 : 24;
+          if (ev.key === "Home") {
+            ev.preventDefault();
+            if (state.overviewLayout && state.overviewLayout.mode === "free" && (dir.includes("n") || dir.includes("s"))) {
+              setOverviewWindowGeometry(winId, { h: null, persist: true });
+            }
+            return;
+          }
+          const isHoriz = (dir.includes("e") || dir.includes("w")) && (ev.key === "ArrowLeft" || ev.key === "ArrowRight");
+          const isVert = (dir.includes("n") || dir.includes("s")) && (ev.key === "ArrowUp" || ev.key === "ArrowDown");
+          if (!isHoriz && !isVert) return;
+          ev.preventDefault();
+          promoteToFreeCanvas();
+          const curG = state.overviewLayout.windows && state.overviewLayout.windows[winId];
+          if (!curG) return;
+          const minW = minWidthForWin(winId);
+          const el = getOverviewWindowEl(winId);
+          const r = el && typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+          const curH = curG.h !== null && curG.h !== undefined ? curG.h : Math.round((r && r.height) || 260);
+          const patch = {};
+          if (isHoriz) {
+            const dx = ev.key === "ArrowRight" ? step : -step;
+            if (dir.includes("e")) patch.w = Math.max(minW, curG.w + dx);
+            if (dir.includes("w")) {
+              const rightEdge = curG.x + curG.w;
+              const clamped = Math.max(minW, curG.w - dx);
+              const nx = Math.max(0, rightEdge - clamped);
+              patch.x = nx;
+              patch.w = rightEdge - nx;
+            }
+          }
+          if (isVert) {
+            const dy = ev.key === "ArrowDown" ? step : -step;
+            if (dir.includes("s")) patch.h = Math.max(CANVAS_MIN_H, curH + dy);
+            if (dir.includes("n")) {
+              const bottomEdge = curG.y + curH;
+              const clampedH = Math.max(CANVAS_MIN_H, curH - dy);
+              const ny = Math.max(0, bottomEdge - clampedH);
+              patch.y = ny;
+              patch.h = bottomEdge - ny;
+            }
+          }
+          setOverviewWindowGeometry(winId, { ...patch, persist: true });
+        });
       });
     }
+
+    // Clamp rendered free-canvas coordinates on viewport resize without mutating saved wide-screen coords
+    window.addEventListener("resize", () => {
+      if (state.overviewLayout && state.overviewLayout.mode === "free") {
+        applyOverviewLayout({ persist: false, skipServer: true });
+      }
+      syncAllRailGeometry();
+    });
 
     // In free canvas mode, route ALL 8 rail resize handles through the exact same smooth 8-direction resizer
     if (typeof document.querySelectorAll === "function") {
@@ -5107,13 +5507,63 @@
         const side = handle.getAttribute("data-rail-side") === "left" ? "left" : "right";
         const winId = side === "left" ? "rail-overseers" : "rail-solvers";
         const dir = String(handle.getAttribute("data-resize-dir") || "").toLowerCase();
+        const isTopHandle = dir === "n" || dir === "nw" || dir === "ne";
         handle.addEventListener("pointerdown", (ev) => {
           if (ev.button !== 0) return;
           const isFree = Boolean(state.overviewLayout && state.overviewLayout.mode === "free");
-          const isTopHandle = dir === "n" || dir === "nw" || dir === "ne";
           if (!isFree && !isTopHandle) return;
           startFreeWindowResize(ev, winId, dir, handle);
         });
+        if (isTopHandle) {
+          handle.addEventListener("dblclick", (ev) => {
+            ev.stopPropagation();
+            if (state.overviewLayout && state.overviewLayout.mode === "free") {
+              setOverviewWindowGeometry(winId, { h: null, persist: true });
+            }
+          });
+          handle.addEventListener("keydown", (ev) => {
+            const isFree = Boolean(state.overviewLayout && state.overviewLayout.mode === "free");
+            const step = ev.shiftKey ? 64 : 24;
+            if (ev.key === "Home") {
+              if (!isFree) return;
+              ev.preventDefault();
+              setOverviewWindowGeometry(winId, { h: null, persist: true });
+              return;
+            }
+            const isHoriz = (dir.includes("w") || dir.includes("e")) && (ev.key === "ArrowLeft" || ev.key === "ArrowRight");
+            const isVert = ev.key === "ArrowUp" || ev.key === "ArrowDown";
+            if (!isHoriz && !isVert) return;
+            ev.preventDefault();
+            promoteToFreeCanvas();
+            const curG = state.overviewLayout.windows && state.overviewLayout.windows[winId];
+            if (!curG) return;
+            const minW = minWidthForWin(winId);
+            const el = getOverviewWindowEl(winId);
+            const r = el && typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+            const curH = curG.h !== null && curG.h !== undefined ? curG.h : Math.round((r && r.height) || 420);
+            const patch = {};
+            if (isHoriz) {
+              const dx = ev.key === "ArrowRight" ? step : -step;
+              if (dir.includes("e")) patch.w = Math.max(minW, curG.w + dx);
+              if (dir.includes("w")) {
+                const rightEdge = curG.x + curG.w;
+                const clamped = Math.max(minW, curG.w - dx);
+                const nx = Math.max(0, rightEdge - clamped);
+                patch.x = nx;
+                patch.w = rightEdge - nx;
+              }
+            }
+            if (isVert) {
+              const dy = ev.key === "ArrowDown" ? step : -step;
+              const bottomEdge = curG.y + curH;
+              const clampedH = Math.max(CANVAS_MIN_H, curH - dy);
+              const ny = Math.max(0, bottomEdge - clampedH);
+              patch.y = ny;
+              patch.h = bottomEdge - ny;
+            }
+            setOverviewWindowGeometry(winId, { ...patch, persist: true });
+          });
+        }
       });
     }
 
@@ -5472,9 +5922,15 @@
     if (pill && cacheRec && cacheRec.data) {
       const tx = cacheRec.data;
       const lbl = String(tx.source_label || "Session");
-      pill.textContent = tx.live ? `Live · ${lbl}` : lbl;
-      pill.classList.toggle("is-live", Boolean(tx.live));
-      if (tx.file_name) pill.title = tx.file_name;
+      if (tx.status_error) {
+        pill.textContent = `Status error: ${tx.status_error}`;
+        pill.classList.remove("is-live");
+        pill.title = String(tx.status_error);
+      } else {
+        pill.textContent = tx.live ? `Live · ${lbl}` : lbl;
+        pill.classList.toggle("is-live", Boolean(tx.live));
+        if (tx.file_name) pill.title = tx.file_name;
+      }
     }
     if (!container) return;
 
@@ -5529,7 +5985,7 @@
       }
       const ents = Array.isArray(data.entries) ? data.entries : [];
       const last = ents.length ? ents[ents.length - 1] : null;
-      const sig = `${data.source}|${data.file_size}|${data.mtime_epoch}|${ents.length}|${last ? `${last.kind}:${(last.title || "").slice(0, 24)}:${(last.body || "").length}:${(last.output || "").length}:${last.status || ""}` : ""}`;
+      const sig = `${data.source}|${data.live ? 1 : 0}|${data.source_label || ""}|${data.file_name || ""}|${data.empty_hint || ""}|${data.status_error || ""}|${data.file_size}|${data.mtime_epoch}|${ents.length}|${last ? `${last.kind}:${(last.title || "").slice(0, 24)}:${(last.body || "").length}:${(last.output || "").length}:${last.status || ""}` : ""}`;
       const changed = sig !== rec.sig || !rec.data;
       rec.data = data;
       rec.sig = sig;
@@ -5570,11 +6026,21 @@
     const showInlineHarness = sortMode !== "harness";
     const hostBadgeHtml = renderHostBadgeHtml(item, showHostBadge);
 
+    const stUpper = String(item.state || "").toUpperCase();
+    const isCoolingItem = stUpper === "COOLDOWN" || stUpper === "QUOTA_COOLDOWN" || Boolean(item.cooldown);
+    const hasPtsEstItem = Boolean(
+      item.pending_points_has_estimates ||
+        item.pending_points_has_fallback_estimates ||
+        item.pending_points_has_catalog_estimates
+    );
+    const winMinLabel = Number((state.overview && state.overview.audit && state.overview.audit.window_minutes) || 20);
     let subText = "";
     if (kind === "overseer") {
       const wCount = Number(item.worker_count || 0);
       const runW = Number(item.running_workers || 0);
-      const stTxt = humanizeFeedState(item.status || "idle");
+      const rcNum = item.last_cycle_rc;
+      const rcSuffix = rcNum !== undefined && rcNum !== null && Number(rcNum) !== 0 ? ` (code ${rcNum})` : "";
+      const stTxt = `${humanizeFeedState(item.status || "idle")}${rcSuffix}`;
       const me = formatModelEffortSummary(item.effective_model, item.effective_effort);
       const parts = [stTxt];
       if (me) parts.push(me);
@@ -5582,9 +6048,13 @@
       subText = parts.join(" · ");
     } else {
       const me = formatModelEffortSummary(item.effective_model, item.effective_effort);
-      if (String(item.state || "").toUpperCase() === "QUOTA_COOLDOWN" || item.cooldown) {
-        const cdInfo = formatCooldownSummary(item.cooldown);
-        subText = `Cooldown · ${cdInfo.short}`;
+      if (isCoolingItem) {
+        if (item.cooldown) {
+          const cdInfo = formatCooldownSummary(item.cooldown);
+          subText = `Cooldown · ${cdInfo.short}`;
+        } else {
+          subText = "Cooldown";
+        }
       } else if (item.current_problem) {
         subText = item.current_problem;
       } else if (me) {
@@ -5599,13 +6069,14 @@
 
     const statsParts = [];
     if (Number(item.pending_points || 0) > 0 || Number(item.total_points || 0) > 0) {
-      statsParts.push(`<span><strong class="mono">${esc(fmtNumber(item.pending_points || 0))}</strong> pending pts</span>`);
+      const pfx = Number(item.pending_points || 0) > 0 && hasPtsEstItem ? "~" : "";
+      statsParts.push(`<span><strong class="mono">${esc(pfx)}${esc(fmtNumber(item.pending_points || 0))}</strong> pending pts</span>`);
     }
     statsParts.push(`<span><strong class="mono">${esc(Number(item.solves_1h || 0).toFixed(1))}</strong>/hr</span>`);
     if (kind === "solver") {
-      statsParts.push(`<span><strong class="mono">${esc(Number(item.compiles || 0))}</strong> checks</span>`);
+      statsParts.push(`<span><strong class="mono">${esc(Number(item.compiles || 0))}</strong> checks (${esc(winMinLabel)}m)</span>`);
       if (Number(item.compile_fails || 0) > 0) {
-        statsParts.push(`<span class="muted">${esc(Number(item.compile_fails))} failed</span>`);
+        statsParts.push(`<span class="muted">${esc(Number(item.compile_fails))} failed (${esc(winMinLabel)}m)</span>`);
       }
     }
 
@@ -5614,7 +6085,7 @@
       actions.push(`<button type="button" class="btn btn-secondary btn-xs js-open-log" data-daemon="${esc(item.log_daemon)}" data-log-mode="raw">Raw Log</button>`);
     }
     if (kind === "solver" && item.worker) {
-      if (String(item.state || "").toUpperCase() === "QUOTA_COOLDOWN" || item.cooldown) {
+      if (isCoolingItem) {
         actions.push(`<button type="button" class="btn btn-primary btn-xs js-clear-cooldown" data-worker="${esc(item.worker)}">Resume Now</button>`);
       }
       actions.push(`<button type="button" class="btn btn-secondary btn-xs js-jump-worker-prompt" data-worker="${esc(item.worker)}">Prompt</button>`);
@@ -5641,11 +6112,17 @@
     const cachedTx = state.feedTranscripts.get(id);
     const txData = cachedTx && cachedTx.data;
     const srcPillTxt = txData
-      ? txData.live
-        ? `Live · ${txData.source_label || "Session"}`
-        : txData.source_label || "Session"
+      ? txData.status_error
+        ? `Status error: ${txData.status_error}`
+        : txData.live
+          ? `Live · ${txData.source_label || "Session"}`
+          : txData.source_label || "Session"
       : "Session";
-    const srcLiveCls = txData && txData.live ? " is-live" : "";
+    const srcLiveCls = txData && txData.live && !txData.status_error ? " is-live" : "";
+    const srcPillHtml =
+      viewMode === "session"
+        ? `<span class="feed-source-pill${srcLiveCls}" data-feed-src-pill="${esc(id)}"${txData && txData.status_error ? ` title="${esc(txData.status_error)}"` : txData && txData.file_name ? ` title="${esc(txData.file_name)}"` : ""}>${esc(srcPillTxt)}</span>`
+        : `<span class="feed-source-pill" data-feed-src-pill="${esc(id)}">Events</span>`;
     const txHtml =
       viewMode === "session"
         ? `<div class="feed-transcript-wrap">
@@ -5673,7 +6150,7 @@
             <button type="button" class="feed-mode-btn${viewMode === "session" ? " active" : ""} js-feed-mode-btn" data-feed-id="${esc(id)}" data-feed-mode="session" role="tab" aria-selected="${viewMode === "session" ? "true" : "false"}">Session</button>
             <button type="button" class="feed-mode-btn${viewMode === "events" ? " active" : ""} js-feed-mode-btn" data-feed-id="${esc(id)}" data-feed-mode="events" role="tab" aria-selected="${viewMode === "events" ? "true" : "false"}">Events (${esc(events.length)})</button>
           </div>
-          <span class="feed-source-pill${srcLiveCls}" data-feed-src-pill="${esc(id)}"${txData && txData.file_name ? ` title="${esc(txData.file_name)}"` : ""}>${esc(srcPillTxt)}</span>
+          ${srcPillHtml}
         </div>
         ${actions.length ? `<div class="feed-actions-row">${actions.join("")}</div>` : ""}
         ${txHtml}
@@ -5698,22 +6175,35 @@
       const recentBucket = mode === "recent" && Number(it.last_event_epoch || 0) > 0
         ? Math.floor(Math.max(0, Date.now() / 1000 - Number(it.last_event_epoch || 0)) / 10)
         : 0;
+      const cdMinBucket = it.cooldown
+        ? Math.floor(Math.max(0, formatCooldownSummary(it.cooldown).remainingSec) / 60)
+        : 0;
+      const cdReason = it.cooldown ? String(it.cooldown.reason || "") : "";
       return [
         id,
         it.label || "",
         it.harness || "",
         it.state || "",
         it.status || "",
+        it.last_cycle_rc ?? "",
         it.current_problem || "",
         it.effective_model || "",
         it.effective_effort || "",
         it.worker_count || 0,
         it.running_workers || 0,
         it.pending_points || 0,
+        it.pending_points_has_estimates ? 1 : 0,
         it.total_points || 0,
+        it.reductions_total || 0,
         it.solves_1h || 0,
+        it.checks_1h || 0,
+        it.checks_pass_1h || 0,
         it.compiles || 0,
+        it.compile_pass ?? "",
         it.compile_fails || 0,
+        it.active_compile_file || "",
+        cdMinBucket,
+        cdReason,
         it.alert_count || 0,
         it.activity_score || 0,
         getUnviewedInboxCount(it),
@@ -5837,12 +6327,34 @@
     }
   }
 
+  function getRenderedRailGroupData(side, data = state.overview) {
+    const isLeft = side === "left";
+    const feeds = data && data.feeds && typeof data.feeds === "object" ? data.feeds : {};
+    const ovSort = normalizeFeedSort(state.overseerFeedSort);
+    const svSort = normalizeFeedSort(state.solverFeedSort);
+    const bothHarness = ovSort === "harness" && svSort === "harness";
+    const sortMode = isLeft ? ovSort : svSort;
+    if (bothHarness) {
+      const grouped = resolveGutterGroups(data);
+      const groups = isLeft ? grouped.left : grouped.right;
+      const items = groups.reduce((acc, grp) => acc.concat(grp.members), []);
+      const groupKeys = groups.map((grp) => grp.key);
+      return { items, groups, groupKeys, sortMode };
+    }
+    const items = isLeft
+      ? (Array.isArray(feeds.overseers) ? feeds.overseers : [])
+      : (Array.isArray(feeds.solvers) ? feeds.solvers : []);
+    const groupKeys = sortMode === "harness"
+      ? Array.from(new Set(items.map((it) => `${isLeft ? "overseer" : "solver"}:${String(it.harness || "generic-mcp")}`)))
+      : [];
+    return { items, groups: null, groupKeys, sortMode };
+  }
+
   function renderSideFeeds(data) {
     if (state._draggingHarnessGroup) {
       state._pendingFeedRenderAfterDrag = true;
       return;
     }
-    const feeds = data && data.feeds && typeof data.feeds === "object" ? data.feeds : {};
     const ovSort = normalizeFeedSort(state.overseerFeedSort);
     const svSort = normalizeFeedSort(state.solverFeedSort);
     const ovSortEl = $("ov-overseer-sort");
@@ -5853,26 +6365,27 @@
     if (svSortEl && svSortEl.value !== svSort) {
       svSortEl.value = svSort;
     }
-    const grouped = ovSort === "harness" || svSort === "harness" ? resolveGutterGroups(data) : null;
+    const leftData = getRenderedRailGroupData("left", data);
+    const rightData = getRenderedRailGroupData("right", data);
     const showHostBadge = getArmadaState(data).multiNode;
     renderSideFeedRail({
       kind: "overseer",
-      items: feeds.overseers || [],
+      items: leftData.items,
       sortMode: ovSort,
       listEl: $("ov-overseer-feeds-list"),
       countEl: $("ov-overseer-feed-count"),
       toggleBtn: $("btn-overseer-feeds-toggle"),
-      harnessGroups: ovSort === "harness" && grouped ? grouped.left : null,
+      harnessGroups: leftData.groups,
       showHostBadge,
     });
     renderSideFeedRail({
       kind: "solver",
-      items: feeds.solvers || [],
+      items: rightData.items,
       sortMode: svSort,
       listEl: $("ov-solver-feeds-list"),
       countEl: $("ov-solver-feed-count"),
       toggleBtn: $("btn-solver-feeds-toggle"),
-      harnessGroups: svSort === "harness" && grouped ? grouped.right : null,
+      harnessGroups: rightData.groups,
       showHostBadge,
     });
   }
@@ -6034,6 +6547,12 @@
       const mb = Number(ev.reclaimed_mb || 0);
       const n = Number(ev.files || 0);
       return `Cleaned up ${n} old staged file${n === 1 ? "" : "s"}${mb > 0 ? ` (${mb} MiB)` : ""}`;
+    }
+    if (k === "safety_trigger_incident") {
+      const who = ev.target_worker ? `solver-${ev.target_worker}` : "solver";
+      const trig = ev.trigger_type ? String(ev.trigger_type) : "safety refusal";
+      const tgtList = Array.isArray(ev.targets) && ev.targets.length ? ev.targets.join(", ") : "";
+      return `Safety trigger (${who}): ${trig}${tgtList ? ` [${tgtList}]` : ""}`;
     }
     return `${k}${ev.problem ? ": " + ev.problem : ""}`;
   }
@@ -6283,10 +6802,22 @@
         errs.push(formatOverseerFailures(ovData, "Failed to stop CLI overseers"));
       }
     } catch (ovStopErr) {
-      const msg =
-        (ovStopErr.data && formatOverseerFailures(ovStopErr.data, "Failed to stop CLI overseers")) ||
-        `Failed to stop CLI overseers: ${ovStopErr.message}`;
-      errs.push(msg);
+      if (state.sessionExpired) {
+        return {
+          ok: false,
+          stoppedSolvers,
+          stoppedOverseers,
+          stoppedDaemons,
+          errors: errs,
+          warnings: extWarnings,
+        };
+      }
+      if (!ovStopErr.handled) {
+        const msg =
+          (ovStopErr.data && formatOverseerFailures(ovStopErr.data, "Failed to stop CLI overseers")) ||
+          `Failed to stop CLI overseers: ${ovStopErr.message}`;
+        errs.push(msg);
+      }
     }
 
     try {
@@ -6306,10 +6837,12 @@
         }
       }
     } catch (dStopErr) {
-      const msg = dStopErr.data
-        ? formatDaemonFailure("Failed to stop one or more services", dStopErr.data)
-        : `Failed to stop one or more services: ${dStopErr.message}`;
-      errs.push(msg);
+      if (!dStopErr.handled) {
+        const msg = dStopErr.data
+          ? formatDaemonFailure("Failed to stop one or more services", dStopErr.data)
+          : `Failed to stop one or more services: ${dStopErr.message}`;
+        errs.push(msg);
+      }
     }
 
     if (errs.length) {
@@ -6408,9 +6941,15 @@
         const already = Array.isArray(data.workers)
           ? data.workers.filter((w) => w.status === "already_running").length
           : 0;
+        const cooling = Array.isArray(data.workers)
+          ? data.workers.filter((w) => w.status === "cooling_down").length
+          : 0;
+        const extra = [];
+        if (already) extra.push(`${already} already running`);
+        if (cooling) extra.push(`${cooling} cooling down`);
         toast(
-          `Pool '${poolName}': started ${started} worker(s)${already ? `, ${already} already running` : ""}.`,
-          "ok"
+          `Pool '${poolName}': started ${started} worker(s)${extra.length ? `, ${extra.join(", ")}` : ""}.`,
+          started === 0 && already === 0 && cooling > 0 ? "warn" : "ok"
         );
       }
       await refreshOverview({ silent: true, force: true });
@@ -6566,8 +7105,8 @@
     return { short: shortTxt, detail, reason, untilTxt, remainingSec: Number.isFinite(remSec) ? remSec : 0 };
   }
 
-  async function clearCooldownAndResume({ worker = "", pool = "", btn = null } = {}) {
-    if (btn) btn.disabled = true;
+  async function clearCooldownAndResume({ worker = "", pool = "", btn = null, manageBtn = true, skipRefresh = false, silentToast = false } = {}) {
+    if (btn && manageBtn) btn.disabled = true;
     state.overviewReqSeq += 1;
     try {
       const { ok, data } = await api("POST", "/api/pools/cooldown/clear", {
@@ -6575,18 +7114,40 @@
         pool: String(pool || ""),
         auto_start: true,
       });
+      const who = worker ? `solver-${worker}` : pool ? `pool ${pool}` : "fleet";
       if (!ok || !data || !data.ok) {
-        toast((data && data.error) || "Could not clear cooldown.", "err");
-      } else {
-        const who = worker ? `solver-${worker}` : pool ? `pool ${pool}` : "fleet";
+        const errMsg = (data && data.error) || "Could not clear cooldown.";
+        if (!silentToast) toast(errMsg, "err");
+        return { ok: false, cleared: 0, restarted: 0, error: errMsg, skippedReason: "" };
+      }
+      const clearedN = Number(data.cleared || 0);
+      const startedArr = Array.isArray(data.started) ? data.started : [];
+      const failedStarts = startedArr.filter((s) => s && s.ok === false);
+      const okStarts = startedArr.filter((s) => s && s.ok !== false);
+      if (failedStarts.length > 0) {
+        const failTxt = failedStarts.map((f) => `${f.pool || who}: ${f.error || "failed"}`).join("; ");
+        if (!silentToast) toast(`Cleared cooldown for ${who}, but restart failed: ${failTxt}`, "warn");
+        return { ok: false, cleared: clearedN, restarted: okStarts.length, error: failTxt, skippedReason: "" };
+      }
+      if (clearedN === 0 && startedArr.length === 0) {
+        if (!silentToast) toast(`No active cooldown found for ${who}.`, "info");
+        return { ok: true, cleared: 0, restarted: 0, error: "", skippedReason: "no_cooldown" };
+      }
+      if (startedArr.length === 0) {
+        if (!silentToast) toast(`Cleared cooldown for ${who} (no auto-restart; fleet may be paused/blocked or MCP-attached).`, "info");
+        return { ok: true, cleared: clearedN, restarted: 0, error: "", skippedReason: "no_restart" };
+      }
+      if (!silentToast) {
         toast(`Cleared cooldown for ${who} and resumed.`, "ok");
         broadcastSync("config_saved");
       }
-      await refreshOverview({ silent: true, force: true });
+      return { ok: true, cleared: clearedN, restarted: okStarts.length, error: "", skippedReason: "" };
     } catch (err) {
-      if (!err.handled) toast(`Could not clear cooldown: ${err.message}`, "err");
+      if (!err.handled && !silentToast) toast(`Could not clear cooldown: ${err.message}`, "err");
+      return { ok: false, cleared: 0, restarted: 0, error: err.message, skippedReason: "" };
     } finally {
-      if (btn) btn.disabled = false;
+      if (!skipRefresh) await refreshOverview({ silent: true, force: true });
+      if (btn && manageBtn) btn.disabled = false;
     }
   }
 
@@ -6731,14 +7292,41 @@
         }
       }
     }
-    const mPool = low.match(/^pool_.+_([a-z0-9-]+)$/);
-    if (mPool) {
-      const wid = mPool[1];
-      return {
-        kind: "solver",
-        feedId: `solver:${wid}`,
-        title: `Solver Activity — solver-${wid}`,
-      };
+    // Match known pool names (longest prefix first) so worker IDs containing underscores stay intact
+    const knownPoolNames = Array.from(
+      new Set([
+        "default",
+        ...pools.map((p) => String((p && p.name) || "").trim().toLowerCase()),
+        ...((state.settings && state.settings.config && Array.isArray(state.settings.config.pools)
+          ? state.settings.config.pools
+          : []
+        ).map((p) => String((p && p.name) || "").trim().toLowerCase())),
+      ].filter(Boolean))
+    ).sort((a, b) => b.length - a.length);
+    for (const pName of knownPoolNames) {
+      const pfx = `pool_${pName}_`;
+      if (low.startsWith(pfx) && low.length > pfx.length) {
+        const wid = low.slice(pfx.length);
+        return {
+          kind: "solver",
+          feedId: `solver:${wid}`,
+          title: `Solver Activity — solver-${wid}`,
+        };
+      }
+    }
+    const feedSolvers =
+      state.overview && state.overview.feeds && Array.isArray(state.overview.feeds.solvers)
+        ? state.overview.feeds.solvers
+        : [];
+    for (const sf of feedSolvers) {
+      const wid = String((sf && sf.worker) || "").trim().toLowerCase();
+      if (wid && low.startsWith("pool_") && low.endsWith(`_${wid}`)) {
+        return {
+          kind: "solver",
+          feedId: `solver:${wid}`,
+          title: `Solver Activity — solver-${wid}`,
+        };
+      }
     }
     const mOv = low.match(/^overseer_([a-z0-9_-]+)$/);
     if (mOv) {
@@ -6832,21 +7420,7 @@
       ...(Array.isArray(feeds.overseers) ? feeds.overseers : []),
     ];
     const item = allItems.find((it) => it && String(it.id || "") === feedId);
-    let events = item && Array.isArray(item.events) ? item.events : [];
-    if (!events.length && state.overview && state.overview.audit && Array.isArray(state.overview.audit.recent_events)) {
-      const m = feedId.match(/^(solver|overseer):(.+)$/);
-      const needle = m ? m[2].toLowerCase() : "";
-      if (needle) {
-        events = state.overview.audit.recent_events
-          .filter((ev) => ev && String(ev.worker || ev.target_worker || "").toLowerCase() === needle)
-          .slice(-40)
-          .map((ev) => ({
-            ts: ev.ts || "",
-            severity: /fail|err/i.test(String(ev.kind || "")) ? "err" : "info",
-            summary: ev.summary || `${ev.kind || "event"}${ev.problem ? ` ${ev.problem}` : ""}`,
-          }));
-      }
-    }
+    const events = item && Array.isArray(item.events) ? item.events : [];
     if (!events.length) {
       return `<div class="tx-empty">No events recorded yet.</div>`;
     }
@@ -6913,12 +7487,23 @@
     syncLogModalModeUi();
     const structEl = $("modal-log-structured");
     const rawEl = $("modal-log-content");
+    if (mode === "raw") {
+      if (structEl) structEl.classList.add("hidden");
+      if (rawEl) {
+        rawEl.classList.remove("hidden");
+        rawEl.textContent = "Loading...";
+      }
+    } else {
+      if (rawEl) rawEl.classList.add("hidden");
+      if (structEl) {
+        structEl.classList.remove("hidden");
+        structEl.innerHTML = `<div class="tx-empty">Loading…</div>`;
+      }
+    }
     const reqSeq = ++state.logReqSeq;
     const wsEpoch = state.workspaceEpoch;
     try {
       if (mode === "session" && feedId) {
-        if (rawEl) rawEl.classList.add("hidden");
-        if (structEl) structEl.classList.remove("hidden");
         const { data } = await api(
           "GET",
           `/api/feeds/transcript?id=${encodeURIComponent(feedId)}&tail_kb=128&max_entries=100`
@@ -6942,13 +7527,22 @@
       }
 
       if (mode === "events" && feedId) {
-        if (rawEl) rawEl.classList.add("hidden");
+        if (authToken && !state.sessionExpired && !state.serverStopped) {
+          await refreshOverview({ silent: true, force: true });
+          if (
+            reqSeq !== state.logReqSeq ||
+            wsEpoch !== state.workspaceEpoch ||
+            daemonName !== state.currentLogDaemon ||
+            state.currentLogMode !== "events"
+          ) {
+            return;
+          }
+        }
         if (structEl) {
-          structEl.classList.remove("hidden");
           structEl.innerHTML = renderFeedEventsListHtml(feedId);
           structEl.scrollTop = 0;
         }
-        setText("modal-log-path", `${feedId} · recent structured events`);
+        setText("modal-log-path", `${feedId} · last 20 structured events`);
         return;
       }
 
@@ -6966,16 +7560,12 @@
       }
       setText("modal-log-path", data.log_path || "");
       if (mode === "events") {
-        if (rawEl) rawEl.classList.add("hidden");
         if (structEl) {
-          structEl.classList.remove("hidden");
           structEl.innerHTML = renderDaemonEventsHtml(daemonName, data.lines || []);
           structEl.scrollTop = structEl.scrollHeight;
         }
       } else {
-        if (structEl) structEl.classList.add("hidden");
         if (rawEl) {
-          rawEl.classList.remove("hidden");
           rawEl.textContent =
             data.lines && data.lines.length
               ? data.lines.join("\n")
@@ -6987,7 +7577,8 @@
       if (
         reqSeq !== state.logReqSeq ||
         wsEpoch !== state.workspaceEpoch ||
-        daemonName !== state.currentLogDaemon
+        daemonName !== state.currentLogDaemon ||
+        state.currentLogMode !== mode
       ) {
         return;
       }
@@ -7137,7 +7728,9 @@
         CLI_DISPATCH_HARNESSES.has(h) &&
         (typeof p.binary_available === "boolean"
           ? p.binary_available
-          : Boolean(hRec && hRec.cli_binary));
+          : hRec
+            ? Boolean(hRec.cli_binary)
+            : true);
 
       const rtWorkers = Array.isArray(p.runtime_workers)
         ? p.runtime_workers
@@ -7221,12 +7814,29 @@
     const allAuto = hasAuto && !hasManual && solvers.length > 0;
     const ovCounts = getCliOverseerCounts(state.overview);
     const cliOvRunning = ovCounts.expected > 0 && ovCounts.running >= ovCounts.expected;
+    const perHarnessEnabled = !(
+      state.settings &&
+      state.settings.config &&
+      state.settings.config.overseer &&
+      state.settings.config.overseer.per_harness === false
+    );
+    const usePerHarnessOverseers = harnessOverseers.length > 1 && perHarnessEnabled;
+    const fleetActionPhrase = summary.allAutoRunning
+      ? "already running (use Stop Fleet in the top bar to stop)"
+      : summary.autoLaunchRunning > 0
+        ? "when you click Start Missing in the top bar"
+        : "when you click Start Fleet in the top bar";
+    const fleetActionBtnLabel = summary.allAutoRunning
+      ? "Stop Fleet"
+      : summary.autoLaunchRunning > 0
+        ? "Start Missing"
+        : "Start Fleet";
 
     if (allAuto) {
       setText("prompts-guide-folder-title", "Workspace Folder");
       setText(
         "prompts-guide-folder-desc",
-        `Your ${aiLabel} solvers and Active Overseer run automatically from this folder when you click Start Fleet in the top bar (CLI pool = runs in the background without chat tabs). Open it in an AI app only if you want to run a manual chat session.`
+        `Your ${aiLabel} solvers and Active Overseer run automatically from this folder ${fleetActionPhrase} (CLI pool = runs in the background without chat tabs). Open it in an AI app only if you want to run a manual chat session.`
       );
       toggleHidden("prompts-launch-steps", true);
     } else {
@@ -7238,7 +7848,7 @@
       toggleHidden("prompts-launch-steps", false);
       setText(
         "prompts-guide-overseer-title",
-        harnessOverseers.length > 1 ? "2. Active Overseer (1 chat per AI app)" : "2. Active Overseer"
+        usePerHarnessOverseers ? "2. Active Overseer (1 chat per AI app)" : "2. Active Overseer"
       );
     }
 
@@ -7250,7 +7860,7 @@
         ovBadge.className = cliOvRunning ? "badge badge-ok" : "badge badge-muted";
       }
       if (copyOvBtn) copyOvBtn.className = "btn btn-secondary btn-sm";
-    } else if (harnessOverseers.length > 1) {
+    } else if (usePerHarnessOverseers) {
       if (ovBadge) {
         ovBadge.textContent = "Combined reference";
         ovBadge.className = "badge badge-muted";
@@ -7267,12 +7877,12 @@
     if (allAuto) {
       setText(
         "prompts-card-subtitle",
-        `Your configured ${aiLabel} solvers and Active Overseer launch automatically with Start Fleet in the top bar — use these prompts only if you want to inspect them or run a manual chat session.`
+        `Your configured ${aiLabel} solvers and Active Overseer launch automatically with ${fleetActionBtnLabel} in the top bar — use these prompts only if you want to inspect them or run a manual chat session.`
       );
     } else if (hasAuto && hasManual) {
       setText(
         "prompts-card-subtitle",
-        `CLI pools (background runners) launch automatically with Start Fleet in the top bar; open the workspace folder below in ${aiLabel} for any manual MCP chat sessions.`
+        `CLI pools (background runners) launch automatically with ${fleetActionBtnLabel} in the top bar; open the workspace folder below in ${aiLabel} for any manual MCP chat sessions.`
       );
     } else {
       setText(
@@ -7284,13 +7894,13 @@
     if (allAuto) {
       setText(
         "prompts-guide-overseer-text",
-        "Your Active Overseer launches automatically alongside your solvers when you click Start Fleet in the top bar. Only copy overseer.md below if you want to run an interactive chat session."
+        `Your Active Overseer launches automatically alongside your solvers ${fleetActionPhrase}. Only copy overseer.md below if you want to run an interactive chat session.`
       );
       setText(
         "prompts-overseer-desc",
         "Auto-loaded by your Active Overseer on a recurring audit cycle. Copy below only if you prefer running it manually in an interactive AI chat."
       );
-    } else if (harnessOverseers.length > 1) {
+    } else if (usePerHarnessOverseers) {
       setText(
         "prompts-guide-overseer-text",
         "Open 1 Overseer chat per configured AI app inside that same folder and paste each app's overseer-<app>.md prompt below. Run each on a 15–20 min check-in using your AI app's scheduler if it supports one."
@@ -7313,12 +7923,14 @@
     if (allAuto) {
       setText(
         "prompts-guide-solvers-text",
-        "No manual chat sessions needed. Click Start Fleet in the top bar to launch in the background inside isolated workers/solver-<id>/ folders. Only copy a solver prompt below if you prefer interactive chat."
+        summary.allAutoRunning
+          ? "Running in the background inside isolated workers/solver-<id>/ folders. Only copy a solver prompt below if you prefer interactive chat."
+          : `No manual chat sessions needed. Click ${fleetActionBtnLabel} in the top bar to launch in the background inside isolated workers/solver-<id>/ folders. Only copy a solver prompt below if you prefer interactive chat.`
       );
     } else if (hasAuto && hasManual) {
       setText(
         "prompts-guide-solvers-text",
-        "CLI pools (background runners) launch automatically with Start Fleet in the top bar. For manual chat pools, open 1 separate chat tab per solver inside that same folder and paste its matching prompt below."
+        `CLI pools (background runners) launch automatically with ${fleetActionBtnLabel} in the top bar. For manual chat pools, open 1 separate chat tab per solver inside that same folder and paste its matching prompt below.`
       );
     } else {
       setText(
@@ -7857,6 +8469,7 @@
               <ol class="guided-steps">
                 <li>
                   <strong>On that other computer</strong>, start the compile worker bound to loopback (pass the token via <code>LTS_WORKER_TOKEN</code> or <code>--token-file</code> — never raw <code>--token</code> on argv):
+                  ${cmds.isMasked ? `<p class="small muted mt-4"><strong>Saved token hidden:</strong> Replace <code>&lt;your-saved-token&gt;</code> with the token already stored on that computer (or generate a new one) before running.</p>` : ""}
                   <div class="fix-cmd-row mt-8"><code class="mono" data-rn-pair-cmd="${idx}">${esc(cmds.pairCmd)}</code><button type="button" class="btn btn-secondary btn-xs" data-copy-cmd="${esc(cmds.pairCmd)}">Copy Command</button></div>
                   <div class="small muted mt-4">Windows PowerShell: <code class="mono" data-rn-pair-ps-cmd="${idx}">${esc(cmds.pairPsCmd)}</code> <button type="button" class="btn btn-ghost btn-xs" data-copy-cmd="${esc(cmds.pairPsCmd)}">Copy</button></div>
                 </li>
@@ -8397,8 +9010,14 @@
           }
         } catch (restartErr) {
           if (wsEpoch !== state.workspaceEpoch) return;
-          if (!restartErr.handled) {
-            autoWarnings.push(`service restart failed (${restartErr.message})`);
+          autoWarnings.push(
+            restartErr.handled
+              ? `service restart skipped due to conflict (${restartErr.message})`
+              : `service restart failed (${restartErr.message})`
+          );
+          if (restartErr.handled && restartErr.code === "config_conflict") {
+            toast(`Switched to ${nextLabel}, but service restart hit a conflict: ${restartErr.message}`, "warn");
+            return;
           }
         }
       }
@@ -8478,10 +9097,14 @@
       );
       if (ovToHandle.length > 0) {
         let restartedOv = 0;
+        const skippedOverseers = [];
         for (const ovH of ovToHandle) {
           const isRemoved = removedOvSet.has(ovH);
           const shouldRestart = !isRemoved && restartOvSet.has(ovH);
-          if (shouldRestart && (isPausedNow || needsStep4)) continue;
+          if (shouldRestart && (isPausedNow || needsStep4)) {
+            skippedOverseers.push(ovH);
+            continue;
+          }
           try {
             const { ok: oStopOk, data: oStopData } = await api("POST", "/api/overseers/stop", {
               harness: ovH,
@@ -8511,6 +9134,11 @@
         }
         if (restartedOv > 0) {
           autoNotes.push(`restarted ${restartedOv} active overseer${restartedOv === 1 ? "" : "s"}`);
+        }
+        if (skippedOverseers.length > 0) {
+          autoWarnings.push(
+            `running CLI overseer(s) (${skippedOverseers.join(", ")}) were not restarted (${needsStep4 ? "workspace setup needed" : "fleet is paused"})`
+          );
         }
       }
 
@@ -8580,16 +9208,38 @@
 
     const isHybrid = state.wizardCompileMode === "hybrid";
     const savedInfo = getSavedBackendModeInfo();
+    const rawNodes = ensureWizardRemoteNodes();
+    const expectedProvider = isHybrid
+      ? "hybrid"
+      : rawNodes.length === 1
+        ? (rawNodes[0].transport === "http" ? "http" : "ssh")
+        : "hybrid";
+    const preservedProv = preserved ? String(preserved.provider || "").trim().toLowerCase() : "";
     const exactSameMode = Boolean(savedInfo && savedInfo.mode === state.wizardCompileMode);
-    const baseTop = exactSameMode && preserved ? cloneJson(preserved) : {};
+    const sameProvider = exactSameMode && preservedProv === expectedProvider;
+    const baseTop = sameProvider && preserved ? cloneJson(preserved) : {};
     const preservedOptions =
-      exactSameMode &&
+      sameProvider &&
       preserved &&
       preserved.options &&
       typeof preserved.options === "object" &&
       !Array.isArray(preserved.options)
         ? cloneJson(preserved.options)
         : {};
+    [
+      "host",
+      "user",
+      "port",
+      "identity_file",
+      "ssh_key_path",
+      "remote_fc_dir",
+      "remote_oma_dir",
+      "remote_python",
+      "url",
+      "token",
+    ].forEach((legacyKey) => {
+      delete preservedOptions[legacyKey];
+    });
     const preservedFallback =
       exactSameMode && preserved && typeof preserved.fallback_local === "boolean"
         ? preserved.fallback_local
@@ -8605,7 +9255,6 @@
     localNodeOut.transport = "local";
     if (!Array.isArray(localNodeOut.tags)) localNodeOut.tags = ["compile", "verify"];
 
-    const rawNodes = ensureWizardRemoteNodes();
     const seenIds = new Set(isHybrid ? [String(localNodeOut.id)] : []);
     const builtRemote = rawNodes.map((n, idx) => {
       const nid = deriveRemoteNodeId(n, idx, seenIds);
@@ -9056,7 +9705,13 @@
       return;
     }
 
-    const { blocking } = getStep1HostChecks();
+    const { blocking, passing } = getStep1HostChecks();
+    const backendWarnings = !isStep1Switching()
+      ? passing.filter((c) => {
+          const cid = String((c && c.id) || "");
+          return (cid === "backend" || cid.startsWith("backend_node_")) && c && c.status === "err";
+        })
+      : [];
 
     if (blocking.length === 0) {
       setText("wiz-doc-summary", "All required tools ready");
@@ -9085,13 +9740,19 @@
     if (passDetails) passDetails.classList.add("hidden");
     if (checkList) checkList.innerHTML = "";
 
-    // Only surface workspace checks if this workspace is ALREADY initialized and has real issues
+    // Only surface workspace checks if this workspace is ALREADY initialized and has real issues,
+    // plus any non-blocking saved backend health errors when not switching modes.
     const wsChecks = (doc.checks || []).filter((c) => !isHostPrereqCheck(c));
-    const wsBad = wsChecks.filter((c) => c.status !== "ok");
-    if (doc.initialized && wsBad.length > 0) {
+    const wsBad = [
+      ...backendWarnings,
+      ...wsChecks.filter((c) => c.status !== "ok"),
+    ];
+    if ((doc.initialized || backendWarnings.length > 0) && wsBad.length > 0) {
       if (wsDetails) wsDetails.classList.remove("hidden");
       if (wsSummary) {
-        wsSummary.textContent = `Existing workspace notices (${wsBad.length} item${wsBad.length === 1 ? "" : "s"})`;
+        wsSummary.textContent = backendWarnings.length > 0
+          ? `Saved proof checker & workspace notices (${wsBad.length} item${wsBad.length === 1 ? "" : "s"})`
+          : `Existing workspace notices (${wsBad.length} item${wsBad.length === 1 ? "" : "s"})`;
       }
       if (wsList) wsList.innerHTML = wsBad.map((c) => renderCheckRow(c, true)).join("");
     } else {
@@ -9189,6 +9850,7 @@
       state.wizardRemoteTestedOk = passed;
       state.wizardRemoteTestDetail = hc;
       const hcMsg = String(hc.message || "").trim();
+      const hcErr = String(hc.error || "").trim();
       const lat =
         hc.latency_ms != null && !/\b\d+\s*ms\b/i.test(hcMsg)
           ? ` (${Number(hc.latency_ms).toFixed(0)}ms)`
@@ -9205,7 +9867,7 @@
           : `${nCount} remote computer${nCount === 1 ? "" : "s"}`;
       state.wizardRemoteTestMsg = passed
         ? `✓ Connected to ${scopeLabel} — ${hcMsg || "Lean 4 ready"}${slots}${lat}`
-        : `Connection failed: ${hcMsg || (data && data.error) || "could not reach configured computer(s)"}${lat}`;
+        : `Connection failed: ${hcMsg || hcErr || (data && data.error) || "could not reach configured computer(s)"}${lat}`;
       if (statusEl) {
         statusEl.textContent = passed
           ? "Compute machine(s) verified."
@@ -9220,7 +9882,9 @@
       if (statusEl) statusEl.textContent = "Connection test failed.";
       renderStep1Triage();
     } finally {
-      if (btn && reqSeq === state.wizardBackendTestReqSeq) btn.disabled = false;
+      if (btn && reqSeq === state.wizardBackendTestReqSeq) {
+        btn.disabled = Boolean(state.wizardSavingStep1);
+      }
     }
   }
 
@@ -9463,7 +10127,13 @@
     const doc = state.doctor;
     const isSetupReady = isWizardAlreadyConfigured();
     const usesRemote = state.wizardCompileMode === "remote" || state.wizardCompileMode === "hybrid";
-    const { blocking } = getStep1HostChecks();
+    const { blocking, passing } = getStep1HostChecks();
+    const backendWarnings = !isStep1Switching()
+      ? passing.filter((c) => {
+          const cid = String((c && c.id) || "");
+          return (cid === "backend" || cid.startsWith("backend_node_")) && c && c.status === "err";
+        })
+      : [];
 
     // Step 1 status
     let s1 = isSetupReady ? "done" : "pending";
@@ -9548,13 +10218,20 @@
 
     // Step 3 status — only mark green after user visits Step 3 (or workspace already initialized)
     const isInit = Boolean((state.overview && state.overview.initialized) || state.wizardProvisionDone);
-    const wNum = Number(getVal("wiz-workers", "4") || 0);
-    const s3Valid = wNum >= 1 && wNum <= 64;
+    const rawW = String(getVal("wiz-workers", "4") || "").trim();
+    const wNum = Number(rawW);
+    const wValid = rawW !== "" && Number.isInteger(wNum) && wNum >= 1 && wNum <= 64;
+    const rawSub = String(getVal("wiz-submitters", "1") || "").trim().toLowerCase();
+    const subIsAuto = rawSub === "auto" || Boolean(state.wizardSubmittersAuto && !state.wizardTouched.has("submitters"));
+    const subNum = Number(rawSub);
+    const subValid = subIsAuto || (rawSub !== "" && Number.isInteger(subNum) && subNum >= 1 && subNum <= 16);
+    const s3Valid = wValid && subValid;
     let s3 = !s3Valid ? "err" : (state.wizardVisitedSteps.has(3) || isInit ? "done" : "pending");
-    let s3Msg =
-      s3Valid
-        ? `✓ ${wNum} solver(s) on ${state.wizardSpeed} mode — ready to review.`
-        : "Enter between 1 and 64 parallel solvers.";
+    let s3Msg = !wValid
+      ? "Enter an integer between 1 and 64 parallel solvers."
+      : !subValid
+        ? "Enter an integer between 1 and 16 background submitters (or auto)."
+        : `✓ ${wNum} solver(s) on ${state.wizardSpeed} mode — ready to review.`;
 
     // Step 4 status
     let s4 = isInit ? "done" : "pending";
@@ -10225,6 +10902,14 @@
         4;
       setVal("wiz-workers", String(chosenW));
     }
+    const multiPoolCfg = hasConfig && docPools.length > 1;
+    ["wiz-workers", "wiz-harness", "wiz-model", "btn-wiz-workers-dec", "btn-wiz-workers-inc"].forEach((id) => {
+      const el = $(id);
+      if (el) {
+        el.disabled = multiPoolCfg;
+        if (multiPoolCfg) el.title = "Multiple pools are configured — edit them in Settings.";
+      }
+    });
     if (!state.wizardTouched.has("submitters")) {
       const rawDocSubs =
         (doc.submission && doc.submission.submitters) ??
@@ -10234,6 +10919,7 @@
           state.settings.config.submission.submitters);
       const isAutoSubs =
         typeof rawDocSubs === "string" && rawDocSubs.trim().toLowerCase() === "auto";
+      state.wizardSubmittersAuto = isAutoSubs;
       const savedSubs =
         doc.submitter_count ||
         doc.submitters ||
@@ -10378,9 +11064,11 @@
         : Number(getVal("wiz-workers", "4") || 4);
     const rawSummarySubs = overrideParams
       ? overrideParams.submitters
-      : getVal("wiz-submitters", "1");
+      : (!state.wizardTouched.has("submitters") && state.wizardSubmittersAuto ? "auto" : getVal("wiz-submitters", "1"));
     const submittersAuto =
-      typeof rawSummarySubs === "string" && rawSummarySubs.trim().toLowerCase() === "auto";
+      rawSummarySubs === undefined ||
+      rawSummarySubs === null ||
+      (typeof rawSummarySubs === "string" && rawSummarySubs.trim().toLowerCase() === "auto");
     const submitters = submittersAuto
       ? "auto"
       : Number(rawSummarySubs || 1);
@@ -10416,12 +11104,12 @@
         return n.id || target || `computer-${i + 1}`;
       });
       if (state.wizardCompileMode === "hybrid") {
-        beSummary = `Armada: This computer + ${rNodes.length} other${rNodes.length === 1 ? "" : "s"} (${labels.join(", ")})`;
+        beSummary = `Armada (hybrid compile pool): This computer + ${rNodes.length} other${rNodes.length === 1 ? "" : "s"} (${labels.join(", ")}) — multi-host enrollment is Experimental`;
       } else if (rNodes.length === 1) {
         const n0 = rNodes[0];
         beSummary = `Admiral (${n0.transport === "http" ? "Paired Helper" : "SSH"}: ${labels[0]})`;
       } else {
-        beSummary = `Admiral — Hybrid pool (${rNodes.length} remote computers: ${labels.join(", ")})`;
+        beSummary = `Admiral (${rNodes.length} remote computers: ${labels.join(", ")})`;
       }
     }
 
@@ -10502,7 +11190,9 @@
         const hName = String((item && item.harness) || "app");
         const isOk = Boolean(item && item.ok);
         const isWritten = Boolean(item && item.written);
-        const manualReq = Boolean(item && item.manual_required);
+        const manualReq = Boolean(
+          item && (item.manual_paste || item.manual_required || (isOk && !isWritten && !item.already_registered))
+        );
         let badgeCls = "badge-err";
         let badgeTxt = "Failed";
         if (manualReq) {
@@ -10553,26 +11243,29 @@
     try {
       const { data } = await api("GET", "/api/wizard/provision?since=0");
       if (reqSeq !== state.provCheckReqSeq || wsEpoch !== state.workspaceEpoch) return;
-      if (!data || data.status !== "running" || !data.id) return;
-      if (data.workspace_root && state.workspaceRoot && data.workspace_root !== state.workspaceRoot) {
+      if (!data || (data.status !== "running" && data.status !== "cancelling") || !data.id) return;
+      const matchesActive = !data.workspace_root || !state.workspaceRoot || data.workspace_root === state.workspaceRoot;
+      const matchesTarget = Boolean(state.provTargetWorkspace && data.workspace_root === state.provTargetWorkspace);
+      if (!matchesActive && !matchesTarget) {
         return;
       }
       if (state.provJobId === data.id && state.provTimer) return;
 
       state.provJobId = data.id;
-      state.provCancelPending = false;
+      if (data.workspace_root) state.provTargetWorkspace = String(data.workspace_root);
+      state.provCancelPending = data.status === "cancelling";
       state.provPollErrors = 0;
       state.provPollSeq += 1;
       state.provLogOffset = Number(data.total_lines || 0);
       const provBtn = $("btn-wiz-provision");
       if (provBtn) provBtn.disabled = true;
       const cancelBtn = $("btn-wiz-provision-cancel");
-      if (cancelBtn) cancelBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = data.status === "cancelling";
       toggleHidden("btn-wiz-provision-cancel", false);
       const provStatus = $("wiz-prov-status");
       if (provStatus) {
         provStatus.classList.remove("hidden");
-        provStatus.textContent = "Setting up...";
+        provStatus.textContent = data.status === "cancelling" ? "Cancelling..." : "Setting up...";
         provStatus.className = "status-pill status-warn";
       }
 
@@ -10611,7 +11304,9 @@
     const wizModel = getVal("wiz-model", "default").trim() || "default";
     const wizTier = "any";
     const wizWorkers = Number(getVal("wiz-workers", "4") || 4);
-    const wizSubmitters = Number(getVal("wiz-submitters", "1") || 1);
+    const keepAutoSubmitters = !state.wizardTouched.has("submitters") && Boolean(state.wizardSubmittersAuto);
+    const rawWizSubVal = String(getVal("wiz-submitters", "1") || "").trim().toLowerCase();
+    const wizSubmitters = keepAutoSubmitters || rawWizSubVal === "auto" ? "auto" : Number(rawWizSubVal || 1);
 
     const wizardBackend = buildWizardBackendPayload();
     const skipCacheTouched = state.wizardTouched.has("skip_cache");
@@ -10650,7 +11345,7 @@
                 tier: wizTier,
                 workers: wizWorkers,
               }),
-          submitters: wizSubmitters,
+          ...(wizSubmitters === "auto" ? {} : { submitters: wizSubmitters }),
           submission_mode: subMode,
           ssh_key_path: subMode === "pr" ? "" : getVal("wiz-ssh-path").trim(),
           elan_home: state.wizardElanHome || "",
@@ -10658,6 +11353,9 @@
           skip_clone: getChecked("wiz-skip-clone", false),
           ...(skipCacheTouched ? { skip_cache: getChecked("wiz-skip-cache", false) } : {}),
           register_harnesses: getSelectedWizardHarnesses(),
+          ...(state.cargoPack.pendingSettings && Object.keys(state.cargoPack.pendingSettings).length
+            ? { cargo_pack: { ...state.cargoPack.pendingSettings } }
+            : {}),
         };
 
     toggleHidden("wiz-prov-done-banner", true);
@@ -10705,12 +11403,28 @@
       }
       if (state.provCancelPending) {
         state.provCancelPending = false;
+        let stillCancelling = false;
         try {
-          await api("POST", "/api/wizard/provision/cancel", {});
+          const cancelResp = await api("POST", "/api/wizard/provision/cancel", {});
+          const cData = cancelResp && cancelResp.data;
+          stillCancelling = Boolean(cData && (cData.cancelling || cData.status === "cancelling"));
         } catch (_cErr) {
           // Best-effort cancel for mid-start cancellation
         }
+        if (stillCancelling && data.id) {
+          state.provJobId = data.id;
+          state.provTargetWorkspace = data.workspace_root ? String(data.workspace_root) : "";
+          if (btn) btn.disabled = true;
+          if (cancelBtn) cancelBtn.disabled = true;
+          if (provStatus) {
+            provStatus.textContent = "Cancelling...";
+            provStatus.className = "status-pill status-warn";
+          }
+          pollProvisionJob(PROV_POLL_MS);
+          return;
+        }
         state.provJobId = "";
+        state.provTargetWorkspace = "";
         if (btn) btn.disabled = false;
         if (cancelBtn) cancelBtn.disabled = false;
         toggleHidden("btn-wiz-provision-cancel", true);
@@ -10723,9 +11437,8 @@
       }
       state.provJobId = data.id || "";
       if (cancelBtn) cancelBtn.disabled = !state.provJobId;
-      if (data.workspace_root) {
-        state.workspaceRoot = String(data.workspace_root);
-      }
+      // Defer updating state.workspaceRoot until provisioning finishes so active workspace stays locked cleanly.
+      state.provTargetWorkspace = data.workspace_root ? String(data.workspace_root) : "";
       appendProvLogs(data.logs || []);
       renderProvisionStages(data);
       state.provLogOffset = Number(data.total_lines || 0);
@@ -10819,7 +11532,7 @@
   function pollProvisionJob(delayMs = PROV_POLL_MS) {
     if (state.provTimer) clearTimeout(state.provTimer);
     const expectedJobId = state.provJobId;
-    const expectedWs = state.workspaceRoot;
+    const expectedWs = state.provTargetWorkspace || state.workspaceRoot;
     const wsEpoch = state.workspaceEpoch;
     const pollSeq = state.provPollSeq;
 
@@ -10860,7 +11573,12 @@
           state.provLogOffset = nextTotal;
         }
 
-        if (data.status === "running") {
+        if (data.status === "running" || data.status === "cancelling") {
+          const provStatusLive = $("wiz-prov-status");
+          if (data.status === "cancelling" && provStatusLive) {
+            provStatusLive.textContent = "Cancelling...";
+            provStatusLive.className = "status-pill status-warn";
+          }
           pollProvisionJob(PROV_POLL_MS);
           return;
         }
@@ -10872,6 +11590,8 @@
         toggleHidden("btn-wiz-provision-cancel", true);
         state.provJobId = "";
         state.provCancelPending = false;
+        const completedTargetWs = data.status === "done" && data.workspace_root ? String(data.workspace_root) : "";
+        state.provTargetWorkspace = "";
         const provStatus = $("wiz-prov-status");
 
         if (data.status === "idle") {
@@ -10903,9 +11623,17 @@
             }
             toast("Workspace provisioning complete!", "ok");
           }
+          if (completedTargetWs) {
+            state.workspaceRoot = completedTargetWs;
+          }
+          state.cargoPack.pendingSettings = {};
           if (!state.settingsDirty) {
             toggleHidden("settings-reload-banner", true);
             state.settings = null;
+          } else {
+            showSettingsConflictBanner(
+              "Workspace setup completed — your unsaved Settings edits were kept. Reload from disk before saving."
+            );
           }
           state.wizardProvisionDone = true;
           state.prompts = null;
@@ -11528,48 +12256,65 @@
     }
 
     const baseByKey = new Map();
+    const baseHarnessCounts = new Map();
     baseList.forEach((p, idx) => {
       const h = String(p.harness || "").trim().toLowerCase();
       const name = String(p.name || "").trim().toLowerCase() || `pool-${idx}`;
-      baseByKey.set(name, { harness: h, workers: countPoolWorkers(p) || 1, label: harnessLabel(h) });
+      baseByKey.set(name, { harness: h, name, workers: countPoolWorkers(p) || 1, label: harnessLabel(h) });
+      baseHarnessCounts.set(h, (baseHarnessCounts.get(h) || 0) + 1);
     });
+    const curHarnessCounts = new Map();
+    curList.forEach((p) => {
+      const h = String(p.harness || "").trim().toLowerCase();
+      curHarnessCounts.set(h, (curHarnessCounts.get(h) || 0) + 1);
+    });
+    const fmtPoolLabel = (h, name) => {
+      const baseLbl = harnessLabel(h);
+      const dup = (baseHarnessCounts.get(h) || 0) > 1 || (curHarnessCounts.get(h) || 0) > 1;
+      return dup && name ? `${baseLbl} [${name}]` : baseLbl;
+    };
 
     const curOrigKeys = new Set();
     const kept = [];
     const added = [];
     const resized = [];
+    const renamed = [];
     curList.forEach((p) => {
       const h = String(p.harness || "").trim().toLowerCase();
-      const label = harnessLabel(h);
+      const curName = String(p.name || "").trim().toLowerCase();
       const w = Number.isFinite(Number(p.workers)) && Number(p.workers) > 0 ? Math.floor(Number(p.workers)) : 1;
       const origName = String(p._origName || "").trim().toLowerCase();
       if (origName && baseByKey.has(origName)) {
         curOrigKeys.add(origName);
         const prev = baseByKey.get(origName);
-        if (prev.workers !== w) {
-          resized.push(`${label} (${prev.workers} → ${w} solvers)`);
+        if (curName && curName !== origName) {
+          renamed.push(`${prev.label} [${origName}] → [${curName}]`);
+          added.push(`${fmtPoolLabel(h, curName)} (${fmtCount(w)})`);
+        } else if (prev.workers !== w) {
+          resized.push(`${fmtPoolLabel(h, curName)} (${prev.workers} → ${w} solvers)`);
         } else {
-          kept.push(`${label} (${fmtCount(w)})`);
+          kept.push(`${fmtPoolLabel(h, curName)} (${fmtCount(w)})`);
         }
       } else {
-        added.push(`${label} (${fmtCount(w)} + own ${label} Overseer)`);
+        added.push(`${fmtPoolLabel(h, curName)} (${fmtCount(w)} + own ${harnessLabel(h)} Overseer)`);
       }
     });
     const removed = [];
     baseByKey.forEach((info, key) => {
       if (!curOrigKeys.has(key)) {
-        removed.push(`${info.label} (${fmtCount(info.workers)})`);
+        removed.push(`${fmtPoolLabel(info.harness, info.name)} (${fmtCount(info.workers)})`);
       }
     });
 
-    if (!added.length && !removed.length && !resized.length) {
+    if (!added.length && !removed.length && !resized.length && !renamed.length) {
       return null;
     }
     const parts = [];
-    if (added.length && kept.length && !removed.length && !resized.length) {
+    if (added.length && kept.length && !removed.length && !resized.length && !renamed.length) {
       parts.push(`Keeps ${kept.join(", ")} and adds ${added.join(", ")}.`);
     } else {
       if (kept.length) parts.push(`Keeps ${kept.join(", ")}.`);
+      if (renamed.length) parts.push(`Renames ${renamed.join(", ")} (stops old name and creates new one).`);
       if (resized.length) parts.push(`Updates ${resized.join(", ")}.`);
       if (added.length) parts.push(`Adds ${added.join(", ")}.`);
       if (removed.length) parts.push(`Removes ${removed.join(", ")}.`);
@@ -11687,16 +12432,23 @@
       } else {
         totalWorkers += workersNum;
       }
+      const harnessNorm = String(p.harness || "generic-mcp").trim().toLowerCase();
+      const rawEffort = EFFORT_UNSUPPORTED_HARNESSES.has(harnessNorm)
+        ? "default"
+        : String(p.effort || "default").trim().toLowerCase() || "default";
       const outPool = {
         name,
-        harness: String(p.harness || "generic-mcp").trim().toLowerCase(),
+        harness: harnessNorm,
         model: String(p.model || "default").trim() || "default",
-        effort: String(p.effort || "default").trim().toLowerCase() || "default",
+        effort: rawEffort,
         workers: Number.isInteger(workersNum) ? workersNum : p.workers,
         tier: String(p.tier || "any").trim().toLowerCase(),
         on_quota_hit: String(p.on_quota_hit || "cooldown_and_shift").trim().toLowerCase(),
         node_affinity: String(p.node_affinity || "any").trim() || "any",
       };
+      if (typeof p.account_group === "string" && p.account_group.trim()) {
+        outPool.account_group = p.account_group.trim();
+      }
       if (
         Array.isArray(p.worker_names) &&
         Number.isInteger(workersNum) &&
@@ -11779,7 +12531,20 @@
     if (Array.isArray(p.worker_names)) {
       out.worker_names = p.worker_names.map((w) => String(w));
     }
+    if (typeof p.account_group === "string" && p.account_group.trim()) {
+      out.account_group = p.account_group.trim();
+    }
     return out;
+  }
+
+  function toEditablePoolWithBaseline(p, idx) {
+    const ed = normalizePoolForEditor(p, idx);
+    ed._origHarness = String(ed.harness || "").trim().toLowerCase();
+    ed._origWorkers = Number(ed.workers) || 1;
+    ed._origName = String(ed.name || "").trim().toLowerCase();
+    ed._origModel = ed.model;
+    ed._origEffort = ed.effort;
+    return ed;
   }
 
   function renderPoolGroupCardHtml(p, idx, opts = {}) {
@@ -12133,15 +12898,7 @@
       srcSettings && srcSettings.config && Array.isArray(srcSettings.config.pools) && srcSettings.config.pools.length
         ? srcSettings.config.pools
         : [makeDefaultPool("codex", "codex", 1)];
-    state.fleetModalPools = rawPools.map((p, idx) => {
-      const ed = normalizePoolForEditor(p, idx);
-      ed._origHarness = String(ed.harness || "").trim().toLowerCase();
-      ed._origWorkers = Number(ed.workers) || 1;
-      ed._origName = String(ed.name || "").trim().toLowerCase();
-      ed._origModel = ed.model;
-      ed._origEffort = ed.effort;
-      return ed;
-    });
+    state.fleetModalPools = rawPools.map((p, idx) => toEditablePoolWithBaseline(p, idx));
     renderFleetModal();
     openModal("modal-fleet");
     if (!state.harnesses.length) {
@@ -12180,6 +12937,8 @@
       poolsManualHandoff: [],
       poolsRemovedStopped: [],
       overseersRemovedStopped: [],
+      overseersRestarted: [],
+      overseersRestartSkipped: [],
       overseersStarted: [],
       poolsError: "",
       aborted: false,
@@ -12323,6 +13082,35 @@
         }
       }
     }
+    const affectedOverseers = Array.isArray(impact.affected_running_overseers)
+      ? impact.affected_running_overseers
+      : [];
+    if (affectedOverseers.length > 0) {
+      if (isPausedNow || autoApply.needsFullProvision || autoApply.worktreesError) {
+        autoApply.overseersRestartSkipped.push(...affectedOverseers);
+      } else {
+        for (const ovH of affectedOverseers) {
+          try {
+            const { ok: oStopOk, data: oStopData } = await api("POST", "/api/overseers/stop", { harness: ovH });
+            if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+            if (!oStopOk || !oStopData || oStopData.ok === false) {
+              pErrs.push(formatOverseerFailures(oStopData, `stop overseer '${ovH}' failed`));
+              continue;
+            }
+            const { ok: oStartOk, data: oStartData } = await api("POST", "/api/overseers/start", { harness: ovH });
+            if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+            if (!oStartOk || !oStartData || oStartData.ok === false) {
+              pErrs.push(formatOverseerFailures(oStartData, `restart overseer '${ovH}' failed`));
+            } else {
+              autoApply.overseersRestarted.push(ovH);
+            }
+          } catch (oErr) {
+            if (wsEpoch !== state.workspaceEpoch) return { ...autoApply, aborted: true };
+            pErrs.push(`restart overseer '${ovH}': ${oErr.message}`);
+          }
+        }
+      }
+    }
     const addedOverseers = Array.isArray(impact.added_overseers_to_start) ? impact.added_overseers_to_start : [];
     if (
       addedOverseers.length > 0 &&
@@ -12411,12 +13199,21 @@
         renderFleetModal();
         return;
       }
-      if (!state.settings) state.settings = {};
-      state.settings.config = data.config;
-      if (data.config_version !== undefined) state.settings.config_version = data.config_version;
-      state.fleetModalBaseSettings = state.settings;
       if (!state.settingsDirty) {
+        if (!state.settings) state.settings = {};
+        state.settings.config = data.config;
+        if (data.config_version !== undefined) state.settings.config_version = data.config_version;
+        state.fleetModalBaseSettings = state.settings;
         populateSettingsForm(state.settings);
+      } else {
+        state.fleetModalBaseSettings = {
+          ...(state.fleetModalBaseSettings || {}),
+          config: data.config,
+          config_version: data.config_version !== undefined ? data.config_version : (state.fleetModalBaseSettings && state.fleetModalBaseSettings.config_version),
+        };
+        showSettingsConflictBanner(
+          "Pools were updated in Expand Fleet. Your unsaved Settings edits were kept — reload from disk before saving so you do not revert those pool changes."
+        );
       }
 
       const autoApply = await applySavedSettingsImpact(data, {
@@ -12446,13 +13243,21 @@
         autoApply.needsFullProvision ||
           autoApply.worktreesError ||
           autoApply.servicesError ||
-          autoApply.poolsError
+          autoApply.poolsError ||
+          (autoApply.poolsRestartSkipped && autoApply.poolsRestartSkipped.length) ||
+          (autoApply.overseersRestartSkipped && autoApply.overseersRestartSkipped.length)
       );
       if (hasAutoErr) {
         const errMsgs = [
           autoApply.needsFullProvision ? "Finish workspace setup before starting new solvers." : "",
           autoApply.worktreesError,
           autoApply.servicesError,
+          autoApply.poolsRestartSkipped && autoApply.poolsRestartSkipped.length
+            ? `Restart skipped (paused or setup pending): ${autoApply.poolsRestartSkipped.join(", ")}.`
+            : "",
+          autoApply.overseersRestartSkipped && autoApply.overseersRestartSkipped.length
+            ? `Overseer restart skipped (paused or setup pending): ${autoApply.overseersRestartSkipped.join(", ")}.`
+            : "",
           autoApply.poolsError,
         ].filter(Boolean);
         setText("fleet-modal-error-title", "Saved with notes");
@@ -12468,7 +13273,7 @@
         toggleHidden("fleet-modal-handoff", false);
         state.fleetModalPools = (
           Array.isArray(data.config && data.config.pools) ? data.config.pools : pools
-        ).map((p, idx) => normalizePoolForEditor(p, idx));
+        ).map((p, idx) => toEditablePoolWithBaseline(p, idx));
         renderFleetModal();
         toast("Fleet saved — open Prompts to connect chat tabs.", "ok");
         return;
@@ -12496,8 +13301,16 @@
       );
     } catch (err) {
       if (wsEpoch !== state.workspaceEpoch) return;
-      setText("fleet-modal-error-title", "Could not save");
-      setText("fleet-modal-error-text", err.message || "Unexpected error while saving.");
+      if (err && err.code === "config_conflict") {
+        setText("fleet-modal-error-title", "Conflict — reload required");
+        setText(
+          "fleet-modal-error-text",
+          "Settings changed elsewhere while this window was open. Close and reopen Expand Fleet to load the latest config before retrying."
+        );
+      } else {
+        setText("fleet-modal-error-title", "Could not save");
+        setText("fleet-modal-error-text", err.message || "Unexpected error while saving.");
+      }
       toggleHidden("fleet-modal-error", false);
     } finally {
       state.fleetModalSaving = false;
@@ -12516,23 +13329,29 @@
     toggleHidden("settings-unsaved-badge", !state.settingsDirty);
   }
 
-  async function loadSettings(force = false) {
-    if (state.settingsDirty && !force) return;
+  async function loadSettings(force = false, opts = {}) {
+    if (state.settingsDirty && !force) return false;
+    const discardDirty = Boolean(opts && opts.discardDirty);
+    const respectEditSeq = Boolean(opts && opts.respectEditSeq) || (!discardDirty && !state.settingsDirty);
+    const editSeqAtStart = state.settingsEditSeq;
     const reqSeq = ++state.settingsReqSeq;
     const wsEpoch = state.workspaceEpoch;
     try {
       const { data } = await api("GET", "/api/settings");
-      if (reqSeq !== state.settingsReqSeq || wsEpoch !== state.workspaceEpoch) return;
-      if (state.settingsDirty && !force) return;
+      if (reqSeq !== state.settingsReqSeq || wsEpoch !== state.workspaceEpoch) return false;
+      if (respectEditSeq && state.settingsEditSeq !== editSeqAtStart) return false;
+      if (state.settingsDirty && !force) return false;
       if (data.workspace_root) state.workspaceRoot = String(data.workspace_root);
       state.settings = data;
       renderGlobalBanners(data);
       populateSettingsForm(data);
       setSettingsDirty(false);
       loadCargoPackStatus();
+      return true;
     } catch (err) {
-      if (reqSeq !== state.settingsReqSeq || wsEpoch !== state.workspaceEpoch) return;
+      if (reqSeq !== state.settingsReqSeq || wsEpoch !== state.workspaceEpoch) return false;
       if (!err.handled) toast(`Could not load settings: ${err.message}`, "err");
+      return false;
     }
   }
 
@@ -12558,9 +13377,18 @@
     const provider = String(getVal("set-backend-provider", curBe.provider || "local"))
       .trim()
       .toLowerCase();
-    if (provider === "local") return false;
-    const fallbackLocal = getChecked("set-backend-fallback", curBe.fallback_local !== false);
+    if (!provider || provider === "local") return false;
+    const beOpts = curBe.options && typeof curBe.options === "object" && !Array.isArray(curBe.options)
+      ? curBe.options
+      : null;
+    const fallbackLocal =
+      beOpts && typeof beOpts.fallback_local === "boolean"
+        ? beOpts.fallback_local
+        : getChecked("set-backend-fallback", curBe.fallback_local !== false);
     if (fallbackLocal) return false;
+    if (provider !== "hybrid") {
+      return true;
+    }
     if (hasEl("set-backend-nodes-json")) {
       const nodesRaw = getVal("set-backend-nodes-json").trim();
       if (!nodesRaw) return true;
@@ -12571,23 +13399,23 @@
             ? !refSettings.uses_local_compute
             : false;
         }
-        return !parsed.some(
-          (n) =>
-            n &&
-            typeof n === "object" &&
-            String(n.transport || "").trim().toLowerCase() === "local"
-        );
+        return isBackendRemoteOnly({
+          provider,
+          fallback_local: false,
+          nodes: parsed,
+          options: {},
+        });
       } catch (_e) {
         if (refSettings && typeof refSettings.uses_local_compute === "boolean") {
           return !refSettings.uses_local_compute;
         }
-        return isBackendRemoteOnly({ provider, nodes: curBe.nodes });
+        return isBackendRemoteOnly({ provider, fallback_local: false, nodes: curBe.nodes, options: {} });
       }
     }
     if (refSettings && typeof refSettings.uses_local_compute === "boolean") {
       return !refSettings.uses_local_compute;
     }
-    return isBackendRemoteOnly({ provider, nodes: curBe.nodes });
+    return isBackendRemoteOnly({ provider, fallback_local: false, nodes: curBe.nodes, options: {} });
   }
 
   function syncLocalOnlyControlsVisibility(settingsData = state.settings) {
@@ -12654,15 +13482,7 @@
     setVal("set-backend-nodes-json", JSON.stringify(displayNodesVal, null, 2));
 
     const rawPools = Array.isArray(c.pools) && c.pools.length ? c.pools : [makeDefaultPool()];
-    state.settingsPools = rawPools.map((p, idx) => {
-      const ed = normalizePoolForEditor(p, idx);
-      ed._origHarness = String(ed.harness || "").trim().toLowerCase();
-      ed._origWorkers = Number(ed.workers) || 1;
-      ed._origName = String(ed.name || "").trim().toLowerCase();
-      ed._origModel = ed.model;
-      ed._origEffort = ed.effort;
-      return ed;
-    });
+    state.settingsPools = rawPools.map((p, idx) => toEditablePoolWithBaseline(p, idx));
     renderSettingsPools();
 
     setVal("set-res-slots", String(res.max_concurrent_compiles ?? "auto"));
@@ -12727,6 +13547,13 @@
       }
       if (el) {
         el.textContent = el.textContent ? `${el.textContent}; ${String(msg)}` : String(msg);
+        let anc = el;
+        while (anc && anc !== document.body) {
+          if (anc.classList && anc.classList.contains("hidden")) {
+            anc.classList.remove("hidden");
+          }
+          anc = anc.parentElement;
+        }
         let det = el.closest("details");
         while (det) {
           det.open = true;
@@ -12790,8 +13617,12 @@
       argvParsed = Array.isArray(curOv.nudge_command_argv) ? curOv.nudge_command_argv : [];
     }
 
+    const backendProviderVal = String(getVal("set-backend-provider", curBe.provider || "local")).trim() || "local";
+    const backendProviderLow = backendProviderVal.toLowerCase();
     let nodesParsed = [];
-    if (hasEl("set-backend-nodes-json")) {
+    if (backendProviderLow === "local") {
+      nodesParsed = [];
+    } else if (hasEl("set-backend-nodes-json")) {
       const nodesRaw = getVal("set-backend-nodes-json").trim();
       if (nodesRaw) {
         try {
@@ -12913,11 +13744,25 @@
         per_harness: getChecked("set-ov-per-harness", curOv.per_harness !== false),
         nudge_command_argv: argvParsed,
       },
-      backend: {
-        provider: getVal("set-backend-provider", curBe.provider || "local").trim() || "local",
-        fallback_local: getChecked("set-backend-fallback", curBe.fallback_local !== false),
-        nodes: nodesParsed,
-      },
+      backend: backendProviderLow === "local"
+        ? {
+            provider: "local",
+            fallback_local: true,
+            nodes: [],
+            options: {},
+          }
+        : {
+            provider: backendProviderVal,
+            fallback_local: getChecked("set-backend-fallback", curBe.fallback_local !== false),
+            nodes: nodesParsed,
+            options:
+              String(curBe.provider || "").trim().toLowerCase() === backendProviderLow &&
+              !BUILTIN_REMOTE_PROVIDERS.has(backendProviderLow) &&
+              curBe.options &&
+              typeof curBe.options === "object"
+                ? cloneJson(curBe.options)
+                : {},
+          },
       tools: {
         elan_home: getVal("set-tool-elan", curTools.elan_home || "").trim(),
         git_bin: getVal("set-tool-git", curTools.git_bin || "git").trim(),
@@ -12932,8 +13777,12 @@
     const btn = $("btn-test-backend");
     const outEl = $("set-backend-health-out");
     const curBe = (state.settings && state.settings.config && state.settings.config.backend) || {};
+    const providerVal = String(getVal("set-backend-provider", curBe.provider || "local")).trim() || "local";
+    const providerLow = providerVal.toLowerCase();
     let nodesParsed = [];
-    if (hasEl("set-backend-nodes-json")) {
+    if (providerLow === "local") {
+      nodesParsed = [];
+    } else if (hasEl("set-backend-nodes-json")) {
       const nodesRaw = getVal("set-backend-nodes-json").trim();
       if (nodesRaw) {
         try {
@@ -12975,11 +13824,25 @@
     } else if (Array.isArray(curBe.nodes)) {
       nodesParsed = cloneJson(curBe.nodes);
     }
-    const draftBackend = {
-      provider: getVal("set-backend-provider", curBe.provider || "local").trim() || "local",
-      fallback_local: getChecked("set-backend-fallback", curBe.fallback_local !== false),
-      nodes: nodesParsed,
-    };
+    const draftBackend = providerLow === "local"
+      ? {
+          provider: "local",
+          fallback_local: true,
+          nodes: [],
+          options: {},
+        }
+      : {
+          provider: providerVal,
+          fallback_local: getChecked("set-backend-fallback", curBe.fallback_local !== false),
+          nodes: nodesParsed,
+          options:
+            String(curBe.provider || "").trim().toLowerCase() === providerLow &&
+            !BUILTIN_REMOTE_PROVIDERS.has(providerLow) &&
+            curBe.options &&
+            typeof curBe.options === "object"
+              ? cloneJson(curBe.options)
+              : {},
+        };
 
     if (btn) btn.disabled = true;
     if (outEl) {
@@ -13063,9 +13926,11 @@
       }
       reloadBtn.disabled = true;
       try {
-        await loadSettings(true);
-        toggleHidden("settings-reload-banner", true);
-        toast("Reloaded latest settings from disk.", "info");
+        const reloaded = await loadSettings(true, { discardDirty: true });
+        if (reloaded) {
+          toggleHidden("settings-reload-banner", true);
+          toast("Reloaded latest settings from disk.", "info");
+        }
       } finally {
         reloadBtn.disabled = false;
       }
@@ -13126,6 +13991,9 @@
     } else if (!autoApply && Array.isArray(imp.removed_running_pools) && imp.removed_running_pools.length) {
       warnings.push(`Removed running pool(s) need stopping: ${imp.removed_running_pools.join(", ")}.`);
     }
+    if (aa.overseersRestarted && aa.overseersRestarted.length) {
+      notes.push(`Restarted overseer${aa.overseersRestarted.length === 1 ? "" : "s"}: ${aa.overseersRestarted.join(", ")}.`);
+    }
     if (aa.overseersStarted && aa.overseersStarted.length) {
       notes.push(`Started new overseer${aa.overseersStarted.length === 1 ? "" : "s"}: ${aa.overseersStarted.join(", ")}.`);
     }
@@ -13135,10 +14003,20 @@
       warnings.push(`Removed running overseer(s) need stopping: ${imp.removed_running_overseers.join(", ")}.`);
     }
 
+    if (Array.isArray(imp.notes) && imp.notes.length) {
+      imp.notes.forEach((n) => {
+        if (n) warnings.push(String(n));
+      });
+    }
     if (Array.isArray(imp.warnings) && imp.warnings.length) {
       imp.warnings.forEach((w) => {
         if (w) warnings.push(String(w));
       });
+    }
+    if (aa.overseersRestartSkipped && aa.overseersRestartSkipped.length) {
+      warnings.push(
+        `Affected CLI overseer${aa.overseersRestartSkipped.length === 1 ? "" : "s"} not restarted yet (fleet paused or folder setup pending): ${aa.overseersRestartSkipped.join(", ")}.`
+      );
     }
     if (aa.needsFullProvision) {
       warnings.push("Base repositories are not cloned yet — finish Setup Step 4 to create workspace folders.");
@@ -13262,6 +14140,8 @@
     prompt_refinement: "Prompt Refinement",
     systematization: "Systematization",
     telemetry_insight: "Telemetry Insight",
+    anti_pattern: "Anti-Pattern",
+    safety_trigger: "Safety Trigger",
     custom: "Custom Optimization",
   };
 
@@ -13306,22 +14186,46 @@
     renderCargoModal();
   }
 
-  function renderCargoModal() {
+  function syncCargoGatingUi() {
     const h = state.cargo;
     const step = Math.max(1, Math.min(5, Number(h.step) || 1));
-    const prepPassed = Boolean(h.prepared && h.prepared.security_scan && h.prepared.security_scan.passed);
-    setText("cargo-target-repo", h.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
-
-    // Stepper pills
+    const busy = Boolean(h.loading || h.uploading);
+    const prepPassed = Boolean(
+      !busy && h.prepared && h.prepared.security_scan && h.prepared.security_scan.passed
+    );
     const stepper = $("cargo-stepper");
     if (stepper && typeof stepper.querySelectorAll === "function") {
       stepper.querySelectorAll("[data-cargo-step]").forEach((btn) => {
         const s = Number(btn.getAttribute("data-cargo-step") || 0);
         btn.classList.toggle("is-active", s === step);
         btn.classList.toggle("is-done", s < step || (s === 3 && prepPassed));
-        btn.disabled = s >= 4 && !prepPassed;
+        btn.disabled = busy || (s >= 4 && !prepPassed);
       });
     }
+    const selectedItems = getSelectedCargoItems();
+    setText("cargo-selected-count", `${selectedItems.length} selected`);
+    const toSanitizeBtn = $("btn-cargo-to-sanitize");
+    if (toSanitizeBtn) toSanitizeBtn.disabled = busy || selectedItems.length === 0;
+    const toReviewBtn = $("btn-cargo-to-review");
+    if (toReviewBtn) toReviewBtn.disabled = !prepPassed;
+    const back2Btn = $("btn-cargo-back-2");
+    if (back2Btn) back2Btn.disabled = busy;
+    const rerunBtn = $("btn-cargo-rerun-sanitize");
+    if (rerunBtn) rerunBtn.disabled = busy;
+    const ghBtn = $("btn-cargo-upload-gh");
+    if (ghBtn) ghBtn.disabled = busy || !prepPassed;
+    const openUrlBtn = $("btn-cargo-open-url");
+    if (openUrlBtn) openUrlBtn.disabled = busy || !prepPassed || !(h.prepared && h.prepared.manual_issue_url);
+  }
+
+  function renderCargoModal() {
+    const h = state.cargo;
+    const step = Math.max(1, Math.min(5, Number(h.step) || 1));
+    const busy = Boolean(h.loading || h.uploading);
+    const prepPassed = Boolean(!busy && h.prepared && h.prepared.security_scan && h.prepared.security_scan.passed);
+    setText("cargo-target-repo", h.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
+
+    syncCargoGatingUi();
 
     for (let i = 1; i <= 5; i += 1) {
       const panel = $(`cargo-step-${i}`);
@@ -13475,6 +14379,8 @@
       if (toReviewBtn) toReviewBtn.disabled = !prepPassed;
     } else {
       if (redBox) redBox.textContent = "Run Sanitize from Step 2 to inspect redactions and security checks.";
+      if (privCard) privCard.classList.remove("cargo-check-ok", "cargo-check-fail");
+      if (safeCard) safeCard.classList.remove("cargo-check-ok", "cargo-check-fail");
       if (privBadge) {
         privBadge.textContent = "Pending";
         privBadge.className = "badge badge-muted";
@@ -13483,7 +14389,12 @@
         safeBadge.textContent = "Pending";
         safeBadge.className = "badge badge-muted";
       }
-      if (findingsEl) findingsEl.classList.add("hidden");
+      setText("cargo-privacy-detail", "Waiting for scan.");
+      setText("cargo-safety-detail", "Waiting for scan.");
+      if (findingsEl) {
+        findingsEl.classList.add("hidden");
+        findingsEl.innerHTML = "";
+      }
       if (toReviewBtn) toReviewBtn.disabled = true;
     }
 
@@ -13495,32 +14406,37 @@
       });
     }
     const preEl = $("cargo-review-preview");
-    if (preEl && h.prepared) {
-      preEl.textContent =
-        h.reviewMode === "json"
+    if (preEl) {
+      preEl.textContent = h.prepared
+        ? h.reviewMode === "json"
           ? JSON.stringify(h.prepared.bundle_json || {}, null, 2)
-          : String(h.prepared.issue_markdown || "");
+          : String(h.prepared.issue_markdown || "")
+        : "";
     }
 
     // Step 5: Upload
     const gh = (h.prepared && h.prepared.gh) || (h.scan && h.scan.gh) || {};
     const ghReady = Boolean(gh.available && gh.authenticated);
     const upSum = $("cargo-upload-summary");
-    if (upSum && h.prepared) {
-      const count = Array.isArray(h.prepared.bundle_json && h.prepared.bundle_json.items)
-        ? h.prepared.bundle_json.items.length
-        : selectedItems.length;
-      upSum.innerHTML = `<strong>Target:</strong> <span class="mono">${esc(h.targetRepo)}</span> · <strong>Items:</strong> ${esc(String(count))} · <strong>Security Scan:</strong> <span class="badge badge-ok">Passed</span> · <strong>GitHub CLI:</strong> ${ghReady ? `Signed in${gh.login ? ` as ${esc(gh.login)}` : ""}` : "Not signed in (manual form ready)"}`;
+    if (upSum) {
+      if (h.prepared) {
+        const count = Array.isArray(h.prepared.bundle_json && h.prepared.bundle_json.items)
+          ? h.prepared.bundle_json.items.length
+          : selectedItems.length;
+        upSum.innerHTML = `<strong>Target:</strong> <span class="mono">${esc(h.targetRepo)}</span> · <strong>Items:</strong> ${esc(String(count))} · <strong>Security Scan:</strong> <span class="badge badge-ok">Passed</span> · <strong>GitHub CLI:</strong> ${ghReady ? `Signed in${gh.login ? ` as ${esc(gh.login)}` : ""}` : "Not signed in (manual form ready)"}`;
+      } else {
+        upSum.innerHTML = "";
+      }
     }
     const ghBtn = $("btn-cargo-upload-gh");
     if (ghBtn) {
-      ghBtn.disabled = Boolean(h.uploading) || !prepPassed;
+      ghBtn.disabled = busy || !prepPassed;
       ghBtn.textContent = h.uploading ? "Delivering..." : "Deliver via GitHub CLI";
       ghBtn.className = `btn btn-sm ${ghReady ? "btn-primary" : "btn-secondary"}`;
     }
     const openUrlBtn = $("btn-cargo-open-url");
     if (openUrlBtn) {
-      openUrlBtn.disabled = !prepPassed || !(h.prepared && h.prepared.manual_issue_url);
+      openUrlBtn.disabled = busy || !prepPassed || !(h.prepared && h.prepared.manual_issue_url);
       openUrlBtn.className = `btn btn-sm ${ghReady ? "btn-secondary" : "btn-primary"}`;
     }
     const hintEl = $("cargo-gh-hint");
@@ -13559,6 +14475,8 @@
   }
 
   async function runCargoScan() {
+    const reqSeq = ++state.cargoReqSeq;
+    const wsEpoch = state.workspaceEpoch;
     state.cargo.loading = true;
     state.cargo.error = "";
     state.cargo.prepared = null;
@@ -13566,6 +14484,7 @@
     renderCargoModal();
     try {
       const { data } = await api("GET", "/api/cargo/scan");
+      if (reqSeq !== state.cargoReqSeq || wsEpoch !== state.workspaceEpoch) return;
       state.cargo.scan = data;
       state.cargo.targetRepo = String((data && data.target_repo) || state.cargo.targetRepo || "ordinarybob/lefttosolve-fleet-pack");
       state.cargo.items = Array.isArray(data && data.candidates)
@@ -13575,10 +14494,13 @@
         state.cargo.title = `Deliver Cargo (${state.cargo.items.filter((x) => x.selected !== false).length} items)`;
       }
     } catch (err) {
+      if (reqSeq !== state.cargoReqSeq || wsEpoch !== state.workspaceEpoch) return;
       state.cargo.error = (err && err.message) || "Failed to scan workspace.";
     } finally {
-      state.cargo.loading = false;
-      renderCargoModal();
+      if (reqSeq === state.cargoReqSeq && wsEpoch === state.workspaceEpoch) {
+        state.cargo.loading = false;
+        renderCargoModal();
+      }
     }
   }
 
@@ -13590,8 +14512,11 @@
       renderCargoModal();
       return false;
     }
+    const reqSeq = ++state.cargoReqSeq;
+    const wsEpoch = state.workspaceEpoch;
     state.cargo.loading = true;
     state.cargo.error = "";
+    state.cargo.prepared = null;
     state.cargo.uploadResult = null;
     state.cargo.step = 3;
     renderCargoModal();
@@ -13601,14 +14526,19 @@
         title: state.cargo.title,
         notes: state.cargo.notes,
       });
+      if (reqSeq !== state.cargoReqSeq || wsEpoch !== state.workspaceEpoch) return false;
       state.cargo.prepared = data;
       return Boolean(data && data.security_scan && data.security_scan.passed);
     } catch (err) {
+      if (reqSeq !== state.cargoReqSeq || wsEpoch !== state.workspaceEpoch) return false;
+      state.cargo.prepared = null;
       state.cargo.error = (err && err.message) || "Sanitize scan failed.";
       return false;
     } finally {
-      state.cargo.loading = false;
-      renderCargoModal();
+      if (reqSeq === state.cargoReqSeq && wsEpoch === state.workspaceEpoch) {
+        state.cargo.loading = false;
+        renderCargoModal();
+      }
     }
   }
 
@@ -13620,6 +14550,8 @@
       renderCargoModal();
       return null;
     }
+    const reqSeq = ++state.cargoReqSeq;
+    const wsEpoch = state.workspaceEpoch;
     state.cargo.uploading = true;
     state.cargo.error = "";
     state.cargo.uploadResult = null;
@@ -13630,6 +14562,7 @@
         title: state.cargo.title,
         notes: state.cargo.notes,
       });
+      if (reqSeq !== state.cargoReqSeq || wsEpoch !== state.workspaceEpoch) return null;
       state.cargo.uploadResult = data;
       if (data && data.manual_issue_url && state.cargo.prepared) {
         state.cargo.prepared.manual_issue_url = data.manual_issue_url;
@@ -13642,26 +14575,33 @@
       }
       return data;
     } catch (err) {
+      if (reqSeq !== state.cargoReqSeq || wsEpoch !== state.workspaceEpoch) return null;
       const errData = err && err.data && typeof err.data === "object" ? err.data : null;
       state.cargo.uploadResult = errData || { ok: false, error: (err && err.message) || "Delivery failed." };
-      if (errData && errData.security_scan && state.cargo.prepared) {
+      if (errData && errData.security_scan) {
+        if (!state.cargo.prepared) state.cargo.prepared = {};
         state.cargo.prepared.security_scan = errData.security_scan;
+        if (!errData.security_scan.passed) {
+          state.cargo.step = 3;
+        }
       }
       state.cargo.error = (err && err.message) || "Delivery blocked.";
       return state.cargo.uploadResult;
     } finally {
-      state.cargo.uploading = false;
-      renderCargoModal();
+      if (reqSeq === state.cargoReqSeq && wsEpoch === state.workspaceEpoch) {
+        state.cargo.uploading = false;
+        renderCargoModal();
+      }
     }
   }
 
-  function openCargoManualUrl() {
+  async function openCargoManualUrl() {
     const prep = state.cargo.prepared;
     if (!prep || !prep.manual_issue_url) return;
     const url = String(prep.manual_issue_url);
     if (!url.startsWith("https://github.com/")) return;
     if (prep.url_truncated && prep.issue_markdown) {
-      copyText(prep.issue_markdown, "sanitized bundle");
+      await copyText(prep.issue_markdown, "sanitized bundle");
     }
     try {
       window.open(url, "_blank", "noopener,noreferrer");
@@ -13673,6 +14613,10 @@
   async function openCargoModal() {
     state.cargo.step = 1;
     state.cargo.error = "";
+    state.cargo.scan = null;
+    state.cargo.items = [];
+    state.cargo.title = "";
+    state.cargo.notes = "";
     state.cargo.prepared = null;
     state.cargo.uploadResult = null;
     state.cargo.reviewMode = "issue";
@@ -13831,41 +14775,54 @@
   }
 
   async function loadCargoPackStatus() {
+    const reqSeq = ++state.cargoPackReqSeq;
+    const wsEpoch = state.workspaceEpoch;
     try {
       const { data } = await api("GET", "/api/cargo-pack/status");
+      if (reqSeq !== state.cargoPackReqSeq || wsEpoch !== state.workspaceEpoch) return;
       if (data && data.ok) {
         state.cargoPack.status = data;
         state.cargoPack.error = "";
       }
     } catch (_err) {
+      if (reqSeq !== state.cargoPackReqSeq || wsEpoch !== state.workspaceEpoch) return;
       // Keep status card fail-soft during initial Settings load
     }
     renderCargoPackCard();
   }
 
   async function runCargoPackCheck() {
+    const reqSeq = ++state.cargoPackReqSeq;
+    const wsEpoch = state.workspaceEpoch;
     state.cargoPack.loading = true;
     state.cargoPack.error = "";
     renderCargoPackCard();
     try {
       const { data } = await api("GET", "/api/cargo-pack/check");
+      if (reqSeq !== state.cargoPackReqSeq || wsEpoch !== state.workspaceEpoch) return null;
       state.cargoPack.check = data;
       return data;
     } catch (err) {
+      if (reqSeq !== state.cargoPackReqSeq || wsEpoch !== state.workspaceEpoch) return null;
       state.cargoPack.error = (err && err.message) || "Could not check for Cargo Pack updates.";
       return null;
     } finally {
-      state.cargoPack.loading = false;
-      renderCargoPackCard();
+      if (reqSeq === state.cargoPackReqSeq && wsEpoch === state.workspaceEpoch) {
+        state.cargoPack.loading = false;
+        renderCargoPackCard();
+      }
     }
   }
 
   async function runCargoPackLoad(forceDocs = false) {
+    const reqSeq = ++state.cargoPackReqSeq;
+    const wsEpoch = state.workspaceEpoch;
     state.cargoPack.syncing = true;
     state.cargoPack.error = "";
     renderCargoPackCard();
     try {
       const { data } = await api("POST", "/api/cargo-pack/load", { force_docs: Boolean(forceDocs) });
+      if (reqSeq !== state.cargoPackReqSeq || wsEpoch !== state.workspaceEpoch) return null;
       if (data && data.ok) {
         state.cargoPack.status = data;
         state.cargoPack.check = null;
@@ -13875,11 +14832,14 @@
       }
       return data;
     } catch (err) {
+      if (reqSeq !== state.cargoPackReqSeq || wsEpoch !== state.workspaceEpoch) return null;
       state.cargoPack.error = (err && err.message) || "Cargo Pack load failed.";
       return null;
     } finally {
-      state.cargoPack.syncing = false;
-      renderCargoPackCard();
+      if (reqSeq === state.cargoPackReqSeq && wsEpoch === state.workspaceEpoch) {
+        state.cargoPack.syncing = false;
+        renderCargoPackCard();
+      }
     }
   }
 
@@ -13932,16 +14892,48 @@
       state.cargoPack.settings && typeof state.cargoPack.settings === "object"
         ? Object.assign({}, state.cargoPack.settings)
         : null;
+    const hasConfig =
+      (state.overview && state.overview.has_config === true) ||
+      (state.settings && state.settings.has_config === true) ||
+      (state.doctor && state.doctor.has_config === true) ||
+      state.wizardProvisionDone;
+    const cfgExplicitlyMissing =
+      (state.overview && state.overview.has_config === false) ||
+      (state.settings && state.settings.has_config === false) ||
+      (state.doctor && state.doctor.has_config === false);
+    if (!hasConfig && cfgExplicitlyMissing) {
+      state.cargoPack.pendingSettings = Object.assign({}, state.cargoPack.pendingSettings || {}, body);
+      const staged = Object.assign({}, prevSettings || {}, body);
+      state.cargoPack.settings = staged;
+      syncCargoPackSettingsCheckboxes(staged, { force: true });
+      toast("Cargo Pack preferences staged — they will be saved when setup finishes.", "info");
+      return { ok: true, staged: true, cargo_pack: staged };
+    }
+    const revertFailed = () => {
+      if (prevSettings) {
+        syncCargoPackSettingsCheckboxes(prevSettings, { force: true });
+      } else {
+        const inv = {};
+        Object.keys(body).forEach((k) => {
+          if (typeof body[k] === "boolean") inv[k] = !body[k];
+        });
+        syncCargoPackSettingsCheckboxes(inv, { force: true });
+      }
+    };
+    const wsEpoch = state.workspaceEpoch;
     try {
       const { ok, data } = await api("POST", "/api/cargo-pack/settings", body);
+      if (wsEpoch !== state.workspaceEpoch) return null;
       if (!ok || (data && data.ok === false)) {
         toast((data && data.error) || "Could not update Cargo Pack preferences.", "err");
-        if (prevSettings) syncCargoPackSettingsCheckboxes(prevSettings, { force: true });
+        revertFailed();
         return null;
       }
       let nextSettings;
       if (data && data.cargo_pack_settings && typeof data.cargo_pack_settings === "object") {
         nextSettings = data.cargo_pack_settings;
+      } else if (data && data.cargo_pack && typeof data.cargo_pack === "object") {
+        nextSettings = data.cargo_pack;
       } else if (data && data.settings && typeof data.settings === "object") {
         nextSettings = data.settings;
       } else {
@@ -13953,14 +14945,23 @@
         }
       }
       state.cargoPack.settings = nextSettings;
+      if (data && data.config_version !== undefined) {
+        if (state.settings) state.settings.config_version = data.config_version;
+        if (state.overview) state.overview.config_version = data.config_version;
+      }
+      if (state.settings && state.settings.config && typeof state.settings.config === "object") {
+        state.settings.config.cargo_pack = Object.assign({}, nextSettings);
+      }
       syncCargoPackSettingsCheckboxes(nextSettings, { force: true });
+      broadcastSync("config_saved");
       toast("Cargo Pack preferences saved.", "ok");
       return data;
     } catch (err) {
+      if (wsEpoch !== state.workspaceEpoch) return null;
       if (!err || !err.handled) {
         toast((err && err.message) || "Could not update Cargo Pack preferences.", "err");
       }
-      if (prevSettings) syncCargoPackSettingsCheckboxes(prevSettings, { force: true });
+      revertFailed();
       return null;
     } finally {
       CARGO_PREF_CHECKBOX_MAP.forEach(([id, key]) => {
@@ -13985,10 +14986,20 @@
 
   function isArmadaNodeOnline(node) {
     if (!node || typeof node !== "object") return false;
-    if (node.revoked) return false;
-    if (typeof node.online === "boolean") return node.online;
-    const st = String(node.status || node.state || "").trim().toLowerCase();
-    return st === "online" || st === "ready" || st === "active" || st === "healthy" || st === "up" || st === "draining";
+    const st = String(node.state || "").trim().toLowerCase();
+    return st === "online" || st === "ready" || st === "active" || st === "healthy" || st === "up";
+  }
+
+  function formatArmadaQuotaRemaining(q) {
+    if (!q || typeof q !== "object") return "";
+    if (q.cooldown_until) {
+      const ms = Date.parse(String(q.cooldown_until));
+      if (Number.isFinite(ms)) {
+        const rem = Math.max(0, Math.round((ms - Date.now()) / 1000));
+        return rem > 0 ? `${fmtSec(rem)} left` : "expiring";
+      }
+    }
+    return "";
   }
 
   function renderHostBadgeHtml(item, showHostBadge) {
@@ -14006,13 +15017,18 @@
 
     state.armada.active = isActive;
 
+    const tabBtn = $("tab-armada");
+    if (tabBtn) tabBtn.hidden = !isActive;
     toggleHidden("tab-armada", !isActive);
+    const ovCard = $("ov-card-armada");
+    if (ovCard) ovCard.hidden = !isActive;
     toggleHidden("ov-card-armada", !isActive);
     const tabCountEl = $("tab-armada-count");
     if (tabCountEl) {
       const onlineFallback = Number(armada.online_count ?? armada.node_count ?? 0);
       const countVal = isActive ? (nodes.length || onlineFallback) : 0;
       tabCountEl.textContent = String(countVal);
+      tabCountEl.hidden = !isActive;
       toggleHidden("tab-armada-count", !isActive);
     }
 
@@ -14040,61 +15056,55 @@
       return;
     }
 
-    const onlineCount =
-      armada.online_count !== undefined && armada.online_count !== null
-        ? Number(armada.online_count)
-        : nodes.filter((n) => isArmadaNodeOnline(n)).length;
-    const totalCount =
-      armada.node_count !== undefined && armada.node_count !== null
-        ? Number(armada.node_count)
-        : nodes.length;
-    const leasesObj = armada.leases && typeof armada.leases === "object" ? armada.leases : null;
+    const onlineCount = nodes.filter((n) => isArmadaNodeOnline(n)).length;
+    const totalCount = nodes.length;
+    const leasesObj = armada.desk_leases && typeof armada.desk_leases === "object" ? armada.desk_leases : null;
     const deskActive = Number(
-      armada.desk_leases_active ?? armada.leases_active ?? (leasesObj && (leasesObj.active ?? leasesObj.used)) ?? 0
+      armada.desk_leases_active ?? (leasesObj && leasesObj.active) ?? 0
     );
     const deskCap = Number(
-      armada.desk_leases_cap ?? armada.leases_cap ?? (leasesObj && (leasesObj.cap ?? leasesObj.max ?? leasesObj.limit)) ?? 0
+      armada.desk_leases_cap ?? (leasesObj && leasesObj.cap) ?? 0
     );
-    const quotaArr = Array.isArray(armada.quota_groups)
-      ? armada.quota_groups
-      : Array.isArray(armada.quotas)
-        ? armada.quotas
-        : [];
-    const coolingGroups =
-      armada.cooling_quota_groups !== undefined && armada.cooling_quota_groups !== null
-        ? Number(armada.cooling_quota_groups)
-        : quotaArr.filter((q) => q && (q.cooling || q.in_cooldown || String(q.state || q.status || "").toLowerCase() === "cooling")).length;
+    const quotaArr = Array.isArray(armada.quota_groups) ? armada.quota_groups : [];
+    const coolingGroups = quotaArr.filter(
+      (q) => q && String(q.state || "").trim().toLowerCase() === "cooldown"
+    ).length;
 
     if (sumEl) {
       const parts = [
-        `${onlineCount}/${totalCount || onlineCount} online`,
+        `${onlineCount}/${totalCount} online`,
         `desk leases ${deskActive}/${deskCap}`,
         coolingGroups > 0
           ? `${coolingGroups} quota group${coolingGroups === 1 ? "" : "s"} cooling`
           : "0 cooling",
+        "Experimental",
       ];
       sumEl.textContent = parts.join(" · ");
     }
 
     if (listEl) {
       if (!nodes.length) {
-        listEl.innerHTML = `<span class="small muted">No armada nodes registered.</span>`;
+        listEl.innerHTML = `<span class="small muted">No armada nodes registered (multi-host enrollment is experimental).</span>`;
       } else {
         listEl.innerHTML = nodes
           .map((n) => {
-            const nid = String((n && (n.node_id || n.id || n.host)) || "node");
+            const nid = String((n && n.node_id) || "node");
             const role = String((n && n.role) || "").trim();
-            const revoked = Boolean(n && n.revoked);
-            const draining = Boolean(n && n.draining);
+            const stLow = String((n && n.state) || "offline").trim().toLowerCase();
+            const revoked = stLow === "revoked";
+            const draining = stLow === "draining";
             const online = isArmadaNodeOnline(n);
             const statusCls = revoked ? " is-revoked" : draining ? " is-draining" : online ? " is-online" : " is-offline";
-            const statusTxt = revoked ? "revoked" : draining ? "draining" : online ? "online" : String((n && (n.status || n.state)) || "offline");
+            const statusTxt = revoked ? "revoked" : draining ? "draining" : online ? "online" : stLow || "offline";
             const roleHtml = role ? ` <span class="muted">(${esc(role)})</span>` : "";
             const tipParts = [nid];
             if (role) tipParts.push(role);
             tipParts.push(statusTxt);
-            if (n && n.last_seen_sec !== undefined && n.last_seen_sec !== null) {
-              tipParts.push(`seen ${fmtSec(n.last_seen_sec)} ago`);
+            if (n && n.latency_ms !== undefined && n.latency_ms !== null && Number.isFinite(Number(n.latency_ms))) {
+              tipParts.push(`${Math.round(Number(n.latency_ms))}ms`);
+            }
+            if (n && n.last_heartbeat_at) {
+              tipParts.push(`heartbeat ${fmtTimeShort(n.last_heartbeat_at)}`);
             }
             return `<span class="armada-node-chip${statusCls}" title="${esc(tipParts.join(" · "))}"><span class="mono">${esc(nid)}</span>${roleHtml} <span class="small muted">&middot; ${esc(statusTxt)}</span></span>`;
           })
@@ -14110,11 +15120,7 @@
       : Array.isArray(topo)
         ? topo
         : [];
-    const quotaGroups = Array.isArray(topoObj.quota_groups)
-      ? topoObj.quota_groups
-      : Array.isArray(topoObj.quotas)
-        ? topoObj.quotas
-        : [];
+    const quotaGroups = Array.isArray(topoObj.quota_groups) ? topoObj.quota_groups : [];
     const findingsArr = Array.isArray(findings)
       ? findings
       : findings && Array.isArray(findings.findings)
@@ -14129,14 +15135,15 @@
     const nodesBody = $("armada-nodes-tbody");
     if (nodesBody) {
       if (!nodes.length) {
-        nodesBody.innerHTML = `<tr><td colspan="7" class="empty-cell">No armada nodes enrolled yet.</td></tr>`;
+        nodesBody.innerHTML = `<tr><td colspan="7" class="empty-cell">No armada nodes enrolled yet (multi-host enrollment is experimental).</td></tr>`;
       } else {
         nodesBody.innerHTML = nodes
           .map((n) => {
-            const nid = String((n && (n.node_id || n.id || n.host)) || "");
-            const role = String((n && n.role) || "worker");
-            const revoked = Boolean(n && n.revoked) || String((n && n.status) || "").toLowerCase() === "revoked";
-            const draining = Boolean(n && n.draining) || String((n && n.status) || "").toLowerCase() === "draining";
+            const nid = String((n && n.node_id) || "");
+            const role = String((n && n.role) || "solver_host");
+            const stLow = String((n && n.state) || "offline").trim().toLowerCase();
+            const revoked = stLow === "revoked";
+            const draining = stLow === "draining";
             const online = isArmadaNodeOnline(n);
             const statusBadge = revoked
               ? `<span class="badge badge-err">Revoked</span>`
@@ -14145,19 +15152,30 @@
                 : online
                   ? `<span class="badge badge-ok">Online</span>`
                   : `<span class="badge badge-muted">Offline</span>`;
-            const scopesTxt = Array.isArray(n && n.scopes) && n.scopes.length
-              ? n.scopes.join(", ")
-              : String((n && (n.host || n.address || n.endpoint)) || "—");
-            const loadActive = n && (n.active_leases ?? n.active_workers ?? n.leases_active);
-            const loadCap = n && (n.lease_cap ?? n.max_workers ?? n.leases_cap);
-            const loadTxt = loadActive !== undefined && loadActive !== null
-              ? `${loadActive}${loadCap !== undefined && loadCap !== null ? `/${loadCap}` : ""}`
-              : "—";
-            const seenTxt = n && n.last_seen_sec !== undefined && n.last_seen_sec !== null
-              ? `${fmtSec(n.last_seen_sec)} ago`
-              : n && (n.last_seen || n.last_heartbeat_ts)
-                ? fmtTimeShort(n.last_seen || n.last_heartbeat_ts)
-                : "—";
+            const ramFree = n && Number.isFinite(Number(n.ram_free_gb)) ? Number(n.ram_free_gb) : null;
+            const ramTotal = n && Number.isFinite(Number(n.ram_total_gb)) ? Number(n.ram_total_gb) : null;
+            const cpuCores = n && Number.isFinite(Number(n.cpu_cores)) ? Number(n.cpu_cores) : 0;
+            const resParts = [];
+            if (ramTotal && ramTotal > 0) {
+              resParts.push(`${ramFree != null ? ramFree.toFixed(1) : "?"}/${ramTotal.toFixed(1)} GiB`);
+            }
+            if (cpuCores > 0) {
+              resParts.push(`${cpuCores}c`);
+            }
+            const resourcesTxt = resParts.length ? resParts.join(" · ") : "—";
+            const slotsAct = n && Number.isFinite(Number(n.slots_active)) ? Number(n.slots_active) : 0;
+            const slotsTot = n && Number.isFinite(Number(n.slots_total)) ? Number(n.slots_total) : 0;
+            const tcSha = n && n.toolchain_sha256 ? String(n.toolchain_sha256).slice(0, 8) : "";
+            const slotsParts = [];
+            if (slotsTot > 0 || slotsAct > 0) slotsParts.push(`${slotsAct}/${slotsTot} slots`);
+            if (tcSha) slotsParts.push(tcSha);
+            const slotsTxt = slotsParts.length ? slotsParts.join(" · ") : "—";
+            const latVal = n && Number.isFinite(Number(n.latency_ms)) ? Number(n.latency_ms) : null;
+            const hbTxt = n && n.last_heartbeat_at ? fmtTimeShort(n.last_heartbeat_at) : "";
+            const latencyParts = [];
+            if (latVal !== null && latVal >= 0) latencyParts.push(`${Math.round(latVal)} ms`);
+            if (hbTxt) latencyParts.push(hbTxt);
+            const latencyTxt = latencyParts.length ? latencyParts.join(" · ") : "—";
             const drainLabel = draining ? "Undrain" : "Drain";
             const drainNext = draining ? "0" : "1";
             const actionsHtml = nid
@@ -14170,9 +15188,9 @@
               <td class="mono"><strong>${esc(nid || "—")}</strong></td>
               <td><span class="badge badge-accent">${esc(role)}</span></td>
               <td>${statusBadge}</td>
-              <td class="mono small">${esc(scopesTxt)}</td>
-              <td class="mono small">${esc(loadTxt)}</td>
-              <td class="small muted">${esc(seenTxt)}</td>
+              <td class="mono small">${esc(resourcesTxt)}</td>
+              <td class="mono small">${esc(slotsTxt)}</td>
+              <td class="small muted mono">${esc(latencyTxt)}</td>
               <td class="col-right">${actionsHtml}</td>
             </tr>`;
           })
@@ -14187,20 +15205,18 @@
       } else {
         quotaEl.innerHTML = quotaGroups
           .map((q) => {
-            const gName = String((q && (q.group || q.name || q.id || q.key)) || "quota");
-            const cooling = Boolean(
-              q && (q.cooling || q.in_cooldown || String(q.state || q.status || "").toLowerCase() === "cooling")
-            );
+            const gName = String((q && q.account_group) || (q && q.harness) || "quota");
+            const harnessTxt = q && q.harness && !gName.startsWith(`${q.harness}:`) ? ` (${q.harness})` : "";
+            const cooling = Boolean(q && String(q.state || "").trim().toLowerCase() === "cooldown");
             const badgeCls = cooling ? "badge-warn" : "badge-ok";
-            const badgeTxt = cooling ? "Cooling" : String((q && (q.state || q.status)) || "OK");
+            const badgeTxt = cooling ? "Cooling" : String((q && q.state) || "Active");
             const detailParts = [];
-            if (q && q.remaining_sec !== undefined && q.remaining_sec !== null && Number(q.remaining_sec) > 0) {
-              detailParts.push(`${fmtSec(q.remaining_sec)} left`);
-            }
+            const remTxt = formatArmadaQuotaRemaining(q);
+            if (remTxt) detailParts.push(remTxt);
             if (q && q.reason) detailParts.push(String(q.reason));
-            if (q && Array.isArray(q.nodes) && q.nodes.length) detailParts.push(`nodes: ${q.nodes.join(", ")}`);
+            if (q && q.reported_by_node_id) detailParts.push(`by ${q.reported_by_node_id}`);
             const detailHtml = detailParts.length ? ` <span class="small muted">${esc(detailParts.join(" · "))}</span>` : "";
-            return `<div class="feed-item"><div><strong class="mono">${esc(gName)}</strong> <span class="badge ${badgeCls}">${esc(badgeTxt)}</span>${detailHtml}</div></div>`;
+            return `<div class="feed-item"><div><strong class="mono">${esc(gName)}</strong>${esc(harnessTxt)} <span class="badge ${badgeCls}">${esc(badgeTxt)}</span>${detailHtml}</div></div>`;
           })
           .join("");
       }
@@ -14213,23 +15229,30 @@
       } else {
         findingsBody.innerHTML = findingsArr
           .map((f) => {
-            const idTxt = String((f && (f.problem || f.finding_id || f.id)) || "—");
-            const nodeTxt = String((f && (f.node_id || f.host || f.author)) || "—");
-            const sevRaw = String((f && (f.severity || f.kind || f.status)) || "info");
-            const sevLow = sevRaw.toLowerCase();
-            const sevCls = sevLow === "error" || sevLow === "critical" || sevLow === "high"
-              ? "badge-err"
-              : sevLow === "warn" || sevLow === "warning"
-                ? "badge-warn"
-                : "badge-accent";
-            const sumTxt = String((f && (f.summary || f.title || f.message)) || "—");
-            const tsTxt = f && (f.ts || f.created_at) ? fmtTimeShort(f.ts || f.created_at) : "—";
+            const fid = String((f && f.finding_id) || "—");
+            const prob = String((f && f.problem_id) || "");
+            const rootTxt = String((f && f.root_id) || prob || "—");
+            const kindRaw = String((f && f.kind) || "note");
+            const kindLow = kindRaw.toLowerCase();
+            const kindCls = kindLow === "proof_win"
+              ? "badge-ok"
+              : kindLow === "obstruction" || kindLow === "misstated"
+                ? "badge-err"
+                : kindLow === "dead_branch" || kindLow === "lint_trap"
+                  ? "badge-warn"
+                  : "badge-accent";
+            const stRaw = String((f && f.state) || "active");
+            const stLow = stRaw.toLowerCase();
+            const stCls = stLow === "active" ? "badge-ok" : stLow === "invalidated" ? "badge-muted" : "badge-accent";
+            const sumBase = String((f && f.summary) || "—");
+            const author = f && f.author_node_id ? ` · ${f.author_node_id}` : "";
+            const titleTip = [prob && `problem: ${prob}`, f && f.created_at && fmtTimeShort(f.created_at)].filter(Boolean).join(" · ");
             return `<tr>
-              <td class="mono">${esc(idTxt)}</td>
-              <td class="mono small">${esc(nodeTxt)}</td>
-              <td><span class="badge ${sevCls}">${esc(sevRaw)}</span></td>
-              <td>${esc(sumTxt)}</td>
-              <td class="small muted mono">${esc(tsTxt)}</td>
+              <td class="mono"${titleTip ? ` title="${esc(titleTip)}"` : ""}>${esc(fid)}</td>
+              <td class="mono small">${esc(rootTxt)}</td>
+              <td><span class="badge ${kindCls}">${esc(kindRaw)}</span></td>
+              <td><span class="badge ${stCls}">${esc(stRaw)}</span></td>
+              <td class="small">${esc(sumBase)}${author ? `<span class="muted">${esc(author)}</span>` : ""}</td>
             </tr>`;
           })
           .join("");
@@ -14243,34 +15266,32 @@
       } else {
         wavesBody.innerHTML = wavesArr
           .map((w) => {
-            const wid = String((w && (w.wave_id || w.id || w.name)) || "—");
-            const stRaw = String((w && (w.status || w.state)) || "active");
-            const stLow = stRaw.toLowerCase();
-            const stCls = stLow === "done" || stLow === "completed" || stLow === "ok"
+            const wid = String((w && w.wave_id) || "—");
+            const rootTxt = String((w && w.root_id) || "—");
+            const stageRaw = String((w && w.stage) || "staging");
+            const stageLow = stageRaw.toLowerCase();
+            const stageCls = stageLow === "merged"
               ? "badge-ok"
-              : stLow === "failed" || stLow === "error"
+              : stageLow === "failed"
                 ? "badge-err"
-                : stLow === "paused" || stLow === "draining"
+                : stageLow === "blocked"
                   ? "badge-warn"
                   : "badge-accent";
-            const nodesTxt = w && Array.isArray(w.nodes)
-              ? (w.nodes.join(", ") || "—")
-              : String((w && (w.node_id || w.assigned_nodes || (w.node_count !== undefined ? `${w.node_count} node(s)` : ""))) || "—");
-            let progTxt = "—";
-            if (w && w.done !== undefined && w.total !== undefined) {
-              progTxt = `${w.done}/${w.total}`;
-            } else if (w && Array.isArray(w.targets)) {
-              progTxt = `${w.targets.length} target${w.targets.length === 1 ? "" : "s"}`;
-            } else if (w && w.summary) {
-              progTxt = String(w.summary);
-            }
-            const tsTxt = w && (w.updated_at || w.ts || w.created_at) ? fmtTimeShort(w.updated_at || w.ts || w.created_at) : "—";
+            const members = w && Array.isArray(w.members) ? w.members : [];
+            const memberLabels = members
+              .map((m) => (typeof m === "string" ? m : String((m && (m.problem_id || m.id)) || "")))
+              .filter(Boolean);
+            const membersTxt = members.length
+              ? `${members.length} member${members.length === 1 ? "" : "s"}`
+              : "0 members";
+            const membersTip = memberLabels.length ? memberLabels.join(", ") : "";
+            const refTxt = String((w && (w.pr_or_batch_ref || w.upstream_sha)) || "—");
             return `<tr>
               <td class="mono">${esc(wid)}</td>
-              <td><span class="badge ${stCls}">${esc(stRaw)}</span></td>
-              <td class="mono small">${esc(nodesTxt)}</td>
-              <td class="small">${esc(progTxt)}</td>
-              <td class="small muted mono">${esc(tsTxt)}</td>
+              <td class="mono small">${esc(rootTxt)}</td>
+              <td><span class="badge ${stageCls}">${esc(stageRaw)}</span></td>
+              <td class="mono small"${membersTip ? ` title="${esc(membersTip)}"` : ""}>${esc(membersTxt)}</td>
+              <td class="small muted mono">${esc(refTxt)}</td>
             </tr>`;
           })
           .join("");
@@ -14280,6 +15301,8 @@
 
   async function refreshArmadaTab() {
     if (state.sessionExpired || !authToken) return null;
+    const reqSeq = ++state.armadaReqSeq;
+    const wsEpoch = state.workspaceEpoch;
     state.armada.loading = true;
     state.armada.error = "";
     try {
@@ -14288,6 +15311,7 @@
         api("GET", "/api/armada/findings"),
         api("GET", "/api/armada/waves"),
       ]);
+      if (reqSeq !== state.armadaReqSeq || wsEpoch !== state.workspaceEpoch) return null;
       const topo = (topoRes && topoRes.data) || {};
       const findings = (findingsRes && findingsRes.data) || [];
       const waves = (wavesRes && wavesRes.data) || [];
@@ -14297,59 +15321,93 @@
       renderArmadaTab(topo, findings, waves);
       return { topo, findings, waves };
     } catch (err) {
+      if (reqSeq !== state.armadaReqSeq || wsEpoch !== state.workspaceEpoch) return null;
       state.armada.error = (err && err.message) || "Failed to load Armada status.";
       if (!err || !err.handled) {
         toast(state.armada.error, "err");
       }
       return null;
     } finally {
-      state.armada.loading = false;
+      if (reqSeq === state.armadaReqSeq && wsEpoch === state.workspaceEpoch) {
+        state.armada.loading = false;
+      }
     }
   }
 
   async function addArmadaNode() {
     const nodeId = getVal("armada-add-node-id", "").trim();
-    const role = getVal("armada-add-node-role", "worker").trim() || "worker";
+    const role = getVal("armada-add-node-role", "solver_host").trim() || "solver_host";
     if (!nodeId) {
       toast("Enter a node ID before generating a join code.", "warn");
       return null;
     }
+    const wsEpoch = state.workspaceEpoch;
     const btn = $("btn-armada-add-node");
     if (btn) btn.disabled = true;
     try {
       const { ok, data } = await api("POST", "/api/armada/nodes/add", { node_id: nodeId, role });
+      if (wsEpoch !== state.workspaceEpoch) return null;
       if (!ok || (data && data.ok === false)) {
         toast((data && data.error) || "Could not add Armada node.", "err");
         return null;
       }
       const enrollTxt = String(
-        (data && (data.enroll_cmd || data.command || data.code || data.join_code)) || ""
+        (data && (data.code || data.join_code || data.command)) || ""
       ).trim();
+      const enrollNote = String((data && data.enroll_note) || "").trim();
+      const isExperimental = Boolean(data && data.experimental !== false);
       state.armada.lastEnroll = enrollTxt;
       setText("armada-join-code-text", enrollTxt);
+      const joinBox = $("armada-join-code-box");
+      if (joinBox) {
+        let noteEl = $("armada-join-note");
+        if (!noteEl && typeof document.createElement === "function" && typeof joinBox.appendChild === "function") {
+          noteEl = document.createElement("span");
+          noteEl.id = "armada-join-note";
+          noteEl.className = "small muted";
+          joinBox.appendChild(noteEl);
+        }
+        if (noteEl) {
+          const noteParts = [];
+          if (isExperimental) noteParts.push("Experimental multi-host enrollment.");
+          if (enrollNote) noteParts.push(enrollNote);
+          const noteTxt = noteParts.join(" ");
+          noteEl.textContent = noteTxt;
+          noteEl.classList.toggle("hidden", !noteTxt);
+        }
+        joinBox.hidden = !enrollTxt;
+      }
       toggleHidden("armada-join-code-box", !enrollTxt);
       setVal("armada-add-node-id", "");
-      toast(`Enrollment code ready for ${nodeId}.`, "ok");
+      toast(
+        isExperimental
+          ? `Experimental enrollment code ready for ${nodeId}.`
+          : `Enrollment code ready for ${nodeId}.`,
+        "ok"
+      );
       await refreshArmadaTab();
       return data;
     } catch (err) {
+      if (wsEpoch !== state.workspaceEpoch) return null;
       if (!err || !err.handled) {
         toast((err && err.message) || "Could not add Armada node.", "err");
       }
       return null;
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn && wsEpoch === state.workspaceEpoch) btn.disabled = false;
     }
   }
 
   async function setArmadaNodeDrain(nodeId, draining, btn = null) {
     if (!nodeId) return null;
+    const wsEpoch = state.workspaceEpoch;
     if (btn) btn.disabled = true;
     try {
       const { ok, data } = await api("POST", "/api/armada/nodes/drain", {
         node_id: nodeId,
         draining: Boolean(draining),
       });
+      if (wsEpoch !== state.workspaceEpoch) return null;
       if (!ok || (data && data.ok === false)) {
         toast((data && data.error) || `Could not update drain state for ${nodeId}.`, "err");
         return null;
@@ -14359,23 +15417,34 @@
       refreshOverview({ silent: true, force: true });
       return data;
     } catch (err) {
+      if (wsEpoch !== state.workspaceEpoch) return null;
       if (!err || !err.handled) {
         toast((err && err.message) || `Could not update drain state for ${nodeId}.`, "err");
       }
       return null;
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn && wsEpoch === state.workspaceEpoch) btn.disabled = false;
     }
   }
 
   async function revokeArmadaNode(nodeId, btn = null) {
     if (!nodeId) return null;
+    if (
+      typeof window.confirm === "function" &&
+      !window.confirm(
+        `Revoke node '${nodeId}'? This immediately clears its token and releases all active claims and desk leases held by this node.`
+      )
+    ) {
+      return null;
+    }
+    const wsEpoch = state.workspaceEpoch;
     if (btn) btn.disabled = true;
     try {
       const { ok, data } = await api("POST", "/api/armada/nodes/revoke", {
         node_id: nodeId,
         reason: "revoked_via_gui",
       });
+      if (wsEpoch !== state.workspaceEpoch) return null;
       if (!ok || (data && data.ok === false)) {
         toast((data && data.error) || `Could not revoke ${nodeId}.`, "err");
         return null;
@@ -14385,12 +15454,13 @@
       refreshOverview({ silent: true, force: true });
       return data;
     } catch (err) {
+      if (wsEpoch !== state.workspaceEpoch) return null;
       if (!err || !err.handled) {
         toast((err && err.message) || `Could not revoke ${nodeId}.`, "err");
       }
       return null;
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn && wsEpoch === state.workspaceEpoch) btn.disabled = false;
     }
   }
 
@@ -14475,12 +15545,10 @@
     const ovToggleBtn = $("btn-overseer-feeds-toggle");
     if (ovToggleBtn) {
       ovToggleBtn.addEventListener("click", () => {
-        const items = (state.overview && state.overview.feeds && state.overview.feeds.overseers) || [];
+        const { items, groupKeys } = getRenderedRailGroupData("left");
         const allOpen = items.length > 0 && items.every((it) => state.openFeedItems.has(String(it.id || "")));
         if (!allOpen) {
-          Array.from(state.closedFeedGroups).forEach((k) => {
-            if (k.startsWith("overseer:")) state.closedFeedGroups.delete(k);
-          });
+          groupKeys.forEach((k) => state.closedFeedGroups.delete(k));
         }
         items.forEach((it) => {
           const id = String(it.id || "");
@@ -14495,12 +15563,10 @@
     const svToggleBtn = $("btn-solver-feeds-toggle");
     if (svToggleBtn) {
       svToggleBtn.addEventListener("click", () => {
-        const items = (state.overview && state.overview.feeds && state.overview.feeds.solvers) || [];
+        const { items, groupKeys } = getRenderedRailGroupData("right");
         const allOpen = items.length > 0 && items.every((it) => state.openFeedItems.has(String(it.id || "")));
         if (!allOpen) {
-          Array.from(state.closedFeedGroups).forEach((k) => {
-            if (k.startsWith("solver:")) state.closedFeedGroups.delete(k);
-          });
+          groupKeys.forEach((k) => state.closedFeedGroups.delete(k));
         }
         items.forEach((it) => {
           const id = String(it.id || "");
@@ -14537,8 +15603,9 @@
             } else {
               state.openFeedItems.delete(itemId);
             }
-            const btnId = railId === "ov-overseer-feeds-list" ? "btn-overseer-feeds-toggle" : "btn-solver-feeds-toggle";
-            const items = (state.overview && state.overview.feeds && (railId === "ov-overseer-feeds-list" ? state.overview.feeds.overseers : state.overview.feeds.solvers)) || [];
+            const side = railId === "ov-overseer-feeds-list" ? "left" : "right";
+            const btnId = side === "left" ? "btn-overseer-feeds-toggle" : "btn-solver-feeds-toggle";
+            const { items } = getRenderedRailGroupData(side);
             const btn = $(btnId);
             if (btn && items.length) {
               btn.textContent = items.every((it) => state.openFeedItems.has(String(it.id || ""))) ? "Collapse All" : "Expand All";
@@ -14614,11 +15681,13 @@
         quitBtn.disabled = true;
         const prevStopped = state.serverStopped;
         try {
-          await flushPendingUiPrefs();
+          await flushPendingUiPrefs({ keepalive: true });
+          if (state.sessionExpired) return;
           state.serverStopped = true;
           await api("POST", "/api/shutdown", {});
           applyServerStoppedState({ broadcast: true, showToast: true });
         } catch (err) {
+          if (state.sessionExpired) return;
           state.serverStopped = prevStopped;
           quitBtn.disabled = false;
           if (!err.handled) toast(`Could not stop GUI server: ${err.message}`, "err");
@@ -14638,10 +15707,12 @@
           if (!authToken && pendingBootstrapNonce) {
             const exchanged = await exchangeBootstrapToken(pendingBootstrapNonce);
             if (!exchanged) return;
-            await completeBootstrap();
-            if (!state.sessionExpired && !state.serverStopped) {
+            const bootstrapped = await completeBootstrap();
+            if (bootstrapped && !state.sessionExpired && !state.serverStopped) {
               if (quitBtn) quitBtn.disabled = false;
               hideDisconnectBanner();
+            }
+            if (!state.sessionExpired && !state.serverStopped) {
               scheduleNextPoll();
             }
             return;
@@ -14654,7 +15725,6 @@
           const ok = await refreshOverview({
             manual: true,
             refreshProfile: true,
-            allowWhenStopped: true,
           });
           if (ok) {
             if (quitBtn) quitBtn.disabled = false;
@@ -14740,7 +15810,6 @@
           const ok = await refreshOverview({
             manual: true,
             refreshProfile: true,
-            allowWhenStopped: true,
           });
           if (ok && quitBtn) {
             quitBtn.disabled = false;
@@ -14760,7 +15829,9 @@
             ) {
               return;
             }
-            await loadSettings(true);
+            await loadSettings(true, { discardDirty: true });
+          } else if (state.activeTab === "armada") {
+            await refreshArmadaTab();
           }
         } finally {
           refreshBtn.disabled = false;
@@ -14903,6 +15974,10 @@
           }
           const unsupported = EFFORT_UNSUPPORTED_HARNESSES.has(nextH);
           const effSel = row && row.querySelector('select[data-fm-key="effort"]');
+          if (unsupported) {
+            curPool.effort = "default";
+            if (effSel) effSel.value = "default";
+          }
           if (effSel) effSel.disabled = unsupported;
           const effNote = row && row.querySelector(`[data-fm-effort-note="${idx}"]`);
           if (effNote) effNote.textContent = unsupported ? `Not used by ${harnessLabel(nextH)}` : "";
@@ -14990,8 +16065,10 @@
                 state.settings.config_version = data.config_version;
               }
               if (state.settings) setVal("set-agg", speed);
-            } else if (!state.settingsTouchedAgg) {
-              setVal("set-agg", speed);
+            } else {
+              showSettingsConflictBanner(
+                "Speed mode was changed in the top bar. Your unsaved Settings edits were kept — reload from disk before saving."
+              );
             }
             broadcastSync("speed_changed", { aggressiveness: speed });
             const impact = (data && data.reload_impact) || {};
@@ -15082,15 +16159,18 @@
               toast("Started background services.", "ok");
             }
           } else {
+            if (hasAutoPools) {
+              const unp = await ensureFleetUnpausedForStart();
+              if (!unp.ok) {
+                toast(`Could not start fleet: ${unp.error}`, "err");
+                return;
+              }
+            }
             const { ok, data } = await api("POST", "/api/daemons/up", { only: "all" });
             if (!ok || !data || !data.ok) {
               toast(formatDaemonFailure("One or more services failed to start", data), "err");
             } else if (hasAutoPools) {
-              const unp = await ensureFleetUnpausedForStart();
-              if (!unp.ok) {
-                toast(`Started background services, but could not resume fleet: ${unp.error}`, "warn");
-              } else {
-                const pRes = await startAllAutoLaunchPools();
+              const pRes = await startAllAutoLaunchPools();
                 let startedOverseers = 0;
                 let ovErrMsg = "";
                 try {
@@ -15124,7 +16204,6 @@
                     toast(`Started fleet: ${parts.join(" + ")}.`, "ok");
                   }
                 }
-              }
             } else {
               toast("Started background services.", "ok");
             }
@@ -15334,13 +16413,25 @@
       }
     });
 
-    // Delegated clicks for dynamic elements & modal backdrops
+    // Delegated clicks for dynamic elements & modal backdrops (require pointerdown to start on backdrop)
+    let backdropPointerDownId = "";
+    document.addEventListener("pointerdown", (ev) => {
+      const target = ev.target;
+      if (target instanceof Element && target.classList.contains("modal-backdrop") && target.id) {
+        backdropPointerDownId = target.id;
+      } else {
+        backdropPointerDownId = "";
+      }
+    });
     document.addEventListener("click", async (ev) => {
       const target = ev.target;
       if (!(target instanceof Element)) return;
 
       if (target.classList.contains("modal-backdrop") && target.id) {
-        closeModal(target.id);
+        if (backdropPointerDownId === target.id) {
+          closeModal(target.id);
+        }
+        backdropPointerDownId = "";
         return;
       }
 
@@ -15422,9 +16513,35 @@
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean);
-        poolsList.forEach((poolName) => {
-          clearCooldownAndResume({ pool: poolName, btn: clearHarnessCdBtn });
-        });
+        if (!poolsList.length) return;
+        clearHarnessCdBtn.disabled = true;
+        try {
+          let totalCleared = 0;
+          let totalRestarted = 0;
+          const failPools = [];
+          for (const poolName of poolsList) {
+            const res = await clearCooldownAndResume({
+              pool: poolName,
+              manageBtn: false,
+              skipRefresh: true,
+              silentToast: true,
+            });
+            totalCleared += res.cleared;
+            totalRestarted += res.restarted;
+            if (!res.ok) failPools.push(`${poolName}: ${res.error}`);
+          }
+          if (failPools.length > 0) {
+            toast(`Cleared ${totalCleared} cooldown(s) with error(s): ${failPools.join("; ")}`, "warn");
+          } else if (totalCleared > 0 || totalRestarted > 0) {
+            toast(`Cleared cooldown across ${poolsList.length} pool(s) (${totalRestarted} restarted).`, totalRestarted > 0 ? "ok" : "info");
+            broadcastSync("config_saved");
+          } else {
+            toast("No active cooldowns found for these pools.", "info");
+          }
+          await refreshOverview({ silent: true, force: true });
+        } finally {
+          clearHarnessCdBtn.disabled = false;
+        }
         return;
       }
 
@@ -15635,6 +16752,7 @@
       hSelAll.addEventListener("click", () => {
         state.cargo.items.forEach((it) => { it.selected = true; });
         state.cargo.prepared = null;
+        state.cargo.uploadResult = null;
         renderCargoModal();
       });
     }
@@ -15643,6 +16761,7 @@
       hSelNone.addEventListener("click", () => {
         state.cargo.items.forEach((it) => { it.selected = false; });
         state.cargo.prepared = null;
+        state.cargo.uploadResult = null;
         renderCargoModal();
       });
     }
@@ -15653,6 +16772,8 @@
       hTitleIn.addEventListener("input", () => {
         state.cargo.title = String(hTitleIn.value || "");
         state.cargo.prepared = null;
+        state.cargo.uploadResult = null;
+        syncCargoGatingUi();
       });
     }
     const hNotesIn = $("cargo-notes-input");
@@ -15660,6 +16781,8 @@
       hNotesIn.addEventListener("input", () => {
         state.cargo.notes = String(hNotesIn.value || "");
         state.cargo.prepared = null;
+        state.cargo.uploadResult = null;
+        syncCargoGatingUi();
       });
     }
     const hItemsList = $("cargo-items-list");
@@ -15671,6 +16794,7 @@
         if (Number.isInteger(idx) && state.cargo.items[idx]) {
           state.cargo.items[idx].selected = Boolean(el.checked);
           state.cargo.prepared = null;
+          state.cargo.uploadResult = null;
           renderCargoModal();
         }
       });
@@ -15682,9 +16806,13 @@
         if (el.classList.contains("js-cargo-title")) {
           state.cargo.items[idx].title = String(el.value || "");
           state.cargo.prepared = null;
+          state.cargo.uploadResult = null;
+          syncCargoGatingUi();
         } else if (el.classList.contains("js-cargo-content")) {
           state.cargo.items[idx].content = String(el.value || "");
           state.cargo.prepared = null;
+          state.cargo.uploadResult = null;
+          syncCargoGatingUi();
         }
       });
     }
@@ -15721,7 +16849,14 @@
     const hToUp = $("btn-cargo-to-upload");
     if (hToUp) hToUp.addEventListener("click", () => setCargoStep(5));
     const hBack4 = $("btn-cargo-back-4");
-    if (hBack4) hBack4.addEventListener("click", () => setCargoStep(4));
+    if (hBack4) {
+      hBack4.addEventListener("click", () => {
+        const prepPassed = Boolean(
+          state.cargo.prepared && state.cargo.prepared.security_scan && state.cargo.prepared.security_scan.passed
+        );
+        setCargoStep(prepPassed ? 4 : 3);
+      });
+    }
     const hUploadGh = $("btn-cargo-upload-gh");
     if (hUploadGh) hUploadGh.addEventListener("click", runCargoUpload);
     const hOpenUrl = $("btn-cargo-open-url");
@@ -16334,10 +17469,28 @@
           clearTimeout(state.provTimer);
           state.provTimer = null;
         }
+        let stillCancelling = false;
         try {
-          await api("POST", "/api/wizard/provision/cancel", {});
+          const cancelResp = await api("POST", "/api/wizard/provision/cancel", {});
           if (wsEpoch !== state.workspaceEpoch) return;
+          const cData = cancelResp && cancelResp.data;
+          stillCancelling = Boolean(cData && (cData.cancelling || cData.status === "cancelling"));
+          if (stillCancelling) {
+            state.provCancelPending = true;
+            const provStatus = $("wiz-prov-status");
+            if (provStatus) {
+              provStatus.textContent = "Cancelling...";
+              provStatus.className = "status-pill status-warn";
+            }
+            const pBtn = $("btn-wiz-provision");
+            if (pBtn) pBtn.disabled = true;
+            appendProvLogs(["[wizard] Cancellation requested — waiting for active step to exit..."]);
+            toast("Cancelling setup — waiting for current step to finish...", "info");
+            pollProvisionJob(PROV_POLL_MS);
+            return;
+          }
           state.provJobId = "";
+          state.provTargetWorkspace = "";
           state.provCancelPending = false;
           toggleHidden("btn-wiz-provision-cancel", true);
           const pBtn = $("btn-wiz-provision");
@@ -16357,7 +17510,9 @@
             pollProvisionJob(PROV_POLL_MS);
           }
         } finally {
-          if (wsEpoch === state.workspaceEpoch) provCancelBtn.disabled = false;
+          if (wsEpoch === state.workspaceEpoch) {
+            provCancelBtn.disabled = stillCancelling;
+          }
         }
       });
     }
@@ -16600,6 +17755,10 @@
               }
               const unsupported = EFFORT_UNSUPPORTED_HARNESSES.has(nextH);
               const effortSel = row && row.querySelector('select[data-pool-key="effort"]');
+              if (unsupported) {
+                curPool.effort = "default";
+                if (effortSel) effortSel.value = "default";
+              }
               if (effortSel) effortSel.disabled = unsupported;
               const effortNote = row && row.querySelector(`[data-pool-effort-note="${idx}"]`);
               if (effortNote) {
@@ -16624,7 +17783,7 @@
         const payload = readSettingsFormPayload();
         if (!payload) return;
         const wsEpoch = state.workspaceEpoch;
-        const reqSeq = ++state.settingsReqSeq;
+        const saveSeq = ++state.settingsSaveSeq;
         const editSeqAtSubmit = state.settingsEditSeq;
         const btn = $("btn-settings-save");
         const origLabel = btn ? btn.textContent : "Save Settings";
@@ -16634,7 +17793,7 @@
         }
         try {
           const { ok, data } = await api("POST", "/api/settings", payload);
-          if (wsEpoch !== state.workspaceEpoch || reqSeq !== state.settingsReqSeq) return;
+          if (wsEpoch !== state.workspaceEpoch || saveSeq !== state.settingsSaveSeq) return;
           if (!ok || !data || !data.ok) {
             toggleHidden("settings-reload-banner", true);
             const res = showFieldErrors((data && data.errors) || {});
@@ -16702,13 +17861,13 @@
           broadcastSync("config_saved");
           await refreshOverview({ silent: true, force: true });
         } catch (err) {
-          if (wsEpoch !== state.workspaceEpoch || reqSeq !== state.settingsReqSeq) return;
+          if (wsEpoch !== state.workspaceEpoch || saveSeq !== state.settingsSaveSeq) return;
           if (!(err && err.code === "config_conflict" && state.settingsDirty)) {
             toggleHidden("settings-reload-banner", true);
           }
           if (!err.handled) toast(`Save failed: ${err.message}`, "err");
         } finally {
-          if (btn && reqSeq === state.settingsReqSeq) {
+          if (btn && wsEpoch === state.workspaceEpoch && saveSeq === state.settingsSaveSeq) {
             btn.disabled = false;
             btn.textContent = origLabel;
           }
@@ -16725,7 +17884,24 @@
 
     const resetSettingsBtn = $("btn-settings-reset");
     if (resetSettingsBtn) {
-      resetSettingsBtn.addEventListener("click", () => {
+      resetSettingsBtn.addEventListener("click", async () => {
+        const reloadBanner = $("settings-reload-banner");
+        const hasConflictBanner = Boolean(
+          reloadBanner &&
+          !reloadBanner.classList.contains("hidden") &&
+          reloadBanner.classList.contains("banner-warn") &&
+          /changed elsewhere|reloaded|setup completed|expand fleet|speed mode/i.test(
+            String(reloadBanner.textContent || "")
+          )
+        );
+        if (hasConflictBanner) {
+          const reloaded = await loadSettings(true, { discardDirty: true });
+          if (reloaded) {
+            toggleHidden("settings-reload-banner", true);
+            toast("Reverted unsaved changes and reloaded latest settings from disk.", "info");
+          }
+          return;
+        }
         toggleHidden("settings-reload-banner", true);
         if (state.settings) {
           populateSettingsForm(state.settings);
@@ -16919,7 +18095,11 @@
     document.addEventListener("focusin", (ev) => {
       const t = ev.target instanceof Element ? ev.target : null;
       const btn = t ? t.closest(".help-tip") : null;
-      if (!btn || pinnedBtn) return;
+      if (!btn) return;
+      if (pinnedBtn && btn !== pinnedBtn) {
+        hideAll();
+      }
+      if (pinnedBtn === btn) return;
       showFor(btn, false);
     });
     document.addEventListener("focusout", (ev) => {
@@ -17027,6 +18207,9 @@
         flushPendingUiPrefs();
       }
       if (boot && boot.workspace_root) state.workspaceRoot = String(boot.workspace_root);
+      if (!state.overview) {
+        tryHydrateCachedOverview(state.workspaceRoot);
+      }
       renderGlobalBanners(boot);
       state.bootstrapped = true;
       if (initialOvPromise) {
@@ -17138,7 +18321,6 @@
       }
     }
 
-    tryHydrateCachedOverview();
     await completeBootstrap();
     scheduleNextPoll();
   }

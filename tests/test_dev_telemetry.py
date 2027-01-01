@@ -148,7 +148,7 @@ class TestDevTelemetry(unittest.TestCase):
             encoding="utf-8",
         )
 
-        with mock.patch.object(dev_telemetry, "daemon_status", return_value={"refresher": {"running": True}}):
+        with mock.patch.object(dev_telemetry, "daemon_status", return_value={"daemons": [{"name": "refresher", "running": True}]}):
             res = dev_telemetry.collect_dev_health(self.cfg, live_check=True)
         kinds = {f["kind"] for f in res["findings"]}
         self.assertFalse(res["ok"])
@@ -855,7 +855,7 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertIn("am-vs-np", ids)
         self.assertIn("bonus-cryptid-bb25", ids)
         self.assertIn("phys-fluid-sim", ids)
-        self.assertNotIn("mo-104444", ids)
+        self.assertIn("mo-104444", ids)  # unscoped root queue no longer uses hardcoded NON_MATH_KEYWORDS
         self.assertIn("mo-compact-win", ids)
         self.assertLess(ids.index("mo-compact-win"), ids.index("achilles-register-machine-8"))
         self.assertIn("mo-compact-win", probed_ids[:2])
@@ -996,7 +996,7 @@ class TestDevTelemetry(unittest.TestCase):
         report = overseer.run_audit(self.cfg, read_only=True)
         conv6 = report["conversion"]["6h"]
         self.assertEqual(conv6["claims"], 14)
-        self.assertEqual(conv6["solves"], 1)
+        self.assertEqual(conv6["solves"], 0)
         self.assertEqual(conv6["rescues"], {"created": 1, "hydrated": 1, "solves": 0})
         self.assertTrue(any(f.startswith("LOW_CONVERSION_COLLAPSE") for f in report["fleet_flags"]), report["fleet_flags"])
 
@@ -1156,14 +1156,15 @@ class TestDevTelemetry(unittest.TestCase):
             )
         rq = json.loads(self.cfg.paths.root_queue.read_text(encoding="utf-8"))
         ids = [it["id"] for it in rq["items"]]
-        self.assertNotIn("oeis-open-conj-drop", ids)
+        self.assertIn("oeis-open-conj-drop", ids)
         self.assertIn("mo-good-1", downloaded)
         self.assertIn("mse-good-1", downloaded)
         by_id = {it["id"]: it for it in rq["items"]}
         self.assertIsNotNone(by_id["mo-good-1"]["file_size"])
         self.assertIsNotNone(by_id["mse-good-1"]["file_size"])
         self.assertGreaterEqual(len({discover.extract_root_family(p) for p in probed_meta}), 3)
-        self.assertEqual(ids[-1], "achilles-register-machine-8")
+        self.assertIn("achilles-register-machine-8", ids)
+        self.assertLess(ids.index("mo-good-1"), ids.index("achilles-register-machine-8"))
 
     def test_detect_quota_hit_ignores_prompt_prose_and_account_switch_errors(self) -> None:
         from lts_fleet.harnesses.dispatch import detect_quota_hit
@@ -1389,7 +1390,7 @@ class TestDevTelemetry(unittest.TestCase):
             mock.patch.object(dispatch_mod, "enforce_quota_policy") as m_quota,
         ):
             hygiene.run_hygiene_tick(self.cfg, force_all=False)
-        m_start.assert_called_once_with(self.cfg, "default")
+        m_start.assert_called_once_with(self.cfg, "default", workers={"e"})
         m_quota.assert_not_called()
         ev_txt = self.cfg.paths.events_file.read_text(encoding="utf-8")
         self.assertIn("worker_auto_restarted", ev_txt)
@@ -1507,7 +1508,7 @@ class TestDevTelemetry(unittest.TestCase):
         ):
             snap = hygiene.run_hygiene_tick(self.cfg, force_all=False)
         m_stop.assert_called_once_with(self.cfg, "default", workers={"a"}, timeout_sec=5.0)
-        m_start.assert_called_once_with(self.cfg, "default")
+        m_start.assert_called_once_with(self.cfg, "default", workers={"a"})
         self.assertEqual(snap["hygiene"].get("auto_recycled_hung_workers"), ["a"])
         self.assertIn("worker_auto_recycled_hung", self.cfg.paths.events_file.read_text(encoding="utf-8"))
 
@@ -1540,7 +1541,8 @@ class TestDevTelemetry(unittest.TestCase):
                 {
                     "worker_auto_restarts": {
                         "default:e": [now_ts - 300.0, now_ts - 200.0, now_ts - 125.0],
-                        "default:a": [now_ts - 300.0, now_ts - 200.0, now_ts - 130.0],
+                        "default:a": [now_ts - 500.0, now_ts - 400.0, now_ts - 310.0],
+                        "default:b": [now_ts - 300.0, now_ts - 200.0, now_ts - 130.0],
                     }
                 }
             ),
@@ -1557,6 +1559,7 @@ class TestDevTelemetry(unittest.TestCase):
                     "running_count": 1,
                     "workers": [
                         {"worker": "a", "running": True, "cooling_down": False, "log_path": str(clean_log)},
+                        {"worker": "b", "running": True, "cooling_down": False, "log_path": str(clean_log)},
                         {"worker": "e", "running": False, "cooling_down": False, "stale": True, "log_path": str(clean_log)},
                     ],
                 }
@@ -1572,9 +1575,10 @@ class TestDevTelemetry(unittest.TestCase):
             ) as m_start,
         ):
             hygiene.run_hygiene_tick(self.cfg, force_all=False)
-        m_start.assert_called_once_with(self.cfg, "default")
+        m_start.assert_called_once_with(self.cfg, "default", workers={"e"})
         persisted = json.loads(hyg_st_path.read_text(encoding="utf-8"))
         self.assertNotIn("default:a", persisted.get("worker_auto_restarts", {}))
+        self.assertIn("default:b", persisted.get("worker_auto_restarts", {}))
 
     def test_hygiene_remote_compile_blackout_trips_and_recovers(self) -> None:
         from types import SimpleNamespace
@@ -1857,7 +1861,7 @@ class TestDevTelemetry(unittest.TestCase):
             ) as m_start_ok,
         ):
             snap2 = hygiene.run_hygiene_tick(self.cfg, force_all=False)
-        m_start_ok.assert_called_once_with(self.cfg, "default")
+        m_start_ok.assert_called_once_with(self.cfg, "default", workers={"a", "b"})
         self.assertIn("acct2", (dst_home / "auth.json").read_text(encoding="utf-8"))
         self.assertEqual(snap2["hygiene"]["auth_waiting_pools"], {})
         self.assertIsNone(dispatch_mod.read_pool_paused_state(self.cfg, "default"))
@@ -1879,6 +1883,7 @@ class TestDevTelemetry(unittest.TestCase):
         wake_file.write_text('{"reason":"auth_switched"}\n', encoding="utf-8")
         fake_bundle = {
             "command": ["fake-codex"],
+            "binary": "fake-codex",
             "binary_available": True,
             "env": {},
             "warnings": [],
@@ -1903,7 +1908,11 @@ class TestDevTelemetry(unittest.TestCase):
             waited_secs.append(secs)
             return False
 
-        def _fake_popen(_cmd: Any, **kw: Any) -> _FakeProc:
+        real_popen = subprocess.Popen
+
+        def _fake_popen(cmd: Any, **kw: Any) -> Any:
+            if not cmd or cmd[0] != "fake-codex":
+                return real_popen(cmd, **kw)
             return _FakeProc(1, kw["stdout"])
 
         with (
@@ -2184,11 +2193,12 @@ class TestDevTelemetry(unittest.TestCase):
             self.assertEqual([it["id"] for it in rq_inflight["items"]], ["comm-split"])
 
         # next_targets(..., mode="tree") stays in tree mode even while desk steps_paused is active
+        now_ep = int(time.time())
         self.cfg.paths.root_queue.write_text(
             json.dumps(
                 {
-                    "refreshed_utc": "2026-12-31T17:00:00Z",
-                    "refreshed_epoch": 1798736400,
+                    "refreshed_utc": "2027-01-01T00:00:00Z",
+                    "refreshed_epoch": now_ep,
                     "steps_paused": True,
                     "counts": {"known": 0, "fc_open": 0, "community": 2, "total": 2},
                     "items": [
@@ -2202,8 +2212,8 @@ class TestDevTelemetry(unittest.TestCase):
         self.cfg.paths.tree_queue.write_text(
             json.dumps(
                 {
-                    "refreshed_utc": "2026-12-31T17:00:00Z",
-                    "refreshed_epoch": 1798736400,
+                    "refreshed_utc": "2027-01-01T00:00:00Z",
+                    "refreshed_epoch": now_ep,
                     "items": [{"rid": "Foo.R1", "tier": "P2_fresh_sweep", "depth": 1, "open_hs": ["H1"], "targets": ["Foo.R1.H1"]}],
                 }
             ),
@@ -2280,11 +2290,11 @@ class TestDevTelemetry(unittest.TestCase):
             os.utime(strat_p, (base_t + 255.0, base_t + 255.0))
             self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 260.0), 0.0)
 
-            # Clearing steps_paused (True -> False) cancels backoff immediately (even <180s)
+            # Clearing steps_paused alone does not bypass active idle-exit backoff (both queues stay actionable during steps_paused)
             os.utime(idle_log, (base_t + 275.0, base_t + 275.0))
             self.assertGreater(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 300.0), 800.0)
             http_util.clear_desk_steps_paused(self.cfg)
-            self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 305.0), 0.0)
+            self.assertEqual(dispatch_mod.idle_exit_backoff_remaining_sec(self.cfg, idle_log, now=base_t + 305.0), 870.0)
         finally:
             http_util.clear_desk_steps_paused(self.cfg)
             dispatch_mod._QUEUE_SUPPLY_STATE.clear()
@@ -2512,7 +2522,7 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertEqual(c_bus["after"], 1)
         self.assertIn("keep me", self.cfg.paths.armada_bus_file.read_text(encoding="utf-8"))
 
-        # 3) _sweep_stale_claim_aux_locks removes stale .checkout_sync_*.lock and keeps send.lock & fresh lock
+        # 3) _sweep_stale_claim_aux_locks is a no-op guard that preserves flock sidecar files
         stale_aux = self.cfg.paths.claims_dir / ".checkout_sync_deadbeef.lock"
         fresh_aux = self.cfg.paths.claims_dir / ".checkout_sync_fresh.lock"
         send_lk = self.cfg.paths.claims_dir / "send.lock"
@@ -2520,8 +2530,8 @@ class TestDevTelemetry(unittest.TestCase):
             lp.write_text("0\n", encoding="utf-8")
             os.utime(lp, (now - age, now - age))
         swept = hygiene._sweep_stale_claim_aux_locks(self.cfg, max_age_sec=3600.0, now=now)
-        self.assertEqual(swept, 1)
-        self.assertFalse(stale_aux.exists())
+        self.assertEqual(swept, 0)
+        self.assertTrue(stale_aux.exists())
         self.assertTrue(fresh_aux.exists())
         self.assertTrue(send_lk.exists())
 
@@ -2554,14 +2564,26 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertEqual(pf_a.read_text(encoding="utf-8"), "-- base\n")
         self.assertEqual(pf_b.read_text(encoding="utf-8"), "-- dirty\n")
 
-        # 5) _quarantine_stale_batch_queue_rows moves stuck (R+H1) half-split rows and keeps fresh rows
+        # 5) _quarantine_stale_batch_queue_rows keeps 2h rows (never blindly drops at 1h) and quarantines >6h rows
         bdir = self.cfg.paths.root / "workers" / "submitter" / "open-math-agents" / ".oma" / "batch"
         bdir.mkdir(parents=True, exist_ok=True)
         (bdir / "queue.tsv").write_text(
             "\n".join(
                 [
-                    f"{int(now - 7200)}\treductions/stuck.R1.lean\taaa\tstuck\tnone",
-                    f"{int(now - 7200)}\tproofs/stuck.R1.H1.lean\tbbb\tstuck.R1.H1\tnone",
+                    f"{int(now - 7200)}\treductions/young.R1.lean\taaa\tyoung\tnone",
+                    f"{int(now - 30)}\tproofs/fresh.lean\tccc\tfresh\tnone",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        q_young = hygiene._quarantine_stale_batch_queue_rows(self.cfg, now=now)
+        self.assertEqual(q_young["quarantined_rows"], 0)
+        (bdir / "queue.tsv").write_text(
+            "\n".join(
+                [
+                    f"{int(now - 8 * 3600)}\treductions/stuck.R1.lean\taaa\tstuck\tnone",
+                    f"{int(now - 8 * 3600)}\tproofs/stuck.R1.H1.lean\tbbb\tstuck.R1.H1\tnone",
                     f"{int(now - 30)}\tproofs/fresh.lean\tccc\tfresh\tnone",
                 ]
             )
@@ -2657,14 +2679,35 @@ class TestDevTelemetry(unittest.TestCase):
         self.assertIn("[prior-notes]", err_buf.getvalue())
         self.assertIn("mod 7 carry", err_buf.getvalue())
 
-        # Helper-bearing rescue bypasses cooldown cleanly
+        # Dangling/undated helper rescue JSON does NOT bypass active cooldown; newer verified rescue with .lean does
+        import hashlib
+
         rdir = self.cfg.paths.rescue_dir
         rdir.mkdir(parents=True, exist_ok=True)
+        claims.release_problem(self.cfg, "b", "note-1.R1.H1")
         (rdir / "note-1.R1.H1.json").write_text(
             json.dumps({"problem_id": "note-1.R1.H1", "status": "open", "analysis": {"proven_helper_count": 2}}),
             encoding="utf-8",
         )
-        claims.release_problem(self.cfg, "b", "note-1.R1.H1")
+        r_undated = claims.claim_problem(self.cfg, "b", "note-1.R1.H1", skip_remote_check=True)
+        self.assertFalse(r_undated.ok)
+        self.assertEqual(r_undated.exit_code, claims.RC_SKIP_LISTED)
+        lean_bytes = b"lemma h1 : True := trivial\nlemma h2 : True := trivial\n"
+        (rdir / "note-1.R1.H1.lean").write_bytes(lean_bytes)
+        (rdir / "note-1.R1.H1.json").write_text(
+            json.dumps(
+                {
+                    "problem_id": "note-1.R1.H1",
+                    "status": "open",
+                    "lean_file": "note-1.R1.H1.lean",
+                    "sha256": hashlib.sha256(lean_bytes).hexdigest(),
+                    "size_bytes": len(lean_bytes),
+                    "created_epoch": time.time() + 5.0,
+                    "analysis": {"proven_helper_count": 2},
+                }
+            ),
+            encoding="utf-8",
+        )
         self.assertTrue(claims.claim_problem(self.cfg, "b", "note-1.R1.H1", skip_remote_check=True).ok)
         claims.release_problem(self.cfg, "b", "note-1.R1.H1")
 

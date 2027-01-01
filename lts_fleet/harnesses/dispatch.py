@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ctypes
 import errno
 import hashlib
+import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -27,29 +30,44 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Collection
 
+from .. import safety_triggers as _safety_triggers
 from ..claims import is_paused, set_worker_cooldown
 from ..config import (
     FleetConfig,
     VALID_HARNESSES,
     VALID_POOL_EFFORTS,
+    _win_expand_short_names,
     atomic_write_text,
+    build_clean_subprocess_env,
     detect_portable_bin_dir,
+    effective_pool_account_group,
     ensure_contained_path,
     file_lock,
     is_embedded_bundle_runtime,
     is_link_or_junction,
     normalize_worker_id,
     open_atomic_append_log,
+    redact_text_secrets,
     resolve_console_python,
     validate_pool_model,
+    which_no_cwd,
 )
-from .codex_home import codex_global_auth_changed, fleet_codex_home_dir, prepare_fleet_codex_home
+from .codex_home import (
+    codex_global_auth_changed,
+    fleet_codex_home_dir,
+    has_live_codex_cli_process,
+    prepare_fleet_codex_home,
+    prepare_fleet_codex_home_with_status,
+    resolve_source_codex_home,
+)
 from ..daemon_ctl import list_managed_daemon_records, should_stop_daemon
 from ..events import log_event, publish_bus_event, utc_now_iso
+from ..safety_triggers import detect_api_safety_refusal
 from ..resources import (
     boot_id_matches,
     hidden_subprocess_kwargs,
@@ -60,11 +78,31 @@ from ..resources import (
 )
 from .registry import (
     CLAUDE_WORKSPACE_ALLOWED_TOOLS,
+    CLAUDE_WORKSPACE_DENY_RULES,
     MCP_SERVER_NAME,
     _detect_portable_bundle_bin,
     _resolve_first_binary,
-    register_harness_mcp,
+    _toml_format_value,
+    build_mcp_server_entry,
 )
+
+_LOG = logging.getLogger(__name__)
+_ORIG_SHUTIL_WHICH = shutil.which
+
+
+def _safe_which(cmd: str) -> str | None:
+    """Resolve executable via `which_no_cwd` while honoring one-arg `shutil.which` test patches."""
+    cur_which = shutil.which
+    if cur_which is _ORIG_SHUTIL_WHICH:
+        return which_no_cwd(cmd)
+
+    def _compat(c: str, path: str | None = None) -> str | None:
+        try:
+            return cur_which(c) if path is None else cur_which(c, path=path)
+        except TypeError:
+            return cur_which(c)
+
+    return which_no_cwd(cmd, _which_fn=_compat)
 
 CLI_DISPATCH_HARNESSES: frozenset[str] = frozenset(
     {
@@ -84,16 +122,31 @@ _CLI_BINARY_CANDIDATES: dict[str, tuple[str, ...]] = {
 
 _EFFORT_SUPPORTED_HARNESSES: frozenset[str] = frozenset({"claude-code", "codex"})
 _CLAUDE_ALLOWED_TOOLS: str = ",".join(CLAUDE_WORKSPACE_ALLOWED_TOOLS)
+_CLAUDE_DISALLOWED_TOOLS: str = ",".join(CLAUDE_WORKSPACE_DENY_RULES)
+_HARNESS_API_KEY_ENV: dict[str, tuple[str, ...]] = {
+    "codex": ("OPENAI_API_KEY",),
+    "claude-code": ("ANTHROPIC_API_KEY",),
+    "gemini-cli": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "grok-build": ("XAI_API_KEY",),
+}
 _DISPATCH_LOCK_NAME = ".dispatch.lock"
 _DISPATCH_LOCK_TIMEOUT_SEC = 15.0
 _STARTUP_STABILITY_SEC = 0.35
 _MAX_BACKOFF_SEC = 3600
+_LIVE_LOG_KEEP_TAIL_BYTES = 16384
+_SESSION_HEADER_MAX_SCAN_BYTES = 1024 * 1024  # 1 MiB cap on backward banner scan
+_SESSION_HEADER_CACHE_MAX = 64
+_SESSION_HEADER_CACHE_LOCK = threading.Lock()
+_SESSION_HEADER_CACHE: dict[str, tuple[int, int, tuple[str, ...]]] = {}
+_LAST_SPAWN_OFFSET = threading.local()
+_CODEX_NEGATIVE_FLAG_TTL_SEC = 60.0
+_UNSET: Any = object()
 _QUOTA_ERROR_RE = re.compile(
     r"(?i)(?:"
     r"(?:http(?:/[12](?:\.\d)?)?\s+|status(?:\s+code)?[\s:=]+|error[\s:]+)429\b|"
     r"\b429\s+(?:too\s+many\s+requests|rate[\s_-]?limit)|"
     r"too\s+many\s+requests|"
-    r"rate[\s_-]?limit(?:ed|\s+exceeded|\s+reached|\s+error|\s+hit)|"
+    r"rate[\s_-]?limit\s+(?:exceeded|reached|error|hit)|"
     r"hit\s+(?:your\s+|the\s+)?rate[\s_-]?limit|"
     r"quota[\s_-]?(?:exceeded|exhausted|reached)|"
     r"exceeded\s+(?:your\s+)?(?:current\s+)?quota|"
@@ -109,15 +162,23 @@ _QUOTA_ERROR_RE = re.compile(
 _EXPLICIT_QUOTA_OVERRIDE_RE = re.compile(
     r"(?i)(?:"
     r"(?:http(?:/[12](?:\.\d)?)?\s+|status(?:\s+code)?[\s:=]+|error[\s:]+)429\b|"
+    r"\b429\s+(?:too\s+many\s+requests|rate[\s_-]?limit)|"
     r"too\s+many\s+requests|"
+    r"rate[\s_-]?limit\s+(?:exceeded|reached|hit)|"
     r"insufficient_quota|"
-    r"quota[\s_-]?(?:exceeded|exhausted)"
+    r"resource_exhausted|"
+    r"quota[\s_-]?(?:exceeded|exhausted)|"
+    r"(?:usage|spending|billing|monthly|daily|hourly|weekly)\s+limit\s+(?:reached|exceeded|hit)|"
+    r"credit\s+balance\s+is\s+too\s+low|"
+    r"out\s+of\s+(?:credits|quota)|"
+    r"you['\u2019]ve\s+hit\s+your\s+(?:usage\s+)?limit"
     r")"
 )
 _AUTH_OR_ACCOUNT_ERROR_RE = re.compile(
     r"(?i)(?:"
     r"\b(?:http(?:/[12](?:\.\d)?)?\s+|status(?:\s+code)?[\s:=]+|error[\s:]+)401\b|"
     r"\bunauthorized\b|"
+    r"\bunauthenticated\b|"
     r"invalid_api_key|"
     r"authentication\s+(?:failed|error|required)|"
     r"(?:token|session|auth)\s+(?:expired|invalid|revoked)|"
@@ -132,16 +193,15 @@ _AUTH_OR_ACCOUNT_ERROR_RE = re.compile(
     r")"
 )
 _PROMPT_PROSE_LINE_RE = re.compile(
-    r"^(?:#|>|[-*]\s+(?!\s*(?:api\s+)?error\b)|\d+\.\s+\*\*|===\s+lts-fleet\s+)",
+    r"^(?:#|>|[-*]\s+(?!\s*(?:(?:api\s+)?error|429\b|401\b|rate[\s_-]?limit|quota|unauthorized|unauthenticated)\b)|\d+\.\s+\*\*|===\s+lts-fleet\s+)",
     re.I,
 )
 _UPSTREAM_NON_LLM_LINE_RE = re.compile(
     r"(?i)(?:"
     r"github\.com|api\.github\.com|codex_apps/github|github\.(?:fetch_file|search_prs|list_pr)|"
-    r"\bgithub(?:'s)?\b|\braw\s+file\s+server\b|not\s+the\s+rate[\s_-]?limited\b|"
-    r"lefttosolve\.com|\bapi_429_backoff\b|\bshared\s+api\b|\bsite(?:'s)?\b[^\n]{0,32}\b(?:api|desk|rate[\s_-]?limit(?:ed)?)\b|\b(?:already|upstream|shared|external)\s+rate[\s_-]?limit(?:ed)?\b|\brate[\s_-]?limited\s+(?:api|endpoint|server|site)\b|"
+    r"\braw\s+file\s+server\b|lefttosolve\.com|\bapi_429_backoff\b|"
     r"rpc\s+failed|curl\s+22|git\s+fetch|ls-remote|"
-    r"upstream\s+conflict|pre-send\s+git\s+fetch|\boma\.sh\b|\boma:"
+    r"upstream\s+conflict|pre-send\s+git\s+fetch|\boma\.sh\b"
     r")"
 )
 _VALID_POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -259,7 +319,7 @@ def _find_pool(cfg: FleetConfig, pool_name: str) -> dict[str, Any]:
 def _resolve_cli_binary(harness: str) -> str | None:
     cands = _CLI_BINARY_CANDIDATES.get(harness, ())
     for cand in cands:
-        found = shutil.which(cand)
+        found = _safe_which(cand)
         if found:
             return found
     return _resolve_first_binary(cands) if cands else None
@@ -360,17 +420,80 @@ def _inspect_record_liveness(meta: dict[str, Any]) -> tuple[bool, bool, str]:
     return True, verified, "alive" if verified else "unverified_identity"
 
 
+def _copy_capped_tail(src: Path, dst: Path, max_bytes: int) -> None:
+    size = src.stat().st_size
+    start = max(0, size - max_bytes)
+    with src.open("rb") as rf, dst.open("wb") as wf:
+        if start > 0:
+            rf.seek(start)
+        while True:
+            chunk = rf.read(65536)
+            if not chunk:
+                break
+            wf.write(chunk)
+
+
 def _rotate_log_if_needed(log_path: Path, max_bytes: int = _MAX_LOG_BYTES) -> None:
+    """Safely copytruncate-rotate a log under `.rotate.lock` so open FDs remain attached."""
     if is_link_or_junction(log_path):
         raise OSError(f"Refusing to write worker log through symlink/junction: {log_path}")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        if not log_path.is_file():
+        if not log_path.is_file() or log_path.stat().st_size <= max_bytes:
             return
-        if log_path.stat().st_size > max_bytes:
+    except OSError:
+        return
+    lock_path = log_path.with_name(f"{log_path.name}.rotate.lock")
+    if is_link_or_junction(lock_path):
+        return
+    try:
+        with file_lock(lock_path, timeout_sec=1.5) as have_lock:
+            if not have_lock or is_link_or_junction(log_path) or not log_path.is_file():
+                return
+            orig_st = log_path.stat()
+            if orig_st.st_size <= max_bytes:
+                return
+            preserved = b""
+            if log_path.name.startswith(("pool_", "overseer_")) and not _is_json_log_path(log_path):
+                hdr_lines = _read_latest_session_header(log_path)
+                hdr_bytes = ("\n".join(hdr_lines) + "\n").encode("utf-8", errors="replace") if hdr_lines else b""
+                tail_bytes = b""
+                try:
+                    with log_path.open("rb") as rf:
+                        if orig_st.st_size > _LIVE_LOG_KEEP_TAIL_BYTES:
+                            rf.seek(orig_st.st_size - _LIVE_LOG_KEEP_TAIL_BYTES)
+                            chunk = rf.read(_LIVE_LOG_KEEP_TAIL_BYTES)
+                            nl = chunk.find(b"\n")
+                            tail_bytes = chunk[nl + 1 :] if nl != -1 else chunk
+                        else:
+                            tail_bytes = rf.read()
+                except OSError:
+                    tail_bytes = b""
+                marker = (
+                    f"\n=== lts-fleet live log rotated @ {utc_now_iso()} "
+                    f"(previous tail saved to {log_path.name}.1) ===\n"
+                ).encode("utf-8")
+                preserved = hdr_bytes + marker + tail_bytes
             backup = log_path.with_name(log_path.name + ".1")
-            if not is_link_or_junction(backup):
-                os.replace(log_path, backup)
+            if is_link_or_junction(backup):
+                return
+            tmp_backup = log_path.with_name(f".{log_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.rot")
+            try:
+                _copy_capped_tail(log_path, tmp_backup, max_bytes)
+                os.replace(tmp_backup, backup)
+                if is_link_or_junction(log_path):
+                    return
+                with log_path.open("r+b") as fh:
+                    fh.seek(0)
+                    if preserved:
+                        fh.write(preserved)
+                    fh.truncate()
+                    fh.flush()
+            finally:
+                try:
+                    tmp_backup.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except OSError:
         pass
 
@@ -390,16 +513,38 @@ def _tail_log_lines(log_path: Path, max_lines: int = 10) -> list[str]:
 def _read_log_since_offset(log_path: Path, offset: int, *, max_bytes: int = 32768) -> str:
     if not log_path.is_file() or is_link_or_junction(log_path):
         return ""
+    if offset < 0 and _is_json_log_path(log_path):
+        return ""
     try:
         size = log_path.stat().st_size
-        if size <= 0:
+        if size <= 0 or (0 <= offset == size):
             return ""
-        start = offset if 0 <= offset < size else max(0, size - max_bytes)
+        if offset > size:
+            # File was truncated/rotated concurrently; avoid replaying stale JSON/JSONL tails.
+            if _is_json_log_path(log_path):
+                start = 0
+            else:
+                start = max(0, size - max_bytes)
+        else:
+            start = offset if offset >= 0 else max(0, size - max_bytes)
+        truncated_head = False
         if size - start > max_bytes:
             start = size - max_bytes
+            truncated_head = True
         with log_path.open("rb") as fh:
             fh.seek(start)
-            return fh.read(max_bytes).decode("utf-8", errors="replace")
+            raw = fh.read(max_bytes)
+        if truncated_head and raw:
+            nl = raw.find(b"\n")
+            if nl != -1 and nl + 1 < len(raw):
+                raw = raw[nl + 1 :]
+            else:
+                # Single oversized line: drop leading UTF-8 continuation bytes only.
+                idx = 0
+                while idx < len(raw) and 0x80 <= raw[idx] < 0xC0:
+                    idx += 1
+                raw = raw[idx:]
+        return raw.decode("utf-8", errors="replace")
     except OSError:
         return ""
 
@@ -417,12 +562,14 @@ def _slice_latest_session_tail(output_text: str, *, max_bytes: int = 3072) -> li
     if last_banner >= 0:
         raw = raw[last_banner:]
     tail_slice = raw[-max_bytes:]
-    non_empty = [ln.strip() for ln in tail_slice.splitlines() if ln.strip()]
-    return [
-        ln
-        for ln in non_empty[-25:]
-        if not _PROMPT_PROSE_LINE_RE.match(ln) and not _UPSTREAM_NON_LLM_LINE_RE.search(ln)
+    filtered = [
+        ln.strip()
+        for ln in tail_slice.splitlines()
+        if ln.strip()
+        and not _PROMPT_PROSE_LINE_RE.match(ln.strip())
+        and not _UPSTREAM_NON_LLM_LINE_RE.search(ln.strip())
     ]
+    return filtered[-25:]
 
 
 def detect_quota_hit(returncode: int | None, output_text: str) -> str:
@@ -521,12 +668,14 @@ def _worker_had_dry_bus_or_zero_compile_exit(
     worker: str,
     tail_txt: str,
     log_mtime: float,
+    *,
+    session_start_ep: float | None = None,
 ) -> bool:
     """Detect dry-pool exits via recent POOL_DRY/QUEUE_EXHAUSTED bus events or clean zero-compile sessions."""
     w = normalize_worker_id(worker)
     if not w:
         return False
-    if detect_auth_error(1, tail_txt) or detect_quota_hit(1, tail_txt):
+    if detect_auth_error(1, tail_txt) or detect_quota_hit(1, tail_txt) or detect_api_safety_refusal(1, tail_txt):
         return False
 
     # Signal 1: structured bus event posted by this worker near log_mtime
@@ -566,7 +715,7 @@ def _worker_had_dry_bus_or_zero_compile_exit(
     body = "\n".join(tail_lines).strip()
     if len(body) < 120 or _CRASH_TAIL_RE.search(body):
         return False
-    start_ep = _latest_session_start_epoch(tail_txt)
+    start_ep = session_start_ep if session_start_ep is not None else _latest_session_start_epoch(tail_txt)
     if start_ep is None or (log_mtime - start_ep) < 30.0:
         return False
 
@@ -574,28 +723,48 @@ def _worker_had_dry_bus_or_zero_compile_exit(
     if not is_link_or_junction(ev_path) and ev_path.is_file():
         try:
             est = ev_path.stat()
+            chunk_sz = 65536
+            max_scan = 2 * 1024 * 1024
+            scanned = 0
+            pos = est.st_size
+            carry = b""
             with ev_path.open("rb") as fh:
-                if est.st_size > 65536:
-                    fh.seek(est.st_size - 65536)
-                ev_tail = fh.read(65536).decode("utf-8", errors="replace")
-            for line in ev_tail.splitlines():
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                if normalize_worker_id(str(ev.get("worker") or "")) != w:
-                    continue
-                ev_ep = _event_epoch(ev)
-                if ev_ep is None or ev_ep < start_ep - 2.0:
-                    continue
-                ev_name = str(ev.get("event") or ev.get("kind") or "").strip().lower()
-                if ev_name in _WORK_EVENT_NAMES or ev_name.startswith(("compile", "handoff", "submit")):
-                    return False
+                while pos > 0 and scanned < max_scan:
+                    read_sz = min(chunk_sz, pos, max_scan - scanned)
+                    pos -= read_sz
+                    scanned += read_sz
+                    fh.seek(pos)
+                    blk = fh.read(read_sz) + carry
+                    lines_b = blk.split(b"\n")
+                    if pos > 0:
+                        carry = lines_b[0]
+                        lines_b = lines_b[1:]
+                    else:
+                        carry = b""
+                    saw_older = False
+                    for raw_ln in reversed(lines_b):
+                        s = raw_ln.decode("utf-8", errors="replace").strip()
+                        if not s.startswith("{"):
+                            continue
+                        try:
+                            ev = json.loads(s)
+                        except ValueError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        ev_ep = _event_epoch(ev)
+                        if ev_ep is None:
+                            continue
+                        if ev_ep < start_ep - 2.0:
+                            saw_older = True
+                            break
+                        if normalize_worker_id(str(ev.get("worker") or "")) != w:
+                            continue
+                        ev_name = str(ev.get("event") or ev.get("kind") or "").strip().lower()
+                        if ev_name in _WORK_EVENT_NAMES or ev_name.startswith(("compile", "handoff", "submit")):
+                            return False
+                    if saw_older:
+                        break
         except OSError:
             pass
     return True
@@ -701,7 +870,8 @@ def _queue_supply_changed_epoch(
     steps_paused: bool,
     fp_state: dict[str, Any],
 ) -> float:
-    """Epoch when the queue's top actionable item slate last changed (restart-safe)."""
+    """Epoch when genuinely new actionable target IDs appeared in the queue (restart-safe)."""
+    del steps_paused  # Keep reduced roots matching queue inclusion even while steps are paused.
     try:
         if is_link_or_junction(qp) or not qp.is_file():
             return 0.0
@@ -709,7 +879,7 @@ def _queue_supply_changed_epoch(
     except OSError:
         return 0.0
     scope = _claims_scope_key(cfg)
-    fp_key = f"{kind}:{'sp' if steps_paused else 'ok'}"
+    fp_key = f"{kind}:ids"
     mem_key = (scope, fp_key)
     prev_mem = _QUEUE_SUPPLY_STATE.get(mem_key)
     if prev_mem is not None and prev_mem[0] == mtime:
@@ -717,32 +887,27 @@ def _queue_supply_changed_epoch(
     try:
         data = json.loads(qp.read_text(encoding="utf-8"))
         raw_items = data.get("items") if isinstance(data, dict) else data
-        slate_ids: list[str] = []
+        cur_ids: set[str] = set()
         for it in (raw_items or []):
             if not isinstance(it, dict):
                 continue
-            if kind == "root":
-                has_red = bool(it.get("has_reductions") is True)
-                if steps_paused and has_red:
-                    continue
-                slate_ids.append(f"{it.get('id') or ''}|{int(has_red)}")
-            else:
-                open_hs = ",".join(sorted(str(h) for h in (it.get("open_hs") or [])))
-                slate_ids.append(f"{it.get('rid') or it.get('id') or ''}|{open_hs}")
-            if len(slate_ids) >= 120:
-                break
-        fp = hashlib.sha256("\n".join(slate_ids).encode("utf-8")).hexdigest()
+            tid = str(it.get("id") if kind == "root" else (it.get("rid") or it.get("id") or "")).strip()
+            if tid:
+                cur_ids.add(tid)
+        sorted_ids = sorted(cur_ids)
+        fp = hashlib.sha256("\n".join(sorted_ids).encode("utf-8")).hexdigest()
     except (OSError, ValueError, AttributeError, TypeError):
         return mtime
 
     entries = fp_state.setdefault("entries", {})
     prev_ent = entries.get(fp_key) if isinstance(entries, dict) else None
-    prev_fp = str(prev_ent.get("fp")) if isinstance(prev_ent, dict) and prev_ent.get("fp") is not None else None
+    prev_ids_raw = prev_ent.get("seen_ids") if isinstance(prev_ent, dict) else None
+    prev_ids = {str(x) for x in prev_ids_raw} if isinstance(prev_ids_raw, list) else None
     prev_changed = float(prev_ent.get("changed", 0.0)) if isinstance(prev_ent, dict) else 0.0
-    if prev_fp is None:
-        # First sight (e.g. fresh start): initialize without falsely waking idle solvers.
+    if prev_ids is None:
+        # First sight: record baseline without falsely waking idle solvers.
         changed = 0.0
-    elif prev_fp != fp:
+    elif cur_ids - prev_ids:
         changed = mtime
     else:
         changed = prev_changed
@@ -752,14 +917,22 @@ def _queue_supply_changed_epoch(
         or prev_ent.get("mtime") != mtime
         or prev_ent.get("fp") != fp
         or prev_ent.get("changed") != changed
+        or prev_ids != cur_ids
     ):
-        entries[fp_key] = {"mtime": mtime, "fp": fp, "changed": changed}
+        entries[fp_key] = {
+            "mtime": mtime,
+            "fp": fp,
+            "changed": changed,
+            "seen_ids": sorted_ids[:2000],
+        }
         _save_queue_supply_fp(cfg, fp_state)
     return changed
 
 
 def detect_idle_no_supply_exit(output_text: str) -> bool:
     """Return True when the latest session tail indicates a clean exit due to exhausted supply."""
+    if detect_auth_error(1, output_text) or detect_quota_hit(1, output_text) or detect_api_safety_refusal(1, output_text):
+        return False
     tail_lines = _slice_latest_session_tail(output_text)
     if not tail_lines:
         return False
@@ -789,7 +962,15 @@ def idle_exit_backoff_remaining_sec(
     except OSError:
         return 0.0
     if not detect_idle_no_supply_exit(tail_txt):
-        if not worker or not _worker_had_dry_bus_or_zero_compile_exit(cfg, worker, tail_txt, float(st.st_mtime)):
+        hdr_lines = _read_latest_session_header(lp)
+        hdr_start_ep = _latest_session_start_epoch("\n".join(hdr_lines)) if hdr_lines else None
+        if not worker or not _worker_had_dry_bus_or_zero_compile_exit(
+            cfg,
+            worker,
+            tail_txt,
+            float(st.st_mtime),
+            session_start_ep=hdr_start_ep,
+        ):
             return 0.0
     cur_now = time.time() if now is None else float(now)
     log_mtime = float(st.st_mtime)
@@ -799,23 +980,6 @@ def idle_exit_backoff_remaining_sec(
     strat_p = cfg.paths.claims_dir / "strategy.json"
     fp_state = _load_queue_supply_fp(cfg)
     if _strategy_functional_changed_epoch(cfg, strat_p, fp_state, log_mtime=log_mtime) > log_mtime + 1.0:
-        return 0.0
-    from .. import http_util
-
-    steps_paused = http_util.is_desk_steps_paused(cfg, now=cur_now)
-    prev_sp = fp_state.get("steps_paused_last")
-    sp_dirty = False
-    if prev_sp is True and not steps_paused:
-        fp_state["steps_paused_cleared_epoch"] = cur_now
-        fp_state["steps_paused_last"] = False
-        sp_dirty = True
-    elif prev_sp != steps_paused:
-        fp_state["steps_paused_last"] = steps_paused
-        sp_dirty = True
-    if sp_dirty:
-        _save_queue_supply_fp(cfg, fp_state)
-    cleared_ep = float(fp_state.get("steps_paused_cleared_epoch", 0.0) or 0.0)
-    if cleared_ep > log_mtime + 1.0:
         return 0.0
     if elapsed >= 180.0:
         # Both root and tree queues remain actionable lease-free even while desk steps_paused is active.
@@ -936,7 +1100,7 @@ def _consume_overseer_wake(wake_path: Path | None) -> str:
 
 
 def _discard_stale_midcycle_wake(wake_path: Path | None) -> bool:
-    """Clear non-auth routine `.wake` sentinels written while a healthy overseer cycle was already running."""
+    """Clear routine non-critical `.wake` sentinels written while a healthy overseer cycle was already running."""
     if wake_path is None:
         return False
     try:
@@ -950,7 +1114,11 @@ def _discard_stale_midcycle_wake(wake_path: Path | None) -> bool:
                 reason = str(obj.get("reason") or "")
         except Exception:
             pass
-        if "auth" in reason.lower():
+        low = reason.lower()
+        if "workers_revived" in low:
+            wake_path.unlink(missing_ok=True)
+            return True
+        if any(tok in low for tok in ("auth", "wedge_gridlock", "remote_compile_recovered")):
             return False
         wake_path.unlink(missing_ok=True)
         return True
@@ -1306,9 +1474,17 @@ def _read_latest_session_header(log_path: Path, *, max_scan_bytes: int = 512 * 1
     if not log_path.is_file() or is_link_or_junction(log_path):
         return []
     try:
-        size = log_path.stat().st_size
+        st = log_path.stat()
+        size = int(st.st_size)
         if size <= 0:
             return []
+        cache_key = os.path.normcase(os.path.normpath(str(log_path)))
+        mtime_ns = int(st.st_mtime_ns)
+        with _SESSION_HEADER_CACHE_LOCK:
+            cached = _SESSION_HEADER_CACHE.get(cache_key)
+            if cached is not None and cached[0] == size and cached[1] == mtime_ns:
+                return list(cached[2])
+        scan_cap = min(_SESSION_HEADER_MAX_SCAN_BYTES, size)
         with log_path.open("rb") as fh:
             banner_pos = -1
             if size <= max_scan_bytes:
@@ -1316,12 +1492,13 @@ def _read_latest_session_header(log_path: Path, *, max_scan_bytes: int = 512 * 1
                 banner_pos = _find_latest_banner_offset(buf)
                 chunk = buf[banner_pos : banner_pos + header_bytes] if banner_pos >= 0 else buf[:header_bytes]
             else:
-                # Scan backward in overlapping 128 KiB chunks to locate the latest session banner
+                # Scan backward in overlapping 128 KiB chunks capped at 1 MiB total.
                 step = 131072
                 overlap = max(len(m) for m in _SESSION_BANNERS) + 64
                 pos = size
-                while pos > 0:
-                    start = max(0, pos - step)
+                floor = max(0, size - scan_cap)
+                while pos > floor:
+                    start = max(floor, pos - step)
                     read_len = min(size - start, step + overlap)
                     fh.seek(start)
                     blk = fh.read(read_len)
@@ -1329,7 +1506,7 @@ def _read_latest_session_header(log_path: Path, *, max_scan_bytes: int = 512 * 1
                     if found >= 0:
                         banner_pos = start + found
                         break
-                    if start == 0:
+                    if start == floor:
                         break
                     pos = start
                 if banner_pos >= 0:
@@ -1338,8 +1515,12 @@ def _read_latest_session_header(log_path: Path, *, max_scan_bytes: int = 512 * 1
                 else:
                     fh.seek(0)
                     chunk = fh.read(header_bytes)
-        text = chunk.decode("utf-8", errors="replace")
-        return text.splitlines()[:60]
+        lines = tuple(chunk.decode("utf-8", errors="replace").splitlines()[:60])
+        with _SESSION_HEADER_CACHE_LOCK:
+            if len(_SESSION_HEADER_CACHE) >= _SESSION_HEADER_CACHE_MAX:
+                _SESSION_HEADER_CACHE.clear()
+            _SESSION_HEADER_CACHE[cache_key] = (size, mtime_ns, lines)
+        return list(lines)
     except OSError:
         return []
 
@@ -1480,6 +1661,12 @@ def _validate_cmd_shim_argv(cmd: list[str]) -> None:
                 f"Refusing to pass cmd.exe-unsafe character {bad!r} in argument {idx} "
                 f"to Windows batch/cmd shim {cmd[0]!r}."
             )
+        # Non-spaced arguments containing parentheses stay unquoted in list2cmdline and can break cmd.exe blocks.
+        if ("(" in arg or ")" in arg) and not any(ch in arg for ch in (" ", "\t")):
+            raise ValueError(
+                f"Refusing to pass unquoted parenthesis in argument {idx} "
+                f"to Windows batch/cmd shim {cmd[0]!r}."
+            )
 
 
 def _safe_shim_relative_file(shim_dir: Path, rel_raw: str) -> Path | None:
@@ -1553,7 +1740,7 @@ def _resolve_win_cmd_wrapper(binary: str) -> list[str]:
                     except OSError:
                         continue
                 if node_bin is None:
-                    found_node = shutil.which("node")
+                    found_node = _safe_which("node")
                     if found_node and not _is_cmd_or_bat(found_node):
                         node_bin = found_node
                 if node_bin:
@@ -1571,7 +1758,7 @@ def _resolve_win_cmd_wrapper(binary: str) -> list[str]:
 
 
 _CODEX_TRUST_CACHE: dict[str, bool] = {}
-_CODEX_FLAGS_CACHE: dict[str, frozenset[str]] = {}
+_CODEX_FLAGS_CACHE: dict[str, tuple[bool, float, frozenset[str]]] = {}
 _CODEX_TRUST_CACHE_LOCK = threading.Lock()
 
 
@@ -1580,34 +1767,43 @@ def _codex_supported_exec_flags(binary: str) -> frozenset[str]:
     key = str(binary or "").strip()
     if not key:
         return frozenset()
+    now_mono = time.monotonic()
     with _CODEX_TRUST_CACHE_LOCK:
         cached = _CODEX_FLAGS_CACHE.get(key)
         if cached is not None:
-            return cached
+            ok_cached, ts_cached, flags_cached = cached
+            if ok_cached or (now_mono - ts_cached) < _CODEX_NEGATIVE_FLAG_TTL_SEC:
+                return flags_cached
     flags: set[str] = set()
+    probe_ok = False
     try:
         argv = [*_resolve_win_cmd_wrapper(key), "exec", "--help"]
+        _validate_cmd_shim_argv(argv)
+        probe_env = _build_worker_env({}, harness="codex", resolved_bin=key)
         res = subprocess.run(
             argv,
+            env=probe_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=5,
+            timeout=12,
             check=False,
             **hidden_subprocess_kwargs(),
         )
         combined = f"{res.stdout or ''}\n{res.stderr or ''}"
         if res.returncode == 0:
+            probe_ok = True
             for cand in ("--trust", "--ephemeral", "--no-read-memories"):
                 if cand in combined:
                     flags.add(cand)
     except (OSError, subprocess.SubprocessError, ValueError):
         flags = set()
+        probe_ok = False
     frozen = frozenset(flags)
     with _CODEX_TRUST_CACHE_LOCK:
-        _CODEX_FLAGS_CACHE[key] = frozen
-        if key not in _CODEX_TRUST_CACHE:
+        _CODEX_FLAGS_CACHE[key] = (probe_ok, time.monotonic(), frozen)
+        if probe_ok:
             _CODEX_TRUST_CACHE[key] = "--trust" in frozen
     return frozen
 
@@ -1631,15 +1827,60 @@ def _codex_supports_trust_flag(binary: str) -> bool:
     return supported
 
 
-def _ensure_claude_workspace_mcp(cfg: FleetConfig) -> None:
-    """Idempotently register `<workspace>/.mcp.json` for Claude Code without creating `.claude/settings.json`."""
-    ws_mcp = cfg.paths.root / ".mcp.json"
-    if is_link_or_junction(ws_mcp):
-        return
+def _claude_fleet_mcp_path(cfg: FleetConfig, *, role: str = "solver") -> Path:
+    r = "overseer" if str(role).strip().lower() == "overseer" else "solver"
+    return cfg.paths.claims_dir / f".mcp_fleet_{r}.json"
+
+
+def _validated_fleet_mcp_config(path: Path) -> bool:
+    """Return True iff `path` is a non-link JSON file containing strictly the `lefttosolve-fleet` server."""
+    if is_link_or_junction(path.parent) or is_link_or_junction(path) or not path.is_file():
+        return False
     try:
-        register_harness_mcp(cfg, "claude-code", scope="workspace", dry_run=False)
-    except Exception:
-        pass
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    servers = parsed.get("mcpServers")
+    if not isinstance(servers, dict):
+        return False
+    return list(servers.keys()) == [MCP_SERVER_NAME] and isinstance(servers.get(MCP_SERVER_NAME), dict)
+
+
+def _ensure_claude_fleet_mcp(cfg: FleetConfig, *, role: str = "solver") -> Path | None:
+    """Write a Fleet-owned single-server MCP config under `claims/` scoped to `role`."""
+    r = "overseer" if str(role).strip().lower() == "overseer" else "solver"
+    target = _claude_fleet_mcp_path(cfg, role=r)
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(target):
+        _LOG.warning("Refusing symlink/junction Claude MCP config path: %s", target)
+        return None
+    try:
+        cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        entry = build_mcp_server_entry(cfg, role=r)
+        payload = json.dumps({"mcpServers": {MCP_SERVER_NAME: entry}}, indent=2, allow_nan=False) + "\n"
+        lock_path = target.with_name(target.name + ".lock")
+        if is_link_or_junction(lock_path):
+            _LOG.warning("Refusing symlink/junction lock path: %s", lock_path)
+            return None
+        with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+            if not have_lock:
+                _LOG.warning("Timed out locking Claude MCP config: %s", target)
+                return None
+            if is_link_or_junction(target):
+                return None
+            existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+            if existing != payload:
+                atomic_write_text(target, payload, mode=0o600 if sys.platform != "win32" else None)
+        return target if _validated_fleet_mcp_config(target) else None
+    except (OSError, ValueError) as exc:
+        _LOG.warning("Failed writing Fleet Claude MCP config %s: %s", target, exc)
+        return None
+
+
+def _ensure_claude_workspace_mcp(cfg: FleetConfig, *, role: str = "solver") -> Path | None:
+    """Idempotently provision the Fleet-owned single-server Claude MCP config without touching `.mcp.json`."""
+    return _ensure_claude_fleet_mcp(cfg, role=role)
 
 
 def _build_cli_command(
@@ -1651,10 +1892,12 @@ def _build_cli_command(
     workdir: Path,
     bootstrap_instruction: str,
     resolved_bin: str | None,
+    role: str = "solver",
 ) -> list[str]:
     """Build sanctioned non-interactive CLI argv for a Tier-1 CLI harness."""
     norm_model = validate_pool_model(model)
     norm_effort = _validate_pool_effort(effort)
+    norm_role = "overseer" if str(role).strip().lower() == "overseer" else "solver"
     if harness not in CLI_DISPATCH_HARNESSES:
         return []
     fallback_name = _CLI_BINARY_CANDIDATES[harness][0]
@@ -1675,32 +1918,29 @@ def _build_cli_command(
             "acceptEdits",
             "--allowedTools",
             _CLAUDE_ALLOWED_TOOLS,
+            "--disallowedTools",
+            _CLAUDE_DISALLOWED_TOOLS,
         ]
-        bin_dir = _detect_portable_bundle_bin()
-        if bin_dir:
-            try:
-                app_root = Path(bin_dir).parent
-                if app_root.is_dir() and app_root.resolve() != cfg.paths.root.resolve():
-                    cmd.extend(["--add-dir", str(app_root)])
-            except OSError:
-                pass
         if use_model:
             cmd.extend(["--model", norm_model])
         if use_effort:
             claude_effort = "max" if norm_effort == "xhigh" else norm_effort
             cmd.extend(["--effort", claude_effort])
-        ws_mcp = cfg.paths.root / ".mcp.json"
-        if ws_mcp.is_file() and not is_link_or_junction(ws_mcp):
-            cmd.extend(["--mcp-config", str(ws_mcp)])
+        fleet_mcp = _claude_fleet_mcp_path(cfg, role=norm_role)
+        if _validated_fleet_mcp_config(fleet_mcp):
+            cmd.extend(["--mcp-config", str(fleet_mcp)])
     elif harness == "codex":
         cmd = [*cmd_prefix, "exec", "--skip-git-repo-check", "-s", "workspace-write"]
-        codex_cfg = cfg.paths.root / ".codex" / "config.toml"
-        if codex_cfg.is_file() and not is_link_or_junction(codex_cfg) and _codex_supports_trust_flag(binary):
-            cmd.append("--trust")
         if _codex_supports_flag(binary, "--ephemeral"):
             cmd.append("--ephemeral")
         if _codex_supports_flag(binary, "--no-read-memories"):
             cmd.append("--no-read-memories")
+        if not _is_cmd_or_bat(cmd_prefix[0]):
+            role_entry = build_mcp_server_entry(cfg, role=norm_role)
+            cmd.extend([
+                "-c",
+                f"mcp_servers.{MCP_SERVER_NAME}.args={_toml_format_value(list(role_entry.get('args') or []))}",
+            ])
         if use_model:
             cmd.extend(["-m", norm_model])
         if use_effort:
@@ -1746,7 +1986,8 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
         f"Read `{prompt_file}` (or fetch MCP prompt `{mcp_prompt_name}` from `{MCP_SERVER_NAME}`) "
         f"and run as solver worker `{w}` (pool `{pool_name}`, tier `{tier}`, isolated directory `{workdir}`) using `lts-fleet` tools. "
         "NEVER write a background polling/watcher/sleep script or `seen.txt` preview-rejector, and NEVER reject targets from 160-character `discover` previews without opening the real `.lean` file. "
-        "Keep claiming, compiling, and handing off continuously in a loop: if top 10 look hard, immediately scan `--top 40` or `--unsharded`, claim a tractable `H1`/finite/structural leaf, open its `.lean` file, and run `fleet_compile` within 5 minutes — never exit or park on a timer while unpaused."
+        "Keep claiming, compiling, and handing off continuously in a loop: if top 10 look hard, immediately scan `--top 40` or `--unsharded`, claim a tractable `H1`/finite/structural leaf, open its `.lean` file, and run `fleet_compile` within 5 minutes — never exit or park on a timer while unpaused. "
+        "Only when the entire actionable queue is genuinely empty (not merely hard), publish a structured `POOL_DRY` event and exit cleanly so idle backoff applies deterministically."
     )
 
     env: dict[str, str] = {
@@ -1780,6 +2021,7 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
             workdir=workdir,
             bootstrap_instruction=bootstrap_instruction,
             resolved_bin=resolved_bin,
+            role="solver",
         )
     else:
         resolved_bin = None
@@ -1858,6 +2100,7 @@ def pool_runtime_status(cfg: FleetConfig, *, pool_name: str = "") -> dict[str, A
             is_stale = False
             pid_val: int | None = None
             started_at = ""
+            exit_code: int | None = None
             if meta is not None:
                 is_alive, _, _ = _inspect_record_liveness(meta)
                 try:
@@ -1865,6 +2108,11 @@ def pool_runtime_status(cfg: FleetConfig, *, pool_name: str = "") -> dict[str, A
                 except (TypeError, ValueError):
                     pid_val = None
                 started_at = str(meta.get("started_at") or "")
+                for rc_key in ("exit_code", "last_rc", "returncode"):
+                    raw_ec = meta.get(rc_key)
+                    if isinstance(raw_ec, int) and not isinstance(raw_ec, bool):
+                        exit_code = raw_ec
+                        break
                 is_stale = not is_alive
             elif rec_path.is_file() and not is_link_or_junction(rec_path):
                 is_stale = True
@@ -1905,6 +2153,7 @@ def pool_runtime_status(cfg: FleetConfig, *, pool_name: str = "") -> dict[str, A
                     "running": is_alive,
                     "stale": is_stale,
                     "pid": pid_val if (is_alive or is_stale) else None,
+                    "exit_code": exit_code,
                     "started_at": started_at,
                     "workdir": str(cfg.paths.worker_base(w)),
                     "log_path": str(eff_log),
@@ -1992,11 +2241,42 @@ def pool_runtime_status(cfg: FleetConfig, *, pool_name: str = "") -> dict[str, A
     }
 
 
-def _build_worker_env(bundle_env: dict[str, str]) -> dict[str, str]:
-    """Build sanitized worker/overseer environment with portable lts-fleet bin on PATH."""
-    env = os.environ.copy()
+def _norm_win_or_posix_dir(path_s: str) -> str:
+    expanded = _win_expand_short_names(path_s) if os.name == "nt" else path_s
+    return os.path.normcase(os.path.normpath(expanded))
+
+
+def _build_worker_env(
+    bundle_env: dict[str, str],
+    *,
+    harness: str = "",
+    resolved_bin: str | None = None,
+    preserve_source_codex_home: bool = False,
+) -> dict[str, str]:
+    """Build sanitized worker/overseer environment exposing only the target harness key and safe PATH."""
+    raw_env = os.environ.copy()
+    env = build_clean_subprocess_env(raw_env)
     env.pop("LTS_AGGRESSIVENESS", None)
     env.pop("OMA_GITHUB_HANDLE", None)
+    # Re-add only the single provider API key(s) matching the target harness.
+    h_key = (harness or "").strip().lower()
+    allowed_keys = _HARNESS_API_KEY_ENV.get(h_key, ())
+    if allowed_keys:
+        if os.name == "nt":
+            raw_upper = {k.upper(): v for k, v in raw_env.items()}
+            for ak in allowed_keys:
+                if ak.upper() in raw_upper:
+                    env[ak] = raw_upper[ak.upper()]
+        else:
+            for ak in allowed_keys:
+                if ak in raw_env:
+                    env[ak] = raw_env[ak]
+    if preserve_source_codex_home:
+        src_codex = raw_env.get("CODEX_HOME", "").strip()
+        if src_codex:
+            env["CODEX_HOME"] = src_codex
+        else:
+            env.pop("CODEX_HOME", None)
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8:replace"
@@ -2019,16 +2299,26 @@ def _build_worker_env(bundle_env: dict[str, str]) -> dict[str, str]:
             if rt_parent.name.lower() == "runtime" or (
                 rt_parent.name == "bin" and rt_parent.parent.name == "runtime"
             ):
-                strip_keys.add(os.path.normcase(os.path.normpath(str(rt_parent))))
+                strip_keys.add(_norm_win_or_posix_dir(str(rt_parent)))
         try:
             rt_res = Path(sys.executable).resolve().parent
             if rt_res.name.lower() == "runtime" or (
                 rt_res.name == "bin" and rt_res.parent.name == "runtime"
             ):
-                strip_keys.add(os.path.normcase(os.path.normpath(str(rt_res))))
+                strip_keys.add(_norm_win_or_posix_dir(str(rt_res)))
         except OSError:
             pass
-    if prepend_dirs or strip_keys:
+    append_dirs: list[str] = []
+    if resolved_bin:
+        try:
+            rb_path = Path(resolved_bin)
+            if rb_path.parent and str(rb_path.parent) not in ("", ".") and rb_path.parent.is_dir():
+                rb_dir_s = str(rb_path.parent)
+                if _norm_win_or_posix_dir(rb_dir_s) not in strip_keys:
+                    append_dirs.append(rb_dir_s)
+        except OSError:
+            pass
+    if prepend_dirs or append_dirs or strip_keys:
         if os.name == "nt":
             matching_keys = [k for k in list(env.keys()) if k.upper() == "PATH"]
             path_key = "PATH" if "PATH" in matching_keys else (matching_keys[0] if matching_keys else "PATH")
@@ -2041,14 +2331,20 @@ def _build_worker_env(bundle_env: dict[str, str]) -> dict[str, str]:
             path_key = "PATH"
             cur_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
         if embedded_runtime:
-            prepend_keys = {os.path.normcase(os.path.normpath(d)) for d in prepend_dirs} | strip_keys
-            filtered = [p for p in cur_parts if os.path.normcase(os.path.normpath(p)) not in prepend_keys]
-            env[path_key] = os.pathsep.join([*prepend_dirs, *filtered]) if filtered else os.pathsep.join(prepend_dirs)
+            prepend_keys = {_norm_win_or_posix_dir(d) for d in prepend_dirs} | strip_keys
+            filtered = [p for p in cur_parts if _norm_win_or_posix_dir(p) not in prepend_keys]
+            parts_out = [*prepend_dirs, *filtered]
         else:
-            norm_existing = {os.path.normcase(os.path.normpath(p)) for p in cur_parts}
-            additions = [d for d in prepend_dirs if os.path.normcase(os.path.normpath(d)) not in norm_existing]
-            if additions:
-                env[path_key] = os.pathsep.join([*additions, *cur_parts]) if cur_parts else os.pathsep.join(additions)
+            norm_existing = {_norm_win_or_posix_dir(p) for p in cur_parts}
+            additions = [d for d in prepend_dirs if _norm_win_or_posix_dir(d) not in norm_existing]
+            parts_out = [*additions, *cur_parts] if additions else list(cur_parts)
+        norm_out = {_norm_win_or_posix_dir(p) for p in parts_out}
+        for ad in append_dirs:
+            norm_ad = _norm_win_or_posix_dir(ad)
+            if norm_ad not in norm_out and norm_ad not in strip_keys:
+                parts_out.append(ad)
+                norm_out.add(norm_ad)
+        env[path_key] = os.pathsep.join(parts_out)
     env.update(bundle_env)
     return env
 
@@ -2090,12 +2386,18 @@ def _spawn_pool_worker(
     cwd: Path,
     log_path: Path,
     bundle_env: dict[str, str],
+    harness: str = "",
+    resolved_bin: str | None = None,
 ) -> subprocess.Popen[bytes]:
     """Spawn an isolated background CLI worker session without leaking fleet shell overrides."""
     _validate_cmd_shim_argv(cmd)
     _rotate_log_if_needed(log_path)
+    try:
+        _LAST_SPAWN_OFFSET.offset = int(log_path.stat().st_size) if log_path.is_file() else 0
+    except OSError:
+        _LAST_SPAWN_OFFSET.offset = -1
     cwd.mkdir(parents=True, exist_ok=True)
-    env = _build_worker_env(bundle_env)
+    env = _build_worker_env(bundle_env, harness=harness, resolved_bin=resolved_bin)
 
     kwargs: dict[str, Any] = {
         "cwd": str(cwd),
@@ -2113,6 +2415,19 @@ def _spawn_pool_worker(
         kwargs["stderr"] = subprocess.STDOUT
         proc = _popen_detached(cmd, kwargs)
     return proc
+
+
+def _wait_process_start_id(pid: int, *, attempts: int = 3) -> str:
+    """Fetch `process_start_id(pid)` with brief retries to avoid empty-start unstoppable records."""
+    if pid <= 0:
+        return ""
+    for i in range(max(1, attempts)):
+        sid = process_start_id(pid)
+        if sid:
+            return sid
+        if i + 1 < attempts:
+            time.sleep(0.02)
+    return ""
 
 
 def _fleet_halt_reason(cfg: FleetConfig) -> tuple[str | None, bool]:
@@ -2321,27 +2636,23 @@ def start_pool_workers(
                 }
 
         if harness == "codex" and not dry_run:
-            has_live_codex = False
-            cur_boot = host_boot_id()
-            if cfg.paths.daemons_dir.is_dir() and not is_link_or_junction(cfg.paths.daemons_dir):
-                for _rp in cfg.paths.daemons_dir.glob("*.json"):
-                    _meta = _read_json_record(_rp)
-                    if not isinstance(_meta, dict):
-                        continue
-                    _h = str(_meta.get("runner_harness") or _meta.get("harness") or "").strip().lower()
-                    if _h != "codex":
-                        continue
-                    _pid = _parse_record_pid(_meta)
-                    _exp = str(_meta.get("proc_start") or "")
-                    if _pid and _pid > 0 and boot_id_matches(_meta.get("boot_id"), cur_boot) and pid_is_alive(_pid) and ((not _exp) or process_start_id(_pid) == _exp):
-                        has_live_codex = True
-                        break
+            has_live_codex = has_live_codex_cli_process(cfg)
             prepare_fleet_codex_home(cfg, prune_sqlite=not has_live_codex)
         if harness == "claude-code" and not dry_run:
-            _ensure_claude_workspace_mcp(cfg)
-            ws_mcp = cfg.paths.root / ".mcp.json"
-            if ws_mcp.is_file() and not is_link_or_junction(ws_mcp):
-                if any("--mcp-config" not in (b.get("command") or []) for b in bundles):
+            fleet_mcp = _ensure_claude_fleet_mcp(cfg, role="solver")
+            if fleet_mcp is not None:
+                fleet_mcp_s = str(fleet_mcp)
+                needs_refresh = False
+                for b in bundles:
+                    b_cmd = b.get("command") or []
+                    if "--mcp-config" not in b_cmd:
+                        needs_refresh = True
+                        break
+                    idx = b_cmd.index("--mcp-config")
+                    if idx + 1 >= len(b_cmd) or b_cmd[idx + 1] != fleet_mcp_s:
+                        needs_refresh = True
+                        break
+                if needs_refresh:
                     bundles = [build_worker_launch_bundle(cfg, b["worker_id"]) for b in bundles]
 
         worker_results: list[dict[str, Any]] = []
@@ -2441,15 +2752,37 @@ def start_pool_workers(
                 reaped_stale = True
 
             cmd = list(bundle["command"])
-            pre_log_offset = 0
-            try:
-                _rotate_log_if_needed(log_path)
-                pre_log_offset = log_path.stat().st_size if log_path.is_file() else 0
-            except OSError:
-                pre_log_offset = 0
+            spawn_cmd = [
+                *_python_module_prefix("lts_fleet.harnesses.dispatch"),
+                "--worker-exec",
+                "--record",
+                str(rec_path),
+                "--",
+                *cmd,
+            ]
+            # Preserve uninstalled source checkout import path inside the exit-code wrapper.
+            spawn_env = dict(bundle["env"])
+            if not getattr(sys.flags, "isolated", 0):
+                pkg_root = str(Path(__file__).resolve().parent.parent.parent)
+                low_parts = {part.lower() for part in Path(pkg_root).parts}
+                if "site-packages" not in low_parts and "dist-packages" not in low_parts:
+                    existing_pp = [p for p in spawn_env.get("PYTHONPATH", "").split(os.pathsep) if p]
+                    norm_root = os.path.normcase(os.path.abspath(pkg_root))
+                    if not any(os.path.normcase(os.path.abspath(p)) == norm_root for p in existing_pp):
+                        spawn_env["PYTHONPATH"] = os.pathsep.join([pkg_root, *existing_pp])
+            _LAST_SPAWN_OFFSET.offset = None
+            spawned_ns = time.time_ns()
+            spawned_mono = time.monotonic()
             try:
                 workdir.mkdir(parents=True, exist_ok=True)
-                proc = _spawn_pool_worker(cmd, cwd=cfg.paths.root, log_path=log_path, bundle_env=bundle["env"])
+                proc = _spawn_pool_worker(
+                    spawn_cmd,
+                    cwd=cfg.paths.root,
+                    log_path=log_path,
+                    bundle_env=spawn_env,
+                    harness=harness,
+                    resolved_bin=resolved_bin,
+                )
             except OSError as exc:
                 all_ok = False
                 worker_results.append(
@@ -2460,13 +2793,43 @@ def start_pool_workers(
                         "status": "failed",
                         "ok": False,
                         "pid": None,
-                        "error": str(exc),
+                        "error": redact_text_secrets(str(exc)),
                         "log_path": str(log_path),
                     }
                 )
                 continue
 
-            proc_start = process_start_id(proc.pid)
+            raw_off = getattr(_LAST_SPAWN_OFFSET, "offset", None)
+            pre_log_offset = 0 if raw_off is None else int(raw_off)
+            proc_start = _wait_process_start_id(proc.pid)
+            record = {
+                "kind": "pool_worker",
+                "pool": p_name,
+                "worker": w,
+                "harness": harness,
+                "model": bundle["model"],
+                "effort": bundle.get("effort", "default"),
+                "pid": proc.pid,
+                "boot_id": host_boot_id(),
+                "proc_start": proc_start,
+                "started_at": utc_now_iso(),
+                "started_ns": spawned_ns,
+                "workdir": str(workdir),
+                "log_path": str(log_path),
+                "log_append_safe": True,
+                "cmd": cmd,
+            }
+            if not proc_start:
+                _LOG.warning("Could not capture proc_start for worker %s PID %s", w, proc.pid)
+            # Persist PID record immediately after spawn so abrupt interruption never leaves an untracked worker.
+            try:
+                atomic_write_text(rec_path, json.dumps(record, indent=2, allow_nan=False) + "\n")
+            except BaseException:
+                try:
+                    terminate_process_tree(proc.pid, expected_start_id=proc_start)
+                except Exception:
+                    pass
+                raise
 
             # Stability window to catch immediate CLI startup errors.
             deadline = time.monotonic() + _STARTUP_STABILITY_SEC
@@ -2481,6 +2844,11 @@ def start_pool_workers(
                 time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
 
             if exited_rc is not None:
+                is_startup_crash = (time.monotonic() - spawned_mono) < _STARTUP_STABILITY_SEC
+                try:
+                    rec_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 if exited_rc == 0:
                     worker_results.append(
                         {
@@ -2496,9 +2864,12 @@ def start_pool_workers(
                     )
                     continue
                 all_ok = False
-                tail = _tail_log_lines(log_path, max_lines=10)
-                cycle_out = _read_log_since_offset(log_path, pre_log_offset, max_bytes=4096)
-                quota_reason = detect_quota_hit(exited_rc, cycle_out)
+                tail = [redact_text_secrets(ln) for ln in _tail_log_lines(log_path, max_lines=10)]
+                cycle_out = _read_log_since_offset(log_path, pre_log_offset, max_bytes=16384)
+                quota_override = bool(_EXPLICIT_QUOTA_OVERRIDE_RE.search("\n".join(_slice_latest_session_tail(cycle_out))))
+                safety_refusal = None if quota_override else detect_api_safety_refusal(exited_rc, cycle_out)
+                quota_reason = "" if safety_refusal else detect_quota_hit(exited_rc, cycle_out)
+                auth_reason = "" if (safety_refusal or quota_reason) else detect_auth_error(exited_rc, cycle_out)
                 log_event(
                     cfg,
                     "daemon_ctl",
@@ -2510,6 +2881,8 @@ def start_pool_workers(
                     harness=harness,
                     returncode=exited_rc,
                     quota_hit=bool(quota_reason),
+                    auth_error=bool(auth_reason),
+                    **({"safety_refusal": True} if safety_refusal else {}),
                 )
                 w_entry: dict[str, Any] = {
                     "worker": w,
@@ -2523,6 +2896,92 @@ def start_pool_workers(
                     "log_path": str(log_path),
                     "log_tail": tail,
                 }
+                if safety_refusal:
+                    w_model = str(bundle.get("model") or "").strip() or cfg.worker_model(w)
+                    sid = f"{p_name}:{w}:{proc.pid}"
+                    # Delegate refusal handling to the shared helper, passing spawn time and PID
+                    # so immediate startup crashes never blame pre-existing claim locks.
+                    rec_ok = False
+                    rel_ok = False
+                    ref_recorded = False
+                    ref_rule_key = ""
+                    ref_errors: list[str] = []
+                    ref_targets: list[str] = []
+                    try:
+                        handler = getattr(_safety_triggers, "handle_worker_api_safety_refusal")
+                        extra_kw: dict[str, Any] = {}
+                        accepts_startup_flag = False
+                        try:
+                            h_params = inspect.signature(handler).parameters
+                            accepts_startup_flag = "is_startup_crash" in h_params
+                        except (TypeError, ValueError):
+                            accepts_startup_flag = False
+                        if is_startup_crash and not accepts_startup_flag:
+                            rec_ok = True
+                            rel_ok = True
+                        else:
+                            if accepts_startup_flag:
+                                extra_kw["is_startup_crash"] = is_startup_crash
+                            h_res = handler(
+                                cfg,
+                                worker=w,
+                                pool=p_name,
+                                harness=harness,
+                                model=w_model,
+                                tail_text=cycle_out,
+                                session_id=sid,
+                                exit_code=exited_rc,
+                                spawned_ns=spawned_ns,
+                                worker_pid=proc.pid,
+                                **extra_kw,
+                            )
+                            if isinstance(h_res, dict):
+                                err_str = redact_text_secrets(str(h_res.get("error") or "").strip())
+                                if err_str:
+                                    ref_errors.append(err_str)
+                                ref_recorded = bool(h_res.get("recorded"))
+                                ref_rule_key = str(h_res.get("rule_key") or "")
+                                ref_targets = [str(t) for t in (h_res.get("released") or [])]
+                                rec_ok = not err_str
+                                rel_ok = not err_str
+                            else:
+                                rec_ok = True
+                                rel_ok = True
+                    except Exception as ref_exc:
+                        err_s = redact_text_secrets(f"{type(ref_exc).__name__}: {ref_exc}")
+                        ref_errors.append(err_s)
+                        _LOG.warning("Failed handling worker API safety refusal for %s/%s: %s", p_name, w, err_s)
+                    log_event(
+                        cfg,
+                        "daemon_ctl",
+                        "safety_trigger_incident",
+                        touch_hb=False,
+                        pool=p_name,
+                        target_worker=w,
+                        harness=harness,
+                        model=w_model,
+                        trigger_type=safety_refusal["trigger_type"],
+                        targets=ref_targets,
+                        session_id=sid,
+                        startup_crash=is_startup_crash,
+                        recorded=ref_recorded,
+                        rule_key=ref_rule_key,
+                        record_ok=rec_ok,
+                        release_ok=rel_ok,
+                        **({"errors": ref_errors} if ref_errors else {}),
+                    )
+                    w_entry["safety_refusal"] = True
+                    w_entry["safety_trigger"] = safety_refusal["trigger_type"]
+                    w_entry["startup_crash"] = is_startup_crash
+                    w_entry["record_ok"] = rec_ok
+                    w_entry["release_ok"] = rel_ok
+                    w_entry["recorded"] = ref_recorded
+                    w_entry["released"] = ref_targets
+                    if ref_errors:
+                        w_entry["safety_errors"] = ref_errors
+                    w_entry["quota_hit"] = False
+                    worker_results.append(w_entry)
+                    continue
                 if quota_reason:
                     quota_result = _enforce_quota_policy_unlocked(
                         cfg,
@@ -2535,35 +2994,13 @@ def start_pool_workers(
                     w_entry["quota_reason"] = quota_reason
                     w_entry["quota_action"] = quota_result.get("action")
                     w_entry["quota_result"] = quota_result
+                if auth_reason:
+                    w_entry["auth_error"] = True
+                    w_entry["auth_reason"] = auth_reason
                 worker_results.append(w_entry)
-                if quota_reason:
+                if quota_reason or auth_reason:
                     break
                 continue
-
-            record = {
-                "kind": "pool_worker",
-                "pool": p_name,
-                "worker": w,
-                "harness": harness,
-                "model": bundle["model"],
-                "effort": bundle.get("effort", "default"),
-                "pid": proc.pid,
-                "boot_id": host_boot_id(),
-                "proc_start": proc_start,
-                "started_at": utc_now_iso(),
-                "workdir": str(workdir),
-                "log_path": str(log_path),
-                "log_append_safe": True,
-                "cmd": cmd,
-            }
-            try:
-                atomic_write_text(rec_path, json.dumps(record, indent=2, allow_nan=False) + "\n")
-            except BaseException:
-                try:
-                    terminate_process_tree(proc.pid, expected_start_id=proc_start)
-                except Exception:
-                    pass
-                raise
 
             with _SPAWNED_PROCS_LOCK:
                 _SPAWNED_PROCS[proc.pid] = proc
@@ -2897,6 +3334,15 @@ def stop_pool_workers(
         return _stop_pool_workers_unlocked(cfg, pool_name, timeout_sec=timeout_sec, workers=workers)
 
 
+def stop_all_pool_workers(
+    cfg: FleetConfig,
+    *,
+    timeout_sec: float = 10.0,
+) -> dict[str, Any]:
+    """Stop all verified live CLI pool worker processes across every `pool_*.json` record."""
+    return stop_pool_workers(cfg, pool_name="", timeout_sec=timeout_sec)
+
+
 # ---------- Sanctioned CLI Overseer Dispatch & Supervisor Loop ----------
 
 _VALID_HARNESS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -2985,8 +3431,36 @@ def _resolve_overseer_pool_defaults(cfg: FleetConfig, harness: str) -> tuple[str
     return fallback if fallback is not None else ("default", "default")
 
 
+def _read_hygiene_state_readonly(cfg: FleetConfig) -> dict[str, Any]:
+    st_path = cfg.paths.claims_dir / ".hygiene_state.json"
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(st_path) or not st_path.is_file():
+        return {}
+    rec = _read_json_record(st_path)
+    return rec if isinstance(rec, dict) else {}
+
+
+def _overseer_source_account_groups(cfg: FleetConfig, runner_harness: str) -> set[str]:
+    """Return the account_group(s) matching the pool that supplies the overseer's defaults."""
+    rh = (runner_harness or "").strip().lower()
+    matching = [
+        p
+        for p in cfg.pools
+        if isinstance(p, dict) and str(p.get("harness") or "").strip().lower() == rh
+    ]
+    if not matching:
+        return set()
+    chosen = None
+    for p in matching:
+        if validate_pool_model(p.get("model")).lower() != "default":
+            chosen = p
+            break
+    if chosen is None:
+        chosen = matching[0]
+    return {effective_pool_account_group(chosen)}
+
+
 def _matching_pools_blocked_status(cfg: FleetConfig, runner_harness: str) -> tuple[bool, float, str]:
-    """Return `(all_blocked, wait_hint_sec, summary)` when every pool for `runner_harness` is paused or cooling down."""
+    """Return `(all_blocked, wait_hint_sec, summary)` when every pool for `runner_harness` is paused, cooling down, or auth-waiting."""
     rh = (runner_harness or "").strip().lower()
     matching = [
         str(p.get("name") or "").strip().lower()
@@ -2997,12 +3471,18 @@ def _matching_pools_blocked_status(cfg: FleetConfig, runner_harness: str) -> tup
         return False, 0.0, ""
     now = time.time()
     cd_dir = cfg.paths.cooldowns_dir
+    hyg_state = _read_hygiene_state_readonly(cfg)
+    raw_auth_waiting = hyg_state.get("auth_waiting_pools")
+    auth_waiting = raw_auth_waiting if isinstance(raw_auth_waiting, dict) else {}
     blocked_reasons: list[str] = []
     min_remaining: float | None = None
     for p_name in matching:
         pause = read_pool_paused_state(cfg, p_name)
         if pause is not None:
             blocked_reasons.append(f"{p_name}:paused")
+            continue
+        if p_name in auth_waiting:
+            blocked_reasons.append(f"{p_name}:auth_waiting")
             continue
         cd = _read_active_cooldown(cd_dir / f"pool_{p_name}.json", now) if cd_dir.is_dir() else None
         if cd is not None:
@@ -3030,24 +3510,144 @@ def _append_log_line(log_path: Path, message: str) -> None:
 def _update_overseer_cycle_record(
     rec_path: Path,
     *,
-    last_rc: int,
-    last_cycle_at: str,
-    consecutive_failures: int,
+    last_rc: int | None = None,
+    last_cycle_at: str | None = None,
+    consecutive_failures: int | None = None,
+    auth_waiting: bool | None = None,
+    auth_error: str | None = None,
+    child_pid: Any = _UNSET,
+    child_boot_id: str | None = None,
+    child_proc_start: str | None = None,
 ) -> None:
-    """Record latest overseer cycle outcome in `overseer_<h>.json` when owned by this process."""
+    """Record overseer cycle outcome and active child identity in `overseer_<h>.json` when owned by this process."""
     if is_link_or_junction(rec_path) or not rec_path.is_file():
         return
     meta = _read_json_record(rec_path)
     if meta is None or _parse_record_pid(meta) != os.getpid():
         return
     updated = dict(meta)
-    updated["last_rc"] = int(last_rc)
-    updated["last_cycle_at"] = last_cycle_at
-    updated["consecutive_failures"] = int(max(0, consecutive_failures))
+    if last_rc is not None:
+        updated["last_rc"] = int(last_rc)
+    if last_cycle_at is not None:
+        updated["last_cycle_at"] = last_cycle_at
+    if consecutive_failures is not None:
+        updated["consecutive_failures"] = int(max(0, consecutive_failures))
+    if auth_waiting is not None:
+        updated["auth_waiting"] = bool(auth_waiting)
+    if auth_error is not None:
+        updated["auth_error"] = str(auth_error)[:160]
+    if child_pid is not _UNSET:
+        updated["child_pid"] = int(child_pid) if isinstance(child_pid, int) and not isinstance(child_pid, bool) and child_pid > 0 else None
+    if child_boot_id is not None:
+        updated["child_boot_id"] = str(child_boot_id)
+    if child_proc_start is not None:
+        updated["child_proc_start"] = str(child_proc_start)
     try:
         atomic_write_text(rec_path, json.dumps(updated, indent=2, allow_nan=False) + "\n")
     except OSError:
         pass
+
+
+def _unlink_owned_overseer_record(rec_path: Path) -> None:
+    if is_link_or_junction(rec_path) or not rec_path.is_file():
+        return
+    meta = _read_json_record(rec_path)
+    if meta is None or _parse_record_pid(meta) != os.getpid():
+        return
+    try:
+        rec_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _attach_win_kill_on_close_job(proc: subprocess.Popen[bytes]) -> Any:
+    """Bind a child process handle to a Windows Job Object with KILL_ON_JOB_CLOSE when possible."""
+    if sys.platform != "win32":
+        return None
+    handle_val = getattr(proc, "_handle", None)
+    if not isinstance(handle_val, int) or handle_val <= 0:
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok_set = kernel32.SetInformationJobObject(
+            job,
+            9,  # JobObjectExtendedLimitInformation
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok_set:
+            kernel32.CloseHandle(job)
+            return None
+        if not kernel32.AssignProcessToJobObject(job, ctypes.c_void_p(handle_val)):
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _close_win_job_handle(job: Any) -> None:
+    if job is None or sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.kernel32.CloseHandle(job)
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+def _make_linux_pdeathsig_preexec(parent_pid: int) -> Any:
+    if not sys.platform.startswith("linux"):
+        return None
+
+    def _preexec() -> None:
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            libc.prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG
+            if os.getppid() != parent_pid:
+                os.kill(os.getpid(), signal.SIGTERM)
+        except Exception:
+            pass
+
+    return _preexec
 
 
 def _wait_interruptible(
@@ -3059,6 +3659,7 @@ def _wait_interruptible(
     stop_on_unpause: bool = False,
     wake_path: Path | None = None,
     watch_codex_auth: bool = False,
+    suppress_auth_sha: str = "",
 ) -> bool:
     """Wait up to `seconds`, waking early on stop signals, `.stop` sentinel, unpause, `.wake`, or auth switch."""
     remaining = max(0.0, float(seconds))
@@ -3080,7 +3681,8 @@ def _wait_interruptible(
             if (now_mono - last_auth_check) >= 2.0:
                 last_auth_check = now_mono
                 try:
-                    if codex_global_auth_changed(cfg)[0]:
+                    changed, sha = codex_global_auth_changed(cfg)
+                    if changed and (not suppress_auth_sha or sha != suppress_auth_sha):
                         return False
                 except Exception:
                     pass
@@ -3158,6 +3760,7 @@ def build_overseer_launch_bundle(
             workdir=cfg.paths.root,
             bootstrap_instruction=bootstrap_instruction,
             resolved_bin=resolved_bin,
+            role="overseer",
         )
     else:
         resolved_bin = None
@@ -3264,11 +3867,13 @@ def overseer_runtime_status(cfg: FleetConfig, *, harness: str = "") -> dict[str,
         mode = "cli_dispatch" if runner_h in CLI_DISPATCH_HARNESSES else "mcp_attached"
         cfg_model, cfg_effort = _resolve_overseer_pool_defaults(cfg, runner_h)
 
+        auth_waiting = bool((meta or {}).get("auth_waiting"))
+        auth_error_s = str((meta or {}).get("auth_error") or "")
         if not is_alive:
             health_status = "stopped"
         elif consecutive_failures >= 3:
             health_status = "error"
-        elif (last_rc is not None and last_rc != 0) or consecutive_failures > 0:
+        elif auth_waiting or (last_rc is not None and last_rc != 0) or consecutive_failures > 0:
             health_status = "degraded"
         else:
             health_status = "live"
@@ -3288,6 +3893,8 @@ def overseer_runtime_status(cfg: FleetConfig, *, harness: str = "") -> dict[str,
             "running": is_alive,
             "stale": is_stale,
             "health_status": health_status,
+            "auth_waiting": auth_waiting,
+            "auth_error": auth_error_s,
             "last_rc": last_rc,
             "last_cycle_at": last_cycle_at,
             "consecutive_failures": consecutive_failures,
@@ -3373,6 +3980,9 @@ def run_overseer_loop(
     consecutive_failures = 0
     logged_paused = False
     logged_blocked_reason = ""
+    last_failed_auth_sha = ""
+    auth_sync_fail_count = 0
+    auth_sync_backoff_until = 0.0
     cycle = 0
 
     try:
@@ -3396,6 +4006,7 @@ def run_overseer_loop(
 
             last_good_cfg = reloaded
             cur_cfg = last_good_cfg
+            rec_path = _overseer_record_path(cur_cfg, h)
 
             # Respect pool removal and per_harness toggle cleanly.
             active_harnesses = list(cur_cfg.active_harnesses())
@@ -3406,12 +4017,14 @@ def run_overseer_loop(
                         log_path,
                         f"\n=== lts-fleet overseer exiting @ {utc_now_iso()} | no CLI harnesses configured ===\n",
                     )
+                    _unlink_owned_overseer_record(rec_path)
                     return 0
                 if _overseer_per_harness(cur_cfg):
                     _append_log_line(
                         log_path,
                         f"\n=== lts-fleet overseer exiting @ {utc_now_iso()} | overseer.per_harness enabled in config ===\n",
                     )
+                    _unlink_owned_overseer_record(rec_path)
                     return 0
             else:
                 if h not in active_harnesses:
@@ -3419,12 +4032,14 @@ def run_overseer_loop(
                         log_path,
                         f"\n=== lts-fleet overseer exiting @ {utc_now_iso()} | harness={h} removed from pools ===\n",
                     )
+                    _unlink_owned_overseer_record(rec_path)
                     return 0
                 if not _overseer_per_harness(cur_cfg):
                     _append_log_line(
                         log_path,
                         f"\n=== lts-fleet overseer exiting @ {utc_now_iso()} | overseer.per_harness disabled in config ===\n",
                     )
+                    _unlink_owned_overseer_record(rec_path)
                     return 0
 
             # Sleep silently without spawning LLM runs while PAUSED.flag or PROJECT_PAUSED.flag is active.
@@ -3450,42 +4065,75 @@ def run_overseer_loop(
             eff_runner = _resolve_unified_runner_harness(cur_cfg, preferred=runner_harness) if h == "all" else h
             wake_path = _overseer_wake_path(cur_cfg, h)
             wake_reason = _consume_overseer_wake(wake_path)
-            auth_changed = False
-            if eff_runner == "codex":
-                try:
-                    auth_changed = bool(codex_global_auth_changed(cur_cfg)[0])
-                except Exception:
-                    auth_changed = False
-            if auth_changed or ("auth" in wake_reason.lower()):
-                if eff_runner == "codex":
-                    try:
-                        prepare_fleet_codex_home(cur_cfg, prune_sqlite=False)
-                    except Exception:
-                        pass
-                try:
-                    clear_harness_auth_recovery_state(
-                        cur_cfg,
-                        eff_runner,
-                        reason=wake_reason or "codex_auth_switched",
-                    )
-                except Exception:
-                    pass
-                consecutive_failures = 0
-                logged_blocked_reason = ""
+            if wake_reason:
                 _append_log_line(
                     log_path,
-                    f"\n=== lts-fleet overseer wake @ {utc_now_iso()} | harness={eff_runner} reason={wake_reason or 'codex_auth_switched'} ===\n",
+                    f"\n=== lts-fleet overseer wake @ {utc_now_iso()} | harness={eff_runner} reason={wake_reason} ===\n",
                 )
+            auth_changed = False
+            auth_cur_sha = ""
+            auth_just_synced = False
+            auth_removed = False
+            if eff_runner == "codex":
+                try:
+                    auth_changed, auth_cur_sha = codex_global_auth_changed(cur_cfg)
+                except Exception:
+                    auth_changed, auth_cur_sha = False, ""
+                now_mono = time.monotonic()
+                if auth_changed and last_failed_auth_sha and auth_cur_sha == last_failed_auth_sha and now_mono < auth_sync_backoff_until:
+                    auth_changed = False
+                if auth_changed:
+                    try:
+                        sync_res = prepare_fleet_codex_home_with_status(cur_cfg, prune_sqlite=False)
+                    except Exception as sync_exc:
+                        sync_res = {"auth_updated": False, "auth_removed": False, "auth_error": str(sync_exc), "failed_sha": auth_cur_sha}
+                    sync_err = str(sync_res.get("auth_error") or "")
+                    auth_removed = bool(sync_res.get("auth_removed"))
+                    if sync_err:
+                        auth_sync_fail_count += 1
+                        last_failed_auth_sha = str(sync_res.get("failed_sha") or auth_cur_sha)
+                        wait_sync = min(_MAX_BACKOFF_SEC, 60 * (2 ** min(auth_sync_fail_count - 1, 6)))
+                        auth_sync_backoff_until = time.monotonic() + wait_sync
+                        _append_log_line(
+                            log_path,
+                            f"\n=== lts-fleet overseer auth sync failed @ {utc_now_iso()} | harness={eff_runner} err={redact_text_secrets(sync_err)} backoff={wait_sync}s ===\n",
+                        )
+                    elif sync_res.get("auth_updated"):
+                        auth_just_synced = True
+                        auth_sync_fail_count = 0
+                        last_failed_auth_sha = ""
+                        auth_sync_backoff_until = 0.0
+                        try:
+                            clear_harness_auth_recovery_state(
+                                cur_cfg,
+                                eff_runner,
+                                reason="codex_auth_switched",
+                            )
+                        except Exception:
+                            pass
+                        consecutive_failures = 0
+                        logged_blocked_reason = ""
+                        _update_overseer_cycle_record(rec_path, auth_waiting=False, auth_error="")
+                        _append_log_line(
+                            log_path,
+                            f"\n=== lts-fleet overseer wake @ {utc_now_iso()} | harness={eff_runner} reason=codex_auth_switched ===\n",
+                        )
+                    elif auth_removed:
+                        _append_log_line(
+                            log_path,
+                            f"\n=== lts-fleet overseer auth removed @ {utc_now_iso()} | harness={eff_runner} (skipping revival until signed in) ===\n",
+                        )
 
-            # Skip spawning while every matching pool for this harness is paused or cooling down.
+            # Skip spawning while every matching pool for this harness is paused, cooling down, or auth-waiting.
             all_blocked, wait_hint, block_summary = _matching_pools_blocked_status(cur_cfg, eff_runner)
-            if all_blocked:
-                if block_summary != logged_blocked_reason:
+            if all_blocked or auth_removed:
+                eff_summary = "auth_removed" if auth_removed else block_summary
+                if eff_summary != logged_blocked_reason:
                     _append_log_line(
                         log_path,
-                        f"\n=== lts-fleet overseer skipped @ {utc_now_iso()} | harness={eff_runner} blocked ({block_summary}) ===\n",
+                        f"\n=== lts-fleet overseer skipped @ {utc_now_iso()} | harness={eff_runner} blocked ({eff_summary}) ===\n",
                     )
-                    logged_blocked_reason = block_summary
+                    logged_blocked_reason = eff_summary
                 if max_cycles > 0 and cycle >= max_cycles:
                     break
                 wait_cd = min(
@@ -3499,15 +4147,23 @@ def run_overseer_loop(
                     wait_cd,
                     wake_path=wake_path,
                     watch_codex_auth=(eff_runner == "codex"),
+                    suppress_auth_sha=last_failed_auth_sha,
                 )
                 continue
             logged_blocked_reason = ""
 
-            # When waking or running a cycle while not halted, revive dead solvers for this harness.
+            # Revive eligible dead solvers for this harness under a tick-wide burst budget.
             if not cur_cfg.paths.blocked_external_flag.is_file():
                 try:
+                    hyg_state = _read_hygiene_state_readonly(cur_cfg)
+                    auth_waiting_map = hyg_state.get("auth_waiting_pools") if isinstance(hyg_state.get("auth_waiting_pools"), dict) else {}
+                    restarts_map = hyg_state.get("worker_auto_restarts") if isinstance(hyg_state.get("worker_auto_restarts"), dict) else {}
+                    remaining_wake_budget = _MAX_OVERSEER_WAKE_PER_TICK
                     p_rt = pool_runtime_status(cur_cfg)
+                    now_wall = time.time()
                     for pe in p_rt.get("pools") or []:
+                        if remaining_wake_budget <= 0:
+                            break
                         if not isinstance(pe, dict):
                             continue
                         if str(pe.get("harness") or "").strip().lower() != eff_runner:
@@ -3517,23 +4173,36 @@ def run_overseer_loop(
                         p_name = str(pe.get("name") or "").strip().lower()
                         if not p_name:
                             continue
+                        auth_recovered = auth_just_synced or (wake_reason == "auth_switched")
+                        if (p_name in auth_waiting_map) and not auth_recovered:
+                            continue
                         w_list = [we for we in (pe.get("workers") or []) if isinstance(we, dict)]
                         dead_ws = [we for we in w_list if not we.get("running") and not we.get("cooling_down")]
                         if not dead_ws:
                             continue
                         should_revive_here = (
-                            auth_changed
+                            auth_recovered
                             or bool(wake_reason)
                             or int(pe.get("running_count") or 0) > 0
                             or any(bool(we.get("stale")) for we in dead_ws)
                         )
                         if not should_revive_here:
                             continue
-                        still_bad_auth = False
+                        stop_pool_scan = False
                         revivable_ids: list[str] = []
-                        if not auth_changed and "auth" not in wake_reason.lower():
+                        if not auth_recovered:
                             for we in dead_ws:
                                 wid = str(we.get("worker") or "").strip().lower()
+                                if not wid:
+                                    continue
+                                # Honor persisted crash-loop restart backoff from hygiene state.
+                                r_hist = restarts_map.get(f"{p_name}:{wid}") or restarts_map.get(wid)
+                                if isinstance(r_hist, dict):
+                                    next_ok = r_hist.get("next_allowed_epoch")
+                                    if isinstance(next_ok, (int, float)) and not isinstance(next_ok, bool) and float(next_ok) > now_wall:
+                                        continue
+                                raw_ec = we.get("exit_code")
+                                inspect_rc = int(raw_ec) if isinstance(raw_ec, int) and not isinstance(raw_ec, bool) else 1
                                 lp_raw = str(we.get("log_path") or "").strip()
                                 if lp_raw:
                                     lp = Path(lp_raw)
@@ -3541,31 +4210,40 @@ def run_overseer_loop(
                                         try:
                                             with lp.open("rb") as fh:
                                                 sz = lp.stat().st_size
-                                                if sz > 8192:
-                                                    fh.seek(sz - 8192)
-                                                tail_txt = fh.read(8192).decode("utf-8", errors="replace")
+                                                if sz > 16384:
+                                                    fh.seek(sz - 16384)
+                                                tail_txt = fh.read(16384).decode("utf-8", errors="replace")
                                         except OSError:
                                             tail_txt = ""
-                                        if tail_txt and detect_auth_error(1, tail_txt):
-                                            still_bad_auth = True
-                                            break
-                                        if idle_exit_backoff_remaining_sec(cur_cfg, lp, now=time.time(), worker=wid) > 0.0:
+                                        if tail_txt and inspect_rc != 0:
+                                            q_override = bool(_EXPLICIT_QUOTA_OVERRIDE_RE.search("\n".join(_slice_latest_session_tail(tail_txt))))
+                                            if (not q_override) and detect_api_safety_refusal(inspect_rc, tail_txt):
+                                                continue
+                                            q_hit = detect_quota_hit(inspect_rc, tail_txt)
+                                            if q_hit:
+                                                try:
+                                                    enforce_quota_policy(cur_cfg, p_name, worker=wid, reason=q_hit, stop_workers=True)
+                                                except Exception as q_exc:
+                                                    _LOG.warning("Failed enforcing quota policy for pool %s: %s", p_name, q_exc)
+                                                stop_pool_scan = True
+                                                break
+                                            if detect_auth_error(inspect_rc, tail_txt):
+                                                stop_pool_scan = True
+                                                break
+                                        if idle_exit_backoff_remaining_sec(cur_cfg, lp, now=now_wall, worker=wid) > 0.0:
                                             continue
-                                if wid:
-                                    revivable_ids.append(wid)
+                                revivable_ids.append(wid)
                         else:
                             revivable_ids = [
                                 str(we.get("worker") or "").strip().lower()
                                 for we in dead_ws
                                 if str(we.get("worker") or "").strip()
                             ]
-                        if still_bad_auth or not revivable_ids:
+                        if stop_pool_scan or not revivable_ids:
                             continue
-                        to_start = revivable_ids[:_MAX_OVERSEER_WAKE_PER_TICK]
-                        if len(to_start) < len(dead_ws):
-                            rev_res = start_pool_workers(cur_cfg, p_name, workers=set(to_start))
-                        else:
-                            rev_res = start_pool_workers(cur_cfg, p_name)
+                        to_start = revivable_ids[:remaining_wake_budget]
+                        rev_res = start_pool_workers(cur_cfg, p_name, workers=set(to_start))
+                        remaining_wake_budget = max(0, remaining_wake_budget - len(to_start))
                         rev_ids = [
                             str(wr.get("worker") or "").strip().lower()
                             for wr in (rev_res.get("workers") or [])
@@ -3576,26 +4254,60 @@ def run_overseer_loop(
                                 log_path,
                                 f"\n=== lts-fleet overseer revived pool={p_name} workers={','.join(rev_ids)} @ {utc_now_iso()} ===\n",
                             )
-                except Exception:
-                    pass
+                except Exception as rev_exc:
+                    _LOG.warning("Overseer revival pass failed for %s: %s", eff_runner, rev_exc)
 
             try:
                 if eff_runner == "claude-code":
-                    _ensure_claude_workspace_mcp(cur_cfg)
+                    _ensure_claude_fleet_mcp(cur_cfg, role="overseer")
                 bundle = build_overseer_launch_bundle(cur_cfg, h, runner_harness=runner_harness)
                 if eff_runner == "codex":
-                    prepare_fleet_codex_home(cur_cfg, prune_sqlite=False)
+                    sync_pre = prepare_fleet_codex_home_with_status(cur_cfg, prune_sqlite=False)
+                    if sync_pre.get("auth_error"):
+                        auth_sync_fail_count += 1
+                        last_failed_auth_sha = str(sync_pre.get("failed_sha") or last_failed_auth_sha)
+                        auth_sync_backoff_until = time.monotonic() + min(_MAX_BACKOFF_SEC, 60 * (2 ** min(auth_sync_fail_count - 1, 6)))
+                        _append_log_line(
+                            log_path,
+                            f"\n=== lts-fleet overseer auth sync warning @ {utc_now_iso()} | harness={eff_runner} err={redact_text_secrets(str(sync_pre['auth_error']))} ===\n",
+                        )
                 if not bundle["command"] or not bundle["binary_available"]:
+                    consecutive_failures += 1
+                    wait_bin = min(_MAX_BACKOFF_SEC, max(60, int(interval_sec)) * (2 ** min(consecutive_failures - 1, 4)))
                     _append_log_line(
                         log_path,
-                        f"\n=== lts-fleet overseer error @ {utc_now_iso()} | harness={h} runner={eff_runner} CLI unavailable ===\n",
+                        f"\n=== lts-fleet overseer waiting @ {utc_now_iso()} | harness={h} runner={eff_runner} CLI unavailable; retry in {wait_bin}s ===\n",
                     )
-                    return 1
+                    _update_overseer_cycle_record(
+                        rec_path,
+                        last_rc=1,
+                        last_cycle_at=utc_now_iso(),
+                        consecutive_failures=consecutive_failures,
+                    )
+                    if max_cycles > 0 and cycle >= max_cycles:
+                        break
+                    _wait_interruptible(
+                        stop_event,
+                        cur_cfg,
+                        daemon_name,
+                        wait_bin,
+                        wake_path=wake_path,
+                        watch_codex_auth=(eff_runner == "codex"),
+                        suppress_auth_sha=last_failed_auth_sha,
+                    )
+                    continue
 
                 _validate_cmd_shim_argv(bundle["command"])
                 _rotate_log_if_needed(log_path)
-                pre_log_offset = log_path.stat().st_size if log_path.is_file() else 0
-                env = _build_worker_env(bundle["env"])
+                try:
+                    pre_log_offset = int(log_path.stat().st_size) if log_path.is_file() else 0
+                except OSError:
+                    pre_log_offset = -1
+                env = _build_worker_env(
+                    bundle["env"],
+                    harness=eff_runner,
+                    resolved_bin=bundle["binary"],
+                )
                 kwargs: dict[str, Any] = {
                     "cwd": str(cur_cfg.paths.root),
                     "env": env,
@@ -3606,16 +4318,21 @@ def run_overseer_loop(
                     kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(
                         subprocess, "CREATE_NO_WINDOW", 0x08000000
                     )
+                else:
+                    preexec = _make_linux_pdeathsig_preexec(os.getpid())
+                    if preexec is not None:
+                        kwargs["preexec_fn"] = preexec
                 # On POSIX, omit start_new_session so the child shares the supervisor PGID.
             except Exception as exc:
-                tb = traceback.format_exc()
+                tb = redact_text_secrets(traceback.format_exc())
+                err_txt = redact_text_secrets(f"{type(exc).__name__}: {exc}")
                 _append_log_line(
                     log_path,
-                    f"\n=== lts-fleet overseer exception @ {utc_now_iso()} | {type(exc).__name__}: {exc} ===\n{tb}\n",
+                    f"\n=== lts-fleet overseer exception @ {utc_now_iso()} | {err_txt} ===\n{tb}\n",
                 )
                 consecutive_failures += 1
                 _update_overseer_cycle_record(
-                    _overseer_record_path(cur_cfg, h),
+                    rec_path,
                     last_rc=-1,
                     last_cycle_at=utc_now_iso(),
                     consecutive_failures=consecutive_failures,
@@ -3631,6 +4348,7 @@ def run_overseer_loop(
                     backoff_sec,
                     wake_path=wake_path,
                     watch_codex_auth=(eff_runner == "codex"),
+                    suppress_auth_sha=last_failed_auth_sha,
                 )
                 continue
 
@@ -3638,6 +4356,7 @@ def run_overseer_loop(
             stop_requested = False
             proc: subprocess.Popen[bytes] | None = None
             proc_start = ""
+            job_handle: Any = None
             with open_atomic_append_log(log_path) as log_fh:
                 if not _is_json_log_path(log_path):
                     log_fh.write(
@@ -3651,7 +4370,14 @@ def run_overseer_loop(
                 kwargs["stderr"] = subprocess.STDOUT
                 try:
                     proc = subprocess.Popen(bundle["command"], **kwargs)
-                    proc_start = process_start_id(proc.pid)
+                    job_handle = _attach_win_kill_on_close_job(proc)
+                    proc_start = _wait_process_start_id(proc.pid)
+                    _update_overseer_cycle_record(
+                        rec_path,
+                        child_pid=proc.pid,
+                        child_boot_id=host_boot_id(),
+                        child_proc_start=proc_start,
+                    )
                     while proc.poll() is None:
                         if stop_event.is_set() or should_stop_daemon(cur_cfg, daemon_name):
                             stop_event.set()
@@ -3688,11 +4414,12 @@ def run_overseer_loop(
                             pass
                     if isinstance(exc, Exception):
                         rc = -1
-                        tb = traceback.format_exc()
+                        tb = redact_text_secrets(traceback.format_exc())
+                        err_txt = redact_text_secrets(f"{type(exc).__name__}: {exc}")
                         try:
                             if not _is_json_log_path(log_path):
                                 log_fh.write(
-                                    f"\n=== lts-fleet overseer exception @ {utc_now_iso()} | {type(exc).__name__}: {exc} ===\n{tb}\n".encode(
+                                    f"\n=== lts-fleet overseer exception @ {utc_now_iso()} | {err_txt} ===\n{tb}\n".encode(
                                         "utf-8", errors="replace"
                                     )
                                 )
@@ -3707,43 +4434,105 @@ def run_overseer_loop(
                             terminate_process_tree(proc.pid, expected_start_id=proc_start)
                         except Exception:
                             pass
+                    _close_win_job_handle(job_handle)
+                    _update_overseer_cycle_record(
+                        rec_path,
+                        child_pid=None,
+                        child_boot_id="",
+                        child_proc_start="",
+                    )
 
             blocked_external = cur_cfg.paths.blocked_external_flag.is_file()
             base_wait = max(60, int(standby_interval_sec if blocked_external else interval_sec))
 
             if not stop_requested and rc != 0:
-                cycle_out = _read_log_since_offset(log_path, pre_log_offset, max_bytes=4096)
-                auth_err = detect_auth_error(rc, cycle_out)
+                cycle_out = _read_log_since_offset(log_path, pre_log_offset, max_bytes=16384)
+                quota_override = bool(_EXPLICIT_QUOTA_OVERRIDE_RE.search("\n".join(_slice_latest_session_tail(cycle_out))))
+                safety_refusal = None if quota_override else detect_api_safety_refusal(rc, cycle_out)
+                quota_reason = "" if safety_refusal else detect_quota_hit(rc, cycle_out)
+                auth_err = "" if (safety_refusal or quota_reason) else detect_auth_error(rc, cycle_out)
                 if auth_err:
-                    _append_log_line(
-                        log_path,
-                        f"\n=== lts-fleet overseer auth wait @ {utc_now_iso()} | harness={eff_runner} reason={auth_err} (waiting for sign-in) ===\n",
-                    )
-                    wait_sec = 30
-                else:
-                    quota_reason = detect_quota_hit(rc, cycle_out)
-                    if quota_reason:
-                        for p in cur_cfg.pools:
-                            if isinstance(p, dict) and str(p.get("harness") or "").strip().lower() == eff_runner:
-                                p_name = str(p.get("name") or "").strip().lower()
-                                if p_name:
-                                    try:
-                                        q_res = enforce_quota_policy(cur_cfg, p_name, reason=quota_reason, stop_workers=True)
-                                        _append_log_line(
-                                            log_path,
-                                            f"\n=== lts-fleet overseer quota action @ {utc_now_iso()} | pool={p_name} action={q_res.get('action')} reason={quota_reason} ===\n",
-                                        )
-                                    except Exception as q_exc:
-                                        _append_log_line(
-                                            log_path,
-                                            f"\n=== lts-fleet overseer quota error @ {utc_now_iso()} | pool={p_name} err={q_exc} ===\n",
-                                        )
                     consecutive_failures += 1
                     _update_overseer_cycle_record(
-                        _overseer_record_path(cur_cfg, h),
+                        rec_path,
                         last_rc=rc,
                         last_cycle_at=utc_now_iso(),
                         consecutive_failures=consecutive_failures,
+                        auth_waiting=True,
+                        auth_error=auth_err,
+                    )
+                    if eff_runner == "codex":
+                        wait_sec = max(60, int(standby_interval_sec))
+                    else:
+                        wait_sec = min(_MAX_BACKOFF_SEC, base_wait * (2 ** min(consecutive_failures, 6)))
+                    _append_log_line(
+                        log_path,
+                        f"\n=== lts-fleet overseer auth wait @ {utc_now_iso()} | harness={eff_runner} reason={auth_err} backoff={wait_sec}s ===\n",
+                    )
+                    if consecutive_failures == 1 or consecutive_failures % 3 == 0:
+                        try:
+                            log_event(
+                                cur_cfg,
+                                "fleet",
+                                "overseer_auth_wait",
+                                touch_hb=False,
+                                harness=h,
+                                runner_harness=eff_runner,
+                                reason=auth_err,
+                                consecutive_failures=consecutive_failures,
+                                backoff_sec=wait_sec,
+                                returncode=rc,
+                            )
+                        except Exception:
+                            pass
+                else:
+                    if safety_refusal:
+                        _append_log_line(
+                            log_path,
+                            f"\n=== lts-fleet overseer safety refusal @ {utc_now_iso()} | harness={eff_runner} trigger_type={safety_refusal['trigger_type']} (skipping quota cooldown) ===\n",
+                        )
+                        try:
+                            log_event(
+                                cur_cfg,
+                                "fleet",
+                                "overseer_safety_refusal",
+                                touch_hb=False,
+                                harness=h,
+                                runner_harness=eff_runner,
+                                source_harness=eff_runner,
+                                trigger_type=safety_refusal["trigger_type"],
+                                returncode=rc,
+                            )
+                        except Exception:
+                            pass
+                    elif quota_reason:
+                        source_groups = _overseer_source_account_groups(cur_cfg, eff_runner)
+                        for p in cur_cfg.pools:
+                            if not isinstance(p, dict) or str(p.get("harness") or "").strip().lower() != eff_runner:
+                                continue
+                            if source_groups and effective_pool_account_group(p) not in source_groups:
+                                continue
+                            p_name = str(p.get("name") or "").strip().lower()
+                            if p_name:
+                                try:
+                                    q_res = enforce_quota_policy(cur_cfg, p_name, reason=quota_reason, stop_workers=True)
+                                    _append_log_line(
+                                        log_path,
+                                        f"\n=== lts-fleet overseer quota action @ {utc_now_iso()} | pool={p_name} action={q_res.get('action')} reason={quota_reason} ===\n",
+                                    )
+                                except Exception as q_exc:
+                                    _append_log_line(
+                                        log_path,
+                                        f"\n=== lts-fleet overseer quota error @ {utc_now_iso()} | pool={p_name} err={redact_text_secrets(str(q_exc))} ===\n",
+                                    )
+                    consecutive_failures += 1
+                    _update_overseer_cycle_record(
+                        rec_path,
+                        last_rc=rc,
+                        last_cycle_at=utc_now_iso(),
+                        consecutive_failures=consecutive_failures,
+                        auth_waiting=False,
+                        auth_error="",
                     )
                     wait_sec = min(_MAX_BACKOFF_SEC, base_wait * (2 ** min(consecutive_failures, 6)))
                     if consecutive_failures >= 3 and consecutive_failures % 3 == 0:
@@ -3785,10 +4574,12 @@ def run_overseer_loop(
             elif not stop_requested:
                 consecutive_failures = 0
                 _update_overseer_cycle_record(
-                    _overseer_record_path(cur_cfg, h),
+                    rec_path,
                     last_rc=rc,
                     last_cycle_at=utc_now_iso(),
                     consecutive_failures=0,
+                    auth_waiting=False,
+                    auth_error="",
                 )
                 wait_sec = base_wait
             else:
@@ -3817,6 +4608,7 @@ def run_overseer_loop(
                 wait_sec,
                 wake_path=wake_path,
                 watch_codex_auth=(eff_runner == "codex"),
+                suppress_auth_sha=last_failed_auth_sha,
             )
     finally:
         for sig, prev in saved_handlers:
@@ -3932,6 +4724,17 @@ def start_harness_overseer(
                 "overseers": [],
             }
 
+        # Re-check pause flags inside the dispatch lock (BLOCKED_EXTERNAL.flag intentionally
+        # allows initial overseer startup in 1800s standby mode).
+        if cfg.paths.project_paused_flag.is_file() or cfg.paths.paused_flag.is_file():
+            return {
+                "ok": False,
+                "per_harness": per_h,
+                "paused": True,
+                "error": "Fleet is paused (PAUSED.flag or PROJECT_PAUSED.flag is active).",
+                "overseers": [],
+            }
+
         for slot, runner_h in target_specs:
             bundle = build_overseer_launch_bundle(cfg, slot, runner_harness=runner_h)
             if bundle["mode"] != "cli_dispatch":
@@ -4028,7 +4831,19 @@ def start_harness_overseer(
             if slot == "all" and bundle["runner_harness"]:
                 sup_cmd.extend(["--runner-harness", bundle["runner_harness"]])
 
-            env = _build_worker_env(bundle["env"])
+            sup_bundle_env = dict(bundle["env"])
+            # Keep the Python supervisor's CODEX_HOME pointed at the operator's real source dir;
+            # only the spawned Codex CLI child uses <workspace>/.codex_fleet.
+            sup_bundle_env.pop("CODEX_HOME", None)
+            if bundle["runner_harness"] == "codex":
+                src_home = resolve_source_codex_home(cfg)
+                sup_bundle_env["LTS_SOURCE_CODEX_HOME"] = str(src_home)
+            env = _build_worker_env(
+                sup_bundle_env,
+                harness=bundle["runner_harness"],
+                resolved_bin=bundle["binary"],
+                preserve_source_codex_home=True,
+            )
             # Ensure detached supervisor can import lts_fleet from an uninstalled source checkout.
             if not getattr(sys.flags, "isolated", 0):
                 pkg_root = str(Path(__file__).resolve().parent.parent.parent)
@@ -4071,7 +4886,7 @@ def start_harness_overseer(
                 )
                 continue
 
-            proc_start = process_start_id(proc.pid)
+            proc_start = _wait_process_start_id(proc.pid)
             record = {
                 "kind": "harness_overseer",
                 "harness": slot,
@@ -4082,6 +4897,9 @@ def start_harness_overseer(
                 "pid": proc.pid,
                 "boot_id": host_boot_id(),
                 "proc_start": proc_start,
+                "child_pid": None,
+                "child_boot_id": "",
+                "child_proc_start": "",
                 "started_at": utc_now_iso(),
                 "interval_sec": clamped_interval,
                 "log_path": str(log_path),
@@ -4104,7 +4922,7 @@ def start_harness_overseer(
             if proc.poll() is not None:
                 rec_path.unlink(missing_ok=True)
                 all_ok = False
-                tail = _tail_log_lines(log_path, max_lines=15)
+                tail = [redact_text_secrets(ln) for ln in _tail_log_lines(log_path, max_lines=15)]
                 tail_msg = f": {tail[-1]}" if tail else ""
                 results.append(
                     {
@@ -4211,6 +5029,18 @@ def stop_harness_overseer(
                 )
                 continue
             if state == "stale":
+                # Even if the supervisor exited abruptly, stop any verified surviving child CLI process.
+                if isinstance(meta, dict):
+                    raw_cpid = meta.get("child_pid")
+                    if isinstance(raw_cpid, int) and not isinstance(raw_cpid, bool) and raw_cpid > 0:
+                        child_meta = {
+                            "pid": raw_cpid,
+                            "boot_id": str(meta.get("child_boot_id") or ""),
+                            "proc_start": str(meta.get("child_proc_start") or ""),
+                        }
+                        c_alive, c_verified, _ = _inspect_record_liveness(child_meta)
+                        if c_alive and c_verified:
+                            _stop_verified_worker(child_meta, timeout_sec=timeout_sec)
                 rec_p.unlink(missing_ok=True)
                 _clear_stop_sentinel(cfg, rec_p.stem)
                 results.append(
@@ -4265,7 +5095,91 @@ def stop_harness_overseer(
     return {"ts": utc_now_iso(), "ok": all_ok, "stopped_count": stopped_n, "overseers": results}
 
 
+def _persist_worker_exit_code(rec_path: Path, exit_code: int) -> None:
+    if is_link_or_junction(rec_path) or not rec_path.is_file():
+        return
+    try:
+        meta = _read_json_record(rec_path)
+        if not isinstance(meta, dict) or _parse_record_pid(meta) != os.getpid():
+            return
+        updated = dict(meta)
+        updated["exit_code"] = int(exit_code)
+        updated["exited_at"] = utc_now_iso()
+        atomic_write_text(rec_path, json.dumps(updated, indent=2, allow_nan=False) + "\n")
+    except OSError:
+        pass
+
+
+def _run_worker_exec_wrapper(rec_path: Path, cmd: list[str]) -> int:
+    """Run a CLI pool worker subprocess, forward termination signals, and persist its exact exit_code."""
+    if not cmd:
+        _persist_worker_exit_code(rec_path, 2)
+        return 2
+    _validate_cmd_shim_argv(cmd)
+    child_proc: subprocess.Popen[bytes] | None = None
+    child_start = ""
+
+    def _forward_sig(signum: int, _frame: Any) -> None:
+        if child_proc is not None and child_proc.poll() is None:
+            try:
+                child_proc.send_signal(signum)
+            except OSError:
+                pass
+
+    saved: list[tuple[int, Any]] = []
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                saved.append((sig, signal.getsignal(sig)))
+                signal.signal(sig, _forward_sig)
+            except (OSError, ValueError):
+                pass
+    rc = 1
+    job_handle: Any = None
+    try:
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            **hidden_subprocess_kwargs(),
+        }
+        if sys.platform != "win32":
+            preexec = _make_linux_pdeathsig_preexec(os.getpid())
+            if preexec is not None:
+                kwargs["preexec_fn"] = preexec
+        child_proc = subprocess.Popen(cmd, **kwargs)
+        job_handle = _attach_win_kill_on_close_job(child_proc)
+        child_start = _wait_process_start_id(child_proc.pid)
+        rc = int(child_proc.wait())
+    except OSError:
+        rc = 127
+    finally:
+        if child_proc is not None and child_proc.poll() is None:
+            try:
+                terminate_process_tree(child_proc.pid, expected_start_id=child_start)
+            except Exception:
+                pass
+        _close_win_job_handle(job_handle)
+        for sig, prev in saved:
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        _persist_worker_exit_code(rec_path, rc)
+    return rc
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--worker-exec":
+        w_parser = argparse.ArgumentParser(description="lts-fleet pool worker exit-code wrapper")
+        w_parser.add_argument("--worker-exec", action="store_true")
+        w_parser.add_argument("--record", required=True)
+        w_parser.add_argument("cmd", nargs=argparse.REMAINDER)
+        w_args = w_parser.parse_args()
+        cmd_tail = list(w_args.cmd)
+        if cmd_tail and cmd_tail[0] == "--":
+            cmd_tail = cmd_tail[1:]
+        raise SystemExit(_run_worker_exec_wrapper(Path(w_args.record), cmd_tail))
+
     parser = argparse.ArgumentParser(description="lts-fleet CLI harness dispatcher")
     parser.add_argument("--overseer-loop", action="store_true")
     parser.add_argument("--config", required=True)

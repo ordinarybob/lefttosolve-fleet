@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import glob
 import hashlib
 import json
 import math
@@ -16,12 +17,14 @@ from pathlib import Path
 
 from typing import Any
 
+from .auditor import load_catalog_index
 from .backend import CompileRequest, load_backend
 from .claims import (
     RC_ALREADY_CLAIMED,
     RC_ALREADY_TAKEN_REMOTE,
     RC_PAUSED,
     RC_SKIP_LISTED,
+    RC_TIER3_BLOCKED,
     add_raced_cache,
     check_live_race_status,
     clean_problem_id,
@@ -31,6 +34,7 @@ from .claims import (
     is_paused,
     is_worker_cooling_down,
     list_active_locks,
+    load_attempt_notes_index,
     read_lock_meta,
     resolve_upstream_sha,
 )
@@ -43,6 +47,7 @@ from .config import (
     atomic_write_bytes,
     atomic_write_text,
     backend_uses_local_compute,
+    build_clean_subprocess_env,
     derive_rss_cap_mb,
     ensure_contained_path,
     file_lock,
@@ -65,6 +70,7 @@ from .http_util import (
 )
 from .lean_syntax import (
     extract_lean_imports,
+    extract_lean_imports_preamble,
     match_lean_char_literal,
     match_lean_raw_string,
     strip_lean_comments,
@@ -88,8 +94,9 @@ _FC_IMPORT_RE = re.compile(
 _COMPANION_404_TTL_SEC = 300.0
 _AGENT_BRIEF_CACHE_TTL_SEC = 300.0
 _SCRATCH_DESK_CHECK_TTL_SEC = 60.0
-_CATALOG_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, dict[str, Any]]]] = {}
-_CATALOG_CACHE_LOCK = threading.Lock()
+_FC_MOD_IMPORTS_CACHE: dict[str, tuple[tuple[int, int], list[str]]] = {}
+_FC_MOD_IMPORTS_CACHE_MAX = 512
+_FC_MOD_IMPORTS_LOCK = threading.Lock()
 _COMPANION_404_CACHE: dict[tuple[str, str], float] = {}
 _COMPANION_404_LOCK = threading.Lock()
 _LINT_BASE_CACHE: dict[tuple[str, str, tuple[tuple[str, int, int], ...]], tuple[float, str]] = {}
@@ -390,7 +397,18 @@ def index_track_upstream_statement(
                     except OSError:
                         break
                     oid = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).hexdigest()
-                    if tree.stdout.rstrip("\r\n") == f"100644 blob {oid}\t{rel}":
+                    tree_line = tree.stdout.rstrip("\r\n")
+                    matched_blob = tree_line == f"100644 blob {oid}\t{rel}"
+                    if not matched_blob and b"\r\n" in data:
+                        hash_res = run_managed_subprocess(
+                            [git_bin, "-C", str(oma_dir), "hash-object", "--", rel],
+                            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+                            timeout=10,
+                        )
+                        if hash_res.returncode == 0 and not hash_res.timed_out:
+                            clean_oid = (hash_res.stdout or "").strip()
+                            matched_blob = tree_line == f"100644 blob {clean_oid}\t{rel}"
+                    if matched_blob:
                         last_res = run_managed_subprocess(
                             [git_bin, "-C", str(oma_dir), "add", "--sparse", "--", rel], timeout=10,
                         )
@@ -485,34 +503,7 @@ def _record_companion_404(cfg: FleetConfig, url: str) -> None:
 
 
 def _load_catalog_entry(oma_dir: Path, root_id: str) -> dict | None:
-    cat_path = oma_dir / "data" / "catalog.json"
-    cache_key = os.path.normcase(os.path.abspath(str(cat_path)))
-    try:
-        st = cat_path.stat()
-    except OSError:
-        with _CATALOG_CACHE_LOCK:
-            _CATALOG_CACHE.pop(cache_key, None)
-        return None
-    stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
-    with _CATALOG_CACHE_LOCK:
-        cached = _CATALOG_CACHE.get(cache_key)
-        if cached is not None and cached[0] == stat_key:
-            return cached[1].get(root_id)
-    try:
-        raw = json.loads(cat_path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
-        items = raw if isinstance(raw, list) else raw.get("problems", [])
-        index: dict[str, dict[str, Any]] = {}
-        if isinstance(items, list):
-            for it in items:
-                if isinstance(it, dict):
-                    item_id = str(it.get("id", ""))
-                    if item_id and item_id not in index:
-                        index[item_id] = it
-    except Exception:
-        return None
-    with _CATALOG_CACHE_LOCK:
-        _CATALOG_CACHE[cache_key] = (stat_key, index)
-    return index.get(root_id)
+    return load_catalog_index(oma_dir).get(root_id)
 
 
 def prerequisite_chain(target_id: str) -> tuple[str, list[str]]:
@@ -557,9 +548,45 @@ def _extract_fc_modules(files: list[Path], extra_module: str = "") -> list[str]:
             txt = fp.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for mod in extract_lean_imports(txt):
+        for mod in extract_lean_imports_preamble(txt):
             _add(mod)
     return mods
+
+
+def _read_fc_module_imports_cached(lean_cand: Path) -> list[str]:
+    """Return cached `FormalConjectures.*` preamble imports keyed by `(st_mtime_ns, st_size)`."""
+    try:
+        st = lean_cand.lstat()
+    except OSError:
+        return []
+    stat_key = (st.st_mtime_ns, st.st_size)
+    cache_key = os.path.normcase(os.path.abspath(str(lean_cand)))
+    with _FC_MOD_IMPORTS_LOCK:
+        cached = _FC_MOD_IMPORTS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stat_key:
+            return list(cached[1])
+    try:
+        txt = lean_cand.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    fc_mods = [m for m in extract_lean_imports_preamble(txt) if m.startswith("FormalConjectures.")]
+    with _FC_MOD_IMPORTS_LOCK:
+        _FC_MOD_IMPORTS_CACHE.pop(cache_key, None)
+        while len(_FC_MOD_IMPORTS_CACHE) >= _FC_MOD_IMPORTS_CACHE_MAX:
+            _FC_MOD_IMPORTS_CACHE.pop(next(iter(_FC_MOD_IMPORTS_CACHE)), None)
+        _FC_MOD_IMPORTS_CACHE[cache_key] = (stat_key, fc_mods)
+    return list(fc_mods)
+
+
+def _has_symlink_component(root: Path, rel_parts: tuple[str, ...]) -> bool:
+    cur = root
+    if is_link_or_junction(cur):
+        return True
+    for part in rel_parts:
+        cur = cur / part
+        if is_link_or_junction(cur):
+            return True
+    return False
 
 
 def _fc_toolchains_match(dir_a: Path, dir_b: Path) -> bool:
@@ -592,52 +619,117 @@ def _copy_fc_module_artifacts(src_fc: Path, dst_fc: Path, mod: str) -> bool:
     except OSError:
         return False
     stem = src_ol.stem
+    escaped_stem = glob.escape(stem)
     copied_any = False
-    for sub_root in (Path(".lake/build/lib/lean"), Path(".lake/build/ir")):
-        sdir = src_fc / sub_root / rel_ol.parent
-        ddir = dst_fc / sub_root / rel_ol.parent
+    src_build = src_fc / ".lake" / "build"
+    dst_build = dst_fc / ".lake" / "build"
+    if is_link_or_junction(src_fc / ".lake") or is_link_or_junction(src_build):
+        return False
+    if is_link_or_junction(dst_fc / ".lake") or is_link_or_junction(dst_build):
+        return False
+    try:
+        src_build_res = src_build.resolve()
+        dst_build_res = dst_build.resolve()
+    except (OSError, RuntimeError):
+        return False
+
+    for sub_parts in (("lib", "lean"), ("ir",)):
+        parent_parts = (*sub_parts, *rel_ol.parent.parts)
+        sdir = src_build.joinpath(*parent_parts)
+        ddir = dst_build.joinpath(*parent_parts)
         if not sdir.is_dir():
             continue
-        for src_f in sdir.glob(f"{stem}.*"):
-            if not src_f.is_file() or is_link_or_junction(src_f):
+        if _has_symlink_component(src_build, parent_parts) or _has_symlink_component(dst_build, parent_parts):
+            continue
+        try:
+            if not sdir.resolve().is_relative_to(src_build_res):
+                continue
+            if not ddir.resolve().is_relative_to(dst_build_res):
+                continue
+        except (OSError, RuntimeError):
+            continue
+        for src_f in sdir.glob(f"{escaped_stem}.*"):
+            dst_f = ddir / src_f.name
+            if not src_f.is_file() or is_link_or_junction(src_f) or is_link_or_junction(dst_f):
                 continue
             try:
+                if not src_f.resolve().is_relative_to(src_build_res):
+                    continue
+                if not dst_f.resolve().is_relative_to(dst_build_res):
+                    continue
                 if src_f.stat().st_size == 0:
                     continue
-                if _copy_if_changed(src_f, ddir / src_f.name):
+                if _copy_if_changed(src_f, dst_f):
                     copied_any = True
             except OSError:
                 continue
     return copied_any
 
 
-def _sync_fc_modules_from_shared(src_fc: Path, dst_fc: Path, mods: list[str]) -> None:
-    """Copy missing `FormalConjectures.*` `.olean`s and transitive FC deps from `src_fc` to `dst_fc`."""
+def _sync_fc_modules_from_shared(
+    src_fc: Path,
+    dst_fc: Path,
+    mods: list[str],
+    *,
+    force_sync: bool = False,
+    dep_graph: dict[str, list[str]] | None = None,
+) -> list[str]:
+    """Copy missing or stale `FormalConjectures.*` `.olean`s and transitive FC deps from `src_fc` to `dst_fc`."""
     queue = list(mods)
     seen: set[Path] = set()
+    ordered_mods: list[str] = []
     max_modules = 256
+    try:
+        src_res = src_fc.resolve()
+        dst_res = dst_fc.resolve()
+    except (OSError, RuntimeError):
+        return ordered_mods
     while queue and len(seen) < max_modules:
         mod = queue.pop(0)
         rel_lean = _module_to_rel_path(mod, ".lean")
         if not rel_lean.parts or rel_lean in seen:
             continue
         seen.add(rel_lean)
+        ordered_mods.append(mod)
         dst_ol = _safe_fc_olean_path(dst_fc, mod)
         src_ol = _safe_fc_olean_path(src_fc, mod)
-        if src_ol is not None and src_ol.is_file() and (dst_ol is None or not dst_ol.is_file() or dst_ol.stat().st_size == 0):
-            _copy_fc_module_artifacts(src_fc, dst_fc, mod)
+        if src_ol is not None and dst_ol is not None and src_ol.is_file():
+            need_copy = force_sync
+            if not need_copy:
+                try:
+                    src_st = src_ol.stat()
+                    if src_st.st_size > 0:
+                        if not dst_ol.is_file():
+                            need_copy = True
+                        else:
+                            dst_st = dst_ol.stat()
+                            need_copy = (
+                                dst_st.st_size == 0
+                                or src_st.st_size != dst_st.st_size
+                                or src_st.st_mtime_ns > dst_st.st_mtime_ns
+                            )
+                except OSError:
+                    need_copy = True
+            if need_copy:
+                _copy_fc_module_artifacts(src_fc, dst_fc, mod)
+        if dep_graph is not None and mod in dep_graph:
+            queue.extend(dep_graph[mod])
+            continue
         lean_cand = src_fc / rel_lean
         if not lean_cand.is_file():
             lean_cand = dst_fc / rel_lean
-        if lean_cand.is_file():
+        deps: list[str] = []
+        if lean_cand.is_file() and not is_link_or_junction(lean_cand):
             try:
-                if lean_cand.resolve().is_relative_to(src_fc.resolve()) or lean_cand.resolve().is_relative_to(dst_fc.resolve()):
-                    txt = lean_cand.read_text(encoding="utf-8", errors="replace")
-                    for mod_name in extract_lean_imports(txt):
-                        if mod_name.startswith("FormalConjectures."):
-                            queue.append(mod_name)
-            except OSError:
-                pass
+                lr = lean_cand.resolve()
+                if lr.is_relative_to(src_res) or lr.is_relative_to(dst_res):
+                    deps = _read_fc_module_imports_cached(lean_cand)
+            except (OSError, RuntimeError):
+                deps = []
+        if dep_graph is not None:
+            dep_graph[mod] = deps
+        queue.extend(deps)
+    return ordered_mods
 
 
 def _snapshot_fc_oleans(fc_dir: Path) -> dict[str, tuple[int, int]]:
@@ -705,15 +797,8 @@ def _acquire_fc_lake_lock(lock_path: Path, *, timeout_sec: float, stale_sec: flo
             try:
                 meta = json.loads(raw, parse_constant=reject_json_constant)
                 if isinstance(meta, dict):
-                    owner_limit = eff_stale
-                    raw_owner_stale = meta.get("stale_sec")
-                    if (
-                        isinstance(raw_owner_stale, (int, float))
-                        and not isinstance(raw_owner_stale, bool)
-                        and math.isfinite(raw_owner_stale)
-                    ):
-                        owner_limit = max(owner_limit, float(raw_owner_stale))
-                    return (not lock_owner_is_alive(meta)) or age > owner_limit
+                    # Never reap a verified-live build owner even past the nominal stale limit.
+                    return not lock_owner_is_alive(meta)
             except Exception:
                 return age > 15.0
         return age > 15.0
@@ -723,7 +808,7 @@ def _acquire_fc_lake_lock(lock_path: Path, *, timeout_sec: float, stale_sec: flo
         payload=payload,
         is_stale_fn=_is_stale,
         timeout_sec=max(1.0, float(timeout_sec)),
-        poll_sec=0.25,
+        poll_sec=1.5,
     )
     if fd is None:
         return None
@@ -758,14 +843,15 @@ def ensure_fc_imports_built(
     except (OSError, RuntimeError):
         use_shared_cache = False
 
+    dep_graph: dict[str, list[str]] = {}
     if use_shared_cache:
-        _sync_fc_modules_from_shared(shared_fc, fc_dir, missing)
+        _sync_fc_modules_from_shared(shared_fc, fc_dir, missing, dep_graph=dep_graph)
         missing = _missing_fc_modules(fc_dir, mods)
         if not missing:
             return 0
 
     budget = compute_budget(cfg.aggressiveness, overrides=cfg.data.get("resources"))
-    env = cfg.resolve_elan_env()
+    env = cfg.resolve_elan_env(clean_secrets=True)
     env["LEAN_NUM_THREADS"] = str(budget.lean_threads)
     lake_bin = cfg.resolve_lake(env)
     if not lake_bin:
@@ -774,7 +860,10 @@ def ensure_fc_imports_built(
 
     timeout = _bounded_int_setting(cfg, "resources", "compile_timeout_sec", 600)
     wait_timeout = _bounded_int_setting(cfg, "resources", "slot_wait_timeout_sec", 900)
-    lock_root = shared_fc if shared_fc.is_dir() else fc_dir
+    lock_root = shared_fc if use_shared_cache else fc_dir
+    if is_link_or_junction(lock_root / ".lake"):
+        print(f"ERROR: refusing symlink/junction .lake directory under {lock_root}", file=sys.stderr)
+        return 2
     lock_path = lock_root / ".lake" / "oma_lake_build_fc.lock"
     norm_w = normalize_worker_id(worker, allow_empty=True)
 
@@ -792,7 +881,7 @@ def ensure_fc_imports_built(
 
     try:
         if use_shared_cache:
-            _sync_fc_modules_from_shared(shared_fc, fc_dir, missing)
+            _sync_fc_modules_from_shared(shared_fc, fc_dir, missing, dep_graph=dep_graph)
         still_missing = _missing_fc_modules(fc_dir, mods)
         if not still_missing:
             return 0
@@ -803,6 +892,7 @@ def ensure_fc_imports_built(
             label=f"fc-build:{norm_w or worker}",
             priority="interactive",
             worker=norm_w,
+            allow_budget_reload=True,
         )
         try:
             gate.acquire()
@@ -810,8 +900,12 @@ def ensure_fc_imports_built(
             print(f"ERROR: {exc}", file=sys.stderr)
             return 124
         try:
+            budget = gate.budget
+            env["LEAN_NUM_THREADS"] = str(budget.lean_threads)
+            rss_cap_mb = derive_rss_cap_mb(min(budget.lean_memory_mb, mem_max), verify=False)
+
             if use_shared_cache:
-                _sync_fc_modules_from_shared(shared_fc, fc_dir, still_missing)
+                _sync_fc_modules_from_shared(shared_fc, fc_dir, still_missing, dep_graph=dep_graph)
             still_missing = _missing_fc_modules(fc_dir, mods)
             if not still_missing:
                 return 0
@@ -825,7 +919,6 @@ def ensure_fc_imports_built(
                 )
             )
             build_dir = shared_fc if can_build_shared else fc_dir
-            pre_snap = _snapshot_fc_oleans(shared_fc) if can_build_shared else {}
 
             t0 = time.monotonic()
             joined = " ".join(still_missing)
@@ -854,20 +947,13 @@ def ensure_fc_imports_built(
                 return res.returncode
 
             if can_build_shared:
-                post_snap = _snapshot_fc_oleans(shared_fc)
-                shared_lib = shared_fc / ".lake" / "build" / "lib" / "lean"
-                dst_lib = fc_dir / ".lake" / "build" / "lib" / "lean"
-                for rel_posix, meta in post_snap.items():
-                    if pre_snap.get(rel_posix) != meta:
-                        src_ol = shared_lib / rel_posix
-                        dst_ol = dst_lib / rel_posix
-                        try:
-                            if src_ol.resolve().is_relative_to(shared_lib.resolve()) and dst_ol.resolve().is_relative_to(dst_lib.resolve()):
-                                mod_guess = ".".join(Path(rel_posix).with_suffix("").parts)
-                                _copy_fc_module_artifacts(shared_fc, fc_dir, mod_guess)
-                        except (OSError, RuntimeError):
-                            continue
-                _sync_fc_modules_from_shared(shared_fc, fc_dir, still_missing)
+                _sync_fc_modules_from_shared(
+                    shared_fc,
+                    fc_dir,
+                    still_missing,
+                    force_sync=True,
+                    dep_graph=dep_graph,
+                )
 
             print(f"[ok] Built {joined} in {time.monotonic() - t0:.1f}s")
         finally:
@@ -877,16 +963,24 @@ def ensure_fc_imports_built(
     return 0
 
 
-def _run_merged_lint(oma_dir: Path, fc_dir: Path, mod_label: str) -> tuple[int, str]:
+def _run_merged_lint(
+    oma_dir: Path,
+    fc_dir: Path,
+    mod_label: str,
+    *,
+    cfg: FleetConfig | None = None,
+) -> tuple[int, str]:
     """Run upstream `tools/lint.py --merged` before unsandboxed Lean compilation of downloaded modules."""
     lint_py = oma_dir / "tools" / "lint.py"
     if not lint_py.is_file():
         if (oma_dir / ".git").exists():
             return 2, f"ERROR: tools/lint.py missing in {oma_dir}; refusing unsandboxed compile of {mod_label}."
         return 0, ""
+    lint_env = cfg.resolve_elan_env(clean_secrets=True) if cfg is not None else build_clean_subprocess_env(os.environ)
     res = run_managed_subprocess(
         [sys.executable, "-I", "-X", "utf8", str(lint_py), "--merged", str(fc_dir), mod_label],
         cwd=oma_dir,
+        env=lint_env,
         timeout=120,
     )
     out = (res.stdout + "\n" + res.stderr).strip()
@@ -1228,6 +1322,43 @@ def _acquire_target_lease(cfg: FleetConfig, oma_dir: Path, fc_dir: Path, target_
         print(f"[lease] Desk lease unavailable ({err_code or 'error'}): {out[:200]}")
 
 
+def _has_fresh_open_helper_rescue(cfg: FleetConfig, problem_id: str, att_ent: dict[str, Any]) -> bool:
+    """Return True if an open helper rescue exists with no active attempt note newer than its creation."""
+    try:
+        from . import rescue as rescue_mod
+
+        bundle = rescue_mod.get_rescue_bundle(cfg, problem_id)
+    except Exception:
+        return False
+    if not isinstance(bundle, dict) or str(bundle.get("status") or "").strip().lower() != "open":
+        return False
+    proven = _count_bundle_metric(bundle, ("proven_helper_count", "proven_helpers", "proven_count", "proven_lemmas"))
+    if proven < 1:
+        return False
+    created_ep = 0.0
+    raw_cr = bundle.get("created_epoch")
+    if isinstance(raw_cr, (int, float)) and not isinstance(raw_cr, bool) and math.isfinite(raw_cr):
+        created_ep = float(raw_cr)
+    now_ep = time.time()
+    for note in att_ent.get("notes") or []:
+        if not isinstance(note, dict):
+            continue
+        cd = note.get("cooldown_until_epoch")
+        ts_ep = note.get("ts_epoch")
+        if (
+            isinstance(cd, (int, float))
+            and not isinstance(cd, bool)
+            and math.isfinite(cd)
+            and float(cd) > now_ep
+            and isinstance(ts_ep, (int, float))
+            and not isinstance(ts_ep, bool)
+            and math.isfinite(ts_ep)
+            and float(ts_ep) > created_ep
+        ):
+            return False
+    return True
+
+
 def stage_target(
     cfg: FleetConfig,
     worker: str,
@@ -1300,6 +1431,32 @@ def stage_target(
                 file=sys.stderr,
             )
             return RC_SKIP_LISTED
+        attempt_idx = load_attempt_notes_index(cfg)
+        att_ent = attempt_idx.get(pid)
+        if att_ent and att_ent.get("active_cooldown") and not _has_fresh_open_helper_rescue(cfg, pid, att_ent):
+            rem_min = max(1, int(round((float(att_ent["cooldown_until_epoch"]) - time.time()) / 60.0)))
+            print(
+                f"STAGE_REFUSED: ATTEMPT_COOLDOWN for {pid} ({att_ent['attempts']} prior attempt(s); {rem_min}m remaining).",
+                file=sys.stderr,
+            )
+            return RC_SKIP_LISTED
+        try:
+            from .safety_triggers import find_safety_trigger_block
+
+            st_hit = find_safety_trigger_block(
+                cfg,
+                pid,
+                harness=cfg.worker_harness(w),
+                model=cfg.worker_model(w),
+            )
+        except Exception:
+            st_hit = None
+        if st_hit is not None:
+            print(
+                f"STAGE_REFUSED: SAFETY_TRIGGER active for {pid} ({st_hit.get('trigger_type', 'safety')}).",
+                file=sys.stderr,
+            )
+            return RC_TIER3_BLOCKED
         if acquire_lease:
             print(
                 f"STAGE_REFUSED: refusing acquire_lease=True for {pid} because worker '{w}' does not own {pid}.lock.",
@@ -1323,7 +1480,15 @@ def stage_target(
 
     root_id, reds = prerequisite_chain(pid)
     encoded_root = urllib.parse.quote(root_id, safe="")
-    cat_entry = _load_catalog_entry(oma, root_id) or _load_catalog_entry(cfg.paths.oma_root, root_id)
+    cat_entry = _load_catalog_entry(oma, root_id)
+    if cat_entry is None:
+        same_oma = False
+        try:
+            same_oma = oma.resolve() == cfg.paths.oma_root.resolve()
+        except (OSError, RuntimeError):
+            same_oma = False
+        if not same_oma:
+            cat_entry = _load_catalog_entry(cfg.paths.oma_root, root_id)
     in_catalog = cat_entry is not None
     to_compile: list[tuple[str, Path, Path, bool]] = []
     staged_sources: list[Path] = []
@@ -1463,7 +1628,15 @@ def stage_target(
                             solver_n = str(n.get("solver") or "?")
                             ts_n = str(n.get("ts") or "")
                             note_txt = str(n.get("note") or "").strip()
-                            lines.append(f"- **[{src_p}]** by `{solver_n}` ({ts_n}): {note_txt}")
+                            extras: list[str] = []
+                            ba_txt = str(n.get("breaks_at") or "").strip()
+                            sv_txt = str(n.get("salvage") or "").strip()
+                            if ba_txt and ba_txt not in note_txt:
+                                extras.append(f"breaks_at: {ba_txt}")
+                            if sv_txt and sv_txt not in note_txt:
+                                extras.append(f"salvage: {sv_txt}")
+                            rendered = f"{note_txt} | {' | '.join(extras)}" if (note_txt and extras) else (note_txt or " | ".join(extras))
+                            lines.append(f"- **[{src_p}]** by `{solver_n}` ({ts_n}): {rendered}")
                         atomic_write_text(notes_p, "\n".join(lines) + "\n")
                         newest = str(prior_notes[0].get("note") or "").strip()[:180]
                         print(
@@ -1478,12 +1651,17 @@ def stage_target(
     if acquire_lease:
         _acquire_target_lease(cfg, oma, fc, pid)
 
-    # 4. Build any missing FormalConjectures.* prerequisites when local compute may run
+    # 4. Build any missing FormalConjectures.* prerequisites only when the selected backend is local.
+    # Remote backends (including fallback_local=True) verify/build FC imports only if local fallback executes.
     cat_mod = str(cat_entry.get("module") or "") if cat_entry else ""
-    if compile_oleans and backend_uses_local_compute(cfg) and fc.is_dir():
+    is_local_backend = backend.name == "local"
+    fc_mods_by_src: dict[Path, list[str]] = {}
+    if compile_oleans and is_local_backend and fc.is_dir():
         fc_scan_files = list(staged_sources)
         if hydrated_draft is not None:
             fc_scan_files.append(hydrated_draft)
+        for sf in fc_scan_files:
+            fc_mods_by_src[sf] = _extract_fc_modules([sf])
         fc_rc = ensure_fc_imports_built(cfg, w, fc, fc_scan_files, catalog_module=cat_mod)
         if fc_rc != 0:
             return fc_rc
@@ -1532,7 +1710,14 @@ def stage_target(
                         ol_bad = True
                 if not ol_bad:
                     extra_mod = cat_mod if lbl.startswith("OMAStatements.") else ""
-                    for fc_mod in _extract_fc_modules([src], extra_module=extra_mod):
+                    src_fc_mods = fc_mods_by_src.get(src)
+                    if src_fc_mods is None:
+                        src_fc_mods = _extract_fc_modules([src])
+                        fc_mods_by_src[src] = src_fc_mods
+                    mods_to_check = list(src_fc_mods)
+                    if extra_mod and extra_mod.startswith("FormalConjectures.") and extra_mod not in mods_to_check:
+                        mods_to_check.append(extra_mod)
+                    for fc_mod in mods_to_check:
                         fc_ol = _safe_fc_olean_path(fc, fc_mod)
                         if fc_ol is not None and fc_ol.is_file():
                             if ol_st.st_mtime_ns < fc_ol.stat().st_mtime_ns:
@@ -1551,7 +1736,7 @@ def stage_target(
     # 6. Lint merged modules before unsandboxed compilation and compile via ComputeBackend (strictly ordered prereqs)
     timeout_sec = _bounded_int_setting(cfg, "resources", "compile_timeout_sec", 600)
     for lbl, src, ol in stale:
-        mrc, mout = _run_merged_lint(oma, fc, lbl)
+        mrc, mout = _run_merged_lint(oma, fc, lbl, cfg=cfg)
         if mrc != 0:
             print(f"ERROR: tools/lint.py --merged rejected {lbl} (exit {mrc}):\n{mout}", file=sys.stderr)
             return mrc
@@ -1572,6 +1757,8 @@ def stage_target(
                     olean_out=ol,
                     extra_args=("-DautoImplicit=true", "-DrelaxedAutoImplicit=true"),
                     prerequisites=prior_by_label[lbl],
+                    fc_imports_verified=is_local_backend,
+                    catalog_module=cat_mod if lbl.startswith("OMAStatements.") else "",
                 )
             )
         if cres.exit_code != 0:
@@ -1579,7 +1766,14 @@ def stage_target(
             if cres.output:
                 print(cres.output[:2000], file=sys.stderr)
             return cres.exit_code
-        print(f"[ok] {lbl} built in {cres.elapsed_sec:.1f}s")
+        isolated_path = getattr(cres, "olean_isolated_path", None)
+        if isolated_path:
+            print(
+                f"[isolated] {lbl} compiled in {cres.elapsed_sec:.1f}s "
+                f"(cross-platform .olean isolated at {isolated_path})"
+            )
+        else:
+            print(f"[ok] {lbl} built in {cres.elapsed_sec:.1f}s")
 
     log_event(cfg, w, "stage", target=pid, built=len(stale))
     return 0
@@ -1664,7 +1858,7 @@ def run_upstream_lint(
     except ValueError:
         rel = target_file.resolve().as_posix()
 
-    env = cfg.resolve_elan_env()
+    env = build_clean_subprocess_env(os.environ)
     if lint_base is None:
         git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
         resolved_base = _resolve_lint_base_cached(cfg.paths.oma_root, git_bin) or _resolve_lint_base_cached(
@@ -1781,6 +1975,15 @@ def _production_area_with_oma(
     cfg: FleetConfig | None = None,
 ) -> tuple[str, Path | None]:
     """Return `(area, owning_oma_dir)` across `oma_dir` and all worker/root `open-math-agents/` dirs."""
+    prod_names = ("proofs", "reductions", "statements")
+    if not any(part in prod_names for part in abs_file.parts):
+        if not is_link_or_junction(abs_file):
+            try:
+                res_parts = abs_file.resolve().parts
+            except (OSError, RuntimeError):
+                res_parts = ()
+            if not any(part in prod_names for part in res_parts):
+                return "", None
     for cand_oma in _candidate_oma_dirs(oma_dir, cfg=cfg):
         area = _match_production_area_in_oma(cand_oma, abs_file)
         if area:
@@ -1984,8 +2187,9 @@ def compile_lean_file(
                     print("=" * 72)
                     return 4
 
-    # Auto-build missing FormalConjectures.* imports if `stage` was skipped or local fallback may run
-    if backend_uses_local_compute(cfg) and fc.is_dir():
+    # Auto-build missing FormalConjectures.* imports only when the selected backend is local.
+    is_local_backend = backend.name == "local"
+    if is_local_backend and fc.is_dir():
         fc_rc = ensure_fc_imports_built(cfg, w, fc, [abs_file])
         if fc_rc != 0:
             return fc_rc
@@ -2005,6 +2209,7 @@ def compile_lean_file(
                 oma_dir=oma,
                 max_heartbeats=max_heartbeats,
                 timeout_sec=_bounded_int_setting(cfg, "resources", "compile_timeout_sec", 600),
+                fc_imports_verified=is_local_backend,
             )
         )
     from .backends import format_lean_diagnostics

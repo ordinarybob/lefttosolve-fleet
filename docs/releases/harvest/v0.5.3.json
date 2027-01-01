@@ -1,0 +1,212 @@
+{
+  "schema_version": 1,
+  "version": "0.5.3",
+  "since_tag": "v0.5.2",
+  "harvested_utc": "2027-01-01T02:24:50Z",
+  "sources_checked": {
+    "docs_diff": {
+      "AGENTS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 1577,
+        "workspace_only_headings": []
+      },
+      "docs/LEAN4_PATTERNS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 24130,
+        "workspace_only_headings": [
+          "### 26. Opaque / `Classical.choose` Encapsulation for Symbolic `Fin`/`Finset`/`Multiset.dedup` `whnf` Blowup",
+          "### 41. Check whether the split leaves any integer in range"
+        ]
+      },
+      "docs/FLEET_SOP.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -2422,
+        "workspace_only_headings": [
+          "## 3. Fast Lean Authoring & Compilation Loop (Hard Cap: 20 Minutes; 35m for `>= 30 pt` Tree Closers)"
+        ]
+      },
+      "docs/ANTI_PATTERNS.md": {
+        "present_in_workspace": false
+      },
+      "prompts/SOLVER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -2485,
+        "workspace_only_headings": [
+          "## Primary Workflow: `lts-fleet` MCP Tools (with CLI Fallback)"
+        ]
+      },
+      "prompts/OVERSEER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -2619,
+        "workspace_only_headings": [
+          "### Step 4 — Systemic Step-Back & Subtraction Audit"
+        ]
+      },
+      "prompts/AGENT_INSTRUCTIONS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -3862,
+        "workspace_only_headings": [
+          "## Primary MCP Tools (`lts-fleet mcp`)"
+        ]
+      }
+    },
+    "systematization_ledger": {
+      "present": true,
+      "fixes": 47,
+      "harvests": 55,
+      "categories": [
+        "released_draft",
+        "milestone_stall",
+        "downstream_limit_parity",
+        "prerequisite_build",
+        "remote_backend_toolchain",
+        "first_send_checkout_lock",
+        "sparse_statement_index",
+        "active_send_lock_reap",
+        "Prime-rich intervals via residue-class L-series comparison (Pattern 27)",
+        "mcp_transport_timeout",
+        "sparse_index_lookup_timeout",
+        "remote_backend_lease_race",
+        "staging",
+        "remote_backend_compile_timeout",
+        "open_pr_overlap",
+        "Construct an accumulation point from frequent blocks of carries (Pattern 28)",
+        "Prove sibling goals with one induction and check the interfaces first (Pattern…",
+        "split_root_discovery",
+        "Encode real addition tables by rational row spans (Pattern 30)",
+        "unsplit_shortlist_truncation",
+        "closing_targets_windows_unicode",
+        "duplicate_unsplit_previews",
+        "remote_backend_setup_refusal",
+        "pending_statement_pr_mismatch",
+        "repeated_unsplit_restart_scans",
+        "codex_windows_sandbox_startup",
+        "retained_claim_after_release",
+        "remote_backend_secondary_catalogs",
+        "Reuse one polynomial evaluation across many blocks (Pattern 31)",
+        "Cancel cross terms by translating within a hyperplane (Pattern 32)",
+        "codex_submitter_prerequisite_sync",
+        "Certify an interval of cycles with one insertion tree (Pattern 33)",
+        "Fix the LCM with two divisors and fill the remaining sum (Pattern 34)",
+        "Pin down an integer quotient before checking parity (Pattern 35)",
+        "Check many exponents with one packed row (Pattern 36)",
+        "Force a token boundary with a long run of zeros (Pattern 37)",
+        "Force agreement along an infinite orbit (Pattern 38)",
+        "Check a residue restriction against coprimality (Pattern 39)",
+        "Check a case split against inherited hypotheses (Pattern 40)",
+        "Check whether the split leaves any integer in range (Pattern 41)"
+      ]
+    },
+    "reap": {
+      "present": true,
+      "totals": {
+        "events_scanned": 20000,
+        "skips_scanned": 117,
+        "raced_scanned": 271,
+        "results_scanned": 1189,
+        "submit_ok": 217,
+        "skips": 117,
+        "raced": 315,
+        "submit_fail": 87
+      },
+      "failure_categories": [
+        {
+          "category": "compile_fail",
+          "count": 764
+        },
+        {
+          "category": "submit_fail",
+          "count": 111
+        },
+        {
+          "category": "false_or_misstated",
+          "count": 81
+        },
+        {
+          "category": "oom_or_memory",
+          "count": 49
+        },
+        {
+          "category": "reported_elsewhere",
+          "count": 18
+        },
+        {
+          "category": "unregistered_4th",
+          "count": 14
+        },
+        {
+          "category": "approach_barrier",
+          "count": 6
+        },
+        {
+          "category": "size_or_cert_budget",
+          "count": 3
+        },
+        {
+          "category": "rate_limit_429",
+          "count": 1
+        }
+      ],
+      "scratch_patterns": [
+        {
+          "pattern": "lean_code_generator",
+          "files": 21
+        },
+        {
+          "pattern": "decide_kernel_cert",
+          "files": 6
+        }
+      ]
+    },
+    "dev_health": {
+      "present": true,
+      "status": "warn",
+      "finding_count": 3,
+      "finding_kinds": [
+        "REFRESHER_SLOW",
+        "API_RATE_LIMIT_BURST",
+        "SUBMITTER_FAIL_SPIKE"
+      ]
+    },
+    "workspace_extras": {
+      "present": true,
+      "files": [
+        "windows/closing_targets.py",
+        "windows/local_orphan_guard.ps1",
+        "windows/restore_prerequisite.py",
+        "windows/save_released_draft.py"
+      ]
+    },
+    "privacy_scan": {
+      "files_scanned": 122,
+      "passed": true,
+      "host_env_checked": true
+    },
+    "agents_md_audit": {
+      "passed": true,
+      "issues": [],
+      "files_checked": [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "prompts/AGENT_INSTRUCTIONS.md"
+      ]
+    }
+  },
+  "absorbed": [
+    "Added scoped safety_triggers, Wedge Mode gridlock recovery, ANTI_PATTERNS catalog, and Cargo Pack v1.3.0",
+    "Hardened Lean syntax/axiom soundness checks, remote SSH/HTTP/hybrid backends, and Windows launcher/orphan guard",
+    "Enforced positive 23-tool --role solver MCP allowlist, Claude path deny rules, and Codex offline-by-default",
+    "Made Tray Quit stop all daemons, CLI overseers, and running CLI solver pool workers (and added lts-fleet down --all)",
+    "Fixed Armada coordinator auth, locking, failover, UI Armada schemas, profile_sync parsing, and 525-test suite parity"
+  ],
+  "deferred": [
+    "Full multi-host Armada remote execution wiring & HTTP verification waves (tracked in docs/specs/v054_roadmap.md)",
+    "Option B Claude Code OS-level sandboxing & narrower shell command allowlists (tracked in docs/specs/v054_roadmap.md)"
+  ]
+}

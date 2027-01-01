@@ -4,15 +4,18 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
 from .config import (
     FleetConfig,
+    atomic_write_bytes,
     atomic_write_text,
     file_lock,
     is_link_or_junction,
@@ -26,6 +29,9 @@ from .resources import run_managed_subprocess
 
 _EVENTS_ROTATE_BYTES = 4 * 1024 * 1024  # 4 MiB
 _EVENTS_KEEP_ARCHIVES = 3
+_EVENTS_MAX_PAYLOAD_BYTES = 64 * 1024
+_HEARTBEAT_MAX_PAYLOAD_BYTES = 64 * 1024
+_MAX_ENV_MESSAGE_BYTES = 16 * 1024
 _BUS_ROTATE_BYTES = 512 * 1024  # 512 KiB
 _BUS_KEEP_ARCHIVES = 1
 _BUS_MAX_SUMMARY_BYTES = 1024
@@ -34,8 +40,14 @@ _BUS_MAX_META_BYTES = 64
 _JSONL_LOCK_TIMEOUT_SEC = 5.0
 _MAX_ROTATED_ARCHIVES_SCAN = 10
 _TAIL_SKEW_TOLERANCE_SEC = 60.0
-_TAIL_OUT_OF_ORDER_STREAK = 8
+# Allow moderate out-of-order bursts (e.g. NTP adjustments or cross-host clock drift) before halting backward tail scan.
+_TAIL_OUT_OF_ORDER_STREAK = 64
 _INBOX_ACKED_RETENTION_SEC = 7 * 86400
+_INBOX_CACHE_LOCK = threading.Lock()
+_INBOX_FILE_CACHE_MAX = 2048
+_INBOX_FILE_CACHE: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
+_UNIX_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_REPARSE_POINT_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _NON_WORKER_HEARTBEAT_IDS = frozenset({"fleet", "overseer", "daemon_ctl", "refresher", "hygiene"})
 
 FEED_EVENT_KINDS: frozenset[str] = frozenset(
@@ -84,6 +96,97 @@ FEED_EVENT_KINDS: frozenset[str] = frozenset(
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _epoch_to_utc_iso(ts_epoch: float) -> str:
+    return datetime.fromtimestamp(ts_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_utc_epoch(raw_ts: Any) -> float | None:
+    """Parse an ISO-8601 timestamp into UTC epoch seconds (Python 3.10+ safe, naive treated as UTC)."""
+    if not isinstance(raw_ts, str):
+        return None
+    s = raw_ts.strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    if "." in s:
+        # Normalize arbitrary fractional-second widths so Python 3.10 fromisoformat accepts them.
+        head, tail = s.split(".", 1)
+        frac_end = 0
+        while frac_end < len(tail) and tail[frac_end].isdigit():
+            frac_end += 1
+        frac = tail[:frac_end]
+        rest = tail[frac_end:]
+        if frac:
+            frac = (frac + "000000")[:6]
+            s = f"{head}.{frac}{rest}"
+        else:
+            s = f"{head}{rest}"
+    try:
+        dt = datetime.fromisoformat(s)
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        # Subtracting epoch avoids platform-specific datetime.timestamp() errors on pre-1970 dates.
+        return float((dt - _UNIX_EPOCH_UTC).total_seconds())
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _open_reg_nofollow_nonblock(path: Path) -> BinaryIO:
+    """Open an existing regular file without following symlinks/junctions or blocking on FIFOs."""
+    p = Path(path)
+    if is_link_or_junction(p.parent) or is_link_or_junction(p):
+        raise OSError(f"Refusing to open symlink/junction path: {p}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(str(p), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing to open non-regular file: {p}")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _open_jsonl_append_nofollow(path: Path) -> BinaryIO:
+    """Open or create a regular JSONL file for binary append without following symlinks or blocking on FIFOs."""
+    p = Path(path)
+    if is_link_or_junction(p.parent) or is_link_or_junction(p):
+        raise OSError(f"Refusing to open symlink/junction path: {p}")
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | os.O_APPEND
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(str(p), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing to open non-regular file: {p}")
+        return os.fdopen(fd, "a+b")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def _sanitize_json_value(val: Any, _seen: set[int] | None = None) -> Any:
@@ -172,28 +275,69 @@ def _write_ephemeral_text(path: Path, text: str) -> None:
 
 
 def _rotate_jsonl_locked(path: Path, *, max_bytes: int, backups: int) -> None:
-    """Rotate `path` -> `.1` -> ... -> `.{backups}` while the caller holds the sidecar lock."""
+    """Rotate `path` -> `.1` -> ... -> `.{backups}` safely while the caller holds the sidecar lock."""
     if max_bytes <= 0 or backups <= 0:
         return
-    if is_link_or_junction(path):
+    if is_link_or_junction(path.parent) or is_link_or_junction(path):
         raise ValueError(f"Refusing to rotate symlink/junction: {path}")
     if not path.is_file():
         return
-    for idx in range(backups, 0, -1):
-        src = path.with_name(f"{path.name}.{idx}")
-        if is_link_or_junction(src):
-            raise ValueError(f"Refusing to rotate through symlink/junction: {src}")
-        if idx == backups:
-            src.unlink(missing_ok=True)
-        elif src.is_file():
-            dst = path.with_name(f"{path.name}.{idx + 1}")
-            if is_link_or_junction(dst):
-                raise ValueError(f"Refusing to rotate through symlink/junction: {dst}")
-            replace_with_retry(src, dst)
+    for idx in range(1, backups + 1):
+        arch = path.with_name(f"{path.name}.{idx}")
+        if is_link_or_junction(arch):
+            raise ValueError(f"Refusing to rotate through symlink/junction: {arch}")
+
     dst_first = path.with_name(f"{path.name}.1")
-    if is_link_or_junction(dst_first):
-        raise ValueError(f"Refusing to rotate through symlink/junction: {dst_first}")
-    replace_with_retry(path, dst_first)
+    if backups == 1:
+        replace_with_retry(path, dst_first)
+        return
+
+    nonce = f"{os.getpid()}.{uuid.uuid4().hex[:6]}"
+    staging = path.with_name(f".{path.name}.{nonce}.rot.tmp")
+    oldest_bak = path.with_name(f".{path.name}.{nonce}.old.tmp")
+    if is_link_or_junction(staging) or is_link_or_junction(oldest_bak):
+        raise ValueError(f"Refusing to rotate through symlink/junction staging path for: {path}")
+
+    # Stage active file first so a rename failure leaves all existing archives untouched.
+    replace_with_retry(path, staging)
+    oldest_path = path.with_name(f"{path.name}.{backups}")
+    saved_oldest = False
+    shifted: list[tuple[Path, Path]] = []
+    try:
+        if oldest_path.is_file():
+            replace_with_retry(oldest_path, oldest_bak)
+            saved_oldest = True
+        for idx in range(backups - 1, 0, -1):
+            src = path.with_name(f"{path.name}.{idx}")
+            if src.is_file():
+                dst = path.with_name(f"{path.name}.{idx + 1}")
+                replace_with_retry(src, dst)
+                shifted.append((src, dst))
+        replace_with_retry(staging, dst_first)
+    except BaseException:
+        for src, dst in reversed(shifted):
+            try:
+                if dst.is_file():
+                    replace_with_retry(dst, src)
+            except OSError:
+                pass
+        if saved_oldest:
+            try:
+                if oldest_bak.is_file():
+                    replace_with_retry(oldest_bak, oldest_path)
+            except OSError:
+                pass
+        try:
+            if staging.is_file() and not path.exists():
+                replace_with_retry(staging, path)
+        except OSError:
+            pass
+        raise
+    if saved_oldest:
+        try:
+            oldest_bak.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def append_jsonl_locked(
@@ -205,16 +349,20 @@ def append_jsonl_locked(
 ) -> None:
     """Append one strict UTF-8 JSON line under a sidecar OS lock, with optional atomic rotation."""
     p = Path(path)
-    if is_link_or_junction(p):
+    if is_link_or_junction(p.parent) or is_link_or_junction(p):
         raise ValueError(f"Refusing to append to symlink/junction: {p}")
     sanitized = _sanitize_json_value(record)
     payload = (json.dumps(sanitized, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
     p.parent.mkdir(parents=True, exist_ok=True)
+    if is_link_or_junction(p.parent) or is_link_or_junction(p):
+        raise ValueError(f"Refusing to append to symlink/junction: {p}")
     lock_path = p.with_name(p.name + ".lock")
+    if is_link_or_junction(lock_path):
+        raise ValueError(f"Refusing to lock symlink/junction: {lock_path}")
     with file_lock(lock_path, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
         if not have_lock:
             raise TimeoutError(f"Timed out acquiring JSONL lock: {lock_path}")
-        if is_link_or_junction(p):
+        if is_link_or_junction(p.parent) or is_link_or_junction(p):
             raise ValueError(f"Refusing to append to symlink/junction: {p}")
         if max_bytes > 0 and backups > 0 and p.is_file():
             cur_size = p.stat().st_size
@@ -224,7 +372,7 @@ def append_jsonl_locked(
                 except OSError:
                     # Windows readers can briefly hold FILE_SHARE_READ-only handles; skip rotation rather than dropping the event.
                     pass
-        with p.open("a+b") as f:
+        with _open_jsonl_append_nofollow(p) as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
             prefix = b""
@@ -242,21 +390,22 @@ def append_jsonl(path: Path, obj: dict[str, Any]) -> None:
     append_jsonl_locked(path, obj)
 
 
-def _maybe_rotate_events(path: Path) -> None:
-    p = Path(path)
-    if is_link_or_junction(p) or not p.is_file():
-        return
-    try:
-        if p.stat().st_size < _EVENTS_ROTATE_BYTES:
-            return
-        lock_path = p.with_name(p.name + ".lock")
-        with file_lock(lock_path, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
-            if not have_lock or is_link_or_junction(p) or not p.is_file():
-                return
-            if p.stat().st_size >= _EVENTS_ROTATE_BYTES:
-                _rotate_jsonl_locked(p, max_bytes=_EVENTS_ROTATE_BYTES, backups=_EVENTS_KEEP_ARCHIVES)
-    except (OSError, ValueError):
-        pass
+def _cap_redacted_mapping(
+    raw_map: dict[str, Any],
+    max_bytes: int,
+) -> tuple[dict[str, Any], bool, int]:
+    """Sanitize, redact, and bound a mapping so its serialized JSON stays within `max_bytes`."""
+    cleaned = redact_mapping(_sanitize_json_value(raw_map))
+    if not isinstance(cleaned, dict):
+        cleaned = {}
+    encoded = json.dumps(cleaned, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return cleaned, False, len(encoded)
+    preview = _truncate_utf8_text(
+        redact_text_secrets(encoded.decode("utf-8", errors="replace")),
+        min(512, max(64, max_bytes // 8)),
+    )
+    return {"preview": preview}, True, len(encoded)
 
 
 def log_event(
@@ -267,15 +416,24 @@ def log_event(
     touch_hb: bool = True,
     **fields: Any,
 ) -> None:
-    """Append a structured telemetry event and optionally refresh the worker's heartbeat."""
+    """Append a bounded, redacted telemetry event and optionally refresh the worker's heartbeat."""
     w = normalize_worker_id(worker) if worker else "fleet"
+    now_ep = round(time.time(), 6)
+    now_iso = _epoch_to_utc_iso(now_ep)
+    safe_kind = redact_text_secrets(str(kind or ""))
+    safe_fields, truncated, orig_bytes = _cap_redacted_mapping(fields, _EVENTS_MAX_PAYLOAD_BYTES)
     rec: dict[str, Any] = {
-        "ts": utc_now_iso(),
-        "ts_epoch": round(time.time(), 6),
+        "ts": now_iso,
+        "ts_epoch": now_ep,
         "worker": w,
-        "kind": kind,
+        "kind": safe_kind,
     }
-    rec.update(fields)
+    for k, v in safe_fields.items():
+        if k not in ("ts", "ts_epoch", "worker", "kind"):
+            rec[k] = v
+    if truncated:
+        rec["_truncated"] = True
+        rec["_original_bytes"] = orig_bytes
     try:
         append_jsonl_locked(
             cfg.paths.events_file,
@@ -287,19 +445,40 @@ def log_event(
         pass
 
     if touch_hb and w and w not in _NON_WORKER_HEARTBEAT_IDS:
-        touch_heartbeat(cfg, w, kind=kind, **fields)
+        hb_fields = {k: v for k, v in safe_fields.items() if k not in ("ts", "ts_epoch", "worker", "kind")}
+        touch_heartbeat(cfg, w, _ts_epoch=now_ep, _ts_iso=now_iso, kind=safe_kind, **hb_fields)
 
 
-def touch_heartbeat(cfg: FleetConfig, worker: str, **meta: Any) -> None:
+def touch_heartbeat(
+    cfg: FleetConfig,
+    worker: str,
+    *,
+    _ts_epoch: float | None = None,
+    _ts_iso: str | None = None,
+    **meta: Any,
+) -> None:
     w = normalize_worker_id(worker, allow_empty=False)
     hb = cfg.paths.heartbeats_dir / f"{w}.json"
-    payload = {"worker": w, "ts": utc_now_iso(), "ts_epoch": round(time.time(), 3)}
-    payload.update({k: v for k, v in meta.items() if k not in ("worker", "ts", "ts_epoch")})
+    now_ep = round(time.time(), 6) if _ts_epoch is None else round(float(_ts_epoch), 6)
+    now_iso = _epoch_to_utc_iso(now_ep) if not _ts_iso else str(_ts_iso)
+    safe_meta, truncated, orig_bytes = _cap_redacted_mapping(meta, _HEARTBEAT_MAX_PAYLOAD_BYTES)
+    payload: dict[str, Any] = {"worker": w, "ts": now_iso, "ts_epoch": now_ep}
+    payload.update({k: v for k, v in safe_meta.items() if k not in ("worker", "ts", "ts_epoch")})
+    if truncated:
+        payload["_truncated"] = True
+        payload["_original_bytes"] = orig_bytes
     try:
         sanitized = _sanitize_json_value(payload)
         _write_ephemeral_text(hb, json.dumps(sanitized, separators=(",", ":"), allow_nan=False) + "\n")
     except (OSError, ValueError, TypeError):
         pass
+
+
+def _record_epoch(obj: dict[str, Any]) -> float | None:
+    ep = _parse_ts_epoch(obj)
+    if ep is not None:
+        return ep
+    return parse_iso_utc_epoch(obj.get("ts"))
 
 
 def _tail_jsonl_file(
@@ -309,6 +488,7 @@ def _tail_jsonl_file(
     max_lines: int = 5000,
     strict_gt: bool = False,
     predicate: Callable[[dict[str, Any]], bool] | None = None,
+    seen_inodes: set[tuple[int, int]] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Read JSONL dict entries backward from EOF in 64 KiB chunks.
 
@@ -316,7 +496,7 @@ def _tail_jsonl_file(
     `max_lines` was filled or consecutive timestamps fell strictly below the skew window.
     """
     p = Path(path)
-    if max_lines <= 0 or is_link_or_junction(p) or not p.is_file():
+    if max_lines <= 0 or is_link_or_junction(p.parent) or is_link_or_junction(p) or not p.is_file():
         return [], False
     chunk_size = 65536
     collected: list[dict[str, Any]] = []
@@ -335,7 +515,7 @@ def _tail_jsonl_file(
         if not isinstance(obj, dict):
             return False
         if since_epoch > 0.0:
-            ts_e = _parse_ts_epoch(obj)
+            ts_e = _record_epoch(obj)
             if ts_e is None:
                 return False
             out_of_window = (ts_e <= since_epoch) if strict_gt else (ts_e < since_epoch)
@@ -356,7 +536,14 @@ def _tail_jsonl_file(
         return False
 
     try:
-        with p.open("rb") as f:
+        with _open_reg_nofollow_nonblock(p) as f:
+            if seen_inodes is not None:
+                st = os.fstat(f.fileno())
+                ino_key = (st.st_dev, st.st_ino)
+                if ino_key != (0, 0):
+                    if ino_key in seen_inodes:
+                        return [], False
+                    seen_inodes.add(ino_key)
             f.seek(0, os.SEEK_END)
             pos = f.tell()
             carry = b""
@@ -390,18 +577,18 @@ def _read_jsonl_rotated_impl(
     max_archives: int = _MAX_ROTATED_ARCHIVES_SCAN,
 ) -> list[dict[str, Any]]:
     p = Path(path)
-    if max_lines <= 0 or is_link_or_junction(p):
+    if max_lines <= 0 or is_link_or_junction(p.parent) or is_link_or_junction(p):
         return []
     candidates: list[Path] = [p]
     for idx in range(1, max(0, max_archives) + 1):
         arch = p.with_name(f"{p.name}.{idx}")
-        if is_link_or_junction(arch):
+        if is_link_or_junction(arch) or not arch.is_file():
+            # Keep scanning past a missing index so an interrupted shift never hides older archives.
             continue
-        if not arch.is_file():
-            break
         candidates.append(arch)
 
     chunks_newest_first: list[list[dict[str, Any]]] = []
+    seen_inodes: set[tuple[int, int]] = set()
     remaining = max_lines
     for cand in candidates:
         if remaining <= 0:
@@ -412,6 +599,7 @@ def _read_jsonl_rotated_impl(
             max_lines=remaining,
             strict_gt=strict_gt,
             predicate=predicate,
+            seen_inodes=seen_inodes,
         )
         if part:
             chunks_newest_first.append(part)
@@ -430,12 +618,14 @@ def read_jsonl_rotated(
     *,
     max_lines: int = 2000,
     since_epoch: float = 0.0,
+    max_archives: int = _MAX_ROTATED_ARCHIVES_SCAN,
 ) -> list[dict[str, Any]]:
     """Read recent dict records across rotated JSONL generations (`.1` .. `.N` then `path`)."""
     return _read_jsonl_rotated_impl(
         path,
         max_lines=max_lines,
         since_epoch=since_epoch,
+        max_archives=max_archives,
     )
 
 
@@ -447,6 +637,8 @@ def _tail_lines_from_eof(path: Path, *, since_epoch: float = 0.0, max_lines: int
 
 def read_events(cfg: FleetConfig, since_epoch: float = 0.0, max_lines: int = 5000) -> list[dict[str, Any]]:
     """Read recent telemetry events across current and rotated archive logs."""
+    if is_link_or_junction(cfg.paths.claims_dir):
+        return []
     return _read_jsonl_rotated_impl(
         cfg.paths.events_file,
         since_epoch=since_epoch,
@@ -462,7 +654,15 @@ def _worker_inbox_dirs(cfg: FleetConfig, w: str) -> tuple[Path, Path]:
 
 def _maildir_has_link(cfg: FleetConfig, w: str) -> bool:
     base = cfg.paths.inbox_dir / w
-    for d in (cfg.paths.inbox_dir, base, base / "new", base / "acked", base / "quarantine", base / "tmp"):
+    for d in (
+        cfg.paths.claims_dir,
+        cfg.paths.inbox_dir,
+        base,
+        base / "new",
+        base / "acked",
+        base / "quarantine",
+        base / "tmp",
+    ):
         if is_link_or_junction(d):
             return True
     return False
@@ -521,10 +721,11 @@ def post_inbox_message(
     msg_path = new_dir / f"{msg_id}.json"
     if is_link_or_junction(msg_path):
         raise ValueError(f"Refusing to write Maildir message through symlink/junction: {msg_path}")
+    now_ep = round(time.time(), 6)
     rec = {
         "id": msg_id,
-        "ts": utc_now_iso(),
-        "ts_epoch": round(time.time(), 3),
+        "ts": _epoch_to_utc_iso(now_ep),
+        "ts_epoch": now_ep,
         "sender": sender,
         "worker": w,
         "severity": severity,
@@ -570,11 +771,16 @@ def post_inbox_message(
             )
             rec["nudge_hook_skipped"] = "untrusted_workspace"
             return rec
-        argv = [str(a) for a in argv_raw]
+        if not all(isinstance(a, str) and a and "\x00" not in a for a in argv_raw):
+            err_msg = "invalid nudge_command_argv: entries must be non-empty NUL-free strings"
+            print(f"[warn] overseer.nudge_command_argv skipped: {err_msg}", file=sys.stderr)
+            log_event(cfg, event_actor, "nudge_hook_fail", touch_hb=False, target_worker=w, error=err_msg)
+            return rec
+        argv = list(argv_raw)
         env = os.environ.copy()
         env["LTS_WORKER"] = w
         env["LTS_SEVERITY"] = severity
-        env["LTS_MESSAGE"] = message.strip()
+        env["LTS_MESSAGE"] = _truncate_utf8_text(message.strip(), _MAX_ENV_MESSAGE_BYTES)
         try:
             proc = run_managed_subprocess(
                 argv,
@@ -594,7 +800,8 @@ def post_inbox_message(
                     error=err_tail,
                 )
             elif proc.returncode != 0:
-                err_tail = ((proc.stderr or "") + " " + (proc.stdout or "")).strip()[:200]
+                raw_tail = ((proc.stderr or "") + " " + (proc.stdout or "")).strip()
+                err_tail = redact_text_secrets(raw_tail)[:200]
                 print(f"[warn] overseer.nudge_command_argv exited {proc.returncode}: {err_tail}", file=sys.stderr)
                 log_event(
                     cfg,
@@ -606,8 +813,9 @@ def post_inbox_message(
                     error=err_tail,
                 )
         except Exception as exc:
-            print(f"[warn] overseer.nudge_command_argv failed: {exc}", file=sys.stderr)
-            log_event(cfg, event_actor, "nudge_hook_fail", touch_hb=False, target_worker=w, error=str(exc)[:200])
+            err_exc = redact_text_secrets(str(exc))[:200]
+            print(f"[warn] overseer.nudge_command_argv failed: {err_exc}", file=sys.stderr)
+            log_event(cfg, event_actor, "nudge_hook_fail", touch_hb=False, target_worker=w, error=err_exc)
     return rec
 
 
@@ -634,39 +842,87 @@ def _read_legacy_jsonl_inbox(cfg: FleetConfig, w: str, unread_only: bool) -> lis
     return out
 
 
-def read_inbox(cfg: FleetConfig, worker: str, unread_only: bool = True) -> list[dict[str, Any]]:
+def _scan_maildir_json(directory: Path) -> list[tuple[int, str, Path, int]]:
+    """Return `(mtime_ns, name, path, size)` for regular non-link `.json` entries in `directory`."""
+    if is_link_or_junction(directory) or not directory.is_dir():
+        return []
+    out: list[tuple[int, str, Path, int]] = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".json"):
+                    continue
+                try:
+                    if entry.is_symlink():
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if getattr(st, "st_file_attributes", 0) & _REPARSE_POINT_ATTR:
+                    continue
+                out.append((st.st_mtime_ns, name, Path(entry.path), st.st_size))
+    except OSError:
+        return []
+    return out
+
+
+def _read_inbox_file_cached(fp: Path, mtime_ns: int, size: int) -> dict[str, Any] | None:
+    key = os.path.normcase(str(fp))
+    with _INBOX_CACHE_LOCK:
+        cached = _INBOX_FILE_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return dict(cached[2]) if cached[2] is not None else None
+    if is_link_or_junction(fp):
+        return None
+    obj: dict[str, Any] | None = None
+    try:
+        with _open_reg_nofollow_nonblock(fp) as fh:
+            parsed = json.loads(fh.read().decode("utf-8", errors="replace"))
+        if isinstance(parsed, dict):
+            obj = parsed
+    except (OSError, ValueError, TypeError, RecursionError):
+        obj = None
+    with _INBOX_CACHE_LOCK:
+        if len(_INBOX_FILE_CACHE) >= _INBOX_FILE_CACHE_MAX and key not in _INBOX_FILE_CACHE:
+            _INBOX_FILE_CACHE.pop(next(iter(_INBOX_FILE_CACHE)))
+        _INBOX_FILE_CACHE[key] = (mtime_ns, size, obj)
+    return dict(obj) if obj is not None else None
+
+
+def _inbox_sort_key(m: dict[str, Any]) -> tuple[float, str, str]:
+    ep = _record_epoch(m)
+    ts_s = m.get("ts") if isinstance(m.get("ts"), str) else ""
+    mid = m.get("id") if isinstance(m.get("id"), str) else ""
+    return (ep if ep is not None else 0.0, ts_s, mid)
+
+
+def read_inbox(
+    cfg: FleetConfig,
+    worker: str,
+    unread_only: bool = True,
+    *,
+    limit: int = 0,
+) -> list[dict[str, Any]]:
     w = normalize_worker_id(worker, allow_empty=False)
     if _maildir_has_link(cfg, w):
         return []
     new_dir, acked_dir = _worker_inbox_dirs(cfg, w)
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    acked_stems: set[str] = set()
-    if acked_dir.is_dir():
-        for afp in acked_dir.glob("*.json"):
-            if not is_link_or_junction(afp):
-                acked_stems.add(afp.stem)
+    max_items = int(limit) if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else 0
 
-    # Scan acked/ before new/ when reading all messages so acked state wins on crash duplicates
-    dirs = [new_dir] if unread_only else [acked_dir, new_dir]
-    for d in dirs:
-        if not d.is_dir() or is_link_or_junction(d):
-            continue
-        is_acked_dir = d == acked_dir
-        for fp in sorted(d.glob("*.json")):
-            if is_link_or_junction(fp):
-                continue
-            if unread_only and fp.stem in acked_stems:
-                continue
-            try:
-                obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-            except Exception:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            if is_acked_dir:
-                obj["acked"] = True
-            if unread_only and obj.get("acked"):
+    acked_entries = _scan_maildir_json(acked_dir)
+    new_entries = _scan_maildir_json(new_dir)
+    if unread_only:
+        acked_stems = {name[:-5] for _, name, _, _ in acked_entries}
+        candidates = [(mt, name, fp, sz, False) for mt, name, fp, sz in new_entries if name[:-5] not in acked_stems]
+        candidates.sort(key=lambda row: row[1])
+        for mt, name, fp, sz, _ in candidates:
+            obj = _read_inbox_file_cached(fp, mt, sz)
+            if obj is None or obj.get("acked"):
                 continue
             raw_id = obj.get("id")
             mid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else fp.stem
@@ -674,6 +930,41 @@ def read_inbox(cfg: FleetConfig, worker: str, unread_only: bool = True) -> list[
                 continue
             seen_ids.add(mid)
             items.append(obj)
+    elif max_items > 0:
+        # Read newest files first and prefer acked/ over new/ on crash duplicates.
+        combined = [(mt, 1, name, fp, sz, True) for mt, name, fp, sz in acked_entries]
+        combined.extend((mt, 0, name, fp, sz, False) for mt, name, fp, sz in new_entries)
+        combined.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+        for mt, _, _, fp, sz, is_acked_dir in combined:
+            obj = _read_inbox_file_cached(fp, mt, sz)
+            if obj is None:
+                continue
+            if is_acked_dir:
+                obj["acked"] = True
+            raw_id = obj.get("id")
+            mid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else fp.stem
+            if mid in seen_ids:
+                continue
+            seen_ids.add(mid)
+            items.append(obj)
+            if len(items) >= max_items:
+                break
+    else:
+        for entries, is_acked_dir in ((acked_entries, True), (new_entries, False)):
+            entries_sorted = sorted(entries, key=lambda row: row[1])
+            for mt, _, fp, sz in entries_sorted:
+                obj = _read_inbox_file_cached(fp, mt, sz)
+                if obj is None:
+                    continue
+                if is_acked_dir:
+                    obj["acked"] = True
+                raw_id = obj.get("id")
+                mid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else fp.stem
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                items.append(obj)
+
     # Seamless backward-compatible read for any legacy `<w>.jsonl` messages
     for obj in _read_legacy_jsonl_inbox(cfg, w, unread_only=unread_only):
         raw_id = obj.get("id")
@@ -683,13 +974,42 @@ def read_inbox(cfg: FleetConfig, worker: str, unread_only: bool = True) -> list[
         if mid:
             seen_ids.add(mid)
         items.append(obj)
-    items.sort(
-        key=lambda m: (
-            m.get("ts") if isinstance(m.get("ts"), str) else "",
-            m.get("id") if isinstance(m.get("id"), str) else "",
-        )
-    )
+    items.sort(key=_inbox_sort_key)
+    if max_items > 0 and len(items) > max_items:
+        items = items[-max_items:]
     return items
+
+
+def prune_acked_inbox(cfg: FleetConfig, *, max_age_sec: float = _INBOX_ACKED_RETENTION_SEC) -> int:
+    """Prune aged `claims/inbox/*/acked/*.json` files independently of `ack_inbox()`."""
+    inbox_dir = cfg.paths.inbox_dir
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(inbox_dir) or not inbox_dir.is_dir():
+        return 0
+    cutoff = time.time() - max(60.0, float(max_age_sec))
+    removed = 0
+    try:
+        worker_dirs = sorted(inbox_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return 0
+    for wdir in worker_dirs:
+        if is_link_or_junction(wdir) or not wdir.is_dir():
+            continue
+        acked_dir = wdir / "acked"
+        if is_link_or_junction(acked_dir) or not acked_dir.is_dir():
+            continue
+        for _, _, fp, _ in _scan_maildir_json(acked_dir):
+            if is_link_or_junction(fp):
+                continue
+            try:
+                st = fp.lstat()
+                if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                    fp.unlink(missing_ok=True)
+                    with _INBOX_CACHE_LOCK:
+                        _INBOX_FILE_CACHE.pop(os.path.normcase(str(fp)), None)
+                    removed += 1
+            except OSError:
+                continue
+    return removed
 
 
 def ack_inbox(cfg: FleetConfig, worker: str, msg_ids: list[str] | None = None) -> int:
@@ -700,8 +1020,10 @@ def ack_inbox(cfg: FleetConfig, worker: str, msg_ids: list[str] | None = None) -
     base = cfg.paths.inbox_dir / w
     new_dir, acked_dir = _worker_inbox_dirs(cfg, w)
     quarantine_dir = base / "quarantine"
-    has_id_filter = bool(msg_ids)
+    has_id_filter = msg_ids is not None
     id_set = {m.strip() for m in (msg_ids or []) if isinstance(m, str) and m.strip()}
+    if has_id_filter and not id_set:
+        return 0
     acked = 0
 
     if new_dir.is_dir():
@@ -723,7 +1045,7 @@ def ack_inbox(cfg: FleetConfig, worker: str, msg_ids: list[str] | None = None) -
                         obj = json.loads(raw_text)
                     except FileNotFoundError:
                         continue
-                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
                         _quarantine_maildir_file(fp, quarantine_dir)
                         continue
                     except OSError:
@@ -751,6 +1073,9 @@ def ack_inbox(cfg: FleetConfig, worker: str, msg_ids: list[str] | None = None) -
                         continue
                     except OSError:
                         continue
+                    with _INBOX_CACHE_LOCK:
+                        _INBOX_FILE_CACHE.pop(os.path.normcase(str(fp)), None)
+                        _INBOX_FILE_CACHE.pop(os.path.normcase(str(dst)), None)
                     acked += 1
                     obj["acked"] = True
                     obj["acked_ts"] = utc_now_iso()
@@ -768,8 +1093,11 @@ def ack_inbox(cfg: FleetConfig, worker: str, msg_ids: list[str] | None = None) -
                     if is_link_or_junction(old_fp):
                         continue
                     try:
-                        if old_fp.stat().st_mtime < cutoff:
+                        st = old_fp.lstat()
+                        if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
                             old_fp.unlink(missing_ok=True)
+                            with _INBOX_CACHE_LOCK:
+                                _INBOX_FILE_CACHE.pop(os.path.normcase(str(old_fp)), None)
                     except OSError:
                         pass
         except (OSError, ValueError):
@@ -777,14 +1105,19 @@ def ack_inbox(cfg: FleetConfig, worker: str, msg_ids: list[str] | None = None) -
 
     # Migrate any legacy `<w>.jsonl` rows under a sidecar lock while preserving unparseable lines verbatim
     legacy = cfg.paths.inbox_dir / f"{w}.jsonl"
-    if not is_link_or_junction(cfg.paths.inbox_dir) and not is_link_or_junction(legacy) and legacy.is_file():
+    if (
+        not is_link_or_junction(cfg.paths.claims_dir)
+        and not is_link_or_junction(cfg.paths.inbox_dir)
+        and not is_link_or_junction(legacy)
+        and legacy.is_file()
+    ):
         legacy_lock = legacy.with_name(legacy.name + ".lock")
         if not is_link_or_junction(legacy_lock):
             try:
                 with file_lock(legacy_lock, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
                     if have_lock and not is_link_or_junction(legacy) and legacy.is_file():
                         out_lines: list[str] = []
-                        changed = False
+                        legacy_acked = 0
                         for line in legacy.read_text(encoding="utf-8", errors="replace").splitlines():
                             if not line.strip():
                                 continue
@@ -801,15 +1134,15 @@ def ack_inbox(cfg: FleetConfig, worker: str, msg_ids: list[str] | None = None) -
                             if not obj.get("acked") and (not has_id_filter or (mid and mid in id_set)):
                                 obj["acked"] = True
                                 obj["acked_ts"] = utc_now_iso()
-                                acked += 1
-                                changed = True
+                                legacy_acked += 1
                                 out_lines.append(
                                     json.dumps(_sanitize_json_value(obj), separators=(",", ":"), allow_nan=False) + "\n"
                                 )
                             else:
                                 out_lines.append(line + "\n")
-                        if changed:
+                        if legacy_acked > 0:
                             atomic_write_text(legacy, "".join(out_lines))
+                            acked += legacy_acked
             except (OSError, ValueError):
                 pass
 
@@ -872,10 +1205,13 @@ def publish_bus_event(
             ),
         }
 
+    if is_link_or_junction(cfg.paths.claims_dir):
+        raise ValueError(f"Refusing to publish bus event through symlink/junction claims dir: {cfg.paths.claims_dir}")
+    now_ep = round(time.time(), 6)
     rec: dict[str, Any] = {
         "id": uuid.uuid4().hex[:12],
-        "ts": utc_now_iso(),
-        "ts_epoch": round(time.time(), 6),
+        "ts": _epoch_to_utc_iso(now_ep),
+        "ts_epoch": now_ep,
         "source_harness": clean_source,
         "event_type": clean_event_type,
         "summary": clean_summary,
@@ -903,11 +1239,16 @@ def read_bus_events(
     cfg: FleetConfig,
     *,
     since_epoch: float = 0.0,
+    after_id: str | None = None,
+    strict_gt: bool = True,
     event_types: set[str] | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     """Read recent cross-harness bus events via bounded EOF tail reading across rotated logs."""
+    if is_link_or_junction(cfg.paths.claims_dir):
+        return []
     allowed = {str(t).upper() for t in event_types} if event_types else None
+    cursor_id = after_id.strip() if isinstance(after_id, str) and after_id.strip() else ""
 
     def _matches(obj: dict[str, Any]) -> bool:
         if allowed is not None:
@@ -917,20 +1258,32 @@ def read_bus_events(
         return True
 
     max_lines = limit if limit > 0 else 10000
-    return _read_jsonl_rotated_impl(
+    eff_strict = False if cursor_id else bool(strict_gt)
+    rows = _read_jsonl_rotated_impl(
         cfg.paths.armada_bus_file,
-        max_lines=max_lines,
+        max_lines=max_lines + (1 if cursor_id else 0),
         since_epoch=since_epoch,
-        strict_gt=True,
+        strict_gt=eff_strict,
         predicate=_matches if allowed is not None else None,
         max_archives=_BUS_KEEP_ARCHIVES,
     )
+    if cursor_id:
+        for idx in range(len(rows) - 1, -1, -1):
+            if str(rows[idx].get("id") or "").strip() == cursor_id:
+                rows = rows[idx + 1 :]
+                break
+        else:
+            if since_epoch > 0.0:
+                rows = [r for r in rows if (_record_epoch(r) or 0.0) > since_epoch]
+        if len(rows) > max_lines:
+            rows = rows[-max_lines:]
+    return rows
 
 
 def rotate_events_if_needed(cfg: FleetConfig) -> bool:
     """Rotate claims/events.jsonl under its sidecar lock if at/above `_EVENTS_ROTATE_BYTES`."""
     p = cfg.paths.events_file
-    if is_link_or_junction(p) or not p.is_file():
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(p.parent) or is_link_or_junction(p) or not p.is_file():
         return False
     try:
         if p.stat().st_size < _EVENTS_ROTATE_BYTES:
@@ -939,7 +1292,7 @@ def rotate_events_if_needed(cfg: FleetConfig) -> bool:
         if is_link_or_junction(lock_path):
             return False
         with file_lock(lock_path, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
-            if not have_lock or is_link_or_junction(p) or not p.is_file():
+            if not have_lock or is_link_or_junction(p.parent) or is_link_or_junction(p) or not p.is_file():
                 return False
             if p.stat().st_size >= _EVENTS_ROTATE_BYTES:
                 _rotate_jsonl_locked(p, max_bytes=_EVENTS_ROTATE_BYTES, backups=_EVENTS_KEEP_ARCHIVES)
@@ -947,6 +1300,36 @@ def rotate_events_if_needed(cfg: FleetConfig) -> bool:
     except (OSError, ValueError):
         pass
     return False
+
+
+def _filter_bus_lines(
+    raw_lines: list[bytes],
+    *,
+    dry_cutoff: float,
+    max_cutoff: float,
+) -> list[bytes]:
+    kept: list[bytes] = []
+    for raw_ln in raw_lines:
+        stripped = raw_ln.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped.decode("utf-8", errors="replace"))
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ep_f = _record_epoch(obj)
+        if ep_f is None:
+            continue
+        et = str(obj.get("event_type") or "").upper()
+        if et in ("POOL_DRY", "QUEUE_EXHAUSTED"):
+            if ep_f < dry_cutoff:
+                continue
+        elif ep_f < max_cutoff:
+            continue
+        kept.append(raw_ln)
+    return kept
 
 
 def compact_armada_bus(
@@ -957,51 +1340,62 @@ def compact_armada_bus(
     max_lines: int = 300,
     now: float | None = None,
 ) -> dict[str, int]:
-    """Age out stale POOL_DRY/QUEUE_EXHAUSTED advisories (2h TTL) and old bus rows atomically."""
+    """Age out stale POOL_DRY/QUEUE_EXHAUSTED advisories (2h TTL) and old bus rows atomically across active and `.1`."""
     p = cfg.paths.armada_bus_file
+    backup = p.with_name(f"{p.name}.1")
     empty = {"before": 0, "after": 0, "dropped": 0}
-    if is_link_or_junction(p) or not p.is_file():
+    if (
+        is_link_or_junction(cfg.paths.claims_dir)
+        or is_link_or_junction(p.parent)
+        or is_link_or_junction(p)
+        or is_link_or_junction(backup)
+    ):
+        return empty
+    if not p.is_file() and not backup.is_file():
         return empty
     lock_path = p.with_name(p.name + ".lock")
     if is_link_or_junction(lock_path):
         return empty
     cur_now = time.time() if now is None else float(now)
-    dry_cutoff = cur_now - max(0.0, float(dry_ttl_hours)) * 3600.0
     max_cutoff = cur_now - max(0.0, float(max_age_hours)) * 3600.0
+    dry_cutoff = max(cur_now - max(0.0, float(dry_ttl_hours)) * 3600.0, max_cutoff)
     try:
         with file_lock(lock_path, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
-            if not have_lock or is_link_or_junction(p) or not p.is_file():
+            if (
+                not have_lock
+                or is_link_or_junction(p.parent)
+                or is_link_or_junction(p)
+                or is_link_or_junction(backup)
+            ):
                 return empty
-            raw_lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-            n_before = len(raw_lines)
-            kept: list[str] = []
-            for ln in raw_lines:
-                try:
-                    obj = json.loads(ln)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                et = str(obj.get("event_type") or "").upper()
-                ep = obj.get("ts_epoch")
-                if not (isinstance(ep, (int, float)) and not isinstance(ep, bool) and math.isfinite(ep)):
-                    ts_s = str(obj.get("ts") or "").strip()
-                    try:
-                        ep = datetime.fromisoformat(ts_s.replace("Z", "+00:00")).timestamp() if ts_s else cur_now
-                    except ValueError:
-                        ep = cur_now
-                ep_f = float(ep)
-                if et in ("POOL_DRY", "QUEUE_EXHAUSTED"):
-                    if ep_f < dry_cutoff:
-                        continue
-                elif ep_f < max_cutoff:
-                    continue
-                kept.append(ln)
-            if max_lines > 0 and len(kept) > max_lines:
-                kept = kept[-max_lines:]
-            n_after = len(kept)
-            if n_after < n_before:
-                atomic_write_text(p, ("\n".join(kept) + "\n") if kept else "")
+            active_exists = p.is_file()
+            backup_exists = backup.is_file()
+            if not active_exists and not backup_exists:
+                return empty
+
+            active_raw = [ln for ln in p.read_bytes().splitlines() if ln.strip()] if active_exists else []
+            backup_raw = [ln for ln in backup.read_bytes().splitlines() if ln.strip()] if backup_exists else []
+            n_before_active = len(active_raw)
+            n_before_backup = len(backup_raw)
+
+            kept_active = _filter_bus_lines(active_raw, dry_cutoff=dry_cutoff, max_cutoff=max_cutoff)
+            kept_backup = _filter_bus_lines(backup_raw, dry_cutoff=dry_cutoff, max_cutoff=max_cutoff)
+            if max_lines > 0:
+                if len(kept_active) > max_lines:
+                    kept_active = kept_active[-max_lines:]
+                rem_backup = max(0, max_lines - len(kept_active))
+                if len(kept_backup) > rem_backup:
+                    kept_backup = kept_backup[-rem_backup:] if rem_backup > 0 else []
+
+            if active_exists and len(kept_active) < n_before_active:
+                atomic_write_bytes(p, (b"\n".join(kept_active) + b"\n") if kept_active else b"")
+            if backup_exists and len(kept_backup) < n_before_backup:
+                if kept_backup:
+                    atomic_write_bytes(backup, b"\n".join(kept_backup) + b"\n")
+                else:
+                    backup.unlink(missing_ok=True)
+            n_before = n_before_active + n_before_backup
+            n_after = len(kept_active) + len(kept_backup)
             return {"before": n_before, "after": n_after, "dropped": n_before - n_after}
     except (OSError, ValueError):
         return empty

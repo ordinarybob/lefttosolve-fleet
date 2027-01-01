@@ -1105,6 +1105,7 @@ class TestPhase2JsSerializerRoundTrip(unittest.TestCase):
                 "makeDefaultPool",
                 "validateAndCollectPools",
                 "normalizePoolForEditor",
+                "toEditablePoolWithBaseline",
                 "populateSettingsForm",
                 "readSettingsFormPayload",
                 "shellQuotePosix",
@@ -1138,6 +1139,7 @@ const numOrRaw = (id, fallback) => {
 };
 const setBackendProviderValue = (v) => setVal("set-backend-provider", v);
 const POOL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const EFFORT_UNSUPPORTED_HARNESSES = new Set(["gemini-cli", "grok-build"]);
 const getPoolBounds = (field, fallbackMin, fallbackMax) => {
   const b = state.settings && state.settings.validation_bounds && state.settings.validation_bounds.pools && state.settings.validation_bounds.pools[field];
   return {

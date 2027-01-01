@@ -36,6 +36,7 @@ from .config import (
     is_link_or_junction,
     is_valid_github_handle,
     normalize_worker_id,
+    redact_text_secrets,
     reject_json_constant,
 )
 from .events import read_bus_events, read_inbox, utc_now_iso
@@ -47,6 +48,7 @@ from .overseer import (
     _load_cached_batch_tsv,
     _overlap_seconds,
     _parse_iso_epoch,
+    _read_results_cached,
     clean_problem_id,
     compute_verified_solves_per_hour,
 )
@@ -67,12 +69,14 @@ _MAX_FUTURE_SKEW_SEC = 60.0
 _MAX_PROOFS_PAGES = 5
 MAX_KNOWN_CREDITED_IDS = 5000
 MAX_ARCHIVED_CREDITED_IDS = 100000
+MAX_POINTS_CACHE_ENTRIES = 5000
+_PROFILE_OVERALL_DEADLINE_SEC = 25.0
 _CREDITED_ARCHIVE_NAME = "credited_archive.json"
 
 _REDUCTION_STEP_RE = re.compile(r"\.R\d+(?:\.H\d+)?", re.I)
 _TAG_RE = re.compile(r"<[^>]+>")
 _RANK_RE = re.compile(
-    r"Board position.*?#([\d,]+)(?:.*?of\s+([\d,]+))?",
+    r"Board position(?:(?!</(?:p|div|li|tr|section|dd|span)>).){0,180}?#([\d,]+)(?:(?:(?!</(?:p|div|li|tr|section|dd)>).){0,80}?of\s+([\d,]+))?",
     re.I | re.S,
 )
 _POINTS_RE = re.compile(
@@ -84,7 +88,7 @@ _PROOFS_RE = re.compile(
     re.I | re.S,
 )
 _OPEN_SOLVED_RE = re.compile(
-    r"(?:Open problems solved|Open solved).*?<dd[^>]*>\s*<b>\s*([\d,]+)\s*</b>",
+    r"(?:Open problems solved|Open solved)\s*(?:</span>\s*)?</dt>\s*<dd[^>]*>\s*<b>\s*([\d,]+)\s*</b>",
     re.I | re.S,
 )
 _PT_WAIT_BLOCK_RE = re.compile(
@@ -112,17 +116,27 @@ _HELD_PROOFS_RE = re.compile(
     re.I | re.S,
 )
 _PROBLEM_HREF_PATH_RE = re.compile(r"^/p/([^#?]+)", re.I)
-_LEADING_INT_RE = re.compile(r"\b([\d,]+)\b")
+_WAIT_COUNT_RE = re.compile(
+    r"\b([\d,]+)\s*(?:sent|proofs?|submissions?|items?|pending|waiting|queued|checking|in\s+review|review(?:ing)?|held|on\s+hold|reductions?|steps?|checks?|left|more)\b",
+    re.I,
+)
+_EMPTY_PROOFS_RE = re.compile(
+    r"\b(?:no\s+(?:lean\s+)?proofs?\s+(?:yet|found|submitted)|nothing\s+yet|0\s+proofs?)\b",
+    re.I,
+)
 _NEXT_TEXT_RE = re.compile(
     r"^(?:next(?:\s+page)?(?:\s*[→›»>])?|older(?:\s+proofs)?|load\s+more|more(?:\s+proofs)?|[→›»>])$",
     re.I,
 )
 
 _STATUS_REJECT_TOKENS = frozenset(
-    {"rejected", "reject", "failed", "fail", "declined", "invalid", "disputed", "superseded", "duplicate", "error"}
+    {
+        "rejected", "reject", "failed", "fail", "declined", "invalid", "disputed",
+        "superseded", "duplicate", "error", "withdrawn", "cancelled", "canceled", "reverted",
+    }
 )
 _STATUS_PENDING_TOKENS = frozenset(
-    {"pending", "waiting", "wait", "verifying", "queued", "checking", "review"}
+    {"pending", "waiting", "wait", "verifying", "queued", "checking", "review", "submitted", "processing"}
 )
 _STATUS_HELD_TOKENS = frozenset({"held", "hold", "on-hold", "onhold", "step-held"})
 _STATUS_CREDITED_TOKENS = frozenset({"awarded", "credited", "accepted", "verified", "paid"})
@@ -134,7 +148,11 @@ _VOID_HTML_TAGS = frozenset(
 _STAGE_RANK = {"queued": 1, "uploading": 2, "sent": 3}
 
 _CATALOG_CACHE_LOCK = threading.Lock()
-_CATALOG_CACHE: dict[str, tuple[float, dict[str, int]]] = {}
+_CATALOG_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, int]]] = {}
+_FILE_JSON_CACHE_LOCK = threading.Lock()
+_FILE_JSON_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+_LOG_TAIL_CACHE_LOCK = threading.Lock()
+_LOG_TAIL_CACHE: dict[str, tuple[tuple[int, int, int], list[str]]] = {}
 
 _PROFILE_BACKOFF_LOCK = threading.Lock()
 _PROFILE_BACKOFF: dict[tuple[str, str], dict[str, Any]] = {}
@@ -183,17 +201,43 @@ def _warn_cache_write_error(path: Path, exc: BaseException) -> None:
     logger.warning("Failed to persist %s: %s", path.name, exc)
 
 
-def _safe_read_json(path: Path) -> dict[str, Any] | None:
-    if not path.is_file() or is_link_or_junction(path):
-        return None
+def _read_json_checked(path: Path) -> tuple[str, dict[str, Any] | None]:
+    """Read JSON distinguishing `'missing'` from `'error'` (unreadable/corrupt/link)."""
+    if is_link_or_junction(path):
+        return "error", None
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "error", None
+    if not path.is_file():
+        return "error", None
+    sig = (int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(getattr(st, "st_ino", 0) or 0))
+    key = os.path.normcase(str(path))
+    with _FILE_JSON_CACHE_LOCK:
+        hit = _FILE_JSON_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return "ok", hit[1]
     try:
         obj = json.loads(
-            path.read_text(encoding="utf-8", errors="replace"),
+            path.read_text(encoding="utf-8-sig", errors="strict"),
             parse_constant=reject_json_constant,
         )
-        return obj if isinstance(obj, dict) else None
-    except (OSError, json.JSONDecodeError, ValueError, TypeError):
-        return None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        return "error", None
+    if not isinstance(obj, dict):
+        return "error", None
+    with _FILE_JSON_CACHE_LOCK:
+        if len(_FILE_JSON_CACHE) > 64:
+            _FILE_JSON_CACHE.clear()
+        _FILE_JSON_CACHE[key] = (sig, obj)
+    return "ok", obj
+
+
+def _safe_read_json(path: Path) -> dict[str, Any] | None:
+    status, obj = _read_json_checked(path)
+    return obj if status == "ok" else None
 
 
 def _profile_backoff_key(cfg: FleetConfig, handle: str = "") -> tuple[str, str]:
@@ -306,18 +350,24 @@ def _classify_status_text(text: str) -> str:
     low = re.sub(r"\s+", " ", (text or "").strip().lower())
     if not low:
         return ""
+    if any(p in low for p in ("not credited", "not awarded", "not accepted", "withdrawn", "cancelled", "canceled", "reverted")):
+        return "rejected"
     if any(p in low for p in ("on hold", "points on hold", "step held", "reduction hold")):
         return "held"
-    if any(p in low for p in ("no verdict", "in review", "not yet", "awaiting verdict")):
+    if any(p in low for p in ("no verdict", "in review", "not yet", "awaiting verdict", "processing", "submitted")):
         return "pending"
     if any(p in low for p in ("points awarded", "proof accepted", "credited")):
         return "credited"
     words = set(re.findall(r"[a-z][a-z0-9-]*", low))
-    return _classify_status_tokens(words)
+    expanded = set(words)
+    for w in words:
+        if "-" in w:
+            expanded.update(p for p in w.split("-") if p)
+    return _classify_status_tokens(expanded)
 
 
 def _classify_history_row(row: dict[str, Any]) -> str:
-    """Classify a parsed `.history-row` as `credited`, `held`, `pending`, or `rejected`."""
+    """Classify a parsed `.history-row` as `credited`, `held`, `pending`, `rejected`, or `unknown`."""
     explicit_statuses: list[str] = list(row.get("attr_statuses") or [])
     for raw_st in explicit_statuses:
         cls = _classify_status_text(raw_st)
@@ -330,28 +380,30 @@ def _classify_history_row(row: dict[str, Any]) -> str:
             return cls
 
     for cls_tok in row.get("row_classes") or []:
-        cls = _classify_status_tokens({cls_tok})
+        parts = {cls_tok}
+        if "-" in cls_tok:
+            parts.update(p for p in cls_tok.split("-") if p)
+        cls = _classify_status_tokens(parts)
         if cls:
             return cls
 
     non_link_text = " ".join(row.get("non_link_texts") or [])
-    low = re.sub(r"\s+", " ", non_link_text.strip().lower())
-    if any(p in low for p in ("on hold", "points on hold", "step held")):
-        return "held"
-    if any(p in low for p in ("rejected", "declined", "disputed", "superseded", "failed", "invalid")):
-        return "rejected"
-    if any(p in low for p in ("no verdict", "in review", "pending", "waiting", "queued", "verifying")):
-        return "pending"
-    return "credited"
+    cls_text = _classify_status_text(non_link_text)
+    if cls_text:
+        return cls_text
+    # Fail closed on unrecognized statuses so append-only credited sets are never polluted
+    return "unknown"
 
 
 class _ProofsHistoryParser(HTMLParser):
     """Balanced HTML parser for `?tab=proofs` `.history-row` containers and pagination links."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, base_url: str = "", enc_handle: str = "") -> None:
         super().__init__(convert_charrefs=True)
         self.rows: list[dict[str, Any]] = []
         self.next_proofs_url: str = ""
+        self._base_url: str = base_url
+        self._enc_handle: str = enc_handle
         self._row_depth: int = 0
         self._cur_row: dict[str, Any] | None = None
         self._badge_depth: int = 0
@@ -365,6 +417,16 @@ class _ProofsHistoryParser(HTMLParser):
             val = attrs_dict.get(k)
             if val:
                 self._cur_row["attr_statuses"].append(val)
+
+    def _capture_primary_problem_link(self, href: str) -> None:
+        if self._cur_row is None or self._cur_row["problem_ids"]:
+            return
+        parsed_href = urllib.parse.urlsplit(href)
+        pm = _PROBLEM_HREF_PATH_RE.match(parsed_href.path)
+        if pm:
+            pid = clean_problem_id(urllib.parse.unquote(pm.group(1)))
+            if pid:
+                self._cur_row["problem_ids"].append(pid)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -408,12 +470,7 @@ class _ProofsHistoryParser(HTMLParser):
             if self._row_depth > 0 and self._cur_row is not None:
                 self._link_depth += 1
                 if href:
-                    parsed_href = urllib.parse.urlsplit(href)
-                    pm = _PROBLEM_HREF_PATH_RE.match(parsed_href.path)
-                    if pm:
-                        pid = clean_problem_id(urllib.parse.unquote(pm.group(1)))
-                        if pid:
-                            self._cur_row["problem_ids"].append(pid)
+                    self._capture_primary_problem_link(href)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -423,12 +480,7 @@ class _ProofsHistoryParser(HTMLParser):
             if t == "a":
                 href = attrs_dict.get("href", "").strip()
                 if href:
-                    parsed_href = urllib.parse.urlsplit(href)
-                    pm = _PROBLEM_HREF_PATH_RE.match(parsed_href.path)
-                    if pm:
-                        pid = clean_problem_id(urllib.parse.unquote(pm.group(1)))
-                        if pid:
-                            self._cur_row["problem_ids"].append(pid)
+                    self._capture_primary_problem_link(href)
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -484,6 +536,12 @@ class _ProofsHistoryParser(HTMLParser):
         qs = urllib.parse.parse_qs(parsed.query)
         if qs.get("tab") and qs["tab"][0].lower() != "proofs":
             return
+        if self._base_url and self._enc_handle:
+            validated = _validate_proofs_page_url(self._base_url, href, self._enc_handle)
+            if not validated:
+                return
+            self.next_proofs_url = validated
+            return
         self.next_proofs_url = href
 
 
@@ -509,7 +567,80 @@ def _validate_proofs_page_url(base_url: str, candidate_href: str, enc_handle: st
     return clean
 
 
-def parse_profile_html(profile_html: str, proofs_html: str = "") -> dict[str, Any]:
+def parse_proofs_html(
+    proofs_html: str,
+    *,
+    base_url: str = "",
+    enc_handle: str = "",
+) -> dict[str, Any]:
+    """Parse `?tab=proofs` HTML independently without re-parsing the main profile page."""
+    if not (proofs_html or "").strip():
+        return {
+            "points_awarded_proofs": None,
+            "points_on_hold_proofs": None,
+            "credited_problem_ids": [],
+            "held_problem_ids": [],
+            "next_proofs_url": "",
+            "row_count": 0,
+            "has_empty_marker": False,
+            "proofs_parse_error": "",
+        }
+    points_awarded_proofs: int | None = None
+    points_on_hold_proofs: int | None = None
+    aw_m = _AWARDED_PROOFS_RE.search(proofs_html)
+    if aw_m:
+        points_awarded_proofs = _to_int(aw_m.group(1))
+    hd_m = _HELD_PROOFS_RE.search(proofs_html)
+    if hd_m:
+        points_on_hold_proofs = _to_int(hd_m.group(1))
+    parser = _ProofsHistoryParser(base_url=base_url, enc_handle=enc_handle)
+    parse_err = ""
+    try:
+        parser.feed(proofs_html)
+        parser.close()
+    except Exception as exc:
+        parse_err = f"proofs_parse_error: {type(exc).__name__}"
+    credited_problem_ids: list[str] = []
+    held_problem_ids: list[str] = []
+    seen_credited: set[str] = set()
+    seen_held: set[str] = set()
+    for row in parser.rows:
+        row_pids = row.get("problem_ids") or []
+        if not row_pids:
+            continue
+        status = _classify_history_row(row)
+        if status in ("rejected", "pending", "unknown"):
+            continue
+        if status == "held":
+            for pid in row_pids:
+                if pid and pid not in seen_held and pid not in seen_credited:
+                    seen_held.add(pid)
+                    held_problem_ids.append(pid)
+        else:
+            for pid in row_pids:
+                if pid and pid not in seen_credited:
+                    seen_credited.add(pid)
+                    credited_problem_ids.append(pid)
+    has_empty = bool(_EMPTY_PROOFS_RE.search(proofs_html))
+    return {
+        "points_awarded_proofs": points_awarded_proofs,
+        "points_on_hold_proofs": points_on_hold_proofs,
+        "credited_problem_ids": credited_problem_ids,
+        "held_problem_ids": held_problem_ids,
+        "next_proofs_url": parser.next_proofs_url,
+        "row_count": len(parser.rows),
+        "has_empty_marker": has_empty,
+        "proofs_parse_error": parse_err,
+    }
+
+
+def parse_profile_html(
+    profile_html: str,
+    proofs_html: str = "",
+    *,
+    proofs_base_url: str = "",
+    enc_handle: str = "",
+) -> dict[str, Any]:
     """Parse public `lefttosolve.com/a/<handle>` (and optional `?tab=proofs`) HTML into structured figures."""
     p_html = profile_html or ""
     if not p_html.strip():
@@ -543,7 +674,7 @@ def parse_profile_html(profile_html: str, proofs_html: str = "") -> dict[str, An
             total = 0
             saw_num = False
             for sp in spans:
-                nm = _LEADING_INT_RE.search(sp)
+                nm = _WAIT_COUNT_RE.search(sp)
                 if nm:
                     val = _to_int(nm.group(1))
                     if val is not None:
@@ -552,13 +683,16 @@ def parse_profile_html(profile_html: str, proofs_html: str = "") -> dict[str, An
             if saw_num:
                 waiting_count = total
                 waiting_parse_ok = True
+            elif any(tok in " ".join(spans).lower() for tok in ("none", "nothing waiting", "no waiting")):
+                waiting_count = 0
+                waiting_parse_ok = True
             else:
                 waiting_count = None
                 waiting_parse_ok = False
             waiting_detail = " · ".join(spans)
         else:
             plain_wb = _strip_tags(wb).lower()
-            nm = _LEADING_INT_RE.search(plain_wb)
+            nm = _WAIT_COUNT_RE.search(plain_wb)
             if nm:
                 val = _to_int(nm.group(1))
                 if val is not None:
@@ -576,49 +710,24 @@ def parse_profile_html(profile_html: str, proofs_html: str = "") -> dict[str, An
         waiting_parse_ok = False
 
     work_m = _WORKING_NOW_RE.search(p_html)
-    desk_leases = _to_int(work_m.group(1)) if work_m else 0
+    desk_leases = _to_int(work_m.group(1)) if work_m else None
 
     as_of_m = _RECORD_AS_OF_RE.search(p_html)
     record_as_of = _strip_tags(as_of_m.group(1)) if as_of_m else ""
 
-    points_awarded_proofs: int | None = None
-    points_on_hold_proofs: int | None = None
-    credited_problem_ids: list[str] = []
-    held_problem_ids: list[str] = []
-    next_proofs_url = ""
-    if proofs_html:
-        aw_m = _AWARDED_PROOFS_RE.search(proofs_html)
-        if aw_m:
-            points_awarded_proofs = _to_int(aw_m.group(1))
-        hd_m = _HELD_PROOFS_RE.search(proofs_html)
-        if hd_m:
-            points_on_hold_proofs = _to_int(hd_m.group(1))
-        parser = _ProofsHistoryParser()
-        try:
-            parser.feed(proofs_html)
-            parser.close()
-        except Exception:
-            pass
-        next_proofs_url = parser.next_proofs_url
-        seen_credited: set[str] = set()
-        seen_held: set[str] = set()
-        for row in parser.rows:
-            row_pids = row.get("problem_ids") or []
-            if not row_pids:
-                continue
-            status = _classify_history_row(row)
-            if status in ("rejected", "pending"):
-                continue
-            if status == "held":
-                for pid in row_pids:
-                    if pid and pid not in seen_held and pid not in seen_credited:
-                        seen_held.add(pid)
-                        held_problem_ids.append(pid)
-            else:
-                for pid in row_pids:
-                    if pid and pid not in seen_credited:
-                        seen_credited.add(pid)
-                        credited_problem_ids.append(pid)
+    pr = parse_proofs_html(proofs_html, base_url=proofs_base_url, enc_handle=enc_handle)
+    proofs_parse_err = str(pr.get("proofs_parse_error") or "")
+    if (
+        proofs_html
+        and not proofs_parse_err
+        and credited_proofs is not None
+        and credited_proofs > 0
+        and pr["points_awarded_proofs"] is None
+        and pr["points_on_hold_proofs"] is None
+        and pr["row_count"] == 0
+        and not pr["has_empty_marker"]
+    ):
+        proofs_parse_err = "proofs_parse_failed"
 
     return {
         "parse_ok": True,
@@ -632,11 +741,12 @@ def parse_profile_html(profile_html: str, proofs_html: str = "") -> dict[str, An
         "waiting_detail": waiting_detail,
         "desk_leases": desk_leases,
         "record_as_of": record_as_of,
-        "points_awarded_proofs": points_awarded_proofs,
-        "points_on_hold_proofs": points_on_hold_proofs,
-        "credited_problem_ids": credited_problem_ids,
-        "held_problem_ids": held_problem_ids,
-        "next_proofs_url": next_proofs_url,
+        "points_awarded_proofs": pr["points_awarded_proofs"],
+        "points_on_hold_proofs": pr["points_on_hold_proofs"],
+        "credited_problem_ids": pr["credited_problem_ids"],
+        "held_problem_ids": pr["held_problem_ids"],
+        "next_proofs_url": pr["next_proofs_url"],
+        "proofs_parse_error": proofs_parse_err,
     }
 
 
@@ -659,6 +769,7 @@ def _empty_profile(handle: str, status: str, *, error: str = "") -> dict[str, An
         "points_awarded_proofs": None,
         "points_on_hold_proofs": None,
         "known_credited_ids": [],
+        "known_held_ids": [],
         "archived_credited_count": 0,
         "fetched_at": "",
         "fetched_epoch": 0.0,
@@ -708,7 +819,10 @@ def _persist_credited_archive_locked(cfg: FleetConfig, handle: str, overflow_ids
             if not have_lock:
                 _warn_cache_write_error(arch_path, TimeoutError("Timed out acquiring credited archive lock"))
                 return 0
-            existing_obj = _safe_read_json(arch_path)
+            st_arch, existing_obj = _read_json_checked(arch_path)
+            if st_arch == "error":
+                _warn_cache_write_error(arch_path, ValueError("Existing credited archive unreadable or corrupt"))
+                return 0
             existing_ids: list[str] = []
             if existing_obj and str(existing_obj.get("handle") or "").strip().lower() == handle.lower():
                 raw_old = existing_obj.get("ids")
@@ -775,6 +889,8 @@ def load_cached_profile(cfg: FleetConfig) -> dict[str, Any] | None:
     out.setdefault("error", proofs_err)
     known = out.get("known_credited_ids")
     out["known_credited_ids"] = [str(x) for x in known if isinstance(x, str) and x] if isinstance(known, list) else []
+    held = out.get("known_held_ids")
+    out["known_held_ids"] = [str(x) for x in held if isinstance(x, str) and x] if isinstance(held, list) else []
     if "waiting_parse_ok" not in out:
         out["waiting_parse_ok"] = out.get("waiting_count") is not None
     return out
@@ -807,8 +923,9 @@ def fetch_external_profile(
     enc_h = urllib.parse.quote(handle, safe="")
     profile_url = f"{SITE_BASE}/a/{enc_h}"
     proofs_url = f"{SITE_BASE}/a/{enc_h}?tab=proofs"
+    deadline = time.monotonic() + _PROFILE_OVERALL_DEADLINE_SEC
 
-    code, prof_html = http_get_text(profile_url, timeout=timeout, cfg=cfg, respect_backoff=True)
+    code, prof_html = http_get_text(profile_url, timeout=timeout, cfg=cfg, respect_backoff=respect_backoff)
     if code != 200 or not prof_html:
         err = f"http_{code}" if code else "network_error"
         record_profile_failure(cfg, err, handle=handle)
@@ -822,18 +939,26 @@ def fetch_external_profile(
 
     proofs_error = ""
     all_credited_ids: list[str] = []
+    all_held_ids: list[str] = []
     seen_page_ids: set[str] = set()
+    seen_held_ids: set[str] = set()
     points_awarded_proofs: int | None = None
     points_on_hold_proofs: int | None = None
 
-    p_code, p_body = http_get_text(proofs_url, timeout=timeout, cfg=cfg, respect_backoff=True)
+    rem_t = max(1, int(min(timeout, deadline - time.monotonic())))
+    p_code, p_body = http_get_text(proofs_url, timeout=rem_t, cfg=cfg, respect_backoff=respect_backoff)
     first_proofs_html = ""
     if p_code != 200 or not p_body:
         proofs_error = f"proofs_http_{p_code}" if p_code else "proofs_network_error"
     else:
         first_proofs_html = p_body
 
-    parsed = parse_profile_html(prof_html, first_proofs_html)
+    parsed = parse_profile_html(
+        prof_html,
+        first_proofs_html,
+        proofs_base_url=proofs_url,
+        enc_handle=enc_h,
+    )
     if not parsed.get("parse_ok"):
         err = str(parsed.get("error") or "parse_failed")
         record_profile_failure(cfg, err, handle=handle)
@@ -845,31 +970,49 @@ def fetch_external_profile(
             return out
         return _empty_profile(handle, "error", error=err)
 
+    if not proofs_error and parsed.get("proofs_parse_error"):
+        proofs_error = str(parsed["proofs_parse_error"])
+
     points_awarded_proofs = parsed.get("points_awarded_proofs")
     points_on_hold_proofs = parsed.get("points_on_hold_proofs")
     for pid in parsed.get("credited_problem_ids", []):
         if isinstance(pid, str) and pid and pid not in seen_page_ids:
             seen_page_ids.add(pid)
             all_credited_ids.append(pid)
+    for hpid in parsed.get("held_problem_ids", []):
+        if isinstance(hpid, str) and hpid and hpid not in seen_held_ids and hpid not in seen_page_ids:
+            seen_held_ids.add(hpid)
+            all_held_ids.append(hpid)
 
-    if first_proofs_html and not proofs_error:
+    if first_proofs_html and not proofs_error and p_code != 0:
         visited_urls = {proofs_url}
         next_href = str(parsed.get("next_proofs_url") or "")
         page_idx = 2
         while next_href and page_idx <= _MAX_PROOFS_PAGES:
+            if time.monotonic() >= deadline:
+                proofs_error = f"proofs_page_{page_idx}_deadline_exceeded"
+                break
             next_url = _validate_proofs_page_url(proofs_url, next_href, enc_h)
             if not next_url or next_url in visited_urls:
                 break
             visited_urls.add(next_url)
-            pg_code, pg_body = http_get_text(next_url, timeout=timeout, cfg=cfg, respect_backoff=True)
+            pg_timeout = max(1, int(min(timeout, deadline - time.monotonic())))
+            pg_code, pg_body = http_get_text(next_url, timeout=pg_timeout, cfg=cfg, respect_backoff=respect_backoff)
             if pg_code != 200 or not pg_body:
                 proofs_error = f"proofs_page_{page_idx}_http_{pg_code}" if pg_code else f"proofs_page_{page_idx}_network_error"
                 break
-            pg_parsed = parse_profile_html(prof_html, pg_body)
+            pg_parsed = parse_proofs_html(pg_body, base_url=proofs_url, enc_handle=enc_h)
+            if pg_parsed.get("proofs_parse_error"):
+                proofs_error = str(pg_parsed["proofs_parse_error"])
+                break
             for pid in pg_parsed.get("credited_problem_ids", []):
                 if isinstance(pid, str) and pid and pid not in seen_page_ids:
                     seen_page_ids.add(pid)
                     all_credited_ids.append(pid)
+            for hpid in pg_parsed.get("held_problem_ids", []):
+                if isinstance(hpid, str) and hpid and hpid not in seen_held_ids and hpid not in seen_page_ids:
+                    seen_held_ids.add(hpid)
+                    all_held_ids.append(hpid)
             next_href = str(pg_parsed.get("next_proofs_url") or "")
             page_idx += 1
 
@@ -882,8 +1025,17 @@ def fetch_external_profile(
             seen.add(pid)
             merged_all.append(pid)
 
+    prev_held = list(cached.get("known_held_ids") or []) if cached else []
+    merged_held: list[str] = []
+    seen_h: set[str] = set()
+    for hpid in (*all_held_ids, *prev_held):
+        if isinstance(hpid, str) and hpid and hpid not in seen_h and hpid not in seen:
+            seen_h.add(hpid)
+            merged_held.append(hpid)
+            if len(merged_held) >= MAX_KNOWN_CREDITED_IDS:
+                break
+
     overflow_ids = merged_all[MAX_KNOWN_CREDITED_IDS:]
-    merged_ids = merged_all[:MAX_KNOWN_CREDITED_IDS]
 
     is_partial_error = bool(proofs_error)
     if is_partial_error:
@@ -915,7 +1067,8 @@ def fetch_external_profile(
             if points_on_hold_proofs is not None
             else (cached.get("points_on_hold_proofs") if cached else None)
         ),
-        "known_credited_ids": merged_ids,
+        "known_credited_ids": merged_all,
+        "known_held_ids": merged_held,
         "archived_credited_count": int(cached.get("archived_credited_count") or 0) if cached else 0,
         "fetched_at": utc_now_iso(),
         "fetched_epoch": round(now, 2),
@@ -938,18 +1091,30 @@ def fetch_external_profile(
                     disk_same = bool(
                         disk_obj and str(disk_obj.get("handle") or "").strip().lower() == handle.lower()
                     )
+                    re_merged = list(merged_all)
                     if disk_same and disk_obj is not None:
                         disk_ids = disk_obj.get("known_credited_ids")
                         extra_disk = [x for x in disk_ids if isinstance(x, str) and x] if isinstance(disk_ids, list) else []
                         if extra_disk:
-                            re_merged: list[str] = []
+                            re_merged = []
                             re_seen: set[str] = set()
                             for pid in (*merged_all, *extra_disk):
                                 if pid not in re_seen:
                                     re_seen.add(pid)
                                     re_merged.append(pid)
                             overflow_ids = re_merged[MAX_KNOWN_CREDITED_IDS:]
-                            snapshot["known_credited_ids"] = re_merged[:MAX_KNOWN_CREDITED_IDS]
+                        disk_held = disk_obj.get("known_held_ids")
+                        if isinstance(disk_held, list) and disk_held:
+                            re_seen_c = set(re_merged)
+                            re_held: list[str] = []
+                            re_seen_h: set[str] = set()
+                            for hpid in (*merged_held, *(x for x in disk_held if isinstance(x, str) and x)):
+                                if hpid not in re_seen_h and hpid not in re_seen_c:
+                                    re_seen_h.add(hpid)
+                                    re_held.append(hpid)
+                                    if len(re_held) >= MAX_KNOWN_CREDITED_IDS:
+                                        break
+                            snapshot["known_held_ids"] = re_held
 
                         disk_ep = _safe_finite_float(disk_obj.get("fetched_epoch"))
                         disk_fresh = (
@@ -958,13 +1123,19 @@ def fetch_external_profile(
                             and disk_ep > float(snapshot["fetched_epoch"])
                         )
                         if disk_fresh:
-                            # Keep newer snapshot figures while retaining merged credited IDs
+                            # Keep newer snapshot figures while retaining merged credited/held IDs
                             newer = dict(disk_obj)
-                            newer["known_credited_ids"] = snapshot["known_credited_ids"]
+                            newer["known_held_ids"] = snapshot["known_held_ids"]
                             if overflow_ids:
                                 arch_n = _persist_credited_archive_locked(cfg, handle, overflow_ids)
                                 if arch_n:
+                                    newer["known_credited_ids"] = re_merged[:MAX_KNOWN_CREDITED_IDS]
                                     newer["archived_credited_count"] = arch_n
+                                else:
+                                    logger.warning("Retaining full known_credited_ids (%d) because archive write failed.", len(re_merged))
+                                    newer["known_credited_ids"] = re_merged
+                            else:
+                                newer["known_credited_ids"] = re_merged
                             atomic_write_text(
                                 snap_path,
                                 json.dumps(newer, indent=2, allow_nan=False) + "\n",
@@ -979,7 +1150,13 @@ def fetch_external_profile(
                     if overflow_ids:
                         arch_n = _persist_credited_archive_locked(cfg, handle, overflow_ids)
                         if arch_n:
+                            snapshot["known_credited_ids"] = re_merged[:MAX_KNOWN_CREDITED_IDS]
                             snapshot["archived_credited_count"] = arch_n
+                        else:
+                            logger.warning("Retaining full known_credited_ids (%d) because archive write failed.", len(re_merged))
+                            snapshot["known_credited_ids"] = re_merged
+                    else:
+                        snapshot["known_credited_ids"] = re_merged
 
                     atomic_write_text(
                         snap_path,
@@ -987,28 +1164,34 @@ def fetch_external_profile(
                     )
         except (OSError, ValueError, TypeError) as exc:
             _warn_cache_write_error(snap_path, exc)
+    elif overflow_ids:
+        logger.warning("claims_dir unavailable; retaining unarchived known_credited_ids (%d).", len(merged_all))
     return snapshot
 
 
 def _load_local_catalog_difficulty(cfg: FleetConfig) -> dict[str, int]:
-    """Read local `open-math-agents/data/{catalog,cs_lean,extra}.json` difficulty values with mtime cache."""
+    """Read local `open-math-agents/data/{catalog,cs_lean,extra}.json` difficulty values with per-file stat cache."""
     data_dir = cfg.paths.oma_root / "data"
     if not data_dir.is_dir():
         return {}
-    cache_key = str(data_dir)
-    mtimes: list[float] = []
+    try:
+        cache_key = os.path.normcase(str(data_dir.resolve()))
+    except OSError:
+        cache_key = os.path.normcase(str(data_dir))
+    sig_parts: list[tuple[str, int, int]] = []
     files: list[Path] = []
     for name in ("catalog.json", "cs_lean.json", "extra.json"):
         fp = data_dir / name
         if fp.is_file() and not is_link_or_junction(fp):
             try:
-                mtimes.append(fp.stat().st_mtime)
+                st = fp.stat()
+                sig_parts.append((name, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size)))
                 files.append(fp)
             except OSError:
                 continue
     if not files:
         return {}
-    sig = max(mtimes)
+    sig = tuple(sig_parts)
     with _CATALOG_CACHE_LOCK:
         cached = _CATALOG_CACHE.get(cache_key)
         if cached is not None and cached[0] == sig:
@@ -1070,7 +1253,12 @@ def _merge_write_points_cache(cache_path: Path, updates: dict[str, dict[str, Any
             if not have_lock:
                 _warn_cache_write_error(cache_path, TimeoutError("Timed out acquiring points cache lock"))
                 return
-            merged = _extract_points_entries(_safe_read_json(cache_path))
+            st_pts, existing_raw = _read_json_checked(cache_path)
+            if st_pts == "error":
+                _warn_cache_write_error(cache_path, ValueError("Existing points cache unreadable or corrupt"))
+                return
+            merged = _extract_points_entries(existing_raw)
+            now = time.time()
             for pid, new_rec in updates.items():
                 old_rec = merged.get(pid)
                 if old_rec is None:
@@ -1091,9 +1279,26 @@ def _merge_write_points_cache(cache_path: Path, updates: dict[str, dict[str, Any
                     merged[pid] = keep
                 elif new_ts >= old_ts:
                     merged[pid] = dict(new_rec)
+            # Prune expired negative `"miss"` markers and enforce bounded cache size
+            for k in list(merged.keys()):
+                rec = merged[k]
+                if rec.get("source") == "miss":
+                    ra = _safe_finite_float(rec.get("retry_after_epoch")) or 0.0
+                    if ra <= now:
+                        merged.pop(k, None)
+            if len(merged) > MAX_POINTS_CACHE_ENTRIES:
+                ranked = sorted(
+                    merged.items(),
+                    key=lambda kv: (
+                        1 if kv[1].get("source") == "api" else 0,
+                        _safe_finite_float(kv[1].get("ts_epoch")) or 0.0,
+                    ),
+                    reverse=True,
+                )
+                merged = dict(ranked[:MAX_POINTS_CACHE_ENTRIES])
             atomic_write_text(
                 cache_path,
-                json.dumps({"problems": merged, "updated_at": utc_now_iso()}, indent=2, allow_nan=False) + "\n",
+                json.dumps({"problems": merged, "updated_at": utc_now_iso()}, separators=(",", ":"), allow_nan=False) + "\n",
             )
     except (OSError, ValueError, TypeError) as exc:
         _warn_cache_write_error(cache_path, exc)
@@ -1160,8 +1365,8 @@ def resolve_points_for_problems(
                     updates[pid] = new_entry
                     out[pid] = {"points": pts_int, "source": "api", "is_step": is_step}
                     continue
-            if code == 429:
-                # Stop further lookups this pass so rate limits are not hammered
+            if code in (0, 403, 429, 502, 503, 504):
+                # Stop further lookups on host-wide errors without writing per-ID negative markers
                 allow_network = False
             else:
                 # Record a short-TTL negative marker so failing IDs rotate out of max_api_lookups
@@ -1182,6 +1387,7 @@ def resolve_points_for_problems(
                 "points": max(0, int(round(rec_pts))),
                 "source": str(rec.get("source") or "estimate"),
                 "is_step": is_step,
+                "in_negative_cache": in_negative_cache,
             }
             continue
 
@@ -1192,7 +1398,7 @@ def resolve_points_for_problems(
             diff = catalog_diff.get(_base_root_id(pid))
         src = "catalog" if diff is not None else "estimate"
         est_pts = estimate_points_from_difficulty(diff, is_step=is_step)
-        out[pid] = {"points": est_pts, "source": src, "is_step": is_step}
+        out[pid] = {"points": est_pts, "source": src, "is_step": is_step, "in_negative_cache": in_negative_cache}
 
     if updates and cfg.paths.claims_dir.is_dir():
         _merge_write_points_cache(cache_path, updates)
@@ -1268,31 +1474,22 @@ def _scan_handoff_dir(directory: Path, stage: str) -> list[dict[str, Any]]:
 
 
 _OWN_REDS_CACHE_LOCK = threading.Lock()
-_OWN_REDS_CACHE: dict[str, tuple[tuple[int, int, int, int], set[str]]] = {}
+_OWN_REDS_CACHE: dict[str, tuple[tuple[int, int], set[str]]] = {}
 _STEP_LEAF_ID_RE = re.compile(r"^(.*\.R\d+)\.(H\d+)$")
 _ROOT_FROM_STEP_RE = re.compile(r"\.R\d+.*$")
 
 
 def _collect_own_reduction_rids(cfg: FleetConfig) -> set[str]:
-    """Return reduction IDs (`*.R<n>`) authored by this fleet (cached by dir/file stats)."""
+    """Return reduction IDs (`*.R<n>`) authored by this fleet (cached by done dir stats)."""
     done_dir = cfg.paths.handoff_dir / "done"
-    sr_path = cfg.paths.handoff_dir.parent / "site_receipts.jsonl"
     try:
         done_mt = int(done_dir.stat().st_mtime_ns) if (done_dir.is_dir() and not is_link_or_junction(done_dir)) else 0
         done_cnt = sum(1 for _ in done_dir.glob("*.json")) if done_mt else 0
     except OSError:
         done_mt, done_cnt = 0, 0
-    try:
-        if sr_path.is_file() and not is_link_or_junction(sr_path):
-            sr_st = sr_path.stat()
-            sr_mt, sr_sz = int(sr_st.st_mtime_ns), int(sr_st.st_size)
-        else:
-            sr_mt, sr_sz = 0, 0
-    except OSError:
-        sr_mt, sr_sz = 0, 0
 
-    cache_key = str(cfg.paths.root)
-    sig = (done_mt, done_cnt, sr_mt, sr_sz)
+    cache_key = os.path.normcase(str(cfg.paths.root))
+    sig = (done_mt, done_cnt)
     with _OWN_REDS_CACHE_LOCK:
         cached = _OWN_REDS_CACHE.get(cache_key)
         if cached is not None and cached[0] == sig:
@@ -1317,26 +1514,6 @@ def _collect_own_reduction_rids(cfg: FleetConfig) -> set[str]:
                         own_rids.add(pid)
         except OSError:
             pass
-    if sr_sz:
-        try:
-            for ln in sr_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                s = ln.strip()
-                if not s:
-                    continue
-                try:
-                    obj = json.loads(s, parse_constant=reject_json_constant)
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                f = str(obj.get("file") or obj.get("path") or obj.get("problem") or "")
-                if f.startswith("reductions/") or re.search(r"\.R\d+$", f):
-                    stem = Path(f).stem if f.endswith(".lean") else f
-                    pid = clean_problem_id(stem)
-                    if pid:
-                        own_rids.add(pid)
-        except OSError:
-            pass
 
     with _OWN_REDS_CACHE_LOCK:
         _OWN_REDS_CACHE[cache_key] = (sig, set(own_rids))
@@ -1347,22 +1524,36 @@ def _find_stranded_step_ids(
     cfg: FleetConfig,
     proofs: list[dict[str, Any]],
     credited_ids: set[str],
+    *,
+    active_claim_ids: set[str] | None = None,
 ) -> set[str]:
-    """Identify step proofs that are unattributable (own unclosed single-leaf split or dead/skipped tree)."""
+    """Identify step proofs that are unattributable (dead/skipped tree or unclosed split with no active sibling)."""
     from . import claims, discover
 
     own_rids = _collect_own_reduction_rids(cfg)
     skip_idx = claims.load_skip_index(cfg)
     try:
         twins_map = discover.load_twins_map(cfg.paths.oma_root)
-    except Exception:
+    except Exception as exc:
+        _warn_cache_write_error(cfg.paths.oma_root / "data" / "twins.json", exc)
         twins_map = {}
 
     skipped_exact = skip_idx[0] if (isinstance(skip_idx, tuple) and skip_idx) else {}
-    skipped_rids_with_leaf = {
+    dead_tree_fn = getattr(claims, "_is_dead_tree_reason", None)
+
+    def _entry_is_dead_tree(entry: Any) -> bool:
+        if dead_tree_fn is None:
+            return True
+        if isinstance(entry, dict):
+            rsn = str(entry.get("reason") or "")
+        else:
+            rsn = str(entry or "")
+        return bool(dead_tree_fn(rsn)) if rsn else True
+
+    skipped_rids_with_dead_leaf = {
         k.rsplit(".", 1)[0]
-        for k in skipped_exact
-        if _STEP_LEAF_ID_RE.match(k)
+        for k, val in skipped_exact.items()
+        if _STEP_LEAF_ID_RE.match(k) and _entry_is_dead_tree(val)
     }
     our_hs_by_rid: dict[str, set[str]] = {}
     for p in proofs:
@@ -1370,6 +1561,26 @@ def _find_stranded_step_ids(
         m = _STEP_LEAF_ID_RE.match(pid)
         if m:
             our_hs_by_rid.setdefault(m.group(1), set()).add(m.group(2))
+
+    active_rids: set[str] = set()
+    for aid in (active_claim_ids or set()):
+        m_a = _STEP_LEAF_ID_RE.match(aid)
+        if m_a:
+            active_rids.add(m_a.group(1))
+    # Also treat open rescue bundles under rid as active sibling work
+    rescues_dir = cfg.paths.claims_dir / "rescues"
+    if rescues_dir.is_dir() and not is_link_or_junction(rescues_dir):
+        try:
+            for rfp in rescues_dir.glob("*.json"):
+                robj = _safe_read_json(rfp)
+                if not robj or str(robj.get("status") or "open").lower() not in ("open", "claimed", "active"):
+                    continue
+                rpid = clean_problem_id(str(robj.get("problem") or robj.get("problem_id") or ""))
+                m_r = _STEP_LEAF_ID_RE.match(rpid)
+                if m_r:
+                    active_rids.add(m_r.group(1))
+        except OSError:
+            pass
 
     proofs_dir = cfg.paths.oma_root / "proofs"
     has_proofs_dir = proofs_dir.is_dir() and not is_link_or_junction(proofs_dir)
@@ -1386,16 +1597,18 @@ def _find_stranded_step_ids(
         if has_proofs_dir and root and (proofs_dir / f"{root}.lean").is_file():
             continue
         if rid and rid in own_rids and len(our_hs_by_rid.get(rid, set())) == 1:
-            stranded.add(pid)
-            continue
+            if rid not in active_rids:
+                stranded.add(pid)
+                continue
         if root and claims.is_problem_skipped(cfg, root, skip_index=skip_idx, twins_map=twins_map):
             stranded.add(pid)
             continue
         if rid and claims.is_problem_skipped(cfg, rid, skip_index=skip_idx, twins_map=twins_map):
             stranded.add(pid)
             continue
-        if rid and rid in skipped_rids_with_leaf and any(
-            k.startswith(f"{rid}.H") and k != pid for k in skipped_exact
+        if rid and rid in skipped_rids_with_dead_leaf and any(
+            k.startswith(f"{rid}.H") and k != pid and _entry_is_dead_tree(v)
+            for k, v in skipped_exact.items()
         ):
             stranded.add(pid)
     return stranded
@@ -1428,7 +1641,15 @@ def collect_local_verified_proofs(
     """Collect handoff pipeline proofs (`pending` -> `processing` -> `done`/verified), excluding stale rejections and `site.tsv` rejects."""
     by_id: dict[str, dict[str, Any]] = {}
 
-    def _upsert(pid: str, stage: str, ts_ep: float, rel_path: str = "", worker: str = "") -> None:
+    def _upsert(
+        pid: str,
+        stage: str,
+        ts_ep: float,
+        rel_path: str = "",
+        worker: str = "",
+        *,
+        override_worker: bool = False,
+    ) -> None:
         cpid = clean_problem_id(pid)
         if not cpid:
             return
@@ -1450,7 +1671,7 @@ def collect_local_verified_proofs(
             prev["ts_epoch"] = float(ts_ep)
         if step:
             prev["is_step"] = True
-        if nw and not prev.get("worker"):
+        if nw and (override_worker or not prev.get("worker")):
             prev["worker"] = nw
 
     rejected_ts: dict[str, float] = {}
@@ -1484,27 +1705,12 @@ def collect_local_verified_proofs(
         if isinstance(ev, dict):
             _record_pre_send_drop(ev)
 
-    res_path = cfg.paths.handoff_results
-    if res_path.is_file() and not is_link_or_junction(res_path):
-        try:
-            st = res_path.stat()
-            with res_path.open("rb") as fh:
-                if st.st_size > 2 * 1024 * 1024:
-                    fh.seek(st.st_size - 2 * 1024 * 1024)
-                    fh.readline()
-                raw_tail = fh.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
-            for ln in raw_tail.splitlines():
-                s = ln.strip()
-                if not s or "pre_send_upstream_conflict" not in s:
-                    continue
-                try:
-                    obj = json.loads(s, parse_constant=reject_json_constant)
-                except (ValueError, TypeError):
-                    continue
-                if isinstance(obj, dict):
-                    _record_pre_send_drop(obj)
-        except OSError:
-            pass
+    try:
+        for obj in _read_results_cached(cfg, max_lines=5000):
+            if isinstance(obj, dict):
+                _record_pre_send_drop(obj)
+    except OSError:
+        pass
 
     solves = (
         _verified_solves
@@ -1543,7 +1749,13 @@ def collect_local_verified_proofs(
         sid = str(s.get("id") or "")
         if not sid or sid.startswith(("receipt:", "event:", "atomic:")):
             continue
-        _upsert(sid, "sent", float(s.get("ts_epoch") or time.time()), worker=str(s.get("worker") or ""))
+        _upsert(
+            sid,
+            "sent",
+            float(s.get("ts_epoch") or time.time()),
+            worker=str(s.get("worker") or ""),
+            override_worker=True,
+        )
 
     return list(by_id.values())
 
@@ -1623,7 +1835,16 @@ def compute_realtime_metrics(
         step_flags=step_flags,
     )
 
-    stranded_step_ids = _find_stranded_step_ids(cfg, proofs, credited_ids)
+    active_claim_ids: set[str] = set()
+    for _w in (audit.get("workers") or []):
+        if not isinstance(_w, dict):
+            continue
+        for _cl in (_w.get("active_claims") or []):
+            if isinstance(_cl, dict) and _cl.get("problem"):
+                _cp = clean_problem_id(str(_cl["problem"]))
+                if _cp:
+                    active_claim_ids.add(_cp)
+    stranded_step_ids = _find_stranded_step_ids(cfg, proofs, credited_ids, active_claim_ids=active_claim_ids)
     pending_points_direct = 0
     pending_points_step_held = 0
     pending_points_stranded = 0
@@ -1674,43 +1895,62 @@ def compute_realtime_metrics(
     pending_has_estimates = pending_has_catalog_estimates or pending_has_fallback_estimates
 
     priced_verified: list[dict[str, Any]] = []
+    verified_has_catalog_estimates = False
+    verified_has_fallback_estimates = False
     for vr in verified_clean_rows:
         vpid = vr["problem_id"]
+        is_anon = not bool(vpid)
         if vpid and vpid in pts_map:
             info = pts_map[vpid]
             pts_val = int(info.get("points") or 0)
             src = str(info.get("source") or "estimate")
+            in_neg = bool(info.get("in_negative_cache"))
         else:
             pts_val = estimate_points_from_difficulty(None, is_step=bool(vr["is_step"]))
-            src = "estimate"
-        priced_verified.append({**vr, "points": pts_val, "source": src, "stranded": bool(vpid and vpid in stranded_step_ids)})
-
-    fleet_halts, worker_halts = _build_halt_and_cooldown_intervals(cfg, ev_list, None, now)
-    computed_vel = compute_verified_solves_per_hour(
-        cfg,
-        _events=ev_list,
-        _now=now,
-        _solves=verified_solves,
-        _halts=(fleet_halts, worker_halts),
-    )
-    comp_fleet = computed_vel.get("fleet") if isinstance(computed_vel.get("fleet"), dict) else {}
-    comp_by_worker = computed_vel.get("by_worker") if isinstance(computed_vel.get("by_worker"), dict) else {}
+            src = "unpriced_receipt" if is_anon else "estimate"
+            in_neg = False
+        is_stranded_v = bool(vpid and vpid in stranded_step_ids)
+        if not is_stranded_v and src != "api":
+            if src == "catalog":
+                verified_has_catalog_estimates = True
+            else:
+                verified_has_fallback_estimates = True
+        priced_verified.append({**vr, "points": pts_val, "source": src, "stranded": is_stranded_v, "in_negative_cache": in_neg})
 
     audit_vel = audit.get("verified_solves_per_hour") if isinstance(audit.get("verified_solves_per_hour"), dict) else {}
     audit_fleet = audit_vel.get("fleet") if isinstance(audit_vel.get("fleet"), dict) else {}
     audit_by_worker = audit_vel.get("by_worker") if isinstance(audit_vel.get("by_worker"), dict) else {}
     audit_act_hrs = audit_fleet.get("active_hours") if isinstance(audit_fleet.get("active_hours"), dict) else {}
-    comp_act_hrs = comp_fleet.get("active_hours") if isinstance(comp_fleet.get("active_hours"), dict) else {}
+
+    fleet_halts, worker_halts = _build_halt_and_cooldown_intervals(cfg, ev_list, None, now)
+    if audit_fleet:
+        comp_fleet = audit_fleet
+        comp_by_worker = audit_by_worker
+        comp_act_hrs = audit_act_hrs
+    else:
+        computed_vel = compute_verified_solves_per_hour(
+            cfg,
+            _events=ev_list,
+            _now=now,
+            _solves=verified_solves,
+            _halts=(fleet_halts, worker_halts),
+        )
+        comp_fleet = computed_vel.get("fleet") if isinstance(computed_vel.get("fleet"), dict) else {}
+        comp_by_worker = computed_vel.get("by_worker") if isinstance(computed_vel.get("by_worker"), dict) else {}
+        comp_act_hrs = comp_fleet.get("active_hours") if isinstance(comp_fleet.get("active_hours"), dict) else {}
 
     solves_per_hour: dict[str, float] = {}
     pts_per_hour: dict[str, float] = {}
+    pts_per_hour_has_estimates: dict[str, bool] = {}
     for label, w_hr in (("1h", 1.0), ("4h", 4.0), ("24h", 24.0)):
         win_start = now - w_hr * 3600.0
-        v_pts_sum = sum(
-            int(r["points"])
+        win_rows = [
+            r
             for r in priced_verified
             if float(r["ts_epoch"]) >= win_start and not r.get("stranded")
-        )
+        ]
+        v_pts_sum = sum(int(r["points"]) for r in win_rows)
+        pts_per_hour_has_estimates[label] = any(str(r.get("source") or "") != "api" for r in win_rows)
         raw_act = _safe_finite_float(audit_act_hrs.get(label))
         if raw_act is None:
             raw_act = _safe_finite_float(comp_act_hrs.get(label))
@@ -1842,7 +2082,10 @@ def compute_realtime_metrics(
         w_stranded_pending_rows = [r for r in w_pending_rows if r.get("stranded")]
         w_verified_rows = [r for r in priced_verified if str(r.get("worker") or "") == wid]
         w_live_verified_rows = [r for r in w_verified_rows if not r.get("stranded")]
-        w_1h_pts = sum(int(r["points"]) for r in w_live_verified_rows if float(r["ts_epoch"]) >= win_1h_start)
+        w_1h_rows = [r for r in w_live_verified_rows if float(r["ts_epoch"]) >= win_1h_start]
+        w_1h_pts = sum(int(r["points"]) for r in w_1h_rows)
+        w_1h_has_est = any(str(r.get("source") or "") != "api" for r in w_1h_rows)
+        w_pend_has_est = any(str(r.get("source") or "") != "api" for r in w_live_pending_rows)
 
         # Prefer per-worker active hours from overseer/audit; fall back to interval overlap
         w_act_1h: float | None = None
@@ -1874,10 +2117,12 @@ def compute_realtime_metrics(
 
         by_worker[wid] = {
             "pending_points": sum(int(r["points"]) for r in w_live_pending_rows),
+            "pending_points_has_estimates": w_pend_has_est,
             "stranded_points": sum(int(r["points"]) for r in w_stranded_pending_rows),
             "verified_points": sum(int(r["points"]) for r in w_live_verified_rows),
             "total_points": sum(seen_total_ids.values()) + anon_verified_pts,
             "pts_1h": _rate_pts_per_hour(w_1h_pts, w_act_1h, 1.0),
+            "pts_1h_has_estimates": w_1h_has_est,
             "active_hours_1h": round(w_act_1h, 3),
             "local_verified_total": len(w_verified_rows),
             "pending_proofs": len(w_pending_rows),
@@ -1892,12 +2137,22 @@ def compute_realtime_metrics(
     seen_uncached: set[str] = set()
     for p in priced_handoffs:
         pid = p["problem_id"]
-        if pid not in credited_ids and p["source"] != "api" and pid not in seen_uncached:
+        if (
+            pid not in credited_ids
+            and p["source"] != "api"
+            and not bool((pts_map.get(pid) or {}).get("in_negative_cache"))
+            and pid not in seen_uncached
+        ):
             seen_uncached.add(pid)
             uncached_ids.append(pid)
     for vr in priced_verified:
         pid = vr["problem_id"]
-        if pid and vr["source"] != "api" and pid not in seen_uncached:
+        if (
+            pid
+            and vr["source"] != "api"
+            and not bool(vr.get("in_negative_cache"))
+            and pid not in seen_uncached
+        ):
             seen_uncached.add(pid)
             uncached_ids.append(pid)
 
@@ -1909,6 +2164,8 @@ def compute_realtime_metrics(
         "pending_points_has_estimates": pending_has_estimates,
         "pending_points_has_catalog_estimates": pending_has_catalog_estimates,
         "pending_points_has_fallback_estimates": pending_has_fallback_estimates,
+        "verified_has_catalog_estimates": verified_has_catalog_estimates,
+        "verified_has_fallback_estimates": verified_has_fallback_estimates,
         "pending_handoff_total": pending_total_proofs,
         "in_flight_count": in_flight_count,
         "pending_proofs_total": pending_total_proofs,
@@ -1929,6 +2186,7 @@ def compute_realtime_metrics(
         "checks_pass_1h": int(audit.get("checks_pass_1h") or 0),
         "graduated_proofs_total": graduated_n,
         "pts_per_hour": pts_per_hour,
+        "pts_per_hour_has_estimates": pts_per_hour_has_estimates,
         "solves_per_hour": solves_per_hour,
         "local_queue_count": local_queue_count,
         "active_solvers_count": active_solvers,
@@ -2043,8 +2301,18 @@ def _format_feed_entry_summary(ev: dict[str, Any]) -> tuple[str, str]:
         return "info", f"Resumed partial proof: {ev.get('problem') or ev.get('problem_id') or ev.get('bundle_id') or '?'}"
     if k in ("handoff", "atomic_handoff"):
         return "ok", f"Handed off {ev.get('problem') or 'bundle'}"
-    if k in ("submit_ok", "atomic_submit_ok"):
-        return "ok", f"Submitted {ev.get('problem') or 'batch'}"
+    if k == "submit_ok":
+        return "ok", f"Verified & queued {ev.get('problem') or 'batch'}"
+    if k == "atomic_submit_ok":
+        return "ok", f"Verified bundle & queued {ev.get('problem') or 'bundle'}"
+    if k == "safety_trigger_incident":
+        tw = _norm_worker_safe(ev.get("target_worker") or ev.get("worker"))
+        ttype = str(ev.get("trigger_type") or "safety").strip()
+        raw_t = ev.get("targets")
+        t_txt = ", ".join(str(x) for x in raw_t[:2]) if isinstance(raw_t, list) else str(raw_t or "")
+        who = f" solver-{tw}" if tw else ""
+        tgt = f" ({t_txt})" if t_txt else ""
+        return "err", f"Safety trigger [{ttype}]{who}{tgt}"[:140]
     if k == "submit_fail_no_transfer":
         prob = ev.get("problem") or ev.get("failed_item") or "batch"
         return "err", f"Failed (no transfer): {prob}"
@@ -2144,23 +2412,40 @@ def _format_feed_entry_summary(ev: dict[str, Any]) -> tuple[str, str]:
 
 
 def _tail_worker_log_lines(log_path: Path, max_lines: int = 6, max_chars: int = 140) -> list[str]:
-    """Read-only tail of last 4 KiB of a CLI worker log, returning up to `max_lines` compact lines."""
-    if not log_path.is_file() or is_link_or_junction(log_path):
+    """Read-only cached tail of last 4 KiB of a CLI worker log, redacted and compact."""
+    if is_link_or_junction(log_path):
         return []
     try:
+        st = log_path.stat()
+    except OSError:
+        return []
+    if not log_path.is_file():
+        return []
+    sig = (int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(getattr(st, "st_ino", 0) or 0))
+    ck = os.path.normcase(str(log_path))
+    with _LOG_TAIL_CACHE_LOCK:
+        hit = _LOG_TAIL_CACHE.get(ck)
+        if hit is not None and hit[0] == sig:
+            return list(hit[1][-max_lines:])
+    try:
         with log_path.open("rb") as fh:
-            fh.seek(0, 2)
-            size = fh.tell()
+            size = int(st.st_size)
             start = max(0, size - 4096)
             fh.seek(start)
             raw = fh.read(4096)
-        lines = [ln.strip() for ln in raw.decode("utf-8", errors="replace").splitlines()]
+        decoded = redact_text_secrets(raw.decode("utf-8", errors="replace"))
+        lines = [ln.strip() for ln in decoded.splitlines()]
         clean = [
             (ln[: max_chars - 1] + "…" if len(ln) > max_chars else ln)
             for ln in lines
             if ln and not ln.startswith("=== lts-fleet pool start @")
         ]
-        return clean[-max_lines:]
+        res = clean[-max(6, max_lines) :]
+        with _LOG_TAIL_CACHE_LOCK:
+            if len(_LOG_TAIL_CACHE) > 64:
+                _LOG_TAIL_CACHE.clear()
+            _LOG_TAIL_CACHE[ck] = (sig, res)
+        return list(res[-max_lines:])
     except OSError:
         return []
 
@@ -2220,6 +2505,80 @@ def build_overview_feeds(
     )
     has_claims = cfg.paths.claims_dir.is_dir()
 
+    # Single backward pass over raw_events for both solvers and overseers (avoids O(W*E) + O(H*E))
+    configured_workers: list[str] = []
+    for _w_obj in audit.get("workers") or []:
+        if isinstance(_w_obj, dict):
+            _nw = _norm_worker_safe(_w_obj.get("worker"))
+            if _nw:
+                configured_workers.append(_nw)
+    solver_events_map: dict[str, list[dict[str, Any]]] = {w: [] for w in configured_workers}
+    pending_solvers = set(solver_events_map.keys())
+    worker_to_harness: dict[str, str] = {}
+    for _w_obj in audit.get("workers") or []:
+        if not isinstance(_w_obj, dict):
+            continue
+        _nw = _norm_worker_safe(_w_obj.get("worker"))
+        if not _nw:
+            continue
+        _pname = str(_w_obj.get("pool") or "default").strip().lower()
+        _p_rec = pool_meta_by_name.get(_pname) or {}
+        _rt_rec = rt_by_worker_meta.get(_nw) or {}
+        _h = str(_rt_rec.get("harness") or _w_obj.get("harness") or _p_rec.get("harness") or "generic-mcp").strip().lower()
+        worker_to_harness[_nw] = _h
+    overseer_raw_events_map: dict[str, list[dict[str, Any]]] = {h: [] for h in active_harnesses}
+    pending_overseers = set(overseer_raw_events_map.keys())
+    for ev in reversed(raw_events):
+        if not pending_solvers and not pending_overseers:
+            break
+        if not isinstance(ev, dict):
+            continue
+        k = str(ev.get("kind") or "")
+        if _is_empty_prune_event(ev):
+            continue
+        in_solver = k in _SOLVER_EVENT_KINDS
+        in_ov = k in _OVERSEER_HARNESS_KINDS
+        if not in_solver and not in_ov:
+            continue
+        ew = _norm_worker_safe(ev.get("worker"))
+        tw = _norm_worker_safe(ev.get("target_worker"))
+        sw = _norm_worker_safe(ev.get("source_worker"))
+        ev_h = str(ev.get("source_harness") or ev.get("harness") or "").strip().lower()
+        if in_solver and pending_solvers:
+            matched_ws: set[str] = set()
+            if ew in pending_solvers:
+                matched_ws.add(ew)
+            if tw in pending_solvers:
+                matched_ws.add(tw)
+            if matched_ws:
+                ts_ep = _parse_iso_epoch(ev.get("ts_epoch")) or _parse_iso_epoch(ev.get("ts")) or 0.0
+                sev, summary = _format_feed_entry_summary(ev)
+                entry_s = {
+                    "ts": str(ev.get("ts") or ""),
+                    "ts_epoch": float(ts_ep),
+                    "kind": k,
+                    "severity": sev,
+                    "summary": redact_text_secrets(summary),
+                }
+                for mw in matched_ws:
+                    lst = solver_events_map[mw]
+                    lst.append(entry_s)
+                    if len(lst) >= 20:
+                        pending_solvers.discard(mw)
+        if in_ov and pending_overseers:
+            matched_hs: set[str] = set()
+            if ev_h in pending_overseers:
+                matched_hs.add(ev_h)
+            if tw and worker_to_harness.get(tw) in pending_overseers:
+                matched_hs.add(worker_to_harness[tw])
+            if sw and worker_to_harness.get(sw) in pending_overseers:
+                matched_hs.add(worker_to_harness[sw])
+            for mh in matched_hs:
+                lst_h = overseer_raw_events_map[mh]
+                lst_h.append(ev)
+                if len(lst_h) >= 40:
+                    pending_overseers.discard(mh)
+
     # Build solver feeds
     solvers: list[dict[str, Any]] = []
     workers_by_harness: dict[str, list[dict[str, Any]]] = {}
@@ -2251,30 +2610,7 @@ def build_overview_feeds(
         handoffs = int(w_stats.get("handoff") or 0)
         total_solves = int(w_vel.get("total") or 0)
 
-        ev_list: list[dict[str, Any]] = []
-        for ev in reversed(raw_events):
-            if not isinstance(ev, dict):
-                continue
-            k = str(ev.get("kind") or "")
-            if k not in _SOLVER_EVENT_KINDS or _is_empty_prune_event(ev):
-                continue
-            ew = _norm_worker_safe(ev.get("worker"))
-            tw = _norm_worker_safe(ev.get("target_worker"))
-            if ew != w and tw != w:
-                continue
-            ts_ep = _parse_iso_epoch(ev.get("ts_epoch")) or _parse_iso_epoch(ev.get("ts")) or 0.0
-            sev, summary = _format_feed_entry_summary(ev)
-            ev_list.append(
-                {
-                    "ts": str(ev.get("ts") or ""),
-                    "ts_epoch": float(ts_ep),
-                    "kind": k,
-                    "severity": sev,
-                    "summary": summary,
-                }
-            )
-            if len(ev_list) >= 20:
-                break
+        ev_list = list(solver_events_map.get(w) or [])
 
         last_ev_ep = max((float(x["ts_epoch"]) for x in ev_list), default=0.0)
         last_ev_ts = next((x["ts"] for x in ev_list if float(x["ts_epoch"]) == last_ev_ep), "") if last_ev_ep > 0 else ""
@@ -2337,6 +2673,7 @@ def build_overview_feeds(
             "model_source": str(rt_rec.get("model_source") or "app_default"),
             "effort_source": str(rt_rec.get("effort_source") or "app_default"),
             "state": state_key,
+            "cooldown": w_obj.get("cooldown"),
             "current_problem": cur_prob,
             "current_problem_age_min": cur_age,
             "flags": real_flags,
@@ -2347,8 +2684,10 @@ def build_overview_feeds(
             "solves_24h": float(w_vel.get("24h") or 0.0),
             "total_solves": total_solves,
             "pending_points": int(w_pts.get("pending_points") or 0),
+            "pending_points_has_estimates": bool(w_pts.get("pending_points_has_estimates")),
             "total_points": int(w_pts.get("total_points") or 0),
             "pts_1h": float(w_pts.get("pts_1h") or 0.0),
+            "pts_1h_has_estimates": bool(w_pts.get("pts_1h_has_estimates")),
             "compiles": compiles,
             "compile_fails": compile_fails,
             "compile_pass": max(0, compiles - compile_fails),
@@ -2390,7 +2729,7 @@ def build_overview_feeds(
         if has_claims:
             for wid in sorted(h_worker_ids):
                 try:
-                    msgs = read_inbox(cfg, wid, unread_only=False)
+                    msgs = read_inbox(cfg, wid, unread_only=False, limit=4)
                 except ValueError:
                     msgs = []
                 parsed_msgs: list[tuple[float, dict[str, Any]]] = []
@@ -2406,7 +2745,7 @@ def build_overview_feeds(
                         seen_msg_ids.add(mid)
                     sev_raw = str(obj.get("severity") or "info").lower()
                     sev = "err" if sev_raw == "urgent" else ("warn" if sev_raw in ("warn", "warning") else "info")
-                    msg = str(obj.get("message") or "").strip()
+                    msg = redact_text_secrets(str(obj.get("message") or "").strip())
                     h_events.append(
                         {
                             "ts": str(obj.get("ts") or ""),
@@ -2425,7 +2764,7 @@ def build_overview_feeds(
             if (be_h and be_h == h) or (be_w and be_w in h_worker_ids):
                 ts_ep = _parse_iso_epoch(be.get("ts_epoch")) or _parse_iso_epoch(be.get("ts")) or 0.0
                 btype = str(be.get("event_type") or be.get("type") or "BUS")
-                bsum = str(be.get("summary") or be.get("message") or btype)[:130]
+                bsum = redact_text_secrets(str(be.get("summary") or be.get("message") or btype))[:130]
                 seen_bus_keys.append((btype.upper(), float(ts_ep)))
                 h_events.append(
                     {
@@ -2441,17 +2780,8 @@ def build_overview_feeds(
                     }
                 )
 
-        for ev in reversed(raw_events):
-            if not isinstance(ev, dict):
-                continue
+        for ev in overseer_raw_events_map.get(h) or []:
             k = str(ev.get("kind") or "")
-            if k not in _OVERSEER_HARNESS_KINDS or _is_empty_prune_event(ev):
-                continue
-            tw = _norm_worker_safe(ev.get("target_worker"))
-            sw = _norm_worker_safe(ev.get("source_worker"))
-            ev_h = str(ev.get("source_harness") or ev.get("harness") or "").strip().lower()
-            if not ((tw and tw in h_worker_ids) or (sw and sw in h_worker_ids) or (ev_h and ev_h == h)):
-                continue
             if k == "nudge_sent":
                 mid = str(ev.get("msg_id") or "").strip()
                 if mid:
@@ -2471,7 +2801,7 @@ def build_overview_feeds(
                     "ts_epoch": float(ts_ep),
                     "kind": k,
                     "severity": sev,
-                    "summary": summary,
+                    "summary": redact_text_secrets(summary),
                 }
             )
 

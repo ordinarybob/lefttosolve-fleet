@@ -22,14 +22,20 @@ from typing import Any, Callable
 from .cargo_pack import (
     ALLOWED_PACK_PREFIXES,
     ALLOWED_PACK_SUFFIXES,
+    MANIFEST_CATEGORIES,
     MAX_FILE_BYTES,
+    MAX_PACK_FILES,
+    MAX_RULES_PER_SECTION,
+    MAX_TOTAL_PACK_BYTES,
     PACK_MANIFEST_FILE,
     PACK_REPO,
     _CATEGORY_RE,
+    _HIDDEN_UNICODE_RE,
     lf_sha256,
     validate_discovery_priors_json,
     validate_failure_clusters_json,
     validate_pack_rel_path,
+    validate_pack_safety_triggers_json,
     validate_safe_regex,
 )
 from .config import (
@@ -38,46 +44,51 @@ from .config import (
     is_link_or_junction,
     redact_text_secrets,
     reject_json_constant,
+    which_no_cwd,
 )
 from .deliver_cargo import (
     MAX_CARGO_ITEMS,
+    MAX_ISSUE_BODY_BYTES,
     MAX_ITEM_CONTENT_LEN,
     MAX_ITEM_SUMMARY_LEN,
     MAX_ITEM_TITLE_LEN,
     PROMPT_SAFETY_PATTERNS,
     _split_markdown_sections,
+    iter_fenced_blocks,
+    scan_json_strings_security,
     scan_text_security,
 )
 from .lean_syntax import (
     mask_lean_string_literals,
     match_lean_char_literal,
+    match_lean_double_quoted_string,
+    match_lean_interpolated_string,
+    match_lean_raw_string,
     scan_banned_lean_constructs,
     strip_lean_comments,
 )
 
-MAX_ISSUE_BODY_BYTES = 262144  # 256 KiB
 _MAX_ISSUE_TITLE_BYTES = 4096
 _CREATE_NO_WINDOW = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0)
 _VALID_VERDICTS: frozenset[str] = frozenset({"approve", "reject", "needs_human"})
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9-]*)")
 
 _LEAN_IMPORT_LEAN_RE = re.compile(
     r"^[ \t]*(?:(?:public|meta|private)\s+)*import\s+(?:all\s+)?«?Lean»?(?:\.|\s|$)",
     re.M,
 )
-_LEAN_EXTRA_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("#eval", re.compile(r"#eval(?![A-Za-z0-9_'])")),
-    ("run_tac", re.compile(r"(?<![A-Za-z0-9_])run_tac(?![A-Za-z0-9_'])")),
-    ("debug.skipKernelTC", re.compile(r"(?<![A-Za-z0-9_])debug\.skipKernelTC(?![A-Za-z0-9_'])")),
-    ("debug.byAsSorry", re.compile(r"(?<![A-Za-z0-9_])debug\.byAsSorry(?![A-Za-z0-9_'])")),
-)
 _ALLOWED_AGGREGATE_TARGETS: frozenset[str] = frozenset(
     {
         "knowledge/LEAN4_PATTERNS.md",
         "knowledge/FLEET_SOP.md",
+        "knowledge/ANTI_PATTERNS.md",
+        "prompts/PROPOSALS.md",
+        "intake/README.md",
         "rules/failure_clusters.json",
         "rules/discovery_priors.json",
+        "rules/safety_triggers.json",
     }
 )
 _FAILURE_CLUSTER_SECTIONS: tuple[str, ...] = (
@@ -85,21 +96,17 @@ _FAILURE_CLUSTER_SECTIONS: tuple[str, ...] = (
     "python_scratch_patterns",
     "lean_scratch_patterns",
 )
+_SAFETY_TRIGGER_REL = "rules/safety_triggers.json"
+_SAFETY_TRIGGER_WRAPPER_KEYS: frozenset[str] = frozenset({"schema_version", "entries"})
 _PROMPT_OPEN_DELIM = "<<<BEGIN_UNTRUSTED_SUBMISSION>>>"
 _PROMPT_CLOSE_DELIM = "<<<END_UNTRUSTED_SUBMISSION>>>"
 _DEFAULT_MD_BY_CATEGORY: dict[str, str] = {
     "lean_pattern": "knowledge/LEAN4_PATTERNS.md",
+    "anti_pattern": "knowledge/ANTI_PATTERNS.md",
     "sop_guardrail": "knowledge/FLEET_SOP.md",
     "systematization": "knowledge/FLEET_SOP.md",
-    "prompt_refinement": "knowledge/FLEET_SOP.md",
-    "telemetry_insight": "knowledge/FLEET_SOP.md",
-    "custom": "knowledge/FLEET_SOP.md",
-}
-_DEFAULT_MANIFEST_CATEGORY_BY_PATH: dict[str, str] = {
-    "knowledge/LEAN4_PATTERNS.md": "lean_patterns",
-    "knowledge/FLEET_SOP.md": "fleet_sop",
-    "rules/failure_clusters.json": "failure_clusters",
-    "rules/discovery_priors.json": "discovery_priors",
+    "prompt_refinement": "prompts/PROPOSALS.md",
+    "custom": "intake/README.md",
 }
 
 
@@ -112,54 +119,26 @@ def _normalized_content_sha256(text: str) -> str:
     return lf_sha256(norm.encode("utf-8"))
 
 
-def _iter_fenced_blocks(text: str) -> list[tuple[str, str]]:
-    """Return `(info_lang_lower, inner_text)` for all fenced Markdown code blocks."""
-    blocks: list[tuple[str, str]] = []
-    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    info_lang = ""
-    buf: list[str] = []
+def _is_exact_schema_v1(val: Any) -> bool:
+    return type(val) is int and val == 1
 
-    for line in lines:
-        if not in_fence:
-            m = _FENCE_OPEN_RE.match(line)
-            if not m:
-                continue
-            marker = m.group(1)
-            info = m.group(2).strip()
-            # Backtick info strings cannot contain backticks (CommonMark)
-            if marker[0] == "`" and "`" in info:
-                continue
-            in_fence = True
-            fence_char = marker[0]
-            fence_len = len(marker)
-            info_lang = info.split()[0].lower() if info else ""
-            buf = []
-            continue
 
-        stripped = line.lstrip(" \t")
-        if (
-            stripped.startswith(fence_char * fence_len)
-            and set(stripped.rstrip(" \t")) == {fence_char}
-        ):
-            blocks.append((info_lang, "\n".join(buf)))
-            in_fence = False
-            fence_char = ""
-            fence_len = 0
-            info_lang = ""
-            buf = []
-            continue
-        buf.append(line)
+def _strip_heading_num_prefix(heading: str) -> str:
+    return re.sub(r"^\d+(?:\.\d+)*[.):\s-]+", "", str(heading or "").strip()).strip()
 
-    return blocks
+
+def _sanitize_ai_reason(raw: str) -> str:
+    clean = _HIDDEN_UNICODE_RE.sub("", redact_text_secrets(str(raw or "")))
+    clean = _CONTROL_CHAR_RE.sub(" ", clean)
+    clean = _MENTION_RE.sub(r"(at)\1", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean[:240]
 
 
 def extract_fenced_lean_blocks(text: str) -> list[str]:
     """Extract all fenced `lean` / `lean4` code blocks from Markdown text."""
     out: list[str] = []
-    for lang, body in _iter_fenced_blocks(text):
+    for lang, body in iter_fenced_blocks(text):
         if lang in ("lean", "lean4"):
             out.append(body)
     return out
@@ -167,14 +146,18 @@ def extract_fenced_lean_blocks(text: str) -> list[str]:
 
 def extract_json_bundle(text: str) -> dict[str, Any] | None:
     """Extract a `schema_version: 1` Deliver Cargo JSON bundle from Markdown or raw JSON."""
-    for lang, body in reversed(_iter_fenced_blocks(text)):
+    for lang, body in reversed(iter_fenced_blocks(text)):
         if lang != "json":
             continue
         try:
             parsed = json.loads(body, parse_constant=reject_json_constant)
         except (ValueError, TypeError):
             continue
-        if isinstance(parsed, dict) and parsed.get("schema_version") == 1 and isinstance(parsed.get("items"), list):
+        if (
+            isinstance(parsed, dict)
+            and _is_exact_schema_v1(parsed.get("schema_version"))
+            and isinstance(parsed.get("items"), list)
+        ):
             return parsed
 
     raw = str(text or "").strip()
@@ -183,75 +166,71 @@ def extract_json_bundle(text: str) -> dict[str, Any] | None:
             parsed = json.loads(raw, parse_constant=reject_json_constant)
         except (ValueError, TypeError):
             return None
-        if isinstance(parsed, dict) and parsed.get("schema_version") == 1 and isinstance(parsed.get("items"), list):
+        if (
+            isinstance(parsed, dict)
+            and _is_exact_schema_v1(parsed.get("schema_version"))
+            and isinstance(parsed.get("items"), list)
+        ):
             return parsed
     return None
 
 
-def _split_lean_code_and_comments(lean_src: str) -> tuple[str, list[str]]:
-    """Split Lean source into comment-stripped code (newlines kept) and extracted comments."""
+def _extract_lean_comments(lean_src: str) -> list[str]:
+    """Extract Lean comment bodies while respecting raw, interpolated, quoted, and char literals."""
     src = str(lean_src or "")
     n = len(src)
     i = 0
-    in_str = False
-    block_depth = 0
-    code_chars: list[str] = []
     comments: list[str] = []
-    cur_comment: list[str] = []
 
     while i < n:
         ch = src[i]
         nxt = src[i + 1] if i + 1 < n else ""
 
-        if block_depth > 0:
-            if ch == "/" and nxt == "-":
-                block_depth += 1
-                cur_comment.append("/-")
-                i += 2
+        if ch == "r":
+            raw_end = match_lean_raw_string(src, i)
+            if raw_end > i:
+                i = raw_end
                 continue
-            if ch == "-" and nxt == "/":
-                block_depth -= 1
-                if block_depth == 0:
-                    comments.append("".join(cur_comment))
-                    cur_comment = []
-                else:
-                    cur_comment.append("-/")
-                i += 2
-                continue
-            cur_comment.append(ch)
-            if ch == "\n":
-                code_chars.append("\n")
-            i += 1
-            continue
 
-        if in_str:
-            code_chars.append(ch)
-            if ch == "\\" and i + 1 < n:
-                code_chars.append(nxt)
-                i += 2
+        if ch == "!" and nxt == '"' or ch.isalpha() or ch == "_" or ch == "«":
+            interp_end = match_lean_interpolated_string(src, i)
+            if interp_end > i:
+                i = interp_end
                 continue
-            if ch == '"':
-                in_str = False
-            i += 1
-            continue
+
+        if ch == '"':
+            str_end = match_lean_double_quoted_string(src, i)
+            if str_end > i:
+                i = str_end
+                continue
 
         if ch == "'":
             char_end = match_lean_char_literal(src, i)
             if char_end > i:
-                code_chars.append(src[i:char_end])
                 i = char_end
                 continue
 
-        if ch == '"':
-            in_str = True
-            code_chars.append(ch)
-            i += 1
-            continue
-
         if ch == "/" and nxt == "-":
-            block_depth = 1
-            cur_comment = []
-            i += 2
+            depth = 1
+            j = i + 2
+            buf: list[str] = []
+            while j < n and depth > 0:
+                c = src[j]
+                c2 = src[j + 1] if j + 1 < n else ""
+                if c == "/" and c2 == "-":
+                    depth += 1
+                    buf.append("/-")
+                    j += 2
+                elif c == "-" and c2 == "/":
+                    depth -= 1
+                    if depth > 0:
+                        buf.append("-/")
+                    j += 2
+                else:
+                    buf.append(c)
+                    j += 1
+            comments.append("".join(buf))
+            i = j
             continue
 
         if ch == "-" and nxt == "-":
@@ -260,21 +239,16 @@ def _split_lean_code_and_comments(lean_src: str) -> tuple[str, list[str]]:
                 comments.append(src[i + 2 :])
                 break
             comments.append(src[i + 2 : end_nl])
-            code_chars.append("\n")
             i = end_nl + 1
             continue
 
-        code_chars.append(ch)
         i += 1
-
-    if cur_comment:
-        comments.append("".join(cur_comment))
-    return "".join(code_chars), comments
+    return comments
 
 
 def _scan_lean_block(block: str, block_idx: int) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
-    _code_only, comments = _split_lean_code_and_comments(block)
+    comments = _extract_lean_comments(block)
     cleaned_code = mask_lean_string_literals(strip_lean_comments(block)).replace("\r\n", "\n").replace("\r", "\n")
 
     seen_rules: set[str] = set()
@@ -298,24 +272,6 @@ def _scan_lean_block(block: str, block_idx: int) -> list[dict[str, Any]]:
             }
         )
 
-    for label, pat in _LEAN_EXTRA_BANNED_PATTERNS:
-        slug = re.sub(r"[^a-z0-9_]+", "_", label.lower()).strip("_")
-        rule = f"lean_block_{slug}"
-        if rule in seen_rules:
-            continue
-        m = pat.search(cleaned_code)
-        if m is not None:
-            seen_rules.add(rule)
-            line_no = cleaned_code.count("\n", 0, m.start()) + 1
-            findings.append(
-                {
-                    "kind": "lean_soundness",
-                    "rule": rule,
-                    "line": line_no,
-                    "detail": f"Lean block {block_idx} uses forbidden construct '{label}'.",
-                }
-            )
-
     if comments:
         joined_norm = re.sub(r"\s+", " ", " ".join(comments))
         seen_comment_rules: set[str] = set()
@@ -335,8 +291,50 @@ def _scan_lean_block(block: str, block_idx: int) -> list[dict[str, Any]]:
     return findings
 
 
+def _validate_failure_cluster_payload(obj: dict[str, Any]) -> None:
+    if "schema_version" in obj and not _is_exact_schema_v1(obj.get("schema_version")):
+        raise ValueError(f"Unsupported failure_clusters schema_version: {obj.get('schema_version')!r}")
+    extra = sorted(set(obj.keys()) - set(_FAILURE_CLUSTER_SECTIONS) - {"schema_version", "description"})
+    if extra:
+        raise ValueError(f"Unexpected failure_clusters field(s): {extra}")
+    desc = obj.get("description")
+    if desc is not None and (not isinstance(desc, str) or len(desc) > 1000):
+        raise ValueError("failure_clusters 'description' must be a string <= 1000 chars.")
+    has_section = False
+    for sec in _FAILURE_CLUSTER_SECTIONS:
+        if sec not in obj:
+            continue
+        has_section = True
+        raw_list = obj[sec]
+        if not isinstance(raw_list, list):
+            raise ValueError(f"failure_clusters '{sec}' must be a list.")
+        if len(raw_list) > MAX_RULES_PER_SECTION:
+            raise ValueError(f"failure_clusters '{sec}' exceeds {MAX_RULES_PER_SECTION} entries.")
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                raise ValueError(f"Invalid rule entry in '{sec}'.")
+            raw_cat = entry.get("category")
+            if not isinstance(raw_cat, str) or not _CATEGORY_RE.fullmatch(raw_cat.strip()):
+                raise ValueError(f"Invalid rule category {raw_cat!r}.")
+            rflags = entry.get("flags", "")
+            if not isinstance(rflags, str):
+                raise ValueError(f"Invalid flags type in '{sec}': {rflags!r}")
+            validate_safe_regex(entry.get("pattern"), rflags)
+    if not has_section:
+        raise ValueError("failure_clusters payload must include at least one rule section.")
+
+
 def _validate_bundle_items(bundle: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
     findings: list[dict[str, Any]] = []
+    if not _is_exact_schema_v1(bundle.get("schema_version")):
+        findings.append(
+            {
+                "kind": "schema",
+                "rule": "invalid_schema_version",
+                "line": 0,
+                "detail": "Bundle schema_version must be integer 1.",
+            }
+        )
     repo = bundle.get("pack_repo")
     if repo is not None and str(repo).strip() != PACK_REPO:
         findings.append(
@@ -414,9 +412,10 @@ def _validate_bundle_items(bundle: dict[str, Any]) -> tuple[list[dict[str, Any]]
                 }
             )
         target_file = item.get("target_file")
-        if target_file is not None and str(target_file).strip():
+        target_s = str(target_file or "").strip() if target_file is not None else ""
+        if target_s:
             try:
-                validate_pack_rel_path(str(target_file))
+                validate_pack_rel_path(target_s)
             except ValueError as exc:
                 findings.append(
                     {
@@ -427,31 +426,164 @@ def _validate_bundle_items(bundle: dict[str, Any]) -> tuple[list[dict[str, Any]]
                     }
                 )
 
-        # Re-scan decoded JSON strings to catch Unicode/escape-obfuscated payloads
-        is_failure_rule = str(target_file or "").strip() == "rules/failure_clusters.json" and _looks_like_failure_cluster_json(content)
-        scan = scan_text_security(
-            f"{title}\n{summary}\n{content}",
-            label=f"bundle_item_{idx}",
-            allow_lean_shortcut_terms=is_failure_rule,
-        )
-        for f in scan.get("findings") or []:
-            findings.append(f)
+        # Title and summary never receive Lean-shortcut exemptions.
+        for field_lbl, field_val in ((f"bundle_item_{idx}_title", title), (f"bundle_item_{idx}_summary", summary)):
+            if field_val:
+                findings.extend(
+                    scan_text_security(field_val, label=field_lbl, allow_lean_shortcut_terms=False).get("findings") or []
+                )
+
+        cat = str(item.get("category") or "").strip().lower()
+        parsed_content: Any = None
+        if content.lstrip().startswith(("{", "[")):
+            try:
+                parsed_content = json.loads(content, parse_constant=reject_json_constant)
+            except (ValueError, TypeError):
+                parsed_content = None
+
+        if target_s == "rules/failure_clusters.json" and isinstance(parsed_content, dict) and any(
+            k in parsed_content for k in _FAILURE_CLUSTER_SECTIONS
+        ):
+            try:
+                _validate_failure_cluster_payload(parsed_content)
+            except ValueError as exc:
+                findings.append(
+                    {
+                        "kind": "schema",
+                        "rule": "invalid_failure_clusters",
+                        "line": 0,
+                        "detail": f"Bundle item #{idx}: {exc}",
+                    }
+                )
+            if _HIDDEN_UNICODE_RE.search(content):
+                findings.append(
+                    {
+                        "kind": "safety",
+                        "rule": "hidden_unicode_or_bidi",
+                        "line": 0,
+                        "detail": "Contains invisible or bidirectional Unicode control characters.",
+                    }
+                )
+            findings.extend(
+                scan_json_strings_security(
+                    parsed_content,
+                    label=f"bundle_item_{idx}",
+                    allow_failure_cluster_patterns=True,
+                ).get("findings")
+                or []
+            )
+        elif target_s == "rules/discovery_priors.json" and isinstance(parsed_content, dict):
+            try:
+                validate_discovery_priors_json(
+                    {
+                        "schema_version": parsed_content.get("schema_version", 1),
+                        "description": parsed_content.get("description"),
+                        "defaults": parsed_content.get("defaults"),
+                        "families": parsed_content.get("families"),
+                    }
+                )
+            except ValueError as exc:
+                findings.append(
+                    {
+                        "kind": "schema",
+                        "rule": "invalid_discovery_priors",
+                        "line": 0,
+                        "detail": f"Bundle item #{idx}: {exc}",
+                    }
+                )
+            findings.extend(
+                scan_json_strings_security(
+                    parsed_content,
+                    label=f"bundle_item_{idx}",
+                    allow_failure_cluster_patterns=False,
+                ).get("findings")
+                or []
+            )
+        elif target_s == _SAFETY_TRIGGER_REL or cat == "safety_trigger":
+            if parsed_content is None:
+                findings.append(
+                    {
+                        "kind": "schema",
+                        "rule": "invalid_safety_triggers",
+                        "line": 0,
+                        "detail": f"Bundle item #{idx}: safety_trigger content must be valid metadata JSON.",
+                    }
+                )
+            else:
+                try:
+                    raw_entries = _extract_safety_trigger_candidates(parsed_content)
+                    for entry in raw_entries:
+                        _normalize_safety_trigger_submission_entry(entry)
+                except ValueError as exc:
+                    findings.append(
+                        {
+                            "kind": "schema",
+                            "rule": "invalid_safety_triggers",
+                            "line": 0,
+                            "detail": f"Bundle item #{idx}: {exc}",
+                        }
+                    )
+                findings.extend(
+                    scan_json_strings_security(
+                        parsed_content,
+                        label=f"bundle_item_{idx}",
+                        allow_failure_cluster_patterns=False,
+                    ).get("findings")
+                    or []
+                )
+        else:
+            findings.extend(
+                scan_text_security(
+                    content,
+                    label=f"bundle_item_{idx}",
+                    allow_lean_shortcut_terms=False,
+                ).get("findings")
+                or []
+            )
+            if isinstance(parsed_content, (dict, list)):
+                findings.extend(
+                    scan_json_strings_security(
+                        parsed_content,
+                        label=f"bundle_item_{idx}_json",
+                        allow_failure_cluster_patterns=False,
+                    ).get("findings")
+                    or []
+                )
+
         for b_idx, lean_block in enumerate(extract_fenced_lean_blocks(content), 1):
             findings.extend(_scan_lean_block(lean_block, b_idx))
+        for j_idx, (lang, jblock) in enumerate(iter_fenced_blocks(content), 1):
+            if lang != "json":
+                continue
+            try:
+                jparsed = json.loads(jblock, parse_constant=reject_json_constant)
+            except (ValueError, TypeError):
+                continue
+            findings.extend(
+                scan_json_strings_security(
+                    jparsed,
+                    label=f"bundle_item_{idx}_fence_{j_idx}",
+                    allow_failure_cluster_patterns=False,
+                ).get("findings")
+                or []
+            )
 
     return findings, len(items)
 
 
 def _has_malformed_schema_json_block(body: str) -> bool:
-    for lang, block in _iter_fenced_blocks(body):
-        if lang != "json" or '"schema_version"' not in block:
+    for lang, block in iter_fenced_blocks(body):
+        if lang != "json":
             continue
         try:
             parsed = json.loads(block, parse_constant=reject_json_constant)
         except (ValueError, TypeError):
-            return True
-        if not isinstance(parsed, dict) or parsed.get("schema_version") != 1 or not isinstance(parsed.get("items"), list):
-            return True
+            if "schema_version" in block or "\\u0073chema_version" in block:
+                return True
+            continue
+        if isinstance(parsed, dict) and "schema_version" in parsed:
+            if not _is_exact_schema_v1(parsed.get("schema_version")) or not isinstance(parsed.get("items"), list):
+                return True
     return False
 
 
@@ -508,9 +640,9 @@ def review_submission_text(
     title_s = str(title or "")
     body_s = str(body or "")
 
-    body_bytes = len(body_s.encode("utf-8"))
-    if body_bytes > MAX_ISSUE_BODY_BYTES:
-        detail = f"Issue body exceeds MAX_ISSUE_BODY_BYTES ({body_bytes} > {MAX_ISSUE_BODY_BYTES})."
+    combined_bytes = len(f"{title_s}\n{body_s}".encode("utf-8"))
+    if combined_bytes > MAX_ISSUE_BODY_BYTES:
+        detail = f"Issue title+body exceeds MAX_ISSUE_BODY_BYTES ({combined_bytes} > {MAX_ISSUE_BODY_BYTES})."
         return {
             "ok": False,
             "verdict": "reject",
@@ -557,6 +689,23 @@ def review_submission_text(
     lean_blocks = extract_fenced_lean_blocks(body_s)
     for idx, block in enumerate(lean_blocks, 1):
         for f in _scan_lean_block(block, idx):
+            _add_finding(f)
+
+    # Scan all fenced json blocks so escaped strings in earlier/non-bundle blocks cannot hide payloads.
+    for j_idx, (lang, jblock) in enumerate(iter_fenced_blocks(body_s), 1):
+        if lang != "json":
+            continue
+        try:
+            jparsed = json.loads(jblock, parse_constant=reject_json_constant)
+        except (ValueError, TypeError):
+            continue
+        if (
+            isinstance(jparsed, dict)
+            and _is_exact_schema_v1(jparsed.get("schema_version"))
+            and isinstance(jparsed.get("items"), list)
+        ):
+            continue
+        for f in scan_json_strings_security(jparsed, label=f"json_block_{j_idx}").get("findings") or []:
             _add_finding(f)
 
     bundle = extract_json_bundle(body_s)
@@ -630,7 +779,7 @@ def review_submission_text(
         }
 
     ai_verdict = str(raw_ai["verdict"])
-    ai_reasons = _dedup_reasons(list(raw_ai["reasons"]))
+    ai_reasons = _dedup_reasons([_sanitize_ai_reason(r) for r in raw_ai["reasons"]])
     ai_review = {"verdict": ai_verdict, "reasons": ai_reasons}
     return {
         "ok": ai_verdict == "approve",
@@ -680,7 +829,7 @@ def fetch_and_review_issue(
             "ai_review": None,
             "reasons": [msg],
         }
-    gh_path = shutil.which(gh_bin) or (gh_bin if gh_bin and Path(gh_bin).is_file() else "")
+    gh_path = which_no_cwd(gh_bin) or (gh_bin if gh_bin and Path(gh_bin).is_file() else "")
     if not gh_path:
         msg = f"GitHub CLI executable not found: {gh_bin!r}"
         return {
@@ -887,10 +1036,15 @@ def _index_existing_markdown(pack_root: Path) -> tuple[set[str], set[str], dict[
     heading_hashes: set[str] = set()
     content_hashes: set[str] = set()
     md_texts: dict[str, str] = {}
+    targets: list[Path] = []
     know_dir = pack_root / "knowledge"
-    if not know_dir.is_dir() or is_link_or_junction(know_dir):
-        return heading_hashes, content_hashes, md_texts
-    for fp in sorted(know_dir.glob("*.md")):
+    if not is_link_or_junction(know_dir) and know_dir.is_dir():
+        targets.extend(sorted(know_dir.glob("*.md")))
+    for extra_rel in ("prompts/PROPOSALS.md", "intake/README.md"):
+        ep = pack_root / extra_rel
+        if not is_link_or_junction(ep.parent) and not is_link_or_junction(ep) and ep.is_file():
+            targets.append(ep)
+    for fp in targets:
         if is_link_or_junction(fp) or not fp.is_file():
             continue
         try:
@@ -900,6 +1054,7 @@ def _index_existing_markdown(pack_root: Path) -> tuple[set[str], set[str], dict[
         rel = fp.relative_to(pack_root).as_posix()
         md_texts[rel] = text
         for heading, section_body in _split_markdown_sections(text):
+            heading_hashes.add(_normalized_content_sha256(_strip_heading_num_prefix(heading).lower()))
             heading_hashes.add(_normalized_content_sha256(heading.lower()))
             content_hashes.add(_normalized_content_sha256(section_body))
             inner = _strip_leading_heading(section_body)
@@ -917,6 +1072,48 @@ def _rule_entry_hash(section: str, category: str, pattern: str, flags: str) -> s
     return lf_sha256(canonical.encode("utf-8"))
 
 
+def _safety_trigger_dedup_key(entry: dict[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        str(entry.get("target_id") or "").strip().lower(),
+        str(entry.get("scope") or "").strip(),
+        str(entry.get("harness") or "").strip().lower(),
+        str(entry.get("model") or "").strip().lower(),
+    )
+
+
+def _extract_safety_trigger_candidates(raw_obj: Any) -> list[dict[str, Any]]:
+    if isinstance(raw_obj, list):
+        if not raw_obj:
+            raise ValueError("safety_trigger list must not be empty.")
+        if not all(isinstance(item, dict) for item in raw_obj):
+            raise ValueError("safety_trigger list entries must be JSON objects.")
+        return list(raw_obj)
+    if isinstance(raw_obj, dict):
+        if "entries" in raw_obj:
+            extra_wrap = sorted(set(raw_obj.keys()) - _SAFETY_TRIGGER_WRAPPER_KEYS)
+            if extra_wrap:
+                raise ValueError(f"Unexpected safety_trigger wrapper field(s): {extra_wrap}")
+            if "schema_version" in raw_obj and not _is_exact_schema_v1(raw_obj["schema_version"]):
+                raise ValueError(f"Unsupported safety_trigger schema_version: {raw_obj['schema_version']!r}")
+            entries = raw_obj["entries"]
+            if not isinstance(entries, list) or not entries:
+                raise ValueError("safety_trigger 'entries' must be a non-empty list.")
+            if not all(isinstance(item, dict) for item in entries):
+                raise ValueError("safety_trigger 'entries' items must be JSON objects.")
+            return list(entries)
+        return [raw_obj]
+    raise ValueError("safety_trigger content must be a JSON object or list of objects.")
+
+
+def _normalize_safety_trigger_submission_entry(raw_entry: dict[str, Any]) -> dict[str, Any]:
+    """Validate a metadata-only safety_trigger submission entry without fabricating incidents."""
+    validated = validate_pack_safety_triggers_json(
+        {"schema_version": 1, "entries": [raw_entry]},
+        allow_incidents=False,
+    )
+    return validated["entries"][0]
+
+
 def _regenerate_manifest(pack_root: Path, *, updated_utc: str) -> None:
     manifest_path = pack_root / PACK_MANIFEST_FILE
     if is_link_or_junction(manifest_path):
@@ -930,6 +1127,7 @@ def _regenerate_manifest(pack_root: Path, *, updated_utc: str) -> None:
                 prev_categories[str(entry["path"])] = str(entry["category"])
 
     entries: list[dict[str, Any]] = []
+    total_bytes = 0
     root_res = pack_root.resolve()
     for pref in ALLOWED_PACK_PREFIXES:
         subdir = pack_root / pref.rstrip("/")
@@ -949,21 +1147,31 @@ def _regenerate_manifest(pack_root: Path, *, updated_utc: str) -> None:
                 kept_dirs.append(dname)
             dirnames[:] = kept_dirs
             for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
                 fp = cur_dir / fname
                 if is_link_or_junction(fp):
                     raise ValueError(f"Refusing symlink/junction pack file: {fp}")
                 try:
                     fp.resolve().relative_to(root_res)
+                    st = fp.lstat()
                 except (OSError, ValueError) as exc:
                     raise ValueError(f"Pack file escapes repo root: {fp}") from exc
-                if not fp.is_file():
+                if not stat.S_ISREG(st.st_mode):
                     continue
                 rel = fp.relative_to(pack_root).as_posix()
                 if not any(rel.endswith(suf) for suf in ALLOWED_PACK_SUFFIXES):
                     continue
                 raw = fp.read_bytes()
                 lf_bytes = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-                cat = prev_categories.get(rel) or _DEFAULT_MANIFEST_CATEGORY_BY_PATH.get(rel) or "data"
+                if len(lf_bytes) > MAX_FILE_BYTES:
+                    raise ValueError(f"Pack file exceeds {MAX_FILE_BYTES} bytes: {rel}")
+                total_bytes += len(lf_bytes)
+                if total_bytes > MAX_TOTAL_PACK_BYTES:
+                    raise ValueError(f"Cargo Pack total size exceeds {MAX_TOTAL_PACK_BYTES} bytes.")
+                if len(entries) >= MAX_PACK_FILES:
+                    raise ValueError(f"Cargo Pack exceeds {MAX_PACK_FILES} files.")
+                cat = prev_categories.get(rel) or MANIFEST_CATEGORIES.get(rel) or "data"
                 entries.append(
                     {
                         "path": rel,
@@ -975,10 +1183,10 @@ def _regenerate_manifest(pack_root: Path, *, updated_utc: str) -> None:
     entries.sort(key=lambda entry: entry["path"])
 
     out = dict(existing)
-    out.setdefault("schema_version", 1)
+    out["schema_version"] = 1
     out.setdefault("repo", PACK_REPO)
     out.setdefault("pack_version", "0.1.0")
-    out.setdefault("min_fleet_version", "0.4.4")
+    out.setdefault("min_fleet_version", "0.5.0")
     out["updated_utc"] = updated_utc
     out["files"] = entries
     lf_bytes = (json.dumps(out, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").encode("utf-8")
@@ -999,12 +1207,16 @@ def aggregate_approved_issues(
     pack_root = Path(pack_repo_dir)
     if is_link_or_junction(pack_root) or not pack_root.is_dir():
         raise ValueError(f"Pack repository directory does not exist or is a symlink: {pack_root}")
+    for pref in ALLOWED_PACK_PREFIXES:
+        subdir = pack_root / pref.rstrip("/")
+        if is_link_or_junction(subdir):
+            raise ValueError(f"Refusing symlink/junction pack directory: {subdir}")
 
     heading_hashes, content_hashes, md_texts = _index_existing_markdown(pack_root)
     dirty_md: set[str] = set()
 
     fc_rel = "rules/failure_clusters.json"
-    fc_data = _load_json_dict_safe(pack_root / fc_rel) or {
+    fc_data = _load_json_dict_safe(_ensure_safe_pack_child(pack_root, fc_rel)) or {
         "schema_version": 1,
         "failure_patterns": [],
         "python_scratch_patterns": [],
@@ -1029,7 +1241,7 @@ def aggregate_approved_issues(
     fc_dirty = False
 
     dp_rel = "rules/discovery_priors.json"
-    dp_data = _load_json_dict_safe(pack_root / dp_rel) or {
+    dp_data = _load_json_dict_safe(_ensure_safe_pack_child(pack_root, dp_rel)) or {
         "schema_version": 1,
         "defaults": {},
         "families": {},
@@ -1046,6 +1258,19 @@ def aggregate_approved_issues(
     }
     dp_dirty = False
 
+    st_rel = _SAFETY_TRIGGER_REL
+    st_existing = _load_json_dict_safe(_ensure_safe_pack_child(pack_root, st_rel))
+    if st_existing is None:
+        st_data: dict[str, Any] = {"schema_version": 1, "entries": []}
+    else:
+        st_data = validate_pack_safety_triggers_json(st_existing, allow_incidents=True)
+    st_keys: set[tuple[str, str, str, str]] = {
+        _safety_trigger_dedup_key(entry)
+        for entry in st_data["entries"]
+        if isinstance(entry, dict)
+    }
+    st_dirty = False
+
     folded_count = 0
     skipped_duplicates = 0
     rejected_items: list[dict[str, Any]] = []
@@ -1054,13 +1279,14 @@ def aggregate_approved_issues(
         if not isinstance(issue, dict):
             continue
         issue_num = issue.get("number")
+        title_all = str(issue.get("title") or "")
         body = str(issue.get("body") or "")
-        if len(body.encode("utf-8")) > MAX_ISSUE_BODY_BYTES:
+        if len(f"{title_all}\n{body}".encode("utf-8")) > MAX_ISSUE_BODY_BYTES:
             rejected_items.append(
                 {
                     "issue_number": issue_num,
-                    "title": str(issue.get("title") or "")[:120],
-                    "reason": f"Issue body exceeds {MAX_ISSUE_BODY_BYTES} bytes.",
+                    "title": title_all[:120],
+                    "reason": f"Issue title+body exceeds {MAX_ISSUE_BODY_BYTES} bytes.",
                     "findings": [],
                 }
             )
@@ -1068,6 +1294,18 @@ def aggregate_approved_issues(
 
         bundle = extract_json_bundle(body)
         if bundle is None:
+            continue
+
+        b_findings, _ = _validate_bundle_items(bundle)
+        if b_findings:
+            rejected_items.append(
+                {
+                    "issue_number": issue_num,
+                    "title": title_all[:120],
+                    "reason": str(b_findings[0].get("detail") or b_findings[0].get("rule") or "bundle_invalid"),
+                    "findings": b_findings,
+                }
+            )
             continue
 
         items = bundle.get("items") or []
@@ -1094,9 +1332,17 @@ def aggregate_approved_issues(
 
             # Try JSON parsing when targeting rules/*.json
             parsed_json: dict[str, Any] | None = None
+            parsed_st: Any = None
             is_fc_merge = False
             is_dp_merge = False
-            if raw_target == fc_rel or cat == "telemetry_insight":
+            is_st_merge = False
+            if raw_target == st_rel or cat == "safety_trigger":
+                is_st_merge = True
+                try:
+                    parsed_st = json.loads(content, parse_constant=reject_json_constant)
+                except (ValueError, TypeError):
+                    parsed_st = None
+            elif raw_target == fc_rel or cat == "telemetry_insight":
                 try:
                     cand_obj = json.loads(content, parse_constant=reject_json_constant)
                 except (ValueError, TypeError):
@@ -1108,6 +1354,16 @@ def aggregate_approved_issues(
                     elif raw_target == dp_rel and ("families" in cand_obj or "defaults" in cand_obj):
                         parsed_json = cand_obj
                         is_dp_merge = True
+                    elif cat == "telemetry_insight":
+                        rejected_items.append(
+                            {
+                                "issue_number": issue_num,
+                                "title": title[:120],
+                                "reason": "Count-only telemetry_insight summary requires manual rule authoring; not merged into FLEET_SOP.md.",
+                                "findings": [],
+                            }
+                        )
+                        continue
             elif raw_target == dp_rel:
                 try:
                     cand_obj = json.loads(content, parse_constant=reject_json_constant)
@@ -1117,13 +1373,39 @@ def aggregate_approved_issues(
                     parsed_json = cand_obj
                     is_dp_merge = True
 
-            # Mandatory security re-scan on every item
-            scan = scan_text_security(
-                f"{title}\n{summary}\n{content}",
-                label=f"issue_{issue_num}_{cat}",
-                allow_lean_shortcut_terms=is_fc_merge,
-            )
-            item_findings = list(scan.get("findings") or [])
+            # Mandatory security re-scan on every item (strict scoping for failure_clusters patterns)
+            item_findings: list[dict[str, Any]] = []
+            item_findings.extend(scan_text_security(f"{title}\n{summary}", label=f"issue_{issue_num}_{cat}_meta").get("findings") or [])
+            if is_fc_merge and parsed_json is not None:
+                if _HIDDEN_UNICODE_RE.search(content):
+                    item_findings.append(
+                        {
+                            "kind": "safety",
+                            "rule": "hidden_unicode_or_bidi",
+                            "line": 0,
+                            "detail": "Contains invisible or bidirectional Unicode control characters.",
+                        }
+                    )
+                item_findings.extend(
+                    scan_json_strings_security(
+                        parsed_json,
+                        label=f"issue_{issue_num}_{cat}",
+                        allow_failure_cluster_patterns=True,
+                    ).get("findings")
+                    or []
+                )
+            elif (is_dp_merge and parsed_json is not None) or (is_st_merge and parsed_st is not None):
+                obj_to_scan = parsed_json if is_dp_merge else parsed_st
+                item_findings.extend(
+                    scan_json_strings_security(
+                        obj_to_scan,
+                        label=f"issue_{issue_num}_{cat}",
+                        allow_failure_cluster_patterns=False,
+                    ).get("findings")
+                    or []
+                )
+            else:
+                item_findings.extend(scan_text_security(content, label=f"issue_{issue_num}_{cat}").get("findings") or [])
             for b_idx, lean_block in enumerate(extract_fenced_lean_blocks(content), 1):
                 item_findings.extend(_scan_lean_block(lean_block, b_idx))
             if item_findings:
@@ -1138,35 +1420,23 @@ def aggregate_approved_issues(
                 continue
 
             if is_fc_merge and parsed_json is not None:
-                # Validate incoming regex rules before mutating
                 valid_additions: list[tuple[str, dict[str, str], str]] = []
                 bad_rule_reason = ""
-                for sec in _FAILURE_CLUSTER_SECTIONS:
-                    raw_list = parsed_json.get(sec)
-                    if raw_list is None:
-                        continue
-                    if not isinstance(raw_list, list):
-                        bad_rule_reason = f"failure_clusters '{sec}' must be a list."
-                        break
-                    for entry in raw_list:
-                        if not isinstance(entry, dict):
-                            bad_rule_reason = f"Invalid rule entry in '{sec}'."
-                            break
-                        rcat = str(entry.get("category") or "").strip()
-                        rpat = entry.get("pattern")
-                        rflags = str(entry.get("flags") or "")
-                        if not _CATEGORY_RE.fullmatch(rcat):
-                            bad_rule_reason = f"Invalid rule category '{rcat}'."
-                            break
-                        try:
-                            validate_safe_regex(rpat, rflags)
-                        except ValueError as exc:
-                            bad_rule_reason = str(exc)
-                            break
-                        rhash = _rule_entry_hash(sec, rcat, str(rpat), rflags)
-                        valid_additions.append((sec, {"category": rcat, "pattern": str(rpat), "flags": rflags}, rhash))
-                    if bad_rule_reason:
-                        break
+                try:
+                    _validate_failure_cluster_payload(parsed_json)
+                except ValueError as exc:
+                    bad_rule_reason = str(exc)
+                if not bad_rule_reason:
+                    for sec in _FAILURE_CLUSTER_SECTIONS:
+                        raw_list = parsed_json.get(sec)
+                        if raw_list is None:
+                            continue
+                        for entry in raw_list:
+                            rcat = str(entry.get("category") or "").strip()
+                            rpat = str(entry.get("pattern"))
+                            rflags = str(entry.get("flags", ""))
+                            rhash = _rule_entry_hash(sec, rcat, rpat, rflags)
+                            valid_additions.append((sec, {"category": rcat, "pattern": rpat, "flags": rflags}, rhash))
                 if bad_rule_reason:
                     rejected_items.append(
                         {
@@ -1175,6 +1445,20 @@ def aggregate_approved_issues(
                             "reason": bad_rule_reason,
                             "findings": [],
                         }
+                    )
+                    continue
+                pending_new: dict[str, int] = {sec: 0 for sec in _FAILURE_CLUSTER_SECTIONS}
+                for sec, _norm_entry, rhash in valid_additions:
+                    if rhash not in fc_hashes:
+                        pending_new[sec] += 1
+                cap_err = ""
+                for sec, add_n in pending_new.items():
+                    if len(fc_data[sec]) + add_n > MAX_RULES_PER_SECTION:
+                        cap_err = f"Adding {add_n} rules exceeds MAX_RULES_PER_SECTION ({MAX_RULES_PER_SECTION}) in '{sec}'."
+                        break
+                if cap_err:
+                    rejected_items.append(
+                        {"issue_number": issue_num, "title": title[:120], "reason": cap_err, "findings": []}
                     )
                     continue
                 added_any = False
@@ -1193,7 +1477,12 @@ def aggregate_approved_issues(
             if is_dp_merge and parsed_json is not None:
                 try:
                     validated_dp = validate_discovery_priors_json(
-                        {"schema_version": 1, "defaults": parsed_json.get("defaults"), "families": parsed_json.get("families")}
+                        {
+                            "schema_version": 1,
+                            "description": parsed_json.get("description"),
+                            "defaults": parsed_json.get("defaults"),
+                            "families": parsed_json.get("families"),
+                        }
                     )
                 except ValueError as exc:
                     rejected_items.append(
@@ -1206,8 +1495,21 @@ def aggregate_approved_issues(
                     )
                     continue
                 added_any = False
+                if validated_dp["defaults"] and validated_dp["defaults"] != dp_data.get("defaults"):
+                    merged_defaults = dict(dp_data.get("defaults") or {})
+                    for dk, dv in validated_dp["defaults"].items():
+                        merged_defaults[dk] = list(dv) if isinstance(dv, tuple) else dv
+                    if merged_defaults != dp_data.get("defaults"):
+                        dp_data["defaults"] = merged_defaults
+                        added_any = True
+                fam_meta = validated_dp.get("family_metadata") or {}
                 for fam, hint in validated_dp["family_priors"].items():
-                    fam_entry = {"priority_hint": hint}
+                    fam_entry: dict[str, Any] = {"priority_hint": hint}
+                    if fam in fam_meta:
+                        if "label" in fam_meta[fam]:
+                            fam_entry["label"] = fam_meta[fam]["label"]
+                        if "notes" in fam_meta[fam]:
+                            fam_entry["notes"] = fam_meta[fam]["notes"]
                     fam_hash = lf_sha256(
                         json.dumps({fam: fam_entry}, sort_keys=True, separators=(",", ":")).encode("utf-8")
                     )
@@ -1225,6 +1527,47 @@ def aggregate_approved_issues(
                     folded_count += 1
                 continue
 
+            if is_st_merge:
+                if parsed_st is None:
+                    rejected_items.append(
+                        {
+                            "issue_number": issue_num,
+                            "title": title[:120],
+                            "reason": "safety_trigger content must be valid metadata JSON.",
+                            "findings": [],
+                        }
+                    )
+                    continue
+                try:
+                    raw_entries = _extract_safety_trigger_candidates(parsed_st)
+                    norm_entries = [
+                        _normalize_safety_trigger_submission_entry(entry)
+                        for entry in raw_entries
+                    ]
+                except ValueError as exc:
+                    rejected_items.append(
+                        {
+                            "issue_number": issue_num,
+                            "title": title[:120],
+                            "reason": str(exc),
+                            "findings": [],
+                        }
+                    )
+                    continue
+                added_any = False
+                for norm_entry in norm_entries:
+                    dkey = _safety_trigger_dedup_key(norm_entry)
+                    if dkey in st_keys:
+                        skipped_duplicates += 1
+                        continue
+                    st_data["entries"].append(norm_entry)
+                    st_keys.add(dkey)
+                    added_any = True
+                if added_any:
+                    st_dirty = True
+                    folded_count += 1
+                continue
+
             # Markdown entry routed strictly to allowlisted targets
             if raw_target in _ALLOWED_AGGREGATE_TARGETS and raw_target.endswith(".md"):
                 target_rel = raw_target
@@ -1233,7 +1576,7 @@ def aggregate_approved_issues(
 
             entry_md = _format_markdown_entry(title, summary, content)
             entry_heading = entry_md.splitlines()[0].lstrip("#").strip()
-            h_hash = _normalized_content_sha256(entry_heading.lower())
+            h_hash = _normalized_content_sha256(_strip_heading_num_prefix(entry_heading).lower())
             body_inner = _strip_leading_heading(entry_md)
             c_hash = _normalized_content_sha256(entry_md)
             inner_hash = _normalized_content_sha256(body_inner) if body_inner else c_hash
@@ -1244,11 +1587,16 @@ def aggregate_approved_issues(
 
             existing_txt = md_texts.get(target_rel, "")
             if not existing_txt.strip():
-                header = (
-                    "# Lean 4 Patterns\n"
-                    if target_rel.endswith("LEAN4_PATTERNS.md")
-                    else "# Fleet SOP & Guardrails\n"
-                )
+                if target_rel.endswith("LEAN4_PATTERNS.md"):
+                    header = "# Lean 4 Patterns\n"
+                elif target_rel.endswith("ANTI_PATTERNS.md"):
+                    header = "# Anti-Patterns\n"
+                elif target_rel == "prompts/PROPOSALS.md":
+                    header = "# Prompt Refinement Proposals\n\nReviewed manually before promotion into core Fleet prompts (not auto-synced).\n"
+                elif target_rel == "intake/README.md":
+                    header = "# Intake Notes\n"
+                else:
+                    header = "# Fleet SOP & Guardrails\n"
                 md_texts[target_rel] = f"{header}\n{entry_md}\n"
             else:
                 md_texts[target_rel] = f"{existing_txt.rstrip()}\n\n{entry_md}\n"
@@ -1274,6 +1622,12 @@ def aggregate_approved_issues(
             dp_bytes = (json.dumps(dp_data, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").encode("utf-8")
             pending_writes.append((dp_rel, dp_dst, dp_bytes))
 
+        if st_dirty:
+            st_data = validate_pack_safety_triggers_json(st_data, allow_incidents=True)
+            st_dst = _ensure_safe_pack_child(pack_root, st_rel)
+            st_bytes = (json.dumps(st_data, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").encode("utf-8")
+            pending_writes.append((st_rel, st_dst, st_bytes))
+
         for rel in sorted(dirty_md):
             if rel not in _ALLOWED_AGGREGATE_TARGETS:
                 raise ValueError(f"Disallowed aggregate target path: {rel!r}")
@@ -1281,14 +1635,38 @@ def aggregate_approved_issues(
             raw_bytes = md_texts[rel].replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
             pending_writes.append((rel, dst, raw_bytes))
 
-        for rel, dst, raw_bytes in sorted(pending_writes, key=lambda entry: entry[0]):
-            atomic_write_bytes(dst, raw_bytes)
-            touched_files.append(rel)
+        backups: dict[Path, bytes | None] = {}
+        manifest_dst = pack_root / PACK_MANIFEST_FILE
+        for _, dst, _ in pending_writes:
+            if dst.exists() and dst.is_file() and not is_link_or_junction(dst):
+                backups[dst] = dst.read_bytes()
+            elif not dst.exists():
+                backups[dst] = None
+        if manifest_dst.exists() and manifest_dst.is_file() and not is_link_or_junction(manifest_dst):
+            backups[manifest_dst] = manifest_dst.read_bytes()
+        elif not manifest_dst.exists():
+            backups[manifest_dst] = None
 
-        if touched_files:
-            _regenerate_manifest(pack_root, updated_utc=_utc_now_iso())
-            manifest_updated = True
-            touched_files.append(PACK_MANIFEST_FILE)
+        try:
+            for rel, dst, raw_bytes in sorted(pending_writes, key=lambda entry: entry[0]):
+                atomic_write_bytes(dst, raw_bytes)
+                touched_files.append(rel)
+
+            if touched_files:
+                _regenerate_manifest(pack_root, updated_utc=_utc_now_iso())
+                manifest_updated = True
+                touched_files.append(PACK_MANIFEST_FILE)
+        except Exception:
+            for p, prev_bytes in reversed(list(backups.items())):
+                try:
+                    if prev_bytes is None:
+                        if p.exists() and p.is_file():
+                            p.unlink()
+                    else:
+                        atomic_write_bytes(p, prev_bytes)
+                except OSError:
+                    pass
+            raise
 
     return {
         "folded_count": folded_count,

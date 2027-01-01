@@ -352,14 +352,14 @@ class InlinerAndAuditorTests(_FleetTestBase):
             helpers.append(hp)
 
         strip_calls = 0
-        orig_strip = inliner.strip_lean_comments
+        orig_strip = inliner.strip_and_mask_lean_text
 
         def _count_strip(text: str) -> str:
             nonlocal strip_calls
             strip_calls += 1
             return orig_strip(text)
 
-        with mock.patch.object(inliner, "strip_lean_comments", side_effect=_count_strip):
+        with mock.patch.object(inliner, "strip_and_mask_lean_text", side_effect=_count_strip):
             out_ok = inliner.inline_root_proof("p1", root_f, helpers)
         self.assertTrue(out_ok.get("ok"), out_ok)
         self.assertEqual(strip_calls, 4)
@@ -732,13 +732,13 @@ class ClaimsTests(_FleetTestBase):
         self._write_twins([["mo-100", "arxiv-200"]])
         self.assertTrue(add_fleet_skip(self.cfg, "arxiv-200", "a", "false"))
         self.assertIsNotNone(find_fleet_skip(self.cfg, "mo-100.R1.H1"))
-        self.assertTrue(add_fleet_skip(self.cfg, "P", "a", "infeasible"))
+        self.assertTrue(add_fleet_skip(self.cfg, "P", "a", "infeasible", permanent=True))
         self.assertTrue(add_fleet_skip(self.cfg, "P", "a", "sorryAx_tainted"))
         self.assertIsNotNone(find_fleet_skip(self.cfg, "P.R1.H1"))
         self.assertIn("sorryAx_tainted", str(find_fleet_skip(self.cfg, "P.R1.H1")))
 
         # Leaf skip must not block root or sibling leaf
-        self.assertTrue(add_fleet_skip(self.cfg, "mo-500.R1.H1", "a", "dead leaf"))
+        self.assertTrue(add_fleet_skip(self.cfg, "mo-500.R1.H1", "a", "dead leaf", permanent=True))
         self.assertIsNone(find_fleet_skip(self.cfg, "mo-500"))
         self.assertIsNone(find_fleet_skip(self.cfg, "mo-500.R1.H2"))
 
@@ -747,7 +747,7 @@ class ClaimsTests(_FleetTestBase):
 
         def _add_dup() -> None:
             skip_bar.wait(timeout=5)
-            add_fleet_skip(self.cfg, "dup-skip-1", "a", "open conjecture")
+            add_fleet_skip(self.cfg, "dup-skip-1", "a", "open conjecture", permanent=True)
 
         ts = [threading.Thread(target=_add_dup) for _ in range(4)]
         for t in ts:
@@ -761,13 +761,26 @@ class ClaimsTests(_FleetTestBase):
         ]
         self.assertEqual(sum(1 for r in skip_rows if r.get("problem") == "dup-skip-1"), 1)
 
-        # Math and physics/CS targets are allowed by default; only mo-104444 (provider safety filter trigger)
+        # Math and physics/CS targets are allowed by default; only active scoped safety triggers
         # and explicit discovery.exclude_keywords are blocked.
+        from lts_fleet.safety_triggers import record_safety_trigger_incident
+
         for allowed_pid in ("legendre_conjecture_1", "quantum_gravity_toy_1"):
             r_ok = claim_problem(self.cfg, "a", allowed_pid, skip_remote_check=True)
             self.assertTrue(r_ok.ok, (allowed_pid, r_ok.message))
             release_problem(self.cfg, "a", allowed_pid)
 
+        for idx in (1, 2):
+            record_safety_trigger_incident(
+                self.cfg,
+                target_id="mo-104444",
+                harness=self.cfg.worker_harness("a"),
+                model=self.cfg.worker_model("a"),
+                trigger_type="cyber",
+                worker=f"w{idx}",
+                session_id=f"s{idx}",
+                source="api_refusal",
+            )
         r_blocked = claim_problem(self.cfg, "a", "mo-104444", skip_remote_check=True)
         self.assertFalse(r_blocked.ok)
         self.assertEqual(r_blocked.exit_code, RC_TIER3_BLOCKED)
@@ -1547,8 +1560,8 @@ class ControlPlaneTests(_FleetTestBase):
         self.assertTrue(claim_problem(self.cfg, "b", "p3", skip_remote_check=True).ok)
         self.assertTrue(claim_problem(self.cfg, "c", "p4", skip_remote_check=True).ok)
         taken = {"p3": {"state": "on_main", "by": "testuser"}, "p4": {"state": "on_main", "by": "alice"}}
-        with mock.patch.object(overseer, "query_pending_earliest_status", return_value=({}, True, "")), mock.patch.object(
-            overseer, "query_desk_taken", return_value=(taken, True, "")
+        with mock.patch("lts_fleet.claims.query_pending_earliest_status", return_value=({}, True, "")), mock.patch(
+            "lts_fleet.claims.query_desk_taken", return_value=(taken, True, "")
         ), mock.patch.object(overseer, "_batch_local_upstream_merged", return_value={}):
             rc_res = overseer.run_race_check(self.cfg, check_problem_meta=False, use_cache=False)
         by_pid = {item["problem"]: item for item in rc_res["raced"]}
@@ -1562,8 +1575,8 @@ class ControlPlaneTests(_FleetTestBase):
         old_mt = time.time() - 300
         os.utime(p5_lk, (old_mt, old_mt))
         before_ns = p5_lk.stat().st_mtime_ns
-        with mock.patch.object(overseer, "query_pending_earliest_status", return_value=({}, False, "HTTP 503")), mock.patch.object(
-            overseer, "query_desk_taken", return_value=({}, True, "")
+        with mock.patch("lts_fleet.claims.query_pending_earliest_status", return_value=({}, False, "HTTP 503")), mock.patch(
+            "lts_fleet.claims.query_desk_taken", return_value=({}, True, "")
         ), mock.patch.object(overseer, "_batch_local_upstream_merged", return_value={}):
             uv_res = overseer.run_race_check(self.cfg, touch_unraced=True, check_problem_meta=False, use_cache=False)
         self.assertFalse(uv_res["api_ok"])
@@ -1571,8 +1584,8 @@ class ControlPlaneTests(_FleetTestBase):
         self.assertEqual(p5_lk.stat().st_mtime_ns, before_ns)
 
         # refuted=True from /api/problems flags the lock permanently
-        with mock.patch.object(overseer, "query_pending_earliest_status", return_value=({}, True, "")), mock.patch.object(
-            overseer, "query_desk_taken", return_value=({}, True, "")
+        with mock.patch("lts_fleet.claims.query_pending_earliest_status", return_value=({}, True, "")), mock.patch(
+            "lts_fleet.claims.query_desk_taken", return_value=({}, True, "")
         ), mock.patch.object(overseer, "_batch_local_upstream_merged", return_value={}), mock.patch.object(
             overseer, "fetch_problem_meta", return_value={"id": "p5", "refuted": True}
         ), mock.patch.object(overseer, "check_reported_solved_elsewhere", return_value=None):

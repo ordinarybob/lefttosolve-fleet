@@ -28,7 +28,7 @@
   },
   "submission": {
     "mode": "site",
-    "submitters": 1,
+    "submitters": "auto",
     "flush_min_files": 5,
     "flush_idle_sec": 90,
     "send_watchdog_sec": 300,
@@ -38,10 +38,11 @@
   },
   "discovery": {
     "refresh_interval_sec": 480,
-    "max_depth": 2,
+    "max_depth": 3,
     "block_depth_gte": 4,
     "statement_auditor": true,
-    "allow_reported_solved_elsewhere": false
+    "allow_reported_solved_elsewhere": false,
+    "exclude_keywords": []
   },
   "hygiene": {
     "enabled": true,
@@ -89,7 +90,7 @@
     "review_interval_minutes": 15,
     "claim_warn_minutes": 20,
     "claim_stale_minutes": 60,
-    "idle_warn_minutes": 25,
+    "idle_warn_minutes": 10,
     "max_proof_bytes": 1894400,
     "backlog_warn_count": 15,
     "backlog_warn_oldest_min": 20,

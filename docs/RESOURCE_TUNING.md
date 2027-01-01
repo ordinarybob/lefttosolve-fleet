@@ -41,6 +41,10 @@ Observed across an 8-solver + 2-submitter fleet compiling real `lefttosolve.com`
 | Hard Slot Cap | `2` | `6` | `16` |
 | Recommended Solvers (`<= 64 GB` capped at 10; `> 64 GB` up to 64 lease-free) | `round(1.5 × slots)` | `round(2.0 × slots)` | `round(2.5 × slots)` |
 
+> **Large dedicated hosts (`> ~75 GiB` RAM / `48+` cores):** Auto-sizing deliberately keeps conservative defaults (`max` hard-caps `max_slots_cap = 16`, `lean_threads <= 3`, and `recommended_workers <= 40` despite `MAX_WORKERS = 64`). Set explicit `resources.max_concurrent_compiles`, `resources.lean_threads`, and `pools[].workers` overrides in `fleet.config.json` to utilize extra headroom.
+>
+> **Note on `submitters` auto-scaling:** `"submitters": "auto"` scales `1–4` locally (`min(4, max(base, workers // 4))`). On remote backends (`ssh`, `http`, `hybrid`), auto-scaling scales up to `16` (`MAX_SUBMITTERS`), capped at known remote slot count (minimum `1`) unless explicitly pinned.
+>
 > **Note on `submitter` (`tools/check.sh`) memory limits:** `lean -j` and `lean -M` flags apply directly to `lts-fleet compile` and `lts-fleet stage` (`lake env lean`). Upstream `open-math-agents/tools/check.sh` does not expose a per-process `-M` or `LEAN_NUM_THREADS` hook; therefore `lts-fleet submitter` verifications are governed by `CompileSlotGate`'s live RAM admission headroom, cold-start ramp-up accounting, and OS process priority (`nice` / Below Normal).
 
 ---
@@ -90,11 +94,11 @@ All resource knobs can be overridden explicitly in `fleet.config.json` (and runn
 
 Active resource, discovery, hygiene, and overseer knobs:
 - `aggressiveness` (`"quiet"` | `"balanced"` | `"max"`): Governs **local PC checking only**; never throttles remote `"ssh"` or `"http"` compile nodes.
-- `resources.lean_memory_mb` (default `"auto"`, or integer `2048–262144` MiB): Single Lean memory cap. `lts-fleet` automatically derives per-process compile (`max(lean_memory_mb + 1024, 4096)` MiB), verify (`max(lean_memory_mb + 2048, 16384)` MiB), and orphan-guard RSS caps from this one setting. Automated parity checks compare configured `lean_memory_mb` against the hardcoded `16384` MB CI ceiling (keep `< 12 GB` peak verification RSS as a manual headroom target).
+- `resources.lean_memory_mb` (default `"auto"`, or integer `2048–262144` MiB): Single Lean memory cap. `lts-fleet` automatically derives per-process compile (`max(lean_memory_mb + 1024, 4096)` MiB), verify (`max(lean_memory_mb + 2048, 16384)` MiB), and orphan-guard RSS caps from this one setting. Automated parity checks compare configured `lean_memory_mb` against the hardcoded `16384` MB CI ceiling (keep `< 12 GB` peak verification RSS as a manual headroom target). *(The optional Windows helper `extras/windows/local_orphan_guard.ps1` guards rooted solver Python scripts — not Lean — using its own `MaxWorkingSetMB` / `MaxPrivateMB` flags.)*
 - `resources.max_commit_pct` (default `87.0`, range `50.0–99.0`): Admission ceiling on host commit-charge percentage so `CompileSlotGate` pauses slots `2..K` before commit exhaustion.
 - `hygiene.orphan_guard_enabled` (default `true`): Single toggle enabling automated orphan-process cleanup across managed runs.
 - `discovery.allow_reported_solved_elsewhere` (default `false`): When `true`, overrides the `== STATUS: REPORTED SOLVED ELSEWHERE` guard in `/p/<root>/agent.txt` (use only when intentionally re-checking).
 - `overseer.claim_warn_minutes` (default `20`, range `1.0–1440.0`): Single claim timeout for convergence warnings and kill-switch pacing.
 - `overseer.cross_window_retry_threshold` (default `6`, range `2–100`) & `overseer.milestone_stall_minutes` (default `90.0`, range `10.0–10080.0`): Thresholds controlling `CROSS_WINDOW_RETRY_BURN` and `MILESTONE_STALL` audit flags.
 
-Replace `"auto"` with an explicit integer/float on any field you want pinned manually, or test profiles live with `lts-fleet resources --compare`. Proof files are capped at `1,850 KiB` (`512 KiB` for `reductions/` and `statements/`), and `docs/LEAN4_PATTERNS.md` documents 26 kernel patterns for keeping checks fast and lean.
+Replace `"auto"` with an explicit integer/float on any field you want pinned manually, or test profiles live with `lts-fleet resources --compare`. Proof files are capped at `1,850 KiB` (`512 KiB` for `reductions/` and `statements/`), and `docs/LEAN4_PATTERNS.md` documents proven Lean 4 kernel patterns for keeping checks fast and lean.

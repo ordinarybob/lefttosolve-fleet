@@ -72,7 +72,7 @@
         </button>
         <button type="button" class="tab-btn" data-tab="prompts">Prompts</button>
         <button type="button" class="tab-btn" data-tab="settings">Settings</button>
-        <button type="button" class="tab-btn hidden" id="tab-armada" data-tab="armada" hidden>Armada <span class="tab-badge mono" id="tab-armada-count"></span></button>
+        <button type="button" class="tab-btn hidden" id="tab-armada" data-tab="armada">Armada <span class="tab-badge mono" id="tab-armada-count"></span></button>
       </div>
       <div class="tabbar-meta">
         <label class="opacity-control" for="ui-opacity-slider" title="Adjust panel and side-feed translucency while keeping metrics and text readable">
@@ -153,9 +153,9 @@
           <!-- Left Side Rail: Overseer Feeds -->
           <aside class="feed-rail feed-rail-left" id="ov-rail-overseers" aria-label="Overseer Feeds">
             <div class="rail-shell">
-              <div class="rail-resize-handle rail-resize-edge rail-resize-n" data-rail-side="left" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Overseer Feeds top edge" tabindex="0" title="Drag top edge to resize"></div>
-              <div class="rail-resize-handle rail-resize-corner rail-resize-nw" data-rail-side="left" data-resize-dir="nw" role="separator" aria-label="Resize Overseer Feeds top-left corner" tabindex="0" title="Drag top-left corner to resize"></div>
-              <div class="rail-resize-handle rail-resize-corner rail-resize-ne" data-rail-side="left" data-resize-dir="ne" role="separator" aria-label="Resize Overseer Feeds top-right corner" tabindex="0" title="Drag top-right corner to resize"></div>
+              <div class="rail-resize-handle rail-resize-edge rail-resize-n" data-rail-side="left" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Overseer Feeds top edge" tabindex="0" title="Drag top edge to resize (switches to free layout)"></div>
+              <div class="rail-resize-handle rail-resize-corner rail-resize-nw" data-rail-side="left" data-resize-dir="nw" role="separator" aria-label="Resize Overseer Feeds top-left corner" tabindex="0" title="Drag top-left corner to resize (switches to free layout)"></div>
+              <div class="rail-resize-handle rail-resize-corner rail-resize-ne" data-rail-side="left" data-resize-dir="ne" role="separator" aria-label="Resize Overseer Feeds top-right corner" tabindex="0" title="Drag top-right corner to resize (switches to free layout)"></div>
               <div class="rail-resize-handle rail-resize-edge rail-resize-w" id="rail-resize-left" data-rail-side="left" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Overseer Feeds left edge" tabindex="0" title="Drag left edge to resize (double-click to expand or reset)"></div>
               <div class="rail-resize-handle rail-resize-edge rail-resize-e" data-rail-side="left" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Overseer Feeds right edge" tabindex="0" title="Drag right edge to resize (double-click to expand or reset)"></div>
               <div class="rail-resize-handle rail-resize-edge rail-resize-s" data-rail-side="left" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Overseer Feeds height" tabindex="0" title="Drag bottom edge to resize height (double-click to expand or reset)"></div>
@@ -163,7 +163,7 @@
               <div class="rail-resize-handle rail-resize-corner rail-resize-se" data-rail-side="left" data-resize-dir="se" role="separator" aria-label="Resize Overseer Feeds bottom-right corner" tabindex="0" title="Drag bottom-right corner to resize width and height (double-click to expand or reset)"></div>
               <div class="rail-head">
                 <div class="rail-title-row">
-                  <span class="ov-win-grip rail-drag-grip" data-rail-drag="left" title="Drag vertically to shift position, or drag across to swap Left and Right gutters (double-click to reset offset)" aria-hidden="true">&#8942;&#8942;</span>
+                  <span class="ov-win-grip rail-drag-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
                   <h2 class="rail-title">Overseer Feeds</h2>
                   <span class="rail-count mono" id="ov-overseer-feed-count">0</span>
                 </div>
@@ -510,7 +510,7 @@
           </article>
 
           <!-- Window 8: Armada Nodes (hidden in standalone mode) -->
-          <article class="card ov-win hidden" id="ov-card-armada" data-win-id="armada" data-default-span="12" hidden>
+          <article class="card ov-win hidden" id="ov-card-armada" data-win-id="armada" data-default-span="12">
             <div class="card-head card-head-inline" data-win-drag-handle="armada">
               <div class="card-head-main">
                 <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
@@ -539,9 +539,9 @@
           <!-- Right Side Rail: Solvers Feeds -->
           <aside class="feed-rail feed-rail-right" id="ov-rail-solvers" aria-label="Solvers Feeds">
             <div class="rail-shell">
-              <div class="rail-resize-handle rail-resize-edge rail-resize-n" data-rail-side="right" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Solvers Feeds top edge" tabindex="0" title="Drag top edge to resize"></div>
-              <div class="rail-resize-handle rail-resize-corner rail-resize-nw" data-rail-side="right" data-resize-dir="nw" role="separator" aria-label="Resize Solvers Feeds top-left corner" tabindex="0" title="Drag top-left corner to resize"></div>
-              <div class="rail-resize-handle rail-resize-corner rail-resize-ne" data-rail-side="right" data-resize-dir="ne" role="separator" aria-label="Resize Solvers Feeds top-right corner" tabindex="0" title="Drag top-right corner to resize"></div>
+              <div class="rail-resize-handle rail-resize-edge rail-resize-n" data-rail-side="right" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Solvers Feeds top edge" tabindex="0" title="Drag top edge to resize (switches to free layout)"></div>
+              <div class="rail-resize-handle rail-resize-corner rail-resize-nw" data-rail-side="right" data-resize-dir="nw" role="separator" aria-label="Resize Solvers Feeds top-left corner" tabindex="0" title="Drag top-left corner to resize (switches to free layout)"></div>
+              <div class="rail-resize-handle rail-resize-corner rail-resize-ne" data-rail-side="right" data-resize-dir="ne" role="separator" aria-label="Resize Solvers Feeds top-right corner" tabindex="0" title="Drag top-right corner to resize (switches to free layout)"></div>
               <div class="rail-resize-handle rail-resize-edge rail-resize-w" data-rail-side="right" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Solvers Feeds left edge" tabindex="0" title="Drag left edge to resize (double-click to expand or reset)"></div>
               <div class="rail-resize-handle rail-resize-edge rail-resize-e" id="rail-resize-right" data-rail-side="right" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Solvers Feeds right edge" tabindex="0" title="Drag right edge to resize (double-click to expand or reset)"></div>
               <div class="rail-resize-handle rail-resize-edge rail-resize-s" data-rail-side="right" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Solvers Feeds height" tabindex="0" title="Drag bottom edge to resize height (double-click to expand or reset)"></div>
@@ -549,7 +549,7 @@
               <div class="rail-resize-handle rail-resize-corner rail-resize-se" data-rail-side="right" data-resize-dir="se" role="separator" aria-label="Resize Solvers Feeds bottom-right corner" tabindex="0" title="Drag bottom-right corner to resize width and height (double-click to expand or reset)"></div>
               <div class="rail-head">
                 <div class="rail-title-row">
-                  <span class="ov-win-grip rail-drag-grip" data-rail-drag="right" title="Drag vertically to shift position, or drag across to swap Left and Right gutters (double-click to reset offset)" aria-hidden="true">&#8942;&#8942;</span>
+                  <span class="ov-win-grip rail-drag-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
                   <h2 class="rail-title">Solvers Feeds</h2>
                   <span class="rail-count mono" id="ov-solver-feed-count">0</span>
                 </div>
@@ -1202,10 +1202,10 @@
                 <div class="field">
                   <span class="field-label-row label-with-help"><label for="set-backend-provider">Where Proofs Are Checked</label><button type="button" class="help-tip" data-help-title="Where Proofs Are Checked" data-help="Pick this computer, a remote machine over SSH or paired helper, multiple machines together, or an installed plugin." aria-label="Explain Where Proofs Are Checked">?</button></span>
                   <select id="set-backend-provider" data-field="backend.provider">
-                    <option value="local">This computer (Local)</option>
-                    <option value="ssh">Remote Linux/macOS machine (SSH)</option>
-                    <option value="http">Remote paired helper (HTTP)</option>
-                    <option value="hybrid">Multiple machines (Hybrid)</option>
+                    <option value="local">This computer (Local — Starfighter)</option>
+                    <option value="ssh">Remote Linux/macOS machine (SSH — Admiral)</option>
+                    <option value="http">Remote paired helper (HTTP — Admiral)</option>
+                    <option value="hybrid">Multiple machines (Hybrid — Armada)</option>
                   </select>
                   <span class="field-error" data-err="backend.provider"></span>
                 </div>
@@ -1482,7 +1482,7 @@
       </section>
 
       <!-- ==================== TAB 5: ARMADA (CONDITIONAL) ==================== -->
-      <section class="tab-panel hidden" id="panel-armada" hidden>
+      <section class="tab-panel" id="panel-armada">
         <article class="card">
           <div class="card-head">
             <div>
@@ -1493,7 +1493,7 @@
           <div class="form-row-inline">
             <div class="field grow">
               <label for="armada-add-node-id">Node ID</label>
-              <input type="text" id="armada-add-node-id" class="mono" placeholder="e.g. sigma-5090">
+              <input type="text" id="armada-add-node-id" class="mono" placeholder="e.g. gpu-host-01">
             </div>
             <div class="field">
               <label for="armada-add-node-role">Role</label>

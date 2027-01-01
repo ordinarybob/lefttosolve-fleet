@@ -9,10 +9,12 @@ transfer batches while `.oma/batch/` queues and submission credentials remain lo
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import math
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -24,10 +26,13 @@ from typing import Any, Protocol, runtime_checkable
 from .config import (
     CONFIG_FIELD_BOUNDS,
     FleetConfig,
+    _is_real_int,
+    _safe_finite_float,
     derive_rss_cap_mb,
     is_link_or_junction,
     is_workspace_trusted_for_plugins,
     normalize_worker_id,
+    redact_text_secrets,
     reject_json_constant,
     replace_with_retry,
 )
@@ -35,6 +40,7 @@ from .resources import (
     CompileSlotGate,
     ResourceBudget,
     compute_budget,
+    probe_host_cached,
     run_managed_subprocess,
 )
 
@@ -50,6 +56,8 @@ class CompileRequest:
     olean_out: Path | None = None
     extra_args: tuple[str, ...] = ()
     prerequisites: tuple[Path, ...] = ()
+    fc_imports_verified: bool = False
+    catalog_module: str = ""
 
 
 @dataclass
@@ -61,6 +69,7 @@ class CompileResult:
     diagnostics: list[str] = field(default_factory=list)
     backend_name: str = "local"
     node_id: str = "local"
+    olean_isolated_path: str | None = None
 
 
 @dataclass
@@ -174,10 +183,19 @@ class ComputeBackend(Protocol):
         return NotImplemented
 
 
+def _redact_msg(msg: str) -> str:
+    try:
+        return redact_text_secrets(msg)
+    except Exception:
+        return msg
+
+
 def _normalize_health_result(val: Any, *, backend_name: str, elapsed_ms: float) -> dict[str, Any]:
     """Normalize a backend `health_check()` return value without fabricating `ok=True`."""
     if isinstance(val, BackendHealth):
-        return val.to_dict()
+        d = val.to_dict()
+        d["message"] = _redact_msg(str(d.get("message") or ""))
+        return d
     if hasattr(val, "to_dict") and callable(val.to_dict):
         try:
             d = val.to_dict()
@@ -187,24 +205,20 @@ def _normalize_health_result(val: Any, *, backend_name: str, elapsed_ms: float) 
             return BackendHealth(
                 ok=False,
                 backend_name=backend_name,
-                message=f"health_check().to_dict() failed ({type(exc).__name__}: {exc})",
+                message=_redact_msg(f"health_check().to_dict() failed ({type(exc).__name__}: {exc})"),
                 latency_ms=elapsed_ms,
             ).to_dict()
     if isinstance(val, dict):
         raw_lat = val.get("latency_ms", elapsed_ms)
-        try:
-            lat = float(raw_lat)
-            if not math.isfinite(lat):
-                lat = elapsed_ms
-        except (TypeError, ValueError):
-            lat = elapsed_ms
+        lat_opt = _safe_finite_float(raw_lat)
+        lat = lat_opt if lat_opt is not None else elapsed_ms
         total = _bounded_int_value(val.get("total_slots"), default=0, lo=0, hi=100000)
         free = _bounded_int_value(val.get("free_slots"), default=0, lo=0, hi=100000)
         nodes = list(val.get("nodes") or []) if isinstance(val.get("nodes"), list) else []
         out = {
             "ok": bool(val.get("ok", False)),
             "backend_name": str(val.get("backend_name") or backend_name),
-            "message": str(val.get("message") or ""),
+            "message": _redact_msg(str(val.get("message") or "")),
             "latency_ms": round(lat, 1),
             "total_slots": total,
             "free_slots": free,
@@ -217,7 +231,7 @@ def _normalize_health_result(val: Any, *, backend_name: str, elapsed_ms: float) 
         return BackendHealth(
             ok=bool(val[0]),
             backend_name=backend_name,
-            message=str(val[1]),
+            message=_redact_msg(str(val[1])),
             latency_ms=elapsed_ms,
         ).to_dict()
     if isinstance(val, bool):
@@ -235,6 +249,17 @@ def _normalize_health_result(val: Any, *, backend_name: str, elapsed_ms: float) 
     ).to_dict()
 
 
+def _fn_accepts_timeout_sec(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for pname, param in sig.parameters.items():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or pname == "timeout_sec":
+            return True
+    return False
+
+
 def probe_backend_health(backend: Any, *, timeout_sec: float = 8.0) -> dict[str, Any]:
     """Run `backend.health_check()` with a bounded timeout and strict `ok=False` defaults."""
     t0 = time.monotonic()
@@ -248,18 +273,18 @@ def probe_backend_health(backend: Any, *, timeout_sec: float = 8.0) -> dict[str,
             latency_ms=(time.monotonic() - t0) * 1000.0,
         ).to_dict()
 
-    try:
-        t_val = float(timeout_sec)
-    except (TypeError, ValueError):
-        t_val = 8.0
-    if not math.isfinite(t_val) or t_val <= 0.0:
-        t_val = 8.0
+    t_opt = _safe_finite_float(timeout_sec)
+    t_val = t_opt if (t_opt is not None and t_opt > 0.0) else 8.0
+    forward_timeout = _fn_accepts_timeout_sec(hc_fn)
 
     result_box: dict[str, Any] = {}
 
     def _run_probe() -> None:
         try:
-            result_box["value"] = hc_fn()
+            if forward_timeout:
+                result_box["value"] = hc_fn(timeout_sec=t_val)
+            else:
+                result_box["value"] = hc_fn()
         except Exception as exc:
             result_box["error"] = exc
 
@@ -282,18 +307,118 @@ def probe_backend_health(backend: Any, *, timeout_sec: float = 8.0) -> dict[str,
         return BackendHealth(
             ok=False,
             backend_name=be_name,
-            message=f"health_check() failed ({type(err).__name__}: {err})",
+            message=_redact_msg(f"health_check() failed ({type(err).__name__}: {err})"),
             latency_ms=elapsed_ms,
         ).to_dict()
     return _normalize_health_result(result_box.get("value"), backend_name=be_name, elapsed_ms=elapsed_ms)
 
 
-_DIAG_RE = re.compile(r":\d+:\d+:\s*(?:error|warning)(?:\([^)]+\))?:")
+_DIAG_RE = re.compile(
+    r"(?::\d+:\d+:\s*(?:error|warning)(?:\([^)]+\))?:|^\s*error:|\(kernel\)\s)"
+)
 _TRANSIENT_WIN_COMPILE_RE = re.compile(
     r"failed to read file.*\.olean|std::bad_alloc|paging file is too small",
     re.I,
 )
 _WIN_COMPILE_RETRY_DELAY_SEC = 8.0
+
+_LAKE_ENV_CACHE_LOCK = threading.Lock()
+_LAKE_ENV_CACHE_MAX_ENTRIES = 16
+_LAKE_ENV_FAIL_TTL_SEC = 60.0
+_LAKE_ENV_VARS: tuple[str, ...] = (
+    "LEAN_PATH",
+    "LEAN_SRC_PATH",
+    "PATH",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "LIBRARY_PATH",
+    "ELAN_TOOLCHAIN",
+)
+# key -> (signature, (lean_bin, lake_env_dict) | None, expire_monotonic_or_0)
+_LAKE_ENV_CACHE: dict[tuple[str, str, str, str], tuple[tuple[tuple[str, int, int, int], ...], tuple[str, dict[str, str]] | None, float]] = {}
+
+
+def _lake_env_sig(fc_dir: Path) -> tuple[tuple[str, int, int, int], ...]:
+    rels = (
+        "lean-toolchain",
+        "lakefile.lean",
+        "lakefile.toml",
+        "lake-manifest.json",
+        ".lake",
+        ".lake/packages",
+    )
+    sig: list[tuple[str, int, int, int]] = []
+    for rel in rels:
+        p = fc_dir / rel
+        try:
+            st = p.lstat()
+            sig.append((rel, st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            sig.append((rel, -1, -1, -1))
+    return tuple(sig)
+
+
+def _resolve_cached_lake_env(
+    lake_bin: str,
+    fc_dir: Path,
+    base_env: dict[str, str],
+) -> tuple[str, dict[str, str]] | None:
+    """Resolve and cache `lake env` Lean variables so compiles invoke `lean` directly."""
+    if not os.path.isfile(lake_bin):
+        return None
+    cache_key = (
+        os.path.normcase(os.path.abspath(str(fc_dir))),
+        os.path.normcase(os.path.abspath(lake_bin)),
+        base_env.get("ELAN_HOME", ""),
+        base_env.get("PATH", ""),
+    )
+    sig = _lake_env_sig(fc_dir)
+    now_m = time.monotonic()
+    with _LAKE_ENV_CACHE_LOCK:
+        cached = _LAKE_ENV_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            val, exp = cached[1], cached[2]
+            if val is not None:
+                if os.path.isfile(val[0]):
+                    return val[0], dict(val[1])
+                _LAKE_ENV_CACHE.pop(cache_key, None)
+            elif now_m < exp:
+                return None
+
+    probe_code = (
+        "import json, os, shutil; "
+        f"keys = {_LAKE_ENV_VARS!r}; "
+        "lean = shutil.which('lean') or ''; "
+        "print(json.dumps({'lean': lean, 'env': {k: os.environ[k] for k in keys if k in os.environ}}))"
+    )
+    resolved: tuple[str, dict[str, str]] | None = None
+    try:
+        proc = run_managed_subprocess(
+            [lake_bin, "env", sys.executable, "-I", "-c", probe_code],
+            cwd=fc_dir,
+            env=dict(base_env),
+            timeout=15,
+        )
+        if proc.returncode == 0 and not proc.timed_out:
+            raw_line = (proc.stdout or "").strip().splitlines()
+            if raw_line:
+                parsed = json.loads(raw_line[-1], parse_constant=reject_json_constant)
+                if isinstance(parsed, dict):
+                    lean_bin = str(parsed.get("lean") or "").strip()
+                    env_map = parsed.get("env")
+                    if lean_bin and os.path.isfile(lean_bin) and isinstance(env_map, dict):
+                        clean_vars = {k: str(v) for k, v in env_map.items() if k in _LAKE_ENV_VARS}
+                        resolved = (lean_bin, clean_vars)
+    except Exception:
+        resolved = None
+
+    with _LAKE_ENV_CACHE_LOCK:
+        _LAKE_ENV_CACHE.pop(cache_key, None)
+        while len(_LAKE_ENV_CACHE) >= _LAKE_ENV_CACHE_MAX_ENTRIES:
+            _LAKE_ENV_CACHE.pop(next(iter(_LAKE_ENV_CACHE)), None)
+        exp = 0.0 if resolved is not None else (time.monotonic() + _LAKE_ENV_FAIL_TTL_SEC)
+        _LAKE_ENV_CACHE[cache_key] = (sig, resolved, exp)
+    return (resolved[0], dict(resolved[1])) if resolved is not None else None
 
 
 def _validate_oma_check_verdict(oma_dir: Path, oma_sh: Path, proof_path: Path) -> tuple[bool, str]:
@@ -301,9 +426,24 @@ def _validate_oma_check_verdict(oma_dir: Path, oma_sh: Path, proof_path: Path) -
     try:
         target_rel = proof_path.resolve().relative_to(oma_dir.resolve()).as_posix()
     except ValueError:
-        target_rel = f"proofs/{proof_path.name}"
-    verdict_path = oma_dir / ".oma" / "verdict.json"
-    if verdict_path.is_file():
+        parent_area = proof_path.parent.name
+        if parent_area in ("proofs", "reductions", "statements"):
+            target_rel = f"{parent_area}/{proof_path.name}"
+        else:
+            return False, f"VERDICT_MISMATCH: proof path {proof_path} is outside {oma_dir}"
+    dot_oma = oma_dir / ".oma"
+    verdict_path = dot_oma / "verdict.json"
+    if is_link_or_junction(dot_oma) or is_link_or_junction(verdict_path):
+        return False, "VERDICT_MISMATCH: refusing symlink/junction .oma or .oma/verdict.json"
+    try:
+        st = verdict_path.lstat()
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        return False, f"VERDICT_MISMATCH: could not stat .oma/verdict.json ({exc})"
+    if st is not None:
+        if not stat.S_ISREG(st.st_mode):
+            return False, "VERDICT_MISMATCH: .oma/verdict.json is not a regular file"
         try:
             vobj = json.loads(
                 verdict_path.read_text(encoding="utf-8", errors="replace"),
@@ -337,20 +477,13 @@ def _extract_diagnostics(output: str) -> list[str]:
 def _bounded_int_value(raw: Any, *, default: int, lo: int, hi: int) -> int:
     """Validate and clamp an integer/numeric config value, rejecting bool and non-finite inputs."""
     val: int | None = None
-    if not isinstance(raw, bool) and raw is not None:
-        if isinstance(raw, int):
-            val = raw
-        elif isinstance(raw, float):
+    if _is_real_int(raw):
+        val = int(raw)
+    elif raw is not None and not isinstance(raw, bool):
+        fv = _safe_finite_float(raw)
+        if fv is not None:
             try:
-                if math.isfinite(raw):
-                    val = int(raw)
-            except (ValueError, TypeError, OverflowError):
-                val = None
-        elif isinstance(raw, str):
-            try:
-                fv = float(raw.strip())
-                if math.isfinite(fv):
-                    val = int(fv)
+                val = int(fv)
             except (ValueError, TypeError, OverflowError):
                 val = None
     if val is None:
@@ -391,35 +524,11 @@ class LocalBackend:
             return 0.0
 
     def _maybe_reload_config(self) -> None:
-        """Reload fleet.config.json dynamically when modified on disk (e.g., live aggressiveness tuning).
-
-        Delegates to `self.cfg.reload_if_changed()` when available so custom backends instantiating
-        `LocalBackend(self.cfg).verify(req)` still detect disk edits via `self.cfg`'s stat key.
-        Temporarily corrupt JSON never clobbers in-memory config state.
-        """
+        """Reload fleet.config.json dynamically when modified on disk via `self.cfg.reload_if_changed()`."""
         reload_fn = getattr(self.cfg, "reload_if_changed", None)
         if callable(reload_fn):
             try:
                 reload_fn()
-            except Exception:
-                pass
-            return
-
-        # Fallback for mock configs or FleetConfig instances lacking reload_if_changed()
-        stat_key = self._read_cfg_stat_key()
-        if stat_key is not None and stat_key != self._cfg_stat_key:
-            try:
-                cfg_path = self.cfg.config_path
-                raw = json.loads(
-                    cfg_path.read_text(encoding="utf-8"),
-                    parse_constant=reject_json_constant,
-                )
-                if not isinstance(raw, dict):
-                    return
-                reloaded = FleetConfig(raw, cfg_path)
-                self.cfg.data = reloaded.data
-                self._cfg_stat_key = stat_key
-                self._cfg_mtime = self._read_cfg_mtime()
             except Exception:
                 pass
 
@@ -431,9 +540,16 @@ class LocalBackend:
         mem_max = int(CONFIG_FIELD_BOUNDS["resources"]["lean_memory_mb"]["max"])
         cap_max = mem_max + 2048
         raw_req_cap = getattr(req, "rss_cap_mb", None)
-        if isinstance(raw_req_cap, int) and not isinstance(raw_req_cap, bool) and raw_req_cap >= 0:
+        if _is_real_int(raw_req_cap) and raw_req_cap >= 0:
             return min(raw_req_cap, cap_max)
-        return derive_rss_cap_mb(budget.lean_memory_mb, verify=True)
+        host = getattr(budget, "host", None)
+        total_ram_gb = getattr(host, "total_ram_gb", None) if host is not None else None
+        total_ram_mb = (
+            int(round(float(total_ram_gb) * 1024.0))
+            if isinstance(total_ram_gb, (int, float)) and not isinstance(total_ram_gb, bool) and total_ram_gb > 0
+            else None
+        )
+        return derive_rss_cap_mb(budget.lean_memory_mb, verify=True, total_ram_mb=total_ram_mb)
 
     def compile(self, req: CompileRequest) -> CompileResult:
         if not req.fc_dir.is_dir():
@@ -455,7 +571,23 @@ class LocalBackend:
                 backend_name=self.name,
             )
 
-        base_env = self.cfg.resolve_elan_env()
+        if req.olean_out is not None:
+            trace_check = req.olean_out.with_suffix(".trace")
+            if (
+                is_link_or_junction(req.olean_out.parent)
+                or is_link_or_junction(req.olean_out)
+                or is_link_or_junction(trace_check)
+            ):
+                return CompileResult(
+                    exit_code=1,
+                    elapsed_sec=0.0,
+                    wait_sec=0.0,
+                    output=f"ERROR: refusing to write .olean/.trace through symlink/junction: {req.olean_out}",
+                    diagnostics=[],
+                    backend_name=self.name,
+                )
+
+        base_env = self.cfg.resolve_elan_env(clean_secrets=True)
         lake_bin = self.cfg.resolve_lake(base_env)
         if not lake_bin:
             return CompileResult(
@@ -469,21 +601,30 @@ class LocalBackend:
 
         norm_w = normalize_worker_id(req.worker)
         # Ensure FormalConjectures.* imports exist before acquiring a compile slot
-        # (covers hybrid/fallback-local execution without risking recursive slot deadlock).
-        fc_t0 = time.monotonic()
-        from .lean_ops import ensure_fc_imports_built
+        # unless the caller already verified them on the local backend.
+        if not getattr(req, "fc_imports_verified", False):
+            fc_t0 = time.monotonic()
+            from .lean_ops import ensure_fc_imports_built
 
-        fc_scan_files = [req.file_path, *(p for p in req.prerequisites if p.is_file())]
-        fc_rc = ensure_fc_imports_built(self.cfg, norm_w, req.fc_dir, fc_scan_files)
-        if fc_rc != 0:
-            return CompileResult(
-                exit_code=fc_rc,
-                elapsed_sec=round(time.monotonic() - fc_t0, 2),
-                wait_sec=0.0,
-                output=f"ERROR: FormalConjectures prerequisite build failed (exit {fc_rc}).",
-                diagnostics=[],
-                backend_name=self.name,
+            fc_scan_files = [req.file_path, *(p for p in req.prerequisites if p.is_file())]
+            fc_rc = ensure_fc_imports_built(
+                self.cfg,
+                norm_w,
+                req.fc_dir,
+                fc_scan_files,
+                catalog_module=str(getattr(req, "catalog_module", "") or ""),
             )
+            if fc_rc != 0:
+                return CompileResult(
+                    exit_code=fc_rc,
+                    elapsed_sec=round(time.monotonic() - fc_t0, 2),
+                    wait_sec=0.0,
+                    output=f"ERROR: FormalConjectures prerequisite build failed (exit {fc_rc}).",
+                    diagnostics=[],
+                    backend_name=self.name,
+                )
+
+        cached_lake = _resolve_cached_lake_env(lake_bin, req.fc_dir, base_env)
 
         res_bounds = CONFIG_FIELD_BOUNDS["resources"]
         mem_min = int(res_bounds["lean_memory_mb"]["min"])
@@ -508,6 +649,7 @@ class LocalBackend:
                 label=f"compile:{norm_w}",
                 priority="interactive",
                 worker=norm_w,
+                allow_budget_reload=True,
             )
             try:
                 wait_sec += gate.acquire()
@@ -521,6 +663,7 @@ class LocalBackend:
                     backend_name=self.name,
                 )
 
+            eff_budget = gate.budget
             attempt_t0 = time.monotonic()
             tmp_ol: Path | None = None
             should_retry_win = False
@@ -539,21 +682,41 @@ class LocalBackend:
                     toolchain_sha = _toolchain_sha256(req.fc_dir)
 
                 attempt_env = dict(base_env)
-                attempt_env["LEAN_NUM_THREADS"] = str(budget.lean_threads)
-                cmd = [
-                    lake_bin,
-                    "env",
-                    "lean",
-                    "-j",
-                    str(budget.lean_threads),
-                    "-M",
-                    str(budget.lean_memory_mb),
-                ]
+                if cached_lake is not None:
+                    lean_bin, lake_vars = cached_lake
+                    attempt_env.update(lake_vars)
+                    cmd = [
+                        lean_bin,
+                        "-j",
+                        str(eff_budget.lean_threads),
+                        "-M",
+                        str(eff_budget.lean_memory_mb),
+                    ]
+                else:
+                    cmd = [
+                        lake_bin,
+                        "env",
+                        "lean",
+                        "-j",
+                        str(eff_budget.lean_threads),
+                        "-M",
+                        str(eff_budget.lean_memory_mb),
+                    ]
+                attempt_env["LEAN_NUM_THREADS"] = str(eff_budget.lean_threads)
                 if req.max_heartbeats > 0:
                     cmd.append(f"-DmaxHeartbeats={req.max_heartbeats}")
                 if req.extra_args:
                     cmd.extend(req.extra_args)
                 if req.olean_out is not None:
+                    trace_out = req.olean_out.with_suffix(".trace")
+                    if (
+                        is_link_or_junction(req.olean_out.parent)
+                        or is_link_or_junction(req.olean_out)
+                        or is_link_or_junction(trace_out)
+                    ):
+                        rc = 1
+                        out = f"ERROR: refusing to write .olean/.trace through symlink/junction: {req.olean_out}"
+                        break
                     try:
                         req.olean_out.parent.mkdir(parents=True, exist_ok=True)
                     except OSError as exc:
@@ -565,7 +728,7 @@ class LocalBackend:
                 cmd.append(str(req.file_path))
 
                 bounded_mem_mb = _bounded_int_value(
-                    budget.lean_memory_mb, default=8192, lo=mem_min, hi=mem_max
+                    eff_budget.lean_memory_mb, default=8192, lo=mem_min, hi=mem_max
                 )
                 rss_cap_mb = derive_rss_cap_mb(bounded_mem_mb, verify=False)
 
@@ -575,7 +738,7 @@ class LocalBackend:
                         cwd=req.fc_dir,
                         env=attempt_env,
                         timeout=eff_timeout_sec,
-                        budget=budget,
+                        budget=eff_budget,
                         rss_cap_mb=rss_cap_mb,
                     )
                     out = (proc.stdout + "\n" + proc.stderr).strip()
@@ -585,9 +748,15 @@ class LocalBackend:
                         and attempt == 0
                         and rc != 0
                         and not proc.timed_out
+                        and not proc.rss_exceeded
                         and _TRANSIENT_WIN_COMPILE_RE.search(out)
                     ):
-                        should_retry_win = True
+                        # Skip retrying when live commit or physical RAM is still exhausted.
+                        snap = probe_host_cached(max_age_sec=0.0)
+                        commit_full = snap.commit_used_pct is not None and snap.commit_used_pct >= 97.0
+                        ram_floor = max(1.0, float(eff_budget.ram_reserve_gb) * 0.5)
+                        if not commit_full and snap.avail_ram_gb >= ram_floor:
+                            should_retry_win = True
                     elif proc.timed_out:
                         out = f"COMPILE_TIMEOUT: exceeded {eff_timeout_sec}s\n{out}".strip()
                     elif rc == 0 and tmp_ol is not None and req.olean_out is not None:
@@ -614,7 +783,8 @@ class LocalBackend:
                             rc = 1
                             out = f"ERROR: failed to commit .olean/.trace for {req.olean_out.name}: {exc}\n{out}".strip()
                 except FileNotFoundError:
-                    out = f"ERROR: `{lake_bin}` binary could not be executed. Run `lts-fleet doctor`."
+                    missing_bin = cached_lake[0] if cached_lake is not None else lake_bin
+                    out = f"ERROR: `{missing_bin}` binary could not be executed. Run `lts-fleet doctor`."
                     rc = 127
             finally:
                 try:
@@ -719,6 +889,7 @@ class LocalBackend:
                 budget=budget,
                 label=f"verify:{req.submitter_name}",
                 priority="shipping",
+                allow_budget_reload=True,
             )
             try:
                 wait_sec = round(vlock_wait + gate.acquire(), 2)
@@ -730,6 +901,9 @@ class LocalBackend:
                     output=f"SLOT_WAIT_TIMEOUT: {exc}",
                     backend_name=self.name,
                 )
+
+            eff_budget = gate.budget
+            rss_cap_mb = self._resolve_verify_rss_cap_mb(req, eff_budget)
 
             t0 = time.monotonic()
             try:
@@ -743,20 +917,44 @@ class LocalBackend:
                             req.oma_dir,
                             git_bin=self.cfg.tool_bin("git_bin", ("git",)) or "git",
                             git_env=env,
+                            cfg=self.cfg,
+                            holds_send_lock=False,
                         )
                     except Exception:
                         pass
 
                 action = "check" if req.check_only else "submit"
                 if req.check_only:
-                    (req.oma_dir / ".oma" / "verdict.json").unlink(missing_ok=True)
+                    dot_oma = req.oma_dir / ".oma"
+                    verdict_p = dot_oma / "verdict.json"
+                    if is_link_or_junction(dot_oma) or is_link_or_junction(verdict_p):
+                        return VerifyResult(
+                            exit_code=2,
+                            elapsed_sec=round(time.monotonic() - t0, 2),
+                            wait_sec=wait_sec,
+                            output="ERROR: refusing symlink/junction .oma or .oma/verdict.json",
+                            backend_name=self.name,
+                        )
+                    try:
+                        vst = verdict_p.lstat()
+                    except FileNotFoundError:
+                        vst = None
+                    if vst is not None and not stat.S_ISREG(vst.st_mode):
+                        return VerifyResult(
+                            exit_code=2,
+                            elapsed_sec=round(time.monotonic() - t0, 2),
+                            wait_sec=wait_sec,
+                            output="ERROR: .oma/verdict.json is not a regular file",
+                            backend_name=self.name,
+                        )
+                    verdict_p.unlink(missing_ok=True)
                 try:
                     proc = run_managed_subprocess(
                         [bash, str(oma_sh), action, req.problem_id],
                         cwd=req.oma_dir,
                         env=env,
                         timeout=eff_timeout_sec,
-                        budget=budget,
+                        budget=eff_budget,
                         rss_cap_mb=rss_cap_mb,
                     )
                     out = (proc.stdout + "\n" + proc.stderr).strip()

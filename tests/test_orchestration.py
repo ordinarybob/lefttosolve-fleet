@@ -2660,7 +2660,9 @@ class FleetOrchestrationTests(unittest.TestCase):
 
         tools_r = disp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tool_names = [t["name"] for t in tools_r["result"]["tools"]]
-        self.assertEqual(len(tool_names), 31)
+        self.assertEqual(len(tool_names), 33)
+        self.assertIn("fleet_wedge_action", tool_names)
+        self.assertIn("fleet_safety_triggers", tool_names)
         self.assertIn("fleet_next_targets", tool_names)
         self.assertIn("fleet_overseer_strategy_get", tool_names)
         self.assertIn("fleet_overseer_strategy_set", tool_names)
@@ -2687,15 +2689,16 @@ class FleetOrchestrationTests(unittest.TestCase):
         pg_err = disp.handle_request({"jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": {"name": "missing-prompt"}})
         self.assertIn("error", pg_err)
 
-        # 3. resources/list (6 URIs) + resources/read across all 6 URIs (with secret redaction!)
+        # 3. resources/list (7 URIs) + resources/read across all 7 URIs (with secret redaction!)
         res_list = disp.handle_request({"jsonrpc": "2.0", "id": 7, "method": "resources/list"})
         uris = [r["uri"] for r in res_list["result"]["resources"]]
-        self.assertEqual(len(uris), 6)
+        self.assertEqual(len(uris), 7)
         self.assertEqual(
             set(uris),
             {
                 "lts://docs/sop",
                 "lts://docs/lean4-patterns",
+                "lts://docs/anti-patterns",
                 "lts://state/hygiene-snapshot",
                 "lts://state/config-summary",
                 "lts://state/rescue-queue",
@@ -2798,12 +2801,27 @@ class FleetOrchestrationTests(unittest.TestCase):
         in_bio = io.BytesIO(raw_in)
         out_bio = io.BytesIO()
         self.assertEqual(run_mcp_stdio(self.cfg, stdin=in_bio, stdout=out_bio), 0)
-        out_lines = [json.loads(ln) for ln in out_bio.getvalue().decode("utf-8").splitlines() if ln.strip()]
+        raw_out = out_bio.getvalue()
+        out_lines: list[dict[str, Any]] = []
+        pos = 0
+        while pos < len(raw_out):
+            if raw_out[pos : pos + 16].lower().startswith(b"content-length:"):
+                hdr_end = raw_out.index(b"\r\n\r\n", pos)
+                cl_val = int(raw_out[pos:hdr_end].split(b":", 1)[1].strip())
+                body_start = hdr_end + 4
+                out_lines.append(json.loads(raw_out[body_start : body_start + cl_val].decode("utf-8")))
+                pos = body_start + cl_val
+            else:
+                nl = raw_out.find(b"\n", pos)
+                line = raw_out[pos:] if nl < 0 else raw_out[pos:nl]
+                pos = len(raw_out) if nl < 0 else nl + 1
+                if line.strip():
+                    out_lines.append(json.loads(line.decode("utf-8")))
         self.assertEqual(len(out_lines), 4)
         self.assertEqual(out_lines[0]["id"], 101)
         self.assertEqual(out_lines[1]["id"], 102)
         self.assertEqual(out_lines[2]["id"], 103)
-        self.assertEqual(len(out_lines[2]["result"]["tools"]), 31)
+        self.assertEqual(len(out_lines[2]["result"]["tools"]), 33)
         self.assertEqual(out_lines[3]["error"]["code"], -32700)
 
         # 6. FleetMcpHttpServer loopback-only guard, /health, auth, Host/Origin checks & JSON-RPC POST
@@ -3846,7 +3864,8 @@ class FleetOrchestrationTests(unittest.TestCase):
             subprocess.run([git_bin, "-C", str(rdir), "init", "-q"], check=True, env=env_git)
             subprocess.run([git_bin, "-C", str(rdir), "config", "uploadpack.allowReachableSHA1InWant", "true"], check=True, env=env_git)
             (rdir / "README.md").write_text(f"# {repo_name}\n", encoding="utf-8")
-            subprocess.run([git_bin, "-C", str(rdir), "add", "README.md"], check=True, env=env_git)
+            (rdir / "lakefile.toml").write_text(f'name = "{repo_name}"\n', encoding="utf-8")
+            subprocess.run([git_bin, "-C", str(rdir), "add", "README.md", "lakefile.toml"], check=True, env=env_git)
             subprocess.run([git_bin, "-C", str(rdir), "commit", "-q", "-m", "init"], check=True, env=env_git)
             sha = subprocess.check_output(
                 [git_bin, "-C", str(rdir), "rev-parse", "HEAD"], text=True, encoding="utf-8"
@@ -4035,7 +4054,12 @@ class FleetOrchestrationTests(unittest.TestCase):
         sparse_lock.parent.mkdir(parents=True, exist_ok=True)
         sparse_lock.write_text("", encoding="utf-8")
         config_lock.write_text("", encoding="utf-8")
-        old_ts = time.time() - 120.0
+        # Pid-less locks enforce a minimum staleness floor (600s): 120s is spared, 1800s+ is cleared.
+        young_ts = time.time() - 120.0
+        os.utime(sparse_lock, (young_ts, young_ts))
+        os.utime(config_lock, (young_ts, young_ts))
+        self.assertEqual(_clear_stale_git_locks(oma_dir, max_age_sec=60.0), [])
+        old_ts = time.time() - 1900.0
         os.utime(sparse_lock, (old_ts, old_ts))
         os.utime(config_lock, (old_ts, old_ts))
 
@@ -4335,7 +4359,9 @@ class FleetOrchestrationTests(unittest.TestCase):
                 bootstrap_instruction="run solver",
                 resolved_bin="codex",
             )
-        self.assertEqual(cmd_on[1:6], ["exec", "--skip-git-repo-check", "-s", "workspace-write", "--trust"])
+        self.assertIn("-c", cmd_on)
+        self.assertTrue(any("mcp_servers.lefttosolve-fleet.args=" in a for a in cmd_on), cmd_on)
+        self.assertNotIn("--trust", cmd_on)
 
         with mock.patch("lts_fleet.harnesses.dispatch._resolve_win_cmd_wrapper", side_effect=lambda b: [b]), \
              mock.patch("lts_fleet.harnesses.dispatch._codex_supports_trust_flag", return_value=False):
@@ -4526,8 +4552,12 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertIn("UNATTENDED", ob["bootstrap_instruction"])
         _validate_cmd_shim_argv(ob["command"])
 
-        ws_mcp = self.cfg.paths.root / ".mcp.json"
-        ws_mcp.write_text('{"mcpServers":{}}\n', encoding="utf-8")
+        fleet_mcp_solver = self.cfg.paths.claims_dir / ".mcp_fleet_solver.json"
+        fleet_mcp_solver.parent.mkdir(parents=True, exist_ok=True)
+        fleet_mcp_solver.write_text(
+            json.dumps({"mcpServers": {"lefttosolve-fleet": {"command": sys.executable, "args": []}}}),
+            encoding="utf-8",
+        )
         cmd = _build_cli_command(
             self.cfg,
             harness="claude-code",
@@ -4545,7 +4575,12 @@ class FleetOrchestrationTests(unittest.TestCase):
         allowed_tools = cmd[cmd.index("--allowedTools") + 1]
         for tool in ("mcp__lefttosolve-fleet__*", "Bash", "PowerShell", "Read", "Edit", "Write", "Glob", "Grep"):
             self.assertIn(tool, allowed_tools)
+        self.assertIn("--disallowedTools", cmd)
+        disallowed = cmd[cmd.index("--disallowedTools") + 1]
+        self.assertIn("fleet.config.json", disallowed)
+        self.assertIn("PAUSED.flag", disallowed)
         self.assertIn("--mcp-config", cmd)
+        self.assertEqual(Path(cmd[cmd.index("--mcp-config") + 1]).resolve(), fleet_mcp_solver.resolve())
 
         fake_root = Path(self._tmp.name) / "portable_app"
         fake_rt = fake_root / "runtime"
@@ -4604,7 +4639,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         )
         cfg_pool.save()
         cfg_pool.paths.ensure_runtime_dirs()
-        mcp_pool = ws_pool / ".mcp.json"
+        mcp_pool = cfg_pool.paths.claims_dir / ".mcp_fleet_solver.json"
         cs_pool = ws_pool / ".claude" / "settings.json"
         dry_res = start_pool_workers(cfg_pool, "claude-code", dry_run=True)
         self.assertTrue(dry_res["ok"])
@@ -5069,20 +5104,43 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(len(list(self.cfg.paths.handoff_done.glob("*.json"))), 2)
 
     def test_poison_pill_mo104444_blocked_and_hygiene_cleans_git_lock_during_active_compiles(self) -> None:
-        from lts_fleet.claims import RC_TIER3_BLOCKED, claim_problem, is_filtered_target_name
+        from lts_fleet.claims import RC_TIER3_BLOCKED, claim_problem, is_filtered_target_name, release_problem
         from lts_fleet.hygiene import run_hygiene_tick
+        from lts_fleet.safety_triggers import record_safety_trigger_incident
 
-        self.assertTrue(is_filtered_target_name("mo-104444"))
-        self.assertTrue(is_filtered_target_name("mo-104444.R1.H1"))
-        cres = claim_problem(self.cfg, "a", "mo-104444")
+        codex_cfg = FleetConfig(
+            {
+                "schema_version": 2,
+                "github_handle": "testuser",
+                "workspace_dir": str(self.ws),
+                "pools": [{"name": "cx", "harness": "codex", "model": "default", "worker_names": ["a"]}],
+                "submission": {"submitters": 1},
+                "aggressiveness": "balanced",
+            },
+            self.cfg_path,
+        )
+        self.assertFalse(is_filtered_target_name("mo-104444"))
+        self.assertFalse(is_filtered_target_name("mo-104444.R1.H1"))
+        r1 = record_safety_trigger_incident(codex_cfg, target_id="mo-104444", harness="codex", model="default", trigger_type="cyber", worker="a", session_id="s1")
+        r2 = record_safety_trigger_incident(codex_cfg, target_id="mo-104444", harness="codex", model="default", trigger_type="cyber", worker="b", session_id="s2")
+        self.assertTrue(r1["ok"] and not r1["active_block"] and r2["ok"] and r2["active_block"])
+        self.assertFalse(is_filtered_target_name("mo-104444"))
+        self.assertTrue(is_filtered_target_name("mo-104444", cfg=codex_cfg, harness="codex"))
+        self.assertTrue(is_filtered_target_name("mo-104444", cfg=codex_cfg, harness="claude-code"))
+        self.assertFalse(is_filtered_target_name("mo-104444", cfg=codex_cfg, harness="gemini-cli"))
+        self.assertFalse(is_filtered_target_name("mo-104444.R1.H1", cfg=codex_cfg, harness="codex"))
+        cres = claim_problem(codex_cfg, "a", "mo-104444", skip_remote_check=True)
         self.assertFalse(cres.ok)
         self.assertEqual(cres.exit_code, RC_TIER3_BLOCKED)
+        cres_allow = claim_problem(codex_cfg, "a", "mo-104444", allow_tier3=True, skip_remote_check=True)
+        self.assertTrue(cres_allow.ok, cres_allow.message)
+        release_problem(codex_cfg, "a", "mo-104444")
 
         git_dir = self.cfg.paths.oma_root / ".git"
         git_dir.mkdir(parents=True, exist_ok=True)
         shallow_lock = git_dir / "shallow.lock"
         shallow_lock.write_text("stale-content", encoding="utf-8")
-        old_ts = time.time() - 600.0
+        old_ts = time.time() - 1900.0
         os.utime(shallow_lock, (old_ts, old_ts))
 
         host = HostSnapshot("linux", 8, 32.0, 24.0, 8.0, 25.0)
@@ -5095,14 +5153,22 @@ class FleetOrchestrationTests(unittest.TestCase):
             run_hygiene_tick(self.cfg, state={})
         self.assertTrue(shallow_lock.exists(), "send_live must protect shallow.lock")
 
-        # While compile slots are busy (send_lock idle), hygiene STILL cleans >300s stale git lock
+        # While compile slots are busy, shallow.lock is spared; once idle, >1800s stale git lock is cleaned
         with mock.patch("lts_fleet.setup_init._is_provision_lock_live", return_value=(False, "")), \
              mock.patch("lts_fleet.hygiene._is_send_lock_live", return_value=False), \
              mock.patch("lts_fleet.hygiene._has_live_compile_slots", return_value=True), \
              mock.patch("lts_fleet.overseer.probe_host", return_value=host), \
              mock.patch("lts_fleet.overseer.check_live_race_status", return_value=({}, True, "")):
+            run_hygiene_tick(self.cfg, state={})
+        self.assertTrue(shallow_lock.exists(), "active compile slots must protect shallow.lock")
+
+        with mock.patch("lts_fleet.setup_init._is_provision_lock_live", return_value=(False, "")), \
+             mock.patch("lts_fleet.hygiene._is_send_lock_live", return_value=False), \
+             mock.patch("lts_fleet.hygiene._has_live_compile_slots", return_value=False), \
+             mock.patch("lts_fleet.overseer.probe_host", return_value=host), \
+             mock.patch("lts_fleet.overseer.check_live_race_status", return_value=({}, True, "")):
             res = run_hygiene_tick(self.cfg, state={})
-        self.assertFalse(shallow_lock.exists(), "active compile slots must not starve stale git lock cleanup")
+        self.assertFalse(shallow_lock.exists(), "idle hygiene tick must clean >1800s stale git lock")
         self.assertIn(
             "open-math-agents:shallow.lock",
             (res.get("hygiene") or {}).get("cleaned_git_locks") or [],
@@ -5666,14 +5732,14 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(r_dn["action"], "scale_down")
         self.assertEqual((r_dn["from"], r_dn["to"], r_dn["stopped"]), (9, 8, "submitter-9"))
         self.assertEqual(rem_24.submitter_count, 8)
-        m_stop2.assert_called_once_with(rem_24, "submitter-9", timeout_sec=5.0)
+        m_stop2.assert_called_once_with(rem_24, "submitter-9", timeout_sec=15.0)
 
         # 5) Unmocked stop_named_daemon validation & missing-record path (regression for missing `import re`)
         from lts_fleet import daemon_ctl
 
         st_missing = daemon_ctl.stop_named_daemon(rem_24, "submitter-12")
         self.assertTrue(st_missing["ok"])
-        self.assertEqual(st_missing["status"], "not_running")
+        self.assertEqual(st_missing["status"], "already_stopped")
         st_bad = daemon_ctl.stop_named_daemon(rem_24, "../bad")
         self.assertFalse(st_bad["ok"])
         self.assertEqual(st_bad["status"], "invalid_name")

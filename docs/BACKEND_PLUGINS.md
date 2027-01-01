@@ -2,7 +2,7 @@
 
 > **Who this guide is for:** By default, `lefttosolve-fleet` runs everything locally on one computer (`"provider": "local"`) with zero extra setup. Use this guide when you want to offload heavy Lean 4 compilation to remote build hosts (cross-platform HTTP `compile-worker` on Windows/macOS/Linux, POSIX/Linux & macOS SSH offload, or a hybrid pool) or plug in a custom `ComputeBackend` while keeping credentials and submissions safely on your local coordinator machine.
 
-Introduced in `v0.4.0` (`schema_version: 2`), `lefttosolve-fleet` isolates **Lean 4 compilation** (`lts-fleet compile` and prerequisite `.olean` builds from `lts-fleet stage`), queue refreshes, and optional verification behind the `ComputeBackend` protocol in [`lts_fleet/backend.py`](../lts_fleet/backend.py). *(Setup Wizard mapping: **Starfighter** = `"local"`, **Admiral** = remote `"ssh"`/`"http"`, **Armada** = `"hybrid"`.)*
+Introduced in `v0.4.0` (`schema_version: 2`), `lefttosolve-fleet` isolates **Lean 4 compilation** (`lts-fleet compile` and prerequisite `.olean` builds from `lts-fleet stage`), queue refreshes, and optional verification behind the `ComputeBackend` protocol in `lts_fleet/backend.py`. *(Setup Wizard mapping: **Starfighter** = `"local"`, **Admiral** = remote `"ssh"`/`"http"`, **Armada** = `"hybrid"` compile offload — distinct from the experimental `lts-fleet armada` SQLite multi-host coordinator described below.)*
 
 ---
 
@@ -56,14 +56,15 @@ Configure `"backend.provider"` in `fleet.config.json`:
 
 *(For SSH nodes, `"remote_fc_dir"` is required and `"remote_oma_dir"` is optional when offloading `verify`.)*
 
-On a remote Windows, macOS, or Linux host, start the persistent HTTP compile worker bound to loopback (`127.0.0.1:8790`) and supply the shared secret via `LTS_WORKER_TOKEN` or `--token-file` (avoid passing `--token` on command-line `argv`, which exposes secrets in process listings and shell history):
+On a remote Windows, macOS, or Linux host, start the persistent HTTP compile worker bound to loopback (`127.0.0.1:8790`) and supply the shared secret via `LTS_WORKER_TOKEN`, `--token-file`, or `--token-stdin` (avoid passing `--token` on command-line `argv`, which exposes secrets in process listings and shell history):
 
 ```bash
-# Recommended: pass token via environment variable (or --token-file <mode-0600-path>)
+# Recommended: pass token via environment variable, --token-file <mode-0600-path>, or --token-stdin
 export LTS_WORKER_TOKEN="<shared-secret>"
 lts-fleet compile-worker --host 127.0.0.1 --port 8790
-# Alternative:
+# Alternatives:
 # lts-fleet compile-worker --host 127.0.0.1 --port 8790 --token-file ~/.lts-fleet/worker.token
+# printf '%s\n' "$LTS_WORKER_TOKEN" | lts-fleet compile-worker --host 127.0.0.1 --port 8790 --token-stdin
 ```
 
 Then forward the loopback port from your coordinator machine over an SSH tunnel (or connect over an encrypted private VPN such as Tailscale or WireGuard):
@@ -72,7 +73,7 @@ Then forward the loopback port from your coordinator machine over an SSH tunnel 
 ssh -N -L 127.0.0.1:8790:127.0.0.1:8790 builder@builder.example.net
 ```
 
-*(On loopback binds, omitting `LTS_WORKER_TOKEN`/`--token-file` generates and prints an ephemeral token for that session. Non-loopback binds such as `--host 0.0.0.0` require `LTS_WORKER_TOKEN` or `--token-file` and serve **plaintext HTTP** — never expose a compile worker on untrusted networks or the public internet.)*
+*(On loopback binds, omitting `LTS_WORKER_TOKEN`/`--token-file`/`--token-stdin` generates and prints an ephemeral token for that session. Non-loopback binds such as `--host 0.0.0.0` require a token via env/file/stdin and serve **plaintext HTTP** — never expose a compile worker on untrusted networks or the public internet.)*
 
 ---
 
@@ -99,22 +100,22 @@ ssh -N -L 127.0.0.1:8790:127.0.0.1:8790 builder@builder.example.net
    - All prerequisite builds use zero hold-and-wait scheduling (acquire the per-root lock first, attempt a non-blocking compile slot, and release the root lock before sleeping if busy), pair with per-worker interactive compile serialization and shipping-lane slot priority so exploratory compiles never starve proof verification, and check **both** non-empty `.olean` and non-empty `.trace` files with guillemet (`«`/`»`) stripping and mtime-preserving atomic writes (`write_if_changed`).
 3. **Explicit `-j` / `-M`, Single Memory Cap & Local-Only Speed Mode:**
    - Always pass explicit `-j <threads>` and `-M <mb>` on `lean` invocations and terminate remote process groups promptly if the caller disconnects.
-   - `aggressiveness` (`quiet` | `balanced` | `max`) applies **only to local PC checking** and never throttles remote `"ssh"` or `"http"` compile nodes (remote nodes honor their own `lean_threads`, `lean_memory_mb`, and `max_slots` settings or probed host capacity).
-   - A single `resources.lean_memory_mb` cap auto-derives compile, verify, and orphan-guard RSS caps (checked against the hardcoded `16384` MB CI ceiling, with `< 12 GB` peak verification RSS as a manual headroom target), while `hygiene.orphan_guard_enabled` is the single orphan-cleanup switch. Proof files are capped at `1,850 KiB` (`512 KiB` for `reductions/` and `statements/`), and solvers share 30+ Lean 4 kernel patterns via `docs/LEAN4_PATTERNS.md`.
+   - `aggressiveness` (`quiet` | `balanced` | `max`) applies **only to local PC checking** and never throttles remote `"ssh"` or `"http"` compile nodes (remote nodes honor their own `lean_threads`, `lean_memory_mb`, and `max_slots` settings, or static `max(1, int((ram_gb - 6.0) // 8.5))` capped by CPUs without live RAM admission or FIFO tickets).
+   - A single `resources.lean_memory_mb` cap auto-derives compile, verify, and orphan-guard RSS caps (checked against the hardcoded `16384` MB CI ceiling, with `< 12 GB` peak verification RSS as a manual headroom target), while `hygiene.orphan_guard_enabled` is the single orphan-cleanup switch. Proof files are capped at `1,850 KiB` (`512 KiB` for `reductions/` and `statements/`), and solvers share proven Lean 4 kernel patterns via `docs/LEAN4_PATTERNS.md`.
 
 ---
 
-## Armada Coordinator & Persistent Node Agent (`lts-fleet armada` / `lts-fleet node`)
+## Experimental Armada Coordinator & Persistent Node Agent (`lts-fleet armada` / `lts-fleet node`)
 
-For multi-host fleets (`"armada"` config section, `armada.listen_port` default `8795`), LeftToSolve Fleet pairs a SQLite WAL coordinator (`lts-fleet armada`) with persistent compute node agents (`lts-fleet node`, default port `8790`):
+> **Experimental notice:** Choosing **Armada** in the Setup Wizard configures **`hybrid`** compile offload (`HybridBackend`), which does **not** use the SQLite `lts-fleet armada` coordinator. Multi-host coordinator node enrollment (`lts-fleet armada add-node` -> `lts-fleet node` via `ArmadaClient`), coordinator-backed handoff/submit handlers, and remote execution waves are **experimental** and deferred to `v0.5.4` (see [`docs/specs/v054_roadmap.md`](specs/v054_roadmap.md)).
 
-- **Armada coordinator routing (`lts-fleet armada`):** Manages node enrollment via one-time join codes (`lts-fleet armada add-node --node-id <id> --role solver_host`), scoped node bearer tokens (`LTS_NODE_TOKEN` / `token_file`), claim leases (`claim_lease_sec`), node drain/revoke lifecycle, structured findings, wave batching, shared prefix packets, and `account_group` quota federation across pools.
-- **Persistent node agent (`lts-fleet node`):** Extends `compile-worker` (`LTS_WORKER_TOKEN` or `--token-file` / `--token-stdin`) to serve `stage`, `check-fast`, `verify-full`, and Tier-1.5 `audit-tier15` alongside two optional capabilities:
+- **Armada coordinator (`lts-fleet armada`, default port `8795`):** SQLite WAL coordinator providing experimental APIs for one-time join-code issuance, drain/revoke node management, claim leases, findings, wave batches, and `account_group` quota federation. Full `lts-fleet node` enrollment CLI wiring (secret-safe `--join-code-file` / env / stdin, never argv secrets) and live `handoff_handler`/`submit_handler` delegation are planned for `v0.5.4`.
+- **Persistent node agent (`lts-fleet node`, default port `8790`):** Extends `compile-worker` (`LTS_WORKER_TOKEN`, `--token-file`, or `--token-stdin`) to serve `stage`, `check-fast`, `verify-full`, and Tier-1.5 `audit-tier15` alongside two optional capabilities:
   - **Linux `/dev/shm` tmpfs scratch slots (`node_agent.tmpfs_enabled`):** Allocates per-compile scratch slots under `/dev/shm/lts-node-<id>/` when free memory meets `node_agent.tmpfs_min_free_gb` (default `8.0` GiB; configurable via `--tmpfs` / `--no-tmpfs` / `--tmpfs-min-free-gb`), automatically falling back to disk and reaping orphan slots.
   - **Double-opt-in `exec-search` & `lsp-query`:**
-    - `exec-search` runs only allowlisted runtimes (`python3`, `python`, `g++`, `cadical`, `kissat`) under `ExecGuard` (Linux `bwrap --unshare-net` / `unshare -n` sandbox, scrubbed env, RAM/timeout caps) and requires **both** `node_agent.enable_exec_search: true` in config **and** explicit CLI `--enable-exec-search` (or `LTS_ENABLE_EXEC_SEARCH=1` for MCP `fleet_exec_search`).
-    - `lsp-query` exposes a warm Lean 4 LSP worker pool (`hover`, `diagnostics`, `check`) when `node_agent.lsp_pool_size > 0` (`--lsp-pool N`) and host free RAM meets `node_agent.lsp_min_free_gb` (default `16.0` GiB).
-- **`VirtualPluginNodeAdapter` (`lts_fleet.backends.plugin_adapter`):** Wraps any `ComputeBackend` plugin implementing `compile()` and/or `verify()` as an Armada `virtual_plugin` node (`as_node_record()`, `capabilities()`, `dispatch()`), translating `health_check()` and `capacity()` into Armada node routing state.
+    - `exec-search` runs only allowlisted runtimes (`python3`, `python`, `g++`, `cadical`, `kissat`) under `ExecGuard` (Linux **bubblewrap** `bwrap --unshare-net` sandbox with PID/IPC/UTS namespace isolation, read-only binds, scrubbed env, and RAM/timeout caps; fails closed when `bwrap` is unavailable). It requires **both** `node_agent.enable_exec_search: true` in config **and** explicit CLI `--enable-exec-search` (or `LTS_ENABLE_EXEC_SEARCH=1` for MCP `fleet_exec_search`, which expects parameter `executable` and enforces `allow_unsandboxed=False`). On `lts-fleet node` only, `--allow-unsandboxed-search` is an explicit opt-in fallback when `bwrap` is absent.
+    - `lsp-query` exposes a warm Lean 4 LSP worker pool (`hover`, `diagnostics`, `check`) when `node_agent.lsp_pool_size > 0` (`--lsp-pool N`) and host free RAM meets `node_agent.lsp_min_free_gb` (default `16.0` GiB). Note that MCP `fleet_lsp_query` maintains a separate in-process LSP pool from `lts-fleet node`, so size both pools conservatively against host free RAM.
+- **`VirtualPluginNodeAdapter` (`lts_fleet/backends/plugin_adapter.py`, experimental):** Helper class for plugin authors wrapping a `ComputeBackend` plugin implementing `compile()` and/or `verify()` as an Armada `virtual_plugin` node. It is not currently auto-wired into `HybridBackend` or `lts-fleet armada up`.
 
 ---
 

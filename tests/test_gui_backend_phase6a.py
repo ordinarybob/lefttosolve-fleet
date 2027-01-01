@@ -438,11 +438,11 @@ class TestConfigResourcesDaemonCtlPhase6A(_Phase6ABase):
 
         cleaned = clean_stale_git_locks(sub_oma, boundary_root=self.ws, stale_sec=120.0)
         self.assertIn("index.lock", cleaned)
-        self.assertIn("packed-refs.lock", cleaned)
+        self.assertNotIn("packed-refs.lock", cleaned)
         self.assertIn("HEAD.lock", cleaned)
-        self.assertIn("shallow.lock", cleaned)
+        self.assertNotIn("shallow.lock", cleaned)
         self.assertFalse(idx_lock.exists())
-        self.assertFalse(packed_lock.exists())
+        self.assertTrue(packed_lock.exists())
         self.assertTrue(fresh_lock.exists())
         self.assertTrue(live_lock.exists())
 
@@ -554,7 +554,7 @@ class TestConfigResourcesDaemonCtlPhase6A(_Phase6ABase):
         self.assertIn("(+1 more)", summary)
 
         # up_fleet() failure must populate top-level "error" from failing daemon entry
-        with mock.patch.object(daemon_ctl, "_spawn_detached", side_effect=OSError("spawn denied")):
+        with mock.patch.object(daemon_ctl, "_spawn_detached_with_meta", side_effect=OSError("spawn denied")):
             up_res = daemon_ctl.up_fleet(self.cfg, only="refresher", startup_wait_sec=0.1)
         self.assertFalse(up_res["ok"])
         self.assertIn("spawn denied", str(up_res.get("error") or ""))
@@ -670,7 +670,10 @@ class TestSetupInitPhase6A(_Phase6ABase):
             mock.patch.object(FleetConfig, "resolve_lake", return_value=None),
             mock.patch.object(setup_init, "_doctor_probe_run", side_effect=_fake_probe),
         ):
-            report = setup_init.collect_doctor_report(self.cfg, toolchain_only=False, auto_heal=False)
+            report_off = setup_init.collect_doctor_report(self.cfg, toolchain_only=False, auto_heal=False, allow_network=False)
+            self.assertEqual([c for c in captured if "auth" in c and "status" in c], [])
+            report = setup_init.collect_doctor_report(self.cfg, toolchain_only=False, auto_heal=False, allow_network=True)
+        self.assertIsInstance(report_off, dict)
 
         gh_cmds = [c for c in captured if "auth" in c and "status" in c]
         self.assertTrue(gh_cmds, "Expected gh auth status probe")
@@ -917,7 +920,9 @@ class TestSetupInitPhase6A(_Phase6ABase):
             mock.patch.object(setup_init, "_provision_worktree", return_value=None),
         ):
             res = setup_init.provision_workspace(c2, skip_clone=False, skip_cache=False, log_cb=lambda _m: None)
-        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["ok"], res)
+        cache_stages = [s for s in res["stages"] if s["id"] == "cache"]
+        self.assertEqual(cache_stages[0]["status"], "error")
         self.assertTrue(fc_clone_args)
         self.assertIn("--no-checkout", fc_clone_args[0])
         self.assertTrue(lake_envs)
@@ -1077,14 +1082,14 @@ class TestServicePhase6A(_Phase6ABase):
         ov_mod = overseer.compute_verified_solves_per_hour(self.cfg, _now=now)
         svc = FleetService(self.cfg_path)
         read_caps: list[int] = []
-        orig_read_events = service_mod.read_events
+        orig_read_events = service_mod._read_events_cached
 
         def _spy_read_events(c: FleetConfig, *args: object, **kwargs: object) -> list[dict[str, object]]:
             if "max_lines" in kwargs:
                 read_caps.append(int(kwargs["max_lines"]))
             return orig_read_events(c, *args, **kwargs)
 
-        with mock.patch.object(service_mod, "read_events", side_effect=_spy_read_events):
+        with mock.patch.object(service_mod, "_read_events_cached", side_effect=_spy_read_events):
             ov = svc.get_overview(window_minutes=20)
         self.assertTrue(read_caps and max(read_caps) >= 50000, f"Expected >=50000 event read cap, got {read_caps!r}")
         self.assertEqual(
@@ -1267,7 +1272,7 @@ class TestGuiServerPhase6A(_Phase6ABase):
         srv, client, tok = self._start_server()
         other_ws = str((Path(self._tmp.name) / "other_ws").resolve())
         self.assertNotIn("/api/workspace/repair", _WORKSPACE_CHECK_EXEMPT_POSTS)
-        self.assertNotIn("/api/wizard/provision/cancel", _WORKSPACE_CHECK_EXEMPT_POSTS)
+        self.assertIn("/api/wizard/provision/cancel", _WORKSPACE_CHECK_EXEMPT_POSTS)
 
         for route, allowed in sorted(_API_ROUTE_METHODS.items()):
             req_path = route
@@ -1487,7 +1492,20 @@ class TestProfileSyncPhase6A(_Phase6ABase):
         sent_tsv = self.cfg.paths.oma_root / ".oma" / "batch" / "sent.tsv"
         sent_tsv.parent.mkdir(parents=True, exist_ok=True)
         sent_tsv.write_text(f"2026-01-01T00:00:00Z\tproofs/{ids_5001[-1]}.lean\taccepted\n", encoding="utf-8")
-        rows_html = "".join(f"<div class='history-row'><a href='/p/{pid}'>{pid}</a></div>" for pid in ids_5001)
+        # Bare history rows without explicit accepted/verified status token are NOT credited (fail-closed)
+        bare_html = "".join(f"<div class='history-row'><a href='/p/{pid}'>{pid}</a></div>" for pid in ids_5001[:2])
+        profile_sync.clear_profile_backoff(self.cfg, "testuser")
+        with mock.patch.object(
+            profile_sync,
+            "http_get_text",
+            side_effect=lambda u, **_k: (200, bare_html) if "?tab=proofs" in u else (200, prof_ok),
+        ):
+            prof_bare = profile_sync.fetch_external_profile(self.cfg)
+        self.assertEqual(prof_bare.get("known_credited_ids") or [], [])
+
+        rows_html = "".join(
+            f"<div class='history-row'><a href='/p/{pid}'>{pid}</a> <span>accepted</span></div>" for pid in ids_5001
+        )
         profile_sync.clear_profile_backoff(self.cfg, "testuser")
         with mock.patch.object(
             profile_sync,
@@ -2355,6 +2373,48 @@ class TestStep4bPhase6ARegressions(_Phase6ABase):
         self.assertEqual(res["archived_credited_count"], 7)
         on_disk = json.loads(snap_p.read_text(encoding="utf-8"))
         self.assertEqual(on_disk["archived_credited_count"], 7)
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32TrayController is defined on Windows")
+    def test_win32_tray_quit_stop_daemons_exception_runs_fallbacks_and_surfaces_worker_errors(self) -> None:
+        svc = mock.Mock()
+        svc.load_config.return_value = self.cfg
+        svc.stop_daemons.side_effect = RuntimeError("daemon rpc exploded")
+        svc.stop_pool.return_value = {
+            "ok": False,
+            "workers": [{"worker": "a", "status": "error", "error": "worker-a refused"}],
+        }
+        svc.stop_overseers.return_value = {"ok": True}
+        quit_called = threading.Event()
+        balloon_seen = threading.Event()
+        balloons: list[tuple[str, str, bool]] = []
+
+        ctrl = tray.Win32TrayController(svc, on_open_ui=lambda: None, on_quit_gui=quit_called.set)
+        ctrl._hwnd = 0
+
+        def _capture_balloon(title: str, msg: str, *, error: bool = False) -> None:
+            balloons.append((title, msg, error))
+            balloon_seen.set()
+
+        ctrl._queue_balloon = _capture_balloon  # type: ignore[method-assign]
+        ctrl.refresh_now = lambda: None  # type: ignore[method-assign]
+
+        snap = tray.TraySnapshot(
+            True, "ws", str(self.ws), 2, 2, False, False, False, False, "running",
+            pool_running_count=1, overseer_running_count=1,
+        )
+        ctrl._safe_snapshot = lambda: snap  # type: ignore[method-assign]
+        with mock.patch.object(ctrl, "_stop_poll_thread") as stop_poll_mock:
+            ctrl._dispatch_command(tray.IDM_QUIT_STOP, snap)
+            self.assertTrue(balloon_seen.wait(timeout=3.0), "Expected error balloon after stop_daemons failure")
+            acquired = ctrl._action_lock.acquire(timeout=3.0)
+            self.assertTrue(acquired)
+            ctrl._action_lock.release()
+        svc.stop_pool.assert_called_once()
+        svc.stop_overseers.assert_called_once()
+        self.assertFalse(quit_called.is_set())
+        stop_poll_mock.assert_not_called()
+        combined = " | ".join(msg for _t, msg, err in balloons if err)
+        self.assertIn("daemon rpc exploded", combined)
 
 
 if __name__ == "__main__":

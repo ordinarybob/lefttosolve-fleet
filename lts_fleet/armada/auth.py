@@ -11,16 +11,22 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ..config import sanitize_error_for_client
 from .contracts import (
+    ARMADA_PROTOCOL_VERSION,
+    ERR_NODE_REVOKED,
     VALID_NODE_ROLES,
-    VALID_NODE_SCOPES,
     ArmadaError,
     NotFoundError,
     ScopeDeniedError,
     UnauthorizedError,
+    normalize_capabilities,
+    normalize_scopes,
     parse_utc_iso,
     utc_now_iso,
+    validate_http_url,
     validate_node_id,
+    validate_protocol_version,
 )
 from .store import ArmadaStore
 
@@ -63,20 +69,7 @@ def _sanitize_node(node: dict[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_scopes(scopes: list[str] | tuple[str, ...]) -> list[str]:
-    result: list[str] = []
-    seen: set[str] = set()
-    for raw in scopes:
-        scope = str(raw or "").strip().lower()
-        if not scope:
-            continue
-        if scope not in VALID_NODE_SCOPES:
-            raise ValueError(
-                f"Invalid scope {raw!r}; expected one of {VALID_NODE_SCOPES}."
-            )
-        if scope not in seen:
-            seen.add(scope)
-            result.append(scope)
-    return result
+    return normalize_scopes(scopes)
 
 
 class ArmadaAuthManager:
@@ -148,8 +141,12 @@ class ArmadaAuthManager:
         ram_total_gb: float = 0.0,
         cpu_cores: int = 0,
         toolchain_sha256: str = "",
+        protocol_version: int | None = None,
+        allow_insecure_http: bool = False,
     ) -> dict[str, Any]:
         """Atomically consume a join code, upsert the node, and return a fresh opaque token."""
+        if protocol_version is not None:
+            validate_protocol_version(protocol_version)
         if not isinstance(code, str) or not code.strip():
             raise UnauthorizedError("Missing join code.")
         try:
@@ -157,14 +154,13 @@ class ArmadaAuthManager:
         except ValueError as exc:
             raise UnauthorizedError("Invalid node_id for enrollment.") from exc
 
+        clean_url = ""
+        raw_url = str(url or "").strip()
+        if raw_url:
+            clean_url = validate_http_url(raw_url, allow_insecure_http=allow_insecure_http, label="node url")
+
         code_hash = _hash_join_code(code.strip())
-        caps: list[str] = []
-        seen_caps: set[str] = set()
-        for raw_cap in capabilities:
-            cap = str(raw_cap or "").strip()
-            if cap and cap not in seen_caps:
-                seen_caps.add(cap)
-                caps.append(cap)
+        caps = normalize_capabilities(capabilities)
 
         now_dt = datetime.now(timezone.utc)
         now_iso = _iso_from_dt(now_dt)
@@ -207,7 +203,7 @@ class ArmadaAuthManager:
                 role=role,
                 token_hash=token_hash,
                 scopes=scopes,
-                url=str(url or ""),
+                url=clean_url,
                 capabilities=caps,
                 ram_total_gb=float(ram_total_gb),
                 cpu_cores=int(cpu_cores),
@@ -228,6 +224,7 @@ class ArmadaAuthManager:
             "scopes": scopes,
             "state": "online",
             "sync_seq": sync_seq,
+            "protocol_version": ARMADA_PROTOCOL_VERSION,
         }
 
     def authenticate(
@@ -239,7 +236,7 @@ class ArmadaAuthManager:
         if not isinstance(token, str) or not token:
             raise UnauthorizedError("Missing node token.")
 
-        candidates = self.store.list_nodes(include_revoked=False)
+        candidates = self.store.list_nodes(include_revoked=False, include_secrets=True)
         matched: dict[str, Any] | None = None
         for node in candidates:
             stored_hash = str(node.get("token_hash") or "")
@@ -271,7 +268,7 @@ class ArmadaAuthManager:
         """Revoke a node, clear its token hash, release active claims/leases, and emit an advisory."""
         nid = validate_node_id(node_id)
         revoked_at = utc_now_iso()
-        clean_reason = str(reason or "").strip()
+        clean_reason = sanitize_error_for_client(reason, max_len=500)
 
         with self.store.transaction(immediate=True) as conn:
             row = conn.execute(
@@ -326,9 +323,8 @@ class ArmadaAuthManager:
         }
 
     def set_node_draining(self, node_id: str, draining: bool = True) -> dict[str, Any]:
-        """Toggle a node between `draining` and `online`, rejecting unknown or revoked nodes."""
+        """Toggle a node between `draining` and `online` without masking stale heartbeats."""
         nid = validate_node_id(node_id)
-        now_iso = utc_now_iso()
         target_state = "draining" if draining else "online"
 
         with self.store.transaction(immediate=True) as conn:
@@ -340,12 +336,12 @@ class ArmadaAuthManager:
             if str(row["state"]) == "revoked":
                 raise ArmadaError(
                     409,
-                    "node_revoked",
+                    ERR_NODE_REVOKED,
                     f"Node {nid!r} is revoked and cannot change draining state.",
                 )
             conn.execute(
-                "UPDATE nodes SET state = ?, last_heartbeat_at = ? WHERE node_id = ?",
-                (target_state, now_iso, nid),
+                "UPDATE nodes SET state = ? WHERE node_id = ?",
+                (target_state, nid),
             )
 
         updated = self.store.get_node(nid)

@@ -11,6 +11,7 @@ import math
 import os
 import re
 import stat
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -20,16 +21,23 @@ from .config import (
     reject_json_constant,
     validate_problem_id,
 )
-from .lean_syntax import mask_lean_string_literals, strip_lean_comments
+from .lean_syntax import (
+    scan_banned_lean_constructs,
+    strip_and_mask_lean_text,
+    strip_lean_comments,
+)
 
 MAX_STATEMENT_BYTES = 262144  # 256 KiB
 _MAX_CATALOG_BYTES = 64 * 1024 * 1024  # 64 MiB
 _MAX_COMPANION_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB
+_CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE_MAX_ENTRIES = 4
-_CATALOG_INDEX_CACHE: dict[str, tuple[int, int, dict[str, dict[str, Any]]]] = {}
-_OPEN_REVIEW_FLAGGED_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_CATALOG_INDEX_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, dict[str, Any]]]] = {}
+_OPEN_REVIEW_FLAGGED_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
 _DIR_STEMS_CACHE_MAX_ENTRIES = 16
-_DIR_STEMS_CACHE: dict[str, tuple[int, frozenset[str]]] = {}
+_DIR_STEMS_CACHE: dict[str, tuple[tuple[int, int], frozenset[str]]] = {}
+_COMPANION_JSON_CACHE_MAX_ENTRIES = 256
+_COMPANION_JSON_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
 
 FAMILY_BLOCK_THRESHOLDS: dict[str, float] = {
     "oeis": 0.65,
@@ -48,8 +56,20 @@ _DECL_KEYWORD_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:theorem|def|lemma)\b")
 _PLACEHOLDER_TRUE_COLON_RE = re.compile(
     r"(?::|,)\s*(?:\(\s*)*(?:(?:«_root_»|_root_)\s*\.\s*)?True(?:\s*\))*\s*:="
 )
+_EXEMPT_CONCLUSION_KWS: frozenset[str] = frozenset({"have", "let", "suffices", "show", "example"})
+_TRUE_ALIAS_DEF_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:def|abbrev)\s+(?P<name>(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_']*)(?:\.(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_']*))*)"
+    r"\s*(?::\s*(?:\(\s*)*(?:Prop|Type(?:\s+\d+)?)(?:\s*\))*)?\s*:=\s*(?:\(\s*)*(?:(?:«_root_»|_root_)\s*\.\s*)?True(?:\s*\))*(?![A-Za-z0-9_'])[ \t]*(?:$|[\n;])"
+)
+_FALSE_ALIAS_DEF_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:def|abbrev)\s+(?P<name>(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_']*)(?:\.(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_']*))*)"
+    r"\s*(?::\s*(?:\(\s*)*(?:Prop|Type(?:\s+\d+)?)(?:\s*\))*)?\s*:=\s*(?:\(\s*)*(?:(?:«_root_»|_root_)\s*\.\s*)?False(?:\s*\))*(?![A-Za-z0-9_'])[ \t]*(?:$|[\n;])"
+)
+_THM_CONCL_NAME_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:theorem|lemma)\b[^{}\[\]()\n:;]*?(?::|,)\s*(?:\(\s*)*(?:(?:«_root_»|_root_)\s*\.\s*)?(?P<concl>(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_']*)(?:\.(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_']*))*)(?:\s*\))*\s*:="
+)
 _PLACEHOLDER_TRUE_DEF_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])(?:theorem|lemma|def|abbrev)\b[^;]*?:=\s*True(?![A-Za-z0-9_'])[ \t]*(?:$|[\n;]|by\b)"
+    r"(?<![A-Za-z0-9_.])(?:theorem|lemma)\b[^{}\[\]()\n;]*?:=\s*(?:\(\s*)*(?:(?:«_root_»|_root_)\s*\.\s*)?True(?:\s*\))*(?![A-Za-z0-9_'])[ \t]*(?:$|[\n;]|by\b)"
 )
 _SORRY_AX_RE = re.compile(r"(?<![A-Za-z0-9_])sorryAx(?![A-Za-z0-9_'])")
 _ADMIT_RE = re.compile(r"(?<![A-Za-z0-9_])admit(?![A-Za-z0-9_'])")
@@ -61,14 +81,16 @@ _TOP_DECL_START_RE = re.compile(
     r"(?m)(?:^|;)[ \t]*"
     r"(?:"
     r"@\[[^\]]*\][ \t]*"
-    r"|set_option[ \t]+[A-Za-z_][A-Za-z0-9_.']*[ \t]+(?:\"[^\"]*\"|\S+)[ \t]+in[ \t]+"
+    r"|set_option[ \t]+[^\s;]+[ \t]+(?:\"[^\"]*\"|\S+)[ \t]+in[ \t]+"
+    r"|attribute[ \t]+\[[^\]]*\][ \t]+in[ \t]+"
+    r"|(?:open|variable|variables|universe|universes|include|omit)[ \t]+[^\n;]*?\bin[ \t]+"
     r"|(?:local|scoped|private|protected|public|meta|noncomputable|unsafe|partial)[ \t]+"
     r")*"
-    r"(?P<kw>theorem|lemma|def|abbrev|structure|class|inductive|instance|example|axiom|"
+    r"(?P<kw>theorem|lemma|def|abbrev|structure|class|inductive|coinductive|instance|example|axiom|"
     r"namespace|section|end|open|variable|universe|set_option|#)\b"
 )
 _NON_THEOREM_SORRY_KWS: frozenset[str] = frozenset(
-    {"def", "abbrev", "instance", "structure", "class", "inductive"}
+    {"def", "abbrev", "instance", "structure", "class", "inductive", "coinductive"}
 )
 
 _ZFC_INDEP_RE = re.compile(
@@ -86,7 +108,7 @@ _CLOSED_STATUS_RE = re.compile(
 # Soft-warning patterns.
 _TRIVIAL_FALSE_COLON_RE = re.compile(r"(?::|,)\s*False\s*:=")
 _TRIVIAL_FALSE_DEF_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])(?:theorem|lemma|def|abbrev)\b[^;]*?:=\s*False(?![A-Za-z0-9_'])[ \t]*(?:$|[\n;])"
+    r"(?<![A-Za-z0-9_.])(?:theorem|lemma)\b[^{}\[\]()\n;]*?:=\s*(?:\(\s*)*(?:(?:«_root_»|_root_)\s*\.\s*)?False(?:\s*\))*(?![A-Za-z0-9_'])[ \t]*(?:$|[\n;]|by\b)"
 )
 _MATHLIB_IMPORT_RE = re.compile(
     r"(?m)^[ \t]*import[ \t]+(?:Mathlib|FormalConjectures)(?:\.|\b)"
@@ -150,29 +172,113 @@ _SRC_CACHE_ARXIV_RE = re.compile(r"^arxiv-([A-Za-z0-9._-]+)$", re.I)
 _strip_lean_comments = strip_lean_comments
 
 
-def _matches_conclusion_const(code: str, colon_re: re.Pattern[str], def_re: re.Pattern[str]) -> bool:
-    """Detect `: True :=` / `:= True` (or `False`) conclusions while ignoring local `have` clauses."""
+def _has_top_level_assign(text: str) -> bool:
+    """Return True if `text` contains `:=` outside `(...)`, `[...]`, and `{...}` binder/default groups."""
+    depth = 0
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch == ":" and i + 1 < n and text[i + 1] == "=":
+            return True
+        i += 1
+    return False
+
+
+def _is_exempt_const_clause(code: str, match_start: int, decl_kw: str, decl_start: int) -> bool:
+    """Return True if a `: True/False :=` match belongs to `example` or a local `have`/`let`/`suffices`/`show`."""
+    if decl_kw == "example":
+        return True
+    semi_pos = code.rfind(";", decl_start, match_start)
+    seg_start = semi_pos + 1 if semi_pos >= decl_start else decl_start
+    nl_pos = code.rfind("\n", seg_start, match_start)
+    line_start = nl_pos + 1 if nl_pos >= seg_start else seg_start
+    first_line = code[line_start:match_start].lstrip()
+    head_m = re.match(r"([A-Za-z_][A-Za-z0-9_']*)\b", first_line)
+    if head_m and head_m.group(1) in _EXEMPT_CONCLUSION_KWS:
+        return True
+    # Check whether we are inside the proof/value body (after a top-level `:=`).
+    prefix = code[seg_start:match_start]
+    if _has_top_level_assign(prefix):
+        cur_end = match_start
+        while cur_end > seg_start:
+            nl_p = code.rfind("\n", seg_start, cur_end)
+            ls = nl_p + 1 if nl_p >= seg_start else seg_start
+            ln = code[ls:cur_end].lstrip()
+            hm = re.match(r"([A-Za-z_][A-Za-z0-9_']*)\b", ln)
+            if hm and hm.group(1) in _EXEMPT_CONCLUSION_KWS:
+                return True
+            if ":=" in ln:
+                return True
+            if ls <= seg_start:
+                break
+            cur_end = ls - 1
+    return False
+
+
+def _matches_conclusion_const(
+    code: str,
+    colon_re: re.Pattern[str],
+    def_re: re.Pattern[str],
+    alias_re: re.Pattern[str] | None = None,
+) -> bool:
+    """Detect `: True :=` / `:= True` (or `False`) conclusions while ignoring `example`, `have`/`let`/`suffices`/`show`, and unrelated helper defs."""
+    matches = list(_TOP_DECL_START_RE.finditer(code))
+    has_thm_or_lemma = any(m.group("kw") in ("theorem", "lemma") for m in matches)
+
+    def _enclosing_decl(pos: int) -> tuple[str, int, int]:
+        for idx, dm in enumerate(matches):
+            start = dm.start()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(code)
+            if start <= pos < end:
+                return dm.group("kw"), start, end
+        return "", 0, len(code)
+
     for m in colon_re.finditer(code):
-        line_start = code.rfind("\n", 0, m.start()) + 1
-        semi_pos = code.rfind(";", line_start, m.start())
-        clause_start = semi_pos + 1 if semi_pos >= line_start else line_start
-        clause_prefix = code[clause_start : m.start()].lstrip()
-        if (
-            clause_prefix.startswith("have ")
-            or clause_prefix.startswith("have\t")
-            or clause_prefix == "have"
-        ):
+        decl_kw, decl_start, _ = _enclosing_decl(m.start())
+        if _is_exempt_const_clause(code, m.start(), decl_kw, decl_start):
             continue
         return True
 
-    matches = list(_TOP_DECL_START_RE.finditer(code))
+    const_aliases: set[str] = set()
     for idx, m in enumerate(matches):
-        if m.group("kw") not in ("theorem", "lemma", "def", "abbrev"):
-            continue
+        kw = m.group("kw")
         start = m.start()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(code)
-        if def_re.search(code[start:end]):
-            return True
+        decl_text = code[start:end]
+        if kw in ("theorem", "lemma"):
+            if def_re.search(decl_text) and ":=" in decl_text:
+                after_eq = decl_text.split(":=", 1)[1].lstrip()
+                val_word = re.match(
+                    r"(?:\(\s*)*(?:(?:«_root_»|_root_)\s*\.\s*)?(True|False)(?:\s*\))*(?![A-Za-z0-9_'])[ \t]*(?:$|[\n;]|by\b)",
+                    after_eq,
+                )
+                if val_word:
+                    return True
+        elif alias_re is not None and kw in ("def", "abbrev"):
+            am = alias_re.search(decl_text)
+            if am:
+                def_name = am.group("name").replace("«", "").replace("»", "")
+                tail = def_name.rsplit(".", 1)[-1]
+                if not has_thm_or_lemma or tail in ("main", "statement"):
+                    return True
+                const_aliases.add(def_name)
+
+    if const_aliases:
+        for idx, m in enumerate(matches):
+            if m.group("kw") not in ("theorem", "lemma"):
+                continue
+            start = m.start()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(code)
+            tm = _THM_CONCL_NAME_RE.search(code[start:end])
+            if tm:
+                concl = tm.group("concl").replace("«", "").replace("»", "")
+                if concl in const_aliases:
+                    return True
     return False
 
 
@@ -411,9 +517,13 @@ def _read_json_file_safe(path: Path, *, max_bytes: int) -> Any | None:
         return None
 
 
-def _load_catalog_index(oma_root: Path) -> dict[str, dict[str, Any]]:
-    cat_path = oma_root / "data" / "catalog.json"
-    if is_link_or_junction(cat_path):
+def load_catalog_index(oma_root: Path) -> dict[str, dict[str, Any]]:
+    """Thread-safe bounded LRU loader for `data/catalog.json` with symlink checks and size cap."""
+    data_dir = oma_root / "data"
+    if is_unc_or_network_path(data_dir) or is_link_or_junction(data_dir):
+        return {}
+    cat_path = data_dir / "catalog.json"
+    if is_unc_or_network_path(cat_path) or is_link_or_junction(cat_path):
         return {}
     try:
         st = cat_path.lstat()
@@ -421,11 +531,18 @@ def _load_catalog_index(oma_root: Path) -> dict[str, dict[str, Any]]:
         return {}
     if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CATALOG_BYTES:
         return {}
+    try:
+        if cat_path.resolve().parent != data_dir.resolve():
+            return {}
+    except OSError:
+        return {}
 
-    cache_key = str(cat_path.resolve()) if cat_path.exists() else str(cat_path)
-    cached = _CATALOG_INDEX_CACHE.get(cache_key)
-    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return cached[2]
+    stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    cache_key = os.path.normcase(os.path.abspath(str(cat_path)))
+    with _CACHE_LOCK:
+        cached = _CATALOG_INDEX_CACHE.get(cache_key)
+        if cached and cached[0] == stat_key:
+            return cached[1]
 
     raw = _read_json_file_safe(cat_path, max_bytes=_MAX_CATALOG_BYTES)
     index: dict[str, dict[str, Any]] = {}
@@ -446,31 +563,51 @@ def _load_catalog_index(oma_root: Path) -> dict[str, dict[str, Any]]:
         if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
             index[item["id"]] = item
 
-    if len(_CATALOG_INDEX_CACHE) >= _CATALOG_CACHE_MAX_ENTRIES:
-        oldest_key = next(iter(_CATALOG_INDEX_CACHE))
-        _CATALOG_INDEX_CACHE.pop(oldest_key, None)
-    _CATALOG_INDEX_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, index)
+    with _CACHE_LOCK:
+        _CATALOG_INDEX_CACHE.pop(cache_key, None)
+        while len(_CATALOG_INDEX_CACHE) >= _CATALOG_CACHE_MAX_ENTRIES:
+            _CATALOG_INDEX_CACHE.pop(next(iter(_CATALOG_INDEX_CACHE)), None)
+        _CATALOG_INDEX_CACHE[cache_key] = (stat_key, index)
     return index
 
 
+_load_catalog_index = load_catalog_index
+
+
 def _load_contained_companion_json(base_dir: Path, stem: str) -> dict[str, Any] | None:
-    if is_link_or_junction(base_dir):
+    if is_unc_or_network_path(base_dir) or is_link_or_junction(base_dir):
         return None
     try:
         resolved_base = base_dir.resolve()
         cand = base_dir / f"{stem}.json"
-        if is_link_or_junction(cand):
+        if is_unc_or_network_path(cand) or is_link_or_junction(cand):
             return None
         if cand.resolve().parent != resolved_base:
             return None
+        st = cand.lstat()
     except OSError:
         return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_COMPANION_JSON_BYTES:
+        return None
+    stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    cache_key = os.path.normcase(os.path.abspath(str(cand)))
+    with _CACHE_LOCK:
+        cached = _COMPANION_JSON_CACHE.get(cache_key)
+        if cached and cached[0] == stat_key:
+            return cached[1]
     data = _read_json_file_safe(cand, max_bytes=_MAX_COMPANION_JSON_BYTES)
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    with _CACHE_LOCK:
+        _COMPANION_JSON_CACHE.pop(cache_key, None)
+        while len(_COMPANION_JSON_CACHE) >= _COMPANION_JSON_CACHE_MAX_ENTRIES:
+            _COMPANION_JSON_CACHE.pop(next(iter(_COMPANION_JSON_CACHE)), None)
+        _COMPANION_JSON_CACHE[cache_key] = (stat_key, data)
+    return data
 
 
 def _cached_dir_json_stems(base_dir: Path) -> frozenset[str]:
-    """Return cached set of `.json` file stems inside `base_dir`, keyed by directory mtime_ns."""
+    """Return cached set of `.json` file stems inside `base_dir`, keyed by `(st_mtime_ns, st_ino)`."""
     if is_unc_or_network_path(base_dir) or is_link_or_junction(base_dir):
         return frozenset()
     try:
@@ -479,10 +616,12 @@ def _cached_dir_json_stems(base_dir: Path) -> frozenset[str]:
         return frozenset()
     if not stat.S_ISDIR(st.st_mode):
         return frozenset()
-    cache_key = str(base_dir)
-    cached = _DIR_STEMS_CACHE.get(cache_key)
-    if cached and cached[0] == st.st_mtime_ns:
-        return cached[1]
+    stat_key = (st.st_mtime_ns, st.st_ino)
+    cache_key = os.path.normcase(os.path.abspath(str(base_dir)))
+    with _CACHE_LOCK:
+        cached = _DIR_STEMS_CACHE.get(cache_key)
+        if cached and cached[0] == stat_key:
+            return cached[1]
     stems: set[str] = set()
     try:
         with os.scandir(base_dir) as it:
@@ -493,9 +632,11 @@ def _cached_dir_json_stems(base_dir: Path) -> frozenset[str]:
     except OSError:
         return frozenset()
     frozen = frozenset(stems)
-    if len(_DIR_STEMS_CACHE) >= _DIR_STEMS_CACHE_MAX_ENTRIES:
-        _DIR_STEMS_CACHE.pop(next(iter(_DIR_STEMS_CACHE)), None)
-    _DIR_STEMS_CACHE[cache_key] = (st.st_mtime_ns, frozen)
+    with _CACHE_LOCK:
+        _DIR_STEMS_CACHE.pop(cache_key, None)
+        while len(_DIR_STEMS_CACHE) >= _DIR_STEMS_CACHE_MAX_ENTRIES:
+            _DIR_STEMS_CACHE.pop(next(iter(_DIR_STEMS_CACHE)), None)
+        _DIR_STEMS_CACHE[cache_key] = (stat_key, frozen)
     return frozen
 
 
@@ -512,10 +653,12 @@ def _load_open_review_flagged_map(oma_root: Path) -> dict[str, Any]:
         return {}
     if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CATALOG_BYTES:
         return {}
-    cache_key = str(or_path)
-    cached = _OPEN_REVIEW_FLAGGED_CACHE.get(cache_key)
-    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return cached[2]
+    stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    cache_key = os.path.normcase(os.path.abspath(str(or_path)))
+    with _CACHE_LOCK:
+        cached = _OPEN_REVIEW_FLAGGED_CACHE.get(cache_key)
+        if cached and cached[0] == stat_key:
+            return cached[1]
     try:
         if or_path.resolve().parent != content_dir.resolve():
             return {}
@@ -536,9 +679,11 @@ def _load_open_review_flagged_map(oma_root: Path) -> dict[str, Any]:
                 out[item.strip()] = True
             elif isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
                 out[item["id"].strip()] = item
-    if len(_OPEN_REVIEW_FLAGGED_CACHE) >= _CATALOG_CACHE_MAX_ENTRIES:
-        _OPEN_REVIEW_FLAGGED_CACHE.pop(next(iter(_OPEN_REVIEW_FLAGGED_CACHE)), None)
-    _OPEN_REVIEW_FLAGGED_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, out)
+    with _CACHE_LOCK:
+        _OPEN_REVIEW_FLAGGED_CACHE.pop(cache_key, None)
+        while len(_OPEN_REVIEW_FLAGGED_CACHE) >= _CATALOG_CACHE_MAX_ENTRIES:
+            _OPEN_REVIEW_FLAGGED_CACHE.pop(next(iter(_OPEN_REVIEW_FLAGGED_CACHE)), None)
+        _OPEN_REVIEW_FLAGGED_CACHE[cache_key] = (stat_key, out)
     return out
 
 
@@ -676,7 +821,13 @@ def audit_statement_text(
             else:
                 score += weight
 
-    # 1. Size check on raw statement text
+    # 1. Size and NUL-byte check on raw statement text
+    if "\x00" in raw_text:
+        add_flag(
+            "contains_nul_byte",
+            "Statement contains NUL byte.",
+            hard=True,
+        )
     raw_bytes = len(raw_text.encode("utf-8"))
     if raw_bytes > MAX_STATEMENT_BYTES:
         add_flag(
@@ -686,8 +837,7 @@ def audit_statement_text(
         )
 
     normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-    stripped = strip_lean_comments(normalized)
-    code = mask_lean_string_literals(stripped)
+    stripped, code, _ = strip_and_mask_lean_text(normalized)
 
     # 2. Empty / comment-only checks
     if not normalized.strip():
@@ -700,14 +850,14 @@ def audit_statement_text(
         )
 
     # 3. Placeholder `: True :=` / `:= True`
-    if _matches_conclusion_const(code, _PLACEHOLDER_TRUE_COLON_RE, _PLACEHOLDER_TRUE_DEF_RE):
+    if _matches_conclusion_const(code, _PLACEHOLDER_TRUE_COLON_RE, _PLACEHOLDER_TRUE_DEF_RE, _TRUE_ALIAS_DEF_RE):
         add_flag(
             "placeholder_true",
             "Statement concludes with trivial `True` placeholder.",
             hard=True,
         )
 
-    # 4. Broken `sorryAx`, `admit`, or `sorry` inside a `def`/`abbrev`
+    # 4. Broken `sorryAx`, `admit`, or `sorry` inside a `def`/`abbrev`/etc.
     if _SORRY_AX_RE.search(code):
         add_flag(
             "contains_sorry_in_statement",
@@ -723,7 +873,16 @@ def audit_statement_text(
     elif _has_sorry_in_def(code):
         add_flag(
             "contains_sorry_in_statement",
-            "Statement contains `sorry` inside a `def`/`abbrev`/`instance`/`structure`/`class`/`inductive` definition.",
+            "Statement contains `sorry` inside a `def`/`abbrev`/`instance`/`structure`/`class`/`inductive`/`coinductive` definition.",
+            hard=True,
+        )
+
+    # 4b. Banned Lean soundness/kernel/meta constructs (allowing `sorry` in theorem statements)
+    banned_constructs = scan_banned_lean_constructs(code, allow_sorry=True, precleaned=True)
+    if banned_constructs:
+        add_flag(
+            "banned_lean_construct",
+            f"Statement contains forbidden construct(s): {', '.join(banned_constructs)}.",
             hard=True,
         )
 
@@ -769,7 +928,7 @@ def audit_statement_text(
     risk_p_flagged: float | None = None
     calibrated_blocked = False
     if code.strip():
-        if _matches_conclusion_const(code, _TRIVIAL_FALSE_COLON_RE, _TRIVIAL_FALSE_DEF_RE):
+        if _matches_conclusion_const(code, _TRIVIAL_FALSE_COLON_RE, _TRIVIAL_FALSE_DEF_RE, _FALSE_ALIAS_DEF_RE):
             add_flag(
                 "trivial_false_conjecture",
                 "Statement concludes directly with `: False`.",
@@ -889,6 +1048,19 @@ def audit_statement_file(
 
     file_size = st.st_size
 
+    if file_size > MAX_STATEMENT_BYTES:
+        return {
+            "ok": False,
+            "problem_id": problem_id,
+            "family": family,
+            "severity": "block",
+            "score": 1.0,
+            "risk_p_flagged": None,
+            "threshold": family_threshold,
+            "flags": ["excessive_bytes"],
+            "reasons": [f"Raw statement file size ({file_size} bytes) exceeds {MAX_STATEMENT_BYTES}-byte limit."],
+        }
+
     try:
         # Cap read window to avoid exhausting memory on pathological oversized files.
         read_limit = MAX_STATEMENT_BYTES + 1024
@@ -897,15 +1069,46 @@ def audit_statement_file(
     except OSError as exc:
         return _blocked(f"Could not read statement file {p}: {exc}")
 
-    text = raw.decode("utf-8", errors="replace")
+    if len(raw) > MAX_STATEMENT_BYTES:
+        return {
+            "ok": False,
+            "problem_id": problem_id,
+            "family": family,
+            "severity": "block",
+            "score": 1.0,
+            "risk_p_flagged": None,
+            "threshold": family_threshold,
+            "flags": ["excessive_bytes"],
+            "reasons": [f"Raw statement file size ({len(raw)} bytes) exceeds {MAX_STATEMENT_BYTES}-byte limit."],
+        }
+
+    if b"\x00" in raw:
+        return {
+            "ok": False,
+            "problem_id": problem_id,
+            "family": family,
+            "severity": "block",
+            "score": 1.0,
+            "risk_p_flagged": None,
+            "threshold": family_threshold,
+            "flags": ["contains_nul_byte"],
+            "reasons": [f"Statement file contains NUL byte: {p}"],
+        }
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return {
+            "ok": False,
+            "problem_id": problem_id,
+            "family": family,
+            "severity": "block",
+            "score": 1.0,
+            "risk_p_flagged": None,
+            "threshold": family_threshold,
+            "flags": ["invalid_utf8"],
+            "reasons": [f"Statement file is not valid UTF-8 ({exc}): {p}"],
+        }
+
     effective_meta = load_statement_metadata(problem_id, p) if metadata is None else metadata
-    result = audit_statement_text(problem_id, text, metadata=effective_meta)
-    if file_size > MAX_STATEMENT_BYTES and "excessive_bytes" not in result["flags"]:
-        result["flags"].append("excessive_bytes")
-        result["reasons"].append(
-            f"Raw statement file size ({file_size} bytes) exceeds {MAX_STATEMENT_BYTES}-byte limit."
-        )
-        result["severity"] = "block"
-        result["ok"] = False
-        result["score"] = 1.0
-    return result
+    return audit_statement_text(problem_id, text, metadata=effective_meta)

@@ -67,7 +67,7 @@ class TestArmadaStoreAndContracts(unittest.TestCase):
                     toolchain_sha256="b" * 64,
                 )
                 self.assertEqual(node["node_id"], "node-a")
-                self.assertEqual(store.get_node("node-a")["token_hash"], "a" * 64)
+                self.assertEqual(store.get_node("node-a", include_secrets=True)["token_hash"], "a" * 64)
                 # Empty token_hash on update preserves existing hash
                 store.upsert_node(
                     "node-a",
@@ -78,7 +78,7 @@ class TestArmadaStoreAndContracts(unittest.TestCase):
                     ram_total_gb=64.0,
                     ram_free_gb=32.0,
                 )
-                self.assertEqual(store.get_node("node-a")["token_hash"], "a" * 64)
+                self.assertEqual(store.get_node("node-a", include_secrets=True)["token_hash"], "a" * 64)
                 self.assertEqual(store.get_node("node-a")["ram_free_gb"], 32.0)
 
                 store.record_olean_cache(
@@ -154,6 +154,7 @@ class TestArmadaStoreAndContracts(unittest.TestCase):
                     verdict="verified",
                     axioms_clean=True,
                     submit_receipt={"receipt": "ok-123"},
+                    allow_receipt_update=True,
                 )
                 self.assertEqual(updated["submit_receipt"], {"receipt": "ok-123"})
                 self.assertTrue(updated["submitted_at"])

@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.parse
@@ -107,7 +108,7 @@ class TestArmadaAuthManager(unittest.TestCase):
         token = enrolled["token"]
         self.assertTrue(token)
         self.assertEqual(enrolled["node_id"], "node-a")
-        stored_node = self.store.get_node("node-a")
+        stored_node = self.store.get_node("node-a", include_secrets=True)
         assert stored_node is not None
         self.assertNotEqual(stored_node["token_hash"], token)
         self.assertTrue(_verify_token(token, stored_node["token_hash"]))
@@ -176,7 +177,7 @@ class TestArmadaAuthManager(unittest.TestCase):
             lease_state = conn.execute("SELECT state FROM desk_leases WHERE problem_id = 'prob-1'").fetchone()[0]
         self.assertEqual(claim_status, "released")
         self.assertEqual(lease_state, "released")
-        self.assertEqual(self.store.get_node("solver-1")["token_hash"], "")
+        self.assertEqual(self.store.get_node("solver-1", include_secrets=True)["token_hash"], "")
 
         with self.assertRaises(UnauthorizedError):
             self.auth.authenticate(solver_tok)
@@ -255,7 +256,7 @@ class TestArmadaScheduler(unittest.TestCase):
         )
         self.assertEqual(
             [c["problem_id"] for c in resp.targets],
-            ["p-partial", "p-closer", "p-curated-hi", "p-curated-lo", "p-sweep", "p-gem"],
+            ["p-invalidated", "p-partial", "p-closer", "p-curated-hi", "p-curated-lo", "p-sweep", "p-gem"],
         )
 
         # Sibling cooldown shifts tiers belonging to cooled account_group ahead
@@ -561,18 +562,30 @@ class TestArmadaCoordinatorServerHTTP(unittest.TestCase):
         self.base = self.server.base_url
         self.admin_hdr = {ADMIN_TOKEN_HEADER: "adm-test-token-secret"}
 
-    def _enroll(self, node_id: str, role: str, scopes: list[str]) -> str:
+    def _enroll(
+        self,
+        node_id: str,
+        role: str,
+        scopes: list[str],
+        capabilities: list[str] | None = None,
+    ) -> str:
+        jc_body: dict[str, Any] = {"node_id": node_id, "role": role, "scopes": scopes}
+        en_body: dict[str, Any] = {"node_id": node_id}
+        if capabilities is not None:
+            jc_body["capabilities"] = list(capabilities)
+            en_body["capabilities"] = list(capabilities)
         st, jc = _http_json(
             f"{self.base}/v1/armada/join-codes",
             method="POST",
             headers=self.admin_hdr,
-            body={"node_id": node_id, "role": role, "scopes": scopes},
+            body=jc_body,
         )
         self.assertEqual(st, 200)
+        en_body["code"] = jc["code"]
         st2, en = _http_json(
             f"{self.base}/v1/armada/enroll",
             method="POST",
-            body={"code": jc["code"], "node_id": node_id},
+            body=en_body,
         )
         self.assertEqual(st2, 200)
         return en["token"]
@@ -585,7 +598,7 @@ class TestArmadaCoordinatorServerHTTP(unittest.TestCase):
         self.assertEqual(st, 401)
 
         solver_tok = self._enroll("solver-a", "solver_host", ["solver_host"])
-        compute_tok = self._enroll("compute-a", "compute_node", ["compute_node"])
+        compute_tok = self._enroll("compute-a", "compute_node", ["compute_node"], capabilities=["verify_full"])
         solver_hdr = {NODE_TOKEN_HEADER: solver_tok}
         compute_hdr = {NODE_TOKEN_HEADER: compute_tok}
 
@@ -698,7 +711,7 @@ class TestArmadaCoordinatorServerHTTP(unittest.TestCase):
     def test_wave4_security_bounds_and_hygiene_regressions(self) -> None:
         solver_a_tok = self._enroll("solver-a", "solver_host", ["solver_host"])
         solver_b_tok = self._enroll("solver-b", "solver_host", ["solver_host"])
-        compute_tok = self._enroll("compute-a", "compute_node", ["compute_node"])
+        compute_tok = self._enroll("compute-a", "compute_node", ["compute_node"], capabilities=["verify_full"])
         coord_tok = self._enroll("coord-a", "coordinator", ["coordinator"])
         hdr_a = {NODE_TOKEN_HEADER: solver_a_tok}
         hdr_b = {NODE_TOKEN_HEADER: solver_b_tok}
@@ -930,8 +943,8 @@ class TestArmadaCoordinatorServerHTTP(unittest.TestCase):
         self.assertEqual(rb["storage_relpath"], f"{rb['bundle_id']}.bundle")
         self.assertEqual((self.server.rescue_dir / rb["storage_relpath"]).read_bytes(), raw_rescue)
 
-        # 8. Large release semaphore returns 503 when saturated
-        for _ in range(4):
+        # 8. Large release semaphore (cap=2) returns 503 when saturated
+        for _ in range(2):
             self.assertTrue(self.server._large_release_sem.acquire(blocking=False))
         try:
             parsed_base = urllib.parse.urlparse(self.base)
@@ -951,7 +964,7 @@ class TestArmadaCoordinatorServerHTTP(unittest.TestCase):
             self.assertEqual(st, 503)
             self.assertEqual(err_busy["error"], "server_busy")
         finally:
-            for _ in range(4):
+            for _ in range(2):
                 self.server._large_release_sem.release()
 
         # 9. Bus publish restrictions & handoff dedupe before invoking handoff_handler
@@ -995,6 +1008,126 @@ class TestArmadaCoordinatorServerHTTP(unittest.TestCase):
         self.assertFalse(ho1["deduplicated"])
         self.assertTrue(ho2["deduplicated"])
         self.assertEqual(handoff_calls, ["ho-dedupe-1"])
+
+    def test_heartbeat_capability_intersection_and_quota_prefix_enforcement(self) -> None:
+        # Enrolled without verify_full: heartbeat cannot self-escalate capabilities
+        limited_tok = self._enroll(
+            "solver-limited",
+            "solver_host",
+            ["solver_host", "harness:codex"],
+            capabilities=["stage", "check_fast"],
+        )
+        limited_hdr = {NODE_TOKEN_HEADER: limited_tok}
+        st, hb = _http_json(
+            f"{self.base}/v1/armada/heartbeat",
+            method="POST",
+            headers=limited_hdr,
+            body={"node_id": "solver-limited", "capabilities": ["stage", "verify_full"]},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hb["node"]["capabilities"], ["stage"])
+        self.assertNotIn("verify_full", hb["node"]["capabilities"])
+
+        # Empty harness with mismatched account_group prefix is rejected for harness-scoped node
+        st_q, err_q = _http_json(
+            f"{self.base}/v1/armada/quota/report",
+            method="POST",
+            headers=limited_hdr,
+            body={"account_group": "claude-code:team-a", "harness": "", "cooldown_sec": 60.0},
+        )
+        self.assertEqual(st_q, 403)
+        self.assertEqual(err_q["error"], ERR_CROSS_HARNESS_FORBIDDEN)
+
+        # Matching prefix succeeds
+        st_q_ok, _ = _http_json(
+            f"{self.base}/v1/armada/quota/report",
+            method="POST",
+            headers=limited_hdr,
+            body={"account_group": "codex:team-a", "harness": "", "cooldown_sec": 60.0},
+        )
+        self.assertEqual(st_q_ok, 200)
+
+    def test_handoff_unserializable_result_and_stale_pending_reaping(self) -> None:
+        tok = self._enroll("solver-ho", "solver_host", ["solver_host"])
+        hdr = {NODE_TOKEN_HEADER: tok}
+        self.server.handoff_handler = lambda _b: {"bad_num": float("nan")}
+        st, res = _http_json(
+            f"{self.base}/v1/armada/handoff",
+            method="POST",
+            headers=hdr,
+            body={"event_id": "ho-unser-1", "problem_id": "p-unser", "sha256": "e" * 64, "payload": {"harness": "codex"}},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(res["result"], {"ok": True, "unserializable_result": True})
+
+        # Seed a stale pending receipt and confirm reaper removes it while preserving fresh pending
+        old_iso = (datetime.now(timezone.utc) - timedelta(seconds=600)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self.store.transaction(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO handoff_receipts (event_id, problem_id, sha256, node_id, harness, payload_json, status, result_json, bus_seq, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'pending', '', 0, ?, ?)",
+                ("pend-stale", "p-s", "1" * 64, "solver-ho", "codex", "{}", old_iso, old_iso),
+            )
+            conn.execute(
+                "INSERT INTO handoff_receipts (event_id, problem_id, sha256, node_id, harness, payload_json, status, result_json, bus_seq, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'pending', '', 0, ?, ?)",
+                ("pend-fresh", "p-f", "2" * 64, "solver-ho", "codex", "{}", fresh_iso, fresh_iso),
+            )
+        reaped = self.store.reap_stale_pending_handoffs(ttl_sec=300.0)
+        self.assertGreaterEqual(reaped, 1)
+        with self.store.transaction(immediate=False) as conn:
+            ids = {r[0] for r in conn.execute("SELECT event_id FROM handoff_receipts").fetchall()}
+        self.assertNotIn("pend-stale", ids)
+        self.assertIn("pend-fresh", ids)
+        self.assertIn("ho-unser-1", ids)
+
+    def test_concurrent_join_code_and_claim_acquire_races(self) -> None:
+        jc = self.server.auth.create_join_code("race-node", "solver_host", ["solver_host"], ttl_sec=600)
+        barrier_en = threading.Barrier(6)
+        en_statuses: list[int] = []
+        lock = threading.Lock()
+
+        def _try_enroll() -> None:
+            barrier_en.wait(timeout=5.0)
+            st, _ = _http_json(
+                f"{self.base}/v1/armada/enroll",
+                method="POST",
+                body={"code": jc["code"], "node_id": "race-node"},
+            )
+            with lock:
+                en_statuses.append(st)
+
+        threads = [threading.Thread(target=_try_enroll) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.assertEqual(en_statuses.count(200), 1, en_statuses)
+        self.assertEqual(en_statuses.count(401), 5, en_statuses)
+
+        toks = [self._enroll(f"rc-{i}", "solver_host", ["solver_host"]) for i in range(6)]
+        barrier_cl = threading.Barrier(6)
+        cl_statuses: list[int] = []
+
+        def _try_claim(idx: int) -> None:
+            barrier_cl.wait(timeout=5.0)
+            st, _ = _http_json(
+                f"{self.base}/v1/armada/claims/acquire",
+                method="POST",
+                headers={NODE_TOKEN_HEADER: toks[idx]},
+                body={"problem_id": "p-race-1", "worker_id": f"w-{idx}", "harness": "codex", "start_id": 1},
+            )
+            with lock:
+                cl_statuses.append(st)
+
+        c_threads = [threading.Thread(target=_try_claim, args=(i,)) for i in range(6)]
+        for t in c_threads:
+            t.start()
+        for t in c_threads:
+            t.join(timeout=5.0)
+        self.assertEqual(cl_statuses.count(200), 1, cl_statuses)
+        self.assertEqual(cl_statuses.count(409), 5, cl_statuses)
 
 
 if __name__ == "__main__":

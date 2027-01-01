@@ -40,8 +40,10 @@ _BWRAP_MINIMAL_RO_PATHS: tuple[str, ...] = ("/usr", "/bin", "/lib", "/lib64", "/
 _EXEC_ENV_ALLOWLIST: frozenset[str] = frozenset(
     {"PATH", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT"}
 )
-_DEFAULT_RLIMIT_NPROC: int = 256
 _MIN_RLIMIT_FSIZE_BYTES: int = 16 * 1024 * 1024
+_BWRAP_PROBE_CACHE_TTL_SEC: float = 30.0
+_BWRAP_PROBE_LOCK = threading.Lock()
+_BWRAP_PROBE_CACHE: tuple[float, list[str] | None] | None = None
 
 _SHELL_META_RE = re.compile(r"[;&|`$<>(){}\[\]*?!'\"~#^%]")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -168,38 +170,56 @@ def _bwrap_hardened_flags() -> list[str]:
     ]
 
 
+def _invalidate_sandbox_probe_cache() -> None:
+    global _BWRAP_PROBE_CACHE
+    with _BWRAP_PROBE_LOCK:
+        _BWRAP_PROBE_CACHE = None
+
+
 def _default_sandbox_probe() -> list[str] | None:
-    """Probe Linux `bwrap` with hardened namespaces and minimal read-only binds (fail-closed)."""
+    """Probe Linux `bwrap` with hardened namespaces and minimal read-only binds (fail-closed, TTL-cached)."""
+    global _BWRAP_PROBE_CACHE
     if not sys.platform.startswith("linux"):
         return None
+    now = time.monotonic()
+    with _BWRAP_PROBE_LOCK:
+        if _BWRAP_PROBE_CACHE is not None and (now - _BWRAP_PROBE_CACHE[0]) < _BWRAP_PROBE_CACHE_TTL_SEC:
+            cached = _BWRAP_PROBE_CACHE[1]
+            return list(cached) if cached is not None else None
     clean_env = build_clean_subprocess_env(os.environ)
     true_bin = "/bin/true" if Path("/bin/true").is_file() else (which_no_cwd("true", path=clean_env.get("PATH")) or "true")
 
     bwrap = which_no_cwd("bwrap", path=clean_env.get("PATH"))
-    if not bwrap:
-        return None
-    prefix = [bwrap, *_bwrap_hardened_flags()]
-    try:
-        res = subprocess.run(
-            [*prefix, "--", true_bin],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=clean_env,
-            timeout=3,
-            check=False,
-            **hidden_subprocess_kwargs(),
-        )
-        if res.returncode == 0:
-            return prefix
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return None
+    result: list[str] | None = None
+    if bwrap:
+        prefix = [bwrap, *_bwrap_hardened_flags()]
+        try:
+            res = subprocess.run(
+                [*prefix, "--", true_bin],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=clean_env,
+                timeout=3,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if res.returncode == 0:
+                result = prefix
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+    with _BWRAP_PROBE_LOCK:
+        _BWRAP_PROBE_CACHE = (time.monotonic(), list(result) if result is not None else None)
+    return list(result) if result is not None else None
 
 
-def _create_win_limited_job(max_ram_mb: int) -> Any:
-    """Create a Win32 kill-on-close Job Object with a best-effort job memory limit."""
+def _create_win_limited_job_checked(max_ram_mb: int, *, require_memory_limit: bool = True) -> tuple[Any, bool]:
+    """Create a Win32 kill-on-close Job Object with a job memory cap.
+
+    When `require_memory_limit` is True and the memory limit cannot be configured,
+    the Job handle is closed and `(None, False)` is returned so callers fail closed.
+    """
     if sys.platform != "win32":
-        return None
+        return None, False
     try:
         import ctypes
         from ctypes import wintypes
@@ -240,18 +260,26 @@ def _create_win_limited_job(max_ram_mb: int) -> Any:
 
         job = k32.CreateJobObjectW(None, None)
         if not job:
-            return None
+            return None, False
         info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000) | JOB_OBJECT_LIMIT_JOB_MEMORY (0x0200)
         info.BasicLimitInformation.LimitFlags = 0x2000 | 0x0200
         info.JobMemoryLimit = max(1, int(max_ram_mb)) * 1024 * 1024
         ok = k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
         if ok:
-            return job
+            return job, True
         k32.CloseHandle(job)
     except Exception:
         pass
-    return _create_win_kill_on_close_job()
+    if require_memory_limit:
+        return None, False
+    return _create_win_kill_on_close_job(), False
+
+
+def _create_win_limited_job(max_ram_mb: int) -> Any:
+    """Create a Win32 kill-on-close Job Object with a best-effort job memory limit."""
+    job, _limited = _create_win_limited_job_checked(max_ram_mb, require_memory_limit=False)
+    return job
 
 
 def _feed_stdin(stream: BinaryIO | None, data: bytes) -> None:
@@ -332,7 +360,13 @@ def _collect_artifacts(
                 continue
             if rel in submitted:
                 continue
+            if len(candidates) >= max_files:
+                truncated = True
+                break
             candidates.append((rel, fp))
+        if truncated:
+            dirs[:] = []
+            break
 
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     for rel, fp in candidates:
@@ -512,14 +546,13 @@ class ExecGuard:
 
         def _apply_limits() -> None:
             os.setsid()
-            # Linux enforces full fail-closed rlimits; macOS/XNU rejects RLIMIT_AS
-            # below dyld shared-cache virtual mappings and shares RLIMIT_NPROC per UID.
+            # Linux enforces virtual-address, CPU, and file-size caps without per-UID
+            # RLIMIT_NPROC (which would starve or EAGAIN-fail sibling processes under
+            # the same host user). macOS/XNU rejects RLIMIT_AS below dyld mappings and
+            # does not enforce memory or process-count rlimits here.
             if is_linux:
                 _set_cap(resource.RLIMIT_AS, mem_bytes, best_effort=False)
                 _set_cap(resource.RLIMIT_CPU, cpu_limit, best_effort=False)
-                nproc_res = getattr(resource, "RLIMIT_NPROC", None)
-                if nproc_res is not None:
-                    _set_cap(nproc_res, _DEFAULT_RLIMIT_NPROC, best_effort=False)
                 fsize_res = getattr(resource, "RLIMIT_FSIZE", None)
                 if fsize_res is not None:
                     _set_cap(fsize_res, fsize_limit, best_effort=False)
@@ -530,6 +563,44 @@ class ExecGuard:
                     _set_cap(fsize_res, fsize_limit, best_effort=True)
 
         return _apply_limits
+
+    def _wrap_linux_prlimit(
+        self,
+        cmd: list[str],
+        timeout_sec: float,
+        env: dict[str, str],
+    ) -> list[str] | None:
+        if not sys.platform.startswith("linux") or self._sandbox_probe is not None:
+            return None
+        prlimit_bin = which_no_cwd("prlimit", path=env.get("PATH"))
+        if not prlimit_bin:
+            return None
+        mem_bytes = self.max_ram_mb * 1024 * 1024
+        cpu_limit = max(1, math.ceil(timeout_sec)) + 5
+        fsize_limit = max(self.max_output_bytes * 4, _MIN_RLIMIT_FSIZE_BYTES)
+        # Apply prlimit inside bwrap when possible so bwrap setup itself stays unconstrained.
+        if "--" in cmd:
+            sep = cmd.index("--")
+            head = cmd[: sep + 1]
+            tail = cmd[sep + 1 :]
+            if tail:
+                return [
+                    *head,
+                    prlimit_bin,
+                    f"--as={mem_bytes}",
+                    f"--cpu={cpu_limit}",
+                    f"--fsize={fsize_limit}",
+                    "--",
+                    *tail,
+                ]
+        return [
+            prlimit_bin,
+            f"--as={mem_bytes}",
+            f"--cpu={cpu_limit}",
+            f"--fsize={fsize_limit}",
+            "--",
+            *cmd,
+        ]
 
     def run(
         self,
@@ -601,7 +672,7 @@ class ExecGuard:
             exe_target = resolved_exe
 
         t0 = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix="lts-exec-") as tmp_s:
+        with tempfile.TemporaryDirectory(prefix="lts-exec-", ignore_cleanup_errors=True) as tmp_s:
             tmpdir = Path(tmp_s)
             submitted = write_validated_files(tmpdir, validated_files)
             env["TMPDIR"] = str(tmpdir)
@@ -617,67 +688,120 @@ class ExecGuard:
                 "stderr": subprocess.PIPE,
             }
             job: Any = None
-            if os.name == "posix":
-                popen_kwargs["preexec_fn"] = self._make_preexec_fn(eff_timeout)
-            else:
-                popen_kwargs.update(
-                    hidden_subprocess_kwargs(extra_flags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-                )
-                job = _create_win_limited_job(self.max_ram_mb)
-
-            proc = subprocess.Popen(cmd, **popen_kwargs)
-            if job:
-                _assign_win_job(job, proc.pid, handle=getattr(proc, "_handle", None))
+            job_assigned = False
+            proc: subprocess.Popen[Any] | None = None
             out_bucket: dict[str, Any] = {"data": b"", "truncated": False}
             err_bucket: dict[str, Any] = {"data": b"", "truncated": False}
             t_in: threading.Thread | None = None
-            t_out = threading.Thread(
-                target=_drain_pipe_capped,
-                args=(proc.stdout, self.max_output_bytes, out_bucket),
-                daemon=True,
-            )
-            t_err = threading.Thread(
-                target=_drain_pipe_capped,
-                args=(proc.stderr, self.max_output_bytes, err_bucket),
-                daemon=True,
-            )
-            t_out.start()
-            t_err.start()
-            if stdin_bytes and proc.stdin is not None:
-                t_in = threading.Thread(
-                    target=_feed_stdin,
-                    args=(proc.stdin, stdin_bytes),
+            t_out: threading.Thread | None = None
+            t_err: threading.Thread | None = None
+            timed_out = False
+            exit_code = -1
+            try:
+                if os.name == "posix":
+                    wrapped = self._wrap_linux_prlimit(cmd, eff_timeout, env)
+                    if wrapped is not None:
+                        cmd = wrapped
+                        popen_kwargs["start_new_session"] = True
+                    else:
+                        popen_kwargs["preexec_fn"] = self._make_preexec_fn(eff_timeout)
+                else:
+                    popen_kwargs.update(
+                        hidden_subprocess_kwargs(extra_flags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                    )
+                    job, mem_limited = _create_win_limited_job_checked(
+                        self.max_ram_mb,
+                        require_memory_limit=not self.allow_unsandboxed,
+                    )
+                    if not mem_limited and not self.allow_unsandboxed:
+                        raise ArmadaError(
+                            503,
+                            ERR_SANDBOX_UNAVAILABLE,
+                            "Windows Job Object memory cap could not be applied.",
+                        )
+
+                try:
+                    proc = subprocess.Popen(cmd, **popen_kwargs)
+                except OSError:
+                    if sandbox_mode == "bwrap" and self._sandbox_probe is None:
+                        _invalidate_sandbox_probe_cache()
+                    raise
+                if job:
+                    job_assigned = _assign_win_job(job, proc.pid, handle=getattr(proc, "_handle", None))
+                    if not job_assigned and not self.allow_unsandboxed:
+                        raise ArmadaError(
+                            503,
+                            ERR_SANDBOX_UNAVAILABLE,
+                            "Failed to assign child process to Windows Job Object.",
+                        )
+                t_out = threading.Thread(
+                    target=_drain_pipe_capped,
+                    args=(proc.stdout, self.max_output_bytes, out_bucket),
                     daemon=True,
                 )
-                t_in.start()
+                t_err = threading.Thread(
+                    target=_drain_pipe_capped,
+                    args=(proc.stderr, self.max_output_bytes, err_bucket),
+                    daemon=True,
+                )
+                t_out.start()
+                t_err.start()
+                if stdin_bytes and proc.stdin is not None:
+                    t_in = threading.Thread(
+                        target=_feed_stdin,
+                        args=(proc.stdin, stdin_bytes),
+                        daemon=True,
+                    )
+                    t_in.start()
 
-            timed_out = False
-            try:
-                exit_code = int(proc.wait(timeout=eff_timeout))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                if job:
-                    _close_win_handle(job)
-                    job = None
-                self._terminate_child(proc)
                 try:
-                    exit_code = int(proc.wait(timeout=5.0))
+                    exit_code = int(proc.wait(timeout=eff_timeout))
                 except subprocess.TimeoutExpired:
-                    exit_code = -9
+                    timed_out = True
+                    if job:
+                        _close_win_handle(job)
+                        job = None
+                    self._terminate_child(proc)
+                    try:
+                        exit_code = int(proc.wait(timeout=5.0))
+                    except subprocess.TimeoutExpired:
+                        exit_code = -9
             finally:
                 if job:
                     _close_win_handle(job)
                     job = None
-                if proc.poll() is None:
-                    self._terminate_child(proc)
-                    try:
-                        proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
+                if proc is not None:
+                    # Without PID-namespace isolation or an assigned Win32 Job Object,
+                    # grandchildren may survive direct child exit and hold pipe FDs open.
+                    needs_tree_kill = proc.poll() is None or (sandbox_mode != "bwrap" and not job_assigned)
+                    if needs_tree_kill:
+                        self._terminate_child(proc)
+                    if proc.poll() is None:
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if t_out is None and proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                    if t_err is None and proc.stderr is not None:
+                        try:
+                            proc.stderr.close()
+                        except OSError:
+                            pass
+                    if t_in is None and stdin_bytes and proc.stdin is not None:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
                 if t_in is not None:
                     t_in.join(timeout=2.0)
-                t_out.join(timeout=2.0)
-                t_err.join(timeout=2.0)
+                if t_out is not None:
+                    t_out.join(timeout=2.0)
+                if t_err is not None:
+                    t_err.join(timeout=2.0)
 
             elapsed = time.monotonic() - t0
             artifacts, artifact_bytes, artifacts_truncated = _collect_artifacts(
@@ -706,13 +830,22 @@ class ExecGuard:
         if os.name == "posix":
             import signal
 
+            pgid = proc.pid
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                own_pgid = os.getpgrp()
             except OSError:
+                own_pgid = -1
+            if isinstance(pgid, int) and pgid > 1 and pgid != own_pgid:
                 try:
-                    proc.kill()
+                    os.killpg(pgid, signal.SIGKILL)
+                    return
                 except OSError:
                     pass
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except OSError:
+                pass
         else:
             terminate_process_tree(proc.pid, grace_sec=0.5)
             try:

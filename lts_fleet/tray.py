@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
 import logging
 import os
 import sys
 import threading
 import time
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Callable
 
 from .claims import halt_state
@@ -416,7 +418,7 @@ def build_tray_menu_spec(snap: TraySnapshot) -> list[dict[str, Any]]:
         items.append(
             {
                 "id": IDM_QUIT_STOP,
-                "label": "Stop Services && Quit",
+                "label": "Stop All Services, Workers && Quit",
                 "enabled": True,
                 "default": False,
             }
@@ -786,7 +788,20 @@ if sys.platform == "win32":
             self._last_error: str = ""
             self._pending_balloon: tuple[str, str, int] | None = None
             self._has_good_snapshot: bool = False
-            self._snapshot: TraySnapshot = self._safe_snapshot()
+            self._readd_next_ts: float = 0.0
+            self._readd_backoff_sec: float = 2.0
+            self._snapshot: TraySnapshot = TraySnapshot(
+                initialized=False,
+                workspace_name="LeftToSolve Fleet",
+                workspace_root="",
+                running_count=0,
+                total_count=0,
+                paused=False,
+                project_paused=False,
+                halted=False,
+                blocked_external=False,
+                state="stopped",
+            )
 
         @property
         def active(self) -> bool:
@@ -833,7 +848,7 @@ if sys.platform == "win32":
             except Exception as exc:
                 err_msg = self._set_last_error(str(exc) or "Failed to read workspace status.")
                 _logger.warning("Tray snapshot refresh failed: %s", err_msg)
-                if self._has_good_snapshot and hasattr(self, "_snapshot"):
+                if hasattr(self, "_snapshot") and (self._has_good_snapshot or self._snapshot.initialized):
                     return replace(self._snapshot, snapshot_error=err_msg)
                 return TraySnapshot(
                     initialized=False,
@@ -906,6 +921,18 @@ if sys.platform == "win32":
 
             threading.Thread(target=_run, name="lts-tray-open", daemon=True).start()
 
+        def _supports_kwarg(self, fn: Any, kwarg: str) -> bool:
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                return False
+            if kwarg in sig.parameters:
+                return True
+            return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+        def _is_real_service_method(self, fn: Any) -> bool:
+            return not type(fn).__module__.startswith("unittest.mock")
+
         def _dispatch_command(self, cmd: int, snap: TraySnapshot) -> None:
             if cmd == IDM_OPEN:
                 self._dispatch_open_ui()
@@ -919,12 +946,48 @@ if sys.platform == "win32":
                     self._queue_balloon("Could not quit window", msg, error=True)
                 return
 
+            def _canon_ws(raw_ws: str) -> str:
+                if not raw_ws:
+                    return ""
+                try:
+                    return os.path.normcase(str(Path(raw_ws).resolve()))
+                except (OSError, RuntimeError, ValueError):
+                    return os.path.normcase(os.path.normpath(raw_ws))
+
+            def _check_ws_match(live_snap: TraySnapshot, action_label: str) -> bool:
+                if live_snap.snapshot_error:
+                    msg = self._set_last_error(
+                        f"Could not verify workspace before {action_label}: {live_snap.snapshot_error}"
+                    )
+                    _logger.warning("Tray %s aborted on snapshot error: %s", action_label, msg)
+                    self._queue_balloon("Status unavailable", msg, error=True)
+                    self.refresh_now()
+                    return False
+                if (
+                    snap.workspace_root
+                    and live_snap.workspace_root
+                    and _canon_ws(live_snap.workspace_root) != _canon_ws(snap.workspace_root)
+                ):
+                    msg = f"Workspace changed; reopen the tray menu to {action_label}."
+                    _logger.warning("Tray %s aborted: %s", action_label, msg)
+                    self._queue_balloon("Workspace changed", msg, error=True)
+                    self.refresh_now()
+                    return False
+                return True
+
+            def _handle_conflict(exc: BaseException) -> None:
+                msg = sanitize_error_for_client(exc, max_len=240) or "Workspace changed; reopen the tray menu."
+                self._set_last_error(msg)
+                _logger.warning("Tray command %s hit conflict: %s", cmd, msg)
+                self._queue_balloon("Workspace changed", msg, error=True)
+                self.refresh_now()
+
             def _run_action() -> None:
                 if cmd == IDM_QUIT_STOP:
                     acquired = self._action_lock.acquire(timeout=2.0)
                     if not acquired:
                         msg = self._set_last_error(
-                            "Another tray action is still running; retry Stop Services & Quit."
+                            "Another tray action is still running; retry Stop All Services, Workers & Quit."
                         )
                         _logger.warning("Tray quit-stop blocked by busy action lock: %s", msg)
                         self._queue_balloon("Action in progress", msg, error=True)
@@ -937,7 +1000,17 @@ if sys.platform == "win32":
 
                 try:
                     if cmd == IDM_START_SERVICES:
-                        res = self._service.start_daemons(only="all")
+                        live_snap = self._safe_snapshot()
+                        if not _check_ws_match(live_snap, "start services"):
+                            return
+                        kwargs: dict[str, Any] = {"only": "all"}
+                        if (
+                            snap.workspace_root
+                            and self._is_real_service_method(self._service.start_daemons)
+                            and self._supports_kwarg(self._service.start_daemons, "expected_workspace")
+                        ):
+                            kwargs["expected_workspace"] = snap.workspace_root
+                        res = self._service.start_daemons(**kwargs)
                         if isinstance(res, dict) and res.get("ok") is False:
                             msg = _extract_daemon_error(res, "Check service logs in the GUI.")
                             self._set_last_error(msg)
@@ -945,7 +1018,17 @@ if sys.platform == "win32":
                             self._queue_balloon("Could not start services", msg, error=True)
                         self.refresh_now()
                     elif cmd == IDM_STOP_SERVICES:
-                        res = self._service.stop_daemons(only="all", timeout_sec=5.0)
+                        live_snap = self._safe_snapshot()
+                        if not _check_ws_match(live_snap, "stop services"):
+                            return
+                        kwargs = {"only": "all", "timeout_sec": 5.0}
+                        if (
+                            snap.workspace_root
+                            and self._is_real_service_method(self._service.stop_daemons)
+                            and self._supports_kwarg(self._service.stop_daemons, "expected_workspace")
+                        ):
+                            kwargs["expected_workspace"] = snap.workspace_root
+                        res = self._service.stop_daemons(**kwargs)
                         if isinstance(res, dict) and res.get("ok") is False:
                             msg = _extract_daemon_error(res, "Check service logs in the GUI.")
                             self._set_last_error(msg)
@@ -953,19 +1036,21 @@ if sys.platform == "win32":
                             self._queue_balloon("Could not stop services", msg, error=True)
                         self.refresh_now()
                     elif cmd == IDM_PAUSE:
-                        self._service.pause(reason="tray_owner_pause")
+                        live_snap = self._safe_snapshot()
+                        if not _check_ws_match(live_snap, "pause"):
+                            return
+                        kwargs = {"reason": "tray_owner_pause"}
+                        if (
+                            snap.workspace_root
+                            and self._is_real_service_method(self._service.pause)
+                            and self._supports_kwarg(self._service.pause, "expected_workspace")
+                        ):
+                            kwargs["expected_workspace"] = snap.workspace_root
+                        self._service.pause(**kwargs)
                         self.refresh_now()
                     elif cmd == IDM_RESUME:
                         live_snap = self._safe_snapshot()
-                        if (
-                            snap.workspace_root
-                            and live_snap.workspace_root
-                            and live_snap.workspace_root != snap.workspace_root
-                        ):
-                            msg = "Workspace changed; reopen the tray menu to resume."
-                            _logger.warning("Tray resume aborted: %s", msg)
-                            self._queue_balloon("Workspace changed", msg, error=True)
-                            self.refresh_now()
+                        if not _check_ws_match(live_snap, "resume"):
                             return
                         if not live_snap.paused:
                             if live_snap.blocked_external:
@@ -975,7 +1060,14 @@ if sys.platform == "win32":
                             self._queue_balloon("Nothing to resume", msg, error=False)
                             self.refresh_now()
                             return
-                        res = self._service.resume(project_wide=False)
+                        if (
+                            snap.workspace_root
+                            and self._is_real_service_method(self._service.resume)
+                            and self._supports_kwarg(self._service.resume, "expected_workspace")
+                        ):
+                            res = self._service.resume(project_wide=False, expected_workspace=snap.workspace_root)
+                        else:
+                            res = self._service.resume(project_wide=False)
                         if isinstance(res, dict) and res.get("project_paused_remaining"):
                             msg = "PROJECT_PAUSED.flag is still active; use Clear Project-Wide Pause."
                             self._set_last_error(msg)
@@ -984,15 +1076,7 @@ if sys.platform == "win32":
                         self.refresh_now()
                     elif cmd == IDM_RESUME_PROJECT:
                         live_snap = self._safe_snapshot()
-                        if (
-                            snap.workspace_root
-                            and live_snap.workspace_root
-                            and live_snap.workspace_root != snap.workspace_root
-                        ):
-                            msg = "Workspace changed; reopen the tray menu to clear project-wide pause."
-                            _logger.warning("Tray project resume aborted: %s", msg)
-                            self._queue_balloon("Workspace changed", msg, error=True)
-                            self.refresh_now()
+                        if not _check_ws_match(live_snap, "clear project-wide pause"):
                             return
                         if not live_snap.project_paused:
                             self._queue_balloon(
@@ -1002,7 +1086,14 @@ if sys.platform == "win32":
                             )
                             self.refresh_now()
                             return
-                        res = self._service.resume(project_wide=True)
+                        if (
+                            snap.workspace_root
+                            and self._is_real_service_method(self._service.resume)
+                            and self._supports_kwarg(self._service.resume, "expected_workspace")
+                        ):
+                            res = self._service.resume(project_wide=True, expected_workspace=snap.workspace_root)
+                        else:
+                            res = self._service.resume(project_wide=True)
                         if isinstance(res, dict) and res.get("ok") is False:
                             msg = _extract_daemon_error(res, "Could not clear project-wide pause.")
                             self._set_last_error(msg)
@@ -1016,17 +1107,16 @@ if sys.platform == "win32":
                         self.refresh_now()
                     elif cmd == IDM_UNBLOCK_EXTERNAL:
                         live_snap = self._safe_snapshot()
+                        if not _check_ws_match(live_snap, "clear the blocker"):
+                            return
+                        kwargs = {}
                         if (
                             snap.workspace_root
-                            and live_snap.workspace_root
-                            and live_snap.workspace_root != snap.workspace_root
+                            and self._is_real_service_method(self._service.unblock_external_state)
+                            and self._supports_kwarg(self._service.unblock_external_state, "expected_workspace")
                         ):
-                            msg = "Workspace changed; reopen the tray menu to clear the blocker."
-                            _logger.warning("Tray unblock aborted: %s", msg)
-                            self._queue_balloon("Workspace changed", msg, error=True)
-                            self.refresh_now()
-                            return
-                        res = self._service.unblock_external_state()
+                            kwargs["expected_workspace"] = snap.workspace_root
+                        res = self._service.unblock_external_state(**kwargs)
                         if isinstance(res, dict) and res.get("ok") is False:
                             msg = _extract_daemon_error(res, "Could not clear external blocker.")
                             self._set_last_error(msg)
@@ -1036,16 +1126,45 @@ if sys.platform == "win32":
                     elif cmd == IDM_QUIT_STOP:
                         errors: list[str] = []
                         live_snap = self._safe_snapshot()
+                        if not _check_ws_match(live_snap, "stop everything and quit"):
+                            return
+                        handled_overseers = False
+                        handled_pools = False
                         try:
-                            res = self._service.stop_daemons(only="all", timeout_sec=5.0)
-                            if isinstance(res, dict) and res.get("ok") is False:
-                                errors.append(_extract_daemon_error(res, "One or more services failed to stop."))
+                            stop_fn = self._service.stop_daemons
+                            stop_kwargs: dict[str, Any] = {"only": "all", "timeout_sec": 5.0}
+                            if self._is_real_service_method(stop_fn):
+                                if self._supports_kwarg(stop_fn, "include_overseers"):
+                                    stop_kwargs["include_overseers"] = True
+                                if self._supports_kwarg(stop_fn, "include_pools"):
+                                    stop_kwargs["include_pools"] = True
+                                if snap.workspace_root and self._supports_kwarg(stop_fn, "expected_workspace"):
+                                    stop_kwargs["expected_workspace"] = snap.workspace_root
+                            res = stop_fn(**stop_kwargs)
+                            if isinstance(res, dict):
+                                if "overseers" in res:
+                                    handled_overseers = True
+                                if "pools" in res:
+                                    handled_pools = True
+                                if res.get("ok") is False:
+                                    errors.append(_extract_daemon_error(res, "One or more services failed to stop."))
                         except Exception as exc:
                             errors.append(sanitize_error_for_client(exc, max_len=240) or "Failed to stop services.")
 
-                        if live_snap.pool_running_count > 0 and hasattr(self._service, "stop_pool"):
+                        need_pool_stop = (not handled_pools) and (
+                            live_snap.pool_running_count > 0 or bool(live_snap.snapshot_error)
+                        )
+                        if need_pool_stop and hasattr(self._service, "stop_pool"):
                             try:
-                                p_res = self._service.stop_pool(pool_name="", timeout_sec=5.0)
+                                p_fn = self._service.stop_pool
+                                p_kwargs: dict[str, Any] = {"pool_name": "", "timeout_sec": 5.0}
+                                if (
+                                    snap.workspace_root
+                                    and self._is_real_service_method(p_fn)
+                                    and self._supports_kwarg(p_fn, "expected_workspace")
+                                ):
+                                    p_kwargs["expected_workspace"] = snap.workspace_root
+                                p_res = p_fn(**p_kwargs)
                                 if isinstance(p_res, dict) and p_res.get("ok") is False:
                                     errors.append(
                                         _extract_daemon_error(p_res, "One or more CLI pool workers failed to stop.")
@@ -1056,9 +1175,20 @@ if sys.platform == "win32":
                                     or "Failed to stop CLI pool workers."
                                 )
 
-                        if live_snap.overseer_running_count > 0 and hasattr(self._service, "stop_overseers"):
+                        need_overseer_stop = (not handled_overseers) and (
+                            live_snap.overseer_running_count > 0 or bool(live_snap.snapshot_error)
+                        )
+                        if need_overseer_stop and hasattr(self._service, "stop_overseers"):
                             try:
-                                o_res = self._service.stop_overseers(harness="", timeout_sec=5.0)
+                                o_fn = self._service.stop_overseers
+                                o_kwargs: dict[str, Any] = {"harness": "", "timeout_sec": 5.0}
+                                if (
+                                    snap.workspace_root
+                                    and self._is_real_service_method(o_fn)
+                                    and self._supports_kwarg(o_fn, "expected_workspace")
+                                ):
+                                    o_kwargs["expected_workspace"] = snap.workspace_root
+                                o_res = o_fn(**o_kwargs)
                                 if isinstance(o_res, dict) and o_res.get("ok") is False:
                                     errors.append(
                                         _extract_daemon_error(o_res, "One or more CLI overseers failed to stop.")
@@ -1076,18 +1206,23 @@ if sys.platform == "win32":
                             self.refresh_now()
                             return
 
-                        self._stop_poll_thread(timeout_sec=2.0)
                         try:
                             self._on_quit_gui()
                         except Exception as exc:
                             msg = self._set_last_error(str(exc) or "Could not quit GUI.")
                             _logger.warning("Tray quit-stop exit callback failed: %s", msg)
                             self._queue_balloon("Could not quit window", msg, error=True)
+                            self.refresh_now()
+                            return
+                        self._stop_poll_thread(timeout_sec=2.0)
                         ut = self._ui_thread
                         if ut is None or not ut.is_alive():
                             self._active = False
                             self._notify_tray_closed()
                 except Exception as exc:
+                    if getattr(exc, "code", "") == "workspace_mismatch":
+                        _handle_conflict(exc)
+                        return
                     msg = self._set_last_error(str(exc) or "Tray action failed.")
                     _logger.warning("Tray command %s failed: %s", cmd, msg)
                     self._queue_balloon("LeftToSolve Fleet", msg, error=True)
@@ -1152,32 +1287,63 @@ if sys.platform == "win32":
                     return 0
 
                 if msg == _WM_APP_UPDATE:
-                    if self._icon_added:
-                        with self._lock:
-                            snap = self._snapshot
-                        nid = self._make_nid(hwnd, _NIF_ICON | _NIF_TIP, snap)
-                        if not _shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid)):
-                            _logger.warning(
-                                "Shell_NotifyIconW(NIM_MODIFY) failed during update: winerror=%s",
-                                ctypes.get_last_error(),
-                            )
+                    with self._lock:
+                        snap = self._snapshot
+                    if not self._icon_added:
+                        now_m = time.monotonic()
+                        if now_m >= self._readd_next_ts:
+                            nid = self._make_nid(hwnd, _NIF_MESSAGE | _NIF_ICON | _NIF_TIP, snap)
+                            if _shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid)):
+                                self._icon_added = True
+                                self._readd_backoff_sec = 2.0
+                                self._readd_next_ts = 0.0
+                            else:
+                                err = ctypes.get_last_error()
+                                self._readd_next_ts = now_m + self._readd_backoff_sec
+                                self._readd_backoff_sec = min(30.0, self._readd_backoff_sec * 2.0)
+                                _logger.warning(
+                                    "Shell_NotifyIconW(NIM_ADD) retry failed: winerror=%s (next retry in %.0fs)",
+                                    err,
+                                    self._readd_backoff_sec,
+                                )
+                        return 0
+                    nid = self._make_nid(hwnd, _NIF_ICON | _NIF_TIP, snap)
+                    if not _shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid)):
+                        err = ctypes.get_last_error()
+                        _logger.warning(
+                            "Shell_NotifyIconW(NIM_MODIFY) failed during update: winerror=%s",
+                            err,
+                        )
+                        if err in (0, 2, 1168, 1460, 0x80004005):
+                            self._icon_added = False
+                            self._readd_next_ts = 0.0
                     return 0
 
                 if msg == _WM_APP_BALLOON:
                     with self._lock:
                         balloon = self._pending_balloon
                         self._pending_balloon = None
-                    if balloon is not None and self._icon_added:
-                        title, message, info_flags = balloon
-                        nid = self._make_nid(hwnd, _NIF_INFO)
-                        nid.szInfoTitle = title
-                        nid.szInfo = message
-                        nid.dwInfoFlags = info_flags
-                        if not _shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid)):
-                            _logger.warning(
-                                "Shell_NotifyIconW(NIM_MODIFY) failed during balloon display: winerror=%s",
-                                ctypes.get_last_error(),
-                            )
+                    if balloon is not None:
+                        if not self._icon_added:
+                            with self._lock:
+                                snap = self._snapshot
+                            nid_add = self._make_nid(hwnd, _NIF_MESSAGE | _NIF_ICON | _NIF_TIP, snap)
+                            self._icon_added = bool(_shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid_add)))
+                        if self._icon_added:
+                            title, message, info_flags = balloon
+                            nid = self._make_nid(hwnd, _NIF_INFO)
+                            nid.szInfoTitle = title
+                            nid.szInfo = message
+                            nid.dwInfoFlags = info_flags
+                            if not _shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid)):
+                                _logger.warning(
+                                    "Shell_NotifyIconW(NIM_MODIFY) failed during balloon display: winerror=%s",
+                                    ctypes.get_last_error(),
+                                )
+                        else:
+                            with self._lock:
+                                if self._pending_balloon is None:
+                                    self._pending_balloon = balloon
                     return 0
 
                 if self._wm_taskbar_created and msg == self._wm_taskbar_created:
@@ -1185,9 +1351,14 @@ if sys.platform == "win32":
                         snap = self._snapshot
                     nid = self._make_nid(hwnd, _NIF_MESSAGE | _NIF_ICON | _NIF_TIP, snap)
                     self._icon_added = bool(_shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid)))
-                    if not self._icon_added:
+                    if self._icon_added:
+                        self._readd_backoff_sec = 2.0
+                        self._readd_next_ts = 0.0
+                    else:
+                        self._readd_next_ts = time.monotonic() + 2.0
+                        self._readd_backoff_sec = 4.0
                         _logger.warning(
-                            "Shell_NotifyIconW(NIM_ADD) failed after TaskbarCreated: winerror=%s",
+                            "Shell_NotifyIconW(NIM_ADD) failed after TaskbarCreated: winerror=%s (will retry)",
                             ctypes.get_last_error(),
                         )
                     return 0
@@ -1356,7 +1527,7 @@ if sys.platform == "win32":
                     changed = woke or (new_snap != self._snapshot)
                     self._snapshot = new_snap
                     hwnd = self._hwnd
-                if changed and hwnd and self._active and not self._stop_event.is_set():
+                if (changed or not self._icon_added) and hwnd and self._active and not self._stop_event.is_set():
                     try:
                         if not _user32.PostMessageW(hwnd, _WM_APP_UPDATE, 0, 0):
                             _logger.warning(

@@ -386,12 +386,58 @@ class TestArmadaClientFailover(unittest.TestCase):
 
             res = client.flush_spool(since_seq=0)
             self.assertEqual(res["flushed"], 1)
-            self.assertEqual(res["remaining"], 2)
+            self.assertEqual(res["remaining"], 0)
+            self.assertEqual(res["quarantined"], 2)
             self.assertEqual(len(res["errors"]), 2)
-            self.assertNotEqual(res["failover_state"], "CONNECTED")
             self.assertFalse(long_path.exists())
-            self.assertTrue(bad_path.exists())
-            self.assertTrue(bad_null.exists())
+            self.assertFalse(bad_path.exists())
+            self.assertFalse(bad_null.exists())
+            quarantine_dir = spool_dir / "quarantine"
+            self.assertTrue((quarantine_dir / bad_path.name).exists())
+            self.assertTrue((quarantine_dir / bad_null.name).exists())
+
+    def test_auto_spool_handoff_preserves_event_id_across_flush(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            spool_dir = Path(td) / "spool"
+            is_up = [False]
+            received_bodies: list[dict[str, Any]] = []
+
+            def _transport(method: str, url: str, payload: dict[str, Any] | None, _headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+                if not is_up[0]:
+                    raise OSError("coordinator unreachable")
+                if url.endswith("/v1/armada/handoff") and method == "POST":
+                    parsed = dict(payload or {})
+                    received_bodies.append(parsed)
+                    return 200, {"ok": True, "event_id": parsed.get("event_id")}
+                if "/v1/armada/sync" in url:
+                    return 200, {"ok": True, "events": [], "quota_groups": [], "latest_seq": 1}
+                return 200, {"ok": True}
+
+            client = ArmadaClient(
+                "http://127.0.0.1:8796",
+                node_id="solver-1",
+                spool_dir=spool_dir,
+                grace_disconnect_sec=0.0,
+                transport=_transport,
+            )
+            sp = client.handoff(
+                "p-auto-ev",
+                "f" * 64,
+                {"harness": "codex"},
+                event_id="evt-stable-42",
+                auto_spool=True,
+            )
+            self.assertTrue(sp["spooled"])
+            self.assertEqual(sp["event_id"], "evt-stable-42")
+            spooled_json = json.loads(Path(sp["spool_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(spooled_json["event_id"], "evt-stable-42")
+
+            is_up[0] = True
+            flushed = client.flush_spool(since_seq=0)
+            self.assertEqual(flushed["flushed"], 1)
+            self.assertEqual(flushed["remaining"], 0)
+            self.assertEqual(len(received_bodies), 1)
+            self.assertEqual(received_bodies[0]["event_id"], "evt-stable-42")
 
 
 if __name__ == "__main__":

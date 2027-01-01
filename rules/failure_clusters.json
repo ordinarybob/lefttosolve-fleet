@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "description": "Declarative failure and scratch-work classification patterns consumed by LeftToSolve Fleet telemetry analysis.",
+  "failure_patterns": [
+    {
+      "category": "open_pr_duplicate",
+      "pattern": "\\bopen\\s+(?:github\\s+)?pr\\b|\\bcompeting\\s+(?:root\\s+)?pr\\b|\\bduplicate\\s+(?:pr|submission)\\b",
+      "flags": "i"
+    },
+    {
+      "category": "rate_limit_429",
+      "pattern": "\\b429\\b|too\\s+many\\s+requests|rate[\\s_-]*limit",
+      "flags": "i"
+    },
+    {
+      "category": "sorryAx_or_tainted",
+      "pattern": "\\bsorryax\\b|\\btainted\\b|\\b(?:disallowed|custom|uses|contains|banned)\\s+axiom\\b|\\baxiom\\s+violation\\b",
+      "flags": "i"
+    },
+    {
+      "category": "oom_or_memory",
+      "pattern": "\\boom\\b|\\bmemory\\b|\\bram\\b|\\brss\\b|excessive\\s+memory|\\bheartbeats?\\b|\\btimeout\\b|\\bwhnf\\b|\\bblowup\\b",
+      "flags": "i"
+    },
+    {
+      "category": "false_or_misstated",
+      "pattern": "(?<!\\bno\\s)(?<!\\bnot\\s)(?<!\\bwithout\\s)(?:\\bcounterexample\\b|\\bcex\\b)|\\bmis-?stated\\b|\\bunfaithful\\b|\\btypo\\b|\\bbroken\\s+statement\\b|\\b(?:trivially|statement\\s+is|claim\\s+is|goal\\s+is|root\\s+is|proved)\\s+false\\b|\\bdisproved\\b",
+      "flags": "i"
+    },
+    {
+      "category": "unregistered_4th",
+      "pattern": "\\bunregistered\\b|4th\\+",
+      "flags": "i"
+    },
+    {
+      "category": "reported_elsewhere",
+      "pattern": "\\breported\\s+(?:solved\\s+)?elsewhere\\b|\\breported\\b|\\bflagged\\b|\\brefuted\\b|\\bstatement_under_review\\b|\\bdesk\\s+withheld\\b",
+      "flags": "i"
+    },
+    {
+      "category": "size_or_cert_budget",
+      "pattern": "\\bkib\\b|\\b(?:512|1850)\\b|\\btoo\\s+large\\b|\\btable\\b|\\bcertificate\\b|\\bexponential\\b|\\bcombinatorial\\b",
+      "flags": "i"
+    },
+    {
+      "category": "approach_barrier",
+      "pattern": "\\bbreaks_at\\b|\\bapproach\\s+failed\\b|\\bbarrier\\b|\\bneeds\\s+new\\b|\\bopen\\s+(?:problem|conjecture|core|question|case|branch)\\b|\\bremains\\s+open\\b|\\bleaves?\\s+(?!no\\b|0\\b|zero\\b|none\\b)[^\\n]{0,40}\\bopen\\b|\\bstill\\s+open\\b|(?<![a-z0-9])research[\\s_-]*core(?![a-z0-9])",
+      "flags": "i"
+    }
+  ],
+  "python_scratch_patterns": [
+    {
+      "category": "lean_code_generator",
+      "pattern": "def\\s+(?:gen|emit|build|write)\\w*lean|proofs/|reductions/",
+      "flags": "i"
+    },
+    {
+      "category": "sat_solver_bridge",
+      "pattern": "\\b(?:z3|pysat|cadical|kissat|glucose|minisat|dimacs|cnf)\\b",
+      "flags": "i"
+    },
+    {
+      "category": "ilp_cp_solver",
+      "pattern": "\\b(?:ortools|pulp|cvxpy|milp|cp_model)\\b",
+      "flags": "i"
+    },
+    {
+      "category": "symbolic_cas",
+      "pattern": "\\b(?:sympy|mpmath|gmpy2|flint)\\b",
+      "flags": "i"
+    },
+    {
+      "category": "graph_engine",
+      "pattern": "\\b(?:networkx|igraph)\\b",
+      "flags": "i"
+    }
+  ],
+  "lean_scratch_patterns": [
+    {
+      "category": "plift_decide_chunking",
+      "pattern": "\\bPLift\\b",
+      "flags": ""
+    },
+    {
+      "category": "opaque_classical_choose",
+      "pattern": "\\bClassical\\.choose\\b|\\bopaque\\s+",
+      "flags": ""
+    },
+    {
+      "category": "decide_kernel_cert",
+      "pattern": "decide\\s+\\+kernel",
+      "flags": ""
+    },
+    {
+      "category": "bv_decide_tactic",
+      "pattern": "\\bbv_decide\\b",
+      "flags": ""
+    },
+    {
+      "category": "grind_tactic",
+      "pattern": "\\bgrind\\b",
+      "flags": ""
+    },
+    {
+      "category": "sat_rup_lrat_checker",
+      "pattern": "\\b(?:rup|lrat|filterMask|OTree)\\b",
+      "flags": "i"
+    }
+  ]
+}

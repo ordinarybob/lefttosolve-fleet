@@ -15,6 +15,7 @@ import secrets
 import signal
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -23,11 +24,17 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from ..armada.contracts import ArmadaError
 from ..backend import (
@@ -47,10 +54,11 @@ from ..config import (
     DEFAULT_COMPILE_WORKER_PORT,
     REDACTED_SENTINEL,
     FleetConfig,
-    build_clean_subprocess_env,
     derive_rss_cap_mb,
+    file_lock,
     is_blocked_metadata_or_link_local_host,
     is_link_or_junction,
+    is_loopback_host,
     is_workspace_trusted_for_plugins,
     redact_text_secrets,
     replace_with_retry,
@@ -71,13 +79,16 @@ from ..resources import (
     compute_budget,
     lock_owner_is_alive,
     probe_host,
+    probe_host_cached,
     process_start_id,
     run_managed_subprocess,
     terminate_process_tree,
 )
 from . import (
     MAX_OLEAN_TRANSFER_BYTES,
+    _MAX_TRACE_TRANSFER_BYTES,
     _acquire_lake_build_lock,
+    _check_json_nesting_depth,
     _collect_compile_bundle,
     _collect_verify_data_files,
     _collect_verify_prereqs,
@@ -103,13 +114,16 @@ from . import (
     has_functional_local_lake,
     inject_transfer_batch_blobs,
     is_oma_tree_fresh,
+    make_compile_result,
     olean_platform_subdir,
     oma_root_lock_name,
     order_prereq_rels,
     remote_oma_verify_lock,
     resolve_remote_compile_limits,
+    resolve_remote_olean_dest,
     strip_lean_guillemets,
     sync_verify_data_files,
+    verify_catalog_payload,
     write_if_changed,
     write_olean_and_trace,
     write_oma_trace,
@@ -118,17 +132,78 @@ from . import (
 _DEFAULT_RUN_MANAGED_SUBPROCESS = run_managed_subprocess
 
 _MAX_REQUEST_BYTES = 16 * 1024 * 1024  # 16 MiB hard body cap
+_MAX_CLIENT_REQUEST_BYTES = _MAX_REQUEST_BYTES - 65536
 _MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB hard client response cap
 _MAX_ERROR_BODY_BYTES = 65536
 _MAX_JSON_DEPTH = 128
 _MAX_HEALTH_TIMEOUT_SEC = 15.0
 _MAX_CONCURRENT_REQUESTS = 16
 _MAX_CONCURRENT_VERIFY_REQUESTS = 4
+_MAX_ACTIVE_CONNECTIONS = 32
+_MIN_NON_LOOPBACK_TOKEN_LEN = 16
+_AUTH_FAIL_WINDOW_SEC = 60.0
+_AUTH_FAIL_IP_LIMIT = 8
+_AUTH_FAIL_GLOBAL_LIMIT = 64
 _TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
 _PERMANENT_HTTP_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 405, 411, 413, 414, 415, 422})
 _TOKEN_HEADER = "X-LTS-Worker-Token"
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
 _ALREADY_QUEUED_RE = re.compile(r"\balready queued\b", re.I)
+_WORKER_SAFE_ENV_EXACT: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "ELAN_HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "USER",
+        "LOGNAME",
+        "TERM",
+        "OMA_FC",
+        "OMA_SANDBOX",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "HOMEPATH",
+        "HOMEDRIVE",
+        "SYSTEMDRIVE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+    }
+)
+_WORKER_SENSITIVE_ENV_RE = re.compile(
+    r"(?i)(?:_TOKEN$|_SECRET$|_API_KEY$|_PASSWORD$|_PASSWD$|_PASSPHRASE$|^GIT_CONFIG_)"
+)
+
+
+def _build_worker_subprocess_env(
+    source_env: dict[str, str],
+    *,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Construct a strict allowlisted environment for remote Lean and oma.sh subprocesses."""
+    env: dict[str, str] = {}
+    for k, v in source_env.items():
+        ku = k.upper()
+        if _WORKER_SENSITIVE_ENV_RE.search(k):
+            continue
+        if ku in _WORKER_SAFE_ENV_EXACT or ku.startswith("LC_"):
+            env[k] = v
+    if extra:
+        for ek, ev in extra.items():
+            if _WORKER_SENSITIVE_ENV_RE.search(ek):
+                continue
+            env[ek] = ev
+    return env
 _RES_BOUNDS = CONFIG_FIELD_BOUNDS["resources"]
 _THREADS_MIN = int(_RES_BOUNDS["lean_threads"]["min"])
 _THREADS_MAX = int(_RES_BOUNDS["lean_threads"]["max"])
@@ -204,30 +279,62 @@ def _resolve_node_value(
             continue
         return val
     return None
-_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
-    {"metadata.google.internal", "metadata.goog", "instance-data"}
-)
-
-
-def _is_loopback_host(host: str) -> bool:
-    h = str(host or "").strip().lower()
-    if not h:
-        return False
-    if h.startswith("[") and h.endswith("]"):
-        h = h[1:-1]
-    if h == "localhost":
-        return True
-    try:
-        ip = ipaddress.ip_address(h)
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped.is_loopback
-    return ip.is_loopback
+_is_loopback_host = is_loopback_host
 
 
 def _is_blocked_metadata_or_link_local(host: str) -> bool:
     return is_blocked_metadata_or_link_local_host(host)
+
+
+def _is_disallowed_resolved_ip(ip_str: str) -> bool:
+    if is_blocked_metadata_or_link_local_host(ip_str):
+        return True
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_link_local or ip.is_multicast or ip.is_unspecified)
+
+
+def _resolve_validated_worker_target(
+    url: str,
+    *,
+    allow_insecure_http: bool = False,
+    require_loopback_ip: bool = False,
+) -> tuple[str, str, int, str, Any, int, int, int, Any]:
+    """Validate URL and resolve DNS right before connecting, rejecting blocked or rebinding IPs."""
+    _validate_http_worker_url(url, allow_insecure_http=allow_insecure_http)
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    host_hdr = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    host_header = host_hdr if port == default_port else f"{host_hdr}:{port}"
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError(f"Could not resolve HTTP worker hostname: {host!r}")
+    chosen = None
+    for family, socktype, proto, _canon, sockaddr in infos:
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        if _is_disallowed_resolved_ip(ip_str):
+            raise ValueError(f"Refusing HTTP worker host resolving to disallowed address {ip_str!r}.")
+        if require_loopback_ip and not is_loopback_host(ip_str):
+            raise ValueError(
+                f"Refusing HTTP worker host {host!r} resolving to non-loopback address {ip_str!r} "
+                "for untrusted-workspace environment token use."
+            )
+        if scheme == "http" and not allow_insecure_http and not is_loopback_host(ip_str):
+            raise ValueError(
+                f"Refusing plaintext HTTP compile-worker URL resolving to non-loopback address {ip_str!r}."
+            )
+        if chosen is None:
+            chosen = (family, socktype, proto, sockaddr)
+    assert chosen is not None
+    family, socktype, proto, sockaddr = chosen
+    return scheme, host, int(port), host_header, sockaddr, family, socktype, proto, parsed
 
 
 def _validate_http_worker_url(url: str, *, allow_insecure_http: bool = False) -> str:
@@ -303,64 +410,83 @@ def _clamp_float(raw: Any, *, default: float, lo: float, hi: float, field: str) 
 
 
 def _reap_dead_oma_batch_locks(oma_dir: Path, *, grace_sec: float = 15.0) -> None:
-    """Safely remove confirmed dead-PID `.oma/batch/{lock,send.lock}` artifacts before running `oma.sh`."""
+    """Safely remove confirmed dead-PID `.oma/batch/{lock,send.lock}` artifacts under guard locks."""
     batch_dir = Path(oma_dir) / ".oma" / "batch"
     if is_link_or_junction(Path(oma_dir) / ".oma") or is_link_or_junction(batch_dir):
         return
     if not batch_dir.is_dir():
         return
-    now = time.time()
     for name in ("lock", "send.lock"):
-        lock_entry = batch_dir / name
-        if is_link_or_junction(lock_entry) or not lock_entry.exists():
-            continue
-        pid_file = (lock_entry / "pid") if lock_entry.is_dir() else lock_entry
-        if is_link_or_junction(pid_file) or not pid_file.is_file():
+        guard_path = batch_dir / f"{name}.guard"
+        if is_link_or_junction(guard_path):
             continue
         try:
-            mtime = max(lock_entry.stat().st_mtime, pid_file.stat().st_mtime)
-            if (now - mtime) < grace_sec:
-                continue
-            raw = pid_file.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
+            with file_lock(guard_path, timeout_sec=1.0) as locked:
+                if not locked:
+                    continue
+                lock_entry = batch_dir / name
+                if is_link_or_junction(lock_entry) or not lock_entry.exists():
+                    continue
+                pid_file = (lock_entry / "pid") if lock_entry.is_dir() else lock_entry
+                if is_link_or_junction(pid_file) or not pid_file.is_file():
+                    continue
+                try:
+                    st_pre = os.lstat(lock_entry)
+                    st_pid_pre = os.lstat(pid_file)
+                    mtime = max(st_pre.st_mtime, st_pid_pre.st_mtime)
+                    if (time.time() - mtime) < grace_sec:
+                        continue
+                    raw = pid_file.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                if not raw:
+                    continue
+                meta: dict[str, Any] | None = None
+                if raw.startswith("{"):
+                    try:
+                        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+                        if isinstance(parsed, dict):
+                            meta = parsed
+                    except Exception:
+                        meta = None
+                elif _ASCII_DIGITS_RE.fullmatch(raw):
+                    pid_val = int(raw)
+                    if pid_val > 0:
+                        meta = {"pid": pid_val}
+                        if lock_entry.is_dir():
+                            for key in ("boot_id", "proc_start"):
+                                aux_f = lock_entry / key
+                                if aux_f.is_file() and not is_link_or_junction(aux_f):
+                                    try:
+                                        aux_val = aux_f.read_text(encoding="utf-8", errors="replace").strip()
+                                    except OSError:
+                                        aux_val = ""
+                                    if aux_val:
+                                        meta[key] = aux_val
+                if meta is None or lock_owner_is_alive(meta):
+                    continue
+                try:
+                    st_post = os.lstat(lock_entry)
+                    st_pid_post = os.lstat(pid_file)
+                except OSError:
+                    continue
+                if (st_post.st_ino, st_post.st_mtime_ns) != (st_pre.st_ino, st_pre.st_mtime_ns):
+                    continue
+                if (st_pid_post.st_ino, st_pid_post.st_mtime_ns) != (st_pid_pre.st_ino, st_pid_pre.st_mtime_ns):
+                    continue
+                try:
+                    if lock_entry.is_dir():
+                        for fname in ("pid", "boot_id", "proc_start", "ts", "host"):
+                            fp = lock_entry / fname
+                            if fp.is_file() and not is_link_or_junction(fp):
+                                fp.unlink(missing_ok=True)
+                        lock_entry.rmdir()
+                    else:
+                        lock_entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except (OSError, TimeoutError, ValueError):
             continue
-        if not raw:
-            continue
-        meta: dict[str, Any] | None = None
-        if raw.startswith("{"):
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    meta = parsed
-            except Exception:
-                meta = None
-        elif _ASCII_DIGITS_RE.fullmatch(raw):
-            pid_val = int(raw)
-            if pid_val > 0:
-                meta = {"pid": pid_val}
-                if lock_entry.is_dir():
-                    for key in ("boot_id", "proc_start"):
-                        aux_f = lock_entry / key
-                        if aux_f.is_file() and not is_link_or_junction(aux_f):
-                            try:
-                                aux_val = aux_f.read_text(encoding="utf-8", errors="replace").strip()
-                            except OSError:
-                                aux_val = ""
-                            if aux_val:
-                                meta[key] = aux_val
-        if meta is None or lock_owner_is_alive(meta):
-            continue
-        try:
-            if lock_entry.is_dir():
-                for fname in ("pid", "boot_id", "proc_start", "ts", "host"):
-                    fp = lock_entry / fname
-                    if fp.is_file() and not is_link_or_junction(fp):
-                        fp.unlink(missing_ok=True)
-                lock_entry.rmdir()
-            else:
-                lock_entry.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def _is_explicit_resource_setting(
@@ -377,31 +503,6 @@ def _is_explicit_resource_setting(
             continue
         return True
     return False
-
-
-def _check_json_nesting_depth(text: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
-    """Reject deeply nested JSON payloads iteratively before calling json.loads()."""
-    depth = 0
-    in_string = False
-    escaped = False
-    for ch in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch == "{" or ch == "[":
-            depth += 1
-            if depth > max_depth:
-                raise ValueError(f"JSON nesting depth exceeds limit ({max_depth})")
-        elif ch == "}" or ch == "]":
-            if depth > 0:
-                depth -= 1
 
 
 class _WorkerRequestError(Exception):
@@ -442,14 +543,38 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _check_auth(self) -> bool:
+    def _check_auth(self) -> tuple[bool, bool]:
+        """Return `(authorized, throttled)` enforcing per-IP and global 401 failure limits."""
+        client_ip = str(self.client_address[0]) if self.client_address else "unknown"
+        if self.server._is_auth_throttled(client_ip):
+            return False, True
         expected = (getattr(self.server, "auth_token", "") or "").strip()
         if not expected:
-            return False
+            self.server._record_auth_failure(client_ip)
+            return False, False
         provided = (self.headers.get(_TOKEN_HEADER) or "").strip()
         if not provided:
-            return False
-        return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+            self.server._record_auth_failure(client_ip)
+            return False, False
+        if hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+            return True, False
+        self.server._record_auth_failure(client_ip)
+        return False, False
+
+    def _send_auth_error(self, throttled: bool) -> None:
+        if throttled:
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"ok": False, "error": "Too many failed authentication attempts; retry later."},
+                close_connection=True,
+                extra_headers={"Retry-After": "30"},
+            )
+            return
+        self._send_json(
+            HTTPStatus.UNAUTHORIZED,
+            {"ok": False, "error": f"Missing or invalid {_TOKEN_HEADER} header."},
+            close_connection=True,
+        )
 
     def _read_json_body(self) -> dict[str, Any]:
         if self.headers.get_all("Transfer-Encoding"):
@@ -522,13 +647,29 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
             raise _WorkerRequestError(HTTPStatus.BAD_REQUEST, "JSON request body must be an object.")
         return data
 
+    def _client_disconnected(self) -> bool:
+        sock = getattr(self, "connection", None)
+        if sock is None:
+            return False
+        try:
+            prev_timeout = sock.gettimeout()
+            sock.setblocking(False)
+            try:
+                peek = sock.recv(1, socket.MSG_PEEK)
+                return peek == b""
+            except BlockingIOError:
+                return False
+            except OSError:
+                return True
+            finally:
+                sock.settimeout(prev_timeout)
+        except OSError:
+            return False
+
     def do_GET(self) -> None:
-        if not self._check_auth():
-            self._send_json(
-                HTTPStatus.UNAUTHORIZED,
-                {"ok": False, "error": f"Missing or invalid {_TOKEN_HEADER} header."},
-                close_connection=True,
-            )
+        ok_auth, throttled = self._check_auth()
+        if not ok_auth:
+            self._send_auth_error(throttled)
             return
         path = urlparse(self.path).path.rstrip("/") or "/"
         # Keep /v1/health outside _req_sem so health probes stay responsive under full load.
@@ -540,22 +681,27 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
 
     def do_POST(self) -> None:
-        if not self._check_auth():
-            self._send_json(
-                HTTPStatus.UNAUTHORIZED,
-                {"ok": False, "error": f"Missing or invalid {_TOKEN_HEADER} header."},
-                close_connection=True,
-            )
+        ok_auth, throttled = self._check_auth()
+        if not ok_auth:
+            self._send_auth_error(throttled)
             return
         path = urlparse(self.path).path.rstrip("/") or "/"
         node_agent_routes = (
+            "/v1/node/stage-meta",
             "/v1/check-fast",
             "/v1/verify-full",
             "/v1/audit-tier15",
             "/v1/exec-search",
             "/v1/lsp-query",
         )
-        if path not in ("/v1/compile", "/v1/verify", "/v1/stage", *node_agent_routes):
+        if path not in (
+            "/v1/compile",
+            "/v1/verify",
+            "/v1/verify-ack",
+            "/v1/sync-data",
+            "/v1/stage",
+            *node_agent_routes,
+        ):
             self._send_json(
                 HTTPStatus.NOT_FOUND,
                 {"ok": False, "error": f"Unknown route: {path}"},
@@ -596,6 +742,7 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
             return
         cur_thread = threading.current_thread()
         self.server._register_handler(cur_thread)
+        self.server._set_client_disconnect_check(self._client_disconnected)
         try:
             try:
                 body = self._read_json_body()
@@ -608,19 +755,25 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
                     res = self.server.handle_compile(body)
                 elif path == "/v1/verify":
                     res = self.server.handle_verify(body)
+                elif path == "/v1/verify-ack":
+                    res = self.server.handle_verify_ack(body)
+                elif path == "/v1/sync-data":
+                    res = self.server.handle_sync_data(body)
+                elif path == "/v1/node/stage-meta":
+                    res = self.server.node_agent.handle_stage(body)
                 elif path == "/v1/stage":
-                    if (
-                        "root_id" in body
-                        and "prereqs" not in body
-                        and "modules" not in body
-                        and "build_missing" not in body
-                    ):
+                    if "root_id" in body:
+                        if any(k in body for k in ("prereqs", "modules", "build_missing")):
+                            raise ValueError(
+                                "Cannot mix 'root_id' with compile-worker stage fields; "
+                                "use /v1/node/stage-meta or /v1/stage separately."
+                            )
                         res = self.server.node_agent.handle_stage(body)
                     else:
                         res = self.server.handle_stage(body)
                 elif path == "/v1/check-fast":
                     try:
-                        self.server._acquire_slot(
+                        slot_h = self.server._acquire_slot(
                             timeout_sec=self.server.slot_wait_timeout_sec,
                             priority="interactive",
                         )
@@ -639,16 +792,20 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
                         )
                         return
                     try:
-                        res = self.server.node_agent.handle_check_fast(body)
+                        res = self.server.node_agent.handle_check_fast(
+                            body,
+                            runner=self.server._run_node_agent_check_fast,
+                        )
                     finally:
-                        self.server._release_slot(priority="interactive")
+                        self.server._release_slot(priority="interactive", handle=slot_h)
                 elif path == "/v1/verify-full":
                     with self.server._slot_cond:
                         self.server._active_verifies += 1
                     slot_held = False
+                    slot_h = None
                     try:
                         try:
-                            self.server._acquire_slot(
+                            slot_h = self.server._acquire_slot(
                                 timeout_sec=self.server.slot_wait_timeout_sec,
                                 priority="shipping",
                             )
@@ -670,13 +827,35 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
                         res = self.server.node_agent.handle_verify_full(body)
                     finally:
                         if slot_held:
-                            self.server._release_slot(priority="shipping")
+                            self.server._release_slot(priority="shipping", handle=slot_h)
                         with self.server._slot_cond:
                             self.server._active_verifies = max(0, self.server._active_verifies - 1)
                 elif path == "/v1/audit-tier15":
                     res = self.server.node_agent.handle_audit_tier15(body)
                 elif path == "/v1/exec-search":
-                    res = self.server.node_agent.handle_exec_search(body)
+                    try:
+                        slot_h = self.server._acquire_slot(
+                            timeout_sec=self.server.slot_wait_timeout_sec,
+                            priority="interactive",
+                        )
+                    except TimeoutError as exc:
+                        self._send_json(
+                            HTTPStatus.SERVICE_UNAVAILABLE,
+                            {
+                                "ok": False,
+                                "error": _sanitize_worker_error(exc),
+                                "busy": True,
+                                "saturated": True,
+                                "node_id": self.server.node_id,
+                            },
+                            close_connection=True,
+                            extra_headers={"Retry-After": "5"},
+                        )
+                        return
+                    try:
+                        res = self.server.node_agent.handle_exec_search(body)
+                    finally:
+                        self.server._release_slot(priority="interactive", handle=slot_h)
                 else:
                     res = self.server.node_agent.handle_lsp_query(body)
                 self._send_json(HTTPStatus.OK, res)
@@ -704,6 +883,7 @@ class _CompileWorkerHandler(BaseHTTPRequestHandler):
                     err_msg = "Internal compile worker error."
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": err_msg})
         finally:
+            self.server._clear_client_disconnect_check()
             self.server._unregister_handler(cur_thread)
             sem.release()
 
@@ -750,6 +930,16 @@ class CompileWorkerServer(ThreadingHTTPServer):
             self.auth_token: str = secrets.token_urlsafe(32)
             self._ephemeral_token: bool = True
         else:
+            if not is_loopback and len(stripped_token) < _MIN_NON_LOOPBACK_TOKEN_LEN:
+                raise ValueError(
+                    f"Auth token must be at least {_MIN_NON_LOOPBACK_TOKEN_LEN} characters on non-loopback binds."
+                )
+            if is_loopback and len(stripped_token) < _MIN_NON_LOOPBACK_TOKEN_LEN:
+                sys.stderr.write(
+                    f"[compile-worker] warning: auth token is shorter than {_MIN_NON_LOOPBACK_TOKEN_LEN} chars "
+                    "(loopback bind).\n"
+                )
+                sys.stderr.flush()
             self.auth_token = stripped_token
             self._ephemeral_token = False
 
@@ -795,6 +985,11 @@ class CompileWorkerServer(ThreadingHTTPServer):
 
         self._req_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_REQUESTS)
         self._verify_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_VERIFY_REQUESTS)
+        self._conn_sem = threading.BoundedSemaphore(_MAX_ACTIVE_CONNECTIONS)
+        self._auth_fail_lock = threading.Lock()
+        self._auth_fail_by_ip: dict[str, deque[float]] = {}
+        self._auth_fail_global: deque[float] = deque()
+        self._disconnect_tls = threading.local()
         self._slot_cond = threading.Condition(threading.Lock())
         self._active_slots = 0
         self._active_interactive = 0
@@ -804,12 +999,103 @@ class CompileWorkerServer(ThreadingHTTPServer):
         self._worker_locks_guard = threading.Lock()
         self._worker_locks: dict[str, threading.Lock] = {}
         self._active_procs_lock = threading.Lock()
-        self._active_procs: dict[int, str] = {}
+        self._active_procs: dict[int, tuple[subprocess.Popen[bytes], str]] = {}
         self._active_handlers_lock = threading.Lock()
         self._active_handlers: set[threading.Thread] = set()
         self._node_agent_lock = threading.Lock()
         self._node_agent: Any = node_agent
+        self._owns_node_agent: bool = node_agent is None
         super().__init__((host_norm, int(port)), _CompileWorkerHandler)
+
+    def _is_auth_throttled(self, client_ip: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - _AUTH_FAIL_WINDOW_SEC
+        with self._auth_fail_lock:
+            while self._auth_fail_global and self._auth_fail_global[0] < cutoff:
+                self._auth_fail_global.popleft()
+            if len(self._auth_fail_global) >= _AUTH_FAIL_GLOBAL_LIMIT:
+                return True
+            bucket = self._auth_fail_by_ip.get(client_ip)
+            if bucket is not None:
+                while bucket and bucket[0] < cutoff:
+                    bucket.popleft()
+                if not bucket:
+                    self._auth_fail_by_ip.pop(client_ip, None)
+                elif len(bucket) >= _AUTH_FAIL_IP_LIMIT:
+                    return True
+        return False
+
+    def _record_auth_failure(self, client_ip: str) -> None:
+        now = time.monotonic()
+        cutoff = now - _AUTH_FAIL_WINDOW_SEC
+        with self._auth_fail_lock:
+            while self._auth_fail_global and self._auth_fail_global[0] < cutoff:
+                self._auth_fail_global.popleft()
+            self._auth_fail_global.append(now)
+            bucket = self._auth_fail_by_ip.setdefault(client_ip, deque())
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            bucket.append(now)
+            if len(self._auth_fail_by_ip) > 512:
+                stale_ips = [ip for ip, dq in self._auth_fail_by_ip.items() if not dq or dq[-1] < cutoff]
+                for ip in stale_ips:
+                    self._auth_fail_by_ip.pop(ip, None)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                body = b'{"ok":false,"error":"Compile worker connection limit reached.","busy":true,"saturated":true}\n'
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Retry-After: 5\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                request.sendall(resp)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            t = threading.Thread(
+                target=self._process_request_bounded,
+                args=(request, client_address),
+                daemon=self.daemon_threads,
+            )
+            t.start()
+        except Exception:
+            self._conn_sem.release()
+            self.shutdown_request(request)
+
+    def _process_request_bounded(self, request: Any, client_address: Any) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+    def _set_client_disconnect_check(self, fn: Any) -> None:
+        self._disconnect_tls.check_fn = fn
+
+    def _clear_client_disconnect_check(self) -> None:
+        self._disconnect_tls.check_fn = None
+
+    def _is_client_disconnected(self) -> bool:
+        fn = getattr(self._disconnect_tls, "check_fn", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+        return False
+
+    def _redact_output(self, text: str) -> str:
+        out = redact_text_secrets(text or "")
+        tok = getattr(self, "auth_token", "") or ""
+        if len(tok) >= 6:
+            out = out.replace(tok, REDACTED_SENTINEL)
+        return out
 
     @property
     def node_agent(self) -> Any:
@@ -824,15 +1110,76 @@ class CompileWorkerServer(ThreadingHTTPServer):
                     if not cleaned_nid or not cleaned_nid[0].isalnum():
                         cleaned_nid = f"n-{cleaned_nid}" if cleaned_nid else "http-worker"
                     safe_nid = cleaned_nid[:64]
-                    fallback_root = Path(tempfile.gettempdir()) / "lts-node-slots"
+                    fallback_root = self.cfg.paths.claims_dir / "node_tmp"
+                    tmpfs = TmpfsSlotAllocator(safe_nid, fallback_root=fallback_root)
+                    try:
+                        tmpfs.cleanup_orphans()
+                    except OSError:
+                        pass
                     self._node_agent = NodeAgentRuntime(
                         safe_nid,
-                        tmpfs=TmpfsSlotAllocator(safe_nid, fallback_root=fallback_root),
+                        tmpfs=tmpfs,
                         exec_guard=ExecGuard(config_enabled=False, cli_enabled=False),
                         lsp_pool=None,
                         toolchain_sha256=_toolchain_sha256(self.fc_dir),
+                        lean_threads=self.lean_threads,
+                        lean_memory_mb=self.lean_memory_mb,
                     )
         return self._node_agent
+
+    def _run_node_agent_check_fast(self, slot_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
+        target: Path | None = None
+        proof_text = payload.get("proof_text")
+        if isinstance(proof_text, str):
+            raw_id = payload.get("problem_id") or payload.get("root_id") or "target"
+            try:
+                stem = validate_problem_id(str(raw_id))
+            except ValueError:
+                stem = "target"
+            target = slot_dir / f"{stem}.lean"
+            target.write_text(proof_text, encoding="utf-8")
+        else:
+            for p in sorted(slot_dir.rglob("*.lean")):
+                if p.is_file() and not is_link_or_junction(p):
+                    target = p
+                    break
+        if target is None:
+            return {"exit_code": 2, "diagnostics": ["missing proof_text or .lean file in check-fast payload"]}
+        env = _build_worker_subprocess_env(self.cfg.resolve_elan_env(clean_secrets=True))
+        env["LEAN_NUM_THREADS"] = str(self._max_client_lean_threads())
+        lake_bin = self.cfg.resolve_lake(env)
+        if not lake_bin:
+            return {"exit_code": 127, "diagnostics": ["worker `lake` binary not found"]}
+        cmd = [
+            lake_bin,
+            "env",
+            "lean",
+            "-j",
+            str(self._max_client_lean_threads()),
+            "-M",
+            str(self.lean_memory_mb),
+            str(target),
+        ]
+        timeout_sec = _clamp_float(
+            payload.get("timeout_sec"),
+            default=120.0,
+            lo=1.0,
+            hi=float(_COMPILE_TIMEOUT_MAX),
+            field="timeout_sec",
+        )
+        budget = compute_budget(self.aggressiveness, overrides=self.cfg.data.get("resources"))
+        res = self._run_tracked_subprocess(
+            cmd,
+            cwd=self.fc_dir,
+            env=env,
+            timeout=timeout_sec,
+            budget=budget,
+            rss_cap_mb=self.rss_cap_mb,
+        )
+        diag_text = self._redact_output("\n".join(part for part in (res.stderr or "", res.stdout or "") if part))
+        if res.timed_out:
+            return {"exit_code": 124, "diagnostics": [f"lean execution timed out after {timeout_sec:.1f}s"]}
+        return {"exit_code": int(res.returncode), "diagnostics": [ln for ln in diag_text.splitlines() if ln.strip()]}
 
     def server_bind(self) -> None:
         if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -872,9 +1219,18 @@ class CompileWorkerServer(ThreadingHTTPServer):
         with self._active_procs_lock:
             procs = list(self._active_procs.items())
         terminated = 0
-        for pid, start_id in procs:
-            if terminate_process_tree(pid, expected_start_id=start_id, grace_sec=grace_sec):
-                terminated += 1
+        for pid, (proc, start_id) in procs:
+            if proc.poll() is not None:
+                continue
+            if start_id:
+                if terminate_process_tree(pid, expected_start_id=start_id, grace_sec=grace_sec):
+                    terminated += 1
+            else:
+                try:
+                    proc.terminate()
+                    terminated += 1
+                except OSError:
+                    pass
         return terminated
 
     def drain_active_work(self, *, grace_sec: float | None = None) -> None:
@@ -893,6 +1249,14 @@ class CompileWorkerServer(ThreadingHTTPServer):
                 break
             time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
         self.terminate_active_subprocesses(grace_sec=min(2.0, max(0.2, wait_total)))
+        agent = self._node_agent
+        if agent is not None:
+            lsp_pool = getattr(agent, "lsp_pool", None)
+            if lsp_pool is not None and callable(getattr(lsp_pool, "shutdown", None)):
+                try:
+                    lsp_pool.shutdown()
+                except Exception:
+                    pass
         join_deadline = time.monotonic() + 1.5
         with self._active_handlers_lock:
             remaining = [t for t in self._active_handlers if t is not cur and t.is_alive()]
@@ -967,14 +1331,16 @@ class CompileWorkerServer(ThreadingHTTPServer):
             if job:
                 _assign_win_job(job, proc.pid, handle=getattr(proc, "_handle", None))
             with self._active_procs_lock:
-                self._active_procs[proc.pid] = root_start_id
+                self._active_procs[proc.pid] = (proc, root_start_id)
             if self.stop_event.is_set():
                 if job:
                     _close_win_handle(job)
                     job = None
-                terminate_process_tree(proc.pid, expected_start_id=root_start_id, grace_sec=1.0)
+                if root_start_id:
+                    terminate_process_tree(proc.pid, expected_start_id=root_start_id, grace_sec=1.0)
                 try:
-                    proc.kill()
+                    if proc.poll() is None:
+                        proc.kill()
                 except OSError:
                     pass
                 for stream in (proc.stdout, proc.stderr):
@@ -995,44 +1361,65 @@ class CompileWorkerServer(ThreadingHTTPServer):
                     rss_exceeded=False,
                 )
 
+            tree_rss_fn: Any = None
             if rss_cap_mb > 0:
-                tree_rss_fn: Any = None
                 if sys.platform.startswith("linux") and Path("/proc").is_dir():
                     tree_rss_fn = lambda p, thresh: _linux_tree_rss_mb(p, use_pss_if_above_mb=thresh)
                 elif sys.platform == "darwin":
                     tree_rss_fn = lambda p, _thresh: _macos_tree_rss_mb(p)
                 elif sys.platform == "win32":
                     tree_rss_fn = lambda p, _thresh: _win_tree_rss_mb(p)
-                if tree_rss_fn is not None:
-                    cap_val = float(rss_cap_mb)
-                    high_thresh = cap_val * 0.75
-                    target_pid = proc.pid
-                    exp_start = root_start_id
+            cap_val = float(rss_cap_mb)
+            high_thresh = cap_val * 0.75
+            target_pid = proc.pid
+            exp_start = root_start_id
+            disconnect_state = {"aborted": False}
 
-                    def _rss_watchdog() -> None:
-                        poll_wait = 0.5
-                        while not wd_stop.wait(poll_wait):
-                            if proc is None or proc.poll() is not None:
+            def _watchdog() -> None:
+                poll_wait = 0.5
+                while not wd_stop.wait(poll_wait):
+                    if proc is None or proc.poll() is not None:
+                        return
+                    if self._is_client_disconnected():
+                        disconnect_state["aborted"] = True
+                        if exp_start:
+                            terminate_process_tree(target_pid, expected_start_id=exp_start)
+                        elif proc.poll() is None:
+                            try:
+                                proc.terminate()
+                            except OSError:
+                                pass
+                        return
+                    if tree_rss_fn is not None:
+                        rss_mb = tree_rss_fn(target_pid, high_thresh)
+                        if rss_mb > cap_val:
+                            if wd_stop.is_set() or proc.poll() is not None:
                                 return
-                            rss_mb = tree_rss_fn(target_pid, high_thresh)
-                            if rss_mb > cap_val:
-                                if wd_stop.is_set() or proc.poll() is not None:
-                                    return
-                                rss_state["exceeded"] = True
-                                rss_state["rss_mb"] = rss_mb
+                            rss_state["exceeded"] = True
+                            rss_state["rss_mb"] = rss_mb
+                            if exp_start:
                                 terminate_process_tree(target_pid, expected_start_id=exp_start)
-                                return
-                            poll_wait = 0.5 if rss_mb >= high_thresh else 2.0
+                            elif proc.poll() is None:
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
+                            return
+                        poll_wait = 0.5 if rss_mb >= high_thresh else 2.0
 
-                    wd_thread = threading.Thread(target=_rss_watchdog, daemon=True)
-                    wd_thread.start()
+            wd_thread = threading.Thread(target=_watchdog, daemon=True)
+            wd_thread.start()
 
             out_b, err_b = proc.communicate(timeout=timeout)
+            with self._active_procs_lock:
+                self._active_procs.pop(proc.pid, None)
             wd_stop.set()
             if wd_thread is not None:
                 wd_thread.join(timeout=1.5)
             out_s = _decode_stream(out_b)
             err_s = _decode_stream(err_b)
+            if disconnect_state["aborted"]:
+                return ManagedProcResult(129, out_s, f"CLIENT_DISCONNECTED\n{err_s}".strip(), timed_out=False, rss_exceeded=False)
             if rss_state["exceeded"]:
                 note = (
                     f"RSS_CAP_EXCEEDED: {rss_state['rss_mb']:.0f} MiB > {int(rss_cap_mb)} MiB "
@@ -1049,9 +1436,14 @@ class CompileWorkerServer(ThreadingHTTPServer):
                 _close_win_handle(job)
                 job = None
             if proc is not None:
-                terminate_process_tree(proc.pid, expected_start_id=root_start_id)
+                if proc.poll() is None and root_start_id:
+                    try:
+                        terminate_process_tree(proc.pid, expected_start_id=root_start_id)
+                    except Exception:
+                        pass
                 try:
-                    proc.kill()
+                    if proc.poll() is None:
+                        proc.kill()
                 except OSError:
                     pass
                 try:
@@ -1075,11 +1467,22 @@ class CompileWorkerServer(ThreadingHTTPServer):
                 _close_win_handle(job)
                 job = None
             if proc is not None:
-                terminate_process_tree(proc.pid, expected_start_id=root_start_id)
+                if proc.poll() is None and root_start_id:
+                    try:
+                        terminate_process_tree(proc.pid, expected_start_id=root_start_id)
+                    except Exception:
+                        pass
                 try:
-                    proc.kill()
+                    if proc.poll() is None:
+                        proc.kill()
                 except OSError:
                     pass
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
                 try:
                     proc.wait(timeout=2)
                 except Exception:
@@ -1118,43 +1521,192 @@ class CompileWorkerServer(ThreadingHTTPServer):
         if priority != "shipping" and self._active_verifies > 0:
             if self.max_slots <= 1:
                 return False
-            shipping_reserved = min(self.max_slots - 1, max(1, self._active_verifies))
-            interactive_cap = max(1, self.max_slots - shipping_reserved)
+            # Cap shipping-lane reservation at 1 slot to match RemoteSlotPool.
+            interactive_cap = max(1, self.max_slots - 1)
             if self._active_interactive >= interactive_cap:
                 return False
         return True
 
-    def _try_acquire_slot(self, *, priority: str = "interactive") -> bool:
+    def _try_acquire_posix_slot_file(self, priority: str) -> Any:
+        if fcntl is None:
+            return None
+        locks_dir = self.fc_dir / ".lake" / "locks"
+        try:
+            locks_dir.mkdir(parents=True, exist_ok=True)
+            guard_p = locks_dir / "slot_pool.guard"
+            if is_link_or_junction(guard_p):
+                return False
+            g_fd = os.open(str(guard_p), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError:
+            return None
+        try:
+            fcntl.flock(g_fd, fcntl.LOCK_EX)
+            shipping_active = self._active_verifies > 0
+            if not shipping_active:
+                for sp in list(locks_dir.glob("shipping_active_*.lock")):
+                    if is_link_or_junction(sp):
+                        continue
+                    try:
+                        sfp = sp.open("a+b")
+                    except OSError:
+                        continue
+                    try:
+                        fcntl.flock(sfp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        shipping_active = True
+                        sfp.close()
+                        break
+                    else:
+                        try:
+                            st_fd = os.fstat(sfp.fileno())
+                            st_p = os.stat(sp)
+                            if (st_fd.st_dev, st_fd.st_ino) == (st_p.st_dev, st_p.st_ino):
+                                sp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        fcntl.flock(sfp.fileno(), fcntl.LOCK_UN)
+                        sfp.close()
+            if priority != "shipping" and shipping_active:
+                if self.max_slots <= 1:
+                    return False
+                interactive_cap = max(1, self.max_slots - 1)
+                held_interactive = 0
+                free_indices: list[int] = []
+                for idx in range(self.max_slots):
+                    lp = locks_dir / f"lean_slot_{idx}.lock"
+                    if is_link_or_junction(lp):
+                        continue
+                    fp = lp.open("a+b")
+                    try:
+                        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        fp.close()
+                        rp = locks_dir / f"lean_slot_{idx}.role"
+                        role = "interactive"
+                        if rp.is_file() and not is_link_or_junction(rp):
+                            try:
+                                val = rp.read_text(encoding="ascii", errors="replace").strip().lower()
+                                if val in ("interactive", "shipping"):
+                                    role = val
+                            except OSError:
+                                pass
+                        if role == "interactive":
+                            held_interactive += 1
+                    else:
+                        fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                        fp.close()
+                        free_indices.append(idx)
+                if held_interactive >= interactive_cap:
+                    return False
+                indices = free_indices
+            else:
+                indices = list(range(self.max_slots - 1, -1, -1)) if priority == "shipping" else list(range(self.max_slots))
+
+            for idx in indices:
+                lp = locks_dir / f"lean_slot_{idx}.lock"
+                if is_link_or_junction(lp):
+                    continue
+                fp = lp.open("a+b")
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fp.close()
+                    continue
+                rp = locks_dir / f"lean_slot_{idx}.role"
+                try:
+                    if not is_link_or_junction(rp):
+                        rp.write_text(priority, encoding="ascii")
+                except OSError:
+                    pass
+                return (fp, rp)
+            return False
+        except OSError:
+            return None
+        finally:
+            try:
+                fcntl.flock(g_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(g_fd)
+            except OSError:
+                pass
+
+    def _release_posix_slot_file(self, handle: Any) -> None:
+        if not handle or fcntl is None:
+            return
+        fp, rp = handle
+        try:
+            if rp is not None and not is_link_or_junction(rp):
+                rp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            fp.close()
+        except OSError:
+            pass
+
+    def _count_posix_active_slots(self) -> int | None:
+        if fcntl is None:
+            return None
+        locks_dir = self.fc_dir / ".lake" / "locks"
+        if not locks_dir.is_dir():
+            return 0
+        count = 0
+        for idx in range(self.max_slots):
+            lp = locks_dir / f"lean_slot_{idx}.lock"
+            if is_link_or_junction(lp) or not lp.exists():
+                continue
+            try:
+                fp = lp.open("a+b")
+            except OSError:
+                continue
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                count += 1
+            else:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            finally:
+                fp.close()
+        return count
+
+    def _try_acquire_slot(self, *, priority: str = "interactive", return_handle: bool = False) -> Any:
         prio = "shipping" if priority == "shipping" else "interactive"
         with self._slot_cond:
             if not self._can_admit_locked(prio):
-                return False
+                return (False, None) if return_handle else False
+            posix_h = self._try_acquire_posix_slot_file(prio)
+            if posix_h is False:
+                return (False, None) if return_handle else False
             self._active_slots += 1
             if prio != "shipping":
                 self._active_interactive += 1
-            return True
+            return (True, posix_h) if return_handle else True
 
-    def _acquire_slot(self, timeout_sec: float = 900.0, *, priority: str = "interactive") -> float:
+    def _acquire_slot(self, timeout_sec: float = 900.0, *, priority: str = "interactive") -> Any:
         prio = "shipping" if priority == "shipping" else "interactive"
-        t0 = time.monotonic()
-        deadline = t0 + max(0.1, float(timeout_sec))
-        with self._slot_cond:
-            while not self._can_admit_locked(prio):
-                if self.stop_event.is_set():
-                    raise TimeoutError("Compile worker is shutting down.")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f"Timed out waiting for worker compile slot ({self.max_slots} busy).")
-                self._slot_cond.wait(timeout=min(0.5, remaining))
+        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        while True:
             if self.stop_event.is_set():
                 raise TimeoutError("Compile worker is shutting down.")
-            self._active_slots += 1
-            if prio != "shipping":
-                self._active_interactive += 1
-        return round(time.monotonic() - t0, 2)
+            ok, posix_h = self._try_acquire_slot(priority=prio, return_handle=True)
+            if ok:
+                return posix_h
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out waiting for worker compile slot ({self.max_slots} busy).")
+            with self._slot_cond:
+                self._slot_cond.wait(timeout=min(0.25, remaining))
 
-    def _release_slot(self, *, priority: str = "interactive") -> None:
+    def _release_slot(self, *, priority: str = "interactive", handle: Any = None) -> None:
         prio = "shipping" if priority == "shipping" else "interactive"
+        if handle is not None:
+            self._release_posix_slot_file(handle)
         with self._slot_cond:
             self._active_slots = max(0, self._active_slots - 1)
             if prio != "shipping":
@@ -1162,9 +1714,12 @@ class CompileWorkerServer(ThreadingHTTPServer):
             self._slot_cond.notify_all()
 
     def health_payload(self) -> dict[str, Any]:
-        snap = probe_host()
+        snap = probe_host_cached(max_age_sec=2.0)
         with self._slot_cond:
             active = self._active_slots
+        posix_active = self._count_posix_active_slots()
+        if posix_active is not None:
+            active = max(active, posix_active)
         free = max(0, self.max_slots - active)
         saturated = active >= self.max_slots
         tc_sha = _toolchain_sha256(self.fc_dir)
@@ -1246,7 +1801,7 @@ class CompileWorkerServer(ThreadingHTTPServer):
         before_check_fn: Any = None,
         timeout_sec: float,
         priority: str = "interactive",
-    ) -> tuple[bool, str]:
+    ) -> tuple[bool, str, int]:
         """Acquire per-root Lake lock FIRST, then try_acquire_slot non-blocking (zero hold-and-wait)."""
         lock_path = self.fc_dir / ".lake" / lock_name
         root_lk = self._get_root_lock(lock_name)
@@ -1254,32 +1809,37 @@ class CompileWorkerServer(ThreadingHTTPServer):
         deadline = time.monotonic() + max(5.0, float(timeout_sec))
         while True:
             if self.stop_event.is_set():
-                return False, "Compile worker is shutting down."
+                return False, "WORKER_SHUTTING_DOWN: Compile worker is shutting down.", 143
             if before_check_fn is None and is_fresh_fn():
-                return True, ""
+                return True, "", 0
             with root_lk:
-                tok = _acquire_lake_build_lock(
-                    lock_path,
-                    timeout_sec=min(300.0, max(5.0, deadline - time.monotonic())),
-                    stale_sec=stale_sec,
-                )
+                try:
+                    tok = _acquire_lake_build_lock(
+                        lock_path,
+                        timeout_sec=max(5.0, deadline - time.monotonic()),
+                        stale_sec=stale_sec,
+                    )
+                except TimeoutError as exc:
+                    return False, f"SLOT_WAIT_TIMEOUT: {exc}", 124
                 slot_held = False
+                slot_h = None
                 try:
                     if before_check_fn is not None:
                         before_check_fn()
                     if is_fresh_fn():
-                        return True, ""
+                        return True, "", 0
                     if build_fn is None:
-                        return False, ""
-                    slot_held = self._try_acquire_slot(priority=priority)
+                        return False, "", 1
+                    slot_held, slot_h = self._try_acquire_slot(priority=priority, return_handle=True)
                     if slot_held:
-                        return build_fn()
+                        ok_b, err_b = build_fn()
+                        return ok_b, err_b, (0 if ok_b else 1)
                 finally:
                     if slot_held:
-                        self._release_slot(priority=priority)
+                        self._release_slot(priority=priority, handle=slot_h)
                     _release_lake_build_lock(lock_path, tok)
             if time.monotonic() >= deadline:
-                return False, f"Timed out waiting for compile slot while building {lock_name}"
+                return False, f"SLOT_WAIT_TIMEOUT: Timed out waiting for compile slot while building {lock_name}", 124
             time.sleep(0.25)
 
     def _sync_prereqs_and_build(
@@ -1305,6 +1865,7 @@ class CompileWorkerServer(ThreadingHTTPServer):
         stale: list[str] = []
         built: list[str] = []
         errors: list[str] = []
+        error_exit_code = 0
         lean_texts: list[str] = []
 
         prepared = (
@@ -1367,7 +1928,7 @@ class CompileWorkerServer(ThreadingHTTPServer):
                 if fm not in req_mods:
                     req_mods.append(fm)
 
-        env = build_clean_subprocess_env(self.cfg.resolve_elan_env(clean_secrets=True))
+        env = _build_worker_subprocess_env(self.cfg.resolve_elan_env(clean_secrets=True))
         env["LEAN_NUM_THREADS"] = str(eff_threads)
         lake_bin = self.cfg.resolve_lake(env)
         fc_ok = has_functional_local_lake(self.fc_dir)
@@ -1381,7 +1942,16 @@ class CompileWorkerServer(ThreadingHTTPServer):
                 fresh.append(mod)
                 continue
             stale.append(mod)
-            if build_missing and fc_ok and lake_bin:
+            if build_missing:
+                if not fc_ok:
+                    errors.append(f"ERROR: worker formal-conjectures missing Lake manifest at {self.fc_dir}")
+                    error_exit_code = error_exit_code or 2
+                    continue
+                if not lake_bin:
+                    errors.append("ERROR: worker `lake` binary not found.")
+                    error_exit_code = error_exit_code or 127
+                    continue
+
                 def _build_fc(m_name: str = mod) -> tuple[bool, str]:
                     proc = self._run_tracked_subprocess(
                         [lake_bin, "build", m_name],
@@ -1393,12 +1963,10 @@ class CompileWorkerServer(ThreadingHTTPServer):
                     )
                     if proc.returncode == 0:
                         return True, ""
-                    err_snip = redact_text_secrets((proc.stdout + proc.stderr).strip())
-                    if self.auth_token and len(self.auth_token) >= 6:
-                        err_snip = err_snip.replace(self.auth_token, REDACTED_SENTINEL)
+                    err_snip = self._redact_output((proc.stdout + proc.stderr).strip())
                     return False, f"{m_name}: exit {proc.returncode}: {err_snip[:500]}"
 
-                ok_b, err_b = self._run_root_locked_build(
+                ok_b, err_b, rc_b = self._run_root_locked_build(
                     oma_root_lock_name(mod),
                     lambda r=rel_mod: is_oma_tree_fresh(self.fc_dir, r),
                     _build_fc,
@@ -1409,6 +1977,8 @@ class CompileWorkerServer(ThreadingHTTPServer):
                     built.append(mod)
                 else:
                     errors.append(err_b)
+                    if error_exit_code == 0 and rc_b != 0:
+                        error_exit_code = rc_b
 
         # Check/build OMAStatements / OMAReductions prerequisites in topological order.
         # Write .lean strictly inside the per-root lock and hash pre-compile bytes for .trace.
@@ -1416,11 +1986,21 @@ class CompileWorkerServer(ThreadingHTTPServer):
         for rel, dst, rel_p, raw in ordered_fc_items:
             is_oma_unit = bool(rel_p.parts and rel_p.parts[0] in ("OMAStatements", "OMAReductions"))
             if not is_oma_unit:
-                with self._get_root_lock(oma_root_lock_name(rel)):
-                    if write_if_changed(dst, raw):
-                        written.append(rel)
-                    else:
-                        unchanged.append(rel)
+                lock_name = oma_root_lock_name(rel)
+                lock_path = self.fc_dir / ".lake" / lock_name
+                with self._get_root_lock(lock_name):
+                    tok = _acquire_lake_build_lock(
+                        lock_path,
+                        timeout_sec=max(5.0, float(self.slot_wait_timeout_sec)),
+                        stale_sec=max(_LAKE_LOCK_MIN_STALE_SEC, float(eff_timeout) + 600.0),
+                    )
+                    try:
+                        if write_if_changed(dst, raw):
+                            written.append(rel)
+                        else:
+                            unchanged.append(rel)
+                    finally:
+                        _release_lake_build_lock(lock_path, tok)
                 continue
 
             rel_str = rel_p.as_posix()
@@ -1493,15 +2073,13 @@ class CompileWorkerServer(ThreadingHTTPServer):
                         tmp_ol = None
                         write_oma_trace(tr_dst, pre_bytes, toolchain_sha256=tc_sha)
                         return True, ""
-                    err_snip = redact_text_secrets((proc.stdout + proc.stderr).strip())
-                    if self.auth_token and len(self.auth_token) >= 6:
-                        err_snip = err_snip.replace(self.auth_token, REDACTED_SENTINEL)
+                    err_snip = self._redact_output((proc.stdout + proc.stderr).strip())
                     return False, f"{rs}: exit {proc.returncode}: {err_snip[:500]}"
                 finally:
                     if tmp_ol is not None:
                         tmp_ol.unlink(missing_ok=True)
 
-            ok_o, err_o = self._run_root_locked_build(
+            ok_o, err_o, rc_o = self._run_root_locked_build(
                 oma_root_lock_name(rel_str),
                 _check_fresh,
                 _build_oma if can_build else None,
@@ -1522,8 +2100,16 @@ class CompileWorkerServer(ThreadingHTTPServer):
                     rebuilt_mods.add(mod_name)
                 elif not ok_o and err_o:
                     errors.append(err_o)
+                    if error_exit_code == 0 and rc_o != 0:
+                        error_exit_code = rc_o
+                elif build_missing and not fc_ok:
+                    errors.append(f"ERROR: worker formal-conjectures missing Lake manifest at {self.fc_dir}")
+                    error_exit_code = error_exit_code or 2
+                elif build_missing and not lake_bin:
+                    errors.append("ERROR: worker `lake` binary not found.")
+                    error_exit_code = error_exit_code or 127
 
-        return {
+        res_dict: dict[str, Any] = {
             "ok": not errors,
             "node_id": self.node_id,
             "written": written,
@@ -1534,6 +2120,9 @@ class CompileWorkerServer(ThreadingHTTPServer):
             "errors": errors,
             "elapsed_sec": round(time.monotonic() - t0, 2),
         }
+        if error_exit_code:
+            res_dict["error_exit_code"] = error_exit_code
+        return res_dict
 
     def handle_stage(self, body: dict[str, Any]) -> dict[str, Any]:
         prereqs = body.get("prereqs")
@@ -1655,6 +2244,42 @@ class CompileWorkerServer(ThreadingHTTPServer):
             }
 
         tc_sha = _toolchain_sha256(self.fc_dir)
+        target_lock_name = oma_root_lock_name(target_rel)
+        target_lock_path = self.fc_dir / ".lake" / target_lock_name
+        target_root_lk = self._get_root_lock(target_lock_name)
+        fc_imports = list(explicit_modules)
+        for fm in _extract_fc_imports(target_raw.decode("utf-8", errors="replace")):
+            if fm not in fc_imports:
+                fc_imports.append(fm)
+
+        # Run prerequisite staging outside worker_lk so waiting prereq builds do not
+        # block unrelated compiles for the same worker; per-root locks still protect writes.
+        if prepared_prereqs or fc_imports:
+            stage_res = self._sync_prereqs_and_build(
+                prereqs,
+                prepared_prereqs=prepared_prereqs,
+                modules=fc_imports,
+                build_missing=True,
+                timeout_sec=timeout_sec,
+                threads=threads,
+                mem_mb=mem_mb,
+                rss_cap_mb=rss_cap_mb,
+                priority="interactive",
+                exclude_dependents_of=target_rel,
+                target_bytes=target_raw,
+            )
+            if not stage_res.get("ok"):
+                err_txt = self._redact_output("\n".join(stage_res.get("errors") or ["Prerequisite build failed."]))
+                stage_rc = int(stage_res.get("error_exit_code") or 1)
+                return {
+                    "exit_code": stage_rc,
+                    "elapsed_sec": stage_res.get("elapsed_sec", 0.0),
+                    "wait_sec": 0.0,
+                    "output": err_txt,
+                    "diagnostics": _extract_diagnostics(err_txt),
+                    "node_id": self.node_id,
+                }
+
         worker_tag = str(body.get("worker") or "").strip()
         worker_lk = self._get_worker_lock(worker_tag) if worker_tag else None
         if worker_lk is not None:
@@ -1670,40 +2295,7 @@ class CompileWorkerServer(ThreadingHTTPServer):
                         "node_id": self.node_id,
                     }
         try:
-            target_lock_name = oma_root_lock_name(target_rel)
-            target_lock_path = self.fc_dir / ".lake" / target_lock_name
-            target_root_lk = self._get_root_lock(target_lock_name)
-            fc_imports = list(explicit_modules)
-            for fm in _extract_fc_imports(target_raw.decode("utf-8", errors="replace")):
-                if fm not in fc_imports:
-                    fc_imports.append(fm)
-
-            if prepared_prereqs or fc_imports:
-                stage_res = self._sync_prereqs_and_build(
-                    prereqs,
-                    prepared_prereqs=prepared_prereqs,
-                    modules=fc_imports,
-                    build_missing=True,
-                    timeout_sec=timeout_sec,
-                    threads=threads,
-                    mem_mb=mem_mb,
-                    rss_cap_mb=rss_cap_mb,
-                    priority="interactive",
-                    exclude_dependents_of=target_rel,
-                    target_bytes=target_raw,
-                )
-                if not stage_res.get("ok"):
-                    err_txt = "\n".join(stage_res.get("errors") or ["Prerequisite build failed."])
-                    return {
-                        "exit_code": 1,
-                        "elapsed_sec": stage_res.get("elapsed_sec", 0.0),
-                        "wait_sec": 0.0,
-                        "output": err_txt,
-                        "diagnostics": _extract_diagnostics(err_txt),
-                        "node_id": self.node_id,
-                    }
-
-            env = build_clean_subprocess_env(self.cfg.resolve_elan_env(clean_secrets=True))
+            env = _build_worker_subprocess_env(self.cfg.resolve_elan_env(clean_secrets=True))
             env["LEAN_NUM_THREADS"] = str(threads)
             lake_bin = self.cfg.resolve_lake(env)
             if not lake_bin:
@@ -1723,6 +2315,7 @@ class CompileWorkerServer(ThreadingHTTPServer):
             root_lk_held = False
             lake_tok: str | None = None
             slot_acquired = False
+            slot_h = None
             t0 = time.monotonic()
             tmp_ol: Path | None = None
             olean_b64: str | None = None
@@ -1746,13 +2339,16 @@ class CompileWorkerServer(ThreadingHTTPServer):
                     try:
                         if self.stop_event.is_set():
                             raise TimeoutError("Compile worker is shutting down.")
-                        rem_lake = max(1.0, slot_deadline - time.monotonic())
+                        rem_lake = max(5.0, slot_deadline - time.monotonic())
                         lake_tok = _acquire_lake_build_lock(
                             target_lock_path,
-                            timeout_sec=min(300.0, rem_lake),
+                            timeout_sec=rem_lake,
                             stale_sec=lake_stale_sec,
                         )
-                        slot_acquired = self._try_acquire_slot(priority="interactive")
+                        slot_acquired, slot_h = self._try_acquire_slot(
+                            priority="interactive",
+                            return_handle=True,
+                        )
                         if slot_acquired:
                             wait_sec = round(time.monotonic() - wait_t0, 2)
                             break
@@ -1790,7 +2386,7 @@ class CompileWorkerServer(ThreadingHTTPServer):
                     budget=budget,
                     rss_cap_mb=rss_cap_mb,
                 )
-                out = (proc.stdout + "\n" + proc.stderr).strip()
+                out = self._redact_output((proc.stdout + "\n" + proc.stderr).strip())
                 rc = proc.returncode
                 if proc.timed_out:
                     out = f"COMPILE_TIMEOUT: exceeded {timeout_sec}s\n{out}".strip()
@@ -1802,10 +2398,22 @@ class CompileWorkerServer(ThreadingHTTPServer):
                         write_oma_trace(tr_dst, target_raw, toolchain_sha256=tc_sha)
                         try:
                             olean_b64 = encode_olean_artifact(ol_dst, max_bytes=MAX_OLEAN_TRANSFER_BYTES)
-                            trace_b64 = base64.b64encode(tr_dst.read_bytes()).decode("ascii")
+                            if is_link_or_junction(tr_dst):
+                                raise ValueError(f"Refusing to read .trace through symlink/junction: {tr_dst}")
+                            tr_size = tr_dst.stat().st_size
+                            if tr_size > _MAX_TRACE_TRANSFER_BYTES:
+                                raise ValueError(
+                                    f".trace artifact size ({tr_size} bytes) exceeds cap ({_MAX_TRACE_TRANSFER_BYTES} bytes)"
+                                )
+                            tr_raw = tr_dst.read_bytes()
+                            if len(tr_raw) > _MAX_TRACE_TRANSFER_BYTES:
+                                raise ValueError(
+                                    f".trace artifact size ({len(tr_raw)} bytes) exceeds cap ({_MAX_TRACE_TRANSFER_BYTES} bytes)"
+                                )
+                            trace_b64 = base64.b64encode(tr_raw).decode("ascii")
                         except (ValueError, OSError) as exc:
                             rc = 1
-                            out = f"ERROR: Failed to encode .olean artifact for transfer: {exc}\n{out}".strip()
+                            out = f"ERROR: Failed to encode .olean artifact for transfer: {self._redact_output(str(exc))}\n{out}".strip()
                     else:
                         rc = 1
                         out = f"ERROR: Lean exited 0 but produced empty .olean for {ol_dst.name}\n{out}".strip()
@@ -1822,7 +2430,7 @@ class CompileWorkerServer(ThreadingHTTPServer):
                 if tmp_ol is not None:
                     tmp_ol.unlink(missing_ok=True)
                 if slot_acquired:
-                    self._release_slot(priority="interactive")
+                    self._release_slot(priority="interactive", handle=slot_h)
                 if lake_tok is not None:
                     _release_lake_build_lock(target_lock_path, lake_tok)
                 if root_lk_held:
@@ -1847,6 +2455,45 @@ class CompileWorkerServer(ThreadingHTTPServer):
         finally:
             if worker_lk is not None:
                 worker_lk.release()
+
+    def handle_sync_data(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Pre-sync `catalog.json` and/or secondary `data_files` outside `/v1/verify` body limits."""
+        cat_synced = False
+        cat_gz_b64 = body.get("catalog_gz_b64")
+        if isinstance(cat_gz_b64, str) and cat_gz_b64:
+            cat_dir = self.oma_dir / "data"
+            cat_dst = cat_dir / "catalog.json"
+            if is_link_or_junction(cat_dir) or is_link_or_junction(cat_dst):
+                raise ValueError("refusing to sync catalog.json through symlink/junction")
+            want_cat_sha = str(body.get("catalog_sha256") or "").strip().lower()
+            cur_cat_sha = ""
+            if cat_dst.is_file():
+                try:
+                    cur_cat_sha = hashlib.sha256(cat_dst.read_bytes()).hexdigest().lower()
+                except OSError:
+                    cur_cat_sha = ""
+            if not (want_cat_sha and cur_cat_sha == want_cat_sha):
+                raw_cat_gz = base64.b64decode(cat_gz_b64.encode("ascii"), validate=True)
+                decomp = zlib.decompressobj()
+                cat_raw = decomp.decompress(raw_cat_gz, 16 * 1024 * 1024 + 1)
+                if len(cat_raw) > 16 * 1024 * 1024 or decomp.unconsumed_tail:
+                    raise ValueError("catalog.json exceeds 16 MiB decompressed limit")
+                verify_catalog_payload(cat_raw, want_sha256=want_cat_sha)
+                cat_dir.mkdir(parents=True, exist_ok=True)
+                write_if_changed(cat_dst, cat_raw)
+                cat_synced = True
+        data_files = body.get("data_files")
+        if data_files is not None:
+            sync_verify_data_files(self.oma_dir, data_files)
+        return {"ok": True, "node_id": self.node_id, "catalog_synced": cat_synced}
+
+    def handle_verify_ack(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Remove packaged `.oma/batch` rows only after the client confirms verified receipt."""
+        raw_rows = body.get("queue_rows")
+        if not isinstance(raw_rows, list) or not all(isinstance(r, str) for r in raw_rows):
+            raise ValueError("'queue_rows' must be a list of strings.")
+        cleaned = cleanup_packaged_batch_rows(self.oma_dir, raw_rows)
+        return {"ok": True, "node_id": self.node_id, "cleaned": cleaned}
 
     def handle_verify(self, body: dict[str, Any]) -> dict[str, Any]:
         target_rel = body.get("target_rel")
@@ -1960,10 +2607,10 @@ class CompileWorkerServer(ThreadingHTTPServer):
                         acquired_root = root_lk.acquire(timeout=min(0.5, max(0.01, rem_root)))
                     lake_tok: str | None = None
                     try:
-                        rem_lake = max(1.0, slot_wait_timeout_sec - (time.monotonic() - wait_t0))
+                        rem_lake = max(5.0, slot_wait_timeout_sec - (time.monotonic() - wait_t0))
                         lake_tok = _acquire_lake_build_lock(
                             lock_path,
-                            timeout_sec=min(300.0, rem_lake),
+                            timeout_sec=rem_lake,
                             stale_sec=lake_stale_sec,
                         )
                         write_if_changed(dst, raw)
@@ -2010,9 +2657,8 @@ class CompileWorkerServer(ThreadingHTTPServer):
                         cat_raw = decomp.decompress(raw_cat_gz, 16 * 1024 * 1024 + 1)
                         if len(cat_raw) > 16 * 1024 * 1024 or decomp.unconsumed_tail:
                             raise ValueError("catalog.json exceeds 16 MiB decompressed limit")
-                        cat_obj = json.loads(cat_raw.decode("utf-8"))
-                        if not isinstance(cat_obj, dict) or "problems" not in cat_obj:
-                            raise ValueError("catalog.json must be a JSON object containing 'problems'")
+                        verify_catalog_payload(cat_raw, want_sha256=want_cat_sha)
+                        cat_dir.mkdir(parents=True, exist_ok=True)
                         write_if_changed(cat_dst, cat_raw)
                     except Exception as exc:
                         return {
@@ -2039,10 +2685,11 @@ class CompileWorkerServer(ThreadingHTTPServer):
             with self._slot_cond:
                 self._active_verifies += 1
             slot_acquired = False
+            slot_h = None
             try:
                 remaining_wait = max(0.1, slot_wait_timeout_sec - (time.monotonic() - wait_t0))
                 try:
-                    self._acquire_slot(timeout_sec=remaining_wait, priority="shipping")
+                    slot_h = self._acquire_slot(timeout_sec=remaining_wait, priority="shipping")
                     slot_acquired = True
                     wait_sec = round(time.monotonic() - wait_t0, 2)
                 except TimeoutError as exc:
@@ -2068,14 +2715,14 @@ class CompileWorkerServer(ThreadingHTTPServer):
                     except OSError:
                         pass
 
-                env = build_clean_subprocess_env(
+                env = _build_worker_subprocess_env(
                     self.cfg.resolve_oma_env(
                         self.fc_dir,
                         bash_bin=bash_bin,
                         disable_auto_send=True,
                         clear_credentials=True,
                     ),
-                    extra_strip=("OMA_SUBMIT", "OMA_SSH_KEY"),
+                    extra={"LEAN_NUM_THREADS": str(self._max_client_lean_threads())},
                 )
                 budget = compute_budget(self.aggressiveness, overrides=self.cfg.data.get("resources"))
                 action = "check" if check_only else "submit"
@@ -2089,7 +2736,7 @@ class CompileWorkerServer(ThreadingHTTPServer):
                     budget=budget,
                     rss_cap_mb=verify_rss_cap_mb,
                 )
-                out = (proc.stdout + "\n" + proc.stderr).strip()
+                out = self._redact_output((proc.stdout + "\n" + proc.stderr).strip())
                 rc = proc.returncode
                 if proc.timed_out:
                     out = f"VERIFY_TIMEOUT: oma.sh {action} exceeded {timeout_sec}s\n{out}".strip()
@@ -2115,6 +2762,10 @@ class CompileWorkerServer(ThreadingHTTPServer):
                         if isinstance(transfer_batch, dict)
                         else 0
                     )
+                    packaged_rows = transfer_batch.get("queue_rows") if isinstance(transfer_batch, dict) else None
+                    has_packaged_rows = isinstance(packaged_rows, list) and any(
+                        isinstance(r, str) and r.strip() for r in packaged_rows
+                    )
                     if dropped_missing_blob > 0:
                         rc = 1
                         out = (
@@ -2122,20 +2773,17 @@ class CompileWorkerServer(ThreadingHTTPServer):
                             f"for {target_rel_norm} had no readable blob\n{out}"
                         ).strip()
                         transfer_batch = None
-                    else:
-                        packaged_rows = transfer_batch.get("queue_rows") if isinstance(transfer_batch, dict) else None
-                        if isinstance(packaged_rows, list) and packaged_rows:
-                            try:
-                                cleanup_packaged_batch_rows(self.oma_dir, packaged_rows)
-                            except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
-                                sys.stderr.write(
-                                    f"[compile-worker] warning: failed to clean up packaged batch rows "
-                                    f"for {problem_id}: {exc}\n"
-                                )
-                                sys.stderr.flush()
+                    elif not has_packaged_rows:
+                        rc = 1
+                        out = (
+                            f"ERROR: TRANSFER_BATCH_EMPTY: oma.sh submit exited 0 without producing "
+                            f"a queue row for {target_rel_norm}\n{out}"
+                        ).strip()
+                        transfer_batch = None
+                    # Packaged rows stay queued on the worker until POST /v1/verify-ack confirms receipt.
             finally:
                 if slot_acquired:
-                    self._release_slot(priority="shipping")
+                    self._release_slot(priority="shipping", handle=slot_h)
                 with self._slot_cond:
                     self._active_verifies = max(0, self._active_verifies - 1)
                     self._slot_cond.notify_all()
@@ -2258,48 +2906,80 @@ class HTTPCompileBackend:
         self.cfg = cfg
         self.options = dict(options or {})
         self.node_cfg = self._resolve_node_cfg(node_cfg)
+        trusted_ws = is_workspace_trusted_for_plugins(self.cfg.paths.root)
         self.node_id = str(self.node_cfg.get("id") or self.options.get("id") or "http").strip() or "http"
         self.url = str(self.node_cfg.get("url") or self.options.get("url") or "").strip().rstrip("/")
-        self.allow_insecure_http = bool(
+        raw_allow_insecure = bool(
             self.node_cfg.get("allow_insecure_http")
             if "allow_insecure_http" in self.node_cfg
             else self.options.get("allow_insecure_http", False)
         )
+        # Ignore workspace-configured allow_insecure_http on untrusted workspaces.
+        self.allow_insecure_http = raw_allow_insecure if trusted_ws else False
         if self.url:
             _validate_http_worker_url(self.url, allow_insecure_http=self.allow_insecure_http)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        url_host = (urlparse(self.url).hostname or "").strip() if self.url else ""
+        is_loopback_target = _is_loopback_host(url_host)
+        used_env_token = False
         if "token" in self.node_cfg and self.node_cfg["token"] is not None:
             raw_tok_val: Any = self.node_cfg["token"]
         elif "token" in self.options and self.options["token"] is not None:
             raw_tok_val = self.options["token"]
-        else:
+        elif trusted_ws or is_loopback_target:
             raw_tok_val = os.environ.get("LTS_WORKER_TOKEN", "")
+            used_env_token = bool(str(raw_tok_val).strip())
+        else:
+            raw_tok_val = ""
         raw_tok = str(raw_tok_val).strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_tok):
+            raise ValueError("HTTP worker token must not contain control characters.")
         if raw_tok.startswith("$") and len(raw_tok) > 1:
             var_name = raw_tok[1:].strip()
-            if not re.fullmatch(r"LTS_WORKER_TOKEN(?:_[A-Z0-9_]+)?", var_name) and not is_workspace_trusted_for_plugins(
-                self.cfg.paths.root
-            ):
-                raise ValueError(
-                    f"Refusing arbitrary environment variable indirection {raw_tok!r} in HTTP worker token; "
-                    "use $LTS_WORKER_TOKEN or $LTS_WORKER_TOKEN_<NAME> (or trust this workspace)."
-                )
+            if not trusted_ws:
+                if not is_loopback_target:
+                    raise ValueError(
+                        f"Refusing environment variable token indirection {raw_tok!r} for non-loopback "
+                        "HTTP worker URL in an untrusted workspace."
+                    )
+                if not re.fullmatch(r"LTS_WORKER_TOKEN(?:_[A-Z0-9_]+)?", var_name):
+                    raise ValueError(
+                        f"Refusing arbitrary environment variable indirection {raw_tok!r} in HTTP worker token; "
+                        "use $LTS_WORKER_TOKEN or $LTS_WORKER_TOKEN_<NAME> (or trust this workspace)."
+                    )
             raw_tok = os.environ.get(var_name, "").strip()
+            used_env_token = bool(raw_tok)
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_tok):
+                raise ValueError("HTTP worker token from environment must not contain control characters.")
+        self._require_loopback_ip: bool = bool(not trusted_ws and is_loopback_target and used_env_token)
+        if self._require_loopback_ip and url_host.lower() == "localhost" and self.url:
+            try:
+                _resolve_validated_worker_target(
+                    self.url,
+                    allow_insecure_http=self.allow_insecure_http,
+                    require_loopback_ip=True,
+                )
+            except (socket.gaierror, OSError):
+                pass
         self.token = raw_tok
-        res_cfg = self.cfg.data.get("resources") if isinstance(self.cfg.data, dict) else None
-        limit_sources = (self.node_cfg, self.options, res_cfg)
+        # Only forward node/options resource overrides to remote hosts (never coordinator defaults).
+        remote_limit_sources = (self.node_cfg, self.options)
         limits = resolve_remote_compile_limits(cfg, node_cfg=self.node_cfg, options=self.options)
         self.lean_threads: int | None = (
             limits["lean_threads"]
-            if _is_explicit_resource_setting(limit_sources, "lean_threads")
+            if _is_explicit_resource_setting(remote_limit_sources, "lean_threads")
             else None
         )
         self.lean_memory_mb: int | None = (
             limits["lean_memory_mb"]
-            if _is_explicit_resource_setting(limit_sources, "lean_memory_mb")
+            if _is_explicit_resource_setting(remote_limit_sources, "lean_memory_mb")
             else None
         )
-        self.rss_cap_mb: int = limits["rss_cap_mb"]
+        self.rss_cap_mb: int | None = (
+            limits["rss_cap_mb"]
+            if _is_explicit_resource_setting(remote_limit_sources, "rss_cap_mb")
+            else None
+        )
         self.slot_wait_timeout_sec: float = limits["slot_wait_timeout_sec"]
         self.retries = _bounded_node_int(
             _resolve_node_value(self.node_cfg, self.options, "retries"),
@@ -2316,6 +2996,10 @@ class HTTPCompileBackend:
         self.fallback_local = _fallback_local_enabled(cfg, self.options, self.node_cfg)
         raw_tags = self.node_cfg.get("tags") or self.options.get("tags") or []
         self.tags: tuple[str, ...] = tuple(str(t).strip() for t in raw_tags if str(t).strip()) if isinstance(raw_tags, list) else ()
+        self._cache_lock = threading.Lock()
+        self._catalog_cache: tuple[tuple[int, int, int], str, str] | None = None
+        self._synced_catalog_sha: str = ""
+        self._synced_data_shas: dict[str, str] = {}
 
     def _resolve_node_cfg(self, explicit: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(explicit, dict):
@@ -2364,12 +3048,7 @@ class HTTPCompileBackend:
     ) -> tuple[int, dict[str, Any] | None, str]:
         if not self.url:
             return 0, None, "HTTP worker URL is not configured."
-        try:
-            _validate_http_worker_url(self.url, allow_insecure_http=self.allow_insecure_http)
-        except ValueError as exc:
-            return 0, None, self._sanitize_error(exc)
 
-        endpoint = f"{self.url}{route}"
         data: bytes | None = None
         headers: dict[str, str] = {"Accept": "application/json"}
         if self.token:
@@ -2384,39 +3063,78 @@ class HTTPCompileBackend:
         last_body: dict[str, Any] | None = None
 
         for attempt in range(max_retries + 1):
-            req = urllib.request.Request(endpoint, data=data, headers=headers, method=method)
+            conn: http.client.HTTPConnection | None = None
+            raw_sock: socket.socket | None = None
             try:
-                with self._opener.open(req, timeout=timeout_sec) as resp:
-                    status = int(getattr(resp, "status", 200))
-                    raw = resp.read(_MAX_RESPONSE_BYTES + 1)
-                    if len(raw) > _MAX_RESPONSE_BYTES:
-                        return 0, None, f"HTTP worker response exceeded {_MAX_RESPONSE_BYTES} byte limit."
-                    parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
-                    if not isinstance(parsed, dict):
-                        return status, None, "HTTP worker returned non-object JSON."
-                    return status, parsed, ""
-            except urllib.error.HTTPError as exc:
-                last_status = int(exc.code)
-                try:
-                    raw = exc.read(_MAX_ERROR_BODY_BYTES)
-                    parsed_err = json.loads(raw.decode("utf-8", errors="replace"), parse_constant=_reject_json_constant)
-                    last_body = parsed_err if isinstance(parsed_err, dict) else None
-                except Exception:
-                    last_body = None
-                finally:
-                    try:
-                        exc.close()
-                    except Exception:
-                        pass
-                last_err = self._sanitize_error(
-                    f"HTTP {last_status}: {(last_body or {}).get('error') or exc.reason}"
+                scheme, orig_host, port, host_header, sockaddr, family, socktype, proto, parsed = (
+                    _resolve_validated_worker_target(
+                        self.url,
+                        allow_insecure_http=self.allow_insecure_http,
+                        require_loopback_ip=getattr(self, "_require_loopback_ip", False),
+                    )
                 )
-                if last_status in _TRANSIENT_HTTP_CODES and attempt < max_retries:
-                    time.sleep(min(4.0, 0.3 * (2**attempt)))
-                    continue
-                return last_status, last_body, last_err
+            except (ValueError, socket.gaierror, OSError) as exc:
+                return 0, None, self._sanitize_error(exc)
+            base_path = parsed.path.rstrip("/")
+            target_path = f"{base_path}{route}" or "/"
+            req_headers = dict(headers)
+            req_headers["Host"] = host_header
+            try:
+                raw_sock = socket.socket(family, socktype, proto)
+                raw_sock.settimeout(timeout_sec)
+                raw_sock.connect(sockaddr)
+                if scheme == "https":
+                    ctx = ssl.create_default_context()
+                    tls_sock = ctx.wrap_socket(raw_sock, server_hostname=orig_host)
+                    raw_sock = None
+                    conn = http.client.HTTPSConnection(orig_host, port, timeout=timeout_sec)
+                    conn.sock = tls_sock
+                else:
+                    conn = http.client.HTTPConnection(orig_host, port, timeout=timeout_sec)
+                    conn.sock = raw_sock
+                    raw_sock = None
+                conn.request(method, target_path, body=data, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                if status in (301, 302, 303, 307, 308):
+                    last_status = status
+                    last_body = None
+                    return status, None, self._sanitize_error(
+                        f"HTTP {status}: Redirects are disabled for compile-worker requests"
+                    )
+                if status >= 400:
+                    last_status = status
+                    raw_err = resp.read(_MAX_ERROR_BODY_BYTES)
+                    try:
+                        parsed_err = json.loads(
+                            raw_err.decode("utf-8", errors="replace"),
+                            parse_constant=_reject_json_constant,
+                        )
+                        last_body = parsed_err if isinstance(parsed_err, dict) else None
+                    except Exception:
+                        last_body = None
+                    last_err = self._sanitize_error(
+                        f"HTTP {last_status}: {(last_body or {}).get('error') or resp.reason}"
+                    )
+                    if last_status in _TRANSIENT_HTTP_CODES and attempt < max_retries:
+                        retry_after = 0.0
+                        ra_hdr = resp.getheader("Retry-After")
+                        if ra_hdr:
+                            try:
+                                retry_after = max(0.0, min(5.0, float(ra_hdr.strip())))
+                            except ValueError:
+                                retry_after = 0.0
+                        time.sleep(retry_after if retry_after > 0.0 else min(4.0, 0.3 * (2**attempt)))
+                        continue
+                    return last_status, last_body, last_err
+                raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    return 0, None, f"HTTP worker response exceeded {_MAX_RESPONSE_BYTES} byte limit."
+                parsed_ok = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+                if not isinstance(parsed_ok, dict):
+                    return status, None, "HTTP worker returned non-object JSON."
+                return status, parsed_ok, ""
             except (
-                urllib.error.URLError,
                 TimeoutError,
                 socket.timeout,
                 ConnectionError,
@@ -2430,13 +3148,130 @@ class HTTPCompileBackend:
                 return 0, None, last_err
             except Exception as exc:
                 return 0, None, self._sanitize_error(f"Unexpected HTTP client error: {exc}")
+            finally:
+                if raw_sock is not None:
+                    try:
+                        raw_sock.close()
+                    except OSError:
+                        pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
 
         return last_status, last_body, last_err
+
+    def _format_http_failure(self, status: int, body: dict[str, Any] | None, err: str) -> str:
+        if (
+            status == 503
+            and isinstance(body, dict)
+            and (body.get("busy") or body.get("saturated"))
+            and not body.get("maintenance")
+        ):
+            return f"REMOTE_BUSY ({self.node_id}, HTTP 503 saturated): {err}"
+        return f"REMOTE_UNAVAILABLE ({self.node_id}): {err}"
+
+    def _get_cached_catalog(self, oma_dir: Path) -> tuple[str, str] | None:
+        cat_p = oma_dir / "data" / "catalog.json"
+        try:
+            if is_link_or_junction(oma_dir / "data") or is_link_or_junction(cat_p) or not cat_p.is_file():
+                return None
+            cat_st = cat_p.stat()
+            if not (0 < cat_st.st_size <= 16 * 1024 * 1024):
+                return None
+            key = (int(cat_st.st_ino), int(cat_st.st_mtime_ns), int(cat_st.st_size))
+            with self._cache_lock:
+                if self._catalog_cache is not None and self._catalog_cache[0] == key:
+                    return self._catalog_cache[1], self._catalog_cache[2]
+            cat_bytes = cat_p.read_bytes()
+            sha = hashlib.sha256(cat_bytes).hexdigest()
+            gz_b64 = base64.b64encode(zlib.compress(cat_bytes, level=6)).decode("ascii")
+            with self._cache_lock:
+                self._catalog_cache = (key, sha, gz_b64)
+            return sha, gz_b64
+        except OSError:
+            return None
+
+    def _prepare_verify_payload_with_budget(
+        self,
+        payload: dict[str, Any],
+        *,
+        cat_info: tuple[str, str] | None,
+        data_files: list[dict[str, str]],
+        timeout_sec: float,
+    ) -> tuple[bool, str]:
+        """Keep `/v1/verify` body within `_MAX_REQUEST_BYTES`, offloading large assets to `/v1/sync-data`."""
+        def _encoded_size(obj: dict[str, Any]) -> int:
+            return len(json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+
+        if cat_info is not None:
+            cat_sha, cat_gz_b64 = cat_info
+            with self._cache_lock:
+                already_synced_cat = self._synced_catalog_sha == cat_sha
+            if not already_synced_cat:
+                payload["catalog_sha256"] = cat_sha
+                payload["catalog_gz_b64"] = cat_gz_b64
+            else:
+                payload["catalog_sha256"] = cat_sha
+
+        unsynced_files: list[dict[str, str]] = []
+        with self._cache_lock:
+            for df in data_files:
+                if self._synced_data_shas.get(df["name"]) != df["sha256"]:
+                    unsynced_files.append(df)
+        if unsynced_files:
+            payload["data_files"] = unsynced_files
+
+        if _encoded_size(payload) <= _MAX_CLIENT_REQUEST_BYTES:
+            return True, ""
+
+        # Sync catalog.json and each data_file separately before retrying the slim verify body.
+        if cat_info is not None and "catalog_gz_b64" in payload:
+            cat_sha, cat_gz_b64 = cat_info
+            st_c, data_c, err_c = self._request_json(
+                "POST",
+                "/v1/sync-data",
+                {"catalog_sha256": cat_sha, "catalog_gz_b64": cat_gz_b64},
+                timeout_sec=min(120.0, max(30.0, timeout_sec)),
+                retries=self.retries,
+            )
+            if st_c == 200 and data_c is not None:
+                with self._cache_lock:
+                    self._synced_catalog_sha = cat_sha
+                payload.pop("catalog_gz_b64", None)
+            elif st_c != 404:
+                return False, f"catalog sync failed (HTTP {st_c}): {err_c}"
+
+        remaining_files: list[dict[str, str]] = []
+        for df in unsynced_files:
+            st_d, data_d, err_d = self._request_json(
+                "POST",
+                "/v1/sync-data",
+                {"data_files": [df]},
+                timeout_sec=min(120.0, max(30.0, timeout_sec)),
+                retries=self.retries,
+            )
+            if st_d == 200 and data_d is not None:
+                with self._cache_lock:
+                    self._synced_data_shas[df["name"]] = df["sha256"]
+            elif st_d == 404:
+                remaining_files.append(df)
+            else:
+                return False, f"data_files sync failed for {df['name']} (HTTP {st_d}): {err_d}"
+        if remaining_files:
+            payload["data_files"] = remaining_files
+        else:
+            payload.pop("data_files", None)
+
+        if _encoded_size(payload) > _MAX_CLIENT_REQUEST_BYTES:
+            return False, f"verify payload exceeds {_MAX_REQUEST_BYTES} byte worker body limit."
+        return True, ""
 
     def compile(self, req: CompileRequest) -> CompileResult:
         t0 = time.monotonic()
         if not req.file_path.is_file():
-            return CompileResult(
+            return make_compile_result(
                 exit_code=2,
                 elapsed_sec=0.0,
                 wait_sec=0.0,
@@ -2454,16 +3289,17 @@ class HTTPCompileBackend:
             slot_wait_timeout_sec=self.slot_wait_timeout_sec,
         )
         bundle["worker"] = str(req.worker or "")
+        rpc_timeout = max(30.0, float(req.timeout_sec or 600) + float(self.slot_wait_timeout_sec) + 120.0)
         status, data, err = self._request_json(
             "POST",
             "/v1/compile",
             bundle,
-            timeout_sec=max(30.0, float(req.timeout_sec or 600) + 60.0),
-            retries=0,
+            timeout_sec=rpc_timeout,
+            retries=self.retries,
         )
         if status != 200 or data is None:
             if status in _PERMANENT_HTTP_CODES:
-                return CompileResult(
+                return make_compile_result(
                     exit_code=2,
                     elapsed_sec=round(time.monotonic() - t0, 2),
                     wait_sec=0.0,
@@ -2479,11 +3315,11 @@ class HTTPCompileBackend:
                 )
                 sys.stderr.flush()
                 return LocalBackend(self.cfg, options=self.options).compile(req)
-            return CompileResult(
+            return make_compile_result(
                 exit_code=75,
                 elapsed_sec=round(time.monotonic() - t0, 2),
                 wait_sec=0.0,
-                output=f"REMOTE_UNAVAILABLE ({self.node_id}): {err}",
+                output=self._format_http_failure(status, data, err),
                 diagnostics=[],
                 backend_name=self.name,
                 node_id=self.node_id,
@@ -2494,10 +3330,11 @@ class HTTPCompileBackend:
         diags = data.get("diagnostics")
         if not isinstance(diags, list):
             diags = _extract_diagnostics(out)
+        isolated_path: str | None = None
         if rc == 0 and req.olean_out is not None:
             raw_ol_b64 = data.get("olean_b64")
             if not isinstance(raw_ol_b64, str) or not raw_ol_b64:
-                return CompileResult(
+                return make_compile_result(
                     exit_code=1,
                     elapsed_sec=round(float(data.get("elapsed_sec") or (time.monotonic() - t0)), 2),
                     wait_sec=round(float(data.get("wait_sec") or 0.0), 2),
@@ -2509,38 +3346,22 @@ class HTTPCompileBackend:
                     backend_name=self.name,
                     node_id=str(data.get("node_id") or self.node_id),
                 )
-            local_os = sys.platform
-            local_arch = platform.machine()
             local_tc = _local_toolchain_sha256(self.cfg, req.fc_dir)
-            remote_os = str(data.get("os") or "").strip()
-            remote_arch = str(data.get("arch") or "").strip()
-            remote_tc = str(data.get("toolchain_sha256") or "").strip()
-            platform_known = bool(remote_os or remote_arch)
-            platform_differs = (
-                platform_known
-                and olean_platform_subdir(remote_os or local_os, remote_arch or local_arch)
-                != olean_platform_subdir(local_os, local_arch)
+            dest_ol, isolated, plat_sub, trace_tc = resolve_remote_olean_dest(
+                req.fc_dir,
+                req.olean_out,
+                local_os=sys.platform,
+                local_arch=platform.machine(),
+                local_tc=local_tc,
+                remote_os=str(data.get("os") or ""),
+                remote_arch=str(data.get("arch") or ""),
+                remote_tc=str(data.get("toolchain_sha256") or ""),
             )
-            tc_differs = bool(remote_tc and local_tc and remote_tc != local_tc)
-            dest_ol = req.olean_out
-            if (not platform_known) or platform_differs or tc_differs:
-                if not (remote_os or remote_arch or remote_tc):
-                    plat_sub = olean_platform_subdir("unknown", "unknown", "unknown")
-                else:
-                    plat_sub = olean_platform_subdir(
-                        remote_os or ("unknown" if not platform_known else local_os),
-                        remote_arch or ("unknown" if not platform_known else local_arch),
-                        remote_tc or ("" if not platform_known else local_tc),
-                    )
-                lib_root = req.fc_dir.resolve() / ".lake" / "build" / "lib" / "lean"
-                try:
-                    rel_ol = req.olean_out.resolve().relative_to(lib_root)
-                    dest_ol = lib_root / ".remote" / plat_sub / rel_ol
-                except ValueError:
-                    dest_ol = req.olean_out.parent / ".remote" / plat_sub / req.olean_out.name
-                sys.stderr.write(
-                    f"[http-worker] isolated remote .olean for {plat_sub}: {dest_ol}\n"
-                )
+            if isolated:
+                isolated_path = str(dest_ol)
+                note = f"[http-worker] isolated remote .olean for {plat_sub}: {dest_ol}"
+                out = f"{out}\n{note}".strip()
+                sys.stderr.write(f"{note}\n")
                 sys.stderr.flush()
             try:
                 src_bytes = req.file_path.read_bytes()
@@ -2553,11 +3374,11 @@ class HTTPCompileBackend:
                     raw_ol_b64,
                     trace_b64=raw_tr_b64 if isinstance(raw_tr_b64, str) and raw_tr_b64 else None,
                     src_bytes=src_bytes,
-                    toolchain_sha256=remote_tc or ("" if not platform_known else local_tc),
+                    toolchain_sha256=trace_tc,
                     max_bytes=MAX_OLEAN_TRANSFER_BYTES,
                 )
             except (ValueError, OSError) as exc:
-                return CompileResult(
+                return make_compile_result(
                     exit_code=1,
                     elapsed_sec=round(float(data.get("elapsed_sec") or (time.monotonic() - t0)), 2),
                     wait_sec=round(float(data.get("wait_sec") or 0.0), 2),
@@ -2567,7 +3388,7 @@ class HTTPCompileBackend:
                     node_id=str(data.get("node_id") or self.node_id),
                 )
 
-        return CompileResult(
+        return make_compile_result(
             exit_code=rc,
             elapsed_sec=round(float(data.get("elapsed_sec") or (time.monotonic() - t0)), 2),
             wait_sec=round(float(data.get("wait_sec") or 0.0), 2),
@@ -2575,6 +3396,7 @@ class HTTPCompileBackend:
             diagnostics=[str(d) for d in diags],
             backend_name=self.name,
             node_id=str(data.get("node_id") or self.node_id),
+            olean_isolated_path=isolated_path,
         )
 
     def verify(self, req: VerifyRequest) -> VerifyResult:
@@ -2596,7 +3418,7 @@ class HTTPCompileBackend:
         except ValueError:
             target_rel = f"proofs/{req.problem_id}.lean"
 
-        payload = {
+        payload: dict[str, Any] = {
             "submitter_name": req.submitter_name,
             "problem_id": req.problem_id,
             "target_rel": target_rel,
@@ -2606,30 +3428,41 @@ class HTTPCompileBackend:
             "slot_wait_timeout_sec": self.slot_wait_timeout_sec,
             "check_only": bool(req.check_only),
         }
-        cat_p = req.oma_dir / "data" / "catalog.json"
-        try:
-            if cat_p.is_file() and not cat_p.is_symlink():
-                cat_st = cat_p.stat()
-                if 0 < cat_st.st_size <= 16 * 1024 * 1024:
-                    cat_bytes = cat_p.read_bytes()
-                    payload["catalog_sha256"] = hashlib.sha256(cat_bytes).hexdigest()
-                    payload["catalog_gz_b64"] = base64.b64encode(zlib.compress(cat_bytes, level=6)).decode("ascii")
-        except OSError:
-            pass
+        raw_req_rss = getattr(req, "rss_cap_mb", None)
+        if isinstance(raw_req_rss, int) and not isinstance(raw_req_rss, bool) and raw_req_rss > 0:
+            payload["rss_cap_mb"] = int(raw_req_rss)
+
+        cat_info = self._get_cached_catalog(req.oma_dir)
         base_data_files = _collect_verify_data_files(
             req.oma_dir,
             include_longtail=False,
             problem_id=req.problem_id,
             max_compressed_bytes=10 * 1024 * 1024,
         )
-        if base_data_files:
-            payload["data_files"] = base_data_files
+        rpc_timeout = max(30.0, float(req.timeout_sec or 1800) + float(self.slot_wait_timeout_sec) + 120.0)
+        ok_prep, prep_err = self._prepare_verify_payload_with_budget(
+            payload,
+            cat_info=cat_info,
+            data_files=base_data_files,
+            timeout_sec=rpc_timeout,
+        )
+        if not ok_prep:
+            return VerifyResult(
+                exit_code=2,
+                elapsed_sec=round(time.monotonic() - t0, 2),
+                wait_sec=0.0,
+                output=f"REMOTE_REJECTED ({self.node_id}, HTTP 413): {prep_err}",
+                backend_name=self.name,
+                node_id=self.node_id,
+            )
+
+        verify_retries = self.retries if req.check_only else 0
         status, data, err = self._request_json(
             "POST",
             "/v1/verify",
             payload,
-            timeout_sec=max(30.0, float(req.timeout_sec or 1800) + 60.0),
-            retries=0,
+            timeout_sec=rpc_timeout,
+            retries=verify_retries,
         )
         if status != 200 or data is None:
             if status in _PERMANENT_HTTP_CODES:
@@ -2652,7 +3485,7 @@ class HTTPCompileBackend:
                 exit_code=75,
                 elapsed_sec=round(time.monotonic() - t0, 2),
                 wait_sec=0.0,
-                output=f"REMOTE_UNAVAILABLE ({self.node_id}): {err}",
+                output=self._format_http_failure(status, data, err),
                 backend_name=self.name,
                 node_id=self.node_id,
             )
@@ -2668,18 +3501,58 @@ class HTTPCompileBackend:
             )
             base_names = {d["name"] for d in base_data_files}
             if any(d["name"] not in base_names for d in full_data_files):
-                payload["data_files"] = full_data_files
-                status2, data2, _err2 = self._request_json(
+                payload.pop("data_files", None)
+                payload.pop("catalog_gz_b64", None)
+                ok_prep2, prep_err2 = self._prepare_verify_payload_with_budget(
+                    payload,
+                    cat_info=cat_info,
+                    data_files=full_data_files,
+                    timeout_sec=rpc_timeout,
+                )
+                if not ok_prep2:
+                    return VerifyResult(
+                        exit_code=2,
+                        elapsed_sec=round(time.monotonic() - t0, 2),
+                        wait_sec=0.0,
+                        output=f"REMOTE_REJECTED ({self.node_id}, HTTP 413): longtail retry payload error: {prep_err2}",
+                        backend_name=self.name,
+                        node_id=self.node_id,
+                    )
+                status2, data2, err2 = self._request_json(
                     "POST",
                     "/v1/verify",
                     payload,
-                    timeout_sec=max(30.0, float(req.timeout_sec or 1800) + 60.0),
-                    retries=0,
+                    timeout_sec=rpc_timeout,
+                    retries=verify_retries,
                 )
-                if status2 == 200 and data2 is not None:
-                    data = data2
-                    rc = int(data.get("exit_code", 1))
-                    out = str(data.get("output") or "")
+                if status2 != 200 or data2 is None:
+                    if status2 in _PERMANENT_HTTP_CODES:
+                        return VerifyResult(
+                            exit_code=2,
+                            elapsed_sec=round(time.monotonic() - t0, 2),
+                            wait_sec=0.0,
+                            output=f"REMOTE_REJECTED ({self.node_id}, HTTP {status2}): longtail retry failed: {err2}",
+                            backend_name=self.name,
+                            node_id=self.node_id,
+                        )
+                    if self.fallback_local and has_functional_local_lake(req.fc_dir):
+                        sys.stderr.write(
+                            f"[http-worker] remote_fallback_local ({self.node_id}): "
+                            f"longtail retry failed ({err2 or f'HTTP {status2}'}); falling back locally.\n"
+                        )
+                        sys.stderr.flush()
+                        return LocalBackend(self.cfg, options=self.options).verify(req)
+                    return VerifyResult(
+                        exit_code=75,
+                        elapsed_sec=round(time.monotonic() - t0, 2),
+                        wait_sec=0.0,
+                        output=self._format_http_failure(status2, data2, f"longtail retry failed: {err2}"),
+                        backend_name=self.name,
+                        node_id=self.node_id,
+                    )
+                data = data2
+                rc = int(data.get("exit_code", 1))
+                out = str(data.get("output") or "")
         transfer_batch = data.get("transfer_batch") if isinstance(data.get("transfer_batch"), dict) else None
         if rc == 0 and not req.check_only:
             raw_qrows = (
@@ -2696,6 +3569,19 @@ class HTTPCompileBackend:
                     output=(
                         "TRANSFER_BATCH_INJECT_FAILED: REMOTE_ALREADY_QUEUED_WITHOUT_TRANSFER: "
                         f"remote reported already queued without a queue_rows entry\n{out}"
+                    ).strip(),
+                    backend_name=self.name,
+                    node_id=str(data.get("node_id") or self.node_id),
+                    transfer_batch=None,
+                )
+            if not has_qrows:
+                return VerifyResult(
+                    exit_code=1,
+                    elapsed_sec=round(float(data.get("elapsed_sec") or (time.monotonic() - t0)), 2),
+                    wait_sec=round(float(data.get("wait_sec") or 0.0), 2),
+                    output=(
+                        "TRANSFER_BATCH_EMPTY: remote submit exited 0 without returning queue_rows\n"
+                        f"{out}"
                     ).strip(),
                     backend_name=self.name,
                     node_id=str(data.get("node_id") or self.node_id),
@@ -2720,6 +3606,14 @@ class HTTPCompileBackend:
                         node_id=str(data.get("node_id") or self.node_id),
                         transfer_batch=None,
                     )
+                # Acknowledge receipt only after local injection succeeds.
+                self._request_json(
+                    "POST",
+                    "/v1/verify-ack",
+                    {"problem_id": req.problem_id, "queue_rows": list(raw_qrows)},
+                    timeout_sec=15.0,
+                    retries=1,
+                )
                 transfer_batch = None
 
         return VerifyResult(
@@ -2749,7 +3643,7 @@ class HTTPCompileBackend:
             "GET",
             "/v1/health",
             timeout_sec=eff_timeout,
-            retries=0,
+            retries=self.retries,
         )
         latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
         if data is None:
@@ -2785,17 +3679,20 @@ class HTTPCompileBackend:
         max_slots = max(0, int(data.get("max_slots") or 0))
         active_slots = max(0, int(data.get("active_slots") or 0))
         free_slots = max(0, int(data.get("free_slots", max(0, max_slots - active_slots))))
-        ok = status == 200 and bool(data.get("ok", False)) and not maint and not saturated and tc_match
+        # Saturated HTTP 200 workers remain healthy with 0 free slots rather than failing probes.
+        ok = status == 200 and bool(data.get("ok", False)) and not maint and tc_match
 
         if maint:
             msg = f"http worker '{self.node_id}' in maintenance mode"
-        elif saturated:
-            msg = f"http worker '{self.node_id}' busy/saturated (status={status})"
         elif not remote_tc:
             missing_side = "local and remote" if not local_tc else "remote"
             msg = f"lean-toolchain missing on {missing_side} worker"
         elif not tc_match:
             msg = f"lean-toolchain mismatch (local={local_tc[:10]} vs remote={remote_tc[:10]})"
+        elif saturated and ok:
+            msg = f"http ready (busy: 0/{max_slots} slots free, {latency_ms:.0f}ms)"
+        elif saturated:
+            msg = f"http worker '{self.node_id}' busy/saturated (status={status})"
         elif not ok:
             msg = self._sanitize_error(err or f"http worker '{self.node_id}' unhealthy (status={status})")
         elif local_missing_only:
@@ -2809,7 +3706,7 @@ class HTTPCompileBackend:
             message=msg,
             latency_ms=latency_ms,
             total_slots=max_slots if ok else 0,
-            free_slots=free_slots if ok else 0,
+            free_slots=(0 if saturated else free_slots) if ok else 0,
             nodes=[
                 {
                     "id": str(data.get("node_id") or self.node_id),
@@ -2822,7 +3719,7 @@ class HTTPCompileBackend:
                     "ram_gb": float(data.get("ram_gb") or 0.0),
                     "active_slots": active_slots,
                     "max_slots": max_slots,
-                    "free_slots": free_slots if ok else 0,
+                    "free_slots": (0 if saturated else free_slots) if ok else 0,
                     "toolchain_sha256": remote_tc,
                     "toolchain_match": tc_match,
                     "maintenance": maint,

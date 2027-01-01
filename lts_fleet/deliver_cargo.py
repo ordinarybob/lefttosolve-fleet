@@ -12,26 +12,41 @@ from __future__ import annotations
 
 import getpass
 import json
+import math
 import os
+import posixpath
 import re
 import shutil
 import socket
+import stat
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from . import __version__
+from .config import (
+    _TEXT_SECRET_TOKEN_RE,
+    is_link_or_junction,
+    redact_text_secrets,
+    reject_json_constant,
+    which_no_cwd,
+)
+from .lean_syntax import scan_banned_lean_constructs
 
 PACK_REPO = "ordinarybob/lefttosolve-fleet-pack"
 PACK_ISSUE_LABEL = "deliver-cargo"
 PACK_ISSUE_NEW_URL = f"https://github.com/{PACK_REPO}/issues/new"
 MAX_MANUAL_URL_LEN = 6500
+MAX_ISSUE_BODY_BYTES = 262144
 MAX_CARGO_ITEMS = 50
 MAX_ITEM_TITLE_LEN = 180
 MAX_ITEM_SUMMARY_LEN = 400
 MAX_ITEM_CONTENT_LEN = 12000
+MAX_JSON_SCAN_DEPTH = 8
+MAX_JSON_SCAN_NODES = 5000
+MAX_JSON_SCAN_BYTES = 2 * 1024 * 1024
 
 ALLOWED_PACK_URL_HOSTS: frozenset[str] = frozenset(
     {
@@ -57,7 +72,7 @@ ALLOWED_GITHUB_PREFIXES: tuple[str, ...] = (
 )
 
 _BINARY_SUFFIXES: frozenset[str] = frozenset(
-    {".gif", ".png", ".jpg", ".jpeg", ".ico", ".svg", ".whl", ".zip", ".gz", ".tar", ".pdf"}
+    {".gif", ".png", ".jpg", ".jpeg", ".ico", ".whl", ".zip", ".gz", ".tar", ".pdf"}
 )
 _SKIP_WALK_DIRS: frozenset[str] = frozenset({".git", "__pycache__", ".venv", "venv", ".pytest_cache"})
 _GENERIC_HOST_TOKENS: frozenset[str] = frozenset(
@@ -86,47 +101,91 @@ _STRICT_DOC_PREFIXES: tuple[str, ...] = (
     "docs/releases/",
     "docs/LEAN4_PATTERNS.md",
     "docs/FLEET_SOP.md",
+    "docs/ANTI_PATTERNS.md",
     "docs/LOCAL_PATTERNS.md",
     "docs/LOCAL_SOP_NOTES.md",
+    "docs/LOCAL_ANTI_PATTERNS.md",
     "prompts/",
 )
 _REL_WORKERS_TOKEN = ".." + "/workers/"
-_REL_WORKERS_RE = re.compile(r"\.\./" + r"workers/")
+REL_WORKERS_TOKEN = _REL_WORKERS_TOKEN
+_REL_WORKERS_RE = re.compile(r"\.\.[/\\]" + r"workers[/\\]")
 _SYNTHETIC_KEY_TEST_RE = re.compile(r"BEGIN OPENSSH PRIVATE KEY-----\\nabc")
+_SYNTHETIC_TOKEN_TEST_LIT = "ghp_" + "1234567890abcdef"
+_METADATA_BLOCKLIST_IPS: frozenset[str] = frozenset({"169.254.169.254", "169.254.170.2", "fd00:ec2::254"})
+_SYNTHETIC_TEST_UNC_PATHS: frozenset[str] = frozenset(
+    {"\\\\server\\share\\", "\\\\evil-server\\share\\", "\\\\127.0.0.1\\nonexistent\\"}
+)
+_LINUXBREW_PREFIX = "/home/linuxbrew/"
 
 LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("windows_users_path", re.compile(r"[A-Za-z]:\\+Users\\+", re.I)),
+    ("windows_users_path", re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z]:[/\\]+Users[/\\]+", re.I)),
     ("posix_users_path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
     ("posix_home_path", re.compile(r"/home/[A-Za-z0-9._-]+/")),
+    ("unc_path", re.compile(r"(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+\\")),
     (
         "private_lan_ip",
-        re.compile(r"\b(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|192\.168|10\.\d{1,3})\.\d{1,3}\.\d{1,3}\b"),
+        re.compile(
+            r"\b(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|192\.168|"
+            r"172\.(?:1[6-9]|2\d|3[01])|169\.254|10\.\d{1,3})\.\d{1,3}\.\d{1,3}\b"
+        ),
+    ),
+    (
+        "private_ipv6",
+        re.compile(r"(?<![A-Za-z0-9:])(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]{2,}", re.I),
     ),
     ("workspace_worker_rel_link", _REL_WORKERS_RE),
     ("private_key_header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
-    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
-    ("openai_key", re.compile(r"\bsk-(?!ant-)[A-Za-z0-9_-]{20,}\b")),
-    ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
-    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}(?![A-Za-z0-9])")),
+    ("github_pat", re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9])")),
+    ("openai_key", re.compile(r"(?<![A-Za-z0-9])sk-(?!ant-)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9])")),
+    ("anthropic_key", re.compile(r"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9])")),
+    ("aws_access_key", re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("secret_token", _TEXT_SECRET_TOKEN_RE),
 )
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_EXEMPT_EMAIL_DOMAINS: tuple[str, ...] = ("example.com", "example.org", "users.noreply.github.com")
+_EXEMPT_EMAIL_DOMAINS: tuple[str, ...] = (
+    "example.com",
+    "example.org",
+    "example.net",
+    "example.invalid",
+    "users.noreply.github.com",
+)
 SUBMISSION_EXTRA_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email_address", EMAIL_RE),
 )
 
-_WINDOWS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:\\+[A-Za-z0-9._-]+")
-_WINDOWS_ABS_FULL_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:\\+[^\s\"'`<>|)\]]+")
-_WINDOWS_USERS_FULL_RE = re.compile(r"[A-Za-z]:\\+Users\\+[^\s\"'`<>|)\]]+", re.I)
-_POSIX_HOME_FULL_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/[^\s\"'`<>|)\]]*")
+_WINDOWS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z]:[/\\]+[A-Za-z0-9._-]+")
+WINDOWS_ABS_PATH_RE = _WINDOWS_ABS_PATH_RE
+_WINDOWS_ABS_FULL_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z]:[/\\]+[^\s\"'`<>|)\]]+")
+_WINDOWS_USERS_FULL_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z]:[/\\]+Users[/\\]+[^\s\"'`<>|)\]]+", re.I)
+_POSIX_HOME_FULL_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/(?:(?!\\[nrt])[^\s\"'`<>|)\]])*")
 _PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.S,
 )
 _PLUGIN_PATH_RE = re.compile(r"(?i)\bplugins/[a-z0-9_.-]+\.py\b")
-_HIDDEN_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+_HIDDEN_UNICODE_RE = re.compile(
+    r"[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\u2800\u3164\ufeff\U000e0000-\U000e007f]"
+)
+
+_DANGEROUS_SHELL_RE = re.compile(
+    r"\b(?:curl|wget)\s+[^\n]*\|\s*(?:ba|z|da)?sh\b|"
+    r"\bcurl\s+[^\n]*(?:--data|-d\b|--form|-F\b|--upload-file|-T\b)|"
+    r"\b(?:Invoke-WebRequest|iwr)\b[^\n]*\|\s*(?:Invoke-Expression|iex)\b|"
+    r"\b(?:Invoke-Expression|iex)\b|"
+    r"\bcertutil\b|"
+    r"\b(?:bash|sh|python3?)\s+-c\b|"
+    r"\b(?:nc|netcat|scp)\b|"
+    r"powershell[^\n]*-enc(?:odedcommand)?\b|"
+    r"\brm\s+-rf\s+(?:/(?:\s|$)|~|\$HOME\b|\$\{HOME\})|"
+    r"(?:\.ssh/id_|\bid_rsa\b|\bid_ed25519\b|oma_lefttosolve_ed25519|"
+    r"\.aws/credentials|\.netrc\b|\.git-credentials\b|(?<![A-Za-z0-9_])\.env\b|"
+    r"\b(?:GH_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|"
+    r"AWS_SECRET_ACCESS_KEY|LTS_NODE_TOKEN|LTS_WORKER_TOKEN|LTS_ARMADA_ADMIN_TOKEN|LTS_MCP_TOKEN)\b)",
+    re.I,
+)
 
 PROMPT_SAFETY_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
@@ -147,16 +206,7 @@ PROMPT_SAFETY_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "dangerous_shell_command",
-        re.compile(
-            r"\b(?:curl|wget)\s+[^\n]*\|\s*(?:ba|z|da)?sh\b|"
-            r"\bcurl\s+[^\n]*(?:--data|-d\b|--form|-F\b|--upload-file|-T\b)|"
-            r"\b(?:Invoke-WebRequest|iwr)\b[^\n]*\|\s*(?:Invoke-Expression|iex)\b|"
-            r"powershell[^\n]*-enc(?:odedcommand)?\b|"
-            r"\brm\s+-rf\s+/(?:\s|$)|"
-            r"(?:\.ssh/id_|\bid_rsa\b|\bid_ed25519\b|\.aws/credentials|"
-            r"\b(?:GH_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b)",
-            re.I,
-        ),
+        _DANGEROUS_SHELL_RE,
         "References dangerous download/exec, destructive shell, or credential-access commands.",
     ),
 )
@@ -170,33 +220,74 @@ LEAN_WARNING_CONTEXT_RE = re.compile(
 )
 URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
 _MD_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
-_FENCE_RE = re.compile(r"^\s*(?:`{3,}|~{3,})")
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$")
+_FENCE_RE = _FENCE_OPEN_RE
 _CREATE_NO_WINDOW = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0)
 
 _ALLOWED_CATEGORIES: dict[str, tuple[str, str]] = {
     "lean_pattern": ("Lean 4 Pattern", "knowledge/LEAN4_PATTERNS.md"),
     "sop_guardrail": ("SOP Guardrail", "knowledge/FLEET_SOP.md"),
-    "prompt_refinement": ("Prompt Refinement", "prompts/README.md"),
+    "anti_pattern": ("Anti-Pattern", "knowledge/ANTI_PATTERNS.md"),
+    "prompt_refinement": ("Prompt Refinement", "prompts/PROPOSALS.md"),
     "systematization": ("Systematization", "knowledge/FLEET_SOP.md"),
     "telemetry_insight": ("Telemetry Insight", "rules/failure_clusters.json"),
+    "safety_trigger": ("Safety Trigger", "rules/safety_triggers.json"),
     "custom": ("Custom Optimization", "intake/README.md"),
 }
+
+_FAILURE_CLUSTER_SECTIONS: tuple[str, ...] = (
+    "failure_patterns",
+    "python_scratch_patterns",
+    "lean_scratch_patterns",
+)
+
+_SAFETY_TRIGGER_EXPORT_KEYS: tuple[str, ...] = (
+    "target_id",
+    "scope",
+    "harness",
+    "model",
+    "trigger_type",
+    "incident_count",
+    "updated_utc",
+    "ttl_days",
+)
+_MAX_LEDGER_ANTI_PATTERN_DRAFTS = 8
+_MAX_ANOMALY_ANTI_PATTERN_DRAFTS = 6
+_MAX_FAILED_ANTI_PATTERN_DRAFTS = 6
+_MAX_DOC_READ_BYTES = 512 * 1024
+_MAX_FAILED_JSON_SCAN = 200
+_MAX_FAILED_JSON_BYTES = 128 * 1024
+_MAX_ANOMALIES_READ_BYTES = 2 * 1024 * 1024
+_MAX_LEDGER_READ_BYTES = 4 * 1024 * 1024
+_ALLOWED_BUNDLE_TYPES: frozenset[str] = frozenset({"single", "atomic", "batch"})
+_ALLOWED_SEVERITIES: frozenset[str] = frozenset({"info", "warn", "error"})
+_DYNAMIC_ROUTE_PARENTS: frozenset[str] = frozenset(
+    {"problem", "problems", "worker", "workers", "claim", "claims", "target", "targets"}
+)
+_FAILED_REASON_CODE_RE = re.compile(r"^(?=[A-Z0-9_]*[A-Z])[A-Z0-9_]{2,64}$")
+_FAILED_STATUS_CODE_RE = re.compile(r"^[a-z_]{2,48}$")
+_LEAN_CODE_LIKE_RE = re.compile(
+    r":=|\b(?:theorem|lemma|example|axiom|unsafe|native_decide|sorryAx)\b|\bdef\s+[A-Za-z0-9_']+\s*[:(]",
+    re.I,
+)
 
 
 def _token_boundary_re(token: str, *, case_insensitive: bool = True) -> re.Pattern[str]:
     flags = re.I if case_insensitive else 0
-    return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])", flags)
+    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(token) + r"(?![A-Za-z0-9])", flags)
 
 
 def _discover_workspace_plugin_terms(workspace_root: Path | None) -> list[str]:
     if workspace_root is None:
         return []
     plugins_dir = Path(workspace_root) / "plugins"
-    if not plugins_dir.is_dir():
+    if is_link_or_junction(plugins_dir) or not plugins_dir.is_dir():
         return []
     terms: list[str] = []
     seen: set[str] = set()
     for py_file in sorted(plugins_dir.glob("*.py")):
+        if is_link_or_junction(py_file):
+            continue
         stem = py_file.stem.strip()
         if not stem or stem.startswith("_"):
             continue
@@ -207,6 +298,9 @@ def _discover_workspace_plugin_terms(workspace_root: Path | None) -> list[str]:
                 seen.add(cl)
                 terms.append(c)
     return terms
+
+
+discover_workspace_plugin_terms = _discover_workspace_plugin_terms
 
 
 def derive_runtime_privacy_terms(
@@ -273,10 +367,17 @@ def derive_runtime_privacy_terms(
         deny_candidates.append(Path(repo_root) / ".release_privacy_denylist.txt")
 
     for dp in deny_candidates:
-        if not dp.is_file():
+        if is_link_or_junction(dp.parent) or is_link_or_junction(dp) or not dp.is_file():
             continue
         try:
-            lines = dp.read_text(encoding="utf-8", errors="replace").splitlines()
+            st = dp.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_DOC_READ_BYTES:
+                continue
+            with dp.open("rb") as fh:
+                raw_deny = fh.read(_MAX_DOC_READ_BYTES + 1)
+            if len(raw_deny) > _MAX_DOC_READ_BYTES:
+                continue
+            lines = raw_deny.decode("utf-8", errors="replace").splitlines()
         except OSError:
             continue
         for raw_ln in lines:
@@ -313,12 +414,77 @@ def _list_repo_files(repo_root: Path) -> list[str]:
     return out
 
 
-def _is_exempt_match(rel_path: str, rule: str, line: str) -> bool:
-    if rule == "posix_home_path" and "/home/linuxbrew/" in line:
-        return True
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key detected: {key!r}")
+        obj[key] = val
+    return obj
+
+
+def json_loads_strict_unique(raw_text: str) -> Any:
+    """Parse JSON rejecting non-finite constants and duplicate object keys."""
+    return json.loads(
+        raw_text,
+        parse_constant=reject_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
+def _is_safe_linuxbrew_path(text: str) -> bool:
+    if not text.startswith(_LINUXBREW_PREFIX):
+        return False
+    low = text.lower()
+    if "\\" in text or ".." in low or "%2e" in low or "%5c" in low or "%2f" in low or "\x00" in text:
+        return False
+    tail_low = low[len(_LINUXBREW_PREFIX) :]
+    if "/home/" in tail_low or "/users/" in tail_low:
+        return False
+    decoded = unquote(unquote(low))
+    if "\\" in decoded or ".." in decoded or "\x00" in decoded:
+        return False
+    return True
+
+
+def _is_exempt_match(
+    rel_path: str,
+    rule: str,
+    line: str,
+    match_text: str | None = None,
+) -> bool:
+    if rule == "posix_home_path":
+        if match_text is not None:
+            if not _is_safe_linuxbrew_path(match_text):
+                return False
+            if match_text == _LINUXBREW_PREFIX:
+                brew_hits = [
+                    m.group(0)
+                    for m in _POSIX_HOME_FULL_RE.finditer(line)
+                    if m.group(0).startswith(_LINUXBREW_PREFIX)
+                ]
+                return bool(brew_hits) and all(_is_safe_linuxbrew_path(h) for h in brew_hits)
+            return True
+        hits = list(_POSIX_HOME_FULL_RE.finditer(line))
+        return bool(hits) and all(_is_safe_linuxbrew_path(m.group(0)) for m in hits)
     if rule == "private_key_header" and rel_path.startswith("tests/") and _SYNTHETIC_KEY_TEST_RE.search(line):
         return True
+    if rule in ("private_lan_ip", "private_ipv6") and match_text is not None:
+        if match_text.lower() in _METADATA_BLOCKLIST_IPS and (
+            rel_path.startswith("tests/")
+            or rel_path in ("lts_fleet/config.py", "lts_fleet/service.py", "lts_fleet/deliver_cargo.py")
+        ):
+            return True
+    if rule == "unc_path" and match_text is not None:
+        if rel_path.startswith("tests/") and match_text.lower() in _SYNTHETIC_TEST_UNC_PATHS:
+            return True
+    if rule == "secret_token" and match_text is not None:
+        if rel_path.startswith("tests/") and match_text.startswith(_SYNTHETIC_TOKEN_TEST_LIT):
+            return True
     return False
+
+
+is_exempt_match = _is_exempt_match
 
 
 def _is_exempt_email(email_str: str) -> bool:
@@ -328,20 +494,37 @@ def _is_exempt_email(email_str: str) -> bool:
 
 def is_allowed_pack_url(url_raw: str) -> bool:
     cleaned = str(url_raw or "").rstrip(".,;:!?)")
+    if not cleaned or "\\" in cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return False
+    low_raw = cleaned.lower()
+    if "%2e" in low_raw or "%2f" in low_raw or "%5c" in low_raw:
+        return False
     try:
         parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError:
+        return False
     except Exception:
         return False
-    if parsed.scheme.lower() not in ("http", "https"):
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return False
+    if port not in (None, 443):
         return False
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return False
+    raw_path = parsed.path or "/"
+    if "\\" in raw_path or ".." in raw_path.split("/") or "//" in raw_path:
+        return False
     if host in ALLOWED_PACK_URL_HOSTS:
         return True
     if host in ALLOWED_GITHUB_HOSTS:
-        path = parsed.path or "/"
-        path_low = path.lower()
+        norm_path = posixpath.normpath(raw_path)
+        if not norm_path.startswith("/"):
+            norm_path = "/" + norm_path
+        path_low = norm_path.lower()
         return any(
             path_low == base or path_low.startswith(base + "/")
             for pref in ALLOWED_GITHUB_PREFIXES
@@ -355,7 +538,7 @@ def scan_repo_privacy(
     *,
     extra_patterns: list[tuple[str, re.Pattern[str]]] | None = None,
 ) -> dict[str, Any]:
-    """Scan every non-binary tracked file for private paths, IPs, tokens, and runtime terms."""
+    """Scan every non-binary tracked file for private paths, IPs, emails, tokens, and runtime terms."""
     repo_root = Path(repo_root).resolve()
     files = _list_repo_files(repo_root)
     extra = list(extra_patterns or [])
@@ -366,7 +549,23 @@ def scan_repo_privacy(
         if Path(rel).suffix.lower() in _BINARY_SUFFIXES:
             continue
         fp = repo_root / rel
-        if not fp.is_file():
+        if is_link_or_junction(fp):
+            continue
+        try:
+            cur = repo_root
+            link_hit = False
+            for part in Path(rel).parts:
+                cur = cur / part
+                if is_link_or_junction(cur):
+                    link_hit = True
+                    break
+            if link_hit:
+                continue
+            fp.resolve().relative_to(repo_root)
+            st = fp.lstat()
+        except (OSError, ValueError):
+            continue
+        if not stat.S_ISREG(st.st_mode):
             continue
         try:
             txt = fp.read_text(encoding="utf-8", errors="replace")
@@ -376,10 +575,20 @@ def scan_repo_privacy(
         strict_win_abs = rel.startswith(_STRICT_DOC_PREFIXES)
         for lineno, line in enumerate(txt.splitlines(), 1):
             for rule, pat in LEAK_PATTERNS:
-                if pat.search(line) and not _is_exempt_match(rel, rule, line):
-                    findings.append(f"{rel}:{lineno} ({rule})")
+                for m in pat.finditer(line):
+                    matched = m.group(0)
+                    if rule == "posix_home_path":
+                        full_m = _POSIX_HOME_FULL_RE.match(line, m.start())
+                        matched = full_m.group(0) if full_m is not None else matched
+                    if not _is_exempt_match(rel, rule, line, matched):
+                        findings.append(f"{rel}:{lineno} ({rule})")
+                        break
             if strict_win_abs and _WINDOWS_ABS_PATH_RE.search(line):
                 findings.append(f"{rel}:{lineno} (windows_abs_path)")
+            for em in EMAIL_RE.findall(line):
+                if not _is_exempt_email(em):
+                    findings.append(f"{rel}:{lineno} (email_address)")
+                    break
             for rule, pat in extra:
                 if pat.search(line):
                     findings.append(f"{rel}:{lineno} ({rule})")
@@ -439,7 +648,7 @@ def scrub_text(
 
     def _scrub_posix_home(m: re.Match[str]) -> str:
         val = m.group(0)
-        if val.startswith("/home/linuxbrew/"):
+        if _is_safe_linuxbrew_path(val):
             return val
         _record("posix_home_path")
         return "<home-path>"
@@ -447,8 +656,12 @@ def scrub_text(
     s = _POSIX_HOME_FULL_RE.sub(_scrub_posix_home, s)
 
     for name, pat in LEAK_PATTERNS:
-        if name == "private_lan_ip":
-            _sub(pat, "<private-ip>", "private_lan_ip")
+        if name in ("private_lan_ip", "private_ipv6"):
+            _sub(pat, "<private-ip>", name)
+        elif name == "unc_path":
+            _sub(pat, "<unc-path>", name)
+        elif name == "secret_token":
+            _sub(pat, "<redacted-token>", name)
 
     _sub(_REL_WORKERS_RE, "<worker-rel>/", "workspace_worker_rel_link")
     _sub(_PLUGIN_PATH_RE, "custom_backend_plugin", "workspace_plugin_path")
@@ -479,6 +692,90 @@ def scrub_text(
     return s, redactions
 
 
+def _iter_fenced_block_spans(text: str) -> list[tuple[str, int, int, str]]:
+    """Return `(info_lang_lower, start_line_1idx, end_line_1idx, body)` using CommonMark fence rules."""
+    blocks: list[tuple[str, int, int, str]] = []
+    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    info_lang = ""
+    start_line = 0
+    buf: list[str] = []
+
+    for idx, line in enumerate(lines, 1):
+        if not in_fence:
+            m = _FENCE_OPEN_RE.match(line)
+            if not m:
+                continue
+            marker = m.group(1)
+            info = m.group(2).strip()
+            if marker[0] == "`" and "`" in info:
+                continue
+            in_fence = True
+            fence_char = marker[0]
+            fence_len = len(marker)
+            info_lang = info.split()[0].lower() if info else ""
+            start_line = idx
+            buf = []
+            continue
+
+        m_close = re.match(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$", line)
+        if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+            blocks.append((info_lang, start_line, idx, "\n".join(buf)))
+            in_fence = False
+            fence_char = ""
+            fence_len = 0
+            info_lang = ""
+            buf = []
+            continue
+        buf.append(line)
+
+    if in_fence:
+        blocks.append((info_lang, start_line, len(lines), "\n".join(buf)))
+    return blocks
+
+
+def iter_fenced_blocks(text: str) -> list[tuple[str, str]]:
+    """Return `(info_lang_lower, inner_text)` for all fenced Markdown code blocks."""
+    return [(lang, body) for lang, _, _, body in _iter_fenced_block_spans(text)]
+
+
+def max_backtick_run(text: str) -> int:
+    """Return length of the longest contiguous backtick run inside `text`."""
+    best = 0
+    for m in re.finditer(r"`+", str(text or "")):
+        if len(m.group(0)) > best:
+            best = len(m.group(0))
+    return best
+
+
+def _iter_joined_shell_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """Return `(start_line_1idx, logical_line)` joining trailing backslash continuations."""
+    joined: list[tuple[int, str]] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        raw = lines[idx]
+        if not raw.rstrip().endswith("\\"):
+            idx += 1
+            continue
+        start_no = idx + 1
+        parts = [raw.rstrip()[:-1]]
+        idx += 1
+        while idx < total:
+            nxt = lines[idx]
+            if nxt.rstrip().endswith("\\"):
+                parts.append(nxt.rstrip()[:-1])
+                idx += 1
+            else:
+                parts.append(nxt)
+                idx += 1
+                break
+        joined.append((start_no, " ".join(parts)))
+    return joined
+
+
 def scan_text_security(
     text: str,
     *,
@@ -490,10 +787,10 @@ def scan_text_security(
     privacy_findings: list[dict[str, Any]] = []
     safety_findings: list[dict[str, Any]] = []
     extra = list(extra_privacy_patterns or ())
-    seen: set[tuple[str, str, int]] = set()
+    seen: set[tuple[str, str, int, str]] = set()
 
     def _add(bucket: list[dict[str, Any]], kind: str, rule: str, line_no: int, detail: str) -> None:
-        key = (kind, rule, line_no)
+        key = (kind, rule, line_no, detail)
         if key in seen or (len(privacy_findings) + len(safety_findings)) >= 100:
             return
         seen.add(key)
@@ -506,10 +803,34 @@ def scan_text_security(
             }
         )
 
-    for lineno, line in enumerate(str(text or "").splitlines(), 1):
+    raw_text = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = raw_text.split("\n")
+    lean_fenced_lines: set[int] = set()
+    if not allow_lean_shortcut_terms:
+        for lang, start_ln, end_ln, body in _iter_fenced_block_spans(raw_text):
+            if lang not in ("lean", "lean4"):
+                continue
+            for ln in range(start_ln, end_ln + 1):
+                lean_fenced_lines.add(ln)
+            for construct in scan_banned_lean_constructs(body):
+                _add(
+                    safety_findings,
+                    "safety",
+                    "banned_lean_shortcut",
+                    start_ln,
+                    f"Uses forbidden Lean construct '{construct}' inside fenced Lean block.",
+                )
+
+    for lineno, line in enumerate(lines, 1):
         for rule, pat in LEAK_PATTERNS:
-            if pat.search(line) and not _is_exempt_match(label, rule, line):
-                _add(privacy_findings, "privacy", rule, lineno, f"Blocked privacy pattern '{rule}' detected.")
+            for m in pat.finditer(line):
+                matched = m.group(0)
+                if rule == "posix_home_path":
+                    full_m = _POSIX_HOME_FULL_RE.match(line, m.start())
+                    matched = full_m.group(0) if full_m is not None else matched
+                if not _is_exempt_match(label, rule, line, matched):
+                    _add(privacy_findings, "privacy", rule, lineno, f"Blocked privacy pattern '{rule}' detected.")
+                    break
         if _WINDOWS_ABS_PATH_RE.search(line):
             _add(privacy_findings, "privacy", "windows_abs_path", lineno, "Absolute Windows path detected.")
         for rule, pat in SUBMISSION_EXTRA_PRIVACY_PATTERNS:
@@ -529,6 +850,7 @@ def scan_text_security(
                 _add(safety_findings, "safety", rule, lineno, detail)
         if (
             not allow_lean_shortcut_terms
+            and lineno not in lean_fenced_lines
             and BANNED_LEAN_SHORTCUT_RE.search(line)
             and not LEAN_WARNING_CONTEXT_RE.search(line)
         ):
@@ -553,6 +875,129 @@ def scan_text_security(
                     f"External URL host '{host}' is not on the Cargo Pack allowlist.",
                 )
 
+    for start_ln, joined_line in _iter_joined_shell_lines(lines):
+        if _DANGEROUS_SHELL_RE.search(joined_line):
+            _add(
+                safety_findings,
+                "safety",
+                "dangerous_shell_command",
+                start_ln,
+                "References dangerous download/exec, destructive shell, or credential-access commands.",
+            )
+
+    all_findings = [*privacy_findings, *safety_findings]
+    return {
+        "passed": len(all_findings) == 0,
+        "privacy_findings": privacy_findings,
+        "safety_findings": safety_findings,
+        "findings": all_findings,
+    }
+
+
+def scan_json_strings_security(
+    data: Any,
+    *,
+    label: str = "json",
+    extra_privacy_patterns: list[tuple[str, re.Pattern[str]]] | None = None,
+    allow_failure_cluster_patterns: bool = False,
+    max_depth: int = MAX_JSON_SCAN_DEPTH,
+    max_nodes: int = MAX_JSON_SCAN_NODES,
+    max_bytes: int = MAX_JSON_SCAN_BYTES,
+) -> dict[str, Any]:
+    """Recursively scan decoded JSON keys and string values (including nested JSON strings), failing closed on caps."""
+    privacy_findings: list[dict[str, Any]] = []
+    safety_findings: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int, str]] = set()
+    nodes = 0
+    total_bytes = 0
+
+    def _add(bucket: list[dict[str, Any]], kind: str, rule: str, line_no: int, detail: str) -> None:
+        key = (kind, rule, line_no, detail)
+        if key in seen or (len(privacy_findings) + len(safety_findings)) >= 100:
+            return
+        seen.add(key)
+        bucket.append({"kind": kind, "rule": rule, "line": line_no, "detail": detail})
+
+    def _merge(scan: dict[str, Any]) -> None:
+        for f in scan.get("privacy_findings") or []:
+            _add(privacy_findings, "privacy", str(f.get("rule") or ""), int(f.get("line") or 0), str(f.get("detail") or ""))
+        for f in scan.get("safety_findings") or []:
+            _add(safety_findings, "safety", str(f.get("rule") or ""), int(f.get("line") or 0), str(f.get("detail") or ""))
+
+    def _try_decode_nested_json(raw_s: str, depth: int, path: tuple[Any, ...]) -> None:
+        stripped = raw_s.lstrip()
+        if not stripped.startswith(("{", "[", '"')):
+            return
+        try:
+            nested = json_loads_strict_unique(stripped)
+        except ValueError as exc:
+            if "Duplicate JSON key" in str(exc):
+                _add(safety_findings, "safety", "duplicate_json_key", 0, str(exc))
+            return
+        except TypeError:
+            return
+        if isinstance(nested, (dict, list)):
+            _walk(nested, depth + 1, path)
+        elif isinstance(nested, str) and nested != raw_s:
+            _walk(nested, depth + 1, path)
+
+    def _walk(obj: Any, depth: int, path: tuple[Any, ...]) -> None:
+        nonlocal nodes, total_bytes
+        if (len(privacy_findings) + len(safety_findings)) >= 100:
+            return
+        nodes += 1
+        if nodes > max_nodes:
+            _add(safety_findings, "safety", "json_scan_node_limit", 0, f"JSON node count exceeded limit ({max_nodes}).")
+            return
+        if depth > max_depth:
+            _add(safety_findings, "safety", "json_scan_depth_limit", 0, f"JSON nesting depth exceeded limit ({max_depth}).")
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(k, str):
+                    kb = len(k.encode("utf-8", errors="replace"))
+                    total_bytes += kb
+                    if total_bytes > max_bytes:
+                        _add(safety_findings, "safety", "json_scan_byte_limit", 0, f"Decoded JSON string bytes exceeded limit ({max_bytes}).")
+                        return
+                    _merge(
+                        scan_text_security(
+                            k,
+                            label=label,
+                            extra_privacy_patterns=extra_privacy_patterns,
+                            allow_lean_shortcut_terms=False,
+                        )
+                    )
+                    _try_decode_nested_json(k, depth, path + ("<key>",))
+                _walk(v, depth + 1, path + (str(k),))
+            return
+        if isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _walk(item, depth + 1, path + (idx,))
+            return
+        if isinstance(obj, str):
+            total_bytes += len(obj.encode("utf-8", errors="replace"))
+            if total_bytes > max_bytes:
+                _add(safety_findings, "safety", "json_scan_byte_limit", 0, f"Decoded JSON string bytes exceeded limit ({max_bytes}).")
+                return
+            is_fc_pattern = (
+                allow_failure_cluster_patterns
+                and len(path) == 3
+                and path[0] in _FAILURE_CLUSTER_SECTIONS
+                and isinstance(path[1], int)
+                and path[2] == "pattern"
+            )
+            _merge(
+                scan_text_security(
+                    obj,
+                    label=label,
+                    extra_privacy_patterns=extra_privacy_patterns,
+                    allow_lean_shortcut_terms=is_fc_pattern,
+                )
+            )
+            _try_decode_nested_json(obj, depth, path + ("<json>",))
+
+    _walk(data, 0, ())
     all_findings = [*privacy_findings, *safety_findings]
     return {
         "passed": len(all_findings) == 0,
@@ -572,9 +1017,9 @@ def check_gh_cli_status(cfg: Any | None = None) -> dict[str, Any]:
             configured = ""
     gh_bin = ""
     if configured:
-        gh_bin = shutil.which(configured) or (configured if Path(configured).is_file() else "")
+        gh_bin = which_no_cwd(configured) or (configured if Path(configured).is_file() else "")
     if not gh_bin:
-        gh_bin = shutil.which("gh") or ""
+        gh_bin = which_no_cwd("gh") or ""
     if not gh_bin:
         return {"available": False, "authenticated": False, "login": "", "bin": ""}
 
@@ -615,12 +1060,15 @@ def _public_gh_status(raw: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in raw.items() if not k.startswith("_")}
 
 
-def _split_markdown_sections(text: str) -> list[tuple[str, str]]:
-    """Split Markdown into `(heading, full_section_text)` pairs while ignoring `#` inside code fences."""
+def _split_markdown_sections(text: str, *, include_preamble: bool = False) -> list[tuple[str, str]]:
+    """Split Markdown into `(heading, full_section_text)` pairs using CommonMark code-fence rules."""
     sections: list[tuple[str, str]] = []
     cur_heading = ""
     cur_lines: list[str] = []
+    preamble_lines: list[str] = []
     in_fence = False
+    fence_char = ""
+    fence_len = 0
 
     def _flush() -> None:
         if cur_heading and cur_lines:
@@ -628,22 +1076,49 @@ def _split_markdown_sections(text: str) -> list[tuple[str, str]]:
             if body:
                 sections.append((cur_heading, body))
 
-    for line in str(text or "").replace("\r\n", "\n").splitlines():
-        if _FENCE_RE.match(line):
-            in_fence = not in_fence
-            if cur_heading:
-                cur_lines.append(line)
-            continue
+    for line in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if not in_fence:
+            mf = _FENCE_OPEN_RE.match(line)
+            if mf:
+                marker = mf.group(1)
+                info = mf.group(2).strip()
+                if not (marker[0] == "`" and "`" in info):
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    if cur_heading:
+                        cur_lines.append(line)
+                    elif include_preamble:
+                        preamble_lines.append(line)
+                    continue
             mh = _MD_HEADING_RE.match(line)
             if mh:
                 _flush()
                 cur_heading = mh.group(2).strip()
                 cur_lines = [line]
                 continue
+        else:
+            mc = re.match(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$", line)
+            if mc and mc.group(1)[0] == fence_char and len(mc.group(1)) >= fence_len:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            if cur_heading:
+                cur_lines.append(line)
+            elif include_preamble:
+                preamble_lines.append(line)
+            continue
+
         if cur_heading:
             cur_lines.append(line)
+        elif include_preamble:
+            preamble_lines.append(line)
     _flush()
+
+    if include_preamble and preamble_lines:
+        pre_txt = "\n".join(preamble_lines).strip()
+        if pre_txt:
+            sections.insert(0, ("Preamble", pre_txt))
     return sections
 
 
@@ -677,6 +1152,77 @@ def _is_boilerplate_diff(ws_section: str, base_section: str) -> bool:
     return meaningful == 0
 
 
+def _normalize_sig_token(raw: Any, *, max_len: int = 80) -> str:
+    """Normalize a metadata label/signature into safe lowercase identifier chars."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip().splitlines()[0] if raw.strip() else ""
+    if not s or _LEAN_CODE_LIKE_RE.search(s):
+        return ""
+    s = re.sub(r"[^a-z0-9._:/-]+", "_", s.lower()).strip("_./:-")
+    return s[:max_len].rstrip("_./:-")
+
+
+def _normalize_route_token(raw: Any, *, max_len: int = 64) -> str:
+    """Normalize a route/endpoint string without query strings or dynamic IDs."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip().split("?", 1)[0].split("#", 1)[0]
+    if not s or _LEAN_CODE_LIKE_RE.search(s):
+        return ""
+    parts: list[str] = []
+    mask_next = False
+    for seg in s.split("/"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        if mask_next:
+            parts.append(":id")
+            mask_next = False
+        elif re.fullmatch(r"(?:\d+|[0-9a-fA-F-]{8,})", seg):
+            parts.append(":id")
+        else:
+            clean_seg = re.sub(r"[^a-z0-9._-]+", "_", seg.lower()).strip("_")
+            if clean_seg:
+                parts.append(clean_seg[:32])
+                if clean_seg in _DYNAMIC_ROUTE_PARENTS:
+                    mask_next = True
+        if len(parts) >= 6:
+            break
+    if not parts:
+        return ""
+    return ("/" + "/".join(parts))[:max_len]
+
+
+def _read_jsonl_regular_bounded(path: Path, max_bytes: int) -> list[dict[str, Any]]:
+    """Safely read JSONL dicts from a non-symlink regular file up to `max_bytes` from the tail."""
+    if is_link_or_junction(path.parent) or is_link_or_junction(path) or not path.is_file():
+        return []
+    try:
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        with path.open("rb") as fh:
+            if st.st_size > max_bytes:
+                fh.seek(st.st_size - max_bytes)
+                fh.readline()
+            raw = fh.read(max_bytes)
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for raw_ln in raw.decode("utf-8", errors="replace").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        try:
+            rec = json.loads(ln, parse_constant=reject_json_constant)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
 def collect_cargo_candidates(
     workspace_root: Path,
     *,
@@ -685,6 +1231,18 @@ def collect_cargo_candidates(
     """Read-only extraction of shareable optimization candidates from a workspace."""
     ws = Path(workspace_root).resolve()
     baseline_root = _resolve_baseline_root()
+    scrub_terms = _discover_workspace_plugin_terms(ws)
+    extra_privacy = derive_runtime_privacy_terms(ws)
+
+    def _scrub_draft(val: str) -> str:
+        cleaned, _ = scrub_text(
+            val,
+            workspace_root=ws,
+            extra_scrub_terms=scrub_terms,
+            extra_privacy_patterns=extra_privacy,
+        )
+        return cleaned
+
     candidates: list[dict[str, Any]] = []
     sources_checked: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -698,14 +1256,14 @@ def collect_cargo_candidates(
         source_label: str,
         *,
         selected: bool = True,
-    ) -> None:
+    ) -> bool:
         if cid in seen_ids or len(candidates) >= MAX_CARGO_ITEMS:
-            return
+            return False
         cat_key = category if category in _ALLOWED_CATEGORIES else "custom"
         cat_label, target_file = _ALLOWED_CATEGORIES[cat_key]
         body = str(content or "").strip()
         if not body:
-            return
+            return False
         seen_ids.add(cid)
         candidates.append(
             {
@@ -714,34 +1272,53 @@ def collect_cargo_candidates(
                 "category_label": cat_label,
                 "target_file": target_file,
                 "source": source_label,
-                "title": str(title or "").strip()[:MAX_ITEM_TITLE_LEN],
-                "summary": str(summary or "").strip()[:MAX_ITEM_SUMMARY_LEN],
-                "content": body[:MAX_ITEM_CONTENT_LEN],
+                "title": _scrub_draft(str(title or "").strip())[:MAX_ITEM_TITLE_LEN],
+                "summary": _scrub_draft(str(summary or "").strip())[:MAX_ITEM_SUMMARY_LEN],
+                "content": _scrub_draft(body)[:MAX_ITEM_CONTENT_LEN],
                 "selected": bool(selected),
             }
         )
+        return True
 
     doc_specs: tuple[tuple[str, str, str, str], ...] = (
         ("docs/LOCAL_PATTERNS.md", "lean_pattern", "LOCAL_PATTERNS.md", "docs/LEAN4_PATTERNS.md"),
         ("docs/LOCAL_SOP_NOTES.md", "sop_guardrail", "LOCAL_SOP_NOTES.md", "docs/FLEET_SOP.md"),
+        ("docs/LOCAL_ANTI_PATTERNS.md", "anti_pattern", "LOCAL_ANTI_PATTERNS.md", "docs/ANTI_PATTERNS.md"),
         ("docs/LEAN4_PATTERNS.md", "lean_pattern", "LEAN4_PATTERNS.md", "docs/LEAN4_PATTERNS.md"),
         ("docs/FLEET_SOP.md", "sop_guardrail", "FLEET_SOP.md", "docs/FLEET_SOP.md"),
+        ("docs/ANTI_PATTERNS.md", "anti_pattern", "ANTI_PATTERNS.md", "docs/ANTI_PATTERNS.md"),
         ("prompts/SOLVER_PROMPT.md", "prompt_refinement", "SOLVER_PROMPT.md", "prompts/SOLVER_PROMPT.md"),
         ("prompts/OVERSEER_PROMPT.md", "prompt_refinement", "OVERSEER_PROMPT.md", "prompts/OVERSEER_PROMPT.md"),
     )
     seen_doc_bodies: set[tuple[str, str]] = set()
     for rel, category, label, baseline_rel in doc_specs:
         wp = ws / rel
-        if not wp.is_file():
+        if is_link_or_junction(wp.parent) or is_link_or_junction(wp):
             sources_checked.append({"source": label, "present": False, "candidates": 0})
             continue
         try:
-            w_txt = wp.read_text(encoding="utf-8", errors="replace")
+            st = wp.lstat()
         except OSError:
             sources_checked.append({"source": label, "present": False, "candidates": 0})
             continue
+        if not stat.S_ISREG(st.st_mode):
+            sources_checked.append({"source": label, "present": False, "candidates": 0})
+            continue
+        if st.st_size > _MAX_DOC_READ_BYTES:
+            sources_checked.append({"source": label, "present": True, "candidates": 0})
+            continue
+        try:
+            with wp.open("rb") as fh:
+                raw_doc = fh.read(_MAX_DOC_READ_BYTES + 1)
+        except OSError:
+            sources_checked.append({"source": label, "present": False, "candidates": 0})
+            continue
+        if len(raw_doc) > _MAX_DOC_READ_BYTES:
+            sources_checked.append({"source": label, "present": True, "candidates": 0})
+            continue
+        w_txt = raw_doc.decode("utf-8", errors="replace")
         bp = None
-        if category in ("lean_pattern", "sop_guardrail"):
+        if category in ("lean_pattern", "sop_guardrail", "anti_pattern"):
             try:
                 from .cargo_pack import resolve_cargo_pack_baseline_doc
 
@@ -751,9 +1328,14 @@ def collect_cargo_candidates(
         if bp is None and baseline_root is not None:
             bp = baseline_root / baseline_rel
         b_txt = ""
-        if bp is not None and bp.is_file():
+        if bp is not None and not is_link_or_junction(bp.parent) and not is_link_or_junction(bp):
             try:
-                b_txt = bp.read_text(encoding="utf-8", errors="replace")
+                bst = bp.lstat()
+                if stat.S_ISREG(bst.st_mode) and bst.st_size <= _MAX_DOC_READ_BYTES:
+                    with bp.open("rb") as fh:
+                        raw_b = fh.read(_MAX_DOC_READ_BYTES + 1)
+                    if len(raw_b) <= _MAX_DOC_READ_BYTES:
+                        b_txt = raw_b.decode("utf-8", errors="replace")
             except OSError:
                 b_txt = ""
         base_sections = _split_markdown_sections(b_txt)
@@ -773,47 +1355,47 @@ def collect_cargo_candidates(
                 heading,
             )
             kind_note = "Modified section" if base_match else "New section"
-            _add_candidate(
+            if _add_candidate(
                 f"{category}:{label}:{idx}",
                 category,
                 heading,
                 f"{kind_note} in {label}: {first_line[:160]}",
                 body,
                 label,
-                selected=not base_match or category in ("lean_pattern", "sop_guardrail"),
-            )
-            found += 1
+                selected=not base_match or category in ("lean_pattern", "sop_guardrail", "anti_pattern"),
+            ):
+                found += 1
         sources_checked.append({"source": label, "present": True, "candidates": found})
 
-    # Systematization ledger (unique fix / harvest entries only)
-    led_path = ws / "claims" / "systematization_ledger.jsonl"
+    # Systematization ledger (unique fix / harvest entries + Rule-of-Two anti_pattern drafts)
+    claims_dir = ws / "claims"
+    led_path = claims_dir / "systematization_ledger.jsonl"
     led_found = 0
-    if led_path.is_file():
+    led_ap_found = 0
+    if not is_link_or_junction(claims_dir) and not is_link_or_junction(led_path) and led_path.is_file():
         seen_led: set[tuple[str, str, str]] = set()
-        try:
-            lines = led_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            lines = []
-        for raw_ln in lines:
-            ln = raw_ln.strip()
-            if not ln:
-                continue
-            try:
-                rec = json.loads(ln)
-            except Exception:
-                continue
-            if not isinstance(rec, dict):
-                continue
+        led_type_cat_counts: dict[tuple[str, str], int] = {}
+        led_cat_stats: dict[str, dict[str, Any]] = {}
+        for rec in _read_jsonl_regular_bounded(led_path, _MAX_LEDGER_READ_BYTES):
             rtype = str(rec.get("type") or "").strip().lower()
-            if rtype not in ("fix", "harvest"):
+            cat = str(rec.get("category") or rec.get("pattern") or "").strip()
+            cat_norm = _normalize_sig_token(_scrub_draft(cat), max_len=64)
+            if not cat_norm:
                 continue
-            cat = str(rec.get("category") or rec.get("pattern") or "general").strip()
+            if rtype in ("nudge", "fix"):
+                led_type_cat_counts[(rtype, cat_norm)] = led_type_cat_counts.get((rtype, cat_norm), 0) + 1
+                st_info = led_cat_stats.setdefault(cat_norm, {"nudge": 0, "fix": 0, "max_rung": 0})
+                st_info[rtype] += 1
+                raw_rung = rec.get("rung")
+                if isinstance(raw_rung, int) and not isinstance(raw_rung, bool) and raw_rung > st_info["max_rung"]:
+                    st_info["max_rung"] = raw_rung
+            if rtype not in ("fix", "harvest") or led_found >= 12:
+                continue
             summary = str(rec.get("summary") or rec.get("fix") or rec.get("note") or rec.get("detail") or "").strip()
             key = (rtype, cat.lower(), summary.lower()[:120])
             if key in seen_led or (not summary and not rec.get("pattern")):
                 continue
             seen_led.add(key)
-            led_found += 1
             body_lines = [
                 f"- Type: `{rtype}`",
                 f"- Category: `{cat}`",
@@ -822,20 +1404,317 @@ def collect_cargo_candidates(
                 body_lines.append(f"- Rung: `{rec.get('rung')}`")
             if summary:
                 body_lines.append(f"- Summary: {summary}")
-            _add_candidate(
-                f"systematization:{led_found}",
+            if _add_candidate(
+                f"systematization:{led_found + 1}",
                 "systematization",
                 f"[{rtype}] {cat}",
                 summary or f"Recorded {rtype} entry under {cat}.",
                 "\n".join(body_lines),
                 "systematization_ledger.jsonl",
                 selected=True,
+            ):
+                led_found += 1
+
+        # Emit Rule-of-Two anti_pattern drafts (selected=False; metadata only, zero raw code/paths)
+        ranked_cats = sorted(
+            (
+                (cat_norm, int(st_info["nudge"]) + int(st_info["fix"]), st_info)
+                for cat_norm, st_info in led_cat_stats.items()
+                if (int(st_info["nudge"]) + int(st_info["fix"])) >= 2
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )
+        for cat_norm, total_cnt, st_info in ranked_cats[:_MAX_LEDGER_ANTI_PATTERN_DRAFTS]:
+            n_cnt = led_type_cat_counts.get(("nudge", cat_norm), 0)
+            f_cnt = led_type_cat_counts.get(("fix", cat_norm), 0)
+            max_rung = int(st_info["max_rung"])
+            body_lines = [
+                f"### Draft Anti-Pattern: {cat_norm}",
+                "",
+                "- Status: `draft` (requires operator review before promotion)",
+                "- Origin: `systematization_ledger.jsonl` (Rule of Two)",
+                f"- Category: `{cat_norm}`",
+                f"- Occurrences: {total_cnt} (nudge={n_cnt}, fix={f_cnt})",
+            ]
+            if max_rung > 0:
+                body_lines.append(f"- Highest Rung Recorded: `{max_rung}`")
+            body_lines.append(
+                "- Promotion Gate: verify root cause and generalize guidance before promoting to `knowledge/ANTI_PATTERNS.md`."
             )
-            if led_found >= 12:
-                break
-        sources_checked.append({"source": "systematization_ledger.jsonl", "present": True, "candidates": led_found})
+            title = _scrub_draft(f"[Draft] Recurring category: {cat_norm} ({total_cnt}x)")
+            summary = _scrub_draft(
+                f"Rule-of-Two draft from systematization ledger: {cat_norm} (nudge={n_cnt}, fix={f_cnt})."
+            )
+            content = _scrub_draft("\n".join(body_lines))
+            if _add_candidate(
+                f"anti_pattern:ledger:{cat_norm}",
+                "anti_pattern",
+                title,
+                summary,
+                content,
+                "systematization_ledger.jsonl",
+                selected=False,
+            ):
+                led_ap_found += 1
+
+        sources_checked.append(
+            {"source": "systematization_ledger.jsonl", "present": True, "candidates": led_found + led_ap_found}
+        )
     else:
         sources_checked.append({"source": "systematization_ledger.jsonl", "present": False, "candidates": 0})
+
+    # Recurring dev anomalies (anti_pattern drafts, selected=False, metadata only)
+    anom_path = claims_dir / "dev_anomalies.jsonl"
+    anom_found = 0
+    anom_present = not is_link_or_junction(claims_dir) and not is_link_or_junction(anom_path) and anom_path.is_file()
+    if anom_present:
+        anom_groups: dict[str, dict[str, Any]] = {}
+        for rec in _read_jsonl_regular_bounded(anom_path, _MAX_ANOMALIES_READ_BYTES):
+            if str(rec.get("source_type") or "").strip().lower() == "derived_health":
+                continue
+            kind = _normalize_sig_token(_scrub_draft(str(rec.get("kind") or rec.get("category") or "")), max_len=64)
+            if not kind:
+                continue
+            source_tok = _normalize_sig_token(_scrub_draft(str(rec.get("source") or "")), max_len=40)
+            route_tok = _normalize_route_token(_scrub_draft(str(rec.get("route") or "")), max_len=48)
+            sig_parts = [kind]
+            if source_tok:
+                sig_parts.append(source_tok)
+            if route_tok:
+                sig_parts.append(route_tok)
+            sig = "|".join(sig_parts)
+            grp = anom_groups.setdefault(
+                sig,
+                {"kind": kind, "source": source_tok, "route": route_tok, "count": 0, "severities": set()},
+            )
+            grp["count"] += 1
+            sev = str(rec.get("severity") or "").strip().lower()
+            if sev in _ALLOWED_SEVERITIES:
+                grp["severities"].add(sev)
+
+        ranked_anoms = sorted(
+            ((sig, grp) for sig, grp in anom_groups.items() if grp["count"] >= 2),
+            key=lambda item: (-item[1]["count"], item[0]),
+        )
+        for sig, grp in ranked_anoms[:_MAX_ANOMALY_ANTI_PATTERN_DRAFTS]:
+            sevs = ", ".join(sorted(grp["severities"])) or "unknown"
+            body_lines = [
+                f"### Draft Anti-Pattern: {grp['kind']}",
+                "",
+                "- Status: `draft` (requires operator review before promotion)",
+                "- Origin: `dev_anomalies.jsonl`",
+                f"- Kind: `{grp['kind']}`",
+            ]
+            if grp["source"]:
+                body_lines.append(f"- Source: `{grp['source']}`")
+            if grp["route"]:
+                body_lines.append(f"- Route: `{grp['route']}`")
+            body_lines.extend(
+                [
+                    f"- Occurrences: {grp['count']}",
+                    f"- Severities: `{sevs}`",
+                    "- Promotion Gate: confirm systemic failure mode and add concrete mitigation before promoting.",
+                ]
+            )
+            label_sig = f"{grp['kind']} ({grp['source'] or grp['route']})" if (grp["source"] or grp["route"]) else grp["kind"]
+            cid_slug = _normalize_sig_token(sig.replace("|", "_"), max_len=80) or grp["kind"]
+            if _add_candidate(
+                f"anti_pattern:anomaly:{cid_slug}",
+                "anti_pattern",
+                _scrub_draft(f"[Draft] Recurring anomaly: {label_sig} ({grp['count']}x)"),
+                _scrub_draft(f"Recurring anomaly signature '{label_sig}' observed {grp['count']} times (severities: {sevs})."),
+                _scrub_draft("\n".join(body_lines)),
+                "dev_anomalies.jsonl",
+                selected=False,
+            ):
+                anom_found += 1
+    sources_checked.append({"source": "dev_anomalies.jsonl", "present": anom_present, "candidates": anom_found})
+
+    # Repeated failed handoff rejections (anti_pattern drafts, selected=False, normalized reason metadata only)
+    cfg_failed = getattr(getattr(cfg, "paths", None), "handoff_failed", None) if cfg is not None else None
+    failed_dir = Path(cfg_failed) if cfg_failed is not None else (ws / "workers" / "submitter" / "handoff" / "failed")
+    fail_found = 0
+    fail_present = (
+        not is_link_or_junction(failed_dir.parent)
+        and not is_link_or_junction(failed_dir)
+        and failed_dir.is_dir()
+    )
+    if fail_present:
+        entries: list[tuple[float, str, Path]] = []
+        try:
+            with os.scandir(failed_dir) as it:
+                for de in it:
+                    if not de.name.lower().endswith(".json"):
+                        continue
+                    fp = Path(de.path)
+                    if is_link_or_junction(fp):
+                        continue
+                    try:
+                        st = fp.lstat()
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_FAILED_JSON_BYTES:
+                        continue
+                    entries.append((st.st_mtime, de.name, fp))
+        except OSError:
+            entries = []
+        entries.sort(key=lambda item: (-item[0], item[1]))
+
+        fail_groups: dict[str, dict[str, Any]] = {}
+        for _, _, fp in entries[:_MAX_FAILED_JSON_SCAN]:
+            try:
+                raw_obj = json.loads(
+                    fp.read_text(encoding="utf-8", errors="replace"),
+                    parse_constant=reject_json_constant,
+                )
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(raw_obj, dict):
+                continue
+            reason_raw = ""
+            for key in ("_reason", "reason", "failure_code", "error_code", "code", "category"):
+                val = raw_obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    reason_raw = val.strip()
+                    break
+            status_tok = ""
+            for key in ("_status", "status"):
+                val = raw_obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    cand_status = val.strip()
+                    if _FAILED_STATUS_CODE_RE.fullmatch(cand_status):
+                        status_scrubbed = _scrub_draft(cand_status)
+                        if status_scrubbed == cand_status:
+                            status_tok = _normalize_sig_token(status_scrubbed, max_len=48)
+                    break
+            if reason_raw:
+                if not _FAILED_REASON_CODE_RE.fullmatch(reason_raw):
+                    continue
+                reason_scrubbed = _scrub_draft(reason_raw)
+                if reason_scrubbed != reason_raw:
+                    continue
+                reason_sig = _normalize_sig_token(reason_scrubbed, max_len=64)
+            elif status_tok:
+                reason_sig = status_tok
+            else:
+                reason_sig = ""
+            if not reason_sig:
+                continue
+            grp = fail_groups.setdefault(
+                reason_sig,
+                {"count": 0, "statuses": set(), "bundle_types": set()},
+            )
+            grp["count"] += 1
+            if status_tok:
+                grp["statuses"].add(status_tok)
+            btype = str(raw_obj.get("bundle_type") or "").strip().lower()
+            if btype in _ALLOWED_BUNDLE_TYPES:
+                grp["bundle_types"].add(btype)
+
+        ranked_fails = sorted(
+            ((sig, grp) for sig, grp in fail_groups.items() if grp["count"] >= 2),
+            key=lambda item: (-item[1]["count"], item[0]),
+        )
+        for reason_sig, grp in ranked_fails[:_MAX_FAILED_ANTI_PATTERN_DRAFTS]:
+            statuses = ", ".join(sorted(grp["statuses"])) or "unspecified"
+            btypes = ", ".join(sorted(grp["bundle_types"])) or "unspecified"
+            body_lines = [
+                f"### Draft Anti-Pattern: {reason_sig}",
+                "",
+                "- Status: `draft` (requires operator review before promotion)",
+                "- Origin: `handoff/failed/` (normalized metadata only)",
+                f"- Failure Reason: `{reason_sig}`",
+                f"- Occurrences: {grp['count']}",
+                f"- Statuses: `{statuses}`",
+                f"- Bundle Types: `{btypes}`",
+                "- Promotion Gate: verify root cause and generalize fix without problem IDs, proofs, or paths.",
+            ]
+            if _add_candidate(
+                f"anti_pattern:failed_handoff:{reason_sig}",
+                "anti_pattern",
+                _scrub_draft(f"[Draft] Repeated handoff failure: {reason_sig} ({grp['count']}x)"),
+                _scrub_draft(f"Normalized handoff rejection '{reason_sig}' occurred {grp['count']} times."),
+                _scrub_draft("\n".join(body_lines)),
+                "handoff/failed/",
+                selected=False,
+            ):
+                fail_found += 1
+    sources_checked.append({"source": "handoff/failed/", "present": fail_present, "candidates": fail_found})
+
+    # Metadata-only safety_trigger harvesting (strictly 8 allowed metadata keys, selected=False)
+    st_path = claims_dir / "safety_triggers.jsonl"
+    st_found = 0
+    st_present = not is_link_or_junction(claims_dir) and not is_link_or_junction(st_path) and st_path.is_file()
+    if st_present:
+        try:
+            from .safety_triggers import export_safety_trigger_metadata_from_path
+        except ImportError:
+            export_safety_trigger_metadata_from_path = None
+        if callable(export_safety_trigger_metadata_from_path):
+            try:
+                exported = export_safety_trigger_metadata_from_path(st_path)
+            except Exception:
+                exported = []
+            if isinstance(exported, list):
+                for idx, raw_entry in enumerate(exported, 1):
+                    if not isinstance(raw_entry, dict):
+                        continue
+                    if not all(k in raw_entry for k in _SAFETY_TRIGGER_EXPORT_KEYS):
+                        continue
+                    entry: dict[str, Any] = {}
+                    valid = True
+                    for k in _SAFETY_TRIGGER_EXPORT_KEYS:
+                        val = raw_entry[k]
+                        if k == "incident_count":
+                            if isinstance(val, bool) or not isinstance(val, int) or val < 2 or val > 1000:
+                                valid = False
+                                break
+                            entry[k] = val
+                        elif k == "ttl_days":
+                            is_default_model = str(raw_entry.get("model") or "").strip().lower() == "default"
+                            if val is None:
+                                if is_default_model:
+                                    valid = False
+                                    break
+                                entry[k] = None
+                            elif isinstance(val, bool) or not isinstance(val, int):
+                                valid = False
+                                break
+                            elif is_default_model and not (1 <= val <= 30):
+                                valid = False
+                                break
+                            elif not is_default_model and not (1 <= val <= 365):
+                                valid = False
+                                break
+                            else:
+                                entry[k] = val
+                        else:
+                            entry[k] = _scrub_draft(str(val or "")).strip()
+                    if not valid or not entry.get("target_id"):
+                        continue
+                    title = _scrub_draft(f"{entry['target_id']} ({entry['harness']}/{entry['model']})")
+                    summary = _scrub_draft(
+                        f"Safety trigger metadata ({entry['scope']}, {entry['trigger_type']}, "
+                        f"incidents={entry['incident_count']}, ttl_days={entry['ttl_days']})."
+                    )
+                    cid_slug = (
+                        _normalize_sig_token(
+                            f"{entry['target_id']}_{entry['scope']}_{entry['harness']}_{entry['model']}_{entry['trigger_type']}",
+                            max_len=80,
+                        )
+                        or str(idx)
+                    )
+                    if _add_candidate(
+                        f"safety_trigger:{cid_slug}",
+                        "safety_trigger",
+                        title,
+                        summary,
+                        json.dumps(entry, indent=2, sort_keys=True),
+                        "safety_triggers.jsonl",
+                        selected=False,
+                    ):
+                        st_found += 1
+    sources_checked.append({"source": "safety_triggers.jsonl", "present": st_present, "candidates": st_found})
 
     # Anonymized aggregated telemetry insights (no problem IDs, no raw logs, no paths)
     tel_found = 0
@@ -869,18 +1748,55 @@ def collect_cargo_candidates(
         except Exception:
             pass
 
-    strat_path = ws / "claims" / "strategy.json"
-    if strat_path.is_file():
+    strat_path = claims_dir / "strategy.json"
+    if (
+        not is_link_or_junction(claims_dir)
+        and not is_link_or_junction(strat_path)
+        and strat_path.is_file()
+    ):
+        strat_raw: Any = {}
         try:
-            strat_raw = json.loads(strat_path.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
+            st_strat = strat_path.lstat()
+            if stat.S_ISREG(st_strat.st_mode) and 0 < st_strat.st_size <= _MAX_DOC_READ_BYTES:
+                with strat_path.open("rb") as fh:
+                    raw_strat = fh.read(_MAX_DOC_READ_BYTES + 1)
+                if len(raw_strat) <= _MAX_DOC_READ_BYTES:
+                    strat_raw = json.loads(
+                        raw_strat.decode("utf-8", errors="replace"),
+                        parse_constant=reject_json_constant,
+                    )
+        except (OSError, ValueError, TypeError):
             strat_raw = {}
         if isinstance(strat_raw, dict):
             fam_summary: dict[str, Any] = {}
             for fam_key in ("family_weights", "family_stats", "families"):
                 val = strat_raw.get(fam_key)
-                if isinstance(val, dict) and val:
-                    fam_summary[fam_key] = val
+                if not isinstance(val, dict) or not val:
+                    continue
+                sanitized_map: dict[str, Any] = {}
+                for fk, fv in val.items():
+                    clean_fk = _normalize_sig_token(_scrub_draft(str(fk)), max_len=48)
+                    if not clean_fk:
+                        continue
+                    if isinstance(fv, bool):
+                        continue
+                    if isinstance(fv, (int, float)) and math.isfinite(float(fv)):
+                        sanitized_map[clean_fk] = fv
+                    elif isinstance(fv, dict):
+                        numeric_sub: dict[str, int | float] = {}
+                        for sk, sv in fv.items():
+                            clean_sk = _normalize_sig_token(_scrub_draft(str(sk)), max_len=48)
+                            if (
+                                clean_sk
+                                and not isinstance(sv, bool)
+                                and isinstance(sv, (int, float))
+                                and math.isfinite(float(sv))
+                            ):
+                                numeric_sub[clean_sk] = sv
+                        if numeric_sub:
+                            sanitized_map[clean_fk] = numeric_sub
+                if sanitized_map:
+                    fam_summary[fam_key] = sanitized_map
             if fam_summary:
                 tel_payload["strategy_summary"] = fam_summary
 
@@ -891,7 +1807,7 @@ def collect_cargo_candidates(
             "telemetry_insight",
             "Aggregated failure clusters & scratch patterns",
             "Anonymized counts only (no problem IDs, logs, or machine paths).",
-            json.dumps(tel_payload, indent=2, ensure_ascii=False),
+            json.dumps(tel_payload, indent=2, ensure_ascii=False, allow_nan=False),
             "telemetry + strategy.json",
             selected=True,
         )
@@ -946,6 +1862,12 @@ def _normalize_selected_items(raw_items: Any) -> list[dict[str, str]]:
     return out
 
 
+def _neutralize_reviewer_notes(notes: str) -> str:
+    """Prevent Reviewer Notes from injecting Markdown headings or raw HTML tags."""
+    safe = str(notes or "").replace("<", "&lt;").replace(">", "&gt;")
+    return re.sub(r"(?m)^([ ]{0,3})(#)", r"\1\\\2", safe)
+
+
 def _build_issue_markdown(bundle: dict[str, Any]) -> str:
     items = bundle.get("items") or []
     lines: list[str] = [
@@ -958,7 +1880,7 @@ def _build_issue_markdown(bundle: dict[str, Any]) -> str:
         "",
     ]
     if bundle.get("notes"):
-        lines.extend(["### Reviewer Notes", "", bundle["notes"], ""])
+        lines.extend(["### Reviewer Notes", "", _neutralize_reviewer_notes(bundle["notes"]), ""])
 
     lines.extend(
         [
@@ -974,7 +1896,9 @@ def _build_issue_markdown(bundle: dict[str, Any]) -> str:
     lines.append("")
 
     for idx, item in enumerate(items, 1):
-        fence = "```json" if item["category"] == "telemetry_insight" else "```markdown"
+        content_s = str(item["content"] or "")
+        fence_ticks = "`" * max(3, max_backtick_run(content_s) + 1)
+        lang = "json" if item["category"] in ("telemetry_insight", "safety_trigger") else "markdown"
         lines.extend(
             [
                 f"### {idx}. {item['title']}",
@@ -985,15 +1909,17 @@ def _build_issue_markdown(bundle: dict[str, Any]) -> str:
         )
         if item.get("summary"):
             lines.extend([item["summary"], ""])
-        lines.extend([fence, item["content"], "```", ""])
+        lines.extend([f"{fence_ticks}{lang}", content_s, fence_ticks, ""])
 
+    bundle_str = json.dumps(bundle, indent=2, ensure_ascii=False, allow_nan=False)
+    bundle_fence = "`" * max(3, max_backtick_run(bundle_str) + 1)
     lines.extend(
         [
             "### Structured Bundle (for automated CI review)",
             "",
-            "```json",
-            json.dumps(bundle, indent=2, ensure_ascii=False),
-            "```",
+            f"{bundle_fence}json",
+            bundle_str,
+            bundle_fence,
             "",
         ]
     )
@@ -1076,29 +2002,99 @@ def prepare_cargo_bundle(
         "items": clean_items,
     }
     issue_markdown = _build_issue_markdown(bundle)
-    bundle_json_str = json.dumps(bundle, indent=2, ensure_ascii=False)
-
-    scan_md = scan_text_security(
-        f"{clean_title}\n{issue_markdown}",
-        label="issue_markdown",
-        extra_privacy_patterns=extra_privacy,
-    )
-    scan_json = scan_text_security(
-        bundle_json_str,
-        label="bundle_json",
-        extra_privacy_patterns=extra_privacy,
-    )
+    combined_bytes = len(f"{clean_title}\n{issue_markdown}".encode("utf-8"))
+    if combined_bytes > MAX_ISSUE_BODY_BYTES:
+        raise ValueError(
+            f"Prepared Deliver Cargo bundle exceeds the {MAX_ISSUE_BODY_BYTES}-byte issue limit "
+            f"({combined_bytes} bytes). Deselect some items or trim large entries before sanitizing."
+        )
 
     merged_privacy: list[dict[str, Any]] = []
     merged_safety: list[dict[str, Any]] = []
-    seen_f: set[tuple[str, str, int]] = set()
-    for scan in (scan_md, scan_json):
+    seen_f: set[tuple[str, str, int, str]] = set()
+
+    def _merge_scan(scan: dict[str, Any]) -> None:
         for bucket_name, target in (("privacy_findings", merged_privacy), ("safety_findings", merged_safety)):
             for f in scan.get(bucket_name) or []:
-                key = (str(f.get("kind") or ""), str(f.get("rule") or ""), int(f.get("line") or 0))
+                key = (
+                    str(f.get("kind") or ""),
+                    str(f.get("rule") or ""),
+                    int(f.get("line") or 0),
+                    str(f.get("detail") or ""),
+                )
                 if key not in seen_f:
                     seen_f.add(key)
                     target.append(f)
+
+    _merge_scan(scan_text_security(clean_title, label="issue_title", extra_privacy_patterns=extra_privacy))
+    _merge_scan(scan_text_security(clean_notes, label="issue_notes", extra_privacy_patterns=extra_privacy))
+    for idx, item in enumerate(clean_items, 1):
+        _merge_scan(scan_text_security(item["title"], label=f"item_{idx}_title", extra_privacy_patterns=extra_privacy))
+        _merge_scan(scan_text_security(item["summary"], label=f"item_{idx}_summary", extra_privacy_patterns=extra_privacy))
+        content_s = item["content"]
+        parsed_item_json: Any = None
+        dup_key_error = ""
+        if content_s.lstrip().startswith(("{", "[")):
+            try:
+                parsed_item_json = json_loads_strict_unique(content_s)
+            except ValueError as exc:
+                parsed_item_json = None
+                if "Duplicate JSON key" in str(exc):
+                    dup_key_error = str(exc)
+            except TypeError:
+                parsed_item_json = None
+        if dup_key_error:
+            _merge_scan(
+                {
+                    "privacy_findings": [],
+                    "safety_findings": [
+                        {
+                            "kind": "safety",
+                            "rule": "duplicate_json_key",
+                            "line": 0,
+                            "detail": dup_key_error,
+                        }
+                    ],
+                }
+            )
+        is_fc_rule = (
+            not dup_key_error
+            and item["target_file"] == "rules/failure_clusters.json"
+            and isinstance(parsed_item_json, dict)
+            and any(k in parsed_item_json for k in _FAILURE_CLUSTER_SECTIONS)
+            and all(
+                k in _FAILURE_CLUSTER_SECTIONS or k in ("schema_version", "description")
+                for k in parsed_item_json
+            )
+        )
+        if is_fc_rule:
+            _merge_scan(
+                scan_text_security(
+                    content_s,
+                    label=f"item_{idx}_content",
+                    extra_privacy_patterns=extra_privacy,
+                    allow_lean_shortcut_terms=True,
+                )
+            )
+            _merge_scan(
+                scan_json_strings_security(
+                    parsed_item_json,
+                    label=f"item_{idx}_content",
+                    extra_privacy_patterns=extra_privacy,
+                    allow_failure_cluster_patterns=True,
+                )
+            )
+        else:
+            _merge_scan(scan_text_security(content_s, label=f"item_{idx}_content", extra_privacy_patterns=extra_privacy))
+            if isinstance(parsed_item_json, (dict, list)):
+                _merge_scan(
+                    scan_json_strings_security(
+                        parsed_item_json,
+                        label=f"item_{idx}_json",
+                        extra_privacy_patterns=extra_privacy,
+                        allow_failure_cluster_patterns=False,
+                    )
+                )
 
     all_findings = [*merged_privacy, *merged_safety]
     security_scan = {
@@ -1205,7 +2201,8 @@ def upload_cargo_bundle(
 
     if res.returncode != 0:
         err_line = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
-        msg = err_line[0][:220] if err_line else f"gh exited with code {res.returncode}"
+        raw_msg = err_line[0] if err_line else f"gh exited with code {res.returncode}"
+        msg = redact_text_secrets(raw_msg)[:220]
         return {
             "ok": False,
             "fallback": "manual_url",

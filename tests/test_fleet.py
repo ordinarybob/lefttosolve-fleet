@@ -440,10 +440,23 @@ class FleetCoreTests(unittest.TestCase):
         self.assertTrue(renew_problem(self.cfg, "a", "mo-12345.R1.H1").ok)
 
         # 4. Sibling duplicate, max claims, parallel branch, deep spam, non-math tier-3 (math conjectures allowed by default)
+        from lts_fleet.safety_triggers import record_safety_trigger_incident
+
         self.assertEqual(claim_problem(self.cfg, "b", "mo-12345.R1.H1", skip_remote_check=True).exit_code, RC_ALREADY_CLAIMED)
         self.assertEqual(claim_problem(self.cfg, "a", "mo-99999.R1.H1", skip_remote_check=True).exit_code, RC_MAX_CLAIMS)
         self.assertEqual(claim_problem(self.cfg, "b", "mo-12345.R2.H1", skip_remote_check=True).exit_code, RC_PARALLEL_SIBLING)
         self.assertEqual(claim_problem(self.cfg, "b", "foo.R1.H1.R1.H1.R1.H1.R1.H1", skip_remote_check=True).exit_code, RC_DEEP_SPAM_BLOCKED)
+        for idx in (1, 2):
+            record_safety_trigger_incident(
+                self.cfg,
+                target_id="mo-104444.R1.H1",
+                harness=self.cfg.worker_harness("b"),
+                model=self.cfg.worker_model("b"),
+                trigger_type="cyber",
+                worker=f"w{idx}",
+                session_id=f"s{idx}",
+                source="api_refusal",
+            )
         self.assertEqual(claim_problem(self.cfg, "b", "mo-104444.R1.H1", skip_remote_check=True).exit_code, RC_TIER3_BLOCKED)
         for allowed_pid in ("phys-fluid-sim.R1.H1", "Collatz.conjecture.R1.H1"):
             r_ok = claim_problem(self.cfg, "b", allowed_pid, skip_remote_check=True)
@@ -1009,9 +1022,11 @@ class FleetCoreTests(unittest.TestCase):
             reloaded = json.loads(self.cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(reloaded["aggressiveness"], "quiet")
 
-        # 3. load() catches schema-invalid JSON dicts inside try and recovers from valid .json.bak
+        # 3. load() fails closed by default and recovers from valid .json.bak only with explicit opt-in
         self.cfg_path.write_text(json.dumps({"schema_version": 2, "pools": "not-a-list"}), encoding="utf-8")
-        recovered = FleetConfig.load(explicit_path=self.cfg_path)
+        with self.assertRaises(ValueError):
+            FleetConfig.load(explicit_path=self.cfg_path)
+        recovered = FleetConfig.load(explicit_path=self.cfg_path, allow_backup_recovery=True)
         self.assertIn("recovered from", recovered.load_error)
         self.assertEqual(recovered.worker_names, ["a", "b", "c"])
 
@@ -2564,7 +2579,7 @@ class FleetCoreTests(unittest.TestCase):
             derive_rss_cap_mb,
         )
 
-        self.assertEqual(lts_fleet.__version__, "0.5.2")
+        self.assertEqual(lts_fleet.__version__, "0.5.3")
         self.assertEqual(CI_MEMORY_CEILING_MB, 16384)
         self.assertEqual(DEFAULT_MAX_PROOF_BYTES, 1894400)
         self.assertEqual(DEFAULT_MAX_NON_PROOF_BYTES, 524288)
@@ -2621,10 +2636,16 @@ class FleetCoreTests(unittest.TestCase):
     def test_git_safe_directory_env_and_profile_own_partial_ranking(self) -> None:
         from lts_fleet import discover, resources
 
-        # 1. _env_with_git_safe_directory injects safe.directory=* for git only
-        git_env = resources._env_with_git_safe_directory(["git", "status"], {"PATH": "x"})
+        # 1. _env_with_git_safe_directory scopes safe.directory to repo path; wildcard requires explicit opt-in
+        repo_path = (self.cfg.paths.root / "repo-a").resolve()
+        git_env = resources._env_with_git_safe_directory(["git", "-C", str(repo_path), "status"], {"PATH": "x"})
         self.assertIsNotNone(git_env)
-        self.assertIn("safe.directory=*", str(git_env.get("GIT_CONFIG_PARAMETERS") or ""))
+        self.assertIn(f"safe.directory={repo_path.as_posix()}", str(git_env.get("GIT_CONFIG_PARAMETERS") or ""))
+        self.assertNotIn("safe.directory=*", str(git_env.get("GIT_CONFIG_PARAMETERS") or ""))
+        git_env_wc = resources._env_with_git_safe_directory(
+            ["git", "status"], {"PATH": "x", "LTS_GIT_SAFE_DIRECTORY_WILDCARD": "1"}
+        )
+        self.assertIn("safe.directory=*", str(git_env_wc.get("GIT_CONFIG_PARAMETERS") or ""))
         self.assertEqual(
             resources._env_with_git_safe_directory(["python", "-c", "1"], {"PATH": "x"}),
             {"PATH": "x"},

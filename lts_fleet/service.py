@@ -61,19 +61,25 @@ from .config import (
     backend_uses_local_compute,
     default_worker_names,
     detect_portable_bin_dir,
+    ensure_contained_path,
     validate_ssh_remote_dirs as _cfg_validate_ssh_remote_dirs,
     file_lock,
     find_config_path,
+    has_nested_quantifier,
     is_link_or_junction,
     is_reserved_worker_id,
     is_safe_ssh_key_path,
+    is_unc_or_network_path,
     is_valid_github_handle,
     is_workspace_trusted_for_plugins,
     normalize_pools,
     normalize_worker_id,
+    open_reg_file_nofollow,
     redact_mapping,
     redact_text_secrets,
     redact_url_userinfo,
+    reject_json_constant,
+    safe_which_no_cwd,
     sanitize_error_for_client,
     validate_config_data,
     validate_pool_model,
@@ -107,8 +113,10 @@ from .harnesses import (
     stop_harness_overseer,
     stop_pool_workers,
 )
-from .hygiene import _config_version_hash, read_hygiene_snapshot
+from .harnesses.dispatch import clear_harness_auth_recovery_state, stop_all_pool_workers
+from .hygiene import HYGIENE_SNAPSHOT_FRESH_SEC, _config_version_hash, read_hygiene_snapshot
 from .overseer import (
+    _read_events_cached,
     compute_verified_solves_per_hour,
     pause_fleet,
     prune_merged_artifacts,
@@ -123,8 +131,10 @@ from .profile_sync import (
     PROFILE_TTL_SEC,
     _empty_profile,
     build_overview_feeds,
+    clear_profile_backoff,
     compute_realtime_metrics,
     fetch_external_profile,
+    get_profile_failure_state,
     load_cached_profile,
     resolve_points_for_problems,
 )
@@ -167,7 +177,10 @@ _MAX_BACKEND_PROBE_TIMEOUT_SEC = 15.0
 _BACKEND_PROBE_LOCK = threading.Lock()
 _BACKEND_PROBE_INFLIGHT: dict[str, dict[str, Any]] = {}
 _MAX_ACTIVE_BACKEND_PROBES = 8
-_HYGIENE_SNAPSHOT_FRESH_SEC = 60.0
+_HYGIENE_SNAPSHOT_FRESH_SEC = float(HYGIENE_SNAPSHOT_FRESH_SEC)
+_LOCAL_BACKEND_HEALTH_CACHE_TTL_SEC = 12.0
+_MAX_SKIP_PATTERNS = 32
+_MAX_SKIP_PATTERN_LEN = 256
 _DOCTOR_CACHE_TTL_SEC = 20.0
 _MAX_DOCTOR_CACHE_ENTRIES = 16
 _EVENTS_LOOKBACK_SEC = 48.0 * 3600.0
@@ -188,16 +201,6 @@ _SECRET_FIELD_KEY_RE = re.compile(
     r"(?i)(?:token|secret|password|passwd|api_key|apikey|auth_header|private_key)"
 )
 _URL_SCHEME_USERINFO_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)([^/\s?#\"'<>@]+)@")
-_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
-    {
-        "169.254.169.254",
-        "169.254.170.2",
-        "fd00:ec2::254",
-        "metadata.google.internal",
-        "metadata.goog",
-        "instance-data",
-    }
-)
 _LEGACY_CONFIG_KEYS: tuple[str, ...] = ("worker_count", "worker_names", "submitter_count")
 _META_SETTINGS_KEYS: frozenset[str] = frozenset(
     {"config_version", "_auto_regen_prompts", "force_overwrite_corrupt"}
@@ -216,6 +219,9 @@ _KNOWN_CONFIG_ERROR_ROOTS: frozenset[str] = frozenset(
         "overseer",
         "backend",
         "tools",
+        "armada",
+        "node_agent",
+        "cargo_pack",
     }
 )
 _CONFIG_ERROR_PREFIX_RE = re.compile(
@@ -223,8 +229,7 @@ _CONFIG_ERROR_PREFIX_RE = re.compile(
 )
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"Invalid non-standard JSON constant: {token!r}")
+_reject_json_constant = reject_json_constant
 
 
 class ConflictError(RuntimeError):
@@ -423,29 +428,36 @@ def _resolve_candidate_elan_home(raw_path: str) -> tuple[str, str]:
     Returns ``(resolved_elan_home, lake_bin_path)``, or ``("", "")`` if not found.
     """
     raw = (raw_path or "").strip()
-    if not raw:
+    if not raw or is_unc_or_network_path(raw):
+        return "", ""
+    raw_p = Path(raw).expanduser()
+    if is_link_or_junction(raw_p):
         return "", ""
     try:
-        base = Path(raw).expanduser().resolve()
+        base = raw_p.resolve()
     except OSError:
+        return "", ""
+    if is_unc_or_network_path(base):
         return "", ""
     if base.is_file():
         if base.name.lower() in ("lake", "lake.exe", "elan", "elan.exe") and base.parent.name.lower() == "bin":
             base = base.parent.parent
         else:
             base = base.parent
-    if not base.is_dir():
+    if not base.is_dir() or is_link_or_junction(base):
         return "", ""
 
     lake_names = ("lake.exe", "lake") if sys.platform == "win32" else ("lake",)
 
     def _find_lake(elan_dir: Path) -> str:
+        if is_link_or_junction(elan_dir):
+            return ""
         bdir = elan_dir / "bin"
-        if not bdir.is_dir():
+        if not bdir.is_dir() or is_link_or_junction(bdir):
             return ""
         for nm in lake_names:
             cand = bdir / nm
-            if cand.is_file() and (sys.platform == "win32" or os.access(cand, os.X_OK)):
+            if cand.is_file() and not is_link_or_junction(cand) and (sys.platform == "win32" or os.access(cand, os.X_OK)):
                 return str(cand)
         return ""
 
@@ -467,7 +479,7 @@ def _resolve_candidate_elan_home(raw_path: str) -> tuple[str, str]:
     return "", ""
 
 
-def _clean_path_str(val: Any, field: str, errors: dict[str, str]) -> str:
+def _clean_path_str(val: Any, field: str, errors: dict[str, str], *, allow_unc: bool = False) -> str:
     if val is None:
         return ""
     if not isinstance(val, str):
@@ -476,7 +488,11 @@ def _clean_path_str(val: Any, field: str, errors: dict[str, str]) -> str:
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
         errors[field] = "Path contains invalid control characters."
         return ""
-    return val.strip()
+    cleaned = val.strip()
+    if not allow_unc and cleaned and is_unc_or_network_path(cleaned):
+        errors[field] = "UNC or network paths are not permitted."
+        return ""
+    return cleaned
 
 
 def _has_non_finite(obj: Any) -> bool:
@@ -695,7 +711,12 @@ def _validate_ssh_port_val(raw_port: Any, field: str) -> int:
     return iv
 
 
-def _validate_ssh_identity_file_val(raw_id: Any, field: str) -> str:
+def _validate_ssh_identity_file_val(
+    raw_id: Any,
+    field: str,
+    *,
+    workspace_root: Path | None = None,
+) -> str:
     if raw_id is None or raw_id == "":
         return ""
     if not isinstance(raw_id, str):
@@ -703,18 +724,41 @@ def _validate_ssh_identity_file_val(raw_id: Any, field: str) -> str:
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_id):
         raise ValueError(f"{field} contains invalid control characters.")
     s = raw_id.strip()
+    if not s:
+        return ""
     if s.startswith("-"):
         raise ValueError(f"{field} must not start with '-'.")
+    ok, reason = is_safe_ssh_key_path(s)
+    if not ok:
+        raise ValueError(f"{field}: {reason}")
+    if workspace_root is not None:
+        p = Path(os.path.expandvars(s)).expanduser()
+        cand = p if p.is_absolute() else (workspace_root / p)
+        ok_c, reason_c = is_safe_ssh_key_path(cand)
+        if not ok_c:
+            raise ValueError(f"{field}: {reason_c}")
     return s
 
 
-def _validate_ssh_options_and_bin(mapping: dict[str, Any], prefix: str) -> None:
-    """Validate `ssh_options` and `ssh_bin` via locked `ssh_offload` helpers (rejecting unsafe options/custom bins)."""
+def _validate_ssh_options_and_bin(
+    mapping: dict[str, Any],
+    prefix: str,
+    *,
+    allow_custom: bool = False,
+) -> None:
+    """Validate `ssh_options`, `ssh_bin`, `remote_python`, and `remote_git_bin` via locked `ssh_offload` helpers."""
     has_opts = "ssh_options" in mapping and mapping["ssh_options"] is not None
     has_bin = "ssh_bin" in mapping and mapping["ssh_bin"] is not None
-    if not has_opts and not has_bin:
+    has_rpy = "remote_python" in mapping and mapping["remote_python"] is not None
+    has_rgit = "remote_git_bin" in mapping and mapping["remote_git_bin"] is not None
+    if not has_opts and not has_bin and not has_rpy and not has_rgit:
         return
-    from .backends.ssh_offload import validate_ssh_bin, validate_ssh_options
+    from .backends.ssh_offload import (
+        validate_remote_git_bin,
+        validate_remote_python,
+        validate_ssh_bin,
+        validate_ssh_options,
+    )
 
     if has_opts:
         raw_opts = mapping["ssh_options"]
@@ -735,13 +779,37 @@ def _validate_ssh_options_and_bin(mapping: dict[str, Any], prefix: str) -> None:
             raise ValueError(f"{prefix}.ssh_bin contains invalid control characters.")
         if raw_bin.strip():
             try:
-                cleaned_bin = validate_ssh_bin(raw_bin, allow_custom=False)
+                cleaned_bin = validate_ssh_bin(raw_bin, allow_custom=allow_custom)
             except (ValueError, PermissionError, TypeError) as exc:
                 raise ValueError(f"{prefix}.ssh_bin: {exc}") from exc
             if isinstance(cleaned_bin, str):
                 mapping["ssh_bin"] = cleaned_bin
         else:
             mapping["ssh_bin"] = ""
+
+    if has_rpy:
+        raw_rpy = mapping["remote_python"]
+        if not isinstance(raw_rpy, str):
+            raise ValueError(f"{prefix}.remote_python must be a string.")
+        if raw_rpy.strip():
+            try:
+                mapping["remote_python"] = validate_remote_python(raw_rpy, allow_custom=allow_custom)
+            except (ValueError, PermissionError, TypeError) as exc:
+                raise ValueError(f"{prefix}.remote_python: {exc}") from exc
+        else:
+            mapping["remote_python"] = ""
+
+    if has_rgit:
+        raw_rgit = mapping["remote_git_bin"]
+        if not isinstance(raw_rgit, str):
+            raise ValueError(f"{prefix}.remote_git_bin must be a string.")
+        if raw_rgit.strip():
+            try:
+                mapping["remote_git_bin"] = validate_remote_git_bin(raw_rgit, allow_custom=allow_custom)
+            except (ValueError, PermissionError, TypeError) as exc:
+                raise ValueError(f"{prefix}.remote_git_bin: {exc}") from exc
+        else:
+            mapping["remote_git_bin"] = ""
 
 
 def _validate_ssh_remote_dirs(
@@ -830,6 +898,8 @@ def _merge_omitted_pool_fields(
         merged_item = copy.deepcopy(item)
         if "effort" not in merged_item and isinstance(prev.get("effort"), str) and prev["effort"].strip():
             merged_item["effort"] = prev["effort"]
+        if "account_group" not in merged_item and isinstance(prev.get("account_group"), str) and prev["account_group"].strip():
+            merged_item["account_group"] = prev["account_group"]
         if "worker_names" not in merged_item:
             prev_names = prev.get("worker_names")
             prev_w = prev.get("workers")
@@ -862,6 +932,8 @@ def _validate_bounded_section(
     sec_in: Any,
     sec_out: dict[str, Any],
     errors: dict[str, str],
+    *,
+    workspace_root: Path | None = None,
 ) -> bool:
     """Validate one section against `CONFIG_FIELD_BOUNDS`, writing field-keyed messages into `errors`."""
     if not isinstance(sec_in, dict):
@@ -891,6 +963,11 @@ def _validate_bounded_section(
         elif ftype == "str":
             if section == "submission" and field == "ssh_key_path":
                 cleaned = _clean_path_str(val, fkey, errors)
+                if fkey not in errors and cleaned:
+                    try:
+                        cleaned = _validate_ssh_identity_file_val(cleaned, fkey, workspace_root=workspace_root)
+                    except ValueError as exc:
+                        errors[fkey] = str(exc)
                 if fkey not in errors:
                     sec_out[field] = cleaned
             elif not isinstance(val, str):
@@ -1328,11 +1405,20 @@ def validate_settings_payload(
         _validate_bounded_section("resources", payload.get("resources"), out["resources"], errors)
 
     if "submission" in payload:
-        _validate_bounded_section("submission", payload.get("submission"), out["submission"], errors)
+        _validate_bounded_section("submission", payload.get("submission"), out["submission"], errors, workspace_root=workspace_root)
 
     if "discovery" in payload:
-        if _validate_bounded_section("discovery", payload.get("discovery"), out["discovery"], errors):
+        disc_in = payload.get("discovery")
+        if _validate_bounded_section("discovery", disc_in, out["discovery"], errors, workspace_root=workspace_root):
             disc_out = out["discovery"]
+            if isinstance(disc_in, dict) and "exclude_keywords" in disc_in:
+                raw_ek = disc_in["exclude_keywords"]
+                if not isinstance(raw_ek, list) or any(
+                    not isinstance(x, str) or not x.strip() or _CONTROL_CHAR_RE.search(x) for x in raw_ek
+                ):
+                    errors["discovery.exclude_keywords"] = "Must be a list of non-empty strings without control characters."
+                else:
+                    disc_out["exclude_keywords"] = [x.strip() for x in raw_ek]
             if (
                 "discovery.block_depth_gte" not in errors
                 and "discovery.max_depth" not in errors
@@ -1343,7 +1429,17 @@ def validate_settings_payload(
                 errors["discovery.block_depth_gte"] = "Must be strictly greater than discovery.max_depth."
 
     if "hygiene" in payload:
-        _validate_bounded_section("hygiene", payload.get("hygiene"), out["hygiene"], errors)
+        _validate_bounded_section("hygiene", payload.get("hygiene"), out["hygiene"], errors, workspace_root=workspace_root)
+
+    for extra_sec in ("armada", "node_agent", "cargo_pack"):
+        if extra_sec in payload:
+            _validate_bounded_section(
+                extra_sec,
+                payload.get(extra_sec),
+                out.setdefault(extra_sec, copy.deepcopy(DEFAULT_CONFIG.get(extra_sec, {}))),
+                errors,
+                workspace_root=workspace_root,
+            )
 
     # Overseer bounded fields + extra list/nested fields
     if "overseer" in payload:
@@ -1354,12 +1450,26 @@ def validate_settings_payload(
                 raw_pats = ov_in["transient_skip_reason_patterns"]
                 if not isinstance(raw_pats, list):
                     errors["overseer.transient_skip_reason_patterns"] = "Must be a list of regex strings."
+                elif len(raw_pats) > _MAX_SKIP_PATTERNS:
+                    errors["overseer.transient_skip_reason_patterns"] = (
+                        f"At most {_MAX_SKIP_PATTERNS} patterns are allowed."
+                    )
                 else:
                     cleaned_pats: list[str] = []
                     for idx, pat in enumerate(raw_pats):
                         if not isinstance(pat, str) or not pat.strip():
                             errors["overseer.transient_skip_reason_patterns"] = (
                                 f"Pattern #{idx + 1} must be a non-empty string."
+                            )
+                            break
+                        if len(pat) > _MAX_SKIP_PATTERN_LEN:
+                            errors["overseer.transient_skip_reason_patterns"] = (
+                                f"Pattern #{idx + 1} exceeds {_MAX_SKIP_PATTERN_LEN} characters."
+                            )
+                            break
+                        if has_nested_quantifier(pat):
+                            errors["overseer.transient_skip_reason_patterns"] = (
+                                f"Pattern #{idx + 1} contains nested quantifiers (ReDoS risk)."
                             )
                             break
                         try:
@@ -1407,10 +1517,19 @@ def validate_settings_payload(
                                         errors["overseer.external_blocker.probe_cmd"] = (
                                             "Must contain at least one non-empty token."
                                         )
+                                    elif not plugins_allowed:
+                                        errors["overseer.external_blocker.probe_cmd"] = (
+                                            "Custom probe_cmd is blocked for untrusted workspaces."
+                                        )
                                     else:
                                         eb_out["probe_cmd"] = pc.strip()
                         elif isinstance(pc, list) and all(isinstance(x, str) and x.strip() and "\x00" not in x for x in pc):
-                            eb_out["probe_cmd"] = [x.strip() for x in pc]
+                            if pc and not plugins_allowed:
+                                errors["overseer.external_blocker.probe_cmd"] = (
+                                    "Custom probe_cmd is blocked for untrusted workspaces."
+                                )
+                            else:
+                                eb_out["probe_cmd"] = list(pc)
                         else:
                             errors["overseer.external_blocker.probe_cmd"] = (
                                 "Must be empty (disabled), a non-whitespace command string, or a list of non-empty strings."
@@ -1420,7 +1539,34 @@ def validate_settings_payload(
                         if not isinstance(wf, list) or not all(isinstance(x, str) for x in wf):
                             errors["overseer.external_blocker.watch_files"] = "Must be a list of file path strings."
                         else:
-                            eb_out["watch_files"] = [x.strip() for x in wf if x.strip()]
+                            cleaned_wf: list[str] = []
+                            for wf_raw in wf:
+                                s_wf = wf_raw.strip()
+                                if not s_wf:
+                                    continue
+                                if is_unc_or_network_path(s_wf):
+                                    errors["overseer.external_blocker.watch_files"] = (
+                                        "UNC or network paths are not permitted in watch_files."
+                                    )
+                                    break
+                                if not plugins_allowed and workspace_root is not None:
+                                    p_wf = Path(s_wf)
+                                    if p_wf.is_absolute():
+                                        try:
+                                            ensure_contained_path(p_wf, workspace_root, allow_missing=True)
+                                        except ValueError:
+                                            errors["overseer.external_blocker.watch_files"] = (
+                                                "watch_files outside workspace root are blocked for untrusted workspaces."
+                                            )
+                                            break
+                                    elif ".." in p_wf.parts:
+                                        errors["overseer.external_blocker.watch_files"] = (
+                                            "watch_files escaping workspace root are blocked for untrusted workspaces."
+                                        )
+                                        break
+                                cleaned_wf.append(s_wf)
+                            if "overseer.external_blocker.watch_files" not in errors:
+                                eb_out["watch_files"] = cleaned_wf
                     if "max_blocked_hours_before_recheck" in eb_in:
                         v = _parse_float_range(
                             eb_in["max_blocked_hours_before_recheck"],
@@ -1455,14 +1601,19 @@ def validate_settings_payload(
                 if raw_argv is None or raw_argv == "":
                     ov_out["nudge_command_argv"] = []
                 elif isinstance(raw_argv, list):
-                    cleaned: list[str] = []
-                    for idx, tok in enumerate(raw_argv):
-                        if not isinstance(tok, str) or not tok.strip() or "\x00" in tok:
-                            errors["overseer.nudge_command_argv"] = f"Argument #{idx + 1} must be a non-empty string."
-                            break
-                        cleaned.append(tok.strip())
-                    if "overseer.nudge_command_argv" not in errors:
-                        ov_out["nudge_command_argv"] = cleaned
+                    if raw_argv and not plugins_allowed:
+                        errors["overseer.nudge_command_argv"] = (
+                            "Custom nudge_command_argv is blocked for untrusted workspaces."
+                        )
+                    else:
+                        cleaned: list[str] = []
+                        for idx, tok in enumerate(raw_argv):
+                            if not isinstance(tok, str) or not tok or not tok.strip() or "\x00" in tok:
+                                errors["overseer.nudge_command_argv"] = f"Argument #{idx + 1} must be a non-empty string."
+                                break
+                            cleaned.append(tok)
+                        if "overseer.nudge_command_argv" not in errors:
+                            ov_out["nudge_command_argv"] = cleaned
                 else:
                     errors["overseer.nudge_command_argv"] = "Must be a JSON array of command arguments (shell=False)."
 
@@ -1542,20 +1693,21 @@ def validate_settings_payload(
                             )
                             break
                         tr = raw_tr.strip().lower()
-                        norm_node = _restore_secret_fields(node, cur_nodes_by_id.get(nid))
-                        norm_node["id"] = nid
-                        norm_node["transport"] = tr
-                        if "tags" in norm_node:
-                            tags = norm_node["tags"]
-                            if not isinstance(tags, list) or any(
-                                not isinstance(t, str) or not t.strip() for t in tags
-                            ):
-                                errors["backend.nodes"] = (
-                                    f"backend.nodes[{idx}].tags must be a list of non-empty strings."
-                                )
-                                break
-                            norm_node["tags"] = [t.strip() for t in tags]
                         try:
+                            norm_node = _restore_secret_fields(node, cur_nodes_by_id.get(nid))
+                            norm_node["id"] = nid
+                            norm_node["transport"] = tr
+                            if "tags" in norm_node:
+                                tags = norm_node["tags"]
+                                if not isinstance(tags, list) or any(
+                                    not isinstance(t, str) or not t.strip() for t in tags
+                                ):
+                                    raise ValueError(
+                                        f"backend.nodes[{idx}].tags must be a list of non-empty strings."
+                                    )
+                                norm_node["tags"] = [t.strip() for t in tags]
+                            if "allow_insecure_http" in norm_node and not isinstance(norm_node["allow_insecure_http"], bool):
+                                raise ValueError(f"backend.nodes[{idx}].allow_insecure_http must be a boolean.")
                             if tr == "ssh":
                                 norm_node["host"] = _validate_ssh_host_val(
                                     norm_node.get("host"), f"backend.nodes[{idx}].host"
@@ -1570,13 +1722,19 @@ def validate_settings_payload(
                                     )
                                 if "identity_file" in norm_node and norm_node["identity_file"] is not None:
                                     norm_node["identity_file"] = _validate_ssh_identity_file_val(
-                                        norm_node["identity_file"], f"backend.nodes[{idx}].identity_file"
+                                        norm_node["identity_file"],
+                                        f"backend.nodes[{idx}].identity_file",
+                                        workspace_root=workspace_root,
                                     )
                                 if "ssh_key_path" in norm_node and norm_node["ssh_key_path"] is not None:
                                     norm_node["ssh_key_path"] = _validate_ssh_identity_file_val(
-                                        norm_node["ssh_key_path"], f"backend.nodes[{idx}].ssh_key_path"
+                                        norm_node["ssh_key_path"],
+                                        f"backend.nodes[{idx}].ssh_key_path",
+                                        workspace_root=workspace_root,
                                     )
-                                _validate_ssh_options_and_bin(norm_node, f"backend.nodes[{idx}]")
+                                _validate_ssh_options_and_bin(
+                                    norm_node, f"backend.nodes[{idx}]", allow_custom=plugins_allowed
+                                )
                                 opts_src = be_in.get("options") if isinstance(be_in.get("options"), dict) else cur_opts
                                 fallback_fc = str(opts_src.get("remote_fc_dir") or "") if isinstance(opts_src, dict) else ""
                                 _validate_ssh_remote_dirs(
@@ -1596,9 +1754,13 @@ def validate_settings_payload(
                                         raise ValueError(
                                             f"backend.nodes[{idx}].token must be a string without control characters."
                                         )
-                                _validate_ssh_options_and_bin(norm_node, f"backend.nodes[{idx}]")
+                                _validate_ssh_options_and_bin(
+                                    norm_node, f"backend.nodes[{idx}]", allow_custom=plugins_allowed
+                                )
                             else:
-                                _validate_ssh_options_and_bin(norm_node, f"backend.nodes[{idx}]")
+                                _validate_ssh_options_and_bin(
+                                    norm_node, f"backend.nodes[{idx}]", allow_custom=plugins_allowed
+                                )
                         except ValueError as exc:
                             errors["backend.nodes"] = str(exc)
                             break
@@ -1612,8 +1774,15 @@ def validate_settings_payload(
                 elif _has_non_finite(opts):
                     errors["backend.options"] = "Contains non-finite numeric values."
                 else:
-                    norm_opts = _restore_secret_fields(opts, cur_opts)
                     try:
+                        norm_opts = _restore_secret_fields(opts, cur_opts)
+                        if "allow_insecure_http" in norm_opts and not isinstance(norm_opts["allow_insecure_http"], bool):
+                            raise ValueError("backend.options.allow_insecure_http must be a boolean.")
+                        if "token" in norm_opts and norm_opts["token"] is not None:
+                            if not isinstance(norm_opts["token"], str) or any(
+                                ord(ch) < 32 or ord(ch) == 127 for ch in norm_opts["token"]
+                            ):
+                                raise ValueError("backend.options.token must be a string without control characters.")
                         if "host" in norm_opts and norm_opts["host"] is not None and str(norm_opts["host"]).strip():
                             norm_opts["host"] = _validate_ssh_host_val(norm_opts["host"], "backend.options.host")
                         if "user" in norm_opts and norm_opts["user"] is not None:
@@ -1622,13 +1791,19 @@ def validate_settings_payload(
                             norm_opts["port"] = _validate_ssh_port_val(norm_opts["port"], "backend.options.port")
                         if "identity_file" in norm_opts and norm_opts["identity_file"] is not None:
                             norm_opts["identity_file"] = _validate_ssh_identity_file_val(
-                                norm_opts["identity_file"], "backend.options.identity_file"
+                                norm_opts["identity_file"],
+                                "backend.options.identity_file",
+                                workspace_root=workspace_root,
                             )
                         if "ssh_key_path" in norm_opts and norm_opts["ssh_key_path"] is not None:
                             norm_opts["ssh_key_path"] = _validate_ssh_identity_file_val(
-                                norm_opts["ssh_key_path"], "backend.options.ssh_key_path"
+                                norm_opts["ssh_key_path"],
+                                "backend.options.ssh_key_path",
+                                workspace_root=workspace_root,
                             )
-                        _validate_ssh_options_and_bin(norm_opts, "backend.options")
+                        _validate_ssh_options_and_bin(
+                            norm_opts, "backend.options", allow_custom=plugins_allowed
+                        )
                         _validate_ssh_remote_dirs(norm_opts, "backend.options", reject_empty_fc=False)
                         if "url" in norm_opts and norm_opts["url"] is not None and str(norm_opts["url"]).strip():
                             norm_opts["url"] = _validate_http_url_val(norm_opts["url"], "backend.options.url")
@@ -1644,6 +1819,7 @@ def validate_settings_payload(
             errors["tools"] = "Must be a JSON object."
         else:
             tools_out = out["tools"]
+            cur_tools = current_data.get("tools") if isinstance(current_data, dict) and isinstance(current_data.get("tools"), dict) else {}
             for key in ("elan_home", "git_bin", "gh_bin", "curl_bin", "bash_bin"):
                 if key in tools_in:
                     fkey = f"tools.{key}"
@@ -1651,6 +1827,22 @@ def validate_settings_payload(
                     if fkey not in errors:
                         if not val and key in ("git_bin", "gh_bin", "curl_bin"):
                             val = str(DEFAULT_CONFIG["tools"][key])
+                        if val:
+                            default_val = str(DEFAULT_CONFIG["tools"].get(key) or "")
+                            is_non_default = val != default_val
+                            has_sep = ("/" in val) or ("\\" in val)
+                            p_val = Path(val).expanduser()
+                            if has_sep and not p_val.is_absolute():
+                                errors[fkey] = "Relative paths containing directory separators are not permitted."
+                                continue
+                            if is_link_or_junction(p_val):
+                                errors[fkey] = "Symlink or junction tool paths are not permitted."
+                                continue
+                            if is_non_default and not plugins_allowed and val != str(cur_tools.get(key) or ""):
+                                errors[fkey] = (
+                                    f"Custom {fkey} override is blocked for untrusted workspaces."
+                                )
+                                continue
                         tools_out[key] = val
 
     out["schema_version"] = CONFIG_SCHEMA_VERSION
@@ -1668,8 +1860,34 @@ def validate_settings_payload(
                 try:
                     if tr == "ssh":
                         _validate_ssh_host_val(node.get("host"), f"backend.nodes[{idx}].host")
+                        if node.get("identity_file"):
+                            _validate_ssh_identity_file_val(
+                                node.get("identity_file"),
+                                f"backend.nodes[{idx}].identity_file",
+                                workspace_root=workspace_root,
+                            )
+                        if node.get("ssh_key_path"):
+                            _validate_ssh_identity_file_val(
+                                node.get("ssh_key_path"),
+                                f"backend.nodes[{idx}].ssh_key_path",
+                                workspace_root=workspace_root,
+                            )
+                        _validate_ssh_options_and_bin(
+                            dict(node), f"backend.nodes[{idx}]", allow_custom=plugins_allowed
+                        )
+                        opts_src = out.get("backend", {}).get("options") if isinstance(out.get("backend"), dict) else {}
+                        fallback_fc = str(opts_src.get("remote_fc_dir") or "") if isinstance(opts_src, dict) else ""
+                        _validate_ssh_remote_dirs(
+                            dict(node),
+                            f"backend.nodes[{idx}]",
+                            reject_empty_fc=True,
+                            fallback_fc_dir=fallback_fc,
+                        )
                     elif tr == "http":
                         _validate_http_url_val(node.get("url"), f"backend.nodes[{idx}].url")
+                        _validate_ssh_options_and_bin(
+                            dict(node), f"backend.nodes[{idx}]", allow_custom=plugins_allowed
+                        )
                 except ValueError as exc:
                     errors["backend.nodes"] = str(exc)
                     break
@@ -1792,7 +2010,7 @@ def _normalize_backend_health(val: Any, *, backend_name: str, elapsed_ms: float)
         if isinstance(raw, float) and not math.isfinite(raw):
             return fallback
         try:
-            return int(raw)
+            return max(0, int(raw))
         except (TypeError, ValueError, OverflowError):
             return fallback
 
@@ -1939,8 +2157,11 @@ def _probe_backend_health_bounded(
     if is_local and not force_threaded and not flight_key:
         flight_key = f"{_norm_ws_key(cfg.config_path)}|local|{eff_allow_plugins}"
 
+    bcfg_hash = hashlib.sha256(
+        json.dumps(bcfg, sort_keys=True, default=str).encode("utf-8", errors="replace")
+    ).hexdigest()
     key = flight_key or (
-        f"{_norm_ws_key(cfg.config_path)}|{provider}|{eff_allow_plugins}|{json.dumps(bcfg, sort_keys=True, default=str)}"
+        f"{_norm_ws_key(cfg.config_path)}|{provider}|{eff_allow_plugins}|{bcfg_hash}"
     )
     entry: dict[str, Any]
     is_owner = False
@@ -2192,7 +2413,38 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
         ov_layout = _sanitize_overview_layout(raw["overview_layout"])
         if ov_layout is not None:
             out["overview_layout"] = ov_layout
+    if "solver_collapsed_harnesses" in raw:
+        raw_ch = raw["solver_collapsed_harnesses"]
+        if isinstance(raw_ch, list):
+            clean_ch: list[str] = []
+            seen_ch: set[str] = set()
+            for item in raw_ch:
+                if len(clean_ch) >= 32:
+                    break
+                if isinstance(item, str):
+                    hid = item.strip().lower()
+                    if hid and len(hid) <= 40 and hid not in seen_ch and not _CONTROL_CHAR_RE.search(hid):
+                        seen_ch.add(hid)
+                        clean_ch.append(hid)
+            out["solver_collapsed_harnesses"] = clean_ch
     return out
+
+
+def _merge_overview_layout(base_layout: Any, patch_layout: dict[str, Any], *, replace: bool = False) -> dict[str, Any]:
+    if replace or not isinstance(base_layout, dict):
+        return copy.deepcopy(patch_layout)
+    merged = copy.deepcopy(base_layout)
+    if "mode" in patch_layout:
+        merged["mode"] = patch_layout["mode"]
+    for sub in ("windows", "collapsed"):
+        if sub in patch_layout and isinstance(patch_layout[sub], dict):
+            cur = merged.get(sub)
+            next_sub = dict(cur) if isinstance(cur, dict) else {}
+            next_sub.update(copy.deepcopy(patch_layout[sub]))
+            merged[sub] = next_sub
+    if "gutter_groups" in patch_layout and isinstance(patch_layout["gutter_groups"], dict):
+        merged["gutter_groups"] = copy.deepcopy(patch_layout["gutter_groups"])
+    return merged
 
 
 class FleetService:
@@ -2231,7 +2483,8 @@ class FleetService:
         self._profile_lock = threading.Lock()
         self._profile_threads: dict[tuple[str, str], threading.Thread] = {}
         self._profile_flights: dict[tuple[str, str], dict[str, Any]] = {}
-        self._profile_backoff: dict[tuple[str, str], dict[str, Any]] = {}
+        self._profile_pricing_next: dict[tuple[str, str], float] = {}
+        self._lifecycle_lock = threading.Lock()
         self._shutdown_event = threading.Event()
         self._last_auto_recovery: dict[str, Any] | None = None
         self._last_auto_recovery_error: str = ""
@@ -2278,10 +2531,19 @@ class FleetService:
             self._last_auto_recovery_error = ""
             if rep.get("fixed") or rep.get("cleaned"):
                 self._last_auto_recovery = rep
+            else:
+                self._last_auto_recovery = None
             return rep
         except Exception as exc:
             self._last_auto_recovery_error = redact_text_secrets(f"{type(exc).__name__}: {exc}")
             return None
+
+    def _invalidate_cargo_ready_cache(self, ws_root: Path | None = None) -> None:
+        with self._cargo_ready_lock:
+            if ws_root is None:
+                self._cargo_ready_cache.clear()
+            else:
+                self._cargo_ready_cache.pop(_norm_ws_key(ws_root), None)
 
     def _invalidate_backend_health_cache(self) -> None:
         with self._backend_health_lock:
@@ -2394,11 +2656,36 @@ class FleetService:
                         atomic_write_bytes(bak_path, existing_bytes, mode=0o600)
 
                 merged = dict(base_prefs)
-                merged.update(_sanitize_ui_prefs(patch))
+                raw_patch = _sanitize_ui_prefs(patch)
+                replace_layout = bool(patch.get("_replace_overview_layout", False))
+                incoming_ts = patch.get("_key_ts") if isinstance(patch.get("_key_ts"), dict) else {}
+                stored_ts = parsed.get("_key_ts") if (existing_bytes is not None and isinstance(parsed, dict) and isinstance(parsed.get("_key_ts"), dict)) else {}
+                next_ts: dict[str, float] = {}
+                for tk, tv in stored_ts.items():
+                    if isinstance(tk, str) and _is_real_num(tv) and math.isfinite(float(tv)):
+                        next_ts[tk] = float(tv)
+                for pk, pv in raw_patch.items():
+                    inc_raw = incoming_ts.get(pk)
+                    if _is_real_num(inc_raw) and math.isfinite(float(inc_raw)):
+                        inc_f = float(inc_raw)
+                        if pk in next_ts and inc_f < next_ts[pk]:
+                            continue
+                        next_ts[pk] = inc_f
+                    if pk == "overview_layout" and isinstance(pv, dict):
+                        merged["overview_layout"] = _merge_overview_layout(
+                            merged.get("overview_layout"),
+                            pv,
+                            replace=replace_layout,
+                        )
+                    else:
+                        merged[pk] = pv
+                to_persist = dict(merged)
+                if next_ts:
+                    to_persist["_key_ts"] = next_ts
                 prefs_path.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write_text(
                     prefs_path,
-                    json.dumps(merged, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                    json.dumps(to_persist, indent=2, sort_keys=True, allow_nan=False) + "\n",
                     mode=0o600,
                 )
                 return {"ok": True, "ui_prefs": merged}
@@ -2443,6 +2730,7 @@ class FleetService:
                 cfg.paths.root,
                 min_items=min_items,
                 enabled=enabled,
+                cfg=cfg,
             )
         except Exception:
             summary = {
@@ -2470,24 +2758,31 @@ class FleetService:
         sync_seq = 0
 
         db_path = cfg.paths.armada_db_file
+        sidecars_ok = all(
+            not is_link_or_junction(db_path.with_name(db_path.name + suf))
+            for suf in ("-wal", "-shm", "-journal")
+        )
         if (
             not is_link_or_junction(db_path.parent)
             and not is_link_or_junction(db_path)
+            and sidecars_ok
             and db_path.is_file()
         ):
             from .armada.provider_pool import ProviderPoolManager
             from .armada.store import ArmadaStore
             from .armada.waves import WaveMergeWatcher
 
-            with ArmadaStore(db_path) as store:
+            now_iso = utc_now_iso()
+            with ArmadaStore(db_path, read_only=True) as store:
                 for node in store.list_nodes(include_revoked=False):
                     clean_node = dict(node)
                     clean_node.pop("token_hash", None)
                     nodes.append(clean_node)
-                quota_groups = ProviderPoolManager(store).list_quota_groups(expire_elapsed=True)
+                quota_groups = ProviderPoolManager(store).list_quota_groups(expire_elapsed=False)
                 with store.transaction(immediate=False) as conn:
                     dl_row = conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM desk_leases WHERE state = 'active'"
+                        "SELECT COUNT(*) AS cnt FROM desk_leases WHERE state = 'active' AND expires_at > ?",
+                        (now_iso,),
                     ).fetchone()
                     desk_leases_active = int(dl_row["cnt"]) if dl_row is not None else 0
                     if include_details:
@@ -2495,8 +2790,9 @@ class FleetService:
                             "SELECT problem_id, node_id, worker_id, harness, account_group, "
                             "pool_name, start_id, status, root_id, depth, lease_expires_at, "
                             "acquired_at, heartbeat_at "
-                            "FROM claims WHERE status = 'active' "
-                            "ORDER BY acquired_at DESC, problem_id ASC"
+                            "FROM claims WHERE status = 'active' AND lease_expires_at > ? "
+                            "ORDER BY acquired_at DESC, problem_id ASC",
+                            (now_iso,),
                         ).fetchall()
                         active_claims = [dict(r) for r in claim_rows]
                         seq_row = conn.execute(
@@ -2536,7 +2832,7 @@ class FleetService:
 
         try:
             return self._read_armada_snapshot(cfg, include_details=False)
-        except Exception:
+        except Exception as exc:
             armada_cfg = cfg.armada_config
             role = str(armada_cfg.get("role") or "standalone").strip().lower() or "standalone"
             node_id = str(armada_cfg.get("node_id") or "local").strip() or "local"
@@ -2548,6 +2844,7 @@ class FleetService:
                 "quota_groups": [],
                 "desk_leases_active": 0,
                 "desk_leases_cap": SERVER_DESK_LEASE_CAP,
+                "error": sanitize_error_for_client(exc, max_len=240),
             }
 
     def _bootstrap_from_cfg(self, cfg: FleetConfig) -> dict[str, Any]:
@@ -2659,7 +2956,7 @@ class FleetService:
                 except subprocess.TimeoutExpired:
                     return {"ok": True, "path": "", "cancelled": True}
                 except OSError as exc:
-                    return {"ok": False, "error": f"Could not launch Windows folder picker: {exc}"}
+                    return {"ok": False, "error": f"Could not launch Windows folder picker: {sanitize_error_for_client(exc)}"}
                 chosen = (r.stdout or "").strip()
                 if r.returncode != 0 and not chosen:
                     err_detail = sanitize_error_for_client(r.stderr or "", max_len=240)
@@ -2672,7 +2969,7 @@ class FleetService:
                 return {"ok": True, "path": chosen, "cancelled": not bool(chosen)}
 
             if sys.platform == "darwin":
-                osa_bin = shutil.which("osascript")
+                osa_bin = safe_which_no_cwd("osascript")
                 if not osa_bin:
                     return {"ok": False, "error": "macOS osascript is unavailable."}
                 script = (
@@ -2698,14 +2995,14 @@ class FleetService:
                 except subprocess.TimeoutExpired:
                     return {"ok": True, "path": "", "cancelled": True}
                 except OSError as exc:
-                    return {"ok": False, "error": f"Could not launch Finder folder picker: {exc}"}
+                    return {"ok": False, "error": f"Could not launch Finder folder picker: {sanitize_error_for_client(exc)}"}
                 chosen = (r.stdout or "").strip().rstrip("/") or ("/" if (r.stdout or "").strip() == "/" else "")
                 if r.returncode != 0:
                     return {"ok": True, "path": "", "cancelled": True}
                 return {"ok": True, "path": chosen, "cancelled": not bool(chosen)}
 
             # Linux / POSIX: try zenity, then kdialog, then isolated tkinter subprocess (absent in portable Linux bundles)
-            zenity = shutil.which("zenity")
+            zenity = safe_which_no_cwd("zenity")
             if zenity:
                 cmd = [zenity, "--file-selection", "--directory", f"--title={dlg_title}"]
                 if start_dir:
@@ -2728,7 +3025,7 @@ class FleetService:
                 except OSError:
                     pass
 
-            kdialog = shutil.which("kdialog")
+            kdialog = safe_which_no_cwd("kdialog")
             if kdialog:
                 kdialog_title = f"Select: {dlg_title}" if dlg_title.startswith("-") else dlg_title
                 kdialog_dir = start_dir or str(Path.home())
@@ -2786,7 +3083,7 @@ class FleetService:
             except subprocess.TimeoutExpired:
                 return {"ok": True, "path": "", "cancelled": True}
             except OSError as exc:
-                return {"ok": False, "error": f"Could not launch fallback folder picker: {exc}"}
+                return {"ok": False, "error": f"Could not launch fallback folder picker: {sanitize_error_for_client(exc)}"}
             if r.returncode != 0:
                 err_detail = sanitize_error_for_client(r.stderr or "", max_len=200)
                 if detect_portable_bin_dir():
@@ -2825,8 +3122,12 @@ class FleetService:
             raise ValueError(errs["workspace_dir"])
         if not raw:
             raise ValueError("Workspace path cannot be empty.")
-
-        target = Path(raw).expanduser().resolve()
+        raw_p = Path(raw).expanduser()
+        if is_link_or_junction(raw_p):
+            raise ValueError(f"Refusing to open symlink/junction workspace path: {raw_p}")
+        target = raw_p.resolve()
+        if is_unc_or_network_path(target):
+            raise ValueError("UNC or network workspace paths are not permitted.")
         prev_root: Path | None = None
         new_root: Path | None = None
         boot_out: dict[str, Any]
@@ -2841,9 +3142,13 @@ class FleetService:
 
             # Check if target names fleet.config.json BEFORE mkdir() so we never create a folder named fleet.config.json/
             if target.name == "fleet.config.json":
+                if is_link_or_junction(target):
+                    raise ValueError(f"Refusing to open symlink/junction config file: {target}")
                 if target.is_dir():
                     raise ValueError(f"Expected a config file, got directory: {target}")
                 ws_dir = target.parent
+                if is_link_or_junction(ws_dir):
+                    raise ValueError(f"Refusing to open symlink/junction workspace folder: {ws_dir}")
                 if not ws_dir.exists():
                     if create_dir:
                         ws_dir.mkdir(parents=True, exist_ok=True)
@@ -2861,9 +3166,16 @@ class FleetService:
                     else:
                         raise ValueError(f"Workspace folder does not exist: {target}")
                 cfg_p = target / "fleet.config.json"
+                if is_link_or_junction(cfg_p):
+                    raise ValueError(f"Refusing to open symlink/junction config file: {cfg_p}")
 
             # Validate target config load BEFORE mutating self.config_path
             cfg = FleetConfig.load(explicit_path=cfg_p, allow_corrupt=True)
+            cfg_parent = cfg_p.parent.resolve()
+            if _norm_ws_key(cfg.paths.root) != _norm_ws_key(cfg_parent) and not is_workspace_trusted_for_plugins(cfg_parent):
+                raise ValueError(
+                    f"Refusing untrusted workspace_dir redirect from '{cfg_parent}' to '{cfg.paths.root}'."
+                )
 
             with self._prov_lock:
                 if self._is_prov_active_locked():
@@ -2880,6 +3192,8 @@ class FleetService:
             self.config_path = cfg_p
             self._invalidate_backend_health_cache()
             self._invalidate_doctor_cache()
+            self._last_auto_recovery = None
+            self._last_auto_recovery_error = ""
             self._run_passive_recovery()
             boot_out = self._bootstrap_from_cfg(cfg)
 
@@ -2892,40 +3206,60 @@ class FleetService:
             cfg = self.load_config(allow_corrupt=True)
             return self._bootstrap_from_cfg(cfg)
 
+    def _get_backend_health_for_cfg(
+        self,
+        cfg: FleetConfig,
+        *,
+        force: bool = False,
+        timeout_sec: float = 2.0,
+        allow_stale: bool = False,
+    ) -> dict[str, Any]:
+        """Run a bounded backend health probe pinned to `cfg` with SHA-256 cache keys and SWR support."""
+        bcfg = cfg.data.get("backend") if isinstance(cfg.data.get("backend"), dict) else {}
+        provider = str(bcfg.get("provider") or "local").strip().lower()
+        is_local = provider in ("", "local")
+        bcfg_hash = hashlib.sha256(
+            json.dumps(bcfg, sort_keys=True, default=str).encode("utf-8", errors="replace")
+        ).hexdigest()
+        cache_key = (
+            f"{_norm_ws_key(cfg.config_path)}|{_config_version(cfg.config_path)}|"
+            f"{is_workspace_trusted_for_plugins(cfg.paths.root)}|{bcfg_hash}"
+        )
+        ttl_sec = _LOCAL_BACKEND_HEALTH_CACHE_TTL_SEC if is_local else _BACKEND_HEALTH_CACHE_TTL_SEC
+
+        if not force:
+            with self._backend_health_lock:
+                cached = self._backend_health_cache
+                if cached is not None:
+                    c_key, c_ts, c_val = cached
+                    if c_key == cache_key:
+                        if (time.monotonic() - c_ts) < ttl_sec:
+                            return copy.deepcopy(c_val)
+                        if allow_stale and not is_local:
+                            stale_copy = copy.deepcopy(c_val)
+                            stale_copy["stale"] = True
+                            def _swr_refresh() -> None:
+                                res = _probe_backend_health_bounded(cfg, timeout_sec=timeout_sec, flight_key=cache_key)
+                                with self._backend_health_lock:
+                                    self._backend_health_cache = (cache_key, time.monotonic(), copy.deepcopy(res))
+                            threading.Thread(target=_swr_refresh, name="lts-bh-swr", daemon=True).start()
+                            return stale_copy
+
+        result = _probe_backend_health_bounded(cfg, timeout_sec=timeout_sec, flight_key=cache_key)
+        with self._backend_health_lock:
+            self._backend_health_cache = (cache_key, time.monotonic(), copy.deepcopy(result))
+        return result
+
     def get_backend_health(self, *, force: bool = False, timeout_sec: float = 2.0) -> dict[str, Any]:
-        """Run a bounded, exception-safe backend health check (caches remote backends for 15s)."""
+        """Run a bounded, exception-safe backend health check (caches local 12s, remote 15s)."""
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
             raise ValueError("timeout_sec must be a finite positive number.")
         tsec = float(timeout_sec)
         if not math.isfinite(tsec) or tsec <= 0.0:
             raise ValueError("timeout_sec must be a finite positive number.")
         tsec = min(_MAX_BACKEND_PROBE_TIMEOUT_SEC, tsec)
-
         cfg = self.load_config(allow_corrupt=True)
-        bcfg = cfg.data.get("backend") if isinstance(cfg.data.get("backend"), dict) else {}
-        provider = str(bcfg.get("provider") or "local").strip().lower()
-        is_local = provider in ("", "local")
-
-        if is_local:
-            return _probe_backend_health_bounded(cfg, timeout_sec=tsec)
-
-        cache_key = (
-            f"{_norm_ws_key(cfg.config_path)}|{_config_version(cfg.config_path)}|"
-            f"{is_workspace_trusted_for_plugins(cfg.paths.root)}|"
-            f"{json.dumps(bcfg, sort_keys=True, default=str)}"
-        )
-        if not force:
-            with self._backend_health_lock:
-                cached = self._backend_health_cache
-                if cached is not None:
-                    c_key, c_ts, c_val = cached
-                    if c_key == cache_key and (time.monotonic() - c_ts) < _BACKEND_HEALTH_CACHE_TTL_SEC:
-                        return copy.deepcopy(c_val)
-
-        result = _probe_backend_health_bounded(cfg, timeout_sec=tsec, flight_key=cache_key)
-        with self._backend_health_lock:
-            self._backend_health_cache = (cache_key, time.monotonic(), copy.deepcopy(result))
-        return result
+        return self._get_backend_health_for_cfg(cfg, force=force, timeout_sec=tsec)
 
     def get_harnesses(self) -> dict[str, Any]:
         """Read-only Tier-1 harness detection and active fleet harness list."""
@@ -2941,6 +3275,7 @@ class FleetService:
         *,
         scope: str = "workspace",
         dry_run: bool = False,
+        role: str = "",
         expected_workspace: str | None = None,
     ) -> dict[str, Any]:
         """Register the `lefttosolve-fleet` MCP server for a validated Tier-1 harness."""
@@ -2948,10 +3283,26 @@ class FleetService:
             raise ValueError("Harness name is required.")
         if not isinstance(scope, str) or not scope.strip():
             raise ValueError("Scope must be 'workspace' or 'user'.")
+        norm_scope = scope.strip().lower()
+        if norm_scope not in ("workspace", "user"):
+            raise ValueError("Scope must be 'workspace' or 'user'.")
         with self._lock:
             self._assert_workspace_locked(expected_workspace)
+            with self._prov_lock:
+                if self._is_prov_active_locked():
+                    raise ConflictError(
+                        self._prov_busy_message_locked("Cannot register MCP harness while provisioning is running."),
+                        code="provision_running",
+                    )
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
-            return register_harness_mcp(cfg, harness.strip().lower(), scope=scope.strip().lower(), dry_run=bool(dry_run))
+            return register_harness_mcp(
+                cfg,
+                harness.strip().lower(),
+                scope=norm_scope,
+                dry_run=bool(dry_run),
+                role=str(role or "").strip().lower(),
+                preserve_existing_role=True,
+            )
 
     def start_overseers(
         self,
@@ -2978,12 +3329,13 @@ class FleetService:
                         code="provision_running",
                     )
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
-        return start_harness_overseer(
-            cfg,
-            h_clean,
-            interval_sec=int(interval_sec),
-            dry_run=bool(dry_run),
-        )
+        with self._lifecycle_lock:
+            return start_harness_overseer(
+                cfg,
+                h_clean,
+                interval_sec=int(interval_sec),
+                dry_run=bool(dry_run),
+            )
 
     def stop_overseers(
         self,
@@ -3008,7 +3360,8 @@ class FleetService:
         with self._lock:
             self._assert_workspace_locked(expected_workspace)
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
-        return stop_harness_overseer(cfg, h_clean, timeout_sec=tsec)
+        with self._lifecycle_lock:
+            return stop_harness_overseer(cfg, h_clean, timeout_sec=tsec)
 
     def get_pools_status(self, *, pool_name: str = "") -> dict[str, Any]:
         """Strictly read-only runtime status for configured worker pools."""
@@ -3034,7 +3387,8 @@ class FleetService:
                         code="provision_running",
                     )
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
-        return start_pool_workers(cfg, pool_name.strip().lower(), dry_run=bool(dry_run))
+        with self._lifecycle_lock:
+            return start_pool_workers(cfg, pool_name.strip().lower(), dry_run=bool(dry_run))
 
     def stop_pool(
         self,
@@ -3054,7 +3408,8 @@ class FleetService:
         with self._lock:
             self._assert_workspace_locked(expected_workspace)
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
-        return stop_pool_workers(cfg, pool_name.strip().lower(), timeout_sec=tsec)
+        with self._lifecycle_lock:
+            return stop_pool_workers(cfg, pool_name.strip().lower(), timeout_sec=tsec)
 
     def block_external_state(self, reason: str, *, expected_workspace: str | None = None) -> dict[str, Any]:
         """Write `claims/BLOCKED_EXTERNAL.flag` with a 1-line external blocker summary."""
@@ -3099,7 +3454,11 @@ class FleetService:
 
         # Inspect hygiene snapshot strictly read-only; reuse only if fresh and config/halt/cooldowns match
         now_ep = time.time()
-        snap_any = read_hygiene_snapshot(cfg, max_age_sec=86400.0 * 365.0)
+        snap_any = read_hygiene_snapshot(
+            cfg,
+            max_age_sec=86400.0 * 365.0,
+            expected_window_minutes=win,
+        )
         snap_ts_epoch: float | None = None
         snapshot_age_sec: float | None = None
         snap_file_mtime: float | None = None
@@ -3270,13 +3629,13 @@ class FleetService:
                 audit["host"]["load_1m"] = snap.load_1m
             used_snapshot = True
 
-        backend_health = self.get_backend_health(timeout_sec=2.0)
+        backend_health = self._get_backend_health_for_cfg(cfg, timeout_sec=2.0, allow_stale=True)
 
         if audit is None:
             audit = run_audit(cfg, window_minutes=win, host=snap, read_only=True)
 
         gate_snap = audit.pop("compile_gate_snapshot", None)
-        if (used_snapshot and audit.get("backend") == "local") or not isinstance(gate_snap, dict):
+        if used_snapshot or not isinstance(gate_snap, dict):
             gate_snap = _read_compile_gate_snapshot(cfg, budget)
         else:
             gate_snap = copy.deepcopy(gate_snap)
@@ -3337,9 +3696,8 @@ class FleetService:
 
         if has_config or cfg.paths.claims_dir.is_dir():
             events_since = now_ep - max(_EVENTS_LOOKBACK_SEC, float(win) * 60.0)
-            raw_events_all = read_events(cfg, since_epoch=events_since, max_lines=_EVENTS_MAX_LINES)
-            raw_events = raw_events_all[-160:]
-            feed = [e for e in raw_events if e.get("kind") in FEED_EVENT_KINDS][-40:]
+            raw_events_all = _read_events_cached(cfg, since_epoch=events_since, max_lines=_EVENTS_MAX_LINES)
+            feed = [e for e in raw_events_all if e.get("kind") in FEED_EVENT_KINDS][-40:]
             feed.reverse()
             recent_results = _tail_lines_from_eof(cfg.paths.handoff_results, max_lines=25)
             recent_results.reverse()
@@ -3432,14 +3790,16 @@ class FleetService:
 
         handle_ok = bool(has_config and initialized and cfg.paths.claims_dir.is_dir() and is_valid_github_handle(cfg.github_handle))
         ext_profile: dict[str, Any]
+        rt_pre: dict[str, Any] | None = None
         if not handle_ok:
             ext_profile = _empty_profile(cfg.github_handle if is_valid_github_handle(cfg.github_handle) else "", "unconfigured")
         elif refresh_profile:
+            cached_pre = load_cached_profile(cfg) or _empty_profile(cfg.github_handle, "pending")
             rt_pre = compute_realtime_metrics(
                 cfg,
                 audit=audit,
                 pools=enriched_pools,
-                external_profile=load_cached_profile(cfg) or _empty_profile(cfg.github_handle, "pending"),
+                external_profile=cached_pre,
                 events=raw_events_all,
             )
             uncached_ids = list(rt_pre.get("uncached_pending_ids") or [])
@@ -3449,6 +3809,7 @@ class FleetService:
                 fetch_profile=True,
                 wait=True,
                 timeout_sec=_PROFILE_WAIT_TIMEOUT_SEC,
+                manual=True,
             )
             raw_prof = sync_state.get("profile")
             ext_profile = dict(raw_prof) if isinstance(raw_prof, dict) else (
@@ -3459,6 +3820,11 @@ class FleetService:
                 ext_profile["last_error"] = sync_state["last_error"]
             if sync_state.get("retry_after_sec"):
                 ext_profile["retry_after_sec"] = sync_state["retry_after_sec"]
+            # Only recompute realtime_metrics if known_credited_ids changed after manual refresh
+            prev_cids = set(cached_pre.get("known_credited_ids") or [])
+            new_cids = set(ext_profile.get("known_credited_ids") or [])
+            if new_cids != prev_cids:
+                rt_pre = None
         else:
             cached_prof = load_cached_profile(cfg)
             age_val = cached_prof.get("age_sec") if cached_prof else None
@@ -3466,18 +3832,18 @@ class FleetService:
                 cached_prof is None
                 or age_val is None
                 or float(age_val) > PROFILE_TTL_SEC
+                or bool(cached_prof.get("stale"))
+                or bool(cached_prof.get("proofs_error"))
             )
             ext_profile = dict(cached_prof) if cached_prof is not None else _empty_profile(cfg.github_handle, "pending")
-            pre_uncached = list(
-                compute_realtime_metrics(
-                    cfg,
-                    audit=audit,
-                    pools=enriched_pools,
-                    external_profile=ext_profile,
-                    events=raw_events_all,
-                ).get("uncached_pending_ids")
-                or []
+            rt_pre = compute_realtime_metrics(
+                cfg,
+                audit=audit,
+                pools=enriched_pools,
+                external_profile=ext_profile,
+                events=raw_events_all,
             )
+            pre_uncached = list(rt_pre.get("uncached_pending_ids") or [])
             if (needs_refresh or pre_uncached) and not self._shutdown_event.is_set():
                 sync_state = self._maybe_spawn_profile_refresh(
                     cfg,
@@ -3490,31 +3856,25 @@ class FleetService:
                 if sync_state.get("retry_after_sec"):
                     ext_profile["retry_after_sec"] = sync_state["retry_after_sec"]
 
-        realtime_metrics = compute_realtime_metrics(
-            cfg,
-            audit=audit,
-            pools=enriched_pools,
-            external_profile=ext_profile,
-            events=raw_events_all,
+        realtime_metrics = (
+            dict(rt_pre)
+            if rt_pre is not None
+            else compute_realtime_metrics(
+                cfg,
+                audit=audit,
+                pools=enriched_pools,
+                external_profile=ext_profile,
+                events=raw_events_all,
+            )
         )
         realtime_metrics.pop("uncached_pending_ids", None)
 
-        # Keep overseer.compute_verified_solves_per_hour() as the single source of truth for verified rates/totals
+        # profile_sync.compute_realtime_metrics reads audit["verified_solves_per_hour"] directly
         pending_handoff_total = int(realtime_metrics.get("pending_proofs_queued", 0) or 0) + int(
             realtime_metrics.get("pending_proofs_uploading", 0) or 0
         )
         realtime_metrics.setdefault("pending_handoff_total", pending_handoff_total)
         realtime_metrics.setdefault("in_flight_count", pending_handoff_total)
-        realtime_metrics.setdefault("raw_solves_per_hour", copy.deepcopy(realtime_metrics.get("solves_per_hour") or {}))
-        realtime_metrics.setdefault("raw_local_verified_total", int(realtime_metrics.get("local_verified_total", 0) or 0))
-        realtime_metrics["solves_per_hour"] = {
-            "1h": float(fleet_vel.get("1h", 0.0) or 0.0),
-            "4h": float(fleet_vel.get("4h", 0.0) or 0.0),
-            "24h": float(fleet_vel.get("24h", 0.0) or 0.0),
-        }
-        realtime_metrics["local_verified_total"] = int(fleet_vel.get("total_verified", 0) or 0)
-        realtime_metrics["verified_total"] = int(fleet_vel.get("total_verified", 0) or 0)
-        realtime_metrics["verified_reductions_total"] = int(fleet_vel.get("total_reductions", 0) or 0)
         realtime_metrics["checks_1h"] = int(audit.get("checks_1h", 0) or 0)
         realtime_metrics["checks_pass_1h"] = int(audit.get("checks_pass_1h", 0) or 0)
         realtime_metrics["verified_source"] = "overseer"
@@ -3531,22 +3891,30 @@ class FleetService:
                 w_metrics.setdefault("verified_total", int(wv.get("total", 0) or 0))
                 w_metrics["reductions_total"] = int(wv.get("reductions_total", 0) or 0)
 
-        raw_tick_errors = snap_hyg.get("tick_errors")
-        last_tick_errors = dict(raw_tick_errors) if isinstance(raw_tick_errors, dict) else {}
-        raw_soundness_alerts = snap_hyg.get("soundness_alerts")
-        soundness_alert_count = len(raw_soundness_alerts) if isinstance(raw_soundness_alerts, list) else 0
-        raw_hyg_warnings = snap_hyg.get("warnings")
-        hyg_warning_count = len(raw_hyg_warnings) if isinstance(raw_hyg_warnings, list) else 0
-        orphan_info = snap_hyg.get("orphan_guard") if isinstance(snap_hyg.get("orphan_guard"), dict) else {}
-        orphan_flagged_count = len(orphan_info.get("flagged") or []) if isinstance(orphan_info.get("flagged"), list) else 0
+        if snap_valid:
+            raw_tick_errors = snap_hyg.get("tick_errors")
+            last_tick_errors = dict(raw_tick_errors) if isinstance(raw_tick_errors, dict) else {}
+            raw_soundness_alerts = snap_hyg.get("soundness_alerts")
+            soundness_alert_count = len(raw_soundness_alerts) if isinstance(raw_soundness_alerts, list) else 0
+            raw_hyg_warnings = snap_hyg.get("warnings")
+            hyg_warning_count = len(raw_hyg_warnings) if isinstance(raw_hyg_warnings, list) else 0
+            orphan_info = snap_hyg.get("orphan_guard") if isinstance(snap_hyg.get("orphan_guard"), dict) else {}
+            orphan_flagged_count = len(orphan_info.get("flagged") or []) if isinstance(orphan_info.get("flagged"), list) else 0
+            hyg_last_ts = str(snap_hyg.get("tick_ts") or "")
+        else:
+            last_tick_errors = {}
+            soundness_alert_count = 0
+            hyg_warning_count = 0
+            orphan_flagged_count = 0
+            hyg_last_ts = ""
         hygiene_summary = {
             "enabled": hyg_enabled,
             "running": hyg_running,
-            "snapshot_age_sec": snapshot_age_sec,
+            "snapshot_age_sec": snapshot_age_sec if snap_valid else None,
             "status": hyg_status,
-            "stale": hyg_status == "stale",
+            "stale": (hyg_status == "stale") or (hyg_running and not snap_valid and snapshot_age_sec is not None),
             "used_snapshot": used_snapshot,
-            "last_tick_ts": str(snap_hyg.get("tick_ts") or ""),
+            "last_tick_ts": hyg_last_ts,
             "last_tick_errors": last_tick_errors,
             "error_count": len(last_tick_errors),
             "alert_count": soundness_alert_count + orphan_flagged_count,
@@ -3710,7 +4078,7 @@ class FleetService:
                     start_pos = max(0, size - 32768)
                     fh.seek(start_pos, os.SEEK_SET)
                     chunk = fh.read(32768)
-                snippet = chunk.decode("utf-8", errors="replace")
+                snippet = redact_text_secrets(chunk.decode("utf-8", errors="replace"))
                 all_lines = [ln.rstrip() for ln in snippet.splitlines()]
                 if start_pos > 0 and len(all_lines) > 1:
                     all_lines = all_lines[1:]
@@ -3748,13 +4116,16 @@ class FleetService:
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
             if not cfg.config_path.is_file():
                 raise ValueError("Workspace is not initialized yet. Run the Setup Wizard first.")
-        return _normalize_daemon_result(up_fleet(cfg, only=scope), fallback_error="One or more daemons failed to start.")
+        with self._lifecycle_lock:
+            return _normalize_daemon_result(up_fleet(cfg, only=scope), fallback_error="One or more daemons failed to start.")
 
     def stop_daemons(
         self,
         *,
         only: str = "all",
         timeout_sec: float = 5.0,
+        include_overseers: bool = False,
+        include_pools: bool = False,
         expected_workspace: str | None = None,
     ) -> dict[str, Any]:
         scope = _validate_daemon_only(only)
@@ -3766,36 +4137,74 @@ class FleetService:
         with self._lock:
             self._assert_workspace_locked(expected_workspace)
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
-        res = _normalize_daemon_result(
-            down_fleet(cfg, only=scope, timeout_sec=tsec),
-            fallback_error="One or more daemons failed to stop.",
-        )
-        if scope == "all" and cfg.paths.daemons_dir.is_dir():
-            has_ov_files = False
+        with self._lifecycle_lock:
+            phase_errors: list[str] = []
+            res: dict[str, Any] = {"ok": True, "daemons": []}
             try:
-                has_ov_files = any(cfg.paths.daemons_dir.glob("overseer_*.json"))
-            except OSError:
-                has_ov_files = False
-            if has_ov_files:
-                ov_stop = stop_harness_overseer(cfg, "", timeout_sec=tsec)
-                if isinstance(ov_stop, dict):
-                    res = dict(res)
-                    res["overseers_stopped"] = ov_stop
-                    if not ov_stop.get("ok", True):
-                        ov_errs = [
-                            str(o.get("error") or o.get("status") or "failed")
-                            for o in (ov_stop.get("overseers") or [])
-                            if isinstance(o, dict) and not o.get("ok", True)
-                        ]
-                        ov_msg = sanitize_error_for_client(
-                            str(ov_stop.get("error") or "; ".join(ov_errs) or "Failed to stop CLI overseer(s)."),
-                            max_len=240,
-                        )
-                        res["ok"] = False
-                        prev_err = str(res.get("error_summary") or res.get("error") or "").strip()
-                        combined = f"{prev_err}; {ov_msg}" if prev_err else ov_msg
-                        res["error_summary"] = sanitize_error_for_client(combined, max_len=240)
-                        res["error"] = res["error_summary"]
+                res = dict(
+                    _normalize_daemon_result(
+                        down_fleet(cfg, only=scope, timeout_sec=tsec),
+                        fallback_error="One or more daemons failed to stop.",
+                    )
+                )
+                if not res.get("ok", True):
+                    core_err = str(res.get("error_summary") or res.get("error") or "").strip()
+                    if core_err:
+                        phase_errors.append(core_err)
+            except Exception as exc:
+                core_msg = sanitize_error_for_client(exc, max_len=240) or "Failed to stop core daemons."
+                res = {"ok": False, "daemons": [], "error_summary": core_msg, "error": core_msg}
+                phase_errors.append(core_msg)
+
+            if scope == "all" and include_overseers:
+                try:
+                    ov_stop = stop_harness_overseer(cfg, "", timeout_sec=tsec)
+                    if isinstance(ov_stop, dict):
+                        res["overseers"] = ov_stop
+                        res["overseers_stopped"] = ov_stop
+                        if not ov_stop.get("ok", True):
+                            ov_errs = [
+                                str(o.get("error") or o.get("status") or "failed")
+                                for o in (ov_stop.get("overseers") or [])
+                                if isinstance(o, dict) and not o.get("ok", True)
+                            ]
+                            ov_msg = sanitize_error_for_client(
+                                str(ov_stop.get("error") or "; ".join(ov_errs) or "Failed to stop CLI overseer(s)."),
+                                max_len=240,
+                            )
+                            phase_errors.append(ov_msg)
+                except Exception as exc:
+                    ov_msg = sanitize_error_for_client(exc, max_len=240) or "Failed to stop CLI overseer(s)."
+                    res["overseers"] = {"ok": False, "error": ov_msg}
+                    res["overseers_stopped"] = res["overseers"]
+                    phase_errors.append(ov_msg)
+
+            if scope == "all" and include_pools:
+                try:
+                    pool_stop = stop_all_pool_workers(cfg, timeout_sec=tsec)
+                    if isinstance(pool_stop, dict):
+                        res["pools"] = pool_stop
+                        if not pool_stop.get("ok", True):
+                            p_errs = [
+                                str(w_item.get("error") or w_item.get("status") or "failed")
+                                for w_item in (pool_stop.get("workers") or [])
+                                if isinstance(w_item, dict) and not w_item.get("ok", True)
+                            ]
+                            p_msg = sanitize_error_for_client(
+                                str(pool_stop.get("error") or "; ".join(p_errs) or "Failed to stop CLI pool worker(s)."),
+                                max_len=240,
+                            )
+                            phase_errors.append(p_msg)
+                except Exception as exc:
+                    p_msg = sanitize_error_for_client(exc, max_len=240) or "Failed to stop CLI pool worker(s)."
+                    res["pools"] = {"ok": False, "workers": [], "error": p_msg}
+                    phase_errors.append(p_msg)
+
+            if phase_errors:
+                res["ok"] = False
+                combined = sanitize_error_for_client("; ".join(phase_errors), max_len=240)
+                res["error_summary"] = combined
+                res["error"] = combined
         return res
 
     def restart_daemons(self, *, only: str = "all", expected_workspace: str | None = None) -> dict[str, Any]:
@@ -3811,10 +4220,11 @@ class FleetService:
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
             if not cfg.config_path.is_file():
                 raise ValueError("Workspace is not initialized yet. Run the Setup Wizard first.")
-        return _normalize_daemon_result(
-            restart_fleet(cfg, only=scope, timeout_sec=5.0),
-            fallback_error="One or more daemons failed to restart.",
-        )
+        with self._lifecycle_lock:
+            return _normalize_daemon_result(
+                restart_fleet(cfg, only=scope, timeout_sec=5.0),
+                fallback_error="One or more daemons failed to restart.",
+            )
 
     def pause(
         self,
@@ -3881,7 +4291,8 @@ class FleetService:
             w = normalize_worker_id(worker, allow_empty=False)
             if w not in cfg.worker_names:
                 raise ValueError(f"Unknown worker '{w}' (configured: {', '.join(cfg.worker_names)}).")
-            return post_inbox_message(cfg, w, msg, severity=sev)
+        # Run post_inbox_message (and any synchronous nudge hook) outside self._lock
+        return post_inbox_message(cfg, w, msg, severity=sev)
 
     def get_worker_inbox(self, worker: str, *, unread_only: bool = False) -> dict[str, Any]:
         cfg = self.load_config(allow_corrupt=True)
@@ -3919,51 +4330,82 @@ class FleetService:
     ) -> dict[str, Any]:
         with self._lock:
             self._assert_workspace_locked(expected_workspace)
+            with self._prov_lock:
+                if self._is_prov_active_locked():
+                    raise ConflictError(
+                        self._prov_busy_message_locked("Cannot clear cooldown and start workers while provisioning is running."),
+                        code="provision_running",
+                    )
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
+            if _is_provision_lock_live(cfg)[0]:
+                raise ConflictError(
+                    "Cannot clear cooldown and start workers while provisioning is running.",
+                    code="provision_running",
+                )
             w = normalize_worker_id(worker, allow_empty=True) if (worker or "").strip() else ""
             p = (pool or "").strip().lower()
             cleared = clear_worker_cooldown(cfg, worker=w, pool=p)
-            started: list[dict[str, Any]] = []
-            if auto_start:
-                halt = halt_state(cfg)
-                if not halt["paused"] and not halt["blocked_external"]:
-                    target_pools: list[str] = []
-                    if p:
-                        target_pools.append(p)
-                    elif w:
-                        wp = cfg.worker_pool(w)
-                        if isinstance(wp, dict) and wp.get("name"):
-                            target_pools.append(str(wp["name"]).strip().lower())
-                    else:
-                        target_pools = [
-                            str(pl.get("name") or "").strip().lower()
-                            for pl in cfg.pools
-                            if isinstance(pl, dict) and pl.get("name")
-                        ]
-                    seen: set[str] = set()
-                    for tp in target_pools:
-                        if not tp or tp in seen:
-                            continue
-                        seen.add(tp)
-                        p_cfg = next(
-                            (
-                                pl
-                                for pl in cfg.pools
-                                if isinstance(pl, dict) and str(pl.get("name") or "").strip().lower() == tp
-                            ),
-                            None,
-                        )
-                        if not p_cfg:
-                            continue
-                        harness = str(p_cfg.get("harness") or "").strip().lower()
-                        if harness not in CLI_DISPATCH_HARNESSES:
-                            continue
+            target_pools: list[str] = []
+            if p:
+                target_pools.append(p)
+            elif w:
+                wp = cfg.worker_pool(w)
+                if isinstance(wp, dict) and wp.get("name"):
+                    target_pools.append(str(wp["name"]).strip().lower())
+            else:
+                target_pools = [
+                    str(pl.get("name") or "").strip().lower()
+                    for pl in cfg.pools
+                    if isinstance(pl, dict) and pl.get("name")
+                ]
+            seen_h: set[str] = set()
+            for tp in target_pools:
+                p_cfg = next(
+                    (
+                        pl
+                        for pl in cfg.pools
+                        if isinstance(pl, dict) and str(pl.get("name") or "").strip().lower() == tp
+                    ),
+                    None,
+                )
+                if p_cfg:
+                    h_name = str(p_cfg.get("harness") or "").strip().lower()
+                    if h_name and h_name not in seen_h:
+                        seen_h.add(h_name)
                         try:
-                            started.append(start_pool_workers(cfg, tp))
-                        except Exception as exc:
-                            started.append({"ok": False, "pool": tp, "error": sanitize_error_for_client(exc)})
+                            clear_harness_auth_recovery_state(cfg, h_name, reason="cooldown_cleared")
+                        except Exception:
+                            pass
             self._invalidate_backend_health_cache()
-            return {"ok": True, "cleared": int(cleared), "started": started}
+
+        started: list[dict[str, Any]] = []
+        if auto_start:
+            halt = halt_state(cfg)
+            if not halt["paused"] and not halt["blocked_external"]:
+                seen: set[str] = set()
+                for tp in target_pools:
+                    if not tp or tp in seen:
+                        continue
+                    seen.add(tp)
+                    p_cfg = next(
+                        (
+                            pl
+                            for pl in cfg.pools
+                            if isinstance(pl, dict) and str(pl.get("name") or "").strip().lower() == tp
+                        ),
+                        None,
+                    )
+                    if not p_cfg:
+                        continue
+                    harness = str(p_cfg.get("harness") or "").strip().lower()
+                    if harness not in CLI_DISPATCH_HARNESSES:
+                        continue
+                    try:
+                        with self._lifecycle_lock:
+                            started.append(start_pool_workers(cfg, tp))
+                    except Exception as exc:
+                        started.append({"ok": False, "pool": tp, "error": sanitize_error_for_client(exc)})
+        return {"ok": True, "cleared": int(cleared), "started": started}
 
     def prune_scratch_files(
         self,
@@ -3995,8 +4437,8 @@ class FleetService:
             cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
             return prune_merged_artifacts(cfg, older_than_hours=older_than_hours, dry_run=bool(dry_run))
 
-    def _run_doctor_uncached(self, *, elan_home_override: str = "") -> dict[str, Any]:
-        cfg = self.load_config(allow_corrupt=True)
+    def _run_doctor_uncached(self, *, elan_home_override: str = "", cfg_override: FleetConfig | None = None) -> dict[str, Any]:
+        cfg = cfg_override if cfg_override is not None else self.load_config(allow_corrupt=True)
         elan_override_error = ""
         resolved_elan = ""
         raw_override = (elan_home_override or "").strip()
@@ -4015,7 +4457,14 @@ class FleetService:
                     "Select your elan folder (the folder containing bin/lake)."
                 )
         snap = _probe_host_snapshot(max_age_sec=2.0)
-        report = collect_doctor_report(cfg, host=snap, auto_heal=False)
+        cached_be_health = self._get_backend_health_for_cfg(cfg, timeout_sec=2.0)
+        doctor_kwargs: dict[str, Any] = {"host": snap, "auto_heal": False}
+        try:
+            if "backend_health" in inspect.signature(collect_doctor_report).parameters:
+                doctor_kwargs["backend_health"] = cached_be_health
+        except (TypeError, ValueError):
+            pass
+        report = collect_doctor_report(cfg, **doctor_kwargs)
         elan_env = cfg.resolve_elan_env()
         lake_path = cfg.resolve_lake(elan_env) or ""
         effective_elan_home = resolved_elan or str(
@@ -4029,15 +4478,15 @@ class FleetService:
         default_key = Path.home() / ".ssh" / "oma_lefttosolve_ed25519"
         sub_cfg = cfg.data.get("submission") if isinstance(cfg.data.get("submission"), dict) else {}
         raw_sub_ssh = str(sub_cfg.get("ssh_key_path") or "").strip()
+        ssh_roots = [Path.home() / ".ssh", cfg.paths.root]
         if raw_sub_ssh:
             ssh_safe_ok, ssh_safe_reason, _ = _is_safe_ssh_key_path_for_cfg(cfg, raw_sub_ssh)
             if not ssh_safe_ok:
                 ssh_info = {"ok": False, "path": raw_sub_ssh, "error": ssh_safe_reason, "created": False}
             else:
-                ssh_info = ensure_ssh_key(cfg, detected_handle, create=False)
+                ssh_info = ensure_ssh_key(cfg, detected_handle, create=False, restrict_to_roots=ssh_roots)
         else:
-            ssh_info = ensure_ssh_key(cfg, detected_handle, create=False)
-        cached_be_health = self.get_backend_health(timeout_sec=2.0)
+            ssh_info = ensure_ssh_key(cfg, detected_handle, create=False, restrict_to_roots=ssh_roots)
         be_cfg = cfg.data.get("backend") if isinstance(cfg.data.get("backend"), dict) else DEFAULT_CONFIG["backend"]
         return {
             **report,
@@ -4080,6 +4529,7 @@ class FleetService:
             raise ValueError(errs["elan_home"])
         with self._lock:
             cfg_path = self.config_path
+            pinned_cfg = FleetConfig.load(explicit_path=cfg_path, allow_corrupt=True)
         cfg_key = f"{_norm_ws_key(cfg_path)}\x00{_config_version(cfg_path)}\x00{clean_elan}"
 
         with self._doctor_lock:
@@ -4100,13 +4550,14 @@ class FleetService:
                 is_leader = False
 
         if not is_leader:
-            flight["event"].wait()
+            if not flight["event"].wait(timeout=30.0):
+                raise TimeoutError("Timed out waiting for in-progress doctor diagnostics.")
             if flight["error"] is not None:
                 raise flight["error"]
             return copy.deepcopy(flight["result"])
 
         try:
-            res = self._run_doctor_uncached(elan_home_override=clean_elan)
+            res = self._run_doctor_uncached(elan_home_override=clean_elan, cfg_override=pinned_cfg)
             with self._doctor_lock:
                 if self._doctor_cache_gen == gen:
                     now_mono = time.monotonic()
@@ -4290,7 +4741,7 @@ class FleetService:
                 "on_github": False,
                 "github_keys_count": 0,
                 "offline": True,
-                "message": f"Could not reach github.com/{gh}.keys ({exc}). Check your network or verify manually.",
+                "message": f"Could not reach github.com/{gh}.keys ({sanitize_error_for_client(exc, max_len=160)}). Check your network or verify manually.",
             }
 
         gh_tokens = [
@@ -4317,7 +4768,13 @@ class FleetService:
             "message": msg,
         }
 
-    def test_draft_backend(self, backend: dict[str, Any], *, timeout_sec: float = 10.0) -> dict[str, Any]:
+    def test_draft_backend(
+        self,
+        backend: dict[str, Any],
+        *,
+        timeout_sec: float = 10.0,
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
         """Validate and live-probe a draft backend configuration without writing fleet.config.json."""
         if not isinstance(backend, dict):
             raise ValueError("Field 'backend' must be a JSON object.")
@@ -4326,9 +4783,13 @@ class FleetService:
         tsec = float(timeout_sec)
         if not math.isfinite(tsec) or tsec <= 0.0:
             raise ValueError("timeout_sec must be a finite positive number.")
-        cur_cfg = self.load_config(allow_corrupt=True)
-        base_data = _sanitize_baseline_config(cur_cfg.data)
-        allow_plugins = is_workspace_trusted_for_plugins(cur_cfg.paths.root)
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cur_cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
+            base_data = _sanitize_baseline_config(cur_cfg.data)
+            allow_plugins = is_workspace_trusted_for_plugins(cur_cfg.paths.root)
+            cur_root = cur_cfg.paths.root
+            cur_cfg_path = cur_cfg.config_path
         raw_prov = backend.get("provider")
         if isinstance(raw_prov, str):
             p_clean = raw_prov.strip()
@@ -4345,7 +4806,7 @@ class FleetService:
         validated_data, v_errs = validate_settings_payload(
             {"backend": backend},
             base_data,
-            workspace_root=cur_cfg.paths.root,
+            workspace_root=cur_root,
             allow_plugins=allow_plugins,
         )
         if v_errs:
@@ -4356,11 +4817,11 @@ class FleetService:
             raise PermissionError(
                 f"Custom backend provider '{eff_prov}' is blocked for untrusted workspaces."
             )
-        draft_cfg = FleetConfig(validated_data, cur_cfg.config_path)
-        flight_key = (
-            f"draft|{cur_cfg.config_path}|{allow_plugins}|"
-            f"{json.dumps(eff_be, sort_keys=True, default=str)}"
-        )
+        draft_cfg = FleetConfig(validated_data, cur_cfg_path)
+        eff_be_hash = hashlib.sha256(
+            json.dumps(eff_be, sort_keys=True, default=str).encode("utf-8", errors="replace")
+        ).hexdigest()
+        flight_key = f"draft|{_norm_ws_key(cur_cfg_path)}|{allow_plugins}|{eff_be_hash}"
         hc = _probe_backend_health_bounded(
             draft_cfg,
             timeout_sec=tsec,
@@ -4535,6 +4996,11 @@ class FleetService:
         with self._lock:
             self._assert_workspace_locked(expected_workspace)
             with self._prov_lock:
+                if self._shutdown_event.is_set():
+                    raise ConflictError(
+                        "Cannot start provisioning while service is shutting down.",
+                        code="shutting_down",
+                    )
                 if self._is_prov_active_locked():
                     raise ConflictError(
                         self._prov_busy_message_locked("A workspace provisioning job is already running."),
@@ -4553,11 +5019,20 @@ class FleetService:
             target_cfg_p = self.config_path
             target_dir_to_create: Path | None = None
             if ws_raw:
-                ws_target = Path(ws_raw).expanduser().resolve()
+                ws_raw_p = Path(ws_raw).expanduser()
+                if is_link_or_junction(ws_raw_p):
+                    raise ValueError(f"Refusing symlink/junction workspace path: {ws_raw_p}")
+                ws_target = ws_raw_p.resolve()
+                if is_unc_or_network_path(ws_target):
+                    raise ValueError("UNC or network workspace paths are not permitted.")
                 if ws_target.name == "fleet.config.json":
+                    if is_link_or_junction(ws_target):
+                        raise ValueError(f"Refusing symlink/junction config file: {ws_target}")
                     if ws_target.is_dir():
                         raise ValueError(f"Expected a config file, got directory: {ws_target}")
                     cand_ws_dir = ws_target.parent
+                    if is_link_or_junction(cand_ws_dir):
+                        raise ValueError(f"Refusing symlink/junction workspace folder: {cand_ws_dir}")
                     if cand_ws_dir.exists() and not cand_ws_dir.is_dir():
                         raise ValueError(f"Expected a workspace folder, got file: {cand_ws_dir}")
                     cand_cfg_p = ws_target
@@ -4572,6 +5047,8 @@ class FleetService:
                         )
                     cand_ws_dir = ws_target
                     cand_cfg_p = ws_target / "fleet.config.json"
+                    if is_link_or_junction(cand_cfg_p):
+                        raise ValueError(f"Refusing symlink/junction config file: {cand_cfg_p}")
                     if _norm_ws_key(cand_ws_dir) != _norm_ws_key(cur_cfg.paths.root):
                         need_switch = True
                         target_cfg_p = cand_cfg_p
@@ -4579,12 +5056,19 @@ class FleetService:
 
             # Load target baseline read-only BEFORE creating any directory or mutating self.config_path
             base_cfg = FleetConfig.load(explicit_path=target_cfg_p, allow_corrupt=True) if need_switch else cur_cfg
+            t_parent = target_cfg_p.parent.resolve() if target_cfg_p.parent.exists() else target_cfg_p.parent
+            if _norm_ws_key(base_cfg.paths.root) != _norm_ws_key(t_parent) and not is_workspace_trusted_for_plugins(t_parent):
+                raise ValueError(
+                    f"Refusing untrusted workspace_dir redirect from '{t_parent}' to '{base_cfg.paths.root}'."
+                )
             if need_switch and _is_provision_lock_live(base_cfg)[0]:
                 raise ConflictError(
                     "Target workspace already has a running provisioning job.",
                     code="provision_running",
                 )
             base_data = _sanitize_baseline_config(base_cfg.data)
+            if not is_workspace_trusted_for_plugins(t_parent):
+                base_data.pop("workspace_dir", None)
 
             raw_gh_in = params.get("handle") if (params.get("handle") is not None) else params.get("github_handle")
             gh = (raw_gh_in.strip() if isinstance(raw_gh_in, str) else "") or base_cfg.github_handle
@@ -4725,6 +5209,11 @@ class FleetService:
             cancel_ev = threading.Event()
             init_line = f"[wizard] Starting workspace provisioning at {cfg.paths.root}..."
             with self._prov_lock:
+                if self._shutdown_event.is_set():
+                    raise ConflictError(
+                        "Cannot start provisioning while service is shutting down.",
+                        code="shutting_down",
+                    )
                 if self._is_prov_active_locked():
                     raise ConflictError(
                         self._prov_busy_message_locked("A workspace provisioning job is already running."),
@@ -4750,10 +5239,11 @@ class FleetService:
                 }
 
             def _append(line: str) -> None:
+                clean_line = redact_text_secrets(str(line))
                 with self._prov_lock:
                     if self._prov_job.get("id") != job_id:
                         return
-                    self._prov_job["logs"].append(str(line))
+                    self._prov_job["logs"].append(clean_line)
                     self._prov_job["total_lines"] += 1
                     if len(self._prov_job["logs"]) > _MAX_PROV_LOG_LINES:
                         self._prov_job["logs"] = self._prov_job["logs"][-_MAX_PROV_LOG_LINES:]
@@ -4804,6 +5294,20 @@ class FleetService:
                 new_root_for_hook: Path | None = None
                 run_recovery_after = False
                 try:
+                    if self._shutdown_event.is_set() or cancel_ev.is_set():
+                        with self._prov_lock:
+                            self._prov_procs_by_job.pop(job_id, None)
+                            self._prov_thread_procs_by_job.pop(job_id, None)
+                            if self._prov_job.get("id") == job_id:
+                                self._prov_proc = None
+                                self._prov_procs.clear()
+                                self._prov_thread_procs.clear()
+                                if self._prov_thread is threading.current_thread():
+                                    self._prov_thread = None
+                                self._prov_job["status"] = "cancelled"
+                                self._prov_job["error"] = ""
+                                self._prov_job["finished_at"] = utc_now_iso()
+                        return
                     if need_switch and target_dir_to_create is not None and not target_dir_to_create.exists():
                         target_dir_to_create.mkdir(parents=True, exist_ok=True)
 
@@ -4863,12 +5367,48 @@ class FleetService:
                     if isinstance(res, dict) and res.get("ok") and reg_harnesses and not cancel_ev.is_set():
                         t_mcp = time.monotonic()
                         _stage_cb("mcp", "running", f"Connecting {len(reg_harnesses)} AI app(s)...")
+                        already_done_mcp = {
+                            str(h).strip().lower()
+                            for h in (res.get("mcp_registered_harnesses") or [])
+                            if isinstance(h, str) and h.strip()
+                        }
                         mcp_ok = 0
                         already_count = 0
                         manual_count = 0
                         for h_name in reg_harnesses:
+                            if h_name.strip().lower() in already_done_mcp:
+                                already_count += 1
+                                msg_txt = "Already configured during workspace provisioning."
+                                mcp_registrations.append(
+                                    {
+                                        "harness": h_name,
+                                        "ok": True,
+                                        "written": False,
+                                        "manual_required": False,
+                                        "snippet": None,
+                                        "message": msg_txt,
+                                        "path": "",
+                                    }
+                                )
+                                _append(f"[mcp] Verified {h_name} MCP config (registered during provisioning)")
+                                continue
                             try:
-                                reg_out = register_harness_mcp(cfg, h_name, scope="workspace")
+                                reg_kwargs: dict[str, Any] = {"scope": "workspace"}
+                                try:
+                                    sig_target = register_harness_mcp
+                                    if type(sig_target).__module__.startswith("unittest.mock") and callable(
+                                        getattr(sig_target, "side_effect", None)
+                                    ):
+                                        sig_target = sig_target.side_effect
+                                    r_sig = inspect.signature(sig_target)
+                                    if "preserve_existing_role" in r_sig.parameters or any(
+                                        p.kind == inspect.Parameter.VAR_KEYWORD
+                                        for p in r_sig.parameters.values()
+                                    ):
+                                        reg_kwargs["preserve_existing_role"] = True
+                                except (TypeError, ValueError):
+                                    pass
+                                reg_out = register_harness_mcp(cfg, h_name, **reg_kwargs)
                                 is_ok = bool(reg_out.get("ok", False))
                                 is_written = bool(reg_out.get("written", False))
                                 already_reg = bool(reg_out.get("already_registered", False))
@@ -4876,7 +5416,7 @@ class FleetService:
                                     reg_out.get("manual_paste", False)
                                     or (is_ok and not is_written and not already_reg)
                                 )
-                                msg_txt = str(reg_out.get("message") or "").strip()
+                                msg_txt = redact_text_secrets(str(reg_out.get("message") or "").strip())
                                 target_p = str(reg_out.get("config_path") or "(snippet)")
                                 rec_item: dict[str, Any] = {
                                     "harness": h_name,
@@ -4888,7 +5428,7 @@ class FleetService:
                                     "path": str(reg_out.get("config_path") or ""),
                                 }
                                 if not is_ok and reg_out.get("error"):
-                                    rec_item["error"] = str(reg_out["error"])
+                                    rec_item["error"] = redact_text_secrets(str(reg_out["error"]))
                                 mcp_registrations.append(rec_item)
                                 if is_ok and is_written:
                                     mcp_ok += 1
@@ -4906,7 +5446,8 @@ class FleetService:
                                     if manual_req or not is_ok:
                                         extra_warnings.append(f"{h_name}: {msg_txt}")
                             except Exception as exc:
-                                w_msg = f"Failed to register MCP server for {h_name}: {exc}"
+                                err_clean = redact_text_secrets(str(exc))
+                                w_msg = f"Failed to register MCP server for {h_name}: {err_clean}"
                                 _append(f"[warn] {w_msg}")
                                 extra_warnings.append(w_msg)
                                 mcp_registrations.append(
@@ -4916,9 +5457,9 @@ class FleetService:
                                         "written": False,
                                         "manual_required": False,
                                         "snippet": None,
-                                        "message": str(exc),
+                                        "message": err_clean,
                                         "path": "",
-                                        "error": str(exc),
+                                        "error": err_clean,
                                     }
                                 )
                         if (mcp_ok + already_count) == len(reg_harnesses) and manual_count == 0:
@@ -4983,8 +5524,10 @@ class FleetService:
                                     self._prov_job["status"] = "done"
                                 else:
                                     self._prov_job["status"] = "error"
-                                    self._prov_job["error"] = str(
-                                        (res.get("error") if isinstance(res, dict) else "") or "Provisioning failed."
+                                    self._prov_job["error"] = redact_text_secrets(
+                                        str(
+                                            (res.get("error") if isinstance(res, dict) else "") or "Provisioning failed."
+                                        )
                                     )
                         if is_current and need_switch and switched_ok and _norm_ws_key(self.config_path) == _norm_ws_key(prev_config_path):
                             prev_root_for_hook = (
@@ -5011,7 +5554,8 @@ class FleetService:
                                 self._prov_job["finished_at"] = utc_now_iso()
                                 run_recovery_after = True
                     else:
-                        _append(f"[error] {exc}")
+                        exc_clean = redact_text_secrets(str(exc))
+                        _append(f"[error] {exc_clean}")
                         with self._prov_lock:
                             self._prov_procs_by_job.pop(job_id, None)
                             self._prov_thread_procs_by_job.pop(job_id, None)
@@ -5022,7 +5566,7 @@ class FleetService:
                                 if self._prov_thread is threading.current_thread():
                                     self._prov_thread = None
                                 self._prov_job["status"] = "error"
-                                self._prov_job["error"] = str(exc)
+                                self._prov_job["error"] = exc_clean
                                 self._prov_job["finished_at"] = utc_now_iso()
                 finally:
                     with self._prov_lock:
@@ -5208,6 +5752,7 @@ class FleetService:
             if not dry_run:
                 self._invalidate_backend_health_cache()
                 self._invalidate_doctor_cache()
+                self._invalidate_cargo_ready_cache()
             return rep
 
     def sync_missing_worktrees(self, *, expected_workspace: str | None = None) -> dict[str, Any]:
@@ -5228,26 +5773,6 @@ class FleetService:
     def _profile_key(self, cfg: FleetConfig) -> tuple[str, str]:
         return (_norm_ws_key(cfg.paths.root), str(cfg.github_handle or "").strip().lower())
 
-    def _record_profile_failure_locked(self, prof_key: tuple[str, str], err_msg: str) -> None:
-        st = self._profile_backoff.setdefault(
-            prof_key,
-            {"failures": 0, "next_retry_mono": 0.0, "next_pricing_mono": 0.0, "last_error": ""},
-        )
-        failures = int(st.get("failures") or 0) + 1
-        delay = min(_PROFILE_BACKOFF_MAX_SEC, _PROFILE_BACKOFF_INITIAL_SEC * (2 ** min(failures - 1, 5)))
-        st["failures"] = failures
-        st["next_retry_mono"] = time.monotonic() + delay
-        st["last_error"] = sanitize_error_for_client(err_msg, max_len=240) or "Profile sync failed"
-
-    def _record_profile_success_locked(self, prof_key: tuple[str, str]) -> None:
-        st = self._profile_backoff.setdefault(
-            prof_key,
-            {"failures": 0, "next_retry_mono": 0.0, "next_pricing_mono": 0.0, "last_error": ""},
-        )
-        st["failures"] = 0
-        st["next_retry_mono"] = 0.0
-        st["last_error"] = ""
-
     def _run_profile_refresh_singleflight(
         self,
         cfg: FleetConfig,
@@ -5255,25 +5780,35 @@ class FleetService:
         *,
         fetch_profile: bool = True,
         wait: bool = False,
+        manual: bool = False,
         timeout_sec: float = _PROFILE_WAIT_TIMEOUT_SEC,
     ) -> dict[str, Any]:
         prof_key = self._profile_key(cfg)
-        ids_copy = list(uncached_pending_ids[:16])
+        ids_copy = list(uncached_pending_ids)
         deadline = time.monotonic() + max(0.1, float(timeout_sec))
         flight: dict[str, Any] | None = None
+
+        def _fail_meta(cfg_obj: FleetConfig) -> tuple[str, float]:
+            fst = get_profile_failure_state(cfg_obj)
+            last_err = str(fst.get("last_error") or "")
+            until = float(fst.get("backoff_until") or 0.0)
+            retry_after = round(max(0.0, until - time.time()), 1) if until > 0.0 else 0.0
+            return last_err, retry_after
 
         for _attempt in range(4):
             wait_existing: dict[str, Any] | None = None
             with self._profile_lock:
                 if self._shutdown_event.is_set():
-                    st = self._profile_backoff.get(prof_key) or {}
-                    return {"in_flight": False, "last_error": str(st.get("last_error") or ""), "profile": None}
+                    last_err, _ = _fail_meta(cfg)
+                    return {"in_flight": False, "last_error": last_err, "profile": None}
 
                 now_mono = time.monotonic()
-                st = self._profile_backoff.setdefault(
-                    prof_key,
-                    {"failures": 0, "next_retry_mono": 0.0, "next_pricing_mono": 0.0, "last_error": ""},
-                )
+                fst = get_profile_failure_state(cfg)
+                last_err = str(fst.get("last_error") or "")
+                in_backoff = bool(fst.get("in_backoff"))
+                retry_after = round(max(0.0, float(fst.get("backoff_until") or 0.0) - time.time()), 1)
+                next_pricing_mono = float(self._profile_pricing_next.get(prof_key, 0.0))
+
                 existing = self._profile_flights.get(prof_key)
                 if existing is not None:
                     if wait and fetch_profile and not existing.get("want_profile"):
@@ -5283,13 +5818,12 @@ class FleetService:
                         break
                 else:
                     want_profile = bool(fetch_profile)
-                    want_pricing = bool(ids_copy) and (wait or now_mono >= float(st.get("next_pricing_mono") or 0.0))
-                    if not wait and want_profile and now_mono < float(st.get("next_retry_mono") or 0.0):
-                        retry_after = round(max(0.0, float(st["next_retry_mono"]) - now_mono), 1)
+                    want_pricing = bool(ids_copy) and (wait or manual or now_mono >= next_pricing_mono)
+                    if not manual and not wait and want_profile and in_backoff:
                         if not want_pricing:
                             return {
                                 "in_flight": False,
-                                "last_error": str(st.get("last_error") or ""),
+                                "last_error": last_err,
                                 "retry_after_sec": retry_after,
                                 "profile": None,
                             }
@@ -5297,11 +5831,11 @@ class FleetService:
                     if not want_profile and not want_pricing:
                         return {
                             "in_flight": False,
-                            "last_error": str(st.get("last_error") or ""),
+                            "last_error": last_err,
                             "profile": None,
                         }
                     if want_pricing:
-                        st["next_pricing_mono"] = now_mono + _PROFILE_MIN_PRICING_INTERVAL_SEC
+                        self._profile_pricing_next[prof_key] = now_mono + _PROFILE_MIN_PRICING_INTERVAL_SEC
 
                     cfg_copy = FleetConfig(copy.deepcopy(cfg.data), cfg.config_path)
                     new_flight: dict[str, Any] = {
@@ -5318,29 +5852,32 @@ class FleetService:
                         _cfg_copy: FleetConfig = cfg_copy,
                         _want_profile: bool = want_profile,
                         _want_pricing: bool = want_pricing,
+                        _manual: bool = manual,
                     ) -> None:
                         prof_res: dict[str, Any] | None = None
                         err_text = ""
                         try:
                             if _want_profile and not self._shutdown_event.is_set():
-                                raw = fetch_external_profile(_cfg_copy, timeout=8)
+                                raw = fetch_external_profile(
+                                    _cfg_copy,
+                                    timeout=8,
+                                    respect_backoff=not _manual,
+                                )
                                 prof_res = dict(raw) if isinstance(raw, dict) else None
                                 if isinstance(prof_res, dict):
                                     st_val = str(prof_res.get("status") or "").strip().lower()
                                     p_err = str(prof_res.get("error") or "").strip()
                                     if p_err or st_val in ("error", "backoff", "parse_error") or prof_res.get("parse_ok") is False:
-                                        err_text = p_err or f"Profile fetch returned status '{st_val or 'error'}'"
-                                        with self._profile_lock:
-                                            self._record_profile_failure_locked(prof_key, err_text)
+                                        err_text = sanitize_error_for_client(
+                                            p_err or f"Profile fetch returned status '{st_val or 'error'}'",
+                                            max_len=240,
+                                        )
                                     else:
-                                        with self._profile_lock:
-                                            self._record_profile_success_locked(prof_key)
+                                        clear_profile_backoff(_cfg_copy)
                             if _want_pricing and ids_copy and not self._shutdown_event.is_set():
                                 resolve_points_for_problems(_cfg_copy, ids_copy, allow_network=True, max_api_lookups=4)
                         except Exception as exc:
                             err_text = sanitize_error_for_client(f"{type(exc).__name__}: {exc}", max_len=240)
-                            with self._profile_lock:
-                                self._record_profile_failure_locked(prof_key, err_text)
                         finally:
                             _flight["profile"] = prof_res
                             _flight["error"] = err_text
@@ -5361,7 +5898,6 @@ class FleetService:
                         th.start()
                     except Exception as exc:
                         err_text = sanitize_error_for_client(f"Failed to start profile refresh thread: {exc}", max_len=240)
-                        self._record_profile_failure_locked(prof_key, err_text)
                         self._profile_flights.pop(prof_key, None)
                         self._profile_threads.pop(prof_key, None)
                         new_flight["error"] = err_text
@@ -5372,51 +5908,44 @@ class FleetService:
             if wait_existing is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0.0 or not wait_existing["event"].wait(timeout=rem):
-                    with self._profile_lock:
-                        st = self._profile_backoff.get(prof_key) or {}
-                        last_err = str(wait_existing.get("error") or st.get("last_error") or "")
-                        retry_after = round(max(0.0, float(st.get("next_retry_mono") or 0.0) - time.monotonic()), 1)
-                        return {
-                            "in_flight": True,
-                            "last_error": last_err,
-                            "retry_after_sec": retry_after if (last_err and retry_after > 0.0) else 0.0,
-                            "profile": None,
-                        }
+                    st_err, retry_after = _fail_meta(cfg)
+                    last_err = str(wait_existing.get("error") or st_err or "")
+                    return {
+                        "in_flight": True,
+                        "last_error": last_err,
+                        "retry_after_sec": retry_after if (last_err and retry_after > 0.0) else 0.0,
+                        "profile": None,
+                    }
 
         if flight is None:
-            with self._profile_lock:
-                st = self._profile_backoff.get(prof_key) or {}
-                last_err = str(st.get("last_error") or "")
-                retry_after = round(max(0.0, float(st.get("next_retry_mono") or 0.0) - time.monotonic()), 1)
-                return {
-                    "in_flight": True,
-                    "last_error": last_err,
-                    "retry_after_sec": retry_after if (last_err and retry_after > 0.0) else 0.0,
-                    "profile": None,
-                }
+            last_err, retry_after = _fail_meta(cfg)
+            return {
+                "in_flight": True,
+                "last_error": last_err,
+                "retry_after_sec": retry_after if (last_err and retry_after > 0.0) else 0.0,
+                "profile": None,
+            }
 
         if not wait:
+            st_err, _ = _fail_meta(cfg)
             with self._profile_lock:
-                st = self._profile_backoff.get(prof_key) or {}
                 in_flight = self._profile_flights.get(prof_key) is flight and not flight["event"].is_set()
-                return {
-                    "in_flight": in_flight,
-                    "last_error": str(st.get("last_error") or ""),
-                    "profile": None,
-                }
+            return {
+                "in_flight": in_flight,
+                "last_error": st_err,
+                "profile": None,
+            }
 
         rem = deadline - time.monotonic()
         finished = flight["event"].is_set() if rem <= 0.0 else flight["event"].wait(timeout=rem)
-        with self._profile_lock:
-            st = self._profile_backoff.get(prof_key) or {}
-            last_err = str(flight.get("error") or st.get("last_error") or "")
-            retry_after = round(max(0.0, float(st.get("next_retry_mono") or 0.0) - time.monotonic()), 1)
-            return {
-                "in_flight": not finished,
-                "last_error": last_err,
-                "retry_after_sec": retry_after if (last_err and retry_after > 0.0) else 0.0,
-                "profile": copy.deepcopy(flight.get("profile")) if finished else None,
-            }
+        st_err, retry_after = _fail_meta(cfg)
+        last_err = str(flight.get("error") or st_err or "")
+        return {
+            "in_flight": not finished,
+            "last_error": last_err,
+            "retry_after_sec": retry_after if (last_err and retry_after > 0.0) else 0.0,
+            "profile": copy.deepcopy(flight.get("profile")) if finished else None,
+        }
 
     def _maybe_spawn_profile_refresh(
         self,
@@ -5470,11 +5999,23 @@ class FleetService:
             cfg = self.load_config(allow_corrupt=True)
 
         ready_dir = cfg.paths.ready_prompts_dir
+        prompts_root = ready_dir.parent
+        dir_blocked = is_link_or_junction(prompts_root) or is_link_or_junction(ready_dir)
+
+        def _read_prompt_safe(p: Path) -> tuple[bool, str]:
+            if dir_blocked or is_link_or_junction(p):
+                return False, ""
+            try:
+                checked = ensure_contained_path(p, ready_dir, allow_missing=False, require_file=True)
+                with open_reg_file_nofollow(checked) as fh:
+                    raw = fh.read()
+                text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                return True, redact_text_secrets(text)
+            except (OSError, ValueError):
+                return False, ""
+
         overseer_path = ready_dir / "overseer.md"
-        overseer_exists = overseer_path.is_file()
-        overseer_content = (
-            overseer_path.read_text(encoding="utf-8", errors="replace") if overseer_exists else ""
-        )
+        overseer_exists, overseer_content = _read_prompt_safe(overseer_path)
 
         active_harnesses = cfg.active_harnesses()
         any_missing = not overseer_exists
@@ -5482,7 +6023,7 @@ class FleetService:
         solvers: list[dict[str, Any]] = []
         for w in cfg.worker_names:
             sp = ready_dir / f"solver-{w}.md"
-            s_exists = sp.is_file()
+            s_exists, s_content = _read_prompt_safe(sp)
             if not s_exists:
                 any_missing = True
             pool = cfg.worker_pool(w) or {}
@@ -5499,14 +6040,14 @@ class FleetService:
                     "model": str(pool.get("model") or "default"),
                     "effort": str(pool.get("effort") or "default"),
                     "tier": str(pool.get("tier") or cfg.worker_tier(w) or "any"),
-                    "content": sp.read_text(encoding="utf-8", errors="replace") if s_exists else "",
+                    "content": s_content,
                 }
             )
 
         overseer_by_harness: list[dict[str, Any]] = []
         for h in active_harnesses:
             hp = ready_dir / f"overseer-{h}.md"
-            h_exists = hp.is_file()
+            h_exists, h_content = _read_prompt_safe(hp)
             if not h_exists:
                 any_missing = True
             overseer_by_harness.append(
@@ -5516,7 +6057,7 @@ class FleetService:
                     "path": str(hp),
                     "exists": h_exists,
                     "workers": list(workers_by_harness.get(h, [])),
-                    "content": hp.read_text(encoding="utf-8", errors="replace") if h_exists else "",
+                    "content": h_content,
                 }
             )
 
@@ -5635,6 +6176,7 @@ class FleetService:
                         code="provision_running",
                     )
 
+                corrupt_primary = False
                 if self.config_path.is_file():
                     try:
                         cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
@@ -5643,14 +6185,20 @@ class FleetService:
                             raise ValueError(
                                 f"Refusing to overwrite corrupt fleet.config.json: {exc}. Fix or restore .json.bak first."
                             ) from exc
+                        corrupt_primary = True
                         cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
-                    if cfg.load_error and not force_overwrite_corrupt:
-                        raise ValueError(
-                            f"Refusing to overwrite corrupt fleet.config.json: {cfg.load_error}. "
-                            "Fix or restore .json.bak first."
-                        )
+                    if cfg.load_error:
+                        if not force_overwrite_corrupt:
+                            raise ValueError(
+                                f"Refusing to overwrite corrupt fleet.config.json: {cfg.load_error}. "
+                                "Fix or restore .json.bak first."
+                            )
+                        corrupt_primary = True
                 else:
                     cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
+
+                if is_link_or_junction(cfg.paths.root):
+                    raise ValueError(f"Refusing symlink/junction workspace root: {cfg.paths.root}")
 
                 if _is_provision_lock_live(cfg)[0]:
                     raise ConflictError(
@@ -5674,10 +6222,21 @@ class FleetService:
                     return {"ok": False, "errors": {"_config": "; ".join(vc.get("errors") or ["Invalid configuration."])}}
                 config_warnings = list(vc.get("warnings") or [])
 
+                if corrupt_primary and self.config_path.is_file() and not is_link_or_junction(self.config_path):
+                    corrupt_copy = self.config_path.with_name(f"{self.config_path.name}.corrupt.{int(time.time())}")
+                    if not is_link_or_junction(corrupt_copy):
+                        try:
+                            raw_corrupt = self.config_path.read_bytes()
+                            atomic_write_bytes(corrupt_copy, raw_corrupt, mode=0o600)
+                        except OSError:
+                            pass
+
                 cfg.data = validated
                 backup_written = bool(_backup_and_write_config_locked(cfg))
                 self._invalidate_backend_health_cache()
                 self._invalidate_doctor_cache()
+                if old_data.get("cargo_pack") != validated.get("cargo_pack"):
+                    self._invalidate_cargo_ready_cache(cfg.paths.root)
                 if cfg.paths.root.is_dir():
                     _write_submit_env(cfg)
                 new_cfg_ver = _config_version(self.config_path)
@@ -5686,219 +6245,241 @@ class FleetService:
                 disk_project_paused = bool(disk_halt.get("project_paused", False))
                 disk_blocked_external = bool(disk_halt.get("blocked_external", False))
 
-            # Compute reload impact for transparent operator UX
-            old_be = old_data.get("backend") if isinstance(old_data.get("backend"), dict) else {}
-            new_be = validated.get("backend") if isinstance(validated.get("backend"), dict) else {}
-            old_uses_local = backend_uses_local_compute(old_data)
-            new_uses_local = backend_uses_local_compute(validated)
-            is_local_backend = str(new_be.get("provider") or "local").strip().lower() in ("", "local")
-            backend_changed = old_be != new_be
+        # Post-write inspection, prompt regeneration, and MCP refresh run outside self._lock
+        old_be = old_data.get("backend") if isinstance(old_data.get("backend"), dict) else {}
+        new_be = validated.get("backend") if isinstance(validated.get("backend"), dict) else {}
+        old_uses_local = backend_uses_local_compute(old_data)
+        new_uses_local = backend_uses_local_compute(validated)
+        is_local_backend = str(new_be.get("provider") or "local").strip().lower() in ("", "local")
+        backend_changed = old_be != new_be
 
-            old_hyg = old_data.get("hygiene") if isinstance(old_data.get("hygiene"), dict) else {}
-            new_hyg = validated.get("hygiene") if isinstance(validated.get("hygiene"), dict) else {}
-            hygiene_changed = old_hyg != new_hyg
-            hygiene_enabled_changed = bool(old_hyg.get("enabled", True)) != bool(new_hyg.get("enabled", True))
+        old_hyg = old_data.get("hygiene") if isinstance(old_data.get("hygiene"), dict) else {}
+        new_hyg = validated.get("hygiene") if isinstance(validated.get("hygiene"), dict) else {}
+        hygiene_changed = old_hyg != new_hyg
+        hygiene_enabled_changed = bool(old_hyg.get("enabled", True)) != bool(new_hyg.get("enabled", True))
 
-            old_sub = old_data.get("submission") if isinstance(old_data.get("submission"), dict) else {}
-            new_sub = validated.get("submission") if isinstance(validated.get("submission"), dict) else {}
-            raw_old_sub = old_sub.get("submitters", "auto")
-            if isinstance(raw_old_sub, str) and raw_old_sub.strip().lower() == "auto":
-                try:
-                    old_submitters = FleetConfig(old_data, cfg.config_path).submitter_count
-                except Exception:
-                    old_submitters = 1
+        old_sub = old_data.get("submission") if isinstance(old_data.get("submission"), dict) else {}
+        new_sub = validated.get("submission") if isinstance(validated.get("submission"), dict) else {}
+        raw_old_sub = old_sub.get("submitters", "auto")
+        if isinstance(raw_old_sub, str) and raw_old_sub.strip().lower() == "auto":
+            try:
+                old_submitters = FleetConfig(old_data, cfg.config_path).submitter_count
+            except Exception:
+                old_submitters = 1
+        else:
+            old_submitters = int(raw_old_sub or 1)
+        new_submitters = cfg.submitter_count
+
+        old_pools = old_data.get("pools") if isinstance(old_data.get("pools"), list) else []
+        new_pools = validated.get("pools") if isinstance(validated.get("pools"), list) else []
+        pools_changed = old_pools != new_pools
+        old_workers = [
+            str(w)
+            for p in old_pools
+            if isinstance(p, dict)
+            for w in (p.get("worker_names") or [])
+        ]
+        new_workers = list(cfg.worker_names)
+        added_workers = [w for w in new_workers if w not in old_workers]
+
+        agg_changed = old_data.get("aggressiveness") != validated.get("aggressiveness")
+        res_changed = old_data.get("resources") != validated.get("resources")
+
+        dstat = daemon_status(cfg)
+        daemons_list = [d for d in (dstat.get("daemons") or []) if isinstance(d, dict)]
+        any_daemon_running = bool(
+            dstat.get("running_total", 0) > 0
+            or dstat.get("running_count", 0) > 0
+            or any(d.get("running") for d in daemons_list)
+        )
+        hyg_running_live = any(
+            str(d.get("name") or "") == "hygiene" and bool(d.get("running"))
+            for d in daemons_list
+        )
+        hyg_live = hyg_running_live or (any_daemon_running and not daemons_list)
+        ov_rt_after = overseer_runtime_status(cfg)
+        any_overseer_running = bool(
+            int(ov_rt_after.get("running_overseers", 0) or 0) > 0
+            or any(
+                isinstance(sr, dict) and bool(sr.get("running"))
+                for sr in (ov_rt_after.get("stray_records") or [])
+            )
+        )
+
+        old_ov = old_data.get("overseer") if isinstance(old_data.get("overseer"), dict) else {}
+        new_ov = validated.get("overseer") if isinstance(validated.get("overseer"), dict) else {}
+        old_per_h = bool(old_ov.get("per_harness", True))
+        new_per_h = bool(new_ov.get("per_harness", True))
+        per_harness_changed = old_per_h != new_per_h
+        ov_changed = old_ov != new_ov
+        ov_restart_only_keys = ("review_interval_minutes", "per_harness")
+        ov_restart_only_changed = [
+            k
+            for k in ov_restart_only_keys
+            if old_ov.get(k, DEFAULT_CONFIG["overseer"][k]) != new_ov.get(k, DEFAULT_CONFIG["overseer"][k])
+        ]
+        ov_live_keys = (set(old_ov.keys()) | set(new_ov.keys())) - set(ov_restart_only_keys)
+        ov_live_changed = any(old_ov.get(k) != new_ov.get(k) for k in ov_live_keys)
+
+        hot_reloaded: list[str] = []
+        will_apply_on_start: list[str] = []
+        reload_notes: list[str] = []
+        if is_local_backend and not backend_changed:
+            if agg_changed:
+                (hot_reloaded if any_daemon_running else will_apply_on_start).append("aggressiveness")
+            if res_changed:
+                (hot_reloaded if any_daemon_running else will_apply_on_start).append("resources")
+        if ov_changed:
+            if ov_live_changed:
+                (hot_reloaded if (any_overseer_running or hyg_live) else will_apply_on_start).append("overseer")
+            elif ov_restart_only_changed:
+                will_apply_on_start.append("overseer")
+            if ov_restart_only_changed:
+                changed_fields = ", ".join(f"overseer.{k}" for k in ov_restart_only_changed)
+                reload_notes.append(
+                    f"Restart overseer(s) to apply {changed_fields} (not hot-reloaded by a running overseer loop)."
+                )
+        if hygiene_changed and not hygiene_enabled_changed and bool(new_hyg.get("enabled", True)):
+            (hot_reloaded if hyg_live else will_apply_on_start).append("hygiene")
+
+        daemon_sensitive_changed = (
+            old_data.get("github_handle") != validated.get("github_handle")
+            or old_sub != new_sub
+            or old_data.get("discovery") != validated.get("discovery")
+            or old_data.get("tools") != validated.get("tools")
+            or backend_changed
+            or hygiene_enabled_changed
+            or ((not is_local_backend) and (agg_changed or res_changed))
+        )
+        old_cfg = FleetConfig(old_data, cfg.config_path)
+        old_rt = pool_runtime_status(old_cfg)
+        old_cli_harnesses = {h for h in old_cfg.active_harnesses() if h in CLI_DISPATCH_HARNESSES}
+        new_cli_harnesses = {h for h in cfg.active_harnesses() if h in CLI_DISPATCH_HARNESSES}
+        removed_cli_harnesses = old_cli_harnesses - new_cli_harnesses
+        removed_running_overseers: list[str] = []
+        affected_running_overseers: list[str] = []
+        for ov_entry in (
+            list(ov_rt_after.get("overseers") or [])
+            + list(ov_rt_after.get("stray_records") or [])
+        ):
+            if not isinstance(ov_entry, dict) or not ov_entry.get("running"):
+                continue
+            ov_h = str(ov_entry.get("harness") or "").strip().lower()
+            if not ov_h:
+                continue
+            superseded_by_toggle = per_harness_changed and (
+                ov_h == "all" if new_per_h else ov_h != "all"
+            )
+            if (ov_h in removed_cli_harnesses or superseded_by_toggle) and ov_h not in removed_running_overseers:
+                removed_running_overseers.append(ov_h)
+            elif backend_changed and ov_h not in affected_running_overseers:
+                affected_running_overseers.append(ov_h)
+
+        old_pools_by_name = {
+            str(p.get("name") or "default").strip().lower(): p
+            for p in old_pools
+            if isinstance(p, dict)
+        }
+        new_pools_by_name = {
+            str(p.get("name") or "default").strip().lower(): p
+            for p in new_pools
+            if isinstance(p, dict)
+        }
+        global_pool_sensitive = bool(
+            backend_changed
+            or old_data.get("github_handle") != validated.get("github_handle")
+            or old_sub != new_sub
+            or ((not is_local_backend) and (agg_changed or res_changed))
+        )
+        affected_running_pools: list[str] = []
+        removed_running_pools: list[str] = []
+        for rt_p in (old_rt.get("pools") or []):
+            if not isinstance(rt_p, dict):
+                continue
+            if int(rt_p.get("running_count", 0) or 0) <= 0:
+                continue
+            pname = str(rt_p.get("name") or "default").strip().lower()
+            if pname not in new_pools_by_name:
+                removed_running_pools.append(pname)
+            elif global_pool_sensitive or old_pools_by_name.get(pname) != new_pools_by_name.get(pname):
+                affected_running_pools.append(pname)
+
+        any_pool_running = bool(
+            int(old_rt.get("running_workers", 0) or 0) > 0
+            or (pools_changed and int(pool_runtime_status(cfg).get("running_workers", 0) or 0) > 0)
+        )
+        added_pools_to_start: list[str] = (
+            [pname for pname in new_pools_by_name if pname not in old_pools_by_name]
+            if any_pool_running
+            else []
+        )
+        running_ov_harnesses = {
+            str(e.get("harness") or "").strip().lower()
+            for e in (ov_rt_after.get("overseers") or [])
+            if isinstance(e, dict) and e.get("running") and str(e.get("harness") or "").strip()
+        }
+        any_overseer_running = bool(running_ov_harnesses)
+        if any_overseer_running and per_harness_changed:
+            if new_per_h:
+                added_overseers_to_start = sorted(
+                    h for h in new_cli_harnesses if h not in running_ov_harnesses
+                )
             else:
-                old_submitters = int(raw_old_sub or 1)
-            new_submitters = cfg.submitter_count
-
-            old_pools = old_data.get("pools") if isinstance(old_data.get("pools"), list) else []
-            new_pools = validated.get("pools") if isinstance(validated.get("pools"), list) else []
-            pools_changed = old_pools != new_pools
-            old_workers = [
-                str(w)
-                for p in old_pools
-                if isinstance(p, dict)
-                for w in (p.get("worker_names") or [])
-            ]
-            new_workers = list(cfg.worker_names)
-            added_workers = [w for w in new_workers if w not in old_workers]
-
-            agg_changed = old_data.get("aggressiveness") != validated.get("aggressiveness")
-            res_changed = old_data.get("resources") != validated.get("resources")
-
-            # Inspect live daemon & overseer state before classifying hot_reloaded vs will_apply_on_start
-            dstat = daemon_status(cfg)
-            daemons_list = [d for d in (dstat.get("daemons") or []) if isinstance(d, dict)]
-            any_daemon_running = bool(
-                dstat.get("running_total", 0) > 0
-                or dstat.get("running_count", 0) > 0
-                or any(d.get("running") for d in daemons_list)
+                added_overseers_to_start = ["all"] if "all" not in running_ov_harnesses else []
+        elif any_overseer_running and new_per_h:
+            added_overseers_to_start = sorted(
+                h for h in (new_cli_harnesses - old_cli_harnesses) if h not in running_ov_harnesses
             )
-            hyg_running_live = any(
-                str(d.get("name") or "") == "hygiene" and bool(d.get("running"))
-                for d in daemons_list
-            )
-            hyg_live = hyg_running_live or (any_daemon_running and not daemons_list)
-            ov_rt_after = overseer_runtime_status(cfg)
-            any_overseer_running = bool(
-                int(ov_rt_after.get("running_overseers", 0) or 0) > 0
-                or any(
-                    isinstance(sr, dict) and bool(sr.get("running"))
-                    for sr in (ov_rt_after.get("stray_records") or [])
-                )
-            )
+        else:
+            added_overseers_to_start = []
+        restart_required = bool(daemon_sensitive_changed or (pools_changed and any_pool_running))
+        needs_daemon_restart = bool(daemon_sensitive_changed and any_daemon_running)
 
-            old_ov = old_data.get("overseer") if isinstance(old_data.get("overseer"), dict) else {}
-            new_ov = validated.get("overseer") if isinstance(validated.get("overseer"), dict) else {}
-            old_per_h = bool(old_ov.get("per_harness", True))
-            new_per_h = bool(new_ov.get("per_harness", True))
-            per_harness_changed = old_per_h != new_per_h
-            ov_changed = old_ov != new_ov
-            ov_restart_only_keys = ("review_interval_minutes", "per_harness")
-            ov_restart_only_changed = [
-                k
-                for k in ov_restart_only_keys
-                if old_ov.get(k, DEFAULT_CONFIG["overseer"][k]) != new_ov.get(k, DEFAULT_CONFIG["overseer"][k])
-            ]
-            ov_live_keys = (set(old_ov.keys()) | set(new_ov.keys())) - set(ov_restart_only_keys)
-            ov_live_changed = any(old_ov.get(k) != new_ov.get(k) for k in ov_live_keys)
+        prompts_changed = (
+            pools_changed
+            or agg_changed
+            or old_submitters != new_submitters
+            or old_data.get("github_handle") != validated.get("github_handle")
+        )
+        prompts_regenerated = False
+        if auto_regen_prompts and prompts_changed and (
+            cfg.paths.ready_prompts_dir.is_dir() or cfg.paths.oma_root.is_dir()
+        ):
+            try:
+                generate_ready_prompts(cfg)
+                prompts_regenerated = True
+            except FileNotFoundError:
+                pass
 
-            hot_reloaded: list[str] = []
-            will_apply_on_start: list[str] = []
-            reload_notes: list[str] = []
-            if is_local_backend and not backend_changed:
-                if agg_changed:
-                    (hot_reloaded if any_daemon_running else will_apply_on_start).append("aggressiveness")
-                if res_changed:
-                    (hot_reloaded if any_daemon_running else will_apply_on_start).append("resources")
-            if ov_changed:
-                if ov_live_changed:
-                    (hot_reloaded if (any_overseer_running or hyg_live) else will_apply_on_start).append("overseer")
-                elif ov_restart_only_changed:
-                    will_apply_on_start.append("overseer")
-                if ov_restart_only_changed:
-                    changed_fields = ", ".join(f"overseer.{k}" for k in ov_restart_only_changed)
-                    reload_notes.append(
-                        f"Restart overseer(s) to apply {changed_fields} (not hot-reloaded by a running overseer loop)."
+        if pools_changed:
+            for active_h in cfg.active_harnesses():
+                try:
+                    reg_res = register_harness_mcp(
+                        cfg,
+                        active_h,
+                        scope="workspace",
+                        dry_run=False,
+                        preserve_existing_role=True,
                     )
-            if hygiene_changed and not hygiene_enabled_changed and bool(new_hyg.get("enabled", True)):
-                (hot_reloaded if hyg_live else will_apply_on_start).append("hygiene")
+                    if isinstance(reg_res, dict) and not reg_res.get("ok", True):
+                        msg = redact_text_secrets(str(reg_res.get("error") or reg_res.get("message") or "failed"))
+                        config_warnings.append(f"MCP refresh warning for {active_h}: {msg}")
+                except Exception as exc:
+                    config_warnings.append(
+                        f"MCP refresh warning for {active_h}: {redact_text_secrets(str(exc))}"
+                    )
 
-            daemon_sensitive_changed = (
-                old_data.get("github_handle") != validated.get("github_handle")
-                or old_sub != new_sub
-                or old_data.get("discovery") != validated.get("discovery")
-                or old_data.get("tools") != validated.get("tools")
-                or backend_changed
-                or hygiene_enabled_changed
-                or ((not is_local_backend) and (agg_changed or res_changed))
-            )
-            old_cfg = FleetConfig(old_data, cfg.config_path)
-            old_rt = pool_runtime_status(old_cfg)
-            old_cli_harnesses = {h for h in old_cfg.active_harnesses() if h in CLI_DISPATCH_HARNESSES}
-            new_cli_harnesses = {h for h in cfg.active_harnesses() if h in CLI_DISPATCH_HARNESSES}
-            removed_cli_harnesses = old_cli_harnesses - new_cli_harnesses
-            removed_running_overseers: list[str] = []
-            for ov_entry in (
-                list(ov_rt_after.get("overseers") or [])
-                + list(ov_rt_after.get("stray_records") or [])
-            ):
-                if not isinstance(ov_entry, dict) or not ov_entry.get("running"):
-                    continue
-                ov_h = str(ov_entry.get("harness") or "").strip().lower()
-                if not ov_h:
-                    continue
-                superseded_by_toggle = per_harness_changed and (
-                    ov_h == "all" if new_per_h else ov_h != "all"
-                )
-                if (ov_h in removed_cli_harnesses or superseded_by_toggle) and ov_h not in removed_running_overseers:
-                    removed_running_overseers.append(ov_h)
-
-            old_pools_by_name = {
-                str(p.get("name") or "default").strip().lower(): p
-                for p in old_pools
-                if isinstance(p, dict)
-            }
-            new_pools_by_name = {
-                str(p.get("name") or "default").strip().lower(): p
-                for p in new_pools
-                if isinstance(p, dict)
-            }
-            global_pool_sensitive = bool(
-                backend_changed
-                or old_data.get("github_handle") != validated.get("github_handle")
-                or old_sub != new_sub
-                or ((not is_local_backend) and (agg_changed or res_changed))
-            )
-            affected_running_pools: list[str] = []
-            removed_running_pools: list[str] = []
-            for rt_p in (old_rt.get("pools") or []):
-                if not isinstance(rt_p, dict):
-                    continue
-                if int(rt_p.get("running_count", 0) or 0) <= 0:
-                    continue
-                pname = str(rt_p.get("name") or "default").strip().lower()
-                if pname not in new_pools_by_name:
-                    removed_running_pools.append(pname)
-                elif global_pool_sensitive or old_pools_by_name.get(pname) != new_pools_by_name.get(pname):
-                    affected_running_pools.append(pname)
-
-            any_pool_running = bool(
-                int(old_rt.get("running_workers", 0) or 0) > 0
-                or int(pool_runtime_status(cfg).get("running_workers", 0) or 0) > 0
-            )
-            added_pools_to_start: list[str] = (
-                [pname for pname in new_pools_by_name if pname not in old_pools_by_name]
-                if any_pool_running
-                else []
-            )
-            running_ov_harnesses = {
-                str(e.get("harness") or "").strip().lower()
-                for e in (ov_rt_after.get("overseers") or [])
-                if isinstance(e, dict) and e.get("running") and str(e.get("harness") or "").strip()
-            }
-            any_overseer_running = bool(running_ov_harnesses)
-            added_overseers_to_start: list[str] = (
-                sorted(h for h in (new_cli_harnesses - old_cli_harnesses) if h not in running_ov_harnesses)
-                if (any_overseer_running and new_per_h)
-                else []
-            )
-            restart_required = bool(daemon_sensitive_changed or (pools_changed and any_pool_running))
-            needs_daemon_restart = bool(daemon_sensitive_changed and any_daemon_running)
-
-            prompts_changed = (
-                pools_changed
-                or agg_changed
-                or old_submitters != new_submitters
-                or old_data.get("github_handle") != validated.get("github_handle")
-            )
-            prompts_regenerated = False
-            if auto_regen_prompts and prompts_changed and (
-                cfg.paths.ready_prompts_dir.is_dir() or cfg.paths.oma_root.is_dir()
-            ):
-                try:
-                    generate_ready_prompts(cfg)
-                    prompts_regenerated = True
-                except FileNotFoundError:
-                    pass
-
-            if pools_changed and "claude-code" in cfg.active_harnesses():
-                try:
-                    register_harness_mcp(cfg, "claude-code", scope="workspace", dry_run=False)
-                except Exception:
-                    pass
-
-            readiness = inspect_workspace_readiness(cfg)
-            missing_workers = list(readiness["missing_workers"])
-            missing_submitters = list(readiness["missing_submitters"])
-            bwrap_incompatible_submitters = list(readiness["bwrap_incompatible_submitters"])
-            reprovision_required = bool(
-                (readiness["oma_present"] and (missing_workers or missing_submitters))
-                or (added_workers and any(w in missing_workers for w in added_workers))
-                or (new_submitters > old_submitters and bool(missing_submitters))
-                or ((not old_uses_local) and new_uses_local and bool(missing_workers or missing_submitters))
-            )
-            needs_worktree_provision = reprovision_required
+        readiness = inspect_workspace_readiness(cfg)
+        missing_workers = list(readiness["missing_workers"])
+        missing_submitters = list(readiness["missing_submitters"])
+        bwrap_incompatible_submitters = list(readiness["bwrap_incompatible_submitters"])
+        reprovision_required = bool(
+            (readiness["oma_present"] and (missing_workers or missing_submitters))
+            or (added_workers and any(w in missing_workers for w in added_workers))
+            or (new_submitters > old_submitters and bool(missing_submitters))
+            or ((not old_uses_local) and new_uses_local and bool(missing_workers or missing_submitters))
+        )
+        needs_worktree_provision = reprovision_required
 
         snap = _probe_host_snapshot(max_age_sec=2.0)
         budget = compute_budget(cfg.aggressiveness, host=snap, overrides=cfg.data.get("resources"))
@@ -5928,6 +6509,7 @@ class FleetService:
                 "bwrap_incompatible_submitters": bwrap_incompatible_submitters,
                 "prompts_regenerated": prompts_regenerated,
                 "affected_running_pools": affected_running_pools,
+                "affected_running_overseers": affected_running_overseers,
                 "removed_running_pools": removed_running_pools,
                 "removed_running_overseers": removed_running_overseers,
                 "added_pools_to_start": added_pools_to_start,
@@ -5953,13 +6535,13 @@ class FleetService:
             self._assert_workspace_locked(expected_workspace)
             if not self.config_path.is_file():
                 raise ValueError("Workspace is not initialized yet. Run the Setup Wizard first.")
-            return self.save_settings(
-                {"aggressiveness": m},
-                auto_regen_prompts=True,
-                expected_config_version=expected_config_version,
-                force_overwrite_corrupt=False,
-                expected_workspace=expected_workspace,
-            )
+        return self.save_settings(
+            {"aggressiveness": m},
+            auto_regen_prompts=True,
+            expected_config_version=expected_config_version,
+            force_overwrite_corrupt=False,
+            expected_workspace=expected_workspace,
+        )
 
     def cargo_scan(self, *, expected_workspace: str = "") -> dict[str, Any]:
         """Read-only workspace scan for shareable Deliver Cargo optimizations."""
@@ -6015,7 +6597,9 @@ class FleetService:
                 else None
             )
             ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
-            return upload_cargo_bundle(ws_root, items, title=title, notes=notes, cfg=cfg)
+        res = upload_cargo_bundle(ws_root, items, title=title, notes=notes, cfg=cfg)
+        self._invalidate_cargo_ready_cache(ws_root)
+        return res
 
     def cargo_pack_status(self, *, expected_workspace: str = "") -> dict[str, Any]:
         """Return installed/loaded Cargo Pack status without network access."""
@@ -6057,11 +6641,22 @@ class FleetService:
 
         with self._lock:
             self._assert_workspace_locked(expected_workspace or None)
+            with self._prov_lock:
+                if self._is_prov_active_locked():
+                    raise ConflictError(
+                        self._prov_busy_message_locked("Cannot load Cargo Pack while provisioning is running."),
+                        code="provision_running",
+                    )
             cfg = (
                 FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
                 if self.config_path.is_file()
                 else None
             )
+            if cfg is not None and _is_provision_lock_live(cfg)[0]:
+                raise ConflictError(
+                    "Cannot load Cargo Pack while provisioning is running.",
+                    code="provision_running",
+                )
             ws_root = cfg.paths.root if cfg is not None else self.config_path.parent
             target_ws_str = str(ws_root)
 
@@ -6071,20 +6666,33 @@ class FleetService:
 
         with self._lock:
             self._assert_workspace_locked(expected_workspace or target_ws_str)
+            with self._prov_lock:
+                if self._is_prov_active_locked():
+                    raise ConflictError(
+                        self._prov_busy_message_locked("Cannot apply Cargo Pack while provisioning is running."),
+                        code="provision_running",
+                    )
             cfg_now = (
                 FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
                 if self.config_path.is_file()
                 else None
             )
+            if cfg_now is not None and _is_provision_lock_live(cfg_now)[0]:
+                raise ConflictError(
+                    "Cannot apply Cargo Pack while provisioning is running.",
+                    code="provision_running",
+                )
             ws_now = cfg_now.paths.root if cfg_now is not None else self.config_path.parent
-            return apply_verified_cargo_pack(ws_now, verified, force_docs=bool(force_docs))
+            res = apply_verified_cargo_pack(ws_now, verified, force_docs=bool(force_docs))
+        self._invalidate_cargo_ready_cache(ws_now)
+        return res
 
     def get_armada_topology(self, *, expected_workspace: str = "") -> dict[str, Any]:
         """Return full Armada topology, active claims, desk leases, quota groups, and wave summary."""
         with self._lock:
             self._assert_workspace_locked(expected_workspace or None)
             cfg = self.load_config(allow_corrupt=True)
-            snap = self._read_armada_snapshot(cfg, include_details=True)
+        snap = self._read_armada_snapshot(cfg, include_details=True)
         return {
             "ok": True,
             "active": snap["active"],
@@ -6122,7 +6730,7 @@ class FleetService:
             if norm_role in VALID_NODE_SCOPES:
                 eff_scopes = [norm_role]
             elif norm_role == "virtual_plugin":
-                eff_scopes = ["solver_host"]
+                eff_scopes = ["compute_node"]
             else:
                 eff_scopes = []
         else:
@@ -6144,27 +6752,15 @@ class FleetService:
                     ttl_sec=ttl,
                     created_by="gui",
                 )
-            armada_cfg = cfg.armada_config
-            coord_url = str(armada_cfg.get("coordinator_url") or "").strip()
-            parts = [
-                "lts-fleet",
-                "node",
-                "--node-id",
-                issued["node_id"],
-                "--join-code",
-                issued["code"],
-            ]
-            if coord_url:
-                parts.extend(["--coordinator", coord_url])
-            enroll_cmd = shlex.join(parts)
             return {
                 "ok": True,
+                "experimental": True,
                 "code": issued["code"],
                 "node_id": issued["node_id"],
                 "role": issued["role"],
                 "scopes": issued["scopes"],
                 "expires_at": issued["expires_at"],
-                "enroll_cmd": enroll_cmd,
+                "enroll_note": "Armada multi-node enrollment is experimental; pass the one-time join code via stdin/environment rather than shell arguments.",
             }
 
     def armada_revoke_node(
@@ -6245,7 +6841,7 @@ class FleetService:
             db_path = cfg.paths.armada_db_file
             if is_link_or_junction(db_path.parent) or is_link_or_junction(db_path) or not db_path.is_file():
                 return {"ok": True, "findings": []}
-            with ArmadaStore(db_path) as store:
+            with ArmadaStore(db_path, read_only=True) as store:
                 findings = FindingsLedger(store).list_findings(
                     root_id=root_id,
                     state=state,
@@ -6270,7 +6866,7 @@ class FleetService:
             db_path = cfg.paths.armada_db_file
             if is_link_or_junction(db_path.parent) or is_link_or_junction(db_path) or not db_path.is_file():
                 return {"ok": True, "waves": []}
-            with ArmadaStore(db_path) as store:
+            with ArmadaStore(db_path, read_only=True) as store:
                 waves = WaveMergeWatcher(store).list_waves(root_id=root_id, stage=stage)
         return {"ok": True, "waves": waves}
 
@@ -6278,6 +6874,7 @@ class FleetService:
         self,
         patch: dict[str, Any],
         *,
+        expected_config_version: str = "",
         expected_workspace: str = "",
     ) -> dict[str, Any]:
         """Validate, merge, and persist `cargo_pack` settings in `fleet.config.json`."""
@@ -6306,8 +6903,17 @@ class FleetService:
                     raise ValueError(f"cargo_pack.{key} must be between {lo} and {hi} (got {val}).")
                 clean_patch[key] = val
 
+        exp_ver = (expected_config_version or "").strip() if isinstance(expected_config_version, str) else ""
         with self._lock:
             self._assert_workspace_locked(expected_workspace or None)
+            with self._prov_lock:
+                if self._is_prov_active_locked():
+                    raise ConflictError(
+                        self._prov_busy_message_locked("Cannot update cargo_pack settings while provisioning is running."),
+                        code="provision_running",
+                    )
+            if not self.config_path.is_file():
+                raise ValueError("Workspace is not initialized yet. Run the Setup Wizard first.")
             if is_link_or_junction(self.config_path) or is_link_or_junction(self.config_path.parent):
                 raise ValueError(f"Refusing to overwrite symlink/junction config file: {self.config_path}")
             lock_path = self.config_path.with_name(self.config_path.name + ".lock")
@@ -6316,16 +6922,39 @@ class FleetService:
                     raise TimeoutError(f"Timed out acquiring config lock {lock_path}")
                 if is_link_or_junction(self.config_path):
                     raise ValueError(f"Refusing to overwrite symlink/junction config file: {self.config_path}")
+                if exp_ver:
+                    cur_ver = _config_version(self.config_path)
+                    if exp_ver != cur_ver:
+                        raise ConflictError(
+                            "Settings were modified externally or in another tab. Reload before saving.",
+                            code="config_conflict",
+                            extra={"config_version": cur_ver},
+                        )
+                if _is_provision_lock_live(FleetConfig({}, self.config_path))[0]:
+                    raise ConflictError(
+                        "Cannot update cargo_pack settings while provisioning is running.",
+                        code="provision_running",
+                    )
                 cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
                 if cfg.load_error:
                     raise ValueError(
                         f"Refusing to overwrite corrupt fleet.config.json: {cfg.load_error}."
                     )
+                if _is_provision_lock_live(cfg)[0]:
+                    raise ConflictError(
+                        "Cannot update cargo_pack settings while provisioning is running.",
+                        code="provision_running",
+                    )
                 merged = cfg.cargo_pack_config
                 merged.update(clean_patch)
                 cfg.data["cargo_pack"] = merged
                 _backup_and_write_config_locked(cfg)
-                ws_key = _norm_ws_key(cfg.paths.root)
-        with self._cargo_ready_lock:
-            self._cargo_ready_cache.pop(ws_key, None)
-        return {"ok": True, "cargo_pack": merged}
+                new_cfg_ver = _config_version(self.config_path)
+                ws_root = cfg.paths.root
+        self._invalidate_cargo_ready_cache(ws_root)
+        return {
+            "ok": True,
+            "cargo_pack": merged,
+            "cargo_pack_settings": merged,
+            "config_version": new_cfg_ver,
+        }

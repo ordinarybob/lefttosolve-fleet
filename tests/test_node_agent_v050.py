@@ -712,7 +712,7 @@ class TestNodeAgentPluginAndCompileWorker(unittest.TestCase):
         self.assertFalse(silent["ok"])
         self.assertFalse(silent["axioms_clean"])
         self.assertEqual(silent["verdict"], "rejected")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1)
         self.assertIn("-j", calls[0])
         self.assertIn("-M", calls[0])
 
@@ -914,6 +914,19 @@ class TestNodeAgentPluginAndCompileWorker(unittest.TestCase):
             self.assertEqual((st1, st2), (200, 200))
             self.assertEqual(mock_acq.call_count, 2)
             self.assertEqual(mock_rel.call_count, 2)
+
+    def test_inline_proof_text_byte_cap_rejected(self) -> None:
+        tiny = NodeAgentRuntime("node-tiny", tmpfs=self.tmpfs, max_proof_bytes=32)
+        oversized = "theorem t : True := by trivial\n" + ("-- pad\n" * 16)
+        cf_res = tiny.handle_check_fast({"proof_text": oversized})
+        self.assertFalse(cf_res["ok"])
+        self.assertEqual(cf_res["exit_code"], 2)
+        self.assertTrue(any("byte_cap_exceeded" in str(d) for d in cf_res["diagnostics"]), cf_res)
+        vf_res = tiny.handle_verify_full({"proof_text": oversized})
+        self.assertFalse(vf_res["ok"])
+        self.assertEqual(vf_res["verdict"], "audit_failed")
+        self.assertFalse(vf_res["axioms_clean"])
+        self.assertTrue(any("byte_cap_exceeded" in str(d) for d in vf_res["diagnostics"]), vf_res)
 
 
 if __name__ == "__main__":

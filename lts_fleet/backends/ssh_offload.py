@@ -32,7 +32,10 @@ from ..backend import (
 from ..config import (
     CONFIG_FIELD_BOUNDS,
     FleetConfig,
+    is_link_or_junction,
+    is_safe_ssh_key_path,
     is_workspace_trusted_for_plugins,
+    redact_text_secrets,
     sanitize_error_for_client,
 )
 from ..resources import hidden_subprocess_kwargs
@@ -48,8 +51,10 @@ from . import (
     compute_remote_slots,
     has_functional_local_lake,
     inject_transfer_batch_blobs,
+    make_compile_result,
     olean_platform_subdir,
     resolve_remote_compile_limits,
+    resolve_remote_olean_dest,
     write_olean_and_trace,
 )
 
@@ -180,7 +185,15 @@ OMA_WRITE_REL_RE = re.compile(
 )
 FC_WRITE_REL_RE = re.compile(r"^(?:OMAStatements|OMAReductions|\.lts_remote_targets)/[A-Za-z0-9_./«»-]+\.lean\Z")
 OLEAN_OUT_REL_RE = re.compile(r"^\.lake/build/lib/lean/[A-Za-z0-9_./-]+\.olean\Z")
-EXTRA_ARG_RE = re.compile(r"^-D[A-Za-z][A-Za-z0-9_.]*=[A-Za-z0-9_.-]+\Z")
+EXTRA_ARG_RE = re.compile(r"^-D([A-Za-z][A-Za-z0-9_.]*)=([A-Za-z0-9_.-]+)\Z")
+ALLOWED_EXTRA_ARG_OPTIONS = frozenset({
+    "autoImplicit", "relaxedAutoImplicit",
+    "pp.all", "pp.universes", "pp.coercions", "pp.fullNames", "pp.notation",
+    "linter.unusedVariables", "linter.all", "warningAsError", "hygiene",
+    "trace.Meta", "trace.Elab", "trace.compiler",
+})
+MAX_JSON_DEPTH = 128
+CI_MEMORY_CEILING_MB = 16384
 FC_MODULE_RE = re.compile(r"^FormalConjectures\.[A-Za-z0-9_.«»]+\Z")
 PROBLEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 WIN_RESERVED_DEVICE_NAMES = frozenset({
@@ -193,12 +206,15 @@ SAFE_ENV_EXACT = frozenset({
     "LANG", "USER", "LOGNAME", "TERM", "OMA_FC", "OMA_SANDBOX",
 })
 SENSITIVE_ENV_EXACT = frozenset({
-    "LTS_WORKER_TOKEN", "LTS_MCP_TOKEN", "LTS_TOKEN",
-    "GH_TOKEN", "GITHUB_TOKEN", "OMA_SSH_KEY", "OMA_SUBMIT",
-    "SSH_AUTH_SOCK", "SSH_AGENT_PID",
+    "LTS_WORKER_TOKEN", "LTS_NODE_TOKEN", "LTS_ADMIN_TOKEN", "LTS_ARMADA_ADMIN_TOKEN",
+    "LTS_MCP_TOKEN", "LTS_TOKEN",
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "OMA_SSH_KEY", "OMA_SUBMIT",
+    "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE",
+    "GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS",
+    "AWS_WEB_IDENTITY_TOKEN_FILE", "KUBECONFIG", "DATABASE_URL",
 })
 SENSITIVE_ENV_RE = re.compile(
-    r"(?i)(?:_TOKEN$|_SECRET$|_API_KEY$|_PASSWORD$|^GIT_CONFIG_(?:KEY|VALUE|COUNT))"
+    r"(?i)(?:_TOKEN$|_SECRET$|_API_KEY$|_PASSWORD$|_PASSWD$|_PASSPHRASE$|^GIT_CONFIG_)"
 )
 DIAG_RE = re.compile(r":\d+:\d+:\s*(?:error|warning)(?:\([^)]+\))?:")
 OMA_MOD_RE = re.compile(r"^(?:OMAStatements|OMAReductions)\.[A-Za-z0-9_.«»]+\Z")
@@ -231,6 +247,34 @@ def strip_guillemets(s):
     return str(s).replace("«", "").replace("»", "")
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def _check_json_nesting_depth(text, max_depth=MAX_JSON_DEPTH):
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{" or ch == "[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds limit ({max_depth})")
+        elif ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+
+
 def clamp_int(raw, default, lo, hi, field):
     if raw is None:
         val = default
@@ -244,6 +288,25 @@ def clamp_int(raw, default, lo, hi, field):
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"{field!r} must be an integer") from exc
     return max(lo, min(hi, val))
+
+
+def clamp_float(raw, default, lo, hi, field):
+    if raw is None:
+        val = float(default)
+    elif isinstance(raw, bool):
+        raise ValueError(f"{field!r} must be a number, not bool")
+    else:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{field!r} must be a number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{field!r} must be finite")
+    return max(lo, min(hi, val))
+
+
+def _has_reserved_win_segment(parts):
+    return any(p.split(".", 1)[0].upper() in WIN_RESERVED_DEVICE_NAMES for p in parts)
 
 
 def safe_rel(rel):
@@ -267,7 +330,8 @@ def validate_oma_write_rel(rel):
     if not isinstance(rel, str) or "\x00" in rel or "\r" in rel or "\n" in rel:
         raise ValueError(f"Invalid oma_dir relative path: {rel!r}")
     norm = rel.replace("\\", "/")
-    if ".." in norm or not OMA_WRITE_REL_RE.fullmatch(norm):
+    parts = norm.split("/")
+    if ".." in norm or _has_reserved_win_segment(parts) or not OMA_WRITE_REL_RE.fullmatch(norm):
         raise ValueError(f"Disallowed oma_dir write path: {rel!r}")
     return norm
 
@@ -277,7 +341,12 @@ def validate_fc_write_rel(rel):
         raise ValueError(f"Invalid fc_dir relative path: {rel!r}")
     norm = rel.replace("\\", "/")
     parts = norm.split("/")
-    if ".." in norm or any(p in ("", ".", "..") for p in parts) or not FC_WRITE_REL_RE.fullmatch(norm):
+    if (
+        ".." in norm
+        or any(p in ("", ".", "..") for p in parts)
+        or _has_reserved_win_segment(parts)
+        or not FC_WRITE_REL_RE.fullmatch(norm)
+    ):
         raise ValueError(f"Disallowed fc_dir write path: {rel!r}")
     return norm
 
@@ -287,7 +356,12 @@ def validate_olean_out_rel(rel):
         raise ValueError(f"Invalid olean_out_rel path: {rel!r}")
     norm = rel.replace("\\", "/")
     parts = norm.split("/")
-    if ".." in norm or any(p in ("", ".", "..") for p in parts) or not OLEAN_OUT_REL_RE.fullmatch(norm):
+    if (
+        ".." in norm
+        or any(p in ("", ".", "..") for p in parts)
+        or _has_reserved_win_segment(parts)
+        or not OLEAN_OUT_REL_RE.fullmatch(norm)
+    ):
         raise ValueError(f"Disallowed olean_out_rel path: {rel!r}")
     return norm
 
@@ -299,7 +373,10 @@ def validate_extra_args(raw_args):
         raise ValueError("'extra_args' must be a list of allowed -D<opt>=<val> flags")
     out = []
     for arg in raw_args:
-        if not isinstance(arg, str) or not EXTRA_ARG_RE.fullmatch(arg):
+        if not isinstance(arg, str):
+            raise ValueError(f"Disallowed extra_args flag: {arg!r}")
+        m = EXTRA_ARG_RE.fullmatch(arg)
+        if m is None or m.group(1) not in ALLOWED_EXTRA_ARG_OPTIONS:
             raise ValueError(f"Disallowed extra_args flag: {arg!r}")
         out.append(arg)
     return out
@@ -447,6 +524,8 @@ def _raw_string_bounds(text, pos):
     if j >= n or text[j] != '"':
         return None
     hashes = j - (pos + 1)
+    if hashes < 1:
+        return None
     body_start = j + 1
     closing = '"' + ("#" * hashes)
     close_idx = text.find(closing, body_start)
@@ -795,7 +874,7 @@ def is_tree_fresh(fc_dir, rel_lean, _visited=None):
             tr_raw = tr.read_text(encoding="utf-8", errors="replace").strip()
             if tr_raw.startswith("{"):
                 try:
-                    tr_meta = json.loads(tr_raw)
+                    tr_meta = json.loads(tr_raw, parse_constant=_reject_json_constant)
                 except Exception:
                     tr_meta = None
                 if isinstance(tr_meta, dict):
@@ -805,9 +884,15 @@ def is_tree_fresh(fc_dir, rel_lean, _visited=None):
                         if cur_tc and rec_tc.strip() != cur_tc:
                             return False
                     rec_sha = tr_meta.get("src_sha256")
-                    if isinstance(rec_sha, str) and len(rec_sha) == 64:
-                        if rec_sha.lower() != hashlib.sha256(src_bytes).hexdigest():
-                            return False
+                    rec_ol_sha = tr_meta.get("olean_sha256")
+                    has_src_sha = isinstance(rec_sha, str) and len(rec_sha.strip()) == 64
+                    has_ol_sha = isinstance(rec_ol_sha, str) and len(rec_ol_sha.strip()) == 64
+                    if not has_src_sha and not has_ol_sha:
+                        return False
+                    if has_src_sha and rec_sha.strip().lower() != hashlib.sha256(src_bytes).hexdigest():
+                        return False
+                    if has_ol_sha and rec_ol_sha.strip().lower() != hashlib.sha256(ol.read_bytes()).hexdigest():
+                        return False
         visited = _visited if _visited is not None else set()
         clean_key = clean.as_posix()
         if clean_key in visited:
@@ -838,10 +923,16 @@ def is_tree_fresh(fc_dir, rel_lean, _visited=None):
             dep_rel = Path(*dep_parts).with_suffix(".lean")
             dep_src = root / dep_rel
             dep_ol = lib / dep_rel.with_suffix(".olean")
-            if dep_src.is_file() and ol_st.st_mtime_ns < dep_src.stat().st_mtime_ns:
-                return False
-            if dep_ol.is_file() and ol_st.st_mtime_ns < dep_ol.stat().st_mtime_ns:
-                return False
+            if dep_src.is_file():
+                if not dep_ol.is_file():
+                    return False
+                dep_src_st = dep_src.stat()
+                if ol_st.st_mtime_ns < dep_src_st.st_mtime_ns or tr_st.st_mtime_ns < dep_src_st.st_mtime_ns:
+                    return False
+            if dep_ol.is_file():
+                dep_ol_st = dep_ol.stat()
+                if ol_st.st_mtime_ns < dep_ol_st.st_mtime_ns or tr_st.st_mtime_ns < dep_ol_st.st_mtime_ns:
+                    return False
         return True
     except (OSError, ValueError):
         return False
@@ -1184,7 +1275,7 @@ def build_env(extra=None):
         ku = k.upper()
         if ku in SENSITIVE_ENV_EXACT or SENSITIVE_ENV_RE.search(k):
             continue
-        if ku in SAFE_ENV_EXACT or ku.startswith("LC_") or ku.startswith("OMA_BATCH"):
+        if ku in SAFE_ENV_EXACT or ku.startswith("LC_"):
             env[k] = v
     elan_home = env.get("ELAN_HOME") or os.path.expanduser("~/.elan")
     elan_bin = os.path.join(elan_home, "bin")
@@ -1271,9 +1362,13 @@ def _tree_snapshot(root_pid, prefer_pss=False):
         ordered.append(cur)
         stack.extend(children.get(cur, ()))
     pgids = set()
+    try:
+        own_pgid = os.getpgrp()
+    except OSError:
+        own_pgid = -1
     for p in ordered:
         ent = table.get(p)
-        if ent is not None:
+        if ent is not None and ent[2] > 1 and ent[2] != own_pgid:
             pgids.add(ent[2])
     if pgids:
         for pid, (_st, _ppid, pgrp, _start, _rss) in table.items():
@@ -1346,8 +1441,20 @@ def run_watched(cmd, cwd, env, timeout_sec, orig_ppid, rss_cap_mb=0, nice_inc=0)
         pids, starts, pgids, _mb = _tree_snapshot(proc.pid, prefer_pss=False)
         if root_start and proc.pid not in starts:
             starts[proc.pid] = root_start
-        pgids.add(proc.pid)
+        try:
+            own_pgid = os.getpgrp()
+        except OSError:
+            own_pgid = -1
+        if proc.pid > 1 and proc.pid != own_pgid:
+            pgids.add(proc.pid)
         for pg in pgids:
+            if pg <= 1 or pg == own_pgid:
+                continue
+            leader_start = starts.get(pg, "")
+            if pg != proc.pid and not _verify_pid_start(pg, leader_start):
+                continue
+            if pg == proc.pid and root_start and not _verify_pid_start(pg, root_start):
+                continue
             try:
                 os.killpg(pg, signal.SIGTERM)
             except OSError:
@@ -1545,18 +1652,10 @@ def _lake_lock_is_stale(lock_path, eff_stale_sec):
         return age > 15.0 and not _is_flock_held(p)
     if raw.startswith("{"):
         try:
-            meta = json.loads(raw)
+            meta = json.loads(raw, parse_constant=_reject_json_constant)
         except Exception:
             return age > 15.0 and not _is_flock_held(p)
         if isinstance(meta, dict):
-            owner_limit = eff_stale_sec
-            raw_owner_stale = meta.get("stale_sec")
-            if (
-                isinstance(raw_owner_stale, (int, float))
-                and not isinstance(raw_owner_stale, bool)
-                and math.isfinite(raw_owner_stale)
-            ):
-                owner_limit = max(owner_limit, float(raw_owner_stale))
             pid = meta.get("pid")
             if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
                 return True
@@ -1571,7 +1670,8 @@ def _lake_lock_is_stale(lock_path, eff_stale_sec):
                 proc_st = _read_proc_stat_entry(pid)
                 if proc_st is not None and proc_st[3] and proc_st[3] != rec_start:
                     return True
-            return age > owner_limit
+            # Never reap an identity-verified live owner solely on wall-clock age.
+            return False
     return age > 15.0 and not _is_flock_held(p)
 
 
@@ -1732,7 +1832,7 @@ class GlobalLakeLock:
             content = self.lock_path.read_text(encoding="utf-8-sig")
             if tok and tok not in content:
                 return
-            parsed = json.loads(content)
+            parsed = json.loads(content, parse_constant=_reject_json_constant)
             if not isinstance(parsed, dict) or parsed.get("pid") != os.getpid() or isinstance(parsed.get("pid"), bool):
                 return
             try:
@@ -1820,14 +1920,33 @@ class GlobalLakeLock:
 
 
 class RemoteSlotPool:
-    """POSIX flock-based slot pool with shipping-lane reservation counting held interactive slots."""
+    """POSIX flock-based slot pool serialized under a shared guard flock."""
 
     def __init__(self, locks_dir, max_slots=3):
         self.locks_dir = Path(locks_dir)
         self.max_slots = max(1, min(64, int(max_slots or 3)))
 
-    def any_shipping_active(self):
-        _require_fcntl()
+    def _guard(self, timeout_sec=10.0, orig_ppid=None):
+        self.locks_dir.mkdir(parents=True, exist_ok=True)
+        gp = self.locks_dir / "slot_pool.guard"
+        return _open_guard_flock(
+            gp,
+            time.monotonic() + max(1.0, float(timeout_sec)),
+            orig_ppid=orig_ppid,
+            check_caller=orig_ppid is not None,
+        )
+
+    def _release_guard(self, gfd):
+        try:
+            fcntl.flock(gfd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(gfd)
+        except OSError:
+            pass
+
+    def _any_shipping_active_locked(self):
         if not self.locks_dir.is_dir():
             return False
         active = False
@@ -1859,35 +1978,53 @@ class RemoteSlotPool:
                 fp.close()
         return active
 
+    def any_shipping_active(self):
+        _require_fcntl()
+        if not self.locks_dir.is_dir():
+            return False
+        gfd = self._guard(timeout_sec=10.0)
+        try:
+            return self._any_shipping_active_locked()
+        finally:
+            self._release_guard(gfd)
+
     def acquire_shipping_marker(self):
         _require_fcntl()
-        self.locks_dir.mkdir(parents=True, exist_ok=True)
-        lp = self.locks_dir / f"shipping_active_{os.getpid()}_{secrets.token_hex(4)}.lock"
-        if lp.is_symlink():
-            raise ValueError(f"Refusing shipping marker symlink: {lp}")
-        fp = lp.open("a+b")
-        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return (fp, lp)
+        gfd = self._guard(timeout_sec=10.0)
+        try:
+            lp = self.locks_dir / f"shipping_active_{os.getpid()}_{secrets.token_hex(4)}.lock"
+            if lp.is_symlink():
+                raise ValueError(f"Refusing shipping marker symlink: {lp}")
+            fp = lp.open("a+b")
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return (fp, lp)
+        finally:
+            self._release_guard(gfd)
 
     def release_shipping_marker(self, handle):
         if not handle:
             return
         fp, lp = handle
+        gfd = None
         try:
+            gfd = self._guard(timeout_sec=10.0)
             fd_st = os.fstat(fp.fileno())
             p_st = os.stat(lp)
             if fd_st.st_dev == p_st.st_dev and fd_st.st_ino == p_st.st_ino:
                 lp.unlink(missing_ok=True)
         except OSError:
             pass
-        try:
-            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            fp.close()
-        except OSError:
-            pass
+        finally:
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fp.close()
+            except OSError:
+                pass
+            if gfd is not None:
+                self._release_guard(gfd)
 
     def _slot_role_path(self, idx):
         return self.locks_dir / f"lean_slot_{idx}.role"
@@ -1914,51 +2051,54 @@ class RemoteSlotPool:
 
     def try_acquire_slot(self, priority="interactive"):
         _require_fcntl()
-        self.locks_dir.mkdir(parents=True, exist_ok=True)
-        if priority != "shipping" and self.any_shipping_active():
-            if self.max_slots <= 1:
-                return None
-            interactive_cap = max(1, self.max_slots - 1)
-            held_interactive = 0
-            free_indices = []
-            for idx in range(self.max_slots):
+        gfd = self._guard(timeout_sec=10.0)
+        try:
+            if priority != "shipping" and self._any_shipping_active_locked():
+                if self.max_slots <= 1:
+                    return None
+                interactive_cap = max(1, self.max_slots - 1)
+                held_interactive = 0
+                free_indices = []
+                for idx in range(self.max_slots):
+                    lp = self.locks_dir / f"lean_slot_{idx}.lock"
+                    if lp.is_symlink():
+                        continue
+                    fp = lp.open("a+b")
+                    try:
+                        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        fp.close()
+                        if self._read_slot_role(idx) == "interactive":
+                            held_interactive += 1
+                    else:
+                        try:
+                            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                        fp.close()
+                        free_indices.append(idx)
+                if held_interactive >= interactive_cap:
+                    return None
+                indices = free_indices
+            elif priority == "shipping":
+                indices = range(self.max_slots - 1, -1, -1)
+            else:
+                indices = range(self.max_slots)
+
+            for idx in indices:
                 lp = self.locks_dir / f"lean_slot_{idx}.lock"
                 if lp.is_symlink():
                     continue
                 fp = lp.open("a+b")
                 try:
                     fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    role_path = self._write_slot_role(idx, priority)
+                    return (fp, role_path)
                 except BlockingIOError:
                     fp.close()
-                    if self._read_slot_role(idx) == "interactive":
-                        held_interactive += 1
-                else:
-                    try:
-                        fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-                    fp.close()
-                    free_indices.append(idx)
-            if held_interactive >= interactive_cap:
-                return None
-            indices = free_indices
-        elif priority == "shipping":
-            indices = range(self.max_slots - 1, -1, -1)
-        else:
-            indices = range(self.max_slots)
-
-        for idx in indices:
-            lp = self.locks_dir / f"lean_slot_{idx}.lock"
-            if lp.is_symlink():
-                continue
-            fp = lp.open("a+b")
-            try:
-                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                role_path = self._write_slot_role(idx, priority)
-                return (fp, role_path)
-            except BlockingIOError:
-                fp.close()
-        return None
+            return None
+        finally:
+            self._release_guard(gfd)
 
     def acquire_slot_blocking(self, priority, timeout_sec, orig_ppid):
         deadline = time.monotonic() + max(5.0, float(timeout_sec))
@@ -1976,19 +2116,24 @@ class RemoteSlotPool:
         if handle is None:
             return
         fp, role_path = handle
+        gfd = None
         try:
+            gfd = self._guard(timeout_sec=10.0)
             if role_path is not None and not Path(role_path).is_symlink():
                 Path(role_path).unlink(missing_ok=True)
         except OSError:
             pass
-        try:
-            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            fp.close()
-        except OSError:
-            pass
+        finally:
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fp.close()
+            except OSError:
+                pass
+            if gfd is not None:
+                self._release_guard(gfd)
 
 
 def run_root_locked_build(fc_dir, lock_name, slot_pool, priority, write_fn, is_fresh_fn, build_fn, timeout_sec, orig_ppid):
@@ -2190,7 +2335,7 @@ def _batch_lock_is_live(lock_path, grace_sec=15.0):
     meta = None
     if raw.startswith("{"):
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(raw, parse_constant=_reject_json_constant)
             if isinstance(parsed, dict):
                 meta = parsed
         except Exception:
@@ -2231,15 +2376,47 @@ def _reap_dead_batch_locks(oma_dir):
     if not batch_dir.is_dir() or batch_dir.is_symlink():
         return
     for name in ("lock", "send.lock"):
-        lp = batch_dir / name
-        if lp.is_symlink() or not lp.exists():
+        guard_path = batch_dir / f"{name}.guard"
+        if guard_path.is_symlink():
             continue
-        if not _batch_lock_is_live(lp):
+        try:
+            gfd = _open_guard_flock(guard_path, time.monotonic() + 1.0, check_caller=False)
+        except (OSError, TimeoutError, ValueError):
+            continue
+        try:
+            lp = batch_dir / name
+            if lp.is_symlink() or not lp.exists():
+                continue
+            try:
+                st_pre = os.lstat(lp)
+            except OSError:
+                continue
+            if _batch_lock_is_live(lp):
+                continue
+            try:
+                st_post = os.lstat(lp)
+            except OSError:
+                continue
+            if (st_post.st_ino, st_post.st_mtime_ns) != (st_pre.st_ino, st_pre.st_mtime_ns):
+                continue
             try:
                 if lp.is_dir():
-                    shutil.rmtree(lp)
+                    for fname in ("pid", "boot_id", "proc_start", "ts", "host"):
+                        fp = lp / fname
+                        if fp.is_file() and not fp.is_symlink():
+                            fp.unlink(missing_ok=True)
+                    lp.rmdir()
                 else:
                     lp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        finally:
+            try:
+                fcntl.flock(gfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(gfd)
             except OSError:
                 pass
 
@@ -2358,7 +2535,7 @@ def _run_main(t0, orig_ppid):
         })
         return
 
-    bundle = json.loads(PAYLOAD_JSON)
+    bundle = json.loads(PAYLOAD_JSON, parse_constant=_reject_json_constant)
     if not isinstance(bundle, dict):
         raise ValueError("Request bundle must be a JSON object")
     action = str(bundle.get("action") or "compile")
@@ -2371,17 +2548,25 @@ def _run_main(t0, orig_ppid):
         raise ValueError("remote_oma_dir contains invalid control characters")
     oma_dir = Path(os.path.expanduser(oma_dir_raw)).resolve() if oma_dir_raw else fc_dir.parent / "open-math-agents"
 
+    if action == "verify_ack":
+        raw_rows = bundle.get("queue_rows")
+        if not isinstance(raw_rows, list) or not all(isinstance(r, str) for r in raw_rows):
+            raise ValueError("'queue_rows' must be a list of strings")
+        cleaned = _cleanup_packaged_rows(oma_dir, raw_rows, orig_ppid=orig_ppid)
+        _emit({"exit_code": 0, "cleaned": cleaned, "elapsed_sec": round(time.monotonic() - t0, 2), "wait_sec": 0.0, "output": ""})
+        return
+
     timeout_sec = clamp_int(bundle.get("timeout_sec"), 600, 30, 7200, "timeout_sec")
-    slot_wait_timeout_sec = clamp_int(
+    slot_wait_timeout_sec = clamp_float(
         bundle.get("slot_wait_timeout_sec"),
-        max(10, min(7200, timeout_sec)),
-        10,
-        7200,
+        max(10.0, min(7200.0, float(timeout_sec))),
+        10.0,
+        7200.0,
         "slot_wait_timeout_sec",
     )
-    aggressiveness = str(bundle.get("aggressiveness") or "balanced").strip().lower()
+    aggressiveness = str(bundle.get("aggressiveness") or "max").strip().lower()
     if aggressiveness not in AGGRESSIVENESS_CPU_FRAC:
-        aggressiveness = "balanced"
+        aggressiveness = "max"
     nice_inc = AGGRESSIVENESS_NICE.get(aggressiveness, 0)
     probed_ram_gb = probe_remote_ram_gb()
     ncpu = probe_remote_cpus()
@@ -2574,11 +2759,12 @@ def _run_main(t0, orig_ppid):
                 cmd.extend(["-o", str(tmp_ol)])
             cmd.append(str(target_dst))
 
-            state = {"olean_b64": None, "trace_b64": None, "olean_omitted_reason": None}
+            state = {"olean_b64": None, "trace_b64": None, "olean_omitted_reason": None, "wait_sec": 0.0}
             wait_t0 = time.monotonic()
 
             def _compile_target():
                 nonlocal tmp_ol
+                state["wait_sec"] = round(max(0.0, time.monotonic() - wait_t0), 2)
                 write_if_changed(target_dst, target_raw)
                 rc_i, out_i = run_watched(cmd, fc_dir, env, timeout_sec, orig_ppid, rss_cap_mb=rss_cap_mb, nice_inc=nice_inc)
                 if rc_i == 0 and tmp_ol is not None and ol_dst is not None:
@@ -2619,7 +2805,9 @@ def _run_main(t0, orig_ppid):
                         tmp_ol.unlink()
                     except OSError:
                         pass
-            wait_sec = round(max(0.0, time.monotonic() - wait_t0), 2) if rc in (124, 129) and "SLOT_WAIT_TIMEOUT" in out else 0.0
+            wait_sec = state["wait_sec"] or (
+                round(max(0.0, time.monotonic() - wait_t0), 2) if rc in (124, 129) else 0.0
+            )
 
             diags = [ln for ln in out.splitlines() if DIAG_RE.search(ln)]
             res = {
@@ -2697,6 +2885,7 @@ def _run_main(t0, orig_ppid):
             "OMA_BATCH": "1",
             "OMA_BATCH_MAX": "999999",
             "OMA_BATCH_MINUTES": "999999",
+            "OMA_FIRST_SEND": "0",
             "LEAN_NUM_THREADS": str(threads),
         }
         sandbox_opt = str(bundle.get("remote_oma_sandbox") or "").strip().lower()
@@ -2704,7 +2893,7 @@ def _run_main(t0, orig_ppid):
             extra_verify_env["OMA_SANDBOX"] = sandbox_opt
         verify_env = build_env(extra_verify_env)
 
-        default_verify_rss = min(host_ram_mb, max(mem_mb + 2048, 12288))
+        default_verify_rss = min(host_ram_mb, max(mem_mb + 2048, CI_MEMORY_CEILING_MB))
         raw_verify_rss = bundle.get("verify_rss_cap_mb")
         if raw_verify_rss is not None:
             req_vrss = clamp_int(raw_verify_rss, default_verify_rss, -1, host_ram_mb, "verify_rss_cap_mb")
@@ -2713,7 +2902,10 @@ def _run_main(t0, orig_ppid):
             verify_rss_cap_mb = default_verify_rss
 
         remote_git_raw = str(bundle.get("remote_git_bin") or "").strip()
-        if remote_git_raw and (remote_git_raw.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in remote_git_raw)):
+        if remote_git_raw and (
+            remote_git_raw.startswith("-")
+            or any(ord(c) < 32 or ord(c) == 127 or c in ";|&`$<>\x00\"'!*?^%{}" for c in remote_git_raw)
+        ):
             raise ValueError(f"Disallowed remote_git_bin: {remote_git_raw!r}")
         git_bin = remote_git_raw or shutil.which("git", path=env.get("PATH")) or "git"
 
@@ -2761,7 +2953,14 @@ def _run_main(t0, orig_ppid):
                         cat_raw = decomp.decompress(raw_cat_gz, 16 * 1024 * 1024 + 1)
                         if len(cat_raw) > 16 * 1024 * 1024 or decomp.unconsumed_tail:
                             raise ValueError("catalog.json exceeds 16 MiB decompressed limit")
-                        cat_obj = json.loads(cat_raw.decode("utf-8"))
+                        if want_cat_sha:
+                            if not HEX64_LOWER_RE.fullmatch(want_cat_sha):
+                                raise ValueError("invalid catalog_sha256 format")
+                            if hashlib.sha256(cat_raw).hexdigest().lower() != want_cat_sha:
+                                raise ValueError("catalog.json sha256 mismatch")
+                        cat_decoded = cat_raw.decode("utf-8")
+                        _check_json_nesting_depth(cat_decoded)
+                        cat_obj = json.loads(cat_decoded, parse_constant=_reject_json_constant)
                         if not isinstance(cat_obj, dict) or "problems" not in cat_obj:
                             raise ValueError("catalog.json must be a JSON object containing 'problems'")
                         write_if_changed(cat_dst, cat_raw)
@@ -2810,7 +3009,9 @@ def _run_main(t0, orig_ppid):
                                 raise ValueError(f"{df_name} exceeds {df_max_raw} byte decompressed limit")
                             if df_want_sha and hashlib.sha256(df_raw).hexdigest().lower() != df_want_sha:
                                 raise ValueError(f"sha256 mismatch for {df_name}")
-                            df_obj = json.loads(df_raw.decode("utf-8"))
+                            df_decoded = df_raw.decode("utf-8")
+                            _check_json_nesting_depth(df_decoded)
+                            df_obj = json.loads(df_decoded, parse_constant=_reject_json_constant)
                             if not isinstance(df_obj, dict) or (df_req_key is not None and df_req_key not in df_obj):
                                 raise ValueError(f"{df_name} must be a JSON object" + (f" containing {df_req_key!r}" if df_req_key else ""))
                         else:
@@ -2825,7 +3026,9 @@ def _run_main(t0, orig_ppid):
                                 df_unpacked = df_gz.read(64 * 1024 * 1024 + 1)
                             if len(df_unpacked) > 64 * 1024 * 1024:
                                 raise ValueError(f"{df_name} exceeds 64 MiB decompressed validation limit")
-                            df_obj = json.loads(df_unpacked.decode("utf-8"))
+                            df_unpacked_s = df_unpacked.decode("utf-8")
+                            _check_json_nesting_depth(df_unpacked_s)
+                            df_obj = json.loads(df_unpacked_s, parse_constant=_reject_json_constant)
                             if not isinstance(df_obj, dict) or (df_req_key is not None and df_req_key not in df_obj):
                                 raise ValueError(f"{df_name} must be a JSON object" + (f" containing {df_req_key!r}" if df_req_key else ""))
                         data_dir.mkdir(parents=True, exist_ok=True)
@@ -2875,7 +3078,10 @@ def _run_main(t0, orig_ppid):
                     v_err = ""
                     if verdict_path.is_file() and not verdict_path.is_symlink():
                         try:
-                            vobj = json.loads(verdict_path.read_text(encoding="utf-8", errors="replace"))
+                            vobj = json.loads(
+                                verdict_path.read_text(encoding="utf-8", errors="replace"),
+                                parse_constant=_reject_json_constant,
+                            )
                             if not isinstance(vobj, dict):
                                 v_err = "VERDICT_MISMATCH: .oma/verdict.json is not a JSON object"
                             else:
@@ -2900,7 +3106,7 @@ def _run_main(t0, orig_ppid):
                 if rc == 0 and not check_only:
                     new_rows = []
                     blobs = {}
-                    dropped_missing_blob = False
+                    dropped_missing_blob = 0
                     batch_dir = oma_dir / ".oma" / "batch"
 
                     def _read_blob_b64(sha):
@@ -2913,6 +3119,7 @@ def _run_main(t0, orig_ppid):
                         if (oma_dir / ".git").exists():
                             gp = subprocess.run(
                                 [git_bin, "-C", str(oma_dir), "cat-file", "blob", sha],
+                                env=verify_env,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
                                 timeout=15,
@@ -2940,7 +3147,7 @@ def _run_main(t0, orig_ppid):
                             sha = cols[2].strip().lower()
                             b64 = _read_blob_b64(sha)
                             if b64 is None:
-                                dropped_missing_blob = True
+                                dropped_missing_blob += 1
                                 continue
                             new_rows.append(clean)
                             blobs[sha] = b64
@@ -2954,20 +3161,21 @@ def _run_main(t0, orig_ppid):
                                         new_rows.append(clean)
                                         blobs[sha] = b64
                                         break
-                                    dropped_missing_blob = True
-                    if not new_rows and dropped_missing_blob:
+                                    dropped_missing_blob += 1
+                    if dropped_missing_blob > 0:
                         rc = 1
-                        out = f"ERROR: TRANSFER_BATCH_MISSING_BLOB: matching queue row for {target_rel_norm} had no readable blob\n{out}".strip()
+                        out = (
+                            f"ERROR: TRANSFER_BATCH_MISSING_BLOB: {dropped_missing_blob} matching queue row(s) "
+                            f"for {target_rel_norm} had no readable blob\n{out}"
+                        ).strip()
+                    elif not new_rows:
+                        rc = 1
+                        out = (
+                            f"ERROR: TRANSFER_BATCH_EMPTY: oma.sh submit exited 0 without producing "
+                            f"a queue row for {target_rel_norm}\n{out}"
+                        ).strip()
                     else:
-                        if new_rows:
-                            try:
-                                _cleanup_packaged_rows(oma_dir, new_rows, orig_ppid=orig_ppid)
-                            except Exception as exc:
-                                sys.stderr.write(
-                                    f"[ssh-offload] warning: failed to clean up packaged batch rows "
-                                    f"for {problem_id}: {exc}\n"
-                                )
-                                sys.stderr.flush()
+                        # Defer remote queue row cleanup until client sends verify_ack.
                         transfer_batch = {
                             "problem_id": problem_id,
                             "blobs": blobs,
@@ -3240,13 +3448,15 @@ _SSH_OPTION_UNSAFE_VAL_CHARS = frozenset(";|&`$<>\x00\"'")
 _SSH_BIN_SHELL_META_CHARS = frozenset(";|&`$<>\x00\"'!*?^%{}")
 
 
-def validate_ssh_options(ssh_options: Any) -> list[str]:
+def validate_ssh_options(ssh_options: Any, *, allow_custom_paths: bool = False) -> list[str]:
     """Validate OpenSSH `-o` options against an explicit safe allowlist.
 
     Rejects command-execution, config-inclusion, env-forwarding, and host-key-disabling
     options (`ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `KnownHostsCommand`,
     `Match`, `Include`, `SendEnv`, `SetEnv`, `StrictHostKeyChecking=no`, `ForwardAgent=yes`,
     `UserKnownHostsFile=/dev/null`, control chars, leading `-`, or malformed entries).
+    Sensitive path/routing options (`UserKnownHostsFile`, `ControlPath`, `IdentityAgent`,
+    `ProxyJump`) require `allow_custom_paths=True` for non-default values.
     """
     if ssh_options is None:
         return []
@@ -3297,6 +3507,11 @@ def validate_ssh_options(ssh_options: Any) -> list[str]:
                 base_nt = nt.rsplit("/", 1)[-1] if "/" in nt else nt
                 if nt in ("/dev/null", "dev/null", "//dev/null", "none", "nul") or base_nt == "nul":
                     raise ValueError(f"Disallowed UserKnownHostsFile value {raw_val!r}: cannot disable known_hosts.")
+                if not allow_custom_paths:
+                    if "%" in tok or not nt.startswith("~/.ssh/"):
+                        raise ValueError(
+                            f"Custom UserKnownHostsFile {raw_val!r} requires a trusted workspace."
+                        )
         elif key_low in ("identitiesonly", "compression", "batchmode"):
             if val_low not in ("yes", "no"):
                 raise ValueError(f"SSH option {raw_key!r} must be 'yes' or 'no', got {raw_val!r}.")
@@ -3323,6 +3538,8 @@ def validate_ssh_options(ssh_options: Any) -> list[str]:
                 raise ValueError(f"Disallowed IPQoS value {raw_val!r}.")
         elif key_low == "proxyjump":
             if val_low != "none":
+                if not allow_custom_paths:
+                    raise ValueError(f"Custom ProxyJump {raw_val!r} requires a trusted workspace.")
                 hops = raw_val.split(",")
                 if not hops or any(
                     (not hop) or hop.startswith("-") or not _SSH_PROXYJUMP_HOP_RE.fullmatch(hop)
@@ -3332,9 +3549,57 @@ def validate_ssh_options(ssh_options: Any) -> list[str]:
         elif key_low in ("controlpath", "identityagent"):
             if raw_val.startswith("-") or any(ch in _SSH_OPTION_UNSAFE_VAL_CHARS for ch in raw_val):
                 raise ValueError(f"SSH option {raw_key!r} contains unsafe characters: {raw_val!r}")
+            if not allow_custom_paths and val_low != "none":
+                raise ValueError(f"Custom {raw_key} value {raw_val!r} requires a trusted workspace.")
 
         validated.append(f"{raw_key}={raw_val}")
     return validated
+
+
+def validate_remote_python(remote_python: Any, *, allow_custom: bool = False) -> str:
+    """Validate `remote_python`, restricting untrusted workspaces to `python3` or `python`."""
+    if remote_python is None:
+        return "python3"
+    if not isinstance(remote_python, str):
+        raise ValueError(f"remote_python must be a string, got {type(remote_python).__name__}.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in remote_python):
+        raise ValueError(f"remote_python contains invalid control characters: {remote_python!r}")
+    val = remote_python.strip()
+    if not val:
+        return "python3"
+    if val.startswith("-"):
+        raise ValueError(f"remote_python must not start with '-': {val!r}")
+    if any(ch.isspace() or ch in _SSH_BIN_SHELL_META_CHARS or ch in "~()[]" for ch in val):
+        raise ValueError(f"remote_python contains disallowed characters: {val!r}")
+    if val not in ("python3", "python") and not allow_custom:
+        raise ValueError(
+            f"Custom remote_python override {val!r} is not permitted in an untrusted workspace; "
+            "only 'python3' or 'python' is allowed."
+        )
+    return val
+
+
+def validate_remote_git_bin(remote_git_bin: Any, *, allow_custom: bool = False) -> str:
+    """Validate `remote_git_bin`, restricting untrusted workspaces to `git`."""
+    if remote_git_bin is None:
+        return ""
+    if not isinstance(remote_git_bin, str):
+        raise ValueError(f"remote_git_bin must be a string, got {type(remote_git_bin).__name__}.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in remote_git_bin):
+        raise ValueError(f"remote_git_bin contains invalid control characters: {remote_git_bin!r}")
+    val = remote_git_bin.strip()
+    if not val:
+        return ""
+    if val.startswith("-"):
+        raise ValueError(f"remote_git_bin must not start with '-': {val!r}")
+    if any(ch.isspace() or ch in _SSH_BIN_SHELL_META_CHARS or ch in "~()[]" for ch in val):
+        raise ValueError(f"remote_git_bin contains disallowed characters: {val!r}")
+    if val != "git" and not allow_custom:
+        raise ValueError(
+            f"Custom remote_git_bin override {val!r} is not permitted in an untrusted workspace; "
+            "only 'git' is allowed."
+        )
+    return val
 
 
 def validate_ssh_bin(ssh_bin: Any, *, allow_custom: bool = False) -> str:
@@ -3426,15 +3691,20 @@ class SSHCompileBackend:
         self.host = _validate_ssh_host(raw_host)
         self.user = _validate_ssh_user(raw_user)
         raw_port = _resolve_node_value(self.node_cfg, self.options, "port")
-        if raw_port is None or isinstance(raw_port, bool):
+        if raw_port is None:
             self.port = 22
+        elif isinstance(raw_port, bool):
+            raise ValueError("SSH port must be an integer in 1..65535, not bool.")
         elif isinstance(raw_port, float) and not math.isfinite(raw_port):
-            self.port = 22
+            raise ValueError(f"SSH port must be finite integer in 1..65535, got {raw_port!r}.")
         else:
             try:
-                self.port = int(raw_port)
-            except (TypeError, ValueError, OverflowError):
-                self.port = 22
+                parsed_port = int(raw_port)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"SSH port must be an integer in 1..65535, got {raw_port!r}.") from exc
+            if not (1 <= parsed_port <= 65535):
+                raise ValueError(f"SSH port must be in 1..65535, got {parsed_port}.")
+            self.port = parsed_port
         raw_target_os = (
             _resolve_node_value(self.node_cfg, self.options, "target_os")
             or _resolve_node_value(self.node_cfg, self.options, "os")
@@ -3475,9 +3745,13 @@ class SSHCompileBackend:
             raise ValueError(f"remote_fc_dir contains invalid control characters: {self.remote_fc_dir!r}")
         if any(ch in self.remote_oma_dir for ch in ("\x00", "\r", "\n")):
             raise ValueError(f"remote_oma_dir contains invalid control characters: {self.remote_oma_dir!r}")
-        self.remote_python = str(
-            self.node_cfg.get("remote_python") or self.options.get("remote_python") or "python3"
-        ).strip() or "python3"
+        trusted_ws = is_workspace_trusted_for_plugins(self.cfg.paths.root)
+        raw_remote_py = (
+            self.node_cfg["remote_python"]
+            if ("remote_python" in self.node_cfg and self.node_cfg["remote_python"] is not None)
+            else self.options.get("remote_python")
+        )
+        self.remote_python = validate_remote_python(raw_remote_py, allow_custom=trusted_ws)
         raw_ssh_bin = (
             self.node_cfg["ssh_bin"]
             if ("ssh_bin" in self.node_cfg and self.node_cfg["ssh_bin"] is not None)
@@ -3485,7 +3759,7 @@ class SSHCompileBackend:
         )
         cleaned_ssh_bin = validate_ssh_bin(
             raw_ssh_bin,
-            allow_custom=is_workspace_trusted_for_plugins(self.cfg.paths.root),
+            allow_custom=trusted_ws,
         )
         if raw_ssh_bin is not None and str(raw_ssh_bin).strip() and cleaned_ssh_bin != "ssh":
             self.ssh_bin = cleaned_ssh_bin
@@ -3498,14 +3772,18 @@ class SSHCompileBackend:
             or self.options.get("ssh_key_path")
             or ""
         ).strip()
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in self.identity_file):
-            raise ValueError(f"SSH identity_file contains invalid control characters: {self.identity_file!r}")
+        if self.identity_file:
+            if self.identity_file.startswith("-"):
+                raise ValueError(f"SSH identity_file must not start with '-': {self.identity_file!r}")
+            ok_key, key_reason = is_safe_ssh_key_path(self.identity_file)
+            if not ok_key:
+                raise ValueError(f"Invalid SSH identity_file: {key_reason}")
         raw_ssh_opts = (
             self.node_cfg["ssh_options"]
             if ("ssh_options" in self.node_cfg and self.node_cfg["ssh_options"] is not None)
             else self.options.get("ssh_options")
         )
-        self.ssh_options: list[str] = validate_ssh_options(raw_ssh_opts)
+        self.ssh_options: list[str] = validate_ssh_options(raw_ssh_opts, allow_custom_paths=trusted_ws)
         raw_aggr = self.node_cfg.get("aggressiveness") or self.options.get("aggressiveness") or "max"
         cand_aggr = raw_aggr.strip().lower() if isinstance(raw_aggr, str) else ""
         self.aggressiveness = cand_aggr if cand_aggr in ("quiet", "balanced", "max") else "max"
@@ -3533,23 +3811,22 @@ class SSHCompileBackend:
         else:
             self.max_slots = None
 
-        cfg_data = getattr(self.cfg, "data", None)
-        res_cfg = cfg_data.get("resources") if isinstance(cfg_data, dict) and isinstance(cfg_data.get("resources"), dict) else {}
-        limit_sources = (self.node_cfg, self.options, res_cfg)
+        # Only forward explicit node/options sizing overrides so coordinator resources never throttle remotes.
+        remote_limit_sources = (self.node_cfg, self.options)
         resolved_limits = resolve_remote_compile_limits(self.cfg, self.node_cfg, self.options)
         self.lean_threads: int | None = (
             resolved_limits["lean_threads"]
-            if _has_explicit_setting(limit_sources, ("lean_threads",), skip_auto=True)
+            if _has_explicit_setting(remote_limit_sources, ("lean_threads",), skip_auto=True)
             else None
         )
         self.lean_memory_mb: int | None = (
             resolved_limits["lean_memory_mb"]
-            if _has_explicit_setting(limit_sources, ("lean_memory_mb",), skip_auto=True)
+            if _has_explicit_setting(remote_limit_sources, ("lean_memory_mb",), skip_auto=True)
             else None
         )
         self.rss_cap_mb: int | None = (
             resolved_limits["rss_cap_mb"]
-            if _has_explicit_setting((self.node_cfg, self.options), ("rss_cap_mb",), skip_auto=True)
+            if _has_explicit_setting(remote_limit_sources, ("rss_cap_mb",), skip_auto=True)
             else None
         )
         raw_verify_rss = None
@@ -3565,19 +3842,15 @@ class SSHCompileBackend:
                 if not (isinstance(raw_verify_rss, float) and not math.isfinite(raw_verify_rss)):
                     parsed_vrss = int(raw_verify_rss)
                     if parsed_vrss > 0:
-                        self.verify_rss_cap_mb = max(512, min(_MEM_MAX_MB + 1024, parsed_vrss))
+                        self.verify_rss_cap_mb = max(512, min(_MEM_MAX_MB + 2048, parsed_vrss))
             except (TypeError, ValueError, OverflowError):
                 pass
         self.slot_wait_timeout_sec: float = float(resolved_limits["slot_wait_timeout_sec"])
         self.compile_timeout_sec: int = int(resolved_limits["compile_timeout_sec"])
-        self.remote_git_bin: str = str(
-            _resolve_node_value(self.node_cfg, self.options, "remote_git_bin") or ""
-        ).strip()
-        if self.remote_git_bin and (
-            self.remote_git_bin.startswith("-")
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in self.remote_git_bin)
-        ):
-            raise ValueError(f"Disallowed remote_git_bin: {self.remote_git_bin!r}")
+        self.remote_git_bin: str = validate_remote_git_bin(
+            _resolve_node_value(self.node_cfg, self.options, "remote_git_bin"),
+            allow_custom=trusted_ws,
+        )
         raw_sandbox = _resolve_node_value(self.node_cfg, self.options, "remote_oma_sandbox")
         self.remote_oma_sandbox: str = (
             str(raw_sandbox).strip().lower()
@@ -3627,39 +3900,51 @@ class SSHCompileBackend:
         connect_timeout_sec: int | None = None,
     ) -> list[str]:
         target = self._ssh_target()
+        trusted_ws = is_workspace_trusted_for_plugins(self.cfg.paths.root)
         ssh_bin = validate_ssh_bin(self.ssh_bin, allow_custom=True)
-        eff_connect_timeout = (
-            self.connect_timeout_sec
-            if connect_timeout_sec is None
-            else max(1, min(int(self.connect_timeout_sec), int(connect_timeout_sec)))
-        )
-        cmd = [
-            ssh_bin,
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            f"ConnectTimeout={eff_connect_timeout}",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=3",
-        ]
-        if self.port and self.port != 22:
-            cmd.extend(["-p", str(self.port)])
-        if self.identity_file:
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in self.identity_file):
-                raise ValueError(f"SSH identity_file contains invalid control characters: {self.identity_file!r}")
-            cmd.extend(["-i", self.identity_file])
         extra_opts = (
             self.node_cfg["ssh_options"]
             if ("ssh_options" in self.node_cfg and self.node_cfg["ssh_options"] is not None)
             else self.options.get("ssh_options")
         )
         validated_opts = (
-            validate_ssh_options(extra_opts)
+            validate_ssh_options(extra_opts, allow_custom_paths=trusted_ws)
             if extra_opts is not None
-            else validate_ssh_options(self.ssh_options)
+            else validate_ssh_options(self.ssh_options, allow_custom_paths=trusted_ws)
         )
+        has_user_ct = any(opt.lower().startswith("connecttimeout=") for opt in validated_opts)
+        eff_connect_timeout = (
+            self.connect_timeout_sec
+            if connect_timeout_sec is None
+            else max(1, min(int(self.connect_timeout_sec), int(connect_timeout_sec)))
+        )
+        # First-match-wins hardening prevents ~/.ssh/config from forwarding agent or running local commands.
+        cmd = [
+            ssh_bin,
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "PermitLocalCommand=no",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]
+        if connect_timeout_sec is not None or not has_user_ct:
+            cmd.extend(["-o", f"ConnectTimeout={eff_connect_timeout}"])
+        if self.port and self.port != 22:
+            cmd.extend(["-p", str(self.port)])
+        if self.identity_file:
+            if self.identity_file.startswith("-"):
+                raise ValueError(f"SSH identity_file must not start with '-': {self.identity_file!r}")
+            ok_key, key_reason = is_safe_ssh_key_path(self.identity_file)
+            if not ok_key:
+                raise ValueError(f"Invalid SSH identity_file: {key_reason}")
+            cmd.extend(["-i", self.identity_file])
         for opt in validated_opts:
             cmd.extend(["-o", opt])
         cmd.append("--")
@@ -3719,11 +4004,8 @@ class SSHCompileBackend:
             except FileNotFoundError:
                 return None, sanitize_error_for_client(f"SSH binary not found: {self.ssh_bin}")
             except subprocess.TimeoutExpired:
-                last_err = f"REMOTE_TIMEOUT: SSH command exceeded {int(timeout_sec)}s"
-                if attempt < max_retries:
-                    time.sleep(min(5.0, 0.5 * (2**attempt)))
-                    continue
-                return None, last_err
+                # Never auto-retry full-call timeouts to avoid multiplying timeout storms.
+                return None, f"REMOTE_TIMEOUT: SSH command exceeded {int(timeout_sec)}s"
             except OSError as exc:
                 last_err = sanitize_error_for_client(f"SSH execution error: {exc}")
                 if attempt < max_retries:
@@ -3792,6 +4074,7 @@ class SSHCompileBackend:
 
         local_tc = _local_toolchain_sha256(self.cfg, req.fc_dir)
         timeout_sec = int(req.timeout_sec or self.compile_timeout_sec)
+        rpc_timeout_sec = float(timeout_sec) + float(self.slot_wait_timeout_sec) + 120.0
         bundle = _collect_compile_bundle(
             req,
             lean_threads=self.lean_threads,
@@ -3803,30 +4086,33 @@ class SSHCompileBackend:
         )
         bundle["worker"] = str(req.worker or "")
         bundle["aggressiveness"] = self.aggressiveness
-        if self.max_slots is not None:
-            bundle["max_slots"] = int(self.max_slots)
+        if self.max_slots_override is not None:
+            bundle["max_slots"] = int(self.max_slots_override)
         if local_tc:
             bundle["expected_toolchain_sha256"] = local_tc
-        res, transport_err = self._invoke_remote_bundle(bundle, timeout_sec=float(timeout_sec))
+        res, transport_err = self._invoke_remote_bundle(bundle, timeout_sec=rpc_timeout_sec)
         if res is None:
             if self.fallback_local and has_functional_local_lake(req.fc_dir):
                 self._emit_fallback_notice("compile", transport_err)
                 return LocalBackend(self.cfg, options=self.options).compile(req)
-            return CompileResult(
+            return make_compile_result(
                 exit_code=75,
                 elapsed_sec=round(time.monotonic() - t0, 2),
                 wait_sec=0.0,
-                output=f"REMOTE_UNAVAILABLE ({self.node_id}): {transport_err}",
+                output=f"REMOTE_UNAVAILABLE ({self.node_id}): {sanitize_error_for_client(transport_err)}",
                 diagnostics=[],
                 backend_name=self.name,
                 node_id=self.node_id,
             )
 
         rc = int(res.get("exit_code", 1))
-        out = str(res.get("output") or "")
-        diags = res.get("diagnostics")
-        if not isinstance(diags, list):
+        out = redact_text_secrets(str(res.get("output") or ""))
+        raw_diags = res.get("diagnostics")
+        if not isinstance(raw_diags, list):
             diags = _extract_diagnostics(out)
+        else:
+            diags = [redact_text_secrets(str(d)) for d in raw_diags]
+        isolated_path: str | None = None
 
         if rc == 0 and req.olean_out is not None:
             omitted_reason = res.get("olean_omitted_reason") or res.get("olean_error")
@@ -3846,36 +4132,27 @@ class SSHCompileBackend:
                     src_bytes = req.file_path.read_bytes()
                 except OSError:
                     src_bytes = None
-                metadata_missing = not (remote_os and remote_arch and remote_tc)
-                if metadata_missing:
-                    platform_mismatch = True
-                    remote_subdir = olean_platform_subdir(
-                        remote_os or "unknown",
-                        remote_arch or "unknown",
-                        remote_tc or "unknown",
-                    )
-                else:
-                    local_subdir = olean_platform_subdir("", "", local_tc)
-                    remote_subdir = olean_platform_subdir(remote_os, remote_arch, remote_tc)
-                    platform_mismatch = remote_subdir != local_subdir
-                dst_ol = Path(req.olean_out)
-                if platform_mismatch:
-                    lib_root = Path(req.fc_dir).resolve() / ".lake" / "build" / "lib" / "lean"
-                    try:
-                        rel_ol = dst_ol.resolve().relative_to(lib_root)
-                    except ValueError:
-                        rel_ol = Path(dst_ol.name)
-                    dst_ol = lib_root / ".remote" / remote_subdir / rel_ol
+                dst_ol, platform_mismatch, remote_subdir, trace_tc = resolve_remote_olean_dest(
+                    req.fc_dir,
+                    req.olean_out,
+                    local_os=sys.platform,
+                    local_arch=platform.machine(),
+                    local_tc=local_tc,
+                    remote_os=remote_os,
+                    remote_arch=remote_arch,
+                    remote_tc=remote_tc,
+                )
                 try:
                     write_olean_and_trace(
                         dst_ol,
                         olean_b64,
                         trace_b64=trace_b64,
                         src_bytes=src_bytes,
-                        toolchain_sha256=remote_tc or local_tc,
+                        toolchain_sha256=trace_tc,
                         max_bytes=MAX_OLEAN_TRANSFER_BYTES,
                     )
                     if platform_mismatch:
+                        isolated_path = str(dst_ol)
                         note = (
                             f"[lts-fleet] remote .olean ({remote_subdir}) isolated from local cache at {dst_ol}"
                         )
@@ -3887,14 +4164,15 @@ class SSHCompileBackend:
                         f"{sanitize_error_for_client(exc)}\n{out}"
                     ).strip()
 
-        return CompileResult(
+        return make_compile_result(
             exit_code=rc,
             elapsed_sec=round(float(res.get("elapsed_sec") or (time.monotonic() - t0)), 2),
             wait_sec=round(float(res.get("wait_sec") or 0.0), 2),
             output=out,
-            diagnostics=[str(d) for d in diags],
+            diagnostics=diags,
             backend_name=self.name,
             node_id=self.node_id,
+            olean_isolated_path=isolated_path,
         )
 
     def verify(self, req: VerifyRequest) -> VerifyResult:
@@ -3948,13 +4226,25 @@ class SSHCompileBackend:
             bundle["lean_memory_mb"] = int(self.lean_memory_mb)
         if self.rss_cap_mb is not None:
             bundle["rss_cap_mb"] = int(self.rss_cap_mb)
-        if self.verify_rss_cap_mb is not None:
+        raw_req_vrss = getattr(req, "rss_cap_mb", None)
+        if isinstance(raw_req_vrss, int) and not isinstance(raw_req_vrss, bool) and raw_req_vrss > 0:
+            eff_vrss = (
+                min(int(raw_req_vrss), int(self.verify_rss_cap_mb))
+                if self.verify_rss_cap_mb is not None
+                else int(raw_req_vrss)
+            )
+            bundle["verify_rss_cap_mb"] = max(512, min(_MEM_MAX_MB + 2048, eff_vrss))
+        elif self.verify_rss_cap_mb is not None:
             bundle["verify_rss_cap_mb"] = int(self.verify_rss_cap_mb)
-        if self.max_slots is not None:
-            bundle["max_slots"] = int(self.max_slots)
+        if self.max_slots_override is not None:
+            bundle["max_slots"] = int(self.max_slots_override)
         cat_p = req.oma_dir / "data" / "catalog.json"
         try:
-            if cat_p.is_file() and not cat_p.is_symlink():
+            if (
+                not is_link_or_junction(req.oma_dir / "data")
+                and not is_link_or_junction(cat_p)
+                and cat_p.is_file()
+            ):
                 cat_st = cat_p.stat()
                 if 0 < cat_st.st_size <= 16 * 1024 * 1024:
                     cat_bytes = cat_p.read_bytes()
@@ -3976,11 +4266,12 @@ class SSHCompileBackend:
         if self.remote_oma_sandbox:
             bundle["remote_oma_sandbox"] = self.remote_oma_sandbox
 
+        rpc_timeout_sec = float(timeout_sec) + float(self.slot_wait_timeout_sec) + 120.0
         # Do not auto-retry non-idempotent verify(check_only=False) submissions.
         verify_retries = None if req.check_only else 0
         res, transport_err = self._invoke_remote_bundle(
             bundle,
-            timeout_sec=float(timeout_sec),
+            timeout_sec=rpc_timeout_sec,
             retries=verify_retries,
         )
         if res is None:
@@ -3991,13 +4282,13 @@ class SSHCompileBackend:
                 exit_code=75,
                 elapsed_sec=round(time.monotonic() - t0, 2),
                 wait_sec=0.0,
-                output=f"REMOTE_UNAVAILABLE ({self.node_id}): {transport_err}",
+                output=f"REMOTE_UNAVAILABLE ({self.node_id}): {sanitize_error_for_client(transport_err)}",
                 backend_name=self.name,
                 node_id=self.node_id,
             )
 
         rc = int(res.get("exit_code", 1))
-        out = str(res.get("output") or "")
+        out = redact_text_secrets(str(res.get("output") or ""))
         if _should_retry_verify_with_longtail_data(rc, out):
             full_data_files = _collect_verify_data_files(
                 req.oma_dir,
@@ -4007,15 +4298,26 @@ class SSHCompileBackend:
             base_names = {d["name"] for d in base_data_files}
             if any(d["name"] not in base_names for d in full_data_files):
                 bundle["data_files"] = full_data_files
-                res2, _transport_err2 = self._invoke_remote_bundle(
+                res2, transport_err2 = self._invoke_remote_bundle(
                     bundle,
-                    timeout_sec=float(timeout_sec),
+                    timeout_sec=rpc_timeout_sec,
                     retries=0,
                 )
-                if res2 is not None:
-                    res = res2
-                    rc = int(res.get("exit_code", 1))
-                    out = str(res.get("output") or "")
+                if res2 is None:
+                    if self.fallback_local and has_functional_local_lake(req.fc_dir):
+                        self._emit_fallback_notice("verify", f"longtail retry failed: {transport_err2}")
+                        return LocalBackend(self.cfg, options=self.options).verify(req)
+                    return VerifyResult(
+                        exit_code=75,
+                        elapsed_sec=round(time.monotonic() - t0, 2),
+                        wait_sec=0.0,
+                        output=f"REMOTE_UNAVAILABLE ({self.node_id}): longtail retry failed: {sanitize_error_for_client(transport_err2)}",
+                        backend_name=self.name,
+                        node_id=self.node_id,
+                    )
+                res = res2
+                rc = int(res.get("exit_code", 1))
+                out = redact_text_secrets(str(res.get("output") or ""))
         transfer_batch = res.get("transfer_batch") if isinstance(res.get("transfer_batch"), dict) else None
 
         if rc == 0 and not req.check_only:
@@ -4033,6 +4335,19 @@ class SSHCompileBackend:
                     output=(
                         "TRANSFER_BATCH_INJECT_FAILED: REMOTE_ALREADY_QUEUED_WITHOUT_TRANSFER: "
                         f"remote reported already queued without a queue_rows entry\n{out}"
+                    ).strip(),
+                    backend_name=self.name,
+                    node_id=self.node_id,
+                    transfer_batch=None,
+                )
+            if not has_qrows:
+                return VerifyResult(
+                    exit_code=1,
+                    elapsed_sec=round(float(res.get("elapsed_sec") or (time.monotonic() - t0)), 2),
+                    wait_sec=round(float(res.get("wait_sec") or 0.0), 2),
+                    output=(
+                        "TRANSFER_BATCH_EMPTY: remote submit exited 0 without returning queue_rows\n"
+                        f"{out}"
                     ).strip(),
                     backend_name=self.name,
                     node_id=self.node_id,
@@ -4057,6 +4372,14 @@ class SSHCompileBackend:
                         node_id=self.node_id,
                         transfer_batch=None,
                     )
+                # Remove packaged rows on the remote host only after verified local receipt.
+                ack_bundle = {
+                    "action": "verify_ack",
+                    "remote_fc_dir": self.remote_fc_dir,
+                    "remote_oma_dir": self.remote_oma_dir,
+                    "queue_rows": list(raw_qrows),
+                }
+                self._invoke_remote_bundle(ack_bundle, timeout_sec=30.0, retries=1)
                 transfer_batch = None
 
         return VerifyResult(

@@ -2993,11 +2993,11 @@ test("renderArmadaOverview hides Armada in standalone mode, shows chips and host
       active: true,
       online_count: 1,
       node_count: 2,
-      leases: { active: 3, cap: 10 },
-      quota_groups: [{ group: "codex", cooling: true }],
+      desk_leases: { active: 3, cap: 10 },
+      quota_groups: [{ account_group: "codex:default", harness: "codex", state: "cooldown" }],
       nodes: [
-        { node_id: "alpha-1", role: "coordinator", online: true, last_seen_sec: 5 },
-        { node_id: "beta-2", role: "solver_host", online: false, draining: true, last_seen_sec: 12 },
+        { node_id: "alpha-1", role: "coordinator", state: "online", last_heartbeat_at: "2027-01-01T00:00:00Z" },
+        { node_id: "beta-2", role: "solver_host", state: "draining", last_heartbeat_at: "2027-01-01T00:00:00Z" },
       ],
     },
     cargo_ready: { enabled: true, ready: true, count: 4 },
@@ -3045,37 +3045,67 @@ test("renderArmadaTab uses 7/5/5 colspans, renders nodes/quota/findings/waves, a
 
   const xss = '<img src=x onerror="alert(1)">';
   const xssScript = "<script>alert(2)</script>";
+  const futureIso = new Date(Date.now() + 90_000).toISOString();
   sb.exports.renderArmadaTab(
     {
       nodes: [
         {
           node_id: `node-${xss}`,
           role: xssScript,
-          online: true,
+          state: "online",
           scopes: [`scope-${xss}`],
-          active_leases: 2,
-          lease_cap: 5,
-          last_seen_sec: 3,
+          ram_free_gb: 24.5,
+          ram_total_gb: 64.0,
+          cpu_cores: 16,
+          slots_active: 2,
+          slots_total: 5,
+          toolchain_sha256: "abcdef0123456789",
+          latency_ms: 14,
         },
         {
           node_id: "node-drain",
           role: "compute",
-          draining: true,
-          last_seen_sec: 9,
+          state: "draining",
+          ram_free_gb: 8.0,
+          ram_total_gb: 32.0,
+          cpu_cores: 8,
+          slots_active: 1,
+          slots_total: 2,
         },
       ],
       quota_groups: [
-        { group: `grp-${xss}`, cooling: true, remaining_sec: 90, reason: xssScript, nodes: ["node-drain"] },
+        {
+          account_group: `grp-${xss}`,
+          harness: "codex",
+          state: "cooldown",
+          cooldown_until: futureIso,
+          reason: xssScript,
+          reported_by_node_id: "node-drain",
+        },
       ],
     },
     {
       findings: [
-        { problem: `prob-${xss}`, node_id: "node-drain", severity: "high", summary: xssScript },
+        {
+          finding_id: `find-${xss}`,
+          root_id: `root-${xss}`,
+          problem_id: `prob-${xss}`,
+          kind: "obstruction",
+          state: "active",
+          author_node_id: "node-drain",
+          summary: xssScript,
+        },
       ],
     },
     {
       waves: [
-        { wave_id: `wave-${xss}`, status: "completed", nodes: [xssScript], done: 3, total: 4 },
+        {
+          wave_id: `wave-${xss}`,
+          root_id: `root-${xss}`,
+          stage: "merged",
+          members: [xssScript, "prob-2", "prob-3"],
+          pr_or_batch_ref: "pr#42",
+        },
       ],
     }
   );
@@ -3093,9 +3123,13 @@ test("renderArmadaTab uses 7/5/5 colspans, renders nodes/quota/findings/waves, a
   assert.match(nodesHtml, /js-armada-drain/);
   assert.match(nodesHtml, /Undrain/);
   assert.match(nodesHtml, /js-armada-revoke/);
+  assert.match(nodesHtml, /24\.5\/64\.0 GiB/);
+  assert.match(nodesHtml, /2\/5 slots/);
   assert.match(quotaHtml, /Cooling/);
   assert.match(findingsHtml, /badge-err/);
-  assert.match(wavesHtml, /3\/4/);
+  assert.match(findingsHtml, /obstruction/);
+  assert.match(wavesHtml, /3 members/);
+  assert.match(wavesHtml, /merged/);
   assert.match(wavesHtml, /badge-ok/);
 });
 

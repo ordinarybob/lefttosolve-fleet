@@ -27,6 +27,7 @@ from .claims import (
     append_done_index_ids,
     check_live_race_status,
     check_local_upstream_merged,
+    check_local_upstream_merged_many,
     clean_problem_id,
     expand_with_twins,
     extract_handoff_problem_ids,
@@ -177,6 +178,7 @@ _BATCH_TSV_CACHE: dict[
 ] = {}
 _LEAN_DIGEST_CACHE: dict[tuple[str, int, int], bytes] = {}
 _SPOT_CHECK_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_DONE_PROOF_COUNT_CACHE: dict[str, tuple[int, int, int]] = {}
 
 _SCRIPT_SUFFIXES: frozenset[str] = frozenset(
     {".py", ".sh", ".ps1", ".js", ".ts", ".rb", ".pl", ".cmd", ".bat", ".mjs", ".cjs"}
@@ -878,81 +880,8 @@ def _batch_local_upstream_merged(
     pids: list[str],
     twins_map: dict[str, set[str]],
 ) -> dict[str, str]:
-    """Check local upstream ref once for all lock lineage `proofs/` and `reductions/` paths."""
-    oma_root = cfg.paths.oma_root
-    if not pids or not (oma_root / ".git").exists():
-        return {}
-    git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
-    ref = resolve_newest_upstream_ref(oma_root, git_bin=git_bin)
-    if not ref:
-        return {}
-
-    pid_to_paths: dict[str, list[str]] = {}
-    all_paths: list[str] = []
-    seen_paths: set[str] = set()
-    for pid in pids:
-        clean = clean_problem_id(pid)
-        if not clean:
-            continue
-        paths: list[str] = []
-        for cid in lineage_ids(cfg, clean, twins_map=twins_map):
-            rp_proof = f"proofs/{cid}.lean"
-            paths.append(rp_proof)
-            if rp_proof not in seen_paths:
-                seen_paths.add(rp_proof)
-                all_paths.append(rp_proof)
-            if is_reduction_id(cid):
-                rp_red = f"reductions/{cid}.lean"
-                paths.append(rp_red)
-                if rp_red not in seen_paths:
-                    seen_paths.add(rp_red)
-                    all_paths.append(rp_red)
-        pid_to_paths[pid] = paths
-
-    present: set[str] = set()
-    for idx in range(0, len(all_paths), 200):
-        chunk = all_paths[idx : idx + 200]
-        try:
-            res = subprocess.run(
-                [git_bin, "-C", str(oma_root), "ls-tree", "--name-only", ref, "--", *chunk],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                check=False,
-                **hidden_subprocess_kwargs(),
-            )
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    ln = line.strip()
-                    if ln:
-                        present.add(ln)
-        except Exception:
-            break
-
-    hits: dict[str, str] = {}
-    for pid, paths in pid_to_paths.items():
-        clean = clean_problem_id(pid)
-        own = {f"proofs/{clean}.lean", f"reductions/{clean}.lean"}
-        for rp in paths:
-            if rp in present:
-                if rp in own:
-                    hits[pid] = f"already merged on local {ref} ({rp})"
-                else:
-                    hits[pid] = f"ancestor/twin already merged on local {ref} ({rp})"
-                break
-    return hits
-
-
-def _is_external_author(who_raw: str, own_handle: str) -> bool:
-    who = (who_raw or "").strip().lower()
-    own = (own_handle or "").strip().lower()
-    if own and who and who == own:
-        return False
-    if not own and not who:
-        return False
-    return True
+    """Delegate batched local upstream merge checks to the shared claims helper."""
+    return check_local_upstream_merged_many(cfg, pids, twins_map=twins_map)
 
 
 def _check_live_races_strict(
@@ -963,76 +892,21 @@ def _check_live_races_strict(
     timeout: int = 10,
     use_cache: bool = True,
 ) -> tuple[dict[str, tuple[str, bool]], bool, str]:
-    """Query both `/api/pending` and `/api/desk/taken`, requiring BOTH endpoints for `api_ok=True`."""
-    handle = cfg.github_handle
-    clean_pids = [clean_problem_id(p) for p in problem_ids if clean_problem_id(p)]
-    if not clean_pids:
-        return {}, True, ""
-
-    pid_to_check_ids: dict[str, list[str]] = {}
-    all_rel_paths: list[str] = []
-    all_ids: list[str] = []
-    for pid in clean_pids:
-        cids = lineage_ids(cfg, pid, twins_map=twins_map)
-        pid_to_check_ids[pid] = cids
-        for c in cids:
-            all_ids.append(c)
-            all_rel_paths.append(f"proofs/{c}.lean")
-            if is_reduction_id(c):
-                all_rel_paths.append(f"reductions/{c}.lean")
-
-    earliest, ok_pend, err_pend = query_pending_earliest_status(
-        all_rel_paths,
-        github_handle=handle,
+    """Delegate live `/api/pending` + `/api/desk/taken` checks to the shared claims helper."""
+    raw_race_map, api_ok, err_msg = check_live_race_status(
+        cfg,
+        problem_ids,
         timeout=timeout,
-        cfg=cfg,
+        include_desk_taken=True,
+        update_cache=True,
         use_cache=use_cache,
+        twins_map=twins_map,
     )
-    taken_map, ok_taken, err_taken = query_desk_taken(
-        all_ids,
-        github_handle=handle,
-        timeout=timeout,
-        cfg=cfg,
-        use_cache=use_cache,
-    )
-
     raced: dict[str, tuple[str, bool]] = {}
-    for pid in clean_pids:
-        reason = ""
-        is_perm = False
-        for cid in pid_to_check_ids[pid]:
-            for rp in (f"proofs/{cid}.lean", f"reductions/{cid}.lean"):
-                hit = earliest.get(rp)
-                if isinstance(hit, dict):
-                    who_raw = str(hit.get("by") or "")
-                    if not _is_external_author(who_raw, handle):
-                        continue
-                    who = who_raw or "another agent"
-                    pr = f"PR #{hit['pr']}" if hit.get("pr") else "pending site/batch queue"
-                    reason = f"@{who} already has {rp} pending ({pr})"
-                    add_raced_cache(cfg, pid, reason, permanent=False)
-                    break
-            if reason:
-                break
-            thit = taken_map.get(cid)
-            if isinstance(thit, dict):
-                who_raw = str(thit.get("by") or thit.get("handle") or "")
-                kind = str(thit.get("kind") or thit.get("status") or thit.get("state") or "taken").strip()
-                if kind == "on_main":
-                    reason = f"{cid} already on main (desk/taken)"
-                    is_perm = True
-                    add_raced_cache(cfg, cid, reason, permanent=True)
-                    break
-                if _is_external_author(who_raw, handle):
-                    who = who_raw or "another agent"
-                    reason = f"@{who} holds {cid} ({kind} via /api/desk/taken)"
-                    add_raced_cache(cfg, pid, reason, permanent=False)
-                    break
-        if reason:
-            raced[pid] = (reason, is_perm)
-
-    api_ok = bool(ok_pend and ok_taken)
-    err_msg = "; ".join(e for e in (err_pend, err_taken) if e)
+    for pid, reason in raw_race_map.items():
+        rlow = str(reason or "").lower()
+        is_perm = bool("already on main" in rlow or "on_main" in rlow or "already merged" in rlow)
+        raced[pid] = (reason, is_perm)
     return raced, api_ok, err_msg
 
 
@@ -1130,7 +1004,8 @@ def run_race_check(
                     meta_cache[mid] = fetch_problem_meta(mid, timeout=5, cfg=cfg, use_cache=use_cache)
                 meta = meta_cache[mid]
                 if isinstance(meta, dict):
-                    if meta.get("solved") is True:
+                    is_red_prefix = is_reduction_id(mid) and mid != pid
+                    if not is_red_prefix and (meta.get("solved") is True or bool(meta.get("solution"))):
                         meta_reason = f"{mid} already solved on server (/api/problems)"
                         add_raced_cache(cfg, mid, meta_reason, permanent=True)
                         break
@@ -1140,6 +1015,15 @@ def run_race_check(
                         break
                     if meta.get("blocked") is True:
                         meta_reason = f"{mid} blocked on server (/api/problems)"
+                        add_raced_cache(cfg, mid, meta_reason, permanent=True)
+                        break
+                    m_state = str(meta.get("state") or "").strip().lower()
+                    if m_state in ("held", "flagged"):
+                        meta_reason = f"{mid} {m_state} on server (/api/problems)"
+                        add_raced_cache(cfg, mid, meta_reason, permanent=True)
+                        break
+                    if "unregistered" in meta and meta.get("unregistered") is not None:
+                        meta_reason = f"{mid} unregistered on server (/api/problems)"
                         add_raced_cache(cfg, mid, meta_reason, permanent=True)
                         break
             if not meta_reason and not allow_rse and root_id:
@@ -1168,7 +1052,7 @@ def run_race_check(
             if auto_nudge:
                 # Only permanently skip confirmed merged/solved/refuted/blocked targets; transient PRs stay in TTL raced_cache
                 if is_permanent:
-                    add_fleet_skip(cfg, pid, actor, reason)
+                    add_fleet_skip(cfg, pid, actor, reason, permanent=True)
                 if not solver:
                     log_event(cfg, actor, "race_check_ownerless_lock", problem=pid, reason=reason)
                 elif not _has_unread_race_nudge(cfg, solver, pid):
@@ -1848,6 +1732,7 @@ def _default_overseer_state() -> dict[str, Any]:
         "last_tick_epoch": 0.0,
         "last_tick_utc": "",
         "was_halted": False,
+        "was_all_cli_stopped": False,
         "fleet_active_seconds_since_solve": 0.0,
         "last_verified_total": 0,
         "last_step_back_solves": 0,
@@ -1874,6 +1759,7 @@ def _load_overseer_state(cfg: FleetConfig) -> dict[str, Any]:
     out["last_tick_epoch"] = max(0.0, _safe_float(raw.get("last_tick_epoch"), 0.0))
     out["last_tick_utc"] = str(raw.get("last_tick_utc") or "")
     out["was_halted"] = bool(raw.get("was_halted", False))
+    out["was_all_cli_stopped"] = bool(raw.get("was_all_cli_stopped", False))
     out["fleet_active_seconds_since_solve"] = max(
         0.0, _safe_float(raw.get("fleet_active_seconds_since_solve"), 0.0)
     )
@@ -2284,12 +2170,54 @@ def _refresher_summary(
     }
 
 
+def _count_done_proof_items(path: Path) -> int:
+    try:
+        jobj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return 1
+    if not isinstance(jobj, dict):
+        return 1
+    count = 0
+    jitems = jobj.get("items")
+    if isinstance(jitems, list) and jitems:
+        for raw_it in jitems:
+            if isinstance(raw_it, dict):
+                ik = str(raw_it.get("kind") or "proof").strip().lower()
+                ir = str(raw_it.get("rel_path") or raw_it.get("path") or "").replace("\\", "/").lower()
+                ip = clean_problem_id(str(raw_it.get("problem") or raw_it.get("problem_id") or ""))
+                if ik == "reduction" or ir.startswith("reductions/") or "/reductions/" in ir:
+                    continue
+                if ip and not is_reduction_id(ip):
+                    count += 1
+            else:
+                rs = str(raw_it or "").strip()
+                rlow = rs.replace("\\", "/").lower()
+                if rlow.startswith("reductions/") or "/reductions/" in rlow:
+                    continue
+                cp = clean_problem_id(rs)
+                if cp and not is_reduction_id(cp):
+                    count += 1
+    else:
+        tk = str(jobj.get("kind") or "").strip().lower()
+        tr = str(jobj.get("rel_path") or jobj.get("proof_stage") or jobj.get("path") or "").replace("\\", "/").lower()
+        tp = clean_problem_id(str(jobj.get("problem") or jobj.get("problem_id") or jobj.get("id") or ""))
+        if tk != "reduction" and not tr.startswith("reductions/") and "/reductions/" not in tr and tp and not is_reduction_id(tp):
+            count += 1
+    return count
+
+
 def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
+    """Summarize handoff directories and batch TSV queues.
+
+    `handoff.done_proofs` (aliased as `handoff.done_queued_proofs`) counts queued proof
+    records under `handoff/done/`, not verified `site.tsv`/`sent.tsv` receipts.
+    """
     counts: dict[str, int] = {}
     done_proofs = 0
     now = time.time()
     oldest_pending_sec = 0.0
     oldest_processing_sec = 0.0
+    seen_done_keys: set[str] = set()
     for name, d in (
         ("pending", cfg.paths.handoff_pending),
         ("processing", cfg.paths.handoff_processing),
@@ -2305,38 +2233,25 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
                         continue
                     n += 1
                     if name == "done":
+                        ckey = os.path.normcase(str(p))
+                        seen_done_keys.add(ckey)
                         try:
-                            jobj = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-                        except (OSError, ValueError):
-                            jobj = None
-                        if isinstance(jobj, dict):
-                            jitems = jobj.get("items")
-                            if isinstance(jitems, list) and jitems:
-                                for raw_it in jitems:
-                                    if isinstance(raw_it, dict):
-                                        ik = str(raw_it.get("kind") or "proof").strip().lower()
-                                        ir = str(raw_it.get("rel_path") or raw_it.get("path") or "").replace("\\", "/").lower()
-                                        ip = clean_problem_id(str(raw_it.get("problem") or raw_it.get("problem_id") or ""))
-                                        if ik == "reduction" or ir.startswith("reductions/") or "/reductions/" in ir:
-                                            continue
-                                        if ip and not is_reduction_id(ip):
-                                            done_proofs += 1
-                                    else:
-                                        rs = str(raw_it or "").strip()
-                                        rlow = rs.replace("\\", "/").lower()
-                                        if rlow.startswith("reductions/") or "/reductions/" in rlow:
-                                            continue
-                                        cp = clean_problem_id(rs)
-                                        if cp and not is_reduction_id(cp):
-                                            done_proofs += 1
-                            else:
-                                tk = str(jobj.get("kind") or "").strip().lower()
-                                tr = str(jobj.get("rel_path") or jobj.get("proof_stage") or jobj.get("path") or "").replace("\\", "/").lower()
-                                tp = clean_problem_id(str(jobj.get("problem") or jobj.get("problem_id") or jobj.get("id") or ""))
-                                if tk != "reduction" and not tr.startswith("reductions/") and "/reductions/" not in tr and tp and not is_reduction_id(tp):
-                                    done_proofs += 1
-                        else:
-                            done_proofs += 1
+                            st = p.stat()
+                            sig = (st.st_size, st.st_mtime_ns)
+                        except OSError:
+                            sig = None
+                        cached_cnt: int | None = None
+                        if sig is not None:
+                            with _CACHE_LOCK:
+                                ent = _DONE_PROOF_COUNT_CACHE.get(ckey)
+                                if ent is not None and ent[0] == sig[0] and ent[1] == sig[1]:
+                                    cached_cnt = ent[2]
+                        if cached_cnt is None:
+                            cached_cnt = _count_done_proof_items(p)
+                            if sig is not None:
+                                with _CACHE_LOCK:
+                                    _cache_put(_DONE_PROOF_COUNT_CACHE, ckey, (sig[0], sig[1], cached_cnt), 8192)
+                        done_proofs += cached_cnt
                     if name == "pending":
                         try:
                             age = max(0.0, now - p.stat().st_mtime)
@@ -2354,7 +2269,12 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
             except OSError:
                 pass
         counts[name] = n
+    done_prefix = os.path.normcase(str(cfg.paths.handoff_done)) + os.sep
+    with _CACHE_LOCK:
+        for stale_k in [k for k in _DONE_PROOF_COUNT_CACHE if k.startswith(done_prefix) and k not in seen_done_keys]:
+            _DONE_PROOF_COUNT_CACHE.pop(stale_k, None)
     counts["done_proofs"] = done_proofs
+    counts["done_queued_proofs"] = done_proofs
 
     site_total = 0
     site_proof_receipts = 0
@@ -2539,6 +2459,7 @@ def _read_compile_gate_snapshot(
                 {
                     "slot": str(rec.get("slot") or ""),
                     "label": str(rec.get("label") or "compile"),
+                    "worker": str(rec.get("worker") or ""),
                     "pid": int(rec.get("pid") or 0) or None,
                     "age_sec": round(max(0.0, now - started), 1),
                 }
@@ -2555,6 +2476,7 @@ def _read_compile_gate_snapshot(
                         {
                             "slot": p.name,
                             "label": str(meta.get("label") or "compile"),
+                            "worker": str(meta.get("worker") or ""),
                             "pid": int(meta.get("pid") or 0) or None,
                             "age_sec": round(max(0.0, now - started), 1),
                         }
@@ -2567,6 +2489,7 @@ def _read_compile_gate_snapshot(
                             {
                                 "slot": p.name,
                                 "label": "compile",
+                                "worker": "",
                                 "pid": None,
                                 "age_sec": round(max(0.0, age), 1),
                             }
@@ -2848,6 +2771,8 @@ def run_audit(
     from_snapshot: bool = False,
     backend_health: dict[str, Any] | None = None,
     backend: Any = None,
+    pool_status: dict[str, Any] | None = None,
+    wedge_triggers: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run full Layer 1 + Layer 2 fleet telemetry audit (100% harness-agnostic)."""
     now = time.time()
@@ -2904,9 +2829,12 @@ def run_audit(
     state = _load_overseer_state(cfg)
     cli_runtime_by_worker: dict[str, dict[str, Any]] = {}
     try:
-        from .harnesses.dispatch import pool_runtime_status
+        if isinstance(pool_status, dict):
+            ps = pool_status
+        else:
+            from .harnesses.dispatch import pool_runtime_status
 
-        ps = pool_runtime_status(cfg)
+            ps = pool_runtime_status(cfg)
         for p_rec in ps.get("pools", []) if isinstance(ps, dict) else ():
             if not isinstance(p_rec, dict) or str(p_rec.get("mode") or "") != "cli_dispatch":
                 continue
@@ -3039,7 +2967,9 @@ def run_audit(
     for slot in gate_snap.get("active_slots", []) or []:
         if not isinstance(slot, dict):
             continue
-        sw = _extract_slot_worker(str(slot.get("label") or ""), known_set)
+        sw = _normalize_attribution_worker(slot.get("worker")) or _extract_slot_worker(
+            str(slot.get("label") or ""), known_set
+        )
         if sw:
             age_min = max(0.0, _safe_float(slot.get("age_sec"), 0.0) / 60.0)
             active_slots_by_worker.setdefault(sw, []).append(age_min)
@@ -3340,7 +3270,7 @@ def run_audit(
             if lk["age_min"] >= claim_warn:
                 flags.append(f"CLAIM_OVER_{int(claim_warn)}M ({lk['problem']}: {lk['age_min']}m)")
 
-        eff_idle_warn = min(idle_warn, 10.0) if (w_is_cli and w_is_running and idle_warn >= 25.0) else idle_warn
+        eff_idle_warn = idle_warn
         # IDLE_OR_STALLED & MILESTONE_STALL suppressed while cooling down, halted, stopped, or holding an active compile slot
         if not is_cooling and not is_halted and not w_is_stopped:
             if liveness_age_min is not None and liveness_age_min >= eff_idle_warn and not has_active_compile_slot:
@@ -3639,7 +3569,7 @@ def run_audit(
     inc_fix = sys_summary.get("incomplete_fixes") or []
     if inc_fix:
         items_str = ", ".join(
-            f"{f.get('category', '?')}[{','.join(f.get('incomplete_reasons', []))}]" for f in inc_fix[:5]
+            f"{f.get('category') or f.get('pattern') or '?'}[{','.join(f.get('incomplete_reasons', []))}]" for f in inc_fix[:5]
         )
         fleet_flags.append(f"SYSTEMATIZATION_INCOMPLETE ({items_str})")
 
@@ -3695,6 +3625,7 @@ def run_audit(
                                 "halted_intervals",
                                 "fleet_active_seconds_since_solve",
                                 "was_halted",
+                                "was_all_cli_stopped",
                                 "last_tick_epoch",
                             ):
                                 if tick_key in disk_state:
@@ -3731,7 +3662,7 @@ def run_audit(
 
     from .discover import load_fleet_strategy
 
-    conversion = _compute_conversion_telemetry(all_events, now, verified_solves=(solves or None))
+    conversion = _compute_conversion_telemetry(all_events, now, verified_solves=solves)
     strategy = load_fleet_strategy(cfg)
     c6 = conversion.get("6h", {})
     c6_claims = int(c6.get("claims") or 0)
@@ -3766,6 +3697,71 @@ def run_audit(
             "audit whether unclosed (R+H1) splits are genuine structural progress or need sibling closure / inlining)"
         )
 
+    wedges_active: list[dict[str, Any]] = []
+    eff_wedge_triggers: dict[str, Any] = {
+        "gridlock_triggered": False,
+        "gridlock_pools": [],
+        "nominated_targets": [],
+    }
+    recon_grace_sec = 900.0
+    try:
+        from . import wedge
+
+        recon_grace_sec = float(getattr(wedge, "RECON_BUDGET_SEC", 600)) + 300.0
+        wedges_active = wedge.list_active_wedges(cfg, max_closed=10)
+        if isinstance(wedge_triggers, dict):
+            eff_wedge_triggers = wedge_triggers
+        else:
+            eff_wedge_triggers = wedge.detect_wedge_triggers(cfg, pool_status=pool_status)
+    except Exception:
+        wedges_active = []
+        eff_wedge_triggers = {
+            "gridlock_triggered": False,
+            "gridlock_pools": [],
+            "nominated_targets": [],
+        }
+
+    safety_triggers_active: list[dict[str, Any]] = []
+    try:
+        from . import safety_triggers
+
+        safety_triggers_active = safety_triggers.load_effective_safety_triggers(cfg)
+    except Exception:
+        safety_triggers_active = []
+
+    nominated_targets = [n for n in (eff_wedge_triggers.get("nominated_targets") or []) if isinstance(n, dict)]
+    nominated_pids = {str(n.get("problem_id") or "").strip().lower() for n in nominated_targets if str(n.get("problem_id") or "").strip()}
+    active_open_pids = {
+        str(w.get("problem_id") or "").strip().lower()
+        for w in wedges_active
+        if isinstance(w, dict)
+        and not w.get("cycle_closed")
+        and (now - _safe_float(w.get("latest_ts_epoch"), 0.0)) < recon_grace_sec
+    }
+    all_nominated_covered = bool(nominated_pids) and nominated_pids.issubset(active_open_pids)
+    if (
+        not is_halted
+        and eff_wedge_triggers.get("gridlock_triggered")
+        and nominated_targets
+        and not all_nominated_covered
+    ):
+        pools_lbl = ", ".join(
+            f"{p.get('pool', '?')}({p.get('idle_count', len(p.get('idle_workers') or []))})"
+            for p in (eff_wedge_triggers.get("gridlock_pools") or [])[:4]
+        )
+        noms = [
+            str(n.get("problem_id") or "")
+            for n in nominated_targets[:3]
+            if n.get("problem_id")
+        ]
+        nom_clause = f"; nominated={', '.join(noms)}" if noms else ""
+        fleet_flags.append(
+            f"WEDGE_GRIDLOCK_DUE (gridlocked pools: {pools_lbl or 'detected'}{nom_clause}; "
+            "open a bounded wedge dossier with `lts-fleet wedge open`)"
+        )
+
+    wedge_triggers = eff_wedge_triggers
+
     return {
         "ts": utc_now_iso(),
         "ts_epoch": round(now, 2),
@@ -3783,6 +3779,8 @@ def run_audit(
         "checks_pass_1h": pass_checks_1h,
         "conversion": conversion,
         "strategy": strategy,
+        "wedges": {"active": wedges_active, "triggers": wedge_triggers},
+        "safety_triggers_active": safety_triggers_active,
         "active_seconds_since_solve": round(fleet_active_sec, 1),
         "overseer_state": {
             "fleet_active_seconds_since_solve": round(fleet_active_sec, 1),
@@ -4037,17 +4035,14 @@ def prune_scratch(
 ) -> dict[str, Any]:
     """Subtraction-first cleanup: delete dead worker scratch files strictly older than N hours.
 
-    Always preserves `scratch/keep/` (reused generators) and `claims/staged_batches/` (staged multi-wave batches).
+    Always preserves `scratch/keep/` (reused generators). Multi-wave staged batches live
+    under sibling directory `claims/staged_batches/` outside worker scratch trees.
     """
     hours = _validate_positive_hours(older_than_hours)
     workers = [normalize_worker_id(worker)] if worker else list(cfg.worker_names)
     cutoff = time.time() - hours * 3600.0
     removed_files = 0
     reclaimed_bytes = 0
-    try:
-        staged_batches_dir = os.path.normcase(os.path.abspath(str(cfg.paths.claims_dir / "staged_batches")))
-    except OSError:
-        staged_batches_dir = ""
 
     for w in workers:
         sdir = cfg.paths.worker_scratch(w)
@@ -4055,17 +4050,12 @@ def prune_scratch(
             continue
         for dirpath, dirnames, filenames in os.walk(sdir, topdown=True, followlinks=False):
             dp = Path(dirpath)
-            if staged_batches_dir and os.path.normcase(os.path.abspath(str(dp))) == staged_batches_dir:
-                dirnames[:] = []
-                continue
             keep_dirs: list[str] = []
             for d in dirnames:
                 if dp == sdir and (d.lower() == "keep" if os.name == "nt" else d == "keep"):
                     continue
                 sub = dp / d
                 if _is_link_or_junction(sub):
-                    continue
-                if staged_batches_dir and os.path.normcase(os.path.abspath(str(sub))) == staged_batches_dir:
                     continue
                 keep_dirs.append(d)
             dirnames[:] = keep_dirs
@@ -4135,7 +4125,7 @@ def _handoff_artifact_problem_ids(fp: Path) -> list[str]:
         return [cid for p in extract_handoff_problem_ids(fp) if (cid := clean_problem_id(p))]
     ids: list[str] = []
     sib_json = fp.with_suffix(".json")
-    if not _is_link_or_junction(sib_json):
+    if not _is_link_or_junction(sib_json) and sib_json.is_file():
         for p in extract_handoff_problem_ids(sib_json):
             cid = clean_problem_id(p)
             if cid and cid not in ids:
@@ -4146,6 +4136,18 @@ def _handoff_artifact_problem_ids(fp: Path) -> list[str]:
     return ids
 
 
+def _handoff_is_lease_preserved(fp: Path) -> bool:
+    """Return True when `fp` or its sibling `.json` carries `_lease_preserved: true`."""
+    cand = fp if fp.suffix.lower() == ".json" else fp.with_suffix(".json")
+    if _is_link_or_junction(cand) or not cand.is_file():
+        return False
+    try:
+        meta = _loads_strict_json(cand.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return False
+    return bool(isinstance(meta, dict) and meta.get("_lease_preserved"))
+
+
 def prune_merged_artifacts(
     cfg: FleetConfig,
     *,
@@ -4153,91 +4155,96 @@ def prune_merged_artifacts(
     dry_run: bool = False,
     actor: str = "overseer",
 ) -> dict[str, Any]:
-    """Reclaim aged staged `.lean` copies and expired handoff metadata/logs (indexing `done/*.json` first)."""
+    """Single-pass cleanup of aged handoff `.lean`, `.log`, and `.json` files.
+
+    Prunes non-`_lease_preserved` `.lean` files (including `failed/*.lean`) at
+    `older_than_hours`, retains metadata/logs for at least 14 days, protects all IDs
+    referenced by active claim locks or pending/processing handoffs, skips
+    `_lease_preserved` failed artifacts with a warning, and appends `done/*.json` IDs
+    to `done_index.txt` before unlinking.
+    """
     hours = _validate_positive_hours(older_than_hours)
+    meta_hours = max(hours, _MAX_HANDOFF_META_RETENTION_HOURS)
+    if _is_link_or_junction(cfg.paths.handoff_dir) or not cfg.paths.handoff_dir.is_dir():
+        return {
+            "dry_run": dry_run,
+            "older_than_hours": hours,
+            "files": 0,
+            "reclaimed_mb": 0.0,
+            "indexed_ids": 0,
+        }
+
     now = time.time()
     cutoff = now - hours * 3600.0
-    meta_cutoff = now - max(hours, _MAX_HANDOFF_META_RETENTION_HOURS) * 3600.0
+    meta_cutoff = now - meta_hours * 3600.0
     active_refs = _active_referenced_handoff_ids(cfg)
     removed_files = 0
     reclaimed_bytes = 0
+    preserved_skipped: list[str] = []
+    done_candidates: list[tuple[Path, int]] = []
+    done_ids: list[str] = []
 
-    for d in (cfg.paths.handoff_done, cfg.paths.handoff_raced):
-        if not d.is_dir() or _is_link_or_junction(d):
+    targets: tuple[tuple[Path, tuple[str, ...], bool, bool], ...] = (
+        (cfg.paths.handoff_done, (".lean", ".log", ".json"), True, False),
+        (cfg.paths.handoff_raced, (".lean", ".log", ".json"), False, False),
+        (cfg.paths.handoff_failed, (".lean", ".log", ".json"), False, True),
+    )
+
+    for folder, suffixes, is_done, is_failed in targets:
+        if not folder.is_dir() or _is_link_or_junction(folder):
             continue
-        check_active = d == cfg.paths.handoff_raced
-        for fp in d.glob("*.lean"):
+        for fp in sorted(folder.iterdir()):
             if _is_link_or_junction(fp):
+                continue
+            suf = fp.suffix.lower()
+            if suf not in suffixes:
                 continue
             try:
                 st = fp.lstat()
-                if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
-                    continue
-                if check_active and any(pid in active_refs for pid in _handoff_artifact_problem_ids(fp)):
-                    continue
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            eff_cutoff = cutoff if suf == ".lean" else meta_cutoff
+            if st.st_mtime >= eff_cutoff:
+                continue
+            pids = _handoff_artifact_problem_ids(fp)
+            if pids and any(pid in active_refs for pid in pids):
+                continue
+            if is_failed and _handoff_is_lease_preserved(fp):
+                preserved_skipped.append(fp.name)
+                continue
+            if is_done and suf == ".json":
+                done_candidates.append((fp, st.st_size))
+                done_ids.extend(pids)
+            else:
                 reclaimed_bytes += st.st_size
                 removed_files += 1
                 if not dry_run:
-                    fp.unlink(missing_ok=True)
-            except OSError:
-                continue
-
-    for d, patterns in (
-        (cfg.paths.handoff_raced, ("*.json", "*.log")),
-        (cfg.paths.handoff_failed, ("*.json", "*.lean", "*.log")),
-    ):
-        if not d.is_dir() or _is_link_or_junction(d):
-            continue
-        for pat in patterns:
-            for fp in d.glob(pat):
-                if _is_link_or_junction(fp):
-                    continue
-                try:
-                    st = fp.lstat()
-                    if not stat.S_ISREG(st.st_mode) or st.st_mtime >= meta_cutoff:
-                        continue
-                    if any(pid in active_refs for pid in _handoff_artifact_problem_ids(fp)):
-                        continue
-                    reclaimed_bytes += st.st_size
-                    removed_files += 1
-                    if not dry_run:
+                    try:
                         fp.unlink(missing_ok=True)
-                except OSError:
-                    continue
+                    except OSError:
+                        removed_files -= 1
+                        reclaimed_bytes -= st.st_size
 
-    done_dir = cfg.paths.handoff_done
-    if done_dir.is_dir() and not _is_link_or_junction(done_dir):
-        aged_done: list[tuple[Path, int]] = []
-        for fp in done_dir.glob("*.json"):
-            if _is_link_or_junction(fp):
-                continue
-            try:
-                st = fp.lstat()
-                if stat.S_ISREG(st.st_mode) and st.st_mtime < meta_cutoff:
-                    aged_done.append((fp, st.st_size))
-            except OSError:
-                continue
-        if aged_done:
-            if dry_run:
-                removed_files += len(aged_done)
-                reclaimed_bytes += sum(sz for _, sz in aged_done)
-            else:
-                new_ids: list[str] = []
-                for fp, _ in aged_done:
-                    for pid in extract_handoff_problem_ids(fp):
-                        if pid:
-                            new_ids.append(pid)
-                index_ok, _ = append_done_index_ids(cfg, new_ids, timeout_sec=10.0)
-                if index_ok:
-                    for fp, sz in aged_done:
-                        if _is_link_or_junction(fp):
-                            continue
-                        try:
-                            fp.unlink(missing_ok=True)
-                            removed_files += 1
-                            reclaimed_bytes += sz
-                        except OSError:
-                            continue
+    indexed_ids = 0
+    index_ok = True
+    if done_candidates:
+        if dry_run:
+            removed_files += len(done_candidates)
+            reclaimed_bytes += sum(sz for _, sz in done_candidates)
+        else:
+            index_ok, indexed_ids = append_done_index_ids(cfg, done_ids, timeout_sec=10.0)
+            if index_ok:
+                for fp, sz in done_candidates:
+                    if _is_link_or_junction(fp):
+                        continue
+                    try:
+                        fp.unlink(missing_ok=True)
+                        removed_files += 1
+                        reclaimed_bytes += sz
+                    except OSError:
+                        continue
 
     reclaimed_mb = round(reclaimed_bytes / (1024.0 * 1024.0), 2)
     if not dry_run:
@@ -4248,10 +4255,18 @@ def prune_merged_artifacts(
             older_than_hours=hours,
             files=removed_files,
             reclaimed_mb=reclaimed_mb,
+            indexed_ids=indexed_ids,
         )
-    return {
+    result: dict[str, Any] = {
         "dry_run": dry_run,
         "older_than_hours": hours,
         "files": removed_files,
         "reclaimed_mb": reclaimed_mb,
+        "indexed_ids": indexed_ids,
     }
+    if preserved_skipped:
+        result["lease_preserved_skipped"] = len(preserved_skipped)
+        result["warning"] = f"skipped_{len(preserved_skipped)}_lease_preserved_failed_records"
+    if not dry_run and done_candidates and not index_ok:
+        result["warning"] = "skipped_done_json_unlink_due_to_done_index_failure"
+    return result

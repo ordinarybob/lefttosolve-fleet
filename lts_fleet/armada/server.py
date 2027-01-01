@@ -13,6 +13,7 @@ import socket
 import socketserver
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -22,22 +23,38 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from ..config import REDACTED_SENTINEL, reject_json_constant, sanitize_error_for_client
+from ..config import (
+    REDACTED_SENTINEL,
+    redact_mapping,
+    reject_json_constant,
+    sanitize_error_for_client,
+    validate_problem_id,
+)
 from .armada_bus import ArmadaBus
 from .auth import ArmadaAuthManager
 from .contracts import (
     ADMIN_TOKEN_HEADER,
+    ARMADA_PROTOCOL_VERSION,
+    COMPUTE_NODE_ADVISORY_EVENTS,
+    COMPUTE_NODE_SYNC_KINDS,
+    ERR_EVENT_ID_CONFLICT,
+    ERR_EVENT_PENDING,
+    ERR_NODE_REVOKED,
+    HARNESS_SCOPE_PREFIX,
     NODE_TOKEN_HEADER,
-    SERVER_DESK_LEASE_CAP,
+    VALID_CHECK_MODES,
     ArmadaError,
     CrossHarnessForbiddenError,
     NotFoundError,
     ScheduleRequest,
     ScopeDeniedError,
     UnauthorizedError,
+    normalize_capabilities,
     parse_utc_iso,
     utc_now_iso,
+    validate_http_url,
     validate_node_id,
+    validate_protocol_version,
     validate_sha256,
 )
 from .findings import FindingsLedger
@@ -48,19 +65,45 @@ from .store import ArmadaStore
 from .watchdog_engine import WatchdogEngine
 from .waves import WaveMergeWatcher
 
+_ENROLL_MAX_BODY_BYTES: int = 16 * 1024  # 16 KiB
+_SMALL_CONTROL_MAX_BODY_BYTES: int = 64 * 1024  # 64 KiB
+_HEARTBEAT_MAX_BODY_BYTES: int = 1024 * 1024  # 1 MiB
 _DEFAULT_MAX_BODY_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 _RELEASE_MAX_BODY_BYTES: int = 48 * 1024 * 1024  # 48 MiB for optional 32 MiB rescue bundles
 _LARGE_RELEASE_THRESHOLD_BYTES: int = 1024 * 1024  # 1 MiB semaphore gate
+_BODY_READ_DEADLINE_SEC: float = 30.0
+_BODY_READ_CHUNK_BYTES: int = 65536
+_MAX_JSON_DEPTH: int = 64
+_MAX_WARM_ROOTS: int = 512
+_MAX_CONCURRENT_REQUESTS: int = 32
+_REAPER_INTERVAL_SEC: float = 30.0
+_PENDING_HANDOFF_TTL_SEC: float = 300.0
+_SQLITE_INT64_MIN: int = -(1 << 63)
+_SQLITE_INT64_MAX: int = (1 << 63) - 1
 _NON_ADMIN_BUS_KINDS: frozenset[str] = frozenset({"advisory", "skip", "pattern"})
 _RESERVED_BUS_EVENT_PREFIXES: tuple[str, ...] = (
     "wave:",
     "finding:",
     "quota:",
+    "quota-",
     "rescue:",
     "node:",
+    "node_revoked:",
+    "handoff:",
+    "spool-handoff-",
+)
+_RESERVED_HANDOFF_PREFIXES: tuple[str, ...] = (
+    "wave:",
+    "finding:",
+    "quota:",
+    "quota-",
+    "rescue:",
+    "node:",
+    "node_revoked:",
     "handoff:",
 )
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
+_SIGNED_INT_RE = re.compile(r"^-?[0-9]+\Z")
 _NODE_ACTION_RE = re.compile(r"^/v1/armada/nodes/([^/]+)/(revoke|drain)\Z")
 _FINDING_INVALIDATE_RE = re.compile(r"^/v1/armada/findings/([^/]+)/invalidate\Z")
 
@@ -107,27 +150,68 @@ def _parse_finite_float(
     return val
 
 
-def _parse_int(raw: Any, *, default: int | None = None, field: str) -> int:
+def _parse_int(
+    raw: Any,
+    *,
+    default: int | None = None,
+    field: str,
+    lo: int = _SQLITE_INT64_MIN,
+    hi: int = _SQLITE_INT64_MAX,
+) -> int:
     if raw is None:
         if default is not None:
             return default
         raise ValueError(f"{field!r} is required and must be an integer.")
-    if isinstance(raw, bool):
-        raise ValueError(f"{field!r} must be an integer, not bool.")
-    try:
-        return int(raw)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{field!r} must be an integer.") from exc
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"{field!r} must be an integer.")
+    if raw < lo or raw > hi:
+        raise ValueError(f"{field!r} must be between {lo} and {hi}.")
+    return raw
 
 
-def _parse_query_int(qs: dict[str, list[str]], key: str, *, default: int) -> int:
+def _parse_query_int(
+    qs: dict[str, list[str]],
+    key: str,
+    *,
+    default: int,
+    lo: int = _SQLITE_INT64_MIN,
+    hi: int = _SQLITE_INT64_MAX,
+) -> int:
     vals = qs.get(key)
     if not vals or not vals[0].strip():
         return default
-    try:
-        return int(vals[0].strip())
-    except ValueError as exc:
-        raise ValueError(f"Query parameter {key!r} must be an integer.") from exc
+    raw = vals[0].strip()
+    if not _SIGNED_INT_RE.fullmatch(raw) or len(raw) > 22:
+        raise ValueError(f"Query parameter {key!r} must be an integer.")
+    val = int(raw)
+    if val < lo or val > hi:
+        raise ValueError(f"Query parameter {key!r} must be between {lo} and {hi}.")
+    return val
+
+
+def _check_json_depth(obj: Any, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(obj, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ArmadaError(400, "invalid_json", f"JSON nesting exceeds maximum depth of {max_depth}.")
+        if isinstance(cur, dict):
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        elif isinstance(cur, list):
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+
+
+def _is_compute_only_caller(caller: dict[str, Any]) -> bool:
+    if caller.get("auth_type") == "admin":
+        return False
+    scopes = {str(s).strip().lower() for s in caller.get("scopes") or ()}
+    if scopes & {"admin", "coordinator", "solver_host", "hybrid"}:
+        return False
+    return "compute_node" in scopes
 
 
 def _parse_query_str(qs: dict[str, list[str]], key: str) -> str:
@@ -180,7 +264,7 @@ class _ArmadaRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _request_secrets(self) -> tuple[str, ...]:
+    def _request_secrets(self, extra: tuple[str, ...] = ()) -> tuple[str, ...]:
         items = [self.server.admin_token]
         node_tok = (self.headers.get(NODE_TOKEN_HEADER) or "").strip()
         if node_tok:
@@ -188,10 +272,19 @@ class _ArmadaRequestHandler(BaseHTTPRequestHandler):
         adm_tok = (self.headers.get(ADMIN_TOKEN_HEADER) or "").strip()
         if adm_tok:
             items.append(adm_tok)
+        for sec in extra:
+            if sec:
+                items.append(sec)
         return tuple(items)
 
-    def _send_error(self, exc: Exception, *, close_connection: bool = False) -> None:
-        secs = self._request_secrets()
+    def _send_error(
+        self,
+        exc: Exception,
+        *,
+        close_connection: bool = False,
+        extra_secrets: tuple[str, ...] = (),
+    ) -> None:
+        secs = self._request_secrets(extra_secrets)
         if isinstance(exc, ArmadaError):
             payload = exc.to_dict()
             payload["message"] = _scrub_secret_text(payload.get("message", ""), secs)
@@ -242,7 +335,21 @@ class _ArmadaRequestHandler(BaseHTTPRequestHandler):
             "node_id": str(node["node_id"]),
             "role": str(node.get("role") or ""),
             "scopes": sorted(node_scopes),
+            "capabilities": [str(c) for c in node.get("capabilities") or ()],
         }
+
+    @contextmanager
+    def _request_slot(self) -> Iterator[None]:
+        if not self.server._request_sem.acquire(timeout=0.5):
+            raise ArmadaError(
+                503,
+                "server_busy",
+                "Coordinator concurrent request cap reached; retry later.",
+            )
+        try:
+            yield
+        finally:
+            self.server._request_sem.release()
 
     @contextmanager
     def _large_release_slot(self) -> Iterator[None]:
@@ -293,19 +400,29 @@ class _ArmadaRequestHandler(BaseHTTPRequestHandler):
         if length == 0:
             raw = b"{}"
         else:
-            try:
-                raw = self.rfile.read(length)
-            except (TimeoutError, socket.timeout) as exc:
-                raise ArmadaError(408, "request_timeout", "Timed out reading request body.") from exc
-            if len(raw) != length:
-                raise ArmadaError(400, "truncated_body", "Truncated HTTP request body.")
+            deadline = time.monotonic() + _BODY_READ_DEADLINE_SEC
+            chunks: list[bytes] = []
+            remaining = length
+            while remaining > 0:
+                if time.monotonic() >= deadline:
+                    raise ArmadaError(408, "request_timeout", "Timed out reading request body.")
+                try:
+                    part = self.rfile.read(min(remaining, _BODY_READ_CHUNK_BYTES))
+                except (TimeoutError, socket.timeout) as exc:
+                    raise ArmadaError(408, "request_timeout", "Timed out reading request body.") from exc
+                if not part:
+                    raise ArmadaError(400, "truncated_body", "Truncated HTTP request body.")
+                chunks.append(part)
+                remaining -= len(part)
+            raw = b"".join(chunks) if len(chunks) > 1 else chunks[0]
         try:
-            data = json.loads(raw.decode("utf-8"), parse_constant=reject_json_constant)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            data = json.loads(raw, parse_constant=reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             msg = _scrub_secret_text(exc, self._request_secrets())
             raise ArmadaError(400, "invalid_json", f"Invalid JSON body: {msg}") from exc
         if not isinstance(data, dict):
             raise ArmadaError(400, "invalid_json", "JSON request body must be an object.")
+        _check_json_depth(data)
         return data
 
     def _resolve_caller_node_id(self, caller: dict[str, Any], raw_node_id: Any, *, field: str = "node_id") -> str:
@@ -330,538 +447,797 @@ class _ArmadaRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         qs = parse_qs(parsed.query, keep_blank_values=True)
         try:
-            if path == "/v1/armada/topology":
-                self._authorize(("admin", "solver_host", "hybrid"))
-                include_revoked = _parse_query_str(qs, "include_revoked").strip().lower() in ("1", "true", "yes")
-                self._send_json(HTTPStatus.OK, self.server.handle_topology(include_revoked=include_revoked))
-                return
-            if path == "/v1/armada/findings":
-                self._authorize(("admin", "solver_host", "hybrid"))
-                root_id = _parse_query_str(qs, "root_id")
-                state = _parse_query_str(qs, "state")
-                limit = _parse_query_int(qs, "limit", default=200)
-                rows = self.server.findings.list_findings(root_id=root_id, state=state, limit=limit)
-                self._send_json(HTTPStatus.OK, {"ok": True, "findings": rows})
-                return
-            if path == "/v1/armada/waves":
-                self._authorize(("admin", "solver_host", "hybrid"))
-                root_id = _parse_query_str(qs, "root_id")
-                stage = _parse_query_str(qs, "stage")
-                rows = self.server.waves.list_waves(root_id=root_id, stage=stage)
-                self._send_json(HTTPStatus.OK, {"ok": True, "waves": rows})
-                return
-            if path == "/v1/armada/sync":
-                self._authorize(("solver_host", "compute_node", "hybrid", "admin"))
-                since_seq = _parse_query_int(qs, "since_seq", default=0)
-                limit = _parse_query_int(qs, "limit", default=200)
-                res = self.server.bus.sync_since(since_seq=since_seq, limit=limit)
-                self._send_json(HTTPStatus.OK, {"ok": True, **res})
-                return
-            raise NotFoundError(f"Unknown route: GET {path}")
+            with self._request_slot():
+                if path == "/v1/armada/topology":
+                    self._authorize(("admin", "solver_host", "hybrid"))
+                    include_revoked = _parse_query_str(qs, "include_revoked").strip().lower() in ("1", "true", "yes")
+                    self._send_json(HTTPStatus.OK, self.server.handle_topology(include_revoked=include_revoked))
+                    return
+                if path == "/v1/armada/findings":
+                    self._authorize(("admin", "solver_host", "hybrid"))
+                    root_id = _parse_query_str(qs, "root_id")
+                    state = _parse_query_str(qs, "state")
+                    limit = _parse_query_int(qs, "limit", default=200, lo=1, hi=1000)
+                    rows = self.server.findings.list_findings(root_id=root_id, state=state, limit=limit)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "findings": rows})
+                    return
+                if path == "/v1/armada/waves":
+                    self._authorize(("admin", "solver_host", "hybrid"))
+                    root_id = _parse_query_str(qs, "root_id")
+                    stage = _parse_query_str(qs, "stage")
+                    limit = _parse_query_int(qs, "limit", default=200, lo=1, hi=1000)
+                    rows = self.server.waves.list_waves(root_id=root_id, stage=stage, limit=limit)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "waves": rows})
+                    return
+                if path == "/v1/armada/sync":
+                    caller = self._authorize(("solver_host", "compute_node", "hybrid", "admin"))
+                    since_seq = _parse_query_int(qs, "since_seq", default=0, lo=0)
+                    limit = _parse_query_int(qs, "limit", default=200, lo=1, hi=1000)
+                    if _is_compute_only_caller(caller):
+                        def _compute_filter(ev: dict[str, Any]) -> bool:
+                            if ev.get("kind") in COMPUTE_NODE_SYNC_KINDS:
+                                return True
+                            if ev.get("kind") == "advisory":
+                                pl = ev.get("payload")
+                                if isinstance(pl, dict) and pl.get("event") in COMPUTE_NODE_ADVISORY_EVENTS:
+                                    return True
+                            return False
+                        res = self.server.bus.sync_since(
+                            since_seq=since_seq,
+                            limit=limit,
+                            event_filter=_compute_filter,
+                        )
+                    else:
+                        res = self.server.bus.sync_since(since_seq=since_seq, limit=limit)
+                    self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                    return
+                raise NotFoundError(f"Unknown route: GET {path}")
         except Exception as exc:
-            self._send_error(exc, close_connection=isinstance(exc, (UnauthorizedError, ScopeDeniedError)))
+            close_on_err = isinstance(exc, (UnauthorizedError, ScopeDeniedError)) or (
+                isinstance(exc, ArmadaError) and exc.status_code == 503
+            )
+            self._send_error(exc, close_connection=close_on_err)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         close_on_err = False
+        extra_secrets: tuple[str, ...] = ()
         try:
-            if path == "/v1/armada/enroll":
-                body = self._read_json_body()
-                caps = body.get("capabilities", ())
-                if not isinstance(caps, (list, tuple)):
-                    raise ValueError("'capabilities' must be a list.")
-                res = self.server.auth.enroll_node(
-                    body.get("code", ""),
-                    body.get("node_id", ""),
-                    url=str(body.get("url") or ""),
-                    capabilities=caps,
-                    ram_total_gb=_parse_finite_float(
-                        body.get("ram_total_gb"), default=0.0, field="ram_total_gb", lo=0.0, hi=1e9
-                    ),
-                    cpu_cores=_parse_int(body.get("cpu_cores"), default=0, field="cpu_cores"),
-                    toolchain_sha256=str(body.get("toolchain_sha256") or ""),
-                )
-                self._send_json(HTTPStatus.OK, {"ok": True, **res})
-                return
-
-            if path == "/v1/armada/join-codes":
-                caller = self._authorize(("admin",))
-                body = self._read_json_body()
-                scopes = body.get("scopes", ())
-                if not isinstance(scopes, (list, tuple)):
-                    raise ValueError("'scopes' must be a list.")
-                res = self.server.auth.create_join_code(
-                    body.get("node_id", ""),
-                    str(body.get("role") or ""),
-                    scopes,
-                    ttl_sec=_parse_int(body.get("ttl_sec"), default=900, field="ttl_sec"),
-                    created_by=str(body.get("created_by") or caller["node_id"]),
-                )
-                self._send_json(HTTPStatus.OK, {"ok": True, **res})
-                return
-
-            node_match = _NODE_ACTION_RE.fullmatch(path)
-            if node_match is not None:
-                self._authorize(("admin",))
-                body = self._read_json_body()
-                node_id = unquote(node_match.group(1))
-                action = node_match.group(2)
-                if action == "revoke":
-                    res = self.server.auth.revoke_node(node_id, reason=str(body.get("reason") or ""))
-                else:
-                    draining = _parse_bool(body.get("draining"), default=True, field="draining")
-                    res = self.server.auth.set_node_draining(node_id, draining=draining)
-                self._send_json(HTTPStatus.OK, res)
-                return
-
-            if path == "/v1/armada/heartbeat":
-                caller = self._authorize(("solver_host", "compute_node", "hybrid"))
-                body = self._read_json_body()
-                nid = self._resolve_caller_node_id(caller, body.get("node_id"))
-                res = self.server.handle_heartbeat(nid, body)
-                self._send_json(HTTPStatus.OK, res)
-                return
-
-            if path == "/v1/armada/schedule":
-                caller = self._authorize(("solver_host", "hybrid"))
-                body = self._read_json_body()
-                nid = self._resolve_caller_node_id(caller, body.get("node_id"))
-                candidates = body.get("candidates", [])
-                if not isinstance(candidates, list):
-                    raise ValueError("'candidates' must be a list.")
-                quota_groups = body.get("quota_groups")
-                if quota_groups is not None and not isinstance(quota_groups, list):
-                    raise ValueError("'quota_groups' must be a list or null.")
-                req = ScheduleRequest(
-                    node_id=nid,
-                    worker_id=str(body.get("worker_id") or ""),
-                    harness=str(body.get("harness") or ""),
-                    account_group=str(body.get("account_group") or ""),
-                    pool_tier=str(body.get("pool_tier") or "any"),
-                    limit=_parse_int(body.get("limit"), default=10, field="limit"),
-                )
-                resp = self.server.scheduler.schedule_targets(req, candidates, quota_groups=quota_groups)
-                prefix_sha = resp.packet_prefix_sha256
-                if "static_rules_text" in body or "patterns_text" in body:
-                    pkt = self.server.packets.assemble_packet(
-                        problem_id="",
-                        worker_id=req.worker_id,
-                        harness=req.harness,
-                        static_rules_text=str(body.get("static_rules_text") or ""),
-                        patterns_text=str(body.get("patterns_text") or ""),
-                        dynamic_context=str(body.get("dynamic_context") or ""),
+            with self._request_slot():
+                if path == "/v1/armada/enroll":
+                    body = self._read_json_body(max_bytes=_ENROLL_MAX_BODY_BYTES)
+                    join_code = body.get("code", "")
+                    if isinstance(join_code, str) and join_code.strip():
+                        extra_secrets = (join_code.strip(),)
+                    caps = body.get("capabilities", ())
+                    if not isinstance(caps, (list, tuple)):
+                        raise ValueError("'capabilities' must be a list.")
+                    res = self.server.auth.enroll_node(
+                        join_code,
+                        body.get("node_id", ""),
+                        url=str(body.get("url") or ""),
+                        capabilities=caps,
+                        ram_total_gb=_parse_finite_float(
+                            body.get("ram_total_gb"), default=0.0, field="ram_total_gb", lo=0.0, hi=1e9
+                        ),
+                        cpu_cores=_parse_int(body.get("cpu_cores"), default=0, field="cpu_cores", lo=0),
+                        toolchain_sha256=str(body.get("toolchain_sha256") or ""),
+                        protocol_version=body.get("protocol_version"),
+                        allow_insecure_http=self.server.allow_insecure_node_urls,
                     )
-                    prefix_sha = pkt.prefix_sha256
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
+                    self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                    return
+
+                if path == "/v1/armada/join-codes":
+                    caller = self._authorize(("admin",))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES)
+                    scopes = body.get("scopes", ())
+                    if not isinstance(scopes, (list, tuple)):
+                        raise ValueError("'scopes' must be a list.")
+                    res = self.server.auth.create_join_code(
+                        body.get("node_id", ""),
+                        str(body.get("role") or ""),
+                        scopes,
+                        ttl_sec=_parse_int(body.get("ttl_sec"), default=900, field="ttl_sec", lo=60, hi=86400),
+                        created_by=str(body.get("created_by") or caller["node_id"]),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                    return
+
+                node_match = _NODE_ACTION_RE.fullmatch(path)
+                if node_match is not None:
+                    self._authorize(("admin",))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES)
+                    node_id = unquote(node_match.group(1))
+                    action = node_match.group(2)
+                    if action == "revoke":
+                        res = self.server.auth.revoke_node(node_id, reason=str(body.get("reason") or ""))
+                    else:
+                        draining = _parse_bool(body.get("draining"), default=True, field="draining")
+                        res = self.server.auth.set_node_draining(node_id, draining=draining)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/v1/armada/heartbeat":
+                    caller = self._authorize(("solver_host", "compute_node", "hybrid"))
+                    body = self._read_json_body(max_bytes=_HEARTBEAT_MAX_BODY_BYTES)
+                    nid = self._resolve_caller_node_id(caller, body.get("node_id"))
+                    res = self.server.handle_heartbeat(nid, body)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/v1/armada/schedule":
+                    caller = self._authorize(("solver_host", "hybrid"))
+                    body = self._read_json_body()
+                    nid = self._resolve_caller_node_id(caller, body.get("node_id"))
+                    candidates = body.get("candidates", [])
+                    if not isinstance(candidates, list):
+                        raise ValueError("'candidates' must be a list.")
+                    quota_groups = body.get("quota_groups")
+                    if quota_groups is not None and not isinstance(quota_groups, list):
+                        raise ValueError("'quota_groups' must be a list or null.")
+                    req = ScheduleRequest(
+                        node_id=nid,
+                        worker_id=str(body.get("worker_id") or ""),
+                        harness=str(body.get("harness") or ""),
+                        account_group=str(body.get("account_group") or ""),
+                        pool_tier=str(body.get("pool_tier") or "any"),
+                        limit=_parse_int(body.get("limit"), default=10, field="limit", lo=0, hi=1000),
+                    )
+                    resp = self.server.scheduler.schedule_targets(req, candidates, quota_groups=quota_groups)
+                    prefix_sha = resp.packet_prefix_sha256
+                    raw_psha = body.get("prefix_sha256")
+                    if isinstance(raw_psha, str) and raw_psha.strip():
+                        prefix_sha = validate_sha256(raw_psha)
+                    elif "static_rules_text" in body or "patterns_text" in body:
+                        pkt = self.server.packets.assemble_packet(
+                            problem_id="",
+                            worker_id=req.worker_id,
+                            harness=req.harness,
+                            static_rules_text=str(body.get("static_rules_text") or ""),
+                            patterns_text=str(body.get("patterns_text") or ""),
+                            dynamic_context=str(body.get("dynamic_context") or ""),
+                        )
+                        prefix_sha = pkt.prefix_sha256
+                    out_payload: dict[str, Any] = {
                         "ok": True,
                         "targets": resp.targets,
                         "shifted_tiers": resp.shifted_tiers,
                         "packet_prefix_sha256": prefix_sha,
-                    },
-                )
-                return
+                    }
+                    if resp.reason:
+                        out_payload["reason"] = resp.reason
+                    self._send_json(HTTPStatus.OK, out_payload)
+                    return
 
-            if path == "/v1/armada/claims/acquire":
-                caller = self._authorize(("solver_host", "hybrid"))
-                body = self._read_json_body()
-                nid = self._resolve_caller_node_id(caller, body.get("node_id"))
-                start_id = _parse_int(body.get("start_id"), field="start_id")
-                res = self.server.scheduler.acquire_claim(
-                    str(body.get("problem_id") or ""),
-                    node_id=nid,
-                    worker_id=str(body.get("worker_id") or ""),
-                    harness=str(body.get("harness") or ""),
-                    account_group=str(body.get("account_group") or ""),
-                    pool_name=str(body.get("pool_name") or ""),
-                    start_id=start_id,
-                    root_id=str(body.get("root_id") or ""),
-                    depth=_parse_int(body.get("depth"), default=0, field="depth"),
-                    lease_sec=_parse_int(body.get("lease_sec"), default=120, field="lease_sec"),
-                    request_desk_lease=_parse_bool(
-                        body.get("request_desk_lease"), default=True, field="request_desk_lease"
-                    ),
-                )
-                self._send_json(HTTPStatus.OK, {"ok": True, **res})
-                return
-
-            if path == "/v1/armada/claims/heartbeat":
-                caller = self._authorize(("solver_host", "hybrid"))
-                body = self._read_json_body()
-                is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
-                caller_nid = "" if is_admin else str(caller["node_id"])
-                res = self.server.scheduler.heartbeat_claim(
-                    str(body.get("problem_id") or ""),
-                    str(body.get("worker_id") or ""),
-                    _parse_int(body.get("start_id"), field="start_id"),
-                    lease_sec=_parse_int(body.get("lease_sec"), default=120, field="lease_sec"),
-                    caller_node_id=caller_nid,
-                    is_admin=is_admin,
-                )
-                self._send_json(HTTPStatus.OK, res)
-                return
-
-            if path == "/v1/armada/claims/release":
-                caller = self._authorize(("solver_host", "hybrid"))
-                is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
-                caller_nid = "" if is_admin else str(caller["node_id"])
-                with self._large_release_slot():
-                    body = self._read_json_body(max_bytes=_RELEASE_MAX_BODY_BYTES)
-                    rescue_bundle = body.get("rescue_bundle")
-                    if rescue_bundle is not None:
-                        if not isinstance(rescue_bundle, dict):
-                            raise ValueError("'rescue_bundle' must be a dict or null.")
-                        if self.server.rescue_dir is None:
-                            raise ArmadaError(
-                                503,
-                                "rescue_dir_unconfigured",
-                                "Coordinator rescue_dir is not configured.",
+                if path == "/v1/armada/claims/acquire":
+                    caller = self._authorize(("solver_host", "hybrid"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES)
+                    nid = self._resolve_caller_node_id(caller, body.get("node_id"))
+                    req_harness = str(body.get("harness") or "").strip().lower()
+                    is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
+                    if not is_admin:
+                        allowed_harnesses = {
+                            s[len(HARNESS_SCOPE_PREFIX):]
+                            for s in caller.get("scopes") or ()
+                            if s.startswith(HARNESS_SCOPE_PREFIX)
+                        }
+                        if allowed_harnesses and req_harness not in allowed_harnesses:
+                            raise CrossHarnessForbiddenError(
+                                f"Node {nid!r} is not authorized to acquire claims for harness {req_harness!r}."
                             )
-                    res = self.server.scheduler.release_claim(
+                    start_id = _parse_int(body.get("start_id"), field="start_id", lo=1)
+                    res = self.server.scheduler.acquire_claim(
+                        str(body.get("problem_id") or ""),
+                        node_id=nid,
+                        worker_id=str(body.get("worker_id") or ""),
+                        harness=req_harness,
+                        account_group=str(body.get("account_group") or ""),
+                        pool_name=str(body.get("pool_name") or ""),
+                        start_id=start_id,
+                        root_id=str(body.get("root_id") or ""),
+                        depth=_parse_int(body.get("depth"), default=0, field="depth", lo=0),
+                        lease_sec=_parse_int(body.get("lease_sec"), default=120, field="lease_sec", lo=10, hi=86400),
+                        request_desk_lease=_parse_bool(
+                            body.get("request_desk_lease"), default=True, field="request_desk_lease"
+                        ),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                    return
+
+                if path == "/v1/armada/claims/heartbeat":
+                    caller = self._authorize(("solver_host", "hybrid"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES)
+                    is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
+                    caller_nid = "" if is_admin else str(caller["node_id"])
+                    exp_nid = str(body.get("node_id") or "").strip() if is_admin else ""
+                    since_raw = body.get("since_seq")
+                    since_seq = _parse_int(since_raw, default=None, field="since_seq", lo=0) if since_raw is not None else None
+                    res = self.server.scheduler.heartbeat_claim(
                         str(body.get("problem_id") or ""),
                         str(body.get("worker_id") or ""),
-                        _parse_int(body.get("start_id"), field="start_id"),
-                        outcome=str(body.get("outcome") or "released"),
-                        rescue_bundle=rescue_bundle,
-                        rescue_dir=self.server.rescue_dir,
+                        _parse_int(body.get("start_id"), field="start_id", lo=1),
+                        lease_sec=_parse_int(body.get("lease_sec"), default=120, field="lease_sec", lo=10, hi=86400),
                         caller_node_id=caller_nid,
+                        expected_node_id=exp_nid,
+                        since_seq=since_seq,
                         is_admin=is_admin,
                     )
-                self._send_json(HTTPStatus.OK, res)
-                return
+                    self._send_json(HTTPStatus.OK, res)
+                    return
 
-            if path == "/v1/armada/dispatch/compute":
-                self._authorize(("solver_host", "hybrid"))
-                body = self._read_json_body()
-                op = str(body.get("op") or "").strip()
-                if not op:
-                    raise ValueError("'op' is required.")
-                chosen = self.server.scheduler.select_compute_node(
-                    op,
-                    root_id=str(body.get("root_id") or ""),
-                    toolchain_sha256=str(body.get("toolchain_sha256") or ""),
-                    preferred_node_id=str(body.get("preferred_node_id") or ""),
-                )
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "node": chosen,
-                        "op": op,
-                        "warm_hit": bool(chosen.get("warm_hit")),
-                        "required_capability": str(chosen.get("required_capability") or ""),
-                    },
-                )
-                return
+                if path == "/v1/armada/claims/release":
+                    caller = self._authorize(("solver_host", "hybrid"))
+                    is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
+                    caller_nid = "" if is_admin else str(caller["node_id"])
+                    with self._large_release_slot():
+                        body = self._read_json_body(max_bytes=_RELEASE_MAX_BODY_BYTES)
+                        exp_nid = str(body.get("node_id") or "").strip() if is_admin else ""
+                        rescue_bundle = body.get("rescue_bundle")
+                        if rescue_bundle is not None:
+                            if not isinstance(rescue_bundle, dict):
+                                raise ValueError("'rescue_bundle' must be a dict or null.")
+                            if self.server.rescue_dir is None:
+                                raise ArmadaError(
+                                    503,
+                                    "rescue_dir_unconfigured",
+                                    "Coordinator rescue_dir is not configured.",
+                                )
+                        res = self.server.scheduler.release_claim(
+                            str(body.get("problem_id") or ""),
+                            str(body.get("worker_id") or ""),
+                            _parse_int(body.get("start_id"), field="start_id", lo=1),
+                            outcome=str(body.get("outcome") or "released"),
+                            rescue_bundle=rescue_bundle,
+                            rescue_dir=self.server.rescue_dir,
+                            event_id=str(body.get("event_id") or ""),
+                            caller_node_id=caller_nid,
+                            expected_node_id=exp_nid,
+                            is_admin=is_admin,
+                        )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
 
-            if path == "/v1/armada/handoff":
-                caller = self._authorize(("solver_host", "hybrid"))
-                body = self._read_json_body()
-                nid = self._resolve_caller_node_id(caller, body.get("node_id"))
-                pid = str(body.get("problem_id") or "").strip()
-                if not pid:
-                    raise ValueError("'problem_id' must be non-empty.")
-                digest = validate_sha256(body.get("sha256", ""))
-                pl = body.get("payload")
-                if pl is not None and not isinstance(pl, dict):
-                    raise ValueError("'payload' must be a dict or null.")
-                ev_id = str(body.get("event_id") or "").strip() or f"handoff:{pid}:{digest}:{secrets.token_hex(6)}"
-                handoff_body = {
-                    "event_id": ev_id,
-                    "problem_id": pid,
-                    "sha256": digest,
-                    "node_id": nid,
-                    "payload": dict(pl) if pl is not None else {},
-                }
-                ev_harness = str((pl or {}).get("harness") or "").strip().lower() if isinstance(pl, dict) else ""
-                ev_payload = {
-                    "event": "handoff",
-                    "node_id": nid,
-                    "sha256": digest,
-                    "payload": handoff_body["payload"],
-                }
-                ev_payload_json = json.dumps(ev_payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
-                now_iso = utc_now_iso()
-                with self.server.store.transaction(immediate=True) as conn:
-                    cur = conn.execute(
-                        "INSERT OR IGNORE INTO bus_events "
-                        "(event_id, kind, harness, problem_id, payload_json, created_at) "
-                        "VALUES (?, 'advisory', ?, ?, ?, ?)",
-                        (ev_id, ev_harness, pid, ev_payload_json, now_iso),
+                if path == "/v1/armada/dispatch/compute":
+                    self._authorize(("solver_host", "hybrid"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES)
+                    op = str(body.get("op") or "").strip()
+                    if not op:
+                        raise ValueError("'op' is required.")
+                    chosen = self.server.scheduler.select_compute_node(
+                        op,
+                        root_id=str(body.get("root_id") or ""),
+                        toolchain_sha256=str(body.get("toolchain_sha256") or ""),
+                        preferred_node_id=str(body.get("preferred_node_id") or ""),
                     )
-                    is_new = cur.rowcount == 1
-                    row = conn.execute(
-                        "SELECT seq, event_id, kind, harness, problem_id, payload_json, created_at "
-                        "FROM bus_events WHERE event_id = ?",
-                        (ev_id,),
-                    ).fetchone()
-                assert row is not None
-                try:
-                    stored_pl = json.loads(row["payload_json"]) if row["payload_json"] else {}
-                except (ValueError, TypeError):
-                    stored_pl = {}
-                ev = {
-                    "seq": int(row["seq"]),
-                    "event_id": str(row["event_id"]),
-                    "kind": str(row["kind"]),
-                    "harness": str(row["harness"]),
-                    "problem_id": str(row["problem_id"]),
-                    "payload": stored_pl if isinstance(stored_pl, dict) else {},
-                    "created_at": str(row["created_at"]),
-                }
-                handler_res: Any = None
-                if is_new and self.server.handoff_handler is not None:
-                    try:
-                        handler_res = self.server.handoff_handler(handoff_body)
-                    except Exception:
-                        with self.server.store.transaction(immediate=True) as conn:
-                            conn.execute("DELETE FROM bus_events WHERE event_id = ?", (ev_id,))
-                        raise
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "node": chosen,
+                            "op": op,
+                            "warm_hit": bool(chosen.get("warm_hit")),
+                            "required_capability": str(chosen.get("required_capability") or ""),
+                        },
+                    )
+                    return
+
+                if path == "/v1/armada/handoff":
+                    caller = self._authorize(("solver_host", "hybrid"))
+                    body = self._read_json_body()
+                    is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
+                    nid = self._resolve_caller_node_id(caller, body.get("node_id"))
+                    pid = validate_problem_id(str(body.get("problem_id") or ""))
+                    digest = validate_sha256(body.get("sha256", ""))
+                    pl = body.get("payload")
+                    if pl is not None and not isinstance(pl, dict):
+                        raise ValueError("'payload' must be a dict or null.")
+                    clean_pl = redact_mapping(pl) if pl is not None else {}
+                    raw_ev_id = str(body.get("event_id") or "").strip()
+                    if raw_ev_id and not is_admin:
+                        ev_low = raw_ev_id.lower()
+                        if any(ev_low.startswith(prefix) for prefix in _RESERVED_HANDOFF_PREFIXES):
+                            raise ScopeDeniedError(
+                                f"Event id prefix in {raw_ev_id!r} is reserved for coordinator/admin."
+                            )
+                    ev_id = raw_ev_id or f"handoff:{pid}:{digest}:{secrets.token_hex(6)}"
+                    ev_harness = str(clean_pl.get("harness") or "").strip().lower()
+                    handoff_body = {
+                        "event_id": ev_id,
                         "problem_id": pid,
                         "sha256": digest,
                         "node_id": nid,
-                        "event": ev,
-                        "deduplicated": not is_new,
-                        "result": handler_res,
-                    },
-                )
-                return
+                        "payload": clean_pl,
+                    }
+                    ev_payload = {
+                        "event": "handoff",
+                        "node_id": nid,
+                        "sha256": digest,
+                        "payload": clean_pl,
+                    }
+                    ev_payload_json = json.dumps(ev_payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
+                    now_iso = utc_now_iso()
+                    deduped = False
+                    stored_result: Any = None
+                    bus_seq = 0
+                    with self.server.store.transaction(immediate=True) as conn:
+                        existing_rcpt = conn.execute(
+                            "SELECT * FROM handoff_receipts WHERE event_id = ?",
+                            (ev_id,),
+                        ).fetchone()
+                        if existing_rcpt is not None:
+                            if (
+                                str(existing_rcpt["problem_id"]) != pid
+                                or str(existing_rcpt["sha256"]) != digest
+                                or str(existing_rcpt["node_id"]) != nid
+                            ):
+                                raise ArmadaError(
+                                    409,
+                                    ERR_EVENT_ID_CONFLICT,
+                                    f"event_id {ev_id!r} is already bound to a different handoff.",
+                                )
+                            rcpt_status = str(existing_rcpt["status"])
+                            if rcpt_status == "pending":
+                                upd_dt = parse_utc_iso(str(existing_rcpt["updated_at"] or ""))
+                                stale_pending = (
+                                    upd_dt is not None
+                                    and (datetime.now(timezone.utc) - upd_dt).total_seconds() >= _PENDING_HANDOFF_TTL_SEC
+                                )
+                                if stale_pending:
+                                    conn.execute(
+                                        "UPDATE handoff_receipts SET updated_at = ?, harness = ?, payload_json = ? "
+                                        "WHERE event_id = ? AND status = 'pending'",
+                                        (now_iso, ev_harness, ev_payload_json, ev_id),
+                                    )
+                                else:
+                                    raise ArmadaError(
+                                        503,
+                                        ERR_EVENT_PENDING,
+                                        f"Handoff {ev_id!r} is still in progress; retry shortly.",
+                                    )
+                            else:
+                                deduped = True
+                                bus_seq = int(existing_rcpt["bus_seq"] or 0)
+                                if existing_rcpt["result_json"]:
+                                    try:
+                                        stored_result = json.loads(existing_rcpt["result_json"])
+                                    except (ValueError, TypeError):
+                                        stored_result = None
+                        else:
+                            if not is_admin:
+                                bus_collision = conn.execute(
+                                    "SELECT seq FROM bus_events WHERE event_id = ?",
+                                    (ev_id,),
+                                ).fetchone()
+                                if bus_collision is not None:
+                                    raise ArmadaError(
+                                        409,
+                                        ERR_EVENT_ID_CONFLICT,
+                                        f"event_id {ev_id!r} collides with an existing bus event.",
+                                    )
+                            conn.execute(
+                                """
+                                INSERT INTO handoff_receipts (
+                                    event_id, problem_id, sha256, node_id, harness, payload_json,
+                                    status, result_json, bus_seq, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', 0, ?, ?)
+                                """,
+                                (ev_id, pid, digest, nid, ev_harness, ev_payload_json, now_iso, now_iso),
+                            )
 
-            if path == "/v1/armada/acceptance/record":
-                caller = self._authorize(("compute_node", "coordinator", "hybrid", "admin"))
-                body = self._read_json_body()
-                verifier_nid = self._resolve_caller_node_id(
-                    caller,
-                    body.get("verifier_node_id"),
-                    field="verifier_node_id",
-                )
-                diagnostics = body.get("diagnostics", ())
-                if not isinstance(diagnostics, (list, tuple)):
-                    raise ValueError("'diagnostics' must be a list.")
-                can_update_receipt = caller["auth_type"] == "admin" or bool(
-                    {"coordinator", "admin"} & set(caller.get("scopes") or ())
-                )
-                receipt: dict[str, Any] | None = None
-                submitted_at = ""
-                if can_update_receipt:
-                    raw_receipt = body.get("submit_receipt")
-                    if raw_receipt is not None and not isinstance(raw_receipt, dict):
-                        raise ValueError("'submit_receipt' must be a dict or null.")
-                    receipt = raw_receipt
-                    submitted_at = str(body.get("submitted_at") or "")
-                rec = self.server.store.record_acceptance(
-                    str(body.get("problem_id") or ""),
-                    str(body.get("sha256") or ""),
-                    verdict=str(body.get("verdict") or ""),
-                    axioms_clean=_parse_bool(body.get("axioms_clean"), default=False, field="axioms_clean"),
-                    verifier_node_id=verifier_nid,
-                    check_mode=str(body.get("check_mode") or "full"),
-                    elapsed_sec=_parse_finite_float(
-                        body.get("elapsed_sec"), default=0.0, field="elapsed_sec", lo=0.0, hi=1e9
-                    ),
-                    diagnostics=diagnostics,
-                    submitted_at=submitted_at,
-                    submit_receipt=receipt,
-                    allow_receipt_update=can_update_receipt,
-                )
-                self._send_json(HTTPStatus.OK, {"ok": True, "record": rec})
-                return
-
-            if path == "/v1/armada/submit-atomic":
-                self._authorize(("coordinator", "admin"))
-                body = self._read_json_body()
-                pairs = _extract_submit_pairs(body)
-                records = self.server.scheduler.assert_verified_artifacts(pairs)
-                submit_res: Any = None
-                if self.server.submit_handler is not None:
-                    submit_res = self.server.submit_handler(body, records)
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "verified_count": len(records),
-                        "records": records,
-                        "result": submit_res,
-                    },
-                )
-                return
-
-            if path == "/v1/armada/findings":
-                caller = self._authorize(("solver_host", "hybrid", "admin"))
-                body = self._read_json_body()
-                author_nid = self._resolve_caller_node_id(
-                    caller,
-                    body.get("author_node_id"),
-                    field="author_node_id",
-                )
-                depends_on = body.get("depends_on", ())
-                if not isinstance(depends_on, (list, tuple)):
-                    raise ValueError("'depends_on' must be a list.")
-                rec = self.server.findings.add_finding(
-                    str(body.get("root_id") or ""),
-                    str(body.get("problem_id") or ""),
-                    str(body.get("kind") or ""),
-                    str(body.get("summary") or ""),
-                    evidence_sha256=str(body.get("evidence_sha256") or ""),
-                    author_node_id=author_nid,
-                    author_harness=str(body.get("author_harness") or ""),
-                    depends_on=depends_on,
-                )
-                self._send_json(HTTPStatus.OK, {"ok": True, "finding": rec})
-                return
-
-            inv_match = _FINDING_INVALIDATE_RE.fullmatch(path)
-            if inv_match is not None:
-                self._authorize(("solver_host", "hybrid", "admin"))
-                body = self._read_json_body()
-                finding_id = unquote(inv_match.group(1))
-                res = self.server.findings.invalidate_finding(
-                    finding_id,
-                    reason=str(body.get("reason") or ""),
-                )
-                self._send_json(HTTPStatus.OK, {"ok": True, **res})
-                return
-
-            if path == "/v1/armada/waves/sync":
-                self._authorize(("coordinator", "admin"))
-                body = self._read_json_body()
-                merged = body.get("merged_problem_ids")
-                if not isinstance(merged, (list, tuple)):
-                    raise ValueError("'merged_problem_ids' must be a list.")
-                updated_ids = self.server.waves.sync_with_upstream_commits(
-                    {str(p) for p in merged},
-                    upstream_sha=str(body.get("upstream_sha") or ""),
-                )
-                self._send_json(HTTPStatus.OK, {"ok": True, "merged_wave_ids": updated_ids})
-                return
-
-            if path == "/v1/armada/bus/publish":
-                caller = self._authorize(("solver_host", "hybrid", "admin"))
-                body = self._read_json_body()
-                is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
-                kind = str(body.get("kind") or "").strip().lower()
-                event_id = str(body.get("event_id") or "").strip()
-                if not is_admin:
-                    if kind not in _NON_ADMIN_BUS_KINDS:
-                        raise ScopeDeniedError(
-                            f"Non-admin callers may only publish bus kinds {sorted(_NON_ADMIN_BUS_KINDS)}, got {kind!r}."
+                    if deduped:
+                        with self.server.store.transaction(immediate=False) as conn:
+                            row = conn.execute(
+                                "SELECT seq, event_id, kind, harness, problem_id, payload_json, created_at "
+                                "FROM bus_events WHERE event_id = ?",
+                                (ev_id,),
+                            ).fetchone()
+                        if row is not None:
+                            try:
+                                stored_pl = json.loads(row["payload_json"]) if row["payload_json"] else {}
+                            except (ValueError, TypeError):
+                                stored_pl = {}
+                            ev = {
+                                "seq": int(row["seq"]),
+                                "event_id": str(row["event_id"]),
+                                "kind": str(row["kind"]),
+                                "harness": str(row["harness"]),
+                                "problem_id": str(row["problem_id"]),
+                                "payload": stored_pl if isinstance(stored_pl, dict) else {},
+                                "created_at": str(row["created_at"]),
+                            }
+                        else:
+                            ev = {
+                                "seq": bus_seq,
+                                "event_id": ev_id,
+                                "kind": "advisory",
+                                "harness": ev_harness,
+                                "problem_id": pid,
+                                "payload": ev_payload,
+                                "created_at": now_iso,
+                            }
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "ok": True,
+                                "problem_id": pid,
+                                "sha256": digest,
+                                "node_id": nid,
+                                "event": ev,
+                                "deduplicated": True,
+                                "result": stored_result,
+                            },
                         )
-                    ev_low = event_id.lower()
-                    if any(ev_low.startswith(prefix) for prefix in _RESERVED_BUS_EVENT_PREFIXES):
-                        raise ScopeDeniedError(
-                            f"Event id prefix in {event_id!r} is reserved for coordinator/admin."
+                        return
+
+                    handler_res: Any = None
+                    try:
+                        if self.server.handoff_handler is not None:
+                            handler_res = self.server.handoff_handler(handoff_body)
+                    except Exception:
+                        with self.server.store.transaction(immediate=True) as conn:
+                            conn.execute(
+                                "DELETE FROM handoff_receipts WHERE event_id = ? AND status = 'pending'",
+                                (ev_id,),
+                            )
+                        raise
+
+                    done_iso = utc_now_iso()
+                    try:
+                        safe_res = redact_mapping(handler_res) if isinstance(handler_res, (dict, list)) else handler_res
+                        result_json = (
+                            json.dumps(safe_res, separators=(",", ":"), allow_nan=False)
+                            if safe_res is not None
+                            else ""
                         )
-                pl = body.get("payload")
-                if pl is not None and not isinstance(pl, dict):
-                    raise ValueError("'payload' must be a dict or null.")
-                ev = self.server.bus.publish(
-                    kind,
-                    event_id=event_id,
-                    harness=str(body.get("harness") or ""),
-                    problem_id=str(body.get("problem_id") or ""),
-                    payload=pl,
-                )
-                self._send_json(HTTPStatus.OK, {"ok": True, "event": ev})
-                return
-
-            if path == "/v1/armada/quota/report":
-                caller = self._authorize(("solver_host", "hybrid", "admin"))
-                body = self._read_json_body()
-                raw_rep = body.get("reported_by_node_id")
-                if caller["auth_type"] == "node":
-                    rep_nid = self._resolve_caller_node_id(caller, raw_rep, field="reported_by_node_id")
-                else:
-                    rep_nid = str(raw_rep or "").strip()
-                cooldown_sec = _parse_finite_float(
-                    body.get("cooldown_sec"),
-                    default=None,
-                    field="cooldown_sec",
-                    lo=1.0,
-                    hi=7.0 * 86400.0,
-                )
-                rec = self.server.provider_pool.report_quota_cooldown(
-                    str(body.get("account_group") or ""),
-                    str(body.get("harness") or ""),
-                    cooldown_sec,
-                    reason=str(body.get("reason") or ""),
-                    reported_by_node_id=rep_nid,
-                )
-                self._send_json(HTTPStatus.OK, {"ok": True, "quota_group": rec})
-                return
-
-            if path == "/v1/armada/quota/clear":
-                self._authorize(("solver_host", "hybrid", "admin"))
-                body = self._read_json_body()
-                rec = self.server.provider_pool.clear_quota_cooldown(str(body.get("account_group") or ""))
-                self._send_json(HTTPStatus.OK, {"ok": True, "quota_group": rec})
-                return
-
-            if path == "/v1/armada/watchdog/decision":
-                caller = self._authorize(("solver_host", "hybrid", "admin"))
-                body = self._read_json_body()
-                caller_harness = str(body.get("caller_harness") or "").strip().lower()
-                is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
-                if not is_admin:
-                    caller_scopes = {str(s).strip().lower() for s in caller.get("scopes", ())}
-                    has_scope = bool(caller_harness) and f"harness:{caller_harness}" in caller_scopes
-                    has_claim = self.server._node_has_active_harness_claim(
-                        str(caller["node_id"]), caller_harness
+                    except (TypeError, ValueError, RecursionError):
+                        safe_res = {"ok": True, "unserializable_result": True}
+                        result_json = json.dumps(safe_res, separators=(",", ":"))
+                    try:
+                        with self.server.store.transaction(immediate=True) as conn:
+                            seq = self.server.store.insert_bus_event(
+                                conn,
+                                event_id=ev_id,
+                                kind="advisory",
+                                harness=ev_harness,
+                                problem_id=pid,
+                                payload=ev_payload,
+                            )
+                            conn.execute(
+                                "UPDATE handoff_receipts SET status = 'completed', result_json = ?, bus_seq = ?, updated_at = ? "
+                                "WHERE event_id = ?",
+                                (result_json, seq, done_iso, ev_id),
+                            )
+                            row = conn.execute(
+                                "SELECT seq, event_id, kind, harness, problem_id, payload_json, created_at "
+                                "FROM bus_events WHERE seq = ?",
+                                (seq,),
+                            ).fetchone()
+                    except Exception:
+                        try:
+                            with self.server.store.transaction(immediate=True) as conn:
+                                conn.execute(
+                                    "DELETE FROM handoff_receipts WHERE event_id = ? AND status = 'pending'",
+                                    (ev_id,),
+                                )
+                        except Exception:
+                            pass
+                        raise
+                    assert row is not None
+                    try:
+                        stored_pl = json.loads(row["payload_json"]) if row["payload_json"] else {}
+                    except (ValueError, TypeError):
+                        stored_pl = {}
+                    ev = {
+                        "seq": int(row["seq"]),
+                        "event_id": str(row["event_id"]),
+                        "kind": str(row["kind"]),
+                        "harness": str(row["harness"]),
+                        "problem_id": str(row["problem_id"]),
+                        "payload": stored_pl if isinstance(stored_pl, dict) else {},
+                        "created_at": str(row["created_at"]),
+                    }
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "problem_id": pid,
+                            "sha256": digest,
+                            "node_id": nid,
+                            "event": ev,
+                            "deduplicated": False,
+                            "result": safe_res,
+                        },
                     )
-                    if not has_scope and not has_claim:
-                        raise CrossHarnessForbiddenError(
-                            f"Node {caller['node_id']!r} is not authorized to act as harness {caller_harness!r}."
+                    return
+
+                if path == "/v1/armada/acceptance/record":
+                    caller = self._authorize(("compute_node", "coordinator", "hybrid", "admin"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES * 4)
+                    verifier_nid = self._resolve_caller_node_id(
+                        caller,
+                        body.get("verifier_node_id"),
+                        field="verifier_node_id",
+                    )
+                    diagnostics = body.get("diagnostics", ())
+                    if not isinstance(diagnostics, (list, tuple)):
+                        raise ValueError("'diagnostics' must be a list.")
+                    verdict_norm = str(body.get("verdict") or "").strip().lower()
+                    axioms_clean = _parse_bool(body.get("axioms_clean"), default=False, field="axioms_clean")
+                    elapsed_sec = _parse_finite_float(
+                        body.get("elapsed_sec"), default=0.0, field="elapsed_sec", lo=0.0, hi=1e9
+                    )
+                    check_mode = str(body.get("check_mode") or "full").strip().lower()
+                    if check_mode not in VALID_CHECK_MODES:
+                        raise ValueError(
+                            f"Invalid check_mode {check_mode!r}; expected one of {VALID_CHECK_MODES}."
                         )
-                rec = self.server.watchdog.record_decision(
-                    caller_harness,
-                    target_node_id=str(body.get("target_node_id") or ""),
-                    target_worker_id=str(body.get("target_worker_id") or ""),
-                    target_harness=str(body.get("target_harness") or ""),
-                    action=str(body.get("action") or ""),
-                    stall_score=_parse_finite_float(
-                        body.get("stall_score"), default=0.0, field="stall_score", lo=-1e9, hi=1e9
-                    ),
-                    decision=body.get("decision"),
-                    backoff_sec=_parse_finite_float(
-                        body.get("backoff_sec"), default=0.0, field="backoff_sec", lo=0.0, hi=86400.0
-                    ),
-                )
-                self._send_json(HTTPStatus.OK, {"ok": True, "watchdog_state": rec})
-                return
+                    can_update_receipt = caller["auth_type"] == "admin" or bool(
+                        {"coordinator", "admin"} & set(caller.get("scopes") or ())
+                    )
+                    if verdict_norm == "verified" and not can_update_receipt:
+                        caller_caps = set(caller.get("capabilities") or ())
+                        if "verify_full" not in caller_caps:
+                            raise ScopeDeniedError(
+                                f"Node {caller['node_id']!r} lacks 'verify_full' capability to record verified verdicts."
+                            )
+                    receipt: dict[str, Any] | None = None
+                    submitted_at = ""
+                    if can_update_receipt:
+                        raw_receipt = body.get("submit_receipt")
+                        if raw_receipt is not None and not isinstance(raw_receipt, dict):
+                            raise ValueError("'submit_receipt' must be a dict or null.")
+                        receipt = raw_receipt
+                        submitted_at = str(body.get("submitted_at") or "")
+                    rec = self.server.store.record_acceptance(
+                        str(body.get("problem_id") or ""),
+                        str(body.get("sha256") or ""),
+                        verdict=verdict_norm,
+                        axioms_clean=axioms_clean,
+                        verifier_node_id=verifier_nid,
+                        check_mode=check_mode,
+                        elapsed_sec=elapsed_sec,
+                        diagnostics=diagnostics,
+                        submitted_at=submitted_at,
+                        submit_receipt=receipt,
+                        allow_receipt_update=can_update_receipt,
+                        allow_override_rejected=can_update_receipt,
+                        override_reason=str(body.get("override_reason") or ""),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "record": rec})
+                    return
 
-            if path == "/v1/armada/packets/assemble":
-                self._authorize(("solver_host", "hybrid", "admin"))
-                body = self._read_json_body()
-                res = self.server.packets.assemble_packet(
-                    problem_id=str(body.get("problem_id") or ""),
-                    worker_id=str(body.get("worker_id") or ""),
-                    harness=str(body.get("harness") or ""),
-                    static_rules_text=str(body.get("static_rules_text") or ""),
-                    patterns_text=str(body.get("patterns_text") or ""),
-                    dynamic_context=str(body.get("dynamic_context") or ""),
-                )
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "prefix_text": res.prefix_text,
-                        "prefix_sha256": res.prefix_sha256,
-                        "suffix_text": res.suffix_text,
-                    },
-                )
-                return
+                if path == "/v1/armada/submit-atomic":
+                    self._authorize(("coordinator", "admin"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES * 4)
+                    pairs = _extract_submit_pairs(body)
+                    records = self.server.scheduler.assert_verified_artifacts(pairs)
+                    submit_res: Any = None
+                    if self.server.submit_handler is not None:
+                        submit_res = self.server.submit_handler(body, records)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "verified_count": len(records),
+                            "records": records,
+                            "result": submit_res,
+                        },
+                    )
+                    return
 
-            raise NotFoundError(f"Unknown route: POST {path}")
+                if path == "/v1/armada/findings":
+                    caller = self._authorize(("solver_host", "hybrid", "admin"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES * 4)
+                    author_nid = self._resolve_caller_node_id(
+                        caller,
+                        body.get("author_node_id"),
+                        field="author_node_id",
+                    )
+                    depends_on = body.get("depends_on", ())
+                    if not isinstance(depends_on, (list, tuple)):
+                        raise ValueError("'depends_on' must be a list.")
+                    rec = self.server.findings.add_finding(
+                        str(body.get("root_id") or ""),
+                        str(body.get("problem_id") or ""),
+                        str(body.get("kind") or ""),
+                        str(body.get("summary") or ""),
+                        evidence_sha256=str(body.get("evidence_sha256") or ""),
+                        author_node_id=author_nid,
+                        author_harness=str(body.get("author_harness") or ""),
+                        depends_on=depends_on,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "finding": rec})
+                    return
+
+                inv_match = _FINDING_INVALIDATE_RE.fullmatch(path)
+                if inv_match is not None:
+                    caller = self._authorize(("solver_host", "hybrid", "coordinator", "admin"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES)
+                    is_priv = caller["auth_type"] == "admin" or bool(
+                        {"admin", "coordinator"} & set(caller.get("scopes") or ())
+                    )
+                    finding_id = unquote(inv_match.group(1))
+                    res = self.server.findings.invalidate_finding(
+                        finding_id,
+                        reason=str(body.get("reason") or ""),
+                        invalidated_by_node_id=str(caller["node_id"]),
+                        caller_node_id=str(caller["node_id"]),
+                        is_privileged=is_priv,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                    return
+
+                if path == "/v1/armada/waves/sync":
+                    self._authorize(("coordinator", "admin"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES)
+                    merged = body.get("merged_problem_ids")
+                    if not isinstance(merged, (list, tuple)):
+                        raise ValueError("'merged_problem_ids' must be a list.")
+                    updated_ids = self.server.waves.sync_with_upstream_commits(
+                        {str(p) for p in merged},
+                        upstream_sha=str(body.get("upstream_sha") or ""),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "merged_wave_ids": updated_ids})
+                    return
+
+                if path == "/v1/armada/bus/publish":
+                    caller = self._authorize(("solver_host", "hybrid", "admin"))
+                    body = self._read_json_body()
+                    is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
+                    kind = str(body.get("kind") or "").strip().lower()
+                    event_id = str(body.get("event_id") or "").strip()
+                    if not is_admin:
+                        if kind not in _NON_ADMIN_BUS_KINDS:
+                            raise ScopeDeniedError(
+                                f"Non-admin callers may only publish bus kinds {sorted(_NON_ADMIN_BUS_KINDS)}, got {kind!r}."
+                            )
+                        ev_low = event_id.lower()
+                        if any(ev_low.startswith(prefix) for prefix in _RESERVED_BUS_EVENT_PREFIXES):
+                            raise ScopeDeniedError(
+                                f"Event id prefix in {event_id!r} is reserved for coordinator/admin."
+                            )
+                    pl = body.get("payload")
+                    if pl is not None and not isinstance(pl, dict):
+                        raise ValueError("'payload' must be a dict or null.")
+                    ev = self.server.bus.publish(
+                        kind,
+                        event_id=event_id,
+                        harness=str(body.get("harness") or ""),
+                        problem_id=str(body.get("problem_id") or ""),
+                        payload=pl,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "event": ev})
+                    return
+
+                if path == "/v1/armada/quota/report":
+                    caller = self._authorize(("solver_host", "hybrid", "admin"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES)
+                    is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
+                    if caller["auth_type"] == "node":
+                        rep_nid = self._resolve_caller_node_id(
+                            caller, body.get("reported_by_node_id"), field="reported_by_node_id"
+                        )
+                    else:
+                        rep_nid = str(body.get("reported_by_node_id") or "").strip()
+                    acct = str(body.get("account_group") or "").strip().lower()
+                    req_harness = str(body.get("harness") or "").strip().lower()
+                    effective_harness = req_harness or (acct.split(":", 1)[0] if ":" in acct else "")
+                    if not is_admin:
+                        allowed_harnesses = {
+                            s[len(HARNESS_SCOPE_PREFIX):]
+                            for s in caller.get("scopes") or ()
+                            if s.startswith(HARNESS_SCOPE_PREFIX)
+                        }
+                        if allowed_harnesses and effective_harness not in allowed_harnesses:
+                            raise CrossHarnessForbiddenError(
+                                f"Node {caller['node_id']!r} is not authorized to report quota for harness {effective_harness!r}."
+                            )
+                    cooldown_sec = _parse_finite_float(
+                        body.get("cooldown_sec"),
+                        default=None,
+                        field="cooldown_sec",
+                        lo=1.0,
+                        hi=7.0 * 86400.0,
+                    )
+                    rec = self.server.provider_pool.report_quota_cooldown(
+                        acct,
+                        effective_harness,
+                        cooldown_sec,
+                        reason=str(body.get("reason") or ""),
+                        reported_by_node_id=rep_nid,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "quota_group": rec})
+                    return
+
+                if path == "/v1/armada/quota/clear":
+                    self._authorize(("coordinator", "admin"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES)
+                    rec = self.server.provider_pool.clear_quota_cooldown(str(body.get("account_group") or ""))
+                    self._send_json(HTTPStatus.OK, {"ok": True, "quota_group": rec})
+                    return
+
+                if path == "/v1/armada/watchdog/decision":
+                    caller = self._authorize(("solver_host", "hybrid", "admin"))
+                    body = self._read_json_body(max_bytes=_SMALL_CONTROL_MAX_BODY_BYTES * 4)
+                    caller_harness = str(body.get("caller_harness") or "").strip().lower()
+                    target_node_id = str(body.get("target_node_id") or "")
+                    is_admin = caller["auth_type"] == "admin" or "admin" in caller["scopes"]
+                    if not is_admin:
+                        caller_scopes = {str(s).strip().lower() for s in caller.get("scopes", ())}
+                        has_scope = bool(caller_harness) and f"{HARNESS_SCOPE_PREFIX}{caller_harness}" in caller_scopes
+                        if not has_scope:
+                            norm_target = validate_node_id(target_node_id)
+                            if norm_target != str(caller["node_id"]):
+                                raise CrossHarnessForbiddenError(
+                                    f"Node {caller['node_id']!r} cannot mutate watchdog state on node {norm_target!r} "
+                                    f"without scope '{HARNESS_SCOPE_PREFIX}{caller_harness}'."
+                                )
+                            has_claim = self.server._node_has_active_harness_claim(
+                                str(caller["node_id"]), caller_harness
+                            )
+                            if not has_claim:
+                                raise CrossHarnessForbiddenError(
+                                    f"Node {caller['node_id']!r} is not authorized to act as harness {caller_harness!r}."
+                                )
+                    rec = self.server.watchdog.record_decision(
+                        caller_harness,
+                        target_node_id=target_node_id,
+                        target_worker_id=str(body.get("target_worker_id") or ""),
+                        target_harness=str(body.get("target_harness") or ""),
+                        action=str(body.get("action") or ""),
+                        stall_score=_parse_finite_float(
+                            body.get("stall_score"), default=0.0, field="stall_score", lo=-1e9, hi=1e9
+                        ),
+                        decision=body.get("decision"),
+                        backoff_sec=_parse_finite_float(
+                            body.get("backoff_sec"), default=0.0, field="backoff_sec", lo=0.0, hi=86400.0
+                        ),
+                        clear_backoff=_parse_bool(body.get("clear_backoff"), default=False, field="clear_backoff"),
+                        expected_updated_at=str(body.get("expected_updated_at") or ""),
+                        allow_harness_reset=is_admin and _parse_bool(
+                            body.get("allow_harness_reset"), default=False, field="allow_harness_reset"
+                        ),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "watchdog_state": rec})
+                    return
+
+                if path == "/v1/armada/packets/assemble":
+                    self._authorize(("solver_host", "hybrid", "admin"))
+                    body = self._read_json_body()
+                    res = self.server.packets.assemble_packet(
+                        problem_id=str(body.get("problem_id") or ""),
+                        worker_id=str(body.get("worker_id") or ""),
+                        harness=str(body.get("harness") or ""),
+                        static_rules_text=str(body.get("static_rules_text") or ""),
+                        patterns_text=str(body.get("patterns_text") or ""),
+                        dynamic_context=str(body.get("dynamic_context") or ""),
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "prefix_text": res.prefix_text,
+                            "prefix_sha256": res.prefix_sha256,
+                            "suffix_text": res.suffix_text,
+                        },
+                    )
+                    return
+
+                raise NotFoundError(f"Unknown route: POST {path}")
         except Exception as exc:
-            close_on_err = isinstance(exc, (UnauthorizedError, ScopeDeniedError)) or (
-                isinstance(exc, ArmadaError) and exc.status_code in (408, 411, 413, 503)
+            framing_error = isinstance(exc, ArmadaError) and exc.error_code in (
+                "unsupported_transfer_encoding",
+                "invalid_content_length",
+                "truncated_body",
             )
-            self._send_error(exc, close_connection=close_on_err)
+            close_on_err = (
+                framing_error
+                or isinstance(exc, (UnauthorizedError, ScopeDeniedError))
+                or (isinstance(exc, ArmadaError) and exc.status_code in (408, 411, 413, 503))
+            )
+            self._send_error(exc, close_connection=close_on_err, extra_secrets=extra_secrets)
 
 
 def _extract_submit_pairs(body: dict[str, Any]) -> list[tuple[str, str]]:
@@ -901,6 +1277,9 @@ class ArmadaCoordinatorServer(ThreadingHTTPServer):
         rescue_dir: Path | None = None,
         handoff_handler: HandoffHandler | None = None,
         submit_handler: SubmitHandler | None = None,
+        max_concurrent_requests: int = _MAX_CONCURRENT_REQUESTS,
+        reaper_interval_sec: float = _REAPER_INTERVAL_SEC,
+        allow_insecure_node_urls: bool = False,
     ) -> None:
         host_norm = str(host or "127.0.0.1").strip()
         raw_token = str(admin_token or "").strip()
@@ -913,6 +1292,8 @@ class ArmadaCoordinatorServer(ThreadingHTTPServer):
         self.rescue_dir = Path(rescue_dir).resolve() if rescue_dir is not None else None
         self.handoff_handler = handoff_handler
         self.submit_handler = submit_handler
+        self.allow_insecure_node_urls = bool(allow_insecure_node_urls)
+        self._reaper_interval_sec = max(0.0, float(reaper_interval_sec))
 
         self.auth = ArmadaAuthManager(store)
         self.scheduler = ArmadaScheduler(store)
@@ -924,8 +1305,11 @@ class ArmadaCoordinatorServer(ThreadingHTTPServer):
         self.bus = ArmadaBus(store)
 
         self._thread_lock = threading.Lock()
-        self._large_release_sem = threading.BoundedSemaphore(4)
+        self._request_sem = threading.BoundedSemaphore(max(1, int(max_concurrent_requests)))
+        self._large_release_sem = threading.BoundedSemaphore(2)
+        self._stop_event = threading.Event()
         self._server_thread: threading.Thread | None = None
+        self._reaper_thread: threading.Thread | None = None
         self._shutting_down = False
         super().__init__((host_norm, int(port)), _ArmadaRequestHandler)
 
@@ -971,12 +1355,24 @@ class ArmadaCoordinatorServer(ThreadingHTTPServer):
         disp = f"[{h}]" if ":" in h else h
         return f"http://{disp}:{self.bound_port}"
 
+    def _reaper_loop(self) -> None:
+        while not self._stop_event.wait(self._reaper_interval_sec):
+            try:
+                self.scheduler.reap_expired_claims()
+            except Exception:
+                pass
+            try:
+                self.store.reap_stale_pending_handoffs(ttl_sec=_PENDING_HANDOFF_TTL_SEC)
+            except Exception:
+                pass
+
     def start(self) -> None:
-        """Start serving requests on a background daemon thread."""
+        """Start serving requests and periodic claim reaping on background daemon threads."""
         with self._thread_lock:
             if self._server_thread is not None and self._server_thread.is_alive():
                 return
             self._shutting_down = False
+            self._stop_event.clear()
             thread = threading.Thread(
                 target=self.serve_forever,
                 name="armada-coordinator-http",
@@ -984,28 +1380,43 @@ class ArmadaCoordinatorServer(ThreadingHTTPServer):
             )
             self._server_thread = thread
             thread.start()
+            if self._reaper_interval_sec > 0.0:
+                reaper = threading.Thread(
+                    target=self._reaper_loop,
+                    name="armada-coordinator-reaper",
+                    daemon=True,
+                )
+                self._reaper_thread = reaper
+                reaper.start()
 
     def shutdown(self) -> None:
-        """Stop the HTTP server cleanly and release its bound socket."""
+        """Stop the HTTP server and reaper cleanly and release its bound socket."""
         with self._thread_lock:
             if self._shutting_down:
                 return
             self._shutting_down = True
+            self._stop_event.set()
             thread = self._server_thread
+            reaper = self._reaper_thread
             self._server_thread = None
+            self._reaper_thread = None
         if thread is not None and thread.is_alive():
             super().shutdown()
             thread.join(timeout=5.0)
+        if reaper is not None and reaper.is_alive():
+            reaper.join(timeout=2.0)
         self.server_close()
 
     def handle_heartbeat(self, node_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        """Refresh node liveness and capacity metrics without leaking `token_hash`."""
+        """Refresh node liveness, capacity metrics, and warm roots without leaking `token_hash`."""
+        if "protocol_version" in body:
+            validate_protocol_version(body.get("protocol_version"))
         existing = self.store.get_node(node_id)
         if existing is None:
             raise NotFoundError(f"Unknown node {node_id!r}.")
         ex_state = str(existing["state"])
         if ex_state == "revoked":
-            raise ArmadaError(409, "node_revoked", f"Node {node_id!r} is revoked.")
+            raise ArmadaError(409, ERR_NODE_REVOKED, f"Node {node_id!r} is revoked.")
 
         raw_state = body.get("state")
         if ex_state == "draining":
@@ -1019,9 +1430,47 @@ class ArmadaCoordinatorServer(ThreadingHTTPServer):
         if raw_caps is None:
             caps = list(existing.get("capabilities") or [])
         elif isinstance(raw_caps, (list, tuple)):
-            caps = [str(c) for c in raw_caps]
+            # Never allow heartbeats to grant capabilities beyond those bound at enrollment/admin update.
+            existing_caps = {
+                str(c).strip().lower().replace("-", "_")
+                for c in (existing.get("capabilities") or [])
+            }
+            reported_caps = normalize_capabilities(raw_caps)
+            caps = [c for c in reported_caps if c in existing_caps]
         else:
             raise ValueError("'capabilities' must be a list.")
+
+        raw_url = body.get("url")
+        if raw_url is not None and str(raw_url).strip():
+            clean_url = validate_http_url(
+                str(raw_url).strip(),
+                allow_insecure_http=self.allow_insecure_node_urls,
+                label="node url",
+            )
+        else:
+            clean_url = str(existing.get("url") or "")
+
+        warm_roots_clean: list[str] | None = None
+        if "warm_roots" in body and body.get("warm_roots") is not None:
+            raw_warm = body.get("warm_roots")
+            if not isinstance(raw_warm, list):
+                raise ValueError("'warm_roots' must be a list.")
+            if len(raw_warm) > _MAX_WARM_ROOTS:
+                raise ValueError(f"'warm_roots' exceeds maximum length of {_MAX_WARM_ROOTS}.")
+            seen_roots: set[str] = set()
+            deduped_roots: list[str] = []
+            for raw_root in raw_warm:
+                if not isinstance(raw_root, str):
+                    raise ValueError("'warm_roots' entries must be strings.")
+                rid = raw_root.strip()
+                if not rid:
+                    continue
+                if len(rid) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in rid):
+                    raise ValueError(f"Invalid warm_roots entry {raw_root!r}.")
+                if rid not in seen_roots:
+                    seen_roots.add(rid)
+                    deduped_roots.append(rid)
+            warm_roots_clean = deduped_roots
 
         tc_sha = str(body.get("toolchain_sha256") or "").strip() or str(existing.get("toolchain_sha256") or "")
         updated = self.store.upsert_node(
@@ -1029,7 +1478,7 @@ class ArmadaCoordinatorServer(ThreadingHTTPServer):
             role=str(existing["role"]),
             token_hash="",
             scopes=list(existing.get("scopes") or []),
-            url=str(body.get("url") or existing.get("url") or ""),
+            url=clean_url,
             capabilities=caps,
             ram_total_gb=_parse_finite_float(
                 body.get("ram_total_gb"),
@@ -1045,9 +1494,15 @@ class ArmadaCoordinatorServer(ThreadingHTTPServer):
                 lo=0.0,
                 hi=1e9,
             ),
-            cpu_cores=_parse_int(body.get("cpu_cores"), default=int(existing.get("cpu_cores", 0)), field="cpu_cores"),
-            slots_total=_parse_int(body.get("slots_total"), default=int(existing.get("slots_total", 0)), field="slots_total"),
-            slots_active=_parse_int(body.get("slots_active"), default=int(existing.get("slots_active", 0)), field="slots_active"),
+            cpu_cores=_parse_int(
+                body.get("cpu_cores"), default=int(existing.get("cpu_cores", 0)), field="cpu_cores", lo=0
+            ),
+            slots_total=_parse_int(
+                body.get("slots_total"), default=int(existing.get("slots_total", 0)), field="slots_total", lo=0
+            ),
+            slots_active=_parse_int(
+                body.get("slots_active"), default=int(existing.get("slots_active", 0)), field="slots_active", lo=0
+            ),
             latency_ms=_parse_finite_float(
                 body.get("latency_ms"),
                 default=float(existing.get("latency_ms", 0.0)),
@@ -1059,17 +1514,12 @@ class ArmadaCoordinatorServer(ThreadingHTTPServer):
             state=next_state,
         )
 
-        warm_roots = body.get("warm_roots")
-        if isinstance(warm_roots, list):
-            for raw_root in warm_roots:
-                rid = str(raw_root or "").strip()
-                if rid:
-                    self.store.record_olean_cache(
-                        node_id,
-                        f"root:{rid}",
-                        toolchain_sha256=tc_sha,
-                        root_id=rid,
-                    )
+        if warm_roots_clean is not None:
+            self.store.sync_node_warm_roots(
+                node_id,
+                warm_roots_clean,
+                toolchain_sha256=tc_sha,
+            )
 
         with self.store.transaction(immediate=False) as conn:
             row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bus_events").fetchone()
@@ -1079,29 +1529,9 @@ class ArmadaCoordinatorServer(ThreadingHTTPServer):
             "ok": True,
             "node": _sanitize_node_dict(updated),
             "sync_seq": sync_seq,
+            "protocol_version": ARMADA_PROTOCOL_VERSION,
         }
 
     def handle_topology(self, *, include_revoked: bool = False) -> dict[str, Any]:
-        """Return a scrubbed snapshot of cluster nodes, claims, desk leases, quotas, and waves."""
-        nodes = [_sanitize_node_dict(n) for n in self.store.list_nodes(include_revoked=include_revoked)]
-        quota_groups = self.provider_pool.list_quota_groups(expire_elapsed=True)
-        waves = self.waves.list_waves()
-        with self.store.transaction(immediate=False) as conn:
-            claim_rows = conn.execute(
-                "SELECT problem_id, node_id, worker_id, harness, account_group, pool_name, "
-                "start_id, status, root_id, depth, lease_expires_at, acquired_at, heartbeat_at "
-                "FROM claims WHERE status = 'active' ORDER BY problem_id"
-            ).fetchall()
-            dl_row = conn.execute("SELECT COUNT(*) AS cnt FROM desk_leases WHERE state = 'active'").fetchone()
-            seq_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bus_events").fetchone()
-        claims = [dict(r) for r in claim_rows]
-        return {
-            "ok": True,
-            "nodes": nodes,
-            "claims": claims,
-            "desk_leases_active": int(dl_row["cnt"]) if dl_row is not None else 0,
-            "desk_lease_cap": SERVER_DESK_LEASE_CAP,
-            "quota_groups": quota_groups,
-            "waves": waves,
-            "latest_seq": int(seq_row["max_seq"]) if seq_row is not None else 0,
-        }
+        """Return the canonical scrubbed topology snapshot."""
+        return self.store.snapshot_summary(include_revoked=include_revoked)

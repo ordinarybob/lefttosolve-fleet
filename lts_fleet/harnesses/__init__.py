@@ -9,11 +9,13 @@ from .dispatch import (
     pool_runtime_status,
     start_harness_overseer,
     start_pool_workers,
+    stop_all_pool_workers,
     stop_harness_overseer,
     stop_pool_workers,
 )
 from .registry import (
     CLAUDE_WORKSPACE_ALLOWED_TOOLS,
+    CLAUDE_WORKSPACE_DENY_RULES,
     MCP_SERVER_NAME,
     TIER1_HARNESSES,
     build_mcp_server_entry,
@@ -25,6 +27,7 @@ from .registry import (
 
 __all__ = [
     "CLAUDE_WORKSPACE_ALLOWED_TOOLS",
+    "CLAUDE_WORKSPACE_DENY_RULES",
     "CLI_DISPATCH_HARNESSES",
     "MCP_SERVER_NAME",
     "TIER1_HARNESSES",
@@ -39,6 +42,7 @@ __all__ = [
     "register_harness_mcp",
     "start_harness_overseer",
     "start_pool_workers",
+    "stop_all_pool_workers",
     "stop_harness_overseer",
     "stop_pool_workers",
 ]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import gzip
 import hashlib
 import io
@@ -20,13 +21,16 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from ..backend import CompileRequest
+from ..backend import CompileRequest, CompileResult
 from ..config import (
     CONFIG_FIELD_BOUNDS,
     FleetConfig,
+    WIN_RESERVED_DEVICE_NAMES,
     acquire_reapable_lock,
     atomic_write_bytes,
+    build_clean_subprocess_env,
     derive_rss_cap_mb,
+    effective_fallback_local,
     ensure_contained_path,
     file_lock,
     is_link_or_junction,
@@ -72,7 +76,28 @@ _OMA_WRITE_REL_RE = re.compile(
 )
 _FC_WRITE_REL_RE = re.compile(r"^(?:OMAStatements|OMAReductions|\.lts_remote_targets)/[A-Za-z0-9_./«»-]+\.lean\Z")
 _OLEAN_OUT_REL_RE = re.compile(r"^\.lake/build/lib/lean/[A-Za-z0-9_./-]+\.olean\Z")
-_EXTRA_ARG_RE = re.compile(r"^-D[A-Za-z][A-Za-z0-9_.]*=[A-Za-z0-9_.-]+\Z")
+_EXTRA_ARG_RE = re.compile(r"^-D([A-Za-z][A-Za-z0-9_.]*)=([A-Za-z0-9_.-]+)\Z")
+_ALLOWED_EXTRA_ARG_OPTIONS: frozenset[str] = frozenset(
+    {
+        "autoImplicit",
+        "relaxedAutoImplicit",
+        "pp.all",
+        "pp.universes",
+        "pp.coercions",
+        "pp.fullNames",
+        "pp.notation",
+        "linter.unusedVariables",
+        "linter.all",
+        "warningAsError",
+        "hygiene",
+        "trace.Meta",
+        "trace.Elab",
+        "trace.compiler",
+    }
+)
+_MAX_JSON_DEPTH = 128
+_HEX64_LOWER_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_COMPILE_RESULT_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fields(CompileResult))
 _FC_MODULE_RE = re.compile(r"^FormalConjectures\.[A-Za-z0-9_.«»]+\Z")
 _PROBLEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 _QUEUE_ROW_PATH_RE = re.compile(r"^(?:proofs|reductions|statements)/[A-Za-z0-9][A-Za-z0-9._-]*\.lean\Z")
@@ -272,10 +297,11 @@ def resolve_remote_compile_limits(
 ) -> dict[str, Any]:
     """Resolve remote compile limits from explicit node/options/config settings and host budget.
 
-    Uses strict key-presence checks (`node_cfg` -> `options` -> `cfg.data["resources"]` ->
-    host-aware `compute_budget()`) clamped to `CONFIG_FIELD_BOUNDS["resources"]` with no hardcoded
-    thread or memory overrides. Rejects non-positive `rss_cap_mb` values by falling back to a
-    bounded positive cap.
+    When `host_snap` is `None` (coordinator preparing limits for a remote host), local
+    `cfg.data["resources"]` sizing overrides (`lean_threads`, `lean_memory_mb`,
+    `max_concurrent_compiles`, `rss_cap_mb`) and local host RAM do not throttle or clamp
+    the remote host. When `host_snap` is supplied (worker host sizing itself), slot count
+    uses `compute_remote_slots()` so all remote transports share one sizing formula.
     """
     cfg_data = getattr(cfg, "data", None) if cfg is not None else None
     res_cfg = cfg_data.get("resources") if isinstance(cfg_data, dict) else None
@@ -288,21 +314,30 @@ def resolve_remote_compile_limits(
         if cand_aggr in AGGRESSIVENESS_PROFILES:
             aggressiveness = cand_aggr
 
-    budget = compute_budget(aggressiveness, host=host_snap, overrides=res_cfg)
-    sources = (node_cfg, options, res_cfg)
+    is_remote_view = host_snap is None
+    budget = compute_budget(
+        aggressiveness,
+        host=host_snap,
+        overrides=None if is_remote_view else res_cfg,
+    )
+    prof = AGGRESSIVENESS_PROFILES.get(aggressiveness, AGGRESSIVENESS_PROFILES["max"])
+    sizing_sources = (node_cfg, options) if is_remote_view else (node_cfg, options, res_cfg)
+    timeout_sources = (node_cfg, options, res_cfg)
 
-    found_threads, raw_threads = _lookup_strict_value(sources, ("lean_threads",), skip_auto=True)
+    found_threads, raw_threads = _lookup_strict_value(sizing_sources, ("lean_threads",), skip_auto=True)
+    default_threads = 1 if is_remote_view else budget.lean_threads
     lean_threads = _parse_bounded_int(
-        raw_threads if found_threads else budget.lean_threads,
-        default=budget.lean_threads,
+        raw_threads if found_threads else default_threads,
+        default=default_threads,
         lo=_THREADS_MIN,
         hi=_THREADS_MAX,
     )
 
-    found_mem, raw_mem = _lookup_strict_value(sources, ("lean_memory_mb",), skip_auto=True)
+    found_mem, raw_mem = _lookup_strict_value(sizing_sources, ("lean_memory_mb",), skip_auto=True)
+    default_mem = int(prof.get("lean_memory_mb", budget.lean_memory_mb)) if is_remote_view else budget.lean_memory_mb
     lean_memory_mb = _parse_bounded_int(
-        raw_mem if found_mem else budget.lean_memory_mb,
-        default=budget.lean_memory_mb,
+        raw_mem if found_mem else default_mem,
+        default=default_mem,
         lo=_MEM_MIN_MB,
         hi=_MEM_MAX_MB,
     )
@@ -312,16 +347,31 @@ def resolve_remote_compile_limits(
         ("max_concurrent_compiles", "max_slots"),
         skip_auto=True,
     )
-    if not found_slots:
+    if not found_slots and not is_remote_view:
         found_slots, raw_slots = _lookup_strict_value((res_cfg,), ("max_concurrent_compiles",), skip_auto=True)
-    max_concurrent_compiles = _parse_bounded_int(
-        raw_slots if found_slots else budget.max_concurrent_compiles,
-        default=budget.max_concurrent_compiles,
-        lo=_SLOTS_MIN,
-        hi=_SLOTS_MAX,
+    slot_override = (
+        _parse_bounded_int(raw_slots, default=1, lo=_SLOTS_MIN, hi=_SLOTS_MAX)
+        if found_slots
+        else None
     )
+    if host_snap is not None:
+        max_concurrent_compiles = compute_remote_slots(
+            float(getattr(host_snap, "total_ram_gb", 0.0) or 0.0),
+            max_slots_override=slot_override,
+            logical_cpus=getattr(host_snap, "logical_cpus", None),
+            aggressiveness=aggressiveness,
+        )
+    elif slot_override is not None:
+        max_concurrent_compiles = slot_override
+    else:
+        max_concurrent_compiles = _parse_bounded_int(
+            budget.max_concurrent_compiles,
+            default=budget.max_concurrent_compiles,
+            lo=_SLOTS_MIN,
+            hi=_SLOTS_MAX,
+        )
 
-    found_timeout, raw_timeout = _lookup_strict_value(sources, ("compile_timeout_sec",), skip_auto=True)
+    found_timeout, raw_timeout = _lookup_strict_value(timeout_sources, ("compile_timeout_sec",), skip_auto=True)
     compile_timeout_sec = _parse_bounded_int(
         raw_timeout if found_timeout else _COMPILE_TIMEOUT_DEFAULT,
         default=_COMPILE_TIMEOUT_DEFAULT,
@@ -329,7 +379,7 @@ def resolve_remote_compile_limits(
         hi=_COMPILE_TIMEOUT_MAX,
     )
 
-    found_wait, raw_wait = _lookup_strict_value(sources, ("slot_wait_timeout_sec",), skip_auto=True)
+    found_wait, raw_wait = _lookup_strict_value(timeout_sources, ("slot_wait_timeout_sec",), skip_auto=True)
     slot_wait_timeout_sec = _parse_bounded_float(
         raw_wait if found_wait else _SLOT_WAIT_DEFAULT,
         default=_SLOT_WAIT_DEFAULT,
@@ -338,10 +388,11 @@ def resolve_remote_compile_limits(
     )
 
     max_rss_bound = _MEM_MAX_MB + 1024
-    host_ram_gb = getattr(budget.host, "total_ram_gb", 0.0)
-    if isinstance(host_ram_gb, (int, float)) and not isinstance(host_ram_gb, bool) and math.isfinite(host_ram_gb):
-        if host_ram_gb > 0:
-            max_rss_bound = max(512, min(max_rss_bound, int(host_ram_gb * 1024.0)))
+    if not is_remote_view:
+        host_ram_gb = getattr(budget.host, "total_ram_gb", 0.0)
+        if isinstance(host_ram_gb, (int, float)) and not isinstance(host_ram_gb, bool) and math.isfinite(host_ram_gb):
+            if host_ram_gb > 0:
+                max_rss_bound = max(512, min(max_rss_bound, int(host_ram_gb * 1024.0)))
     default_rss_mb = min(max_rss_bound, derive_rss_cap_mb(lean_memory_mb, verify=False))
     found_rss, raw_rss = _lookup_strict_value((node_cfg, options), ("rss_cap_mb",), skip_auto=True)
     rss_cap_mb = default_rss_mb
@@ -398,6 +449,103 @@ def olean_platform_subdir(os_name: str = "", arch: str = "", lean_toolchain: str
     else:
         tc_seg = hashlib.sha256(tc_norm.encode("utf-8")).hexdigest()[:12]
     return f"{os_seg}-{arch_seg}-{tc_seg}"
+
+
+def resolve_remote_olean_dest(
+    fc_dir: Path,
+    olean_out: Path,
+    *,
+    local_os: str = "",
+    local_arch: str = "",
+    local_tc: str = "",
+    remote_os: str = "",
+    remote_arch: str = "",
+    remote_tc: str = "",
+) -> tuple[Path, bool, str, str]:
+    """Return `(dest_path, isolated, remote_subdir, trace_tc)` for a remote `.olean`.
+
+    Requires all three of `(remote_os, remote_arch, remote_tc)` and `local_tc` to be known
+    and match before writing directly to `olean_out`. Never defaults an empty `remote_tc`
+    to `local_tc`.
+    """
+    loc_os = str(local_os or "").strip() or sys.platform
+    loc_arch = str(local_arch or "").strip() or platform.machine()
+    loc_tc = str(local_tc or "").strip()
+    rem_os = str(remote_os or "").strip()
+    rem_arch = str(remote_arch or "").strip()
+    rem_tc = str(remote_tc or "").strip()
+    all_known = bool(loc_tc and rem_os and rem_arch and rem_tc)
+    local_sub = olean_platform_subdir(loc_os, loc_arch, loc_tc)
+    remote_sub = olean_platform_subdir(
+        rem_os or "unknown",
+        rem_arch or "unknown",
+        rem_tc or "unknown",
+    )
+    isolated = (not all_known) or (remote_sub != local_sub)
+    dst_ol = Path(olean_out)
+    if isolated:
+        lib_root = Path(fc_dir).resolve() / ".lake" / "build" / "lib" / "lean"
+        try:
+            rel_ol = dst_ol.resolve().relative_to(lib_root)
+            dst_ol = lib_root / ".remote" / remote_sub / rel_ol
+        except ValueError:
+            dst_ol = dst_ol.parent / ".remote" / remote_sub / dst_ol.name
+    return dst_ol, isolated, remote_sub, rem_tc
+
+
+def make_compile_result(**kwargs: Any) -> CompileResult:
+    """Build `CompileResult`, forwarding `olean_isolated_path` when supported by the dataclass."""
+    filtered = {k: v for k, v in kwargs.items() if k in _COMPILE_RESULT_FIELDS}
+    return CompileResult(**filtered)
+
+
+def _check_json_nesting_depth(text: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    """Reject deeply nested JSON payloads iteratively before calling `json.loads()`."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{" or ch == "[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds limit ({max_depth})")
+        elif ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+
+
+def verify_catalog_payload(
+    cat_raw: bytes,
+    *,
+    want_sha256: str = "",
+    max_bytes: int = 16 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Verify size, optional SHA-256 format/digest, nesting depth, and shape of `catalog.json`."""
+    if len(cat_raw) > max_bytes:
+        raise ValueError(f"catalog.json exceeds {max_bytes} byte decompressed limit")
+    want = str(want_sha256 or "").strip().lower()
+    if want:
+        if not _HEX64_LOWER_RE.fullmatch(want):
+            raise ValueError("invalid catalog_sha256 format (expected 64 lowercase hex chars)")
+        got = hashlib.sha256(cat_raw).hexdigest().lower()
+        if got != want:
+            raise ValueError("catalog.json sha256 mismatch")
+    decoded = cat_raw.decode("utf-8")
+    _check_json_nesting_depth(decoded)
+    cat_obj = json.loads(decoded, parse_constant=reject_json_constant)
+    if not isinstance(cat_obj, dict) or "problems" not in cat_obj:
+        raise ValueError("catalog.json must be a JSON object containing 'problems'")
+    return cat_obj
 
 
 def write_oma_trace(
@@ -521,6 +669,8 @@ def write_if_changed(path: Path, data: bytes) -> bool:
     Preserves mtime on unchanged prerequisite files so Lake `.olean` caches are never invalidated.
     """
     dst = Path(path)
+    if is_link_or_junction(dst) or is_link_or_junction(dst.parent):
+        raise ValueError(f"Refusing to write through symlink/junction: {dst}")
     if dst.is_file():
         try:
             st = dst.stat()
@@ -844,10 +994,12 @@ def inject_transfer_batch_blobs(
     mirror_batch_files = bool(queue_rows) or batch_dir.is_dir()
 
     written = 0
+    clean_git_env = build_clean_subprocess_env(os.environ)
     for computed_sha, raw in decoded_by_sha.items():
         proc = subprocess.run(
             [git_bin, "-C", str(oma_root), "hash-object", "-w", "--stdin"],
             input=raw,
+            env=clean_git_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=30,
@@ -894,14 +1046,14 @@ def inject_transfer_batch_blobs(
                 except OSError:
                     existing_lines = []
 
-            def _row_dedup_key(line: str) -> tuple[str, str, str] | str:
+            def _row_dedup_key(line: str) -> str:
                 parts = line.split("\t")
-                if len(parts) >= 4:
-                    return (parts[1].replace("\\", "/"), parts[2].lower(), parts[3])
+                if len(parts) >= 2 and parts[1].strip():
+                    return parts[1].replace("\\", "/")
                 return line
 
             merged: list[str] = []
-            key_to_idx: dict[tuple[str, str, str] | str, int] = {}
+            key_to_idx: dict[str, int] = {}
             changed = False
             for ln in existing_lines:
                 rk = _row_dedup_key(ln)
@@ -1018,9 +1170,19 @@ def is_oma_tree_fresh(
                         if cur_tc and rec_tc.strip() != cur_tc:
                             return False
                     rec_sha = tr_meta.get("src_sha256")
-                    if isinstance(rec_sha, str) and len(rec_sha) == 64:
-                        if rec_sha.lower() != hashlib.sha256(src_bytes).hexdigest():
-                            return False
+                    rec_ol_sha = tr_meta.get("olean_sha256")
+                    has_src_key = isinstance(rec_sha, str) and bool(rec_sha.strip())
+                    has_ol_sha = isinstance(rec_ol_sha, str) and len(rec_ol_sha.strip()) == 64
+                    if not has_src_key and not has_ol_sha:
+                        return False
+                    if (
+                        has_src_key
+                        and len(rec_sha.strip()) == 64
+                        and rec_sha.strip().lower() != hashlib.sha256(src_bytes).hexdigest()
+                    ):
+                        return False
+                    if has_ol_sha and rec_ol_sha.strip().lower() != hashlib.sha256(olean.read_bytes()).hexdigest():
+                        return False
 
         visited = _visited if _visited is not None else set()
         clean_key = clean_rel.as_posix()
@@ -1055,12 +1217,14 @@ def is_oma_tree_fresh(
             dep_src = root / dep_rel
             dep_ol = build_lib / dep_rel.with_suffix(".olean")
             if dep_src.is_file():
+                if not dep_ol.is_file():
+                    return False
                 dep_src_st = dep_src.stat()
-                if ol_st.st_mtime_ns < dep_src_st.st_mtime_ns:
+                if ol_st.st_mtime_ns < dep_src_st.st_mtime_ns or tr_st.st_mtime_ns < dep_src_st.st_mtime_ns:
                     return False
             if dep_ol.is_file():
                 dep_ol_st = dep_ol.stat()
-                if ol_st.st_mtime_ns < dep_ol_st.st_mtime_ns:
+                if ol_st.st_mtime_ns < dep_ol_st.st_mtime_ns or tr_st.st_mtime_ns < dep_ol_st.st_mtime_ns:
                     return False
 
         return True
@@ -1101,12 +1265,20 @@ def _resolve_within(root: Path, rel: str | Path) -> Path:
     return target
 
 
+def _has_reserved_win_segment(parts: Iterable[str]) -> bool:
+    for part in parts:
+        if part.split(".", 1)[0].upper() in WIN_RESERVED_DEVICE_NAMES:
+            return True
+    return False
+
+
 def _validate_oma_write_rel(rel: Any) -> str:
     """Validate a relative write path inside `oma_dir` against the strict Lean allowlist."""
     if not isinstance(rel, str) or "\x00" in rel or "\r" in rel or "\n" in rel:
         raise ValueError(f"Invalid oma_dir relative write path: {rel!r}")
     norm = rel.replace("\\", "/")
-    if ".." in norm or not _OMA_WRITE_REL_RE.fullmatch(norm):
+    parts = norm.split("/")
+    if ".." in norm or _has_reserved_win_segment(parts) or not _OMA_WRITE_REL_RE.fullmatch(norm):
         raise ValueError(f"Disallowed oma_dir write path: {rel!r}")
     return norm
 
@@ -1117,7 +1289,12 @@ def _validate_fc_write_rel(rel: Any) -> str:
         raise ValueError(f"Invalid fc_dir relative write path: {rel!r}")
     norm = rel.replace("\\", "/")
     parts = norm.split("/")
-    if ".." in norm or any(p in ("", ".", "..") for p in parts) or not _FC_WRITE_REL_RE.fullmatch(norm):
+    if (
+        ".." in norm
+        or any(p in ("", ".", "..") for p in parts)
+        or _has_reserved_win_segment(parts)
+        or not _FC_WRITE_REL_RE.fullmatch(norm)
+    ):
         raise ValueError(f"Disallowed fc_dir write path: {rel!r}")
     return norm
 
@@ -1128,7 +1305,12 @@ def _validate_olean_out_rel(rel: Any) -> str:
         raise ValueError(f"Invalid olean_out_rel path: {rel!r}")
     norm = rel.replace("\\", "/")
     parts = norm.split("/")
-    if ".." in norm or any(p in ("", ".", "..") for p in parts) or not _OLEAN_OUT_REL_RE.fullmatch(norm):
+    if (
+        ".." in norm
+        or any(p in ("", ".", "..") for p in parts)
+        or _has_reserved_win_segment(parts)
+        or not _OLEAN_OUT_REL_RE.fullmatch(norm)
+    ):
         raise ValueError(f"Disallowed olean_out_rel path: {rel!r}")
     return norm
 
@@ -1141,7 +1323,10 @@ def _validate_extra_args(raw_args: Any) -> list[str]:
         raise ValueError("'extra_args' must be a list of allowed -D<opt>=<val> flags.")
     out: list[str] = []
     for arg in raw_args:
-        if not isinstance(arg, str) or not _EXTRA_ARG_RE.fullmatch(arg):
+        if not isinstance(arg, str):
+            raise ValueError(f"Disallowed extra_args flag: {arg!r}")
+        m = _EXTRA_ARG_RE.fullmatch(arg)
+        if m is None or m.group(1) not in _ALLOWED_EXTRA_ARG_OPTIONS:
             raise ValueError(f"Disallowed extra_args flag: {arg!r}")
         out.append(arg)
     return out
@@ -1167,18 +1352,24 @@ def _validate_problem_id(problem_id: Any) -> str:
     return pid
 
 
+def _check_no_links_along(base: Path, parts: list[str], *, label: str) -> None:
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if is_link_or_junction(cur):
+            raise ValueError(
+                f"Refusing write through symlink/junction in {label}: {cur.relative_to(base).as_posix()!r}"
+            )
+
+
 def _resolve_oma_write(oma_dir: Path, rel: Any) -> Path:
     """Resolve and allowlist-check a write destination inside `oma_dir`."""
     norm = _validate_oma_write_rel(rel)
+    if is_link_or_junction(Path(oma_dir)):
+        raise ValueError("Refusing write through symlink/junction oma_dir root.")
     base = Path(oma_dir).resolve()
     parts = norm.split("/")
-    cur = base
-    for part in parts[:-1]:
-        cur = cur / part
-        if cur.is_symlink():
-            raise ValueError(
-                f"Refusing write through symlinked oma_dir subdirectory: {cur.relative_to(base).as_posix()!r}"
-            )
+    _check_no_links_along(base, parts, label="oma_dir")
     target = _resolve_within(base, norm)
     top_dir = parts[0]
     expected_prefix = base / top_dir
@@ -1192,12 +1383,14 @@ def _resolve_oma_write(oma_dir: Path, rel: Any) -> Path:
 def _resolve_fc_write(fc_dir: Path, rel: Any) -> Path:
     """Resolve and allowlist-check a source write destination inside `fc_dir`."""
     norm = _validate_fc_write_rel(rel)
+    if is_link_or_junction(Path(fc_dir)):
+        raise ValueError("Refusing write through symlink/junction fc_dir root.")
     base = Path(fc_dir).resolve()
+    parts = norm.split("/")
+    _check_no_links_along(base, parts, label="fc_dir")
     target = _resolve_within(base, norm)
-    top_dir = norm.split("/", 1)[0]
+    top_dir = parts[0]
     expected_prefix = base / top_dir
-    if expected_prefix.is_symlink():
-        raise ValueError(f"Refusing write through symlinked fc_dir subdirectory: {top_dir!r}")
     try:
         target.relative_to(expected_prefix)
     except ValueError as exc:
@@ -1208,7 +1401,11 @@ def _resolve_fc_write(fc_dir: Path, rel: Any) -> Path:
 def _resolve_olean_out(fc_dir: Path, rel: Any) -> Path:
     """Resolve and allowlist-check an `.olean` output destination inside `fc_dir/.lake/build/lib/lean/`."""
     norm = _validate_olean_out_rel(rel)
+    if is_link_or_junction(Path(fc_dir)):
+        raise ValueError("Refusing write through symlink/junction fc_dir root.")
     base = Path(fc_dir).resolve()
+    parts = norm.split("/")
+    _check_no_links_along(base, parts, label="fc_dir")
     target = _resolve_within(base, norm)
     expected_prefix = base / ".lake" / "build" / "lib" / "lean"
     try:
@@ -1273,10 +1470,7 @@ def _fallback_local_enabled(cfg: FleetConfig, options: dict[str, Any] | None = N
     for src in (node_cfg, options):
         if isinstance(src, dict) and "fallback_local" in src and isinstance(src["fallback_local"], bool):
             return src["fallback_local"]
-    bcfg = cfg.data.get("backend") if isinstance(cfg.data, dict) else {}
-    if isinstance(bcfg, dict) and isinstance(bcfg.get("fallback_local"), bool):
-        return bcfg["fallback_local"]
-    return True
+    return effective_fallback_local(cfg)
 
 
 def _prereq_sort_key(rel: str) -> tuple[int, str]:
@@ -1408,6 +1602,8 @@ def _collect_compile_bundle(
     remote_oma_dir: str = "",
 ) -> dict[str, Any]:
     """Pack a `CompileRequest` and all prerequisite sources into a single-roundtrip JSON bundle."""
+    if is_link_or_junction(Path(req.file_path)):
+        raise ValueError(f"Refusing to read compile target through symlink/junction: {req.file_path}")
     target_path = Path(req.file_path).resolve()
     target_bytes = target_path.read_bytes()
     fc_resolved = Path(req.fc_dir).resolve()
@@ -1442,10 +1638,10 @@ def _collect_compile_bundle(
     prereq_map: dict[str, bytes] = {}
 
     def _add_prereq(src_path: Path) -> None:
-        if not src_path.is_file():
+        if is_link_or_junction(src_path) or not src_path.is_file():
             return
         try:
-            sp = src_path.resolve()
+            sp = ensure_contained_path(src_path, fc_resolved, allow_missing=False, require_file=True)
             rel = _validate_fc_write_rel(sp.relative_to(fc_resolved).as_posix())
         except ValueError:
             return
@@ -1728,7 +1924,9 @@ def sync_verify_data_files(oma_dir: Path, data_files: Any) -> None:
                 raise ValueError(f"{name} exceeds {max_raw_bytes} byte decompressed limit")
             if want_sha and hashlib.sha256(raw_bytes).hexdigest().lower() != want_sha:
                 raise ValueError(f"sha256 mismatch for {name}")
-            obj = json.loads(raw_bytes.decode("utf-8"))
+            decoded_obj = raw_bytes.decode("utf-8")
+            _check_json_nesting_depth(decoded_obj)
+            obj = json.loads(decoded_obj, parse_constant=reject_json_constant)
             if not isinstance(obj, dict) or (req_key is not None and req_key not in obj):
                 raise ValueError(f"{name} must be a JSON object" + (f" containing {req_key!r}" if req_key else ""))
         else:
@@ -1743,7 +1941,9 @@ def sync_verify_data_files(oma_dir: Path, data_files: Any) -> None:
                 unpacked = gz_in.read(64 * 1024 * 1024 + 1)
             if len(unpacked) > 64 * 1024 * 1024:
                 raise ValueError(f"{name} exceeds 64 MiB decompressed validation limit")
-            obj = json.loads(unpacked.decode("utf-8"))
+            decoded_unpacked = unpacked.decode("utf-8")
+            _check_json_nesting_depth(decoded_unpacked)
+            obj = json.loads(decoded_unpacked, parse_constant=reject_json_constant)
             if not isinstance(obj, dict) or (req_key is not None and req_key not in obj):
                 raise ValueError(f"{name} must be a JSON object" + (f" containing {req_key!r}" if req_key else ""))
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -1792,15 +1992,8 @@ def _acquire_lake_build_lock(
             try:
                 meta = json.loads(raw, parse_constant=reject_json_constant)
                 if isinstance(meta, dict):
-                    owner_limit = eff_stale_sec
-                    raw_owner_stale = meta.get("stale_sec")
-                    if (
-                        isinstance(raw_owner_stale, (int, float))
-                        and not isinstance(raw_owner_stale, bool)
-                        and math.isfinite(raw_owner_stale)
-                    ):
-                        owner_limit = max(owner_limit, float(raw_owner_stale))
-                    return (not lock_owner_is_alive(meta)) or age > owner_limit
+                    # Never reap an identity-verified live owner solely on wall-clock age.
+                    return not lock_owner_is_alive(meta)
             except Exception:
                 return age > 15.0
         return age > 15.0
@@ -1985,6 +2178,7 @@ def _package_local_transfer_batch(
         if (oma_root / ".git").exists():
             p = subprocess.run(
                 [git_bin, "-C", str(oma_root), "cat-file", "blob", sha],
+                env=build_clean_subprocess_env(os.environ),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=15,
@@ -2066,6 +2260,7 @@ __all__ = [
     "VERIFY_ALWAYS_DATA_FILES",
     "VERIFY_DATA_FILE_SPEC",
     "VERIFY_LONGTAIL_DATA_FILES",
+    "_check_json_nesting_depth",
     "_collect_verify_data_files",
     "_should_retry_verify_with_longtail_data",
     "cleanup_packaged_batch_rows",
@@ -2076,16 +2271,19 @@ __all__ = [
     "has_functional_local_lake",
     "inject_transfer_batch_blobs",
     "is_oma_tree_fresh",
+    "make_compile_result",
     "olean_platform_subdir",
     "oma_root_lock_name",
     "order_prereq_rels",
     "remote_oma_verify_lock",
     "resolve_remote_compile_limits",
+    "resolve_remote_olean_dest",
     "run_compile_worker_server",
     "strip_lean_guillemets",
     "sync_verify_data_files",
     "validate_ssh_bin",
     "validate_ssh_options",
+    "verify_catalog_payload",
     "write_if_changed",
     "write_olean_and_trace",
     "write_oma_trace",

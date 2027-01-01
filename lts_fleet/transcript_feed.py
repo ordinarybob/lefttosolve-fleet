@@ -46,6 +46,7 @@ _SESSION_BANNER_RE = re.compile(r"^===\s*lts-fleet\s+pool\s+start\s*@\s*([^|\s=]
 _OVERSEER_CYCLE_RE = re.compile(r"^===\s*lts-fleet\s+overseer\s+cycle\s+complete\s*@\s*([^|\s=]+)(?:\s*\|\s*(.*?))?\s*===$", re.I)
 _OVERSEER_CHECKIN_RE = re.compile(r"^===\s*lts-fleet\s+overseer\s+check-in\s*@\s*([^|\s=]+)(?:\s*\|\s*(.*?))?\s*===$", re.I)
 _OVERSEER_INTERRUPTED_RE = re.compile(r"^===\s*lts-fleet\s+overseer\s+interrupted\s*@\s*([^|\s=]+)(?:\s*\|\s*(.*?))?\s*===$", re.I)
+_OVERSEER_GENERIC_BANNER_RE = re.compile(r"^===\s*lts-fleet\s+overseer\s+([^@=]{1,64}?)\s*@\s*([^|\s=]+)(?:\s*\|\s*(.*?))?\s*===$", re.I)
 _MODEL_HDR_RE = re.compile(r"^model:\s*(.+?)\s*$", re.I)
 _EFFORT_HDR_RE = re.compile(r"^(?:reasoning\s+)?effort:\s*(.+?)\s*$", re.I)
 _SESSION_ID_HDR_RE = re.compile(r"^session\s+id:\s*(.+?)\s*$", re.I)
@@ -82,14 +83,17 @@ _NOISE_PREFIXES = (
 )
 
 _HEAD_SCAN_BYTES = 24576
+_HEAD_LINE1_RETRY_CAP = 262144
 _SINGLE_LINE_RETRY_CAP = 1024 * 1024
 _GEMINI_MAX_BYTES = 8 * 1024 * 1024
 _GEMINI_TAIL_BYTES = 1024 * 1024
+_GEMINI_RECOVERY_TAIL_BYTES = 512 * 1024
+_GEMINI_RECOVERY_MAX_PROBES = 4000
 _TOOL_CMD_MAX_LINES = 20
 _TOOL_CMD_MAX_CHARS = 2000
-_CODEX_SCAN_LIMIT = 25
-_CLAUDE_SCAN_LIMIT = 15
-_CLAUDE_PROJECT_DIR_LIMIT = 20
+_CODEX_SCAN_LIMIT = 40
+_CLAUDE_SCAN_LIMIT = 20
+_CLAUDE_PROJECT_DIR_LIMIT = 40
 _ANTIGRAVITY_SCAN_LIMIT = 15
 _GEMINI_SCAN_LIMIT = 10
 
@@ -118,13 +122,15 @@ _STRUCTURED_PATH_KEYS: frozenset[str] = frozenset(
     }
 )
 _GEMINI_JSON_PATH_FIELD_RE = re.compile(
-    r'"(?:cwd|projectPath|project_path|projectRoot|project_root|'
+    r'"(?:cwd|workdir|workingDirectory|working_directory|workspace|'
+    r'projectPath|project_path|projectRoot|project_root|'
     r'workspacePath|workspace_path|workspaceRoot|workspace_root|'
-    r'workingDirectory|working_directory)"\s*:\s*"((?:\\.|[^"\\])*)"'
+    r'workspaceUri|workspace_uri)"\s*:\s*"((?:\\.|[^"\\])*)"'
+    r'|"(?:workspaceUris|workspace_uris)"\s*:\s*\[([^\]]{0,4096})\]'
 )
 _GEMINI_JSON_SUBAGENT_RE = re.compile(
-    r'"(?:isSubagent|is_subagent|subagent)"\s*:\s*true\b'
-    r'|"(?:parentSessionId|parent_session_id)"\s*:\s*"[^"]+"'
+    r'"(?:isSubagent|is_subagent|isSidechain|is_sidechain|subagent)"\s*:\s*(?:true\b|"[^"]+"|\{)'
+    r'|"(?:parentSessionId|parent_session_id|parentConversationId|parent_conversation_id|subagentType|subagent_type)"\s*:\s*"[^"]+"'
     r'|"(?:agentType|agent_type|sessionType|session_type|kind|role)"\s*:\s*"subagent"',
     re.I,
 )
@@ -134,19 +140,16 @@ _SOLVER_PROMPT_RE = re.compile(
     r"|ready-to-paste\s+prompt\s+for\s+solver\s+[`'\"]?[a-z0-9][a-z0-9_-]*[`'\"]?"
     r"|generated\s+by\s+[`'\"]?lts-fleet\s+prompts[`'\"]?\s+for\s+worker\s+[`'\"]?[a-z0-9][a-z0-9_-]*[`'\"]?"
     r"|you\s+are\s+\*{0,2}solver\s+[`'\"]?[a-z0-9][a-z0-9_-]*[`'\"]?\*{0,2}"
-    r"|\bsolver_prompt\.md\b"
-    r"|\bsolver-[a-z0-9][a-z0-9_-]*\.md\b"
     r"|\brole\s*=\s*solver\b"
+    r"|\blts_role[\"'=:\s]+solver\b"
     r")",
     re.I,
 )
 _OVERSEER_PROMPT_RE = re.compile(
     r"(?:"
     r"#\s*lefttosolve\s+fleet\s+overseer\s+prompt"
-    r"|you\s+are\s+the\s+\*{0,2}active\s+(?:fleet\s+)?overseer\*{0,2}"
-    r"|\bactive\s+(?:fleet\s+)?overseer\b"
-    r"|\bharness\s+overseer\b"
-    r"|\boverseer_prompt\.md\b"
+    r"|you\s+are\s+the\s+\*{0,2}active\s+fleet\s+overseer\*{0,2}"
+    r"|generated\s+by\s+[`'\"]?lts-fleet\s+prompts[`'\"]?\s+for\s+(?:the\s+)?overseer"
     r"|\boverseer(?:-[a-z0-9][a-z0-9_-]*)?\.md\b"
     r"|\brole\s*=\s*overseer\b"
     r"|\blts_role[\"'=:\s]+overseer\b"
@@ -162,12 +165,20 @@ _MATCH_CACHE_TTL_SEC = 10.0
 _MATCH_CACHE_MAX_ENTRIES = 128
 _CLAUDE_SCAN_CACHE_TTL_SEC = 15.0
 _CLAUDE_SCAN_CACHE_MAX_ENTRIES = 16
-_RUNTIME_STATUS_CACHE_TTL_SEC = 2.0
+_HARNESS_SCAN_CACHE_TTL_SEC = 15.0
+_HARNESS_SCAN_CACHE_MAX_ENTRIES = 16
+_PARSED_TX_CACHE_MAX_ENTRIES = 64
+_RUNTIME_STATUS_CACHE_TTL_SEC = 6.5
 _RUNTIME_STATUS_CACHE_MAX_ENTRIES = 32
 _MATCH_CACHE_LOCK = threading.Lock()
+_MATCH_INFLIGHT: dict[tuple[str, str, str, str], threading.Event] = {}
 _MATCH_CACHE: dict[tuple[str, str, str, str], tuple[float, tuple[str, Path] | None, dict[str, Any]]] = {}
 _CLAUDE_SCAN_CACHE: dict[tuple[str, ...], tuple[float, list[tuple[float, int, Path]]]] = {}
+_HARNESS_SCAN_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, list[tuple[float, int, Path]]]] = {}
+_PARSED_TX_CACHE_LOCK = threading.Lock()
+_PARSED_TX_CACHE: dict[tuple[Any, ...], tuple[list[dict[str, Any]], dict[str, str], bool]] = {}
 _RUNTIME_STATUS_CACHE_LOCK = threading.Lock()
+_RUNTIME_STATUS_INFLIGHT: dict[tuple[str, str, str], threading.Event] = {}
 _RUNTIME_STATUS_CACHE: dict[tuple[str, str, str], tuple[float, Any, dict[str, Any]]] = {}
 
 
@@ -178,17 +189,26 @@ def _canonical_path(raw: str) -> str:
         return ""
     if s.lower().startswith("file://"):
         parsed = urllib.parse.urlparse(s)
-        s = urllib.parse.unquote(parsed.path or "")
+        netloc = (parsed.netloc or "").strip()
+        path_part = urllib.parse.unquote(parsed.path or "")
+        if netloc and netloc.lower() not in ("localhost",):
+            return os.path.normcase(f"//{netloc}{posixpath.normpath('/' + path_part.lstrip('/'))}").replace("\\", "/").rstrip("/")
+        s = path_part
         if len(s) >= 3 and s[0] == "/" and s[2] == ":" and s[1].isalpha():
             s = s[1:]
+    # Preserve UNC/network prefixes BEFORE unescaping JSON double backslashes
+    if is_unc_or_network_path(s):
+        norm_unc = s.replace("\\", "/")
+        return os.path.normcase(norm_unc.rstrip("/")).replace("\\", "/")
     s = s.replace("\\\\", "\\")
-    if not is_unc_or_network_path(s):
-        try:
-            p = Path(s)
-            if p.is_absolute() and not is_link_or_junction(p):
-                s = str(p.resolve())
-        except (OSError, RuntimeError, ValueError):
-            pass
+    if is_unc_or_network_path(s):
+        return os.path.normcase(s.replace("\\", "/").rstrip("/")).replace("\\", "/")
+    try:
+        p = Path(s)
+        if p.is_absolute() and not is_link_or_junction(p):
+            s = str(p.resolve())
+    except (OSError, RuntimeError, ValueError):
+        pass
     s = s.replace("\\", "/")
     if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
         drive = s[:2]
@@ -343,6 +363,35 @@ def _read_head_bytes(path: Path, max_bytes: int = 24576) -> bytes:
         return b""
 
 
+def _read_jsonl_head_text(path: Path, max_bytes: int = _HEAD_SCAN_BYTES) -> tuple[str, bool]:
+    """Read JSONL header bytes, retrying line 1 up to `_HEAD_LINE1_RETRY_CAP` if truncated.
+
+    Returns `(head_text, line1_still_truncated)`.
+    """
+    st = _safe_stat_reg_file(path)
+    if st is None:
+        return "", False
+    fh = _open_reg_file_nofollow(path, expected_stat=st)
+    if fh is None:
+        return "", False
+    try:
+        with fh:
+            fsize = int(os.fstat(fh.fileno()).st_size)
+            cap = max(1024, int(max_bytes))
+            raw = fh.read(cap)
+            if not raw:
+                return "", False
+            if b"\n" not in raw and fsize > len(raw):
+                retry_cap = min(fsize, max(cap, _HEAD_LINE1_RETRY_CAP))
+                if retry_cap > len(raw):
+                    fh.seek(0, os.SEEK_SET)
+                    raw = fh.read(retry_cap)
+            line1_trunc = (b"\n" not in raw and fsize > len(raw))
+            return raw.decode("utf-8", errors="replace"), line1_trunc
+    except OSError:
+        return "", False
+
+
 def _read_tail_bytes(path: Path, max_bytes: int = 131072) -> tuple[bytes, int, float]:
     """Read at most `max_bytes` from EOF via `seek()`. Returns `(data, file_size, mtime_epoch)`."""
     st = _safe_stat_reg_file(path)
@@ -415,6 +464,30 @@ def _read_tail_bytes_checked(
                         return raw[nl2 + 1 :], size, mtime, False
                     if allow_partial_line:
                         return raw, size, mtime, True
+                    # Seek backward past the oversized trailing line so earlier valid lines stay visible
+                    line_end = start
+                    chunk_sz = 65536
+                    prev_end = -1
+                    while line_end > 0 and prev_end < 0:
+                        rstart = max(0, line_end - chunk_sz)
+                        fh.seek(rstart, os.SEEK_SET)
+                        buf = fh.read(line_end - rstart)
+                        if not buf:
+                            break
+                        pos_nl = buf.rfind(b"\n")
+                        if pos_nl >= 0:
+                            prev_end = rstart + pos_nl + 1
+                            break
+                        line_end = rstart
+                    if prev_end > 0:
+                        p_start = max(0, prev_end - cap)
+                        fh.seek(p_start, os.SEEK_SET)
+                        p_raw = fh.read(prev_end - p_start)
+                        if p_start > 0:
+                            p_nl = p_raw.find(b"\n")
+                            if p_nl >= 0 and p_nl + 1 < len(p_raw):
+                                p_raw = p_raw[p_nl + 1 :]
+                        return p_raw, size, mtime, True
                     return b"", size, mtime, True
         return raw, size, mtime, False
     except OSError:
@@ -586,18 +659,25 @@ def parse_cli_session_log(
     entries: list[dict[str, Any]] = []
     meta: dict[str, str] = {"model": "", "effort": "", "session_id": ""}
 
-    # Enable Codex-style structured parsing only for Codex logs or when an `exec` + status pair appears.
+    # Enable Codex-style structured parsing only for Codex logs or when Codex startup headers + exec pair appear.
     has_exec_pair = False
+    has_codex_header = False
     if h_low != "codex":
-        for idx, ln in enumerate(lines):
-            if ln.strip() == "exec":
-                for next_ln in lines[idx + 1 : idx + 25]:
-                    if _EXEC_STATUS_RE.match(next_ln):
-                        has_exec_pair = True
+        for idx, ln in enumerate(lines[:60]):
+            sl = ln.strip().lower()
+            if sl.startswith(("workdir:", "session id:", "model:", "reasoning summaries:", "openai codex v")):
+                has_codex_header = True
+                break
+        if has_codex_header:
+            for idx, ln in enumerate(lines):
+                if ln.strip() == "exec":
+                    for next_ln in lines[idx + 1 : idx + 25]:
+                        if _EXEC_STATUS_RE.match(next_ln):
+                            has_exec_pair = True
+                            break
+                    if has_exec_pair:
                         break
-                if has_exec_pair:
-                    break
-    has_structured = (h_low == "codex") or has_exec_pair
+    has_structured = (h_low == "codex") or (has_codex_header and has_exec_pair)
 
     def _emit_thinking(title: str) -> None:
         t = title.strip()
@@ -697,6 +777,21 @@ def parse_cli_session_log(
                 "meta": (m_cyc.group(2) or "").strip()[:80],
                 "status": "ok",
             }
+        m_gen = _OVERSEER_GENERIC_BANNER_RE.match(st)
+        if m_gen:
+            label = re.sub(r"\s+", " ", m_gen.group(1)).strip().title()
+            low_l = label.lower()
+            st_kind = "err" if any(k in low_l for k in ("error", "fail")) else (
+                "warn" if any(k in low_l for k in ("warn", "quota", "exit", "stop", "skip", "pause")) else "ok"
+            )
+            return {
+                "kind": "session",
+                "ts": m_gen.group(2),
+                "title": f"Overseer {label}"[:80],
+                "body": "",
+                "meta": (m_gen.group(3) or "").strip()[:80],
+                "status": st_kind,
+            }
         return None
 
     if not has_structured:
@@ -743,10 +838,12 @@ def parse_cli_session_log(
             _emit_text("assistant", h_label, block)
         return _redact_entries_and_meta(entries[-max_entries:], meta)
 
-    mode = "none"  # none | assistant | user | tool_cmd | tool_out
+    mode = "none"  # none | assistant | user | tool_cmd | tool_cmd_wait | tool_out
+    saw_boundary_in_tool_out = False
     cur_buf: list[str] = []
     tool_cmd: list[str] = []
     tool_cmd_chars = 0
+    tool_cmd_truncated = False
     tool_status = ""
     tool_dur = ""
     tool_out: list[str] = []
@@ -834,19 +931,21 @@ def parse_cli_session_log(
         )
 
     def _flush(*, interrupted: bool = False) -> None:
-        nonlocal mode, cur_buf, tool_cmd, tool_cmd_chars, tool_status, tool_dur, tool_out
+        nonlocal mode, saw_boundary_in_tool_out, cur_buf, tool_cmd, tool_cmd_chars, tool_cmd_truncated, tool_status, tool_dur, tool_out
         if mode == "assistant":
             _emit_text("assistant", h_label, cur_buf)
         elif mode == "user":
             _emit_text("user", "Session Prompt", cur_buf, cap=1500)
-        elif mode in ("tool_cmd", "tool_out"):
+        elif mode in ("tool_cmd", "tool_cmd_wait", "tool_out"):
             _emit_tool(tool_cmd, tool_status, tool_dur, tool_out)
             if interrupted and entries:
                 _mark_tool_interrupted(entries[-1])
         mode = "none"
+        saw_boundary_in_tool_out = False
         cur_buf = []
         tool_cmd = []
         tool_cmd_chars = 0
+        tool_cmd_truncated = False
         tool_status = ""
         tool_dur = ""
         tool_out = []
@@ -881,13 +980,14 @@ def parse_cli_session_log(
                 _flush()
             continue
 
-        # Bound `tool_cmd` accumulation so an unmatched `exec` cannot swallow trailing output
-        if mode == "tool_cmd":
+        # Keep waiting through long tool commands until status marker rather than leaking into assistant mode
+        if mode in ("tool_cmd", "tool_cmd_wait"):
             m_st = _EXEC_STATUS_RE.match(ln)
             if m_st:
                 tool_status = m_st.group(1).strip()
                 tool_dur = m_st.group(2).strip()
                 mode = "tool_out"
+                saw_boundary_in_tool_out = False
                 continue
             if not st and tool_cmd:
                 _flush()
@@ -902,16 +1002,20 @@ def parse_cli_session_log(
                 _flush()
                 _emit_thinking(m_th_cmd.group(1))
                 continue
-            tool_cmd.append(ln)
-            tool_cmd_chars += len(ln) + 1
-            if len(tool_cmd) >= _TOOL_CMD_MAX_LINES or tool_cmd_chars >= _TOOL_CMD_MAX_CHARS:
-                _flush()
+            if mode == "tool_cmd":
+                tool_cmd.append(ln)
+                tool_cmd_chars += len(ln) + 1
+                if len(tool_cmd) >= _TOOL_CMD_MAX_LINES or tool_cmd_chars >= _TOOL_CMD_MAX_CHARS:
+                    if not tool_cmd_truncated:
+                        tool_cmd.append("… (command truncated)")
+                        tool_cmd_truncated = True
+                    mode = "tool_cmd_wait"
             continue
 
         mk = _is_standalone_marker(st)
         if mk is not None:
-            # Skip single-word marker inside a literal command output unless preceded by blank/hook
-            if mode != "tool_out" or mk in ("assistant", "tool", "user"):
+            # Skip single-word marker inside literal command output unless preceded by a blank line
+            if mode != "tool_out" or saw_boundary_in_tool_out:
                 _flush()
                 mode = "tool_cmd" if mk == "tool" else mk
                 continue
@@ -952,6 +1056,7 @@ def parse_cli_session_log(
         elif mode == "user":
             cur_buf.append(ln)
         elif mode == "tool_out":
+            saw_boundary_in_tool_out = not st
             tool_out.append(ln)
         elif st:
             # Fallback for non-headered lines between blocks
@@ -1266,14 +1371,14 @@ def parse_antigravity_jsonl_tail(raw_text: str, *, max_entries: int = 80) -> tup
             meta["model"] = str(obj["model"])[:80]
 
         if t == "USER_INPUT":
-            txt = str(obj.get("content") or "").strip()
+            txt = _extract_content_text(obj.get("content")).strip()
             if txt:
                 entries.append({"kind": "user", "ts": ts, "title": "User Prompt", "body": txt[:1500], "meta": "", "status": ""})
         elif t == "PLANNER_RESPONSE":
             think = str(obj.get("thinking") or "").strip()
             if think:
                 entries.append({"kind": "thinking", "ts": ts, "title": think.splitlines()[0][:200], "body": "", "meta": "", "status": ""})
-            txt = str(obj.get("content") or obj.get("text") or "").strip()
+            txt = _extract_content_text(obj.get("content") if obj.get("content") is not None else obj.get("text")).strip()
             if txt:
                 entries.append({"kind": "assistant", "ts": ts, "title": "Antigravity", "body": txt[:2400], "meta": "", "status": ""})
             tcs = obj.get("tool_calls")
@@ -1302,7 +1407,7 @@ def parse_antigravity_jsonl_tail(raw_text: str, *, max_entries: int = 80) -> tup
         elif t == "GENERIC":
             exit_code = obj.get("exit_code")
             has_exit = isinstance(exit_code, int) and not isinstance(exit_code, bool)
-            out_clean = _clean_tool_output(str(obj.get("content") or ""))
+            out_clean = _clean_tool_output(_extract_content_text(obj.get("content")))
             status = "err" if (has_exit and exit_code != 0) else "ok"
             meta_txt = f"exit {exit_code}" if has_exit else ""
             res_id = str(obj.get("tool_call_id") or obj.get("call_id") or "").strip()
@@ -1313,7 +1418,7 @@ def parse_antigravity_jsonl_tail(raw_text: str, *, max_entries: int = 80) -> tup
                     pending_queue.remove(target)
                 except ValueError:
                     pass
-            elif pending_queue:
+            elif not res_id and pending_queue:
                 target = pending_queue.popleft()
                 for k, v in list(pending_by_id.items()):
                     if v is target:
@@ -1341,23 +1446,36 @@ def parse_antigravity_jsonl_tail(raw_text: str, *, max_entries: int = 80) -> tup
     return _redact_entries_and_meta(entries[-max_entries:], meta)
 
 
+_GEMINI_MSG_ROLES = frozenset({"user", "gemini", "model", "assistant", "info", "warning", "warn", "error", "system"})
+
+
 def _extract_trailing_gemini_messages(raw_text: str, *, max_entries: int) -> list[dict[str, Any]]:
-    """Best-effort recovery of complete trailing message objects from a truncated Gemini JSON tail."""
+    """Bounded recovery of trailing top-level message objects from a truncated Gemini JSON tail."""
+    slice_text = raw_text[-_GEMINI_RECOVERY_TAIL_BYTES:] if len(raw_text) > _GEMINI_RECOVERY_TAIL_BYTES else raw_text
+    m_arr = re.search(r'"messages"\s*:\s*\[', slice_text)
+    if m_arr:
+        slice_text = slice_text[m_arr.end() :]
     decoder = json.JSONDecoder()
     found: list[dict[str, Any]] = []
     pos = 0
-    length = len(raw_text)
-    while pos < length:
-        idx = raw_text.find("{", pos)
+    length = len(slice_text)
+    probes = 0
+    while pos < length and probes < _GEMINI_RECOVERY_MAX_PROBES:
+        idx = slice_text.find("{", pos)
         if idx < 0:
             break
+        probes += 1
         try:
-            obj, end = decoder.raw_decode(raw_text, idx)
+            obj, end = decoder.raw_decode(slice_text, idx)
         except ValueError:
             pos = idx + 1
             continue
-        if isinstance(obj, dict) and (obj.get("type") or obj.get("role")) and (obj.get("content") or obj.get("text")):
-            found.append(obj)
+        if isinstance(obj, dict):
+            role = str(obj.get("type") or obj.get("role") or "").strip().lower()
+            has_body = obj.get("content") is not None or obj.get("text") is not None
+            if role in _GEMINI_MSG_ROLES and has_body:
+                found.append(obj)
+            # Advance past decoded object so nested dicts inside messages are never emitted as top-level messages
             pos = max(idx + 1, end)
         else:
             pos = idx + 1
@@ -1392,19 +1510,33 @@ def _parse_gemini_json_tail(raw_text: str, *, max_entries: int = 80) -> tuple[li
             continue
         if m.get("model") and not meta["model"]:
             meta["model"] = str(m["model"])[:80]
-        role = str(m.get("type") or m.get("role") or "").lower()
+        role = str(m.get("type") or m.get("role") or "").strip().lower()
         txt = _extract_content_text(m.get("content") or m.get("text")).strip()
         if not txt:
             continue
-        kind = "user" if role == "user" else "assistant"
+        if role == "user":
+            kind = "user"
+            title = "User Prompt"
+            status = ""
+            cap = 1500
+        elif role in ("info", "warning", "warn", "error", "system"):
+            kind = "session"
+            title = {"info": "Info", "warning": "Warning", "warn": "Warning", "error": "Error", "system": "System"}[role]
+            status = "err" if role == "error" else ("warn" if role in ("warning", "warn") else "ok")
+            cap = 1500
+        else:
+            kind = "assistant"
+            title = "Gemini CLI"
+            status = ""
+            cap = 2400
         entries.append(
             {
                 "kind": kind,
                 "ts": str(m.get("timestamp") or ""),
-                "title": "User Prompt" if kind == "user" else "Gemini CLI",
-                "body": txt[:2400 if kind == "assistant" else 1500],
+                "title": title,
+                "body": txt[:cap],
                 "meta": "",
-                "status": "",
+                "status": status,
             }
         )
     return _redact_entries_and_meta(entries[-max_entries:], meta)
@@ -1573,11 +1705,10 @@ def _header_matches_workspace(
         if m_sub:
             wdir = m_sub.group(1).lower()
             if role == "overseer":
-                continue
+                return False
             if role == "solver" and worker and wdir != f"solver-{worker.lower()}":
-                continue
-        return True
-    return False if matched_any else False
+                return False
+    return matched_any
 
 
 def _matches_role(head_low: str, *, role: str, worker: str = "") -> bool:
@@ -1597,10 +1728,12 @@ def _matches_role(head_low: str, *, role: str, worker: str = "") -> bool:
         return False
     worker_re = re.compile(
         rf"(?:"
-        rf"(?<!workers/)\bsolver-{re.escape(w_low)}\.md\b"
+        rf"\bsolver-{re.escape(w_low)}\.md\b"
+        rf"|generated\s+by\s+[`'\"]?lts-fleet\s+prompts[`'\"]?\s+for\s+worker\s+[`'\"]?{re.escape(w_low)}[`'\"]?(?![a-z0-9_-])"
         rf"|\brole[ \t]*=[ \t]*solver\b[^\n]{{0,64}}\bsolver-{re.escape(w_low)}(?![a-z0-9_-])"
-        rf"|\bsolver[ \t]+[`'\"]{re.escape(w_low)}[`'\"](?![a-z0-9_-])"
-        rf"|\bworker[ \t]+[`'\"]{re.escape(w_low)}[`'\"](?![a-z0-9_-])"
+        rf"|\blts_role[\"'=:\s]+solver\b[^\n]{{0,64}}\bsolver-{re.escape(w_low)}(?![a-z0-9_-])"
+        rf"|ready-to-paste\s+prompt\s+for\s+solver\s+[`'\"]?{re.escape(w_low)}[`'\"]?(?![a-z0-9_-])"
+        rf"|you\s+are\s+\*{{0,2}}solver\s+[`'\"]?{re.escape(w_low)}[`'\"]?\*{{0,2}}(?![a-z0-9_-])"
         rf")",
         re.I,
     )
@@ -1636,6 +1769,36 @@ def _safe_size(path: Path) -> int:
         return 0
 
 
+def _get_cached_harness_files(
+    harness_key: str,
+    roots: list[Path],
+    scan_fn: Any,
+) -> list[tuple[float, int, Path]]:
+    cache_key = (harness_key, tuple(_norm_path_key(str(r)) for r in roots))
+    now = time.monotonic()
+    with _MATCH_CACHE_LOCK:
+        cached = _HARNESS_SCAN_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _HARNESS_SCAN_CACHE_TTL_SEC:
+            return list(cached[1])
+    files: list[tuple[float, int, Path]] = scan_fn()
+    with _MATCH_CACHE_LOCK:
+        expired = [k for k, v in _HARNESS_SCAN_CACHE.items() if (now - v[0]) >= _HARNESS_SCAN_CACHE_TTL_SEC]
+        for k in expired:
+            _HARNESS_SCAN_CACHE.pop(k, None)
+        while len(_HARNESS_SCAN_CACHE) >= _HARNESS_SCAN_CACHE_MAX_ENTRIES:
+            oldest_k = min(_HARNESS_SCAN_CACHE, key=lambda k: _HARNESS_SCAN_CACHE[k][0])
+            _HARNESS_SCAN_CACHE.pop(oldest_k, None)
+        _HARNESS_SCAN_CACHE[cache_key] = (now, list(files))
+    return files
+
+
+def _is_truncated_session_meta(head_txt: str, line1_trunc: bool) -> bool:
+    if not line1_trunc:
+        return False
+    first_ln = head_txt.splitlines()[0].lower() if head_txt else ""
+    return "session_meta" in first_ln or '"type":"session_meta"' in first_ln.replace(" ", "")
+
+
 def _match_codex_session(
     ws_key: str,
     *,
@@ -1643,51 +1806,67 @@ def _match_codex_session(
     worker: str,
     workspace_root: Path | None = None,
 ) -> tuple[tuple[str, Path] | None, dict[str, Any]]:
-    cands: list[Path] = []
+    fleet_roots: list[Path] = []
     if workspace_root is not None:
-        cands.append(Path(workspace_root) / ".codex_fleet" / "sessions")
+        fleet_roots.append(Path(workspace_root) / ".codex_fleet" / "sessions")
+    global_roots: list[Path] = []
     codex_home = os.environ.get("CODEX_HOME")
     if codex_home:
-        cands.append(Path(codex_home) / "sessions")
-    cands.append(Path.home() / ".codex" / "sessions")
+        global_roots.append(Path(codex_home) / "sessions")
+    global_roots.append(Path.home() / ".codex" / "sessions")
 
-    files: list[tuple[float, int, Path]] = []
-    for root in _unique_existing_dirs(cands):
+    uniq_fleet = _unique_existing_dirs(fleet_roots)
+    uniq_global = _unique_existing_dirs(global_roots)
+    all_roots = uniq_fleet + [r for r in uniq_global if r not in uniq_fleet]
+    scan_errors: list[str] = []
+
+    def _scan_codex_root(root: Path) -> list[tuple[float, int, Path]]:
+        out: list[tuple[float, int, Path]] = []
         try:
             year_dirs = sorted(
                 (d for d in root.iterdir() if _safe_stat_dir(d) is not None),
                 reverse=True,
-            )[:2]
+            )[:4]
             for yd in year_dirs:
                 month_dirs = sorted(
                     (d for d in yd.iterdir() if _safe_stat_dir(d) is not None),
                     reverse=True,
-                )[:2]
+                )[:6]
                 for md in month_dirs:
                     day_dirs = sorted(
                         (d for d in md.iterdir() if _safe_stat_dir(d) is not None),
                         reverse=True,
-                    )[:4]
+                    )[:14]
                     for dd in day_dirs:
                         for fp in dd.glob("*.jsonl"):
                             st = _safe_stat_reg_file(fp)
                             if st is None:
                                 continue
-                            files.append((float(st.st_mtime), int(st.st_size), fp))
-        except OSError:
-            continue
+                            out.append((float(st.st_mtime), int(st.st_size), fp))
+        except OSError as exc:
+            scan_errors.append(f"{root.name}: {exc}")
+        out.sort(key=lambda item: item[0], reverse=True)
+        return out
 
-    files.sort(key=lambda item: item[0], reverse=True)
+    fleet_files = _get_cached_harness_files("codex-fleet", uniq_fleet, lambda: [x for r in uniq_fleet for x in _scan_codex_root(r)]) if uniq_fleet else []
+    global_files = _get_cached_harness_files("codex-global", uniq_global, lambda: [x for r in uniq_global for x in _scan_codex_root(r)]) if uniq_global else []
+    # Prioritize workspace-local .codex_fleet/sessions ahead of global stores
+    files = list(fleet_files) + list(global_files)
+    if not all_roots:
+        files = []
+
     checked = 0
     any_header_truncated = False
     for _, fsize, fp in files[:_CODEX_SCAN_LIMIT]:
         checked += 1
         if fsize > _HEAD_SCAN_BYTES:
             any_header_truncated = True
-        head_raw = _read_head_bytes(fp, _HEAD_SCAN_BYTES)
-        if not head_raw:
+        head_txt, line1_trunc = _read_jsonl_head_text(fp, _HEAD_SCAN_BYTES)
+        if not head_txt:
             continue
-        head_txt = head_raw.decode("utf-8", errors="replace")
+        if _is_truncated_session_meta(head_txt, line1_trunc):
+            # Fail closed instead of falling back to loose regex when session_meta is truncated
+            continue
         objs = _parse_jsonl_head_objects(head_txt)
         if any(_is_subagent_json_obj(o, harness="codex") for o in objs):
             continue
@@ -1703,6 +1882,7 @@ def _match_codex_session(
                 "header_bytes": _HEAD_SCAN_BYTES,
                 "truncated_file_list": len(files) > _CODEX_SCAN_LIMIT,
                 "any_header_truncated": any_header_truncated,
+                "scan_errors": scan_errors,
             }
     return None, {
         "files_found": len(files),
@@ -1711,11 +1891,12 @@ def _match_codex_session(
         "header_bytes": _HEAD_SCAN_BYTES,
         "truncated_file_list": len(files) > _CODEX_SCAN_LIMIT,
         "any_header_truncated": any_header_truncated,
+        "scan_errors": scan_errors,
     }
 
 
-def _scan_claude_project_files(roots: list[Path]) -> list[tuple[float, int, Path]]:
-    cache_key = tuple(_norm_path_key(str(r)) for r in roots)
+def _scan_claude_project_files(roots: list[Path], ws_key: str = "") -> list[tuple[float, int, Path]]:
+    cache_key = tuple(_norm_path_key(str(r)) for r in roots) + ((f"ws:{ws_key}",) if ws_key else ())
     now = time.monotonic()
     with _MATCH_CACHE_LOCK:
         if not _MATCH_CACHE:
@@ -1724,7 +1905,8 @@ def _scan_claude_project_files(roots: list[Path]) -> list[tuple[float, int, Path
         if cached is not None and (now - cached[0]) < _CLAUDE_SCAN_CACHE_TTL_SEC:
             return list(cached[1])
 
-    proj_dirs: list[tuple[float, Path]] = []
+    ws_slug = re.sub(r"[^a-z0-9]+", "-", (ws_key or "").lower()).strip("-")
+    proj_dirs: list[tuple[int, float, Path]] = []
     for root in roots:
         try:
             for pdir in root.iterdir():
@@ -1733,13 +1915,15 @@ def _scan_claude_project_files(roots: list[Path]) -> list[tuple[float, int, Path
                 dst = _safe_stat_dir(pdir)
                 if dst is None:
                     continue
-                proj_dirs.append((float(dst.st_mtime), pdir))
+                p_slug = re.sub(r"[^a-z0-9]+", "-", pdir.name.lower()).strip("-")
+                ws_match = 1 if (ws_slug and ws_slug in p_slug) else 0
+                proj_dirs.append((ws_match, float(dst.st_mtime), pdir))
         except OSError:
             continue
-    proj_dirs.sort(key=lambda item: item[0], reverse=True)
+    proj_dirs.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
     files: list[tuple[float, int, Path]] = []
-    for _, pdir in proj_dirs[:_CLAUDE_PROJECT_DIR_LIMIT]:
+    for _, _, pdir in proj_dirs[:_CLAUDE_PROJECT_DIR_LIMIT]:
         try:
             for fp in pdir.glob("*.jsonl"):
                 if fp.name.lower().startswith("agent-"):
@@ -1776,17 +1960,16 @@ def _match_claude_session(
     cands.append(Path.home() / ".claude" / "projects")
 
     roots = _unique_existing_dirs(cands)
-    files = _scan_claude_project_files(roots) if roots else []
+    files = _scan_claude_project_files(roots, ws_key=ws_key) if roots else []
     checked = 0
     any_header_truncated = False
     for _, fsize, fp in files[:_CLAUDE_SCAN_LIMIT]:
         checked += 1
         if fsize > _HEAD_SCAN_BYTES:
             any_header_truncated = True
-        head_raw = _read_head_bytes(fp, _HEAD_SCAN_BYTES)
-        if not head_raw:
+        head_txt, line1_trunc = _read_jsonl_head_text(fp, _HEAD_SCAN_BYTES)
+        if not head_txt or _is_truncated_session_meta(head_txt, line1_trunc):
             continue
-        head_txt = head_raw.decode("utf-8", errors="replace")
         objs = _parse_jsonl_head_objects(head_txt)
         if any(_is_subagent_json_obj(o, harness="claude-code") for o in objs):
             continue
@@ -1802,6 +1985,7 @@ def _match_claude_session(
                 "header_bytes": _HEAD_SCAN_BYTES,
                 "truncated_file_list": len(files) > _CLAUDE_SCAN_LIMIT,
                 "any_header_truncated": any_header_truncated,
+                "scan_errors": [],
             }
     return None, {
         "files_found": len(files),
@@ -1810,6 +1994,7 @@ def _match_claude_session(
         "header_bytes": _HEAD_SCAN_BYTES,
         "truncated_file_list": len(files) > _CLAUDE_SCAN_LIMIT,
         "any_header_truncated": any_header_truncated,
+        "scan_errors": [],
     }
 
 
@@ -1829,6 +2014,7 @@ def _match_antigravity_session(
         "header_bytes": _HEAD_SCAN_BYTES,
         "truncated_file_list": False,
         "any_header_truncated": False,
+        "scan_errors": [],
     }
     if (
         _safe_stat_dir(gemini_dir) is None
@@ -1836,34 +2022,39 @@ def _match_antigravity_session(
         or _safe_stat_dir(root) is None
     ):
         return None, empty_stats
-    files: list[tuple[float, int, Path]] = []
-    try:
-        for conv_dir in root.iterdir():
-            if _safe_stat_dir(conv_dir) is None:
-                continue
-            sys_gen = conv_dir / ".system_generated"
-            if _safe_stat_dir(sys_gen) is None:
-                continue
-            logs_dir = sys_gen / "logs"
-            if _safe_stat_dir(logs_dir) is None:
-                continue
-            cand = logs_dir / "transcript.jsonl"
-            st = _safe_stat_reg_file(cand)
-            if st is not None:
-                files.append((float(st.st_mtime), int(st.st_size), cand))
-    except OSError:
-        return None, empty_stats
-    files.sort(key=lambda item: item[0], reverse=True)
+    scan_errors: list[str] = []
+
+    def _scan_agy() -> list[tuple[float, int, Path]]:
+        out: list[tuple[float, int, Path]] = []
+        try:
+            for conv_dir in root.iterdir():
+                if _safe_stat_dir(conv_dir) is None:
+                    continue
+                sys_gen = conv_dir / ".system_generated"
+                if _safe_stat_dir(sys_gen) is None:
+                    continue
+                logs_dir = sys_gen / "logs"
+                if _safe_stat_dir(logs_dir) is None:
+                    continue
+                cand = logs_dir / "transcript.jsonl"
+                st = _safe_stat_reg_file(cand)
+                if st is not None:
+                    out.append((float(st.st_mtime), int(st.st_size), cand))
+        except OSError as exc:
+            scan_errors.append(f"antigravity: {exc}")
+        out.sort(key=lambda item: item[0], reverse=True)
+        return out
+
+    files = _get_cached_harness_files("antigravity", [root], _scan_agy)
     checked = 0
     any_header_truncated = False
     for _, fsize, fp in files[:_ANTIGRAVITY_SCAN_LIMIT]:
         checked += 1
         if fsize > _HEAD_SCAN_BYTES:
             any_header_truncated = True
-        head_raw = _read_head_bytes(fp, _HEAD_SCAN_BYTES)
-        if not head_raw:
+        head_txt, line1_trunc = _read_jsonl_head_text(fp, _HEAD_SCAN_BYTES)
+        if not head_txt or _is_truncated_session_meta(head_txt, line1_trunc):
             continue
-        head_txt = head_raw.decode("utf-8", errors="replace")
         head_low = head_txt.lower()
         if "<subagent_reminder>" in head_low or "you are running as a subagent" in head_low:
             continue
@@ -1882,6 +2073,7 @@ def _match_antigravity_session(
                 "header_bytes": _HEAD_SCAN_BYTES,
                 "truncated_file_list": len(files) > _ANTIGRAVITY_SCAN_LIMIT,
                 "any_header_truncated": any_header_truncated,
+                "scan_errors": scan_errors,
             }
     return None, {
         "files_found": len(files),
@@ -1890,6 +2082,7 @@ def _match_antigravity_session(
         "header_bytes": _HEAD_SCAN_BYTES,
         "truncated_file_list": len(files) > _ANTIGRAVITY_SCAN_LIMIT,
         "any_header_truncated": any_header_truncated,
+        "scan_errors": scan_errors,
     }
 
 
@@ -1908,26 +2101,33 @@ def _match_gemini_cli_session(
         "header_bytes": _HEAD_SCAN_BYTES,
         "truncated_file_list": False,
         "any_header_truncated": False,
+        "scan_errors": [],
     }
     if _safe_stat_dir(gemini_dir) is None or _safe_stat_dir(root) is None:
         return None, empty_stats
-    files: list[tuple[float, int, Path]] = []
-    try:
-        for proj_dir in root.iterdir():
-            if _safe_stat_dir(proj_dir) is None:
-                continue
-            chats_dir = proj_dir / "chats"
-            if _safe_stat_dir(chats_dir) is None:
-                continue
-            for fp in chats_dir.glob("session-*.json"):
-                if "subagent" in fp.name.lower():
+    scan_errors: list[str] = []
+
+    def _scan_gemini() -> list[tuple[float, int, Path]]:
+        out: list[tuple[float, int, Path]] = []
+        try:
+            for proj_dir in root.iterdir():
+                if _safe_stat_dir(proj_dir) is None:
                     continue
-                st = _safe_stat_reg_file(fp)
-                if st is not None:
-                    files.append((float(st.st_mtime), int(st.st_size), fp))
-    except OSError:
-        return None, empty_stats
-    files.sort(key=lambda item: item[0], reverse=True)
+                chats_dir = proj_dir / "chats"
+                if _safe_stat_dir(chats_dir) is None:
+                    continue
+                for fp in chats_dir.glob("session-*.json"):
+                    if "subagent" in fp.name.lower():
+                        continue
+                    st = _safe_stat_reg_file(fp)
+                    if st is not None:
+                        out.append((float(st.st_mtime), int(st.st_size), fp))
+        except OSError as exc:
+            scan_errors.append(f"gemini-cli: {exc}")
+        out.sort(key=lambda item: item[0], reverse=True)
+        return out
+
+    files = _get_cached_harness_files("gemini-cli", [root], _scan_gemini)
     checked = 0
     any_header_truncated = False
     for _, fsize, fp in files[:_GEMINI_SCAN_LIMIT]:
@@ -1940,18 +2140,30 @@ def _match_gemini_cli_session(
         head_txt = head_raw.decode("utf-8", errors="replace")
         objs: list[dict[str, Any]] = []
         extra_paths: list[str] = []
-        try:
-            parsed = json.loads(head_txt)
-            if isinstance(parsed, dict):
-                objs.append(parsed)
-        except ValueError:
+        if fsize <= _HEAD_SCAN_BYTES:
+            try:
+                parsed = json.loads(head_txt)
+                if isinstance(parsed, dict):
+                    objs.append(parsed)
+            except ValueError:
+                pass
+        if not objs:
             for m in _GEMINI_JSON_PATH_FIELD_RE.finditer(head_txt):
-                try:
-                    val = json.loads(f'"{m.group(1)}"')
-                    if isinstance(val, str) and val.strip():
-                        extra_paths.append(val.strip())
-                except ValueError:
-                    pass
+                if m.group(1) is not None:
+                    try:
+                        val = json.loads(f'"{m.group(1)}"')
+                        if isinstance(val, str) and val.strip():
+                            extra_paths.append(val.strip())
+                    except ValueError:
+                        pass
+                elif m.group(2) is not None:
+                    for am in re.finditer(r'"((?:\\.|[^"\\])*)"', m.group(2)):
+                        try:
+                            val = json.loads(f'"{am.group(1)}"')
+                            if isinstance(val, str) and val.strip():
+                                extra_paths.append(val.strip())
+                        except ValueError:
+                            pass
         if any(_is_subagent_json_obj(o, harness="gemini-cli") for o in objs) or _GEMINI_JSON_SUBAGENT_RE.search(head_txt):
             continue
         if not _header_matches_workspace(
@@ -1972,6 +2184,7 @@ def _match_gemini_cli_session(
                 "header_bytes": _HEAD_SCAN_BYTES,
                 "truncated_file_list": len(files) > _GEMINI_SCAN_LIMIT,
                 "any_header_truncated": any_header_truncated,
+                "scan_errors": scan_errors,
             }
     return None, {
         "files_found": len(files),
@@ -1980,6 +2193,7 @@ def _match_gemini_cli_session(
         "header_bytes": _HEAD_SCAN_BYTES,
         "truncated_file_list": len(files) > _GEMINI_SCAN_LIMIT,
         "any_header_truncated": any_header_truncated,
+        "scan_errors": scan_errors,
     }
 
 
@@ -1993,37 +2207,54 @@ def _match_external_session_with_stats(
     ws_key = _norm_path_key(str(cfg.paths.root))
     h = str(harness or "").strip().lower()
     cache_key = (ws_key, h, role, worker.lower())
-    now = time.monotonic()
-    with _MATCH_CACHE_LOCK:
-        cached = _MATCH_CACHE.get(cache_key)
-        if cached is not None and (now - cached[0]) < _MATCH_CACHE_TTL_SEC:
-            return cached[1], dict(cached[2])
+    while True:
+        now = time.monotonic()
+        with _MATCH_CACHE_LOCK:
+            cached = _MATCH_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _MATCH_CACHE_TTL_SEC:
+                return cached[1], dict(cached[2])
+            ev = _MATCH_INFLIGHT.get(cache_key)
+            if ev is None:
+                ev = threading.Event()
+                _MATCH_INFLIGHT[cache_key] = ev
+                is_leader = True
+            else:
+                is_leader = False
+        if not is_leader:
+            ev.wait(timeout=5.0)
+            continue
+        try:
+            found: tuple[str, Path] | None = None
+            scan_stats: dict[str, Any] = {}
+            if h == "codex":
+                found, scan_stats = _match_codex_session(
+                    ws_key,
+                    role=role,
+                    worker=worker,
+                    workspace_root=cfg.paths.root,
+                )
+            elif h == "claude-code":
+                found, scan_stats = _match_claude_session(ws_key, role=role, worker=worker)
+            elif h == "antigravity":
+                found, scan_stats = _match_antigravity_session(ws_key, role=role, worker=worker)
+            elif h == "gemini-cli":
+                found, scan_stats = _match_gemini_cli_session(ws_key, role=role, worker=worker)
 
-    found: tuple[str, Path] | None = None
-    scan_stats: dict[str, Any] = {}
-    if h == "codex":
-        found, scan_stats = _match_codex_session(
-            ws_key,
-            role=role,
-            worker=worker,
-            workspace_root=cfg.paths.root,
-        )
-    elif h == "claude-code":
-        found, scan_stats = _match_claude_session(ws_key, role=role, worker=worker)
-    elif h == "antigravity":
-        found, scan_stats = _match_antigravity_session(ws_key, role=role, worker=worker)
-    elif h == "gemini-cli":
-        found, scan_stats = _match_gemini_cli_session(ws_key, role=role, worker=worker)
-
-    with _MATCH_CACHE_LOCK:
-        expired = [k for k, v in _MATCH_CACHE.items() if (now - v[0]) >= _MATCH_CACHE_TTL_SEC]
-        for k in expired:
-            _MATCH_CACHE.pop(k, None)
-        while len(_MATCH_CACHE) >= _MATCH_CACHE_MAX_ENTRIES:
-            oldest_k = min(_MATCH_CACHE, key=lambda k: _MATCH_CACHE[k][0])
-            _MATCH_CACHE.pop(oldest_k, None)
-        _MATCH_CACHE[cache_key] = (now, found, dict(scan_stats))
-    return found, scan_stats
+            done_now = time.monotonic()
+            with _MATCH_CACHE_LOCK:
+                expired = [k for k, v in _MATCH_CACHE.items() if (done_now - v[0]) >= _MATCH_CACHE_TTL_SEC]
+                for k in expired:
+                    _MATCH_CACHE.pop(k, None)
+                while len(_MATCH_CACHE) >= _MATCH_CACHE_MAX_ENTRIES:
+                    oldest_k = min(_MATCH_CACHE, key=lambda k: _MATCH_CACHE[k][0])
+                    _MATCH_CACHE.pop(oldest_k, None)
+                _MATCH_CACHE[cache_key] = (done_now, found, dict(scan_stats))
+            return found, scan_stats
+        finally:
+            with _MATCH_CACHE_LOCK:
+                done_ev = _MATCH_INFLIGHT.pop(cache_key, None)
+                if done_ev is not None:
+                    done_ev.set()
 
 
 def _match_external_session(
@@ -2073,15 +2304,29 @@ def _validate_feed_id(feed_id: str) -> tuple[str, str]:
     raise ValueError(f"Invalid feed id prefix {prefix!r}; expected 'solver:' or 'overseer:'.")
 
 
-def _safe_read_daemon_log_tail(cfg: FleetConfig, filename: str, tail_bytes: int) -> tuple[bytes, int, float, bool]:
+def _safe_read_daemon_log_tail(
+    cfg: FleetConfig,
+    filename: str,
+    tail_bytes: int,
+) -> tuple[bytes, int, float, bool, str]:
     """Read tail of a daemon log strictly refusing symlinked/junctioned log directories or files."""
     if is_link_or_junction(cfg.paths.logs_dir) or is_link_or_junction(cfg.paths.daemon_logs_dir):
-        return b"", 0, 0.0, False
-    return _read_tail_bytes_checked(
-        cfg.paths.daemon_logs_dir / filename,
+        return b"", 0, 0.0, False, "Refused to read symlinked or junctioned daemon logs directory."
+    log_path = cfg.paths.daemon_logs_dir / filename
+    if is_link_or_junction(log_path):
+        return b"", 0, 0.0, False, f"Refused to read symlinked or junctioned log file '{filename}'."
+    try:
+        os.lstat(log_path)
+    except FileNotFoundError:
+        return b"", 0, 0.0, False, ""
+    except OSError as exc:
+        return b"", 0, 0.0, False, f"Cannot inspect log file '{filename}': {exc}"
+    raw, sz, mtime, trunc = _read_tail_bytes_checked(
+        log_path,
         tail_bytes,
         allow_partial_line=True,
     )
+    return raw, sz, mtime, trunc, ""
 
 
 def _prune_runtime_status_cache(now: float) -> None:
@@ -2093,6 +2338,50 @@ def _prune_runtime_status_cache(now: float) -> None:
         _RUNTIME_STATUS_CACHE.pop(oldest_k, None)
 
 
+def _cached_runtime_call(
+    cfg: FleetConfig,
+    kind_key: str,
+    sub_key: str,
+    fn: Any,
+    call_fn: Any,
+) -> dict[str, Any]:
+    """TTL-cached + singleflight wrapper around runtime status probes."""
+    ws_key = _norm_path_key(str(cfg.paths.root))
+    cache_key = (ws_key, kind_key, sub_key)
+    while True:
+        now = time.monotonic()
+        with _RUNTIME_STATUS_CACHE_LOCK:
+            cached = _RUNTIME_STATUS_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and cached[1] is fn
+                and (now - cached[0]) < _RUNTIME_STATUS_CACHE_TTL_SEC
+            ):
+                return cached[2]
+            ev = _RUNTIME_STATUS_INFLIGHT.get(cache_key)
+            if ev is None:
+                ev = threading.Event()
+                _RUNTIME_STATUS_INFLIGHT[cache_key] = ev
+                is_leader = True
+            else:
+                is_leader = False
+        if not is_leader:
+            ev.wait(timeout=5.0)
+            continue
+        try:
+            result = call_fn()
+            done_now = time.monotonic()
+            with _RUNTIME_STATUS_CACHE_LOCK:
+                _prune_runtime_status_cache(done_now)
+                _RUNTIME_STATUS_CACHE[cache_key] = (done_now, fn, result)
+            return result
+        finally:
+            with _RUNTIME_STATUS_CACHE_LOCK:
+                done_ev = _RUNTIME_STATUS_INFLIGHT.pop(cache_key, None)
+                if done_ev is not None:
+                    done_ev.set()
+
+
 def _lookup_worker_runtime(
     cfg: FleetConfig,
     pname: str,
@@ -2100,29 +2389,20 @@ def _lookup_worker_runtime(
     *,
     pool_status: dict[str, Any] | None = None,
 ) -> tuple[bool | None, dict[str, str], str]:
-    """Return `(worker_alive_or_none, model_effort_hints, status_error)` using caller status or short TTL cache."""
+    """Return `(worker_alive_or_none, model_effort_hints, status_error)` using caller status or singleflight TTL cache."""
     p_stat: dict[str, Any] | None = pool_status
     status_error = ""
     if p_stat is None:
         try:
             from .harnesses.dispatch import pool_runtime_status
 
-            ws_key = _norm_path_key(str(cfg.paths.root))
-            cache_key = (ws_key, "pool", "")
-            now = time.monotonic()
-            with _RUNTIME_STATUS_CACHE_LOCK:
-                cached = _RUNTIME_STATUS_CACHE.get(cache_key)
-                if (
-                    cached is not None
-                    and cached[1] is pool_runtime_status
-                    and (now - cached[0]) < _RUNTIME_STATUS_CACHE_TTL_SEC
-                ):
-                    p_stat = cached[2]
-            if p_stat is None:
-                p_stat = pool_runtime_status(cfg)
-                with _RUNTIME_STATUS_CACHE_LOCK:
-                    _prune_runtime_status_cache(now)
-                    _RUNTIME_STATUS_CACHE[cache_key] = (now, pool_runtime_status, p_stat)
+            p_stat = _cached_runtime_call(
+                cfg,
+                "pool",
+                "",
+                pool_runtime_status,
+                lambda: pool_runtime_status(cfg),
+            )
         except (OSError, ValueError, RuntimeError) as exc:
             return None, {}, str(exc)[:200]
 
@@ -2150,29 +2430,20 @@ def _lookup_overseer_runtime(
     *,
     overseer_status: dict[str, Any] | None = None,
 ) -> tuple[bool | None, dict[str, str], str]:
-    """Return `(ov_alive_or_none, model_effort_hints, status_error)` using caller status or short TTL cache."""
+    """Return `(ov_alive_or_none, model_effort_hints, status_error)` using shared `harness=""` singleflight TTL cache."""
     o_stat: dict[str, Any] | None = overseer_status
     status_error = ""
     if o_stat is None:
         try:
             from .harnesses.dispatch import overseer_runtime_status
 
-            ws_key = _norm_path_key(str(cfg.paths.root))
-            cache_key = (ws_key, "overseer", harness)
-            now = time.monotonic()
-            with _RUNTIME_STATUS_CACHE_LOCK:
-                cached = _RUNTIME_STATUS_CACHE.get(cache_key)
-                if (
-                    cached is not None
-                    and cached[1] is overseer_runtime_status
-                    and (now - cached[0]) < _RUNTIME_STATUS_CACHE_TTL_SEC
-                ):
-                    o_stat = cached[2]
-            if o_stat is None:
-                o_stat = overseer_runtime_status(cfg, harness=harness)
-                with _RUNTIME_STATUS_CACHE_LOCK:
-                    _prune_runtime_status_cache(now)
-                    _RUNTIME_STATUS_CACHE[cache_key] = (now, overseer_runtime_status, o_stat)
+            o_stat = _cached_runtime_call(
+                cfg,
+                "overseer",
+                "",
+                overseer_runtime_status,
+                lambda: overseer_runtime_status(cfg, harness=""),
+            )
         except (OSError, ValueError, RuntimeError) as exc:
             return None, {}, str(exc)[:200]
 
@@ -2214,6 +2485,56 @@ def _fill_cli_header_metadata(
             pass
 
 
+def _parsed_tx_cache_key(
+    fp: Path,
+    clamped_kb: int,
+    clamped_max: int,
+    live_state: Any,
+) -> tuple[Any, ...] | None:
+    st = _safe_stat_reg_file(fp)
+    if st is None:
+        return None
+    return (
+        _norm_path_key(str(fp)),
+        int(st.st_size),
+        int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+        int(getattr(st, "st_ino", 0) or 0),
+        int(clamped_kb),
+        int(clamped_max),
+        live_state,
+    )
+
+
+def _parsed_tx_cache_get(key: tuple[Any, ...] | None) -> tuple[list[dict[str, Any]], dict[str, str], bool] | None:
+    if key is None:
+        return None
+    with _PARSED_TX_CACHE_LOCK:
+        hit = _PARSED_TX_CACHE.get(key)
+        if hit is None:
+            return None
+        # Refresh insertion order for simple LRU behavior
+        _PARSED_TX_CACHE.pop(key, None)
+        _PARSED_TX_CACHE[key] = hit
+        entries, meta, trunc = hit
+        return [dict(e) for e in entries], dict(meta), bool(trunc)
+
+
+def _parsed_tx_cache_put(
+    key: tuple[Any, ...] | None,
+    entries: list[dict[str, Any]],
+    meta: dict[str, str],
+    trunc: bool,
+) -> None:
+    if key is None:
+        return
+    with _PARSED_TX_CACHE_LOCK:
+        _PARSED_TX_CACHE.pop(key, None)
+        while len(_PARSED_TX_CACHE) >= _PARSED_TX_CACHE_MAX_ENTRIES:
+            oldest = next(iter(_PARSED_TX_CACHE))
+            _PARSED_TX_CACHE.pop(oldest, None)
+        _PARSED_TX_CACHE[key] = ([dict(e) for e in entries], dict(meta), bool(trunc))
+
+
 def read_feed_transcript(
     cfg: FleetConfig,
     feed_id: str,
@@ -2242,34 +2563,49 @@ def read_feed_transcript(
         empty_hint: str = "",
         live_override: bool | None = None,
         status_error: str = "",
+        already_redacted: bool = False,
     ) -> dict[str, Any]:
         md = meta or {}
-        clean_entries = [_redact_entry(e) for e in (entries or [])]
-        if live_override is not None:
+        clean_entries = list(entries or []) if already_redacted else [_redact_entry(e) for e in (entries or [])]
+        if status_error:
+            live = False
+        elif live_override is not None:
             live = bool(live_override)
         else:
             live = bool(mtime_epoch > 0 and (now - mtime_epoch) <= 180.0)
+        eff_label = f"{source_label} (status unavailable)" if (status_error and source != "none" and "status unavailable" not in source_label.lower()) else source_label
         return {
             "ok": True,
             "id": f"{kind}:{ident}",
             "source": source,
-            "source_label": source_label,
+            "source_label": eff_label,
             "file_name": redact_text_secrets(file_name) if file_name else "",
             "file_size": int(file_size),
             "mtime_epoch": round(float(mtime_epoch), 2) if mtime_epoch > 0 else 0.0,
             "live": live,
-            "model": redact_text_secrets(str(md.get("model") or "")),
-            "effort": redact_text_secrets(str(md.get("effort") or "")),
+            "model": str(md.get("model") or "") if already_redacted else redact_text_secrets(str(md.get("model") or "")),
+            "effort": str(md.get("effort") or "") if already_redacted else redact_text_secrets(str(md.get("effort") or "")),
             "entries": clean_entries,
             "empty_hint": empty_hint,
             "status_error": redact_text_secrets(status_error) if status_error else "",
         }
 
     def _read_external_transcript(fmt: str, fp: Path, h_label: str) -> dict[str, Any]:
+        ck = _parsed_tx_cache_key(fp, clamped_kb, clamped_max, fmt)
+        cached = _parsed_tx_cache_get(ck)
         if fmt == "gemini_json":
-            eraw, esz, emtime, over_cap = _read_gemini_json_file(fp)
-            txt = eraw.decode("utf-8", errors="replace")
-            entries, meta = _parse_gemini_json_tail(txt, max_entries=clamped_max)
+            st_fp = _safe_stat_reg_file(fp)
+            if cached is not None and st_fp is not None:
+                entries, meta, over_cap = cached
+                esz, emtime = int(st_fp.st_size), float(st_fp.st_mtime)
+            else:
+                eraw, esz, emtime, over_cap = _read_gemini_json_file(
+                    fp,
+                    tail_bytes=max(tail_bytes, _GEMINI_RECOVERY_TAIL_BYTES),
+                )
+                txt = eraw.decode("utf-8", errors="replace")
+                entries, meta = _parse_gemini_json_tail(txt, max_entries=clamped_max)
+                _parsed_tx_cache_put(ck, entries, meta, over_cap)
             hint = ""
             if not entries:
                 if over_cap:
@@ -2294,22 +2630,35 @@ def read_feed_transcript(
                 meta=meta,
                 entries=entries,
                 empty_hint=hint,
+                already_redacted=True,
             )
 
-        eraw, esz, emtime, truncated_line = _read_tail_bytes_checked(fp, tail_bytes)
-        txt = eraw.decode("utf-8", errors="replace")
-        if fmt == "codex_jsonl":
-            entries, meta = parse_codex_jsonl_tail(txt, max_entries=clamped_max)
-        elif fmt == "claude_jsonl":
-            entries, meta = parse_claude_jsonl_tail(txt, max_entries=clamped_max)
+        st_fp = _safe_stat_reg_file(fp)
+        if cached is not None and st_fp is not None:
+            entries, meta, truncated_line = cached
+            esz, emtime = int(st_fp.st_size), float(st_fp.st_mtime)
         else:
-            entries, meta = parse_antigravity_jsonl_tail(txt, max_entries=clamped_max)
+            eraw, esz, emtime, truncated_line = _read_tail_bytes_checked(fp, tail_bytes)
+            txt = eraw.decode("utf-8", errors="replace")
+            if fmt == "codex_jsonl":
+                entries, meta = parse_codex_jsonl_tail(txt, max_entries=clamped_max)
+            elif fmt == "claude_jsonl":
+                entries, meta = parse_claude_jsonl_tail(txt, max_entries=clamped_max)
+            else:
+                entries, meta = parse_antigravity_jsonl_tail(txt, max_entries=clamped_max)
+            _parsed_tx_cache_put(ck, entries, meta, truncated_line)
         hint = ""
-        if not entries and truncated_line:
-            hint = (
-                f"Latest {h_label} session line exceeds the {_SINGLE_LINE_RETRY_CAP // 1024} KiB "
-                f"read cap ({esz // 1024} KiB file); waiting for the next complete line."
-            )
+        if truncated_line:
+            if not entries:
+                hint = (
+                    f"Latest {h_label} session line exceeds the {_SINGLE_LINE_RETRY_CAP // 1024} KiB "
+                    f"read cap ({esz // 1024} KiB file); waiting for the next complete line."
+                )
+            else:
+                hint = (
+                    f"Skipped an oversized trailing {h_label} line (> {_SINGLE_LINE_RETRY_CAP // 1024} KiB); "
+                    f"showing earlier complete entries."
+                )
         return _pack(
             source=fmt,
             source_label=f"Session · {h_label}",
@@ -2319,6 +2668,7 @@ def read_feed_transcript(
             meta=meta,
             entries=entries,
             empty_hint=hint,
+            already_redacted=True,
         )
 
     # Strict feed-ID allowlist: never scan unconfigured workers or unconfigured harness session stores
@@ -2336,26 +2686,42 @@ def read_feed_transcript(
 
         # Priority 1: Live CLI pool log
         cli_log_name = f"pool_{pname}_{ident}.log"
-        raw, sz, mtime, truncated_line = _safe_read_daemon_log_tail(cfg, cli_log_name, tail_bytes)
+        raw, sz, mtime, truncated_line, log_err = _safe_read_daemon_log_tail(cfg, cli_log_name, tail_bytes)
+        if log_err:
+            return _pack(
+                source="none",
+                source_label="Log unreadable",
+                file_name=cli_log_name,
+                empty_hint=log_err,
+                live_override=False,
+                status_error=log_err,
+            )
         if raw and sz > 0:
             worker_alive, rt_hints, status_error = _lookup_worker_runtime(
                 cfg, pname, ident, pool_status=pool_status
             )
-            entries, meta = parse_cli_session_log(
-                raw.decode("utf-8", errors="replace"),
-                harness=harness,
-                max_entries=clamped_max,
-                role="solver",
-                is_running=worker_alive,
-            )
-            _fill_cli_header_metadata(
-                cfg.paths.daemon_logs_dir / cli_log_name,
-                meta,
-                rt_hints,
-                file_size=sz,
-                read_bytes=len(raw),
-                status_error=status_error,
-            )
+            log_path = cfg.paths.daemon_logs_dir / cli_log_name
+            ck = _parsed_tx_cache_key(log_path, clamped_kb, clamped_max, ("cli", harness, "solver", worker_alive))
+            cached = _parsed_tx_cache_get(ck)
+            if cached is not None:
+                entries, meta, truncated_line = cached
+            else:
+                entries, meta = parse_cli_session_log(
+                    raw.decode("utf-8", errors="replace"),
+                    harness=harness,
+                    max_entries=clamped_max,
+                    role="solver",
+                    is_running=worker_alive,
+                )
+                _fill_cli_header_metadata(
+                    log_path,
+                    meta,
+                    rt_hints,
+                    file_size=sz,
+                    read_bytes=len(raw),
+                    status_error=status_error,
+                )
+                _parsed_tx_cache_put(ck, entries, meta, truncated_line)
             live_ov: bool | None = (
                 bool(worker_alive and mtime > 0 and (now - mtime) <= 180.0)
                 if worker_alive is not None
@@ -2378,6 +2744,7 @@ def read_feed_transcript(
                 empty_hint=hint,
                 live_override=live_ov,
                 status_error=status_error,
+                already_redacted=True,
             )
 
         # Priority 2: External harness session JSONL/JSON matched strictly to workspace + solver-<w>
@@ -2387,13 +2754,20 @@ def read_feed_transcript(
             return _read_external_transcript(fmt, fp, h_label)
 
         scan_note = _format_scan_limit_note(scan_stats)
+        scan_errs = scan_stats.get("scan_errors") or []
+        err_msg = "; ".join(str(x) for x in scan_errs[:2]) if scan_errs else ""
         return _pack(
             source="none",
-            source_label="Not started",
+            source_label="Scan error" if err_msg else "Not started",
             empty_hint=(
-                f"No live {h_label} session transcript found for solver-{ident} yet. "
-                f"Start the solver to stream its session here.{scan_note}"
+                f"Unable to scan {h_label} transcripts: {err_msg}.{scan_note}"
+                if err_msg
+                else (
+                    f"No live {h_label} session transcript found for solver-{ident} yet. "
+                    f"Start the solver to stream its session here.{scan_note}"
+                )
             ),
+            status_error=err_msg,
         )
 
     # kind == "overseer"
@@ -2407,26 +2781,42 @@ def read_feed_transcript(
 
     h_label = HARNESS_LABELS.get(harness, harness.title())
     ov_log_name = f"overseer_{harness}.log"
-    raw, sz, mtime, truncated_line = _safe_read_daemon_log_tail(cfg, ov_log_name, tail_bytes)
+    raw, sz, mtime, truncated_line, log_err = _safe_read_daemon_log_tail(cfg, ov_log_name, tail_bytes)
+    if log_err:
+        return _pack(
+            source="none",
+            source_label="Log unreadable",
+            file_name=ov_log_name,
+            empty_hint=log_err,
+            live_override=False,
+            status_error=log_err,
+        )
     if raw and sz > 0:
         ov_alive, rt_hints, status_error = _lookup_overseer_runtime(
             cfg, harness, overseer_status=overseer_status
         )
-        entries, meta = parse_cli_session_log(
-            raw.decode("utf-8", errors="replace"),
-            harness=harness,
-            max_entries=clamped_max,
-            role="overseer",
-            is_running=ov_alive,
-        )
-        _fill_cli_header_metadata(
-            cfg.paths.daemon_logs_dir / ov_log_name,
-            meta,
-            rt_hints,
-            file_size=sz,
-            read_bytes=len(raw),
-            status_error=status_error,
-        )
+        log_path = cfg.paths.daemon_logs_dir / ov_log_name
+        ck = _parsed_tx_cache_key(log_path, clamped_kb, clamped_max, ("cli", harness, "overseer", ov_alive))
+        cached = _parsed_tx_cache_get(ck)
+        if cached is not None:
+            entries, meta, truncated_line = cached
+        else:
+            entries, meta = parse_cli_session_log(
+                raw.decode("utf-8", errors="replace"),
+                harness=harness,
+                max_entries=clamped_max,
+                role="overseer",
+                is_running=ov_alive,
+            )
+            _fill_cli_header_metadata(
+                log_path,
+                meta,
+                rt_hints,
+                file_size=sz,
+                read_bytes=len(raw),
+                status_error=status_error,
+            )
+            _parsed_tx_cache_put(ck, entries, meta, truncated_line)
         live_ov = (
             bool(ov_alive and mtime > 0 and (now - mtime) <= 180.0)
             if ov_alive is not None
@@ -2449,6 +2839,7 @@ def read_feed_transcript(
             empty_hint=hint,
             live_override=live_ov,
             status_error=status_error,
+            already_redacted=True,
         )
 
     ext, scan_stats = _match_external_session_with_stats(cfg, harness=harness, role="overseer")
@@ -2457,15 +2848,22 @@ def read_feed_transcript(
         return _read_external_transcript(fmt, fp, h_label)
 
     scan_note = _format_scan_limit_note(scan_stats)
+    scan_errs = scan_stats.get("scan_errors") or []
+    err_msg = "; ".join(str(x) for x in scan_errs[:2]) if scan_errs else ""
     is_cli_h = harness in CLI_DISPATCH_HARNESSES
     cli_hint = (
-        f"No live {h_label} Overseer session running yet. Start Fleet in the top bar launches "
-        f"{h_label} Overseer automatically and streams its live transcript here.{scan_note}"
-        if is_cli_h
-        else f"No live {h_label} Overseer chat detected for this workspace yet. Open a {h_label} session on this workspace and paste overseer.md (or overseer-{harness}.md) to stream its transcript here.{scan_note}"
+        f"Unable to scan {h_label} transcripts: {err_msg}.{scan_note}"
+        if err_msg
+        else (
+            f"No live {h_label} Overseer session running yet. Start Fleet in the top bar launches "
+            f"{h_label} Overseer automatically and streams its live transcript here.{scan_note}"
+            if is_cli_h
+            else f"No live {h_label} Overseer chat detected for this workspace yet. Open a {h_label} session on this workspace and paste overseer.md (or overseer-{harness}.md) to stream its transcript here.{scan_note}"
+        )
     )
     return _pack(
         source="none",
-        source_label="Not started" if is_cli_h else "No session",
+        source_label="Scan error" if err_msg else ("Not started" if is_cli_h else "No session"),
         empty_hint=cli_hint,
+        status_error=err_msg,
     )

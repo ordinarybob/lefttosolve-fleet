@@ -73,7 +73,7 @@ from lts_fleet.mcp_server import (
     _MAX_MESSAGE_BYTES,
     FleetMcpDispatcher,
     FleetMcpHttpServer,
-    _read_exact_utf8_bytes_from_text,
+    _read_stdio_message_framed,
     _resolve_workspace_path,
     run_mcp_http,
     run_mcp_stdio,
@@ -768,8 +768,9 @@ class DispatchQuotaAndCliPhase4Tests(_Phase4BaseTestCase):
         rc_t2, _, _ = self._run_cli(["claim", "skip", "--problem", "mo-trans", "--reason", "HTTP 429 timeout"])
         self.assertEqual(rc_t2, RC_SKIP_TRANSIENT)
 
-        # Duplicate genuine math skip still exits 0
-        self.assertTrue(add_fleet_skip(self.cfg, "mo-math", "a", "requires unsolved conjecture"))
+        # Non-objective skip reason is routed to attempt_notes unless permanent=True
+        self.assertFalse(add_fleet_skip(self.cfg, "mo-math", "a", "requires unsolved conjecture"))
+        self.assertTrue(add_fleet_skip(self.cfg, "mo-math", "a", "requires unsolved conjecture", permanent=True))
         rc_dup, _, _ = self._run_cli(["claim", "skip", "--problem", "mo-math", "--reason", "requires unsolved conjecture"])
         self.assertEqual(rc_dup, 0)
 
@@ -1142,7 +1143,19 @@ class McpServerPhase4Tests(_Phase4BaseTestCase):
         out_cl = io.BytesIO()
         rc_cl = run_mcp_stdio(self.cfg, stdin=io.BytesIO(cl_5000.encode("utf-8")), stdout=out_cl)
         self.assertEqual(rc_cl, 0)
-        cl_lines = [json.loads(ln) for ln in out_cl.getvalue().decode("utf-8").splitlines() if ln.strip()]
+        # Decode all Content-Length framed replies strictly
+        raw_cl = out_cl.getvalue()
+        self.assertTrue(raw_cl.startswith(b"Content-Length: "), raw_cl[:80])
+        cl_lines: list[dict[str, Any]] = []
+        pos = 0
+        while pos < len(raw_cl):
+            hdr_end = raw_cl.index(b"\r\n\r\n", pos)
+            cl_len = int(raw_cl[pos:hdr_end].split(b":", 1)[1].strip())
+            body_start = hdr_end + 4
+            body_slice = raw_cl[body_start : body_start + cl_len]
+            self.assertEqual(len(body_slice), cl_len)
+            cl_lines.append(json.loads(body_slice.decode("utf-8")))
+            pos = body_start + cl_len
         self.assertGreaterEqual(len(cl_lines), 1)
         self.assertIn("error", cl_lines[0])
 
@@ -1265,8 +1278,9 @@ class McpServerPhase4Tests(_Phase4BaseTestCase):
 
         # 3. Multibyte UTF-8 Content-Length framing over text stream
         text_body = "theorem t : ℝ := 0"
-        body_bytes_len = len(text_body.encode("utf-8"))
-        self.assertEqual(_read_exact_utf8_bytes_from_text(io.StringIO(text_body), body_bytes_len), ("msg", text_body))
+        body_bytes = text_body.encode("utf-8")
+        framed = f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii") + body_bytes
+        self.assertEqual(_read_stdio_message_framed(io.BytesIO(framed)), ("msg", text_body, "content-length"))
 
         # 4. fleet_overseer_post_advisory suppresses nudge_command_argv
         marker = self.ws / "hook_ran.txt"
@@ -1423,11 +1437,10 @@ class Step4bControlPlaneRegressions(_Phase4BaseTestCase):
 
     def test_done_index_shared_lock_and_atomic_multi_extraction(self) -> None:
         from lts_fleet.claims import append_done_index_ids
-        from lts_fleet.hygiene import _prune_aged_handoff_records, _MIN_HANDOFF_META_RETENTION_HOURS
-        from lts_fleet.overseer import prune_merged_artifacts
+        from lts_fleet.overseer import _MAX_HANDOFF_META_RETENTION_HOURS, prune_merged_artifacts
         from lts_fleet.submitter import _record_done_index
 
-        self.assertEqual(_MIN_HANDOFF_META_RETENTION_HOURS, 336.0)
+        self.assertEqual(_MAX_HANDOFF_META_RETENTION_HOURS, 336.0)
         done_dir = self.cfg.paths.handoff_dir / "done"
         done_dir.mkdir(parents=True, exist_ok=True)
         old_ts = time.time() - (16 * 86400)
@@ -1449,7 +1462,7 @@ class Step4bControlPlaneRegressions(_Phase4BaseTestCase):
         os.utime(f_multi, (old_ts, old_ts))
 
         _record_done_index(self.cfg, "SubIdx1")
-        _prune_aged_handoff_records(self.cfg, older_than_hours=24.0)
+        prune_merged_artifacts(self.cfg, older_than_hours=24.0, dry_run=False)
         self.assertFalse(f_single.exists())
         self.assertFalse(f_multi.exists())
         self.assertFalse((self.cfg.paths.claims_dir / "done_index.txt.lock").exists())
@@ -1604,6 +1617,63 @@ class Step4bControlPlaneRegressions(_Phase4BaseTestCase):
             log_event(self.cfg, "fleet", "after_rot_err", touch_hb=False)
         rows = [json.loads(l) for l in ef.read_text(encoding="utf-8").splitlines() if l.strip()]
         self.assertTrue(any(r.get("kind") == "after_rot_err" for r in rows), rows)
+
+    def test_mcp_solver_role_allowlist_and_argument_guards(self) -> None:
+        self.cfg.data["armada"] = {"enabled": True, "node_id": "node-honest"}
+        self.cfg.save()
+        disp = FleetMcpDispatcher(self.cfg, role="solver")
+
+        tools_resp = disp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+        self.assertEqual(len(tool_names), 23, sorted(tool_names))
+
+        # Overseer/admin/destructive tools must be absent from tools/list and denied on tools/call
+        for denied in (
+            "fleet_overseer_strategy_set",
+            "fleet_overseer_audit",
+            "fleet_overseer_nudge",
+            "fleet_skip_add",
+            "fleet_daemons_control",
+            "fleet_armada_admin",
+        ):
+            self.assertNotIn(denied, tool_names)
+            r_den = disp.handle_request(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": denied, "arguments": {}}}
+            )
+            denied_ok = bool(r_den.get("error")) or bool((r_den.get("result") or {}).get("isError"))
+            self.assertTrue(denied_ok, f"{denied} should be denied: {r_den}")
+
+        # force_skip=True and ignore_race=True rejected under role='solver'
+        for tool_name, args in (
+            ("fleet_claim", {"worker": "a", "problem_id": "p-guard-1", "force_skip": True}),
+            ("fleet_claim", {"worker": "a", "problem_id": "p-guard-2", "ignore_race": True}),
+            ("fleet_compile", {"worker": "a", "problem_id": "p-guard-3", "path": "x.lean", "ignore_race": True}),
+        ):
+            r_arg = disp.handle_request(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+            )
+            self.assertTrue(r_arg["result"].get("isError"), f"{tool_name} {args} should be denied: {r_arg}")
+            self.assertIn("not permitted", json.dumps(r_arg))
+
+        # Spoofed author_node_id rejected on fleet_findings_report when armada.node_id is configured
+        r_spoof = disp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "fleet_findings_report",
+                    "arguments": {
+                        "root_id": "r-spoof",
+                        "kind": "note",
+                        "summary": "spoof attempt",
+                        "author_node_id": "node-evil",
+                    },
+                },
+            }
+        )
+        self.assertTrue(r_spoof["result"].get("isError"), r_spoof)
+        self.assertIn("author_node_id", json.dumps(r_spoof))
 
 
 if __name__ == "__main__":

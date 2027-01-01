@@ -22,22 +22,45 @@ from .config import (
     replace_with_retry,
 )
 from .daemon_ctl import daemon_status
-from .events import utc_now_iso
+from .events import (
+    _epoch_to_utc_iso,
+    _open_jsonl_append_nofollow,
+    _open_reg_nofollow_nonblock,
+    _parse_ts_epoch,
+    _sanitize_json_value,
+    parse_iso_utc_epoch,
+    read_jsonl_rotated,
+    utc_now_iso,
+)
+from .resources import lock_owner_is_alive
 
 DEV_ANOMALIES_NAME = "dev_anomalies.jsonl"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 _MAX_SUMMARY_CHARS = 512
+_MAX_METRICS_BYTES = 16 * 1024
 _MAX_DAEMON_TAIL_BYTES = 32768
-_MAX_EVENTS_TAIL_BYTES = 4 * 1024 * 1024
+_MAX_EVENTS_TAIL_LINES = 20000
+_MAX_ANOMALIES_TAIL_LINES = 10000
+_EVENTS_BACKUP_COUNT = 3
+_ANOMALIES_BACKUP_COUNT = 1
 _REFRESH_SLOW_THRESHOLD_SEC = 120.0
+_DERIVED_HEALTH_SOURCE_TYPE = "derived_health"
 _DEDUP_LOCK = threading.Lock()
-_DEDUP_LAST_TS: dict[tuple[str, str, str], float] = {}
+_DEDUP_MAX_ENTRIES = 1024
+_DEDUP_LAST_TS: collections.OrderedDict[tuple[str, str, str], float] = collections.OrderedDict()
+_CACHE_LOCK = threading.Lock()
+_JSONL_CACHE_MAX = 16
+_JSONL_CACHE: dict[str, tuple[tuple[Any, ...], float, list[dict[str, Any]]]] = {}
+_LOG_SIG_CACHE_MAX = 128
+_LOG_SIG_CACHE: dict[str, tuple[int, int, str]] = {}
+_REF_DUR_CACHE_MAX = 16
+_REF_DUR_CACHE: dict[str, tuple[int, int, float | None]] = {}
+_ORIG_READ_JSONL_ROTATED = read_jsonl_rotated
 
 _TRACEBACK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("traceback", re.compile(r"Traceback \(most recent call last\):")),
     ("unhandled", re.compile(r"Unhandled (?:GET|POST|exception|error)", re.I)),
     ("access_denied_crash", re.compile(r"0xC0000022", re.I)),
-    ("ssh_setenv_reject", re.compile(r"SetEnv.*reject|reject.*SetEnv", re.I)),
     ("codex_untrusted", re.compile(r"Untrusted project|project is untrusted", re.I)),
 )
 _REFRESH_DUR_RE = re.compile(r"\[refresh\]\s+([0-9]+(?:\.[0-9]+)?)s\s*\|")
@@ -64,6 +87,30 @@ def _rotate_if_needed(path: Path) -> None:
         pass
 
 
+def _prune_dedup_map_locked(now: float, keep_sec: float) -> None:
+    cutoff = now - max(300.0, keep_sec)
+    stale = [k for k, ts in _DEDUP_LAST_TS.items() if ts < cutoff]
+    for k in stale:
+        _DEDUP_LAST_TS.pop(k, None)
+    while len(_DEDUP_LAST_TS) >= _DEDUP_MAX_ENTRIES:
+        _DEDUP_LAST_TS.popitem(last=False)
+
+
+def _bound_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    redacted = redact_mapping(_sanitize_json_value(metrics))
+    if not isinstance(redacted, dict):
+        return {}
+    encoded = json.dumps(redacted, separators=(",", ":"), allow_nan=False, default=str).encode("utf-8")
+    if len(encoded) <= _MAX_METRICS_BYTES:
+        return redacted
+    preview = redact_text_secrets(encoded[:512].decode("utf-8", errors="ignore"))
+    return {
+        "_truncated": True,
+        "_original_bytes": len(encoded),
+        "preview": preview,
+    }
+
+
 def record_dev_anomaly(
     cfg: FleetConfig,
     *,
@@ -74,8 +121,9 @@ def record_dev_anomaly(
     metrics: dict[str, Any] | None = None,
     dedup_key: str = "",
     cooldown_sec: float = 300.0,
+    source_type: str = "",
 ) -> bool:
-    """Append a deduplicated, secret-redacted anomaly entry to `claims/dev_anomalies.jsonl`."""
+    """Append a deduplicated, bounded, secret-redacted anomaly entry to `claims/dev_anomalies.jsonl`."""
     claims_dir = cfg.paths.claims_dir
     if is_link_or_junction(claims_dir):
         return False
@@ -96,18 +144,22 @@ def record_dev_anomaly(
             last = _DEDUP_LAST_TS.get(dkey)
             if last is not None and (now - last) < eff_cd:
                 return False
-            _DEDUP_LAST_TS[dkey] = now
 
     rec: dict[str, Any] = {
-        "ts": utc_now_iso(),
-        "ts_epoch": round(now, 3),
+        "ts": _epoch_to_utc_iso(now),
+        "ts_epoch": round(now, 6),
         "kind": clean_kind,
         "source": clean_source,
         "severity": clean_sev,
         "summary": clean_summary,
     }
+    clean_source_type = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(source_type or "").strip().lower()).strip("_")
+    if clean_source_type:
+        rec["source_type"] = clean_source_type
     if isinstance(metrics, dict) and metrics:
-        rec["metrics"] = redact_mapping(metrics)
+        bounded = _bound_metrics(metrics)
+        if bounded:
+            rec["metrics"] = bounded
 
     path = _anomalies_path(cfg)
     if is_link_or_junction(path):
@@ -119,10 +171,10 @@ def record_dev_anomaly(
         claims_dir.mkdir(parents=True, exist_ok=True)
         payload = (json.dumps(rec, separators=(",", ":"), allow_nan=False, default=str) + "\n").encode("utf-8")
         with file_lock(lock_path, timeout_sec=3.0, poll_sec=0.02) as have_lock:
-            if not have_lock or is_link_or_junction(path):
+            if not have_lock or is_link_or_junction(claims_dir) or is_link_or_junction(path):
                 return False
             _rotate_if_needed(path)
-            with path.open("a+b") as fh:
+            with _open_jsonl_append_nofollow(path) as fh:
                 fh.seek(0, os.SEEK_END)
                 if fh.tell() > 0:
                     fh.seek(-1, os.SEEK_END)
@@ -130,22 +182,95 @@ def record_dev_anomaly(
                         fh.write(b"\n")
                 fh.write(payload)
                 fh.flush()
-        return True
     except (OSError, ValueError, TypeError):
         return False
 
+    if eff_cd > 0.0:
+        with _DEDUP_LOCK:
+            _prune_dedup_map_locked(now, eff_cd)
+            _DEDUP_LAST_TS[dkey] = now
+            _DEDUP_LAST_TS.move_to_end(dkey)
+    return True
 
-def _read_jsonl_tail(path: Path, max_bytes: int, since_epoch: float = 0.0) -> list[dict[str, Any]]:
-    if is_link_or_junction(path) or not path.is_file():
-        return []
+
+def _record_epoch(obj: dict[str, Any]) -> float | None:
+    ep = _parse_ts_epoch(obj)
+    if ep is not None:
+        return ep
+    return parse_iso_utc_epoch(obj.get("ts"))
+
+
+def _single_stat_sig(path: Path) -> tuple[bool, int, int, int]:
+    if is_link_or_junction(path.parent) or is_link_or_junction(path):
+        return (True, -1, -1, -1)
     try:
         st = path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return (False, -1, -1, -1)
+        return (False, st.st_mtime_ns, st.st_size, st.st_ino)
     except OSError:
+        return (False, 0, 0, 0)
+
+
+def _rotated_stat_sigs(path: Path, max_archives: int) -> tuple[tuple[bool, int, int, int], ...]:
+    return tuple(
+        [_single_stat_sig(path)]
+        + [_single_stat_sig(path.with_name(f"{path.name}.{i}")) for i in range(1, max_archives + 1)]
+    )
+
+
+def _read_jsonl_rotated_cached(
+    path: Path,
+    *,
+    max_lines: int,
+    max_archives: int,
+    since_epoch: float,
+) -> list[dict[str, Any]]:
+    if is_link_or_junction(path.parent) or is_link_or_junction(path):
         return []
-    if not stat.S_ISREG(st.st_mode):
+    if read_jsonl_rotated is not _ORIG_READ_JSONL_ROTATED:
+        return read_jsonl_rotated(path, max_lines=max_lines, since_epoch=since_epoch, max_archives=max_archives)
+    sigs = _rotated_stat_sigs(path, max_archives)
+    if sigs[0][0]:
+        return []
+    since_bucket = float(int(since_epoch // 30) * 30) if since_epoch > 0.0 else 0.0
+    ckey = os.path.normcase(str(path))
+    rows: list[dict[str, Any]] | None = None
+    with _CACHE_LOCK:
+        cached = _JSONL_CACHE.get(ckey)
+        if cached is not None and cached[0] == (sigs, max_lines, max_archives) and cached[1] <= since_bucket:
+            rows = cached[2]
+    if rows is None:
+        rows = read_jsonl_rotated(
+            path,
+            max_lines=max_lines,
+            since_epoch=since_bucket,
+            max_archives=max_archives,
+        )
+        post_sigs = _rotated_stat_sigs(path, max_archives)
+        if post_sigs == sigs:
+            with _CACHE_LOCK:
+                if len(_JSONL_CACHE) >= _JSONL_CACHE_MAX and ckey not in _JSONL_CACHE:
+                    _JSONL_CACHE.pop(next(iter(_JSONL_CACHE)))
+                _JSONL_CACHE[ckey] = ((sigs, max_lines, max_archives), since_bucket, rows)
+    if since_epoch <= 0.0:
+        return rows
+    out: list[dict[str, Any]] = []
+    for obj in rows:
+        ep = _record_epoch(obj)
+        if ep is not None and ep >= since_epoch:
+            out.append(obj)
+    return out
+
+
+def _read_jsonl_tail(path: Path, max_bytes: int, since_epoch: float = 0.0) -> list[dict[str, Any]]:
+    if is_link_or_junction(path.parent) or is_link_or_junction(path) or not path.is_file():
         return []
     try:
-        with path.open("rb") as fh:
+        with _open_reg_nofollow_nonblock(path) as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return []
             if st.st_size > max_bytes:
                 fh.seek(st.st_size - max_bytes)
                 fh.readline()
@@ -159,45 +284,59 @@ def _read_jsonl_tail(path: Path, max_bytes: int, since_epoch: float = 0.0) -> li
             continue
         try:
             obj = json.loads(s, parse_constant=reject_json_constant)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             continue
         if not isinstance(obj, dict):
             continue
         if since_epoch > 0.0:
-            ts = obj.get("ts_epoch")
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts < since_epoch:
+            ep = _record_epoch(obj)
+            if ep is None or ep < since_epoch:
                 continue
         out.append(obj)
     return out
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
-    if is_link_or_junction(path) or not path.is_file():
+    if is_link_or_junction(path.parent) or is_link_or_junction(path) or not path.is_file():
         return None
     try:
-        st = path.lstat()
-        if not stat.S_ISREG(st.st_mode) or st.st_size > 262144:
-            return None
-        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"), parse_constant=reject_json_constant)
+        with _open_reg_nofollow_nonblock(path) as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 262144:
+                return None
+            raw = fh.read(262144)
+        obj = json.loads(raw.decode("utf-8", errors="replace"), parse_constant=reject_json_constant)
         return obj if isinstance(obj, dict) else None
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
 
 
 def _read_tail_text(path: Path, max_bytes: int = _MAX_DAEMON_TAIL_BYTES) -> str:
-    if is_link_or_junction(path) or not path.is_file():
+    if is_link_or_junction(path.parent) or is_link_or_junction(path) or not path.is_file():
         return ""
     try:
-        st = path.lstat()
-        if not stat.S_ISREG(st.st_mode):
-            return ""
-        with path.open("rb") as fh:
+        with _open_reg_nofollow_nonblock(path) as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return ""
             if st.st_size > max_bytes:
                 fh.seek(st.st_size - max_bytes)
                 fh.readline()
             return fh.read(max_bytes).decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def _match_log_signature(tail: str) -> str:
+    """Detect known crash signatures in linear time without backtracking regexes."""
+    for label, pat in _TRACEBACK_PATTERNS:
+        if pat.search(tail):
+            return label
+    for line in tail.splitlines():
+        low = line.lower()
+        if "setenv" in low and "reject" in low:
+            return "ssh_setenv_reject"
+    return ""
 
 
 def collect_dev_health(
@@ -213,26 +352,36 @@ def collect_dev_health(
     since = now - hrs * 3600.0
     findings: list[dict[str, Any]] = []
 
-    def _add(severity: str, kind: str, source: str, summary: str, metrics: dict[str, Any] | None = None) -> None:
+    def _add(
+        severity: str,
+        kind: str,
+        source: str,
+        summary: str,
+        metrics: dict[str, Any] | None = None,
+        *,
+        persist: bool = True,
+    ) -> None:
+        safe_summary = redact_text_secrets(summary)
         item: dict[str, Any] = {
             "severity": severity,
             "kind": kind,
             "source": source,
-            "summary": summary,
+            "summary": safe_summary,
         }
         if metrics:
             item["metrics"] = metrics
         findings.append(item)
-        if record_findings and severity in ("warn", "error"):
+        if record_findings and persist and severity in ("warn", "error"):
             record_dev_anomaly(
                 cfg,
                 kind=kind,
                 source=source,
                 severity=severity,
-                summary=summary,
+                summary=safe_summary,
                 metrics=metrics,
                 dedup_key=f"{source}:{kind}",
                 cooldown_sec=300.0,
+                source_type=_DERIVED_HEALTH_SOURCE_TYPE,
             )
 
     # 1. Refresher stuck / slow / error checks
@@ -247,20 +396,36 @@ def collect_dev_health(
     ref_hb = _read_json_dict(cfg.paths.heartbeats_dir / "refresher.json") or {}
     ref_started = ref_hb.get("refresh_started_epoch")
     ref_finished = ref_hb.get("ts_epoch")
-    ref_last_err = str(ref_hb.get("last_error") or "").strip()
-    if ref_last_err:
-        _add("warn", "REFRESHER_ERROR", "refresher", f"Refresher reported error: {ref_last_err[:180]}")
+    raw_ref_err = " ".join(str(ref_hb.get("last_error") or "").splitlines()).strip()
+    if raw_ref_err:
+        # Redact before truncating so clipped tokens cannot leak prefixes.
+        ref_last_err = redact_text_secrets(raw_ref_err)[:180]
+        _add("warn", "REFRESHER_ERROR", "refresher", f"Refresher reported error: {ref_last_err}")
 
     daemons_map: dict[str, dict[str, Any]] = {}
     if live_check:
         try:
             dstat = daemon_status(cfg)
-            if isinstance(dstat, dict):
-                daemons_map = {str(k): v for k, v in dstat.items() if isinstance(v, dict)}
+            raw_daemons = dstat.get("daemons") if isinstance(dstat, dict) else None
+            if isinstance(raw_daemons, list):
+                daemons_map = {
+                    str(entry.get("name") or ""): entry
+                    for entry in raw_daemons
+                    if isinstance(entry, dict) and entry.get("name")
+                }
         except Exception:
             daemons_map = {}
 
-    ref_running = bool(daemons_map.get("refresher", {}).get("running")) if live_check else True
+    if live_check:
+        ref_running = bool(daemons_map.get("refresher", {}).get("running"))
+    else:
+        ref_pid = ref_hb.get("pid")
+        ref_running = (
+            isinstance(ref_pid, int)
+            and not isinstance(ref_pid, bool)
+            and ref_pid > 0
+            and lock_owner_is_alive(ref_hb)
+        )
     if (
         ref_running
         and isinstance(ref_started, (int, float))
@@ -278,17 +443,34 @@ def collect_dev_health(
             )
 
     # Fallback check from refresher.log even without refresh_started_epoch
-    ref_log_tail = _read_tail_text(cfg.paths.logs_dir / "daemons" / "refresher.log")
-    if ref_log_tail:
-        durs = [float(m.group(1)) for m in _REFRESH_DUR_RE.finditer(ref_log_tail)]
-        if durs and durs[-1] > _REFRESH_SLOW_THRESHOLD_SEC:
-            _add(
-                "warn",
-                "REFRESHER_SLOW",
-                "refresher",
-                f"Latest queue refresh took {durs[-1]:.1f}s (>{_REFRESH_SLOW_THRESHOLD_SEC:.0f}s).",
-                {"last_refresh_sec": durs[-1]},
-            )
+    ref_log_path = cfg.paths.logs_dir / "daemons" / "refresher.log"
+    ref_log_sig = _single_stat_sig(ref_log_path)
+    last_ref_dur: float | None = None
+    if not ref_log_sig[0] and ref_log_sig[2] > 0:
+        rkey = os.path.normcase(str(ref_log_path))
+        with _CACHE_LOCK:
+            rcached = _REF_DUR_CACHE.get(rkey)
+            if rcached is not None and rcached[0] == ref_log_sig[1] and rcached[1] == ref_log_sig[2]:
+                last_ref_dur = rcached[2]
+        if last_ref_dur is None:
+            ref_log_tail = _read_tail_text(ref_log_path)
+            if ref_log_tail:
+                durs = [float(m.group(1)) for m in _REFRESH_DUR_RE.finditer(ref_log_tail)]
+                last_ref_dur = durs[-1] if durs else -1.0
+            else:
+                last_ref_dur = -1.0
+            with _CACHE_LOCK:
+                if len(_REF_DUR_CACHE) >= _REF_DUR_CACHE_MAX and rkey not in _REF_DUR_CACHE:
+                    _REF_DUR_CACHE.pop(next(iter(_REF_DUR_CACHE)))
+                _REF_DUR_CACHE[rkey] = (ref_log_sig[1], ref_log_sig[2], last_ref_dur)
+    if last_ref_dur is not None and last_ref_dur > _REFRESH_SLOW_THRESHOLD_SEC:
+        _add(
+            "warn",
+            "REFRESHER_SLOW",
+            "refresher",
+            f"Latest queue refresh took {last_ref_dur:.1f}s (>{_REFRESH_SLOW_THRESHOLD_SEC:.0f}s).",
+            {"last_refresh_sec": last_ref_dur},
+        )
 
     # 2. Daemon crash / restart / traceback checks
     logs_dir = cfg.paths.logs_dir / "daemons"
@@ -301,22 +483,42 @@ def collect_dev_health(
             # AI agent transcripts frequently contain source snippets mentioning error codes.
             if lf.stem.startswith(("overseer_", "pool_")):
                 continue
-            tail = _read_tail_text(lf)
-            if not tail:
+            lsig = _single_stat_sig(lf)
+            if lsig[0] or lsig[2] <= 0:
                 continue
-            for label, pat in _TRACEBACK_PATTERNS:
-                if pat.search(tail):
-                    _add(
-                        "warn" if label in ("unhandled", "codex_untrusted") else "error",
-                        "LOG_TRACEBACK",
-                        lf.stem,
-                        f"Detected '{label}' signature in {lf.name}.",
-                        {"signature": label},
-                    )
-                    break
+            lkey = os.path.normcase(str(lf))
+            label: str | None = None
+            with _CACHE_LOCK:
+                lcached = _LOG_SIG_CACHE.get(lkey)
+                if lcached is not None and lcached[0] == lsig[1] and lcached[1] == lsig[2]:
+                    label = lcached[2]
+            if label is None:
+                tail = _read_tail_text(lf)
+                label = _match_log_signature(tail) if tail else ""
+                with _CACHE_LOCK:
+                    if len(_LOG_SIG_CACHE) >= _LOG_SIG_CACHE_MAX and lkey not in _LOG_SIG_CACHE:
+                        _LOG_SIG_CACHE.pop(next(iter(_LOG_SIG_CACHE)))
+                    _LOG_SIG_CACHE[lkey] = (lsig[1], lsig[2], label)
+            if label:
+                _add(
+                    "warn" if label in ("unhandled", "codex_untrusted") else "error",
+                    "LOG_TRACEBACK",
+                    lf.stem,
+                    f"Detected '{label}' signature in {lf.name}.",
+                    {"signature": label},
+                )
 
     # 3. Events scan: HTTP 429 bursts, restart loops, compile/submit failures, refresh timings
-    events = _read_jsonl_tail(cfg.paths.claims_dir / "events.jsonl", _MAX_EVENTS_TAIL_BYTES, since_epoch=since)
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        events: list[dict[str, Any]] = []
+    else:
+        events = _read_jsonl_rotated_cached(
+            claims_dir / "events.jsonl",
+            max_lines=_MAX_EVENTS_TAIL_LINES,
+            max_archives=_EVENTS_BACKUP_COUNT,
+            since_epoch=since,
+        )
     backoff_events = 0
     unverified_events = 0
     compile_ok = 0
@@ -409,16 +611,47 @@ def collect_dev_health(
         )
 
     # 4. Recorded dev_anomalies.jsonl (GUI 5xx, frontend JS errors, API 429s)
-    anomalies = _read_jsonl_tail(_anomalies_path(cfg), _MAX_LOG_BYTES, since_epoch=since)
+    # Exclude derived health rows and never re-append findings sourced from this log.
+    if is_link_or_junction(claims_dir):
+        anomalies: list[dict[str, Any]] = []
+    else:
+        raw_anomalies = _read_jsonl_rotated_cached(
+            _anomalies_path(cfg),
+            max_lines=_MAX_ANOMALIES_TAIL_LINES,
+            max_archives=_ANOMALIES_BACKUP_COUNT,
+            since_epoch=since,
+        )
+        anomalies = [a for a in raw_anomalies if a.get("source_type") != _DERIVED_HEALTH_SOURCE_TYPE]
     gui_5xx = sum(1 for a in anomalies if a.get("kind") == "gui_http_5xx")
     js_errs = sum(1 for a in anomalies if a.get("kind") == "frontend_js_error")
     api_429_recs = sum(1 for a in anomalies if a.get("kind") == "api_429_backoff")
     if gui_5xx > 0:
-        _add("error", "GUI_HTTP_5XX", "gui_server", f"Recorded {gui_5xx} GUI HTTP 5xx error(s).", {"count": gui_5xx})
+        _add(
+            "error",
+            "GUI_HTTP_5XX",
+            "gui_server",
+            f"Recorded {gui_5xx} GUI HTTP 5xx error(s).",
+            {"count": gui_5xx},
+            persist=False,
+        )
     if js_errs > 0:
-        _add("warn", "GUI_UNHANDLED_JS_ERROR", "web_ui", f"Recorded {js_errs} frontend JS error(s).", {"count": js_errs})
+        _add(
+            "warn",
+            "GUI_UNHANDLED_JS_ERROR",
+            "web_ui",
+            f"Recorded {js_errs} frontend JS error(s).",
+            {"count": js_errs},
+            persist=False,
+        )
     if api_429_recs >= 2 and not any(f["kind"] == "API_RATE_LIMIT_BURST" for f in findings):
-        _add("warn", "API_RATE_LIMIT_BURST", "http_util", f"Recorded {api_429_recs} HTTP 429 backoff event(s).", {"count": api_429_recs})
+        _add(
+            "warn",
+            "API_RATE_LIMIT_BURST",
+            "http_util",
+            f"Recorded {api_429_recs} HTTP 429 backoff event(s).",
+            {"count": api_429_recs},
+            persist=False,
+        )
 
     # 5. Summary & timing breakdown
     has_err = any(f["severity"] == "error" for f in findings)
@@ -443,5 +676,5 @@ def collect_dev_health(
         "finding_count": len(findings),
         "findings": findings,
         "timing_summary": timing_summary,
-        "recent_anomalies": anomalies[-20:],
+        "recent_anomalies": [redact_mapping(a) for a in anomalies[-20:]],
     }

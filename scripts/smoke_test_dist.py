@@ -26,6 +26,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -87,8 +88,66 @@ def _infer_bundle_target(bundle_root: Path) -> str:
     return _detect_host_target()
 
 
+def _strip_toml_comment(line: str) -> str:
+    in_quote = ""
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if in_quote:
+            if ch == in_quote:
+                in_quote = ""
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "#":
+            return line[:idx].strip()
+    return line.strip()
+
+
+def _parse_toml_string_items(text: str) -> list[str]:
+    items: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in " \t,":
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                c = text[i]
+                if quote == '"' and c == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    buf.append({"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}.get(nxt, nxt))
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            items.append("".join(buf))
+            continue
+        j = i
+        while j < n and text[j] != ",":
+            j += 1
+        tok = text[i:j].strip()
+        if tok:
+            items.append(tok)
+        i = j + 1
+    return items
+
+
 def _parse_pyproject_data_files(pyproject_path: Path) -> dict[str, list[str]]:
-    """Parse `[tool.setuptools.data-files]` using `tomllib` (3.11+) with a minimal 3.10 fallback."""
+    """Parse `[tool.setuptools.data-files]` using `tomllib` (3.11+) with a quote-aware 3.10 fallback."""
     if sys.version_info >= (3, 11):
         import tomllib
 
@@ -96,7 +155,7 @@ def _parse_pyproject_data_files(pyproject_path: Path) -> dict[str, list[str]]:
         df = data.get("tool", {}).get("setuptools", {}).get("data-files", {})
         return {str(k): [str(p) for p in v] for k, v in df.items()}
 
-    # Minimal TOML fallback strictly for [tool.setuptools.data-files] on Python 3.10
+    # Quote-aware TOML fallback strictly for [tool.setuptools.data-files] on Python 3.10
     text = pyproject_path.read_text(encoding="utf-8")
     in_section = False
     buf_key = ""
@@ -104,7 +163,7 @@ def _parse_pyproject_data_files(pyproject_path: Path) -> dict[str, list[str]]:
     in_array = False
     result: dict[str, list[str]] = {}
     for raw_ln in text.splitlines():
-        ln = raw_ln.split("#", 1)[0].strip()
+        ln = _strip_toml_comment(raw_ln)
         if not ln:
             continue
         if ln.startswith("[") and ln.endswith("]"):
@@ -119,42 +178,22 @@ def _parse_pyproject_data_files(pyproject_path: Path) -> dict[str, list[str]]:
             buf_key = k_raw.strip().strip('"').strip("'")
             v_str = v_raw.strip()
             if v_str.startswith("[") and v_str.endswith("]"):
-                inner = v_str[1:-1].strip()
-                result[buf_key] = [
-                    tok.strip().strip('"').strip("'")
-                    for tok in inner.split(",")
-                    if tok.strip()
-                ]
+                result[buf_key] = _parse_toml_string_items(v_str[1:-1])
                 buf_key = ""
             elif v_str.startswith("["):
                 in_array = True
-                buf_items = []
-                tail = v_str[1:].strip()
-                if tail:
-                    buf_items.extend(
-                        tok.strip().strip('"').strip("'")
-                        for tok in tail.split(",")
-                        if tok.strip()
-                    )
+                buf_items = _parse_toml_string_items(v_str[1:])
         else:
             if "]" in ln:
                 before, _ = ln.split("]", 1)
                 if before.strip():
-                    buf_items.extend(
-                        tok.strip().strip('"').strip("'")
-                        for tok in before.split(",")
-                        if tok.strip()
-                    )
+                    buf_items.extend(_parse_toml_string_items(before))
                 result[buf_key] = buf_items
                 buf_key = ""
                 buf_items = []
                 in_array = False
             else:
-                buf_items.extend(
-                    tok.strip().strip('"').strip("'")
-                    for tok in ln.split(",")
-                    if tok.strip()
-                )
+                buf_items.extend(_parse_toml_string_items(ln))
     return result
 
 
@@ -260,8 +299,36 @@ def _build_host_python_mask_env(base_env: dict[str, str], mask_bin: Path, *, is_
     return masked
 
 
+def _unescape_desktop_string(value: str) -> str:
+    """Apply Freedesktop desktop-entry layer-1 string unescaping before Exec parsing."""
+    out: list[str] = []
+    i = 0
+    n = len(value)
+    while i < n:
+        ch = value[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = value[i + 1]
+            if nxt == "s":
+                out.append(" ")
+            elif nxt == "n":
+                out.append("\n")
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "\\":
+                out.append("\\")
+            else:
+                out.append("\\" + nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _parse_desktop_exec(desktop_file: Path) -> str:
-    """Parse Freedesktop `Exec=` path from a `.desktop` file, unescaping standard field/string escapes."""
+    """Parse Freedesktop `Exec=` path with layer-1 string and layer-2 Exec unescaping."""
     exec_val = ""
     for line in desktop_file.read_text(encoding="utf-8").splitlines():
         if line.startswith("Exec="):
@@ -269,11 +336,34 @@ def _parse_desktop_exec(desktop_file: Path) -> str:
             break
     if not exec_val:
         raise AssertionError(f"Missing Exec= entry in {desktop_file}")
-    exec_val = exec_val.replace("%%", "%")
-    parts = shlex.split(exec_val, posix=True)
+    layer1 = _unescape_desktop_string(exec_val)
+    if layer1.startswith('"'):
+        # Parse first double-quoted Exec token per Freedesktop rules: \\, \", \`, \$
+        buf: list[str] = []
+        i = 1
+        n = len(layer1)
+        closed = False
+        while i < n:
+            ch = layer1[i]
+            if ch == "\\" and i + 1 < n and layer1[i + 1] in ('"', "`", "$", "\\"):
+                buf.append(layer1[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                closed = True
+                break
+            buf.append(ch)
+            i += 1
+        if not closed:
+            raise AssertionError(f"Unterminated quoted Exec= entry in {desktop_file}: {exec_val!r}")
+        token = "".join(buf)
+        if not token:
+            raise AssertionError(f"Empty parsed Exec= entry in {desktop_file}: {exec_val!r}")
+        return token.replace("%%", "%")
+    parts = shlex.split(layer1, posix=True)
     if not parts:
         raise AssertionError(f"Empty parsed Exec= entry in {desktop_file}: {exec_val!r}")
-    return parts[0]
+    return parts[0].replace("%%", "%")
 
 
 def _query_runtime_contracts(
@@ -286,9 +376,12 @@ def _query_runtime_contracts(
 ) -> dict[str, Any]:
     """Dynamically derive MCP tools, expected daemons, static web assets, version, and data prefix."""
     script = (
-        "import json, sys, sysconfig; "
+        "import importlib, json, pkgutil, sys, sysconfig; "
         "from pathlib import Path; "
         "import lts_fleet; "
+        "imported_mods = []; "
+        "for _mod in pkgutil.walk_packages(lts_fleet.__path__, prefix='lts_fleet.'): "
+        "  importlib.import_module(_mod.name); imported_mods.append(_mod.name); "
         "from lts_fleet.config import FleetConfig; "
         "from lts_fleet.daemon_ctl import expected_daemons; "
         "from lts_fleet.gui_server import _STATIC_ASSETS, _WEB_DIR; "
@@ -302,6 +395,7 @@ def _query_runtime_contracts(
         "'file': str(Path(lts_fleet.__file__).resolve()), "
         "'data_prefix': str(Path(sysconfig.get_path('data')).resolve()), "
         "'server_name': SERVER_NAME, "
+        "'imported_module_count': len(imported_mods), "
         "'mcp_tools': tools, "
         "'expected_daemons': daemons, "
         "'static_assets': sorted(_STATIC_ASSETS.keys()), "
@@ -329,17 +423,61 @@ def _query_runtime_contracts(
     return data
 
 
-def _verify_dist_artifacts(dist_dir: Path, expected_version: str) -> dict[str, Any]:
-    """Validate built wheel/sdist metadata and ensure `docs/assets/*` stays out of sdist."""
+def _pinned_rule_paths_from_pin_json(raw_pin: bytes) -> list[str]:
+    data = json.loads(raw_pin.decode("utf-8", errors="replace"))
+    files_map = data.get("files") if isinstance(data, dict) else {}
+    if not isinstance(files_map, dict):
+        return []
+    return sorted(
+        k.replace("\\", "/")
+        for k in files_map
+        if isinstance(k, str) and k.replace("\\", "/").startswith("rules/") and k.endswith(".json")
+    )
+
+
+def _is_forbidden_sdist_member(name: str) -> bool:
+    norm = name.replace("\\", "/").strip("/")
+    low = norm.lower()
+    parts = low.split("/")
+    rel_parts = parts[1:] if len(parts) > 1 else parts
+    if not rel_parts:
+        return False
+    if "docs/assets" in "/".join(rel_parts):
+        return True
+    if "/".join(rel_parts[:2]) == "prompts/ready":
+        return True
+    if rel_parts[0] in ("claims", "pack"):
+        return True
+    base = rel_parts[-1]
+    if base in (".env", "armada.db", "armada.db-wal", "armada.db-shm"):
+        return True
+    if base.endswith((".key", ".pem")):
+        return True
+    return False
+
+
+def _verify_dist_artifacts(
+    dist_dir: Path,
+    expected_version: str,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Validate wheel/sdist metadata, required `pack_pin.json`/`rules/*.json`/assets, and exclusions."""
     wheels = sorted(dist_dir.glob("*.whl"))
     sdists = sorted(dist_dir.glob("*.tar.gz"))
     info: dict[str, Any] = {"wheels": [w.name for w in wheels], "sdists": [s.name for s in sdists]}
+    df_map: dict[str, list[str]] = {}
+    if repo_root is not None and (repo_root / "pyproject.toml").is_file():
+        df_map = _parse_pyproject_data_files(repo_root / "pyproject.toml")
+
     if wheels:
         if len(wheels) != 1:
             raise AssertionError(f"Expected 1 wheel in {dist_dir}, found {wheels}")
         with zipfile.ZipFile(wheels[0], "r") as zf:
+            names = [n.replace("\\", "/") for n in zf.namelist()]
+            name_set = set(names)
             meta_names = [
-                n for n in zf.namelist()
+                n for n in names
                 if len(n.rstrip("/").split("/")) == 2
                 and n.split("/")[0].endswith(".dist-info")
                 and n.split("/")[1] == "METADATA"
@@ -347,43 +485,125 @@ def _verify_dist_artifacts(dist_dir: Path, expected_version: str) -> dict[str, A
             if len(meta_names) != 1:
                 raise AssertionError(f"Expected 1 METADATA in {wheels[0].name}, found {meta_names}")
             meta = zf.read(meta_names[0]).decode("utf-8", errors="replace")
-        whl_ver = ""
-        for ln in meta.splitlines():
-            if not ln.strip():
-                break
-            if ln.lower().startswith("version:"):
-                whl_ver = ln.split(":", 1)[1].strip()
-                break
-        if not _PEP440_RE.match(whl_ver):
-            raise AssertionError(f"Wheel version {whl_ver!r} is not valid PEP 440")
-        if expected_version and whl_ver != expected_version:
-            raise AssertionError(f"Wheel version {whl_ver!r} != expected {expected_version!r}")
-        info["wheel_version"] = whl_ver
+            whl_ver = ""
+            for ln in meta.splitlines():
+                if not ln.strip():
+                    break
+                if ln.lower().startswith("version:"):
+                    whl_ver = ln.split(":", 1)[1].strip()
+                    break
+            if not _PEP440_RE.match(whl_ver):
+                raise AssertionError(f"Wheel version {whl_ver!r} is not valid PEP 440")
+            if expected_version and whl_ver != expected_version:
+                raise AssertionError(f"Wheel version {whl_ver!r} != expected {expected_version!r}")
+            info["wheel_version"] = whl_ver
+
+            data_prefix = f"{meta_names[0].split('/')[0][:-len('.dist-info')]}.data/data/"
+            pin_member = f"{data_prefix}share/lefttosolve-fleet/pack_pin.json"
+            if pin_member not in name_set:
+                raise AssertionError(f"Wheel {wheels[0].name} missing required data file: {pin_member}")
+            pinned_rules = _pinned_rule_paths_from_pin_json(zf.read(pin_member))
+            missing_whl_rules = [
+                rel for rel in pinned_rules
+                if f"{data_prefix}share/lefttosolve-fleet/{rel}" not in name_set
+            ]
+            if missing_whl_rules:
+                raise AssertionError(
+                    f"Wheel {wheels[0].name} missing pinned rules/*.json under share/lefttosolve-fleet/: {missing_whl_rules}"
+                )
+            if repo_root is not None:
+                for dest, patterns in df_map.items():
+                    dest_norm = dest.replace("\\", "/").strip("/")
+                    if not dest_norm.startswith("share/lefttosolve-fleet"):
+                        continue
+                    for pat in patterns:
+                        matches = sorted(Path(p) for p in glob.glob(str(repo_root / pat)) if Path(p).is_file())
+                        for src_fp in matches:
+                            member = f"{data_prefix}{dest_norm}/{src_fp.name}"
+                            if member not in name_set:
+                                raise AssertionError(f"Wheel {wheels[0].name} missing data-file member: {member}")
+                web_dir = repo_root / "lts_fleet" / "web"
+                if web_dir.is_dir():
+                    for wf in sorted(web_dir.iterdir()):
+                        if wf.is_file() and f"lts_fleet/web/{wf.name}" not in name_set:
+                            raise AssertionError(f"Wheel {wheels[0].name} missing web asset: lts_fleet/web/{wf.name}")
+            else:
+                for req_web in ("lts_fleet/web/index.html", "lts_fleet/web/app.js", "lts_fleet/web/app.css"):
+                    if req_web not in name_set:
+                        raise AssertionError(f"Wheel {wheels[0].name} missing web asset: {req_web}")
+
     if sdists:
         if len(sdists) != 1:
             raise AssertionError(f"Expected 1 sdist in {dist_dir}, found {sdists}")
         with tarfile.open(sdists[0], "r:gz") as tf:
-            names = tf.getnames()
-        leaked = [n for n in names if "/docs/assets/" in n or n.endswith("/docs/assets")]
-        if leaked:
-            raise AssertionError(f"docs/assets/* must be excluded from sdist {sdists[0].name}: {leaked[:5]}")
-        pkg_infos = [n for n in names if len(n.split("/")) == 2 and n.endswith("/PKG-INFO")]
-        if len(pkg_infos) != 1:
-            raise AssertionError(f"Expected 1 PKG-INFO in {sdists[0].name}, found {pkg_infos}")
-        with tarfile.open(sdists[0], "r:gz") as tf:
+            names = [n.replace("\\", "/") for n in tf.getnames()]
+            name_set = set(names)
+            leaked = [n for n in names if _is_forbidden_sdist_member(n)]
+            if leaked:
+                raise AssertionError(f"Forbidden assets/local state found in sdist {sdists[0].name}: {leaked[:5]}")
+            pkg_infos = [n for n in names if len(n.split("/")) == 2 and n.endswith("/PKG-INFO")]
+            if len(pkg_infos) != 1:
+                raise AssertionError(f"Expected 1 PKG-INFO in {sdists[0].name}, found {pkg_infos}")
+            top_prefix = pkg_infos[0].split("/", 1)[0]
             raw_info = tf.extractfile(pkg_infos[0])
             assert raw_info is not None
             pkg_txt = raw_info.read().decode("utf-8", errors="replace")
-        sdist_ver = ""
-        for ln in pkg_txt.splitlines():
-            if not ln.strip():
-                break
-            if ln.lower().startswith("version:"):
-                sdist_ver = ln.split(":", 1)[1].strip()
-                break
-        if expected_version and sdist_ver != expected_version:
-            raise AssertionError(f"sdist version {sdist_ver!r} != expected {expected_version!r}")
-        info["sdist_version"] = sdist_ver
+            sdist_ver = ""
+            for ln in pkg_txt.splitlines():
+                if not ln.strip():
+                    break
+                if ln.lower().startswith("version:"):
+                    sdist_ver = ln.split(":", 1)[1].strip()
+                    break
+            if expected_version and sdist_ver != expected_version:
+                raise AssertionError(f"sdist version {sdist_ver!r} != expected {expected_version!r}")
+            info["sdist_version"] = sdist_ver
+
+            pin_member = f"{top_prefix}/pack_pin.json"
+            if pin_member not in name_set:
+                raise AssertionError(f"sdist {sdists[0].name} missing required file: pack_pin.json")
+            raw_pin_f = tf.extractfile(pin_member)
+            assert raw_pin_f is not None
+            pinned_rules = _pinned_rule_paths_from_pin_json(raw_pin_f.read())
+            missing_sdist_rules = [
+                rel for rel in pinned_rules
+                if f"{top_prefix}/{rel}" not in name_set
+            ]
+            if missing_sdist_rules:
+                raise AssertionError(
+                    f"sdist {sdists[0].name} missing pinned rules/*.json: {missing_sdist_rules}"
+                )
+            if repo_root is not None:
+                for dest, patterns in df_map.items():
+                    dest_norm = dest.replace("\\", "/").strip("/")
+                    if not dest_norm.startswith("share/lefttosolve-fleet"):
+                        continue
+                    for pat in patterns:
+                        matches = sorted(Path(p) for p in glob.glob(str(repo_root / pat)) if Path(p).is_file())
+                        for src_fp in matches:
+                            rel_posix = src_fp.relative_to(repo_root).as_posix()
+                            member = f"{top_prefix}/{rel_posix}"
+                            if member not in name_set:
+                                raise AssertionError(f"sdist {sdists[0].name} missing data-file member: {rel_posix}")
+                web_dir = repo_root / "lts_fleet" / "web"
+                if web_dir.is_dir():
+                    for wf in sorted(web_dir.iterdir()):
+                        if wf.is_file() and f"{top_prefix}/lts_fleet/web/{wf.name}" not in name_set:
+                            raise AssertionError(f"sdist {sdists[0].name} missing web asset: lts_fleet/web/{wf.name}")
+                for mjs in sorted((repo_root / "tests").glob("*.mjs")) if (repo_root / "tests").is_dir() else []:
+                    rel_posix = mjs.relative_to(repo_root).as_posix()
+                    if f"{top_prefix}/{rel_posix}" not in name_set:
+                        raise AssertionError(f"sdist {sdists[0].name} missing JS test: {rel_posix}")
+                harvest_dir = repo_root / "docs" / "releases" / "harvest"
+                if harvest_dir.is_dir():
+                    for hf in sorted(harvest_dir.glob("*.json")):
+                        rel_posix = hf.relative_to(repo_root).as_posix()
+                        if f"{top_prefix}/{rel_posix}" not in name_set:
+                            raise AssertionError(f"sdist {sdists[0].name} missing harvest receipt: {rel_posix}")
+            else:
+                for req_web in ("lts_fleet/web/index.html", "lts_fleet/web/app.js", "lts_fleet/web/app.css"):
+                    if f"{top_prefix}/{req_web}" not in name_set:
+                        raise AssertionError(f"sdist {sdists[0].name} missing web asset: {req_web}")
     return info
 
 
@@ -482,6 +702,8 @@ def _run_bundle_launcher_checks(
         if not win_gui_cmd.is_file():
             raise AssertionError(f"Missing Windows GUI launcher: {win_gui_cmd}")
         win_cmd_txt = win_gui_cmd.read_text(encoding="utf-8")
+        if ":scan_args" in win_cmd_txt:
+            raise AssertionError("LeftToSolve Fleet.cmd must not use legacy :scan_args batch parsing loop")
         if ":run_tray" not in win_cmd_txt or "runtime\\pythonw.exe" not in win_cmd_txt:
             raise AssertionError("LeftToSolve Fleet.cmd missing :run_tray / runtime\\pythonw.exe branch")
         if "HOMEDRIVE" not in win_cmd_txt or "HOMEPATH" not in win_cmd_txt:
@@ -516,6 +738,19 @@ def _run_bundle_launcher_checks(
         if not spaced_data.get("ok"):
             raise AssertionError(f"Spaced --config check-config returned not ok: {spaced_data!r}")
 
+        gui_cmd_ver = subprocess.check_output(
+            [str(gui_cli), "--version"],
+            cwd=str(ws),
+            env=cmd_env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            **_WIN_SUBPROCESS_KWARGS,
+        ).strip()
+        if gui_cmd_ver != f"lefttosolve-fleet {expected_version}":
+            raise AssertionError(f"bin/lts-fleet-gui.cmd --version failed: {gui_cmd_ver!r}")
+
         # Exercise LeftToSolve Fleet.cmd with `&` in PATH and non-interactive --version (no pause hang)
         no_prof_env = dict(cmd_env)
         no_prof_env.pop("LTS_NO_PAUSE", None)
@@ -537,21 +772,50 @@ def _run_bundle_launcher_checks(
                 f"LeftToSolve Fleet.cmd failed under spaced/paren path + quoted '&' PATH + unset USERPROFILE: {win_cmd_ver!r}"
             )
 
-        # Exercise Windows Git Bash shim if bash is available
-        bash_bin = _find_git_bash()
-        if bash_bin:
-            bash_ver = subprocess.check_output(
-                [bash_bin, str(bundle_root / "bin" / "lts-fleet"), "--version"],
+        # Regression check: quoted --config="... with spaces ..." and embedded '&' must not break out of cmd.exe quotes
+        quoted_spaced_arg = f'--config="{spaced_cfg}"'
+        quoted_amp_arg = f'--config="{td_root / "A&echo SMOKE_INJECTED" / "fleet.config.json"}"'
+        for test_arg in (quoted_spaced_arg, quoted_amp_arg):
+            cmd_line = f'"{win_gui_cmd}" {test_arg} --no-browser --version'
+            q_res = subprocess.run(
+                ["cmd.exe", "/d", "/c", cmd_line],
                 cwd=str(ws),
-                env=poison_env,
+                env=no_prof_env,
+                capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
+                check=False,
                 **_WIN_SUBPROCESS_KWARGS,
-            ).strip()
-            if bash_ver != f"lefttosolve-fleet {expected_version}":
-                raise AssertionError(f"Windows Git Bash shim failed: {bash_ver!r}")
+            )
+            combined = f"{q_res.stdout or ''}\n{q_res.stderr or ''}"
+            if (
+                q_res.returncode != 0
+                or (q_res.stdout or "").strip() != f"lefttosolve-fleet {expected_version}"
+                or "SMOKE_INJECTED" in combined
+            ):
+                raise AssertionError(
+                    f"LeftToSolve Fleet.cmd failed quoted arg test ({test_arg!r}): "
+                    f"rc={q_res.returncode} stdout={q_res.stdout!r} stderr={q_res.stderr!r}"
+                )
+
+        # Exercise Windows Git Bash shims if bash is available
+        bash_bin = _find_git_bash()
+        if bash_bin:
+            for shim_name in ("lts-fleet", "lts-fleet-gui"):
+                bash_ver = subprocess.check_output(
+                    [bash_bin, str(bundle_root / "bin" / shim_name), "--version"],
+                    cwd=str(ws),
+                    env=poison_env,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                    **_WIN_SUBPROCESS_KWARGS,
+                ).strip()
+                if bash_ver != f"lefttosolve-fleet {expected_version}":
+                    raise AssertionError(f"Windows Git Bash shim {shim_name} failed: {bash_ver!r}")
         return
 
     # POSIX: symlinked CLI outside the bundle must dereference $0 cleanly
@@ -613,6 +877,27 @@ def _run_bundle_launcher_checks(
             raise AssertionError("lefttosolve-fleet-gui missing BSD/BusyBox-safe mktemp template")
         if ">>" not in gui_sh_txt or "/#bootstrap=" not in gui_sh_txt:
             raise AssertionError("lefttosolve-fleet-gui missing append logging / bootstrap redaction")
+        xdg_state = td_root / "xdg_state"
+        xdg_state.mkdir(parents=True, exist_ok=True)
+        xdg_env = dict(desk_env)
+        xdg_env["XDG_STATE_HOME"] = str(xdg_state)
+        xdg_env["LTS_NO_GUI_DIALOG"] = "1"
+        lin_err = subprocess.run(
+            [str(exec_target), "--no-browser", "--bogus-smoke-flag"],
+            cwd=str(ws),
+            env=xdg_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if lin_err.returncode == 0:
+            raise AssertionError("lefttosolve-fleet-gui unexpectedly succeeded with --bogus-smoke-flag")
+        if (xdg_state / "gui.log").exists():
+            raise AssertionError("lefttosolve-fleet-gui wrote gui.log directly under $XDG_STATE_HOME")
+        lin_log = xdg_state / "lefttosolve-fleet" / "gui.log"
+        if not lin_log.is_file() or lin_log.stat().st_size == 0:
+            raise AssertionError(f"lefttosolve-fleet-gui did not write startup log to {lin_log}")
     elif target.startswith("macos"):
         app_src = bundle_root / "LeftToSolve Fleet.app"
         if not app_src.is_dir():
@@ -671,6 +956,25 @@ def _run_bundle_launcher_checks(
         ).strip()
         if cmd_ver != f"lefttosolve-fleet {expected_version}":
             raise AssertionError(f"LeftToSolve Fleet.command --version failed: {cmd_ver!r}")
+        mac_home = td_root / "mac_home"
+        mac_home.mkdir(parents=True, exist_ok=True)
+        mac_env = dict(poison_env)
+        mac_env["HOME"] = str(mac_home)
+        mac_env["LTS_NO_GUI_DIALOG"] = "1"
+        mac_err = subprocess.run(
+            [str(cmd_launcher), "--no-browser", "--bogus-smoke-flag"],
+            cwd=str(ws),
+            env=mac_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if mac_err.returncode == 0:
+            raise AssertionError("LeftToSolve Fleet.command unexpectedly succeeded with --bogus-smoke-flag")
+        mac_log = mac_home / "Library" / "Logs" / "LeftToSolve Fleet" / "gui.log"
+        if not mac_log.is_file() or mac_log.stat().st_size == 0:
+            raise AssertionError(f"LeftToSolve Fleet.command did not write startup log to {mac_log}")
 
 
 def _resolve_installed_cli(py_exe: Path) -> Path:
@@ -856,6 +1160,7 @@ def _run_smoke_core(
             )
 
         # 7. Bundle-mode doctor check with host Python masked from PATH
+        bash_probe_checked = False
         if is_bundle:
             assert bundle_root is not None
             contain_root = (extract_root or bundle_root).resolve()
@@ -877,9 +1182,21 @@ def _run_smoke_core(
                 raise AssertionError(
                     f"doctor failed: rc={doc_res.returncode} stdout={doc_out!r} stderr={doc_res.stderr!r}"
                 )
+            m_sum = re.search(r"Doctor summary:\s+(\d+)\s+error\(s\),\s+(\d+)\s+warning\(s\)\.", doc_out)
+            if not m_sum:
+                raise AssertionError(f"Could not parse doctor summary line:\n{doc_out}")
+            doc_errors = int(m_sum.group(1))
+            expected_doc_rc = 1 if doc_errors > 0 else 0
+            if doc_res.returncode != expected_doc_rc:
+                raise AssertionError(
+                    f"doctor returncode {doc_res.returncode} != expected {expected_doc_rc} (errors={doc_errors}):\n{doc_out}"
+                )
             if not any("[OK]" in ln and "Python 3." in ln for ln in doc_out.splitlines()):
                 raise AssertionError(f"doctor did not report embedded Python 3.x:\n{doc_out}")
-            if any("[OK]" in ln and "bash:" in ln for ln in doc_out.splitlines()):
+            has_bash_ok = any("[OK]" in ln and "bash:" in ln for ln in doc_out.splitlines())
+            if not is_win and not has_bash_ok:
+                raise AssertionError(f"doctor did not report [OK] bash on POSIX bundle:\n{doc_out}")
+            if has_bash_ok:
                 err_py_lines = [
                     ln for ln in doc_out.splitlines()
                     if "[ERR]" in ln and "python3" in ln.lower()
@@ -921,6 +1238,7 @@ def _run_smoke_core(
                     raise AssertionError(
                         f"bash python3 under resolve_oma_env did not resolve inside bundle: {bash_probe!r}"
                     )
+                bash_probe_checked = True
 
         # 8. Verify daemon status/down CLI plumbing against dynamically derived daemon list
         expected_daemons: list[str] = contracts["expected_daemons"]
@@ -973,23 +1291,33 @@ def _run_smoke_core(
         if not chk_data.get("ok") or chk_data.get("schema_version") != 2 or chk_data.get("errors"):
             raise AssertionError(f"Unexpected `overseer check-config --json` result: {chk_data!r}")
 
-        mcp_input = (
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": {"name": "dist-smoke", "version": "1.0"},
-                    },
-                }
-            )
-            + "\n"
-            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-            + "\n"
-        )
+        mcp_requests = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "dist-smoke", "version": "1.0"},
+                },
+            },
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "resources/read",
+                "params": {"uri": "lts://docs/anti-patterns"},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "fleet_sys_status", "arguments": {}},
+            },
+        ]
+        mcp_input = "".join(json.dumps(req) + "\n" for req in mcp_requests)
         mcp_res = subprocess.run(
             [str(cli), "--config", str(cfg_p), "mcp"],
             cwd=str(ws),
@@ -1004,11 +1332,12 @@ def _run_smoke_core(
             **_WIN_SUBPROCESS_KWARGS,
         )
         mcp_lines = [json.loads(ln) for ln in (mcp_res.stdout or "").splitlines() if ln.strip()]
-        if len(mcp_lines) != 2:
+        if len(mcp_lines) != len(mcp_requests):
             raise AssertionError(
-                f"Expected 2 JSON-RPC responses from `mcp` stdio probe, got {len(mcp_lines)}: {mcp_res.stdout!r}"
+                f"Expected {len(mcp_requests)} JSON-RPC responses from `mcp` stdio probe, "
+                f"got {len(mcp_lines)}: {mcp_res.stdout!r}"
             )
-        init_resp, tools_resp = mcp_lines[0], mcp_lines[1]
+        init_resp, tools_resp, res_list_resp, res_read_resp, tool_call_resp = mcp_lines
         if (
             init_resp.get("id") != 1
             or init_resp.get("result", {}).get("serverInfo", {}).get("name") != contracts["server_name"]
@@ -1023,6 +1352,35 @@ def _run_smoke_core(
                 f"missing={sorted(expected_tool_names - actual_tool_names)}, "
                 f"extra={sorted(actual_tool_names - expected_tool_names)}"
             )
+        mcp_resources = res_list_resp.get("result", {}).get("resources", [])
+        res_uris = {r.get("uri") for r in mcp_resources if isinstance(r, dict)}
+        for req_uri in (
+            "lts://docs/sop",
+            "lts://docs/lean4-patterns",
+            "lts://docs/anti-patterns",
+            "lts://state/hygiene-snapshot",
+        ):
+            if res_list_resp.get("id") != 3 or req_uri not in res_uris:
+                raise AssertionError(
+                    f"MCP resources/list missing {req_uri!r}: {sorted(str(u) for u in res_uris)}"
+                )
+        read_contents = res_read_resp.get("result", {}).get("contents", [])
+        if (
+            res_read_resp.get("id") != 4
+            or res_read_resp.get("error")
+            or not isinstance(read_contents, list)
+            or not read_contents
+            or not str(read_contents[0].get("text") or "").strip()
+        ):
+            raise AssertionError(f"MCP resources/read lts://docs/anti-patterns failed: {res_read_resp!r}")
+        tc_result = tool_call_resp.get("result")
+        if (
+            tool_call_resp.get("id") != 5
+            or tool_call_resp.get("error")
+            or not isinstance(tc_result, dict)
+            or tc_result.get("isError") is True
+        ):
+            raise AssertionError(f"MCP tools/call fleet_sys_status failed: {tool_call_resp!r}")
 
         # 10. Live GUI HTTP API + bootstrap exchange + dynamically derived static web assets
         if not no_gui:
@@ -1097,6 +1455,14 @@ def _run_smoke_core(
                 health = _get_json("/api/health")
                 if not health.get("ok"):
                     raise AssertionError(f"Unexpected /api/health payload: {health}")
+                try:
+                    urllib.request.urlopen(f"{base}/api/bootstrap", timeout=10)
+                    raise AssertionError("Unauthenticated GET /api/bootstrap unexpectedly returned 200")
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 401:
+                        raise AssertionError(
+                            f"Expected HTTP 401 for unauthenticated GET /api/bootstrap, got {exc.code}"
+                        ) from exc
                 boot = _get_json("/api/bootstrap", auth_token=token)
                 if boot.get("version") != eff_ver:
                     raise AssertionError(f"Unexpected /api/bootstrap version: {boot}")
@@ -1110,6 +1476,22 @@ def _run_smoke_core(
                     or len(pr.get("solvers", [])) != workers
                 ):
                     raise AssertionError(f"Unexpected /api/prompts payload: {list(pr.keys())}")
+
+                pack_st = _get_json("/api/cargo-pack/status", auth_token=token)
+                if not pack_st.get("ok") or not pack_st.get("repo"):
+                    raise AssertionError(f"Unexpected /api/cargo-pack/status payload: {pack_st}")
+                cargo_scan = _get_json("/api/cargo/scan", auth_token=token)
+                if not cargo_scan.get("ok") or not isinstance(cargo_scan.get("candidates"), list):
+                    raise AssertionError(f"Unexpected /api/cargo/scan payload: {list(cargo_scan.keys())}")
+                for ro_route in (
+                    "/api/armada/topology",
+                    "/api/armada/findings",
+                    "/api/armada/waves",
+                    "/api/feeds/transcript",
+                ):
+                    ro_data = _get_json(ro_route, auth_token=token)
+                    if not isinstance(ro_data, dict):
+                        raise AssertionError(f"Unexpected {ro_route} payload type: {type(ro_data).__name__}")
 
                 spd = _post_json("/api/fleet/speed", {"aggressiveness": "quiet"}, auth_token=token)
                 if (
@@ -1132,6 +1514,8 @@ def _run_smoke_core(
         "daemon_count": len(contracts["expected_daemons"]),
         "static_asset_count": len(contracts["static_assets"]),
         "checked_asset_count": len(checked_assets),
+        "imported_module_count": int(contracts.get("imported_module_count", 0)),
+        "bash_probe_checked": bash_probe_checked,
         "gui_checked": not no_gui,
     }
 
@@ -1212,10 +1596,12 @@ def run_smoke_checks(
 
     dist_info: dict[str, Any] = {}
     if resolved_dist is not None:
-        dist_info = _verify_dist_artifacts(resolved_dist, eff_expected_ver)
+        dist_info = _verify_dist_artifacts(resolved_dist, eff_expected_ver, repo_root=resolved_repo)
+
+    wheels = sorted(resolved_dist.glob("*.whl")) if resolved_dist is not None else []
+    sdists = sorted(resolved_dist.glob("*.tar.gz")) if resolved_dist is not None else []
 
     # Check if lts_fleet is already installed in current sys.executable (excluding repo_root cwd imports)
-    has_installed = False
     probe = subprocess.run(
         [sys.executable, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('lts_fleet') else 1)"],
         cwd=tempfile.gettempdir(),
@@ -1225,7 +1611,8 @@ def run_smoke_checks(
     )
     has_installed = probe.returncode == 0
 
-    if has_installed:
+    # Always install and smoke-test built wheel/sdist in isolated venvs when --dist-dir is given or wheels exist.
+    if dist_dir is None and not wheels and has_installed:
         cli = _resolve_installed_cli(Path(sys.executable))
         res = _run_smoke_core(
             mode="installed",
@@ -1244,13 +1631,10 @@ def run_smoke_checks(
         res["dist"] = dist_info
         return res
 
-    # Otherwise install wheel (and sdist parity check if present) into isolated temp venvs
-    if resolved_dist is None or not list(resolved_dist.glob("*.whl")):
+    if not wheels:
         raise RuntimeError(
-            "lts_fleet is not installed in the current Python environment and no wheel was found in --dist-dir."
+            "No wheel was found in --dist-dir (and ambient fallback was not applicable)."
         )
-    wheels = sorted(resolved_dist.glob("*.whl"))
-    sdists = sorted(resolved_dist.glob("*.tar.gz"))
     with tempfile.TemporaryDirectory() as td:
         root = Path(td).resolve()
         venv_whl = root / "venv-whl"
@@ -1288,17 +1672,22 @@ def run_smoke_checks(
                 check=True,
                 **_WIN_SUBPROCESS_KWARGS,
             )
-            s_ver = subprocess.check_output(
-                [str(s_cli), "--version"],
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                **_WIN_SUBPROCESS_KWARGS,
-            ).strip()
-            expected_line = f"lefttosolve-fleet {res['version']}"
-            if s_ver != expected_line:
-                raise AssertionError(f"sdist CLI version {s_ver!r} != wheel CLI version {expected_line!r}")
+            sdist_res = _run_smoke_core(
+                mode="installed",
+                py_exe=s_py,
+                cli=s_cli,
+                gui_cli=None,
+                bundle_root=None,
+                repo_root=resolved_repo,
+                target=_detect_host_target(),
+                expected_version=res["version"],
+                extract_root=None,
+                no_gui=no_gui,
+                submitters=2,
+                workers=4,
+            )
+            res["sdist_checked"] = True
+            res["sdist_mcp_tool_count"] = sdist_res["mcp_tool_count"]
         res["dist"] = dist_info
         return res
 

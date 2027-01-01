@@ -10,14 +10,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..config import effective_pool_account_group, sanitize_error_for_client
-from .contracts import parse_utc_iso, validate_account_group, validate_node_id
-from .store import ArmadaStore
-
-_CANONICAL_SHIFT_ORDER: tuple[str, ...] = (
-    "P0_own_partial",
-    "deep_and_rescue",
-    "roots_and_leaves",
+from .contracts import (
+    CANONICAL_SHIFT_ORDER,
+    CrossHarnessForbiddenError,
+    expand_pool_tiers,
+    parse_utc_iso,
+    validate_account_group,
+    validate_node_id,
 )
+from .store import ArmadaStore
 
 
 def _format_utc_iso(dt: datetime) -> str:
@@ -40,15 +41,7 @@ def _row_to_quota_dict(row: Any) -> dict[str, Any]:
 
 
 def _expanded_pool_tiers(pool: dict[str, Any]) -> list[str]:
-    raw_tier = str((pool or {}).get("tier") or "any").strip()
-    low = raw_tier.lower()
-    if low == "any":
-        return ["deep_and_rescue", "roots_and_leaves"]
-    if low == "rescue_only":
-        return ["deep_and_rescue"]
-    if not raw_tier:
-        return ["deep_and_rescue", "roots_and_leaves"]
-    return [raw_tier]
+    return expand_pool_tiers(pool)
 
 
 class ProviderPoolManager:
@@ -84,6 +77,13 @@ class ProviderPoolManager:
                 h = acct.split(":", 1)[0]
             else:
                 raise ValueError("harness must be non-empty.")
+        if ":" in acct:
+            acct_prefix = acct.split(":", 1)[0]
+            if acct_prefix and acct_prefix != h:
+                raise CrossHarnessForbiddenError(
+                    f"account_group {acct!r} prefix does not match harness {h!r}.",
+                    detail={"account_group": acct, "harness": h},
+                )
 
         rep_node = validate_node_id(reported_by_node_id) if str(reported_by_node_id or "").strip() else ""
         clean_reason = sanitize_error_for_client(reason, max_len=500)
@@ -186,15 +186,27 @@ class ProviderPoolManager:
             return _row_to_quota_dict(row)
 
     def list_quota_groups(self, *, expire_elapsed: bool = True) -> list[dict[str, Any]]:
-        """Return all `quota_groups` rows, auto-expiring elapsed cooldowns when requested."""
-        if not expire_elapsed:
-            with self.store.transaction(immediate=False) as conn:
-                rows = conn.execute(
-                    "SELECT * FROM quota_groups ORDER BY account_group ASC"
-                ).fetchall()
-                return [_row_to_quota_dict(r) for r in rows]
-
+        """Return all `quota_groups` rows, upgrading to a write tx only if a cooldown elapsed."""
         now_dt = datetime.now(timezone.utc)
+        with self.store.transaction(immediate=False) as conn:
+            rows = conn.execute(
+                "SELECT * FROM quota_groups ORDER BY account_group ASC"
+            ).fetchall()
+
+        if not expire_elapsed:
+            return [_row_to_quota_dict(r) for r in rows]
+
+        has_elapsed = False
+        for row in rows:
+            if str(row["state"]) != "cooldown":
+                continue
+            cd_dt = parse_utc_iso(str(row["cooldown_until"] or ""))
+            if cd_dt is not None and cd_dt <= now_dt:
+                has_elapsed = True
+                break
+        if not has_elapsed:
+            return [_row_to_quota_dict(r) for r in rows]
+
         now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         with self.store.transaction(immediate=True) as conn:
             rows = conn.execute(
@@ -241,6 +253,20 @@ class ProviderPoolManager:
         """Return True iff `account_group` is currently in an unexpired cooldown."""
         acct = validate_account_group(account_group)
         now_dt = datetime.now(timezone.utc)
+        with self.store.transaction(immediate=False) as conn:
+            row = conn.execute(
+                "SELECT harness, state, cooldown_until FROM quota_groups WHERE account_group = ?",
+                (acct,),
+            ).fetchone()
+        if row is None or str(row["state"]) != "cooldown":
+            return False
+        cd_raw = str(row["cooldown_until"] or "")
+        if not cd_raw:
+            return True
+        cd_dt = parse_utc_iso(cd_raw)
+        if cd_dt is None or cd_dt > now_dt:
+            return True
+
         now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         with self.store.transaction(immediate=True) as conn:
             row = conn.execute(
@@ -311,8 +337,8 @@ class ProviderPoolManager:
         if not absorbed_set:
             return {name: [] for name, _acct, _pool, _cooled in entries}
 
-        ordered_tiers = [t for t in _CANONICAL_SHIFT_ORDER if t in absorbed_set]
-        extras = sorted(t for t in absorbed_set if t not in _CANONICAL_SHIFT_ORDER)
+        ordered_tiers = [t for t in CANONICAL_SHIFT_ORDER if t in absorbed_set]
+        extras = sorted(t for t in absorbed_set if t not in CANONICAL_SHIFT_ORDER)
         ordered_tiers.extend(extras)
 
         shifted: dict[str, list[str]] = {}

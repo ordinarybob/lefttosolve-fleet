@@ -28,9 +28,12 @@ from .config import (
     reject_json_constant,
 )
 from .resources import (
+    _assign_win_job,
+    _close_win_handle,
+    _create_win_kill_on_close_job,
     hidden_subprocess_kwargs,
     is_protected_pid,
-    probe_host,
+    probe_host_cached,
     process_start_id,
     terminate_process_tree,
 )
@@ -41,8 +44,12 @@ MAX_LSP_HEADER_LINES: int = 64
 MAX_LSP_BODY_BYTES: int = 16 * 1024 * 1024
 MAX_LSP_INBOX_SIZE: int = 64
 MAX_LSP_DIAGNOSTICS_CACHE: int = 64
+MAX_LSP_DOC_VERSIONS: int = 64
+MAX_LSP_TEXT_BYTES: int = 2 * 1024 * 1024
+MAX_LSP_TIMEOUT_SEC: float = 300.0
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
 _SUPPORTED_METHODS: frozenset[str] = frozenset({"hover", "diagnostics", "check"})
+_DROPPABLE_NOTIFICATIONS: frozenset[str] = frozenset({"$/lean/fileProgress"})
 
 
 def encode_lsp_message(payload: dict[str, Any]) -> bytes:
@@ -112,6 +119,7 @@ class _LspSlot:
     proc: Any | None = None
     pid: int | None = None
     start_id: str = ""
+    job: Any | None = None
     managed_os_pid: bool = False
     inbox: queue.Queue[dict[str, Any] | Exception | None] | None = None
     stop_event: threading.Event | None = None
@@ -119,16 +127,48 @@ class _LspSlot:
     initialized: bool = False
     next_id: int = 1
     last_used_at: float = 0.0
-    doc_versions: dict[str, int] = field(default_factory=dict)
+    doc_versions: OrderedDict[str, int] = field(default_factory=OrderedDict)
     diagnostics_cache: OrderedDict[str, list[dict[str, Any]]] = field(default_factory=OrderedDict)
+    diagnostics_versions: dict[str, int | None] = field(default_factory=dict)
+    diag_lock: threading.Lock = field(default_factory=threading.Lock)
+    diag_event: threading.Event = field(default_factory=threading.Event)
+    pending_diags: dict[str, tuple[int | None, list[dict[str, Any]]]] = field(default_factory=dict)
 
 
-def _put_with_stop(
+def _put_nonblocking_or_drop_oldest(
     inbox: queue.Queue[dict[str, Any] | Exception | None],
     item: dict[str, Any] | Exception | None,
     stop_event: threading.Event,
 ) -> bool:
+    """Enqueue an LSP message without stalling stdout draining on notification floods."""
+    is_critical = (
+        item is None
+        or isinstance(item, Exception)
+        or (isinstance(item, dict) and "id" in item and item.get("id") is not None)
+    )
+    try:
+        inbox.put_nowait(item)
+        return True
+    except queue.Full:
+        pass
+    if not is_critical:
+        return True
     while not stop_event.is_set():
+        # Evict non-response notifications to make room for responses, EOF, or errors.
+        try:
+            with inbox.mutex:
+                dropped = False
+                for idx, existing in enumerate(inbox.queue):
+                    if isinstance(existing, dict) and ("id" not in existing or existing.get("id") is None):
+                        del inbox.queue[idx]
+                        dropped = True
+                        break
+                if dropped:
+                    inbox.queue.append(item)
+                    inbox.not_empty.notify()
+                    return True
+        except Exception:
+            pass
         try:
             inbox.put(item, timeout=0.1)
             return True
@@ -137,7 +177,23 @@ def _put_with_stop(
     return False
 
 
+def _record_diagnostics_from_reader(slot: _LspSlot, params: dict[str, Any]) -> None:
+    uri = str(params.get("uri") or "")
+    diags = params.get("diagnostics")
+    if not uri or not isinstance(diags, list):
+        return
+    raw_ver = params.get("version")
+    ver: int | None = raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else None
+    with slot.diag_lock:
+        slot.pending_diags[uri] = (ver, list(diags))
+        while len(slot.pending_diags) > MAX_LSP_DIAGNOSTICS_CACHE:
+            oldest_key = next(iter(slot.pending_diags))
+            slot.pending_diags.pop(oldest_key, None)
+        slot.diag_event.set()
+
+
 def _reader_loop(
+    slot: _LspSlot,
     stdout: BinaryIO,
     inbox: queue.Queue[dict[str, Any] | Exception | None],
     stop_event: threading.Event,
@@ -146,12 +202,22 @@ def _reader_loop(
         while not stop_event.is_set():
             msg = read_lsp_message(stdout)
             if msg is None:
-                _put_with_stop(inbox, None, stop_event)
+                _put_nonblocking_or_drop_oldest(inbox, None, stop_event)
+                slot.diag_event.set()
                 return
-            if not _put_with_stop(inbox, msg, stop_event):
+            method = msg.get("method")
+            if method in _DROPPABLE_NOTIFICATIONS:
+                continue
+            if method == "textDocument/publishDiagnostics":
+                params = msg.get("params")
+                if isinstance(params, dict):
+                    _record_diagnostics_from_reader(slot, params)
+                continue
+            if not _put_nonblocking_or_drop_oldest(inbox, msg, stop_event):
                 return
     except Exception as exc:
-        _put_with_stop(inbox, exc, stop_event)
+        _put_nonblocking_or_drop_oldest(inbox, exc, stop_event)
+        slot.diag_event.set()
 
 
 def _parse_nonneg_int(val: Any, field_name: str) -> int:
@@ -211,11 +277,11 @@ class LeanLspPool:
                 raise ValueError("lean_cmd must be a non-empty sequence of strings.")
             self._lean_cmd = [str(part) for part in lean_cmd]
 
-        self._free_ram_gb_fn = free_ram_gb_fn or (lambda: float(probe_host().avail_ram_gb))
+        self._free_ram_gb_fn = free_ram_gb_fn or (lambda: float(probe_host_cached(max_age_sec=1.0).avail_ram_gb))
         self._process_factory = process_factory
         self._pool_lock = threading.Lock()
+        self._slot_cond = threading.Condition(self._pool_lock)
         self._closed = False
-        self._rr_cursor = 0
         self._slots: list[_LspSlot] = [_LspSlot(index=i) for i in range(self.pool_size)]
         self._spawned_pids: dict[int, str] = {}
 
@@ -233,6 +299,7 @@ class LeanLspPool:
         proc = slot.proc
         pid = slot.pid
         start_id = slot.start_id
+        job = slot.job
         managed_os_pid = slot.managed_os_pid
         reader = slot.reader_thread
         stop_event = slot.stop_event
@@ -240,6 +307,7 @@ class LeanLspPool:
         slot.proc = None
         slot.pid = None
         slot.start_id = ""
+        slot.job = None
         slot.managed_os_pid = False
         slot.inbox = None
         slot.stop_event = None
@@ -247,23 +315,42 @@ class LeanLspPool:
         slot.initialized = False
         slot.doc_versions.clear()
         slot.diagnostics_cache.clear()
+        slot.diagnostics_versions.clear()
+        with slot.diag_lock:
+            slot.pending_diags.clear()
+            slot.diag_event.set()
         slot.last_used_at = 0.0
 
         if stop_event is not None:
             stop_event.set()
+        if job is not None:
+            _close_win_handle(job)
 
         if proc is None:
             return False
 
+        poll_fn = getattr(proc, "poll", None)
         if managed_os_pid and isinstance(pid, int):
             with self._pool_lock:
                 recorded_start = self._spawned_pids.pop(pid, None)
-            if not skip_os_kill and recorded_start is not None and not is_protected_pid(pid):
-                terminate_process_tree(pid, expected_start_id=start_id or recorded_start, grace_sec=1.0)
+            verify_start = start_id or (recorded_start or "")
+            if not skip_os_kill and not is_protected_pid(pid):
+                if verify_start:
+                    terminate_process_tree(pid, expected_start_id=verify_start, grace_sec=1.0)
+                elif callable(poll_fn) and poll_fn() is None:
+                    # Without a captured start ID, signal only the unreaped Popen handle.
+                    for fn_name in ("terminate", "kill"):
+                        fn = getattr(proc, fn_name, None)
+                        if callable(fn):
+                            try:
+                                fn()
+                            except OSError:
+                                pass
+                            if poll_fn() is not None:
+                                break
         else:
             terminate_fn = getattr(proc, "terminate", None)
             kill_fn = getattr(proc, "kill", None)
-            poll_fn = getattr(proc, "poll", None)
             try:
                 if poll_fn is None or poll_fn() is None:
                     if callable(terminate_fn):
@@ -296,6 +383,8 @@ class LeanLspPool:
 
     def _spawn_slot(self, slot: _LspSlot) -> None:
         env = build_clean_subprocess_env(os.environ)
+        job: Any | None = None
+        proc: Any | None = None
         with self._pool_lock:
             if self._closed:
                 raise ArmadaError(503, "lsp_shut_down", "LSP pool has been shut down.")
@@ -312,25 +401,49 @@ class LeanLspPool:
                 pid = getattr(proc, "pid", None)
                 start_id = ""
             else:
-                proc = subprocess.Popen(
-                    list(self._lean_cmd),
-                    cwd=str(self.fc_dir),
-                    env=env,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    **hidden_subprocess_kwargs(),
-                )
+                popen_kwargs: dict[str, Any] = {
+                    "cwd": str(self.fc_dir),
+                    "env": env,
+                    "stdin": subprocess.PIPE,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.DEVNULL,
+                }
+                if os.name == "posix":
+                    popen_kwargs["start_new_session"] = True
+                    popen_kwargs.update(hidden_subprocess_kwargs())
+                else:
+                    popen_kwargs.update(
+                        hidden_subprocess_kwargs(extra_flags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                    )
+                    job = _create_win_kill_on_close_job()
+                try:
+                    proc = subprocess.Popen(list(self._lean_cmd), **popen_kwargs)
+                except BaseException:
+                    if job is not None:
+                        _close_win_handle(job)
+                    raise
                 managed_os_pid = True
                 pid = proc.pid if isinstance(proc.pid, int) else None
                 start_id = process_start_id(pid) if isinstance(pid, int) else ""
-                if isinstance(pid, int) and not is_protected_pid(pid):
+                if job is not None and isinstance(pid, int):
+                    _assign_win_job(job, pid, handle=getattr(proc, "_handle", None))
+                if isinstance(pid, int) and start_id and not is_protected_pid(pid):
                     self._spawned_pids[pid] = start_id
 
             if self._closed:
+                if job is not None:
+                    _close_win_handle(job)
+                    job = None
                 if managed_os_pid and isinstance(pid, int) and not is_protected_pid(pid):
                     self._spawned_pids.pop(pid, None)
-                    terminate_process_tree(pid, expected_start_id=start_id, grace_sec=1.0)
+                    if start_id:
+                        terminate_process_tree(pid, expected_start_id=start_id, grace_sec=1.0)
+                    else:
+                        try:
+                            if proc.poll() is None:
+                                proc.terminate()
+                        except OSError:
+                            pass
                 else:
                     term_fn = getattr(proc, "terminate", None)
                     if callable(term_fn):
@@ -342,12 +455,16 @@ class LeanLspPool:
 
         inbox: queue.Queue[dict[str, Any] | Exception | None] = queue.Queue(maxsize=MAX_LSP_INBOX_SIZE)
         stop_event = threading.Event()
-        reader = threading.Thread(target=_reader_loop, args=(proc.stdout, inbox, stop_event), daemon=True)
+        with slot.diag_lock:
+            slot.pending_diags.clear()
+            slot.diag_event.clear()
+        reader = threading.Thread(target=_reader_loop, args=(slot, proc.stdout, inbox, stop_event), daemon=True)
         reader.start()
 
         slot.proc = proc
         slot.pid = pid if isinstance(pid, int) else None
         slot.start_id = start_id
+        slot.job = job
         slot.managed_os_pid = managed_os_pid
         slot.inbox = inbox
         slot.stop_event = stop_event
@@ -356,17 +473,91 @@ class LeanLspPool:
         slot.next_id = 1
         slot.doc_versions.clear()
         slot.diagnostics_cache.clear()
+        slot.diagnostics_versions.clear()
         slot.last_used_at = time.monotonic()
 
-    def _send(self, slot: _LspSlot, payload: dict[str, Any]) -> None:
+    def _send(self, slot: _LspSlot, payload: dict[str, Any], *, deadline: float | None = None) -> None:
         if slot.proc is None or slot.proc.stdin is None:
             raise ArmadaError(503, "lsp_process_unavailable", "LSP server stdin is closed.")
         data = encode_lsp_message(payload)
-        try:
-            slot.proc.stdin.write(data)
-            slot.proc.stdin.flush()
-        except OSError as exc:
-            raise ArmadaError(503, "lsp_io_error", f"Failed writing to LSP server: {exc}") from exc
+        stdin = slot.proc.stdin
+        if deadline is None:
+            try:
+                stdin.write(data)
+                stdin.flush()
+            except OSError as exc:
+                raise ArmadaError(503, "lsp_io_error", f"Failed writing to LSP server: {exc}") from exc
+            return
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("LSP request timed out before send.")
+        err_box: list[BaseException] = []
+        done = threading.Event()
+
+        def _write() -> None:
+            try:
+                stdin.write(data)
+                stdin.flush()
+            except BaseException as exc:
+                err_box.append(exc)
+            finally:
+                done.set()
+
+        wt = threading.Thread(target=_write, daemon=True)
+        wt.start()
+        if not done.wait(timeout=remaining):
+            raise TimeoutError("LSP stdin write timed out.")
+        if err_box:
+            exc = err_box[0]
+            if isinstance(exc, OSError):
+                raise ArmadaError(503, "lsp_io_error", f"Failed writing to LSP server: {exc}") from exc
+            raise exc
+
+    def _flush_pending_diagnostics(self, slot: _LspSlot) -> None:
+        with slot.diag_lock:
+            items = list(slot.pending_diags.items())
+            slot.pending_diags.clear()
+            slot.diag_event.clear()
+        for uri, (ver, diags) in items:
+            slot.diagnostics_cache[uri] = diags
+            slot.diagnostics_versions[uri] = ver
+            slot.diagnostics_cache.move_to_end(uri)
+            while len(slot.diagnostics_cache) > MAX_LSP_DIAGNOSTICS_CACHE:
+                old_uri, _ = slot.diagnostics_cache.popitem(last=False)
+                slot.diagnostics_versions.pop(old_uri, None)
+
+    def _wait_diagnostics(
+        self,
+        slot: _LspSlot,
+        uri: str,
+        *,
+        expected_version: int | None,
+        deadline: float,
+    ) -> list[dict[str, Any]]:
+        while True:
+            self._flush_pending_diagnostics(slot)
+            if uri in slot.diagnostics_cache:
+                got_ver = slot.diagnostics_versions.get(uri)
+                if expected_version is None or got_ver is None or got_ver >= expected_version:
+                    slot.diagnostics_cache.move_to_end(uri)
+                    return list(slot.diagnostics_cache[uri])
+            if slot.inbox is not None:
+                while True:
+                    try:
+                        item = slot.inbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is None:
+                        raise EOFError("LSP server exited unexpectedly.")
+                    if isinstance(item, Exception):
+                        raise item
+            if slot.stop_event is not None and slot.stop_event.is_set():
+                raise EOFError("LSP server stopped.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("LSP request timed out waiting for diagnostics.")
+            slot.diag_event.wait(timeout=min(0.1, remaining))
 
     def _recv_until(
         self,
@@ -377,13 +568,14 @@ class LeanLspPool:
         if slot.inbox is None:
             raise ArmadaError(503, "lsp_process_unavailable", "LSP server inbox is unavailable.")
         while True:
+            self._flush_pending_diagnostics(slot)
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 raise TimeoutError("LSP request timed out.")
             try:
-                item = slot.inbox.get(timeout=remaining)
-            except queue.Empty as exc:
-                raise TimeoutError("LSP request timed out.") from exc
+                item = slot.inbox.get(timeout=min(0.25, remaining))
+            except queue.Empty:
+                continue
             if item is None:
                 raise EOFError("LSP server exited unexpectedly.")
             if isinstance(item, Exception):
@@ -391,13 +583,8 @@ class LeanLspPool:
             if item.get("method") == "textDocument/publishDiagnostics":
                 params = item.get("params")
                 if isinstance(params, dict):
-                    uri = str(params.get("uri") or "")
-                    diags = params.get("diagnostics")
-                    if uri and isinstance(diags, list):
-                        slot.diagnostics_cache[uri] = list(diags)
-                        slot.diagnostics_cache.move_to_end(uri)
-                        while len(slot.diagnostics_cache) > MAX_LSP_DIAGNOSTICS_CACHE:
-                            slot.diagnostics_cache.popitem(last=False)
+                    _record_diagnostics_from_reader(slot, params)
+                    self._flush_pending_diagnostics(slot)
             if predicate(item):
                 return item
 
@@ -435,6 +622,7 @@ class LeanLspPool:
                         "capabilities": {},
                     },
                 },
+                deadline=deadline,
             )
             resp = self._recv_until(slot, deadline, lambda m: m.get("id") == req_id)
             if resp.get("error"):
@@ -446,33 +634,27 @@ class LeanLspPool:
                     "method": "initialized",
                     "params": {},
                 },
+                deadline=deadline,
             )
             slot.initialized = True
 
     def _acquire_slot(self, deadline: float) -> _LspSlot:
-        with self._pool_lock:
-            n = len(self._slots)
-            order = [(self._rr_cursor + offset) % n for offset in range(n)]
-            self._rr_cursor = (self._rr_cursor + 1) % n
-
-        # Prefer an already-live idle slot without blocking.
-        for idx in order:
-            slot = self._slots[idx]
-            if slot.proc is not None and slot.lock.acquire(blocking=False):
-                return slot
-        for idx in order:
-            slot = self._slots[idx]
-            if slot.lock.acquire(blocking=False):
-                return slot
-
-        # All slots are busy; wait on the round-robin slot until deadline.
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            raise ArmadaError(503, "lsp_pool_busy", "All LSP slots are busy.")
-        wait_slot = self._slots[order[0]]
-        if not wait_slot.lock.acquire(timeout=remaining):
-            raise ArmadaError(503, "lsp_pool_busy", "Timed out waiting for an available LSP slot.")
-        return wait_slot
+        # Prefer the lowest-index live idle slot so excess slots idle out cleanly,
+        # and wait on a pool-level Condition to avoid head-of-line blocking.
+        while True:
+            with self._slot_cond:
+                if self._closed:
+                    raise ArmadaError(503, "lsp_shut_down", "LSP pool has been shut down.")
+                for slot in self._slots:
+                    if slot.proc is not None and slot.lock.acquire(blocking=False):
+                        return slot
+                for slot in self._slots:
+                    if slot.lock.acquire(blocking=False):
+                        return slot
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise ArmadaError(503, "lsp_pool_busy", "Timed out waiting for an available LSP slot.")
+                self._slot_cond.wait(timeout=min(0.25, remaining))
 
     def _validate_confined_path(self, cand: Path, *, raw_label: str) -> str:
         if "\x00" in raw_label:
@@ -525,8 +707,13 @@ class LeanLspPool:
             raise ArmadaError(400, "invalid_lsp_path", f"Failed resolving LSP path {raw_label!r}: {exc}") from exc
         if not resolved.is_relative_to(fc_resolved):
             raise ArmadaError(400, "invalid_lsp_path", f"LSP path escapes workspace root: {raw_label!r}")
+        rel_parts = resolved.relative_to(fc_resolved).parts
+        if any(part.lower() == ".git" for part in rel_parts):
+            raise ArmadaError(400, "invalid_lsp_path", f"Refusing .git path in LSP query: {raw_label!r}")
+        if resolved.suffix.lower() != ".lean":
+            raise ArmadaError(400, "invalid_lsp_path", f"LSP queries only permit .lean files: {raw_label!r}")
         cur_res = fc_resolved
-        for part in resolved.relative_to(fc_resolved).parts:
+        for part in rel_parts:
             cur_res = cur_res / part
             if is_link_or_junction(cur_res):
                 raise ArmadaError(
@@ -553,22 +740,51 @@ class LeanLspPool:
             if parsed.netloc and parsed.netloc.lower() != "localhost":
                 raise ArmadaError(400, "invalid_lsp_uri", f"Network file:// URI rejected: {raw_uri!r}.")
             unquoted_path = unquote(parsed.path)
+            if "\x00" in unquoted_path:
+                raise ArmadaError(400, "invalid_lsp_uri", "LSP URI contains encoded NUL byte.")
             if is_unc_or_network_path(unquoted_path):
                 raise ArmadaError(400, "invalid_lsp_uri", f"UNC/network file:// URI rejected: {raw_uri!r}.")
             local_path = url2pathname(unquoted_path)
-            if not local_path or is_unc_or_network_path(local_path):
+            if not local_path or "\x00" in local_path or is_unc_or_network_path(local_path):
                 raise ArmadaError(400, "invalid_lsp_uri", f"Invalid file:// URI path: {raw_uri!r}.")
             return self._validate_confined_path(Path(local_path), raw_label=raw_uri)
-        raw_path = params.get("path") or params.get("file_path")
+        raw_path = params.get("path") or params.get("file_path") or params.get("file")
         if isinstance(raw_path, str) and raw_path.strip():
             p_str = raw_path.strip()
             return self._validate_confined_path(Path(p_str), raw_label=p_str)
         return self._validate_confined_path(Path("Scratch.lean"), raw_label="Scratch.lean")
 
-    def _sync_document(self, slot: _LspSlot, uri: str, text: str) -> bool:
+    def _evict_oldest_docs(self, slot: _LspSlot, *, deadline: float | None = None) -> None:
+        while len(slot.doc_versions) > MAX_LSP_DOC_VERSIONS:
+            old_uri, _ = slot.doc_versions.popitem(last=False)
+            slot.diagnostics_cache.pop(old_uri, None)
+            slot.diagnostics_versions.pop(old_uri, None)
+            with slot.diag_lock:
+                slot.pending_diags.pop(old_uri, None)
+            try:
+                self._send(
+                    slot,
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didClose",
+                        "params": {"textDocument": {"uri": old_uri}},
+                    },
+                    deadline=deadline,
+                )
+            except (ArmadaError, TimeoutError):
+                pass
+
+    def _sync_document(self, slot: _LspSlot, uri: str, text: str, *, deadline: float | None = None) -> int:
+        # Clear any previously cached diagnostics so callers wait for the new version.
+        slot.diagnostics_cache.pop(uri, None)
+        slot.diagnostics_versions.pop(uri, None)
+        with slot.diag_lock:
+            slot.pending_diags.pop(uri, None)
         prev = slot.doc_versions.get(uri)
         if prev is None:
             slot.doc_versions[uri] = 1
+            slot.doc_versions.move_to_end(uri)
+            self._evict_oldest_docs(slot, deadline=deadline)
             self._send(
                 slot,
                 {
@@ -583,10 +799,12 @@ class LeanLspPool:
                         }
                     },
                 },
+                deadline=deadline,
             )
-            return True
+            return 1
         new_ver = prev + 1
         slot.doc_versions[uri] = new_ver
+        slot.doc_versions.move_to_end(uri)
         self._send(
             slot,
             {
@@ -597,8 +815,9 @@ class LeanLspPool:
                     "contentChanges": [{"text": text}],
                 },
             },
+            deadline=deadline,
         )
-        return True
+        return new_ver
 
     def query(self, method: str, params: dict[str, Any] | None = None, *, timeout_sec: float = 30.0) -> dict[str, Any]:
         """Run a single-flight LSP query (`hover`, `diagnostics`, or `check`)."""
@@ -618,9 +837,29 @@ class LeanLspPool:
         if self.pool_size == 0:
             raise ArmadaError(403, "lsp_disabled", "LSP pool is disabled (pool_size=0).")
 
-        timeout_val = float(timeout_sec)
-        if not math.isfinite(timeout_val) or timeout_val <= 0.0:
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
             raise ArmadaError(400, "invalid_timeout", f"Invalid timeout_sec {timeout_sec!r}.")
+        try:
+            timeout_val = float(timeout_sec)
+        except OverflowError as exc:
+            raise ArmadaError(400, "invalid_timeout", f"Invalid timeout_sec {timeout_sec!r}.") from exc
+        if not math.isfinite(timeout_val) or timeout_val <= 0.0 or timeout_val > MAX_LSP_TIMEOUT_SEC:
+            raise ArmadaError(
+                400,
+                "invalid_timeout",
+                f"Invalid timeout_sec {timeout_sec!r}; expected finite number in (0, {MAX_LSP_TIMEOUT_SEC}].",
+            )
+
+        doc_text = params.get("text")
+        if doc_text is not None:
+            if not isinstance(doc_text, str):
+                raise ArmadaError(400, "invalid_lsp_params", "LSP params 'text' must be a string.")
+            if len(doc_text.encode("utf-8")) > MAX_LSP_TEXT_BYTES:
+                raise ArmadaError(
+                    413,
+                    "lsp_text_too_large",
+                    f"LSP document text exceeds {MAX_LSP_TEXT_BYTES}-byte limit.",
+                )
 
         free_gb = float(self._free_ram_gb_fn())
         if not math.isfinite(free_gb) or free_gb < self.min_free_gb:
@@ -649,13 +888,14 @@ class LeanLspPool:
 
         deadline = time.monotonic() + timeout_val
         slot = self._acquire_slot(deadline)
+        terminate_on_error = True
         try:
             if self._closed:
                 raise ArmadaError(503, "lsp_shut_down", "LSP pool has been shut down.")
             self._ensure_ready(slot, deadline)
-            sent_doc_update = False
-            if isinstance(params.get("text"), str):
-                sent_doc_update = self._sync_document(slot, uri, params["text"])
+            sent_doc_ver: int | None = None
+            if isinstance(doc_text, str):
+                sent_doc_ver = self._sync_document(slot, uri, doc_text, deadline=deadline)
 
             if norm_method == "hover":
                 req_id = slot.next_id
@@ -671,6 +911,7 @@ class LeanLspPool:
                             "position": hover_position,
                         },
                     },
+                    deadline=deadline,
                 )
                 resp = self._recv_until(slot, deadline, lambda m: m.get("id") == req_id)
                 err = resp.get("error")
@@ -685,20 +926,31 @@ class LeanLspPool:
                 }
 
             # `diagnostics` or `check`
-            if sent_doc_update or uri not in slot.diagnostics_cache:
-                notif = self._recv_until(
+            self._flush_pending_diagnostics(slot)
+            if sent_doc_ver is not None:
+                diags = self._wait_diagnostics(
                     slot,
-                    deadline,
-                    lambda m: (
-                        m.get("method") == "textDocument/publishDiagnostics"
-                        and isinstance(m.get("params"), dict)
-                        and m["params"].get("uri") == uri
-                    ),
+                    uri,
+                    expected_version=sent_doc_ver,
+                    deadline=deadline,
                 )
-                diags = list(notif["params"].get("diagnostics") or [])
-            else:
+            elif uri in slot.diagnostics_cache:
                 slot.diagnostics_cache.move_to_end(uri)
-                diags = list(slot.diagnostics_cache.get(uri, []))
+                diags = list(slot.diagnostics_cache[uri])
+            elif uri in slot.doc_versions:
+                diags = self._wait_diagnostics(
+                    slot,
+                    uri,
+                    expected_version=slot.doc_versions.get(uri),
+                    deadline=deadline,
+                )
+            else:
+                terminate_on_error = False
+                raise ArmadaError(
+                    400,
+                    "lsp_document_not_open",
+                    "Document is not open in this LSP slot; supply 'text' for diagnostics/check.",
+                )
 
             slot.last_used_at = time.monotonic()
             error_count = sum(1 for d in diags if _is_error_diagnostic(d))
@@ -729,10 +981,13 @@ class LeanLspPool:
             self._terminate_slot_proc(slot)
             raise ArmadaError(502, "lsp_framing_error", str(exc)) from exc
         except ArmadaError:
-            self._terminate_slot_proc(slot)
+            if terminate_on_error:
+                self._terminate_slot_proc(slot)
             raise
         finally:
             slot.lock.release()
+            with self._slot_cond:
+                self._slot_cond.notify()
 
     def recycle_idle(self) -> int:
         """Terminate spawned LSP servers whose idle time exceeded `idle_ttl_sec`."""
@@ -753,29 +1008,60 @@ class LeanLspPool:
                         recycled += 1
             finally:
                 slot.lock.release()
+                with self._slot_cond:
+                    self._slot_cond.notify()
         return recycled
 
     def shutdown(self) -> int:
         """Shut down all LSP processes spawned by this pool and leave unrelated PIDs untouched."""
-        with self._pool_lock:
+        with self._slot_cond:
             self._closed = True
+            self._slot_cond.notify_all()
             pid_snapshot = list(self._spawned_pids.items())
-            self._spawned_pids.clear()
+
+        for slot in self._slots:
+            stop_ev = slot.stop_event
+            if stop_ev is not None:
+                stop_ev.set()
+            with slot.diag_lock:
+                slot.diag_event.set()
+
         killed_pids: set[int] = set()
         for pid, start_id in pid_snapshot:
-            if not is_protected_pid(pid):
+            if start_id and not is_protected_pid(pid):
                 killed_pids.add(pid)
                 terminate_process_tree(pid, expected_start_id=start_id, grace_sec=1.0)
+
         stopped = 0
         for slot in self._slots:
-            if not slot.lock.acquire(timeout=2.0):
-                continue
+            acquired = slot.lock.acquire(timeout=3.0)
             try:
-                pid_was = slot.pid
-                if self._terminate_slot_proc(slot, skip_os_kill=(pid_was in killed_pids)):
-                    stopped += 1
+                if acquired:
+                    pid_was = slot.pid
+                    if self._terminate_slot_proc(slot, skip_os_kill=(pid_was in killed_pids)):
+                        stopped += 1
+                else:
+                    # Busy slot did not yield in time: signal stop and terminate its handle directly.
+                    proc = slot.proc
+                    if slot.job is not None:
+                        _close_win_handle(slot.job)
+                        slot.job = None
+                    if proc is not None:
+                        term_fn = getattr(proc, "terminate", None)
+                        if callable(term_fn):
+                            try:
+                                term_fn()
+                                stopped += 1
+                            except OSError:
+                                pass
             finally:
-                slot.lock.release()
+                if acquired:
+                    slot.lock.release()
+                    with self._slot_cond:
+                        self._slot_cond.notify()
+        with self._pool_lock:
+            for pid in killed_pids:
+                self._spawned_pids.pop(pid, None)
         if len(killed_pids) > stopped:
             stopped = len(killed_pids)
         return stopped

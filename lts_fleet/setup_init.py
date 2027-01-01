@@ -32,8 +32,10 @@ from .config import (
     CONFIG_SCHEMA_VERSION,
     FleetConfig,
     FleetPaths,
+    MAX_SUBMITTERS,
     MAX_WORKERS,
     SERVER_LEASE_CAP,
+    _win32_extended_path,
     acquire_reapable_lock,
     atomic_write_bytes,
     atomic_write_text,
@@ -53,12 +55,14 @@ from .config import (
     normalize_pools,
     normalize_worker_id,
     redact_text_secrets,
+    redact_url_userinfo,
     release_reapable_lock,
     replace_with_retry,
     resolve_git_dir_confined,
     sanitize_error_for_client,
     validate_config_data,
     validate_git_sha,
+    which_no_cwd,
     worker_dir_name,
 )
 from .daemon_ctl import cleanup_stale_daemon_records, daemon_status, list_managed_daemon_records
@@ -86,15 +90,19 @@ _SSH_KEY_LOCKS: dict[str, threading.Lock] = {}
 _SSH_PUBKEY_CACHE_GUARD = threading.Lock()
 _SSH_PUBKEY_CACHE: dict[tuple[str, tuple[int, int], tuple[int, int] | None], str] = {}
 _BWRAP_PROBE_GUARD = threading.Lock()
-_BWRAP_PROBE_CACHE: dict[tuple[str, int, int], tuple[bool, str]] = {}
+_BWRAP_PROBE_CACHE: dict[tuple[str, int, int], tuple[float, tuple[bool, str]]] = {}
+_BWRAP_PROBE_TTL_SEC = 45.0
+_READINESS_CACHE_GUARD = threading.Lock()
+_READINESS_CACHE: dict[str, tuple[float, tuple[int, int], bool, dict[str, Any]]] = {}
+_READINESS_CACHE_TTL_SEC = 12.0
 _PACKAGES_STAMP_FILE = ".lts_packages_stamp"
 _CACHE_STAMP_FILE = ".lts_cache_commit"
 _GIT_LOCK_ERR_RE = re.compile(r"index\.lock|HEAD\.lock|cannot lock ref|Unable to create .*\.lock", re.I)
-_X_ACCESS_TOKEN_RE = re.compile(r"(?i)(x-access-token:)[^\s\"'@]+")
 _PINNED_FC_CACHE_GUARD = threading.Lock()
 _PINNED_FC_CACHE: dict[str, tuple[tuple[int, int, int], str]] = {}
 _DEFAULT_TMP_MIN_AGE_SEC = 1800.0
 _DEFAULT_GIT_LOCK_MIN_AGE_SEC = 1800.0
+_IDLE_PROVISION_GIT_LOCK_MIN_AGE_SEC = 120.0
 
 
 class _ManualReviewError(RuntimeError):
@@ -102,7 +110,7 @@ class _ManualReviewError(RuntimeError):
 
 
 def _win_long_path(path: Path | str) -> str:
-    """Apply Windows extended-length prefix (`\\\\?\\`) for local absolute paths nearing MAX_PATH."""
+    """Apply Windows extended-length prefix (`\\\\?\\`) for local absolute paths."""
     s = os.fspath(path) if isinstance(path, os.PathLike) else str(path)
     if sys.platform != "win32" or not s:
         return s
@@ -113,18 +121,16 @@ def _win_long_path(path: Path | str) -> str:
     norm = os.path.normpath(s)
     if not os.path.isabs(norm):
         norm = os.path.normpath(os.path.abspath(norm))
-    if len(norm) >= 248 and len(norm) >= 3 and norm[1] == ":" and norm[2] == "\\":
-        return "\\\\?\\" + norm
+    if len(norm) >= 3 and norm[1] == ":" and norm[2] == "\\":
+        return _win32_extended_path(Path(norm))
     return norm
 
 
 def _scrub_stream_line(line: str) -> str:
-    """Redact credentials, bearer/basic auth headers, and x-access-token strings from subprocess lines."""
+    """Redact credentials, tokens, headers, and query/flag secrets from subprocess lines."""
     if not line:
         return line
-    out = redact_text_secrets(line)
-    out = _X_ACCESS_TOKEN_RE.sub(r"\1[REDACTED]", out)
-    return out
+    return redact_text_secrets(line)
 
 
 def _strip_git_trace_env(env: dict[str, str]) -> dict[str, str]:
@@ -395,7 +401,8 @@ def _rmtree_safe(path: Path) -> None:
         return
 
     # Strip nested symlinks and NTFS junctions BEFORE shutil.rmtree so Python 3.10-3.11 never descends into targets.
-    _unlink_nested_reparse_points(path)
+    if sys.platform == "win32":
+        _unlink_nested_reparse_points(path)
 
     def _on_rm_error(func: Any, p: str, _exc: Any) -> None:
         plp = _win_long_path(p)
@@ -420,7 +427,7 @@ def _rmtree_safe(path: Path) -> None:
                     os.chmod(parent, st_p.st_mode | stat.S_IWUSR | stat.S_IXUSR)
             except OSError:
                 pass
-        func(p)
+        func(plp)
 
     target_arg: str | Path = lp if sys.platform == "win32" else path
     last_exc: OSError | None = None
@@ -673,9 +680,11 @@ def _create_ntfs_junction_win32(link_path: Path, target_path: Path) -> str:
 
     link_s = _win_long_path(os.path.abspath(str(link_path)))
     tgt_raw = str(target_path.resolve() if target_path.exists() else os.path.abspath(str(target_path)))
+    if is_unc_or_network_path(tgt_raw) or tgt_raw.startswith("\\\\?\\UNC\\"):
+        return "refusing UNC or network junction target"
     if tgt_raw.startswith("\\\\?\\"):
         tgt_print = tgt_raw[4:]
-        tgt_subst = tgt_raw if tgt_raw.startswith("\\\\?\\UNC\\") else ("\\??\\" + tgt_print)
+        tgt_subst = "\\??\\" + tgt_print
     else:
         tgt_print = os.path.normpath(tgt_raw)
         tgt_subst = "\\??\\" + tgt_print
@@ -785,6 +794,8 @@ def _create_ntfs_junction_win32(link_path: Path, target_path: Path) -> str:
 
 def _create_dir_link(link_path: Path, target_path: Path) -> None:
     """Create a symlink (or NTFS junction on Windows without Developer Mode), replacing stale/mismatched links."""
+    if is_link_or_junction(link_path.parent):
+        raise RuntimeError(f"Refusing to create link inside symlink/junction parent: {link_path.parent}")
     target_has_mathlib = (target_path / "mathlib").is_dir()
     is_lake_pkgs = link_path.name == "packages" and link_path.parent.name == ".lake"
     if os.path.lexists(str(link_path)):
@@ -878,6 +889,8 @@ def _hardlink_or_copy_tree(
             except OSError:
                 pass
 
+    if is_link_or_junction(dst.parent):
+        raise RuntimeError(f"Refusing to copy tree into symlink/junction parent: {dst.parent}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     _sweep_stale_tmp_dirs(dst.parent, f".{dst.name}.")
     tmp = dst.parent / f".{dst.name}.{os.getpid()}.tmp"
@@ -889,11 +902,27 @@ def _hardlink_or_copy_tree(
     except OSError:
         same_fs = True
 
+    if not same_fs and log_cb is not None:
+        try:
+            free_gb = shutil.disk_usage(str(dst.parent)).free / (1024 ** 3)
+            log_cb(
+                f"[copy] Cross-filesystem copy into {dst.name} ({free_gb:.1f} GiB free on target volume); "
+                "reflinks/hardlinks are unavailable."
+            )
+            if free_gb < 2.0:
+                log_cb(f"[warn] Low free disk space ({free_gb:.1f} GiB) for cross-filesystem copy of {dst.name}.")
+        except OSError:
+            pass
+
     try:
         copied = False
-        # Try strict CoW reflink first (--reflink=always fails fast on ext4), then zero-copy hardlinks (-al)
+        # Try strict CoW reflink first (--reflink=always fails fast on ext4), then hardlinks (-al) or cp -a
         if sys.platform != "win32" and shutil.which("cp"):
-            cp_modes = (["-a", "--reflink=always"], ["-al"]) if same_fs else (["-a", "--reflink=always"],)
+            cp_modes = (
+                (["-a", "--reflink=always"], ["-al"])
+                if same_fs
+                else (["-a", "--reflink=always"], ["-a"])
+            )
             for flags in cp_modes:
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError("Provisioning cancelled.")
@@ -936,7 +965,7 @@ def _hardlink_or_copy_tree(
                             try_link[0] = False
                 shutil.copy2(s_lp, d_lp)
 
-            shutil.copytree(src, tmp, symlinks=True, copy_function=_link_or_copy)
+            shutil.copytree(_win_long_path(src), _win_long_path(tmp), symlinks=True, copy_function=_link_or_copy)
 
         if stamp:
             atomic_write_text(tmp / _PACKAGES_STAMP_FILE, stamp + "\n")
@@ -961,10 +990,11 @@ def _bwrap_is_usable() -> tuple[bool, str]:
         key = (bwrap, st.st_mtime_ns, st.st_size)
     except OSError:
         key = (bwrap, 0, 0)
+    now_m = time.monotonic()
     with _BWRAP_PROBE_GUARD:
         cached = _BWRAP_PROBE_CACHE.get(key)
-        if cached is not None:
-            return cached
+        if cached is not None and (now_m - cached[0]) < _BWRAP_PROBE_TTL_SEC:
+            return cached[1]
     true_bin = "/bin/true" if Path("/bin/true").is_file() else (shutil.which("true") or "/bin/true")
     try:
         res = subprocess.run(
@@ -1002,7 +1032,7 @@ def _bwrap_is_usable() -> tuple[bool, str]:
     except OSError as exc:
         result = (False, sanitize_error_for_client(exc, max_len=200))
     with _BWRAP_PROBE_GUARD:
-        _BWRAP_PROBE_CACHE[key] = result
+        _BWRAP_PROBE_CACHE[key] = (time.monotonic(), result)
     return result
 
 
@@ -1036,64 +1066,73 @@ def _compute_fc_cache_key(fc_root: Path, want_fc_commit: str = "") -> str:
 
 
 def _mathlib_has_nonempty_olean(fc_dir: Path) -> bool:
-    """Return True if Mathlib's built `Mathlib.olean` (or sentinel) exists and is non-empty."""
+    """Return True if Mathlib's built `Mathlib.olean` itself exists as a regular non-empty file."""
     olean_dir = fc_dir / ".lake" / "packages" / "mathlib" / ".lake" / "build" / "lib" / "lean"
     if is_link_or_junction(olean_dir) or not olean_dir.is_dir():
         return False
     sentinel = olean_dir / "Mathlib.olean"
-    if os.path.lexists(str(sentinel)):
-        if is_link_or_junction(sentinel):
-            return False
-        try:
-            return sentinel.is_file() and sentinel.stat().st_size > 0
-        except OSError:
-            return False
+    sent_lp = _win_long_path(sentinel)
+    if not os.path.lexists(sent_lp) or is_link_or_junction(sentinel):
+        return False
     try:
-        for _root, _dirs, files in os.walk(str(olean_dir), followlinks=False):
-            for fn in files:
-                if fn.endswith(".olean"):
-                    fp = Path(_root) / fn
-                    if not is_link_or_junction(fp):
-                        try:
-                            if fp.stat().st_size > 0:
-                                return True
-                        except OSError:
-                            continue
+        st = os.lstat(sent_lp)
+        return stat.S_ISREG(st.st_mode) and st.st_size > 0
     except OSError:
         return False
+
+
+def _pkg_dir_has_lake_sentinel(pkg_dir: Path, sub_dir: str = "") -> bool:
+    """Return True if a Lean package checkout has a Lake config file or declared subDir."""
+    base = pkg_dir
+    if sub_dir and ".." not in Path(sub_dir).parts and not Path(sub_dir).is_absolute():
+        cand = pkg_dir / sub_dir
+        if os.path.isdir(_win_long_path(cand)) and not is_link_or_junction(cand):
+            base = cand
+    for fname in ("lakefile.lean", "lakefile.toml"):
+        fp = base / fname
+        if os.path.isfile(_win_long_path(fp)) and not is_link_or_junction(fp):
+            return True
     return False
 
 
 def _manifest_sibling_packages_ok(fc_root: Path) -> bool:
-    """Return True when git packages declared in `lake-manifest.json` exist as non-aborted directories."""
+    """Return True when git packages declared in `lake-manifest.json` exist with valid Lake sentinels."""
     manifest_p = fc_root / "lake-manifest.json"
     if is_link_or_junction(manifest_p) or not manifest_p.is_file():
         return True
     try:
         manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, ValueError):
-        return True
+        return False
     if not isinstance(manifest, dict):
-        return True
+        return False
     pkgs_dir = fc_root / ".lake" / "packages"
-    if is_link_or_junction(pkgs_dir) or not pkgs_dir.is_dir():
+    pkgs_lp = _win_long_path(pkgs_dir)
+    if is_link_or_junction(pkgs_dir) or not os.path.isdir(pkgs_lp):
         return False
     for pkg in manifest.get("packages") or []:
         if not isinstance(pkg, dict) or pkg.get("type") != "git":
             continue
         name = str(pkg.get("name") or "").strip()
-        if not name or name in (".", "..") or not _SAFE_PKG_NAME_RE.match(name):
+        if not name or name.startswith(".") or not _SAFE_PKG_NAME_RE.match(name):
             continue
         pd = pkgs_dir / name
-        if is_link_or_junction(pd) or not pd.is_dir():
+        if is_link_or_junction(pd) or not os.path.isdir(_win_long_path(pd)):
             return False
-        try:
-            inner = [e.name for e in os.scandir(str(pd))]
-        except OSError:
-            return False
-        if not inner or inner == [".git"]:
+        sub_dir = str(pkg.get("subDir") or "").strip()
+        if not _pkg_dir_has_lake_sentinel(pd, sub_dir=sub_dir):
             return False
     return True
+
+
+def invalidate_readiness_cache(ws_root: Path | None = None) -> None:
+    """Clear cached `inspect_workspace_readiness()` results after mutations."""
+    with _READINESS_CACHE_GUARD:
+        if ws_root is None:
+            _READINESS_CACHE.clear()
+        else:
+            key = os.path.normcase(os.path.normpath(str(ws_root)))
+            _READINESS_CACHE.pop(key, None)
 
 
 def _packages_link_is_valid(
@@ -1102,9 +1141,10 @@ def _packages_link_is_valid(
     *,
     self_contained: bool,
     require_mathlib_olean: bool = False,
+    shared_mathlib_ok: bool = False,
 ) -> bool:
     pkgs = fc_dir / ".lake" / "packages"
-    if not os.path.lexists(str(pkgs)):
+    if not os.path.lexists(_win_long_path(pkgs)):
         return False
     if self_contained:
         if is_link_or_junction(pkgs) or not pkgs.is_dir():
@@ -1117,6 +1157,8 @@ def _packages_link_is_valid(
                 return False
         except OSError:
             return False
+        if require_mathlib_olean and shared_mathlib_ok:
+            return True
     if require_mathlib_olean:
         return _mathlib_has_nonempty_olean(fc_dir)
     return (pkgs / "mathlib").is_dir()
@@ -1241,7 +1283,16 @@ def _is_send_lock_live(cfg: FleetConfig) -> bool:
             return False
 
 
-def _has_live_batch_lock(oma_dir: Path) -> bool:
+def _has_live_batch_lock(oma_dir: Path, *, cfg: FleetConfig | None = None) -> bool:
+    if cfg is not None:
+        try:
+            from .lean_ops import checkout_sync_lock_path
+
+            with file_lock(checkout_sync_lock_path(cfg, oma_dir), nonblocking=True) as idle:
+                if not idle:
+                    return True
+        except Exception:
+            pass
     bdir = oma_dir / ".oma" / "batch"
     return _oma_batch_lock_is_live(bdir / "lock") or _oma_batch_lock_is_live(bdir / "send.lock")
 
@@ -1291,6 +1342,7 @@ def _clear_stale_git_locks(
         repo,
         boundary_root=boundary_root,
         stale_sec=max_age_sec,
+        include_common_dir=True,
     )
 
 
@@ -1299,6 +1351,29 @@ def inspect_workspace_readiness(cfg: FleetConfig) -> dict[str, Any]:
     has_config = cfg.config_path.is_file()
     is_local_backend = backend_uses_local_compute(cfg)
     ws_root = cfg.paths.root
+    cache_key_ws = os.path.normcase(os.path.normpath(str(ws_root)))
+    try:
+        cst = cfg.config_path.stat() if has_config else None
+        cfg_sig = (cst.st_mtime_ns, cst.st_size) if cst is not None else (0, 0)
+    except OSError:
+        cfg_sig = (0, 0)
+    now_m = time.monotonic()
+    with _READINESS_CACHE_GUARD:
+        cached = _READINESS_CACHE.get(cache_key_ws)
+        if (
+            cached is not None
+            and (now_m - cached[0]) < _READINESS_CACHE_TTL_SEC
+            and cached[1] == cfg_sig
+            and cached[2] == is_local_backend
+        ):
+            return {
+                **cached[3],
+                "ready_workers": list(cached[3]["ready_workers"]),
+                "missing_workers": list(cached[3]["missing_workers"]),
+                "ready_submitters": list(cached[3]["ready_submitters"]),
+                "missing_submitters": list(cached[3]["missing_submitters"]),
+                "bwrap_incompatible_submitters": list(cached[3]["bwrap_incompatible_submitters"]),
+            }
 
     oma_present = (
         _resolve_git_dir(cfg.paths.oma_root, boundary_root=ws_root) is not None
@@ -1328,6 +1403,7 @@ def inspect_workspace_readiness(cfg: FleetConfig) -> dict[str, Any]:
                 shared_pkgs,
                 self_contained=False,
                 require_mathlib_olean=True,
+                shared_mathlib_ok=mathlib_present,
             )
         )
         if oma_ok and fc_ok:
@@ -1353,6 +1429,7 @@ def inspect_workspace_readiness(cfg: FleetConfig) -> dict[str, Any]:
                 shared_pkgs,
                 self_contained=bwrap_needed,
                 require_mathlib_olean=True,
+                shared_mathlib_ok=mathlib_present,
             )
         )
         bwrap_incompat = False
@@ -1377,7 +1454,7 @@ def inspect_workspace_readiness(cfg: FleetConfig) -> dict[str, Any]:
         and ready_workers
         and ready_submitters
     )
-    return {
+    result = {
         "has_config": has_config,
         "is_local_backend": is_local_backend,
         "oma_present": oma_present,
@@ -1390,6 +1467,17 @@ def inspect_workspace_readiness(cfg: FleetConfig) -> dict[str, Any]:
         "missing_submitters": missing_submitters,
         "bwrap_incompatible_submitters": bwrap_incompatible_submitters,
         "initialized": initialized,
+    }
+    if ws_root.is_dir():
+        with _READINESS_CACHE_GUARD:
+            _READINESS_CACHE[cache_key_ws] = (time.monotonic(), cfg_sig, is_local_backend, result)
+    return {
+        **result,
+        "ready_workers": list(ready_workers),
+        "missing_workers": list(missing_workers),
+        "ready_submitters": list(ready_submitters),
+        "missing_submitters": list(missing_submitters),
+        "bwrap_incompatible_submitters": list(bwrap_incompatible_submitters),
     }
 
 
@@ -1492,8 +1580,8 @@ def _read_pinned_fc_commit(oma_root: Path) -> str:
 
 
 def _read_git_ref_fast(repo: Path, ref: str, *, boundary_root: Path | None = None) -> str:
-    """Read detached HEAD or loose ref directly from `.git` without spawning git; returns '' if packed/symbolic."""
-    if ref not in ("HEAD", "refs/remotes/upstream/main", "refs/remotes/origin/main"):
+    """Read detached HEAD, loose ref, packed-refs, or FETCH_HEAD directly from `.git` without spawning git."""
+    if ref not in ("HEAD", "FETCH_HEAD", "refs/remotes/upstream/main", "refs/remotes/origin/main"):
         return ""
     gdir = _resolve_git_dir(repo, boundary_root=boundary_root)
     if gdir is None:
@@ -1503,6 +1591,8 @@ def _read_git_ref_fast(repo: Path, ref: str, *, boundary_root: Path | None = Non
     if cdir is None:
         cdir = gdir
 
+    sha_re = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
+
     def _read_hex(p: Path) -> str:
         if is_link_or_junction(p) or not p.is_file():
             return ""
@@ -1511,8 +1601,43 @@ def _read_git_ref_fast(repo: Path, ref: str, *, boundary_root: Path | None = Non
             if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
                 return ""
             val = p.read_text(encoding="utf-8", errors="replace").strip()
-            if re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", val):
+            if sha_re.fullmatch(val):
                 return val
+        except OSError:
+            return ""
+        return ""
+
+    def _read_packed_ref(target_ref: str) -> str:
+        pf = cdir / "packed-refs"
+        if is_link_or_junction(pf) or not pf.is_file():
+            return ""
+        try:
+            st = os.lstat(pf)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+                return ""
+            for raw_ln in pf.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not raw_ln or raw_ln.startswith("#") or raw_ln.startswith("^"):
+                    continue
+                parts = raw_ln.split(" ", 1)
+                if len(parts) == 2 and parts[1].strip() == target_ref and sha_re.fullmatch(parts[0].strip()):
+                    return parts[0].strip()
+        except OSError:
+            return ""
+        return ""
+
+    if ref == "FETCH_HEAD":
+        fh = gdir / "FETCH_HEAD"
+        if is_link_or_junction(fh) or not fh.is_file():
+            return ""
+        try:
+            st = os.lstat(fh)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+                return ""
+            first = fh.read_text(encoding="utf-8", errors="replace").splitlines()
+            if first:
+                tok = first[0].split("\t", 1)[0].strip()
+                if sha_re.fullmatch(tok):
+                    return tok
         except OSError:
             return ""
         return ""
@@ -1525,14 +1650,57 @@ def _read_git_ref_fast(repo: Path, ref: str, *, boundary_root: Path | None = Non
             txt = head_f.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             return ""
-        if re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", txt):
+        if sha_re.fullmatch(txt):
             return txt
         if txt.startswith("ref:"):
             sym = txt[4:].strip()
             if sym.startswith("refs/") and ".." not in sym and "\\" not in sym:
-                return _read_hex(cdir / sym)
+                return _read_hex(cdir / sym) or _read_packed_ref(sym)
         return ""
-    return _read_hex(cdir / ref)
+    return _read_hex(cdir / ref) or _read_packed_ref(ref)
+
+
+def _read_git_origin_url_fast(repo: Path, *, boundary_root: Path | None = None) -> str:
+    """Read a simple `[remote \"origin\"] url = ...` from confined `.git/config`, returning '' on includes/complex configs."""
+    gdir = _resolve_git_dir(repo, boundary_root=boundary_root)
+    if gdir is None:
+        return ""
+    cdir_fn = getattr(_config_mod, "_resolve_git_common_dir_confined", None)
+    cdir = cdir_fn(gdir, boundary_root=boundary_root) if callable(cdir_fn) else gdir
+    if cdir is None:
+        cdir = gdir
+    cfg_f = cdir / "config"
+    if is_link_or_junction(cfg_f) or not cfg_f.is_file():
+        return ""
+    try:
+        st = os.lstat(cfg_f)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 262144:
+            return ""
+        txt = cfg_f.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    in_origin = False
+    found_url = ""
+    for raw in txt.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            hdr = line[1:-1].strip()
+            hdr_low = hdr.lower()
+            if hdr_low.startswith("include"):
+                return ""
+            in_origin = bool(re.fullmatch(r'remote\s+"origin"', hdr))
+            continue
+        if in_origin and "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip().lower() == "url":
+                val = v.strip()
+                if val and not found_url:
+                    found_url = val
+                else:
+                    return ""
+    return found_url
 
 
 def _git_rev_parse(
@@ -1659,15 +1827,17 @@ def _materialize_workspace_assets(
     """Ensure prompts/, docs/, and extras/ exist and upgrade unmodified shipped assets via SHA-256 manifest."""
     src_root = _resolve_bundled_asset_root()
     if src_root is None:
-        if errors_out is not None and force_refresh:
-            errors_out.append("Bundled workspace assets directory could not be located.")
+        msg = "Bundled workspace assets directory could not be located."
+        if errors_out is not None:
+            errors_out.append(msg)
         return
     if src_root.resolve() == cfg.paths.root.resolve():
         return
     ws_root = cfg.paths.root
     if is_link_or_junction(ws_root):
-        if errors_out is not None and force_refresh:
-            errors_out.append(f"Refusing to refresh assets in symlink/junction workspace: {ws_root}")
+        msg = f"Refusing to refresh assets in symlink/junction workspace: {ws_root}"
+        if errors_out is not None:
+            errors_out.append(msg)
         return
     ws_res = ws_root.resolve()
     manifest_path = ws_root / _ASSET_MANIFEST_REL
@@ -1745,6 +1915,49 @@ def _materialize_workspace_assets(
                         file=sys.stderr,
                     )
                     continue
+                # Preserve Cargo-Pack-managed docs and migrate local sections rather than downgrading
+                pack_refresh_bytes: bytes | None = None
+                try:
+                    from .cargo_pack import (
+                        DOC_APPLY_MAP,
+                        LOCAL_ADDENDUM_MAP,
+                        _extract_custom_markdown_sections,
+                        is_cargo_pack_managed_doc,
+                    )
+
+                    rev_doc_map = {v: k for k, v in DOC_APPLY_MAP.items()}
+                    pack_rel = rev_doc_map.get(rel_key)
+                    if pack_rel:
+                        cur_raw = dst_file.read_bytes()
+                        cur_sha_f = _drift_hash(cur_raw, dst_file.suffix)
+                        if is_cargo_pack_managed_doc(ws_root, rel_key, cur_sha_f):
+                            pack_copy = ws_root / "pack" / pack_rel
+                            if (
+                                pack_copy.is_file()
+                                and not _has_link_under_root(pack_copy, ws_root)
+                            ):
+                                pack_refresh_bytes = pack_copy.read_bytes()
+                                base_texts = [bundled_data.decode("utf-8", errors="replace"), pack_refresh_bytes.decode("utf-8", errors="replace")]
+                                custom_secs = _extract_custom_markdown_sections(
+                                    cur_raw.decode("utf-8", errors="replace"),
+                                    base_texts,
+                                    pack_refresh_bytes.decode("utf-8", errors="replace"),
+                                )
+                                local_rel = LOCAL_ADDENDUM_MAP.get(rel_key, "")
+                                if custom_secs and local_rel:
+                                    local_p = ws_root / local_rel
+                                    if not _has_link_under_root(local_p, ws_root):
+                                        existing_loc = local_p.read_text(encoding="utf-8", errors="replace") if local_p.is_file() else ""
+                                        add_txt = "\n\n".join(s for s in custom_secs if s and s not in existing_loc)
+                                        if add_txt:
+                                            sep = "\n\n" if existing_loc and not existing_loc.endswith("\n\n") else ""
+                                            atomic_write_text(local_p, existing_loc + sep + add_txt + "\n")
+                except Exception as exc:
+                    if errors_out is not None:
+                        errors_out.append(f"could not check/migrate Cargo Pack doc {rel_key}: {exc}")
+                if pack_refresh_bytes is not None:
+                    bundled_data = pack_refresh_bytes
+                    bundled_sha = _drift_hash(bundled_data, src_file.suffix)
                 write_asset = True
             else:
                 if not dst_file.is_file():
@@ -1825,8 +2038,11 @@ def _materialize_workspace_assets(
         from .cargo_pack import ensure_local_doc_addenda
 
         ensure_local_doc_addenda(ws_root)
-    except Exception:
-        pass
+    except Exception as exc:
+        msg = f"could not ensure local doc addenda: {exc}"
+        if errors_out is not None:
+            errors_out.append(msg)
+        print(f"[lts-fleet] warning: {msg}", file=sys.stderr)
 
 
 def _insert_after_h1(template: str, header: str) -> str:
@@ -1938,7 +2154,7 @@ def _render_harness_overseer_prompt(cfg: FleetConfig, overseer_tpl: str, harness
         f"> **Owned Pools & Workers (`{len(h_workers)}`):** {h_pools_desc}\n"
         f"> **Harness-Local Standing Authority:** You hold full standing authority across all phases to audit, "
         f"spot-check primary `.lean` artifacts, systematize recurring friction (`claims/systematization_ledger.jsonl`, "
-        f"`docs/LOCAL_PATTERNS.md`, `docs/LOCAL_SOP_NOTES.md`, `claims/skip_targets.jsonl`; keep `docs/FLEET_SOP.md` and `docs/LEAN4_PATTERNS.md` Cargo-Pack-managed), and directly nudge or redirect workers in your `{harness}` "
+        f"`docs/LOCAL_PATTERNS.md`, `docs/LOCAL_SOP_NOTES.md`, `docs/LOCAL_ANTI_PATTERNS.md`, `claims/skip_targets.jsonl`; keep `docs/FLEET_SOP.md`, `docs/LEAN4_PATTERNS.md`, and `docs/ANTI_PATTERNS.md` Cargo-Pack-managed), and directly nudge or redirect workers in your `{harness}` "
         f"pools (`{', '.join(h_workers)}`) without stopping to ask permission.\n"
         f"> **Strict Provider-Boundary Isolation:** Operate strictly inside the `{harness}` provider boundary"
         f"{other_clause}. Direct nudges, session interventions, and worker lifecycle actions apply ONLY to "
@@ -1999,7 +2215,10 @@ def generate_ready_prompts(cfg: FleetConfig, *, out_dir: str | Path | None = Non
             raise ValueError(f"Refusing to write ready prompts through symlink/junction: {target_dir}")
         target_dir.mkdir(parents=True, exist_ok=True)
     else:
-        target_dir = Path(out_dir).expanduser().resolve()
+        raw_out = Path(out_dir).expanduser()
+        if is_link_or_junction(raw_out):
+            raise ValueError(f"Refusing to write ready prompts to symlink/junction: {raw_out}")
+        target_dir = raw_out.resolve()
         if is_link_or_junction(target_dir):
             raise ValueError(f"Refusing to write ready prompts to symlink/junction: {target_dir}")
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -2094,6 +2313,8 @@ def _run_maybe_streamed(
     heartbeat_interval_sec: float = 5.0,
     timeout_sec: float | None = None,
     stall_timeout_sec: float | None = None,
+    lock_cleanup_repos: Sequence[Path] = (),
+    lock_cleanup_boundary: Path | None = None,
 ) -> int:
     """Run a command in an isolated process group / Win32 Job Object, streaming merged output when `log_cb` is set."""
     if cancel_event is not None and cancel_event.is_set():
@@ -2121,6 +2342,7 @@ def _run_maybe_streamed(
     else:
         popen_kwargs["start_new_session"] = True
 
+    child_start_wall = time.time()
     proc: subprocess.Popen[Any] = subprocess.Popen(cmd, **popen_kwargs)
     if job:
         assign_job = getattr(_resources_mod, "_assign_win_job", None)
@@ -2288,6 +2510,20 @@ def _run_maybe_streamed(
             if callable(close_h):
                 close_h(job)
 
+    if (cancelled or timed_out or (cancel_event is not None and cancel_event.is_set())) and lock_cleanup_repos:
+        for lrepo in lock_cleanup_repos:
+            gdir = _resolve_git_dir(lrepo, boundary_root=lock_cleanup_boundary)
+            if gdir is None:
+                continue
+            for rel_lf in ("index.lock", "HEAD.lock", "shallow.lock"):
+                lf = gdir / rel_lf
+                if is_link_or_junction(lf) or not lf.is_file():
+                    continue
+                try:
+                    if lf.stat().st_mtime >= (child_start_wall - 1.0):
+                        lf.unlink(missing_ok=True)
+                except OSError:
+                    pass
     if cancelled or (cancel_event is not None and cancel_event.is_set()):
         raise RuntimeError("Provisioning cancelled.")
     if timed_out:
@@ -2351,12 +2587,14 @@ def _sync_fc_to_pinned_commit(
             [git_bin, *_git_win_flags(), "-C", str(fc_root), "fetch", "--depth", "1", "--no-tags", "--progress", "origin", want_commit],
             fallback_main,
         )
-        rate_backoffs = (20.0, 45.0, 60.0, 75.0)
+        rate_backoffs = (20.0, 45.0, 60.0)
         net_backoffs = (3.0, 8.0, 15.0)
         fetched_ok = False
-        for fetch_cmd in fetch_attempts:
+        for idx_cmd, fetch_cmd in enumerate(fetch_attempts):
             if fetched_ok:
                 break
+            last_err_blob = ""
+            last_rc = 1
             for attempt in range(1, 5):
                 fetch_lines: list[str] = []
 
@@ -2382,13 +2620,17 @@ def _sync_fc_to_pinned_commit(
                         heartbeat_cb=lambda el: emit(f"[pin] Still fetching pinned commit ({int(el)}s elapsed)..."),
                         stall_timeout_sec=120.0,
                         timeout_sec=240.0,
+                        lock_cleanup_repos=(fc_root,),
+                        lock_cleanup_boundary=boundary,
                     )
                 except subprocess.TimeoutExpired:
                     rc_fetch = 124
+                last_rc = rc_fetch
                 if rc_fetch == 0:
                     fetched_ok = True
                     break
                 err_blob = "\n".join(fetch_lines)
+                last_err_blob = err_blob
                 is_rate = bool(_GIT_RATE_LIMIT_RE.search(err_blob))
                 is_transient = rc_fetch == 124 or bool(_TRANSIENT_GIT_CLONE_RE.search(err_blob))
                 eff_attempts = 4 if is_rate else 3
@@ -2406,8 +2648,32 @@ def _sync_fc_to_pinned_commit(
                         time.sleep(wait_s)
                     continue
                 break
+            if not fetched_ok:
+                err_low = last_err_blob.lower()
+                is_rate_or_timeout = last_rc == 124 or bool(_GIT_RATE_LIMIT_RE.search(last_err_blob))
+                is_auth_err = any(tok in err_low for tok in ("authentication failed", "permission denied", "could not read username", "401", "403"))
+                if is_rate_or_timeout or is_auth_err:
+                    break
+                if idx_cmd == 0 and "filter" not in err_low:
+                    # Only fall back to non-filtered fetch on partial-clone filter errors unless commit is unreachable
+                    is_unreachable = any(
+                        tok in err_low for tok in ("not our ref", "couldn't find remote ref", "unadvertised object", "upload-pack: not our ref")
+                    )
+                    if not is_unreachable:
+                        break
+                if idx_cmd == 1:
+                    is_unreachable = any(
+                        tok in err_low for tok in ("not our ref", "couldn't find remote ref", "unadvertised object", "shallow")
+                    )
+                    if not is_unreachable:
+                        break
+        if not fetched_ok:
+            emit(f"[pin] Failed to fetch pinned formal-conjectures commit {want_commit[:12]}.")
+            return False
 
     co_flags = ["--force", "--detach"] if force else ["--detach"]
+    co_rate_backoffs = (20.0, 45.0)
+    co_net_backoffs = (3.0, 8.0)
 
     def _run_co() -> tuple[int, str]:
         co_lines: list[str] = []
@@ -2416,6 +2682,12 @@ def _sync_fc_to_pinned_commit(
             co_lines.append(line)
             if log_cb is not None:
                 log_cb(line)
+            elif sys.stdout is not None:
+                try:
+                    sys.stdout.write(line + "\n")
+                    sys.stdout.flush()
+                except OSError:
+                    pass
 
         rc = _run_maybe_streamed(
             [git_bin, *_git_win_flags(), "-C", str(fc_root), "checkout", *co_flags, want_commit],
@@ -2426,13 +2698,39 @@ def _sync_fc_to_pinned_commit(
             proc_hook=proc_hook,
             stall_timeout_sec=120.0,
             timeout_sec=300.0,
+            lock_cleanup_repos=(fc_root,),
+            lock_cleanup_boundary=boundary,
         )
         return rc, "\n".join(co_lines)
 
-    rc_co, _co_out = _run_co()
+    rc_co = 1
+    co_out = ""
+    for co_attempt in range(1, 4):
+        rc_co, co_out = _run_co()
+        if rc_co == 0:
+            break
+        is_rate_co = bool(_GIT_RATE_LIMIT_RE.search(co_out))
+        is_trans_co = rc_co == 124 or bool(_TRANSIENT_GIT_CLONE_RE.search(co_out))
+        if is_trans_co and co_attempt < 3:
+            wait_s = (co_rate_backoffs if is_rate_co else co_net_backoffs)[min(co_attempt - 1, 1)]
+            emit(
+                f"[pin] {'HTTP 429 rate limit' if is_rate_co else 'Transient checkout error'}; "
+                f"retrying in {int(wait_s)}s (attempt {co_attempt}/3)..."
+            )
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=wait_s):
+                    raise RuntimeError("Provisioning cancelled.")
+            else:
+                time.sleep(wait_s)
+            continue
+        break
+    if rc_co != 0:
+        tail_diag = redact_text_secrets("\n".join(co_out.splitlines()[-8:]).strip())
+        if tail_diag:
+            emit(f"[pin] Checkout failed (rc={rc_co}): {tail_diag}")
+        return False
     return (
-        rc_co == 0
-        and _git_rev_parse(git_bin, fc_root, "HEAD", boundary_root=boundary) == want_commit
+        _git_rev_parse(git_bin, fc_root, "HEAD", boundary_root=boundary) == want_commit
         and _fc_checkout_is_complete(fc_root)
     )
 
@@ -2586,9 +2884,10 @@ def _ensure_oma_remotes_and_upstream(
                     )
                     if r_fork.returncode != 0:
                         fork_ok = False
+                        fork_err_clean = redact_text_secrets((r_fork.stderr or r_fork.stdout).strip()[:200])
                         warn_msg = (
                             f"[warn] Could not create fork {github_handle}/open-math-agents via gh "
-                            f"(rc={r_fork.returncode}): {(r_fork.stderr or r_fork.stdout).strip()[:200]}. "
+                            f"(rc={r_fork.returncode}): {fork_err_clean}. "
                             "Keeping existing origin remote."
                         )
                         if log_cb is not None:
@@ -2710,6 +3009,7 @@ def auto_heal_workspace(
     git_bin: str | None = None,
     allow_network: bool = False,
     nonblocking: bool = True,
+    skip_git_locks: bool = False,
     errors_out: list[str] | None = None,
 ) -> list[str]:
     """Safely auto-heal mechanically fixable workspace issues without touching live work or blocking on network."""
@@ -2779,9 +3079,50 @@ def auto_heal_workspace(
                 if (s_oma / ".git").exists():
                     oma_repos.append((s_oma, f"submitter-{sname}", (s_oma / ".git").is_dir()))
 
-            # 2. Heal OMA remotes, missing upstream/main ref, stale ref locks, and repo-local git identity under send.lock
+            # 2. Inspect git identity outside send.lock; acquire send.lock only when writing repairs
+            ws_root = cfg.paths.root
+            gh_bin = cfg.tool_bin("gh_bin", _gh_bin_names()) if allow_network else None
+            pending_id: dict[Path, tuple[bool, bool]] = {}
+            if handle:
+                for repo, label, is_standalone in oma_repos:
+                    if not is_standalone:
+                        continue
+                    try:
+                        r_id, err_id = _doctor_probe_run(
+                            [resolved_git, *_git_win_flags(), "-C", str(repo), "config", "--get-regexp", r"^user\.(name|email)$"],
+                            timeout=5,
+                        )
+                        if err_id or r_id is None or r_id.returncode not in (0, 1):
+                            continue
+                        seen_keys: set[str] = set()
+                        for ln in (r_id.stdout or "").splitlines():
+                            parts = ln.split(" ", 1)
+                            if len(parts) == 2 and parts[1].strip():
+                                seen_keys.add(parts[0].strip().lower())
+                        un_missing = "user.name" not in seen_keys
+                        em_missing = "user.email" not in seen_keys
+                        if un_missing or em_missing:
+                            pending_id[repo] = (un_missing, em_missing)
+                    except Exception as exc:
+                        _record_err(f"read git identity {label}", exc)
+
+            need_oma_repair = bool(pending_id)
+            if not need_oma_repair and oma_repos:
+                for repo, _label, is_standalone in oma_repos:
+                    if not skip_git_locks:
+                        need_oma_repair = True
+                        break
+                    if is_standalone and not _read_git_ref_fast(repo, "refs/remotes/upstream/main", boundary_root=ws_root):
+                        need_oma_repair = True
+                        break
+                    if is_standalone and handle and handle.lower() != "lefttosolve2" and allow_network and gh_bin:
+                        orig_fast = _read_git_origin_url_fast(repo, boundary_root=ws_root)
+                        if not orig_fast or _github_repo_slug(orig_fast) == "lefttosolve2/open-math-agents":
+                            need_oma_repair = True
+                            break
+
             send_tok: str | None = None
-            if oma_repos and not _is_send_lock_live(cfg):
+            if need_oma_repair and oma_repos and not _is_send_lock_live(cfg):
                 try:
                     send_tok = _acquire_send_lock(cfg, "auto-heal")
                 except Exception as exc:
@@ -2789,20 +3130,19 @@ def auto_heal_workspace(
                     send_tok = None
             if send_tok is not None:
                 try:
-                    ws_root = cfg.paths.root
-                    gh_bin = cfg.tool_bin("gh_bin", _gh_bin_names()) if allow_network else None
                     for repo, label, is_standalone in oma_repos:
-                        if _has_live_batch_lock(repo):
+                        if _has_live_batch_lock(repo, cfg=cfg):
                             continue
                         try:
-                            cleared = _clear_stale_git_locks(
-                                repo,
-                                max_age_sec=git_lock_max_age,
-                                force_static=False,
-                                boundary_root=ws_root,
-                            )
-                            for rel_lf in cleared:
-                                healed.append(f"Cleared stale git lock: {label}/.git/{rel_lf}")
+                            if not skip_git_locks:
+                                cleared = _clear_stale_git_locks(
+                                    repo,
+                                    max_age_sec=git_lock_max_age,
+                                    force_static=False,
+                                    boundary_root=ws_root,
+                                )
+                                for rel_lf in cleared:
+                                    healed.append(f"Cleared stale git lock: {label}/.git/{rel_lf}")
                             if not is_standalone:
                                 continue
 
@@ -2823,11 +3163,13 @@ def auto_heal_workspace(
                                         healed.append(f"Restored refs/remotes/upstream/main on {label} ({seed[:12]})")
 
                             if handle and handle.lower() != "lefttosolve2" and allow_network and gh_bin:
-                                r_orig, err_orig = _doctor_probe_run(
-                                    [resolved_git, *_git_win_flags(), "-C", str(repo), "remote", "get-url", "origin"],
-                                    timeout=5,
-                                )
-                                orig_url = r_orig.stdout.strip() if (not err_orig and r_orig is not None and r_orig.returncode == 0) else ""
+                                orig_url = _read_git_origin_url_fast(repo, boundary_root=ws_root)
+                                if not orig_url:
+                                    r_orig, err_orig = _doctor_probe_run(
+                                        [resolved_git, *_git_win_flags(), "-C", str(repo), "remote", "get-url", "origin"],
+                                        timeout=5,
+                                    )
+                                    orig_url = r_orig.stdout.strip() if (not err_orig and r_orig is not None and r_orig.returncode == 0) else ""
                                 if _github_repo_slug(orig_url) == "lefttosolve2/open-math-agents":
                                     chk_fork, err_fork = _doctor_probe_run(
                                         [gh_bin, "repo", "view", f"{handle}/open-math-agents"],
@@ -2839,25 +3181,8 @@ def auto_heal_workspace(
                                         if _set_git_remote_url(resolved_git, repo, "origin", fork_url):
                                             healed.append(f"Pointed {label} origin to fork {fork_url}")
 
-                            if handle:
-                                r_un, err_un = _doctor_probe_run(
-                                    [resolved_git, *_git_win_flags(), "-C", str(repo), "config", "user.name"],
-                                    timeout=5,
-                                )
-                                r_em, err_em = _doctor_probe_run(
-                                    [resolved_git, *_git_win_flags(), "-C", str(repo), "config", "user.email"],
-                                    timeout=5,
-                                )
-                                un_missing = (
-                                    not err_un
-                                    and r_un is not None
-                                    and (r_un.returncode == 1 or (r_un.returncode == 0 and not r_un.stdout.strip()))
-                                )
-                                em_missing = (
-                                    not err_em
-                                    and r_em is not None
-                                    and (r_em.returncode == 1 or (r_em.returncode == 0 and not r_em.stdout.strip()))
-                                )
+                            if repo in pending_id:
+                                un_missing, em_missing = pending_id[repo]
                                 if un_missing:
                                     res_un = _run(
                                         [resolved_git, *_git_win_flags(), "-C", str(repo), "config", "--local", "user.name", handle],
@@ -2956,21 +3281,34 @@ def auto_heal_workspace(
                         except Exception as exc:
                             _record_err(f"align {label} formal-conjectures", exc)
 
-            # 4. Refresh stale claims/.bin/python3 shim (skip symlink/junction bin_dir or shim)
-            shim_py3 = cfg.paths.bin_dir / "python3"
+            # 4. Create or refresh missing/stale claims/.bin/* tool shims (skip symlink/junction dirs/files)
+            claims_dir = cfg.paths.claims_dir
+            bin_dir = cfg.paths.bin_dir
             if (
-                not is_link_or_junction(cfg.paths.bin_dir)
-                and shim_py3.is_file()
-                and not is_link_or_junction(shim_py3)
+                claims_dir.is_dir()
+                and not is_link_or_junction(claims_dir)
+                and not is_link_or_junction(bin_dir)
             ):
                 try:
-                    before_txt = shim_py3.read_text(encoding="utf-8", errors="replace")
+                    before_shims: dict[str, bytes] = {}
+                    if bin_dir.is_dir():
+                        for se in bin_dir.iterdir():
+                            if not is_link_or_junction(se) and se.is_file():
+                                before_shims[se.name] = se.read_bytes()
                     cfg.ensure_tool_shims(create=True)
-                    after_txt = shim_py3.read_text(encoding="utf-8", errors="replace")
-                    if after_txt != before_txt:
-                        healed.append("Refreshed claims/.bin/python3 shim")
+                    after_shims: dict[str, bytes] = {}
+                    if bin_dir.is_dir() and not is_link_or_junction(bin_dir):
+                        for se in bin_dir.iterdir():
+                            if not is_link_or_junction(se) and se.is_file():
+                                after_shims[se.name] = se.read_bytes()
+                    changed_shims = sorted(
+                        name for name, content in after_shims.items()
+                        if before_shims.get(name) != content
+                    )
+                    if changed_shims:
+                        healed.append(f"Created/refreshed claims/.bin shim(s): {', '.join(changed_shims)}")
                 except Exception as exc:
-                    _record_err("refresh python3 shim", exc)
+                    _record_err("refresh tool shims", exc)
     except RuntimeError:
         # Provision lock held by another active operation; skip cleanly
         return []
@@ -3247,7 +3585,7 @@ def collect_doctor_report(
         # 0c. External blocker flag check (read-only)
         if cfg.paths.blocked_external_flag.is_file():
             try:
-                blocked_external_msg = (
+                blocked_external_msg = redact_text_secrets(
                     cfg.paths.blocked_external_flag.read_text(encoding="utf-8", errors="replace").strip()
                     or "BLOCKED_EXTERNAL.flag active"
                 )
@@ -3276,10 +3614,17 @@ def collect_doctor_report(
     else:
         add("err", "python", "toolchain", f"Python >= 3.10 required (found {sys.version.split()[0]})")
 
-    # 2. Core binaries
+    # 2. Core binaries (run independent probes concurrently)
     git_bin = cfg.tool_bin("git_bin", ("git",))
-    git_ok = False
-    if git_bin:
+    gh_bin = cfg.tool_bin("gh_bin", _gh_bin_names())
+    curl_bin = cfg.tool_bin("curl_bin", _curl_bin_names())
+    bash_bin = cfg.resolve_bash()
+
+    def _probe_git() -> tuple[bool, list[tuple[str, str, str, str, str]]]:
+        items: list[tuple[str, str, str, str, str]] = []
+        if not git_bin:
+            items.append(("err", "git", "toolchain", "git not found in PATH", "Install Git (on Windows: Git for Windows)."))
+            return False, items
         ver_res, ver_err = _doctor_probe_run([git_bin, "--version"], timeout=5)
         if ver_err or ver_res is None or ver_res.returncode != 0:
             detail = ver_err or sanitize_error_for_client(
@@ -3288,135 +3633,209 @@ def collect_doctor_report(
                 else "no output",
                 max_len=160,
             )
-            add(
+            items.append((
                 "err",
                 "git",
                 "toolchain",
                 f"git probe failed ({git_bin}): {detail}",
                 "Verify tools.git_bin points to a working git executable.",
-            )
-        elif toolchain_only:
-            git_ok = True
-            add("ok", "git", "toolchain", f"git: {git_bin}")
-        else:
-            id_prefix = [git_bin, *_git_win_flags(), "-C", str(cfg.paths.oma_root)] if (cfg.paths.oma_root / ".git").exists() else [git_bin, *_git_win_flags()]
-            r_un, err_un = _doctor_probe_run([*id_prefix, "config", "user.name"], timeout=5)
-            r_em, err_em = _doctor_probe_run([*id_prefix, "config", "user.email"], timeout=5) if not err_un else (None, err_un)
-            un_blob = ((r_un.stderr or "") + "\n" + (r_un.stdout or "")) if r_un is not None else ""
-            em_blob = ((r_em.stderr or "") + "\n" + (r_em.stdout or "")) if r_em is not None else ""
-            dubious = (
-                (r_un is not None and (r_un.returncode == 128 or "dubious ownership" in un_blob.lower()))
-                or (r_em is not None and (r_em.returncode == 128 or "dubious ownership" in em_blob.lower()))
-            )
-            bad_rc = (
-                (r_un is not None and r_un.returncode not in (0, 1))
-                or (r_em is not None and r_em.returncode not in (0, 1))
-            )
-            if err_un or err_em:
-                add(
-                    "err",
-                    "git",
-                    "toolchain",
-                    f"git probe failed ({git_bin}): {err_un or err_em}",
-                    "Verify tools.git_bin points to a working git executable.",
-                )
-            elif dubious:
-                add(
-                    "err",
-                    "git",
-                    "toolchain",
-                    f"git reported repository ownership error (safe.directory) on {cfg.paths.oma_root}",
-                    f'Run `git config --global --add safe.directory "{cfg.paths.oma_root.as_posix()}"`.',
-                )
-            elif bad_rc:
-                bad_res = r_un if (r_un is not None and r_un.returncode not in (0, 1)) else r_em
-                bad_detail = sanitize_error_for_client(
-                    ((bad_res.stderr or bad_res.stdout or "") if bad_res is not None else "").strip(),
-                    max_len=160,
-                )
-                rc_num = bad_res.returncode if bad_res is not None else "?"
-                add(
-                    "err",
-                    "git",
-                    "toolchain",
-                    f"git config probe failed (rc={rc_num}): {bad_detail or 'unexpected error'}",
-                    "Verify tools.git_bin and repository permissions.",
-                )
-            else:
-                git_ok = True
-                add("ok", "git", "toolchain", f"git: {git_bin}")
-                u_name = r_un.stdout.strip() if (r_un is not None and r_un.returncode == 0) else ""
-                u_email = r_em.stdout.strip() if (r_em is not None and r_em.returncode == 0) else ""
-                if u_name and u_email:
-                    add("ok", "git_identity", "toolchain", f"git identity configured: {u_name} <{u_email}>")
-                else:
-                    add(
-                        "warn",
-                        "git_identity",
-                        "toolchain",
-                        "git user.name or user.email is unset (needed by upstream oma.sh PR fallback commits)",
-                        'Run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`.',
-                    )
-    else:
-        add("err", "git", "toolchain", "git not found in PATH", "Install Git (on Windows: Git for Windows).")
-
-    gh_bin = cfg.tool_bin("gh_bin", _gh_bin_names())
-    if gh_bin:
+            ))
+            return False, items
         if toolchain_only:
-            add("ok", "gh", "toolchain", f"gh: {gh_bin}")
+            items.append(("ok", "git", "toolchain", f"git: {git_bin}", ""))
+            return True, items
+        id_prefix = (
+            [git_bin, *_git_win_flags(), "-C", str(cfg.paths.oma_root)]
+            if (cfg.paths.oma_root / ".git").exists()
+            else [git_bin, *_git_win_flags()]
+        )
+        r_id, err_id = _doctor_probe_run(
+            [*id_prefix, "config", "--get-regexp", r"^user\.(name|email)$"],
+            timeout=5,
+        )
+        id_blob = ((r_id.stderr or "") + "\n" + (r_id.stdout or "")) if r_id is not None else ""
+        dubious = r_id is not None and (r_id.returncode == 128 or "dubious ownership" in id_blob.lower())
+        bad_rc = r_id is not None and r_id.returncode not in (0, 1)
+        if err_id:
+            items.append((
+                "err",
+                "git",
+                "toolchain",
+                f"git probe failed ({git_bin}): {err_id}",
+                "Verify tools.git_bin points to a working git executable.",
+            ))
+            return False, items
+        if dubious:
+            items.append((
+                "err",
+                "git",
+                "toolchain",
+                f"git reported repository ownership error (safe.directory) on {cfg.paths.oma_root}",
+                f'Run `git config --global --add safe.directory "{cfg.paths.oma_root.as_posix()}"`.',
+            ))
+            return False, items
+        if bad_rc:
+            bad_detail = sanitize_error_for_client(
+                ((r_id.stderr or r_id.stdout or "") if r_id is not None else "").strip(),
+                max_len=160,
+            )
+            rc_num = r_id.returncode if r_id is not None else "?"
+            items.append((
+                "err",
+                "git",
+                "toolchain",
+                f"git config probe failed (rc={rc_num}): {bad_detail or 'unexpected error'}",
+                "Verify tools.git_bin and repository permissions.",
+            ))
+            return False, items
+        items.append(("ok", "git", "toolchain", f"git: {git_bin}", ""))
+        u_name = ""
+        u_email = ""
+        for ln in (r_id.stdout or "").splitlines() if (r_id is not None and r_id.returncode == 0) else []:
+            parts = ln.split(" ", 1)
+            if len(parts) == 2:
+                k_low = parts[0].strip().lower()
+                if k_low == "user.name":
+                    u_name = parts[1].strip()
+                elif k_low == "user.email":
+                    u_email = parts[1].strip()
+        if u_name and u_email:
+            items.append(("ok", "git_identity", "toolchain", f"git identity configured: {u_name} <{u_email}>", ""))
         else:
-            res, gh_err = _doctor_probe_run([gh_bin, "auth", "status", "--hostname", "github.com"], timeout=10)
-            if gh_err:
-                add(
-                    "err",
+            items.append((
+                "warn",
+                "git_identity",
+                "toolchain",
+                "git user.name or user.email is unset (needed by upstream oma.sh PR fallback commits)",
+                'Run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`.',
+            ))
+        return True, items
+
+    def _probe_gh() -> list[tuple[str, str, str, str, str]]:
+        if not gh_bin:
+            return [(
+                "err",
+                "gh",
+                "toolchain",
+                "gh CLI not found — install GitHub CLI and run `gh auth login` (required by tools/oma.sh in both site and pr modes)",
+                "Install GitHub CLI (https://cli.github.com) and run `gh auth login`.",
+            )]
+        if toolchain_only:
+            return [("ok", "gh", "toolchain", f"gh: {gh_bin}", "")]
+        if not allow_network:
+            tok_res, tok_err = _doctor_probe_run([gh_bin, "auth", "token", "--hostname", "github.com"], timeout=5)
+            if not tok_err and tok_res is not None and tok_res.returncode == 0 and (tok_res.stdout or "").strip():
+                return [(
+                    "ok",
                     "gh",
                     "toolchain",
-                    f"gh auth status failed ({gh_bin}): {gh_err}",
-                    "Verify network/keyring access and `gh auth status --hostname github.com` in your terminal, then refresh.",
-                )
-            elif res is not None and res.returncode == 0:
-                add("ok", "gh", "toolchain", f"gh authenticated: {gh_bin}")
-            else:
-                gh_detail = sanitize_error_for_client(
-                    ((res.stderr or res.stdout or "") if res is not None else "").strip(),
-                    max_len=160,
-                )
-                detail_suffix = f" ({gh_detail})" if gh_detail else ""
-                add(
-                    "err",
-                    "gh",
-                    "toolchain",
-                    f"gh found ({gh_bin}) but github.com auth check failed{detail_suffix} — run `gh auth login --hostname github.com` (required by tools/oma.sh in both site and pr modes)",
-                    f"Run `gh auth login --hostname github.com` in your terminal and refresh.{f' Details: {gh_detail}' if gh_detail else ''}",
-                )
-    else:
-        add(
+                    f"gh token present locally (offline check): {gh_bin}",
+                    "",
+                )]
+            return [(
+                "warn",
+                "gh",
+                "toolchain",
+                f"gh found ({gh_bin}), but live auth verification was skipped (offline doctor) and no local token was detected",
+                "Run `lts-fleet doctor --online` or `gh auth login --hostname github.com`.",
+            )]
+        res, gh_err = _doctor_probe_run([gh_bin, "auth", "status", "--hostname", "github.com"], timeout=10)
+        if gh_err:
+            return [(
+                "err",
+                "gh",
+                "toolchain",
+                f"gh auth status failed ({gh_bin}): {gh_err}",
+                "Verify network/keyring access and `gh auth status --hostname github.com` in your terminal, then refresh.",
+            )]
+        if res is not None and res.returncode == 0:
+            return [("ok", "gh", "toolchain", f"gh authenticated: {gh_bin}", "")]
+        gh_detail = sanitize_error_for_client(
+            ((res.stderr or res.stdout or "") if res is not None else "").strip(),
+            max_len=160,
+        )
+        detail_low = gh_detail.lower()
+        is_net_err = any(tok in detail_low for tok in ("timeout", "could not resolve", "connection refused", "network", "tls", "eof", "502", "503", "504", "429"))
+        if is_net_err:
+            return [(
+                "warn",
+                "gh",
+                "toolchain",
+                f"gh auth check hit network/API error ({gh_detail or 'unreachable'})",
+                "Retry `lts-fleet doctor --online` once network connectivity to github.com is restored.",
+            )]
+        detail_suffix = f" ({gh_detail})" if gh_detail else ""
+        return [(
             "err",
             "gh",
             "toolchain",
-            "gh CLI not found — install GitHub CLI and run `gh auth login` (required by tools/oma.sh in both site and pr modes)",
-            "Install GitHub CLI (https://cli.github.com) and run `gh auth login`.",
-        )
+            f"gh found ({gh_bin}) but github.com auth check failed{detail_suffix} — run `gh auth login --hostname github.com` (required by tools/oma.sh in both site and pr modes)",
+            f"Run `gh auth login --hostname github.com` in your terminal and refresh.{f' Details: {gh_detail}' if gh_detail else ''}",
+        )]
 
-    curl_bin = cfg.tool_bin("curl_bin", _curl_bin_names())
-    if curl_bin:
-        add("ok", "curl", "toolchain", f"curl: {curl_bin}")
-    else:
-        add("warn", "curl", "toolchain", "curl not found; falling back to Python urllib (may hit Cloudflare challenges on lefttosolve.com)")
-
-    bash_bin = cfg.resolve_bash()
-    if bash_bin:
-        add("ok", "bash", "toolchain", f"bash: {bash_bin}")
-        # Verify python3 >= 3.10 and GNU timeout (rejecting Windows System32\timeout.exe) in one bash invocation
+    def _probe_bash() -> list[tuple[str, str, str, str, str]]:
+        if not bash_bin:
+            tools_raw = cfg.data.get("tools") if isinstance(cfg.data.get("tools"), dict) else {}
+            explicit_bash = str(tools_raw.get("bash_bin") or "").strip()
+            if sys.platform == "win32" and explicit_bash:
+                if is_wsl_bash_path(explicit_bash):
+                    return [(
+                        "err",
+                        "bash",
+                        "toolchain",
+                        "WSL bash.exe (System32/SysWOW64/WindowsApps) is incompatible with tools/oma.sh; set tools.bash_bin to Git\\bin\\bash.exe.",
+                        "Install Git for Windows and leave tools.bash_bin blank (or point it at Git\\bin\\bash.exe).",
+                    )]
+                return [(
+                    "err",
+                    "bash",
+                    "toolchain",
+                    f"Configured tools.bash_bin is invalid or missing: {explicit_bash}",
+                    "Leave tools.bash_bin blank to auto-detect Git Bash, or point it at Git\\bin\\bash.exe.",
+                )]
+            wsl_rejected = False
+            if sys.platform == "win32":
+                which_b = which_no_cwd("bash")
+                if which_b and is_wsl_bash_path(which_b):
+                    wsl_rejected = True
+            if wsl_rejected:
+                return [(
+                    "err",
+                    "bash",
+                    "toolchain",
+                    "WSL bash.exe (System32/SysWOW64/WindowsApps) is incompatible with tools/oma.sh; install Git for Windows Bash and set tools.bash_bin to its bin\\bash.exe.",
+                    "Install Git for Windows and leave tools.bash_bin blank (or point it at Git\\bin\\bash.exe).",
+                )]
+            return [(
+                "err",
+                "bash",
+                "toolchain",
+                "bash not found (required by upstream tools/oma.sh). On Windows, install Git for Windows.",
+                "Install Git for Windows or ensure bash is on PATH.",
+            )]
+        items: list[tuple[str, str, str, str, str]] = [("ok", "bash", "toolchain", f"bash: {bash_bin}", "")]
+        tools_raw = cfg.data.get("tools") if isinstance(cfg.data.get("tools"), dict) else {}
+        explicit_bash = str(tools_raw.get("bash_bin") or "").strip()
+        if sys.platform == "win32" and explicit_bash and is_wsl_bash_path(explicit_bash):
+            items.append((
+                "warn",
+                "bash_override",
+                "toolchain",
+                f"Configured tools.bash_bin ({explicit_bash}) points to WSL bash.exe and was overridden with {bash_bin}.",
+                "Leave tools.bash_bin blank or set it to Git\\bin\\bash.exe.",
+            ))
         with contextlib.ExitStack() as stack:
-            use_temp_shims = (not auto_heal) or (not cfg.paths.claims_dir.is_dir())
             td_path: Path | None = None
-            if use_temp_shims:
+            existing_shims: Path | None = None
+            try:
+                existing_shims = cfg.ensure_tool_shims(create=False)
+            except OSError:
+                existing_shims = None
+            if existing_shims is None:
                 td_path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="lts_doc_shims_")))
             try:
                 oma_env = _resolve_doctor_oma_env(cfg, bash_bin, td_path)
             except OSError:
-                # Fallback to ephemeral shim_dir if launch directory is read-only
                 td_path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="lts_doc_shims_")))
                 oma_env = _resolve_doctor_oma_env(cfg, bash_bin, td_path)
 
@@ -3433,72 +3852,65 @@ def collect_doctor_report(
             )
             rt_res, rt_err = _doctor_probe_run([bash_bin, "-c", probe_script], env=oma_env, timeout=15)
             if rt_err or rt_res is None:
-                add(
+                items.append((
                     "err",
                     "bash_runtime",
                     "toolchain",
                     f"bash runtime probe failed ({bash_bin}): {rt_err or 'no output'}",
                     "Ensure tools.bash_bin points to a working bash executable.",
-                )
+                ))
             else:
                 out_lines = {ln.strip() for ln in (rt_res.stdout or "").splitlines()}
                 py_ok = "__LTS_PY_OK__" in out_lines
                 to_ok = "__LTS_TO_OK__" in out_lines
                 if py_ok and to_ok:
-                    add("ok", "bash_runtime", "toolchain", "bash runtime has python3 >= 3.10 and timeout (required by oma.sh/check.sh)")
+                    items.append(("ok", "bash_runtime", "toolchain", "bash runtime has python3 >= 3.10 and timeout (required by oma.sh/check.sh)", ""))
                 else:
                     if not py_ok:
                         py_hint = (
                             "Ensure Python >= 3.10 is available as `python3` in bash PATH "
                             "(or use the portable release bundle / standard Python 3.10+)."
                         )
-                        add(
+                        items.append((
                             "err",
                             "bash_runtime_python3",
                             "toolchain",
                             f"bash runtime missing working python3 >= 3.10 ({py_hint})",
                             py_hint,
-                        )
+                        ))
                     if not to_ok:
                         to_hint = (
                             "Install Homebrew coreutils (`brew install coreutils` for gtimeout)"
                             if sys.platform == "darwin"
                             else "Install GNU coreutils so GNU `timeout` (not Windows System32/timeout.exe) is available in bash PATH"
                         )
-                        add(
+                        items.append((
                             "err",
                             "bash_runtime_timeout",
                             "toolchain",
                             f"bash runtime missing working GNU `timeout` command ({to_hint})",
                             to_hint,
-                        )
+                        ))
+        return items
+
+    with ThreadPoolExecutor(max_workers=4) as _probe_pool:
+        f_git = _probe_pool.submit(_probe_git)
+        f_gh = _probe_pool.submit(_probe_gh)
+        f_bash = _probe_pool.submit(_probe_bash)
+        git_ok, git_items = f_git.result()
+        gh_items = f_gh.result()
+        bash_items = f_bash.result()
+
+    for tup in git_items:
+        add(*tup)
+    for tup in gh_items:
+        add(*tup)
+    if curl_bin:
+        add("ok", "curl", "toolchain", f"curl: {curl_bin}")
     else:
-        tools_raw = cfg.data.get("tools") if isinstance(cfg.data.get("tools"), dict) else {}
-        explicit_bash = str(tools_raw.get("bash_bin") or "").strip()
-        wsl_rejected = False
-        if sys.platform == "win32":
-            if explicit_bash and is_wsl_bash_path(explicit_bash):
-                wsl_rejected = True
-            else:
-                which_b = shutil.which("bash")
-                if which_b and is_wsl_bash_path(which_b):
-                    wsl_rejected = True
-        if wsl_rejected:
-            add(
-                "err",
-                "bash",
-                "toolchain",
-                "WSL bash.exe (System32/SysWOW64/WindowsApps) is incompatible with tools/oma.sh; install Git for Windows Bash and set tools.bash_bin to its bin\\bash.exe.",
-                "Install Git for Windows and leave tools.bash_bin blank (or point it at Git\\bin\\bash.exe).",
-            )
-        else:
-            add(
-                "err",
-                "bash",
-                "toolchain",
-                "bash not found (required by upstream tools/oma.sh). On Windows, install Git for Windows.",
-                "Install Git for Windows or ensure bash is on PATH.",
-            )
+        add("warn", "curl", "toolchain", "curl not found; falling back to Python urllib (may hit Cloudflare challenges on lefttosolve.com)")
+    for tup in bash_items:
+        add(*tup)
 
     env = cfg.resolve_elan_env()
     lake_bin = cfg.resolve_lake(env)
@@ -3625,11 +4037,14 @@ def collect_doctor_report(
             else:
                 add("err", "oma_upstream", "repos", "open-math-agents missing refs/remotes/upstream/main — re-run `lts-fleet init`")
 
-            r_orig, err_orig = _doctor_probe_run([git_bin, *_git_win_flags(), "-C", str(cfg.paths.oma_root), "remote", "get-url", "origin"], timeout=5)
-            orig_url = r_orig.stdout.strip() if (not err_orig and r_orig is not None and r_orig.returncode == 0) else ""
+            orig_url = _read_git_origin_url_fast(cfg.paths.oma_root, boundary_root=ws_root)
+            if not orig_url:
+                r_orig, err_orig = _doctor_probe_run([git_bin, *_git_win_flags(), "-C", str(cfg.paths.oma_root), "remote", "get-url", "origin"], timeout=5)
+                orig_url = r_orig.stdout.strip() if (not err_orig and r_orig is not None and r_orig.returncode == 0) else ""
+            safe_orig_url = redact_text_secrets(redact_url_userinfo(orig_url)) if orig_url else ""
             if _github_repo_slug(orig_url) == "lefttosolve2/open-math-agents":
                 msg = (
-                    f"open-math-agents origin points to read-only upstream ({orig_url}). "
+                    f"open-math-agents origin points to read-only upstream ({safe_orig_url}). "
                     "Point origin to your writable fork https://github.com/<handle>/open-math-agents.git"
                 )
                 if sub_mode == "pr":
@@ -3637,16 +4052,49 @@ def collect_doctor_report(
                 else:
                     add("warn", "oma_origin", "repos", msg + " (required for PR fallback and --allow-shorter)")
             elif orig_url:
-                add("ok", "oma_origin", "repos", f"open-math-agents origin fork: {orig_url}")
+                add("ok", "oma_origin", "repos", f"open-math-agents origin fork: {safe_orig_url}")
 
             if _repo_is_shallow(cfg.paths.oma_root, boundary_root=ws_root):
                 add("ok", "oma_shallow", "repos", "open-math-agents uses lightweight shallow clone (--depth 1)")
 
-            # Check for stale git ref locks without following symlinks
-            stale_locks = _find_stale_git_locks(cfg.paths.oma_root, max_age_sec=0.0, boundary_root=ws_root)
-            ref_locks = [p for p in stale_locks if "refs" in p.parts]
-            if ref_locks:
-                add("warn", "git_ref_locks", "repos", f"Stale git ref lockfile(s) detected: {[p.name for p in ref_locks[:5]]}")
+            # Check for stale git locks (refs, index.lock, HEAD.lock, shallow.lock) across root & child repos
+            all_lock_hits: list[Path] = []
+            seen_lock_paths: set[str] = set()
+            repos_to_scan: list[tuple[Path, bool, bool]] = [(cfg.paths.oma_root, True, True)]
+            if readiness["fc_present"]:
+                repos_to_scan.append((cfg.paths.fc_root, False, True))
+            for w in cfg.worker_names:
+                repos_to_scan.append((cfg.paths.worker_oma(w), True, False))
+                repos_to_scan.append((cfg.paths.worker_fc(w), False, False))
+            for sn in cfg.submitter_names:
+                repos_to_scan.append((cfg.paths.submitter_oma(sn), True, False))
+                repos_to_scan.append((cfg.paths.submitter_fc(sn), False, False))
+            for lr, is_oma_r, is_root_r in repos_to_scan:
+                if not os.path.lexists(str(lr / ".git")):
+                    continue
+                for lp in _find_stale_git_locks(
+                    lr,
+                    max_age_sec=0.0,
+                    boundary_root=ws_root,
+                    include_oma_refs=is_oma_r,
+                    include_worktrees=is_root_r,
+                ):
+                    lp_s = str(lp)
+                    if lp_s not in seen_lock_paths:
+                        seen_lock_paths.add(lp_s)
+                        all_lock_hits.append(lp)
+            relevant_locks = [
+                p for p in all_lock_hits
+                if "refs" in p.parts or p.name in ("index.lock", "HEAD.lock", "shallow.lock")
+            ]
+            if relevant_locks:
+                add(
+                    "warn",
+                    "git_ref_locks",
+                    "repos",
+                    f"Git lockfile(s) detected: {[p.name for p in relevant_locks[:6]]}",
+                    "Verify no git operation is active; run `lts-fleet repair` if locks are stale.",
+                )
     else:
         add("warn", "oma_repo", "repos", f"open-math-agents not cloned/complete at {cfg.paths.oma_root} (run `lts-fleet init`)")
 
@@ -3745,17 +4193,20 @@ def collect_doctor_report(
                                 "worktrees",
                                 f"Self-contained submitter '{sname}' missing refs/remotes/upstream/main — re-run `lts-fleet init`",
                             )
-                        r_so, err_so = _doctor_probe_run(
-                            [git_bin, *_git_win_flags(), "-C", str(s_oma), "remote", "get-url", "origin"],
-                            timeout=5,
-                        )
-                        s_orig = r_so.stdout.strip() if (not err_so and r_so is not None and r_so.returncode == 0) else ""
+                        s_orig = _read_git_origin_url_fast(s_oma, boundary_root=ws_root)
+                        if not s_orig:
+                            r_so, err_so = _doctor_probe_run(
+                                [git_bin, *_git_win_flags(), "-C", str(s_oma), "remote", "get-url", "origin"],
+                                timeout=5,
+                            )
+                            s_orig = r_so.stdout.strip() if (not err_so and r_so is not None and r_so.returncode == 0) else ""
+                        safe_s_orig = redact_text_secrets(redact_url_userinfo(s_orig)) if s_orig else ""
                         if _github_repo_slug(s_orig) == "lefttosolve2/open-math-agents":
                             add(
                                 "err" if sub_mode == "pr" else "warn",
                                 f"submitter_{sname}_origin",
                                 "worktrees",
-                                f"Self-contained submitter '{sname}' origin points to read-only upstream ({s_orig}) — re-run `lts-fleet init`",
+                                f"Self-contained submitter '{sname}' origin points to read-only upstream ({safe_s_orig}) — re-run `lts-fleet init`",
                             )
         else:
             add("warn", f"submitter_{sname}", "worktrees", f"Submitter '{sname}' checkout not provisioned yet (run `lts-fleet init`)")
@@ -4451,13 +4902,31 @@ def _populate_worktree_dir(
     w_scratch.mkdir(parents=True, exist_ok=True)
 
     self_contained = is_submitter and _needs_self_contained_bwrap_checkout(cfg)
+    if is_link_or_junction(w_fc):
+        raise _ManualReviewError(f"Refusing symlink/junction checkout directory: {w_fc}")
+    w_fc_lake = w_fc / ".lake"
+    w_fc_pkgs = w_fc_lake / "packages"
+    if os.path.lexists(_win_long_path(w_fc_lake)) and is_link_or_junction(w_fc_lake):
+        raise _ManualReviewError(f"Refusing symlink/junction .lake directory: {w_fc_lake}")
     converting_oma = self_contained and (w_oma / ".git").is_file()
     converting_fc = self_contained and (cfg.paths.fc_root / ".git").exists() and (w_fc / ".git").is_file()
-    converting_pkgs = self_contained and is_link_or_junction(w_fc / ".lake" / "packages")
+    converting_pkgs = self_contained and is_link_or_junction(w_fc_pkgs)
+    deconverting_pkgs = (
+        is_submitter
+        and (not self_contained)
+        and os.path.lexists(_win_long_path(w_fc_pkgs))
+        and (not is_link_or_junction(w_fc_pkgs))
+    )
 
     oma_lock = (root_locks or {}).get("oma") or contextlib.nullcontext()
     fc_lock = (root_locks or {}).get("fc") or contextlib.nullcontext()
-    git_env = _github_git_env(cfg)
+    plain_env = _plain_git_env(cfg)
+    _lazy_gh_env: list[dict[str, str] | None] = [None]
+
+    def _get_git_env() -> dict[str, str]:
+        if _lazy_gh_env[0] is None:
+            _lazy_gh_env[0] = _github_git_env(cfg, base_env=plain_env)
+        return _lazy_gh_env[0]
 
     def _prune_root(root_repo: Path, lock_ctx: Any) -> None:
         if skip_prune:
@@ -4465,21 +4934,26 @@ def _populate_worktree_dir(
         with lock_ctx:
             _run([git_bin, *_git_win_flags(), "-C", str(root_repo), "worktree", "prune"], check=False, capture=True, timeout=30)
 
-    # Guard live submitters & batch locks before converting any worktree submitter to self-contained bwrap layout
-    if converting_oma or converting_fc or converting_pkgs:
+    # Guard live submitters, batch locks, and active compiles before converting/deconverting submitter layouts
+    if converting_oma or converting_fc or converting_pkgs or deconverting_pkgs:
         dstat = daemon_status(cfg, only="submitter")
         running_subs = [str(d.get("name")) for d in dstat.get("daemons", []) if d.get("running")]
         if running_subs:
+            action_lbl = "replace self-contained packages for" if deconverting_pkgs else "convert"
             raise RuntimeError(
-                f"Cannot convert submitter '{name}' to self-contained bwrap checkout while submitter "
+                f"Cannot {action_lbl} submitter '{name}' while submitter "
                 f"daemon(s) are running ({', '.join(running_subs)}). "
                 "Stop submitters first with `lts-fleet down --only submitter` and re-run `lts-fleet init`."
             )
-        batch_dir = w_oma / ".oma" / "batch"
-        if _oma_batch_lock_is_live(batch_dir / "lock") or _oma_batch_lock_is_live(batch_dir / "send.lock"):
+        if _has_live_batch_lock(w_oma, cfg=cfg):
             raise RuntimeError(
-                f"Cannot convert submitter '{name}' while an active oma.sh batch lock exists in {batch_dir}. "
+                f"Cannot convert submitter '{name}' while an active oma.sh batch lock exists in {w_oma / '.oma' / 'batch'}. "
                 "Stop submitters first with `lts-fleet down --only submitter` and wait for active sends to finish."
+            )
+        if _has_active_compile_slots(cfg):
+            raise RuntimeError(
+                f"Cannot convert submitter '{name}' while local Lean compile slots are active. "
+                "Wait for active compiles to finish and re-run `lts-fleet init`."
             )
 
     # 1. open-math-agents checkout (self-contained local clone for Linux bwrap submitters; worktree otherwise)
@@ -4501,10 +4975,14 @@ def _populate_worktree_dir(
         cur_up = _git_rev_parse(git_bin, w_oma, "refs/remotes/upstream/main", boundary_root=ws_root)
         if not cur_up or (root_up and cur_up != root_up):
             return False
-        r_ro, _ = _doctor_probe_run([git_bin, *_git_win_flags(), "-C", str(cfg.paths.oma_root), "remote", "get-url", "origin"], timeout=5)
-        r_wo, _ = _doctor_probe_run([git_bin, *_git_win_flags(), "-C", str(w_oma), "remote", "get-url", "origin"], timeout=5)
-        ro_u = r_ro.stdout.strip() if (r_ro is not None and r_ro.returncode == 0) else ""
-        wo_u = r_wo.stdout.strip() if (r_wo is not None and r_wo.returncode == 0) else ""
+        ro_u = _read_git_origin_url_fast(cfg.paths.oma_root, boundary_root=ws_root)
+        if not ro_u:
+            r_ro, _ = _doctor_probe_run([git_bin, *_git_win_flags(), "-C", str(cfg.paths.oma_root), "remote", "get-url", "origin"], timeout=5)
+            ro_u = r_ro.stdout.strip() if (r_ro is not None and r_ro.returncode == 0) else ""
+        wo_u = _read_git_origin_url_fast(w_oma, boundary_root=ws_root)
+        if not wo_u:
+            r_wo, _ = _doctor_probe_run([git_bin, *_git_win_flags(), "-C", str(w_oma), "remote", "get-url", "origin"], timeout=5)
+            wo_u = r_wo.stdout.strip() if (r_wo is not None and r_wo.returncode == 0) else ""
         if ro_u and wo_u != ro_u:
             return False
         return True
@@ -4536,6 +5014,7 @@ def _populate_worktree_dir(
         and not converting_oma
         and not converting_fc
         and not converting_pkgs
+        and not deconverting_pkgs
         and (not self_contained or _self_contained_oma_healthy())
         and _fc_healthy_for_fast_skip()
     ):
@@ -4549,7 +5028,7 @@ def _populate_worktree_dir(
             emit(f"  [clone-bwrap] Converting {w_oma} to self-contained checkout (preserving .oma/proofs/reductions/statements)...")
             _run_maybe_streamed(
                 [git_bin, *_git_win_flags(), "clone", "--local", "--no-checkout", str(cfg.paths.oma_root), str(tmp_oma)],
-                env=git_env,
+                env=plain_env,
                 log_cb=log_cb,
                 cancel_event=cancel_event,
                 proc_hook=proc_hook,
@@ -4561,7 +5040,7 @@ def _populate_worktree_dir(
                 tmp_oma,
                 include_content_dirs=False,
                 cfg=cfg,
-                env=git_env,
+                env=_get_git_env(),
                 log_cb=log_cb,
                 cancel_event=cancel_event,
                 proc_hook=proc_hook,
@@ -4613,7 +5092,7 @@ def _populate_worktree_dir(
                         str(cfg.paths.oma_root),
                         str(tmp_oma),
                     ],
-                    env=git_env,
+                    env=plain_env,
                     log_cb=log_cb,
                     cancel_event=cancel_event,
                     proc_hook=proc_hook,
@@ -4625,7 +5104,7 @@ def _populate_worktree_dir(
                     tmp_oma,
                     include_content_dirs=False,
                     cfg=cfg,
-                    env=git_env,
+                    env=_get_git_env(),
                     log_cb=log_cb,
                     cancel_event=cancel_event,
                     proc_hook=proc_hook,
@@ -4666,7 +5145,7 @@ def _populate_worktree_dir(
                 include_root_content=False,
                 do_checkout=True,
                 cfg=cfg,
-                env=git_env,
+                env=_get_git_env(),
                 log_cb=log_cb,
                 cancel_event=cancel_event,
                 proc_hook=proc_hook,
@@ -4698,7 +5177,7 @@ def _populate_worktree_dir(
                 emit(f"  [clone-bwrap] Converting {w_fc} to self-contained checkout...")
                 _run_maybe_streamed(
                     [git_bin, *_git_win_flags(), "clone", "--local", "--no-checkout", str(cfg.paths.fc_root), str(tmp_fc)],
-                    env=git_env,
+                    env=plain_env,
                     log_cb=log_cb,
                     cancel_event=cancel_event,
                     proc_hook=proc_hook,
@@ -4744,7 +5223,7 @@ def _populate_worktree_dir(
                         emit(f"  [clone-bwrap] Creating self-contained {w_fc}...")
                         _run_maybe_streamed(
                             [git_bin, *_git_win_flags(), "clone", "--local", "--no-checkout", str(cfg.paths.fc_root), str(tmp_fc)],
-                            env=git_env,
+                            env=plain_env,
                             log_cb=log_cb,
                             cancel_event=cancel_event,
                             proc_hook=proc_hook,
@@ -4795,10 +5274,17 @@ def _populate_worktree_dir(
                     raise RuntimeError(f"Checkout {w_fc} is incomplete (missing lean-toolchain/lakefile).")
 
     if w_fc.is_dir():
+        if is_link_or_junction(w_fc):
+            raise _ManualReviewError(f"Refusing symlink/junction checkout directory: {w_fc}")
         (w_fc / "OMAStatements").mkdir(parents=True, exist_ok=True)
         (w_fc / "OMAReductions").mkdir(parents=True, exist_ok=True)
         if fc_packages_target and (fc_packages_target / "mathlib").is_dir():
-            dst_pkgs = w_fc / ".lake" / "packages"
+            dst_lake = w_fc / ".lake"
+            dst_pkgs = dst_lake / "packages"
+            if is_link_or_junction(dst_lake):
+                raise _ManualReviewError(f"Refusing symlink/junction .lake directory: {dst_lake}")
+            if _has_link_under_root(dst_lake, ws_root):
+                raise _ManualReviewError(f"Refusing linked ancestor for packages directory: {dst_pkgs}")
             if self_contained:
                 _hardlink_or_copy_tree(
                     fc_packages_target,
@@ -4870,16 +5356,27 @@ def _provision_worktree(
                     f"Functional sentinel check failed for staged worker '{name}'; "
                     f"missing: {', '.join(missing_sentinels)}"
                 )
-            _swap_dir_into_place(staging, base)
             with oma_lock:
-                _repair_worktree_after_move(git_bin, cfg.paths.oma_root, base / "open-math-agents", boundary_root=ws_root)
-            with fc_lock:
-                _repair_worktree_after_move(git_bin, cfg.paths.fc_root, base / "formal-conjectures", boundary_root=ws_root)
+                with fc_lock:
+                    _swap_dir_into_place(staging, base)
+                    oma_wt = base / "open-math-agents"
+                    fc_wt = base / "formal-conjectures"
+                    if (oma_wt / ".git").is_file() and not is_link_or_junction(oma_wt / ".git"):
+                        if not _repair_worktree_after_move(git_bin, cfg.paths.oma_root, oma_wt, boundary_root=ws_root):
+                            raise RuntimeError(f"Failed to repair moved git worktree metadata for {oma_wt}")
+                    if (fc_wt / ".git").is_file() and not is_link_or_junction(fc_wt / ".git"):
+                        if not _repair_worktree_after_move(git_bin, cfg.paths.fc_root, fc_wt, boundary_root=ws_root):
+                            raise RuntimeError(f"Failed to repair moved git worktree metadata for {fc_wt}")
         except BaseException:
             try:
                 _rmtree_safe(staging)
             except OSError:
                 pass
+            if base.is_dir() and not is_link_or_junction(base):
+                try:
+                    _repair_detached_staging_worktrees(cfg, git_bin, [base], dry_run=False)
+                except Exception:
+                    pass
             if (cfg.paths.oma_root / ".git").exists():
                 with oma_lock:
                     _run([git_bin, *_git_win_flags(), "-C", str(cfg.paths.oma_root), "worktree", "prune"], check=False, capture=True, timeout=30)
@@ -4945,6 +5442,7 @@ def _atomic_clone(
     max_attempts: int = 3,
     fallback_urls: tuple[str, ...] = (),
     on_rate_limit_fallback: Callable[[str], None] | None = None,
+    on_fallback_succeeded: Callable[[str], None] | None = None,
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     proc_hook: Callable[[subprocess.Popen[Any] | None], None] | None = None,
@@ -5063,6 +5561,11 @@ def _atomic_clone(
             if guard_msg:
                 raise _ManualReviewError(guard_msg)
         _swap_dir_into_place(tmp, dst)
+        if using_fallback and on_fallback_succeeded is not None:
+            try:
+                on_fallback_succeeded(cur_url)
+            except Exception:
+                pass
     except BaseException:
         try:
             _rmtree_safe(tmp)
@@ -5425,6 +5928,7 @@ def recover_interrupted_workspace(
     *,
     repair_corrupt_config: bool = False,
     include_broken_repos: bool = False,
+    skip_valid_repo_repair: bool = False,
     ignore_own_lock: bool = False,
     dry_run: bool = False,
     log_cb: Callable[[str], None] | None = None,
@@ -5462,6 +5966,8 @@ def recover_interrupted_workspace(
 
     if not ws_root.is_dir():
         return _report()
+    if is_link_or_junction(ws_root):
+        return _report(skipped=True, reason="linked_workspace_root")
 
     root_prefixes = (
         ".open-math-agents.clone.",
@@ -5739,7 +6245,7 @@ def recover_interrupted_workspace(
             if send_lock_live:
                 continue
             if oma_owner is not None:
-                if _has_live_batch_lock(oma_owner):
+                if _has_live_batch_lock(oma_owner, cfg=cfg):
                     continue
             elif compiles_active:
                 continue
@@ -5768,7 +6274,7 @@ def recover_interrupted_workspace(
                     errors.append(f"Could not remove {rel_tp}: {exc}")
 
         # 3. Stale .git/*.lock files across root and standalone worker checkouts (avoid double-scanning linked worktrees)
-        git_lock_max_age = _stale_git_lock_age_sec(cfg)
+        git_lock_max_age = _IDLE_PROVISION_GIT_LOCK_MIN_AGE_SEC if (not send_lock_live and not compiles_active) else _stale_git_lock_age_sec(cfg)
         git_repos: list[tuple[Path, bool, bool]] = [(cfg.paths.oma_root, True, True), (cfg.paths.fc_root, False, True)]
         for w_dir in worker_child_dirs:
             w_oma = w_dir / "open-math-agents"
@@ -5783,7 +6289,7 @@ def recover_interrupted_workspace(
                 continue
             if send_lock_live:
                 continue
-            if is_oma_repo and _has_live_batch_lock(repo):
+            if is_oma_repo and _has_live_batch_lock(repo, cfg=cfg):
                 continue
             if not is_oma_repo and compiles_active:
                 continue
@@ -5808,18 +6314,28 @@ def recover_interrupted_workspace(
                     fixed.append(msg)
                     _emit(f"[recover] {msg}")
 
-        # 4. Dangling, missing, or misdirected .lake/packages links/junctions (and bwrap submitter checks)
+        # 4. Dangling, missing, incomplete, or misdirected .lake/packages links/junctions (and bwrap submitter checks)
         shared_pkgs = cfg.paths.fc_root / ".lake" / "packages"
         if (shared_pkgs / "mathlib").is_dir():
             bwrap_needed = _needs_self_contained_bwrap_checkout(cfg)
             sub_names = set(cfg.submitter_names)
+            active_subs_for_pkgs: set[str] | None = None
             for w_dir in worker_child_dirs:
                 fc_dir = w_dir / "formal-conjectures"
-                pkgs = fc_dir / ".lake" / "packages"
+                fc_lake_dir = fc_dir / ".lake"
+                pkgs = fc_lake_dir / "packages"
+                if is_link_or_junction(fc_dir) or is_link_or_junction(fc_lake_dir):
+                    msg = f"Kept linked .lake or formal-conjectures directory for manual review: {_rel(fc_lake_dir)}"
+                    if dry_run:
+                        fixed.append(msg)
+                    else:
+                        manual_review.append(msg)
+                        _emit(f"[recover] {msg}")
+                    continue
                 if bwrap_needed and w_dir.name in sub_names:
                     is_sc_bad = (
                         (fc_dir / ".git").exists()
-                        and (not os.path.lexists(str(pkgs)) or is_link_or_junction(pkgs))
+                        and (not os.path.lexists(_win_long_path(pkgs)) or is_link_or_junction(pkgs))
                     )
                     if is_sc_bad:
                         rel_p = _rel(pkgs)
@@ -5834,21 +6350,58 @@ def recover_interrupted_workspace(
                             _emit(f"[recover] {msg}")
                     continue
                 is_link = is_link_or_junction(pkgs)
+                pkgs_exists_lex = os.path.lexists(_win_long_path(pkgs))
                 wrong_target = False
-                if os.path.lexists(str(pkgs)) and (pkgs / "mathlib").is_dir():
+                if pkgs_exists_lex and (pkgs / "mathlib").is_dir():
                     try:
                         wrong_target = pkgs.resolve() != shared_pkgs.resolve()
                     except OSError:
                         wrong_target = True
                 is_dangling = is_link and not (pkgs / "mathlib").is_dir()
-                is_missing = _resolve_git_dir(fc_dir, boundary_root=ws_root) is not None and not os.path.lexists(str(pkgs))
-                if is_dangling or is_missing or (is_link and wrong_target):
+                is_missing = _resolve_git_dir(fc_dir, boundary_root=ws_root) is not None and not pkgs_exists_lex
+                is_empty_or_missing_mathlib_dir = False
+                unexpected_non_link = False
+                if pkgs_exists_lex and (not is_link) and os.path.isdir(_win_long_path(pkgs)) and not (pkgs / "mathlib").is_dir():
+                    try:
+                        pkgs_entries = [e.name for e in os.scandir(_win_long_path(pkgs))]
+                    except OSError:
+                        pkgs_entries = ["<unreadable>"]
+                    if not pkgs_entries or all(en.startswith(".") for en in pkgs_entries):
+                        is_empty_or_missing_mathlib_dir = True
+                    else:
+                        unexpected_non_link = True
+                if unexpected_non_link:
+                    msg = f"Kept non-link packages directory lacking mathlib for manual review: {_rel(pkgs)}"
+                    if dry_run:
+                        fixed.append(msg)
+                    else:
+                        manual_review.append(msg)
+                        _emit(f"[recover] {msg}")
+                    continue
+                if is_dangling or is_missing or (is_link and wrong_target) or is_empty_or_missing_mathlib_dir:
+                    if is_empty_or_missing_mathlib_dir:
+                        if active_subs_for_pkgs is None:
+                            try:
+                                dstat_p = daemon_status(cfg, only="submitter")
+                                active_subs_for_pkgs = {str(d.get("name")) for d in dstat_p.get("daemons", []) if d.get("running")}
+                            except Exception:
+                                active_subs_for_pkgs = {"*"}
+                        if compiles_active or w_dir.name in active_subs_for_pkgs or "*" in active_subs_for_pkgs:
+                            msg = f"Skipped repairing non-link packages dir while submitter/compiles active: {_rel(pkgs)}"
+                            if not dry_run:
+                                manual_review.append(msg)
+                                _emit(f"[recover] {msg}")
+                            continue
                     rel_p = _rel(pkgs)
                     if dry_run:
                         label = (
                             "Dangling packages link"
                             if is_dangling
-                            else ("Misdirected packages link" if wrong_target else "Missing packages link")
+                            else (
+                                "Misdirected packages link"
+                                if wrong_target
+                                else ("Incomplete non-link packages dir" if is_empty_or_missing_mathlib_dir else "Missing packages link")
+                            )
                         )
                         fixed.append(f"{label}: {rel_p}")
                     else:
@@ -5857,7 +6410,11 @@ def recover_interrupted_workspace(
                             verb = (
                                 "Repaired dangling link"
                                 if is_dangling
-                                else ("Relinked misdirected link" if wrong_target else "Restored missing link")
+                                else (
+                                    "Relinked misdirected link"
+                                    if wrong_target
+                                    else ("Replaced incomplete packages dir with link" if is_empty_or_missing_mathlib_dir else "Restored missing link")
+                                )
                             )
                             msg = f"{verb}: {rel_p}"
                             fixed.append(msg)
@@ -5867,56 +6424,66 @@ def recover_interrupted_workspace(
 
         # 5. Corrupt fleet.config.json lossless restore from validated .json.bak (never follow symlinked config)
         if repair_corrupt_config and os.path.lexists(str(cfg.config_path)) and not is_link_or_junction(cfg.config_path) and cfg.config_path.is_file():
-            cfg_corrupt_exc: Exception | None = None
-            try:
-                raw_txt = cfg.config_path.read_text(encoding="utf-8")
-                raw_obj = json.loads(raw_txt, parse_constant=_config_mod._reject_json_constant)
-                if not isinstance(raw_obj, dict):
-                    raise ValueError("fleet.config.json root must be a JSON object")
-                FleetConfig._normalize_data(raw_obj)
-            except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
-                cfg_corrupt_exc = exc
-
-            if cfg_corrupt_exc is not None:
-                bak_path = cfg.config_path.with_suffix(".json.bak")
-                bak_valid_bytes: bytes | None = None
-                if bak_path.is_file() and not is_link_or_junction(bak_path):
+            cfg_lock_path = cfg.config_path.with_name(cfg.config_path.name + ".lock")
+            with file_lock(cfg_lock_path, timeout_sec=5.0, poll_sec=0.02) as have_cfg_lock:
+                if not have_cfg_lock:
+                    manual_review.append(f"Skipped corrupt-config check: timed out acquiring {cfg_lock_path.name}")
+                elif not is_link_or_junction(cfg.config_path) and cfg.config_path.is_file():
+                    cfg_corrupt_exc: Exception | None = None
                     try:
-                        cand_bytes = bak_path.read_bytes()
-                        cand_obj = json.loads(
-                            cand_bytes.decode("utf-8"),
-                            parse_constant=_config_mod._reject_json_constant,
-                        )
-                        if isinstance(cand_obj, dict):
-                            FleetConfig._normalize_data(cand_obj)
-                            bak_valid_bytes = cand_bytes
-                    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
-                        bak_valid_bytes = None
-                if bak_valid_bytes is not None:
-                    if dry_run:
-                        fixed.append(f"Would restore corrupt {cfg.config_path.name} from {bak_path.name}")
-                    else:
-                        try:
-                            ts_tag = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-                            corrupt_copy = cfg.config_path.with_name(f"{cfg.config_path.name}.corrupt.{ts_tag}")
-                            if not is_link_or_junction(cfg.config_path) and not is_link_or_junction(corrupt_copy):
-                                shutil.copy2(cfg.config_path, corrupt_copy)
-                            atomic_write_bytes(cfg.config_path, bak_valid_bytes)
+                        raw_txt = cfg.config_path.read_text(encoding="utf-8-sig")
+                        raw_obj = json.loads(raw_txt, parse_constant=_config_mod._reject_json_constant)
+                        if not isinstance(raw_obj, dict):
+                            raise ValueError("fleet.config.json root must be a JSON object")
+                        FleetConfig._normalize_data(raw_obj)
+                    except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
+                        cfg_corrupt_exc = exc
+
+                    if cfg_corrupt_exc is not None:
+                        bak_path = cfg.config_path.with_suffix(".json.bak")
+                        bak_valid_bytes: bytes | None = None
+                        if bak_path.is_file() and not is_link_or_junction(bak_path):
+                            try:
+                                cand_bytes = bak_path.read_bytes()
+                                cand_obj = json.loads(
+                                    cand_bytes.decode("utf-8-sig"),
+                                    parse_constant=_config_mod._reject_json_constant,
+                                )
+                                if isinstance(cand_obj, dict):
+                                    FleetConfig._normalize_data(cand_obj)
+                                    bak_valid_bytes = cand_bytes
+                            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+                                bak_valid_bytes = None
+                        if bak_valid_bytes is not None:
+                            if dry_run:
+                                fixed.append(f"Would restore corrupt {cfg.config_path.name} from {bak_path.name}")
+                            else:
+                                try:
+                                    ts_tag = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                                    corrupt_copy = cfg.config_path.with_name(f"{cfg.config_path.name}.corrupt.{ts_tag}")
+                                    if not is_link_or_junction(cfg.config_path) and not is_link_or_junction(corrupt_copy):
+                                        shutil.copy2(cfg.config_path, corrupt_copy)
+                                        if sys.platform != "win32":
+                                            try:
+                                                os.chmod(corrupt_copy, 0o600)
+                                            except OSError:
+                                                pass
+                                    atomic_write_bytes(cfg.config_path, bak_valid_bytes, mode=0o600)
+                                    msg = (
+                                        f"Restored corrupt {cfg.config_path.name} from {bak_path.name} "
+                                        f"(saved copy at {corrupt_copy.name})"
+                                    )
+                                    fixed.append(msg)
+                                    _emit(f"[recover] {msg}")
+                                except OSError as exc:
+                                    errors.append(f"Could not restore {cfg.config_path.name}: {exc}")
+                        else:
                             msg = (
-                                f"Restored corrupt {cfg.config_path.name} from {bak_path.name} "
-                                f"(saved copy at {corrupt_copy.name})"
+                                f"Corrupt {cfg.config_path.name} ({cfg_corrupt_exc}) and no valid "
+                                f"{bak_path.name} backup found — manual review required"
                             )
-                            fixed.append(msg)
+                            manual_review.append(msg)
                             _emit(f"[recover] {msg}")
-                        except OSError as exc:
-                            errors.append(f"Could not restore {cfg.config_path.name}: {exc}")
-                else:
-                    msg = (
-                        f"Corrupt {cfg.config_path.name} ({cfg_corrupt_exc}) and no valid "
-                        f"{bak_path.name} backup found — manual review required"
-                    )
-                    manual_review.append(msg)
-                    _emit(f"[recover] {msg}")
 
         git_bin = cfg.tool_bin("git_bin", ("git",))
 
@@ -6042,11 +6609,33 @@ def recover_interrupted_workspace(
                 except OSError as exc:
                     errors.append(f"Could not remove broken {label}: {exc}")
 
-            _repair_or_clean_oma(cfg.paths.oma_root, "open-math-agents")
-            _repair_or_clean_fc(cfg.paths.fc_root, "formal-conjectures")
+            if not skip_valid_repo_repair:
+                _repair_or_clean_oma(cfg.paths.oma_root, "open-math-agents")
+                _repair_or_clean_fc(cfg.paths.fc_root, "formal-conjectures")
+            else:
+                # Only remove unfixable broken/non-git repos; valid partial repos are synced in Stage 2 with auth/retries
+                if os.path.lexists(str(cfg.paths.oma_root)) and not (
+                    git_bin and _git_dir_is_valid(git_bin, cfg.paths.oma_root, boundary_root=ws_root)
+                ):
+                    _repair_or_clean_oma(cfg.paths.oma_root, "open-math-agents")
+                if os.path.lexists(str(cfg.paths.fc_root)) and not (
+                    git_bin and _git_dir_is_valid(git_bin, cfg.paths.fc_root, boundary_root=ws_root)
+                ):
+                    _repair_or_clean_fc(cfg.paths.fc_root, "formal-conjectures")
 
-            # Clean empty/0-byte aborted Lean package clones under formal-conjectures/.lake/packages/*
+            # Clean empty/partial aborted Lean package clones under formal-conjectures/.lake/packages/*
             if fc_pkgs_dir.is_dir() and not is_link_or_junction(fc_pkgs_dir):
+                pkg_subdirs: dict[str, str] = {}
+                mf_p = cfg.paths.fc_root / "lake-manifest.json"
+                if not is_link_or_junction(mf_p) and mf_p.is_file():
+                    try:
+                        mf_obj = json.loads(mf_p.read_text(encoding="utf-8"))
+                        if isinstance(mf_obj, dict):
+                            for pe in mf_obj.get("packages") or []:
+                                if isinstance(pe, dict) and pe.get("name"):
+                                    pkg_subdirs[str(pe["name"]).strip()] = str(pe.get("subDir") or "").strip()
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        pass
                 try:
                     for pkg_entry in fc_pkgs_dir.iterdir():
                         if (
@@ -6059,7 +6648,15 @@ def recover_interrupted_workspace(
                             inner = [e.name for e in pkg_entry.iterdir()]
                         except OSError:
                             continue
-                        if inner == [".git"]:
+                        is_partial_pkg = (
+                            inner == [".git"]
+                            or (
+                                ".git" in inner
+                                and pkg_entry.name in pkg_subdirs
+                                and not _pkg_dir_has_lake_sentinel(pkg_entry, sub_dir=pkg_subdirs[pkg_entry.name])
+                            )
+                        )
+                        if is_partial_pkg:
                             rel_pkg = _rel(pkg_entry)
                             if dry_run:
                                 cleaned.append(f"Incomplete Lean package clone: {rel_pkg}")
@@ -6104,7 +6701,7 @@ def recover_interrupted_workspace(
                             manual_review.append(msg)
                             _emit(f"[recover] {msg}")
                         continue
-                    if _has_live_batch_lock(w_oma):
+                    if _has_live_batch_lock(w_oma, cfg=cfg):
                         if (os.path.lexists(str(w_oma)) and not (_resolve_git_dir(w_oma, boundary_root=ws_root) is not None and (w_oma / "tools" / "oma.sh").is_file())) or (
                             os.path.lexists(str(w_fc)) and not (_resolve_git_dir(w_fc, boundary_root=ws_root) is not None and _fc_checkout_is_complete(w_fc))
                         ):
@@ -6124,6 +6721,8 @@ def recover_interrupted_workspace(
                     except Exception:
                         pass
 
+    if not dry_run and (cleaned or fixed):
+        invalidate_readiness_cache(ws_root)
     return _report()
 
 
@@ -6140,7 +6739,7 @@ def detect_gh_handle(cfg: FleetConfig) -> str:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=5,
+            timeout=10,
             **hidden_subprocess_kwargs(),
         ).strip()
         if is_valid_github_handle(out):
@@ -6394,11 +6993,20 @@ def ensure_ssh_key(
             if cache_key is not None:
                 with _SSH_PUBKEY_CACHE_GUARD:
                     _SSH_PUBKEY_CACHE[cache_key] = derived
-            if create and not is_link_or_junction(pub) and not os.path.lexists(str(pub)):
-                try:
-                    atomic_write_text(pub, derived + "\n", mode=0o644)
-                except OSError:
-                    pass
+            if create and not is_link_or_junction(pub):
+                pub_missing_or_empty = False
+                if not os.path.lexists(str(pub)):
+                    pub_missing_or_empty = True
+                elif pub.is_file():
+                    try:
+                        pub_missing_or_empty = pub.stat().st_size == 0
+                    except OSError:
+                        pub_missing_or_empty = False
+                if pub_missing_or_empty:
+                    try:
+                        atomic_write_text(pub, derived + "\n", mode=0o644)
+                    except OSError:
+                        pass
             return derived, ""
 
         if target.is_file():
@@ -6410,6 +7018,17 @@ def ensure_ssh_key(
             if key_size <= 0:
                 return _err_resp(f"Existing SSH private key at {target} is empty (0 bytes) or corrupt. Delete it and regenerate.")
             if sys.platform != "win32" and (stat.S_IMODE(st.st_mode) & 0o077):
+                if not create:
+                    return _err_resp(
+                        f"SSH private key at {target} has overly permissive mode "
+                        f"{oct(stat.S_IMODE(st.st_mode))}; run `chmod 600` on it."
+                    )
+                try:
+                    head_b = target.read_bytes()[:64]
+                except OSError as exc:
+                    return _err_resp(f"Could not read SSH key {target}: {exc}")
+                if not head_b.startswith(b"-----BEGIN "):
+                    return _err_resp(f"File at {target} does not look like an SSH private key; refusing to chmod.")
                 try:
                     os.chmod(str(target), 0o600)
                     st2 = target.stat()
@@ -6473,6 +7092,7 @@ def ensure_ssh_key(
         tmp_key = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
         tmp_pub = Path(str(tmp_key) + ".pub")
         created_by_us = False
+        pub_installed_by_us = False
         pub_install_err = ""
         try:
             try:
@@ -6488,14 +7108,15 @@ def ensure_ssh_key(
                 return _err_resp(f"ssh-keygen could not be executed: {exc}")
 
             if kres.returncode != 0:
-                return _err_resp(f"ssh-keygen failed (rc={kres.returncode}): {(kres.stderr or kres.stdout).strip()[:200]}")
+                kg_err = redact_text_secrets((kres.stderr or kres.stdout).strip()[:200])
+                return _err_resp(f"ssh-keygen failed (rc={kres.returncode}): {kg_err}")
 
             if tmp_key.is_file() and tmp_key.stat().st_size > 0:
                 if sys.platform != "win32":
                     try:
                         os.chmod(str(tmp_key), 0o600)
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        return _err_resp(f"Could not set 0o600 mode on generated SSH private key: {exc}")
                 try:
                     os.link(str(tmp_key), str(target))
                     created_by_us = True
@@ -6503,26 +7124,37 @@ def ensure_ssh_key(
                     # Another process installed the key first — keep theirs intact
                     created_by_us = False
                 except OSError:
+                    fd = -1
+                    created_partial = False
                     try:
                         key_bytes = tmp_key.read_bytes()
                         fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                        try:
-                            os.write(fd, key_bytes)
-                            try:
-                                os.fsync(fd)
-                            except OSError:
-                                pass
-                        finally:
-                            os.close(fd)
+                        created_partial = True
+                        view = memoryview(key_bytes)
+                        while view:
+                            written = os.write(fd, view)
+                            if written <= 0:
+                                raise OSError("short write installing SSH private key")
+                            view = view[written:]
+                        os.fsync(fd)
+                        os.close(fd)
+                        fd = -1
                         if sys.platform != "win32":
-                            try:
-                                os.chmod(str(target), 0o600)
-                            except OSError:
-                                pass
+                            os.chmod(str(target), 0o600)
                         created_by_us = True
                     except FileExistsError:
                         created_by_us = False
                     except OSError as exc:
+                        if fd >= 0:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                        if created_partial:
+                            try:
+                                target.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                         return _err_resp(f"Could not install generated SSH private key at {target}: {exc}")
                 if created_by_us and tmp_pub.is_file():
                     if is_link_or_junction(pub):
@@ -6531,9 +7163,39 @@ def ensure_ssh_key(
                         pub_install_err = f"Refusing to overwrite existing SSH public key file at {pub}"
                     else:
                         try:
-                            replace_with_retry(tmp_pub, pub)
-                        except OSError as exc:
-                            pub_install_err = f"Could not install generated SSH public key at {pub}: {exc}"
+                            os.link(str(tmp_pub), str(pub))
+                            pub_installed_by_us = True
+                        except FileExistsError:
+                            pub_install_err = f"Refusing to overwrite existing SSH public key file at {pub}"
+                        except OSError:
+                            pfd = -1
+                            p_created = False
+                            try:
+                                pub_bytes = tmp_pub.read_bytes()
+                                pfd = os.open(str(pub), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                                p_created = True
+                                pview = memoryview(pub_bytes)
+                                while pview:
+                                    pw = os.write(pfd, pview)
+                                    if pw <= 0:
+                                        raise OSError("short write installing SSH public key")
+                                    pview = pview[pw:]
+                                os.fsync(pfd)
+                                os.close(pfd)
+                                pfd = -1
+                                pub_installed_by_us = True
+                            except OSError as exc:
+                                if pfd >= 0:
+                                    try:
+                                        os.close(pfd)
+                                    except OSError:
+                                        pass
+                                if p_created:
+                                    try:
+                                        pub.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                                pub_install_err = f"Could not install generated SSH public key at {pub}: {exc}"
             elif target.is_file() and target.stat().st_size > 0:
                 # Supports test doubles mocking `_run` that write directly to `target`
                 created_by_us = True
@@ -6565,8 +7227,11 @@ def ensure_ssh_key(
                 st_new = target.stat()
                 if stat.S_IMODE(st_new.st_mode) & 0o077:
                     os.chmod(str(target), 0o600)
-            except OSError:
-                pass
+                    st_chk = target.stat()
+                    if stat.S_IMODE(st_chk.st_mode) & 0o077:
+                        return _err_resp(f"Could not tighten SSH private key permissions at {target} to 0o600.")
+            except OSError as exc:
+                return _err_resp(f"Could not tighten SSH private key permissions at {target} to 0o600: {exc}")
 
         pub_txt = ""
         if pub.is_file() and not is_link_or_junction(pub):
@@ -6580,6 +7245,11 @@ def ensure_ssh_key(
                 if created_by_us:
                     try:
                         target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if pub_installed_by_us:
+                    try:
+                        pub.unlink(missing_ok=True)
                     except OSError:
                         pass
                 return _err_resp(f"Generated SSH key at {target} has no valid public key ({derive_err or 'invalid .pub'}).")
@@ -6714,10 +7384,12 @@ def _prefetch_lake_manifest_packages(
         return {"ok": True, "total": 0, "ready": 0, "fetched": 0, "skipped": 0, "failed": []}
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return {"ok": True, "total": 0, "ready": 0, "fetched": 0, "skipped": 0, "failed": []}
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        emit(f"[deps] Warning: could not parse lake-manifest.json: {exc}")
+        return {"ok": False, "total": 0, "ready": 0, "fetched": 0, "skipped": 0, "failed": ["lake-manifest.json"]}
     if not isinstance(manifest, dict):
-        return {"ok": True, "total": 0, "ready": 0, "fetched": 0, "skipped": 0, "failed": []}
+        emit("[deps] Warning: lake-manifest.json root is not a JSON object.")
+        return {"ok": False, "total": 0, "ready": 0, "fetched": 0, "skipped": 0, "failed": ["lake-manifest.json"]}
 
     lake_dir = fc_root / ".lake"
     default_pkgs_dir = lake_dir / "packages"
@@ -6727,7 +7399,11 @@ def _prefetch_lake_manifest_packages(
 
     raw_pkgs_dir = str(manifest.get("packagesDir") or ".lake/packages").strip() or ".lake/packages"
     try:
-        pkgs_dir = ensure_contained_path(Path(raw_pkgs_dir), fc_root, allow_missing=True)
+        raw_p = Path(raw_pkgs_dir)
+        cand_pkgs_dir = raw_p if raw_p.is_absolute() else (fc_root / raw_p)
+        pkgs_dir = ensure_contained_path(cand_pkgs_dir, lake_dir, allow_missing=True)
+        if pkgs_dir.resolve() == lake_dir.resolve():
+            raise ValueError("packagesDir must be a subdirectory inside .lake/")
     except ValueError as exc:
         emit(f"[deps] Refusing unsafe lake-manifest packagesDir {raw_pkgs_dir!r}: {exc}")
         return {"ok": False, "total": 0, "ready": 0, "fetched": 0, "skipped": 0, "failed": []}
@@ -6736,7 +7412,7 @@ def _prefetch_lake_manifest_packages(
     # Sweep any stale dead-PID .pkg.*.tmp staging directories
     _sweep_stale_tmp_dirs(pkgs_dir, ".pkg.", ".tmp")
 
-    specs: list[tuple[str, str, str, str]] = []
+    specs: list[tuple[str, str, str, str, str]] = []
     for pkg in manifest.get("packages") or []:
         if not isinstance(pkg, dict) or pkg.get("type") != "git":
             continue
@@ -6744,7 +7420,8 @@ def _prefetch_lake_manifest_packages(
         url = str(pkg.get("url") or "").strip()
         rev = str(pkg.get("rev") or "").strip()
         input_rev = str(pkg.get("inputRev") or "").strip()
-        if not name or name in (".", "..") or not _SAFE_PKG_NAME_RE.match(name):
+        sub_dir = str(pkg.get("subDir") or "").strip()
+        if not name or name.startswith(".") or not _SAFE_PKG_NAME_RE.match(name):
             continue
         if not url or url.startswith("-") or _has_control_chars(url) or not url.startswith("https://"):
             continue
@@ -6766,7 +7443,7 @@ def _prefetch_lake_manifest_packages(
             or any(ch.isspace() for ch in input_rev)
         ):
             input_rev = ""
-        specs.append((name, url, rev, input_rev))
+        specs.append((name, url, rev, input_rev, sub_dir))
 
     total = len(specs)
     if total == 0:
@@ -6774,7 +7451,7 @@ def _prefetch_lake_manifest_packages(
 
     plain_env = _plain_git_env(cfg)
     non_github_fetch_env = {**plain_env, "GIT_ALLOW_PROTOCOL": "https"}
-    has_github_spec = any(_is_github_https_url(u) for _, u, _, _ in specs)
+    has_github_spec = any(_is_github_https_url(u) for _, u, _, _, _ in specs)
     if has_github_spec:
         gh_base = _strip_git_trace_env(dict(env)) if env is not None else _github_git_env(cfg, base_env=plain_env)
         github_fetch_env = {**gh_base, "GIT_ALLOW_PROTOCOL": "https"}
@@ -6784,20 +7461,12 @@ def _prefetch_lake_manifest_packages(
     if stage_cb is not None:
         stage_cb("deps", "running", f"0/{total} Lean packages ready", None)
 
-    def _pkg_is_ready(pkg_dir: Path, want_rev: str) -> bool:
+    def _pkg_is_ready(pkg_dir: Path, want_rev: str, sub_dir: str = "") -> bool:
         if is_link_or_junction(pkg_dir) or not (pkg_dir / ".git").exists():
             return False
-        try:
-            entries = [e.name for e in pkg_entry_iter(pkg_dir)]
-        except OSError:
-            return False
-        if not any(en != ".git" for en in entries):
+        if not _pkg_dir_has_lake_sentinel(pkg_dir, sub_dir=sub_dir):
             return False
         return _git_rev_parse(git_bin, pkg_dir, "HEAD") == want_rev
-
-    def pkg_entry_iter(p: Path) -> list[os.DirEntry[str]]:
-        with os.scandir(str(p)) as it:
-            return list(it)
 
     counter_lock = threading.Lock()
     rate_lock = threading.Lock()
@@ -6822,8 +7491,8 @@ def _prefetch_lake_manifest_packages(
             else:
                 time.sleep(min(rem, 1.0))
 
-    def _fetch_one(spec: tuple[str, str, str, str]) -> tuple[str, str, str]:
-        name, url, rev, input_rev = spec
+    def _fetch_one(spec: tuple[str, str, str, str, str]) -> tuple[str, str, str]:
+        name, url, rev, input_rev, sub_dir = spec
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("Provisioning cancelled.")
         dst_cand = pkgs_dir / name
@@ -6833,7 +7502,7 @@ def _prefetch_lake_manifest_packages(
             dst = ensure_contained_path(dst_cand, pkgs_dir, allow_missing=True)
         except ValueError as exc:
             return name, "failed", str(exc)
-        if _pkg_is_ready(dst, rev):
+        if _pkg_is_ready(dst, rev, sub_dir=sub_dir):
             return name, "skipped", ""
 
         tmp = pkgs_dir / f".pkg.{name}.{os.getpid()}.tmp"
@@ -7085,7 +7754,12 @@ def provision_workspace(
             cfg.save()
             cfg.paths.ensure_runtime_dirs()
             _write_submit_env(cfg)
-            _materialize_workspace_assets(cfg)
+            asset_errors: list[str] = []
+            _materialize_workspace_assets(cfg, errors_out=asset_errors)
+            for a_err in asset_errors:
+                w_msg = f"[warn] {a_err}"
+                emit_err(w_msg)
+                warnings.append(w_msg)
 
             try:
                 prompts_res = generate_ready_prompts(cfg)
@@ -7099,15 +7773,26 @@ def provision_workspace(
                 emit_err(w_msg)
                 warnings.append(w_msg)
 
-            if "claude-code" in cfg.active_harnesses():
+            mcp_registered_harnesses: list[str] = []
+            for h_name in cfg.active_harnesses():
                 try:
                     from .harnesses.registry import register_harness_mcp
 
-                    reg_out = register_harness_mcp(cfg, "claude-code", scope="workspace", dry_run=False)
-                    if reg_out.get("ok") and reg_out.get("written"):
-                        emit("[ok] Registered claude-code workspace MCP config (.mcp.json)")
+                    reg_out = register_harness_mcp(
+                        cfg,
+                        h_name,
+                        scope="workspace",
+                        dry_run=False,
+                        preserve_existing_role=True,
+                    )
+                    if reg_out.get("ok"):
+                        if reg_out.get("written"):
+                            emit(f"[ok] Registered {h_name} workspace MCP config")
+                            mcp_registered_harnesses.append(h_name)
+                        elif reg_out.get("already_registered"):
+                            mcp_registered_harnesses.append(h_name)
                 except Exception as exc:
-                    w_msg = f"[warn] Could not register claude-code workspace MCP config: {exc}"
+                    w_msg = f"[warn] Could not register {h_name} workspace MCP config: {redact_text_secrets(str(exc))}"
                     emit_err(w_msg)
                     warnings.append(w_msg)
 
@@ -7118,6 +7803,7 @@ def provision_workspace(
             _stage("config", "done", "Config & prompts saved", time.monotonic() - t_cfg)
 
             if skip_clone:
+                invalidate_readiness_cache(cfg.paths.root)
                 emit("[skip] Skipped cloning repositories (--skip-clone).")
                 for sid in ("repos", "deps", "cache", "workers"):
                     _stage(sid, "skipped", "Skipped (--skip-clone)")
@@ -7128,6 +7814,7 @@ def provision_workspace(
                     "warnings": warnings,
                     "config_path": str(cfg.config_path),
                     "prompts": prompts_res,
+                    "mcp_registered_harnesses": mcp_registered_harnesses,
                     "stages": _stages_list(),
                 }
 
@@ -7150,11 +7837,13 @@ def provision_workspace(
             rec_rep = recover_interrupted_workspace(
                 cfg,
                 include_broken_repos=True,
+                skip_valid_repo_repair=True,
                 ignore_own_lock=True,
                 log_cb=emit,
                 cancel_event=cancel_event,
                 proc_hook=proc_hook,
             )
+            stage2_pruned = not rec_rep.get("skipped")
             manual_review = list(rec_rep.get("manual_review") or [])
             if manual_review:
                 for mr_item in manual_review:
@@ -7168,7 +7857,12 @@ def provision_workspace(
                 _stage("repos", "error", "Manual review required (preserved user work)")
                 return _fail(err, manual_review=manual_review)
 
-            git_env = _github_git_env(cfg)
+            _lazy_stage_git_env: list[dict[str, str] | None] = [None]
+
+            def _get_stage_git_env() -> dict[str, str]:
+                if _lazy_stage_git_env[0] is None:
+                    _lazy_stage_git_env[0] = _github_git_env(cfg)
+                return _lazy_stage_git_env[0]
             need_oma = not (
                 _resolve_git_dir(cfg.paths.oma_root, boundary_root=cfg.paths.root) is not None
                 and (cfg.paths.oma_root / "tools" / "oma.sh").is_file()
@@ -7194,7 +7888,6 @@ def provision_workspace(
             fork_sync_ok: list[bool | None] = [None]
 
             def _sync_fork_best_effort(_fb_url: str) -> None:
-                fork_fallback_used[0] = True
                 if gh_bin and is_valid_github_handle(gh_handle):
                     r_sync = _run(
                         [gh_bin, "repo", "sync", f"{gh_handle}/open-math-agents"],
@@ -7225,9 +7918,10 @@ def provision_workspace(
                     ["--depth", "1", "--filter=blob:none", "--no-checkout", "--single-branch", "--branch", "main", "--no-tags", "--progress", OMA_UPSTREAM_URL],
                     cfg.paths.oma_root,
                     cfg=cfg,
-                    env=git_env,
+                    env=_get_stage_git_env(),
                     fallback_urls=oma_fallbacks,
                     on_rate_limit_fallback=_sync_fork_best_effort,
+                    on_fallback_succeeded=lambda _u: fork_fallback_used.__setitem__(0, True),
                     log_cb=log_cb,
                     cancel_event=ev,
                     proc_hook=proc_hook,
@@ -7241,7 +7935,7 @@ def provision_workspace(
                     ["--depth", "1", "--filter=blob:none", "--no-checkout", "--single-branch", "--no-tags", "--progress", FC_UPSTREAM_URL],
                     cfg.paths.fc_root,
                     cfg=cfg,
-                    env=git_env,
+                    env=_get_stage_git_env(),
                     log_cb=log_cb,
                     cancel_event=ev,
                     proc_hook=proc_hook,
@@ -7314,7 +8008,7 @@ def provision_workspace(
                     include_root_content=True,
                     do_checkout=True,
                     cfg=cfg,
-                    env=git_env,
+                    env=_get_stage_git_env(),
                     log_cb=log_cb,
                     cancel_event=cancel_event,
                     proc_hook=proc_hook,
@@ -7324,18 +8018,47 @@ def provision_workspace(
                     ),
                 )
 
+            unsynced_fork = bool(fork_fallback_used[0] and not fork_sync_ok[0])
             _ensure_oma_remotes_and_upstream(
                 git_bin,
                 cfg.paths.oma_root,
                 gh_handle,
                 gh_bin,
                 cfg=cfg,
-                skip_fetch_if_seeded=(oma_just_cloned and not (fork_fallback_used[0] and not fork_sync_ok[0])),
+                skip_fetch_if_seeded=(oma_just_cloned and not unsynced_fork),
                 log_cb=log_cb,
                 cancel_event=cancel_event,
                 proc_hook=proc_hook,
                 warnings=warnings,
             )
+            if unsynced_fork:
+                up_sha = _git_rev_parse(git_bin, cfg.paths.oma_root, "refs/remotes/upstream/main", boundary_root=cfg.paths.root)
+                head_sha = _git_rev_parse(git_bin, cfg.paths.oma_root, "HEAD", boundary_root=cfg.paths.root)
+                if up_sha and up_sha != head_sha:
+                    rc_ff = _run_maybe_streamed(
+                        [git_bin, *_git_win_flags(), "-C", str(cfg.paths.oma_root), "reset", "--hard", up_sha],
+                        env=_get_stage_git_env(),
+                        check=False,
+                        log_cb=log_cb,
+                        cancel_event=cancel_event,
+                        proc_hook=proc_hook,
+                        timeout_sec=120.0,
+                        lock_cleanup_repos=(cfg.paths.oma_root,),
+                        lock_cleanup_boundary=cfg.paths.root,
+                    )
+                    if rc_ff == 0:
+                        _configure_sparse_oma(
+                            git_bin,
+                            cfg.paths.oma_root,
+                            include_content_dirs=False,
+                            include_root_content=True,
+                            do_checkout=True,
+                            cfg=cfg,
+                            env=_get_stage_git_env(),
+                            log_cb=log_cb,
+                            cancel_event=cancel_event,
+                            proc_hook=proc_hook,
+                        )
 
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("Provisioning cancelled.")
@@ -7387,7 +8110,7 @@ def provision_workspace(
                     cfg,
                     cfg.paths.fc_root,
                     git_bin,
-                    env=git_env,
+                    env=_get_stage_git_env(),
                     max_workers=4,
                     log_cb=log_cb,
                     stage_cb=stage_cb,
@@ -7422,7 +8145,12 @@ def provision_workspace(
                 re_cache_dl = re.compile(r"Downloaded:\s*(\d+)\s*file.*?\[(\d+)%\]", re.I)
                 re_cache_unpack_pct = re.compile(r"Unpack(?:ing|ed).*?(\d+)%", re.I)
 
+                cache_lines: list[str] = []
+
                 def _cache_log_cb(line: str) -> None:
+                    cache_lines.append(line)
+                    if len(cache_lines) > 60:
+                        cache_lines.pop(0)
                     if log_cb is not None:
                         log_cb(line)
                     elif sys.stdout is not None:
@@ -7458,9 +8186,15 @@ def provision_workspace(
                     emit(f"[cache] Still downloading Mathlib cache ({int(el)}s elapsed)...")
                     _stage("cache", "running", f"{last_cache_label[0]} ({int(el)}s elapsed)")
 
+                _perm_cache_re = re.compile(
+                    r"(?i)(no space left on device|disk full|not enough space|invalid lakefile|unknown package|"
+                    r"could not parse|toolchain.*not found|error:\s*failed to parse|404\s+not found|http\s*404)"
+                )
                 cache_backoffs = (5.0, 15.0)
                 rc_cache = 1
+                cache_ready = False
                 for cache_attempt in range(1, 4):
+                    cache_lines.clear()
                     try:
                         rc_cache = _run_maybe_streamed(
                             [lake_bin, "exe", "cache", "get"],
@@ -7476,7 +8210,23 @@ def provision_workspace(
                         )
                     except subprocess.TimeoutExpired:
                         rc_cache = 124
-                    if rc_cache == 0 and _mathlib_has_nonempty_olean(cfg.paths.fc_root):
+                    if (
+                        rc_cache == 0
+                        and _mathlib_has_nonempty_olean(cfg.paths.fc_root)
+                        and _manifest_sibling_packages_ok(cfg.paths.fc_root)
+                    ):
+                        cache_ready = True
+                        break
+                    joined_cache = "\n".join(cache_lines)
+                    is_perm_err = bool(_perm_cache_re.search(joined_cache))
+                    is_trans_err = (
+                        rc_cache == 124
+                        or bool(_GIT_RATE_LIMIT_RE.search(joined_cache))
+                        or bool(_TRANSIENT_GIT_CLONE_RE.search(joined_cache))
+                        or bool(re.search(r"(?i)\b(?:502|503|504|429|timed out|reset by peer|unexpected eof)\b", joined_cache))
+                    )
+                    if is_perm_err or (rc_cache == 0 and cache_attempt >= 2) or (not is_trans_err and rc_cache != 0):
+                        emit_err(f"[cache] Non-retryable Mathlib cache failure (rc={rc_cache}); stopping retries.")
                         break
                     if cache_attempt < 3:
                         wait_s = cache_backoffs[cache_attempt - 1]
@@ -7489,7 +8239,7 @@ def provision_workspace(
                                 raise RuntimeError("Provisioning cancelled.")
                         else:
                             time.sleep(wait_s)
-                if rc_cache == 0 and _mathlib_has_nonempty_olean(cfg.paths.fc_root):
+                if cache_ready:
                     if want_cache_rev:
                         try:
                             cache_stamp_path.parent.mkdir(parents=True, exist_ok=True)
@@ -7499,13 +8249,23 @@ def provision_workspace(
                     _stage("cache", "done", "Mathlib cache ready", time.monotonic() - t_cache)
                 else:
                     _invalidate_mathlib_cache_stamp(cfg.paths.fc_root)
-                    w_msg = (
-                        f"[warn] `lake exe cache get` exited {rc_cache} (or Mathlib .olean artifacts are missing). "
-                        "Verify elan/Lean setup and re-run `lts-fleet init` before starting workers."
+                    err_msg = (
+                        f"`lake exe cache get` exited {rc_cache} (or Mathlib.olean / sibling Lean packages are missing). "
+                        "Verify elan/Lean setup and network access, then re-run `lts-fleet init` before starting workers."
                     )
-                    emit_err(w_msg)
-                    warnings.append(w_msg)
-                    _stage("cache", "error", f"Exited {rc_cache} (warning)", time.monotonic() - t_cache)
+                    emit_err(f"ERROR: {err_msg}")
+                    _stage("cache", "error", f"Failed (rc={rc_cache})", time.monotonic() - t_cache)
+                    invalidate_readiness_cache(cfg.paths.root)
+                    return {
+                        "ok": False,
+                        "returncode": rc_cache if rc_cache != 0 else 1,
+                        "error": err_msg,
+                        "warnings": warnings,
+                        "config_path": str(cfg.config_path),
+                        "prompts": prompts_res,
+                        "mcp_registered_harnesses": mcp_registered_harnesses,
+                        "stages": _stages_list(),
+                    }
             else:
                 w_msg = (
                     "[warn] `lake` not found — Mathlib cache was not warmed yet. "
@@ -7529,9 +8289,10 @@ def provision_workspace(
                     _repair_detached_staging_worktrees(cfg, git_bin, existing_w_dirs, dry_run=False)
                 except OSError:
                     pass
-            for root_repo in (cfg.paths.oma_root, cfg.paths.fc_root):
-                if (root_repo / ".git").exists():
-                    _run([git_bin, *_git_win_flags(), "-C", str(root_repo), "worktree", "prune"], check=False, capture=True, timeout=30)
+            if not stage2_pruned:
+                for root_repo in (cfg.paths.oma_root, cfg.paths.fc_root):
+                    if (root_repo / ".git").exists():
+                        _run([git_bin, *_git_win_flags(), "-C", str(root_repo), "worktree", "prune"], check=False, capture=True, timeout=30)
 
             fc_pkgs = cfg.paths.fc_root / ".lake" / "packages"
             fc_pkgs_arg = fc_pkgs if (fc_pkgs / "mathlib").is_dir() else None
@@ -7603,6 +8364,7 @@ def provision_workspace(
             if wt_exc is not None:
                 raise wt_exc
             _stage("workers", "done", f"{total_wt}/{total_wt} workspaces ready", time.monotonic() - t_workers)
+            invalidate_readiness_cache(cfg.paths.root)
 
             emit("[ok] Workspace provisioning complete.")
             return {
@@ -7612,6 +8374,7 @@ def provision_workspace(
                 "warnings": warnings,
                 "config_path": str(cfg.config_path),
                 "prompts": prompts_res,
+                "mcp_registered_harnesses": mcp_registered_harnesses,
                 "stages": _stages_list(),
             }
     except _ManualReviewError as exc:
@@ -7640,7 +8403,7 @@ def provision_workspace(
         return _fail(err_msg)
 
 
-def sync_missing_worktrees(cfg: FleetConfig) -> dict[str, Any]:
+def sync_missing_worktrees(cfg: FleetConfig, *, include_workers: bool = True) -> dict[str, Any]:
     """Create missing or bwrap-incompatible worker/submitter worktrees when base repos already exist."""
     warnings: list[str] = []
     created_workers: list[str] = []
@@ -7659,7 +8422,7 @@ def sync_missing_worktrees(cfg: FleetConfig) -> dict[str, Any]:
                 }
 
             is_local_be = bool(readiness.get("is_local_backend", backend_uses_local_compute(cfg)))
-            missing_workers = list(readiness["missing_workers"])
+            missing_workers = list(readiness["missing_workers"]) if include_workers else []
             missing_submitters = list(
                 dict.fromkeys([*readiness["missing_submitters"], *readiness["bwrap_incompatible_submitters"]])
             )
@@ -7713,32 +8476,40 @@ def sync_missing_worktrees(cfg: FleetConfig) -> dict[str, Any]:
                         timeout=30,
                     )
 
-            for w in missing_workers:
+            root_locks = {"oma": threading.Lock(), "fc": threading.Lock()}
+            specs: list[tuple[str, str, bool]] = [
+                *((w, worker_dir_name(w), False) for w in missing_workers),
+                *((s, s, True) for s in missing_submitters),
+            ]
+            pool_size = max(1, min(4, len(specs)))
+
+            def _sync_one(sp: tuple[str, str, bool]) -> tuple[str, bool]:
+                orig_name, dir_name, is_sub = sp
                 _provision_worktree(
                     cfg,
-                    worker_dir_name(w),
+                    dir_name,
                     git_bin,
                     fc_pkgs_arg,
-                    is_submitter=False,
+                    is_submitter=is_sub,
                     want_fc_commit=want_fc,
                     skip_prune=True,
+                    root_locks=root_locks,
                     warnings=warnings,
                 )
-                created_workers.append(w)
+                return orig_name, is_sub
 
-            for s in missing_submitters:
-                _provision_worktree(
-                    cfg,
-                    s,
-                    git_bin,
-                    fc_pkgs_arg,
-                    is_submitter=True,
-                    want_fc_commit=want_fc,
-                    skip_prune=True,
-                    warnings=warnings,
-                )
-                created_submitters.append(s)
+            if pool_size <= 1:
+                for sp in specs:
+                    orig_name, is_sub = _sync_one(sp)
+                    (created_submitters if is_sub else created_workers).append(orig_name)
+            else:
+                with ThreadPoolExecutor(max_workers=pool_size) as pool:
+                    futs = [pool.submit(_sync_one, sp) for sp in specs]
+                    for fut in as_completed(futs):
+                        orig_name, is_sub = fut.result()
+                        (created_submitters if is_sub else created_workers).append(orig_name)
 
+            invalidate_readiness_cache(cfg.paths.root)
             return {
                 "ok": True,
                 "needs_full_provision": False,
@@ -7886,7 +8657,7 @@ def run_init(
                 int(ask(f"Number of parallel solver worktrees (1-{MAX_WORKERS}; >{SERVER_LEASE_CAP} runs extra workers lease-free)", str(default_w))),
             ),
         )
-        s_count = max(1, min(4, int(ask("Number of background submitters (1-4)", str(default_s)))))
+        s_count = max(1, min(MAX_SUBMITTERS, int(ask(f"Number of background submitters (1-{MAX_SUBMITTERS})", str(default_s)))))
     except ValueError as exc:
         print(f"ERROR: Worker and submitter counts must be integers ({exc}).", file=sys.stderr)
         return 2
@@ -8028,6 +8799,12 @@ def run_init(
                     "delete it and regenerate before submitting in site mode.",
                     file=sys.stderr,
                 )
+            elif key_present_nonempty and not ssh_key_path:
+                key_res = ensure_ssh_key(cfg, gh_handle, raw_target_key, create=False)
+                if key_res["ok"]:
+                    ssh_key_path = key_res["path"]
+                else:
+                    print(f"[warn] {key_res['error']}", file=sys.stderr)
             elif not key_present_nonempty:
                 want_key = generate_ssh_key or (
                     not non_interactive
@@ -8046,33 +8823,33 @@ def run_init(
                     else:
                         print(f"[warn] {key_res['error']}", file=sys.stderr)
 
-    # 2. Run read-only toolchain preflight inside provision lock before applying new CLI flags, then provision
+    # 2. Run read-only toolchain preflight outside provision lock, then apply new CLI flags and provision
+    try:
+        doc_rep = collect_doctor_report(
+            cfg,
+            host=snap,
+            auto_heal=False,
+            allow_network=False,
+            toolchain_only=True,
+        )
+        tc_issues = [
+            c for c in doc_rep.get("checks", [])
+            if c.get("category") == "toolchain" and c.get("status") in ("err", "warn")
+        ]
+        if tc_issues:
+            print("Host toolchain preflight warnings (non-fatal):", file=sys.stderr)
+            for chk in tc_issues:
+                tag = "ERR" if chk.get("status") == "err" else "WARN"
+                msg = chk["message"]
+                print(f"  [{tag}] {msg}", file=sys.stderr)
+                hint = (chk.get("hint") or "").strip()
+                if hint and hint not in msg:
+                    print(f"    hint: {hint}", file=sys.stderr)
+    except Exception as exc:
+        print(f"[warn] Host toolchain preflight failed: {exc}", file=sys.stderr)
+
     try:
         with _workspace_provision_lock(cfg):
-            try:
-                doc_rep = collect_doctor_report(
-                    cfg,
-                    host=snap,
-                    auto_heal=False,
-                    allow_network=False,
-                    toolchain_only=True,
-                )
-                tc_issues = [
-                    c for c in doc_rep.get("checks", [])
-                    if c.get("category") == "toolchain" and c.get("status") in ("err", "warn")
-                ]
-                if tc_issues:
-                    print("Host toolchain preflight warnings (non-fatal):", file=sys.stderr)
-                    for chk in tc_issues:
-                        tag = "ERR" if chk.get("status") == "err" else "WARN"
-                        msg = chk["message"]
-                        print(f"  [{tag}] {msg}", file=sys.stderr)
-                        hint = (chk.get("hint") or "").strip()
-                        if hint and hint not in msg:
-                            print(f"    hint: {hint}", file=sys.stderr)
-            except Exception as exc:
-                print(f"[warn] Host toolchain preflight failed: {exc}", file=sys.stderr)
-
             cfg.data["schema_version"] = CONFIG_SCHEMA_VERSION
             for legacy_key in ("worker_count", "worker_names", "submitter_count"):
                 cfg.data.pop(legacy_key, None)

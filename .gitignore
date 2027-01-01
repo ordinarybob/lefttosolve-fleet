@@ -27,6 +27,16 @@ claims/
 logs/
 scratch/
 prompts/ready/
+.codex_fleet/
+pack/
+handoff/
+plugins/
+armada.db
+armada.db-wal
+armada.db-shm
+release-dist/
+staging/
+release-artifacts.txt
 
 # Python packaging / caches / OS clutter
 __pycache__/

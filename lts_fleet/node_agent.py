@@ -5,20 +5,23 @@ Python stdlib only — zero third-party dependencies.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .armada.contracts import ArmadaError, validate_node_id, validate_sha256
+from .armada.contracts import ArmadaError, normalize_capabilities, validate_node_id, validate_sha256
 from .config import (
     DEFAULT_MAX_NON_PROOF_BYTES,
     DEFAULT_MAX_PROOF_BYTES,
     build_clean_subprocess_env,
+    redact_text_secrets,
     validate_problem_id,
     which_no_cwd,
 )
@@ -29,38 +32,103 @@ from .resources import run_managed_subprocess
 from .tmpfs_slots import TmpfsSlotAllocator
 
 _MAX_STAGE_FILES_BYTES: int = 16 * 1024 * 1024
+_MAX_WARM_ROOTS: int = 512
+_MAX_LEAN_OUTPUT_BYTES: int = 2 * 1024 * 1024
 _NON_PROOF_KINDS: frozenset[str] = frozenset({"statement", "reduction", "non_proof", "non-proof"})
 _ALLOWED_STD_AXIOMS: frozenset[str] = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _TIMEOUT_MIN_SEC: float = 1.0
 _TIMEOUT_MAX_SEC: float = 3600.0
 
-_TOP_DECL_START_RE = re.compile(
-    r"(?m)(?:^|;)[ \t]*"
-    r"(?:"
+_DECL_MOD_ALT = (
     r"@\[[^\]]*\][ \t]*"
     r"|set_option[ \t]+[A-Za-z_][A-Za-z0-9_.']*[ \t]+(?:\"[^\"]*\"|\S+)[ \t]+in[ \t]+"
+    r"|(?:open|variable|universe|include)[ \t]+[^\n;]*?[ \t]+in[ \t]+"
     r"|(?:local|scoped|private|protected|public|meta|noncomputable|unsafe|partial)[ \t]+"
-    r")*"
+)
+_LEAN_IDENT_PART = r"(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_']*)"
+_LEAN_QUAL_IDENT = rf"{_LEAN_IDENT_PART}(?:\.{_LEAN_IDENT_PART})*"
+
+_TOP_DECL_START_RE = re.compile(
+    rf"(?m)(?:^|;)[ \t]*(?:{_DECL_MOD_ALT})*"
     r"(?P<kw>theorem|lemma|def|abbrev|structure|class|inductive|instance|example|axiom|"
     r"namespace|section|end)\b"
 )
 _DECL_NAME_RE = re.compile(
-    r"(?m)^[ \t]*"
-    r"(?P<mods>(?:"
-    r"@\[[^\]]*\][ \t]*"
-    r"|set_option[ \t]+[A-Za-z_][A-Za-z0-9_.']*[ \t]+(?:\"[^\"]*\"|\S+)[ \t]+in[ \t]+"
-    r"|(?:local|scoped|private|protected|public|meta|noncomputable|unsafe|partial)[ \t]+"
-    r")*)"
-    r"(?P<kw>namespace|section|end|theorem|lemma|def|abbrev|structure|class|inductive|instance|axiom)"
-    r"(?:[ \t]+(?P<name>(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_']*)(?:\.(?:«[^«»\r\n]+»|[A-Za-z_][A-Za-z0-9_']*))*))?"
+    rf"(?m)(?:^|;)[ \t]*(?P<mods>(?:{_DECL_MOD_ALT})*)"
+    r"(?P<kw>namespace|section|end|theorem|lemma|def|abbrev|structure|class|inductive|instance|example|axiom)"
+    rf"(?:[ \t]+(?P<name>{_LEAN_QUAL_IDENT}))?"
 )
+_EXIT_CMD_RE = re.compile(r"(?m)(?:^|;)[ \t]*#exit\b")
+_PRINT_AXIOMS_CMD_RE = re.compile(r"(?m)(?:^|;)[ \t]*#print[ \t]+axioms\b")
 _NON_THEOREM_SORRY_KWS: frozenset[str] = frozenset(
     {"def", "abbrev", "instance", "structure", "class", "inductive"}
 )
 _SORRY_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])sorry(?![A-Za-z0-9_'])")
 _AXIOM_OUT_RE = re.compile(r"(?<![A-Za-z0-9_])(?:sorryAx|Lean\.ofReduceBool|Lean\.ofReduceNat|Lean\.trustCompiler)(?![A-Za-z0-9_'])")
-_PRINT_AXIOMS_NONE_RE = re.compile(r"^'[^']+'\s+does not depend on any axioms\s*$")
-_PRINT_AXIOMS_DEP_RE = re.compile(r"^'[^']+'\s+depends on axioms:\s*\[([^\]]*)\]\s*$")
+_PRINT_AXIOMS_NONE_RE = re.compile(r"^'([^']+)'\s+does not depend on any axioms\s*$")
+_PRINT_AXIOMS_DEP_RE = re.compile(r"^'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]\s*$")
+
+
+def _split_lean_ident(name: str) -> list[str]:
+    """Split a Lean qualified identifier on `.` outside guillemets `«...»`."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_guill = False
+    for ch in name:
+        if ch == "«":
+            in_guill = True
+            buf.append(ch)
+        elif ch == "»":
+            in_guill = False
+            buf.append(ch)
+        elif ch == "." and not in_guill:
+            part = "".join(buf)
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf)
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _strip_guillemets(ident: str) -> str:
+    return ".".join(
+        p[1:-1] if (len(p) >= 2 and p[0] == "«" and p[-1] == "»") else p
+        for p in _split_lean_ident(ident)
+    )
+
+
+def _compute_artifact_digest(
+    proof_text: str | None,
+    validated_files: Sequence[tuple[PurePosixPath, bytes]],
+    target: Path | None,
+) -> str:
+    """Compute a deterministic SHA-256 over proof_text and/or all submitted files."""
+    if isinstance(proof_text, str) and not validated_files:
+        return hashlib.sha256(proof_text.encode("utf-8")).hexdigest()
+    if validated_files and not isinstance(proof_text, str):
+        if len(validated_files) == 1:
+            return hashlib.sha256(validated_files[0][1]).hexdigest()
+        manifest = [
+            [rel.as_posix(), hashlib.sha256(data).hexdigest()]
+            for rel, data in sorted(validated_files, key=lambda item: item[0].as_posix())
+        ]
+        return hashlib.sha256(
+            json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    if isinstance(proof_text, str) and validated_files:
+        manifest = [["<proof_text>", hashlib.sha256(proof_text.encode("utf-8")).hexdigest()]]
+        for rel, data in sorted(validated_files, key=lambda item: item[0].as_posix()):
+            manifest.append([rel.as_posix(), hashlib.sha256(data).hexdigest()])
+        return hashlib.sha256(
+            json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    if target is not None and target.is_file():
+        return hashlib.sha256(target.read_bytes()).hexdigest()
+    return ""
 
 
 def _validate_timeout_sec(raw: Any, *, default: float) -> float:
@@ -89,28 +157,35 @@ def _validate_timeout_sec(raw: Any, *, default: float) -> float:
     return val
 
 
-def _extract_lean_decl_names(source_text: str) -> list[tuple[str, str, bool]]:
-    """Return deduplicated `(qualified_name, short_name, is_private)` entries for Lean declarations."""
+def _extract_lean_decl_names(source_text: str) -> tuple[list[tuple[str, str, bool]], list[tuple[str, str]], list[str]]:
+    """Return `(decls, anon_rewrites, unclosed_scopes)` for Lean declarations.
+
+    Each `decls` entry is `(qualified_name, short_name, is_private)`.
+    Unnamed `instance` and `example` declarations are returned in `anon_rewrites`
+    so the single-pass axiom check copy can attach synthetic names for inspection.
+    """
     cleaned = mask_lean_string_literals(strip_lean_comments(source_text)).replace("\r\n", "\n").replace("\r", "\n")
     scopes: list[tuple[str, list[str]]] = []
     decls: list[tuple[str, str, bool]] = []
     seen: set[str] = set()
+    anon_decls: list[tuple[str, str]] = []
+    anon_idx = 0
 
     for match in _DECL_NAME_RE.finditer(cleaned):
         kw = match.group("kw")
         name = match.group("name") or ""
         if kw == "namespace":
-            parts = [p for p in name.split(".") if p]
+            parts = _split_lean_ident(name)
             scopes.append(("namespace", parts))
             continue
         if kw == "section":
-            scopes.append(("section", [name] if name else []))
+            scopes.append(("section", _split_lean_ident(name) if name else []))
             continue
         if kw == "end":
             if not scopes:
                 continue
             if name:
-                target_parts = [p for p in name.split(".") if p]
+                target_parts = _split_lean_ident(name)
                 popped = False
                 for i in range(len(scopes) - 1, -1, -1):
                     _kind, sp = scopes[i]
@@ -123,40 +198,79 @@ def _extract_lean_decl_names(source_text: str) -> list[tuple[str, str, bool]]:
             else:
                 scopes.pop()
             continue
-        if not name:
-            continue
         ns_parts: list[str] = []
         for kind, sp in scopes:
             if kind == "namespace":
                 ns_parts.extend(sp)
+        if kw == "example" or (kw == "instance" and (not name or name == ":")):
+            anon_idx += 1
+            synth = f"__lts_anon_{kw}_{anon_idx}"
+            full_synth = ".".join([*ns_parts, synth]) if ns_parts else synth
+            anon_decls.append((kw, full_synth))
+            if full_synth not in seen:
+                seen.add(full_synth)
+                decls.append((full_synth, synth, False))
+            continue
+        if not name:
+            continue
         full_name = ".".join([*ns_parts, name]) if ns_parts else name
         is_private = bool(re.search(r"\bprivate\b", match.group("mods") or ""))
         if full_name not in seen:
             seen.add(full_name)
             decls.append((full_name, name, is_private))
-    return decls
+
+    unclosed_closes: list[str] = []
+    for _kind, sp in reversed(scopes):
+        if sp:
+            unclosed_closes.append(f"end {'.'.join(sp)}")
+        else:
+            unclosed_closes.append("end")
+    return decls, anon_decls, unclosed_closes
+
+
+def _prepare_single_pass_axiom_source(
+    target_text: str,
+    decl_names: Sequence[tuple[str, str, bool]],
+    unclosed_closes: Sequence[str],
+) -> str:
+    """Append scope closures and `#print axioms` commands for one-pass elaboration."""
+    parts = [target_text]
+    if unclosed_closes:
+        parts.append("\n".join(unclosed_closes))
+    print_lines = [
+        f"#print axioms {full_name if is_priv else f'_root_.{full_name}'}"
+        for full_name, _short, is_priv in decl_names
+    ]
+    parts.append("\n".join(print_lines))
+    return "\n\n".join(parts) + "\n"
 
 
 def _evaluate_axiom_check_output(
     lines: Sequence[str],
-    expected_count: int,
+    expected_decls: Sequence[tuple[str, str, bool]],
 ) -> tuple[bool, list[str]]:
-    """Validate `#print axioms` output against `_ALLOWED_STD_AXIOMS` (fail closed)."""
-    if expected_count <= 0:
+    """Validate `#print axioms` output strictly by exact declaration name (fail closed)."""
+    if not expected_decls:
         return False, ["no declared constants found for #print axioms check"]
-    report_count = 0
+    expected_keys = {_strip_guillemets(full_name) for full_name, _short, _priv in expected_decls}
+    matched_keys: set[str] = set()
     bad_axioms: list[str] = []
     for raw_line in lines:
         line = raw_line.strip()
         if not line:
             continue
-        if _PRINT_AXIOMS_NONE_RE.match(line):
-            report_count += 1
+        m_none = _PRINT_AXIOMS_NONE_RE.match(line)
+        if m_none is not None:
+            reported = _strip_guillemets(m_none.group(1))
+            if reported in expected_keys:
+                matched_keys.add(reported)
             continue
         m_dep = _PRINT_AXIOMS_DEP_RE.match(line)
         if m_dep is not None:
-            report_count += 1
-            raw_list = m_dep.group(1).strip()
+            reported = _strip_guillemets(m_dep.group(1))
+            if reported in expected_keys:
+                matched_keys.add(reported)
+            raw_list = m_dep.group(2).strip()
             if raw_list:
                 for item in raw_list.split(","):
                     ax = item.strip()
@@ -165,9 +279,10 @@ def _evaluate_axiom_check_output(
     if bad_axioms:
         unique_bad = list(dict.fromkeys(bad_axioms))
         return False, [f"disallowed axioms detected: {', '.join(unique_bad)}"]
-    if report_count < expected_count:
+    missing = sorted(expected_keys - matched_keys)
+    if missing:
         return False, [
-            f"incomplete #print axioms output (saw {report_count} of {expected_count} declarations)"
+            f"incomplete #print axioms output (missing: {', '.join(missing)})"
         ]
     return True, []
 
@@ -211,6 +326,12 @@ class NodeAgentRuntime:
         max_non_proof_bytes: int = DEFAULT_MAX_NON_PROOF_BYTES,
         lean_threads: int = 1,
         lean_memory_mb: int = 4096,
+        rss_cap_mb: int = 0,
+        fc_dir: Path | str | None = None,
+        subprocess_runner: Callable[..., Any] | None = None,
+        statement_verifier: Callable[[Path, dict[str, Any]], tuple[bool, list[str]]] | None = None,
+        allow_unsandboxed_lean: bool = False,
+        max_warm_roots: int = _MAX_WARM_ROOTS,
     ) -> None:
         self.node_id = validate_node_id(node_id)
         self.tmpfs = tmpfs
@@ -221,8 +342,21 @@ class NodeAgentRuntime:
         self.max_non_proof_bytes = max(1, int(max_non_proof_bytes))
         self.lean_threads = max(1, int(lean_threads))
         self.lean_memory_mb = max(512, int(lean_memory_mb))
+        self.rss_cap_mb = max(0, int(rss_cap_mb)) if rss_cap_mb else self.lean_memory_mb
+        self.fc_dir = Path(fc_dir) if fc_dir is not None else None
+        self._subprocess_runner = subprocess_runner
+        self._statement_verifier = statement_verifier
+        self.allow_unsandboxed_lean = bool(allow_unsandboxed_lean)
+        self.max_warm_roots = max(1, int(max_warm_roots))
         self._lock = threading.Lock()
-        self.warm_roots: set[str] = {str(r).strip() for r in warm_roots if str(r).strip()}
+        self.warm_roots: OrderedDict[str, None] = OrderedDict()
+        for raw_r in warm_roots:
+            rs = str(raw_r).strip()
+            if rs:
+                self.warm_roots[rs] = None
+                self.warm_roots.move_to_end(rs)
+                while len(self.warm_roots) > self.max_warm_roots:
+                    self.warm_roots.popitem(last=False)
 
         if capabilities is None:
             caps = ["stage", "check_fast", "verify_full", "audit_tier15"]
@@ -232,14 +366,7 @@ class NodeAgentRuntime:
                 caps.append("lsp_query")
             self.capabilities: list[str] = caps
         else:
-            seen: set[str] = set()
-            deduped: list[str] = []
-            for c in capabilities:
-                cs = str(c).strip()
-                if cs and cs not in seen:
-                    seen.add(cs)
-                    deduped.append(cs)
-            self.capabilities = deduped
+            self.capabilities = normalize_capabilities(capabilities)
 
     def health_metadata(self) -> dict[str, Any]:
         """Return node capabilities, tmpfs status, LSP pool size, warm roots, and toolchain digest."""
@@ -290,7 +417,10 @@ class NodeAgentRuntime:
 
         with self._lock:
             was_warm = root_id in self.warm_roots
-            self.warm_roots.add(root_id)
+            self.warm_roots[root_id] = None
+            self.warm_roots.move_to_end(root_id)
+            while len(self.warm_roots) > self.max_warm_roots:
+                self.warm_roots.popitem(last=False)
 
         return {
             "ok": True,
@@ -307,30 +437,58 @@ class NodeAgentRuntime:
         timeout_sec: float,
     ) -> tuple[int, list[str]]:
         env = build_clean_subprocess_env(os.environ)
-        lean_bin = which_no_cwd("lean", path=env.get("PATH"))
-        if lean_bin is None:
-            return 127, ["lean executable not found on PATH"]
-        cmd = [
-            lean_bin,
-            "-j",
-            str(self.lean_threads),
-            "-M",
-            str(self.lean_memory_mb),
-            str(target_file),
-        ]
+        use_cwd = slot_dir
+        if self.fc_dir is not None and self.fc_dir.is_dir():
+            lake_bin = which_no_cwd("lake", path=env.get("PATH"))
+            if lake_bin is not None:
+                cmd = [
+                    lake_bin,
+                    "env",
+                    "lean",
+                    "-j",
+                    str(self.lean_threads),
+                    "-M",
+                    str(self.lean_memory_mb),
+                    str(target_file),
+                ]
+                use_cwd = self.fc_dir
+            else:
+                lean_bin = which_no_cwd("lean", path=env.get("PATH"))
+                if lean_bin is None:
+                    return 127, ["lean executable not found on PATH"]
+                cmd = [lean_bin, "-j", str(self.lean_threads), "-M", str(self.lean_memory_mb), str(target_file)]
+        else:
+            lean_bin = which_no_cwd("lean", path=env.get("PATH"))
+            if lean_bin is None:
+                return 127, ["lean executable not found on PATH"]
+            cmd = [
+                lean_bin,
+                "-j",
+                str(self.lean_threads),
+                "-M",
+                str(self.lean_memory_mb),
+                str(target_file),
+            ]
+        sub_fn = self._subprocess_runner if self._subprocess_runner is not None else run_managed_subprocess
         try:
-            res = run_managed_subprocess(
+            res = sub_fn(
                 cmd,
-                cwd=slot_dir,
+                cwd=use_cwd,
                 env=env,
                 timeout=timeout_sec,
+                rss_cap_mb=self.rss_cap_mb,
+                max_output_bytes=_MAX_LEAN_OUTPUT_BYTES,
             )
+        except TypeError:
+            # Backward compatibility for minimal injected test runners.
+            res = sub_fn(cmd, cwd=use_cwd, env=env, timeout=timeout_sec)
         except OSError as exc:
-            return 127, [f"failed to execute lean: {exc}"]
+            return 127, [redact_text_secrets(f"failed to execute lean: {exc}")]
         if res.timed_out:
             return 124, [f"lean execution timed out after {timeout_sec:.1f}s"]
         diag_text = "\n".join(part for part in (res.stderr or "", res.stdout or "") if part)
-        return int(res.returncode), _extract_runner_diagnostics(diag_text)
+        clean_diag = redact_text_secrets(diag_text)
+        return int(res.returncode), _extract_runner_diagnostics(clean_diag)
 
     def _materialize_proof_target(
         self,
@@ -361,7 +519,7 @@ class NodeAgentRuntime:
             return target
 
         for rel in sorted(written):
-            if rel.endswith(".lean"):
+            if rel.lower().endswith(".lean"):
                 return slot_dir / rel
         return None
 
@@ -375,10 +533,52 @@ class NodeAgentRuntime:
         if not isinstance(payload, dict):
             raise ArmadaError(400, "invalid_payload", "check-fast payload must be a dict.")
         timeout_sec = _validate_timeout_sec(payload.get("timeout_sec"), default=120.0)
+        validated_files = validate_relative_workspace_files(
+            payload.get("files"),
+            max_total_bytes=_MAX_STAGE_FILES_BYTES,
+        )
+        proof_text = payload.get("proof_text")
+        if isinstance(proof_text, str) and len(proof_text.encode("utf-8")) > self.max_proof_bytes:
+            return {
+                "ok": False,
+                "exit_code": 2,
+                "elapsed_sec": 0.0,
+                "tmpfs_used": False,
+                "diagnostics": ["proof_text: byte_cap_exceeded"],
+            }
+        if runner is None and not self.allow_unsandboxed_lean:
+            banned: list[str] = []
+            if isinstance(proof_text, str):
+                banned.extend(scan_banned_lean_constructs(proof_text, allow_sorry=True))
+            for rel, data in validated_files:
+                if not rel.as_posix().lower().endswith(".lean"):
+                    continue
+                if len(data) > self.max_proof_bytes:
+                    return {
+                        "ok": False,
+                        "exit_code": 2,
+                        "elapsed_sec": 0.0,
+                        "tmpfs_used": False,
+                        "diagnostics": [f"{rel.as_posix()}: byte_cap_exceeded"],
+                    }
+                f_text = data.decode("utf-8", errors="replace")
+                for label in scan_banned_lean_constructs(f_text, allow_sorry=True):
+                    banned.append(f"{rel.as_posix()}: {label}")
+            if banned:
+                return {
+                    "ok": False,
+                    "exit_code": 2,
+                    "elapsed_sec": 0.0,
+                    "tmpfs_used": False,
+                    "diagnostics": [
+                        f"unsafe Lean construct rejected for check-fast: {item}"
+                        for item in list(dict.fromkeys(banned))
+                    ],
+                }
         t0 = time.monotonic()
         with self.tmpfs.acquire_slot() as slot_dir:
             tmpfs_used = self.tmpfs.is_tmpfs_path(slot_dir)
-            target = self._materialize_proof_target(slot_dir, payload)
+            target = self._materialize_proof_target(slot_dir, payload, validated=validated_files)
             if runner is not None:
                 raw_res = runner(slot_dir, payload)
                 if isinstance(raw_res, dict):
@@ -401,7 +601,7 @@ class NodeAgentRuntime:
             "exit_code": exit_code,
             "elapsed_sec": round(elapsed, 3),
             "tmpfs_used": bool(tmpfs_used),
-            "diagnostics": diagnostics,
+            "diagnostics": [redact_text_secrets(d) for d in diagnostics],
         }
 
     def handle_verify_full(
@@ -410,39 +610,33 @@ class NodeAgentRuntime:
         *,
         runner: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
-        """Run full verification with SHA-256 integrity checking, Tier-1.5 audit, and `#print axioms` check."""
+        """Run single-pass full verification with SHA-256 integrity, Tier-1.5 audit, and axiom check."""
         if not isinstance(payload, dict):
             raise ArmadaError(400, "invalid_payload", "verify-full payload must be a dict.")
         timeout_sec = _validate_timeout_sec(payload.get("timeout_sec"), default=600.0)
 
         proof_text = payload.get("proof_text")
         expected_sha = payload.get("sha256")
-        if isinstance(proof_text, str):
-            digest = hashlib.sha256(proof_text.encode("utf-8")).hexdigest()
-        elif isinstance(expected_sha, str) and expected_sha.strip():
-            try:
-                digest = validate_sha256(expected_sha)
-            except ValueError as exc:
-                raise ArmadaError(400, "invalid_sha256", str(exc)) from exc
-        else:
-            digest = ""
-
-        if isinstance(proof_text, str) and isinstance(expected_sha, str) and expected_sha.strip():
+        norm_expected = ""
+        if isinstance(expected_sha, str) and expected_sha.strip():
             try:
                 norm_expected = validate_sha256(expected_sha)
             except ValueError as exc:
                 raise ArmadaError(400, "invalid_sha256", str(exc)) from exc
-            if norm_expected != digest:
-                raise ArmadaError(
-                    400,
-                    "sha256_mismatch",
-                    f"proof_text sha256 ({digest}) does not match expected ({norm_expected}).",
-                )
 
         validated_files = validate_relative_workspace_files(
             payload.get("files"),
             max_total_bytes=_MAX_STAGE_FILES_BYTES,
         )
+
+        # Always compute digest from actual submitted content and verify against expected sha256.
+        digest = _compute_artifact_digest(proof_text if isinstance(proof_text, str) else None, validated_files, None)
+        if norm_expected and norm_expected != digest:
+            raise ArmadaError(
+                400,
+                "sha256_mismatch",
+                f"Submitted artifact sha256 ({digest}) does not match expected ({norm_expected}).",
+            )
 
         t0 = time.monotonic()
         deadline = t0 + timeout_sec
@@ -450,6 +644,12 @@ class NodeAgentRuntime:
             target = self._materialize_proof_target(slot_dir, payload, validated=validated_files)
             if not digest and target is not None and target.is_file():
                 digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                if norm_expected and norm_expected != digest:
+                    raise ArmadaError(
+                        400,
+                        "sha256_mismatch",
+                        f"Submitted artifact sha256 ({digest}) does not match expected ({norm_expected}).",
+                    )
 
             if runner is not None:
                 raw_res = runner(slot_dir, payload)
@@ -479,7 +679,7 @@ class NodeAgentRuntime:
                     if not audit["clean"]:
                         audit_findings.extend(audit["findings"])
                 for rel, data in validated_files:
-                    if not rel.as_posix().endswith(".lean"):
+                    if not rel.as_posix().lower().endswith(".lean"):
                         continue
                     file_text = data.decode("utf-8", errors="replace")
                     if len(data) > self.max_proof_bytes:
@@ -506,73 +706,100 @@ class NodeAgentRuntime:
                     verdict = "invalid_request"
                     ok = False
                 else:
-                    exit_code, diagnostics = self._run_lean_in_slot(slot_dir, target, timeout_sec)
-                    combined_out = "\n".join(diagnostics)
-                    bad_axiom = bool(_AXIOM_OUT_RE.search(combined_out))
-                    if exit_code == 127:
-                        axioms_clean = False
-                        verdict = "verifier_unavailable"
-                        ok = False
-                    elif exit_code != 0 or bad_axiom:
+                    if self._statement_verifier is not None:
+                        stmt_ok, stmt_diags = self._statement_verifier(target, payload)
+                        if not stmt_ok:
+                            elapsed = time.monotonic() - t0
+                            return {
+                                "ok": False,
+                                "verdict": "statement_mismatch",
+                                "axioms_clean": False,
+                                "sha256": digest,
+                                "elapsed_sec": round(elapsed, 3),
+                                "diagnostics": [redact_text_secrets(d) for d in stmt_diags],
+                            }
+                    target_text = target.read_text(encoding="utf-8", errors="replace")
+                    cleaned_target = mask_lean_string_literals(strip_lean_comments(target_text)).replace("\r\n", "\n").replace("\r", "\n")
+                    if _EXIT_CMD_RE.search(cleaned_target):
+                        elapsed = time.monotonic() - t0
+                        return {
+                            "ok": False,
+                            "verdict": "audit_failed",
+                            "axioms_clean": False,
+                            "sha256": digest,
+                            "elapsed_sec": round(elapsed, 3),
+                            "diagnostics": ["#exit is not permitted in verified proofs"],
+                        }
+                    if _PRINT_AXIOMS_CMD_RE.search(cleaned_target):
+                        elapsed = time.monotonic() - t0
+                        return {
+                            "ok": False,
+                            "verdict": "audit_failed",
+                            "axioms_clean": False,
+                            "sha256": digest,
+                            "elapsed_sec": round(elapsed, 3),
+                            "diagnostics": ["#print axioms is not permitted in submitted proof text"],
+                        }
+
+                    decl_names, anon_decls, unclosed_closes = _extract_lean_decl_names(target_text)
+                    if not decl_names:
+                        exit_code = 1
                         axioms_clean = False
                         verdict = "rejected"
                         ok = False
+                        diagnostics = ["no declared constants found for #print axioms check"]
+                    elif anon_decls:
+                        exit_code = 1
+                        axioms_clean = False
+                        verdict = "rejected"
+                        ok = False
+                        diagnostics = [
+                            "anonymous `instance` and `example` declarations must be named for axiom auditing"
+                        ]
                     else:
-                        target_text = target.read_text(encoding="utf-8", errors="replace")
-                        decl_names = _extract_lean_decl_names(target_text)
-                        if not decl_names:
+                        # Single-pass elaboration with appended scope closures and #print axioms.
+                        axiom_check_file = slot_dir / f".__lts_axioms_{target.stem}.lean"
+                        axiom_check_file.write_text(
+                            _prepare_single_pass_axiom_source(target_text, decl_names, unclosed_closes),
+                            encoding="utf-8",
+                        )
+                        try:
+                            rem_timeout = deadline - time.monotonic()
+                            if rem_timeout <= 0.0:
+                                exit_code, diagnostics = 124, [
+                                    f"lean verify timed out after {timeout_sec:.1f}s"
+                                ]
+                            else:
+                                exit_code, diagnostics = self._run_lean_in_slot(
+                                    slot_dir,
+                                    axiom_check_file,
+                                    rem_timeout,
+                                )
+                        finally:
+                            try:
+                                axiom_check_file.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        combined_out = "\n".join(diagnostics)
+                        if exit_code == 127:
+                            axioms_clean = False
+                            verdict = "verifier_unavailable"
+                            ok = False
+                        elif exit_code != 0 or _AXIOM_OUT_RE.search(combined_out):
                             axioms_clean = False
                             verdict = "rejected"
                             ok = False
-                            diagnostics = [*diagnostics, "no declared constants found for #print axioms check"]
                         else:
-                            print_lines = [
-                                f"#print axioms {full_name if is_priv else f'_root_.{full_name}'}"
-                                for full_name, _short, is_priv in decl_names
-                            ]
-                            axiom_check_file = slot_dir / f".__lts_axioms_{target.stem}.lean"
-                            axiom_check_file.write_text(
-                                target_text + "\n\n" + "\n".join(print_lines) + "\n",
-                                encoding="utf-8",
-                            )
-                            try:
-                                rem_timeout = deadline - time.monotonic()
-                                if rem_timeout <= 0.0:
-                                    ax_exit, ax_diags = 124, [
-                                        f"lean axiom check timed out after {timeout_sec:.1f}s"
-                                    ]
-                                else:
-                                    ax_exit, ax_diags = self._run_lean_in_slot(
-                                        slot_dir,
-                                        axiom_check_file,
-                                        max(1.0, rem_timeout),
-                                    )
-                            finally:
-                                try:
-                                    axiom_check_file.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-                            diagnostics = [*diagnostics, *ax_diags]
-                            ax_combined = "\n".join(ax_diags)
-                            if ax_exit == 127:
-                                axioms_clean = False
-                                verdict = "verifier_unavailable"
-                                ok = False
-                            elif ax_exit != 0 or _AXIOM_OUT_RE.search(ax_combined):
+                            ax_ok, ax_reasons = _evaluate_axiom_check_output(diagnostics, decl_names)
+                            if ax_ok:
+                                axioms_clean = True
+                                verdict = "verified"
+                                ok = True
+                            else:
                                 axioms_clean = False
                                 verdict = "rejected"
                                 ok = False
-                            else:
-                                ax_ok, ax_reasons = _evaluate_axiom_check_output(ax_diags, len(decl_names))
-                                if ax_ok:
-                                    axioms_clean = True
-                                    verdict = "verified"
-                                    ok = True
-                                else:
-                                    axioms_clean = False
-                                    verdict = "rejected"
-                                    ok = False
-                                    diagnostics = [*diagnostics, *ax_reasons]
+                                diagnostics = [*diagnostics, *ax_reasons]
 
         elapsed = time.monotonic() - t0
         return {
@@ -581,7 +808,7 @@ class NodeAgentRuntime:
             "axioms_clean": axioms_clean,
             "sha256": digest,
             "elapsed_sec": round(elapsed, 3),
-            "diagnostics": diagnostics,
+            "diagnostics": [redact_text_secrets(d) for d in diagnostics],
         }
 
     def handle_audit_tier15(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -688,11 +915,5 @@ class NodeAgentRuntime:
         params = payload.get("params")
         if params is None:
             params = {}
-        timeout_raw = payload.get("timeout_sec", 30.0)
-        if isinstance(timeout_raw, bool):
-            raise ArmadaError(400, "invalid_timeout", f"Invalid timeout_sec {timeout_raw!r}.")
-        try:
-            timeout_sec = float(timeout_raw)
-        except (TypeError, ValueError) as exc:
-            raise ArmadaError(400, "invalid_timeout", f"Invalid timeout_sec {timeout_raw!r}.") from exc
+        timeout_sec = _validate_timeout_sec(payload.get("timeout_sec"), default=30.0)
         return self.lsp_pool.query(method, params, timeout_sec=timeout_sec)

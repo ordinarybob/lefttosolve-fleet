@@ -26,29 +26,27 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from lts_fleet.cargo_pack import (  # noqa: E402
+    BUNDLED_RULES_FILES,
     DOC_APPLY_MAP,
     PACK_PIN_FILE,
     PACK_REPO,
     lf_sha256,
+    parse_semver_tuple,
     validate_pack_ref,
 )
 from lts_fleet.deliver_cargo import (  # noqa: E402
     LEAK_PATTERNS,
-    _BINARY_SUFFIXES,
-    _GENERIC_HOST_TOKENS,
-    _REL_WORKERS_RE,
-    _REL_WORKERS_TOKEN,
-    _SKIP_WALK_DIRS,
-    _STRICT_DOC_PREFIXES,
-    _SYNTHETIC_KEY_TEST_RE,
-    _WINDOWS_ABS_PATH_RE,
-    _discover_workspace_plugin_terms,
-    _is_exempt_match,
-    _list_repo_files,
+    REL_WORKERS_TOKEN,
+    WINDOWS_ABS_PATH_RE,
     derive_runtime_privacy_terms,
+    discover_workspace_plugin_terms,
+    is_exempt_match,
+    scan_json_strings_security,
     scan_repo_privacy,
     scan_text_security,
+    scrub_text,
 )
+from lts_fleet.config import reject_json_constant  # noqa: E402
 
 HARVEST_REQUIRED_MIN_VERSION = (0, 4, 5)
 HARVEST_AGENTS_AUDIT_MIN_VERSION = (0, 4, 7)
@@ -64,28 +62,23 @@ TRACKED_DOCS: tuple[str, ...] = (
     "AGENTS.md",
     "docs/LEAN4_PATTERNS.md",
     "docs/FLEET_SOP.md",
+    "docs/ANTI_PATTERNS.md",
     "prompts/SOLVER_PROMPT.md",
     "prompts/OVERSEER_PROMPT.md",
     "prompts/AGENT_INSTRUCTIONS.md",
 )
 _HEADING_RE = re.compile(r"^(#{2,4}\s+.+?)\s*$", re.M)
-_SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)")
-
-
-def parse_semver_tuple(version: str) -> tuple[int, int, int]:
-    m = _SEMVER_RE.match(str(version or ""))
-    if not m:
-        raise ValueError(f"Could not parse semver version: {version!r}")
-    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _scan_leaks(text: str, label: str, *, strict_win_abs: bool = True) -> list[str]:
     errs: list[str] = []
     for name, pat in LEAK_PATTERNS:
-        m = pat.search(text or "")
-        if m and not _is_exempt_match(label, name, text or ""):
-            errs.append(f"{label} leaked forbidden pattern {name}")
-    if strict_win_abs and _WINDOWS_ABS_PATH_RE.search(text or ""):
+        for m in pat.finditer(text or ""):
+            if not is_exempt_match(label, name, text or "", m.group(0)):
+                errs.append(f"{label} leaked forbidden pattern {name}")
+                break
+    if strict_win_abs and WINDOWS_ABS_PATH_RE.search(text or ""):
         errs.append(f"{label} leaked forbidden pattern windows_abs_path")
     return errs
 
@@ -96,14 +89,10 @@ def _sanitize_summary(
     *,
     extra_scrub_terms: list[str] | None = None,
 ) -> str:
-    clean = str(text or "").replace("\r", " ").replace("\n", " ").strip()
-    clean = re.sub(r"[A-Za-z]:\\[^\s\"']+", "<win-path>", clean)
-    clean = re.sub(r"/(?:Users|home)/[A-Za-z0-9._-]+/[^\s\"']*", "<home-path>", clean)
-    clean = clean.replace(_REL_WORKERS_TOKEN, "<worker-rel>/")
-    clean = re.sub(r"(?i)\bplugins/[a-z0-9_.-]+\.py\b", "custom_backend_plugin", clean)
-    for term in sorted(set(extra_scrub_terms or ()), key=len, reverse=True):
-        if len(term) >= 4:
-            clean = re.sub(re.escape(term), "remote_backend", clean, flags=re.I)
+    collapsed = str(text or "").replace("\r", " ").replace("\n", " ").strip()
+    clean, _ = scrub_text(collapsed, extra_scrub_terms=extra_scrub_terms)
+    clean = clean.replace(REL_WORKERS_TOKEN, "<worker-rel>/")
+    clean = re.sub(r"\s+", " ", clean).strip()
     if len(clean) > max_len:
         clean = clean[: max_len - 1].rstrip() + "…"
     return clean
@@ -234,7 +223,7 @@ def collect_workspace_harvest(
     from lts_fleet import dev_telemetry, reaper
     from lts_fleet.config import FleetConfig
 
-    scrub_terms = _discover_workspace_plugin_terms(workspace_root)
+    scrub_terms = discover_workspace_plugin_terms(workspace_root)
     cfg_path = workspace_root / "fleet.config.json"
     reap_summary: dict[str, Any] = {"present": False}
     dev_health_summary: dict[str, Any] = {"present": False}
@@ -301,7 +290,9 @@ def verify_agents_docs_freshness(repo_root: Path) -> list[str]:
     errors: list[str] = []
 
     agents_path = repo_root / "AGENTS.md"
-    if agents_path.is_file():
+    if not agents_path.is_file():
+        errors.append("Missing required AGENTS.md.")
+    else:
         agents_txt = agents_path.read_text(encoding="utf-8", errors="replace")
         agents_low = agents_txt.lower()
         if not agents_txt.strip():
@@ -318,14 +309,18 @@ def verify_agents_docs_freshness(repo_root: Path) -> list[str]:
                 if token not in agents_txt:
                     errors.append(f"AGENTS.md missing required {desc} ({token!r}).")
 
-        claude_path = repo_root / "CLAUDE.md"
-        if claude_path.is_file():
-            claude_txt = claude_path.read_text(encoding="utf-8", errors="replace")
-            if "AGENTS.md" not in claude_txt:
-                errors.append("CLAUDE.md must reference AGENTS.md.")
+    claude_path = repo_root / "CLAUDE.md"
+    if not claude_path.is_file():
+        errors.append("Missing required CLAUDE.md.")
+    else:
+        claude_txt = claude_path.read_text(encoding="utf-8", errors="replace")
+        if "AGENTS.md" not in claude_txt:
+            errors.append("CLAUDE.md must reference AGENTS.md.")
 
     ai_path = repo_root / "prompts" / "AGENT_INSTRUCTIONS.md"
-    if ai_path.is_file():
+    if not ai_path.is_file():
+        errors.append("Missing required prompts/AGENT_INSTRUCTIONS.md.")
+    else:
         ai_txt = ai_path.read_text(encoding="utf-8", errors="replace")
         if "fleet_overseer_strategy_set" not in ai_txt:
             errors.append("prompts/AGENT_INSTRUCTIONS.md missing fleet_overseer_strategy_set reference.")
@@ -364,28 +359,35 @@ def verify_pack_pin(repo_root: Path) -> list[str]:
         return [f"{PACK_PIN_FILE} must be a JSON object."]
 
     errors: list[str] = []
-    if pin.get("schema_version") != 1:
-        errors.append(f"{PACK_PIN_FILE} schema_version must be 1 (got {pin.get('schema_version')!r}).")
+    if type(pin.get("schema_version")) is not int or pin.get("schema_version") != 1:
+        errors.append(f"{PACK_PIN_FILE} schema_version must be integer 1 (got {pin.get('schema_version')!r}).")
     if str(pin.get("repo") or "").strip() != PACK_REPO:
         errors.append(f"{PACK_PIN_FILE} repo must be {PACK_REPO!r}.")
     pack_ver = str(pin.get("pack_version") or "").strip().lstrip("v")
+    pack_semver: tuple[int, int, int] | None = None
     try:
-        parse_semver_tuple(pack_ver)
+        pack_semver = parse_semver_tuple(pack_ver)
     except ValueError:
         errors.append(f"{PACK_PIN_FILE} invalid pack_version: {pin.get('pack_version')!r}.")
     try:
         validate_pack_ref(str(pin.get("ref") or ""))
     except ValueError:
         errors.append(f"{PACK_PIN_FILE} invalid ref: {pin.get('ref')!r}.")
+    manifest_sha = str(pin.get("manifest_sha256") or "").strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(manifest_sha):
+        errors.append(f"{PACK_PIN_FILE} missing valid manifest_sha256.")
 
     files_map = pin.get("files")
     if not isinstance(files_map, dict):
         errors.append(f"{PACK_PIN_FILE} 'files' must be an object.")
         return errors
 
+    is_v13_plus = pack_semver is not None and pack_semver >= (1, 3, 0)
     for pack_rel, doc_rel in DOC_APPLY_MAP.items():
+        if pack_rel == "knowledge/ANTI_PATTERNS.md" and not is_v13_plus and pack_rel not in files_map:
+            continue
         exp_sha = str(files_map.get(pack_rel) or "").strip().lower()
-        if len(exp_sha) != 64:
+        if not _SHA256_HEX_RE.fullmatch(exp_sha):
             errors.append(f"{PACK_PIN_FILE} missing valid sha256 for {pack_rel}.")
             continue
         doc_path = repo_root / doc_rel
@@ -400,6 +402,33 @@ def verify_pack_pin(repo_root: Path) -> list[str]:
         if not scan.get("passed"):
             first = (scan.get("findings") or [{}])[0]
             errors.append(f"Pinned doc {doc_rel} failed security scan ({first.get('rule')}).")
+
+    for rule_rel in BUNDLED_RULES_FILES:
+        if rule_rel == "rules/safety_triggers.json" and not is_v13_plus and rule_rel not in files_map:
+            continue
+        rule_sha = str(files_map.get(rule_rel) or "").strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(rule_sha):
+            errors.append(f"{PACK_PIN_FILE} missing valid sha256 for {rule_rel}.")
+            continue
+        rule_path = repo_root / rule_rel
+        if rule_path.is_file():
+            raw = rule_path.read_bytes()
+            got_sha = lf_sha256(raw)
+            if got_sha != rule_sha:
+                errors.append(f"Bundled rule {rule_rel} sha256 mismatch against {PACK_PIN_FILE}.")
+            try:
+                parsed = json.loads(raw.decode("utf-8"), parse_constant=reject_json_constant)
+            except (UnicodeDecodeError, ValueError) as exc:
+                errors.append(f"Bundled rule {rule_rel} is invalid JSON: {exc}")
+                continue
+            scan = scan_json_strings_security(
+                parsed,
+                label=rule_rel,
+                allow_failure_cluster_patterns=(rule_rel == "rules/failure_clusters.json"),
+            )
+            if not scan.get("passed"):
+                first = (scan.get("findings") or [{}])[0]
+                errors.append(f"Bundled rule {rule_rel} failed security scan ({first.get('rule')}).")
     return errors
 
 
@@ -484,7 +513,14 @@ def verify_release_harvest(
     if len(absorbed) + len(deferred) < 1:
         errors.append("Harvest receipt must record at least one absorbed or deferred item.")
 
-    errors.extend(_scan_leaks(raw_text, receipt_path.relative_to(repo_root).as_posix(), strict_win_abs=True))
+    rel_receipt = receipt_path.relative_to(repo_root).as_posix()
+    errors.extend(_scan_leaks(raw_text, rel_receipt, strict_win_abs=True))
+    receipt_scan = scan_text_security(raw_text, label=rel_receipt, allow_lean_shortcut_terms=False)
+    for finding in receipt_scan.get("findings") or []:
+        errors.append(f"{rel_receipt} failed security scan ({finding.get('rule')})")
+    receipt_json_scan = scan_json_strings_security(data, label=rel_receipt, allow_failure_cluster_patterns=False)
+    for finding in receipt_json_scan.get("findings") or []:
+        errors.append(f"{rel_receipt} failed decoded JSON security scan ({finding.get('rule')})")
     return errors
 
 

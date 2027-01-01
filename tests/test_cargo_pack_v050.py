@@ -201,7 +201,7 @@ class CargoPackV050Tests(unittest.TestCase):
         custom_lean = "# Custom Local Notes\nKeep my local Lean tips untouched.\n"
         (docs_dir / "LEAN4_PATTERNS.md").write_text(custom_lean, encoding="utf-8")
 
-        urls = _build_pack_fixtures(version="0.2.0", ref="v0.2.0")
+        urls = _build_pack_fixtures(version="2.0.0", ref="v2.0.0")
 
         def _fetcher(url: str, _limit: int) -> bytes:
             if url not in urls:
@@ -217,7 +217,7 @@ class CargoPackV050Tests(unittest.TestCase):
         )
         self.assertTrue(res["checked"])
         self.assertTrue(res["updated"])
-        self.assertEqual(res["version"], "0.2.0")
+        self.assertEqual(res["version"], "2.0.0")
         self.assertEqual(res["preserved_docs"], [])
         self.assertEqual(res["migrated_docs"], ["docs/LEAN4_PATTERNS.md"])
         self.assertEqual(res["error"], "")
@@ -227,14 +227,14 @@ class CargoPackV050Tests(unittest.TestCase):
         state = json.loads(
             (ws / cargo_pack.PACK_DIR_NAME / cargo_pack.PACK_STATE_FILE).read_text(encoding="utf-8")
         )
-        self.assertEqual(state["pack_version"], "0.2.0")
+        self.assertEqual(state["pack_version"], "2.0.0")
         self.assertEqual(state["last_auto_check_utc"], "2026-12-31T04:00:00Z")
 
     def test_auto_update_sha256_mismatch_and_network_error_non_fatal(self) -> None:
         _, cfg = _make_workspace_cfg(self.tmp_path)
         ws = cfg.paths.root
-        urls = _build_pack_fixtures(version="0.3.0", ref="v0.3.0")
-        sop_url = f"https://raw.githubusercontent.com/{cargo_pack.PACK_REPO}/v0.3.0/knowledge/FLEET_SOP.md"
+        urls = _build_pack_fixtures(version="2.1.0", ref="v2.1.0")
+        sop_url = f"https://raw.githubusercontent.com/{cargo_pack.PACK_REPO}/v2.1.0/knowledge/FLEET_SOP.md"
         # Corrupt one byte while keeping byte length identical to exercise SHA-256 verification.
         orig = urls[sop_url]
         urls[sop_url] = b"X" + orig[1:]

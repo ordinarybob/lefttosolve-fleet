@@ -9,18 +9,25 @@ from collections import deque
 from collections.abc import Sequence
 from typing import Any
 
+from ..config import redact_text_secrets, validate_problem_id
 from .contracts import (
     VALID_FINDING_KINDS,
     VALID_FINDING_STATES,
     NotFoundError,
+    ScopeDeniedError,
     utc_now_iso,
     validate_node_id,
     validate_sha256,
 )
 from .store import ArmadaStore
 
+MAX_FINDING_SUMMARY_CHARS: int = 4096
+MAX_FINDING_REASON_CHARS: int = 1024
+MAX_FINDING_HARNESS_CHARS: int = 64
+
 
 def _row_to_finding(row: Any) -> dict[str, Any]:
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
     return {
         "finding_id": str(row["finding_id"]),
         "root_id": str(row["root_id"]),
@@ -34,6 +41,7 @@ def _row_to_finding(row: Any) -> dict[str, Any]:
         "created_at": str(row["created_at"]),
         "invalidated_at": str(row["invalidated_at"]),
         "invalidate_reason": str(row["invalidate_reason"]),
+        "invalidated_by_node_id": str(row["invalidated_by_node_id"]) if "invalidated_by_node_id" in keys else "",
     }
 
 
@@ -56,21 +64,29 @@ class FindingsLedger:
         depends_on: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Record a new active finding with optional dependency links and emit a bus event."""
-        rid = str(root_id or "").strip()
-        if not rid:
-            raise ValueError("root_id must be non-empty.")
-        pid = str(problem_id or "").strip()
+        rid = validate_problem_id(root_id)
+        raw_pid = str(problem_id or "").strip()
+        pid = validate_problem_id(raw_pid) if raw_pid else ""
         norm_kind = str(kind or "").strip().lower()
         if norm_kind not in VALID_FINDING_KINDS:
             raise ValueError(
                 f"Invalid finding kind {kind!r}; expected one of {VALID_FINDING_KINDS}."
             )
-        clean_summary = str(summary or "").strip()
-        if not clean_summary:
+        raw_summary = str(summary or "").strip()
+        if not raw_summary:
             raise ValueError("summary must be non-empty.")
+        if len(raw_summary) > MAX_FINDING_SUMMARY_CHARS:
+            raise ValueError(
+                f"summary exceeds maximum length of {MAX_FINDING_SUMMARY_CHARS} characters."
+            )
+        clean_summary = redact_text_secrets(raw_summary)
         ev_sha = validate_sha256(evidence_sha256) if str(evidence_sha256 or "").strip() else ""
         author_nid = validate_node_id(author_node_id)
-        harness = str(author_harness or "").strip().lower()
+        harness = redact_text_secrets(str(author_harness or "").strip().lower())
+        if len(harness) > MAX_FINDING_HARNESS_CHARS:
+            raise ValueError(
+                f"author_harness exceeds maximum length of {MAX_FINDING_HARNESS_CHARS} characters."
+            )
 
         if len(depends_on) > 256:
             raise ValueError("depends_on must contain at most 256 entries.")
@@ -143,12 +159,42 @@ class FindingsLedger:
             result["depends_on"] = unique_deps
             return result
 
-    def invalidate_finding(self, finding_id: str, reason: str = "") -> dict[str, Any]:
+    def get_finding(self, finding_id: str) -> dict[str, Any] | None:
+        """Fetch a single finding by id, or None if missing."""
+        fid = str(finding_id or "").strip()
+        if not fid:
+            return None
+        with self.store.transaction(immediate=False) as conn:
+            row = conn.execute("SELECT * FROM findings WHERE finding_id = ?", (fid,)).fetchone()
+            return _row_to_finding(row) if row is not None else None
+
+    def invalidate_finding(
+        self,
+        finding_id: str,
+        reason: str = "",
+        *,
+        invalidated_by_node_id: str = "",
+        caller_node_id: str = "",
+        is_privileged: bool = True,
+    ) -> dict[str, Any]:
         """Invalidate a finding and BFS-reopen all reachable downstream dependent findings."""
         fid = str(finding_id or "").strip()
         if not fid:
             raise ValueError("finding_id must be non-empty.")
-        clean_reason = str(reason or "").strip()
+        raw_reason = str(reason or "").strip()
+        if len(raw_reason) > MAX_FINDING_REASON_CHARS:
+            raise ValueError(
+                f"reason exceeds maximum length of {MAX_FINDING_REASON_CHARS} characters."
+            )
+        clean_reason = redact_text_secrets(raw_reason)
+        actor = str(invalidated_by_node_id or caller_node_id or "").strip()
+        actor_nid = ""
+        if actor:
+            if actor.lower() in ("admin", "coordinator"):
+                actor_nid = actor.lower()
+            else:
+                actor_nid = validate_node_id(actor)
+        cnid = validate_node_id(caller_node_id) if (not is_privileged and str(caller_node_id or "").strip()) else ""
         now_iso = utc_now_iso()
 
         with self.store.transaction(immediate=True) as conn:
@@ -157,11 +203,17 @@ class FindingsLedger:
             ).fetchone()
             if row is None:
                 raise NotFoundError(f"Unknown finding {fid!r}.")
+            if not is_privileged:
+                if not cnid or str(row["author_node_id"]) != cnid:
+                    raise ScopeDeniedError(
+                        f"Node {cnid or 'unknown'!r} cannot invalidate finding {fid!r} "
+                        f"authored by {row['author_node_id']!r}."
+                    )
 
             conn.execute(
                 "UPDATE findings SET state = 'invalidated', invalidated_at = ?, "
-                "invalidate_reason = ? WHERE finding_id = ?",
-                (now_iso, clean_reason, fid),
+                "invalidate_reason = ?, invalidated_by_node_id = ? WHERE finding_id = ?",
+                (now_iso, clean_reason, actor_nid, fid),
             )
 
             visited: set[str] = {fid}
@@ -200,12 +252,14 @@ class FindingsLedger:
                     "root_id": str(row["root_id"]),
                     "reason": clean_reason,
                     "invalidated_at": now_iso,
+                    "invalidated_by_node_id": actor_nid,
                     "reopened_ids": reopened_ids,
                 },
             )
 
         return {
             "finding_id": fid,
+            "invalidated_by_node_id": actor_nid,
             "reopened_ids": reopened_ids,
         }
 

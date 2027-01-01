@@ -144,17 +144,17 @@ class TestCargoPackLoadAndSecurity(unittest.TestCase):
     def test_sync_applies_verified_pack_and_preserves_customized_docs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
-            _, fetcher = _make_pack_payload(pack_version="0.2.0", ref="v0.2.0")
+            _, fetcher = _make_pack_payload(pack_version="2.0.0", ref="v2.0.0")
 
             check = kp.check_cargo_pack_update(ws, fetcher=fetcher)
             self.assertTrue(check["ok"])
             self.assertTrue(check["compatible"])
             self.assertTrue(check["update_available"])
-            self.assertEqual(check["latest_version"], "0.2.0")
+            self.assertEqual(check["latest_version"], "2.0.0")
 
             res = kp.load_cargo_pack(ws, fetcher=fetcher)
             self.assertTrue(res["ok"], res)
-            self.assertEqual(res["pack_version"], "0.2.0")
+            self.assertEqual(res["pack_version"], "2.0.0")
             self.assertEqual(res["files_verified"], 4)
             self.assertIn("failure_clusters", res["rules_loaded"])
             self.assertIn("discovery_priors", res["rules_loaded"])
@@ -342,7 +342,7 @@ class TestCargoPackLoadAndSecurity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             cfg = _make_cfg(ws)
-            _, fetcher = _make_pack_payload(pack_version="0.2.0", ref="v0.2.0")
+            _, fetcher = _make_pack_payload(pack_version="2.0.0", ref="v2.0.0")
             res = kp.load_cargo_pack(ws, fetcher=fetcher)
             self.assertTrue(res["ok"])
 
@@ -356,7 +356,7 @@ class TestCargoPackLoadAndSecurity(unittest.TestCase):
 
             rep = reap_fleet_telemetry(cfg, write_weights=True)
             self.assertEqual(rep["rules_source"], "pack")
-            self.assertEqual(rep["pack_version"], "0.2.0")
+            self.assertEqual(rep["pack_version"], "2.0.0")
             cats = {c["category"] for c in rep["failure_clusters"]}
             self.assertIn("custom_pack_failure", cats)
             sc_pats = {s["pattern"] for s in rep["scratch_harvest_candidates"]}
@@ -431,7 +431,7 @@ class TestCargoPackLoadAndSecurity(unittest.TestCase):
             ws = Path(td) / "ws"
             ws.mkdir(parents=True)
             _make_cfg(ws)
-            _, fetcher = _make_pack_payload(pack_version="0.2.0", ref="v0.2.0")
+            _, fetcher = _make_pack_payload(pack_version="2.0.0", ref="v2.0.0")
 
             svc = FleetService(config_path=ws / "fleet.config.json", start_dir=ws, run_recovery=False)
             srv = FleetGuiServer(("127.0.0.1", 0), svc, verbose=False)
@@ -467,7 +467,7 @@ class TestCargoPackLoadAndSecurity(unittest.TestCase):
                     st, sy = _req("POST", "/api/cargo-pack/load", {"force_docs": False})
                     self.assertEqual(st, 200)
                     self.assertTrue(sy["ok"])
-                    self.assertEqual(sy["pack_version"], "0.2.0")
+                    self.assertEqual(sy["pack_version"], "2.0.0")
 
                 # CLI pack status & check
                 buf = io.StringIO()
@@ -479,11 +479,184 @@ class TestCargoPackLoadAndSecurity(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 parsed = json.loads(buf.getvalue())
                 self.assertEqual(parsed["source"], "synced")
-                self.assertEqual(parsed["pack_version"], "0.2.0")
+                self.assertEqual(parsed["pack_version"], "2.0.0")
             finally:
                 srv.shutdown()
                 srv.server_close()
                 th.join(timeout=3)
+
+    def test_anti_patterns_managed_local_split_and_clawback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            _, fetcher_v1 = _make_pack_payload(
+                pack_version="1.2.0",
+                ref="v1.2.0",
+                files={
+                    "knowledge/ANTI_PATTERNS.md": (
+                        b"# Anti-Patterns\n\n## AP-1: Blind Simp Loop\nBound simp calls.\n"
+                    ),
+                    "knowledge/FLEET_SOP.md": b"# SOP\n\n## Rule 1: Stay Safe\nKeep it clean.\n",
+                },
+            )
+            res1 = kp.load_cargo_pack(ws, fetcher=fetcher_v1)
+            self.assertTrue(res1["ok"], res1)
+            self.assertTrue((ws / "docs" / "ANTI_PATTERNS.md").is_file())
+            self.assertTrue((ws / "docs" / "LOCAL_ANTI_PATTERNS.md").is_file())
+            self.assertIn("AP-1: Blind Simp Loop", (ws / "docs" / "ANTI_PATTERNS.md").read_text(encoding="utf-8"))
+
+            # Unmodified baseline produces zero anti_pattern harvest candidates
+            with mock.patch.object(
+                dc,
+                "check_gh_cli_status",
+                return_value={"available": False, "authenticated": False, "login": "", "bin": ""},
+            ):
+                scan_clean = dc.collect_cargo_candidates(ws, cfg=None)
+            self.assertEqual([c for c in scan_clean["candidates"] if c["category"] == "anti_pattern"], [])
+
+            # Customize managed docs/ANTI_PATTERNS.md, then sync v1.3.0 -> claws back baseline & migrates custom section
+            (ws / "docs" / "ANTI_PATTERNS.md").write_text(
+                "# Anti-Patterns\n\n## AP-1: Blind Simp Loop\nBound simp calls.\n\n"
+                "## Local Trap: Unbounded Decide\nDo not run decide on large finite products.\n",
+                encoding="utf-8",
+            )
+            _, fetcher_v2 = _make_pack_payload(
+                pack_version="1.3.0",
+                ref="v1.3.0",
+                files={
+                    "knowledge/ANTI_PATTERNS.md": (
+                        b"# Anti-Patterns\n\n## AP-1: Repaired Simp Loop\nUse simp only with explicit lemmas.\n\n"
+                        b"## AP-2: New Pack Entry\nUpdated v1.3.0 guidance.\n"
+                    ),
+                    "knowledge/FLEET_SOP.md": b"# SOP\n\n## Rule 1: Stay Safe\nKeep it clean.\n",
+                },
+            )
+            res2 = kp.load_cargo_pack(ws, fetcher=fetcher_v2)
+            self.assertTrue(res2["ok"], res2)
+            self.assertIn("docs/ANTI_PATTERNS.md", res2["migrated_docs"])
+            self.assertEqual(res2["applied_docs"]["docs/ANTI_PATTERNS.md"]["status"], "updated_migrated")
+            managed_ap = (ws / "docs" / "ANTI_PATTERNS.md").read_text(encoding="utf-8")
+            self.assertIn("Repaired Simp Loop", managed_ap)
+            self.assertIn("AP-2: New Pack Entry", managed_ap)
+            self.assertNotIn("Blind Simp Loop", managed_ap)
+            self.assertNotIn("Local Trap: Unbounded Decide", managed_ap)
+
+            local_ap = (ws / "docs" / "LOCAL_ANTI_PATTERNS.md").read_text(encoding="utf-8")
+            self.assertIn("Local Trap: Unbounded Decide", local_ap)
+            self.assertNotIn("Blind Simp Loop", local_ap)
+
+            with mock.patch.object(
+                dc,
+                "check_gh_cli_status",
+                return_value={"available": False, "authenticated": False, "login": "", "bin": ""},
+            ):
+                scan_mig = dc.collect_cargo_candidates(ws, cfg=None)
+            ap_titles = [c["title"] for c in scan_mig["candidates"] if c["category"] == "anti_pattern"]
+            self.assertEqual(ap_titles, ["Local Trap: Unbounded Decide"])
+
+            # _materialize_workspace_assets preserves both pack-managed baseline & local addendum
+            cfg = _make_cfg(ws)
+            _materialize_workspace_assets(cfg, force_refresh=False)
+            self.assertIn("Repaired Simp Loop", (ws / "docs" / "ANTI_PATTERNS.md").read_text(encoding="utf-8"))
+            self.assertIn("Local Trap: Unbounded Decide", (ws / "docs" / "LOCAL_ANTI_PATTERNS.md").read_text(encoding="utf-8"))
+
+            # force_docs=True refreshes managed doc and preserves LOCAL_ANTI_PATTERNS.md
+            res_force = kp.load_cargo_pack(ws, force_docs=True, fetcher=fetcher_v2)
+            self.assertTrue(res_force["ok"])
+            self.assertIn("Local Trap: Unbounded Decide", (ws / "docs" / "LOCAL_ANTI_PATTERNS.md").read_text(encoding="utf-8"))
+
+    def test_safety_triggers_schema_cache_load_and_invalidation(self) -> None:
+        valid_entry = {
+            "target_id": "mo-104444",
+            "scope": "exact",
+            "harness": "codex",
+            "model": "default",
+            "trigger_type": "cyber",
+            "incident_count": 2,
+            "updated_utc": "2026-12-30T11:00:00Z",
+            "ttl_days": 30,
+        }
+        updated_entry = dict(valid_entry, target_id="mo-202601")
+
+        # Invalid safety_triggers.json aborts sync with zero writes
+        bad_payload = json.dumps(
+            {
+                "schema_version": 1,
+                "entries": [dict(valid_entry, ttl_days=None)],
+            }
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            ws_bad = Path(td)
+            _, bad_fetcher = _make_pack_payload(
+                pack_version="2.0.0",
+                ref="v2.0.0",
+                files={"rules/safety_triggers.json": bad_payload},
+            )
+            with self.assertRaises(ValueError):
+                kp.load_cargo_pack(ws_bad, fetcher=bad_fetcher)
+            self.assertFalse((ws_bad / "pack").exists())
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            _, fetcher_v1 = _make_pack_payload(
+                pack_version="2.0.0",
+                ref="v2.0.0",
+                files={
+                    "rules/safety_triggers.json": json.dumps(
+                        {"schema_version": 1, "entries": [valid_entry]}
+                    ).encode("utf-8"),
+                },
+            )
+            res1 = kp.load_cargo_pack(ws, fetcher=fetcher_v1)
+            self.assertTrue(res1["ok"], res1)
+            self.assertIn("safety_triggers", res1["rules_loaded"])
+
+            loaded1 = kp.load_cargo_pack_safety_triggers(ws)
+            self.assertEqual(loaded1["source"], "pack")
+            self.assertEqual(loaded1["pack_version"], "2.0.0")
+            self.assertEqual([e["target_id"] for e in loaded1["entries"]], ["mo-104444"])
+            self.assertNotIn("incidents", loaded1["entries"][0])
+            self.assertEqual(loaded1["entries"][0]["incident_count"], 2)
+
+            # Second read hits cache cleanly (returns same object identity)
+            loaded1_cached = kp.load_cargo_pack_safety_triggers(ws)
+            self.assertIs(loaded1, loaded1_cached)
+
+            # Applying an updated pack invalidates the cache immediately
+            _, fetcher_v2 = _make_pack_payload(
+                pack_version="2.1.0",
+                ref="v2.1.0",
+                files={
+                    "rules/safety_triggers.json": json.dumps(
+                        {"schema_version": 1, "entries": [updated_entry]}
+                    ).encode("utf-8"),
+                },
+            )
+            res2 = kp.load_cargo_pack(ws, fetcher=fetcher_v2)
+            self.assertTrue(res2["ok"], res2)
+            loaded2 = kp.load_cargo_pack_safety_triggers(ws)
+            self.assertEqual(loaded2["source"], "pack")
+            self.assertEqual(loaded2["pack_version"], "2.1.0")
+            self.assertEqual([e["target_id"] for e in loaded2["entries"]], ["mo-202601"])
+            self.assertIsNot(loaded1, loaded2)
+
+            # Raw incidents list is rejected by metadata-only loader (fails soft to builtin)
+            st_file = ws / "pack" / "rules" / "safety_triggers.json"
+            raw_entry = dict(valid_entry)
+            raw_entry.pop("incident_count", None)
+            raw_entry["incidents"] = [
+                {"worker": "w1", "session_id": "s1", "utc": "2026-12-30T10:00:00Z", "source": "api_refusal"},
+                {"worker": "w2", "session_id": "s2", "utc": "2026-12-30T11:00:00Z", "source": "api_refusal"},
+            ]
+            st_file.write_text(json.dumps({"schema_version": 1, "entries": [raw_entry]}), encoding="utf-8")
+            loaded_raw = kp.load_cargo_pack_safety_triggers(ws)
+            self.assertEqual(loaded_raw["source"], "builtin")
+            self.assertEqual(loaded_raw["entries"], [])
+
+            # Corrupt JSON on disk fails soft to builtin empty entries
+            st_file.write_text("{not-json", encoding="utf-8")
+            loaded_fb = kp.load_cargo_pack_safety_triggers(ws)
+            self.assertEqual(loaded_fb["source"], "builtin")
+            self.assertEqual(loaded_fb["entries"], [])
 
 
 if __name__ == "__main__":

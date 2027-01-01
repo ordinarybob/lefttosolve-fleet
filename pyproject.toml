@@ -32,6 +32,7 @@ lts_fleet = ["web/*"]
   "AGENTS.md",
   "CLAUDE.md",
 ]
+"share/lefttosolve-fleet/rules" = ["rules/*.json"]
 "share/lefttosolve-fleet/prompts" = ["prompts/*.md"]
 "share/lefttosolve-fleet/docs" = ["docs/*.md"]
 "share/lefttosolve-fleet/docs/releases" = ["docs/releases/*.md"]

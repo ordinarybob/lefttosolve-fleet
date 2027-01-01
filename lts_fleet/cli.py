@@ -46,6 +46,7 @@ from .claims import (
     renew_problem,
     set_worker_cooldown,
     unblock_external,
+    validate_cooldown_reason,
 )
 from .config import (
     CONFIG_FIELD_BOUNDS,
@@ -63,9 +64,11 @@ from .config import (
     ensure_portable_path_in_env,
     find_config_path,
     is_link_or_junction,
+    is_loopback_host,
     is_v1_config_dict,
     migrate_v1_config_dict,
     normalize_worker_id,
+    redact_text_secrets,
     reject_json_constant,
     release_reapable_lock,
     validate_pool_model,
@@ -97,7 +100,7 @@ from .harnesses import (
 from .hygiene import read_hygiene_snapshot, run_hygiene_loop
 from .inliner import DEFAULT_MAX_INLINED_BYTES, inline_root_proof
 from .lean_ops import compile_lean_file, stage_target
-from .mcp_server import FleetMcpHttpServer, run_mcp_http, run_mcp_stdio
+from .mcp_server import run_mcp_http, run_mcp_stdio
 from .overseer import (
     ack_step_back,
     pause_fleet,
@@ -200,7 +203,38 @@ def _foreground_sigterm_guard() -> Iterator[None]:
 
 
 def _print_json(obj: Any) -> None:
-    print(json.dumps(obj, indent=2))
+    print(json.dumps(obj, indent=2), flush=True)
+
+
+def _emit_cli_error(
+    args: argparse.Namespace | None,
+    msg: str,
+    *,
+    code: str = "invalid_argument",
+    rc: int = 2,
+) -> int:
+    if args is not None and getattr(args, "json", False):
+        _print_json({"ok": False, "error": code, "message": msg})
+    else:
+        print(f"ERROR: {msg}", file=sys.stderr)
+    return rc
+
+
+def _parse_submitters_arg(raw: str) -> str | int:
+    s = str(raw).strip().lower()
+    if s == "auto":
+        return "auto"
+    try:
+        val = int(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid submitters value {raw!r}: expected 'auto' or integer 1..{MAX_SUBMITTERS}"
+        ) from exc
+    if val != 0 and (val < 1 or val > MAX_SUBMITTERS):
+        raise argparse.ArgumentTypeError(
+            f"submitters must be 'auto' or between 1 and {MAX_SUBMITTERS} (got {val})"
+        )
+    return val
 
 
 def _validate_known_worker(cfg: FleetConfig, raw_worker: str) -> str | None:
@@ -219,10 +253,7 @@ def _validate_known_worker(cfg: FleetConfig, raw_worker: str) -> str | None:
     return w
 
 
-def _is_loopback_host(host: str) -> bool:
-    """Return True only for canonical loopback bind hosts (`127.0.0.1`, `::1`, `localhost`)."""
-    h = (host or "").strip().lower().strip("[]")
-    return h in ("127.0.0.1", "::1", "localhost")
+_is_loopback_host = is_loopback_host
 
 
 def _validate_cli_problem_and_lock(cfg: FleetConfig, raw_problem: str) -> tuple[str, Path]:
@@ -365,57 +396,34 @@ def _cmd_discover(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0
 
     if args.top < 1 or args.top > 100:
-        print(f"ERROR: --top must be between 1 and 100 (got {args.top}).", file=sys.stderr)
-        return 2
+        return _emit_cli_error(args, f"--top must be between 1 and 100 (got {args.top}).", rc=2)
 
-    if args.mode == "all":
-        err1 = io.StringIO()
-        with contextlib.redirect_stderr(err1):
-            root_items = next_targets(
-                cfg,
-                worker=args.worker,
-                mode="root",
-                tier=args.tier,
-                top=args.top,
-                live_pending_check=not args.no_live_check,
-                unsharded=args.unsharded,
-            )
-        err1_text = err1.getvalue()
-        if err1_text:
-            sys.stderr.write(err1_text)
-        err1_lines = {ln for ln in err1_text.splitlines() if ln.strip()}
-        if any(ln.startswith(("PAUSED:", "COOLDOWN:")) for ln in err1_lines):
-            items: list[dict[str, Any]] = []
-        else:
-            err2 = io.StringIO()
-            with contextlib.redirect_stderr(err2):
-                tree_items = next_targets(
-                    cfg,
-                    worker=args.worker,
-                    mode="tree",
-                    tier=args.tier,
-                    top=args.top,
-                    live_pending_check=not args.no_live_check,
-                    unsharded=args.unsharded,
-                )
-            for ln in err2.getvalue().splitlines(keepends=True):
-                if ln.strip() and ln.strip() not in err1_lines:
-                    sys.stderr.write(ln)
-            seen_targets: set[str] = set()
-            items = []
-            max_len = max(len(root_items), len(tree_items))
-            for idx in range(max_len):
-                for bucket in (root_items, tree_items):
-                    if idx < len(bucket):
-                        cand = bucket[idx]
-                        tid = clean_problem_id(str(cand.get("target") or ""))
-                        if tid and tid not in seen_targets:
-                            seen_targets.add(tid)
-                            items.append(cand)
-                            if len(items) >= args.top:
-                                break
-                if len(items) >= args.top:
-                    break
+    if args.mode in ("all", "both"):
+        items = next_targets(
+            cfg,
+            worker=args.worker,
+            mode="both",
+            tier=args.tier,
+            top=args.top,
+            live_pending_check=not args.no_live_check,
+            unsharded=args.unsharded,
+        )
+    elif args.mode == "rescue":
+        raw_items = next_targets(
+            cfg,
+            worker=args.worker,
+            mode="tree",
+            tier="rescue",
+            top=args.top,
+            live_pending_check=not args.no_live_check,
+            unsharded=args.unsharded,
+        )
+        items = [
+            it
+            for it in raw_items
+            if isinstance(it, dict)
+            and (it.get("source") == "rescue" or str(it.get("tier", "")).upper() == "RESCUE")
+        ][: args.top]
     else:
         items = next_targets(
             cfg,
@@ -456,9 +464,18 @@ def _cmd_init(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if args.workers != 0 and (args.workers < 1 or args.workers > MAX_WORKERS):
         print(f"ERROR: --workers must be between 1 and {MAX_WORKERS} (got {args.workers}).", file=sys.stderr)
         return 2
-    if args.submitters != 0 and (args.submitters < 1 or args.submitters > MAX_SUBMITTERS):
-        print(f"ERROR: --submitters must be between 1 and {MAX_SUBMITTERS} (got {args.submitters}).", file=sys.stderr)
-        return 2
+    raw_submitters = getattr(args, "submitters", None)
+    if raw_submitters is None:
+        submitters_val = 0
+    elif isinstance(raw_submitters, str) and raw_submitters.strip().lower() == "auto":
+        eff_agg = args.aggressiveness or cfg.aggressiveness
+        submitters_val = compute_budget(eff_agg, host=probe_host(), overrides=cfg.data.get("resources")).recommended_submitters
+    else:
+        submitters_int = int(raw_submitters)
+        if submitters_int != 0 and (submitters_int < 1 or submitters_int > MAX_SUBMITTERS):
+            print(f"ERROR: --submitters must be 'auto' or between 1 and {MAX_SUBMITTERS} (got {submitters_int}).", file=sys.stderr)
+            return 2
+        submitters_val = submitters_int
     harness = (getattr(args, "harness", "") or "").strip().lower()
     raw_model = getattr(args, "model", "")
     model = ""
@@ -510,7 +527,7 @@ def _cmd_init(cfg: FleetConfig, args: argparse.Namespace) -> int:
         "handle": args.handle,
         "aggressiveness": args.aggressiveness,
         "workers": args.workers,
-        "submitters": args.submitters,
+        "submitters": submitters_val,
         "non_interactive": args.non_interactive,
         "skip_clone": args.skip_clone,
         "skip_cache": args.skip_cache,
@@ -569,6 +586,8 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
     force = bool(getattr(args, "force", False))
     reason = str(getattr(args, "reason", "") or "").strip()
+    breaks_at = str(getattr(args, "breaks_at", "") or "").strip()
+    salvage = str(getattr(args, "salvage", "") or "").strip()
     want_rescue = bool(getattr(args, "rescue", False))
     allow_transient = bool(getattr(args, "allow_transient", False))
 
@@ -576,29 +595,31 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if is_link_or_junction(lock_path):
         msg = f"ERROR: refusing to operate on symlink/junction claim lock: {lock_path}"
         if args.json:
-            _print_json({"ok": False, "exit_code": 2, "released": False, "message": msg})
+            _print_json({"ok": False, "exit_code": RC_ALREADY_CLAIMED, "released": False, "message": msg})
         else:
             print(msg, file=sys.stderr)
-        return 2
+        return RC_ALREADY_CLAIMED
     if not force and lock_path.is_file():
         try:
+            lock_st = os.lstat(lock_path)
             meta = read_lock_meta(lock_path)
         except FileNotFoundError:
+            lock_st = None
             meta = {}
         except (OSError, ValueError) as exc:
             msg = f"LOCK_READ_ERROR: could not read claim lock for {pid}: {exc}"
             if args.json:
-                _print_json({"ok": False, "exit_code": 1, "released": False, "message": msg})
+                _print_json({"ok": False, "exit_code": RC_ALREADY_CLAIMED, "released": False, "message": msg})
             else:
                 print(msg, file=sys.stderr)
-            return 1
+            return RC_ALREADY_CLAIMED
         if not isinstance(meta, dict):
             msg = f"LOCK_READ_ERROR: corrupt claim lock metadata for {pid}."
             if args.json:
-                _print_json({"ok": False, "exit_code": 1, "released": False, "message": msg})
+                _print_json({"ok": False, "exit_code": RC_ALREADY_CLAIMED, "released": False, "message": msg})
             else:
                 print(msg, file=sys.stderr)
-            return 1
+            return RC_ALREADY_CLAIMED
         owner_raw = str(meta.get("solver", "")).strip()
         try:
             owner = normalize_worker_id(owner_raw) if owner_raw else ""
@@ -607,6 +628,16 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
         if owner and owner != w:
             msg = (
                 f"OWNERSHIP_ERROR: refusing to release {pid} owned by worker '{owner}' "
+                f"(caller='{w}'; pass --force to override)."
+            )
+            if args.json:
+                _print_json({"ok": False, "exit_code": RC_ALREADY_CLAIMED, "released": False, "message": msg})
+            else:
+                print(msg)
+            return RC_ALREADY_CLAIMED
+        if not owner and lock_st is not None and w != "overseer" and (time.time() - lock_st.st_mtime) <= 15.0:
+            msg = (
+                f"OWNERSHIP_ERROR: refusing to release fresh ownerless lock {pid} "
                 f"(caller='{w}'; pass --force to override)."
             )
             if args.json:
@@ -628,7 +659,7 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 _print_json(
                     {
                         "ok": False,
-                        "exit_code": 2,
+                        "exit_code": 1,
                         "released": False,
                         "reason": reason,
                         "message": err_msg,
@@ -637,7 +668,7 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 )
             else:
                 print(err_msg, file=sys.stderr)
-            return 2
+            return 1
         rescue_res = create_rescue_bundle(
             cfg,
             w,
@@ -658,7 +689,7 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 _print_json(
                     {
                         "ok": False,
-                        "exit_code": 2,
+                        "exit_code": 1,
                         "released": False,
                         "reason": reason,
                         "message": err_msg,
@@ -667,10 +698,18 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 )
             else:
                 print(err_msg, file=sys.stderr)
-            return 2
+            return 1
 
         # Release without adding to skip_targets.jsonl so rescue pools can pick up the target.
-        res = release_problem(cfg, w, pid, reason="", force=force)
+        res = release_problem(
+            cfg,
+            w,
+            pid,
+            reason="",
+            force=force,
+            breaks_at=breaks_at,
+            salvage=salvage,
+        )
         if args.json:
             _print_json(
                 {
@@ -704,13 +743,30 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
     if allow_transient and reason:
         if rel_supports_transient:
-            res = release_problem(cfg, w, pid, reason=reason, force=force, allow_transient=True)
+            res = release_problem(
+                cfg,
+                w,
+                pid,
+                reason=reason,
+                force=force,
+                allow_transient=True,
+                breaks_at=breaks_at,
+                salvage=salvage,
+            )
             msg = res.message
             if res.ok:
                 skip_added = f"[logged skip: {reason}]" in msg
         else:
             # Verify ownership and forward reason inside release_problem before logging any transient skip.
-            res = release_problem(cfg, w, pid, reason=reason, force=force)
+            res = release_problem(
+                cfg,
+                w,
+                pid,
+                reason=reason,
+                force=force,
+                breaks_at=breaks_at,
+                salvage=salvage,
+            )
             msg = res.message
             if res.ok:
                 skip_added = add_fleet_skip(cfg, pid, w, reason, allow_transient=True)
@@ -721,7 +777,15 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
                     elif f"[logged skip: {reason}]" not in msg:
                         msg += f" [logged skip: {reason}]"
     else:
-        res = release_problem(cfg, w, pid, reason=reason, force=force)
+        res = release_problem(
+            cfg,
+            w,
+            pid,
+            reason=reason,
+            force=force,
+            breaks_at=breaks_at,
+            salvage=salvage,
+        )
         msg = res.message
 
     if args.json:
@@ -803,6 +867,64 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 else:
                     print(msg, file=sys.stderr)
                 return RC_SKIP_TRANSIENT
+        # Verify symlink and lock ownership BEFORE mutating skip_targets.jsonl.
+        norm_w = ""
+        lk_path: Path | None = None
+        if args.worker:
+            try:
+                norm_w = normalize_worker_id(args.worker, allow_empty=True)
+            except ValueError as exc:
+                return _emit_cli_error(args, str(exc), rc=2)
+            if norm_w:
+                try:
+                    lk_path = ensure_contained_path(
+                        cfg.paths.claims_dir / f"{pid}.lock",
+                        cfg.paths.claims_dir,
+                        allow_missing=True,
+                    )
+                except ValueError as exc:
+                    return _emit_cli_error(args, str(exc), rc=2)
+                if is_link_or_junction(lk_path):
+                    return _emit_cli_error(
+                        args,
+                        f"Refusing to skip symlink/junction lock: {lk_path}",
+                        code="ownership_error",
+                        rc=RC_ALREADY_CLAIMED,
+                    )
+                if lk_path.is_file():
+                    try:
+                        lk_st = os.lstat(lk_path)
+                        lk_meta = read_lock_meta(lk_path)
+                    except FileNotFoundError:
+                        lk_st = None
+                        lk_meta = {}
+                    except (OSError, ValueError) as exc:
+                        return _emit_cli_error(
+                            args,
+                            f"LOCK_READ_ERROR: could not read claim lock for {pid}: {exc}",
+                            code="lock_read_error",
+                            rc=RC_ALREADY_CLAIMED,
+                        )
+                    lk_owner_raw = str(lk_meta.get("solver") or "").strip() if isinstance(lk_meta, dict) else ""
+                    try:
+                        lk_owner = normalize_worker_id(lk_owner_raw, allow_empty=True) if lk_owner_raw else ""
+                    except ValueError:
+                        lk_owner = lk_owner_raw
+                    if lk_owner and lk_owner != norm_w:
+                        return _emit_cli_error(
+                            args,
+                            f"OWNERSHIP_ERROR: refusing to skip {pid} owned by worker '{lk_owner}' (caller='{norm_w}').",
+                            code="ownership_error",
+                            rc=RC_ALREADY_CLAIMED,
+                        )
+                    if not lk_owner and lk_st is not None and norm_w != "overseer" and (time.time() - lk_st.st_mtime) <= 15.0:
+                        return _emit_cli_error(
+                            args,
+                            f"OWNERSHIP_ERROR: refusing to skip fresh ownerless lock {pid} (caller='{norm_w}').",
+                            code="ownership_error",
+                            rc=RC_ALREADY_CLAIMED,
+                        )
+
         added = add_fleet_skip(
             cfg,
             pid,
@@ -811,34 +933,17 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
             allow_transient=allow_transient,
         )
         released_lock = False
-        if args.worker:
+        if norm_w:
             try:
-                norm_w = normalize_worker_id(args.worker, allow_empty=True)
-            except ValueError:
-                norm_w = ""
-            if norm_w:
-                try:
-                    lk_path = ensure_contained_path(
-                        cfg.paths.claims_dir / f"{pid}.lock",
-                        cfg.paths.claims_dir,
-                        allow_missing=True,
-                    )
-                    if lk_path.is_file() and not is_link_or_junction(lk_path):
-                        lk_meta = read_lock_meta(lk_path)
-                        lk_owner_raw = str(lk_meta.get("solver") or "").strip()
-                        lk_owner = normalize_worker_id(lk_owner_raw, allow_empty=True) if lk_owner_raw else ""
-                        if not lk_owner or lk_owner == norm_w:
-                            rel_res = release_problem(cfg, norm_w, pid, reason=reason)
-                            released_lock = bool(rel_res.ok)
-                            if not released_lock and not lk_owner:
-                                lk_path.unlink(missing_ok=True)
-                                released_lock = True
-                except (OSError, ValueError):
-                    pass
-                try:
-                    _release_worker_desk_lease(cfg, norm_w, pid, reason=reason)
-                except Exception:
-                    pass
+                if lk_path is not None and lk_path.is_file() and not is_link_or_junction(lk_path):
+                    rel_res = release_problem(cfg, norm_w, pid, reason="")
+                    released_lock = bool(rel_res.ok)
+            except (OSError, ValueError):
+                pass
+            try:
+                _release_worker_desk_lease(cfg, norm_w, pid, reason=reason)
+            except Exception:
+                pass
         if args.json:
             _print_json({"problem": pid, "added": added, "released_lock": released_lock})
             return 0
@@ -902,6 +1007,21 @@ def _mark_refresher_started(cfg: FleetConfig, *, backend_name: str) -> None:
         pass
 
 
+def _clear_refresher_started(cfg: FleetConfig) -> None:
+    try:
+        hb_path = cfg.paths.heartbeats_dir / "refresher.json"
+        if not hb_path.is_file() or is_link_or_junction(hb_path):
+            return
+        raw = json.loads(hb_path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(raw, dict):
+            return
+        if "refresh_started_epoch" in raw:
+            raw.pop("refresh_started_epoch", None)
+            atomic_write_text(hb_path, json.dumps(raw) + "\n")
+    except (OSError, ValueError, TypeError):
+        pass
+
+
 def _write_refresher_heartbeat(
     cfg: FleetConfig,
     *,
@@ -920,7 +1040,7 @@ def _write_refresher_heartbeat(
             "backend": backend_name,
             "tree_counts": tree_counts or {},
             "root_counts": root_counts or {},
-            "last_error": last_error,
+            "last_error": redact_text_secrets(last_error) if last_error else "",
         }
         atomic_write_text(hb_path, json.dumps(payload) + "\n")
     except OSError:
@@ -1081,32 +1201,40 @@ def _cmd_refresher(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 )
                 print(f"[refresh] {res.elapsed_sec:.1f}s | tree={res.tree_counts} | root={res.root_counts}", flush=True)
             except KeyboardInterrupt:
+                _clear_refresher_started(cfg)
                 return 130
             except _RefresherStop:
-                return 143
+                _clear_refresher_started(cfg)
+                return 0
             except Exception as exc:
                 had_error = True
-                _write_refresher_heartbeat(cfg, backend_name=backend.name, last_error=str(exc))
-                print(f"[refresh] ERROR: {exc}", file=sys.stderr, flush=True)
+                safe_err = redact_text_secrets(str(exc))
+                _write_refresher_heartbeat(cfg, backend_name=backend.name, last_error=safe_err)
+                print(f"[refresh] ERROR: {safe_err}", file=sys.stderr, flush=True)
             if args.once:
                 return 1 if had_error else 0
             try:
                 sleep_deadline = time.monotonic() + interval
                 while True:
                     if should_stop_daemon(cfg, "refresher"):
+                        _clear_refresher_started(cfg)
                         return 0
                     remaining = sleep_deadline - time.monotonic()
                     if remaining <= 0.0:
                         break
                     time.sleep(min(0.5, remaining))
             except KeyboardInterrupt:
+                _clear_refresher_started(cfg)
                 return 130
             except _RefresherStop:
-                return 143
+                _clear_refresher_started(cfg)
+                return 0
     except KeyboardInterrupt:
+        _clear_refresher_started(cfg)
         return 130
     except _RefresherStop:
-        return 143
+        _clear_refresher_started(cfg)
+        return 0
     finally:
         _release_refresher_singleton_lock(lock_path, lock_token)
         if installed_sigterm and hasattr(signal, "SIGTERM"):
@@ -1146,10 +1274,9 @@ def _cmd_mcp(cfg: FleetConfig, args: argparse.Namespace) -> int:
     raw_token_file = getattr(args, "token_file", "") or ""
 
     if args.transport == "stdio":
-        if raw_argv_token.strip():
+        if raw_argv_token.strip() or raw_token_file.strip():
             print(
-                "WARNING: passing --token on the command line exposes secrets in process listings "
-                "and shell history; prefer LTS_MCP_TOKEN or --token-file instead.",
+                "[note] --token / --token-file are ignored under --transport stdio (auth tokens apply only to HTTP transport).",
                 file=sys.stderr,
             )
         if os.name == "nt" and sys.stdin is sys.__stdin__:
@@ -1161,18 +1288,46 @@ def _cmd_mcp(cfg: FleetConfig, args: argparse.Namespace) -> int:
             if not is_tty:
                 # Keep the RPC pipe private to the reader. On Windows Git can block
                 # on inherited stdin while the server is reading the next request.
-                dup_fd = os.dup(0)
-                with os.fdopen(dup_fd, "rb") as messages:
-                    with open(os.devnull, "rb") as null:
-                        os.dup2(null.fileno(), 0)
-                    try:
-                        return run_mcp_stdio(cfg, stdin=messages, role=role)
-                    finally:
-                        os.dup2(messages.fileno(), 0)
+                dup_fd: int | None = None
+                try:
+                    dup_fd = os.dup(0)
+                    messages = os.fdopen(dup_fd, "rb", buffering=0)
+                    dup_fd = None
+                except OSError as exc:
+                    if dup_fd is not None:
+                        try:
+                            os.close(dup_fd)
+                        except OSError:
+                            pass
+                    print(f"[warn] Could not isolate stdio handle ({exc}); falling back to direct stdin.", file=sys.stderr)
+                else:
+                    redirected = False
+                    with messages:
+                        try:
+                            with open(os.devnull, "rb") as null:
+                                os.dup2(null.fileno(), 0)
+                            redirected = True
+                            return run_mcp_stdio(cfg, stdin=messages, role=role)
+                        except OSError as exc:
+                            print(f"[warn] Could not isolate stdio handle ({exc}); falling back to direct stdin.", file=sys.stderr)
+                        finally:
+                            if redirected:
+                                try:
+                                    os.dup2(messages.fileno(), 0)
+                                except OSError:
+                                    pass
         return run_mcp_stdio(cfg, role=role)
 
     if args.port < 0 or args.port > 65535:
         print(f"ERROR: --port must be between 0 and 65535 (got {args.port}).", file=sys.stderr)
+        return 2
+
+    if not _is_loopback_host(args.host):
+        print(
+            f"ERROR: HTTP MCP transport is strictly loopback-only (127.0.0.1, localhost, ::1); "
+            f"refusing host {args.host!r}.",
+            file=sys.stderr,
+        )
         return 2
 
     try:
@@ -1185,72 +1340,17 @@ def _cmd_mcp(cfg: FleetConfig, args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    if not resolved_token and not _is_loopback_host(args.host):
-        print(
-            f"ERROR: refusing to start MCP HTTP server on non-loopback host {args.host!r} without an explicit token "
-            "(provide LTS_MCP_TOKEN or --token-file).",
-            file=sys.stderr,
-        )
-        return 2
-
     try:
-        server = FleetMcpHttpServer((args.host, args.port), cfg, token=resolved_token or "", role=role)
+        return run_mcp_http(
+            cfg,
+            host=args.host,
+            port=args.port,
+            token=resolved_token or "",
+            role=role,
+        )
     except (OSError, ValueError) as exc:
         print(f"ERROR: Could not start MCP HTTP server on {args.host}:{args.port}: {exc}", file=sys.stderr)
         return 2
-
-    print(f"MCP HTTP server listening: {server.base_url}/mcp (role={role})", flush=True)
-    if not resolved_token and getattr(server, "auth_token", ""):
-        print(
-            f"MCP HTTP ephemeral token (X-LTS-Token / Authorization: Bearer): {server.auth_token}",
-            flush=True,
-        )
-
-    prev_sigterm: Any = None
-    installed_sigterm = False
-    stop_flag = threading.Event()
-    done_flag = threading.Event()
-    stop_watcher: threading.Thread | None = None
-    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
-        def _watch_stop() -> None:
-            stop_flag.wait()
-            if not done_flag.is_set():
-                try:
-                    server.shutdown()
-                except Exception:
-                    pass
-
-        def _on_sigterm(_signum: int, _frame: Any) -> None:
-            stop_flag.set()
-
-        stop_watcher = threading.Thread(target=_watch_stop, name="lts-mcp-http-stop", daemon=True)
-        stop_watcher.start()
-        try:
-            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
-            installed_sigterm = True
-        except (OSError, ValueError):
-            installed_sigterm = False
-            done_flag.set()
-            stop_flag.set()
-            stop_watcher.join(timeout=1.0)
-            stop_watcher = None
-
-    try:
-        server.serve_forever(poll_interval=0.25)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        done_flag.set()
-        stop_flag.set()
-        if stop_watcher is not None:
-            stop_watcher.join(timeout=1.0)
-        server.server_close()
-        if installed_sigterm and hasattr(signal, "SIGTERM"):
-            try:
-                signal.signal(signal.SIGTERM, prev_sigterm)
-            except (OSError, ValueError):
-                pass
-    return 0
 
 
 def _cmd_inline(_cfg: FleetConfig, args: argparse.Namespace) -> int:
@@ -1519,20 +1619,26 @@ def _cmd_worker(cfg: FleetConfig, args: argparse.Namespace) -> int:
     action = args.worker_action
     if action == "cooldown":
         if not (args.until or "").strip() and (args.seconds <= 0 or args.seconds > 604800):
-            print(
-                f"ERROR: --seconds must be between 1 and 604800 when --until is not set (got {args.seconds}).",
-                file=sys.stderr,
+            return _emit_cli_error(
+                args,
+                f"--seconds must be between 1 and 604800 when --until is not set (got {args.seconds}).",
+                rc=2,
             )
-            return 2
-        rec = set_worker_cooldown(
-            cfg,
-            worker=args.worker or "",
-            pool=args.pool or "",
-            seconds=args.seconds,
-            until_utc=args.until or "",
-            reason=args.reason,
-            release_locks=not args.keep_claim,
-        )
+        reason_err = validate_cooldown_reason(args.reason)
+        if reason_err is not None:
+            return _emit_cli_error(args, reason_err, code="non_llm_cooldown", rc=2)
+        try:
+            rec = set_worker_cooldown(
+                cfg,
+                worker=args.worker or "",
+                pool=args.pool or "",
+                seconds=args.seconds,
+                until_utc=args.until or "",
+                reason=args.reason,
+                release_locks=not args.keep_claim,
+            )
+        except ValueError as exc:
+            return _emit_cli_error(args, str(exc), rc=2)
         if args.json:
             _print_json(rec)
             return 0
@@ -1798,11 +1904,33 @@ def _validate_compile_worker_opts(
     if not resolved_token and not _is_loopback_host(args.host):
         print(
             f"ERROR: refusing to bind {label} on non-loopback host {args.host!r} without an auth token. "
-            "Supply a non-empty token via --token-file, --token-stdin, or LTS_WORKER_TOKEN "
+            "Supply a token (>= 16 chars) via --token-file, --token-stdin, or LTS_WORKER_TOKEN "
             "(or bind to 127.0.0.1 over an SSH tunnel).",
             file=sys.stderr,
         )
         return None
+    if resolved_token and len(resolved_token) < 16:
+        if not _is_loopback_host(args.host):
+            print(
+                f"ERROR: auth token for non-loopback {label} bind {args.host!r} must be at least 16 characters.",
+                file=sys.stderr,
+            )
+            return None
+        print(
+            f"WARNING: auth token for loopback {label} is shorter than 16 characters; use a stronger token.",
+            file=sys.stderr,
+        )
+    tf_raw = (getattr(args, "token_file", "") or "").strip()
+    if tf_raw and os.name != "nt":
+        try:
+            tf_mode = os.stat(Path(tf_raw).expanduser()).st_mode
+            if tf_mode & 0o044:
+                print(
+                    f"WARNING: --token-file {tf_raw!r} is readable by group/others; run chmod 600.",
+                    file=sys.stderr,
+                )
+        except OSError:
+            pass
 
     if args.max_slots is not None and (args.max_slots < 1 or args.max_slots > MAX_WORKERS):
         print(f"ERROR: --max-slots must be between 1 and {MAX_WORKERS} (got {args.max_slots}).", file=sys.stderr)
@@ -2012,6 +2140,8 @@ def _cmd_node(cfg: FleetConfig, args: argparse.Namespace) -> int:
             tmpfs=tmpfs,
             exec_guard=exec_guard,
             lsp_pool=lsp_pool,
+            lean_threads=opts["lean_threads"] if opts["lean_threads"] is not None else 1,
+            lean_memory_mb=opts["lean_memory_mb"] if opts["lean_memory_mb"] is not None else 4096,
         )
     except (ValueError, OSError) as exc:
         print(f"ERROR: Invalid node runtime configuration: {exc}", file=sys.stderr)
@@ -2116,8 +2246,6 @@ def _cmd_node(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
 
 def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
-    import shlex
-
     from .armada.auth import ArmadaAuthManager
     from .armada.contracts import SERVER_DESK_LEASE_CAP, VALID_NODE_SCOPES, ArmadaError, validate_node_id
     from .armada.findings import FindingsLedger
@@ -2130,6 +2258,17 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
     db_path = cfg.paths.armada_db_file
     pid_file = cfg.paths.claims_dir / "armada_coordinator.pid"
     armada_cfg = cfg.armada_config
+
+    def _armada_db_has_symlink() -> bool:
+        for cand in (
+            db_path.parent,
+            db_path,
+            db_path.with_name(db_path.name + "-wal"),
+            db_path.with_name(db_path.name + "-shm"),
+        ):
+            if is_link_or_junction(cand):
+                return True
+        return False
 
     def _emit_err(msg: str, *, code: str = "error", rc: int = 1) -> int:
         if getattr(args, "json", False):
@@ -2160,10 +2299,11 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 code="token_required",
                 rc=2,
             )
-        if is_link_or_junction(db_path) or is_link_or_junction(db_path.parent):
+        if _armada_db_has_symlink():
             return _emit_err(f"Refusing symlink/junction Armada database path: {db_path}", code="invalid_path", rc=2)
         stop_event = threading.Event()
         prev_signals: list[tuple[int, Any]] = []
+        own_token = uuid.uuid4().hex
 
         def _handle_sig(_signum: int, _frame: Any) -> None:
             stop_event.set()
@@ -2189,31 +2329,35 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
                         except (ValueError, OSError):
                             pass
                     srv.start()
+                    ephemeral_tok = str(getattr(srv, "_admin_token", "") or "") if not admin_token else ""
                     pid_meta = {
                         "pid": os.getpid(),
+                        "boot_id": host_boot_id(),
+                        "proc_start": process_start_id(os.getpid()),
                         "start_id": process_start_id(os.getpid()),
+                        "token": own_token,
                         "host": srv.bound_host,
                         "port": srv.bound_port,
                         "url": srv.base_url,
                     }
                     atomic_write_text(pid_file, json.dumps(pid_meta, indent=2) + "\n", mode=0o600)
                     if args.json:
-                        _print_json(
-                            {
-                                "ok": True,
-                                "url": srv.base_url,
-                                "host": srv.bound_host,
-                                "port": srv.bound_port,
-                                "pid": os.getpid(),
-                            }
-                        )
+                        out_up: dict[str, Any] = {
+                            "ok": True,
+                            "url": srv.base_url,
+                            "host": srv.bound_host,
+                            "port": srv.bound_port,
+                            "pid": os.getpid(),
+                        }
+                        if ephemeral_tok and _is_loopback_host(srv.bound_host):
+                            out_up["admin_token"] = ephemeral_tok
+                        _print_json(out_up)
                     else:
-                        print(f"=== Armada Coordinator ===", flush=True)
+                        print("=== Armada Coordinator (experimental multi-host enrollment) ===", flush=True)
                         print(f"Listening: {srv.base_url}", flush=True)
-                        if not admin_token and _is_loopback_host(srv.bound_host):
+                        if ephemeral_tok and _is_loopback_host(srv.bound_host):
                             print(
-                                "Auth:      ephemeral loopback admin token generated "
-                                "(set LTS_ARMADA_ADMIN_TOKEN or --token-file to pin)",
+                                f"Auth:      ephemeral loopback admin token (X-LTS-Token): {ephemeral_tok}",
                                 flush=True,
                             )
                         else:
@@ -2234,8 +2378,11 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
                     except Exception:
                         pass
                     try:
-                        pid_file.unlink(missing_ok=True)
-                    except OSError:
+                        if pid_file.is_file() and not is_link_or_junction(pid_file):
+                            cur_meta = json.loads(pid_file.read_text(encoding="utf-8"))
+                            if isinstance(cur_meta, dict) and cur_meta.get("token") == own_token:
+                                pid_file.unlink(missing_ok=True)
+                    except (OSError, ValueError):
                         pass
         except (ArmadaError, OSError, ValueError) as exc:
             return _emit_err(str(exc), code=getattr(exc, "error_code", "coordinator_error"), rc=1)
@@ -2253,7 +2400,8 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
         except (OSError, ValueError):
             meta = {}
         pid = meta.get("pid") if isinstance(meta, dict) else None
-        start_id = str(meta.get("start_id") or "") if isinstance(meta, dict) else ""
+        rec_boot = str(meta.get("boot_id") or "") if isinstance(meta, dict) else ""
+        rec_start = str(meta.get("proc_start") or meta.get("start_id") or "") if isinstance(meta, dict) else ""
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
             pid_file.unlink(missing_ok=True)
             res = {"ok": True, "status": "stale_pid_removed", "stopped": False}
@@ -2262,7 +2410,7 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
             else:
                 print("Removed stale Armada coordinator PID file.")
             return 0
-        if not pid_is_alive(pid) or (start_id and process_start_id(pid) not in ("", start_id)):
+        if not pid_is_alive(pid):
             pid_file.unlink(missing_ok=True)
             res = {"ok": True, "status": "stale_pid_removed", "stopped": False, "pid": pid}
             if args.json:
@@ -2270,7 +2418,16 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
             else:
                 print(f"Removed stale Armada coordinator PID file (pid={pid}).")
             return 0
-        stopped = terminate_process_tree(pid, expected_start_id=start_id, grace_sec=3.0)
+        # Fail closed when boot_id or proc_start cannot be verified against the live process.
+        cur_boot = host_boot_id()
+        cur_start = process_start_id(pid)
+        if not rec_boot or not rec_start or not cur_start or (cur_boot and rec_boot != cur_boot) or cur_start != rec_start:
+            return _emit_err(
+                f"Refusing to terminate pid={pid}: missing or mismatched boot_id/proc_start identity in {pid_file}.",
+                code="identity_unverified",
+                rc=1,
+            )
+        stopped = terminate_process_tree(pid, expected_start_id=rec_start, grace_sec=3.0)
         if stopped:
             pid_file.unlink(missing_ok=True)
         res = {"ok": bool(stopped), "status": "stopped" if stopped else "stop_failed", "stopped": bool(stopped), "pid": pid}
@@ -2283,28 +2440,42 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if action == "status":
         role = str(armada_cfg.get("role") or "standalone").strip().lower() or "standalone"
         node_id = str(armada_cfg.get("node_id") or "local").strip() or "local"
+        if _armada_db_has_symlink():
+            return _emit_err(f"Refusing symlink/junction Armada database path: {db_path}", code="invalid_path", rc=2)
         nodes: list[dict[str, Any]] = []
         quota_groups: list[dict[str, Any]] = []
         active_claims_count = 0
         desk_leases_active = 0
-        waves_count = 0
+        waves_summary: dict[str, Any] = {"total": 0, "by_stage": {}}
         sync_seq = 0
-        if db_path.is_file() and not is_link_or_junction(db_path):
-            with ArmadaStore(db_path) as store:
+        now_iso = utc_now_iso()
+        if db_path.is_file():
+            with ArmadaStore(db_path, read_only=True) as store:
                 for node in store.list_nodes(include_revoked=False):
                     n = dict(node)
                     n.pop("token_hash", None)
                     nodes.append(n)
-                quota_groups = ProviderPoolManager(store).list_quota_groups(expire_elapsed=True)
+                quota_groups = ProviderPoolManager(store).list_quota_groups(expire_elapsed=False)
                 with store.transaction(immediate=False) as conn:
-                    r_cl = conn.execute("SELECT COUNT(*) AS cnt FROM claims WHERE status = 'active'").fetchone()
+                    r_cl = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM claims WHERE status = 'active' AND lease_expires_at > ?",
+                        (now_iso,),
+                    ).fetchone()
                     active_claims_count = int(r_cl["cnt"]) if r_cl is not None else 0
-                    r_dl = conn.execute("SELECT COUNT(*) AS cnt FROM desk_leases WHERE state = 'active'").fetchone()
+                    r_dl = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM desk_leases WHERE state = 'active' AND expires_at > ?",
+                        (now_iso,),
+                    ).fetchone()
                     desk_leases_active = int(r_dl["cnt"]) if r_dl is not None else 0
-                    r_wv = conn.execute("SELECT COUNT(*) AS cnt FROM wave_batches").fetchone()
-                    waves_count = int(r_wv["cnt"]) if r_wv is not None else 0
                     r_sq = conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bus_events").fetchone()
                     sync_seq = int(r_sq["max_seq"]) if r_sq is not None else 0
+                waves = WaveMergeWatcher(store).list_waves()
+                by_stage: dict[str, int] = {}
+                for w in waves:
+                    st = str(w.get("stage") or "unknown")
+                    by_stage[st] = by_stage.get(st, 0) + 1
+                waves_summary = {"total": len(waves), "by_stage": by_stage}
+        waves_count = waves_summary["total"]
         active = bool(armada_cfg.get("enabled", False) or role != "standalone" or len(nodes) >= 2)
         rep = {
             "ok": True,
@@ -2316,8 +2487,10 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
             "active_claims_count": active_claims_count,
             "desk_leases_active": desk_leases_active,
             "desk_leases_cap": SERVER_DESK_LEASE_CAP,
+            "desk_leases": {"active": desk_leases_active, "cap": SERVER_DESK_LEASE_CAP},
             "quota_groups": quota_groups,
             "waves_count": waves_count,
+            "waves_summary": waves_summary,
             "sync_seq": sync_seq,
         }
         if args.json:
@@ -2337,10 +2510,15 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
         for s_item in (args.scopes or []):
             raw_scopes.extend(part.strip() for part in str(s_item).split(",") if part.strip())
         if not raw_scopes:
-            raw_scopes = [norm_role] if norm_role in VALID_NODE_SCOPES else ["solver_host"]
+            if norm_role == "virtual_plugin":
+                raw_scopes = ["compute_node"]
+            elif norm_role in VALID_NODE_SCOPES:
+                raw_scopes = [norm_role]
+            else:
+                raw_scopes = ["solver_host"]
         if args.ttl_sec < 60 or args.ttl_sec > 86400:
             return _emit_err("--ttl-sec must be between 60 and 86400.", code="invalid_ttl", rc=2)
-        if is_link_or_junction(db_path) or is_link_or_junction(db_path.parent):
+        if _armada_db_has_symlink():
             return _emit_err(f"Refusing symlink/junction Armada database path: {db_path}", code="invalid_path", rc=2)
         try:
             with ArmadaStore(db_path) as store:
@@ -2353,17 +2531,26 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 )
         except (ArmadaError, ValueError) as exc:
             return _emit_err(str(exc), code=getattr(exc, "error_code", "invalid_request"), rc=2)
-        coord_url = str(armada_cfg.get("coordinator_url") or "").strip()
-        cmd_parts = ["lts-fleet", "node", "--node-id", issued["node_id"], "--join-code", issued["code"]]
-        if coord_url:
-            cmd_parts.extend(["--coordinator", coord_url])
-        out = {"ok": True, **issued, "enroll_cmd": shlex.join(cmd_parts)}
+        # Do not emit an argv join-code command; multi-host node enrollment is experimental.
+        enroll_note = (
+            "Experimental: multi-host Armada node enrollment is not yet wired into "
+            "`lts-fleet node`; store the one-time join code securely (never pass secrets on argv)."
+        )
+        out = {
+            "ok": True,
+            "experimental": True,
+            **issued,
+            "enroll_note": enroll_note,
+        }
         if args.json:
             _print_json(out)
         else:
-            print(f"Join code issued for {out['node_id']} (role={out['role']}, expires={out['expires_at']}):")
+            print(
+                f"[EXPERIMENTAL] Join code issued for {out['node_id']} "
+                f"(role={out['role']}, scopes={','.join(out['scopes'])}, expires={out['expires_at']}):"
+            )
             print(f"  code: {out['code']}")
-            print(f"  cmd:  {out['enroll_cmd']}")
+            print(f"  note: {enroll_note}")
         return 0
 
     if action == "revoke-node":
@@ -2407,7 +2594,7 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if action == "nodes":
         nodes_out: list[dict[str, Any]] = []
         if db_path.is_file() and not is_link_or_junction(db_path):
-            with ArmadaStore(db_path) as store:
+            with ArmadaStore(db_path, read_only=True) as store:
                 for node in store.list_nodes(include_revoked=bool(args.include_revoked)):
                     clean = dict(node)
                     clean.pop("token_hash", None)
@@ -2429,7 +2616,7 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
         findings_out: list[dict[str, Any]] = []
         try:
             if db_path.is_file() and not is_link_or_junction(db_path):
-                with ArmadaStore(db_path) as store:
+                with ArmadaStore(db_path, read_only=True) as store:
                     findings_out = FindingsLedger(store).list_findings(
                         root_id=str(args.root_id or ""),
                         state=str(args.state or ""),
@@ -2453,7 +2640,7 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
         waves_out: list[dict[str, Any]] = []
         try:
             if db_path.is_file() and not is_link_or_junction(db_path):
-                with ArmadaStore(db_path) as store:
+                with ArmadaStore(db_path, read_only=True) as store:
                     waves_out = WaveMergeWatcher(store).list_waves(
                         root_id=str(args.root_id or ""),
                         stage=str(args.stage or ""),
@@ -2471,6 +2658,213 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
                     f"members={len(w.get('members') or [])} ref={w.get('pr_or_batch_ref', '')}"
                 )
         return 0
+
+    return 2
+
+
+def _cmd_wedge(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    from . import wedge
+
+    def _fail(msg: str, *, code: str = "wedge_error", rc: int = 1) -> int:
+        if getattr(args, "json", False):
+            _print_json({"ok": False, "error": code, "message": msg})
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        return rc
+
+    try:
+        action = args.wedge_action
+        if action == "status":
+            problem = str(args.problem or "").strip()
+            if problem:
+                dossier = wedge.load_wedge_dossier(cfg, problem)
+                if args.json:
+                    _print_json({"ok": True, "dossier": dossier})
+                elif not dossier["exists"]:
+                    print(f"No wedge dossier for {dossier['problem_id']}.")
+                else:
+                    print(
+                        f"Wedge {dossier['problem_id']}: cycle={dossier['latest_cycle_id'] or '(none)'} "
+                        f"phase={dossier['current_phase'] or '(none)'} "
+                        f"closed={dossier['cycle_closed']} "
+                        f"recon={len(dossier['recon_entries'])}"
+                    )
+                return 0
+            active = wedge.list_active_wedges(cfg)
+            if args.json:
+                _print_json({"ok": True, "active": active})
+            elif not active:
+                print("No active wedge dossiers.")
+            else:
+                for item in active:
+                    print(
+                        f"  {item['problem_id']} | cycle={item['latest_cycle_id']} "
+                        f"| phase={item['current_phase']} | closed={item['cycle_closed']} "
+                        f"| recon={item['recon_count']}"
+                    )
+            return 0
+
+        if action == "detect":
+            res = wedge.detect_wedge_triggers(cfg)
+            if args.json:
+                _print_json({"ok": True, **res})
+            else:
+                print(
+                    f"Gridlock triggered: {res['gridlock_triggered']} "
+                    f"(pools={len(res['gridlock_pools'])}, nominated={len(res['nominated_targets'])})"
+                )
+                for p in res["gridlock_pools"]:
+                    print(
+                        f"  pool={p['pool']} idle={p['idle_count']} "
+                        f"workers={','.join(p['idle_workers'])} reasons={','.join(p['reasons'])}"
+                    )
+                for n in res["nominated_targets"][:10]:
+                    print(
+                        f"  nom={n['problem_id']} score={n['priority_score']} "
+                        f"reasons={','.join(n['reasons'])}"
+                    )
+            return 0
+
+        if action == "open":
+            workers: list[str] = []
+            for raw_item in args.workers or []:
+                for part in str(raw_item).split(","):
+                    cleaned = part.strip()
+                    if cleaned:
+                        workers.append(cleaned)
+            res = wedge.open_wedge_dossier(
+                cfg,
+                str(args.problem),
+                trigger_kind=str(args.trigger_kind),
+                triggered_by=str(args.triggered_by),
+                workers=workers,
+                reason=str(args.reason or ""),
+            )
+            if args.json:
+                _print_json(res)
+            else:
+                assigns = ", ".join(f"{a['worker']}:{a['lens']}" for a in res["assignments"])
+                print(f"Opened wedge {res['problem_id']} cycle={res['cycle_id']} ({assigns})")
+            return 0
+
+        if action == "recon":
+            res = wedge.record_wedge_recon(
+                cfg,
+                str(args.problem),
+                worker=str(args.worker),
+                lens=str(args.lens),
+                entry_point=str(args.entry_point),
+                why_prior_attempts_broke=str(args.why_broke),
+                proposed_wedge=str(args.proposed_wedge),
+                evidence=str(args.evidence),
+                cycle_id=str(args.cycle_id or ""),
+            )
+            if args.json:
+                _print_json(res)
+            else:
+                print(
+                    f"Recorded recon for {res['problem_id']} cycle={res['cycle_id']} "
+                    f"worker={res['worker']} lens={res['lens']} (count={res['entry_count']})"
+                )
+            return 0
+
+        if action == "synthesize":
+            try:
+                seams = json.loads(str(args.seams_json), parse_constant=reject_json_constant)
+            except (json.JSONDecodeError, ValueError) as exc:
+                return _fail(f"Invalid --seams-json: {exc}", code="invalid_argument", rc=2)
+            if not isinstance(seams, list):
+                return _fail("--seams-json must decode to a JSON list of seam objects.", code="invalid_argument", rc=2)
+            res = wedge.record_wedge_synthesis(
+                cfg,
+                str(args.problem),
+                overseer=str(args.overseer),
+                seams=seams,
+                rationale=str(args.rationale or ""),
+                cycle_id=str(args.cycle_id or ""),
+            )
+            if args.json:
+                _print_json(res)
+            else:
+                print(
+                    f"Recorded synthesis for {res['problem_id']} cycle={res['cycle_id']} "
+                    f"(seams={len(res['seams'])})"
+                )
+            return 0
+
+        if action == "outcome":
+            res = wedge.record_wedge_outcome(
+                cfg,
+                str(args.problem),
+                worker=str(args.worker),
+                status=str(args.status),
+                summary=str(args.summary),
+                artifact=str(args.artifact or ""),
+                breaks_at=str(args.breaks_at or ""),
+                salvage=str(args.salvage or ""),
+                cycle_id=str(args.cycle_id or ""),
+            )
+            if args.json:
+                _print_json(res)
+            else:
+                print(
+                    f"Closed wedge {res['problem_id']} cycle={res['cycle_id']} "
+                    f"status={res['status']} attempt_note_written={res['attempt_note_written']}"
+                )
+            return 0
+    except ValueError as exc:
+        msg = str(exc)
+        is_state = any(
+            tok in msg.lower()
+            for tok in ("cooldown", "already open", "cycle_id", "stale", "active cycle", "not open", "closed")
+        )
+        return _fail(msg, code="wedge_conflict" if is_state else "invalid_argument", rc=1 if is_state else 2)
+    except (RuntimeError, OSError) as exc:
+        return _fail(str(exc), code="wedge_runtime_error", rc=1)
+
+    return 2
+
+
+def _cmd_safety_triggers(cfg: FleetConfig, args: argparse.Namespace) -> int:
+    from . import safety_triggers
+
+    def _fail(msg: str, *, code: str = "safety_triggers_error", rc: int = 1) -> int:
+        if getattr(args, "json", False):
+            _print_json({"ok": False, "error": code, "message": msg})
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        return rc
+
+    try:
+        action = args.st_action
+        if action == "list":
+            rules = safety_triggers.load_effective_safety_triggers(cfg)
+            if args.json:
+                _print_json({"ok": True, "triggers": rules, "count": len(rules)})
+            elif not rules:
+                print("No active safety triggers.")
+            else:
+                for r in rules:
+                    print(
+                        f"  [{r['scope']}] {r['target_id']} | {r['harness']}/{r['model']} "
+                        f"| type={r['trigger_type']} | hits={r['incident_count']} "
+                        f"| ttl={r['ttl_days']} | source={r.get('source', '')} | {r['updated_utc']}"
+                    )
+            return 0
+
+        if action == "export-metadata":
+            metadata = safety_triggers.export_safety_trigger_metadata(cfg)
+            if args.json:
+                _print_json({"ok": True, "metadata": metadata, "count": len(metadata)})
+            elif not metadata:
+                print("No local safety-trigger metadata to export.")
+            else:
+                print(json.dumps(metadata, indent=2))
+            return 0
+    except ValueError as exc:
+        return _fail(str(exc), code="invalid_argument", rc=2)
+    except (RuntimeError, OSError) as exc:
+        return _fail(str(exc), code="safety_triggers_runtime_error", rc=1)
 
     return 2
 
@@ -2992,13 +3386,11 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
             payload_dict: dict[str, Any] | None = None
             if args.payload:
                 try:
-                    parsed = json.loads(args.payload)
+                    parsed = json.loads(args.payload, parse_constant=reject_json_constant)
                 except (json.JSONDecodeError, ValueError) as exc:
-                    print(f"ERROR: --payload must be valid JSON ({exc}).", file=sys.stderr)
-                    return 2
+                    return _emit_cli_error(args, f"--payload must be valid finite JSON ({exc}).", rc=2)
                 if not isinstance(parsed, dict):
-                    print("ERROR: --payload must be a JSON object.", file=sys.stderr)
-                    return 2
+                    return _emit_cli_error(args, "--payload must be a JSON object.", rc=2)
                 payload_dict = parsed
             rec = publish_bus_event(
                 cfg,
@@ -3129,7 +3521,9 @@ def _cmd_overseer(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
 
 def _cmd_inbox(cfg: FleetConfig, args: argparse.Namespace) -> int:
-    w = normalize_worker_id(args.worker)
+    w = _validate_known_worker(cfg, args.worker)
+    if w is None:
+        return _emit_cli_error(args, f"Unknown worker {args.worker!r} (configured: {', '.join(cfg.worker_names)}).", rc=2) if getattr(args, "json", False) else 2
     if args.action == "ack":
         msg_ids = args.ids if getattr(args, "ids", None) else None
         n = ack_inbox(cfg, w, msg_ids=msg_ids)
@@ -3240,12 +3634,26 @@ def _cmd_up(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
 def _cmd_down(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
-        print("ERROR: --timeout must be a finite number strictly greater than 0.", file=sys.stderr)
-        return 2
+        return _emit_cli_error(args, "--timeout must be a finite number strictly greater than 0.", rc=2)
+    stop_all_aux = bool(getattr(args, "all", False)) and args.only == "all"
     rep = down_fleet(cfg, only=args.only, timeout_sec=args.timeout)
+    ov_rep: dict[str, Any] | None = None
+    pool_rep: dict[str, Any] | None = None
+    overall_ok = bool(rep["ok"])
+    if stop_all_aux:
+        from .harnesses.dispatch import stop_all_pool_workers
+
+        ov_rep = stop_harness_overseer(cfg, timeout_sec=args.timeout)
+        pool_rep = stop_all_pool_workers(cfg, timeout_sec=args.timeout)
+        overall_ok = overall_ok and bool(ov_rep.get("ok", True)) and bool(pool_rep.get("ok", True))
     if args.json:
-        _print_json(rep)
-        return 0 if rep["ok"] else 1
+        out = dict(rep)
+        out["ok"] = overall_ok
+        if stop_all_aux:
+            out["overseers"] = ov_rep
+            out["pool_workers"] = pool_rep
+        _print_json(out)
+        return 0 if overall_ok else 1
     for d in rep["daemons"]:
         if d["ok"]:
             tag = "STOPPED" if d["status"] == "stopped" else "ALREADY_STOPPED"
@@ -3254,7 +3662,21 @@ def _cmd_down(cfg: FleetConfig, args: argparse.Namespace) -> int:
             print(f"  [{tag:15s}] {d['name']:12s}{pid_note}{stale_note}")
         else:
             print(f"  [STOP_FAILED    ] {d['name']:12s} {d.get('error', '')}", file=sys.stderr)
-    return 0 if rep["ok"] else 1
+    if stop_all_aux and ov_rep is not None:
+        for o in ov_rep.get("overseers") or []:
+            st = str(o.get("status") or "").upper()
+            pid_note = f" pid={o['pid']}" if o.get("pid") else ""
+            err_note = f" {o['error']}" if o.get("error") else ""
+            stream = sys.stdout if o.get("ok", True) else sys.stderr
+            print(f"  [{st:15s}] overseer:{o.get('harness', '?')}{pid_note}{err_note}", file=stream)
+    if stop_all_aux and pool_rep is not None:
+        for w in pool_rep.get("workers") or []:
+            st = str(w.get("status") or "").upper()
+            pid_note = f" pid={w['pid']}" if w.get("pid") else ""
+            err_note = f" {w['error']}" if w.get("error") else ""
+            stream = sys.stdout if w.get("ok", True) else sys.stderr
+            print(f"  [{st:15s}] pool:{w.get('pool')}/worker-{w.get('worker')}{pid_note}{err_note}", file=stream)
+    return 0 if overall_ok else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3276,7 +3698,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--handle", default="", help="GitHub handle")
     p_init.add_argument("--aggressiveness", choices=("quiet", "balanced", "max"), default="")
     p_init.add_argument("--workers", type=int, default=0)
-    p_init.add_argument("--submitters", type=int, default=0)
+    p_init.add_argument(
+        "--submitters",
+        type=_parse_submitters_arg,
+        default=None,
+        help=f"Background submitter count (1..{MAX_SUBMITTERS} or 'auto'; default: auto)",
+    )
     p_init.add_argument("--harness", choices=VALID_HARNESSES, default="", help="Primary agent harness for default pool")
     p_init.add_argument("--model", default="", help="Model name for default worker pool")
     p_init.add_argument("--tier", choices=VALID_POOL_TIERS, default="", help="Target queue tier for default worker pool")
@@ -3287,8 +3714,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--generate-ssh-key", action="store_true")
 
     # doctor
-    p_doc = sub.add_parser("doctor", help="Preflight health check for OS, toolchain, repos, and config")
+    p_doc = sub.add_parser("doctor", help="Preflight health check for OS, toolchain, repos, and config (offline by default)")
     p_doc.add_argument("--fix", action="store_true", help="Apply safe automatic workspace repairs while checking")
+    p_doc.add_argument("--online", action="store_true", help="Opt in to live network checks (GitHub auth / backend reachability)")
 
     # repair
     p_rep = sub.add_parser("repair", help="Safely fix or clean up partial, interrupted, or broken workspace state")
@@ -3317,9 +3745,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dn = sub.add_parser(
         "down",
-        help="Stop managed background daemon(s) (use `lts-fleet pool down` for CLI pool/overseer workers)",
+        help="Stop managed core background daemon(s) (pass --all to also stop CLI overseers and pool workers)",
     )
     p_dn.add_argument("--only", choices=("all", "refresher", "submitter", "hygiene"), default="all")
+    p_dn.add_argument(
+        "--all",
+        action="store_true",
+        help="Also stop running CLI overseers and CLI solver pool workers (pool_*.json)",
+    )
     p_dn.add_argument("--timeout", type=float, default=5.0, help="Graceful shutdown wait seconds before kill")
     p_dn.add_argument("--json", action="store_true")
 
@@ -3332,7 +3765,7 @@ def build_parser() -> argparse.ArgumentParser:
     # discover
     p_disc = sub.add_parser("discover", help="Refresh or query sharded shallow-tree and direct-root queues")
     p_disc.add_argument("action", choices=("next", "refresh"))
-    p_disc.add_argument("--mode", choices=("tree", "root", "all"), default="tree")
+    p_disc.add_argument("--mode", choices=("auto", "tree", "root", "both", "all", "rescue"), default="tree")
     p_disc.add_argument("--worker", default="")
     p_disc.add_argument("--tier", default="all")
     p_disc.add_argument("--top", type=int, default=10)
@@ -3358,6 +3791,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--proof-path", default="", help="Optional partial .lean file path for --rescue")
     p_cl.add_argument("--attempted-notes", default="", help="Concise notes on attempted strategies for --rescue")
     p_cl.add_argument("--diagnostics", default="", help="Optional compiler diagnostic tail for --rescue")
+    p_cl.add_argument("--breaks-at", default="", help="Optional exact lemma/step where the attempt stalled")
+    p_cl.add_argument("--salvage", default="", help="Optional verified partial facts or helper names worth reusing")
     p_cl.add_argument("--allow-transient", action="store_true", help="Allow logging transient failure reason to skip_targets.jsonl")
     p_cl.add_argument("--json", action="store_true")
 
@@ -3371,6 +3806,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--proof-path", default="", help="Optional partial .lean file path for --rescue")
     p_rel.add_argument("--attempted-notes", default="", help="Concise notes on attempted strategies for --rescue")
     p_rel.add_argument("--diagnostics", default="", help="Optional compiler diagnostic tail for --rescue")
+    p_rel.add_argument("--breaks-at", default="", help="Optional exact lemma/step where the attempt stalled")
+    p_rel.add_argument("--salvage", default="", help="Optional verified partial facts or helper names worth reusing")
     p_rel.add_argument("--allow-transient", action="store_true", help="Allow logging transient failure reason to skip_targets.jsonl")
     p_rel.add_argument("--json", action="store_true")
 
@@ -3396,7 +3833,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inl.add_argument("--reduction", required=True, help="Path to root reduction/combining .lean file")
     p_inl.add_argument("--helpers", nargs="+", required=True, help="Ordered path(s) to verified helper proof .lean files")
     p_inl.add_argument("--out", default="", help="Optional output file path (written atomically)")
-    p_inl.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_INLINED_BYTES, help="Max assembled byte size (default: 491520)")
+    p_inl.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_INLINED_BYTES, help=f"Max assembled byte size (default: {DEFAULT_MAX_INLINED_BYTES})")
     p_inl.add_argument("--required-import", default="", help="Optional required import pinned to line 1")
     p_inl.add_argument("--json", action="store_true")
 
@@ -3453,7 +3890,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hyg.add_argument("--json", action="store_true", help="Emit JSON snapshot output (with --once)")
 
     # mcp server
-    p_mcp = sub.add_parser("mcp", help="Run the shared JSON-RPC 2.0 MCP tool server (stdio or loopback HTTP)")
+    p_mcp = sub.add_parser("mcp", help="Run the shared lefttosolve-fleet JSON-RPC 2.0 MCP server (stdio or loopback HTTP)")
     p_mcp.add_argument("--transport", choices=("stdio", "http"), default="stdio", help="MCP transport mode (default: stdio)")
     p_mcp.add_argument("--host", default="127.0.0.1", help="Loopback host for HTTP transport (default: 127.0.0.1)")
     p_mcp.add_argument("--port", type=int, default=8766, help="Loopback port for HTTP transport (default: 8766)")
@@ -3471,7 +3908,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--role",
         choices=("all", "solver", "overseer"),
         default="all",
-        help="Optional MCP tool role scope (default: all)",
+        help="MCP tool scope: 'solver' (allowlisted solver + read-only tools with sub-action guards), 'overseer'/'all' (full toolset; default: all)",
     )
 
     # compile-worker server
@@ -3541,20 +3978,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_nd.add_argument("--lsp-min-free-gb", type=float, default=None, help="Minimum free GiB RAM required for LSP queries")
 
     # armada coordinator management
-    p_arm = sub.add_parser("armada", help="Manage Armada multi-node coordinator, nodes, findings, and waves")
+    p_arm = sub.add_parser("armada", help="Manage Armada coordinator, nodes, findings, and waves (multi-host enrollment is experimental)")
     arm_sub = p_arm.add_subparsers(dest="armada_action", required=True)
-    p_arm_up = arm_sub.add_parser("up", help="Start the Armada coordinator HTTP server")
+    p_arm_up = arm_sub.add_parser("up", help="Start the Armada coordinator HTTP server in the foreground")
     p_arm_up.add_argument("--host", default=None, help="Bind host (defaults to armada.listen_host)")
     p_arm_up.add_argument("--port", type=int, default=None, help=f"Bind port (defaults to armada.listen_port / {DEFAULT_ARMADA_PORT})")
     p_arm_up.add_argument("--token-file", default="", help="Read LTS_ARMADA_ADMIN_TOKEN from a file")
     p_arm_up.add_argument("--token-stdin", action="store_true", help="Read LTS_ARMADA_ADMIN_TOKEN from stdin")
-    p_arm_up.add_argument("--foreground", action="store_true", help="Run coordinator in foreground")
+    p_arm_up.add_argument("--foreground", action="store_true", help="Run coordinator in foreground (default and only mode)")
     p_arm_up.add_argument("--json", action="store_true")
     p_arm_dn = arm_sub.add_parser("down", help="Stop the running Armada coordinator process")
     p_arm_dn.add_argument("--json", action="store_true")
     p_arm_st = arm_sub.add_parser("status", help="Show Armada coordinator topology and lease status")
     p_arm_st.add_argument("--json", action="store_true")
-    p_arm_add = arm_sub.add_parser("add-node", help="Issue a one-time join code for a new Armada node")
+    p_arm_add = arm_sub.add_parser("add-node", help="[EXPERIMENTAL] Issue a one-time join code for a new Armada node")
     p_arm_add.add_argument("--node-id", required=True, help="Node identifier")
     p_arm_add.add_argument("--role", default="solver_host", help="Node role (default: solver_host)")
     p_arm_add.add_argument("--scopes", action="append", default=None, help="Token scope(s), comma-separated or repeatable")
@@ -3609,13 +4046,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_wk_ls.add_argument("--json", action="store_true")
 
     # harness detect / register
-    p_har = sub.add_parser("harness", help="Detect installed agent harnesses and register the lts-fleet MCP server")
+    p_har = sub.add_parser("harness", help="Detect installed agent harnesses and register the lefttosolve-fleet MCP server")
     har_sub = p_har.add_subparsers(dest="harness_action", required=True)
 
     p_hd = har_sub.add_parser("detect", help="Detect installed Tier-1 agent harnesses and MCP status")
     p_hd.add_argument("--json", action="store_true")
 
-    p_hr = har_sub.add_parser("register", help="Register lefttosolve-fleet MCP server for a harness or --all configured harnesses")
+    p_hr = har_sub.add_parser("register", help="Register lefttosolve-fleet MCP server (via lts-fleet mcp) for a harness or --all configured harnesses")
     p_hr.add_argument("harness", nargs="?", default=None, help=f"Harness ID ({', '.join(VALID_HARNESSES)})")
     p_hr.add_argument("--all", action="store_true", help="Register every harness configured in fleet.config.json pools")
     p_hr.add_argument("--scope", choices=("workspace", "user"), default="workspace", help="Config scope (default: workspace)")
@@ -3837,8 +4274,59 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack_ck.add_argument("--json", action="store_true")
     p_pack_sy = pack_sub.add_parser("load", help="Load, verify SHA-256, security-scan, and apply the Cargo Pack")
     p_pack_sy.add_argument("--ref", default="", help="Optional specific pack tag/ref (default: latest release)")
-    p_pack_sy.add_argument("--force-docs", action="store_true", help="Overwrite locally customized LEAN4_PATTERNS.md / FLEET_SOP.md")
+    p_pack_sy.add_argument("--force-docs", action="store_true", help="Overwrite locally customized LEAN4_PATTERNS.md / FLEET_SOP.md / ANTI_PATTERNS.md")
     p_pack_sy.add_argument("--json", action="store_true")
+
+    # wedge
+    p_wdg = sub.add_parser("wedge", help="Bounded 3-step Wedge Mode dossiers for gridlocked pools and stuck problems")
+    wdg_sub = p_wdg.add_subparsers(dest="wedge_action", required=True)
+    p_wdg_st = wdg_sub.add_parser("status", help="Show active wedge dossiers or a single problem dossier")
+    p_wdg_st.add_argument("--problem", default="", help="Optional problem ID to inspect")
+    p_wdg_st.add_argument("--json", action="store_true")
+    p_wdg_det = wdg_sub.add_parser("detect", help="Detect automatic pool gridlock and nominated wedge targets")
+    p_wdg_det.add_argument("--json", action="store_true")
+    p_wdg_op = wdg_sub.add_parser("open", help="Open a wedge cycle and dispatch read-only recon lenses")
+    p_wdg_op.add_argument("--problem", required=True, help="Target problem ID")
+    p_wdg_op.add_argument("--trigger-kind", required=True, choices=("gridlock", "overseer_nomination"))
+    p_wdg_op.add_argument("--triggered-by", required=True, help="Worker or overseer opening the dossier")
+    p_wdg_op.add_argument("--workers", required=True, action="append", help="Worker IDs (comma-separated or repeatable)")
+    p_wdg_op.add_argument("--reason", default="", help="Optional reason text")
+    p_wdg_op.add_argument("--json", action="store_true")
+    p_wdg_rc = wdg_sub.add_parser("recon", help="Submit a read-only Step B recon entry")
+    p_wdg_rc.add_argument("--problem", required=True, help="Target problem ID")
+    p_wdg_rc.add_argument("--worker", required=True, help="Submitting worker ID")
+    p_wdg_rc.add_argument("--lens", required=True, choices=("empirical", "structural", "reformulation"))
+    p_wdg_rc.add_argument("--entry-point", required=True, help="Entry point found during recon")
+    p_wdg_rc.add_argument("--why-broke", "--why-prior-attempts-broke", dest="why_broke", required=True, help="Why prior attempts broke")
+    p_wdg_rc.add_argument("--proposed-wedge", required=True, help="Single proposed wedge seam")
+    p_wdg_rc.add_argument("--evidence", required=True, help="Supporting evidence")
+    p_wdg_rc.add_argument("--cycle-id", default="", help="Optional explicit cycle ID")
+    p_wdg_rc.add_argument("--json", action="store_true")
+    p_wdg_sy = wdg_sub.add_parser("synthesize", help="Record Step C synthesis seams and exit-ramp briefs")
+    p_wdg_sy.add_argument("--problem", required=True, help="Target problem ID")
+    p_wdg_sy.add_argument("--overseer", required=True, help="Overseer ID")
+    p_wdg_sy.add_argument("--seams-json", required=True, help="JSON list of 1-2 seam objects")
+    p_wdg_sy.add_argument("--rationale", default="", help="Optional synthesis rationale")
+    p_wdg_sy.add_argument("--cycle-id", default="", help="Optional explicit cycle ID")
+    p_wdg_sy.add_argument("--json", action="store_true")
+    p_wdg_out = wdg_sub.add_parser("outcome", help="Close an active wedge cycle with its terminal outcome")
+    p_wdg_out.add_argument("--problem", required=True, help="Target problem ID")
+    p_wdg_out.add_argument("--worker", required=True, help="Closing worker ID")
+    p_wdg_out.add_argument("--status", required=True, choices=("compiled_helper", "accepted_reduction", "new_barrier"))
+    p_wdg_out.add_argument("--summary", required=True, help="Outcome summary")
+    p_wdg_out.add_argument("--artifact", default="", help="Optional artifact path/identifier")
+    p_wdg_out.add_argument("--breaks-at", default="", help="Optional barrier location")
+    p_wdg_out.add_argument("--salvage", default="", help="Optional salvage note")
+    p_wdg_out.add_argument("--cycle-id", default="", help="Optional explicit cycle ID")
+    p_wdg_out.add_argument("--json", action="store_true")
+
+    # safety-triggers
+    p_st = sub.add_parser("safety-triggers", help="Inspect exact-scoped API safety triggers or export safe metadata")
+    st_sub = p_st.add_subparsers(dest="st_action", required=True)
+    p_st_ls = st_sub.add_parser("list", help="List active merged safety-trigger rules")
+    p_st_ls.add_argument("--json", action="store_true")
+    p_st_ex = st_sub.add_parser("export-metadata", help="Export safe 8-key local safety-trigger metadata")
+    p_st_ex.add_argument("--json", action="store_true")
 
     # maintainer pack review/aggregate
     p_maint = sub.add_parser("pack", help="Maintainer tools to review and aggregate Cargo Pack issue submissions")
@@ -3941,7 +4429,10 @@ def _resolve_ui_config_path(args: argparse.Namespace) -> Path:
         return cfg_p
 
     if os.environ.get("LTS_FLEET_CONFIG", "").strip():
-        return find_config_path()
+        resolved_env = find_config_path()
+        if resolved_env.exists() and resolved_env.is_dir():
+            raise ValueError(f"LTS_FLEET_CONFIG must be a file path, not a directory: {resolved_env}")
+        return resolved_env
 
     cwd = Path.cwd().resolve()
     for candidate in (cwd, *cwd.parents):
@@ -4054,26 +4545,41 @@ def _report_fatal_gui_error(message: str, *, exc_tb: str = "", show_dialog: bool
 
 
 def main(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None:
+            _reconf = getattr(_stream, "reconfigure", None)
+            if callable(_reconf):
+                try:
+                    _reconf(encoding="utf-8", errors="replace")
+                except (AttributeError, ValueError, OSError):
+                    pass
     ensure_portable_path_in_env(include_runtime=True)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     is_gui_launch = _is_gui_argv(raw_argv)
+    stdout_missing = sys.stdout is None
     stderr_missing = sys.stderr is None
     exit_logged = False
+    args: argparse.Namespace | None = None
     try:
         parser = build_parser()
+        out_buf: io.StringIO | None = io.StringIO() if stdout_missing else None
         err_buf: io.StringIO | None = io.StringIO() if stderr_missing else None
+        parse_out_ctx: contextlib.AbstractContextManager[Any] = (
+            contextlib.redirect_stdout(out_buf) if out_buf is not None else contextlib.nullcontext()
+        )
         parse_ctx: contextlib.AbstractContextManager[Any] = (
             contextlib.redirect_stderr(err_buf) if err_buf is not None else contextlib.nullcontext()
         )
         try:
-            with parse_ctx:
+            with parse_out_ctx, parse_ctx:
                 args = parser.parse_args(argv)
         except SystemExit as exc:
-            if stderr_missing:
+            if stderr_missing or stdout_missing:
                 code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
                 detail = (err_buf.getvalue() if err_buf is not None else "").strip()
-                if code != 0 or detail:
-                    msg = detail or (
+                out_detail = (out_buf.getvalue() if out_buf is not None else "").strip()
+                if stderr_missing and (code != 0 or detail):
+                    msg = detail or out_detail or (
                         str(exc.code) if isinstance(exc.code, str) else f"Exited with status {exc.code!r}."
                     )
                     log_path = _append_gui_error_log(f"FATAL (exit {code}): {msg}")
@@ -4094,7 +4600,9 @@ def main(argv: list[str] | None = None) -> int:
                 "unblock",
                 "inline",
                 "audit-statement",
+                "pack",
             )
+            or (args.command == "armada" and getattr(args, "armada_action", "") == "down")
             or (args.command == "pool" and getattr(args, "pool_action", "") == "down")
             or (args.command == "overseer" and getattr(args, "action", "") in ("down", "stop"))
             or (args.command == "overseer" and getattr(args, "action", "") == "check-config")
@@ -4121,31 +4629,32 @@ def main(argv: list[str] | None = None) -> int:
             if resolved_cfg_path.is_file() and not is_link_or_junction(resolved_cfg_path):
                 try:
                     raw_bytes = resolved_cfg_path.read_bytes()
-                    parsed_raw = json.loads(raw_bytes.decode("utf-8-sig"))
+                    parsed_raw = json.loads(
+                        raw_bytes.decode("utf-8-sig"),
+                        parse_constant=reject_json_constant,
+                    )
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     parsed_raw = None
-                    raw_bytes = b""
                 if isinstance(parsed_raw, dict) and is_v1_config_dict(parsed_raw):
                     bak_v1 = resolved_cfg_path.with_name(f"{resolved_cfg_path.name}.v1.bak")
-                    if not is_link_or_junction(bak_v1) and not bak_v1.exists():
-                        try:
-                            atomic_write_bytes(bak_v1, raw_bytes, mode=0o600)
-                        except OSError as exc:
-                            print(f"ERROR: Could not write legacy v1 backup {bak_v1}: {exc}", file=sys.stderr)
-                            return 2
+                    if is_link_or_junction(bak_v1):
+                        print(
+                            f"ERROR: Refusing symlink/junction legacy v1 backup path: {bak_v1}",
+                            file=sys.stderr,
+                        )
+                        return 2
                     try:
                         migrated = migrate_v1_config_dict(parsed_raw)
                     except (ValueError, TypeError, OverflowError) as exc:
                         print(
-                            f"ERROR: Could not migrate legacy v1 config {resolved_cfg_path}: {exc}. "
-                            f"Raw backup preserved at {bak_v1.name}.",
+                            f"ERROR: Could not migrate legacy v1 config {resolved_cfg_path}: {exc}.",
                             file=sys.stderr,
                         )
                         return 2
                     cfg = FleetConfig(migrated, resolved_cfg_path)
                     print(
-                        f"[info] Migrated legacy v1 {resolved_cfg_path.name} to schema_version 2 "
-                        f"(raw backup: {bak_v1.name}).",
+                        f"[info] Detected legacy v1 {resolved_cfg_path.name}; "
+                        f"migration to schema_version 2 pending save (raw backup: {bak_v1.name}).",
                         file=sys.stderr,
                     )
 
@@ -4165,21 +4674,16 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_init(cfg, args)
         if args.command == "doctor":
             fix_mode = bool(getattr(args, "fix", False))
-            try:
-                doc_sig = inspect.signature(run_doctor)
-                doc_params = doc_sig.parameters
-                doc_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in doc_params.values())
-            except (TypeError, ValueError):
-                doc_params = {}
-                doc_has_varkw = False
-            if "auto_heal" in doc_params or doc_has_varkw:
-                return run_doctor(cfg, auto_heal=fix_mode)
-            if fix_mode:
-                return run_doctor(cfg)
-            rep = collect_doctor_report(cfg, auto_heal=False)
+            online_mode = bool(getattr(args, "online", False))
+            rep = collect_doctor_report(
+                cfg,
+                auto_heal=fix_mode,
+                allow_network=online_mode,
+            )
             h = rep["host"]
             b = rep["budget"]
-            print("=== LeftToSolve Fleet Doctor ===")
+            net_mode = "online" if online_mode else "offline"
+            print(f"=== LeftToSolve Fleet Doctor ({net_mode}) ===")
             print(
                 f"Host: {h['platform']} | {h['logical_cpus']} logical CPUs | "
                 f"RAM {h['avail_ram_gb']:.1f} / {h['total_ram_gb']:.1f} GiB free ({h['ram_used_pct']}% used)"
@@ -4306,6 +4810,10 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_armada(cfg, args)
         if args.command == "pack":
             return _cmd_pack(args)
+        if args.command == "wedge":
+            return _cmd_wedge(cfg, args)
+        if args.command == "safety-triggers":
+            return _cmd_safety_triggers(cfg, args)
         if args.command == "worker":
             return _cmd_worker(cfg, args)
         if args.command == "harness":
@@ -4414,8 +4922,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  Last loaded: {st['synced_utc']} ({st.get('files_verified', 0)} verified files)")
                 if st.get("rules_loaded"):
                     print(f"  Rules loaded: {', '.join(st['rules_loaded'])}")
+                if st.get("migrated_docs"):
+                    print(f"  Migrated local docs: {', '.join(st['migrated_docs'])} (saved under docs/LOCAL_*.md)")
                 if st.get("has_customized_docs"):
-                    print("  Note: Locally customized docs were preserved during the last load.")
+                    print("  Note: Non-regular doc paths were left unchanged during the last load.")
                 return 0
             if args.action == "check":
                 try:
@@ -4466,8 +4976,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 for doc_rel, info in (res.get("applied_docs") or {}).items():
                     print(f"  {doc_rel}: {info.get('status')}")
+                if res.get("migrated_docs"):
+                    print(
+                        f"  Migrated custom sections to docs/LOCAL_*.md for: {', '.join(res['migrated_docs'])}"
+                    )
                 if res.get("has_customized_docs"):
-                    print("  Tip: Re-run with --force-docs to replace preserved custom docs.")
+                    print("  Note: Non-regular doc paths were left unchanged.")
                 return 0
             return 2
         if args.command == "dev-health":
@@ -4552,7 +5066,10 @@ def main(argv: list[str] | None = None) -> int:
             print("Interrupted.", file=sys.stderr)
         return 130
     except ValueError as exc:
-        _report_fatal_gui_error(str(exc), exc_tb=traceback.format_exc(), show_dialog=is_gui_launch)
+        if args is not None and getattr(args, "json", False) and not stderr_missing:
+            _emit_cli_error(args, str(exc), code="invalid_argument", rc=2)
+        else:
+            _report_fatal_gui_error(str(exc), exc_tb=traceback.format_exc(), show_dialog=is_gui_launch)
         return 2
     except SystemExit as exc:
         if stderr_missing and not exit_logged:

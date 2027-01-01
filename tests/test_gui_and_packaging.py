@@ -320,30 +320,34 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertIn(key, errs, f"Expected validation error for {key}, got {errs}")
 
         # Valid schema_version 2 update on default `local` backend: hot_reloaded includes aggressiveness, resources, overseer & hygiene
+        # Untrusted workspace blocks custom overseer.nudge_command_argv; trusted workspace permits it
         svc = FleetService(self.cfg_path)
-        res_local = svc.save_settings(
-            {
-                "aggressiveness": "quiet",
-                "pools": [
-                    {
-                        "name": "default",
-                        "harness": "antigravity",
-                        "model": "default",
-                        "workers": 5,
-                        "tier": "any",
-                    }
-                ],
-                "resources": {
-                    "max_concurrent_compiles": "auto",
-                    "lean_threads": 2,
-                    "lean_memory_mb": 6144,
-                    "ram_reserve_gb": 5.5,
-                },
-                "submission": {"mode": "pr", "submitters": 2},
-                "hygiene": {"interval_sec": 45},
-                "overseer": {"nudge_command_argv": ["python3", "notify.py"]},
-            }
-        )
+        payload_local = {
+            "aggressiveness": "quiet",
+            "pools": [
+                {
+                    "name": "default",
+                    "harness": "antigravity",
+                    "model": "default",
+                    "workers": 5,
+                    "tier": "any",
+                }
+            ],
+            "resources": {
+                "max_concurrent_compiles": "auto",
+                "lean_threads": 2,
+                "lean_memory_mb": 6144,
+                "ram_reserve_gb": 5.5,
+            },
+            "submission": {"mode": "pr", "submitters": 2},
+            "hygiene": {"interval_sec": 45},
+            "overseer": {"nudge_command_argv": ["python3", "notify.py"]},
+        }
+        res_untrusted = svc.save_settings(payload_local)
+        self.assertFalse(res_untrusted["ok"], res_untrusted)
+        self.assertIn("overseer.nudge_command_argv", res_untrusted.get("errors") or {})
+        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+            res_local = svc.save_settings(payload_local)
         self.assertTrue(res_local["ok"], res_local)
         self.assertEqual(res_local["config"]["schema_version"], 2)
         self.assertEqual(res_local["config"]["pools"][0]["worker_names"], ["a", "b", "c", "d", "e"])
@@ -3332,28 +3336,28 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertTrue(doc_empty["elan_override_error"])
 
         with mock.patch("lts_fleet.service.provision_workspace", side_effect=_fake_provision):
-            st, _, raw = client.request(
-                "POST",
-                "/api/wizard/provision",
-                headers=hdrs,
-                body=json.dumps(
-                    {
-                        "workspace_dir": str(ws_dir),
-                        "github_handle": "alice",
-                        "submission_mode": "pr",
-                        "workers": 4,
-                        "elan_home": str(custom_tools_parent / ".tools"),
-                        "skip_clone": True,
-                    }
-                ).encode("utf-8"),
-            )
-            self.assertEqual(st, 202, raw)
-            for _ in range(80):
-                st2, _, raw2 = client.request("GET", "/api/wizard/provision?since=0", headers={"X-LTS-Token": tok})
-                self.assertEqual(st2, 200)
-                if json.loads(raw2)["status"] in ("done", "error"):
-                    break
-                time.sleep(0.05)
+            prov_body = json.dumps(
+                {
+                    "workspace_dir": str(ws_dir),
+                    "github_handle": "alice",
+                    "submission_mode": "pr",
+                    "workers": 4,
+                    "elan_home": str(custom_tools_parent / ".tools"),
+                    "skip_clone": True,
+                }
+            ).encode("utf-8")
+            st_blk, _, raw_blk = client.request("POST", "/api/wizard/provision", headers=hdrs, body=prov_body)
+            self.assertEqual(st_blk, 400, raw_blk)
+            self.assertIn("untrusted", json.loads(raw_blk)["error"].lower())
+            with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+                st, _, raw = client.request("POST", "/api/wizard/provision", headers=hdrs, body=prov_body)
+                self.assertEqual(st, 202, raw)
+                for _ in range(80):
+                    st2, _, raw2 = client.request("GET", "/api/wizard/provision?since=0", headers={"X-LTS-Token": tok})
+                    self.assertEqual(st2, 200)
+                    if json.loads(raw2)["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.05)
         saved_cfg2 = json.loads((ws_dir / "fleet.config.json").read_text(encoding="utf-8"))
         self.assertEqual(
             Path(saved_cfg2["tools"]["elan_home"]).resolve(),
@@ -3905,7 +3909,7 @@ class GuiAndPackagingTests(unittest.TestCase):
 
         with mock.patch("lts_fleet.service.probe_host", return_value=fake_snap), \
              mock.patch("lts_fleet.overseer.probe_host", return_value=fake_snap), \
-             mock.patch.object(svc, "get_backend_health", return_value=fake_health):
+             mock.patch.object(svc, "_get_backend_health_for_cfg", return_value=fake_health):
             # Case A: remote backend without resource_status() falls back to backend_health slots
             with mock.patch("lts_fleet.overseer.load_backend", return_value=_NoResourceStatusRemote()):
                 ov = svc.get_overview()
@@ -4395,7 +4399,10 @@ class GuiAndPackagingTests(unittest.TestCase):
             bootstrap_instruction="run",
             resolved_bin="codex",
         )
-        self.assertNotIn("-c", codex_default)
+        # Default effort omits model_reasoning_effort override while pinning role-scoped MCP args via -c
+        self.assertIn("-c", codex_default)
+        self.assertTrue(any("mcp_servers.lefttosolve-fleet.args=" in a for a in codex_default), codex_default)
+        self.assertFalse(any("model_reasoning_effort=" in a for a in codex_default), codex_default)
 
         claude_cmd = _build_cli_command(
             self.cfg,
@@ -4458,8 +4465,8 @@ class GuiAndPackagingTests(unittest.TestCase):
         proofs_html = (
             "<nav><a><span>Points awarded</span> <b>50</b></a>"
             "<a><span>Points on hold</span> <b>38</b></a></nav>"
-            "<div class='history-row'><a href='/p/demo-credited-root'>demo-credited-root</a></div>"
-            "<div class='history-row'><a href='/p/demo-step.R1.H1'>demo-step.R1.H1</a></div>"
+            "<div class='history-row'><a href='/p/demo-credited-root'>demo-credited-root</a><span>Accepted</span></div>"
+            "<div class='history-row'><a href='/p/demo-step.R1.H1'>demo-step.R1.H1</a><span>Accepted</span></div>"
         )
         parsed = parse_profile_html(prof_html, proofs_html)
         self.assertTrue(parsed["parse_ok"])
@@ -5131,7 +5138,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             "ns-resize",
             "resize: none;",
             "max-width: 100%",
-            "minmax(250px, 1fr)",
+            "minmax(260px, 420px) minmax(1040px, 1480px) minmax(260px, 420px)",
             ".feed-transcript-stream",
         ):
             self.assertIn(tok_c, css, f"Missing CSS token: {tok_c}")
@@ -5457,7 +5464,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertIn('<html lang="en" data-theme="dark">', html)
         self.assertIn('value="15"', html)
         self.assertIn(">15%<", html)
-        self.assertIn("clamp(360px, 61vh, calc(100vh - 130px))", css)
+        self.assertIn("clamp(360px, 61vh, calc(100vh - var(--ov-chrome-h, 156px)))", css)
 
     def test_ui_prefs_corrupt_symlink_and_concurrent_writes(self) -> None:
         from lts_fleet.config import is_link_or_junction as real_is_link_or_junction
@@ -6209,8 +6216,10 @@ class GuiAndPackagingTests(unittest.TestCase):
             launch_calls.append(url)
             return True, "mock-app", None
 
+        tmp_inst_dir = Path(self._tmp.name) / "gui_inst"
         with (
             mock.patch.object(sys, "platform", "win32"),
+            mock.patch.dict(os.environ, {"LTS_GUI_INSTANCE_DIR": str(tmp_inst_dir)}),
             mock.patch.object(gui_server, "create_tray_controller", side_effect=_fake_create_tray),
             mock.patch.object(gui_server, "focus_existing_ui_window", side_effect=_fake_focus),
             mock.patch.object(gui_server, "launch_ui_window", side_effect=_fake_launch),
@@ -6225,7 +6234,8 @@ class GuiAndPackagingTests(unittest.TestCase):
                     "host": "127.0.0.1",
                     "port": 0,
                     "open_browser": False,
-                    "allow_multiple": True,
+                    "allow_multiple": False,
+                    "reuse_existing": False,
                     "enable_tray": True,
                 },
                 daemon=True,
@@ -6317,6 +6327,7 @@ class GuiAndPackagingTests(unittest.TestCase):
 
             with (
                 mock.patch.object(sys, "platform", "win32"),
+                mock.patch.dict(os.environ, {"LTS_GUI_INSTANCE_DIR": str(tmp_inst_dir)}),
                 mock.patch.object(gui_server, "create_gui_server", side_effect=_wrap_create),
                 mock.patch.object(gui_server, "create_tray_controller", side_effect=_fake_create_tray2),
                 mock.patch.object(gui_server, "launch_ui_window", return_value=(True, "mock-app", None)),
@@ -6334,7 +6345,8 @@ class GuiAndPackagingTests(unittest.TestCase):
                         "host": "127.0.0.1",
                         "port": 0,
                         "open_browser": open_browser,
-                        "allow_multiple": True,
+                        "allow_multiple": False,
+                        "reuse_existing": False,
                         "enable_tray": use_tray,
                     },
                     daemon=True,
@@ -6364,7 +6376,8 @@ class GuiAndPackagingTests(unittest.TestCase):
                     c2.close()
                 t2.join(timeout=5.0)
                 self.assertFalse(t2.is_alive())
-                self.assertEqual(sync_close_events, ["closed"])
+                expected_closes = ["closed", "closed"] if open_browser else ["closed"]
+                self.assertEqual(sync_close_events, expected_closes)
 
     def test_duplicate_window_guards_startup_cleanup_and_reuse_grace(self) -> None:
         from lts_fleet import gui_server
@@ -6595,13 +6608,29 @@ class GuiAndPackagingTests(unittest.TestCase):
         fake_repo = Path(self._tmp.name) / "rh_repo"
         fake_ws = Path(self._tmp.name) / "rh_ws"
         (fake_repo / "docs").mkdir(parents=True)
+        (fake_repo / "prompts").mkdir(parents=True)
+        (fake_repo / "rules").mkdir(parents=True)
         (fake_ws / "docs").mkdir(parents=True)
         (fake_ws / "claims").mkdir(parents=True)
         (fake_ws / "extras" / "windows").mkdir(parents=True)
         (fake_ws / "plugins").mkdir(parents=True)
         (fake_ws / "plugins" / "lts_myprivsched.py").write_text("# custom plugin\n", encoding="utf-8")
+        (fake_repo / "AGENTS.md").write_text(
+            "# Agents\nCargo Pack (`cargo-pack`), `strategy.json`, `release_harvest.py`, "
+            "`--host 127.0.0.1 --port 8790`, `LTS_WORKER_TOKEN`.\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "CLAUDE.md").write_text("# Claude\nSee AGENTS.md.\n", encoding="utf-8")
+        (fake_repo / "prompts" / "AGENT_INSTRUCTIONS.md").write_text(
+            "# Instructions\nUse `fleet_overseer_strategy_set`.\n",
+            encoding="utf-8",
+        )
         (fake_repo / "docs" / "LEAN4_PATTERNS.md").write_text("# Patterns\n", encoding="utf-8")
         (fake_repo / "docs" / "FLEET_SOP.md").write_text("# SOP\n", encoding="utf-8")
+        fc_bytes = b'{"schema_version": 1, "clusters": []}\n'
+        dp_bytes = b'{"schema_version": 1, "priors": {}}\n'
+        (fake_repo / "rules" / "failure_clusters.json").write_bytes(fc_bytes)
+        (fake_repo / "rules" / "discovery_priors.json").write_bytes(dp_bytes)
         (fake_repo / "pack_pin.json").write_text(
             json.dumps(
                 {
@@ -6613,6 +6642,8 @@ class GuiAndPackagingTests(unittest.TestCase):
                     "files": {
                         "knowledge/LEAN4_PATTERNS.md": hashlib.sha256(b"# Patterns\n").hexdigest(),
                         "knowledge/FLEET_SOP.md": hashlib.sha256(b"# SOP\n").hexdigest(),
+                        "rules/failure_clusters.json": hashlib.sha256(fc_bytes).hexdigest(),
+                        "rules/discovery_priors.json": hashlib.sha256(dp_bytes).hexdigest(),
                     },
                 },
                 indent=2,

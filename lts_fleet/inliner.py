@@ -16,12 +16,14 @@ from typing import Any
 from .config import atomic_write_text, is_link_or_junction
 from .lean_syntax import (
     extract_lean_imports,
+    find_unclosed_block_comment_line,
     mask_lean_string_literals,
     match_lean_char_literal,
     match_lean_double_quoted_string,
     match_lean_interpolated_string,
     match_lean_raw_string,
     scan_banned_lean_constructs,
+    strip_and_mask_lean_text,
     strip_lean_comments,
 )
 
@@ -40,20 +42,17 @@ _LEAN_IDENT_SEG_RE = re.compile(_LEAN_IDENT_SEG)
 _LEAN_MOD_SEG_RE = re.compile(r"«[^«»\r\n]+»|[A-Za-z0-9_'-]+")
 _SCAN_TOKEN_RE = re.compile(
     r"(?P<guil>«[^«»\r\n]+»)|(?P<ident>[A-Za-z_][A-Za-z0-9_']*)|"
-    r"(?P<num>[0-9]+)|(?P<dot>\.)|(?P<semi>;)|(?P<punct>[^\sA-Za-z0-9_.;«]+)"
+    r"(?P<num>[0-9]+)|(?P<dot>\.)|(?P<semi>;)|(?P<delim>[()\[\]{}])|"
+    r"(?P<punct>[^\sA-Za-z0-9_.;«()\[\]{}]+)"
 )
 
-_SET_OPTION_START_RE = re.compile(r"(?<![A-Za-z0-9_.])set_option\b")
-_SET_OPTION_SCOPED_RE = re.compile(
-    r'^set_option\s+[A-Za-z_][A-Za-z0-9_.\']*\s+(?:"[^"]*"|\S+)\s+in(?:\s+(.*))?$'
-)
+_SET_OPTION_BLOCK_KWS: frozenset[str] = frozenset({"namespace", "section", "end"})
+_SET_OPTION_CONTEXT_KWS: frozenset[str] = frozenset({"open", "variable", "variables", "universe", "universes"})
 _IMPORT_LINE_RE = re.compile(
     r"^[ \t]*(?P<mods>(?:(?:public|meta|private)\s+)*)import\s+(?P<all>(?:all\s+)?)"
     r"(?P<mod>(?:«[^«»\r\n]+»|[A-Za-z0-9_'-]+)(?:\.(?:«[^«»\r\n]+»|[A-Za-z0-9_'-]+))*)[ \t]*(?=\n|$)",
     re.MULTILINE,
 )
-
-_UNSCOPED_NEXT_BLOCK_RE = re.compile(r"^[ \t]*(?:namespace|section|end)\b")
 
 _DECL_KEYWORDS: frozenset[str] = frozenset(
     {
@@ -168,103 +167,91 @@ def _line_number_at(text: str, offset: int) -> int:
 
 def _find_unclosed_block_comment_line(text: str) -> int | None:
     """Return the 1-based line number of an unclosed `/-` block comment, else `None`."""
-    n = len(text)
-    i = 0
-    depth = 0
-    open_line = 0
-
-    while i < n:
-        ch = text[i]
-        if depth == 0:
-            if ch == "r":
-                end_idx = match_lean_raw_string(text, i)
-                if end_idx > i:
-                    i = end_idx
-                    continue
-            if ch == '"':
-                i = match_lean_double_quoted_string(text, i)
-                continue
-            if ch == "!" and i + 1 < n and text[i + 1] == '"':
-                end_idx = match_lean_interpolated_string(text, i)
-                if end_idx > i:
-                    i = end_idx
-                    continue
-            if ch == "'":
-                end_idx = match_lean_char_literal(text, i)
-                if end_idx > i:
-                    i = end_idx
-                    continue
-            if ch == "«":
-                gm = _LEAN_GUILLEMET_RE.match(text, i)
-                if gm is not None:
-                    i = gm.end()
-                    continue
-            if ch == "-" and i + 1 < n and text[i + 1] == "-":
-                i += 2
-                while i < n and text[i] not in ("\n", "\r"):
-                    i += 1
-                continue
-            if ch == "/" and i + 1 < n and text[i + 1] == "-":
-                depth = 1
-                open_line = _line_number_at(text, i)
-                i += 2
-                continue
-            i += 1
-        else:
-            if ch == "/" and i + 1 < n and text[i + 1] == "-":
-                depth += 1
-                i += 2
-            elif ch == "-" and i + 1 < n and text[i + 1] == "/":
-                depth -= 1
-                i += 2
-            else:
-                i += 1
-
-    return open_line if depth > 0 else None
+    return find_unclosed_block_comment_line(text)
 
 
-def _check_set_options(name: str, code_lines: list[str]) -> list[str]:
+def _skip_set_option_value(masked: str, tokens: list[tuple[str, str, int]], start_idx: int) -> int:
+    """Advance past a `set_option` value token (including a masked `"..."` string) and return next token index."""
+    n = len(tokens)
+    if start_idx >= n:
+        return start_idx
+    kind, val, pos = tokens[start_idx]
+    if val.startswith('"') or (kind == "punct" and masked[pos] == '"'):
+        end_pos = match_lean_double_quoted_string(masked, pos)
+        j = start_idx + 1
+        while j < n and tokens[j][2] < end_pos:
+            j += 1
+        return j
+    if kind in ("ident", "guil", "num"):
+        return start_idx + 1
+    if kind == "punct" and val == "-" and start_idx + 1 < n and tokens[start_idx + 1][0] == "num":
+        return start_idx + 2
+    return start_idx + 1
+
+
+def _clause_has_in_keyword(tokens: list[tuple[str, str, int]], start_idx: int) -> bool:
+    """Return True if the `open`/`variable` clause starting at `start_idx` ends with `in` before a new decl."""
+    n = len(tokens)
+    j = start_idx + 1
+    while j < n:
+        tk, tv, _ = tokens[j]
+        if tk == "semi":
+            return False
+        if tk == "ident":
+            if tv == "in":
+                return True
+            if tv in _DECL_KEYWORDS or tv in _SET_OPTION_BLOCK_KWS or tv in ("set_option", "example", "axiom", "mutual"):
+                return False
+        j += 1
+    return False
+
+
+def _check_set_options(name: str, masked: str, tokens: list[tuple[str, str, int]]) -> list[str]:
     violations: list[str] = []
-    total_lines = len(code_lines)
-
-    for idx, line in enumerate(code_lines):
-        matches = list(_SET_OPTION_START_RE.finditer(line))
-        if not matches:
+    n = len(tokens)
+    i = 0
+    while i < n:
+        kind, val, pos = tokens[i]
+        prev_kind = tokens[i - 1][0] if i > 0 else ""
+        if kind != "ident" or val != "set_option" or prev_kind == "dot":
+            i += 1
             continue
-        for pos_i, m in enumerate(matches):
-            seg_end = matches[pos_i + 1].start() if pos_i + 1 < len(matches) else len(line)
-            seg = line[m.start() : seg_end].strip()
-            scoped_m = _SET_OPTION_SCOPED_RE.match(seg)
-            if not scoped_m:
+        line_no = _line_number_at(masked, pos)
+        j = i + 1
+        if j >= n or tokens[j][0] not in ("ident", "guil"):
+            violations.append(f"{name}: unscoped global set_option at line {line_no}")
+            i += 1
+            continue
+        j += 1
+        while j + 1 < n and tokens[j][0] == "dot" and tokens[j + 1][0] in ("ident", "guil"):
+            j += 2
+        if j >= n:
+            violations.append(f"{name}: unscoped global set_option at line {line_no}")
+            i = j
+            continue
+        j = _skip_set_option_value(masked, tokens, j)
+        if j >= n or tokens[j][0] != "ident" or tokens[j][1] != "in":
+            violations.append(f"{name}: unscoped global set_option at line {line_no}")
+            i = j
+            continue
+        next_i = j + 1
+        if next_i >= n:
+            violations.append(
+                f"{name}: set_option at line {line_no} is not clearly scoped to a single declaration"
+            )
+            i = next_i
+            continue
+        nk, nv, _ = tokens[next_i]
+        if nk == "ident" and nv in _SET_OPTION_BLOCK_KWS:
+            violations.append(
+                f"{name}: set_option at line {line_no} scopes a block rather than a single declaration"
+            )
+        elif nk == "ident" and nv in _SET_OPTION_CONTEXT_KWS:
+            if not _clause_has_in_keyword(tokens, next_i):
                 violations.append(
-                    f"{name}: unscoped global set_option at line {idx + 1}: {seg!r}"
+                    f"{name}: set_option at line {line_no} scopes a bare '{nv}' rather than a single declaration"
                 )
-                continue
-
-            trailing = (scoped_m.group(1) or "").strip()
-            if trailing:
-                if _UNSCOPED_NEXT_BLOCK_RE.match(trailing):
-                    violations.append(
-                        f"{name}: set_option at line {idx + 1} scopes a block rather than a single declaration"
-                    )
-                continue
-
-            # `set_option ... in` at end of line: verify it precedes a declaration (not EOF or a block open/close).
-            if pos_i + 1 < len(matches):
-                # Chained `set_option ... in` followed by another `set_option` on the same line.
-                continue
-
-            next_nonempty = ""
-            for j in range(idx + 1, total_lines):
-                cand = code_lines[j].strip()
-                if cand:
-                    next_nonempty = cand
-                    break
-            if not next_nonempty or _UNSCOPED_NEXT_BLOCK_RE.match(next_nonempty):
-                violations.append(
-                    f"{name}: set_option at line {idx + 1} is not clearly scoped to a single declaration"
-                )
-
+        i = next_i
     return violations
 
 
@@ -343,15 +330,36 @@ def _format_lean_name_parts(parts: list[str]) -> str:
     )
 
 
+def _skip_balanced_groups(tokens: list[tuple[str, str, int]], start_idx: int) -> int:
+    """Skip zero or more balanced `(...)`, `[...]`, or `{...}` groups starting at `start_idx`."""
+    n = len(tokens)
+    j = start_idx
+    close_for = {"(": ")", "[": "]", "{": "}"}
+    while j < n and tokens[j][0] == "delim" and tokens[j][1] in close_for:
+        stack = [close_for[tokens[j][1]]]
+        j += 1
+        while j < n and stack:
+            tk, tv, _ = tokens[j]
+            if tk == "delim":
+                if tv in close_for:
+                    stack.append(close_for[tv])
+                elif tv == stack[-1]:
+                    stack.pop()
+            j += 1
+    return j
+
+
 def _check_blocks_and_oma_collisions(
     name: str,
     masked: str,
     *,
     is_helper: bool,
+    tokens: list[tuple[str, str, int]] | None = None,
 ) -> list[str]:
     """Token-scan `masked` for unbalanced blocks, wrapper escapes, and OMA namespace collisions."""
     violations: list[str] = []
-    tokens = _tokenize_lean_code(masked)
+    if tokens is None:
+        tokens = _tokenize_lean_code(masked)
     stack: list[tuple[str, str, list[str], int]] = []  # (kind, raw_name, norm_parts, line_no)
 
     def _current_ns_parts() -> list[str]:
@@ -443,9 +451,37 @@ def _check_blocks_and_oma_collisions(
             i = next_i
             continue
 
+        if val == "export":
+            line_no = _line_number_at(masked, pos)
+            _, _, j = _consume_qualified_name(tokens, i + 1)
+            if j < n and tokens[j][0] == "delim" and tokens[j][1] == "(":
+                j += 1
+                while j < n and not (tokens[j][0] == "delim" and tokens[j][1] == ")"):
+                    ek, ev, _ = tokens[j]
+                    if ek in ("ident", "guil"):
+                        eparts = [ev[1:-1] if ek == "guil" else ev]
+                        k = j + 1
+                        while k + 1 < n and tokens[k][0] == "dot" and tokens[k + 1][0] in ("ident", "guil"):
+                            nk, nv, _ = tokens[k + 1]
+                            eparts.append(nv[1:-1] if nk == "guil" else nv)
+                            k += 2
+                        eff = _current_ns_parts() + eparts
+                        if _is_forbidden_oma_parts(eff, is_helper=is_helper):
+                            violations.append(
+                                f"{name}: forbidden OMA export alias '{'.'.join(eff)}' at line {line_no}"
+                            )
+                        j = k
+                        continue
+                    j += 1
+                i = j + 1 if j < n else j
+                continue
+            i = j
+            continue
+
         if val in _DECL_KEYWORDS:
             line_no = _line_number_at(masked, pos)
-            _, dparts, next_i = _consume_qualified_name(tokens, i + 1)
+            name_idx = _skip_balanced_groups(tokens, i + 1) if val == "instance" else i + 1
+            _, dparts, next_i = _consume_qualified_name(tokens, name_idx)
             if dparts:
                 eff = _current_ns_parts() + dparts
                 if _is_forbidden_oma_parts(eff, is_helper=is_helper):
@@ -475,6 +511,38 @@ def _find_banned_label_line(masked: str, label: str) -> int | None:
             masked,
         )
         return _line_number_at(masked, m.start()) if m else None
+    if label == "import Lake":
+        m = re.search(
+            r"(?m)^[ \t]*(?:(?:public|meta|private)\s+)*import\s+(?:all\s+)?(?:«Lake»|Lake)(?![A-Za-z0-9_'-])",
+            masked,
+        )
+        return _line_number_at(masked, m.start()) if m else None
+    if label == "import Init.System":
+        m = re.search(
+            r"(?m)^[ \t]*(?:(?:public|meta|private)\s+)*import\s+(?:all\s+)?(?:«Init»|Init)\.(?:«System»|System)(?![A-Za-z0-9_'-])",
+            masked,
+        )
+        return _line_number_at(masked, m.start()) if m else None
+    if label == "debug.skipKernelTC":
+        m = re.search(r"(?<![A-Za-z0-9_])(?:«debug»|debug)\s*\.\s*(?:«skipKernelTC»|skipKernelTC)(?![A-Za-z0-9_'])", masked)
+        return _line_number_at(masked, m.start()) if m else None
+    if label == "debug.byAsSorry":
+        m = re.search(r"(?<![A-Za-z0-9_])(?:«debug»|debug)\s*\.\s*(?:«byAsSorry»|byAsSorry)(?![A-Za-z0-9_'])", masked)
+        return _line_number_at(masked, m.start()) if m else None
+    if label.startswith("@[") and label.endswith("]"):
+        attr_nm = label[2:-1]
+        m = re.search(rf"(?:@\[|attribute\s*\[)[^\]]*(?<![A-Za-z0-9_])(?:«{re.escape(attr_nm)}»|{re.escape(attr_nm)})(?![A-Za-z0-9_'])", masked)
+        return _line_number_at(masked, m.start()) if m else None
+    if label == "IO.":
+        m = re.search(r"(?<![A-Za-z0-9_.»])(?:«IO»|IO)\s*\.", masked)
+        return _line_number_at(masked, m.start()) if m else None
+    if label == "_root_.IO":
+        m = re.search(r"(?<![A-Za-z0-9_.»])(?:«_root_»|_root_)\s*\.\s*(?:«IO»|IO)(?![A-Za-z0-9_'])", masked)
+        return _line_number_at(masked, m.start()) if m else None
+    if label.startswith("open "):
+        root_nm = label[5:]
+        m = re.search(rf"(?<![A-Za-z0-9_.])open\b[^\n;]*(?:«{re.escape(root_nm)}»|{re.escape(root_nm)})(?![A-Za-z0-9_'])", masked)
+        return _line_number_at(masked, m.start()) if m else None
     m = re.search(rf"(?<![A-Za-z0-9_]){re.escape(label)}(?![A-Za-z0-9_'])", masked)
     return _line_number_at(masked, m.start()) if m else None
 
@@ -485,19 +553,24 @@ def _validate_lean_fragment_impl(
     *,
     is_helper: bool = False,
     stripped: str,
+    masked: str | None = None,
+    unclosed_line: int | None = None,
+    has_unclosed_info: bool = False,
 ) -> list[str]:
     violations: list[str] = []
     if "\x00" in normalized:
         violations.append(f"{name}: contains NUL byte")
 
-    unclosed_line = _find_unclosed_block_comment_line(normalized)
+    if not has_unclosed_info:
+        unclosed_line = _find_unclosed_block_comment_line(normalized)
     if unclosed_line is not None:
         violations.append(f"{name}: unclosed block comment opened at line {unclosed_line}")
 
-    masked = mask_lean_string_literals(stripped)
+    if masked is None:
+        masked = mask_lean_string_literals(stripped)
 
     # 1. Forbidden soundness, kernel, and metaprogramming constructs outside comments/string text
-    for tok_label in scan_banned_lean_constructs(masked, allow_sorry=False):
+    for tok_label in scan_banned_lean_constructs(masked, allow_sorry=False, precleaned=True):
         line_no = _find_banned_label_line(masked, tok_label)
         if line_no is not None:
             violations.append(f"{name}: forbidden token '{tok_label}' at line {line_no}")
@@ -509,13 +582,13 @@ def _validate_lean_fragment_impl(
         line_no = _line_number_at(masked, root_m.start())
         violations.append(f"{name}: forbidden token '{root_m.group(0)}' at line {line_no}")
 
-    code_lines = masked.split("\n")
+    tokens = _tokenize_lean_code(masked)
 
-    # 2. Unscoped global set_option
-    violations.extend(_check_set_options(name, code_lines))
+    # 2. Unscoped global set_option (multi-line token scan)
+    violations.extend(_check_set_options(name, masked, tokens))
 
     # 3. Unbalanced namespace / section / mutual vs end and OMA namespace collisions
-    violations.extend(_check_blocks_and_oma_collisions(name, masked, is_helper=is_helper))
+    violations.extend(_check_blocks_and_oma_collisions(name, masked, is_helper=is_helper, tokens=tokens))
 
     return violations
 
@@ -526,16 +599,26 @@ def validate_lean_fragment(name: str, text: str, *, is_helper: bool = False) -> 
     Returns a list of human-readable hard violation strings (empty when valid).
     """
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    stripped = strip_lean_comments(normalized)
-    return _validate_lean_fragment_impl(name, normalized, is_helper=is_helper, stripped=stripped)
+    stripped, masked, unclosed_line = strip_and_mask_lean_text(normalized)
+    return _validate_lean_fragment_impl(
+        name,
+        normalized,
+        is_helper=is_helper,
+        stripped=stripped,
+        masked=masked,
+        unclosed_line=unclosed_line,
+        has_unclosed_info=True,
+    )
 
 
 def _extract_imports_and_body_impl(
     normalized: str,
     stripped: str,
-) -> tuple[list[str], str, str]:
+    masked: str | None = None,
+) -> tuple[list[str], str, str, str]:
     raw_lines = normalized.split("\n")
     stripped_lines = stripped.split("\n")
+    masked_lines = masked.split("\n") if masked is not None else None
 
     imports: list[str] = []
     last_import_idx = -1
@@ -567,7 +650,7 @@ def _extract_imports_and_body_impl(
         break
 
     if last_import_idx < 0:
-        return [], normalized.strip("\n"), stripped.strip("\n")
+        return [], normalized.strip("\n"), stripped.strip("\n"), (masked.strip("\n") if masked is not None else stripped.strip("\n"))
 
     # If the last import line opened a multi-line `/- ... -/` block comment, advance past its closing `-/`.
     body_start_idx = last_import_idx + 1
@@ -606,20 +689,22 @@ def _extract_imports_and_body_impl(
 
     body_lines = raw_lines[body_start_idx:]
     stripped_body_lines = stripped_lines[body_start_idx:]
+    masked_body_lines = masked_lines[body_start_idx:] if masked_lines is not None else stripped_body_lines
     # Trim leading blank lines between imports and body while keeping doc comments intact.
     start = 0
     while start < len(body_lines) and not body_lines[start].strip():
         start += 1
     body = "\n".join(body_lines[start:]).rstrip("\n")
     stripped_body = "\n".join(stripped_body_lines[start:]).rstrip("\n")
-    return imports, body, stripped_body
+    masked_body = "\n".join(masked_body_lines[start:]).rstrip("\n")
+    return imports, body, stripped_body, masked_body
 
 
 def extract_imports_and_body(text: str) -> tuple[list[str], str]:
     """Split leading `import ...` statements (preserving order) from the remaining Lean body."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     stripped = strip_lean_comments(normalized)
-    imports, body, _ = _extract_imports_and_body_impl(normalized, stripped)
+    imports, body, _, _ = _extract_imports_and_body_impl(normalized, stripped)
     return imports, body
 
 
@@ -792,8 +877,10 @@ def inline_root_proof(
     except ValueError as exc:
         errors.append(str(exc))
 
-    if out_path is not None and is_link_or_junction(Path(out_path)):
-        errors.append(f"{Path(out_path).name}: refusing to write through symlink/junction ({out_path})")
+    if out_path is not None:
+        out_p = Path(out_path)
+        if is_link_or_junction(out_p) or is_link_or_junction(out_p.parent):
+            errors.append(f"{out_p.name}: refusing to write through symlink/junction ({out_path})")
 
     if errors:
         return {
@@ -856,29 +943,35 @@ def inline_root_proof(
 
     assert root_text is not None
     root_norm = root_text.replace("\r\n", "\n").replace("\r", "\n")
-    root_stripped = strip_lean_comments(root_norm)
+    root_stripped, root_masked, root_unclosed = strip_and_mask_lean_text(root_norm)
     errors.extend(
         _validate_lean_fragment_impl(
             root_path.name,
             root_norm,
             is_helper=False,
             stripped=root_stripped,
+            masked=root_masked,
+            unclosed_line=root_unclosed,
+            has_unclosed_info=True,
         )
     )
 
-    helper_prepped: list[tuple[Path, str, str]] = []
+    helper_prepped: list[tuple[Path, str, str, str]] = []
     for hp, htext in helper_texts:
         h_norm = htext.replace("\r\n", "\n").replace("\r", "\n")
-        h_stripped = strip_lean_comments(h_norm)
+        h_stripped, h_masked, h_unclosed = strip_and_mask_lean_text(h_norm)
         errors.extend(
             _validate_lean_fragment_impl(
                 hp.name,
                 h_norm,
                 is_helper=True,
                 stripped=h_stripped,
+                masked=h_masked,
+                unclosed_line=h_unclosed,
+                has_unclosed_info=True,
             )
         )
-        helper_prepped.append((hp, h_norm, h_stripped))
+        helper_prepped.append((hp, h_norm, h_stripped, h_masked))
 
     if errors:
         return {
@@ -888,22 +981,24 @@ def inline_root_proof(
             "bytes": 0,
         }
 
-    root_imports, root_body, root_body_stripped = _extract_imports_and_body_impl(
+    root_imports, root_body, root_body_stripped, root_body_masked = _extract_imports_and_body_impl(
         root_norm,
         root_stripped,
+        root_masked,
     )
-    parsed_helpers: list[tuple[Path, list[str], str, str]] = []
-    for hp, h_norm, h_stripped in helper_prepped:
-        h_imports, h_body, h_body_stripped = _extract_imports_and_body_impl(
+    parsed_helpers: list[tuple[Path, list[str], str, str, str]] = []
+    for hp, h_norm, h_stripped, h_masked in helper_prepped:
+        h_imports, h_body, h_body_stripped, h_body_masked = _extract_imports_and_body_impl(
             h_norm,
             h_stripped,
+            h_masked,
         )
-        parsed_helpers.append((hp, h_imports, h_body, h_body_stripped))
+        parsed_helpers.append((hp, h_imports, h_body, h_body_stripped, h_body_masked))
 
     # Deduplicate imports with `required_import` strictly on line 1, stripping internal inlined OMAReductions imports.
     imports: list[str] = []
     seen_imports: set[str] = set()
-    helper_stems = tuple(hp.stem for hp, _, _, _ in parsed_helpers)
+    helper_stems = tuple(hp.stem for hp, _, _, _, _ in parsed_helpers)
 
     if req_imp:
         imports.append(req_imp)
@@ -917,7 +1012,7 @@ def inline_root_proof(
         imports.append(imp)
         seen_imports.add(imp)
 
-    for _, h_imports, _, _ in parsed_helpers:
+    for _, h_imports, _, _, _ in parsed_helpers:
         for imp in h_imports:
             if imp in seen_imports:
                 continue
@@ -931,8 +1026,9 @@ def inline_root_proof(
     helper_namespaces: list[str] = []
     helper_blocks: list[str] = []
     helper_stripped_blocks: list[str] = []
+    helper_masked_blocks: list[str] = []
 
-    for idx, (hp, _, h_body, h_body_stripped) in enumerate(parsed_helpers, start=1):
+    for idx, (hp, _, h_body, h_body_stripped, h_body_masked) in enumerate(parsed_helpers, start=1):
         base_name = _safe_ident(hp.stem, fallback=f"H{idx}")
         candidate = base_name
         suffix = 2
@@ -946,33 +1042,44 @@ def inline_root_proof(
         if h_body.strip():
             helper_blocks.append(f"namespace {ns}\n{h_body}\nend {ns}")
             helper_stripped_blocks.append(f"namespace {ns}\n{h_body_stripped}\nend {ns}")
+            helper_masked_blocks.append(f"namespace {ns}\n{h_body_masked}\nend {ns}")
         else:
             helper_blocks.append(f"namespace {ns}\nend {ns}")
             helper_stripped_blocks.append(f"namespace {ns}\nend {ns}")
+            helper_masked_blocks.append(f"namespace {ns}\nend {ns}")
 
     sections: list[str] = []
     stripped_sections: list[str] = []
+    masked_sections: list[str] = []
     if imports:
         joined_imports = "\n".join(imports)
         sections.append(joined_imports)
         stripped_sections.append(joined_imports)
+        masked_sections.append(joined_imports)
     if helper_blocks:
         open_line = f"open {' '.join(helper_namespaces)}"
         sections.extend(helper_blocks)
         sections.append(open_line)
         stripped_sections.extend(helper_stripped_blocks)
         stripped_sections.append(open_line)
+        masked_sections.extend(helper_masked_blocks)
+        masked_sections.append(open_line)
     if root_body.strip():
         sections.append(root_body)
         stripped_sections.append(root_body_stripped)
+        masked_sections.append(root_body_masked)
 
     assembled = "\n\n".join(sections).rstrip("\n") + "\n"
     assembled_stripped = "\n\n".join(stripped_sections).rstrip("\n") + "\n"
+    assembled_masked = "\n\n".join(masked_sections).rstrip("\n") + "\n"
     final_errors = _validate_lean_fragment_impl(
         f"{root_id}.lean",
         assembled,
         is_helper=False,
         stripped=assembled_stripped,
+        masked=assembled_masked,
+        unclosed_line=None,
+        has_unclosed_info=True,
     )
     if final_errors:
         return {
@@ -998,7 +1105,7 @@ def inline_root_proof(
     out_str = ""
     if out_path is not None:
         resolved_out = Path(out_path)
-        if is_link_or_junction(resolved_out):
+        if is_link_or_junction(resolved_out) or is_link_or_junction(resolved_out.parent):
             return {
                 "ok": False,
                 "fallback": "none",

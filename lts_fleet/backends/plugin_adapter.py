@@ -5,6 +5,7 @@ Python stdlib only — zero third-party dependencies.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 import re
 import time
@@ -13,7 +14,9 @@ from typing import Any
 
 from ..armada.contracts import ArmadaError, validate_node_id
 from ..backend import BackendHealth, ComputeBackend
+from ..config import sanitize_error_for_client
 
+_LOG = logging.getLogger(__name__)
 _SAFE_ID_RE = re.compile(r"[^a-z0-9_-]+")
 
 
@@ -115,7 +118,12 @@ class VirtualPluginNodeAdapter:
                     health_dict = {"ok": False, "latency_ms": measured_ms}
                 if "latency_ms" not in health_dict:
                     health_dict["latency_ms"] = measured_ms
-            except Exception:
+            except Exception as exc:
+                _LOG.warning(
+                    "Plugin %s health_check() failed: %s",
+                    self.node_id,
+                    sanitize_error_for_client(exc),
+                )
                 health_dict = {"ok": False, "latency_ms": (time.monotonic() - t0) * 1000.0}
 
         cap_dict: dict[str, Any] = {}
@@ -123,9 +131,14 @@ class VirtualPluginNodeAdapter:
         if callable(cap_fn):
             try:
                 raw_cap = cap_fn()
-                if isinstance(raw_cap, dict):
+                if isinstance(raw_cap, dict) and raw_cap.get("ok", True) is not False:
                     cap_dict = dict(raw_cap)
-            except Exception:
+            except Exception as exc:
+                _LOG.warning(
+                    "Plugin %s capacity() failed: %s",
+                    self.node_id,
+                    sanitize_error_for_client(exc),
+                )
                 cap_dict = {}
 
         if "total_slots" in cap_dict:
@@ -145,6 +158,8 @@ class VirtualPluginNodeAdapter:
                 0,
             )
             slots_active = max(0, slots_total - free_slots)
+        if slots_total > 0:
+            slots_active = min(slots_active, slots_total)
 
         latency_ms = round(_nonneg_float(health_dict.get("latency_ms"), 0.0), 2)
         state = "online" if bool(health_dict.get("ok", False)) else "offline"

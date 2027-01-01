@@ -341,13 +341,22 @@ class TestReaperAndParityFixes(unittest.TestCase):
     # --- Step 4: Claims parity & claim skip lease/lock release ---
 
     def test_claims_parallel_closure_tier3_regex_and_skip_releases_lock(self) -> None:
-        # Math, physics, and CS targets are NOT subjectively filtered; only mo-104444 (provider safety filter crash trigger) is blocked by default
+        # Math, physics, and CS targets are NOT subjectively filtered; NON_MATH_KEYWORDS is retired and blocking is strictly scoped
+        from lts_fleet.safety_triggers import record_safety_trigger_incident
+
         self.assertFalse(is_filtered_target_name("wp-riemann-hypothesis"))
         self.assertFalse(is_filtered_target_name("mo-twin-prime-conjecture"))
         self.assertFalse(is_filtered_target_name("phys-fluid-sim"))
         self.assertFalse(is_filtered_target_name("wpc-one-way-functions.R1.H2.R1.H1"))
-        self.assertTrue(is_filtered_target_name("mo-104444"))
-        self.assertTrue(is_filtered_target_name("mo-104444.R1.H1"))
+        self.assertFalse(is_filtered_target_name("mo-104444"))
+        self.assertFalse(is_filtered_target_name("mo-104444.R1.H1"))
+        record_safety_trigger_incident(self.cfg, target_id="mo-104444", harness="codex", model="default", trigger_type="cyber", worker="a", session_id="rp-s1")
+        record_safety_trigger_incident(self.cfg, target_id="mo-104444", harness="codex", model="default", trigger_type="cyber", worker="b", session_id="rp-s2")
+        self.assertTrue(is_filtered_target_name("mo-104444", cfg=self.cfg, harness="codex", model="default"))
+        self.assertTrue(is_filtered_target_name("mo-104444", cfg=self.cfg, harness="claude-code", model="default"))
+        self.assertFalse(is_filtered_target_name("mo-104444", cfg=self.cfg, harness="gemini-cli", model="default"))
+        self.assertFalse(is_filtered_target_name("mo-104444.R1.H1", cfg=self.cfg, harness="codex", model="default"))
+        self.assertFalse(is_filtered_target_name("mo-104444", cfg=self.cfg, harness="codex", model="gpt-5-codex"))
         self.assertFalse(is_filtered_target_name("wp-hodge-conjecture.R1.H3.R1.H2"))
         self.assertFalse(is_filtered_target_name("wp-density-hypothesis-for-zeroes-of-the-riemann-zeta-function.R1.H1"))
         self.assertFalse(is_filtered_target_name("wp-fatou-conjecture.R1.H2.R1.H2"))
@@ -622,7 +631,7 @@ class TestReaperAndParityFixes(unittest.TestCase):
             }
             svc = FleetService(config_path=self.cfg.config_path, run_recovery=False)
             with (
-                mock.patch.object(svc, "get_backend_health", return_value=fake_bh),
+                mock.patch.object(svc, "_get_backend_health_for_cfg", return_value=fake_bh),
                 mock.patch("lts_fleet.service.run_audit", return_value={
                     "backend": "remote_stub",
                     "host": {"compile_slots_active": 0, "compile_slots_max": 10, "compile_slots_from_backend": False},

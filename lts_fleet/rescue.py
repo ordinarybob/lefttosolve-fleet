@@ -1,8 +1,10 @@
 """Structured partial-work rescue storage, Lean progress analysis, and lifecycle management."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
 import stat
 import time
@@ -209,16 +211,9 @@ def _claim_stale_sec(cfg: FleetConfig) -> float:
 
 
 def _parse_iso_epoch(ts_str: str) -> float | None:
-    s = (ts_str or "").strip()
-    if not s:
-        return None
-    try:
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        val = datetime.fromisoformat(s).astimezone(timezone.utc).timestamp()
-    except (ValueError, OSError, OverflowError):
-        return None
-    return val if math.isfinite(val) and val > 0.0 else None
+    from .claims import parse_iso_epoch
+
+    return parse_iso_epoch(ts_str)
 
 
 def _parse_finite_positive_epoch(raw: Any) -> float | None:
@@ -236,21 +231,24 @@ def _parse_claimed_epoch(meta: dict[str, Any]) -> float | None:
     return _parse_iso_epoch(str(meta.get("claimed_utc") or ""))
 
 
-def _read_claim_lock_meta(lock_path: Path) -> dict[str, Any]:
-    raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
-    if raw.startswith("{"):
-        try:
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                return obj
-        except (json.JSONDecodeError, ValueError):
-            pass
-    out: dict[str, Any] = {}
-    for tok in raw.split():
-        if "=" in tok:
-            k, v = tok.split("=", 1)
-            out[k] = v
-    return out
+def _bundle_created_epoch(meta: dict[str, Any]) -> float | None:
+    epoch = _parse_finite_positive_epoch(meta.get("created_epoch"))
+    if epoch is not None:
+        return epoch
+    return _parse_iso_epoch(str(meta.get("created_utc") or ""))
+
+
+def _bundle_updated_epoch(meta: dict[str, Any]) -> float:
+    best = 0.0
+    for key in ("updated_epoch", "created_epoch", "claimed_epoch"):
+        val = _parse_finite_positive_epoch(meta.get(key))
+        if val is not None and val > best:
+            best = val
+    for key in ("created_utc", "claimed_utc"):
+        val = _parse_iso_epoch(str(meta.get(key) or ""))
+        if val is not None and val > best:
+            best = val
+    return best
 
 
 def _has_active_claim_lock(
@@ -263,49 +261,16 @@ def _has_active_claim_lock(
     now_ts: float,
 ) -> bool:
     """Return True if `claims/<safe_id>.lock` is actively held matching the owner filter."""
-    claims_dir = cfg.paths.claims_dir
-    if is_unc_or_network_path(claims_dir):
-        return False
-    lock_file = claims_dir / f"{safe_id}.lock"
-    if is_unc_or_network_path(lock_file) or is_link_or_junction(lock_file):
-        return False
-    try:
-        st = lock_file.stat()
-    except OSError:
-        return False
-    if not stat.S_ISREG(st.st_mode):
-        return False
-    try:
-        lock_meta = _read_claim_lock_meta(lock_file)
-    except OSError:
-        return False
-    raw_solver = str(lock_meta.get("solver") or "").strip()
-    try:
-        lock_solver = normalize_worker_id(raw_solver) if raw_solver else ""
-    except ValueError:
-        lock_solver = ""
-    if expected_owner:
-        if lock_solver != expected_owner:
-            return False
-    elif not lock_solver:
-        return False
-    if exclude_owner and lock_solver == exclude_owner:
-        return False
+    from .claims import is_claim_lock_active
 
-    # CLI claim invocations record their short-lived PID and exit, so freshness relies on mtime
-    # (refreshed by heartbeats/renewals); a still-alive recorded PID also keeps the lock active.
-    if (now_ts - st.st_mtime) < stale_sec:
-        return True
-    raw_pid = lock_meta.get("pid")
-    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
-        from .resources import lock_owner_is_alive
-
-        return lock_owner_is_alive(lock_meta)
-    if isinstance(raw_pid, str) and raw_pid.isascii() and raw_pid.isdigit() and int(raw_pid) > 0:
-        from .resources import lock_owner_is_alive
-
-        return lock_owner_is_alive({"pid": int(raw_pid)})
-    return False
+    return is_claim_lock_active(
+        cfg,
+        safe_id,
+        expected_owner=expected_owner,
+        exclude_owner=exclude_owner,
+        stale_sec=stale_sec,
+        now_ts=now_ts,
+    )
 
 
 def _ensure_safe_rescue_dir(cfg: FleetConfig, *, create: bool = False) -> Path | None:
@@ -375,14 +340,113 @@ def _contained_in_dir(target: Path, parent: Path, *, parent_resolved: Path | Non
         return False
 
 
-def _read_json_dict(path: Path) -> dict[str, Any] | None:
-    if is_unc_or_network_path(path) or is_link_or_junction(path) or not path.is_file():
+def _read_json_dict(path: Path, *, skip_path_checks: bool = False) -> dict[str, Any] | None:
+    if not skip_path_checks and (is_unc_or_network_path(path) or is_link_or_junction(path) or not path.is_file()):
         return None
     try:
         obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError, ValueError):
         return None
     return obj if isinstance(obj, dict) else None
+
+
+def _load_closed_resolved_epochs(rescue_dir: Path) -> dict[str, float]:
+    out: dict[str, float] = {}
+    try:
+        closed_dir = _closed_rescue_dir(rescue_dir, create=False)
+    except ValueError:
+        return out
+    if closed_dir is None:
+        return out
+    closed_resolved = closed_dir.resolve()
+    try:
+        with os.scandir(closed_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".json"):
+                    continue
+                jp = Path(entry.path)
+                if is_link_or_junction(jp) or not _contained_in_dir(jp, closed_dir, parent_resolved=closed_resolved):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                meta = _read_json_dict(jp, skip_path_checks=True)
+                if not meta:
+                    continue
+                if str(meta.get("status") or "").strip().lower() not in _CLOSED_STATUSES:
+                    continue
+                rep = _parse_finite_positive_epoch(meta.get("resolved_epoch")) or _parse_iso_epoch(
+                    str(meta.get("resolved_utc") or "")
+                )
+                if rep is not None and rep > 0.0:
+                    out[jp.stem] = rep
+    except OSError:
+        return out
+    return out
+
+
+def _closed_resolved_epoch_for(closed_dir: Path | None, safe_id: str) -> float | None:
+    if closed_dir is None:
+        return None
+    cand = closed_dir / f"{safe_id}.json"
+    if is_unc_or_network_path(cand) or is_link_or_junction(cand):
+        return None
+    if not _contained_in_dir(cand, closed_dir, parent_resolved=closed_dir.resolve()):
+        return None
+    meta = _read_json_dict(cand)
+    if not meta or str(meta.get("status") or "").strip().lower() not in _CLOSED_STATUSES:
+        return None
+    return _parse_finite_positive_epoch(meta.get("resolved_epoch")) or _parse_iso_epoch(
+        str(meta.get("resolved_utc") or "")
+    )
+
+
+def _is_superseded_by_closed(meta: dict[str, Any], closed_resolved_ep: float | None) -> bool:
+    if closed_resolved_ep is None or closed_resolved_ep <= 0.0:
+        return False
+    return closed_resolved_ep >= _bundle_updated_epoch(meta)
+
+
+def _read_verified_lean_bytes(lean_path: Path, meta: dict[str, Any], *, skip_path_checks: bool = False) -> bytes | None:
+    if not skip_path_checks and (is_unc_or_network_path(lean_path) or is_link_or_junction(lean_path)):
+        return None
+    try:
+        st = os.lstat(lean_path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    expected_size = meta.get("lean_size")
+    if isinstance(expected_size, int) and not isinstance(expected_size, bool) and expected_size >= 0:
+        if st.st_size != expected_size:
+            return None
+    expected_sha = meta.get("lean_sha256")
+    if isinstance(expected_sha, str) and expected_sha.strip():
+        try:
+            data = lean_path.read_bytes()
+        except OSError:
+            return None
+        if hashlib.sha256(data).hexdigest() != expected_sha.strip().lower():
+            return None
+        return data
+    return b""
+
+
+def _verify_lean_artifact(lean_path: Path, meta: dict[str, Any], *, skip_path_checks: bool = False) -> bool:
+    expected_sha = meta.get("lean_sha256")
+    expected_size = meta.get("lean_size")
+    if (isinstance(expected_sha, str) and expected_sha.strip()) or (
+        isinstance(expected_size, int) and not isinstance(expected_size, bool) and expected_size >= 0
+    ):
+        return _read_verified_lean_bytes(lean_path, meta, skip_path_checks=skip_path_checks) is not None
+    if not skip_path_checks and (is_unc_or_network_path(lean_path) or is_link_or_junction(lean_path)):
+        return False
+    try:
+        return stat.S_ISREG(os.lstat(lean_path).st_mode)
+    except OSError:
+        return False
 
 
 def _resolve_bundle_lean_path(
@@ -519,6 +583,8 @@ def create_rescue_bundle(
     lean_name = f"{safe_id}.lean"
     lean_dst = rescue_dir / lean_name
     json_dst = rescue_dir / f"{safe_id}.json"
+    lean_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    lean_size = len(raw_bytes)
 
     lock_path = _rescue_lock_path(cfg)
     with file_lock(lock_path, timeout_sec=10.0) as have_lock:
@@ -533,46 +599,8 @@ def create_rescue_bundle(
             if not _contained_in_dir(dst, rescue_dir, parent_resolved=rescue_dir_resolved):
                 raise ValueError(f"Rescue path escapes rescue_dir: {dst}")
 
-        prev = _read_json_dict(json_dst)
-        if prev is not None and not force:
-            prev_status = str(prev.get("status") or "open").strip().lower()
-            if prev_status in _OPEN_STATUSES:
-                prev_lean = _resolve_bundle_lean_path(
-                    rescue_dir, prev, safe_id, rescue_dir_resolved=rescue_dir_resolved
-                )
-                if (
-                    prev_lean is not None
-                    and not is_unc_or_network_path(prev_lean)
-                    and not is_link_or_junction(prev_lean)
-                    and prev_lean.is_file()
-                ):
-                    prev_analysis = prev.get("analysis")
-                    new_score = _progress_score(analysis)
-                    prev_score = _progress_score(prev_analysis)
-                    reject_equal = False
-                    if prev_status == "claimed":
-                        raw_prev_owner = str(prev.get("claimed_by") or "").strip()
-                        try:
-                            prev_owner = normalize_worker_id(raw_prev_owner) if raw_prev_owner else ""
-                        except ValueError:
-                            prev_owner = raw_prev_owner
-                        if prev_owner != norm_worker or _has_active_claim_lock(
-                            cfg,
-                            safe_id,
-                            stale_sec=_claim_stale_sec(cfg),
-                            now_ts=time.time(),
-                        ):
-                            reject_equal = True
-                    if new_score < prev_score or (reject_equal and new_score == prev_score):
-                        return {
-                            "ok": False,
-                            "reason": "worse_than_existing" if new_score < prev_score else "claimed_equal_score",
-                            "analysis": analysis,
-                            "existing_analysis": prev_analysis if isinstance(prev_analysis, dict) else {},
-                        }
-
-        prev_attempts = _safe_nonneg_int(prev.get("attempts")) if prev is not None else 0
         closed_json: Path | None = None
+        closed_resolved_ep: float | None = None
         closed_dir = _closed_rescue_dir(rescue_dir, create=False)
         if closed_dir is not None:
             cand_closed = closed_dir / f"{safe_id}.json"
@@ -582,10 +610,66 @@ def create_rescue_bundle(
                 and _contained_in_dir(cand_closed, closed_dir, parent_resolved=closed_dir.resolve())
             ):
                 closed_json = cand_closed
-                if prev is None:
-                    prev_closed = _read_json_dict(closed_json)
-                    if prev_closed is not None:
-                        prev_attempts = _safe_nonneg_int(prev_closed.get("attempts"))
+                prev_closed_for_ep = _read_json_dict(closed_json)
+                if (
+                    prev_closed_for_ep is not None
+                    and str(prev_closed_for_ep.get("status") or "").strip().lower() in _CLOSED_STATUSES
+                ):
+                    closed_resolved_ep = _parse_finite_positive_epoch(
+                        prev_closed_for_ep.get("resolved_epoch")
+                    ) or _parse_iso_epoch(str(prev_closed_for_ep.get("resolved_utc") or ""))
+
+        prev = _read_json_dict(json_dst)
+        prev_is_live = prev is not None and not _is_superseded_by_closed(prev, closed_resolved_ep)
+        prev_lean_to_clean: Path | None = None
+        if prev is not None and prev_is_live:
+            prev_lean = _resolve_bundle_lean_path(
+                rescue_dir, prev, safe_id, rescue_dir_resolved=rescue_dir_resolved
+            )
+            if prev_lean is not None and prev_lean != lean_dst:
+                prev_lean_to_clean = prev_lean
+            if not force:
+                prev_status = str(prev.get("status") or "open").strip().lower()
+                if prev_status in _OPEN_STATUSES and prev_lean is not None and _verify_lean_artifact(prev_lean, prev):
+                    prev_analysis = prev.get("analysis")
+                    new_score = _progress_score(analysis)
+                    prev_score = _progress_score(prev_analysis)
+                    if prev_status == "claimed":
+                        raw_prev_owner = str(prev.get("claimed_by") or "").strip()
+                        try:
+                            prev_owner = normalize_worker_id(raw_prev_owner) if raw_prev_owner else ""
+                        except ValueError:
+                            prev_owner = raw_prev_owner
+                        if prev_owner != norm_worker or _has_active_claim_lock(
+                            cfg,
+                            safe_id,
+                            exclude_owner=norm_worker,
+                            stale_sec=_claim_stale_sec(cfg),
+                            now_ts=time.time(),
+                        ):
+                            return {
+                                "ok": False,
+                                "reason": "claimed_by_other",
+                                "analysis": analysis,
+                                "existing_analysis": prev_analysis if isinstance(prev_analysis, dict) else {},
+                            }
+                    if new_score < prev_score:
+                        return {
+                            "ok": False,
+                            "reason": "worse_than_existing",
+                            "analysis": analysis,
+                            "existing_analysis": prev_analysis if isinstance(prev_analysis, dict) else {},
+                        }
+
+        prev_attempts = _safe_nonneg_int(prev.get("attempts")) if prev is not None else 0
+        if prev is None and closed_json is not None:
+            prev_closed = _read_json_dict(closed_json)
+            if prev_closed is not None:
+                prev_attempts = _safe_nonneg_int(prev_closed.get("attempts"))
+
+        now_ep = round(time.time(), 3)
+        if closed_resolved_ep is not None and now_ep <= closed_resolved_ep:
+            now_ep = round(closed_resolved_ep + 0.01, 3)
 
         pool = cfg.worker_pool(norm_worker)
         source_pool = str(pool.get("name") or "") if isinstance(pool, dict) else ""
@@ -598,12 +682,15 @@ def create_rescue_bundle(
             "source_harness": source_harness,
             "source_pool": source_pool,
             "created_utc": utc_now_iso(),
-            "created_epoch": round(time.time(), 2),
+            "created_epoch": now_ep,
+            "updated_epoch": now_ep,
             "reason": clean_reason,
             "diagnostics": _cap_diagnostics(diagnostics),
             "attempted_notes": _cap_notes(attempted_notes),
             "analysis": analysis,
             "lean_file": lean_name,
+            "lean_sha256": lean_sha256,
+            "lean_size": lean_size,
             "status": "open",
             "claimed_by": "",
             "claimed_utc": "",
@@ -614,6 +701,13 @@ def create_rescue_bundle(
         # Write .lean artifact before metadata .json so readers never observe a dangling metadata entry.
         atomic_write_bytes(lean_dst, raw_bytes)
         atomic_write_text(json_dst, json.dumps(meta, indent=2, allow_nan=False) + "\n")
+        if prev_lean_to_clean is not None and _contained_in_dir(
+            prev_lean_to_clean, rescue_dir, parent_resolved=rescue_dir_resolved
+        ):
+            try:
+                prev_lean_to_clean.unlink(missing_ok=True)
+            except OSError:
+                pass
         if closed_json is not None:
             try:
                 closed_json.unlink(missing_ok=True)
@@ -636,7 +730,7 @@ def create_rescue_bundle(
 
 
 def get_rescue_bundle(cfg: FleetConfig, problem_id: str) -> dict[str, Any] | None:
-    """Load rescue metadata for `problem_id`, verifying its `.lean` file exists; attach `lean_path`."""
+    """Load verified rescue metadata for `problem_id` under `rescue.lock`; attach `lean_path`."""
     safe_id = _validate_problem_id(problem_id)
     try:
         rescue_dir = _ensure_safe_rescue_dir(cfg, create=False)
@@ -649,17 +743,124 @@ def get_rescue_bundle(cfg: FleetConfig, problem_id: str) -> dict[str, Any] | Non
     json_path = rescue_dir / f"{safe_id}.json"
     if not _contained_in_dir(json_path, rescue_dir, parent_resolved=rescue_dir_resolved):
         return None
-    meta = _read_json_dict(json_path)
-    if meta is None:
+    if not json_path.is_file():
         return None
 
-    lean_path = _resolve_bundle_lean_path(rescue_dir, meta, safe_id, rescue_dir_resolved=rescue_dir_resolved)
-    if lean_path is None or is_unc_or_network_path(lean_path) or is_link_or_junction(lean_path) or not lean_path.is_file():
-        return None
+    lock_path = _rescue_lock_path(cfg)
+    with file_lock(lock_path, timeout_sec=2.0) as have_lock:
+        if not have_lock:
+            return None
+        if not _contained_in_dir(json_path, rescue_dir, parent_resolved=rescue_dir_resolved):
+            return None
+        meta = _read_json_dict(json_path)
+        if meta is None:
+            return None
+        closed_dir = _closed_rescue_dir(rescue_dir, create=False)
+        closed_ep = _closed_resolved_epoch_for(closed_dir, safe_id)
+        if _is_superseded_by_closed(meta, closed_ep):
+            return None
+        lean_path = _resolve_bundle_lean_path(rescue_dir, meta, safe_id, rescue_dir_resolved=rescue_dir_resolved)
+        if lean_path is None or not _verify_lean_artifact(lean_path, meta):
+            return None
 
     out = dict(meta)
     out["lean_path"] = str(lean_path)
     return out
+
+
+def has_open_helper_rescue(
+    cfg: FleetConfig,
+    problem_id: str,
+    attempt_entry: dict[str, Any] | None = None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Return True iff `problem_id` has a verified open helper-bearing rescue newer than active cooldown notes."""
+    bundle = get_rescue_bundle(cfg, problem_id)
+    if bundle is None:
+        return False
+    if str(bundle.get("status") or "").strip().lower() != "open":
+        return False
+    analysis = bundle.get("analysis") if isinstance(bundle.get("analysis"), dict) else {}
+    helpers = analysis.get("proven_helper_count")
+    if not (isinstance(helpers, int) and not isinstance(helpers, bool) and helpers >= 1):
+        return False
+    if attempt_entry is not None:
+        cur_now = time.time() if now is None else float(now)
+        created_ep = _bundle_created_epoch(bundle)
+        latest_active_ep = _parse_finite_positive_epoch(attempt_entry.get("latest_active_note_epoch")) or 0.0
+        for rec in attempt_entry.get("notes") or ():
+            if not isinstance(rec, dict):
+                continue
+            cd_val = _parse_finite_positive_epoch(rec.get("cooldown_until_epoch")) or 0.0
+            if cd_val <= cur_now:
+                continue
+            rec_ts = _parse_finite_positive_epoch(rec.get("ts_epoch")) or _parse_iso_epoch(str(rec.get("ts") or "")) or 0.0
+            if rec_ts > latest_active_ep:
+                latest_active_ep = rec_ts
+        if latest_active_ep > 0.0:
+            if created_ep is None or latest_active_ep > created_ep:
+                return False
+        elif attempt_entry.get("active_cooldown") and created_ep is None:
+            return False
+    return True
+
+
+def matches_released_draft(
+    cfg: FleetConfig,
+    worker: str,
+    problem_id: str,
+    draft_bytes: bytes,
+    extends_fn: Any,
+) -> bool:
+    """Check under `rescue.lock` whether `draft_bytes` matches an open or borrowed rescue checkpoint."""
+    norm_worker = normalize_worker_id(worker, allow_empty=False)
+    safe_id = _validate_problem_id(problem_id)
+    try:
+        rescue_dir = _ensure_safe_rescue_dir(cfg, create=False)
+    except ValueError:
+        return False
+    if rescue_dir is None:
+        return False
+    rescue_dir_resolved = rescue_dir.resolve()
+    json_path = rescue_dir / f"{safe_id}.json"
+    if not _contained_in_dir(json_path, rescue_dir, parent_resolved=rescue_dir_resolved) or not json_path.is_file():
+        return False
+    lock_path = _rescue_lock_path(cfg)
+    with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+        if not have_lock:
+            return False
+        if not _contained_in_dir(json_path, rescue_dir, parent_resolved=rescue_dir_resolved):
+            return False
+        meta = _read_json_dict(json_path)
+        if meta is None:
+            return False
+        closed_dir = _closed_rescue_dir(rescue_dir, create=False)
+        if _is_superseded_by_closed(meta, _closed_resolved_epoch_for(closed_dir, safe_id)):
+            return False
+        lean_path = _resolve_bundle_lean_path(rescue_dir, meta, safe_id, rescue_dir_resolved=rescue_dir_resolved)
+        if lean_path is None or is_unc_or_network_path(lean_path) or is_link_or_junction(lean_path):
+            return False
+        try:
+            st = os.lstat(lean_path)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            r_bytes = lean_path.read_bytes()
+        except OSError:
+            return False
+        exp_sha = meta.get("lean_sha256")
+        if isinstance(exp_sha, str) and exp_sha.strip():
+            if hashlib.sha256(r_bytes).hexdigest() != exp_sha.strip().lower():
+                return False
+        own_open = (
+            (meta.get("status"), meta.get("source_worker"), meta.get("problem_id")) == ("open", norm_worker, safe_id)
+            and bool(extends_fn(draft_bytes, r_bytes))
+        )
+        borrowed_claimed = (
+            (meta.get("status"), meta.get("claimed_by"), meta.get("problem_id")) == ("claimed", norm_worker, safe_id)
+            and r_bytes == draft_bytes
+        )
+        return own_open or borrowed_claimed
 
 
 def _collect_rescue_bundles_from_dir(
@@ -669,15 +870,33 @@ def _collect_rescue_bundles_from_dir(
     *,
     include_claimed: bool,
     include_closed: bool,
+    closed_resolved_map: dict[str, float] | None,
     seen_ids: set[str],
     out: list[dict[str, Any]],
 ) -> None:
-    scan_resolved = rescue_dir_resolved if scan_dir == rescue_dir else scan_dir.resolve()
-    for json_path in sorted(scan_dir.glob("*.json")):
-        if not _contained_in_dir(json_path, scan_dir, parent_resolved=scan_resolved):
+    is_open_dir = scan_dir == rescue_dir
+    scan_resolved = rescue_dir_resolved if is_open_dir else scan_dir.resolve()
+    try:
+        entries = sorted(os.scandir(scan_dir), key=lambda e: e.name)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.endswith(".json"):
             continue
-        meta = _read_json_dict(json_path)
+        json_path = Path(entry.path)
+        if is_link_or_junction(json_path):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        meta = _read_json_dict(json_path, skip_path_checks=True)
         if meta is None:
+            continue
+
+        stem = json_path.stem
+        if is_open_dir and closed_resolved_map and _is_superseded_by_closed(meta, closed_resolved_map.get(stem)):
             continue
 
         status = str(meta.get("status") or "open").strip().lower()
@@ -690,18 +909,13 @@ def _collect_rescue_bundles_from_dir(
             if not include_closed:
                 continue
 
-        fallback_id = str(meta.get("problem_id") or json_path.stem)
+        fallback_id = str(meta.get("problem_id") or stem)
         if fallback_id in seen_ids:
             continue
         lean_path = _resolve_bundle_lean_path(
             rescue_dir, meta, fallback_id, rescue_dir_resolved=rescue_dir_resolved
         )
-        has_lean = (
-            lean_path is not None
-            and not is_unc_or_network_path(lean_path)
-            and not is_link_or_junction(lean_path)
-            and lean_path.is_file()
-        )
+        has_lean = lean_path is not None and _verify_lean_artifact(lean_path, meta)
 
         if status in _OPEN_STATUSES and not has_lean:
             continue
@@ -727,6 +941,7 @@ def list_rescue_bundles(
         return []
 
     rescue_dir_resolved = rescue_dir.resolve()
+    closed_resolved_map = _load_closed_resolved_epochs(rescue_dir)
     bundles: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     _collect_rescue_bundles_from_dir(
@@ -735,6 +950,7 @@ def list_rescue_bundles(
         rescue_dir_resolved,
         include_claimed=include_claimed,
         include_closed=include_closed,
+        closed_resolved_map=closed_resolved_map,
         seen_ids=seen_ids,
         out=bundles,
     )
@@ -750,6 +966,7 @@ def list_rescue_bundles(
                 rescue_dir_resolved,
                 include_claimed=False,
                 include_closed=True,
+                closed_resolved_map=None,
                 seen_ids=seen_ids,
                 out=bundles,
             )
@@ -799,6 +1016,9 @@ def claim_rescue_bundle(cfg: FleetConfig, worker: str, problem_id: str) -> dict[
             return None
         meta = _read_json_dict(json_path)
         if meta is None:
+            return None
+        closed_dir = _closed_rescue_dir(rescue_dir, create=False)
+        if _is_superseded_by_closed(meta, _closed_resolved_epoch_for(closed_dir, safe_id)):
             return None
 
         now_ts = time.time()
@@ -854,7 +1074,8 @@ def claim_rescue_bundle(cfg: FleetConfig, worker: str, problem_id: str) -> dict[
         updated["status"] = "claimed"
         updated["claimed_by"] = norm_worker
         updated["claimed_utc"] = utc_now_iso()
-        updated["claimed_epoch"] = round(now_ts, 2)
+        updated["claimed_epoch"] = round(now_ts, 3)
+        updated["updated_epoch"] = max(_bundle_updated_epoch(meta), round(now_ts, 3))
         atomic_write_text(json_path, json.dumps(updated, indent=2, allow_nan=False) + "\n")
 
     log_event(
@@ -910,6 +1131,7 @@ def release_rescue_claim(cfg: FleetConfig, problem_id: str, *, worker: str = "")
         updated["claimed_by"] = ""
         updated["claimed_utc"] = ""
         updated["claimed_epoch"] = 0.0
+        updated["updated_epoch"] = round(max(time.time(), _bundle_updated_epoch(meta)), 3)
         atomic_write_text(json_path, json.dumps(updated, indent=2, allow_nan=False) + "\n")
     return True
 
@@ -967,10 +1189,12 @@ def resolve_rescue_bundle(
         ):
             raise ValueError(f"Closed rescue path escapes closed dir: {closed_dst}")
 
+        resolved_ep = round(max(time.time(), _bundle_updated_epoch(meta) + 0.001), 3)
         updated = dict(meta)
         updated["status"] = norm_status
         updated["resolved_utc"] = utc_now_iso()
-        updated["resolved_epoch"] = round(time.time(), 2)
+        updated["resolved_epoch"] = resolved_ep
+        updated["updated_epoch"] = resolved_ep
         if norm_worker:
             updated["resolved_by"] = norm_worker
         else:
@@ -982,20 +1206,26 @@ def resolve_rescue_bundle(
         except OSError:
             pass
 
+        lean_candidates: list[Path] = []
         lean_path = _resolve_bundle_lean_path(
             rescue_dir, updated, safe_id, rescue_dir_resolved=rescue_dir_resolved
         )
-        if (
-            lean_path is not None
-            and not is_unc_or_network_path(lean_path)
-            and not is_link_or_junction(lean_path)
-            and _contained_in_dir(lean_path, rescue_dir, parent_resolved=rescue_dir_resolved)
-            and lean_path.exists()
-        ):
-            try:
-                lean_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        if lean_path is not None:
+            lean_candidates.append(lean_path)
+        legacy_lean = rescue_dir / f"{safe_id}.lean"
+        if legacy_lean not in lean_candidates:
+            lean_candidates.append(legacy_lean)
+        for cand_lean in lean_candidates:
+            if (
+                not is_unc_or_network_path(cand_lean)
+                and not is_link_or_junction(cand_lean)
+                and _contained_in_dir(cand_lean, rescue_dir, parent_resolved=rescue_dir_resolved)
+                and cand_lean.exists()
+            ):
+                try:
+                    cand_lean.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     log_event(
         cfg,
@@ -1020,66 +1250,88 @@ def prune_stale_rescues(cfg: FleetConfig, *, max_age_hours: float = 72.0) -> int
     cutoff = now_ts - hours * 3600.0
     stale_sec = _claim_stale_sec(cfg)
     lock_path = _rescue_lock_path(cfg)
+    closed_resolved_map = _load_closed_resolved_epochs(rescue_dir)
     pruned = 0
 
-    scan_dirs: list[tuple[Path, Path]] = [(rescue_dir, rescue_dir_resolved)]
+    scan_dirs: list[tuple[Path, Path, bool]] = [(rescue_dir, rescue_dir_resolved, False)]
     try:
         closed_dir = _closed_rescue_dir(rescue_dir, create=False)
     except ValueError:
         closed_dir = None
     if closed_dir is not None:
-        scan_dirs.append((closed_dir, closed_dir.resolve()))
+        scan_dirs.append((closed_dir, closed_dir.resolve(), True))
 
-    for scan_dir, scan_resolved in scan_dirs:
-        is_closed_dir = scan_dir != rescue_dir
-        for json_path in sorted(scan_dir.glob("*.json")):
-            if (
-                is_unc_or_network_path(json_path)
-                or is_link_or_junction(json_path)
-                or not _contained_in_dir(json_path, scan_dir, parent_resolved=scan_resolved)
-                or not json_path.is_file()
-            ):
+    candidates: list[tuple[Path, Path, bool, str, os.stat_result]] = []
+    for scan_dir, scan_resolved, is_closed_dir in scan_dirs:
+        try:
+            entries = sorted(os.scandir(scan_dir), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.endswith(".json"):
+                continue
+            json_path = Path(entry.path)
+            if is_link_or_junction(json_path):
+                continue
+            try:
+                st_cand = os.lstat(json_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st_cand.st_mode):
                 continue
             try:
                 safe_id = _validate_problem_id(json_path.stem)
             except ValueError:
                 continue
-            try:
-                mtime = json_path.stat().st_mtime
-            except OSError:
-                continue
-
-            meta = _read_json_dict(json_path)
-            effective_ts = _effective_prune_ts(cfg, safe_id, meta, mtime, now_ts, stale_sec)
-            if effective_ts is None or effective_ts >= cutoff:
-                continue
-
-            with file_lock(lock_path, timeout_sec=10.0) as have_lock:
-                if not have_lock:
-                    return pruned
-                if (
-                    is_unc_or_network_path(json_path)
-                    or is_link_or_junction(json_path)
-                    or not _contained_in_dir(json_path, scan_dir, parent_resolved=scan_resolved)
-                    or not json_path.is_file()
-                ):
-                    continue
-                try:
-                    st_pre = json_path.stat()
-                except OSError:
-                    continue
-                meta = _read_json_dict(json_path)
-                effective_ts = _effective_prune_ts(cfg, safe_id, meta, st_pre.st_mtime, time.time(), stale_sec)
+            meta = _read_json_dict(json_path, skip_path_checks=True)
+            superseded = (not is_closed_dir) and meta is not None and _is_superseded_by_closed(
+                meta, closed_resolved_map.get(safe_id)
+            )
+            if not superseded:
+                effective_ts = _effective_prune_ts(cfg, safe_id, meta, st_cand.st_mtime, now_ts, stale_sec)
                 if effective_ts is None or effective_ts >= cutoff:
                     continue
+            candidates.append((json_path, scan_dir, is_closed_dir, safe_id, st_cand))
 
+    batch_size = 50
+    for start in range(0, len(candidates), batch_size):
+        batch = candidates[start : start + batch_size]
+        with file_lock(lock_path, timeout_sec=10.0) as have_lock:
+            if not have_lock:
+                return pruned
+            for json_path, scan_dir, is_closed_dir, safe_id, st_orig in batch:
+                if is_link_or_junction(json_path):
+                    continue
                 try:
-                    st_post = json_path.stat()
+                    st_pre = os.lstat(json_path)
                 except OSError:
                     continue
-                if st_post.st_mtime_ns != st_pre.st_mtime_ns:
+                if not stat.S_ISREG(st_pre.st_mode):
                     continue
-
+                if (
+                    st_pre.st_ino != st_orig.st_ino
+                    or st_pre.st_mtime_ns != st_orig.st_mtime_ns
+                    or st_pre.st_size != st_orig.st_size
+                ):
+                    continue
+                meta = _read_json_dict(json_path, skip_path_checks=True)
+                superseded = (not is_closed_dir) and meta is not None and _is_superseded_by_closed(
+                    meta, closed_resolved_map.get(safe_id)
+                )
+                if not superseded:
+                    effective_ts = _effective_prune_ts(cfg, safe_id, meta, st_pre.st_mtime, time.time(), stale_sec)
+                    if effective_ts is None or effective_ts >= cutoff:
+                        continue
+                try:
+                    st_post = os.lstat(json_path)
+                except OSError:
+                    continue
+                if (
+                    st_post.st_ino != st_pre.st_ino
+                    or st_post.st_mtime_ns != st_pre.st_mtime_ns
+                    or st_post.st_size != st_pre.st_size
+                ):
+                    continue
                 if not is_closed_dir or not (rescue_dir / json_path.name).exists():
                     lean_candidates: list[Path] = [rescue_dir / f"{safe_id}.lean"]
                     if meta is not None:
@@ -1088,7 +1340,6 @@ def prune_stale_rescues(cfg: FleetConfig, *, max_age_hours: float = 72.0) -> int
                         )
                         if resolved_lean is not None and resolved_lean not in lean_candidates:
                             lean_candidates.append(resolved_lean)
-
                     for lean_fp in lean_candidates:
                         if (
                             not is_unc_or_network_path(lean_fp)
@@ -1100,51 +1351,94 @@ def prune_stale_rescues(cfg: FleetConfig, *, max_age_hours: float = 72.0) -> int
                                 lean_fp.unlink(missing_ok=True)
                             except OSError:
                                 pass
-
                 try:
                     json_path.unlink(missing_ok=True)
                     pruned += 1
                 except OSError:
                     continue
 
-    # Clean up any stale orphaned .lean artifacts without a corresponding .json record
-    for lean_path in sorted(rescue_dir.glob("*.lean")):
-        if (
-            is_unc_or_network_path(lean_path)
-            or is_link_or_junction(lean_path)
-            or not _contained_in_dir(lean_path, rescue_dir, parent_resolved=rescue_dir_resolved)
-            or not lean_path.is_file()
-        ):
+    # Clean up stale orphaned .lean artifacts not referenced by any live .json record
+    referenced_leans: set[str] = set()
+    try:
+        with os.scandir(rescue_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".json"):
+                    continue
+                jp = Path(entry.path)
+                if is_link_or_junction(jp):
+                    continue
+                m = _read_json_dict(jp, skip_path_checks=True)
+                if m is not None and m.get("lean_file"):
+                    referenced_leans.add(str(m["lean_file"]).strip())
+                referenced_leans.add(f"{jp.stem}.lean")
+    except OSError:
+        pass
+
+    orphan_candidates: list[tuple[Path, os.stat_result]] = []
+    try:
+        entries = sorted(os.scandir(rescue_dir), key=lambda e: e.name)
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.name.endswith(".lean") or entry.name in referenced_leans:
+            continue
+        lean_path = Path(entry.path)
+        if is_link_or_junction(lean_path):
+            continue
+        try:
+            st_lean = os.lstat(lean_path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st_lean.st_mode) or st_lean.st_mtime >= cutoff:
             continue
         if lean_path.with_suffix(".json").exists():
             continue
         try:
-            safe_id = _validate_problem_id(lean_path.stem)
+            _validate_problem_id(lean_path.stem)
         except ValueError:
             continue
-        try:
-            if lean_path.stat().st_mtime >= cutoff:
-                continue
-        except OSError:
-            continue
+        orphan_candidates.append((lean_path, st_lean))
+
+    for start in range(0, len(orphan_candidates), batch_size):
+        batch_l = orphan_candidates[start : start + batch_size]
         with file_lock(lock_path, timeout_sec=10.0) as have_lock:
             if not have_lock:
                 return pruned
-            if (
-                is_unc_or_network_path(lean_path)
-                or is_link_or_junction(lean_path)
-                or not _contained_in_dir(lean_path, rescue_dir, parent_resolved=rescue_dir_resolved)
-                or not lean_path.is_file()
-            ):
-                continue
-            if lean_path.with_suffix(".json").exists():
-                continue
+            live_refs: set[str] = set()
             try:
-                st_lean = lean_path.stat()
-                if st_lean.st_mtime < cutoff:
-                    lean_path.unlink(missing_ok=True)
-                    pruned += 1
+                with os.scandir(rescue_dir) as it:
+                    for entry in it:
+                        if not entry.name.endswith(".json"):
+                            continue
+                        jp = Path(entry.path)
+                        if is_link_or_junction(jp):
+                            continue
+                        m = _read_json_dict(jp, skip_path_checks=True)
+                        if m is not None and m.get("lean_file"):
+                            live_refs.add(str(m["lean_file"]).strip())
+                        live_refs.add(f"{jp.stem}.lean")
             except OSError:
                 continue
+            for lean_path, st_orig in batch_l:
+                if lean_path.name in live_refs or is_link_or_junction(lean_path):
+                    continue
+                if lean_path.with_suffix(".json").exists():
+                    continue
+                try:
+                    st_post = os.lstat(lean_path)
+                except OSError:
+                    continue
+                if (
+                    stat.S_ISREG(st_post.st_mode)
+                    and st_post.st_ino == st_orig.st_ino
+                    and st_post.st_mtime_ns == st_orig.st_mtime_ns
+                    and st_post.st_size == st_orig.st_size
+                    and st_post.st_mtime < cutoff
+                ):
+                    try:
+                        lean_path.unlink(missing_ok=True)
+                        pruned += 1
+                    except OSError:
+                        continue
 
     return pruned

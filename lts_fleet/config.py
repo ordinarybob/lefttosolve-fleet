@@ -79,6 +79,9 @@ def _is_real_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+is_real_int = _is_real_int
+
+
 def _safe_finite_float(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
@@ -90,10 +93,22 @@ def _safe_finite_float(val: Any) -> float | None:
         return None
     return fv
 
+
+safe_finite_float = _safe_finite_float
+
 DEFAULT_COMPILE_WORKER_PORT: int = 8790
 DEFAULT_ARMADA_PORT: int = 8795
 MAX_SUBMITTERS: int = 16
-VALID_ARMADA_ROLES: tuple[str, ...] = ("standalone", "coordinator", "solver_host", "hybrid")
+STALE_LOCK_SEC: float = 1800.0
+_MIN_PIDLESS_GIT_LOCK_STALE_SEC: float = 600.0
+VALID_ARMADA_ROLES: tuple[str, ...] = (
+    "standalone",
+    "coordinator",
+    "solver_host",
+    "compute_node",
+    "hybrid",
+    "virtual_plugin",
+)
 _VALID_ACCOUNT_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
 OPTIONAL_CONFIG_SECTIONS: frozenset[str] = frozenset({"armada", "node_agent", "cargo_pack"})
 REDACTED_SENTINEL: str = "[REDACTED]"
@@ -113,35 +128,49 @@ SENSITIVE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
     {
         "LTS_WORKER_TOKEN",
         "LTS_NODE_TOKEN",
+        "LTS_ADMIN_TOKEN",
         "LTS_ARMADA_ADMIN_TOKEN",
         "LTS_MCP_TOKEN",
         "LTS_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
+        "GH_CONFIG_DIR",
         "OMA_SSH_KEY",
         "SSH_AUTH_SOCK",
         "SSH_AGENT_PID",
+        "SSH_ASKPASS_REQUIRE",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
+        "GCP_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_API_KEY",
+        "AZURE_CLIENT_SECRET",
+        "CLOUDFLARE_API_TOKEN",
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
         "HF_TOKEN",
         "GIT_ASKPASS",
         "SSH_ASKPASS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
         "GOOGLE_APPLICATION_CREDENTIALS",
+        "KUBECONFIG",
+        "DATABASE_URL",
     }
 )
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 _URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s?#\"'<>]+)@")
+_X_ACCESS_TOKEN_RE = re.compile(r"(?i)(x-access-token:)[^\s\"'@]+")
 _PEM_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\s\S]*)"
 )
 _AUTH_BEARER_RE = re.compile(
-    r"(?i)(\"?authorization\"?[ \t]*[:=][ \t]*\"?bearer[ \t]+)([^\s\"',}\]]+)"
+    r"(?i)(\"?authorization\"?[ \t]*[:=][ \t]*\"?(?:bearer|token)[ \t]+)([^\s\"',}\]]+)"
 )
 _BARE_BEARER_RE = re.compile(
     r"(?i)(\bbearer[ \t]+)(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{6,})"
@@ -150,14 +179,39 @@ _AUTH_BASIC_RE = re.compile(
     r"(?i)(\"?authorization\"?[ \t]*[:=][ \t]*\"?basic[ \t]+)([^\s\"',}\]]+)"
 )
 _LTS_TOKEN_HEADER_RE = re.compile(
-    r"(?i)(\"?X-LTS(?:-Worker|-Node)?-Token\"?[ \t]*[:=][ \t]*)(?:\"[^\n\"]*\"|'[^\n']*'|[^\s\"',}\]]+)"
+    r"(?i)(\"?(?:X-LTS(?:-Worker|-Node)?-Token|X-API-Key)\"?[ \t]*[:=][ \t]*)(?:\"[^\n\"]*\"|'[^\n']*'|[^\s\"',}\]]+)"
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)(\"?(?:set-)?cookie\"?[ \t]*[:=][ \t]*)(?:\"[^\n\"]*\"|'[^\n']*'|[^\r\n,}\]]+)"
+)
+_URL_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|apikey|token|access[_-]?token|lease|sig|signature|secret|auth|password|passwd|join[_-]?code)=)([^&#\s\"']+)"
 )
 _CLI_TOKEN_FLAG_RE = re.compile(
-    r"(\"?--token\"?(?:=|[ \t]*,[ \t]*|[ \t]+))(?:\"[^\n\"]*\"|'[^\n']*'|[^\s\"',}\]]+)"
+    r"(?i)(\"?--(?:token|api[-_]?key|password|secret|access[-_]?token|join[-_]?code)\"?(?:=|[ \t]*,[ \t]*|[ \t]+))(?:\"[^\n\"]*\"|'[^\n']*'|[^\s\"',}\]]+)"
+)
+_ENV_ASSIGN_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])((?:GITHUB_TOKEN|GH_TOKEN|HF_TOKEN|LTS_[A-Z0-9_]*TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|[A-Z][A-Z0-9_]*(?:_TOKEN|_SECRET|_API_KEY|_PASSWORD|_PASSWD|_PASSPHRASE))[ \t]*=[ \t]*)(?:\"[^\n\"]*\"|'[^\n']*'|[^\s\"'&,;}\]]+)"
 )
 _TEXT_SECRET_TOKEN_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})|(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,})"
+    r"(?:(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|hf_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|ya29\.[A-Za-z0-9._-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})|(?<![A-Za-z0-9-])sk-[A-Za-z0-9_-]{16,})"
 )
+_WIN_USERS_PATH_RE = re.compile(r"(?i)([A-Za-z]:[/\\]Users[/\\])([^/\\\s\"'<>:;,]+)")
+_POSIX_HOME_PATH_RE = re.compile(r"(/(?:home|Users)/)([^/\s\"'<>:;,]+)")
+_BRACE_QUANT_RE = re.compile(r"\{(?:\d+(?:,\d*)?|,\d+)\}")
+_MAX_SAFE_REGEX_LEN: int = 500
+_MAX_BOUNDED_QUANT_REPEAT: int = 200
+_MAX_WILDCARD_REPEATS_PER_BRANCH: int = 2
+_BROAD_ESCAPE_ATOMS: frozenset[str] = frozenset({"s", "S", "w", "W", "d", "D"})
+_LEGACY_CUT_TOP_KEYS: tuple[str, ...] = ()
+_LEGACY_CUT_POOL_KEYS: tuple[str, ...] = ("daily_budget_usd", "max_attempt_minutes")
+_LEGACY_CUT_RESOURCE_KEYS: tuple[str, ...] = ("rss_cap_mb", "verify_rss_cap_mb")
+_LEGACY_CUT_HYGIENE_KEYS: tuple[str, ...] = ("orphan_guard_enforce", "max_worker_rss_mb")
+_LEGACY_CUT_OVERSEER_KEYS: tuple[str, ...] = ("north_star_metric", "ci_memory_ceiling_mb")
+_MAX_SKIP_REASON_PATTERNS: int = 64
+_MAX_SKIP_REASON_PATTERN_LEN: int = 512
+_DEFAULT_TOOL_NAMES: dict[str, str] = {"git_bin": "git", "gh_bin": "gh", "curl_bin": "curl"}
+_ORIG_SHUTIL_WHICH = shutil.which
 _SECRET_MAPPING_KEY_RE = re.compile(
     r"(?i)(?:token|secret|password|passwd|passphrase|api[_-]?key|apikey|auth[_-]?header|authorization|cookie|credential|private[_-]?key|access[_-]?key)"
 )
@@ -165,7 +219,7 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {"metadata.google.internal", "metadata.goog", "instance-data", "fd00:ec2::254"}
 )
 _SENSITIVE_ENV_KEY_RE = re.compile(
-    r"(?i)(?:_TOKEN$|_SECRET$|_API_KEY$|_PASSWORD$|^GIT_CONFIG_(?:KEY|VALUE|COUNT)|^LTS_(?:WORKER|NODE|ARMADA_ADMIN|MCP)_TOKEN(?:_|$))"
+    r"(?i)(?:_TOKEN$|_SECRET$|_API_KEY$|_PASSWORD$|_PASSWD$|_PASSPHRASE$|^GIT_CONFIG_(?:KEY|VALUE|COUNT|PARAMETERS|GLOBAL|SYSTEM)|^LTS_(?:ADMIN|WORKER|NODE|ARMADA_ADMIN|MCP)_TOKEN(?:_|$))"
 )
 _SENSITIVE_SUBPROCESS_ENV_KEYS_UPPER: frozenset[str] = frozenset(
     k.upper() for k in SENSITIVE_SUBPROCESS_ENV_KEYS
@@ -241,6 +295,7 @@ CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
         "block_depth_gte": {"type": "int", "min": 1, "max": 20, "default": 4},
         "statement_auditor": {"type": "bool", "default": True},
         "allow_reported_solved_elsewhere": {"type": "bool", "default": False},
+        "exclude_keywords": {"type": "str_list", "default": []},
     },
     "hygiene": {
         "enabled": {"type": "bool", "default": True},
@@ -250,12 +305,12 @@ CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
         "auto_nudge_races": {"type": "bool", "default": True},
         "auto_nudge_soundness": {"type": "bool", "default": True},
         "orphan_guard_enabled": {"type": "bool", "default": True},
-        "scratch_prune_hours": {"type": "num", "min": 0.1, "max": 720.0, "default": 4},
+        "scratch_prune_hours": {"type": "num", "min": 0.1, "max": 720.0, "default": 24},
         "artifact_prune_hours": {"type": "num", "min": 0.1, "max": 720.0, "default": 48},
     },
     "overseer": {
         "per_harness": {"type": "bool", "default": True},
-        "review_interval_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 10},
+        "review_interval_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 15},
         "claim_warn_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 20},
         "claim_stale_minutes": {"type": "num", "min": 5.0, "max": 10080.0, "default": 60},
         "idle_warn_minutes": {"type": "num", "min": 1.0, "max": 1440.0, "default": 10},
@@ -306,12 +361,30 @@ CONFIG_FIELD_BOUNDS: dict[str, dict[str, dict[str, Any]]] = {
 }
 
 
-def derive_rss_cap_mb(lean_memory_mb: int, *, verify: bool = False) -> int:
-    """Derive the process RSS cap (MiB) from `lean_memory_mb`."""
+def derive_rss_cap_mb(
+    lean_memory_mb: int,
+    *,
+    verify: bool = False,
+    total_ram_mb: int | float | None = None,
+) -> int:
+    """Derive the process RSS cap (MiB) from `lean_memory_mb`, optionally capped against host RAM."""
     mem_max = int(CONFIG_FIELD_BOUNDS["resources"]["lean_memory_mb"]["max"])
     if verify:
-        return min(max(int(lean_memory_mb) + 2048, CI_MEMORY_CEILING_MB), mem_max + 2048)
-    return min(max(int(lean_memory_mb) + 1024, 4096), mem_max + 1024)
+        cap = min(max(int(lean_memory_mb) + 2048, CI_MEMORY_CEILING_MB), mem_max + 2048)
+    else:
+        cap = min(max(int(lean_memory_mb) + 1024, 4096), mem_max + 1024)
+    host_mb = _safe_finite_float(total_ram_mb)
+    if host_mb is not None and host_mb > 0.0:
+        host_cap = max(4096, int(host_mb * 0.90))
+        if verify and cap > host_cap:
+            print(
+                f"[config] Note: clamping verify RSS cap from {cap} MiB to {host_cap} MiB "
+                f"(host RAM {int(host_mb)} MiB < CI ceiling {CI_MEMORY_CEILING_MB} MiB).",
+                file=sys.stderr,
+                flush=True,
+            )
+        cap = min(cap, host_cap)
+    return cap
 
 
 def _defaults_from_bounds(section: str) -> dict[str, Any]:
@@ -433,16 +506,58 @@ def _win32_get_file_attributes_reparse(path: Path) -> bool | None:
         from ctypes import wintypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ext_path = _win32_extended_path(path)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+        class _WIN32_FIND_DATAW(ctypes.Structure):
+            _fields_ = [
+                ("dwFileAttributes", wintypes.DWORD),
+                ("ftCreationTime", wintypes.FILETIME),
+                ("ftLastAccessTime", wintypes.FILETIME),
+                ("ftLastWriteTime", wintypes.FILETIME),
+                ("nFileSizeHigh", wintypes.DWORD),
+                ("nFileSizeLow", wintypes.DWORD),
+                ("dwReserved0", wintypes.DWORD),
+                ("dwReserved1", wintypes.DWORD),
+                ("cFileName", wintypes.WCHAR * 260),
+                ("cAlternateFileName", wintypes.WCHAR * 14),
+            ]
+
+        find_first = kernel32.FindFirstFileW
+        find_first.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(_WIN32_FIND_DATAW))
+        find_first.restype = wintypes.HANDLE
+        find_close = kernel32.FindClose
+        find_close.argtypes = (wintypes.HANDLE,)
+        find_close.restype = wintypes.BOOL
+        invalid_handle = ctypes.c_void_p(-1).value
+
+        fdata = _WIN32_FIND_DATAW()
+        hfind = find_first(ext_path, ctypes.byref(fdata))
+        if hfind and int(hfind) != invalid_handle:
+            try:
+                attrs = int(fdata.dwFileAttributes)
+                if not (attrs & reparse_flag):
+                    return False
+                tag = int(fdata.dwReserved0)
+                if tag != 0:
+                    return tag in (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
+                return True
+            finally:
+                find_close(hfind)
+        else:
+            last_err = int(ctypes.get_last_error())
+            if last_err in (2, 3, 123, 161, 267):
+                return False
+
         get_attrs = kernel32.GetFileAttributesW
         get_attrs.argtypes = (wintypes.LPCWSTR,)
         get_attrs.restype = wintypes.DWORD
-        attrs = int(get_attrs(_win32_extended_path(path)))
+        attrs = int(get_attrs(ext_path))
         if attrs == 0xFFFFFFFF:
             last_err = int(ctypes.get_last_error())
             if last_err in (2, 3, 123, 161, 267):
                 return False
             return None
-        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
         return bool(attrs & reparse_flag)
     except (OSError, AttributeError, ValueError, TypeError, ImportError):
         return None
@@ -490,7 +605,8 @@ def is_link_or_junction(path: Path) -> bool:
             reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
             attrs = getattr(st, "st_file_attributes", 0)
             if bool(attrs & reparse_flag):
-                return True
+                win_res = _win32_get_file_attributes_reparse(p)
+                return True if win_res is None else win_res
         except OSError as exc:
             return _handle_link_stat_error(p, exc)
     return False
@@ -539,7 +655,7 @@ def which_no_cwd(
             stripped = stripped[1:-1].strip()
         if not stripped or os.path.normpath(stripped) == ".":
             continue
-        safe_entries.append(entry)
+        safe_entries.append(stripped)
         try:
             allowed_dirs.add(os.path.normcase(os.path.abspath(stripped)))
         except (OSError, ValueError):
@@ -560,6 +676,9 @@ def which_no_cwd(
     if res_parent == cwd_norm and cwd_norm not in allowed_dirs:
         return _manual_which_in_dirs(cmd, safe_entries)
     return result
+
+
+safe_which_no_cwd = which_no_cwd
 
 
 def _is_macos_system_link(path: Path) -> bool:
@@ -963,20 +1082,6 @@ def _collect_confined_git_lock_files(
             if not is_link_or_junction(tree_dir) and tree_dir.is_dir():
                 for lf in _walk_lock_files_nofollow(tree_dir):
                     _add_if_confined(lf)
-        wt_root = base_dir / "worktrees"
-        if not is_link_or_junction(wt_root) and wt_root.is_dir():
-            try:
-                with os.scandir(wt_root) as it:
-                    for entry in it:
-                        wt_dir = Path(entry.path)
-                        if is_link_or_junction(wt_dir) or not entry.is_dir(follow_symlinks=False):
-                            continue
-                        for sub_rel in _WORKTREE_GIT_LOCK_RELS:
-                            _add_if_confined(wt_dir / sub_rel)
-                        for lf in _walk_lock_files_nofollow(wt_dir, max_depth=1):
-                            _add_if_confined(lf)
-            except OSError:
-                pass
     return candidates
 
 
@@ -984,17 +1089,22 @@ def clean_stale_git_locks(
     repo_dir: Path,
     *,
     boundary_root: Path | None = None,
-    stale_sec: float = 300.0,
+    stale_sec: float = STALE_LOCK_SEC,
+    seen_resolved: set[Path] | None = None,
+    include_common_dir: bool = False,
 ) -> list[str]:
-    """Remove stale Git lock files under `repo_dir`'s confined git dir and shared commondir."""
+    """Remove stale Git lock files strictly under `repo_dir`'s confined git dir (no sibling worktrees)."""
     eff_stale = _safe_finite_float(stale_sec)
     if eff_stale is None or eff_stale < 0.0:
-        eff_stale = 300.0
+        eff_stale = STALE_LOCK_SEC
+    pidless_stale = max(eff_stale, _MIN_PIDLESS_GIT_LOCK_STALE_SEC)
     gdir = resolve_git_dir_confined(repo_dir, boundary_root=boundary_root)
     if gdir is None:
         return []
     bound_res: Path | None = None
     if boundary_root is not None:
+        if is_unc_or_network_path(boundary_root) or is_link_or_junction(boundary_root):
+            return []
         try:
             bound_res = boundary_root.resolve()
         except (OSError, RuntimeError):
@@ -1006,18 +1116,22 @@ def clean_stale_git_locks(
     targets: list[tuple[Path, tuple[str, ...], bool]] = []
     if cdir is not None and cdir != gdir:
         targets.append((gdir, _WORKTREE_GIT_LOCK_RELS, False))
-        targets.append((cdir, _SHARED_GIT_LOCK_RELS, True))
+        if include_common_dir:
+            targets.append((cdir, _SHARED_GIT_LOCK_RELS, True))
     else:
-        targets.append((gdir, _STATIC_GIT_LOCK_RELS, True))
+        targets.append((gdir, _STATIC_GIT_LOCK_RELS, include_common_dir))
 
     now = time.time()
     cleaned: list[str] = []
-    seen_resolved: set[Path] = set()
+    shared_seen = seen_resolved if seen_resolved is not None else set()
     for base_dir, rels, include_trees in targets:
         try:
             base_res = base_dir.resolve()
         except (OSError, RuntimeError):
             continue
+        packed_refs_lock_seen = (base_dir / "packed-refs.lock").exists() or is_link_or_junction(
+            base_dir / "packed-refs.lock"
+        )
         for lf in _collect_confined_git_lock_files(
             base_dir,
             static_rels=rels,
@@ -1028,9 +1142,15 @@ def clean_stale_git_locks(
                 lf_res = lf.resolve()
             except (OSError, RuntimeError):
                 continue
-            if lf_res in seen_resolved:
+            if lf_res in shared_seen:
                 continue
-            seen_resolved.add(lf_res)
+            shared_seen.add(lf_res)
+            if lf.name == "packed-refs.new" and (
+                packed_refs_lock_seen
+                or lf.with_name("packed-refs.lock").exists()
+                or is_link_or_junction(lf.with_name("packed-refs.lock"))
+            ):
+                continue
             try:
                 st = os.lstat(lf)
             except OSError:
@@ -1058,7 +1178,7 @@ def clean_stale_git_locks(
                         owner_checked = True
                         is_stale = not pid_is_alive(pid_val)
             if not owner_checked:
-                is_stale = (now - st.st_mtime) > eff_stale
+                is_stale = (now - st.st_mtime) > pidless_stale
             if not is_stale:
                 continue
             if is_link_or_junction(lf):
@@ -1247,12 +1367,53 @@ def _rmtree_nofollow(path: Path) -> None:
             continue
 
 
+def batch_lock_is_live(oma_dir: Path, *, stale_sec: float = STALE_LOCK_SEC) -> bool:
+    """Return True if `.oma/batch/{lock,send.lock}` appears held by a live or fresh owner."""
+    raw_oma = os.fspath(oma_dir) if isinstance(oma_dir, os.PathLike) else str(oma_dir)
+    if not raw_oma or "\x00" in raw_oma or is_unc_or_network_path(raw_oma):
+        return False
+    root_p = Path(raw_oma)
+    dot_oma = root_p / ".oma"
+    bdir = dot_oma / "batch"
+    if (
+        is_link_or_junction(root_p)
+        or is_link_or_junction(dot_oma)
+        or is_link_or_junction(bdir)
+        or not bdir.is_dir()
+    ):
+        return False
+    eff_stale = _safe_finite_float(stale_sec)
+    if eff_stale is None or eff_stale < 0.0:
+        eff_stale = STALE_LOCK_SEC
+    from .resources import lock_owner_is_alive
+
+    now = time.time()
+    for lname in ("lock", "send.lock"):
+        ldir = bdir / lname
+        if is_link_or_junction(ldir) or not ldir.is_dir():
+            continue
+        is_link, meta, latest_mtime = _read_batch_lock_meta(ldir)
+        if is_link:
+            continue
+        if meta is not None:
+            if lock_owner_is_alive(meta):
+                return True
+        elif (now - latest_mtime) <= eff_stale:
+            return True
+    return False
+
+
 def clean_stale_batch_locks(
     oma_dir: Path,
     *,
     stale_sec: float = 300.0,
+    force_after_kill: bool = False,
 ) -> list[str]:
-    """Remove stale `.oma/batch/{lock,send.lock}` dirs after verifying owner PID/boot/start liveness."""
+    """Remove stale `.oma/batch/{lock,send.lock}` dirs after verifying owner PID/boot/start liveness.
+
+    When `force_after_kill=True`, bypasses PID/age checks (callers MUST hold `checkout_sync_lock`
+    and `claims/send.lock` after tearing down the child process tree/Job Object).
+    """
     raw_oma = os.fspath(oma_dir) if isinstance(oma_dir, os.PathLike) else str(oma_dir)
     if not raw_oma or "\x00" in raw_oma or is_unc_or_network_path(raw_oma):
         return []
@@ -1278,15 +1439,16 @@ def clean_stale_batch_locks(
         ldir = bdir / lname
         if is_link_or_junction(ldir) or not ldir.is_dir():
             continue
-        is_link, meta, latest_mtime = _read_batch_lock_meta(ldir)
-        if is_link:
-            continue
-        if meta is not None:
-            if lock_owner_is_alive(meta):
+        if not force_after_kill:
+            is_link, meta, latest_mtime = _read_batch_lock_meta(ldir)
+            if is_link:
                 continue
-        else:
-            if (now - latest_mtime) <= eff_stale:
-                continue
+            if meta is not None:
+                if lock_owner_is_alive(meta):
+                    continue
+            else:
+                if (now - latest_mtime) <= eff_stale:
+                    continue
         if is_link_or_junction(ldir):
             continue
         _rmtree_nofollow(ldir)
@@ -1306,13 +1468,16 @@ def clean_idle_batch_locks(cfg: "FleetConfig", repo: Path, *, stale_sec: float) 
 def cleanup_stale_git_and_batch_locks(
     cfg: "FleetConfig",
     *,
-    stale_sec: float = 300.0,
+    stale_sec: float = STALE_LOCK_SEC,
+    include_submitter_batch_locks: bool = True,
 ) -> dict[str, list[str]]:
     """Clean stale Git and `.oma/batch` locks across main and submitter checkouts safely."""
-    repos: list[tuple[str, Path]] = []
+    from .lean_ops import checkout_sync_lock_path
+
+    repos: list[tuple[str, Path, bool]] = []
     seen_resolved: set[Path] = set()
 
-    def _add_repo(label: str, cand: Path) -> None:
+    def _add_repo(label: str, cand: Path, *, is_submitter: bool) -> None:
         if is_unc_or_network_path(cand) or is_link_or_junction(cand) or not cand.is_dir():
             return
         try:
@@ -1321,23 +1486,35 @@ def cleanup_stale_git_and_batch_locks(
             return
         if res not in seen_resolved:
             seen_resolved.add(res)
-            repos.append((label, cand))
+            repos.append((label, cand, is_submitter))
 
-    _add_repo("open-math-agents", cfg.paths.oma_root)
+    _add_repo("open-math-agents", cfg.paths.oma_root, is_submitter=False)
     for sname in cfg.submitter_names:
-        _add_repo(sname, cfg.paths.submitter_oma(sname))
+        _add_repo(sname, cfg.paths.submitter_oma(sname), is_submitter=True)
     if cfg.paths.workers_dir.is_dir() and not is_link_or_junction(cfg.paths.workers_dir):
         for child in sorted(cfg.paths.workers_dir.glob("submitter*")):
             if not is_link_or_junction(child) and child.is_dir():
-                _add_repo(child.name, child / "open-math-agents")
+                _add_repo(child.name, child / "open-math-agents", is_submitter=True)
 
     git_locks: list[str] = []
     batch_locks: list[str] = []
-    for label, repo in repos:
-        for rel in clean_stale_git_locks(repo, boundary_root=cfg.paths.root, stale_sec=stale_sec):
-            git_locks.append(f"{label}:{rel}")
-        for rel in clean_idle_batch_locks(cfg, repo, stale_sec=stale_sec):
-            batch_locks.append(f"{label}:{rel}")
+    seen_git_locks: set[Path] = set()
+    for label, repo, is_sub in repos:
+        want_batch = include_submitter_batch_locks or not is_sub
+        with file_lock(checkout_sync_lock_path(cfg, repo), nonblocking=True) as idle:
+            if not idle:
+                continue
+            for rel in clean_stale_git_locks(
+                repo,
+                boundary_root=cfg.paths.root,
+                stale_sec=stale_sec,
+                seen_resolved=seen_git_locks,
+                include_common_dir=(not is_sub),
+            ):
+                git_locks.append(f"{label}:{rel}")
+            if want_batch:
+                for rel in clean_stale_batch_locks(repo, stale_sec=stale_sec):
+                    batch_locks.append(f"{label}:{rel}")
     return {"git_locks": git_locks, "batch_locks": batch_locks}
 
 
@@ -1378,10 +1555,13 @@ def replace_with_retry(
     """Replace `dst` with `src`, retrying PermissionError and Windows sharing violations."""
     total_attempts = max(1, int(attempts))
     sleep_base = max(0.0, float(base_sleep_sec))
+    use_ext = sys.platform == "win32" and (len(str(src)) >= 248 or len(str(dst)) >= 248)
+    src_p = Path(_win32_extended_path(src)) if use_ext else src
+    dst_p = Path(_win32_extended_path(dst)) if use_ext else dst
     last_err: OSError | None = None
     for attempt in range(total_attempts):
         try:
-            src.replace(dst)
+            src_p.replace(dst_p)
             return
         except PermissionError as exc:
             last_err = exc
@@ -1397,30 +1577,30 @@ def replace_with_retry(
 
 
 def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
-    """Atomically write bytes via PID+random-nonce sibling temp file + fsync + replace."""
+    """Atomically write bytes via O_EXCL PID+random-nonce sibling temp file + fsync + replace."""
+    if is_link_or_junction(path.parent) or is_link_or_junction(path):
+        raise ValueError(f"Refusing to write through symlink/junction: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if is_link_or_junction(path.parent) or is_link_or_junction(path):
+        raise ValueError(f"Refusing to write through symlink/junction: {path}")
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    open_mode = 0o666 if mode is None else mode
     try:
+        fd = os.open(
+            _win32_extended_path(tmp) if sys.platform == "win32" else str(tmp),
+            open_flags,
+            open_mode,
+        )
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
         if mode is not None and sys.platform != "win32":
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except OSError:
-                    pass
             os.chmod(tmp, mode)
-        else:
-            with tmp.open("wb") as f:
-                f.write(data)
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except OSError:
-                    pass
-            if mode is not None and sys.platform != "win32":
-                os.chmod(tmp, mode)
         replace_with_retry(tmp, path)
         _fsync_dir_posix(path.parent)
     except BaseException:
@@ -1985,6 +2165,351 @@ def is_blocked_metadata_or_link_local_host(hostname: str) -> bool:
     return False
 
 
+def is_loopback_host(host: str) -> bool:
+    """Return True if `host` is localhost or a loopback IPv4/IPv6 (incl. IPv4-mapped) literal."""
+    import ipaddress
+
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if "%" in h:
+        h = h.split("%", 1)[0]
+    if h == "localhost":
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(h)
+        return bool(
+            ip_obj.is_loopback
+            or (
+                isinstance(ip_obj, ipaddress.IPv6Address)
+                and ip_obj.ipv4_mapped is not None
+                and ip_obj.ipv4_mapped.is_loopback
+            )
+        )
+    except ValueError:
+        return False
+
+
+def _parse_brace_quantifier(token: str) -> tuple[int, int | None]:
+    inner = token[1:-1]
+    if "," not in inner:
+        n = int(inner)
+        return n, n
+    lo_s, hi_s = inner.split(",", 1)
+    lo = int(lo_s) if lo_s else 0
+    hi = int(hi_s) if hi_s else None
+    return lo, hi
+
+
+def _scan_regex_safety(pattern: str) -> tuple[bool, str]:
+    """Inspect a regex pattern for ReDoS-prone constructs, backreferences, or ambiguous syntax."""
+    n = len(pattern)
+    i = 0
+    in_char_class = False
+    char_class_pos = 0
+    char_class_negated = False
+    char_class_atoms = 0
+    # Stack frames: [has_quantifier, has_alternation, cur_branch_wildcards, max_branch_wildcards]
+    group_stack: list[list[Any]] = [[False, False, 0, 0]]
+
+    def _quantifier_at(pos: int) -> tuple[str, int, int, int | None] | None:
+        if pos >= n:
+            return None
+        ch = pattern[pos]
+        if ch == "*":
+            return ("*", 1, 0, None)
+        if ch == "+":
+            return ("+", 1, 1, None)
+        if ch == "?":
+            return ("?", 1, 0, 1)
+        if ch == "{":
+            m = _BRACE_QUANT_RE.match(pattern, pos)
+            if m is not None:
+                tok = m.group(0)
+                lo, hi = _parse_brace_quantifier(tok)
+                return (tok, len(tok), lo, hi)
+        return None
+
+    def _is_huge_bound(lo: int, hi: int | None) -> bool:
+        return lo > _MAX_BOUNDED_QUANT_REPEAT or (hi is not None and hi > _MAX_BOUNDED_QUANT_REPEAT)
+
+    def _is_repeating_quant(lo: int, hi: int | None) -> bool:
+        return hi is None or hi > 1
+
+    def _note_quantifier(*, is_wildcard: bool, lo: int, hi: int | None) -> bool:
+        if _is_huge_bound(lo, hi):
+            return False
+        frame = group_stack[-1]
+        frame[0] = True
+        if is_wildcard and (hi is None or hi > 1):
+            frame[2] += 1
+            if frame[2] > _MAX_WILDCARD_REPEATS_PER_BRANCH:
+                return False
+        return True
+
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return False, "Trailing unescaped backslash in regex pattern."
+            nxt = pattern[i + 1]
+            if in_char_class:
+                char_class_atoms += 1
+                char_class_pos += 1
+                i += 2
+                continue
+            if nxt in "123456789":
+                return False, "Regex backreferences are not allowed."
+            is_broad = nxt in _BROAD_ESCAPE_ATOMS
+            q = _quantifier_at(i + 2)
+            if q is not None:
+                _, qlen, lo, hi = q
+                if not _note_quantifier(is_wildcard=is_broad, lo=lo, hi=hi):
+                    return False, "Unsafe quantifier bound or wildcard chain in regex pattern."
+                i += 2 + qlen
+                continue
+            i += 2
+            continue
+        if in_char_class:
+            if char_class_pos == 0 and ch == "^":
+                char_class_negated = True
+                char_class_pos += 1
+                i += 1
+                continue
+            if ch == "]" and (char_class_pos > 1 or (char_class_pos == 1 and not char_class_negated)):
+                in_char_class = False
+                is_broad_class = char_class_negated or char_class_atoms > 1
+                q = _quantifier_at(i + 1)
+                if q is not None:
+                    _, qlen, lo, hi = q
+                    if not _note_quantifier(is_wildcard=is_broad_class, lo=lo, hi=hi):
+                        return False, "Unsafe quantifier bound or wildcard chain in regex pattern."
+                    i += 1 + qlen
+                    continue
+                i += 1
+                continue
+            char_class_atoms += 1
+            char_class_pos += 1
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            char_class_pos = 0
+            char_class_negated = False
+            char_class_atoms = 0
+            i += 1
+            continue
+        if ch == ".":
+            q = _quantifier_at(i + 1)
+            if q is not None:
+                _, qlen, lo, hi = q
+                if not _note_quantifier(is_wildcard=True, lo=lo, hi=hi):
+                    return False, "Unsafe quantifier bound or wildcard chain in regex pattern."
+                i += 1 + qlen
+                continue
+            i += 1
+            continue
+        if ch == "|":
+            frame = group_stack[-1]
+            frame[1] = True
+            if frame[2] > frame[3]:
+                frame[3] = frame[2]
+            frame[2] = 0
+            i += 1
+            continue
+        if ch == "(":
+            group_stack.append([False, False, 0, 0])
+            if i + 1 < n and pattern[i + 1] == "?":
+                if i + 2 >= n:
+                    return False, "Truncated regex group prefix."
+                nxt = pattern[i + 2]
+                if nxt == "#":
+                    return False, "Inline regex comments are not allowed."
+                if nxt in ("a", "i", "L", "m", "s", "u", "x", "-"):
+                    return False, "Inline regex flags are not allowed."
+                if nxt in (":", "=", "!"):
+                    i += 3
+                    continue
+                if nxt == "<" and i + 3 < n and pattern[i + 3] in ("=", "!"):
+                    i += 4
+                    continue
+                if nxt == "P":
+                    if i + 3 < n and pattern[i + 3] == "=":
+                        return False, "Regex backreferences are not allowed."
+                    if i + 3 < n and pattern[i + 3] == "<":
+                        end_gt = pattern.find(">", i + 4)
+                        if end_gt == -1 or end_gt == i + 4:
+                            return False, "Invalid named capturing group in regex pattern."
+                        i = end_gt + 1
+                        continue
+                    return False, "Unsupported regex extension group."
+                return False, "Unsupported regex extension group."
+            i += 1
+            continue
+        if ch == ")":
+            if len(group_stack) <= 1:
+                return False, "Unmatched closing parenthesis in regex pattern."
+            had_inner_q, had_inner_alt, cur_wc, max_wc = group_stack.pop()
+            group_wc = max(cur_wc, max_wc)
+            i += 1
+            q = _quantifier_at(i)
+            parent = group_stack[-1]
+            if q is not None:
+                _, qlen, lo, hi = q
+                if _is_huge_bound(lo, hi):
+                    return False, "Quantifier bound exceeds safe limit in regex pattern."
+                if _is_repeating_quant(lo, hi):
+                    if had_inner_q or had_inner_alt:
+                        return False, "Nested or alternating quantifier rejected in regex pattern."
+                    parent[0] = True
+                    parent[2] += group_wc
+                    if parent[2] > _MAX_WILDCARD_REPEATS_PER_BRANCH:
+                        return False, "Wildcard chain exceeds safe limit in regex pattern."
+                else:
+                    parent[0] = True
+                    parent[2] += group_wc
+                    if parent[2] > _MAX_WILDCARD_REPEATS_PER_BRANCH:
+                        return False, "Wildcard chain exceeds safe limit in regex pattern."
+                i += qlen
+            else:
+                if had_inner_q:
+                    parent[0] = True
+                if had_inner_alt:
+                    parent[1] = True
+                parent[2] += group_wc
+                if parent[2] > _MAX_WILDCARD_REPEATS_PER_BRANCH:
+                    return False, "Wildcard chain exceeds safe limit in regex pattern."
+            continue
+        q = _quantifier_at(i)
+        if q is not None:
+            _, qlen, lo, hi = q
+            if not _note_quantifier(is_wildcard=False, lo=lo, hi=hi):
+                return False, "Quantifier bound exceeds safe limit in regex pattern."
+            i += qlen
+            continue
+        i += 1
+
+    if in_char_class:
+        return False, "Unclosed character class in regex pattern."
+    if len(group_stack) != 1:
+        return False, "Unclosed group in regex pattern."
+    root = group_stack[0]
+    if max(root[2], root[3]) > _MAX_WILDCARD_REPEATS_PER_BRANCH:
+        return False, "Wildcard chain exceeds safe limit in regex pattern."
+    return True, ""
+
+
+def has_nested_quantifier(pattern: str) -> bool:
+    """Return True if a regex contains ReDoS-prone nested/alternating quantifiers, backrefs, or unsafe syntax."""
+    if not isinstance(pattern, str) or not pattern or "\x00" in pattern:
+        return True
+    ok, _ = _scan_regex_safety(pattern)
+    return not ok
+
+
+def validate_safe_regex(
+    pattern: str,
+    flags: str = "",
+    *,
+    max_len: int = _MAX_SAFE_REGEX_LEN,
+) -> re.Pattern[str]:
+    """Validate and compile a safe regex pattern from declarative rules or configuration."""
+    if not isinstance(pattern, str):
+        raise ValueError("Regex pattern must be a string.")
+    if not pattern:
+        raise ValueError("Regex pattern must not be empty.")
+    if "\x00" in pattern:
+        raise ValueError("Regex pattern must not contain NUL bytes.")
+    if len(pattern) > int(max_len):
+        raise ValueError(f"Regex pattern exceeds {int(max_len)} characters.")
+    if not isinstance(flags, str) or any(ch not in ("i", "I") for ch in flags):
+        raise ValueError(f"Unsupported regex flags: {flags!r}")
+    ok, reason = _scan_regex_safety(pattern)
+    if not ok:
+        raise ValueError(reason)
+    re_flags = re.IGNORECASE if ("i" in flags or "I" in flags) else 0
+    try:
+        return re.compile(pattern, re_flags)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex pattern: {exc}") from exc
+
+
+_has_nested_quantifier = has_nested_quantifier
+
+
+def open_reg_file_nofollow(path: Path) -> BinaryIO:
+    """Open an existing regular file without following symlinks or NTFS junctions."""
+    p = Path(path)
+    if is_unc_or_network_path(p):
+        raise OSError(f"Refusing to open UNC/network path: {p}")
+    if is_link_or_junction(p):
+        raise OSError(f"Refusing to open symlink/junction: {p}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(
+        _win32_extended_path(p) if sys.platform == "win32" else str(p),
+        flags,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing to open non-regular file: {p}")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def apply_win_private_acl(target_dir: Path) -> bool:
+    """Restrict a Windows directory ACL to the current user (removing inherited broad grants)."""
+    if sys.platform != "win32":
+        return False
+    import subprocess
+
+    sys_root = (os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows").strip() or r"C:\Windows"
+    icacls = Path(sys_root) / "System32" / "icacls.exe"
+    if not icacls.is_file():
+        return False
+    user = (os.environ.get("USERNAME") or "").strip()
+    domain = (os.environ.get("USERDOMAIN") or "").strip()
+    principal = f"{domain}\\{user}" if domain and user else user
+    if not principal:
+        return False
+    try:
+        kwargs: dict[str, Any] = {}
+        cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        if cflags:
+            kwargs["creationflags"] = cflags
+        proc = subprocess.run(
+            [str(icacls), str(target_dir), "/inheritance:r", "/grant:r", f"{principal}:(OI)(CI)F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+            **kwargs,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _replace_preserving_quote(match: re.Match[str]) -> str:
+    raw = match.group(0).rstrip()
+    prefix = match.group(1)
+    if raw.endswith('"'):
+        return f'{prefix}"{REDACTED_SENTINEL}"'
+    if raw.endswith("'"):
+        return f"{prefix}'{REDACTED_SENTINEL}'"
+    return f"{prefix}{REDACTED_SENTINEL}"
+
+
 def redact_url_userinfo(val: str) -> str:
     """Replace embedded URL credentials (`scheme://user:pass@` or `scheme://user@`) with `scheme://<redacted>@`."""
     if not isinstance(val, str):
@@ -1994,42 +2519,27 @@ def redact_url_userinfo(val: str) -> str:
     return _URL_USERINFO_RE.sub(r"\1<redacted>@", val)
 
 
-def redact_text_secrets(text: str) -> str:
-    """Scrub URL userinfo, bearer/worker tokens, CLI --token flags, API keys, and PEM private keys from text."""
+def redact_text_secrets(text: str, *, redact_paths: bool = False) -> str:
+    """Scrub URL userinfo/query secrets, headers, CLI secret flags, env assignments, tokens, PEM keys, and user paths."""
     if not isinstance(text, str):
         text = "" if text is None else str(text)
     if not text:
         return ""
     out = redact_url_userinfo(text)
+    out = _X_ACCESS_TOKEN_RE.sub(rf"\1{REDACTED_SENTINEL}", out)
     out = _PEM_PRIVATE_KEY_RE.sub(REDACTED_SENTINEL, out)
     out = _AUTH_BEARER_RE.sub(rf"\1{REDACTED_SENTINEL}", out)
     out = _BARE_BEARER_RE.sub(rf"\1{REDACTED_SENTINEL}", out)
     out = _AUTH_BASIC_RE.sub(rf"\1{REDACTED_SENTINEL}", out)
-    out = _LTS_TOKEN_HEADER_RE.sub(
-        lambda m: (
-            f'{m.group(1)}"{REDACTED_SENTINEL}"'
-            if m.group(0).rstrip().endswith('"')
-            else (
-                f"{m.group(1)}'{REDACTED_SENTINEL}'"
-                if m.group(0).rstrip().endswith("'")
-                else f"{m.group(1)}{REDACTED_SENTINEL}"
-            )
-        ),
-        out,
-    )
-    out = _CLI_TOKEN_FLAG_RE.sub(
-        lambda m: (
-            f'{m.group(1)}"{REDACTED_SENTINEL}"'
-            if m.group(0).rstrip().endswith('"')
-            else (
-                f"{m.group(1)}'{REDACTED_SENTINEL}'"
-                if m.group(0).rstrip().endswith("'")
-                else f"{m.group(1)}{REDACTED_SENTINEL}"
-            )
-        ),
-        out,
-    )
+    out = _LTS_TOKEN_HEADER_RE.sub(_replace_preserving_quote, out)
+    out = _COOKIE_HEADER_RE.sub(_replace_preserving_quote, out)
+    out = _URL_QUERY_SECRET_RE.sub(rf"\1{REDACTED_SENTINEL}", out)
+    out = _CLI_TOKEN_FLAG_RE.sub(_replace_preserving_quote, out)
+    out = _ENV_ASSIGN_SECRET_RE.sub(_replace_preserving_quote, out)
     out = _TEXT_SECRET_TOKEN_RE.sub(REDACTED_SENTINEL, out)
+    out = _WIN_USERS_PATH_RE.sub(rf"\1{REDACTED_SENTINEL}", out)
+    if redact_paths:
+        out = _POSIX_HOME_PATH_RE.sub(rf"\1{REDACTED_SENTINEL}", out)
     return out
 
 
@@ -2056,15 +2566,16 @@ def sanitize_error_for_client(exc_or_msg: Any, *, max_len: int = 240) -> str:
 
 
 def redact_mapping(obj: Any, *, mark_has_secret: bool = False) -> Any:
-    """Recursively copy and redact secret keys and text secrets from mappings, sequences, and strings."""
+    """Recursively copy and redact secret keys, key strings, text secrets, and unknown objects."""
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         saw_token = False
         token_non_empty = False
         for k, v in obj.items():
-            ks = str(k)
-            low = ks.lower()
-            if not low.startswith("has_") and _SECRET_MAPPING_KEY_RE.search(ks):
+            ks_raw = str(k)
+            ks = redact_text_secrets(ks_raw)
+            low = ks_raw.lower()
+            if not low.startswith("has_") and _SECRET_MAPPING_KEY_RE.search(ks_raw):
                 non_empty = bool(v.strip()) if isinstance(v, str) else bool(v)
                 out[ks] = REDACTED_SENTINEL if non_empty else ""
                 if low == "token":
@@ -2081,7 +2592,11 @@ def redact_mapping(obj: Any, *, mark_has_secret: bool = False) -> Any:
         return tuple(redact_mapping(item, mark_has_secret=mark_has_secret) for item in obj)
     if isinstance(obj, str):
         return redact_text_secrets(obj)
-    return copy.deepcopy(obj)
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, (bytes, bytearray)):
+        return redact_text_secrets(bytes(obj).decode("utf-8", errors="replace"))
+    return redact_text_secrets(str(obj))
 
 
 def _trusted_plugins_file() -> Path:
@@ -2136,39 +2651,6 @@ def trust_workspace_plugins(workspace_root: Path, trusted: bool = True) -> None:
         raise ValueError(f"Refusing to write through symlink/junction: {trust_file}")
     target_key = _norm_workspace_trust_key(workspace_root)
 
-    existing_entries: list[str] = []
-    extra_meta: dict[str, Any] = {}
-    if trust_file.is_file():
-        try:
-            raw = json.loads(
-                trust_file.read_text(encoding="utf-8-sig"),
-                parse_constant=_reject_json_constant,
-            )
-            if isinstance(raw, dict):
-                extra_meta = {k: v for k, v in raw.items() if k != "trusted_workspaces"}
-                raw_list = raw.get("trusted_workspaces")
-                if isinstance(raw_list, list):
-                    seen: set[str] = set()
-                    for item in raw_list:
-                        if isinstance(item, str) and item.strip():
-                            nk = os.path.normcase(os.path.normpath(item))
-                            if nk not in seen:
-                                seen.add(nk)
-                                existing_entries.append(nk)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
-            existing_entries = []
-            extra_meta = {}
-
-    if trusted:
-        if target_key not in existing_entries:
-            existing_entries.append(target_key)
-    else:
-        existing_entries = [e for e in existing_entries if e != target_key]
-
-    payload: dict[str, Any] = {
-        **extra_meta,
-        "trusted_workspaces": existing_entries,
-    }
     if not trust_file.parent.exists():
         trust_file.parent.mkdir(parents=True, exist_ok=True)
         if sys.platform != "win32":
@@ -2176,11 +2658,48 @@ def trust_workspace_plugins(workspace_root: Path, trusted: bool = True) -> None:
                 os.chmod(trust_file.parent, 0o700)
             except OSError:
                 pass
-    atomic_write_text(
-        trust_file,
-        json.dumps(payload, indent=2, allow_nan=False) + "\n",
-        mode=0o600,
-    )
+    lock_path = trust_file.with_name(trust_file.name + ".lock")
+    with file_lock(lock_path, timeout_sec=5.0, poll_sec=0.02) as have_lock:
+        if not have_lock:
+            raise TimeoutError(f"Timed out acquiring trusted_plugins lock {lock_path}")
+        if is_link_or_junction(trust_file.parent) or is_link_or_junction(trust_file):
+            raise ValueError(f"Refusing to write through symlink/junction: {trust_file}")
+        existing_entries = []
+        extra_meta = {}
+        if trust_file.is_file():
+            try:
+                raw = json.loads(
+                    trust_file.read_text(encoding="utf-8-sig"),
+                    parse_constant=_reject_json_constant,
+                )
+                if isinstance(raw, dict):
+                    extra_meta = {k: v for k, v in raw.items() if k != "trusted_workspaces"}
+                    raw_list = raw.get("trusted_workspaces")
+                    if isinstance(raw_list, list):
+                        seen = set()
+                        for item in raw_list:
+                            if isinstance(item, str) and item.strip():
+                                nk = os.path.normcase(os.path.normpath(item))
+                                if nk not in seen:
+                                    seen.add(nk)
+                                    existing_entries.append(nk)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+                existing_entries = []
+                extra_meta = {}
+        if trusted:
+            if target_key not in existing_entries:
+                existing_entries.append(target_key)
+        else:
+            existing_entries = [e for e in existing_entries if e != target_key]
+        payload = {
+            **extra_meta,
+            "trusted_workspaces": existing_entries,
+        }
+        atomic_write_text(
+            trust_file,
+            json.dumps(payload, indent=2, allow_nan=False) + "\n",
+            mode=0o600,
+        )
 
 
 def build_clean_subprocess_env(
@@ -2406,12 +2925,28 @@ def ensure_portable_path_in_env(
     return bin_dir
 
 
-def find_config_path(explicit: str | Path | None = None, start_dir: Path | None = None) -> Path:
+def _raw_config_candidate(explicit: str | Path | None = None) -> tuple[str | None, str]:
     if explicit:
-        return Path(explicit).expanduser().resolve()
+        return (os.fspath(explicit) if isinstance(explicit, os.PathLike) else str(explicit)), "explicit config path"
     env_p = os.environ.get("LTS_FLEET_CONFIG", "").strip()
     if env_p:
-        return Path(env_p).expanduser().resolve()
+        return env_p, "LTS_FLEET_CONFIG"
+    return None, ""
+
+
+def find_config_path(explicit: str | Path | None = None, start_dir: Path | None = None) -> Path:
+    raw_cand, label = _raw_config_candidate(explicit)
+    if raw_cand is not None:
+        if _CONTROL_CHAR_RE.search(raw_cand) or "\x00" in raw_cand:
+            raise ValueError(f"{label} contains invalid control characters.")
+        if is_unc_or_network_path(raw_cand):
+            raise ValueError(f"{label} must not be a UNC or network path: {raw_cand!r}")
+        p = Path(raw_cand).expanduser()
+        if is_unc_or_network_path(p):
+            raise ValueError(f"{label} must not expand to a UNC or network path: {raw_cand!r}")
+        if p.exists() and p.is_dir():
+            raise ValueError(f"{label} must be a file path, not a directory: {p}")
+        return p.resolve()
     cur = (start_dir or Path.cwd()).resolve()
     for candidate in [cur, *cur.parents]:
         p = candidate / "fleet.config.json"
@@ -2434,6 +2969,7 @@ class FleetPaths:
         self.claims_dir = self.root / "claims"
         self.bin_dir = self.claims_dir / ".bin"
         self.slots_dir = self.claims_dir / "compile_slots"
+        self.remote_slots_dir = self.claims_dir / "remote_compile_slots"
         self.daemons_dir = self.claims_dir / "daemons"
         self.inbox_dir = self.claims_dir / "inbox"
         self.heartbeats_dir = self.claims_dir / "heartbeats"
@@ -2441,6 +2977,8 @@ class FleetPaths:
         self.skip_file = self.claims_dir / "skip_targets.jsonl"
         self.raced_cache_file = self.claims_dir / "raced_cache.jsonl"
         self.attempt_notes_file = self.claims_dir / "attempt_notes.jsonl"
+        self.safety_triggers_file = self.claims_dir / "safety_triggers.jsonl"
+        self.wedges_dir = self.claims_dir / "wedges"
         self.api_backoff_file = self.claims_dir / "api_backoff.json"
         self.pending_cache_file = self.claims_dir / "pending_cache.json"
         self.profile_snapshot_file = self.claims_dir / "profile_snapshot.json"
@@ -2488,6 +3026,7 @@ class FleetPaths:
             self.inbox_dir,
             self.heartbeats_dir,
             self.rescue_dir,
+            self.wedges_dir,
             self.armada_spool_dir,
             self.armada_rescue_dir,
             self.staged_batches_dir,
@@ -2722,10 +3261,172 @@ def validate_ssh_remote_dirs(
         mapping[key] = cleaned
 
 
+def _validate_backend_mapping(
+    mapping: dict[str, Any],
+    prefix: str,
+    errors: list[str],
+    *,
+    is_node: bool,
+    transport: str,
+    fallback_fc_dir: str = "",
+) -> None:
+    """Validate SSH/HTTP fields in `backend.options` or `backend.nodes[i]` consistently."""
+    if transport == "ssh" or (not is_node and mapping.get("host") is not None and str(mapping.get("host")).strip()):
+        raw_host = mapping.get("host")
+        if is_node or (raw_host is not None and str(raw_host).strip()):
+            if not isinstance(raw_host, str) or not raw_host.strip():
+                errors.append(f"{prefix}.host must be a non-empty string.")
+            else:
+                h = raw_host.strip()
+                if h.startswith("-"):
+                    errors.append(f"{prefix}.host must not start with '-': {h!r}")
+                elif any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in h):
+                    errors.append(f"{prefix}.host contains invalid whitespace or control characters.")
+                elif "@" in h:
+                    if h.count("@") != 1:
+                        errors.append(f"{prefix}.host contains invalid '@' syntax.")
+                    else:
+                        u_part, h_part = h.split("@", 1)
+                        if not u_part or u_part.startswith("-") or not h_part or h_part.startswith("-"):
+                            errors.append(f"{prefix}.host user@host target is invalid.")
+
+    if "user" in mapping and mapping["user"] is not None and mapping["user"] != "":
+        u_raw = mapping["user"]
+        if not isinstance(u_raw, str):
+            errors.append(f"{prefix}.user must be a string.")
+        else:
+            u = u_raw.strip()
+            if u and (u.startswith("-") or "@" in u or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in u)):
+                errors.append(f"{prefix}.user contains invalid characters.")
+
+    if "port" in mapping and mapping["port"] is not None and mapping["port"] != "":
+        p_raw = mapping["port"]
+        if isinstance(p_raw, bool):
+            errors.append(f"{prefix}.port must be an integer between 1 and 65535.")
+        else:
+            try:
+                p_num = float(p_raw) if isinstance(p_raw, float) else None
+                if p_num is not None and (not math.isfinite(p_num) or not p_num.is_integer()):
+                    raise ValueError("non-integer port")
+                p_int = int(p_raw)
+                if not (1 <= p_int <= 65535):
+                    errors.append(f"{prefix}.port must be between 1 and 65535.")
+            except (TypeError, ValueError, OverflowError):
+                errors.append(f"{prefix}.port must be an integer between 1 and 65535.")
+
+    for key_field in ("identity_file", "ssh_key_path"):
+        if key_field in mapping and mapping[key_field] is not None and mapping[key_field] != "":
+            kv = mapping[key_field]
+            if not isinstance(kv, str):
+                errors.append(f"{prefix}.{key_field} must be a string path.")
+            elif _CONTROL_CHAR_RE.search(kv):
+                errors.append(f"{prefix}.{key_field} contains invalid control characters.")
+            else:
+                ks = kv.strip()
+                if ks.startswith("-"):
+                    errors.append(f"{prefix}.{key_field} must not start with '-'.")
+                elif ks and (is_unc_or_network_path(ks) or is_unc_or_network_path(_expand_path_str(ks))):
+                    errors.append(f"{prefix}.{key_field} must not be a UNC or network path.")
+
+    if "remote_root" in mapping or "remote_fc_dir" in mapping or "remote_oma_dir" in mapping:
+        try:
+            validate_ssh_remote_dirs(
+                dict(mapping),
+                prefix,
+                reject_empty_fc=(is_node and transport == "ssh"),
+                fallback_fc_dir=fallback_fc_dir,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    if transport == "http" or ("url" in mapping and mapping["url"] is not None and str(mapping["url"]).strip()):
+        raw_url = mapping.get("url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            errors.append(f"{prefix}.url must be a non-empty http(s) URL.")
+        else:
+            u = raw_url.strip()
+            if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in u):
+                errors.append(f"{prefix}.url contains invalid whitespace or control characters.")
+            else:
+                from urllib.parse import urlparse
+
+                parsed_u = urlparse(u)
+                scheme_u = parsed_u.scheme.lower()
+                host_u = (parsed_u.hostname or "").strip().lower()
+                if scheme_u not in ("http", "https") or not host_u:
+                    errors.append(f"{prefix}.url must be a valid http(s) URL, got {u!r}.")
+                elif is_blocked_metadata_or_link_local_host(host_u):
+                    errors.append(f"{prefix}.url refuses link-local or metadata host {host_u!r}.")
+
+
+def _strip_legacy_cut_keys(data: dict[str, Any]) -> None:
+    for k in _LEGACY_CUT_TOP_KEYS:
+        data.pop(k, None)
+    pools = data.get("pools")
+    if isinstance(pools, list):
+        for p in pools:
+            if isinstance(p, dict):
+                for k in _LEGACY_CUT_POOL_KEYS:
+                    p.pop(k, None)
+    for sec_name, cut_keys in (
+        ("resources", _LEGACY_CUT_RESOURCE_KEYS),
+        ("hygiene", _LEGACY_CUT_HYGIENE_KEYS),
+        ("overseer", _LEGACY_CUT_OVERSEER_KEYS),
+    ):
+        sec = data.get(sec_name)
+        if isinstance(sec, dict):
+            for k in cut_keys:
+                sec.pop(k, None)
+
+
+def _merge_three_way(base: dict[str, Any], local: dict[str, Any], disk: dict[str, Any]) -> dict[str, Any]:
+    """Merge `local` edits relative to `base` onto `disk`, preserving untouched concurrent disk edits."""
+    out = copy.deepcopy(disk)
+    all_keys = set(base.keys()) | set(local.keys())
+    for k in all_keys:
+        in_base = k in base
+        in_local = k in local
+        if in_local and not in_base:
+            out[k] = copy.deepcopy(local[k])
+        elif in_base and not in_local:
+            if k in out and out[k] == base[k]:
+                out.pop(k, None)
+        else:
+            if local[k] == base[k]:
+                continue
+            if (
+                isinstance(base[k], dict)
+                and isinstance(local[k], dict)
+                and isinstance(out.get(k), dict)
+            ):
+                out[k] = _merge_three_way(base[k], local[k], out[k])
+            else:
+                out[k] = copy.deepcopy(local[k])
+    return out
+
+
+def _is_os_system_dir(path_str: str) -> bool:
+    norm = os.path.normcase(os.path.normpath(path_str)).rstrip("\\/")
+    if sys.platform == "win32":
+        sys_root = os.path.normcase(os.path.normpath(os.environ.get("SystemRoot") or r"C:\Windows")).rstrip("\\/")
+        return norm in (
+            f"{sys_root}\\system32",
+            f"{sys_root}\\syswow64",
+            f"{sys_root}\\sysnative",
+            sys_root,
+        )
+    return norm in ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+
+def _config_backup_path(cfg_path: Path) -> Path:
+    return cfg_path.with_name(f"{cfg_path.name}.bak")
+
+
 def validate_config_data(
     data: dict[str, Any],
     *,
     require_schema_version: bool = False,
+    strict_backend_nodes: bool = True,
 ) -> tuple[list[str], list[str]]:
     """Validate a fleet config dict against `CONFIG_FIELD_BOUNDS`, returning `(errors, warnings)`."""
     errors: list[str] = []
@@ -2833,6 +3534,15 @@ def validate_config_data(
                     errors.append(f"{label} contains invalid control characters.")
                 elif spec.get("non_empty") and not val.strip():
                     errors.append(f"{label} must be a non-empty string.")
+            elif ftype == "str_list":
+                if not isinstance(val, list):
+                    errors.append(f"{label} must be a list of non-empty strings, got {val!r}.")
+                else:
+                    for idx, item in enumerate(val):
+                        if not isinstance(item, str) or not item.strip():
+                            errors.append(f"{label}[{idx}] must be a non-empty string.")
+                        elif _CONTROL_CHAR_RE.search(item):
+                            errors.append(f"{label}[{idx}] contains invalid control characters.")
             elif ftype == "int":
                 lo = spec.get("min")
                 hi = spec.get("max")
@@ -2881,22 +3591,20 @@ def validate_config_data(
                         f"armada.coordinator_url refuses link-local or metadata host {host!r}."
                     )
                 elif scheme == "http" and not allow_http:
-                    is_loop = host == "localhost"
-                    if not is_loop:
-                        try:
-                            ip_obj = ipaddress.ip_address(host.strip("[]"))
-                            is_loop = ip_obj.is_loopback or (
-                                isinstance(ip_obj, ipaddress.IPv6Address)
-                                and ip_obj.ipv4_mapped is not None
-                                and ip_obj.ipv4_mapped.is_loopback
-                            )
-                        except ValueError:
-                            is_loop = False
-                    if not is_loop:
+                    if not is_loopback_host(host):
                         errors.append(
                             f"armada.coordinator_url requires https:// for non-loopback host {host!r} "
                             "(or explicitly set armada.allow_insecure_http=true)."
                         )
+
+    sub_sec = data.get("submission")
+    if isinstance(sub_sec, dict):
+        ssh_kp = sub_sec.get("ssh_key_path")
+        if isinstance(ssh_kp, str) and ssh_kp.strip():
+            raw_kp = ssh_kp.strip()
+            exp_kp = _expand_path_str(raw_kp)
+            if is_unc_or_network_path(raw_kp) or is_unc_or_network_path(exp_kp):
+                errors.append("submission.ssh_key_path must not be a UNC or network path.")
 
     res = data.get("resources")
     lean_mem_explicit: int | None = None
@@ -2942,10 +3650,22 @@ def validate_config_data(
             tpat = ov.get("transient_skip_reason_patterns")
             if not isinstance(tpat, list):
                 errors.append("overseer.transient_skip_reason_patterns must be a list of regex strings.")
+            elif len(tpat) > _MAX_SKIP_REASON_PATTERNS:
+                errors.append(
+                    f"overseer.transient_skip_reason_patterns supports at most {_MAX_SKIP_REASON_PATTERNS} patterns (got {len(tpat)})."
+                )
             else:
                 for idx, pat in enumerate(tpat):
                     if not isinstance(pat, str) or not pat.strip():
                         errors.append(f"overseer.transient_skip_reason_patterns[{idx}] must be a non-empty string.")
+                    elif len(pat) > _MAX_SKIP_REASON_PATTERN_LEN:
+                        errors.append(
+                            f"overseer.transient_skip_reason_patterns[{idx}] exceeds max length {_MAX_SKIP_REASON_PATTERN_LEN}."
+                        )
+                    elif has_nested_quantifier(pat):
+                        errors.append(
+                            f"overseer.transient_skip_reason_patterns[{idx}] contains ReDoS-prone nested/alternating quantifiers."
+                        )
                     else:
                         try:
                             re.compile(pat)
@@ -3043,6 +3763,18 @@ def validate_config_data(
             opts = bcfg.get("options", {})
             if not isinstance(opts, dict):
                 errors.append("backend.options must be a JSON object.")
+                opts = {}
+            else:
+                if "fallback_local" in opts and not isinstance(opts["fallback_local"], bool):
+                    errors.append(
+                        f"backend.options.fallback_local must be a boolean, got {opts['fallback_local']!r}."
+                    )
+                opt_errs: list[str] = []
+                _validate_backend_mapping(opts, "backend.options", opt_errs, is_node=False, transport="")
+                if strict_backend_nodes:
+                    errors.extend(opt_errs)
+                else:
+                    warnings.extend(opt_errs)
             nodes = bcfg.get("nodes")
             if nodes is not None:
                 if not isinstance(nodes, list):
@@ -3050,6 +3782,7 @@ def validate_config_data(
                 else:
                     seen_nids: set[str] = set()
                     transports_seen: set[str] = set()
+                    fallback_fc = str(opts.get("remote_fc_dir") or "")
                     for idx, node in enumerate(nodes):
                         if not isinstance(node, dict):
                             errors.append(f"backend.nodes[{idx}] must be an object.")
@@ -3069,6 +3802,19 @@ def validate_config_data(
                             )
                         else:
                             transports_seen.add(tr)
+                            node_errs: list[str] = []
+                            _validate_backend_mapping(
+                                node,
+                                f"backend.nodes[{idx}]",
+                                node_errs,
+                                is_node=True,
+                                transport=tr,
+                                fallback_fc_dir=fallback_fc,
+                            )
+                            if strict_backend_nodes:
+                                errors.extend(node_errs)
+                            else:
+                                warnings.extend(node_errs)
                         tags = node.get("tags", [])
                         if not isinstance(tags, list) or any(not isinstance(t, str) or not t.strip() for t in tags):
                             errors.append(f"backend.nodes[{idx}].tags must be a list of non-empty strings.")
@@ -3105,6 +3851,13 @@ def validate_config_data(
                         errors.append(f"tools.{tk} must be a string, got {tv!r}.")
                     elif _CONTROL_CHAR_RE.search(tv):
                         errors.append(f"tools.{tk} contains invalid control characters.")
+                    elif tv.strip():
+                        raw_tv = tv.strip()
+                        exp_tv = _expand_path_str(raw_tv)
+                        if is_unc_or_network_path(raw_tv) or is_unc_or_network_path(exp_tv):
+                            errors.append(f"tools.{tk} must not be a UNC or network path.")
+                        elif (os.sep in exp_tv or "/" in exp_tv) and not Path(exp_tv).expanduser().is_absolute():
+                            errors.append(f"tools.{tk} relative path with separators is not allowed: {raw_tv!r}.")
 
     return (errors, warnings)
 
@@ -3175,7 +3928,7 @@ class FleetConfig:
     """Loaded fleet configuration (schema_version 2) paired with resolved workspace paths."""
 
     @staticmethod
-    def _normalize_data(raw: dict[str, Any]) -> dict[str, Any]:
+    def _normalize_data_with_warnings(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         if not isinstance(raw, dict):
             raise TypeError("fleet.config.json root must be a JSON object")
         legacy_keys = [k for k in _LEGACY_V1_KEYS if k in raw]
@@ -3197,39 +3950,69 @@ class FleetConfig:
                 raise TypeError(f"{key} must be an object")
 
         merged = _deep_merge(DEFAULT_CONFIG, raw)
+        _strip_legacy_cut_keys(merged)
         merged["schema_version"] = CONFIG_SCHEMA_VERSION
         merged["pools"] = normalize_pools(raw.get("pools"))
+        _strip_legacy_cut_keys(merged)
 
-        errors, _warnings = validate_config_data(merged, require_schema_version=False)
+        errors, warnings = validate_config_data(
+            merged,
+            require_schema_version=False,
+            strict_backend_nodes=False,
+        )
         if errors:
             raise ValueError("; ".join(errors))
+        return merged, warnings
+
+    @staticmethod
+    def _normalize_data(raw: dict[str, Any]) -> dict[str, Any]:
+        merged, _warnings = FleetConfig._normalize_data_with_warnings(raw)
         return merged
 
     def _resolve_workspace_path(self, data: dict[str, Any]) -> Path:
         ws_val = data.get("workspace_dir")
         if ws_val is not None and not isinstance(ws_val, (str, os.PathLike)):
             raise TypeError("workspace_dir must be a string path")
-        ws_raw = str(ws_val or ".").strip()
-        ws = Path(ws_raw).expanduser()
+        ws_raw = os.fspath(ws_val) if isinstance(ws_val, os.PathLike) else str(ws_val or ".").strip()
+        if not ws_raw:
+            ws_raw = "."
+        if _CONTROL_CHAR_RE.search(ws_raw) or "\x00" in ws_raw:
+            raise ValueError("workspace_dir contains invalid control characters.")
+        if is_unc_or_network_path(ws_raw):
+            raise ValueError(f"workspace_dir must not be a UNC or network path: {ws_raw!r}")
+        ws_exp = _expand_path_str(ws_raw)
+        if is_unc_or_network_path(ws_exp):
+            raise ValueError(f"workspace_dir must not expand to a UNC or network path: {ws_raw!r}")
+        ws = Path(ws_exp).expanduser()
+        if is_unc_or_network_path(ws):
+            raise ValueError(f"workspace_dir must not expand to a UNC or network path: {ws_raw!r}")
         if not ws.is_absolute():
-            ws = (self.config_path.parent / ws).resolve()
-        else:
-            ws = ws.resolve()
-        return ws
+            ws = self.config_path.parent / ws
+        if is_link_or_junction(ws):
+            raise ValueError(f"workspace_dir must not be a symlink or junction: {ws}")
+        return ws.resolve()
 
     def __init__(self, data: dict[str, Any], config_path: Path, *, load_error: str = ""):
         raw = data if isinstance(data, dict) else {}
         self._lock = threading.RLock()
-        self.data = self._normalize_data(raw)
+        self._tool_bin_cache: dict[tuple[Any, ...], str | None] = {}
+        self._elan_cache: dict[tuple[Any, ...], tuple[str | None, list[str]]] = {}
+        normalized, warnings = self._normalize_data_with_warnings(raw)
+        self.data = normalized
+        self.config_warnings: list[str] = warnings
+        self._loaded_data_snapshot: dict[str, Any] = copy.deepcopy(normalized)
         self.config_path = config_path.resolve()
         self.load_error = load_error
         self.last_backup_written: bool = False
+        self.last_shims_changed: bool = False
         self.paths = FleetPaths(self._resolve_workspace_path(self.data))
         self._stat_key: tuple[int, int, int] | None = self._read_stat_key()
 
     def _read_stat_key(self) -> tuple[int, int, int] | None:
+        if is_unc_or_network_path(self.config_path) or is_link_or_junction(self.config_path):
+            return None
         try:
-            st = self.config_path.stat()
+            st = os.lstat(self.config_path)
             return (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             return None
@@ -3237,6 +4020,8 @@ class FleetConfig:
     def reload_if_changed(self) -> bool:
         """Reload `self.data` in-place when `self.config_path` stat changed and parses cleanly."""
         with self._lock:
+            if is_unc_or_network_path(self.config_path) or is_link_or_junction(self.config_path):
+                return False
             stat_key = self._read_stat_key()
             if stat_key is None or stat_key == self._stat_key:
                 return False
@@ -3247,11 +4032,16 @@ class FleetConfig:
                 )
                 if not isinstance(raw, dict):
                     return False
-                normalized = self._normalize_data(raw)
+                normalized, warnings = self._normalize_data_with_warnings(raw)
                 ws = self._resolve_workspace_path(normalized)
             except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError):
                 return False
             self.data = normalized
+            self.config_warnings = warnings
+            self._loaded_data_snapshot = copy.deepcopy(normalized)
+            self.load_error = ""
+            self._tool_bin_cache.clear()
+            self._elan_cache.clear()
             if ws != self.paths.root:
                 self.paths = FleetPaths(ws)
             self._stat_key = stat_key
@@ -3264,8 +4054,24 @@ class FleetConfig:
         start_dir: Path | None = None,
         *,
         allow_corrupt: bool = False,
+        allow_backup_recovery: bool = False,
     ) -> "FleetConfig":
+        raw_cand, label = _raw_config_candidate(explicit_path)
+        if raw_cand is not None:
+            if _CONTROL_CHAR_RE.search(raw_cand) or "\x00" in raw_cand:
+                raise ValueError(f"{label} contains invalid control characters.")
+            if is_unc_or_network_path(raw_cand):
+                raise ValueError(f"{label} must not be a UNC or network path: {raw_cand!r}")
+            raw_p = Path(raw_cand).expanduser()
+            if is_unc_or_network_path(raw_p):
+                raise ValueError(f"{label} must not expand to a UNC or network path: {raw_cand!r}")
+            if is_link_or_junction(raw_p):
+                raise ValueError(f"Refusing to load symlink/junction config file: {raw_p}")
         cfg_path = find_config_path(explicit_path, start_dir)
+        if is_unc_or_network_path(cfg_path):
+            raise ValueError(f"Refusing to load UNC/network config path: {cfg_path}")
+        if is_link_or_junction(cfg_path):
+            raise ValueError(f"Refusing to load symlink/junction config file: {cfg_path}")
         load_error = ""
         if cfg_path.is_file():
             try:
@@ -3277,19 +4083,24 @@ class FleetConfig:
                     raise ValueError("fleet.config.json root must be a JSON object")
                 return cls(raw, cfg_path, load_error=load_error)
             except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
-                bak = cfg_path.with_suffix(".json.bak")
-                if bak.is_file():
-                    try:
-                        bak_raw = json.loads(
-                            bak.read_text(encoding="utf-8-sig"),
-                            parse_constant=_reject_json_constant,
-                        )
-                        if not isinstance(bak_raw, dict):
-                            raise ValueError(f"{bak.name} root must be a JSON object")
-                        load_error = f"Corrupt {cfg_path.name} ({exc}); recovered from {bak.name}"
-                        return cls(bak_raw, cfg_path, load_error=load_error)
-                    except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError):
-                        pass
+                if allow_backup_recovery:
+                    bak = _config_backup_path(cfg_path)
+                    if (
+                        not is_unc_or_network_path(bak)
+                        and not is_link_or_junction(bak)
+                        and bak.is_file()
+                    ):
+                        try:
+                            bak_raw = json.loads(
+                                bak.read_text(encoding="utf-8-sig"),
+                                parse_constant=_reject_json_constant,
+                            )
+                            if not isinstance(bak_raw, dict):
+                                raise ValueError(f"{bak.name} root must be a JSON object")
+                            load_error = f"Corrupt {cfg_path.name} ({exc}); recovered from {bak.name}"
+                            return cls(bak_raw, cfg_path, load_error=load_error)
+                        except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError):
+                            pass
                 if not allow_corrupt:
                     raise ValueError(
                         f"Could not parse {cfg_path}: {exc}. Fix the JSON or re-run `lts-fleet init`."
@@ -3298,20 +4109,31 @@ class FleetConfig:
                 return cls({}, cfg_path, load_error=load_error)
         return cls({}, cfg_path, load_error=load_error)
 
-    def save(self) -> None:
+    def save(
+        self,
+        *,
+        expected_stat_key: tuple[int, int, int] | None = None,
+        merge_changed_keys: bool = False,
+    ) -> None:
         with self._lock:
             self.last_backup_written = False
-            if is_link_or_junction(self.config_path):
+            if is_unc_or_network_path(self.config_path) or is_link_or_junction(self.config_path):
                 raise ValueError(f"Refusing to overwrite symlink/junction config file: {self.config_path}")
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             lock_path = self.config_path.with_name(self.config_path.name + ".lock")
             payload_data = copy.deepcopy(self.data)
-            payload = json.dumps(payload_data, indent=2, allow_nan=False) + "\n"
+            _strip_legacy_cut_keys(payload_data)
             with file_lock(lock_path, timeout_sec=10.0, poll_sec=0.02) as have_lock:
                 if not have_lock:
                     raise TimeoutError(f"Timed out acquiring config lock {lock_path}")
-                if is_link_or_junction(self.config_path):
+                if is_unc_or_network_path(self.config_path) or is_link_or_junction(self.config_path):
                     raise ValueError(f"Refusing to overwrite symlink/junction config file: {self.config_path}")
+                cur_stat = self._read_stat_key()
+                if expected_stat_key is not None and cur_stat != expected_stat_key:
+                    raise ValueError(
+                        f"Config file changed concurrently on disk: {self.config_path}. Reload and retry."
+                    )
+                bak_bytes: bytes | None = None
                 if self.config_path.is_file():
                     try:
                         existing = self.config_path.read_bytes()
@@ -3321,34 +4143,49 @@ class FleetConfig:
                                 parse_constant=_reject_json_constant,
                             )
                             if isinstance(parsed, dict):
-                                self._normalize_data(parsed)
-                                bak_path = self.config_path.with_suffix(".json.bak")
-                                if not is_link_or_junction(bak_path):
-                                    atomic_write_bytes(bak_path, existing, mode=0o600)
-                                    self.last_backup_written = True
+                                norm_disk = self._normalize_data(parsed)
+                                bak_bytes = existing
+                                if merge_changed_keys and cur_stat != self._stat_key:
+                                    payload_data = self._normalize_data(
+                                        _merge_three_way(self._loaded_data_snapshot, payload_data, norm_disk)
+                                    )
                     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
                         pass
+                payload = json.dumps(payload_data, indent=2, allow_nan=False) + "\n"
+                if bak_bytes is not None:
+                    bak_path = _config_backup_path(self.config_path)
+                    if not is_link_or_junction(bak_path):
+                        atomic_write_bytes(bak_path, bak_bytes, mode=0o600)
+                        self.last_backup_written = True
                 atomic_write_text(self.config_path, payload, mode=0o600)
+                self.data = copy.deepcopy(payload_data)
+                self._loaded_data_snapshot = copy.deepcopy(payload_data)
+                self.load_error = ""
+                self._tool_bin_cache.clear()
+                self._elan_cache.clear()
                 self._stat_key = self._read_stat_key()
 
     @property
     def github_handle(self) -> str:
-        raw = (os.environ.get("OMA_GITHUB_HANDLE") or self.data.get("github_handle") or "").strip()
+        with self._lock:
+            raw = (os.environ.get("OMA_GITHUB_HANDLE") or self.data.get("github_handle") or "").strip()
         if raw.lower() in _PLACEHOLDER_HANDLES:
             return ""
         return raw
 
     @property
     def aggressiveness(self) -> str:
-        val = (os.environ.get("LTS_AGGRESSIVENESS") or self.data.get("aggressiveness") or "balanced").strip().lower()
+        with self._lock:
+            val = (os.environ.get("LTS_AGGRESSIVENESS") or self.data.get("aggressiveness") or "balanced").strip().lower()
         return val if val in ("quiet", "balanced", "max") else "balanced"
 
     @property
     def pools(self) -> list[dict[str, Any]]:
-        raw = self.data.get("pools")
-        if not isinstance(raw, list) or not raw:
-            return normalize_pools(None)
-        return raw
+        with self._lock:
+            raw = self.data.get("pools")
+            if not isinstance(raw, list) or not raw:
+                return normalize_pools(None)
+            return copy.deepcopy(raw)
 
     @property
     def worker_names(self) -> list[str]:
@@ -3379,6 +4216,11 @@ class FleetConfig:
     def worker_harness(self, worker: str) -> str:
         pool = self.worker_pool(worker)
         return str((pool or {}).get("harness") or "generic-mcp")
+
+    def worker_model(self, worker: str) -> str:
+        pool = self.worker_pool(worker)
+        raw = str((pool or {}).get("model") or "default").strip()
+        return raw or "default"
 
     def active_harnesses(self) -> list[str]:
         seen: list[str] = []
@@ -3416,75 +4258,115 @@ class FleetConfig:
         tier: str | None = None,
     ) -> None:
         """Replace/resize the single default pool cleanly."""
-        base = copy.deepcopy(self.pools[0]) if self.pools else copy.deepcopy(DEFAULT_POOL)
-        base["workers"] = int(count)
-        if names is not None:
-            base["worker_names"] = list(names)
-        else:
-            base.pop("worker_names", None)
-        if harness is not None:
-            base["harness"] = harness
-        if model is not None:
-            base["model"] = model
-        if tier is not None:
-            base["tier"] = tier
-        self.data["pools"] = normalize_pools([base])
+        with self._lock:
+            pools = self.pools
+            base = copy.deepcopy(pools[0]) if pools else copy.deepcopy(DEFAULT_POOL)
+            base["workers"] = int(count)
+            if names is not None:
+                base["worker_names"] = list(names)
+            else:
+                base.pop("worker_names", None)
+            if harness is not None:
+                base["harness"] = harness
+            if model is not None:
+                base["model"] = model
+            if tier is not None:
+                base["tier"] = tier
+            self.data["pools"] = normalize_pools([base])
 
     @property
     def is_submitters_auto(self) -> bool:
-        sub = self.data.get("submission")
-        if not isinstance(sub, dict) or "submitters" not in sub or sub.get("submitters") is None:
-            return True
-        raw = sub.get("submitters")
-        return isinstance(raw, str) and raw.strip().lower() == "auto"
+        with self._lock:
+            sub = self.data.get("submission")
+            if not isinstance(sub, dict) or "submitters" not in sub or sub.get("submitters") is None:
+                return True
+            raw = sub.get("submitters")
+            return isinstance(raw, str) and raw.strip().lower() == "auto"
+
+    def _known_remote_slot_count(self) -> int | None:
+        """Return known remote slot capacity from `backend.nodes`/`backend.options`, or None if unspecified."""
+        backend = self.data.get("backend")
+        if not isinstance(backend, dict):
+            return None
+        total = 0
+        found = False
+        nodes = backend.get("nodes")
+        if isinstance(nodes, list):
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                tr = str(node.get("transport") or "").strip().lower()
+                if tr not in ("ssh", "http"):
+                    continue
+                ms = node.get("max_slots")
+                if _is_real_int(ms) and ms > 0:
+                    total += ms
+                    found = True
+        if found:
+            return total
+        opts = backend.get("options")
+        if isinstance(opts, dict):
+            ms = opts.get("max_slots")
+            if _is_real_int(ms) and ms > 0:
+                return ms
+        return None
 
     @property
     def submitter_auto_bounds(self) -> tuple[int, int]:
-        backend = self.data.get("backend")
-        provider = (
-            str(backend.get("provider") or "local").strip().lower()
-            if isinstance(backend, dict)
-            else "local"
-        )
-        workers = self.worker_count
-        if provider == "local":
-            if workers >= 20:
-                base = 4
-            elif workers >= 16:
-                base = 3
-            elif workers >= 6:
-                base = 2
-            else:
+        with self._lock:
+            backend = self.data.get("backend")
+            provider = (
+                str(backend.get("provider") or "local").strip().lower()
+                if isinstance(backend, dict)
+                else "local"
+            )
+            workers = self.worker_count
+            if provider == "local":
+                if workers >= 20:
+                    base = 4
+                elif workers >= 16:
+                    base = 3
+                elif workers >= 6:
+                    base = 2
+                else:
+                    base = 1
+                ceiling = min(4, max(base, workers // 4))
+                return (base, ceiling)
+            if workers < 5:
                 base = 1
-            ceiling = min(4, max(base, workers // 4))
+            else:
+                base = max(2, min(12, int((workers + 1) // 3)))
+            ceiling = min(MAX_SUBMITTERS, max(base, (workers + 1) // 2))
+            remote_slots = self._known_remote_slot_count()
+            if remote_slots is not None:
+                cap = max(1, min(MAX_SUBMITTERS, remote_slots))
+                base = min(base, cap)
+                ceiling = min(ceiling, cap)
+                if ceiling < base:
+                    ceiling = base
             return (base, ceiling)
-        if workers < 5:
-            base = 1
-        else:
-            base = max(2, min(12, int((workers + 1) // 3)))
-        ceiling = min(MAX_SUBMITTERS, max(base, (workers + 1) // 2))
-        return (base, ceiling)
 
     @property
     def submitter_count(self) -> int:
-        if self.is_submitters_auto:
-            base, ceiling = self.submitter_auto_bounds
-            es_path = self.paths.elastic_submitters_file
-            if es_path.is_file() and not is_link_or_junction(es_path):
-                try:
-                    data = json.loads(es_path.read_text(encoding="utf-8", errors="replace"))
-                    if isinstance(data, dict) and _is_real_int(data.get("count")):
-                        return max(base, min(ceiling, int(data["count"])))
-                except (OSError, ValueError, TypeError):
-                    pass
-            return base
-        sub = self.data.get("submission")
-        raw = sub.get("submitters") if isinstance(sub, dict) else None
-        try:
-            n = int(raw)
-        except (TypeError, ValueError):
-            n = 1
-        return max(1, min(MAX_SUBMITTERS, n))
+        with self._lock:
+            if self.is_submitters_auto:
+                base, ceiling = self.submitter_auto_bounds
+                es_path = self.paths.elastic_submitters_file
+                if es_path.is_file() and not is_link_or_junction(es_path):
+                    try:
+                        data = json.loads(es_path.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(data, dict) and _is_real_int(data.get("count")):
+                            return max(base, min(ceiling, int(data["count"])))
+                    except (OSError, ValueError, TypeError):
+                        pass
+                return base
+            sub = self.data.get("submission")
+            raw = sub.get("submitters") if isinstance(sub, dict) else None
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                n = 1
+            return max(1, min(MAX_SUBMITTERS, n))
 
     @property
     def submitter_names(self) -> list[str]:
@@ -3546,93 +4428,163 @@ class FleetConfig:
                     cands.append(sr / "apps" / "git" / "current" / "cmd" / "git.exe")
         return cands
 
+    def _trusted_tool_value(self, key: str, raw_val: str) -> str:
+        """Validate a configured `tools.*` value for UNC/relative-sep/link/trust safety."""
+        val = str(raw_val or "").strip()
+        if not val or _CONTROL_CHAR_RE.search(val) or "\x00" in val:
+            return ""
+        exp = _expand_path_str(val)
+        if is_unc_or_network_path(val) or is_unc_or_network_path(exp):
+            return ""
+        default_name = _DEFAULT_TOOL_NAMES.get(key, "")
+        is_default = bool(default_name and val.lower().removesuffix(".exe") == default_name)
+        p = Path(exp).expanduser()
+        has_sep = (os.sep in exp) or ("/" in exp)
+        if has_sep and not p.is_absolute():
+            return ""
+        if is_unc_or_network_path(p) or (p.is_absolute() and is_link_or_junction(p)):
+            return ""
+        if not is_default and key != "elan_home" and not is_workspace_trusted_for_plugins(self.paths.root):
+            return ""
+        return val
+
     def tool_bin(self, key: str, fallbacks: tuple[str, ...] = ()) -> str | None:
-        tools_raw = self.data.get("tools")
-        tools = tools_raw if isinstance(tools_raw, dict) else {}
-        configured = str(tools.get(key) or "").strip()
-        is_linux = sys.platform.startswith("linux")
-        candidates = [configured] if configured else []
-        candidates.extend(fallbacks)
-        for cand in candidates:
-            if not cand:
-                continue
-            expanded = _expand_path_str(cand)
-            if is_linux and _is_windows_exe_path(expanded):
-                continue
-            p = Path(expanded).expanduser()
-            # Only treat as explicit file path if it contains a separator or is absolute
-            if p.is_absolute() or os.sep in expanded or "/" in expanded:
-                if p.is_file():
-                    if is_linux and _is_windows_exe_path(p):
+        with self._lock:
+            tools_raw = self.data.get("tools")
+            tools = tools_raw if isinstance(tools_raw, dict) else {}
+            raw_configured = str(tools.get(key) or "").strip()
+            configured = self._trusted_tool_value(key, raw_configured)
+            can_cache = shutil.which is _ORIG_SHUTIL_WHICH
+            cache_key = (
+                key,
+                configured,
+                tuple(fallbacks),
+                os.environ.get("PATH", ""),
+                os.environ.get("PATHEXT", ""),
+                sys.platform,
+            )
+            if can_cache and cache_key in self._tool_bin_cache:
+                return self._tool_bin_cache[cache_key]
+            is_linux = sys.platform.startswith("linux")
+            candidates = [configured] if configured else []
+            candidates.extend(fallbacks)
+            result: str | None = None
+            for cand in candidates:
+                if not cand:
+                    continue
+                expanded = _expand_path_str(cand)
+                if is_unc_or_network_path(cand) or is_unc_or_network_path(expanded):
+                    continue
+                if is_linux and _is_windows_exe_path(expanded):
+                    continue
+                p = Path(expanded).expanduser()
+                if is_unc_or_network_path(p):
+                    continue
+                if p.is_absolute() or os.sep in expanded or "/" in expanded:
+                    if not p.is_absolute():
                         continue
-                    if sys.platform == "win32" or os.access(p, os.X_OK):
-                        return str(p.resolve())
+                    if is_link_or_junction(p):
+                        continue
+                    if p.is_file():
+                        if is_linux and _is_windows_exe_path(p):
+                            continue
+                        if sys.platform == "win32" or os.access(p, os.X_OK):
+                            result = str(p.resolve())
+                            break
+                        continue
+                    found = which_no_cwd(expanded)
+                    if found and not (is_linux and _is_windows_exe_path(found)):
+                        if sys.platform == "win32" or os.access(found, os.X_OK):
+                            result = found
+                            break
                     continue
                 found = which_no_cwd(expanded)
                 if found and not (is_linux and _is_windows_exe_path(found)):
-                    if sys.platform == "win32" or os.access(found, os.X_OK):
-                        return found
-                continue
-            found = which_no_cwd(expanded)
-            if found and not (is_linux and _is_windows_exe_path(found)):
-                return found
-        for fb_path in self._well_known_tool_paths(key, candidates):
-            if is_linux and _is_windows_exe_path(fb_path):
-                continue
-            if fb_path.is_file() and (sys.platform == "win32" or os.access(fb_path, os.X_OK)):
-                return str(fb_path.resolve())
-        return None
+                    result = found
+                    break
+            if result is None:
+                for fb_path in self._well_known_tool_paths(key, candidates):
+                    if is_linux and _is_windows_exe_path(fb_path):
+                        continue
+                    if fb_path.is_file() and (sys.platform == "win32" or os.access(fb_path, os.X_OK)):
+                        result = str(fb_path.resolve())
+                        break
+            if can_cache:
+                self._tool_bin_cache[cache_key] = result
+            return result
 
     def resolve_bash(self) -> str | None:
-        tools_raw = self.data.get("tools")
-        tools = tools_raw if isinstance(tools_raw, dict) else {}
-        is_win = sys.platform == "win32"
-        is_linux = sys.platform.startswith("linux")
-        explicit = str(tools.get("bash_bin") or "").strip()
-        if explicit:
-            expanded = _expand_path_str(explicit)
-            p = Path(expanded).expanduser()
-            resolved_explicit: str | None = None
-            if p.is_absolute() or os.sep in expanded or "/" in expanded:
-                if p.is_file() and (is_win or os.access(p, os.X_OK)):
-                    resolved_explicit = str(p.resolve())
+        with self._lock:
+            tools_raw = self.data.get("tools")
+            tools = tools_raw if isinstance(tools_raw, dict) else {}
+            is_win = sys.platform == "win32"
+            is_linux = sys.platform.startswith("linux")
+            explicit = self._trusted_tool_value("bash_bin", str(tools.get("bash_bin") or ""))
+            if explicit:
+                expanded = _expand_path_str(explicit)
+                p = Path(expanded).expanduser()
+                resolved_explicit: str | None = None
+                if p.is_absolute():
+                    if not is_link_or_junction(p) and p.is_file() and (is_win or os.access(p, os.X_OK)):
+                        resolved_explicit = str(p.resolve())
+                    else:
+                        w = which_no_cwd(expanded)
+                        if w and (is_win or os.access(w, os.X_OK)):
+                            resolved_explicit = w
                 else:
                     w = which_no_cwd(expanded)
                     if w and (is_win or os.access(w, os.X_OK)):
                         resolved_explicit = w
-            else:
-                w = which_no_cwd(expanded)
-                if w and (is_win or os.access(w, os.X_OK)):
-                    resolved_explicit = w
-            if resolved_explicit:
-                if is_win and is_wsl_bash_path(resolved_explicit):
-                    pass
-                elif is_linux and _is_windows_exe_path(resolved_explicit):
-                    pass
-                else:
-                    return resolved_explicit
+                if resolved_explicit:
+                    if is_win and is_wsl_bash_path(resolved_explicit):
+                        pass
+                    elif is_linux and _is_windows_exe_path(resolved_explicit):
+                        pass
+                    else:
+                        return resolved_explicit
 
-        found = which_no_cwd("bash")
-        if found:
-            if is_win and is_wsl_bash_path(found):
-                found = None
-            elif is_linux and _is_windows_exe_path(found):
-                found = None
-            else:
-                if is_win:
-                    fp = Path(found)
-                    if fp.parent.name.lower() == "bin" and fp.parent.parent.name.lower() != "usr":
-                        usr_sibling = fp.parent.parent / "usr" / "bin" / "bash.exe"
-                        if usr_sibling.is_file() and not is_wsl_bash_path(usr_sibling):
-                            return str(usr_sibling)
-                return found
+            found = which_no_cwd("bash")
+            if found:
+                if is_win and is_wsl_bash_path(found):
+                    found = None
+                elif is_linux and _is_windows_exe_path(found):
+                    found = None
+                else:
+                    if is_win:
+                        fp = Path(found)
+                        par_name = fp.parent.name.lower()
+                        # Map Scoop shim (<scoop>\shims\bash.exe) and Chocolatey shim (<choco>\bin\bash.exe)
+                        if par_name == "shims":
+                            scoop_bash = fp.parent.parent / "apps" / "git" / "current" / "usr" / "bin" / "bash.exe"
+                            if scoop_bash.is_file() and not is_wsl_bash_path(scoop_bash):
+                                return str(scoop_bash)
+                        elif par_name == "bin" and fp.parent.parent.name.lower() != "usr":
+                            choco_bash = fp.parent.parent / "tools" / "git" / "usr" / "bin" / "bash.exe"
+                            if choco_bash.is_file() and not is_wsl_bash_path(choco_bash):
+                                return str(choco_bash)
+                            usr_sibling = fp.parent.parent / "usr" / "bin" / "bash.exe"
+                            if usr_sibling.is_file() and not is_wsl_bash_path(usr_sibling):
+                                return str(usr_sibling)
+                    return found
 
         if is_win:
             # Derive Git Bash relative to configured/discovered git.exe first
+            with self._lock:
+                tools_raw = self.data.get("tools")
+                raw_cfg_git = str((tools_raw if isinstance(tools_raw, dict) else {}).get("git_bin") or "").strip()
+            git_bins: list[str] = []
+            if raw_cfg_git and not _CONTROL_CHAR_RE.search(raw_cfg_git) and "\x00" not in raw_cfg_git:
+                exp_git = _expand_path_str(raw_cfg_git)
+                if not is_unc_or_network_path(raw_cfg_git) and not is_unc_or_network_path(exp_git):
+                    gp_cfg = Path(exp_git).expanduser()
+                    if gp_cfg.is_absolute() and not is_link_or_junction(gp_cfg) and gp_cfg.is_file():
+                        git_bins.append(str(gp_cfg))
             git_bin = self.tool_bin("git_bin", ("git",))
+            if git_bin and git_bin not in git_bins:
+                git_bins.append(git_bin)
             cands: list[Path] = []
-            if git_bin:
-                raw_gp = Path(git_bin)
+            for gb in git_bins:
+                raw_gp = Path(gb)
                 for gp in (raw_gp, raw_gp.resolve()):
                     for root in (gp.parent.parent.parent, gp.parent.parent, gp.parent):
                         cands.append(root / "usr" / "bin" / "bash.exe")
@@ -3709,26 +4661,40 @@ class FleetConfig:
         return None
 
     def resolve_ssh_key_path(self) -> Path | None:
-        sub_raw = self.data.get("submission")
-        sub = sub_raw if isinstance(sub_raw, dict) else {}
-        raw = str(sub.get("ssh_key_path") or "").strip()
+        with self._lock:
+            sub_raw = self.data.get("submission")
+            sub = sub_raw if isinstance(sub_raw, dict) else {}
+            raw = str(sub.get("ssh_key_path") or "").strip()
+            ws_root = self.paths.root
         if not raw:
             return None
-        p = Path(raw).expanduser()
-        if not p.is_absolute():
-            p = (self.paths.root / p).resolve()
-        else:
-            p = p.resolve()
-        return p
+        if _CONTROL_CHAR_RE.search(raw) or "\x00" in raw or is_unc_or_network_path(raw):
+            return None
+        expanded = _expand_path_str(raw)
+        if _CONTROL_CHAR_RE.search(expanded) or "\x00" in expanded or is_unc_or_network_path(expanded):
+            return None
+        ok_raw, _ = is_safe_ssh_key_path(raw)
+        if not ok_raw:
+            return None
+        p = Path(expanded).expanduser()
+        cand = p if p.is_absolute() else (ws_root / p)
+        ok_cand, _ = is_safe_ssh_key_path(cand)
+        if not ok_cand:
+            return None
+        return cand.resolve()
 
     def ensure_tool_shims(
         self,
         *,
         shim_dir: Path | None = None,
         create: bool = True,
+        path_env: str | None = None,
     ) -> Path | None:
         """Materialize small OS shims (`python3` across OSes, `timeout` -> `gtimeout` on macOS) for oma.sh."""
         bdir = shim_dir if shim_dir is not None else self.paths.bin_dir
+        self.last_shims_changed = False
+        if is_unc_or_network_path(bdir) or is_link_or_junction(bdir):
+            raise ValueError(f"Refusing to use symlink/junction or UNC shim directory: {bdir}")
         desired: dict[str, str] = {}
 
         if sys.platform == "win32":
@@ -3737,17 +4703,19 @@ class FleetConfig:
                 py_posix = Path(py_exe).resolve().as_posix()
                 msys_norm = (
                     "_lts_fix_msys_c() {\n"
-                    '  local _s="$1" _out="" _pre="" _q="" _d=""\n'
+                    '  local _s="$1" _out="" _pre="" _q="" _d="" _tail="" _rest=""\n'
                     "  while [[ $_s =~ ([\\\"\\'])/([a-zA-Z])/ ]]; do\n"
                     '    _pre="${_s%%"${BASH_REMATCH[0]}"*}"\n'
                     '    _q="${BASH_REMATCH[1]}"\n'
                     '    _d="${BASH_REMATCH[2]}"\n'
-                    '    _s="${_s#*"${BASH_REMATCH[0]}"}"\n'
-                    '    if [[ -d "/${_d,,}" ]]; then\n'
+                    '    _tail="${_s#*"${BASH_REMATCH[0]}"}"\n'
+                    '    _rest="${_tail%%"${_q}"*}"\n'
+                    '    if [[ -n $_rest && -d "/${_d,,}" && -e "${_d^^}:/${_rest}" ]]; then\n'
                     '      _out+="${_pre}${_q}${_d^^}:/"\n'
                     "    else\n"
                     '      _out+="${_pre}${_q}/${_d}/"\n'
                     "    fi\n"
+                    '    _s="$_tail"\n'
                     "  done\n"
                     '  _LTS_FIXED="${_out}${_s}"\n'
                     "}\n"
@@ -3768,8 +4736,11 @@ class FleetConfig:
                     "_lts_changed=0\n"
                     "_lts_in_opts=1\n"
                     "_lts_expect_c=0\n"
+                    "_lts_skip_opt_val=0\n"
                     'for _lts_a in "$@"; do\n'
-                    "  if (( _lts_expect_c )); then\n"
+                    "  if (( _lts_skip_opt_val )); then\n"
+                    "    _lts_skip_opt_val=0\n"
+                    "  elif (( _lts_expect_c )); then\n"
                     "    _lts_expect_c=0\n"
                     "    _lts_in_opts=0\n"
                     "    if [[ $_lts_a =~ [\\\"\\']/[a-zA-Z]/ ]]; then\n"
@@ -3783,6 +4754,8 @@ class FleetConfig:
                     "    if (( _lts_in_opts )); then\n"
                     '      if [[ $_lts_a == "--" ]]; then\n'
                     "        _lts_in_opts=0\n"
+                    '      elif [[ $_lts_a == "-X" || $_lts_a == "-W" || $_lts_a == "--check-hash-based-pycs" ]]; then\n'
+                    "        _lts_skip_opt_val=1\n"
                     '      elif [[ $_lts_a == "-c" || $_lts_a =~ ^-[a-zA-Z]*c$ ]]; then\n'
                     "        _lts_expect_c=1\n"
                     "      elif [[ $_lts_a != -* ]]; then\n"
@@ -3815,10 +4788,18 @@ class FleetConfig:
                     "unset PYTHONHOME PYTHONPATH\n"
                     f'exec {shlex.quote(py_exec)} -s -X utf8 "$@"\n'
                 )
-            if sys.platform == "darwin" and not which_no_cwd("timeout"):
-                gtimeout = which_no_cwd("gtimeout")
+            if sys.platform == "darwin" and not (
+                which_no_cwd("timeout", path=path_env) if path_env is not None else which_no_cwd("timeout")
+            ):
+                gtimeout = (
+                    which_no_cwd("gtimeout", path=path_env) if path_env is not None else which_no_cwd("gtimeout")
+                )
                 if not gtimeout:
-                    for cand_gt in (Path("/opt/homebrew/bin/gtimeout"), Path("/usr/local/bin/gtimeout")):
+                    for cand_gt in (
+                        Path("/opt/homebrew/bin/gtimeout"),
+                        Path("/usr/local/bin/gtimeout"),
+                        Path("/opt/local/bin/gtimeout"),
+                    ):
                         if cand_gt.is_file() and os.access(cand_gt, os.X_OK):
                             gtimeout = str(cand_gt)
                             break
@@ -3830,13 +4811,20 @@ class FleetConfig:
 
         if not create:
             if bdir.is_dir() and all(
-                (bdir / name).is_file() and (sys.platform == "win32" or os.access(bdir / name, os.X_OK))
+                not is_link_or_junction(bdir / name)
+                and (bdir / name).is_file()
+                and (sys.platform == "win32" or os.access(bdir / name, os.X_OK))
                 for name in desired
             ):
                 return bdir
             return None
 
+        changed = False
+
         def _write_shim(path: Path, content: str) -> None:
+            nonlocal changed
+            if is_link_or_junction(path):
+                raise ValueError(f"Refusing to overwrite symlink/junction shim: {path}")
             if path.is_file():
                 try:
                     existing = path.read_text(encoding="utf-8", errors="replace")
@@ -3845,110 +4833,154 @@ class FleetConfig:
                 if existing == content:
                     if sys.platform != "win32":
                         try:
-                            st = path.stat()
+                            st = os.lstat(path)
                             if (st.st_mode & 0o111) != 0o111:
                                 os.chmod(path, 0o755)
+                                changed = True
                         except OSError:
                             pass
                     return
             atomic_write_text(path, content, mode=0o755)
+            changed = True
 
         bdir.mkdir(parents=True, exist_ok=True)
+        if is_link_or_junction(bdir):
+            raise ValueError(f"Refusing to use symlink/junction shim directory: {bdir}")
         for name, content in desired.items():
             _write_shim(bdir / name, content)
+        self.last_shims_changed = changed
         return bdir
 
     def resolve_elan_env(self, *, clean_secrets: bool = False) -> dict[str, str]:
-        env = build_clean_subprocess_env(os.environ) if clean_secrets else os.environ.copy()
-        tools_raw = self.data.get("tools")
-        tools = tools_raw if isinstance(tools_raw, dict) else {}
-        is_win = sys.platform == "win32"
-        lake_names = ("lake.exe", "lake") if is_win else ("lake",)
+        with self._lock:
+            env = build_clean_subprocess_env(os.environ) if clean_secrets else os.environ.copy()
+            tools_raw = self.data.get("tools")
+            tools = tools_raw if isinstance(tools_raw, dict) else {}
+            raw_elan = str(tools.get("elan_home") or "").strip()
+            safe_elan = self._trusted_tool_value("elan_home", raw_elan)
+            is_win = sys.platform == "win32"
+            lake_names = ("lake.exe", "lake") if is_win else ("lake",)
 
-        def _dir_has_lake(bin_dir: Path) -> bool:
-            for nm in lake_names:
-                cand_f = bin_dir / nm
-                try:
-                    if cand_f.is_file() and (is_win or os.access(cand_f, os.X_OK)):
-                        return True
-                except OSError:
-                    continue
-            return False
+            can_cache = shutil.which is _ORIG_SHUTIL_WHICH
+            cache_key = (
+                safe_elan,
+                str(tools.get("git_bin") or ""),
+                str(tools.get("gh_bin") or ""),
+                str(tools.get("curl_bin") or ""),
+                env.get("ELAN_HOME", ""),
+                env.get("PATH", ""),
+                str(Path.home()),
+                sys.platform,
+            )
+            if can_cache and cache_key in self._elan_cache:
+                elan_home_cached, prepend_cached = self._elan_cache[cache_key]
+                prepend = list(prepend_cached)
+                if elan_home_cached:
+                    env["ELAN_HOME"] = elan_home_cached
+            else:
+                def _dir_has_lake(bin_dir: Path) -> bool:
+                    for nm in lake_names:
+                        cand_f = bin_dir / nm
+                        try:
+                            if cand_f.is_file() and (is_win or os.access(cand_f, os.X_OK)):
+                                return True
+                        except OSError:
+                            continue
+                    return False
 
-        def _normalize_elan_home(raw: str) -> Path | None:
-            s = str(raw or "").strip()
-            if not s:
-                return None
-            expanded = _expand_path_str(s)
-            if not expanded:
-                return None
-            p = Path(expanded).expanduser()
-            try:
-                if p.name.lower() == "bin" and (_dir_has_lake(p) or not (p / "bin").is_dir()):
-                    p = p.parent
-            except OSError:
-                pass
-            return p
+                def _normalize_elan_home(raw: str) -> Path | None:
+                    s = str(raw or "").strip()
+                    if not s:
+                        return None
+                    expanded = _expand_path_str(s)
+                    if not expanded or is_unc_or_network_path(s) or is_unc_or_network_path(expanded):
+                        return None
+                    p = Path(expanded).expanduser()
+                    if is_unc_or_network_path(p) or is_link_or_junction(p):
+                        return None
+                    try:
+                        if p.name.lower() == "bin" and (_dir_has_lake(p) or not (p / "bin").is_dir()):
+                            p = p.parent
+                    except OSError:
+                        pass
+                    if is_link_or_junction(p):
+                        return None
+                    return p
 
-        raw_candidates: list[str] = [
-            str(tools.get("elan_home") or ""),
-            str(env.get("ELAN_HOME") or ""),
-            str(Path.home() / ".elan"),
-        ]
-        norm_candidates: list[Path] = []
-        seen_cands: set[str] = set()
-        for raw in raw_candidates:
-            np = _normalize_elan_home(raw)
-            if np is None:
-                continue
-            key = os.path.normcase(str(np))
-            if key in seen_cands:
-                continue
-            seen_cands.add(key)
-            norm_candidates.append(np)
+                raw_candidates: list[str] = [
+                    safe_elan,
+                    str(env.get("ELAN_HOME") or ""),
+                    str(Path.home() / ".elan"),
+                ]
+                norm_candidates: list[Path] = []
+                seen_cands: set[str] = set()
+                for raw in raw_candidates:
+                    np = _normalize_elan_home(raw)
+                    if np is None:
+                        continue
+                    key = os.path.normcase(str(np))
+                    if key in seen_cands:
+                        continue
+                    seen_cands.add(key)
+                    norm_candidates.append(np)
 
-        chosen_elan: Path | None = None
-        for cand in norm_candidates:
-            if _dir_has_lake(cand / "bin"):
-                chosen_elan = cand
-                break
-        if chosen_elan is None:
-            for cand in norm_candidates:
-                try:
-                    if cand.is_dir():
+                chosen_elan: Path | None = None
+                for cand in norm_candidates:
+                    if _dir_has_lake(cand / "bin"):
                         chosen_elan = cand
                         break
-                except OSError:
-                    continue
+                if chosen_elan is None:
+                    for cand in norm_candidates:
+                        try:
+                            if cand.is_dir():
+                                chosen_elan = cand
+                                break
+                        except OSError:
+                            continue
 
-        prepend: list[str] = []
-        if chosen_elan is not None:
-            try:
-                elan_home = str(chosen_elan.resolve())
-            except (OSError, RuntimeError):
-                elan_home = str(chosen_elan)
-            env["ELAN_HOME"] = elan_home
-            prepend.append(str(Path(elan_home) / "bin"))
+                prepend = []
+                elan_home_val: str | None = None
+                if chosen_elan is not None:
+                    try:
+                        elan_home_val = str(chosen_elan.resolve())
+                    except (OSError, RuntimeError):
+                        elan_home_val = str(chosen_elan)
+                    env["ELAN_HOME"] = elan_home_val
+                    prepend.append(str(Path(elan_home_val) / "bin"))
 
-        # Propagate resolved/custom tools.{git_bin,gh_bin,curl_bin} parent dirs to PATH for child scripts
-        for key, default_name in (("git_bin", "git"), ("gh_bin", "gh"), ("curl_bin", "curl")):
-            resolved_tool = self.tool_bin(key, (default_name,))
-            if resolved_tool:
-                prepend.append(str(Path(resolved_tool).parent))
+                existing_norm = {
+                    os.path.normcase(os.path.normpath(p)).rstrip("\\/")
+                    for p in env.get("PATH", "").split(os.pathsep)
+                    if p
+                }
+                for key, default_name in (("git_bin", "git"), ("gh_bin", "gh"), ("curl_bin", "curl")):
+                    raw_cfg_tool = str(tools.get(key) or "").strip()
+                    is_explicit = bool(raw_cfg_tool) and raw_cfg_tool.lower().removesuffix(".exe") != default_name
+                    resolved_tool = self.tool_bin(key, (default_name,))
+                    if not resolved_tool:
+                        continue
+                    tool_dir = str(Path(resolved_tool).parent)
+                    tool_dir_norm = os.path.normcase(os.path.normpath(tool_dir)).rstrip("\\/")
+                    if _is_os_system_dir(tool_dir):
+                        continue
+                    if is_explicit or tool_dir_norm not in existing_norm:
+                        prepend.append(tool_dir)
+                if can_cache:
+                    self._elan_cache[cache_key] = (elan_home_val, list(prepend))
 
-        existing_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-        append_parts: list[str] = []
-        if sys.platform == "darwin":
-            for hb in ("/opt/homebrew/bin", "/usr/local/bin"):
-                if Path(hb).is_dir():
-                    append_parts.append(hb)
+            existing_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+            append_parts: list[str] = []
+            if sys.platform == "darwin":
+                for hb in ("/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"):
+                    if Path(hb).is_dir():
+                        append_parts.append(hb)
 
-        new_parts: list[str] = []
-        for p in prepend + existing_parts + append_parts:
-            if p and p not in new_parts:
-                new_parts.append(p)
-        env["PATH"] = os.pathsep.join(new_parts)
-        return env
+            new_parts: list[str] = []
+            for p in prepend + existing_parts + append_parts:
+                if p and p not in new_parts:
+                    new_parts.append(p)
+            env["PATH"] = os.pathsep.join(new_parts)
+            return env
 
     def resolve_lake(self, env: dict[str, str] | None = None) -> str | None:
         e = env if env is not None else self.resolve_elan_env()
@@ -3971,7 +5003,7 @@ class FleetConfig:
                 if k.upper() in ("OMA_SUBMIT", "OMA_SSH_KEY"):
                     env.pop(k, None)
         prepend: list[str] = []
-        resolved_shim_dir = self.ensure_tool_shims(shim_dir=shim_dir, create=create_shims)
+        resolved_shim_dir = self.ensure_tool_shims(shim_dir=shim_dir, create=create_shims, path_env=env.get("PATH"))
         if resolved_shim_dir is not None:
             prepend.append(str(resolved_shim_dir))
         if sys.platform == "win32":
@@ -3992,8 +5024,9 @@ class FleetConfig:
 
         env["OMA_FC"] = fc_dir.resolve().as_posix() if sys.platform == "win32" else str(fc_dir.resolve())
         env.setdefault("OMA_GIT_TIMEOUT", "90")
-        sub_raw = self.data.get("submission")
-        sub = sub_raw if isinstance(sub_raw, dict) else {}
+        with self._lock:
+            sub_raw = self.data.get("submission")
+            sub = copy.deepcopy(sub_raw) if isinstance(sub_raw, dict) else {}
         if not clear_credentials:
             env["OMA_SUBMIT"] = str(sub.get("mode", "site"))
             try:
@@ -4017,6 +5050,22 @@ class FleetConfig:
         return env
 
 
+def effective_fallback_local(cfg_or_data: FleetConfig | dict[str, Any]) -> bool:
+    """Return the canonical `fallback_local` setting shared by backend, hygiene, and MCP."""
+    data = cfg_or_data.data if isinstance(cfg_or_data, FleetConfig) else cfg_or_data
+    if not isinstance(data, dict):
+        return True
+    bcfg = data.get("backend")
+    if not isinstance(bcfg, dict):
+        return True
+    options = bcfg.get("options") if isinstance(bcfg.get("options"), dict) else {}
+    if isinstance(options.get("fallback_local"), bool):
+        return options["fallback_local"]
+    if isinstance(bcfg.get("fallback_local"), bool):
+        return bcfg["fallback_local"]
+    return True
+
+
 def backend_uses_local_compute(cfg_or_data: FleetConfig | dict[str, Any]) -> bool:
     """Return True if the configured backend may execute compiles or verifications locally."""
     data = cfg_or_data.data if isinstance(cfg_or_data, FleetConfig) else cfg_or_data
@@ -4029,13 +5078,7 @@ def backend_uses_local_compute(cfg_or_data: FleetConfig | dict[str, Any]) -> boo
     provider = str(raw_provider if raw_provider is not None else "").strip().lower()
     if provider in ("", "local"):
         return True
-    options = bcfg.get("options") if isinstance(bcfg.get("options"), dict) else {}
-    if isinstance(options.get("fallback_local"), bool):
-        fallback_local = options["fallback_local"]
-    elif isinstance(bcfg.get("fallback_local"), bool):
-        fallback_local = bcfg["fallback_local"]
-    else:
-        fallback_local = True
+    fallback_local = effective_fallback_local(data)
     if fallback_local:
         return True
     if provider == "hybrid":

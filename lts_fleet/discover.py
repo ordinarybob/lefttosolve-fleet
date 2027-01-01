@@ -30,14 +30,15 @@ from typing import Any
 from . import auditor, claims, http_util, rescue
 from .resources import hidden_subprocess_kwargs, host_boot_id, lock_owner_is_alive, process_start_id
 from .claims import (
-    FAMOUS_OPEN_KEYWORDS as _BASE_FAMOUS_OPEN_KEYWORDS,
-    NON_MATH_KEYWORDS,
-    _kw_matches,
     ancestor_ids,
+    build_active_lock_conflict_index,
+    check_conflict_against_index,
     check_live_race_status,
     clean_problem_id,
+    compute_transitively_closed_nodes,
     expand_with_twins,
     extract_handoff_problem_ids,
+    extract_hypothesis_bodies_with_status,
     find_raced_cache,
     find_sibling_batch_hit,
     is_filtered_target_name,
@@ -49,6 +50,7 @@ from .claims import (
     load_sibling_batch_index,
     load_skip_index,
     load_twins_map,
+    matches_exclude_keywords,
     parse_batch_tsv_entries,
     reduction_depth,
     reduction_prefix_of,
@@ -69,6 +71,8 @@ from .config import (
 )
 from .events import log_event, surface_unread_notices, utc_now_iso
 from .http_util import RAW_BASE, download_file
+
+_DEFAULT_DOWNLOAD_FILE = download_file
 from .lean_syntax import mask_lean_string_literals, strip_lean_comments
 from .cargo_pack import load_cargo_pack_discovery_priors
 from .reaper import load_family_telemetry_adjustments
@@ -78,10 +82,9 @@ COMPACT_MAX_BYTES = 32768  # 32 KiB
 P3_COMPACT_BODY_MAX_CHARS = 320
 P3_HIGH_TRACTABILITY_THRESHOLD = 30.0
 _MAX_STMT_READ_BYTES = int(getattr(auditor, "MAX_STATEMENT_BYTES", 262144))
-_MAX_META_READ_BYTES = 262144
 _STMT_AUDIT_CACHE_VERSION = 2
 _STMT_AUDIT_CACHE_MAX_ENTRIES = 20000
-_RED_BODY_CACHE_VERSION = 1
+_RED_BODY_CACHE_VERSION = 2
 _RED_BODY_CACHE_MAX_ENTRIES = 30000
 _RED_BODY_CACHE_MAX_ENTRY_BYTES = 65536
 _LAZY_FETCH_MAX_ATTEMPTS = 250
@@ -90,27 +93,12 @@ _LAZY_FETCH_NEG_CACHE_TTL_SEC = 900.0
 _LAZY_FETCH_NEG_CACHE_MAX_ENTRIES = 2000
 _HIGH_SPLIT_RID_RE = re.compile(r"\.R([4-9]|\d{2,})\b")
 _UNREGISTERED_RIDS_CACHE_NAME = ".unregistered_rids_cache.json"
+_UNREGISTERED_RIDS_CACHE_MAX_ENTRIES = 5000
 _UNREGISTERED_TRUE_TTL_SEC = 7.0 * 86400.0
 _UNREGISTERED_FALSE_TTL_SEC = 6.0 * 3600.0
+_DEFAULT_MAX_QUEUE_AGE_SEC = 3600.0
+_REFRESH_THREAD_STATE = threading.local()
 
-_DEFAULT_EXTRA_FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = ()
-
-EXTRA_FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = tuple(
-    getattr(claims, "EXTRA_FAMOUS_OPEN_KEYWORDS", _DEFAULT_EXTRA_FAMOUS_OPEN_KEYWORDS)
-)
-
-FAMOUS_OPEN_KEYWORDS: tuple[str, ...] = tuple(
-    dict.fromkeys((*_BASE_FAMOUS_OPEN_KEYWORDS, *EXTRA_FAMOUS_OPEN_KEYWORDS))
-)
-
-OPEN_CONJ_DOC_RE = re.compile(
-    r"goldbach|bateman[-\s]horn|dickson'?s conjecture|riemann hypothesis|assuming grh|\bgrh\b|"
-    r"twin prime conjecture|collatz|bunyakovsky|artin'?s conjecture|\babc conjecture\b|"
-    r"polignac'?s conjecture|millennium prize|still an open problem|infinite under standard conjectures|"
-    r"conjecture:\s*(?:this\s+)?sequence (?:is infinite|has infinitely many terms)|"
-    r"not known whether this sequence is infinite",
-    re.I,
-)
 _HYP_DEF_RE = re.compile(
     r"^[ \t]*(?:@\[[^\]]*\]\s*)*"
     r"(?:(?:private|protected|noncomputable|local|scoped)\s+)*"
@@ -149,35 +137,23 @@ _BOUNDED_RANGE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:Finset\.|Set\.)?Icc\b"),
     re.compile(r"<\s*2\s*\^"),
 )
-_FAMOUS_BODY_RE = re.compile(
-    r"riemannhypothesis|extendedriemann|birchswinnertondyer|hodgeconjecture|"
-    r"bealconjecture|abc_conjecture|mersenne|schanuel|lehmerconjecture|"
-    r"prime\s+factorization.{0,40}polynomial\s+time",
-    re.I,
-)
-_NON_MATH_BODY_RE = re.compile(
-    r"\b(?:quantum_gravity|navier_stokes_cfd|yang_mills_lattice|hamiltonian\s+simulation|"
-    r"neural\s+network|gradient\s+descent|transformer\s+architecture|fluid\s+dynamics\s+solver|"
-    r"cryptographic\s+protocol|blockchain|protein\s+folding|molecular\s+dynamics|"
-    r"rsa[-_\s]*2048|factoring\s+hardness|one[-\s]?way\s+function)\b",
-    re.I,
-)
 _ALWAYS_URGENT_FAST_TAGS: frozenset[str] = frozenset({"SELF_PROVED"})
 _VETTED_URGENT_FAST_TAGS: frozenset[str] = frozenset({"NOT_NONEMPTY", "VACUOUS"})
 _URGENT_FAST_TAGS: frozenset[str] = _ALWAYS_URGENT_FAST_TAGS | _VETTED_URGENT_FAST_TAGS
-_FAST_FINITE_RE = re.compile(r"(?:≤|<=|<)\s*(?:[1-9]\d{0,3})\b|∈\s*\[")
 _SMALL_BOUND_RE = re.compile(
     r"(?:≤|<=|<)\s*(?:[1-4]\d{2}|[1-9]\d?)\b|"
     r"\bFin\s+(?:[1-2]\d|3[0-2]|[1-9])\b|"
     r"\bFinset\.range\s+(?:[1-4]\d{2}|[1-9]\d?)\b|"
     r"\bIcc\s+\d+\s+(?:[1-4]\d{2}|[1-9]\d?)\b"
 )
+_FIN_OVER_32_RE = re.compile(r"\bFin\s+\(?\s*(?:3[3-9]|[4-9]\d|\d{3,})\b")
 _LARGE_EXP_OR_NUM_RE = re.compile(
-    r"\^\s*(?:[1-9]\d+|[6-9])\b|\b(?:10|2)\s*\^\s*(?:1[6-9]|[2-9]\d)\b|\b\d{5,}\b"
+    r"\^\s*\(?\s*(?:[1-9]\d+|[6-9])\s*\)?\b|\b(?:10|2)\s*\^\s*\(?\s*(?:1[6-9]|[2-9]\d)\s*\)?\b|\b\d{5,}\b"
 )
-_UNBOUNDED_NAT_INT_BINDER_RE = re.compile(
-    r"(?:∀|forall)\s*\(?\s*([A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*)\s*:\s*(?:ℕ|Nat|ℤ|Int)\b"
+_FORALL_BINDER_GROUP_RE = re.compile(
+    r"(?:∀|forall)\s*((?:[\(\{][^)\}]*[\)\}][ \t]*)+|[A-Za-z_]\w*(?:[ \t]+[A-Za-z_]\w*)*[ \t]*:[ \t]*(?:ℕ|Nat|ℤ|Int)\b)"
 )
+_TYPED_NAT_INT_SEG_RE = re.compile(r"([A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*)\s*:\s*(ℕ|Nat|ℤ|Int)\b")
 _LOWER_ONLY_FORALL_RE = re.compile(
     r"(?:∀|forall)\s*\(?\s*([A-Za-z_]\w*)\s*(?:>|≥|>=)\s*\d+"
 )
@@ -189,43 +165,110 @@ _NON_FINITE_DOMAIN_RE = re.compile(
 _SETTLED_EXCLUDED_FILES: frozenset[str] = frozenset({"not_open.json", "community_reports.json", "oeis.json"})
 
 
+def _top_level_conclusion(body: str) -> str:
+    """Return the portion of a Prop body after the final depth-0 arrow (`→` / `->`)."""
+    txt = (body or "").strip()
+    depth = 0
+    last_end = 0
+    i = 0
+    n = len(txt)
+    while i < n:
+        ch = txt[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            if ch == "→":
+                last_end = i + 1
+            elif ch == "-" and i + 1 < n and txt[i + 1] == ">":
+                last_end = i + 2
+                i += 1
+        i += 1
+    return txt[last_end:].strip()
+
+
 def _has_unbounded_nat_int_quantifier(body: str) -> bool:
-    for m in _UNBOUNDED_NAT_INT_BINDER_RE.finditer(body):
-        for var in m.group(1).split():
-            if not re.search(
-                rf"\b{re.escape(var)}\s*(?:≤|<=|<)\s*(?:[1-4]\d{{2}}|[1-9]\d?)\b|"
-                rf"\b{re.escape(var)}\s*∈\s*(?:Finset\.range|Icc|\[)",
-                body,
-            ):
-                return True
+    for gm in _FORALL_BINDER_GROUP_RE.finditer(body):
+        group_txt = gm.group(1)
+        scope = body[gm.end() :]
+        for sm in _TYPED_NAT_INT_SEG_RE.finditer(group_txt):
+            typ = sm.group(2)
+            is_int = typ in ("ℤ", "Int")
+            for var in sm.group(1).split():
+                esc = re.escape(var)
+                has_upper = bool(
+                    re.search(
+                        rf"\b{esc}\s*(?:≤|<=|<)\s*(?:[1-4]\d{{2}}|[1-9]\d?)\b|"
+                        rf"\b{esc}\s*∈\s*(?:Finset\.range|Icc|\[)",
+                        scope,
+                    )
+                )
+                if not has_upper:
+                    return True
+                if is_int:
+                    has_lower = bool(
+                        re.search(
+                            rf"(?:-?\d+\s*(?:≤|<=|<)\s*\b{esc}\b|\b{esc}\s*(?:≥|>=|>)\s*-?\d+|\b{esc}\s*∈\s*(?:Icc|\[))",
+                            scope,
+                        )
+                    )
+                    if not has_lower:
+                        return True
     for m in _LOWER_ONLY_FORALL_RE.finditer(body):
         var = m.group(1)
+        scope = body[m.end() :]
         if not re.search(
             rf"\b{re.escape(var)}\s*(?:≤|<=|<)\s*(?:[1-4]\d{{2}}|[1-9]\d?)\b|"
             rf"\b{re.escape(var)}\s*∈\s*(?:Finset\.range|Icc|\[)",
-            body,
+            scope,
         ):
             return True
     return False
 
 
-def extract_fast_tags(raw_text: str, hs: list[str], bodies: dict[str, str]) -> dict[str, list[str]]:
+def _extract_self_proved_hs(raw_text: str) -> list[str]:
+    if not raw_text:
+        return []
+    code = mask_lean_string_literals(strip_lean_comments(raw_text.replace("\r\n", "\n").replace("\r", "\n")))
+    return sorted(
+        {m.group(1) for m in re.finditer(r"\b(?:private\s+)?(?:theorem|lemma)\s+\w+\s*:\s*(H[1-9]\d*)\s*:=", code)},
+        key=lambda h: int(h[1:]),
+    )
+
+
+def extract_fast_tags(
+    raw_text: str,
+    hs: list[str],
+    bodies: dict[str, str],
+    *,
+    self_proved_hs: set[str] | frozenset[str] | None = None,
+) -> dict[str, list[str]]:
     """Detect zero-I/O leaf patterns already present inside a reduction text."""
     tags: dict[str, list[str]] = {}
-    txt = raw_text or ""
+    sp_set = (
+        self_proved_hs
+        if self_proved_hs is not None
+        else set(_extract_self_proved_hs(raw_text))
+    )
     for h in hs:
         body = bodies.get(h, "") or ""
         t: list[str] = []
-        if txt and re.search(rf"\b(?:private\s+)?(?:theorem|lemma)\s+\w+\s*:\s*{re.escape(h)}\s*:=", txt):
+        if h in sp_set:
             t.append("SELF_PROVED")
-        if "¬ Nonempty" in body or "IsEmpty" in body:
+        concl = _top_level_conclusion(body)
+        if re.match(r"^(?:¬\s*Nonempty\b|IsEmpty\b)", concl):
             t.append("NOT_NONEMPTY")
-        if re.search(r"¬\s*\(?[^→\n]{0,40}\.Nonempty\b", body) or "¬ Function.Injective" in body:
+        if re.search(r"¬\s*\(?[^→\n]{0,40}\.Nonempty\b\s*(?:→|->)", body) or re.match(
+            r"^(?:¬\s*\(?[^→\n]{0,40}\.Nonempty\b|¬\s*Function\.Injective\b)",
+            concl,
+        ):
             t.append("VACUOUS")
         finite_body = _SYNTHETIC_300_SPLIT_RE.sub("", body)
         if (
             not _DEGEN_SEQ0_300_SPLIT_RE.search(body)
             and not _NON_FINITE_DOMAIN_RE.search(finite_body)
+            and not _FIN_OVER_32_RE.search(finite_body)
             and not _LARGE_EXP_OR_NUM_RE.search(finite_body)
             and _SMALL_BOUND_RE.search(finite_body)
             and not _has_unbounded_nat_int_quantifier(finite_body)
@@ -250,15 +293,20 @@ _REDUCTION_CHILD_RE = re.compile(r"^(.+\.R\d+)\.(H\d+)\.R\d+$")
 _REDUCTION_PARENT_RE = re.compile(r"^(.+)\.R\d+$")
 
 
-def is_famous_or_filtered_target(pid: str) -> bool:
-    """Return True only if `pid` matches non-math / poison-pill exclusions."""
-    return is_filtered_target_name(pid)
+def is_famous_or_filtered_target(
+    pid: str,
+    *,
+    cfg: FleetConfig | None = None,
+    harness: str = "",
+    model: str = "default",
+) -> bool:
+    """Return True only if `pid` matches an active scoped safety trigger for `(harness, model)`."""
+    return is_filtered_target_name(pid, cfg=cfg, harness=harness, model=model)
 
 
 STRATEGY_FILENAME = "strategy.json"
 _VALID_STRATEGY_MODES: tuple[str, ...] = ("tree", "root", "both")
 _VALID_FAMILY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-_FAMOUS_ROOT_SLUGS: tuple[str, ...] = ()
 _HIGH_YIELD_ROOT_FAMILIES: frozenset[str] = frozenset(
     {"mo", "mse", "arxiv", "opg", "oeis", "erdos", "wp", "burdzy", "aist"}
 )
@@ -454,7 +502,18 @@ def save_fleet_strategy(
     with file_lock(lock_path, timeout_sec=5.0) as have_lock:
         if not have_lock:
             raise TimeoutError(f"Timed out acquiring lock for {path}")
-        existing = load_fleet_strategy(cfg)
+        if path.is_file():
+            try:
+                raw_existing = _loads_strict_json(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+                raise ValueError(f"Refusing to overwrite unreadable/corrupt strategy file {path}: {exc}") from exc
+            if not isinstance(raw_existing, dict):
+                raise ValueError(f"Refusing to overwrite invalid strategy file {path}: expected JSON object.")
+            existing = _normalize_strategy_dict(cfg, raw_existing)
+            existing["updated_utc"] = str(raw_existing.get("updated_utc") or "")
+            existing["updated_by"] = str(raw_existing.get("updated_by") or "overseer")
+        else:
+            existing = _normalize_strategy_dict(cfg, {})
         merged_patch = dict(patch or {})
         if "worker_overrides" in merged_patch and isinstance(merged_patch["worker_overrides"], dict):
             base_wov = dict(existing.get("worker_overrides") or {})
@@ -1007,7 +1066,8 @@ def _load_statement_metadata(
     if catalog is not None and safe_root in catalog:
         entry = catalog.get(safe_root)
         if isinstance(entry, dict) and entry:
-            meta.update(entry)
+            for ek, ev in entry.items():
+                meta.setdefault(ek, ev)
 
     if open_review is not None:
         flagged = open_review.get("flagged", set())
@@ -1020,9 +1080,10 @@ def _load_statement_metadata(
     return meta if meta else None
 
 
-def _ours_done_problems(cfg: FleetConfig) -> set[str]:
-    """Return proof IDs already accepted/queued by this fleet (excluding bare reductions & rejected site rows)."""
+def _ours_done_and_held_problems(cfg: FleetConfig) -> tuple[set[str], set[str]]:
+    """Return `(ours_done_ids, known_held_ids)` keeping held proofs separate from solved/credited sets."""
     ours: set[str] = set()
+    held: set[str] = set()
     for oma_repo in cfg.paths.all_oma_repos():
         bdir = oma_repo / ".oma" / "batch"
         for bf in ("queue.tsv", "sending.tsv", "sent.tsv", "site.tsv"):
@@ -1033,54 +1094,30 @@ def _ours_done_problems(cfg: FleetConfig) -> set[str]:
                     pid = rp[len("proofs/") : -5]
                     if pid and not is_reduction_id(pid):
                         ours.add(pid)
-    done_idx_path = cfg.paths.handoff_done_index
-    seeded_marker = done_idx_path.with_name(".done_index_seeded")
-    done_dir = cfg.paths.handoff_done
-    has_done_index = done_idx_path.is_file()
-    done_index_read_ok = True
-    if has_done_index:
-        try:
-            for line in done_idx_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                pid = clean_problem_id(line)
-                if pid and not is_reduction_id(pid):
-                    ours.add(pid)
-        except OSError:
-            done_index_read_ok = False
-            has_done_index = False
-
-    handoff_safe = (
-        not (cfg.paths.handoff_dir.exists() and is_link_or_junction(cfg.paths.handoff_dir))
-        and not is_link_or_junction(seeded_marker)
-    )
-    needs_backfill = (not done_index_read_ok) or (not seeded_marker.is_file())
-    if needs_backfill:
+    done_idx_ids, trust_done_index = claims.load_done_index_ids(cfg)
+    for pid in done_idx_ids:
+        if pid and not is_reduction_id(pid):
+            ours.add(pid)
+    if not trust_done_index:
+        done_dir = cfg.paths.handoff_done
         backfill_ids: list[str] = []
-        done_json_count = 0
+        seen_bf: set[str] = set()
         scan_ok = True
         if done_dir.is_dir() and not is_link_or_junction(done_dir):
             try:
                 for jf in done_dir.glob("*.json"):
-                    done_json_count += 1
                     for pid in extract_handoff_problem_ids(jf, include_reductions=True):
-                        if pid:
+                        if not pid:
+                            continue
+                        if pid not in seen_bf:
+                            seen_bf.add(pid)
                             backfill_ids.append(pid)
-                            if not is_reduction_id(pid):
-                                ours.add(pid)
+                        if not is_reduction_id(pid):
+                            ours.add(pid)
             except OSError:
                 scan_ok = False
-        if scan_ok and handoff_safe and done_index_read_ok and cfg.paths.handoff_dir.is_dir():
-            if done_json_count == 0 or not backfill_ids:
-                try:
-                    atomic_write_text(seeded_marker, f"{utc_now_iso()}\n")
-                except OSError:
-                    pass
-            else:
-                ok, _ = claims.append_done_index_ids(cfg, backfill_ids)
-                if ok:
-                    try:
-                        atomic_write_text(seeded_marker, f"{utc_now_iso()}\n")
-                    except OSError:
-                        pass
+        if scan_ok:
+            claims._write_done_index_seeded_marker(cfg, has_entries=bool(done_idx_ids), backfill_ids=backfill_ids)
 
     for hdir in (cfg.paths.handoff_pending, cfg.paths.handoff_processing):
         if not hdir.is_dir():
@@ -1089,7 +1126,8 @@ def _ours_done_problems(cfg: FleetConfig) -> set[str]:
             for pid in extract_handoff_problem_ids(jf, include_reductions=False):
                 if pid and not is_reduction_id(pid):
                     ours.add(pid)
-    # Include credited/on-hold proof IDs scraped from the account profile so fresh workspaces surface P0_own_partial.
+
+    # Read credited proof IDs into `ours` and held proof IDs separately into `held` for P0_own_partial seeding.
     for prof_name, list_key in (("profile_snapshot.json", "known_credited_ids"), ("credited_archive.json", "ids")):
         prof_path = cfg.paths.claims_dir / prof_name
         if not prof_path.is_file() or is_link_or_junction(prof_path):
@@ -1098,7 +1136,17 @@ def _ours_done_problems(cfg: FleetConfig) -> set[str]:
             raw_prof = json.loads(prof_path.read_text(encoding="utf-8", errors="replace"))
         except Exception:
             continue
-        raw_ids = raw_prof if isinstance(raw_prof, list) else (raw_prof.get(list_key) if isinstance(raw_prof, dict) else None)
+        if isinstance(raw_prof, dict):
+            raw_ids = raw_prof.get(list_key)
+            if prof_name == "profile_snapshot.json" and isinstance(raw_prof.get("known_held_ids"), list):
+                for raw_id in raw_prof["known_held_ids"]:
+                    if not isinstance(raw_id, str):
+                        continue
+                    pid = clean_problem_id(raw_id)
+                    if pid and not is_reduction_id(pid):
+                        held.add(pid)
+        else:
+            raw_ids = raw_prof if isinstance(raw_prof, list) else None
         if not isinstance(raw_ids, list):
             continue
         for raw_id in raw_ids:
@@ -1107,36 +1155,19 @@ def _ours_done_problems(cfg: FleetConfig) -> set[str]:
             pid = clean_problem_id(raw_id)
             if pid and not is_reduction_id(pid):
                 ours.add(pid)
+    held.difference_update(ours)
+    return ours, held
+
+
+def _ours_done_problems(cfg: FleetConfig) -> set[str]:
+    """Return proof IDs already accepted/queued by this fleet (excluding bare reductions & held proofs)."""
+    ours, _ = _ours_done_and_held_problems(cfg)
     return ours
 
 
 def _extract_hypothesis_bodies_with_status(raw: str) -> tuple[dict[str, str], bool]:
-    """Extract `{Hk: prop_body}` and whether all `H\\d+` declarations form a clean contiguous `H1..Hk` (`k >= 2`)."""
-    stripped = mask_lean_string_literals(
-        strip_lean_comments(raw.replace("\r\n", "\n").replace("\r", "\n"))
-    )
-    hyp_matches = list(_HYP_DEF_RE.finditer(stripped))
-    if not hyp_matches:
-        return {}, False
-    decl_starts = [m.start() for m in _TOP_DECL_BOUNDARY_RE.finditer(stripped)]
-    bodies: dict[str, str] = {}
-    for hm in hyp_matches:
-        hname = hm.group(1)
-        body_start = hm.end()
-        body_end = len(stripped)
-        for ds in decl_starts:
-            if ds > hm.start():
-                body_end = ds
-                break
-        bodies[hname] = stripped[body_start:body_end].strip()
-
-    decl_scan = stripped.replace(";", "\n").replace("«", "").replace("»", "")
-    all_decl_names = {m.group(1) for m in _ANY_HYP_DECL_RE.finditer(decl_scan)}
-    unparsed = all_decl_names - set(bodies.keys())
-    found = sorted(bodies.keys(), key=lambda s: int(s[1:]))
-    expected = [f"H{i}" for i in range(1, len(found) + 1)]
-    syntax_clean = (not unparsed) and len(found) >= 2 and found == expected
-    return bodies, syntax_clean
+    """Delegate contiguous H1..Hk extraction to shared `claims.extract_hypothesis_bodies_with_status`."""
+    return extract_hypothesis_bodies_with_status(raw)
 
 
 def _extract_hypothesis_bodies_from_text(raw: str) -> dict[str, str]:
@@ -1220,12 +1251,11 @@ def score_hypothesis_tractability(
 
 
 def _extract_statement_features(raw_txt: str, *, stripped_text: str | None = None) -> dict[str, Any]:
-    """Compute statement scoring features and open-conjecture marker with at most one comment strip."""
+    """Compute statement scoring features with at most one comment strip."""
     stripped = stripped_text if stripped_text is not None else strip_lean_comments(raw_txt)
     compact = " ".join(stripped.split())
     return {
         "has_raw": bool(raw_txt),
-        "open_conj": bool(OPEN_CONJ_DOC_RE.search(raw_txt)),
         "compact_len": len(compact),
         "bounded": any(pat.search(compact) for pat in _BOUNDED_RANGE_PATTERNS),
         "existential": bool(_EXISTENTIAL_RE.search(compact)),
@@ -1298,84 +1328,6 @@ def _score_statement_text(
     )
 
 
-def compute_transitively_closed_nodes(
-    solved_nodes: set[str],
-    reduction_graph: dict[str, list[str]],
-) -> set[str]:
-    """Compute exact bottom-up fixed-point closure over a parallel-reduction graph.
-
-    A parent node `P` closes when ALL required hypotheses `H1..Hk` of ANY reduction `P.Rm`
-    are in the closed set. Bare reduction IDs (`P.Rm`) are kept strictly in `reduction_graph`
-    and never accepted as standalone solved proofs, so partial atomic batches (`R1 + H1..H3`)
-    never close `P` or block remaining open child `H4`.
-    """
-    closed: set[str] = {
-        cid
-        for raw in solved_nodes
-        if (cid := clean_problem_id(str(raw))) and not is_reduction_id(cid)
-    }
-    if not reduction_graph:
-        return closed
-
-    edge_parent: list[str] = []
-    remaining: list[int] = []
-    waiters: dict[str, list[int]] = {}
-    queue: list[str] = []
-
-    for raw_rid, raw_hyps in reduction_graph.items():
-        rid = clean_problem_id(str(raw_rid))
-        if not rid:
-            continue
-        m = _REDUCTION_PARENT_RE.match(rid)
-        if not m:
-            continue
-        parent = m.group(1)
-        if not raw_hyps:
-            continue
-
-        req_children: list[str] = []
-        seen_ch: set[str] = set()
-        for h in raw_hyps:
-            hc = clean_problem_id(str(h))
-            if not hc:
-                continue
-            child_id = f"{rid}.{hc}" if re.fullmatch(r"H\d+", hc) else hc
-            if child_id not in seen_ch:
-                seen_ch.add(child_id)
-                req_children.append(child_id)
-        if not req_children:
-            continue
-
-        open_children = [ch for ch in req_children if ch not in closed]
-        if not open_children:
-            if parent not in closed:
-                closed.add(parent)
-                queue.append(parent)
-            continue
-
-        e_idx = len(edge_parent)
-        edge_parent.append(parent)
-        remaining.append(len(open_children))
-        for ch in open_children:
-            waiters.setdefault(ch, []).append(e_idx)
-
-    head = 0
-    while head < len(queue):
-        node = queue[head]
-        head += 1
-        for e_idx in waiters.get(node, ()):
-            if remaining[e_idx] <= 0:
-                continue
-            remaining[e_idx] -= 1
-            if remaining[e_idx] == 0:
-                parent = edge_parent[e_idx]
-                if parent not in closed:
-                    closed.add(parent)
-                    queue.append(parent)
-
-    return closed
-
-
 def _ancestor_reduction_ids(pid: str) -> list[str]:
     """Return all reduction prefixes `...Rm` along the ancestor chain of `pid`."""
     out: list[str] = []
@@ -1444,20 +1396,63 @@ def _load_stmt_audit_cache(cfg: FleetConfig) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _save_stmt_audit_cache(cfg: FleetConfig, cache: dict[str, dict[str, Any]]) -> None:
+def _save_versioned_entries_cache_locked(
+    cfg: FleetConfig,
+    path: Path,
+    version: int,
+    updates: dict[str, dict[str, Any]],
+    max_entries: int,
+) -> None:
+    if not updates or is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(path):
+        return
+    lock_path = path.with_name(path.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return
     try:
         cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
-        items = cache
-        if len(items) > _STMT_AUDIT_CACHE_MAX_ENTRIES:
-            keys = sorted(items.keys())[-_STMT_AUDIT_CACHE_MAX_ENTRIES:]
-            items = {k: items[k] for k in keys}
-        payload = {"version": _STMT_AUDIT_CACHE_VERSION, "entries": items}
-        atomic_write_text(
-            _stmt_audit_cache_path(cfg),
-            json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n",
-        )
+        with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+            if not have_lock or is_link_or_junction(path):
+                return
+            merged: dict[str, dict[str, Any]] = {}
+            if path.is_file():
+                try:
+                    raw = _loads_strict_json(path.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(raw, dict) and raw.get("version") == version and isinstance(raw.get("entries"), dict):
+                        for k, v in raw["entries"].items():
+                            if isinstance(k, str) and isinstance(v, dict):
+                                merged[k] = v
+                except Exception:
+                    pass
+            now_ts = round(time.time(), 2)
+            for k, v in updates.items():
+                if not isinstance(v, dict):
+                    continue
+                item = dict(v)
+                item.setdefault("ts", now_ts)
+                prev = merged.get(k)
+                if prev is None or _safe_float(item.get("ts"), 0.0) >= _safe_float(prev.get("ts"), 0.0):
+                    merged[k] = item
+            if len(merged) > max_entries:
+                ranked = sorted(
+                    merged.items(),
+                    key=lambda kv: (_safe_float(kv[1].get("ts"), 0.0), _safe_int(kv[1].get("mtime_ns"), 0)),
+                    reverse=True,
+                )[:max_entries]
+                merged = dict(ranked)
+            payload = {"version": version, "entries": merged}
+            atomic_write_text(path, json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
     except (OSError, ValueError, TypeError):
         pass
+
+
+def _save_stmt_audit_cache(cfg: FleetConfig, cache: dict[str, dict[str, Any]]) -> None:
+    _save_versioned_entries_cache_locked(
+        cfg,
+        _stmt_audit_cache_path(cfg),
+        _STMT_AUDIT_CACHE_VERSION,
+        cache,
+        _STMT_AUDIT_CACHE_MAX_ENTRIES,
+    )
 
 
 def _load_red_body_cache(cfg: FleetConfig) -> dict[str, dict[str, Any]]:
@@ -1486,24 +1481,21 @@ def _load_red_body_cache(cfg: FleetConfig) -> dict[str, dict[str, Any]]:
             continue
         if not isinstance(v.get("syntax_clean"), bool):
             continue
+        sph = v.get("self_proved_hs")
+        if sph is not None and not (isinstance(sph, list) and all(isinstance(x, str) for x in sph)):
+            continue
         out[k] = v
     return out
 
 
 def _save_red_body_cache(cfg: FleetConfig, cache: dict[str, dict[str, Any]]) -> None:
-    try:
-        cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
-        items = cache
-        if len(items) > _RED_BODY_CACHE_MAX_ENTRIES:
-            keys = sorted(items.keys())[-_RED_BODY_CACHE_MAX_ENTRIES:]
-            items = {k: items[k] for k in keys}
-        payload = {"version": _RED_BODY_CACHE_VERSION, "entries": items}
-        atomic_write_text(
-            _red_body_cache_path(cfg),
-            json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n",
-        )
-    except (OSError, ValueError, TypeError):
-        pass
+    _save_versioned_entries_cache_locked(
+        cfg,
+        _red_body_cache_path(cfg),
+        _RED_BODY_CACHE_VERSION,
+        cache,
+        _RED_BODY_CACHE_MAX_ENTRIES,
+    )
 
 
 def _load_neg_fetch_cache(cfg: FleetConfig, *, now: float | None = None) -> dict[str, float]:
@@ -1528,15 +1520,38 @@ def _load_neg_fetch_cache(cfg: FleetConfig, *, now: float | None = None) -> dict
 
 
 def _save_neg_fetch_cache(cfg: FleetConfig, cache: dict[str, float]) -> None:
+    path = _neg_fetch_cache_path(cfg)
+    if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(path):
+        return
+    lock_path = path.with_name(path.name + ".lock")
+    if is_link_or_junction(lock_path):
+        return
     try:
         cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
-        items = cache
-        if len(items) > _LAZY_FETCH_NEG_CACHE_MAX_ENTRIES:
-            items = dict(sorted(items.items(), key=lambda kv: kv[1], reverse=True)[:_LAZY_FETCH_NEG_CACHE_MAX_ENTRIES])
-        atomic_write_text(
-            _neg_fetch_cache_path(cfg),
-            json.dumps(items, separators=(",", ":"), allow_nan=False) + "\n",
-        )
+        with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+            if not have_lock or is_link_or_junction(path):
+                return
+            t_now = time.time()
+            merged: dict[str, float] = {}
+            if path.is_file():
+                try:
+                    raw = _loads_strict_json(path.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(raw, dict):
+                        for k, v in raw.items():
+                            if isinstance(k, str):
+                                ts = _safe_float(v, 0.0)
+                                if ts > 0.0 and (t_now - ts) <= _LAZY_FETCH_NEG_CACHE_TTL_SEC and ts <= t_now + 60.0:
+                                    merged[k] = ts
+                except Exception:
+                    pass
+            for k, v in cache.items():
+                ts = _safe_float(v, 0.0)
+                if ts > 0.0 and (t_now - ts) <= _LAZY_FETCH_NEG_CACHE_TTL_SEC and ts <= t_now + 60.0:
+                    if ts >= merged.get(k, 0.0):
+                        merged[k] = ts
+            if len(merged) > _LAZY_FETCH_NEG_CACHE_MAX_ENTRIES:
+                merged = dict(sorted(merged.items(), key=lambda kv: kv[1], reverse=True)[:_LAZY_FETCH_NEG_CACHE_MAX_ENTRIES])
+            atomic_write_text(path, json.dumps(merged, separators=(",", ":"), allow_nan=False) + "\n")
     except (OSError, ValueError, TypeError):
         pass
 
@@ -1554,7 +1569,12 @@ def _read_statement_bounded(path: Path) -> tuple[str | None, int | None, int | N
             raw = fh.read(_MAX_STMT_READ_BYTES + 1024)
     except OSError:
         return None, mtime_ns, size
-    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    if b"\x00" in raw:
+        return "__INVALID_ENCODING__", mtime_ns, size
+    try:
+        text = raw.decode("utf-8", errors="strict").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError:
+        return "__INVALID_ENCODING__", mtime_ns, size
     return text, mtime_ns, size
 
 
@@ -1689,12 +1709,20 @@ def _audit_and_extract_root_info(
         return None, None, cur_mtime_ns, cur_size
 
     res: dict[str, Any] | None = None
-    if auditor_on:
-        res = _run_auditor_on_text(clean_root, raw_text, cur_size or 0, eff_meta)
-
     feats: dict[str, Any] | None = None
-    if need_features or (persisted_cache is not None and persisted_dirty is not None):
-        feats = _extract_statement_features(raw_text)
+    if raw_text == "__INVALID_ENCODING__":
+        res = {
+            "ok": False,
+            "severity": "block",
+            "score": 1.0,
+            "flags": ["invalid_encoding"],
+            "reasons": ["Statement file contains NUL byte or invalid UTF-8."],
+        }
+    else:
+        if auditor_on:
+            res = _run_auditor_on_text(clean_root, raw_text, cur_size or 0, eff_meta)
+        if need_features or (persisted_cache is not None and persisted_dirty is not None):
+            feats = _extract_statement_features(raw_text)
 
     if audit_cache is not None:
         audit_cache[clean_root] = res
@@ -1705,6 +1733,7 @@ def _audit_and_extract_root_info(
             "meta_sig": meta_sig,
             "result": res,
             "features": feats,
+            "ts": round(time.time(), 2),
         }
         persisted_dirty[0] = True
     return res, feats, cur_mtime_ns, cur_size
@@ -1895,7 +1924,6 @@ def _sync_upstream_and_metadata(cfg: FleetConfig) -> str:
             if post_sha:
                 final_sha = post_sha
             if post_sha and post_sha != pre_sha:
-                # Refresh tracked metadata files individually so one missing file cannot abort the rest
                 meta_paths = (
                     "data/catalog.json",
                     "data/twins.json",
@@ -1907,9 +1935,10 @@ def _sync_upstream_and_metadata(cfg: FleetConfig) -> str:
                     "data/settled_elsewhere",
                     "content/open_review.json",
                 )
-                for mp in meta_paths:
-                    cres = subprocess.run(
-                        [git_bin, "-C", str(oma_root), "checkout", "upstream/main", "--", mp],
+                changed_paths: list[str] = list(meta_paths)
+                if pre_sha:
+                    dres = subprocess.run(
+                        [git_bin, "-C", str(oma_root), "diff", "--name-only", pre_sha, post_sha, "--", *meta_paths],
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
@@ -1918,17 +1947,42 @@ def _sync_upstream_and_metadata(cfg: FleetConfig) -> str:
                         check=False,
                         **hidden_subprocess_kwargs(),
                     )
-                    if cres.returncode != 0:
-                        err_msg = (cres.stderr or cres.stdout or "").strip()[:200]
-                        log_event(
-                            cfg,
-                            "refresher",
-                            "metadata_checkout_failed",
-                            touch_hb=False,
-                            path=mp,
-                            rc=cres.returncode,
-                            error=err_msg,
-                        )
+                    if dres.returncode == 0:
+                        changed_paths = [ln.strip() for ln in dres.stdout.splitlines() if ln.strip()]
+                if changed_paths:
+                    bres = subprocess.run(
+                        [git_bin, "-C", str(oma_root), "checkout", "upstream/main", "--", *changed_paths],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=15,
+                        check=False,
+                        **hidden_subprocess_kwargs(),
+                    )
+                    if bres.returncode != 0:
+                        for mp in changed_paths:
+                            cres = subprocess.run(
+                                [git_bin, "-C", str(oma_root), "checkout", "upstream/main", "--", mp],
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=15,
+                                check=False,
+                                **hidden_subprocess_kwargs(),
+                            )
+                            if cres.returncode != 0:
+                                err_msg = (cres.stderr or cres.stdout or "").strip()[:200]
+                                log_event(
+                                    cfg,
+                                    "refresher",
+                                    "metadata_checkout_failed",
+                                    touch_hb=False,
+                                    path=mp,
+                                    rc=cres.returncode,
+                                    error=err_msg,
+                                )
             should_midx = True
         except Exception:
             pass
@@ -2043,23 +2097,37 @@ def _probe_first_parallel_downloads(
     timeout: int = 5,
     on_result: Any = None,
 ) -> int:
-    """Download `(item_id, url, dst)` with sequential probe first, then bounded parallel waves."""
+    """Download `(item_id, url, dst)` with sequential probe first, then keep-alive batched parallel waves."""
     if not items:
         return 0
-    if time.time() < http_util._read_api_backoff_until(cfg, url=RAW_BASE):
+    if time.time() < http_util.read_api_backoff_until(cfg, url=RAW_BASE):
         return 0
     attempted = 0
     consec_failures = 0
 
-    def _do_one(entry: tuple[str, str, Path]) -> tuple[str, Path, bool]:
+    def _is_circuit_failure(ok: bool, status: int) -> bool:
+        return (not ok) and status not in (404, 410)
+
+    def _invoke_cb(item_id: str, dst: Path, ok: bool, status: int) -> None:
+        if not callable(on_result):
+            return
+        try:
+            on_result(item_id, dst, ok, status)
+        except TypeError:
+            on_result(item_id, dst, ok)
+
+    def _do_one(entry: tuple[str, str, Path]) -> tuple[str, Path, bool, int]:
         item_id, url, dst = entry
         try:
             if not is_link_or_junction(dst.parent):
                 dst.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
-            return item_id, dst, False
-        ok = download_file(url, dst, timeout=timeout, cfg=cfg)
-        return item_id, dst, ok
+            return item_id, dst, False, 0
+        if download_file is not _DEFAULT_DOWNLOAD_FILE:
+            ok = bool(download_file(url, dst, timeout=timeout, cfg=cfg))
+            return item_id, dst, ok, (200 if ok else 0)
+        ok, status = http_util.download_file_status(url, dst, timeout=timeout, cfg=cfg)
+        return item_id, dst, ok, status
 
     head = items[: max(1, probe_count)]
     tail = items[len(head) :]
@@ -2067,16 +2135,15 @@ def _probe_first_parallel_downloads(
     for entry in head:
         if consec_failures >= max_consec_failures:
             return attempted
-        if time.time() < http_util._read_api_backoff_until(cfg, url=RAW_BASE):
+        if time.time() < http_util.read_api_backoff_until(cfg, url=RAW_BASE):
             return attempted
         attempted += 1
-        item_id, dst, ok = _do_one(entry)
+        item_id, dst, ok, status = _do_one(entry)
         if ok:
             consec_failures = 0
-        else:
+        elif _is_circuit_failure(ok, status):
             consec_failures += 1
-        if callable(on_result):
-            on_result(item_id, dst, ok)
+        _invoke_cb(item_id, dst, ok, status)
 
     if consec_failures >= max_consec_failures or not tail:
         return attempted
@@ -2085,25 +2152,41 @@ def _probe_first_parallel_downloads(
     for i in range(0, len(tail), wave_size):
         if consec_failures >= max_consec_failures:
             break
-        if time.time() < http_util._read_api_backoff_until(cfg, url=RAW_BASE):
+        if time.time() < http_util.read_api_backoff_until(cfg, url=RAW_BASE):
             break
         wave = tail[i : i + wave_size]
         attempted += len(wave)
-        results: list[tuple[str, Path, bool]] = []
-        with ThreadPoolExecutor(max_workers=wave_size) as ex:
-            futs = [ex.submit(_do_one, entry) for entry in wave]
-            for fut in futs:
+        if download_file is not _DEFAULT_DOWNLOAD_FILE:
+            res_map: dict[str, tuple[bool, int]] = {}
+            with ThreadPoolExecutor(max_workers=wave_size) as ex:
+                futs = [ex.submit(_do_one, entry) for entry in wave]
+                for entry_w, fut in zip(wave, futs):
+                    try:
+                        _iid, _dst, ok_w, st_w = fut.result()
+                        res_map[entry_w[1]] = (ok_w, st_w)
+                    except Exception:
+                        res_map[entry_w[1]] = (False, 0)
+        else:
+            batch_pairs: list[tuple[str, Path]] = []
+            for _item_id, url, dst in wave:
                 try:
-                    results.append(fut.result())
-                except Exception:
-                    pass
-        for item_id, dst, ok in results:
+                    if not is_link_or_junction(dst.parent):
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    continue
+                batch_pairs.append((url, dst))
+            res_map = (
+                http_util.download_files_batch(batch_pairs, max_workers=wave_size, timeout=timeout, cfg=cfg)
+                if batch_pairs
+                else {}
+            )
+        for item_id, url, dst in wave:
+            ok, status = res_map.get(url, (False, 0))
             if ok:
                 consec_failures = 0
-            else:
+            elif _is_circuit_failure(ok, status):
                 consec_failures += 1
-            if callable(on_result):
-                on_result(item_id, dst, ok)
+            _invoke_cb(item_id, dst, ok, status)
         if consec_failures >= max_consec_failures:
             break
     return attempted
@@ -2137,8 +2220,6 @@ def _select_stratified_reduction_fetches(
     for safe_rid, depth in pending_fetch:
         root = re.sub(r"\.R\d+.*$", "", safe_rid)
         if root in base_solved:
-            continue
-        if is_famous_or_filtered_target(safe_rid) or is_famous_or_filtered_target(root):
             continue
         is_known = root in settled or str(cat.get(root, {}).get("kind") or "") in ("known", "warmup")
         if safe_rid in ours_rids or (is_known and len(proved_hs_by_rid.get(safe_rid, ())) > 0):
@@ -2257,20 +2338,23 @@ def _collect_closure_and_reduction_index(
 
     reduction_graph: dict[str, list[str]] = {}
     bodies_by_rid: dict[str, dict[str, str]] = {}
+    self_proved_by_rid: dict[str, set[str]] = {}
     verified_rids: set[str] = set()
     pending_fetch: list[tuple[str, int]] = []
 
-    def _record_parsed(safe_rid: str, bodies: dict[str, str], syntax_clean: bool) -> None:
+    def _record_parsed(safe_rid: str, bodies: dict[str, str], syntax_clean: bool, sp_hs: list[str]) -> None:
         if not bodies:
             return
         bodies_by_rid[safe_rid] = bodies
+        if sp_hs:
+            self_proved_by_rid[safe_rid] = set(sp_hs)
         proved_hs = proved_hs_by_rid.get(safe_rid, set())
         if syntax_clean and proved_hs.issubset(bodies.keys()):
             hs = sorted(bodies.keys(), key=lambda s: int(s[1:]))
             reduction_graph[safe_rid] = [f"{safe_rid}.{h}" for h in hs]
             verified_rids.add(safe_rid)
 
-    def _load_or_cache_bodies(safe_rid: str, rpath: Path, rsize: int, rmtime_ns: int | None) -> tuple[dict[str, str], bool]:
+    def _load_or_cache_bodies(safe_rid: str, rpath: Path, rsize: int, rmtime_ns: int | None) -> tuple[dict[str, str], bool, list[str]]:
         nonlocal body_cache_dirty
         eff_mtime = rmtime_ns
         if eff_mtime is None:
@@ -2281,22 +2365,29 @@ def _collect_closure_and_reduction_index(
         if eff_mtime is not None:
             cached = body_cache.get(safe_rid)
             if isinstance(cached, dict) and cached.get("mtime_ns") == eff_mtime and cached.get("size") == rsize:
-                return dict(cached["bodies"]), bool(cached["syntax_clean"])
-        bodies, syntax_clean = _extract_hypothesis_bodies_and_status(rpath)
-        if eff_mtime is not None:
+                cached_sp = cached.get("self_proved_hs")
+                return dict(cached["bodies"]), bool(cached["syntax_clean"]), (list(cached_sp) if isinstance(cached_sp, list) else [])
+        raw_txt = ""
+        if rpath.is_file() and not is_link_or_junction(rpath):
             try:
-                encoded_len = len(json.dumps(bodies, separators=(",", ":")))
-            except (TypeError, ValueError):
-                encoded_len = _RED_BODY_CACHE_MAX_ENTRY_BYTES + 1
-            if encoded_len <= _RED_BODY_CACHE_MAX_ENTRY_BYTES:
+                raw_txt = rpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                raw_txt = ""
+        bodies, syntax_clean = extract_hypothesis_bodies_with_status(raw_txt) if raw_txt else ({}, False)
+        sp_hs = _extract_self_proved_hs(raw_txt) if raw_txt else []
+        if eff_mtime is not None:
+            est_len = sum(len(k) + len(v) + 8 for k, v in bodies.items()) + sum(len(x) + 3 for x in sp_hs)
+            if est_len <= _RED_BODY_CACHE_MAX_ENTRY_BYTES:
                 body_cache[safe_rid] = {
                     "mtime_ns": eff_mtime,
                     "size": rsize,
                     "bodies": bodies,
                     "syntax_clean": syntax_clean,
+                    "self_proved_hs": sp_hs,
+                    "ts": round(time.time(), 2),
                 }
                 body_cache_dirty = True
-        return bodies, syntax_clean
+        return bodies, syntax_clean, sp_hs
 
     tree_parse_limit = max_depth if shallow_max_depth is None else shallow_max_depth
     for rid in reds:
@@ -2313,8 +2404,8 @@ def _collect_closure_and_reduction_index(
         entry = local_red_scan.get(safe_rid)
         if entry is not None:
             rmtime = red_mtimes.get(safe_rid) if red_mtimes is not None else None
-            bodies, syntax_clean = _load_or_cache_bodies(safe_rid, entry[0], entry[1], rmtime)
-            _record_parsed(safe_rid, bodies, syntax_clean)
+            bodies, syntax_clean, sp_hs = _load_or_cache_bodies(safe_rid, entry[0], entry[1], rmtime)
+            _record_parsed(safe_rid, bodies, syntax_clean, sp_hs)
         elif allow_lazy_fetch and (need_for_tree or (need_for_closure and depth <= max_depth)) and has_git and safe_rid not in neg_cache:
             pending_fetch.append((safe_rid, depth))
 
@@ -2338,7 +2429,7 @@ def _collect_closure_and_reduction_index(
             encoded_rid = urllib.parse.quote(safe_rid, safe="")
             dl_items.append((safe_rid, f"{RAW_BASE}/reductions/{encoded_rid}.lean", dst_r))
 
-        def _on_red_dl(safe_rid: str, dst_r: Path, ok: bool) -> None:
+        def _on_red_dl(safe_rid: str, dst_r: Path, ok: bool, status: int = 0) -> None:
             nonlocal neg_cache_dirty
             if ok:
                 if safe_rid in neg_cache:
@@ -2354,9 +2445,9 @@ def _collect_closure_and_reduction_index(
                 local_red_scan[safe_rid] = (dst_r, sz)
                 if red_mtimes is not None and mt is not None:
                     red_mtimes[safe_rid] = mt
-                bodies, syntax_clean = _load_or_cache_bodies(safe_rid, dst_r, sz, mt)
-                _record_parsed(safe_rid, bodies, syntax_clean)
-            else:
+                bodies, syntax_clean, sp_hs = _load_or_cache_bodies(safe_rid, dst_r, sz, mt)
+                _record_parsed(safe_rid, bodies, syntax_clean, sp_hs)
+            elif status in (404, 410):
                 neg_cache[safe_rid] = time.time()
                 neg_cache_dirty = True
 
@@ -2376,6 +2467,8 @@ def _collect_closure_and_reduction_index(
         _save_neg_fetch_cache(cfg, neg_cache)
 
     closed_nodes = compute_transitively_closed_nodes(base_solved, reduction_graph)
+    if isinstance(bodies_by_rid, dict):
+        setattr(_REFRESH_THREAD_STATE, "last_self_proved_by_rid", self_proved_by_rid)
     return closed_nodes, reduction_graph, bodies_by_rid, verified_rids
 
 
@@ -2393,33 +2486,42 @@ def _existing_queue_counts(cfg: FleetConfig, kinds: tuple[str, ...]) -> tuple[di
     return tree_counts, root_counts
 
 
-def refresh_queues_coordinated(
+def _refresh_queues_coordinated_locked(
     cfg: FleetConfig,
     *,
     kinds: tuple[str, ...] = ("tree", "root"),
-    max_depth: int = 3,
+    max_depth: int | None = None,
     ours_done_override: frozenset[str] | None = None,
     fetch_upstream: bool = True,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    """Build tree and/or root queues sharing one upstream snapshot, scandir pass, and transitive closure."""
     cfg.paths.ensure_runtime_dirs()
     oma_root = cfg.paths.oma_root
     git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
 
-    block_depth = _safe_int(cfg.data.get("discovery", {}).get("block_depth_gte"), 4)
+    pack_priors = load_cargo_pack_discovery_priors(cfg.paths.root)
+    pack_defaults = pack_priors.get("defaults") if isinstance(pack_priors.get("defaults"), dict) else {}
+    disc_cfg = cfg.data.get("discovery") if isinstance(cfg.data.get("discovery"), dict) else {}
+    if max_depth is not None:
+        base_max_depth = int(max_depth)
+    elif "max_depth" in disc_cfg and disc_cfg.get("max_depth") is not None:
+        base_max_depth = _safe_int(disc_cfg.get("max_depth"), 3)
+    else:
+        base_max_depth = _safe_int(pack_defaults.get("max_depth"), 3)
+
+    block_depth = _safe_int(disc_cfg.get("block_depth_gte"), 4)
     strategy = load_fleet_strategy(cfg)
     allow_deep_closers = bool(strategy.get("allow_deep_closers", True))
     deep_closer_max_depth = max(1, min(_ANTI_SPAM_MAX_DEPTH, _safe_int(strategy.get("deep_closer_max_depth"), 6)))
-    if max_depth == 0:
+    if base_max_depth == 0:
         eff_max_depth = 0
         p01_max_depth = 0
         closure_scan_max_depth = 0
     elif strategy.get("updated_by") != "default":
-        eff_max_depth = max(1, min(_ANTI_SPAM_MAX_DEPTH, _safe_int(strategy.get("max_depth"), max_depth)))
+        eff_max_depth = max(1, min(_ANTI_SPAM_MAX_DEPTH, _safe_int(strategy.get("max_depth"), base_max_depth)))
         p01_max_depth = max(eff_max_depth, min(3, max(0, block_depth - 1)))
         closure_scan_max_depth = max(p01_max_depth, deep_closer_max_depth) if allow_deep_closers else p01_max_depth
     else:
-        eff_max_depth = min(max_depth, max(0, block_depth - 1))
+        eff_max_depth = min(base_max_depth, max(0, block_depth - 1))
         p01_max_depth = min(max(eff_max_depth, 3), max(0, block_depth - 1))
         closure_scan_max_depth = max(p01_max_depth, deep_closer_max_depth) if allow_deep_closers else p01_max_depth
 
@@ -2434,6 +2536,8 @@ def refresh_queues_coordinated(
         _sync_upstream_and_metadata(cfg)
         sync_s = round(time.monotonic() - t_sync, 3)
 
+    has_git = (oma_root / ".git").exists()
+    has_git_repo = (oma_root / ".git").is_file() or (oma_root / ".git" / "HEAD").is_file()
     ref = resolve_newest_upstream_ref(oma_root, git_bin=git_bin)
     # Single-pass os.scandir() file-size and mtime scans across reductions/ and statements/
     local_red_scan, local_red_mtimes = _scan_lean_dir_with_mtime(oma_root / "reductions")
@@ -2460,8 +2564,23 @@ def refresh_queues_coordinated(
         proofs_set = set(listed.get("proofs", ()))
         reds = sorted(listed.get("reductions", ()))
         stmts_set = set(listed.get("statements", ())) if "root" in kinds else set()
+    elif has_git_repo:
+        # Never overwrite a git clone's queue snapshots with a sparse bare-directory scan.
+        print(
+            "[warn] upstream git ref unresolved inside git repository; preserving existing queue snapshot(s).",
+            file=sys.stderr,
+        )
+        log_event(
+            cfg,
+            "refresher",
+            "queue_refresh_aborted",
+            touch_hb=False,
+            reason="upstream_ref_unresolved",
+            kinds=list(kinds),
+        )
+        return _existing_queue_counts(cfg, kinds)
     else:
-        # Offline bare-directory fallback (e.g., isolated non-git test workspace)
+        # Offline bare-directory fallback (isolated non-git workspace only)
         proofs_set = set(_scan_lean_dir(oma_root / "proofs").keys())
         reds = sorted(local_red_scan.keys())
         stmts_set = set(local_stmt_scan.keys()) if "root" in kinds else set()
@@ -2495,17 +2614,19 @@ def refresh_queues_coordinated(
         return _existing_queue_counts(cfg, kinds)
 
     twins_map = load_twins_map(oma_root)
-    ours_done = (
-        {clean_problem_id(p) for p in ours_done_override if clean_problem_id(p) and not is_reduction_id(p)}
-        if ours_done_override is not None
-        else _ours_done_problems(cfg)
-    )
+    if ours_done_override is not None:
+        ours_done = {clean_problem_id(p) for p in ours_done_override if clean_problem_id(p) and not is_reduction_id(p)}
+        _, known_held_ids = _ours_done_and_held_problems(cfg)
+        known_held_ids.difference_update(ours_done)
+    else:
+        ours_done, known_held_ids = _ours_done_and_held_problems(cfg)
     skip_idx = load_skip_index(cfg)
     raced_idx = load_raced_index(cfg)
 
-    # Phase 1: optimistic transitive parallel-reduction closure (excluding bare reductions from solved_nodes)
+    # Phase 1: optimistic transitive parallel-reduction closure (excluding bare reductions and held proofs)
     t_closure = time.monotonic()
     base_solved = {p for p in (proofs_set | ours_done) if p and not is_reduction_id(p)}
+    setattr(_REFRESH_THREAD_STATE, "last_self_proved_by_rid", {})
     closed_nodes, reduction_graph, bodies_by_rid, verified_rids = _collect_closure_and_reduction_index(
         cfg,
         reds,
@@ -2520,14 +2641,14 @@ def refresh_queues_coordinated(
         catalog=catalog,
         settled_known=settled_known,
     )
+    self_proved_by_rid: dict[str, set[str]] = getattr(_REFRESH_THREAD_STATE, "last_self_proved_by_rid", {})
     closure_s = round(time.monotonic() - t_closure, 3)
 
-    allow_live_probes = bool(fetch_upstream and (oma_root / ".git").exists())
+    allow_live_probes = bool(fetch_upstream and has_git)
     family_adj = load_family_telemetry_adjustments(cfg)
-    pack_priors = load_cargo_pack_discovery_priors(cfg.paths.root)
     prior_map = pack_priors.get("family_priors") or {}
     if prior_map:
-        bounds_raw = (pack_priors.get("defaults") or {}).get("adjustment_bounds")
+        bounds_raw = pack_defaults.get("adjustment_bounds")
         if isinstance(bounds_raw, (list, tuple)) and len(bounds_raw) == 2:
             adj_lo, adj_hi = float(bounds_raw[0]), float(bounds_raw[1])
         else:
@@ -2537,17 +2658,23 @@ def refresh_queues_coordinated(
             val = float(prior_map.get(fam, 0.0)) + float(family_adj.get(fam, 0.0))
             merged_adj[fam] = round(max(adj_lo, min(adj_hi, val)), 2)
         family_adj = merged_adj
-    disc_cfg = cfg.data.get("discovery") if isinstance(cfg.data, dict) else {}
-    allow_rse = bool(disc_cfg.get("allow_reported_solved_elsewhere", False)) if isinstance(disc_cfg, dict) else False
+    allow_rse = bool(disc_cfg.get("allow_reported_solved_elsewhere", False))
 
     frontier_rids: set[str] = set()
     unregistered_rids: set[str] = set()
     if "tree" in kinds:
         if allow_live_probes:
             try:
-                for fi in http_util.query_frontier(cfg, max_open=2, limit=100, timeout=8):
-                    if not isinstance(fi, dict):
-                        continue
+                fi_items, fi_ok, fi_err = http_util.query_frontier_status(cfg, max_open=2, limit=100, timeout=8)
+                if not fi_ok:
+                    log_event(
+                        cfg,
+                        "refresher",
+                        "frontier_query_failed",
+                        touch_hb=False,
+                        error=str(fi_err)[:200],
+                    )
+                for fi in fi_items:
                     cand = clean_problem_id(str(fi.get("rid") or fi.get("reduction") or fi.get("id") or ""))
                     if cand:
                         frontier_rids.add(cand)
@@ -2610,6 +2737,9 @@ def refresh_queues_coordinated(
             family_adj=family_adj,
             reported_roots_budget=reported_roots_budget,
             reserve_reported_budget=(10 if "root" in kinds else 0),
+            strategy_override=strategy,
+            known_held_ids=known_held_ids,
+            self_proved_by_rid=self_proved_by_rid,
         )
         tree_s = round(time.monotonic() - t_tree, 3)
     if "root" in kinds:
@@ -2645,6 +2775,7 @@ def refresh_queues_coordinated(
             reduced_roots=reduced_roots,
             steps_paused=desk_steps_paused,
             batch_idx=batch_idx,
+            strategy_override=strategy,
         )
         root_s = round(time.monotonic() - t_root, 3)
     if persisted_audit_dirty[0]:
@@ -2687,6 +2818,59 @@ def refresh_queues_coordinated(
         except Exception:
             pass
     return tree_counts, root_counts
+
+
+def refresh_queues_coordinated(
+    cfg: FleetConfig,
+    *,
+    kinds: tuple[str, ...] = ("tree", "root"),
+    max_depth: int | None = None,
+    ours_done_override: frozenset[str] | None = None,
+    fetch_upstream: bool = True,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Build tree and/or root queues sharing one upstream snapshot, scandir pass, and lock coordination."""
+    held: set[str] = getattr(_REFRESH_THREAD_STATE, "held_locks", set())
+    needed: list[str] = []
+    if "tree" in kinds and ".refresh_tree.lock" not in held:
+        needed.append(".refresh_tree.lock")
+    if "root" in kinds and ".refresh_root.lock" not in held:
+        needed.append(".refresh_root.lock")
+    if not needed or is_link_or_junction(cfg.paths.claims_dir):
+        return _refresh_queues_coordinated_locked(
+            cfg,
+            kinds=kinds,
+            max_depth=max_depth,
+            ours_done_override=ours_done_override,
+            fetch_upstream=fetch_upstream,
+        )
+    cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+    acquired: list[tuple[str, Any]] = []
+    try:
+        for lname in sorted(needed):
+            lp = cfg.paths.claims_dir / lname
+            if is_link_or_junction(lp):
+                continue
+            cm = file_lock(lp, timeout_sec=60.0)
+            have_lock = cm.__enter__()
+            if not have_lock:
+                return _existing_queue_counts(cfg, kinds)
+            acquired.append((lname, cm))
+        new_held = set(held) | {ln for ln, _ in acquired}
+        _REFRESH_THREAD_STATE.held_locks = new_held
+        return _refresh_queues_coordinated_locked(
+            cfg,
+            kinds=kinds,
+            max_depth=max_depth,
+            ours_done_override=ours_done_override,
+            fetch_upstream=fetch_upstream,
+        )
+    finally:
+        _REFRESH_THREAD_STATE.held_locks = held
+        for _lname, cm in reversed(acquired):
+            try:
+                cm.__exit__(None, None, None)
+            except Exception:
+                pass
 
 
 def _fetch_unregistered_rids(
@@ -2768,7 +2952,7 @@ def _fetch_unregistered_rids(
 
     limit = max(0, int(max_probe))
     updates: dict[str, dict[str, Any]] = {}
-    if probe_pairs and limit > 0 and time.time() >= http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+    if probe_pairs and limit > 0 and time.time() >= http_util.read_api_backoff_until(cfg, url=http_util.SITE_BASE):
         pace = max(0.0, float(stagger_sec))
         pace_lock = threading.Lock()
         next_slot = [0.0]
@@ -2776,7 +2960,7 @@ def _fetch_unregistered_rids(
 
         def _probe_unreg(pair: tuple[str, str]) -> tuple[str, dict[str, Any]] | None:
             r_id, leaf_id = pair
-            if time.time() < http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+            if time.time() < http_util.read_api_backoff_until(cfg, url=http_util.SITE_BASE):
                 return None
             if pace > 0.0:
                 with pace_lock:
@@ -2785,7 +2969,7 @@ def _fetch_unregistered_rids(
                     next_slot[0] = max(next_slot[0], now_m) + pace
                 if wait > 0.0:
                     time.sleep(wait)
-                if time.time() < http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+                if time.time() < http_util.read_api_backoff_until(cfg, url=http_util.SITE_BASE):
                     return None
             try:
                 meta = http_util.fetch_problem_meta(leaf_id, timeout=5, cfg=cfg, use_cache=True)
@@ -2838,6 +3022,14 @@ def _fetch_unregistered_rids(
                             existing = merged.get(k)
                             if existing is None or v["ts"] >= _safe_float(existing.get("ts"), 0.0):
                                 merged[k] = v
+                        if len(merged) > _UNREGISTERED_RIDS_CACHE_MAX_ENTRIES:
+                            merged = dict(
+                                sorted(
+                                    merged.items(),
+                                    key=lambda kv: _safe_float(kv[1].get("ts"), 0.0),
+                                    reverse=True,
+                                )[:_UNREGISTERED_RIDS_CACHE_MAX_ENTRIES]
+                            )
                         atomic_write_text(
                             cache_path,
                             json.dumps(merged, separators=(",", ":"), allow_nan=False) + "\n",
@@ -2880,9 +3072,14 @@ def _build_tree_queue(
     family_adj: dict[str, float] | None = None,
     reported_roots_budget: list[int] | None = None,
     reserve_reported_budget: int = 0,
+    strategy_override: dict[str, Any] | None = None,
+    known_held_ids: set[str] | None = None,
+    self_proved_by_rid: dict[str, set[str]] | None = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
-    strategy = load_fleet_strategy(cfg)
+    strategy = strategy_override if strategy_override is not None else load_fleet_strategy(cfg)
+    held_ids = known_held_ids or set()
+    sp_map = self_proved_by_rid or {}
     prefer_fast_wins = bool(strategy.get("prefer_fast_wins", True))
     prefer_untouched = bool(strategy.get("prefer_untouched_gems", True))
     avoid_h4 = bool(strategy.get("avoid_h4_leftovers", True))
@@ -2946,8 +3143,6 @@ def _build_tree_queue(
             root, flagged_roots, twins_map, oma_root
         ):
             continue
-        if is_famous_or_filtered_target(rid) or is_famous_or_filtered_target(root):
-            continue
         if _any_lineage_in_set(rid, closed_nodes, twins_map, oma_root):
             continue
         if unregistered_rids and any(
@@ -2978,6 +3173,7 @@ def _build_tree_queue(
             continue
 
         ours_hs = {h for h in hs if f"{rid}.{h}" in ours_done}
+        held_hs = {h for h in hs if f"{rid}.{h}" in held_ids}
         closed_hs = {h for h in hs if f"{rid}.{h}" in closed_nodes}
         done_hs = proved_hs | ours_hs | closed_hs
         reduced_hs = reduced_hs_by_rid.get(rid, set())
@@ -2999,7 +3195,7 @@ def _build_tree_queue(
         red_entry = local_red_scan.get(rid)
         file_size = red_entry[1] if red_entry is not None else None
 
-        if ours_hs:
+        if ours_hs or held_hs:
             tier, prio = "P0_own_partial", 0
         elif is_known and len(done_hs) > 0 and len(open_hs) <= 2:
             tier, prio = "P0a_known_closers", 0
@@ -3015,7 +3211,7 @@ def _build_tree_queue(
             and allow_deep_closers
             and depth <= deep_closer_max_depth
             and len(open_hs) <= deep_closer_max_open
-            and (bool(ours_hs) or len(done_hs) > 0)
+            and (bool(ours_hs) or bool(held_hs) or len(done_hs) > 0)
         )
         if depth > eff_max_depth:
             if is_deep_closer:
@@ -3029,7 +3225,7 @@ def _build_tree_queue(
         # (non-P3 trees keep them flagged `true_last_leaf=False` with a tractability penalty so closer status stays visible)
         if tier == "P3_untouched_gems" and len(done_hs) == 0 and reduced_hs and open_hs:
             open_hs = [h for h in open_hs if h not in reduced_hs]
-            if not open_hs and hs_verified:
+            if not open_hs:
                 continue
 
         # Cap non-P0 reductions per root so one prolific root never crowds out the queue
@@ -3040,33 +3236,27 @@ def _build_tree_queue(
         # Pre-flight `$0` statement auditor check when root statement exists on disk
         stmt_entry = local_stmt_scan.get(root)
         stmt_mt = stmt_mtimes.get(root) if stmt_mtimes is not None else None
-        stmt_meta = _load_statement_metadata(oma_root, root, catalog=catalog, open_review=open_review)
         audit_res, _, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
             cfg,
             root,
             stmt_path=(stmt_entry[0] if stmt_entry is not None else None),
             stmt_mtime_ns=stmt_mt,
             stmt_size=(stmt_entry[1] if stmt_entry is not None else None),
-            metadata=stmt_meta,
+            metadata=None,
             need_features=False,
             audit_cache=audit_cache,
             persisted_cache=persisted_audit_cache,
             persisted_dirty=persisted_audit_dirty,
+            load_metadata_if_none=True,
+            catalog=catalog,
+            open_review=open_review,
         )
         if _is_audit_blocked(audit_res):
             continue
 
-        raw_red_txt = ""
-        if red_entry is not None and red_entry[0].is_file() and not is_link_or_junction(red_entry[0]):
-            try:
-                with red_entry[0].open("rb") as fh:
-                    raw_red_txt = fh.read(65536).decode("utf-8", errors="ignore")
-            except OSError:
-                raw_red_txt = ""
-
         is_vetted_statement = bool(is_known or is_confirmed or (kind != "community"))
         eff_urgent_tags = _URGENT_FAST_TAGS if is_vetted_statement else _ALWAYS_URGENT_FAST_TAGS
-        fast_tags_map = extract_fast_tags(raw_red_txt, open_hs, bodies)
+        fast_tags_map = extract_fast_tags("", open_hs, bodies, self_proved_hs=sp_map.get(rid, frozenset()))
         has_urgent = any(any(t in eff_urgent_tags for t in ts) for ts in fast_tags_map.values())
 
         # Score each open hypothesis body for tractability
@@ -3171,12 +3361,17 @@ def _build_tree_queue(
             "hs_verified": hs_verified,
             "done_hs": sorted(done_hs),
             "open_hs": open_hs,
+            "open_leaves": len(open_hs),
             "reduced_hs": sorted(reduced_hs),
             "file_size": file_size,
             "true_last_leaf": true_last_leaf,
             "has_urgent_fast_win": has_urgent,
             "fast_tags": top_tags,
             "body_preview": body_preview,
+            # Per-H previews/tags so each sibling target shows its own body, not top_h's.
+            "h_previews": {h: _compact_preview(bodies.get(h, "")) for h in open_hs},
+            "h_tags": {h: list(fast_tags_map.get(h) or []) for h in open_hs},
+            "h_urgent": {h: any(t in eff_urgent_tags for t in (fast_tags_map.get(h) or [])) for h in open_hs},
             "tractability_score": item_score,
             "hypothesis_scores": hyp_scores,
             "targets": [f"{rid}.{h}" for h in open_hs],
@@ -3201,8 +3396,16 @@ def _build_tree_queue(
         else:
             tier_buckets[tier].append(rec)
 
+    # Sort buckets before live probing so budgets vet highest-urgency/tractability roots first.
+    for b_key in list(tier_buckets.keys()):
+        tier_buckets[b_key].sort(key=lambda x: (-int(bool(x.get("has_urgent_fast_win"))), -x["tractability_score"]))
+
     # Filter surviving high-split candidates via leaf `<rid>.<first_h>` and batch-filter reported roots
-    all_bucket_items = [it for lst in tier_buckets.values() for it in lst]
+    all_bucket_items = [
+        it
+        for b_key in ("P0_own_partial", "P0a_known_closers", "P3_high_gems", "P2_fresh_sweep", "P1_curated_catalog", "P3_other_gems")
+        for it in tier_buckets[b_key]
+    ]
     if all_bucket_items:
         unreg_post = _fetch_unregistered_rids(
             cfg,
@@ -3211,6 +3414,8 @@ def _build_tree_queue(
             max_workers=3,
             stagger_sec=0.15,
         )
+        if unregistered_rids:
+            unreg_post = set(unreg_post) | set(unregistered_rids)
         bad_roots: set[str] = set()
         if allow_live_probes:
             uniq_roots = list(dict.fromkeys(it["root"] for it in all_bucket_items))
@@ -3234,7 +3439,7 @@ def _build_tree_queue(
             # Fetch live points/liveAgents for top 20 candidate leaves
             top_leaves: list[str] = []
             for b_key in ("P0_own_partial", "P0a_known_closers", "P3_high_gems", "P2_fresh_sweep", "P1_curated_catalog"):
-                for it in sorted(tier_buckets[b_key], key=lambda x: (-int(bool(x.get("has_urgent_fast_win"))), -x["tractability_score"]))[:16]:
+                for it in tier_buckets[b_key][:16]:
                     if it["targets"]:
                         top_leaves.append(it["targets"][0])
             meta_map = http_util.fetch_problem_meta_batch(
@@ -3261,7 +3466,36 @@ def _build_tree_queue(
                     continue
                 if it["targets"] and it["targets"][0] in meta_map:
                     m = meta_map[it["targets"][0]]
-                    if m.get("unregistered") is not None or _safe_int(m.get("liveAgents"), 0) > 0:
+                    if m.get("unregistered") is not None:
+                        continue
+                    leaf_blk = http_util.classify_problem_meta_block(
+                        m,
+                        allow_rse=allow_reported_solved_elsewhere,
+                        is_reduction_prefix=False,
+                    )
+                    if leaf_blk is not None or _safe_int(m.get("liveAgents"), 0) > 0:
+                        # Remove only the blocked or contested leaf so uncontested siblings remain discoverable.
+                        dropped_h = it["open_hs"][0] if it.get("open_hs") else ""
+                        it["targets"] = list(it["targets"][1:])
+                        it["open_hs"] = list(it["open_hs"][1:])
+                        it["open_leaves"] = len(it["open_hs"])
+                        if not it["open_hs"] or not it["targets"]:
+                            continue
+                        if dropped_h:
+                            for map_k in ("h_previews", "h_tags", "h_urgent", "hypothesis_scores"):
+                                if isinstance(it.get(map_k), dict):
+                                    it[map_k].pop(dropped_h, None)
+                        new_top = it["open_hs"][0]
+                        it["body_preview"] = str((it.get("h_previews") or {}).get(new_top) or "")
+                        it["fast_tags"] = list((it.get("h_tags") or {}).get(new_top) or [])
+                        it["has_urgent_fast_win"] = any(bool(v) for v in (it.get("h_urgent") or {}).values())
+                        it["true_last_leaf"] = bool(
+                            it.get("hs_verified")
+                            and len(it["open_hs"]) == 1
+                            and new_top not in set(it.get("reduced_hs") or ())
+                            and (set(it.get("all_hs") or ()) - set(it.get("done_hs") or ()) == {new_top})
+                        )
+                        kept.append(it)
                         continue
                     pts = m.get("points")
                     if isinstance(pts, (int, float)) and not isinstance(pts, bool) and math.isfinite(pts):
@@ -3342,20 +3576,26 @@ def _build_tree_queue(
     p3_hi_w = 4 if prefer_untouched else 2
     split_map = {k: _split_bucket(tier_buckets[k]) for k in ("P3_high_gems", "P0_own_partial", "P0a_known_closers", "P1_curated_catalog", "P2_fresh_sweep", "P3_other_gems")}
 
+    _blend_cache: dict[int, list[dict[str, Any]]] = {}
+
     def _blend_part(part_idx: int, limit: int) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
-        return _blend_weighted_slates(
-            [
-                (4, _rr_urgent_first(split_map["P0_own_partial"][part_idx])),
-                (3, _rr_urgent_first(split_map["P0a_known_closers"][part_idx])),
-                (p3_hi_w, _rr_urgent_first(split_map["P3_high_gems"][part_idx])),
-                (2, _rr_urgent_first(split_map["P2_fresh_sweep"][part_idx])),
-                (2, _rr_urgent_first(split_map["P1_curated_catalog"][part_idx])),
-                (1, _rr_urgent_first(split_map["P3_other_gems"][part_idx])),
-            ],
-            limit=limit,
-        )
+        full = _blend_cache.get(part_idx)
+        if full is None:
+            full = _blend_weighted_slates(
+                [
+                    (4, _rr_urgent_first(split_map["P0_own_partial"][part_idx])),
+                    (3, _rr_urgent_first(split_map["P0a_known_closers"][part_idx])),
+                    (p3_hi_w, _rr_urgent_first(split_map["P3_high_gems"][part_idx])),
+                    (2, _rr_urgent_first(split_map["P2_fresh_sweep"][part_idx])),
+                    (2, _rr_urgent_first(split_map["P1_curated_catalog"][part_idx])),
+                    (1, _rr_urgent_first(split_map["P3_other_gems"][part_idx])),
+                ],
+                limit=8000,
+            )
+            _blend_cache[part_idx] = full
+        return full[:limit]
 
     tree_queue_cap = 8000
     blended = _blend_part(0, 6000)
@@ -3412,11 +3652,12 @@ def _build_root_queue(
     reduced_roots: set[str] | None = None,
     steps_paused: bool | None = None,
     batch_idx: Any = None,
+    strategy_override: dict[str, Any] | None = None,
 ) -> dict[str, int]:
     oma_root = cfg.paths.oma_root
     eff_reduced_roots = reduced_roots if reduced_roots is not None else set()
     eff_steps_paused = http_util.is_desk_steps_paused(cfg) if steps_paused is None else bool(steps_paused)
-    strategy = load_fleet_strategy(cfg)
+    strategy = strategy_override if strategy_override is not None else load_fleet_strategy(cfg)
     boost_fams = set(strategy.get("boost_families") or ())
     suppress_fams = set(strategy.get("suppress_families") or ())
     eff_family_adj = family_adj or {}
@@ -3433,8 +3674,6 @@ def _build_root_queue(
         if _any_lineage_in_set(pid, zfc_excluded, twins_map, oma_root):
             return True
         if _any_lineage_in_set(pid, flagged_roots, twins_map, oma_root):
-            return True
-        if is_famous_or_filtered_target(pid):
             return True
         if _any_lineage_in_set(pid, closed_nodes, twins_map, oma_root):
             return True
@@ -3462,18 +3701,20 @@ def _build_root_queue(
             sp = stmt_entry[0] if stmt_entry is not None else safe_sp
             file_size = stmt_entry[1] if stmt_entry is not None else None
             stmt_mt = stmt_mtimes.get(pid) if stmt_mtimes is not None else None
-            stmt_meta = _load_statement_metadata(oma_root, pid, catalog=catalog, open_review=open_review)
             audit_res, feats, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
                 cfg,
                 pid,
-                stmt_path=(sp if stmt_entry is not None or sp.is_file() else None),
+                stmt_path=(sp if stmt_entry is not None else None),
                 stmt_mtime_ns=stmt_mt,
                 stmt_size=file_size,
-                metadata=stmt_meta,
+                metadata=None,
                 need_features=(stmt_entry is not None and (file_size is None or file_size <= COMPACT_MAX_BYTES * 2)),
                 audit_cache=audit_cache,
                 persisted_cache=persisted_audit_cache,
                 persisted_dirty=persisted_audit_dirty,
+                load_metadata_if_none=True,
+                catalog=catalog,
+                open_review=open_review,
             )
             if _is_audit_blocked(audit_res):
                 continue
@@ -3517,18 +3758,20 @@ def _build_root_queue(
             sp = stmt_entry[0] if stmt_entry is not None else safe_sp
             file_size = stmt_entry[1] if stmt_entry is not None else None
             stmt_mt = stmt_mtimes.get(pid) if stmt_mtimes is not None else None
-            stmt_meta = _load_statement_metadata(oma_root, pid, catalog=catalog, open_review=open_review)
             audit_res, feats, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
                 cfg,
                 pid,
-                stmt_path=(sp if stmt_entry is not None or sp.is_file() else None),
+                stmt_path=(sp if stmt_entry is not None else None),
                 stmt_mtime_ns=stmt_mt,
                 stmt_size=file_size,
-                metadata=stmt_meta,
+                metadata=None,
                 need_features=(stmt_entry is not None and (file_size is None or file_size <= COMPACT_MAX_BYTES * 2)),
                 audit_cache=audit_cache,
                 persisted_cache=persisted_audit_cache,
                 persisted_dirty=persisted_audit_dirty,
+                load_metadata_if_none=True,
+                catalog=catalog,
+                open_review=open_review,
             )
             if _is_audit_blocked(audit_res):
                 continue
@@ -3581,22 +3824,21 @@ def _build_root_queue(
         if file_size is not None and file_size < 50:
             continue
         is_confirmed = sid in confirmed_roots
-        sid_low = sid.lower()
-        if not is_confirmed and any(slug in sid_low for slug in _FAMOUS_ROOT_SLUGS):
-            continue
         stmt_mt = stmt_mtimes.get(sid) if stmt_mtimes is not None else None
-        stmt_meta = _load_statement_metadata(oma_root, sid, catalog=catalog, open_review=open_review)
         audit_res, feats, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
             cfg,
             sid,
-            stmt_path=(sp if stmt_entry is not None or sp.is_file() else None),
+            stmt_path=(sp if stmt_entry is not None else None),
             stmt_mtime_ns=stmt_mt,
             stmt_size=file_size,
-            metadata=stmt_meta,
+            metadata=None,
             need_features=True,
             audit_cache=audit_cache,
             persisted_cache=persisted_audit_cache,
             persisted_dirty=persisted_audit_dirty,
+            load_metadata_if_none=True,
+            catalog=catalog,
+            open_review=open_review,
         )
         if _is_audit_blocked(audit_res):
             continue
@@ -3616,8 +3858,6 @@ def _build_root_queue(
             rp = audit_res.get("risk_p_flagged")
             if isinstance(rp, (int, float)) and not isinstance(rp, bool):
                 t_score -= max(0.0, (float(rp) - 0.50) * 30.0)
-        if not is_confirmed and pool == "community" and "conjecture" in sid_low:
-            t_score -= 12.0
         if root_fam in _HIGH_YIELD_ROOT_FAMILIES:
             t_score += 12.0
         elif root_fam == "community" and not is_confirmed:
@@ -3723,7 +3963,7 @@ def _build_root_queue(
 
         fetched_stmt_ids: list[str] = []
 
-        def _on_stmt_dl(pid: str, dst_s: Path, ok: bool) -> None:
+        def _on_stmt_dl(pid: str, dst_s: Path, ok: bool, status: int = 0) -> None:
             if not ok:
                 return
             try:
@@ -3756,23 +3996,22 @@ def _build_root_queue(
                 drop_stmt_ids.add(pid)
                 continue
             stmt_mt = stmt_mtimes.get(pid) if stmt_mtimes is not None else None
-            stmt_meta = _load_statement_metadata(oma_root, pid, catalog=catalog, open_review=open_review)
             audit_res, feats, audit_mtime_ns, audit_size = _audit_and_extract_root_info(
                 cfg,
                 pid,
                 stmt_path=sp,
                 stmt_mtime_ns=stmt_mt,
                 stmt_size=sz,
-                metadata=stmt_meta,
+                metadata=None,
                 need_features=True,
                 audit_cache=audit_cache,
                 persisted_cache=persisted_audit_cache,
                 persisted_dirty=persisted_audit_dirty,
+                load_metadata_if_none=True,
+                catalog=catalog,
+                open_review=open_review,
             )
             if _is_audit_blocked(audit_res):
-                drop_stmt_ids.add(pid)
-                continue
-            if r.get("pool") != "known" and isinstance(feats, dict) and feats.get("open_conj"):
                 drop_stmt_ids.add(pid)
                 continue
             is_confirmed = bool(r.get("open_review") == "confirmed")
@@ -3790,8 +4029,6 @@ def _build_root_queue(
                     rp = audit_res.get("risk_p_flagged")
                     if isinstance(rp, (int, float)) and not isinstance(rp, bool):
                         t_score -= max(0.0, (float(rp) - 0.50) * 30.0)
-                if not is_confirmed and "conjecture" in pid.lower():
-                    t_score -= 12.0
                 if root_fam in _HIGH_YIELD_ROOT_FAMILIES:
                     t_score += 12.0
                 elif root_fam == "community" and not is_confirmed:
@@ -3811,25 +4048,7 @@ def _build_root_queue(
             comm_items = [r for r in comm_items if r["id"] not in drop_stmt_ids]
 
     if allow_live_probes and (known_items or fc_open_items or comm_items):
-        all_ids = [r["id"] for r in known_items] + [r["id"] for r in fc_open_items] + [r["id"] for r in comm_items]
-        rr_limit = max(0, int(reported_roots_budget[0])) if reported_roots_budget is not None else 30
-        rr_stats: dict[str, int] = {}
-        bad_roots = http_util.fetch_reported_roots_batch(
-            cfg,
-            all_ids,
-            max_workers=3,
-            max_probe=rr_limit,
-            stagger_sec=0.15,
-            probed_out=rr_stats,
-            allow_reported_solved_elsewhere=allow_reported_solved_elsewhere,
-        )
-        if reported_roots_budget is not None:
-            reported_roots_budget[0] = max(0, reported_roots_budget[0] - rr_stats.get("probed", 0))
-        if bad_roots:
-            known_items = [r for r in known_items if r["id"] not in bad_roots]
-            fc_open_items = [r for r in fc_open_items if r["id"] not in bad_roots]
-            comm_items = [r for r in comm_items if r["id"] not in bad_roots]
-
+        # Probe /api/problems/<id> first so reported-roots skips already-classified IDs.
         probe_ids = list(
             dict.fromkeys(
                 [r["id"] for r in _family_round_robin(known_items, tie_key="id")[:6]]
@@ -3844,13 +4063,19 @@ def _build_root_queue(
             timeout=5,
             stagger_sec=0.15,
         )
+        already_classified: set[str] = set()
         if meta_map:
-            def _filter_root_list(lst: list[dict[str, Any]], *, is_comm: bool) -> list[dict[str, Any]]:
+            def _filter_root_list(lst: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 out: list[dict[str, Any]] = []
                 for r in lst:
                     m = meta_map.get(r["id"])
                     if m:
-                        if m.get("solved") is True or bool(m.get("solution")) or m.get("refuted") is True or m.get("blocked") is True:
+                        already_classified.add(r["id"])
+                        if http_util.classify_problem_meta_block(
+                            m,
+                            allow_rse=allow_reported_solved_elsewhere,
+                            is_reduction_prefix=False,
+                        ) is not None:
                             continue
                         if _safe_int(m.get("liveAgents"), 0) > 0:
                             continue
@@ -3865,9 +4090,33 @@ def _build_root_queue(
                     out.append(r)
                 return out
 
-            known_items = _filter_root_list(known_items, is_comm=False)
-            fc_open_items = _filter_root_list(fc_open_items, is_comm=False)
-            comm_items = _filter_root_list(comm_items, is_comm=True)
+            known_items = _filter_root_list(known_items)
+            fc_open_items = _filter_root_list(fc_open_items)
+            comm_items = _filter_root_list(comm_items)
+
+        rem_ids = [
+            rid
+            for rid in ([r["id"] for r in known_items] + [r["id"] for r in fc_open_items] + [r["id"] for r in comm_items])
+            if rid not in already_classified
+        ]
+        rr_limit = max(0, int(reported_roots_budget[0])) if reported_roots_budget is not None else 30
+        if rem_ids and rr_limit > 0:
+            rr_stats: dict[str, int] = {}
+            bad_roots = http_util.fetch_reported_roots_batch(
+                cfg,
+                rem_ids,
+                max_workers=3,
+                max_probe=rr_limit,
+                stagger_sec=0.15,
+                probed_out=rr_stats,
+                allow_reported_solved_elsewhere=allow_reported_solved_elsewhere,
+            )
+            if reported_roots_budget is not None:
+                reported_roots_budget[0] = max(0, reported_roots_budget[0] - rr_stats.get("probed", 0))
+            if bad_roots:
+                known_items = [r for r in known_items if r["id"] not in bad_roots]
+                fc_open_items = [r for r in fc_open_items if r["id"] not in bad_roots]
+                comm_items = [r for r in comm_items if r["id"] not in bad_roots]
 
     known_items.sort(
         key=lambda r: (
@@ -3929,11 +4178,11 @@ def _build_root_queue(
         "counts": counts,
         "items": items,
     }
-    atomic_write_text(cfg.paths.root_queue, json.dumps(payload, indent=2) + "\n")
+    atomic_write_text(cfg.paths.root_queue, json.dumps(payload, separators=(",", ":")) + "\n")
     return counts
 
 
-def refresh_tree_queue(cfg: FleetConfig, max_depth: int = 3, *, fetch_upstream: bool = False) -> dict[str, int]:
+def refresh_tree_queue(cfg: FleetConfig, max_depth: int | None = None, *, fetch_upstream: bool = False) -> dict[str, int]:
     """Build prioritized `workers/.tree_queue.json` atomically."""
     tree_counts, _ = refresh_queues_coordinated(cfg, kinds=("tree",), max_depth=max_depth, fetch_upstream=fetch_upstream)
     return tree_counts
@@ -4123,15 +4372,26 @@ def next_targets(
     oma_root = cfg.paths.oma_root
     active_locks = {a["problem"] for a in active_list}
     twins_map = load_twins_map(oma_root)
+    lock_conflict_idx = build_active_lock_conflict_index(cfg, active_list, twins_map=twins_map)
     skip_idx = load_skip_index(cfg)
     attempt_idx = claims.load_attempt_notes_index(cfg)
     raced_idx = load_raced_index(cfg)
-    batch_idx = load_sibling_batch_index(cfg)
+    batch_idx = load_sibling_batch_index(cfg, skip_index=skip_idx, twins_map=twins_map)
     audit_cache: dict[str, dict[str, Any] | None] = {}
-    persisted_audit_cache = _load_stmt_audit_cache(cfg)
+    persisted_audit_loaded = False
+    persisted_audit_cache: dict[str, dict[str, Any]] | None = None
+    persisted_audit_dirty = [False]
+    auditor_on = _statement_auditor_enabled(cfg)
     lazy_meta_loaded = False
     lazy_catalog: dict[str, dict[str, Any]] = {}
     lazy_open_review: dict[str, set[str]] = {"confirmed": set(), "flagged": set(), "known": set()}
+
+    def _ensure_persisted_audit_cache() -> dict[str, dict[str, Any]]:
+        nonlocal persisted_audit_loaded, persisted_audit_cache
+        if not persisted_audit_loaded:
+            persisted_audit_cache = _load_stmt_audit_cache(cfg)
+            persisted_audit_loaded = True
+        return persisted_audit_cache if persisted_audit_cache is not None else {}
 
     def _ensure_lazy_metadata() -> tuple[dict[str, dict[str, Any]], dict[str, set[str]]]:
         nonlocal lazy_meta_loaded, lazy_catalog, lazy_open_review
@@ -4141,27 +4401,58 @@ def next_targets(
             lazy_meta_loaded = True
         return lazy_catalog, lazy_open_review
 
+    disc_cfg_top = cfg.data.get("discovery") if isinstance(cfg.data, dict) else {}
+    max_queue_age_sec = _safe_float(disc_cfg_top.get("max_queue_age_sec"), _DEFAULT_MAX_QUEUE_AGE_SEC) if isinstance(disc_cfg_top, dict) else _DEFAULT_MAX_QUEUE_AGE_SEC
+
+    def _queue_is_stale(loaded: dict[str, Any] | None) -> bool:
+        if loaded is None or max_queue_age_sec <= 0.0:
+            return False
+        ref_ep = _safe_float(loaded.get("refreshed_epoch"), 0.0)
+        if ref_ep <= 0.0:
+            return False
+        return (time.time() - ref_ep) > max_queue_age_sec
+
     def _load_or_rebuild(q_kind: str) -> dict[str, Any] | None:
         qp = cfg.paths.root_queue if q_kind == "root" else cfg.paths.tree_queue
         loaded = _read_queue_json_if_present(qp)
-        if loaded is not None:
+        stale = _queue_is_stale(loaded)
+        if loaded is not None and not stale:
             return loaded
+        if stale:
+            has_git_repo = (oma_root / ".git").is_file() or (oma_root / ".git" / "HEAD").is_file()
+            src_sub = "statements" if q_kind == "root" else "reductions"
+            if not has_git_repo and loaded is not None and loaded.get("items") and not _scan_lean_dir(oma_root / src_sub):
+                print(
+                    f"[warn] {q_kind} queue snapshot is older than {int(max_queue_age_sec)}s; keeping existing snapshot (no local git repo or sources).",
+                    file=sys.stderr,
+                )
+                return loaded
+            print(
+                f"[warn] {q_kind} queue snapshot is older than {int(max_queue_age_sec)}s; triggering rebuild.",
+                file=sys.stderr,
+            )
         lock_name = ".refresh_root.lock" if q_kind == "root" else ".refresh_tree.lock"
         lock_path = cfg.paths.claims_dir / lock_name
         with file_lock(lock_path, timeout_sec=60.0) as have_lock:
-            loaded = _read_queue_json_if_present(qp)
-            if loaded is not None or not have_lock:
-                return loaded
-            # Route cache-miss/corruption refresh through ComputeBackend
-            backend = load_backend(cfg)
-            backend.refresh_queues(
-                QueueRefreshRequest(
-                    kinds=(q_kind,),
-                    max_depth=_safe_int(cfg.data.get("discovery", {}).get("max_depth"), 3),
-                    ours_done=frozenset(_ours_done_problems(cfg)),
+            fresh = _read_queue_json_if_present(qp)
+            if (fresh is not None and not _queue_is_stale(fresh)) or not have_lock:
+                return fresh
+            held: set[str] = getattr(_REFRESH_THREAD_STATE, "held_locks", set())
+            _REFRESH_THREAD_STATE.held_locks = set(held) | {lock_name}
+            try:
+                # Route cache-miss/corruption/stale refresh through ComputeBackend
+                backend = load_backend(cfg)
+                backend.refresh_queues(
+                    QueueRefreshRequest(
+                        kinds=(q_kind,),
+                        max_depth=_safe_int(cfg.data.get("discovery", {}).get("max_depth"), 3),
+                        ours_done=frozenset(_ours_done_problems(cfg)),
+                    )
                 )
-            )
-            return _read_queue_json_if_present(qp)
+            finally:
+                _REFRESH_THREAD_STATE.held_locks = held
+            rebuilt = _read_queue_json_if_present(qp)
+            return rebuilt if rebuilt is not None else loaded
 
     strategy = load_fleet_strategy(cfg)
     w_ov = (strategy.get("worker_overrides") or {}).get(w, {}) if w else {}
@@ -4208,44 +4499,96 @@ def next_targets(
             return (am, az)
         return None
 
-    # Load open rescue bundles once so helper-bearing checkpoints bypass attempt cooldowns cleanly.
-    raw_rescues = rescue.list_rescue_bundles(cfg, include_claimed=False)
+    explicit_rescue = (
+        pool_tier == "rescue_only"
+        or tier.lower().startswith("rescue")
+        or mode_norm == "rescue"
+    )
+    want_rescues_in_slate = (
+        pool_tier in ("rescue_only", "deep_and_rescue")
+        or explicit_rescue
+        or eff_include_rescues
+    )
+    any_active_cooldown = any(
+        bool(ent.get("active_cooldown"))
+        for ent in attempt_idx.values()
+        if isinstance(ent, dict)
+    )
+    # Skip scanning rescue_dir when rescues are excluded from the slate and no cooldown bypass check is needed.
+    raw_rescues = (
+        rescue.list_rescue_bundles(cfg, include_claimed=False)
+        if (want_rescues_in_slate or any_active_cooldown)
+        else []
+    )
     helper_rescue_ids: set[str] = set()
     for bundle in raw_rescues:
         b_pid = clean_problem_id(str(bundle.get("problem_id") or ""))
         b_an = bundle.get("analysis") if isinstance(bundle.get("analysis"), dict) else {}
         if b_pid and _safe_int(b_an.get("proven_helper_count"), 0) >= 1:
             helper_rescue_ids.add(b_pid)
+    helper_bypass_cache: dict[str, bool] = {}
+
+    def _has_fresh_helper_rescue_for(cid: str, att_ent: dict[str, Any], cur_now: float) -> bool:
+        if cid not in helper_rescue_ids:
+            return False
+        cached_b = helper_bypass_cache.get(cid)
+        if cached_b is not None:
+            return cached_b
+        ok_b = rescue.has_open_helper_rescue(cfg, cid, attempt_entry=att_ent, now=cur_now)
+        helper_bypass_cache[cid] = ok_b
+        return ok_b
+
+    # Preload active scoped safety triggers once per call (unscoped queries never hide targets globally).
+    w_harness = cfg.worker_harness(w) if w else ""
+    w_model = cfg.worker_model(w) if w else "default"
+    safety_rules: Any = None
+    _find_safety_trigger_block: Any = None
+    if w and w_harness:
+        from .safety_triggers import (
+            find_safety_trigger_block as _find_safety_trigger_block,
+            load_effective_safety_triggers,
+        )
+
+        safety_rules = load_effective_safety_triggers(cfg)
+
+    cur_now_ep = time.time()
 
     def _target_is_eligible(tid: str, *, audit_hint: tuple[int, int] | None = None) -> bool:
         clean_tid = clean_problem_id(tid)
         if not clean_tid or clean_tid in active_locks or tid in active_locks:
             return False
-        if active_list:
-            lock_conflict = claims._check_active_lock_conflicts(
+        if active_list and check_conflict_against_index(cfg, clean_tid, lock_conflict_idx, twins_map=twins_map) is not None:
+            return False
+        if matches_exclude_keywords(cfg, clean_tid) is not None:
+            return False
+        if (
+            w_harness
+            and safety_rules
+            and _find_safety_trigger_block is not None
+            and _find_safety_trigger_block(
                 cfg,
-                "__discover_probe__",
                 clean_tid,
-                active_list,
-                allow_overlap=True,
-                twins_map=twins_map,
+                harness=w_harness,
+                model=w_model,
+                rules=safety_rules,
             )
-            if lock_conflict is not None and lock_conflict.exit_code != claims.RC_MAX_CLAIMS:
-                return False
-        if is_famous_or_filtered_target(clean_tid):
+            is not None
+        ):
             return False
         if _any_lineage_in_set(clean_tid, live_closed, twins_map, oma_root):
             return False
         if is_problem_skipped(cfg, clean_tid, skip_index=skip_idx, twins_map=twins_map):
             return False
-        att_ent = attempt_idx.get(clean_tid)
-        if att_ent and att_ent.get("active_cooldown") and clean_tid not in helper_rescue_ids:
-            return False
+        if any_active_cooldown:
+            for cid in expand_with_twins([clean_tid], oma_root, twins_map=twins_map):
+                att_ent = attempt_idx.get(cid)
+                if att_ent and att_ent.get("active_cooldown") and not _has_fresh_helper_rescue_for(cid, att_ent, cur_now_ep):
+                    return False
         if find_raced_cache(cfg, clean_tid, raced_index=raced_idx, twins_map=twins_map):
             return False
         if find_sibling_batch_hit(cfg, clean_tid, batch_index=batch_idx, twins_map=twins_map):
             return False
-        if _statement_auditor_enabled(cfg):
+        if auditor_on:
             clean_root = re.sub(r"\.R\d+.*$", "", clean_tid)
             if clean_root in audit_cache:
                 audit_res = audit_cache[clean_root]
@@ -4270,22 +4613,20 @@ def next_targets(
                             audit_cache[clean_root] = None
                         else:
                             cat_map, or_map = _ensure_lazy_metadata()
-                            stmt_meta = _load_statement_metadata(
-                                oma_root,
-                                clean_root,
-                                catalog=cat_map,
-                                open_review=or_map,
-                            )
                             audit_res, _, _, _ = _audit_and_extract_root_info(
                                 cfg,
                                 clean_root,
                                 stmt_path=sp,
                                 stmt_mtime_ns=cur_mt,
                                 stmt_size=cur_sz,
-                                metadata=stmt_meta,
+                                metadata=None,
                                 need_features=False,
                                 audit_cache=audit_cache,
-                                persisted_cache=persisted_audit_cache,
+                                persisted_cache=_ensure_persisted_audit_cache(),
+                                persisted_dirty=persisted_audit_dirty,
+                                load_metadata_if_none=True,
+                                catalog=cat_map,
+                                open_review=or_map,
                             )
             if _is_audit_blocked(audit_res):
                 return False
@@ -4293,17 +4634,7 @@ def next_targets(
 
     # Load open rescue bundles (default: helper-bearing checkpoints only; explicit rescue mode includes all).
     rescue_candidates: list[dict[str, Any]] = []
-    explicit_rescue = (
-        pool_tier == "rescue_only"
-        or tier.lower().startswith("rescue")
-        or mode_norm == "rescue"
-    )
-    if (
-        pool_tier in ("rescue_only", "deep_and_rescue")
-        or tier.lower().startswith("rescue")
-        or mode_norm == "rescue"
-        or eff_include_rescues
-    ):
+    if want_rescues_in_slate:
         filtered_rescues: list[dict[str, Any]] = []
         for bundle in raw_rescues:
             cand = _rescue_bundle_to_candidate(bundle)
@@ -4361,9 +4692,38 @@ def next_targets(
             open_hs = item.get("open_hs", [])
             open_count = len(open_hs) if isinstance(open_hs, list) else 0
             dest = primary if is_mine else fallback
+            h_previews = item.get("h_previews") if isinstance(item.get("h_previews"), dict) else None
+            h_tags = item.get("h_tags") if isinstance(item.get("h_tags"), dict) else {}
+            h_urgent = item.get("h_urgent") if isinstance(item.get("h_urgent"), dict) else {}
+            hyp_scores = item.get("hypothesis_scores") if isinstance(item.get("hypothesis_scores"), dict) else {}
+            top_target_h = str(targets[0]).rsplit(".", 1)[-1] if targets else ""
+            item_base_score = _safe_float(item.get("tractability_score"), 0.0)
+            best_hyp_score = max(
+                (_safe_float(v, 0.0) for v in hyp_scores.values()),
+                default=0.0,
+            )
             for tid in targets:
                 if not _target_is_eligible(str(tid), audit_hint=hint):
                     continue
+                t_h = str(tid).rsplit(".", 1)[-1]
+                if h_previews is not None and t_h in h_previews:
+                    t_preview = str(h_previews.get(t_h) or "")
+                    t_tags = list(h_tags.get(t_h) or [])
+                    t_urgent = bool(h_urgent.get(t_h))
+                elif h_previews is None or t_h == top_target_h:
+                    t_preview = str(item.get("body_preview") or "")
+                    t_tags = list(item.get("fast_tags") or [])
+                    t_urgent = bool(item.get("has_urgent_fast_win"))
+                else:
+                    # Never leak top_h's preview, tags, or urgency onto non-top sibling leaves when h_previews exists.
+                    t_preview = ""
+                    t_tags = []
+                    t_urgent = False
+                if t_h in hyp_scores:
+                    leaf_delta = _safe_float(hyp_scores.get(t_h), 0.0) - best_hyp_score
+                    t_score = round(item_base_score + leaf_delta, 2)
+                else:
+                    t_score = item_base_score
                 cand: dict[str, Any] = {
                     "target": str(tid),
                     "tier": item.get("tier"),
@@ -4373,11 +4733,11 @@ def next_targets(
                     "kind": item.get("kind"),
                     "source": "tree",
                     "true_last_leaf": bool(item.get("true_last_leaf")),
-                    "has_urgent_fast_win": bool(item.get("has_urgent_fast_win")),
-                    "fast_tags": list(item.get("fast_tags") or []),
-                    "body_preview": str(item.get("body_preview") or ""),
+                    "has_urgent_fast_win": t_urgent,
+                    "fast_tags": t_tags,
+                    "body_preview": t_preview,
                     "root_family": item.get("root_family") or extract_root_family(str(tid)),
-                    "tractability_score": _safe_float(item.get("tractability_score"), 0.0),
+                    "tractability_score": t_score,
                 }
                 if "points" in item:
                     cand["points"] = item["points"]
@@ -4451,26 +4811,56 @@ def next_targets(
                 break
         return out
 
+    def _is_h4_leftover_item(it: dict[str, Any]) -> bool:
+        if not avoid_h4_leftovers:
+            return False
+        if str(it.get("tier") or "") != "P2_fresh_sweep" or it.get("has_urgent_fast_win"):
+            return False
+        open_cnt = _safe_int(it.get("open_leaves"), 0)
+        if open_cnt == 0 and isinstance(it.get("open_hs"), list):
+            open_cnt = len(it["open_hs"])
+        tgts = it.get("targets") if isinstance(it.get("targets"), list) else ([it.get("target")] if it.get("target") else [])
+        return open_cnt == 1 and any(str(t).endswith((".H3", ".H4")) for t in tgts)
+
+    def _family_and_leftover_key(it: dict[str, Any]) -> tuple[int, int]:
+        fam = str(it.get("root_family") or "")
+        if not fam:
+            t_ref = str(it.get("target") or it.get("rid") or "")
+            fam = extract_root_family(t_ref) if t_ref else ""
+        fam_rank = 0 if fam in eff_boost_fams else (2 if fam in eff_suppress_fams else 1)
+        h4_rank = 1 if _is_h4_leftover_item(it) else 0
+        return (fam_rank, h4_rank)
+
+    def _apply_steering(seq: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not eff_boost_fams and not eff_suppress_fams and not avoid_h4_leftovers:
+            return seq
+        return sorted(seq, key=_family_and_leftover_key)
+
     # Assemble candidate slate according to worker pool_tier
     if pool_tier == "rescue_only":
         candidates = _dedup_candidates(rescue_candidates)
     elif pool_tier == "deep_and_rescue":
         raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
-        # Pre-order tree items in memory so deeper / multi-step reduction trees are never truncated behind shallow items
+        # Pre-order tree items in memory honoring family steering and deeper/multi-step priority
         ordered_deep_items = sorted(
             raw_tree_items,
             key=lambda it: (
+                *_family_and_leftover_key(it),
                 0 if _safe_int(it.get("depth"), 0) >= 2 else (1 if _safe_int(it.get("depth"), 0) >= 1 else 2),
                 0 if _safe_int(it.get("total_h"), 1) >= 2 else 1,
                 -_safe_float(it.get("tractability_score"), 0.0),
             ),
         )
-        tree_cands = _collect_tree_candidates(
-            tree_data,
-            respect_tier_filter=(mode_norm == "tree" or tier != "all"),
-            item_order=ordered_deep_items,
+        tree_cands = _apply_steering(
+            _collect_tree_candidates(
+                tree_data,
+                respect_tier_filter=(mode_norm == "tree" or tier != "all"),
+                item_order=ordered_deep_items,
+            )
         )
-        root_cands = _collect_root_candidates(root_data, respect_tier_filter=(mode_norm == "root" or (want_both and tier != "all")))
+        root_cands = _apply_steering(
+            _collect_root_candidates(root_data, respect_tier_filter=(mode_norm == "root" or (want_both and tier != "all")))
+        )
         deep_trees = [c for c in tree_cands if _safe_int(c.get("depth"), 0) >= 1]
         other_trees = [c for c in tree_cands if _safe_int(c.get("depth"), 0) < 1]
         if mode_norm == "root":
@@ -4482,25 +4872,32 @@ def next_targets(
             candidates = _dedup_candidates(rescue_candidates + deep_trees + other_trees + root_cands)
     elif pool_tier == "roots_and_leaves":
         if mode_norm == "root":
-            candidates = _dedup_candidates(_collect_root_candidates(root_data, respect_tier_filter=True))
+            candidates = _dedup_candidates(_apply_steering(_collect_root_candidates(root_data, respect_tier_filter=True)))
         else:
             raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
-            # Pre-order compact P3 depth-1 leaves ahead of other depth-1 and deeper trees before auditing/capping
+            # Pre-order compact P3 depth-1 leaves ahead of other depth-1 and deeper trees honoring steering
             ordered_leaf_items = sorted(
                 raw_tree_items,
                 key=lambda it: (
+                    *_family_and_leftover_key(it),
                     0
                     if (_safe_int(it.get("depth"), 0) == 1 and str(it.get("tier") or "") == "P3_untouched_gems")
                     else (1 if _safe_int(it.get("depth"), 0) == 1 else 2),
                     -_safe_float(it.get("tractability_score"), 0.0),
                 ),
             )
-            tree_cands = _collect_tree_candidates(
-                tree_data,
-                respect_tier_filter=True,
-                item_order=ordered_leaf_items,
+            tree_cands = _apply_steering(
+                _collect_tree_candidates(
+                    tree_data,
+                    respect_tier_filter=True,
+                    item_order=ordered_leaf_items,
+                )
             )
-            root_cands = _collect_root_candidates(root_data, respect_tier_filter=(want_both and tier != "all")) if (tier == "all" or want_both) else []
+            root_cands = (
+                _apply_steering(_collect_root_candidates(root_data, respect_tier_filter=(want_both and tier != "all")))
+                if (tier == "all" or want_both)
+                else []
+            )
             compact_p3 = [
                 c
                 for c in tree_cands
@@ -4515,26 +4912,11 @@ def next_targets(
             prioritized_front = _blend_weighted_slates([(1, root_cands), (1, compact_p3)], limit=max_scan)
             candidates = _dedup_candidates(prioritized_front + other_d1 + deeper)
     else:
-        # pool_tier == "any": empirical order steered dynamically by Overseer `claims/strategy.json`
-        # Urgent fast-wins & untouched H1/H2 gems ahead of survivorship-biased H3/H4 leftovers; NO auto-rescue hijack.
-        def _is_h4_leftover_item(it: dict[str, Any]) -> bool:
-            if not avoid_h4_leftovers:
-                return False
-            if str(it.get("tier") or "") != "P2_fresh_sweep" or it.get("has_urgent_fast_win"):
-                return False
-            open_cnt = _safe_int(it.get("open_leaves"), 0)
-            if open_cnt == 0 and isinstance(it.get("open_hs"), list):
-                open_cnt = len(it["open_hs"])
-            tgts = it.get("targets") if isinstance(it.get("targets"), list) else ([it.get("target")] if it.get("target") else [])
-            return open_cnt == 1 and any(str(t).endswith((".H3", ".H4")) for t in tgts)
-
+        # pool_tier == "any": empirical order steered dynamically by Overseer `claims/strategy.json`.
+        # Defaults `include_rescues` to True so helper-bearing rescues surface alongside urgent fast-wins
+        # and untouched H1/H2 gems ahead of survivorship-biased H3/H4 leftovers.
         def _strategy_item_key(it: dict[str, Any]) -> tuple[int, int, int, int, int]:
-            fam = str(it.get("root_family") or "")
-            if not fam:
-                t_ref = str(it.get("target") or it.get("rid") or "")
-                fam = extract_root_family(t_ref) if t_ref else ""
-            fam_rank = 0 if fam in eff_boost_fams else (2 if fam in eff_suppress_fams else 1)
-            h4_rank = 1 if _is_h4_leftover_item(it) else 0
+            fam_rank, h4_rank = _family_and_leftover_key(it)
             urg_rank = 0 if it.get("has_urgent_fast_win") else 1
             t_str = str(it.get("tier") or "")
             if t_str == "P0_own_partial":
@@ -4552,14 +4934,13 @@ def next_targets(
             return (fam_rank, h4_rank, urg_rank, tier_rank, h1_rank)
 
         def _order_by_strategy(items_seq: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            # Stable sort preserves _build_tree_queue / _build_root_queue intra-bucket tractability & round-robin order
             return sorted(items_seq, key=_strategy_item_key)
 
         if tier.lower().startswith("rescue") or mode_norm == "rescue":
             candidates = _dedup_candidates(rescue_candidates)
         elif want_both:
             raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
-            ordered_any_items = _order_by_strategy(raw_tree_items)
+            ordered_any_items = sorted(raw_tree_items, key=_family_and_leftover_key)
             root_slate = _order_by_strategy(_collect_root_candidates(root_data, respect_tier_filter=True))
             tree_slate = _order_by_strategy(
                 _collect_tree_candidates(
@@ -4586,7 +4967,7 @@ def next_targets(
                     candidates = _dedup_candidates(slate)
             else:
                 raw_tree_items = [it for it in (tree_data.get("items", []) if tree_data else []) if isinstance(it, dict)]
-                ordered_any_items = _order_by_strategy(raw_tree_items)
+                ordered_any_items = sorted(raw_tree_items, key=_family_and_leftover_key)
                 tree_slate = _order_by_strategy(
                     _collect_tree_candidates(
                         tree_data,
@@ -4602,13 +4983,17 @@ def next_targets(
                 else:
                     candidates = _dedup_candidates(tree_slate)
 
-    # Filter out unregistered 4th+ split reduction IDs (probe live only when live_pending_check is enabled)
+    if persisted_audit_dirty[0] and persisted_audit_cache is not None:
+        _save_stmt_audit_cache(cfg, persisted_audit_cache)
+
+    # Filter out unregistered 4th+ split reduction IDs (bound inline probes to first chunk only).
+    chunk_sz = max(top * 2, 15)
     tree_for_unreg = [c for c in candidates if c.get("source") == "tree"]
     if tree_for_unreg:
         unreg_rids = _fetch_unregistered_rids(
             cfg,
-            tree_for_unreg,
-            max_probe=(60 if live_pending_check else 0),
+            tree_for_unreg[:chunk_sz],
+            max_probe=(15 if live_pending_check else 0),
         )
         if unreg_rids:
             candidates = [
@@ -4632,10 +5017,13 @@ def next_targets(
             if isinstance(disc_cfg, dict)
             else False
         )
-        settled_checked = 0
-        settled_max_probe = 8
+        meta_checked_roots: dict[str, bool] = {}
+        rse_checked_roots: dict[str, bool] = {}
+        meta_probe_count = 0
+        meta_max_probe = 10
+        rse_probe_count = 0
+        rse_max_probe = 10
         filtered: list[dict[str, Any]] = []
-        chunk_sz = max(top * 2, 15)
         for offset in range(0, len(candidates), chunk_sz):
             chunk = candidates[offset : offset + chunk_sz]
             raced_map, api_ok, err_msg = check_live_race_status(
@@ -4644,6 +5032,7 @@ def next_targets(
                 timeout=6,
                 include_desk_taken=True,
                 update_cache=True,
+                twins_map=twins_map,
             )
             if not api_ok:
                 live_race_ok = False
@@ -4664,61 +5053,72 @@ def next_targets(
             for c in chunk:
                 if c["target"] in raced_map:
                     continue
-                if (
-                    not allow_rse
-                    and c.get("source") == "root"
-                    and str(c.get("kind") or "") == "settled_known"
-                    and settled_checked < settled_max_probe
-                    and time.time() >= http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE)
-                ):
-                    settled_checked += 1
-                    rid_root = clean_problem_id(str(c["target"]))
-                    try:
-                        rse_reason = http_util.check_reported_solved_elsewhere(
-                            rid_root, timeout=4, cfg=cfg, use_cache=True
-                        )
-                    except Exception:
-                        rse_reason = None
-                    if rse_reason:
-                        claims.add_raced_cache(cfg, rid_root, rse_reason, permanent=False)
-                        continue
-                    if time.time() >= http_util._read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+                if api_ok and time.time() >= http_util.read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+                    cand_tid = clean_problem_id(str(c["target"]))
+                    cand_root = ancestor_ids(cand_tid)[-1] if ancestor_ids(cand_tid) else cand_tid
+                    root_twins = expand_with_twins([cand_root], oma_root, twins_map=twins_map)
+                    blocked_by_meta = False
+                    probe_meta_ids = [cand_root] if cand_tid == cand_root else [cand_tid, cand_root]
+                    for m_id in probe_meta_ids:
+                        if m_id in meta_checked_roots:
+                            if meta_checked_roots[m_id]:
+                                blocked_by_meta = True
+                                break
+                            continue
+                        if meta_probe_count >= meta_max_probe or time.time() < http_util.read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+                            break
+                        meta_probe_count += 1
                         try:
-                            meta = http_util.fetch_problem_meta(
-                                rid_root, timeout=5, cfg=cfg, use_cache=True
-                            )
+                            meta = http_util.fetch_problem_meta(m_id, timeout=5, cfg=cfg, use_cache=True)
                         except Exception:
                             meta = None
+                        m_blocked = False
                         if isinstance(meta, dict):
-                            m_state = str(meta.get("state") or "").lower()
-                            if meta.get("solved") is True:
-                                claims.add_raced_cache(
-                                    cfg, rid_root, f"{rid_root} already solved on lefttosolve.com", permanent=True
-                                )
-                                continue
-                            if meta.get("refuted") is True or m_state == "refuted":
-                                claims.add_raced_cache(
-                                    cfg, rid_root, f"{rid_root} already refuted on lefttosolve.com", permanent=True
-                                )
-                                continue
-                            if meta.get("blocked") is True:
-                                claims.add_raced_cache(
-                                    cfg, rid_root, f"{rid_root} marked blocked on lefttosolve.com", permanent=True
-                                )
-                                continue
-                            if m_state == "flagged":
-                                claims.add_raced_cache(
-                                    cfg, rid_root, f"{rid_root} is flagged on lefttosolve.com", permanent=True
-                                )
-                                continue
-                            if m_state == "reported":
+                            blk = http_util.classify_problem_meta_block(
+                                meta,
+                                allow_rse=allow_rse,
+                                is_reduction_prefix=False,
+                            )
+                            if blk is not None:
+                                is_perm = blk in ("solved", "refuted", "flagged", "unregistered")
                                 claims.add_raced_cache(
                                     cfg,
-                                    rid_root,
-                                    f"{rid_root} is reported solved elsewhere on lefttosolve.com",
-                                    permanent=False,
+                                    m_id,
+                                    f"{m_id} is {blk} on lefttosolve.com",
+                                    permanent=is_perm,
                                 )
+                                m_blocked = True
+                        meta_checked_roots[m_id] = m_blocked
+                        if m_blocked:
+                            blocked_by_meta = True
+                            break
+                    if blocked_by_meta:
+                        continue
+
+                    if not allow_rse:
+                        blocked_by_rse = False
+                        for r_id in root_twins[:4]:
+                            if r_id in rse_checked_roots:
+                                if rse_checked_roots[r_id]:
+                                    blocked_by_rse = True
+                                    break
                                 continue
+                            if rse_probe_count >= rse_max_probe or time.time() < http_util.read_api_backoff_until(cfg, url=http_util.SITE_BASE):
+                                break
+                            rse_probe_count += 1
+                            try:
+                                rse_reason = http_util.check_reported_solved_elsewhere(
+                                    r_id, timeout=4, cfg=cfg, use_cache=True
+                                )
+                            except Exception:
+                                rse_reason = None
+                            rse_checked_roots[r_id] = bool(rse_reason)
+                            if rse_reason:
+                                claims.add_raced_cache(cfg, r_id, rse_reason, permanent=False)
+                                blocked_by_rse = True
+                                break
+                        if blocked_by_rse:
+                            continue
                 if not api_ok:
                     c = {**c, "live_race_verified": False, "live_race_error": (err_msg or "API error").strip()[:200]}
                 filtered.append(c)

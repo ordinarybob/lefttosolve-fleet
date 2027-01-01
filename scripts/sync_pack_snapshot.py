@@ -4,16 +4,18 @@
 Updates:
 - `docs/LEAN4_PATTERNS.md` (from `knowledge/LEAN4_PATTERNS.md`, LF line endings)
 - `docs/FLEET_SOP.md` (from `knowledge/FLEET_SOP.md`, LF line endings)
+- `docs/ANTI_PATTERNS.md` (from `knowledge/ANTI_PATTERNS.md`, LF line endings; removed for <1.3.0 packs)
+- `rules/failure_clusters.json`, `rules/discovery_priors.json`, `rules/safety_triggers.json` (LF line endings)
 - `pack_pin.json` (pinned repo, pack version, ref, manifest digest, and file SHA-256 map)
 
 Verifies manifest schema, byte sizes, SHA-256 digests, JSON rule schemas, and
-`scan_text_security` before writing any file.
+security scans before writing any file.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -22,77 +24,77 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from lts_fleet.config import atomic_write_bytes, atomic_write_text, reject_json_constant  # noqa: E402
-from lts_fleet.deliver_cargo import scan_text_security  # noqa: E402
+from lts_fleet import __version__ as FLEET_VERSION  # noqa: E402
+from lts_fleet.config import atomic_write_bytes, atomic_write_text, is_link_or_junction  # noqa: E402
 from lts_fleet.cargo_pack import (  # noqa: E402
+    BUNDLED_RULES_FILES,
     DOC_APPLY_MAP,
+    MAX_FILE_BYTES,
+    MAX_MANIFEST_BYTES,
     PACK_MANIFEST_FILE,
     PACK_PIN_FILE,
     PACK_REPO,
     download_and_verify_cargo_pack,
     lf_sha256,
-    validate_discovery_priors_json,
-    validate_failure_clusters_json,
-    validate_pack_manifest,
-    validate_pack_ref,
+    parse_semver_tuple,
+    validate_pack_rel_path,
+    verify_pack_bundle,
 )
 
 _PINNED_FILE_PATHS: tuple[str, ...] = (
-    "knowledge/LEAN4_PATTERNS.md",
-    "knowledge/FLEET_SOP.md",
-    "rules/failure_clusters.json",
-    "rules/discovery_priors.json",
+    *DOC_APPLY_MAP.keys(),
+    *BUNDLED_RULES_FILES,
 )
 
 
-def _load_local_verified_pack(pack_dir: Path, ref: str) -> dict[str, Any]:
-    root = pack_dir.resolve()
-    manifest_path = root / PACK_MANIFEST_FILE
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"Missing {PACK_MANIFEST_FILE} in {root}")
-    manifest_raw = manifest_path.read_bytes()
-    manifest_obj = json.loads(manifest_raw.decode("utf-8"), parse_constant=reject_json_constant)
-    manifest = validate_pack_manifest(manifest_obj)
-    resolved_ref = validate_pack_ref(ref or f"v{manifest['pack_version']}")
-    manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+def _read_local_regular_bounded(root: Path, root_res: Path, rel: str, max_bytes: int) -> bytes:
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if is_link_or_junction(cur):
+            raise ValueError(f"Refusing symlink/junction in local pack path: {cur}")
+    try:
+        cur.resolve().relative_to(root_res)
+        st = cur.lstat()
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Missing or escaping local pack file: {rel}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Local pack path is not a regular file: {rel}")
+    if st.st_size > max_bytes:
+        raise ValueError(f"Local pack file exceeds {max_bytes} byte limit: {rel}")
+    with cur.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"Local pack file exceeds {max_bytes} byte limit: {rel}")
+    return raw
 
-    verified_files: dict[str, bytes] = {}
-    for entry in manifest["files"]:
-        rel = entry["path"]
-        fp = (root / rel).resolve()
-        if not fp.is_file() or root not in fp.parents:
-            raise ValueError(f"Missing or invalid pack file: {rel}")
-        raw = fp.read_bytes()
-        if len(raw) != entry["bytes"]:
-            raise ValueError(f"Byte-size mismatch for {rel}: expected {entry['bytes']}, got {len(raw)}")
-        if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
-            raise ValueError(f"SHA-256 mismatch for {rel}")
-        if b"\x00" in raw:
-            raise ValueError(f"File {rel} contains NUL bytes")
-        text = raw.decode("utf-8")
-        if rel.endswith(".json"):
-            parsed = json.loads(text, parse_constant=reject_json_constant)
-            if rel == "rules/failure_clusters.json":
-                validate_failure_clusters_json(parsed)
-            elif rel == "rules/discovery_priors.json":
-                validate_discovery_priors_json(parsed)
-        scan = scan_text_security(
-            text,
-            label=rel,
-            allow_lean_shortcut_terms=(rel == "rules/failure_clusters.json"),
-        )
-        if not scan.get("passed"):
-            raise ValueError(f"Security scan failed for {rel}: {scan.get('findings')}")
-        verified_files[rel] = raw
 
-    return {
-        "ok": True,
-        "repo": PACK_REPO,
-        "ref": resolved_ref,
-        "manifest": manifest,
-        "manifest_sha256": manifest_sha,
-        "files": verified_files,
-    }
+def _load_local_verified_pack(
+    pack_dir: Path,
+    ref: str,
+    *,
+    fleet_version: str | None = None,
+) -> dict[str, Any]:
+    raw_dir = Path(pack_dir)
+    if is_link_or_junction(raw_dir) or not raw_dir.is_dir():
+        raise ValueError(f"Local pack directory does not exist or is a symlink/junction: {raw_dir}")
+    root_res = raw_dir.resolve()
+    manifest_raw = _read_local_regular_bounded(raw_dir, root_res, PACK_MANIFEST_FILE, MAX_MANIFEST_BYTES)
+
+    def _reader(rel: str, limit: int) -> bytes:
+        norm_rel = validate_pack_rel_path(rel)
+        return _read_local_regular_bounded(raw_dir, root_res, norm_rel, min(limit, MAX_FILE_BYTES))
+
+    res = verify_pack_bundle(
+        manifest_raw,
+        _reader,
+        ref=ref,
+        check_fleet_compat=True,
+        fleet_version=fleet_version,
+    )
+    if not res.get("ok"):
+        raise ValueError(str(res.get("error") or "Local Cargo Pack verification failed."))
+    return res
 
 
 def sync_pack_snapshot(
@@ -100,23 +102,56 @@ def sync_pack_snapshot(
     *,
     ref: str = "",
     local_pack_dir: Path | None = None,
+    target_fleet_version: str | None = None,
 ) -> Path:
+    if target_fleet_version is not None:
+        eff_fleet_version: str | None = str(target_fleet_version).strip().lstrip("v")
+        parse_semver_tuple(eff_fleet_version)
+    else:
+        eff_fleet_version = None
+
     repo = Path(repo_root).resolve()
     if local_pack_dir is not None:
-        verified = _load_local_verified_pack(Path(local_pack_dir), ref)
+        verified = _load_local_verified_pack(
+            Path(local_pack_dir),
+            ref,
+            fleet_version=eff_fleet_version,
+        )
     else:
-        verified = download_and_verify_cargo_pack(ref=ref)
+        verified = download_and_verify_cargo_pack(
+            ref=ref,
+            fleet_version=eff_fleet_version,
+        )
         if not verified.get("ok"):
             raise RuntimeError(str(verified.get("error") or "Pack download/verification failed."))
 
     manifest = verified["manifest"]
     files: dict[str, bytes] = verified["files"]
 
+    is_v13_plus = parse_semver_tuple(manifest["pack_version"]) >= (1, 3, 0)
     for pack_rel, doc_rel in DOC_APPLY_MAP.items():
+        dst = repo / doc_rel
         if pack_rel not in files:
+            if pack_rel == "knowledge/ANTI_PATTERNS.md" and not is_v13_plus:
+                if dst.is_file() and not is_link_or_junction(dst):
+                    dst.unlink()
+                continue
             raise ValueError(f"Required doc missing from Cargo Pack: {pack_rel}")
         lf_bytes = files[pack_rel].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-        atomic_write_bytes(repo / doc_rel, lf_bytes)
+        atomic_write_bytes(dst, lf_bytes)
+
+    for rule_rel in BUNDLED_RULES_FILES:
+        dst = repo / rule_rel
+        if rule_rel not in files:
+            if rule_rel == "rules/safety_triggers.json" and not is_v13_plus:
+                if dst.is_file() and not is_link_or_junction(dst):
+                    dst.unlink()
+                continue
+            if is_v13_plus:
+                raise ValueError(f"Required rules file missing from Cargo Pack: {rule_rel}")
+            continue
+        lf_bytes = files[rule_rel].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        atomic_write_bytes(dst, lf_bytes)
 
     pinned_map: dict[str, str] = {}
     for rel in _PINNED_FILE_PATHS:
@@ -141,10 +176,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--repo-root", default=str(REPO_ROOT), help="Path to lefttosolve-fleet repository root")
     p.add_argument("--ref", default="", help="Cargo Pack tag/ref (e.g. v0.1.0)")
     p.add_argument("--local-pack-dir", default="", help="Optional local checkout of lefttosolve-fleet-pack")
+    p.add_argument(
+        "--target-fleet-version",
+        default=FLEET_VERSION,
+        help=f"Target LeftToSolve Fleet version for pack compatibility check (default: {FLEET_VERSION})",
+    )
     args = p.parse_args(argv)
 
     local_dir = Path(args.local_pack_dir).expanduser().resolve() if args.local_pack_dir else None
-    pin_path = sync_pack_snapshot(Path(args.repo_root), ref=args.ref, local_pack_dir=local_dir)
+    pin_path = sync_pack_snapshot(
+        Path(args.repo_root),
+        ref=args.ref,
+        local_pack_dir=local_dir,
+        target_fleet_version=args.target_fleet_version,
+    )
     data = json.loads(pin_path.read_text(encoding="utf-8"))
     print(f"Synced Cargo Pack snapshot {data['ref']} (v{data['pack_version']}) -> {pin_path.name}")
     return 0

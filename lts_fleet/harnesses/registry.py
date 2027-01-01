@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -36,11 +37,29 @@ from ..config import (
     detect_portable_bin_dir,
     file_lock,
     is_link_or_junction,
+    redact_text_secrets,
     resolve_console_python,
+    which_no_cwd,
 )
 
 _ORIG_DETECT_PORTABLE_BIN_DIR = detect_portable_bin_dir
+_ORIG_SHUTIL_WHICH = shutil.which
 _SEMVER_DIR_RE = re.compile(r"^v?(\d+(?:\.\d+)*)$")
+
+
+def _safe_which(cmd: str) -> str | None:
+    """Resolve executable via `which_no_cwd` while honoring one-arg `shutil.which` test patches."""
+    cur_which = shutil.which
+    if cur_which is _ORIG_SHUTIL_WHICH:
+        return which_no_cwd(cmd)
+
+    def _compat(c: str, path: str | None = None) -> str | None:
+        try:
+            return cur_which(c) if path is None else cur_which(c, path=path)
+        except TypeError:
+            return cur_which(c)
+
+    return which_no_cwd(cmd, _which_fn=_compat)
 from ..resources import hidden_subprocess_kwargs
 
 TIER1_HARNESSES: tuple[str, ...] = (
@@ -61,6 +80,49 @@ CLAUDE_WORKSPACE_ALLOWED_TOOLS: tuple[str, ...] = (
     "Write",
     "Glob",
     "Grep",
+)
+
+CLAUDE_WORKSPACE_DENY_RULES: tuple[str, ...] = (
+    "Read(~/.ssh/**)",
+    "Edit(~/.ssh/**)",
+    "Write(~/.ssh/**)",
+    "Read(~/.codex/**)",
+    "Edit(~/.codex/**)",
+    "Write(~/.codex/**)",
+    "Read(**/.codex_fleet/**)",
+    "Edit(**/.codex_fleet/**)",
+    "Write(**/.codex_fleet/**)",
+    "Read(**/.env)",
+    "Edit(**/.env)",
+    "Write(**/.env)",
+    "Read(**/.env.*)",
+    "Edit(**/.env.*)",
+    "Write(**/.env.*)",
+    "Read(**/submit.env)",
+    "Edit(**/submit.env)",
+    "Write(**/submit.env)",
+    "Read(**/fleet.config.json)",
+    "Edit(**/fleet.config.json)",
+    "Write(**/fleet.config.json)",
+    "Read(**/fleet.config.*.json)",
+    "Edit(**/fleet.config.*.json)",
+    "Write(**/fleet.config.*.json)",
+    "Read(**/*.pem)",
+    "Edit(**/*.pem)",
+    "Write(**/*.pem)",
+    "Read(**/*.key)",
+    "Edit(**/*.key)",
+    "Write(**/*.key)",
+    "Read(**/*.ppk)",
+    "Read(**/*_ed25519)",
+    "Read(**/*_rsa)",
+    "Read(**/*_ecdsa)",
+    "Edit(**/PAUSED.flag)",
+    "Write(**/PAUSED.flag)",
+    "Edit(**/BLOCKED_EXTERNAL.flag)",
+    "Write(**/BLOCKED_EXTERNAL.flag)",
+    "Edit(**/PROJECT_PAUSED.flag)",
+    "Write(**/PROJECT_PAUSED.flag)",
 )
 
 _VALID_SCOPES: tuple[str, ...] = ("workspace", "user")
@@ -133,7 +195,7 @@ _HARNESS_SPECS: dict[str, dict[str, Any]] = {
 
 _CODEX_APPX_CACHE: dict[str, tuple[float, str | None]] = {}
 _CODEX_APPX_CACHE_LOCK = threading.Lock()
-_CODEX_APPX_CACHE_TTL_SEC = 60.0
+_CODEX_APPX_CACHE_TTL_SEC = 3600.0
 _CODEX_APPX_NEGATIVE_TTL_SEC = 600.0
 _MSIX_VERSION_RE = re.compile(r"^[^_]+_(\d+(?:\.\d+)*)")
 
@@ -188,7 +250,7 @@ def _resolve_windowsapps_codex_binary(*, refresh: bool = False) -> str | None:
 
         # WindowsApps blocks unprivileged directory enumeration (glob returns []), so fall back to Get-AppxPackage.
         if result is None:
-            ps_bin = shutil.which("powershell") or "powershell"
+            ps_bin = _safe_which("powershell") or "powershell"
             try:
                 proc = subprocess.run(
                     [
@@ -196,10 +258,13 @@ def _resolve_windowsapps_codex_binary(*, refresh: bool = False) -> str | None:
                         "-NoProfile",
                         "-NonInteractive",
                         "-Command",
+                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
                         "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object { try { [version]$_.Version } catch { [version]'0.0' } } -Descending | Select-Object -First 1).InstallLocation",
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5.0,
                     stdin=subprocess.DEVNULL,
                     **hidden_subprocess_kwargs(),
@@ -249,7 +314,7 @@ def _nvm_node_bin_dirs(home: Path) -> list[Path]:
 
 def _resolve_first_binary(candidates: tuple[str, ...]) -> str | None:
     for name in candidates:
-        found = shutil.which(name)
+        found = _safe_which(name)
         if found:
             return found
     # Check common per-user CLI directories that may not be on inherited PATH yet
@@ -374,7 +439,7 @@ def _resolve_lts_fleet_command(cfg: FleetConfig, role: str = "") -> tuple[str, l
             except OSError:
                 continue
 
-    found = shutil.which("lts-fleet")
+    found = _safe_which("lts-fleet")
     rejected_win_shim = False
     if found:
         if sys.platform == "win32" and Path(found).suffix.lower() in (".cmd", ".bat"):
@@ -390,6 +455,17 @@ def _resolve_lts_fleet_command(cfg: FleetConfig, role: str = "") -> tuple[str, l
     return py_exec, [*iso_flags, "-X", "utf8", "-m", "lts_fleet", "--config", cfg_arg, "mcp", *role_args]
 
 
+def _source_checkout_pkg_root() -> str:
+    """Return parent directory of `lts_fleet` if running from an uninstalled source checkout."""
+    pkg_root = Path(__file__).resolve().parent.parent.parent
+    low_parts = {part.lower() for part in pkg_root.parts}
+    if "site-packages" in low_parts or "dist-packages" in low_parts:
+        return ""
+    if (pkg_root / "lts_fleet" / "__init__.py").is_file():
+        return str(pkg_root)
+    return ""
+
+
 def build_mcp_server_entry(cfg: FleetConfig, role: str = "") -> dict[str, Any]:
     """Build the portable MCP server descriptor for `lefttosolve-fleet`."""
     command, args = _resolve_lts_fleet_command(cfg, role=role)
@@ -400,7 +476,11 @@ def build_mcp_server_entry(cfg: FleetConfig, role: str = "") -> dict[str, Any]:
     if "-m" in args and "lts_fleet" in args:
         env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONHOME"] = ""
-        env["PYTHONPATH"] = ""
+        if "-I" in args:
+            env["PYTHONPATH"] = ""
+        else:
+            checkout_root = _source_checkout_pkg_root()
+            env["PYTHONPATH"] = checkout_root
     return {
         "command": command,
         "args": args,
@@ -1184,19 +1264,107 @@ def detect_installed_harnesses(cfg: FleetConfig) -> list[dict[str, Any]]:
     return results
 
 
+def _assert_no_link_components(target_path: Path, *, base_root: Path | None = None) -> None:
+    """Reject symlinks or NTFS junctions on `target_path` and every component under `base_root`."""
+    if is_link_or_junction(target_path):
+        raise OSError(f"Refusing to modify symlink or junction: {target_path}")
+    if base_root is None:
+        if is_link_or_junction(target_path.parent):
+            raise OSError(f"Refusing to traverse symlink or junction parent: {target_path.parent}")
+        return
+    base_abs = os.path.normcase(os.path.abspath(str(base_root)))
+    targ_abs = os.path.normcase(os.path.abspath(str(target_path)))
+    try:
+        if os.path.commonpath([base_abs, targ_abs]) != base_abs:
+            raise OSError(f"Refusing path outside allowed root {base_root}: {target_path}")
+    except ValueError as exc:
+        raise OSError(f"Refusing path outside allowed root {base_root}: {target_path}") from exc
+    rel = os.path.relpath(os.path.abspath(str(target_path)), os.path.abspath(str(base_root)))
+    cur = Path(os.path.abspath(str(base_root)))
+    if rel == ".":
+        return
+    for part in Path(rel).parts:
+        cur = cur / part
+        if is_link_or_junction(cur):
+            raise OSError(f"Refusing to traverse symlink or junction: {cur}")
+
+
+def _resolve_config_write_modes(target_path: Path, *, scope: str, existed: bool) -> tuple[int | None, int | None]:
+    """Return `(file_mode, backup_mode)` keeping user configs `0o600` on POSIX without widening modes."""
+    if sys.platform == "win32":
+        return None, None
+    if scope == "user":
+        return 0o600, 0o600
+    if existed:
+        try:
+            existing_mode = stat.S_IMODE(os.lstat(target_path).st_mode)
+            file_mode = (existing_mode & 0o644) or 0o600
+            bak_mode = (existing_mode & 0o600) or 0o600
+            return file_mode, bak_mode
+        except OSError:
+            return 0o600, 0o600
+    return None, 0o600
+
+
+def _read_existing_mcp_role(target_path: Path, fmt: str, cfg: FleetConfig) -> str:
+    """Return an existing custom `--role` for `MCP_SERVER_NAME` targeting `cfg.config_path`, or `''`."""
+    if not target_path.is_file() or is_link_or_junction(target_path):
+        return ""
+    try:
+        raw = target_path.read_text(encoding="utf-8-sig", errors="replace")
+        if not raw.strip():
+            return ""
+        if fmt == "toml":
+            if tomllib is None:
+                return ""
+            parsed = tomllib.loads(raw)
+            servers = parsed.get("mcp_servers") if isinstance(parsed, dict) else None
+        else:
+            parsed = json.loads(raw, parse_constant=_reject_json_constant)
+            servers = parsed.get("mcpServers") if isinstance(parsed, dict) else None
+        entry = servers.get(MCP_SERVER_NAME) if isinstance(servers, dict) else None
+        if not isinstance(entry, dict):
+            return ""
+        args = entry.get("args")
+        if not isinstance(args, list):
+            return ""
+        str_args = [str(a) for a in args]
+        cfg_norm = os.path.normcase(os.path.abspath(str(cfg.config_path)))
+        matches_cfg = False
+        found_role = ""
+        i = 0
+        while i < len(str_args):
+            tok = str_args[i]
+            if tok == "--config" and i + 1 < len(str_args):
+                if os.path.normcase(os.path.abspath(str_args[i + 1])) == cfg_norm:
+                    matches_cfg = True
+                i += 2
+                continue
+            if tok == "--role" and i + 1 < len(str_args):
+                cand = str_args[i + 1].strip().lower()
+                if cand in ("solver", "overseer"):
+                    found_role = cand
+                i += 2
+                continue
+            i += 1
+        return found_role if matches_cfg else ""
+    except Exception:
+        return ""
+
+
 def _merge_json_mcp_file(
     target_path: Path,
     entry: dict[str, Any],
     *,
     dry_run: bool,
+    scope: str = "workspace",
+    base_root: Path | None = None,
 ) -> dict[str, Any]:
     """Atomically merge `MCP_SERVER_NAME` into a JSON `mcpServers` config file with `.bak` safety."""
-    if is_link_or_junction(target_path):
-        raise OSError(f"Refusing to modify symlink or junction: {target_path}")
+    _assert_no_link_components(target_path, base_root=base_root)
 
     def _apply() -> dict[str, Any]:
-        if is_link_or_junction(target_path):
-            raise OSError(f"Refusing to modify symlink or junction: {target_path}")
+        _assert_no_link_components(target_path, base_root=base_root)
         existed = target_path.is_file()
         raw_bytes = b""
         existing_obj: dict[str, Any] = {}
@@ -1229,18 +1397,24 @@ def _merge_json_mcp_file(
         servers[MCP_SERVER_NAME] = copy.deepcopy(entry)
         rendered = json.dumps(merged_obj, indent=2, allow_nan=False) + "\n"
         changed = (not existed) or (not already_matching and existing_norm != rendered)
+        file_mode, bak_mode = _resolve_config_write_modes(target_path, scope=scope, existed=existed)
 
         backup_path: str | None = None
         written = False
         if not dry_run and changed:
             if existed:
                 bak = target_path.with_name(target_path.name + ".bak")
-                if is_link_or_junction(bak):
-                    raise OSError(f"Refusing to write backup through symlink or junction: {bak}")
-                atomic_write_bytes(bak, raw_bytes)
+                _assert_no_link_components(bak, base_root=base_root)
+                atomic_write_bytes(bak, raw_bytes, mode=bak_mode)
                 backup_path = str(bak)
-            atomic_write_text(target_path, rendered)
+            atomic_write_text(target_path, rendered, mode=file_mode)
             written = True
+
+        if scope == "user":
+            snippet_txt = json.dumps({"mcpServers": {MCP_SERVER_NAME: entry}}, indent=2, allow_nan=False) + "\n"
+            preview = redact_text_secrets(snippet_txt)
+        else:
+            preview = redact_text_secrets(existing_norm if (already_matching and not changed) else rendered)
 
         return {
             "config_path": str(target_path),
@@ -1248,12 +1422,13 @@ def _merge_json_mcp_file(
             "changed": changed,
             "already_registered": already_matching,
             "backup_path": backup_path,
-            "preview": existing_norm if (already_matching and not changed) else rendered,
+            "preview": preview,
         }
 
     if dry_run:
         return _apply()
     lock_path = target_path.with_name(target_path.name + ".lock")
+    _assert_no_link_components(lock_path, base_root=base_root)
     with file_lock(lock_path, timeout_sec=10.0) as have_lock:
         if not have_lock:
             raise TimeoutError(f"Timed out acquiring lock for {target_path}")
@@ -1265,14 +1440,14 @@ def _merge_toml_mcp_file(
     entry: dict[str, Any],
     *,
     dry_run: bool,
+    scope: str = "workspace",
+    base_root: Path | None = None,
 ) -> dict[str, Any]:
     """Atomically merge `[mcp_servers."lefttosolve-fleet"]` into a Codex TOML config with `.bak` safety."""
-    if is_link_or_junction(target_path):
-        raise OSError(f"Refusing to modify symlink or junction: {target_path}")
+    _assert_no_link_components(target_path, base_root=base_root)
 
     def _apply() -> dict[str, Any]:
-        if is_link_or_junction(target_path):
-            raise OSError(f"Refusing to modify symlink or junction: {target_path}")
+        _assert_no_link_components(target_path, base_root=base_root)
         existed = target_path.is_file()
         raw_bytes = b""
         existing_norm = ""
@@ -1284,18 +1459,23 @@ def _merge_toml_mcp_file(
         rendered = _merge_codex_toml(existing_norm, entry, MCP_SERVER_NAME)
         changed = (not existed) or (existing_norm != rendered)
         already_matching = existed and not changed
+        file_mode, bak_mode = _resolve_config_write_modes(target_path, scope=scope, existed=existed)
 
         backup_path: str | None = None
         written = False
         if not dry_run and changed:
             if existed:
                 bak = target_path.with_name(target_path.name + ".bak")
-                if is_link_or_junction(bak):
-                    raise OSError(f"Refusing to write backup through symlink or junction: {bak}")
-                atomic_write_bytes(bak, raw_bytes)
+                _assert_no_link_components(bak, base_root=base_root)
+                atomic_write_bytes(bak, raw_bytes, mode=bak_mode)
                 backup_path = str(bak)
-            atomic_write_text(target_path, rendered)
+            atomic_write_text(target_path, rendered, mode=file_mode)
             written = True
+
+        if scope == "user":
+            preview = redact_text_secrets(_render_codex_toml_section(entry, MCP_SERVER_NAME))
+        else:
+            preview = redact_text_secrets(rendered)
 
         return {
             "config_path": str(target_path),
@@ -1303,12 +1483,13 @@ def _merge_toml_mcp_file(
             "changed": changed,
             "already_registered": already_matching,
             "backup_path": backup_path,
-            "preview": rendered,
+            "preview": preview,
         }
 
     if dry_run:
         return _apply()
     lock_path = target_path.with_name(target_path.name + ".lock")
+    _assert_no_link_components(lock_path, base_root=base_root)
     with file_lock(lock_path, timeout_sec=10.0) as have_lock:
         if not have_lock:
             raise TimeoutError(f"Timed out acquiring lock for {target_path}")
@@ -1322,6 +1503,7 @@ def register_harness_mcp(
     scope: str = "workspace",
     dry_run: bool = False,
     role: str = "",
+    preserve_existing_role: bool = True,
 ) -> dict[str, Any]:
     """Register the `lefttosolve-fleet` MCP server for a single validated harness."""
     h = (harness or "").strip().lower()
@@ -1332,10 +1514,9 @@ def register_harness_mcp(
         raise ValueError(f"Invalid scope {scope!r}; expected one of {', '.join(_VALID_SCOPES)}.")
     norm_role = _normalize_mcp_role(role)
 
-    entry = build_mcp_server_entry(cfg, role=norm_role)
-    json_snippet = {"mcpServers": {MCP_SERVER_NAME: copy.deepcopy(entry)}}
-
     if h == "generic-mcp":
+        entry = build_mcp_server_entry(cfg, role=norm_role)
+        json_snippet = {"mcpServers": {MCP_SERVER_NAME: copy.deepcopy(entry)}}
         return {
             "ok": True,
             "harness": h,
@@ -1350,7 +1531,7 @@ def register_harness_mcp(
             "manual_paste": True,
             "dry_run": bool(dry_run),
             "backup_path": None,
-            "preview": json.dumps(json_snippet, indent=2, allow_nan=False) + "\n",
+            "preview": redact_text_secrets(json.dumps(json_snippet, indent=2, allow_nan=False) + "\n"),
             "entry": entry,
             "snippet": json_snippet,
             "message": "Add the JSON configuration below to your MCP-compatible harness configuration.",
@@ -1361,6 +1542,10 @@ def register_harness_mcp(
     fmt = str(spec["format"])
 
     if h == "antigravity" and sc == "user":
+        if not norm_role and preserve_existing_role:
+            norm_role = _read_existing_mcp_role(user_path, fmt, cfg)
+        entry = build_mcp_server_entry(cfg, role=norm_role)
+        json_snippet = {"mcpServers": {MCP_SERVER_NAME: copy.deepcopy(entry)}}
         user_already = _json_has_mcp_server(user_path, MCP_SERVER_NAME)
         return {
             "ok": True,
@@ -1378,7 +1563,7 @@ def register_harness_mcp(
             "manual_paste": True,
             "dry_run": bool(dry_run),
             "backup_path": None,
-            "preview": json.dumps(json_snippet, indent=2, allow_nan=False) + "\n",
+            "preview": redact_text_secrets(json.dumps(json_snippet, indent=2, allow_nan=False) + "\n"),
             "entry": entry,
             "snippet": json_snippet,
             "message": (
@@ -1388,11 +1573,29 @@ def register_harness_mcp(
         }
 
     target_path = ws_path if sc == "workspace" else user_path
+    base_root = cfg.paths.root if sc == "workspace" else Path.home()
+    if not norm_role and preserve_existing_role:
+        norm_role = _read_existing_mcp_role(target_path, fmt, cfg)
+    entry = build_mcp_server_entry(cfg, role=norm_role)
+    json_snippet = {"mcpServers": {MCP_SERVER_NAME: copy.deepcopy(entry)}}
+
     if fmt == "toml":
-        merge_res = _merge_toml_mcp_file(target_path, entry, dry_run=bool(dry_run))
+        merge_res = _merge_toml_mcp_file(
+            target_path,
+            entry,
+            dry_run=bool(dry_run),
+            scope=sc,
+            base_root=base_root,
+        )
         snippet: Any = _render_codex_toml_section(entry, MCP_SERVER_NAME)
     else:
-        merge_res = _merge_json_mcp_file(target_path, entry, dry_run=bool(dry_run))
+        merge_res = _merge_json_mcp_file(
+            target_path,
+            entry,
+            dry_run=bool(dry_run),
+            scope=sc,
+            base_root=base_root,
+        )
         snippet = json_snippet
 
     result: dict[str, Any] = {
@@ -1420,82 +1623,86 @@ def register_harness_mcp(
 
 
 def ensure_claude_workspace_permissions(cfg: FleetConfig) -> dict[str, Any]:
-    """Ensure `<workspace>/.claude/settings.json` allows Fleet MCP and shell tools non-interactively."""
+    """Ensure `<workspace>/.claude/settings.json` allows Fleet MCP/tools and denies sensitive paths."""
     claude_dir = cfg.paths.root / ".claude"
     settings_path = claude_dir / "settings.json"
+    lock_path = settings_path.with_name(settings_path.name + ".lock")
     try:
-        if is_link_or_junction(claude_dir) or is_link_or_junction(settings_path):
-            return {"ok": False, "path": str(settings_path), "changed": False, "error": "symlink_refused"}
+        _assert_no_link_components(settings_path, base_root=cfg.paths.root)
+        _assert_no_link_components(lock_path, base_root=cfg.paths.root)
     except OSError:
-        return {"ok": False, "path": str(settings_path), "changed": False, "error": "stat_failed"}
-
-    data: dict[str, Any] = {}
-    if settings_path.is_file():
-        try:
-            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_json"}
-        if not isinstance(loaded, dict):
-            return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_json"}
-        data = loaded
-
-    perms = data.get("permissions")
-    if perms is None:
-        perms = {}
-        data["permissions"] = perms
-    elif not isinstance(perms, dict):
-        return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_permissions"}
-
-    allow_raw = perms.get("allow")
-    if allow_raw is None:
-        allow_list: list[Any] = []
-        perms["allow"] = allow_list
-    elif isinstance(allow_raw, list):
-        allow_list = allow_raw
-    else:
-        return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_allow"}
-
-    changed = False
-    existing_allow = {str(x) for x in allow_list}
-    for item in CLAUDE_WORKSPACE_ALLOWED_TOOLS:
-        if item not in existing_allow:
-            allow_list.append(item)
-            existing_allow.add(item)
-            changed = True
-
-    bin_dir = _detect_portable_bundle_bin()
-    if bin_dir:
-        try:
-            app_root = Path(bin_dir).parent
-            if app_root.is_dir() and app_root.resolve() != cfg.paths.root.resolve():
-                add_dirs_raw = perms.get("additionalDirectories")
-                if add_dirs_raw is None:
-                    add_dirs: list[Any] = []
-                    perms["additionalDirectories"] = add_dirs
-                elif isinstance(add_dirs_raw, list):
-                    add_dirs = add_dirs_raw
-                else:
-                    add_dirs = []
-                if isinstance(perms.get("additionalDirectories"), list):
-                    app_root_s = str(app_root)
-                    if app_root_s not in {str(x) for x in add_dirs}:
-                        add_dirs.append(app_root_s)
-                        changed = True
-        except OSError:
-            pass
-
-    if not changed and settings_path.is_file():
-        return {"ok": True, "path": str(settings_path), "changed": False}
+        return {"ok": False, "path": str(settings_path), "changed": False, "error": "symlink_refused"}
 
     try:
         claude_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = settings_path.with_name(settings_path.name + ".lock")
+        _assert_no_link_components(settings_path, base_root=cfg.paths.root)
+        _assert_no_link_components(lock_path, base_root=cfg.paths.root)
         with file_lock(lock_path, timeout_sec=10.0) as have_lock:
             if not have_lock:
                 return {"ok": False, "path": str(settings_path), "changed": False, "error": "lock_timeout"}
-            atomic_write_text(settings_path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            _assert_no_link_components(settings_path, base_root=cfg.paths.root)
+            data: dict[str, Any] = {}
+            if settings_path.is_file():
+                try:
+                    loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_json"}
+                if not isinstance(loaded, dict):
+                    return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_json"}
+                data = loaded
+
+            perms = data.get("permissions")
+            if perms is None:
+                perms = {}
+                data["permissions"] = perms
+            elif not isinstance(perms, dict):
+                return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_permissions"}
+
+            allow_raw = perms.get("allow")
+            if allow_raw is None:
+                allow_list: list[Any] = []
+                perms["allow"] = allow_list
+            elif isinstance(allow_raw, list):
+                allow_list = allow_raw
+            else:
+                return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_allow"}
+
+            deny_raw = perms.get("deny")
+            if deny_raw is None:
+                deny_list: list[Any] = []
+                perms["deny"] = deny_list
+            elif isinstance(deny_raw, list):
+                deny_list = deny_raw
+            else:
+                return {"ok": False, "path": str(settings_path), "changed": False, "error": "invalid_deny"}
+
+            changed = False
+            existing_allow = {str(x) for x in allow_list}
+            for item in CLAUDE_WORKSPACE_ALLOWED_TOOLS:
+                if item not in existing_allow:
+                    allow_list.append(item)
+                    existing_allow.add(item)
+                    changed = True
+
+            existing_deny = {str(x) for x in deny_list}
+            for item in CLAUDE_WORKSPACE_DENY_RULES:
+                if item not in existing_deny:
+                    deny_list.append(item)
+                    existing_deny.add(item)
+                    changed = True
+
+            if not changed and settings_path.is_file():
+                return {"ok": True, "path": str(settings_path), "changed": False}
+
+            file_mode = None if sys.platform == "win32" else (0o600 if not settings_path.exists() else (stat.S_IMODE(os.lstat(settings_path).st_mode) & 0o644) or 0o600)
+            atomic_write_text(
+                settings_path,
+                json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                mode=file_mode,
+            )
     except OSError as exc:
-        return {"ok": False, "path": str(settings_path), "changed": False, "error": str(exc)}
+        err_code = "symlink_refused" if "symlink" in str(exc).lower() or "junction" in str(exc).lower() else str(exc)
+        return {"ok": False, "path": str(settings_path), "changed": False, "error": err_code}
     return {"ok": True, "path": str(settings_path), "changed": True}
 
 

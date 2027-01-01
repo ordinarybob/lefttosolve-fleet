@@ -140,7 +140,11 @@ def _rotate_ledger_if_needed(ledger: Path, max_bytes: int = _LEDGER_MAX_BYTES) -
     backup = _ledger_backup_path(ledger)
     if is_link_or_junction(backup):
         raise ValueError(f"Refusing to rotate through symlink/junction ledger backup file: {backup}")
-    replace_with_retry(ledger, backup)
+    try:
+        replace_with_retry(ledger, backup)
+    except OSError:
+        # Windows readers or scanners can briefly block rename; skip rotation rather than dropping the entry.
+        pass
 
 
 def _append_ledger_entry(cfg: FleetConfig, rec: dict[str, Any]) -> None:
@@ -356,8 +360,12 @@ def read_ledger(cfg: FleetConfig) -> list[dict[str, Any]]:
     if is_link_or_junction(lock_path):
         return _read_ledger_unlocked(ledger, backup)
     try:
-        with file_lock(lock_path, timeout_sec=5.0, poll_sec=0.02):
+        with file_lock(lock_path, timeout_sec=5.0, poll_sec=0.02) as have_lock:
+            if not have_lock:
+                raise TimeoutError(f"Timed out acquiring systematization ledger lock {lock_path}")
             return _read_ledger_unlocked(ledger, backup)
+    except TimeoutError:
+        raise
     except OSError:
         return _read_ledger_unlocked(ledger, backup)
 
@@ -365,6 +373,35 @@ def read_ledger(cfg: FleetConfig) -> list[dict[str, Any]]:
 def _entry_has_files(entry: dict[str, Any]) -> bool:
     raw_files = entry.get("files")
     return isinstance(raw_files, list) and any(str(item or "").strip() for item in raw_files)
+
+
+def _clone_flat_record(rec: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in rec.items():
+        if isinstance(v, list):
+            if all(not isinstance(it, (dict, list, set)) for it in v):
+                out[k] = list(v)
+            else:
+                out[k] = copy.deepcopy(v)
+        elif isinstance(v, (dict, set)):
+            out[k] = copy.deepcopy(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _clone_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "entries_count": summary["entries_count"],
+        "total_nudges": summary["total_nudges"],
+        "total_fixes": summary["total_fixes"],
+        "total_harvests": summary["total_harvests"],
+        "fixes_by_rung": dict(summary["fixes_by_rung"]),
+        "fixed_categories": list(summary["fixed_categories"]),
+        "unsystematized_repeats": [dict(r) for r in summary["unsystematized_repeats"]],
+        "incomplete_fixes": [_clone_flat_record(it) for it in summary["incomplete_fixes"]],
+        "recent_harvests": [_clone_flat_record(it) for it in summary["recent_harvests"]],
+    }
 
 
 def summarize_ledger(cfg: FleetConfig) -> dict[str, Any]:
@@ -386,7 +423,7 @@ def summarize_ledger(cfg: FleetConfig) -> dict[str, Any]:
     with _SUMMARY_CACHE_LOCK:
         cached = _SUMMARY_CACHE.get(cache_key)
         if cached is not None and cached[0] == stat_sig:
-            return copy.deepcopy(cached[1])
+            return _clone_summary(cached[1])
 
     entries = read_ledger(cfg)
     total_nudges = 0
@@ -394,7 +431,8 @@ def summarize_ledger(cfg: FleetConfig) -> dict[str, Any]:
     total_harvests = 0
     fixes_by_rung: dict[str, int] = {"2": 0, "3": 0, "4": 0}
     categories: dict[str, dict[str, Any]] = {}
-    incomplete_items: list[tuple[str, dict[str, Any]]] = []
+    incomplete_items: dict[str | int, dict[str, Any]] = {}
+    unkeyed_seq = 0
     harvests: list[dict[str, Any]] = []
 
     def _cat_state(cat: str) -> dict[str, Any]:
@@ -457,9 +495,14 @@ def summarize_ledger(cfg: FleetConfig) -> dict[str, Any]:
                 if reasons:
                     flagged = dict(entry)
                     flagged["incomplete_reasons"] = reasons
-                    incomplete_items.append((fix_key, flagged))
+                    if fix_key:
+                        incomplete_items.pop(fix_key, None)
+                        incomplete_items[fix_key] = flagged
+                    else:
+                        unkeyed_seq += 1
+                        incomplete_items[unkeyed_seq] = flagged
                 elif fix_key:
-                    incomplete_items = [(k, it) for k, it in incomplete_items if k != fix_key]
+                    incomplete_items.pop(fix_key, None)
 
         elif etype == "harvest":
             total_harvests += 1
@@ -479,14 +522,20 @@ def summarize_ledger(cfg: FleetConfig) -> dict[str, Any]:
                 if reasons:
                     flagged = dict(entry)
                     flagged["incomplete_reasons"] = reasons
-                    incomplete_items.append((harvest_key, flagged))
+                    if harvest_key:
+                        incomplete_items.pop(harvest_key, None)
+                        incomplete_items[harvest_key] = flagged
+                    else:
+                        unkeyed_seq += 1
+                        incomplete_items[unkeyed_seq] = flagged
                 elif harvest_key:
-                    incomplete_items = [(k, it) for k, it in incomplete_items if k != harvest_key]
+                    incomplete_items.pop(harvest_key, None)
 
             if not reasons:
                 harvests.append(entry)
 
-    incomplete_fixes = [it for _, it in incomplete_items]
+    incomplete_fixes = list(incomplete_items.values())
+    fixed_categories = sorted(cat for cat, st in categories.items() if int(st["highest_rung_fix"]) >= 3)
     unsystematized_repeats: list[dict[str, Any]] = []
     for st in categories.values():
         open_nudges = int(st["nudge_count_since_fix"])
@@ -513,13 +562,15 @@ def summarize_ledger(cfg: FleetConfig) -> dict[str, Any]:
         "total_fixes": total_fixes,
         "total_harvests": total_harvests,
         "fixes_by_rung": fixes_by_rung,
+        "fixed_categories": fixed_categories,
         "unsystematized_repeats": unsystematized_repeats,
         "incomplete_fixes": incomplete_fixes,
         "recent_harvests": recent_harvests,
     }
     post_stat_sig = (is_link_or_junction(cfg.paths.claims_dir), _file_stat_key(ledger), _file_stat_key(backup), threshold)
-    with _SUMMARY_CACHE_LOCK:
-        if len(_SUMMARY_CACHE) >= _SUMMARY_CACHE_MAX and cache_key not in _SUMMARY_CACHE:
-            _SUMMARY_CACHE.pop(next(iter(_SUMMARY_CACHE)))
-        _SUMMARY_CACHE[cache_key] = (post_stat_sig, copy.deepcopy(result))
+    if post_stat_sig == stat_sig:
+        with _SUMMARY_CACHE_LOCK:
+            if len(_SUMMARY_CACHE) >= _SUMMARY_CACHE_MAX and cache_key not in _SUMMARY_CACHE:
+                _SUMMARY_CACHE.pop(next(iter(_SUMMARY_CACHE)))
+            _SUMMARY_CACHE[cache_key] = (post_stat_sig, _clone_summary(result))
     return result

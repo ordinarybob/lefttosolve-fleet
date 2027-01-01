@@ -463,7 +463,8 @@ def _posix_gui_launcher_script(
     root_setup: str,
     py_bin_expr: str,
     path_expr: str,
-    log_dir_expr: str,
+    log_dir_expr: str = "",
+    log_dir_setup: str = "",
     strip_psn: bool,
     notify_kind: str,
 ) -> str:
@@ -475,12 +476,13 @@ def _posix_gui_launcher_script(
         if strip_psn
         else ""
     )
+    resolved_log_dir_setup = log_dir_setup if log_dir_setup else f'LOG_DIR="{log_dir_expr}"\n'
     if notify_kind == "macos":
         alert_block = (
             '  if [ -z "${LTS_NO_GUI_DIALOG:-}" ] && command -v osascript >/dev/null 2>&1; then\n'
-            '    osascript - "$RC" "$LOG_FILE" <<\'APPLESCRIPT\' >/dev/null 2>&1 || true\n'
+            '    osascript - "$RC" "$ALERT_MSG" <<\'APPLESCRIPT\' >/dev/null 2>&1 || true\n'
             'on run argv\n'
-            '  display alert ("LeftToSolve Fleet failed to start (exit " & item 1 of argv & ")") message ("See startup log: " & item 2 of argv) as critical\n'
+            '  display alert ("LeftToSolve Fleet failed to start (exit " & item 1 of argv & ")") message (item 2 of argv) as critical\n'
             'end run\n'
             'APPLESCRIPT\n'
             '  fi\n'
@@ -489,9 +491,9 @@ def _posix_gui_launcher_script(
         alert_block = (
             '  if [ -z "${LTS_NO_GUI_DIALOG:-}" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then\n'
             '    if command -v notify-send >/dev/null 2>&1; then\n'
-            '      notify-send -u critical "LeftToSolve Fleet failed to start (exit $RC)" "See startup log: $LOG_FILE" >/dev/null 2>&1 || true\n'
+            '      notify-send -u critical "LeftToSolve Fleet failed to start (exit $RC)" "$ALERT_MSG" >/dev/null 2>&1 || true\n'
             '    elif command -v zenity >/dev/null 2>&1; then\n'
-            '      zenity --error --title="LeftToSolve Fleet" --text="LeftToSolve Fleet failed to start (exit $RC). See log: $LOG_FILE" >/dev/null 2>&1 || true\n'
+            '      zenity --error --title="LeftToSolve Fleet" --text="LeftToSolve Fleet failed to start (exit $RC). $ALERT_MSG" >/dev/null 2>&1 || true\n'
             '    fi\n'
             '  fi\n'
         )
@@ -512,7 +514,7 @@ def _posix_gui_launcher_script(
         + '    exec "$PY_BIN" -I -X utf8 -m lts_fleet ui "$@"\n'
         + '    ;;\n'
         + 'esac\n'
-        + f'LOG_DIR="{log_dir_expr}"\n'
+        + resolved_log_dir_setup
         + 'LOG_FILE=""\n'
         + 'if [ -n "$LOG_DIR" ]; then\n'
         + '  mkdir -p "$LOG_DIR" 2>/dev/null || true\n'
@@ -524,6 +526,7 @@ def _posix_gui_launcher_script(
         + 'CHILD_PID=""\n'
         + '_flush_log() {\n'
         + '  _rc="${1:-?}"\n'
+        + '  _pid="${2:-${CHILD_PID:-unknown}}"\n'
         + '  if [ -n "${RUN_LOG:-}" ] && [ -f "$RUN_LOG" ] && [ "$RUN_LOG" != "/dev/null" ]; then\n'
         + '    if [ -s "$RUN_LOG" ]; then\n'
         + '      if [ -z "${LOG_FILE:-}" ]; then\n'
@@ -533,7 +536,7 @@ def _posix_gui_launcher_script(
         + '        if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || printf 0)" -gt 2097152 ]; then\n'
         + '          mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true\n'
         + '        fi\n'
-        + '        printf \'\\n=== %s (pid=%s rc=%s) ===\\n\' "$(date -u \'+%Y-%m-%dT%H:%M:%SZ\')" "${CHILD_PID:-unknown}" "$_rc" >>"$LOG_FILE" 2>/dev/null || true\n'
+        + '        printf \'\\n=== %s (pid=%s rc=%s) ===\\n\' "$(date -u \'+%Y-%m-%dT%H:%M:%SZ\')" "${_pid:-unknown}" "$_rc" >>"$LOG_FILE" 2>/dev/null || true\n'
         + r'''        sed 's|/#bootstrap=[^[:space:]"'\'']*|/#bootstrap=<redacted>|g' "$RUN_LOG" >>"$LOG_FILE" 2>/dev/null || true''' + '\n'
         + '      fi\n'
         + '    fi\n'
@@ -549,6 +552,7 @@ def _posix_gui_launcher_script(
         + '  SIG_RC="${1:-143}"\n'
         + "  trap '' TERM INT HUP\n"
         + '  CHILD_RC="$SIG_RC"\n'
+        + '  WAIT_PID="${CHILD_PID:-unknown}"\n'
         + '  if [ -n "$CHILD_PID" ]; then\n'
         + '    kill -TERM "$CHILD_PID" 2>/dev/null || true\n'
         + '    if wait "$CHILD_PID" 2>/dev/null; then\n'
@@ -558,7 +562,7 @@ def _posix_gui_launcher_script(
         + '    fi\n'
         + '    CHILD_PID=""\n'
         + '  fi\n'
-        + '  _flush_log "$CHILD_RC"\n'
+        + '  _flush_log "$CHILD_RC" "$WAIT_PID"\n'
         + '  if [ "$CHILD_RC" -eq 0 ]; then\n'
         + '    exit "$SIG_RC"\n'
         + '  fi\n'
@@ -574,12 +578,18 @@ def _posix_gui_launcher_script(
         + '  "$PY_BIN" -I -X utf8 -m lts_fleet ui "$@" 2>"$RUN_LOG" &\n'
         + 'fi\n'
         + 'CHILD_PID=$!\n'
+        + 'WAIT_PID="$CHILD_PID"\n'
         + 'wait "$CHILD_PID"\n'
         + 'RC=$?\n'
         + 'CHILD_PID=""\n'
         + 'set -e\n'
-        + '_flush_log "$RC"\n'
+        + '_flush_log "$RC" "$WAIT_PID"\n'
         + 'if [ "$RC" -ne 0 ]; then\n'
+        + '  if [ -n "${LOG_FILE:-}" ] && [ -s "$LOG_FILE" ]; then\n'
+        + '    ALERT_MSG="See startup log: $LOG_FILE"\n'
+        + '  else\n'
+        + '    ALERT_MSG="No stderr output was captured (exit $RC)."\n'
+        + '  fi\n'
         + alert_block
         + 'fi\n'
         + 'exit "$RC"\n'
@@ -654,7 +664,45 @@ def _write_portable_launchers(
         )
         exec_rels.extend(["bin/lts-fleet", "bin/lts-fleet-gui"])
 
-        # Double-click GUI launcher at bundle root (no `if (...)` blocks, no inline `%PATH%` expansion)
+        # Double-click GUI launcher at bundle root:
+        # - No `if (...)` blocks, no inline `%PATH%` expansion, and NO `%*`/`%1`/`%~1`/`%LTS_ARG%` expansion.
+        # - Reads parent `cmd.exe` command line via NtQueryInformationProcess(60), parses argv with
+        #   CommandLineToArgvW inside Python, and spawns python.exe / pythonw.exe directly with shell=False.
+        _win_bootstrap_py = (
+            "import ctypes, os, re, subprocess, sys; "
+            "k32=ctypes.windll.kernel32; nt=ctypes.windll.ntdll; sh=ctypes.windll.shell32; "
+            "h=k32.OpenProcess(0x1000,False,os.getppid()); "
+            "b=ctypes.create_string_buffer(65600); r=ctypes.c_ulong(); "
+            "st=nt.NtQueryInformationProcess(h,60,b,len(b),ctypes.byref(r)) if h else -1; "
+            "h and k32.CloseHandle(h); "
+            "ln=ctypes.c_ushort.from_buffer(b,0).value if st==0 else 0; "
+            "ptr=ctypes.c_void_p.from_buffer(b,ctypes.sizeof(ctypes.c_void_p)).value if st==0 else 0; "
+            "raw=ctypes.wstring_at(ptr,ln//2) if (st==0 and ptr and ln>=2) else ''; "
+            "m=re.search(r'(?i)^\\s*(?:\\x22[^\\x22]*\\x22|\\S+)(?:\\s+/[a-z](?::[a-z]+)?)*\\s+/[ck]\\s+(?P<o>\\x22)?(?:\\x22[^\\x22]*?lefttosolve fleet\\.cmd\\x22|[^\\s\\x22]*?lefttosolve fleet\\.cmd)(?P<tail>.*)$',raw); "
+            "tail=(m.group('tail') or '').strip() if m else ''; "
+            "tail=tail[:-1] if (m and m.group('o') and tail.endswith('\\x22')) else tail; "
+            "argc=ctypes.c_int(); fn=sh.CommandLineToArgvW; "
+            "fn.argtypes=[ctypes.c_wchar_p,ctypes.POINTER(ctypes.c_int)]; "
+            "fn.restype=ctypes.POINTER(ctypes.c_wchar_p); "
+            "ap=fn('x '+tail,ctypes.byref(argc)) if tail else None; "
+            "args=[ap[i] for i in range(1,argc.value)] if ap else []; "
+            "ap and k32.LocalFree(ap); "
+            "lo=[x.lower() for x in args]; "
+            "ni=any(x in ('--version','-h','--help','--no-browser') for x in lo); "
+            "cs=ni or any(x in ('--no-tray','--verbose') for x in lo); "
+            "ws=any(x in ('--config','--workspace','--default-workspace') or x.startswith(('--config=','--workspace=','--default-workspace=')) for x in lo); "
+            "root=os.environ.get('LTS_ROOT',''); "
+            "py=os.path.join(root,'runtime','python.exe'); "
+            "pyw=os.path.join(root,'runtime','pythonw.exe'); "
+            "use_con=bool(os.environ.get('LTS_USE_CONSOLE')) or cs or not os.path.isfile(pyw); "
+            "no_pause=bool(os.environ.get('LTS_NO_PAUSE_FLAG')) or ni; "
+            "wsp=os.environ.get('LTS_WS_PATH',''); "
+            "argv=[py if use_con else pyw,'-I','-X','utf8','-m','lts_fleet','ui']+(['--default-workspace',wsp] if (not ws and wsp) else [])+args; "
+            "rc=subprocess.call(argv,shell=False) if use_con else (subprocess.Popen(argv,shell=False,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,creationflags=0x208) and 0); "
+            "(rc!=0 and not no_pause) and subprocess.call(['cmd.exe','/d','/c','pause'],shell=False); "
+            "sys.exit(rc)"
+        )
+        assert '"' not in _win_bootstrap_py and "%" not in _win_bootstrap_py
         _write_text_crlf(
             bundle_dir / "LeftToSolve Fleet.cmd",
             '@echo off\n'
@@ -665,79 +713,33 @@ def _write_portable_launchers(
             'set "PYTHONNOUSERSITE=1"\n'
             'set "PYTHONUTF8=1"\n'
             'set "LTS_USE_CONSOLE="\n'
-            'set "LTS_HAS_WS="\n'
             'set "LTS_NO_PAUSE_FLAG="\n'
             'set "LTS_WS_PATH="\n'
             'if defined LTS_CONSOLE set "LTS_USE_CONSOLE=1"\n'
             'if not exist "%LTS_ROOT%runtime\\pythonw.exe" set "LTS_USE_CONSOLE=1"\n'
             'if defined LTS_NO_PAUSE set "LTS_NO_PAUSE_FLAG=1"\n'
-            ':scan_args\n'
-            'if "%~1"=="" goto :args_done\n'
-            'if /I "%~1"=="--version" goto :flag_noninteractive\n'
-            'if /I "%~1"=="-h" goto :flag_noninteractive\n'
-            'if /I "%~1"=="--help" goto :flag_noninteractive\n'
-            'if /I "%~1"=="--no-browser" goto :flag_noninteractive\n'
-            'if /I "%~1"=="--no-tray" goto :flag_console\n'
-            'if /I "%~1"=="--verbose" goto :flag_console\n'
-            'if /I "%~1"=="--browser" goto :flag_next\n'
-            'if /I "%~1"=="--allow-multiple" goto :flag_next\n'
-            'if /I "%~1"=="--port" goto :flag_val\n'
-            'if /I "%~1"=="--host" goto :flag_val\n'
-            'if /I "%~1"=="--config" goto :flag_ws_val\n'
-            'if /I "%~1"=="--workspace" goto :flag_ws_val\n'
-            'if /I "%~1"=="--default-workspace" goto :flag_ws_val\n'
-            'set "LTS_ARG=%~1"\n'
-            'if not defined LTS_ARG goto :flag_next\n'
-            'if /I "%LTS_ARG:~0,9%"=="--config=" set "LTS_HAS_WS=1"\n'
-            'if /I "%LTS_ARG:~0,12%"=="--workspace=" set "LTS_HAS_WS=1"\n'
-            'if /I "%LTS_ARG:~0,20%"=="--default-workspace=" set "LTS_HAS_WS=1"\n'
-            'goto :flag_next\n'
-            ':flag_noninteractive\n'
-            'set "LTS_USE_CONSOLE=1"\n'
-            'set "LTS_NO_PAUSE_FLAG=1"\n'
-            'goto :flag_next\n'
-            ':flag_console\n'
-            'set "LTS_USE_CONSOLE=1"\n'
-            'goto :flag_next\n'
-            ':flag_ws_val\n'
-            'set "LTS_HAS_WS=1"\n'
-            'shift\n'
-            'goto :flag_next\n'
-            ':flag_val\n'
-            'shift\n'
-            'goto :flag_next\n'
-            ':flag_next\n'
-            'shift\n'
-            'goto :scan_args\n'
-            ':args_done\n'
-            'if defined LTS_HAS_WS goto :dispatch_nows\n'
             'if defined USERPROFILE set "LTS_WS_PATH=%USERPROFILE%\\lefttosolve-fleet"\n'
             'if not defined LTS_WS_PATH if defined HOMEDRIVE if defined HOMEPATH set "LTS_WS_PATH=%HOMEDRIVE%%HOMEPATH%\\lefttosolve-fleet"\n'
             'if "%LTS_WS_PATH%"=="\\lefttosolve-fleet" set "LTS_WS_PATH="\n'
-            'if not defined LTS_WS_PATH goto :dispatch_nows\n'
-            'if defined LTS_USE_CONSOLE goto :run_console_ws\n'
-            'goto :run_tray_ws\n'
-            ':dispatch_nows\n'
-            'if defined LTS_USE_CONSOLE goto :run_console_nows\n'
+            'rem Zero batch arg expansion: Python reads parent cmdline and classifies --version/-h/--help/--no-browser -> :flag_noninteractive, --no-tray/--verbose -> console\n'
+            'if not exist "%LTS_ROOT%runtime\\python.exe" goto :run_tray\n'
+            f'"%LTS_ROOT%runtime\\python.exe" -I -X utf8 -c "{_win_bootstrap_py}"\n'
+            'exit /b %ERRORLEVEL%\n'
+            ':flag_noninteractive\n'
+            'set "LTS_USE_CONSOLE=1"\n'
+            'set "LTS_NO_PAUSE_FLAG=1"\n'
             ':run_tray\n'
-            'start "" "%LTS_ROOT%runtime\\pythonw.exe" -I -X utf8 -m lts_fleet ui %*\n'
+            'if not exist "%LTS_ROOT%runtime\\pythonw.exe" goto :failed\n'
+            'if defined LTS_WS_PATH goto :run_tray_ws\n'
+            'start "" "%LTS_ROOT%runtime\\pythonw.exe" -I -X utf8 -m lts_fleet ui\n'
             'exit /b 0\n'
             ':run_tray_ws\n'
-            'start "" "%LTS_ROOT%runtime\\pythonw.exe" -I -X utf8 -m lts_fleet ui --default-workspace "%LTS_WS_PATH%" %*\n'
-            'exit /b 0\n'
-            ':run_console_nows\n'
-            '"%LTS_ROOT%runtime\\python.exe" -I -X utf8 -m lts_fleet ui %*\n'
-            'set "RC=%ERRORLEVEL%"\n'
-            'if not "%RC%"=="0" goto :failed\n'
-            'exit /b 0\n'
-            ':run_console_ws\n'
-            '"%LTS_ROOT%runtime\\python.exe" -I -X utf8 -m lts_fleet ui --default-workspace "%LTS_WS_PATH%" %*\n'
-            'set "RC=%ERRORLEVEL%"\n'
-            'if not "%RC%"=="0" goto :failed\n'
+            'start "" "%LTS_ROOT%runtime\\pythonw.exe" -I -X utf8 -m lts_fleet ui --default-workspace "%LTS_WS_PATH%"\n'
             'exit /b 0\n'
             ':failed\n'
+            'echo Missing embedded runtime\\python.exe and runtime\\pythonw.exe.\n'
             'if not defined LTS_NO_PAUSE_FLAG pause\n'
-            'exit /b %RC%\n',
+            'exit /b 1\n',
         )
         readme = (
             f"LeftToSolve Fleet v{version} — Portable Windows Bundle\n"
@@ -879,7 +881,9 @@ def _write_portable_launchers(
             "   Open `LeftToSolve Fleet.app` or `LeftToSolve Fleet.command`.\n"
             "   `LeftToSolve Fleet.app` is fully self-contained and works if dragged to `/Applications`.\n\n"
             "3. Put `lts-fleet` on PATH so your AI agents can invoke CLI commands:\n"
-            '   export PATH="<path-to-this-folder>/bin:$PATH"\n\n'
+            '   export PATH="<path-to-this-folder>/bin:$PATH"\n'
+            '   Or if you dragged `LeftToSolve Fleet.app` to `/Applications`:\n'
+            '   export PATH="/Applications/LeftToSolve Fleet.app/Contents/Resources/bin:$PATH"\n\n'
             "4. Required host prerequisites on macOS:\n"
             "   `brew install git gh coreutils` (coreutils provides `gtimeout` required by oma.sh),\n"
             "   `gh auth login`, and Lean 4 via https://lean-lang.org/install/.\n"
@@ -918,7 +922,15 @@ def _write_portable_launchers(
         root_setup='LTS_ROOT="$(cd -P "$(dirname "$SELF")" && pwd)"\n',
         py_bin_expr="$LTS_ROOT/runtime/bin/python3",
         path_expr="$LTS_ROOT/bin:$LTS_ROOT/runtime/bin:${HOME:+$HOME/.local/bin:}/usr/local/bin:${HOME:+$HOME/.elan/bin:}$PATH",
-        log_dir_expr="${XDG_STATE_HOME:-${HOME:+$HOME/.local/state/lefttosolve-fleet}}",
+        log_dir_setup=(
+            'if [ -n "${XDG_STATE_HOME:-}" ]; then\n'
+            '  LOG_DIR="${XDG_STATE_HOME%/}/lefttosolve-fleet"\n'
+            'elif [ -n "${HOME:-}" ]; then\n'
+            '  LOG_DIR="$HOME/.local/state/lefttosolve-fleet"\n'
+            'else\n'
+            '  LOG_DIR=""\n'
+            'fi\n'
+        ),
         strip_psn=False,
         notify_kind="linux",
     )
@@ -933,7 +945,7 @@ def _write_portable_launchers(
         'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"\n'
         'ln -sf "$LTS_ROOT/bin/lts-fleet" "$HOME/.local/bin/lts-fleet"\n'
         'ln -sf "$LTS_ROOT/bin/lts-fleet-gui" "$HOME/.local/bin/lts-fleet-gui"\n'
-        'EXEC_PATH="$(printf \'%s\' "$LTS_ROOT/lefttosolve-fleet-gui" | sed \'s/\\\\/\\\\\\\\/g; s/"/\\\\"/g; s/`/\\\\`/g; s/\\$/\\\\$/g; s/%/%%/g\')"\n'
+        'EXEC_PATH="$(printf \'%s\' "$LTS_ROOT/lefttosolve-fleet-gui" | tr -d \'\\000-\\037\\177\' | sed \'s/\\\\/\\\\\\\\/g; s/"/\\\\"/g; s/`/\\\\`/g; s/\\$/\\\\$/g; s/\\\\/\\\\\\\\/g; s/%/%%/g\')"\n'
         'cat > "$HOME/.local/share/applications/lefttosolve-fleet.desktop" <<EOF\n'
         "[Desktop Entry]\n"
         "Type=Application\n"
@@ -1023,6 +1035,9 @@ def _archive_bundle(bundle_dir: Path, out_dir: Path, target: str, exec_rels: lis
                 zf.write(fp, arcname=f"{root_name}/{rel}")
         return archive
 
+    raw_sde = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    source_epoch = int(raw_sde) if (raw_sde.isascii() and raw_sde.isdigit()) else 0
+
     archive = out_dir / f"{root_name}.tar.gz"
     archived_rels: set[str] = set()
     with tarfile.open(archive, "w:gz") as tf:
@@ -1042,6 +1057,11 @@ def _archive_bundle(bundle_dir: Path, out_dir: Path, target: str, exec_rels: lis
                 _validate_symlink_inside_bundle(fp, tinfo.linkname, bundle_root_resolved)
             elif tinfo.islnk():
                 _validate_hardlink_inside_bundle(rel, tinfo.linkname, root_name, bundle_dir)
+            tinfo.uid = 0
+            tinfo.gid = 0
+            tinfo.uname = ""
+            tinfo.gname = ""
+            tinfo.mtime = source_epoch
             if rel in exec_set or (rel.startswith(runtime_bin_prefix) and not fp.is_symlink() and fp.is_file()):
                 tinfo.mode = 0o755
             if tinfo.isreg():
@@ -1065,6 +1085,11 @@ def _archive_bundle(bundle_dir: Path, out_dir: Path, target: str, exec_rels: lis
                 sym_info.type = tarfile.SYMTYPE
                 sym_info.linkname = minor_name
                 sym_info.mode = 0o777
+                sym_info.uid = 0
+                sym_info.gid = 0
+                sym_info.uname = ""
+                sym_info.gname = ""
+                sym_info.mtime = source_epoch
                 tf.addfile(sym_info)
     return archive
 
@@ -1096,11 +1121,28 @@ def build_bundle(
         install_pure_wheel_into_runtime(wheel_path, runtime_dir, target)
         exec_rels = _write_portable_launchers(bundle_dir, target, ver, python_version=py_full_ver)
 
+        # Top-level bundle docs/rules are read-only convenience mirrors of `share/lefttosolve-fleet/`.
         for doc_name in ("LICENSE", "AGENTS.md", "CLAUDE.md"):
             doc_src = REPO_ROOT / doc_name
             if not doc_src.is_file():
                 raise FileNotFoundError(f"Required root doc missing from {REPO_ROOT}: {doc_name}")
             shutil.copy2(doc_src, bundle_dir / doc_name)
+
+        readme_src = REPO_ROOT / "README.md"
+        if readme_src.is_file() and not readme_src.is_symlink():
+            shutil.copy2(readme_src, bundle_dir / "README.md")
+
+        pin_src = REPO_ROOT / "pack_pin.json"
+        if pin_src.is_file() and not pin_src.is_symlink():
+            shutil.copy2(pin_src, bundle_dir / "pack_pin.json")
+
+        rules_src = REPO_ROOT / "rules"
+        if rules_src.is_dir() and not rules_src.is_symlink():
+            for rule_json in sorted(rules_src.glob("*.json")):
+                if rule_json.is_file() and not rule_json.is_symlink():
+                    dst = bundle_dir / "rules" / rule_json.name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(rule_json, dst)
 
         docs_src = REPO_ROOT / "docs"
         if not docs_src.is_dir():
@@ -1164,6 +1206,8 @@ def _safe_extract_archive(archive_path: Path, extract_dir: Path) -> None:
     if archive_path.suffix == ".zip":
         with zipfile.ZipFile(archive_path, "r") as zf:
             for info in zf.infolist():
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise ValueError(f"Refusing symlink member in zip archive: {info.filename!r}")
                 parts = _validate_wheel_member_parts(info.filename)
                 if not (extract_dir / Path(*parts)).resolve().is_relative_to(extract_resolved):
                     raise ValueError(f"Zip member escapes extraction directory: {info.filename!r}")
