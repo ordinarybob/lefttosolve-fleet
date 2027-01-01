@@ -2466,9 +2466,83 @@
       el.classList.toggle("hidden", !showRuntimeControls);
     });
 
+    const daemonsList = Array.isArray(d.daemons) ? d.daemons : [];
+    const hygieneRunning =
+      Boolean(d.all_running) ||
+      daemonsList.some((x) => x && x.name === "hygiene" && Boolean(x.running));
+    const authWaitingPools =
+      audit.hygiene && audit.hygiene.auth_waiting_pools && typeof audit.hygiene.auth_waiting_pools === "object"
+        ? audit.hygiene.auth_waiting_pools
+        : {};
+    const suppressedSet = new Set(
+      (audit.hygiene && Array.isArray(audit.hygiene.suppressed_workers) ? audit.hygiene.suppressed_workers : []).map(
+        (s) => String(s || "").trim().toLowerCase()
+      )
+    );
+    const coolingWorkerIds = new Set(
+      (
+        (audit.cooldowns && Array.isArray(audit.cooldowns.cooling_worker_ids)
+          ? audit.cooldowns.cooling_worker_ids
+          : data.cooldowns && Array.isArray(data.cooldowns.cooling_worker_ids)
+            ? data.cooldowns.cooling_worker_ids
+            : [])
+      ).map((s) => String(s || "").trim().toLowerCase())
+    );
+    (Array.isArray(audit.workers) ? audit.workers : []).forEach((w) => {
+      if (w && w.state === "QUOTA_COOLDOWN" && w.worker) {
+        coolingWorkerIds.add(String(w.worker).trim().toLowerCase());
+      }
+    });
+
+    let cliCooling = 0;
+    let cliAuthWaiting = 0;
+    let cliRecovering = 0;
+    let cliActionableMissing = 0;
+    autoPools.forEach((p) => {
+      const pname = String(p.name || "").trim().toLowerCase();
+      const poolAuthWait = Boolean(authWaitingPools[pname]);
+      if (Array.isArray(p.workers)) {
+        p.workers.forEach((w) => {
+          if (!w || w.running) return;
+          const wid = String(w.worker || "").trim().toLowerCase();
+          if (w.cooling_down || w.cooldown || coolingWorkerIds.has(wid)) {
+            cliCooling += 1;
+          } else if (poolAuthWait) {
+            cliAuthWaiting += 1;
+          } else if (Boolean(w.stale) && hygieneRunning && !suppressedSet.has(`${pname}:${wid}`)) {
+            cliRecovering += 1;
+          } else {
+            cliActionableMissing += 1;
+          }
+        });
+      } else {
+        const down = Math.max(0, countPoolWorkers(p) - Number(p.running_count || 0));
+        if (down > 0) {
+          if (poolAuthWait) cliAuthWaiting += down;
+          else cliActionableMissing += down;
+        }
+      }
+    });
+
+    const ovRtList =
+      data.overseers_runtime && Array.isArray(data.overseers_runtime.overseers)
+        ? data.overseers_runtime.overseers
+        : data.feeds && Array.isArray(data.feeds.overseers)
+          ? data.feeds.overseers
+          : [];
+    const ovCliList = ovRtList.filter(
+      (o) =>
+        o &&
+        (o.mode === "cli_dispatch" || Boolean(o.stray)) &&
+        (o.binary_available !== false || Boolean(o.running))
+    );
+    const ovRecovering = hygieneRunning
+      ? ovCliList.filter((o) => !o.running && Boolean(o.stale)).length
+      : 0;
+    const ovActionableMissing = Math.max(0, ovCounts.expected - ovCounts.running - ovRecovering);
     const allServicesUp = d.running_count > 0 && d.all_running;
-    const allCliUp = !hasAutoPools || cliRunning >= cliTotal;
-    const allOvUp = ovCounts.running >= ovCounts.expected;
+    const allCliUp = !hasAutoPools || cliActionableMissing === 0;
+    const allOvUp = ovActionableMissing === 0;
     const allFleetUp = allServicesUp && allCliUp && allOvUp;
 
     if (statusEl) {
@@ -2489,10 +2563,28 @@
         statusEl.title = pauseReason;
         statusEl.className = "status-pill status-warn";
       } else if (allFleetUp) {
-        setStatusPillText(hasAutoPools
-          ? `Running (${d.running_count}/${d.expected_count} services · ${cliRunning}/${cliTotal} solver${cliTotal === 1 ? "" : "s"}${ovCounts.expected > 0 ? ` · ${ovCounts.running}/${ovCounts.expected} overseer` : ""})`
-          : `Running (${d.running_count}/${d.expected_count} services)`);
-        statusEl.className = "status-pill status-ok";
+        if (hasAutoPools) {
+          const parts = [
+            `${d.running_count}/${d.expected_count} services`,
+            `${cliRunning}/${cliTotal} solver${cliTotal === 1 ? "" : "s"}`,
+          ];
+          if (cliCooling > 0) parts.push(`${cliCooling} cooling`);
+          if (cliRecovering > 0) parts.push(`restarting ${cliRecovering}`);
+          if (cliAuthWaiting > 0) parts.push("sign-in needed");
+          if (ovCounts.expected > 0) {
+            parts.push(
+              `${ovCounts.running}/${ovCounts.expected} overseer${ovRecovering > 0 ? ` (restarting ${ovRecovering})` : ""}`
+            );
+          }
+          setStatusPillText(`Running (${parts.join(" · ")})`);
+          statusEl.className = cliAuthWaiting > 0 ? "status-pill status-warn" : "status-pill status-ok";
+          if (cliRecovering > 0 || ovRecovering > 0) {
+            statusEl.title = "Hygiene is automatically restarting exited worker(s) — no action needed.";
+          }
+        } else {
+          setStatusPillText(`Running (${d.running_count}/${d.expected_count} services)`);
+          statusEl.className = "status-pill status-ok";
+        }
       } else if (allServicesUp && hasAutoPools && cliRunning === 0) {
         setStatusPillText(`Services Running (${d.running_count}/${d.expected_count}) · Solvers Stopped (0/${cliTotal})`);
         statusEl.className = "status-pill status-warn";
@@ -2542,9 +2634,9 @@
           const missingParts = [];
           const missSvc = Math.max(0, Number(d.expected_count || 0) - Number(d.running_count || 0));
           if (missSvc > 0) missingParts.push(`${missSvc} service${missSvc === 1 ? "" : "s"}`);
-          const missSol = Math.max(0, cliTotal - cliRunning);
+          const missSol = cliActionableMissing;
           if (missSol > 0) missingParts.push(`${missSol} solver${missSol === 1 ? "" : "s"}`);
-          const missOv = Math.max(0, ovCounts.expected - ovCounts.running);
+          const missOv = ovActionableMissing;
           if (missOv > 0) missingParts.push(`${missOv} overseer${missOv === 1 ? "" : "s"}`);
           daemonsBtn.title = missingParts.length
             ? `Start missing (${missingParts.join(", ")}) without interrupting running workers`

@@ -5753,6 +5753,7 @@ def run_hygiene_tick(
             "cleaned_git_locks": cleaned_git_locks,
             "expired_cooldowns": expired_cooldowns,
             "auth_waiting_pools": auth_waiting_pools,
+            "suppressed_workers": sorted(suppressed_workers.keys()),
             **({"auto_recycled_hung_workers": auto_recycled_hung_workers} if auto_recycled_hung_workers else {}),
             **({"interrupted_recovery": interrupted_recovery} if interrupted_recovery else {}),
             **({"elastic_submitters": elastic_submitters} if elastic_submitters else {}),

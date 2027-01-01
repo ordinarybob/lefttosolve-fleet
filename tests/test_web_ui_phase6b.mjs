@@ -3386,3 +3386,77 @@ test("Problem Solvers per-harness accordions auto-close/open on cooldown set/cle
   sb.exports.renderOverview(makeOverview(false));
   assert.equal(sb.exports.state.solverCollapsedHarnesses.has("codex"), true);
 });
+
+test("topbar does not show Partial or Start Missing for auto-restarting or cooling workers", () => {
+  const sb = makeSandbox({
+    extraTestExports: ["renderTopbar"],
+    prefillElements: [
+      ["topbar-status", "span"],
+      ["btn-daemons-toggle", "button"],
+      ["btn-fleet-stop-all", "button"],
+      ["btn-pause-toggle", "button"],
+    ],
+  });
+  sb.document.getElementById("btn-daemons-toggle").dataset = {};
+  const makeTopbarOverview = ({ staleP = false, coolingCount = 0, suppressed = [], hygieneRunning = true } = {}) => {
+    const codexWorkers = Array.from({ length: 12 }, (_, i) => {
+      const id = String.fromCharCode(97 + i);
+      const isCooling = i < coolingCount;
+      return { worker: id, mode: "cli_dispatch", running: !isCooling, stale: false, cooling_down: isCooling };
+    });
+    const claudeWorkers = Array.from({ length: 12 }, (_, i) => {
+      const id = String.fromCharCode(109 + i);
+      const isDownP = id === "p" && staleP;
+      return { worker: id, mode: "cli_dispatch", running: !isDownP, stale: isDownP, cooling_down: false };
+    });
+    const runningCodex = codexWorkers.filter((w) => w.running).length;
+    const runningClaude = claudeWorkers.filter((w) => w.running).length;
+    return {
+      has_config: true,
+      initialized: true,
+      audit: {
+        daemons: {
+          expected_count: 14,
+          running_count: hygieneRunning ? 14 : 13,
+          all_running: hygieneRunning,
+          daemons: [{ name: "hygiene", running: hygieneRunning }],
+        },
+        hygiene: {
+          auth_waiting_pools: {},
+          suppressed_workers: suppressed,
+        },
+        cooldowns: { cooling_worker_ids: [] },
+        workers: [],
+      },
+      pools: [
+        { name: "default", harness: "codex", mode: "cli_dispatch", binary_available: true, running_count: runningCodex, workers: codexWorkers },
+        { name: "claude-code", harness: "claude-code", mode: "cli_dispatch", binary_available: true, running_count: runningClaude, workers: claudeWorkers },
+      ],
+    };
+  };
+
+  // 1) Transient stale worker while hygiene is running -> Running + restarting 1, button stays Stop Fleet
+  sb.exports.renderTopbar(makeTopbarOverview({ staleP: true }));
+  let pill = sb.document.getElementById("topbar-status");
+  let btn = sb.document.getElementById("btn-daemons-toggle");
+  assert.ok(pill.innerHTML.includes("Running (14/14 services · 23/24 solvers · restarting 1)"), pill.innerHTML);
+  assert.equal(pill.className, "status-pill status-ok");
+  assert.equal(btn.textContent, "Stop Fleet");
+
+  // 2) Quota cooldown workers -> Running + 12 cooling, button stays Stop Fleet
+  sb.exports.renderTopbar(makeTopbarOverview({ coolingCount: 12 }));
+  pill = sb.document.getElementById("topbar-status");
+  btn = sb.document.getElementById("btn-daemons-toggle");
+  assert.ok(pill.innerHTML.includes("Running (14/14 services · 12/24 solvers · 12 cooling)"), pill.innerHTML);
+  assert.equal(pill.className, "status-pill status-ok");
+  assert.equal(btn.textContent, "Stop Fleet");
+
+  // 3) Suppressed stale worker -> genuinely actionable Partial + Start Missing
+  sb.exports.renderTopbar(makeTopbarOverview({ staleP: true, suppressed: ["claude-code:p"] }));
+  pill = sb.document.getElementById("topbar-status");
+  btn = sb.document.getElementById("btn-daemons-toggle");
+  assert.ok(pill.innerHTML.includes("Partial (14/14 services · 23/24 solvers)"), pill.innerHTML);
+  assert.equal(pill.className, "status-pill status-warn");
+  assert.equal(btn.textContent, "Start Missing");
+  assert.ok(btn.title.includes("1 solver"), btn.title);
+});
