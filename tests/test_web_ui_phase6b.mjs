@@ -1552,6 +1552,41 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
   assert.ok(tbodyHtml.includes("Screening"));
   assert.ok(tbodyHtml.includes("Screening queue"));
   assert.ok(tbodyHtml.includes("Stopped"));
+
+  // Unclaimed running worker with an active compile slot shows its file + (unclaimed), not "Screening queue"
+  sb.exports.renderOverview({
+    audit: {
+      fleet_flags: [],
+      daemons: [],
+      workers: [
+        {
+          worker: "v",
+          state: "COMPILING",
+          pool: "claude-code",
+          harness: "claude-code",
+          active_claims: [],
+          active_compile_slot: true,
+          active_compile_file: "bench20.lean",
+          active_compile_age_sec: 42,
+          flags: [],
+          window_stats: {},
+          verified_solves_per_hour: { "1h": 0, total: 0 },
+        },
+      ],
+    },
+    pools: [
+      {
+        name: "claude-code",
+        harness: "claude-code",
+        mode: "cli_dispatch",
+        workers: [{ worker: "v", mode: "cli_dispatch", running: true, stale: false }],
+      },
+    ],
+  });
+  const unclHtml = sb.document.getElementById("ov-workers-tbody").innerHTML;
+  assert.ok(unclHtml.includes("bench20.lean"));
+  assert.ok(unclHtml.includes("(unclaimed)"));
+  assert.ok(!unclHtml.includes("Screening queue"));
   const cRow = tbodyHtml.split("solver-c")[1] || "";
   assert.ok(!cRow.includes("Healthy"), "Stopped CLI solver-c must never show Healthy");
   assert.ok(tbodyHtml.includes("Healthy"));

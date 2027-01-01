@@ -665,6 +665,125 @@ class SelfHealingAndProfileTests(unittest.TestCase):
         )
         self.assertEqual(big_cfg.submitter_auto_bounds[1], 16)
 
+    def test_claude_session_match_headless_bootstrap_and_workspace_priority(self) -> None:
+        from lts_fleet import transcript_feed
+
+        ws_dir = self.root / "ws_match_test"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        ws_raw = str(ws_dir)
+        ws_slug = re.sub(r"[^a-z0-9]+", "-", ws_raw.lower()).strip("-")
+        fake_home = self.root / "fake_home"
+        proj_root = fake_home / ".claude" / "projects"
+        ws_proj = proj_root / ws_slug
+        ws_proj.mkdir(parents=True, exist_ok=True)
+
+        now = time.time()
+        # Write matching headless Claude solver-u session with CLAUDE.md mentioning overseer.md
+        target_jsonl = ws_proj / "target-u.jsonl"
+        lines = [
+            json.dumps({"type": "session-owner", "sessionId": "target-u"}),
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": (
+                            f"Read `{ws_raw}\\prompts\\ready\\solver-u.md` "
+                            "(or fetch MCP prompt `solver-u` from `lefttosolve-fleet`) "
+                            "and run as solver worker `u`."
+                        ),
+                    },
+                }
+            ),
+            json.dumps({"type": "attachment", "cwd": ws_raw, "text": "Docs also mention overseer.md"}),
+        ]
+        target_jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.utime(target_jsonl, (now - 100.0, now - 100.0))
+
+        # Create 25 newer JSONL files in an unrelated project dir (must NOT crowd out ws_proj!)
+        other_proj = proj_root / "C--Unrelated-Project"
+        other_proj.mkdir(parents=True, exist_ok=True)
+        for i in range(25):
+            fp = other_proj / f"other-{i}.jsonl"
+            fp.write_text(json.dumps({"type": "user", "cwd": "C:\\Unrelated\\Project"}) + "\n", encoding="utf-8")
+            os.utime(fp, (now - i, now - i))
+
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(fake_home / ".claude")}),
+            mock.patch.object(transcript_feed.Path, "home", return_value=fake_home),
+        ):
+            with transcript_feed._MATCH_CACHE_LOCK:
+                transcript_feed._CLAUDE_SCAN_CACHE.clear()
+                transcript_feed._MATCH_CACHE.clear()
+            m_u, _ = transcript_feed._match_claude_session(ws_raw, role="solver", worker="u")
+            m_v, _ = transcript_feed._match_claude_session(ws_raw, role="solver", worker="v")
+            m_ov, _ = transcript_feed._match_claude_session(ws_raw, role="overseer", worker="")
+
+        self.assertIsNotNone(m_u)
+        self.assertEqual(Path(m_u[1]).name, "target-u.jsonl")
+        self.assertIsNone(m_v)
+        self.assertIsNone(m_ov)
+
+    def test_claim_shopping_churn_audit_and_hygiene_nudge(self) -> None:
+        from lts_fleet import overseer
+        from lts_fleet.events import read_inbox
+
+        now = time.time()
+        ev_file = self.cfg.paths.events_file
+        ev_file.parent.mkdir(parents=True, exist_ok=True)
+        evs: list[dict[str, object]] = []
+        # Worker a: 5 <30s non-handoff releases -> SHOULD flag CLAIM_SHOPPING_CHURN
+        for i in range(5):
+            pid = f"oeis-a90000{i}"
+            evs.append({"ts_epoch": now - 300 + i * 20, "worker": "a", "kind": "claim", "target": pid})
+            evs.append({"ts_epoch": now - 290 + i * 20, "worker": "a", "kind": "claim_release", "target": pid})
+        # Worker b: 5 >=30s holds + 2 <30s handed-off releases -> must NOT flag
+        for i in range(5):
+            pid = f"oeis-b90000{i}"
+            evs.append({"ts_epoch": now - 500 + i * 60, "worker": "b", "kind": "claim", "target": pid})
+            evs.append({"ts_epoch": now - 455 + i * 60, "worker": "b", "kind": "claim_release", "target": pid})
+        for i in range(2):
+            pid = f"oeis-c90000{i}"
+            evs.append({"ts_epoch": now - 100 + i * 20, "worker": "b", "kind": "claim", "target": pid})
+            evs.append({"ts_epoch": now - 95 + i * 20, "worker": "b", "kind": "handoff", "target": pid})
+            evs.append({"ts_epoch": now - 94 + i * 20, "worker": "b", "kind": "claim_release", "target": pid})
+        ev_file.write_text("\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8")
+
+        rep = overseer.run_audit(
+            self.cfg,
+            window_minutes=20,
+            read_only=True,
+            pool_status={
+                "pools": [
+                    {
+                        "name": "codex",
+                        "mode": "cli_dispatch",
+                        "workers": [
+                            {"worker": "a", "running": True},
+                            {"worker": "b", "running": True},
+                        ],
+                    }
+                ]
+            },
+        )
+        by_w = {w["worker"]: w for w in rep["workers"]}
+        self.assertEqual(by_w["a"]["window_stats"]["quick_releases"], 5)
+        self.assertTrue(any(f.startswith("CLAIM_SHOPPING_CHURN (5") for f in by_w["a"]["flags"]), by_w["a"]["flags"])
+        self.assertEqual(by_w["b"]["window_stats"]["quick_releases"], 0)
+        self.assertFalse(any(f.startswith("CLAIM_SHOPPING_CHURN") for f in by_w["b"]["flags"]), by_w["b"]["flags"])
+
+        # Hygiene nudge sends 1 urgent Maildir advisory and respects 30m cooldown
+        st: dict[str, object] = {}
+        first = hygiene._nudge_claim_shopping_workers(self.cfg, audit_report=rep, now=now, state=st)
+        self.assertEqual(first, ["a"])
+        msgs = read_inbox(self.cfg, "a", unread_only=True)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("STOP off-queue scanning", msgs[0]["message"])
+        second = hygiene._nudge_claim_shopping_workers(self.cfg, audit_report=rep, now=now + 60.0, state=st)
+        self.assertEqual(second, [])
+        third = hygiene._nudge_claim_shopping_workers(self.cfg, audit_report=rep, now=now + 1801.0, state=st)
+        self.assertEqual(third, ["a"])
+
 
 if __name__ == "__main__":
     unittest.main()

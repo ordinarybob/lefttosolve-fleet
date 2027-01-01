@@ -3049,6 +3049,9 @@ def run_audit(
     checks_pass_1h_by_worker: dict[str, int] = {}
     checks_total_by_worker: dict[str, int] = {}
     checks_pass_total_by_worker: dict[str, int] = {}
+    quick_releases_by_worker: dict[str, int] = {}
+    latest_claim_by_wp: dict[tuple[str, str], float] = {}
+    handed_off_wp: set[tuple[str, str]] = set()
     total_checks_1h = 0
     pass_checks_1h = 0
     cutoff_1h = now - 3600.0
@@ -3063,6 +3066,32 @@ def run_audit(
         if ts_ep is None:
             continue
         kind = str(ev.get("kind") or "")
+        ev_pid = clean_problem_id(str(ev.get("problem") or ev.get("problem_id") or ev.get("target") or ""))
+        if kind == "claim" and ev_pid:
+            wp_key = (ew, ev_pid)
+            latest_claim_by_wp[wp_key] = ts_ep
+            handed_off_wp.discard(wp_key)
+        elif kind in ("handoff", "atomic_handoff", "submit_ok", "atomic_submit_ok"):
+            if ev_pid:
+                handed_off_wp.add((ew, ev_pid))
+            raw_items = ev.get("items")
+            if isinstance(raw_items, list):
+                for raw_it in raw_items:
+                    cand = (
+                        str(raw_it.get("problem") or raw_it.get("problem_id") or "")
+                        if isinstance(raw_it, dict)
+                        else str(raw_it or "")
+                    )
+                    cp = clean_problem_id(cand)
+                    if cp:
+                        handed_off_wp.add((ew, cp))
+        elif kind == "claim_release" and ev_pid and ts_ep >= since:
+            wp_key = (ew, ev_pid)
+            claim_ts = latest_claim_by_wp.get(wp_key)
+            if claim_ts is not None and 0.0 <= (ts_ep - claim_ts) < 30.0 and wp_key not in handed_off_wp:
+                quick_releases_by_worker[ew] = quick_releases_by_worker.get(ew, 0) + 1
+            latest_claim_by_wp.pop(wp_key, None)
+            handed_off_wp.discard(wp_key)
         if kind == "compile":
             checks_total_by_worker[ew] = checks_total_by_worker.get(ew, 0) + 1
             is_ok_check = _safe_int(ev.get("rc", 0), 0) == 0
@@ -3347,6 +3376,10 @@ def run_audit(
         ):
             flags.append("ZERO_COMPILE_SHOPPING")
 
+        quick_releases = int(quick_releases_by_worker.get(w, 0))
+        if not is_cooling and not is_halted and not w_is_stopped and quick_releases >= 5:
+            flags.append(f"CLAIM_SHOPPING_CHURN ({quick_releases} <30s releases in {window_minutes}m)")
+
         if len(compile_fails) >= 6 and len(handoffs) == 0:
             flags.append(f"HIGH_COMPILE_RETRY_BURN ({len(compile_fails)} failed compiles)")
 
@@ -3460,6 +3493,7 @@ def run_audit(
                     "checks_total": checks_total_by_worker.get(w, 0),
                     "checks_pass_total": checks_pass_total_by_worker.get(w, 0),
                     "handoff": len(handoffs),
+                    "quick_releases": quick_releases,
                     "raced_mid_flight": len(raced_mid),
                     "submit_fail": len(submit_fails),
                 },

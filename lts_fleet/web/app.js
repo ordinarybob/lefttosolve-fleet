@@ -3680,7 +3680,9 @@
               : isStoppedCli || isWorkerCooling || isPaused || fleetBlockedExt || !hasEverRun
                 ? `<span class="muted">&mdash;</span>`
                 : cliRunning
-                  ? `<span class="muted">Screening queue&hellip;</span>`
+                  ? w.active_compile_slot
+                    ? `<span class="mono solver-problem-id" title="${esc(w.active_compile_file || "Compiling")}">${esc(w.active_compile_file || "Compiling…")}</span> <span class="muted small">(unclaimed)</span>`
+                    : `<span class="muted">Screening queue&hellip;</span>`
                   : `<span class="muted">none</span>`;
 
             const wVel = w.verified_solves_per_hour || {};

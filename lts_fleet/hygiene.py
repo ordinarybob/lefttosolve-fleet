@@ -162,6 +162,7 @@ _PERSISTED_STATE_KEYS: tuple[str, ...] = (
     "emitted_refusal_sessions",
     "submitter_auto_bounces",
     "last_auto_tier_epoch",
+    "last_shopping_nudge",
 )
 _PERSISTED_DICT_KEYS: frozenset[str] = frozenset(
     {
@@ -176,6 +177,7 @@ _PERSISTED_DICT_KEYS: frozenset[str] = frozenset(
         "codex_auth_sync_failed",
         "emitted_refusal_sessions",
         "submitter_auto_bounces",
+        "last_shopping_nudge",
     }
 )
 _URL_QUERY_SECRET_RE = re.compile(
@@ -2270,7 +2272,7 @@ def _worker_hung_silent_sec(
             from . import transcript_feed
 
             matched, _stats = transcript_feed._match_claude_session(
-                str(cfg.paths.root),
+                transcript_feed._canonical_path(str(cfg.paths.root)),
                 role="solver",
                 worker=wid,
             )
@@ -4115,6 +4117,7 @@ def _recover_wedged_submitters(
     return recovered
 
 
+_CLAIM_SHOPPING_NUDGE_COOLDOWN_SEC = 1800.0
 _AUTO_TIER_INTERVAL_SEC = 900.0
 _AUTO_TIER_MIN_ACTIVE_HRS = 1.5
 _AUTO_TIER_HYSTERESIS_SEC = 5400.0
@@ -4135,6 +4138,66 @@ def _is_reduction_churn(proofs_4h: int, reds_4h: int, proofs_total: int, reds_to
     return (reds_4h >= 4 and reds_4h >= proofs_4h * 0.85) or (
         proofs_4h < 4 and reds_total >= 10 and reds_total >= proofs_total * 0.75
     )
+
+
+def _nudge_claim_shopping_workers(
+    cfg: FleetConfig,
+    *,
+    audit_report: dict[str, Any] | None,
+    now: float,
+    state: dict[str, Any] | None,
+    halt: dict[str, Any] | None = None,
+) -> list[str]:
+    """Send cooldown-guarded urgent inbox advisories to workers churning <30s claim/release loops."""
+    eff_halt = halt if isinstance(halt, dict) else (audit_report.get("halt") if isinstance(audit_report, dict) else {})
+    if isinstance(eff_halt, dict) and (
+        eff_halt.get("paused") or eff_halt.get("project_paused") or eff_halt.get("blocked_external")
+    ):
+        return []
+    workers = audit_report.get("workers") if isinstance(audit_report, dict) else None
+    if not isinstance(workers, list) or not workers:
+        return []
+    last_map: dict[str, Any] = {}
+    if state is not None:
+        raw_map = state.get("last_shopping_nudge")
+        if not isinstance(raw_map, dict):
+            raw_map = {}
+            state["last_shopping_nudge"] = raw_map
+        last_map = raw_map
+    msg = (
+        "STOP off-queue scanning and rapid <30s claim/release churn. Do NOT run batch sweepers "
+        "(vacrun/vacuous_scan/finscan) or sleep-poll background scripts. Pick ONE unclaimed target "
+        "from fleet_next_targets, call fleet_claim BEFORE benchmarking or generating certificates, "
+        "open its .lean file, and work systematically to compile a proof, structural reduction, or --rescue helper."
+    )
+    nudged: list[str] = []
+    for entry in workers:
+        if not isinstance(entry, dict):
+            continue
+        w = str(entry.get("worker") or "").strip().lower()
+        if not w:
+            continue
+        flags = entry.get("flags") or []
+        if not any(isinstance(f, str) and f.startswith("CLAIM_SHOPPING_CHURN") for f in flags):
+            continue
+        last_ts = _finite_float(last_map.get(w), 0.0, min_value=0.0)
+        if last_ts > 0.0 and (now - last_ts) < _CLAIM_SHOPPING_NUDGE_COOLDOWN_SEC:
+            continue
+        if _maildir_has_link(cfg, w):
+            continue
+        post_inbox_message(cfg, w, msg, sender="hygiene", severity="urgent")
+        last_map[w] = round(now, 2)
+        quick_n = int(_finite_float((entry.get("window_stats") or {}).get("quick_releases"), 0.0, min_value=0.0))
+        log_event(
+            cfg,
+            "hygiene",
+            "hygiene_claim_shopping_nudge",
+            touch_hb=False,
+            target_worker=w,
+            quick_releases=quick_n,
+        )
+        nudged.append(w)
+    return nudged
 
 
 def _reconcile_auto_tier_routing(
@@ -5638,6 +5701,18 @@ def run_hygiene_tick(
             )
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "auto_tier_routing", exc)
+
+        claim_shopping_nudged: list[str] = []
+        try:
+            claim_shopping_nudged = _nudge_claim_shopping_workers(
+                cfg,
+                audit_report=audit_report,
+                now=now,
+                state=st,
+                halt=audit_halt,
+            )
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "claim_shopping_nudge", exc)
 
         tick_ts = utc_now_iso()
         cfg_version = _config_version_hash(cfg)

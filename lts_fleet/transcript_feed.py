@@ -92,7 +92,7 @@ _GEMINI_RECOVERY_MAX_PROBES = 4000
 _TOOL_CMD_MAX_LINES = 20
 _TOOL_CMD_MAX_CHARS = 2000
 _CODEX_SCAN_LIMIT = 40
-_CLAUDE_SCAN_LIMIT = 20
+_CLAUDE_SCAN_LIMIT = 48
 _CLAUDE_PROJECT_DIR_LIMIT = 40
 _ANTIGRAVITY_SCAN_LIMIT = 15
 _GEMINI_SCAN_LIMIT = 10
@@ -140,6 +140,9 @@ _SOLVER_PROMPT_RE = re.compile(
     r"|ready-to-paste\s+prompt\s+for\s+solver\s+[`'\"]?[a-z0-9][a-z0-9_-]*[`'\"]?"
     r"|generated\s+by\s+[`'\"]?lts-fleet\s+prompts[`'\"]?\s+for\s+worker\s+[`'\"]?[a-z0-9][a-z0-9_-]*[`'\"]?"
     r"|you\s+are\s+\*{0,2}solver\s+[`'\"]?[a-z0-9][a-z0-9_-]*[`'\"]?\*{0,2}"
+    r"|run\s+as\s+solver\s+worker\s+[`'\"]?[a-z0-9][a-z0-9_-]*[`'\"]?(?![a-z0-9_-])"
+    r"|fetch\s+mcp\s+prompt\s+[`'\"]?solver-[a-z0-9][a-z0-9_-]*[`'\"]?(?![a-z0-9_-])"
+    r"|read\s+[`'\"]?[^`'\"]*prompts[/\\]+ready[/\\]+solver-[a-z0-9][a-z0-9_-]*\.md\b"
     r"|\brole\s*=\s*solver\b"
     r"|\blts_role[\"'=:\s]+solver\b"
     r")",
@@ -157,9 +160,21 @@ _OVERSEER_PROMPT_RE = re.compile(
     re.I,
 )
 _EXPLICIT_SOLVER_ID_RE = re.compile(
-    r"(?:ready-to-paste\s+prompt\s+for\s+solver|you\s+are\s+\*{0,2}solver)\s+[`'\"]?([a-z0-9][a-z0-9_-]*)[`'\"]?",
+    r"(?:ready-to-paste\s+prompt\s+for\s+solver|you\s+are\s+\*{0,2}solver|run\s+as\s+solver\s+worker)\s+[`'\"]?([a-z0-9][a-z0-9_-]*)[`'\"]?(?![a-z0-9_-])"
+    r"|prompts[/\\]+ready[/\\]+solver-([a-z0-9][a-z0-9_-]*)\.md\b"
+    r"|fetch\s+mcp\s+prompt\s+[`'\"]?solver-([a-z0-9][a-z0-9_-]*)[`'\"]?(?![a-z0-9_-])",
     re.I,
 )
+
+
+def _extract_explicit_solver_id(txt: str) -> str:
+    m_exp = _EXPLICIT_SOLVER_ID_RE.search(txt)
+    if not m_exp:
+        return ""
+    for grp in m_exp.groups():
+        if grp:
+            return grp.lower()
+    return ""
 
 _MATCH_CACHE_TTL_SEC = 10.0
 _MATCH_CACHE_MAX_ENTRIES = 128
@@ -1720,9 +1735,9 @@ def _matches_role(head_low: str, *, role: str, worker: str = "") -> bool:
     w_low = str(worker or "").strip().lower()
     if not w_low:
         return False
-    m_exp = _EXPLICIT_SOLVER_ID_RE.search(txt)
-    own_identity = bool(m_exp and m_exp.group(1).lower() == w_low)
-    if m_exp and not own_identity:
+    exp_id = _extract_explicit_solver_id(txt)
+    own_identity = bool(exp_id and exp_id == w_low)
+    if exp_id and not own_identity:
         return False
     if _OVERSEER_PROMPT_RE.search(txt) and not own_identity:
         return False
@@ -1806,6 +1821,7 @@ def _match_codex_session(
     worker: str,
     workspace_root: Path | None = None,
 ) -> tuple[tuple[str, Path] | None, dict[str, Any]]:
+    ws_key = _canonical_path(ws_key) or ws_key
     fleet_roots: list[Path] = []
     if workspace_root is not None:
         fleet_roots.append(Path(workspace_root) / ".codex_fleet" / "sessions")
@@ -1922,8 +1938,8 @@ def _scan_claude_project_files(roots: list[Path], ws_key: str = "") -> list[tupl
             continue
     proj_dirs.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
-    files: list[tuple[float, int, Path]] = []
-    for _, _, pdir in proj_dirs[:_CLAUDE_PROJECT_DIR_LIMIT]:
+    ranked_files: list[tuple[int, float, int, Path]] = []
+    for ws_match, _, pdir in proj_dirs[:_CLAUDE_PROJECT_DIR_LIMIT]:
         try:
             for fp in pdir.glob("*.jsonl"):
                 if fp.name.lower().startswith("agent-"):
@@ -1931,10 +1947,11 @@ def _scan_claude_project_files(roots: list[Path], ws_key: str = "") -> list[tupl
                 st = _safe_stat_reg_file(fp)
                 if st is None:
                     continue
-                files.append((float(st.st_mtime), int(st.st_size), fp))
+                ranked_files.append((ws_match, float(st.st_mtime), int(st.st_size), fp))
         except OSError:
             continue
-    files.sort(key=lambda item: item[0], reverse=True)
+    ranked_files.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    files: list[tuple[float, int, Path]] = [(mt, sz, fp) for _, mt, sz, fp in ranked_files]
 
     with _MATCH_CACHE_LOCK:
         expired = [k for k, v in _CLAUDE_SCAN_CACHE.items() if (now - v[0]) >= _CLAUDE_SCAN_CACHE_TTL_SEC]
@@ -1953,6 +1970,7 @@ def _match_claude_session(
     role: str,
     worker: str,
 ) -> tuple[tuple[str, Path] | None, dict[str, Any]]:
+    ws_key = _canonical_path(ws_key) or ws_key
     cands: list[Path] = []
     cl_home = os.environ.get("CLAUDE_CONFIG_DIR")
     if cl_home:
@@ -2004,6 +2022,7 @@ def _match_antigravity_session(
     role: str,
     worker: str,
 ) -> tuple[tuple[str, Path] | None, dict[str, Any]]:
+    ws_key = _canonical_path(ws_key) or ws_key
     gemini_dir = Path.home() / ".gemini"
     agy_dir = gemini_dir / "antigravity"
     root = agy_dir / "brain"
@@ -2092,6 +2111,7 @@ def _match_gemini_cli_session(
     role: str,
     worker: str,
 ) -> tuple[tuple[str, Path] | None, dict[str, Any]]:
+    ws_key = _canonical_path(ws_key) or ws_key
     gemini_dir = Path.home() / ".gemini"
     root = gemini_dir / "tmp"
     empty_stats = {

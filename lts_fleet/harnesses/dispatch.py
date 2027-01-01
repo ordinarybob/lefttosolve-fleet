@@ -1604,7 +1604,7 @@ def _detect_claude_session_model_effort(
         from .. import transcript_feed
 
         matched, _stats = transcript_feed._match_claude_session(
-            str(cfg.paths.root),
+            transcript_feed._canonical_path(str(cfg.paths.root)),
             role=role,
             worker=worker,
         )
@@ -2202,7 +2202,7 @@ def build_worker_launch_bundle(cfg: FleetConfig, worker: str) -> dict[str, Any]:
         "NEVER address a user, NEVER ask for permission or offer interactive options, and NEVER exit early with a summary or 'waiting' timer while unpaused. "
         f"Read `{prompt_file}` (or fetch MCP prompt `{mcp_prompt_name}` from `{MCP_SERVER_NAME}`) "
         f"and run as solver worker `{w}` (pool `{pool_name}`, tier `{tier}`, isolated directory `{workdir}`) using `lts-fleet` tools. "
-        "NEVER write a background polling/watcher/sleep script or `seen.txt` preview-rejector, and NEVER reject targets from 160-character `discover` previews without opening the real `.lean` file. "
+        "NEVER write or copy catalog-wide target scanners, batch claim/release scripts, background polling/watcher/sleep scripts, or `seen.txt` preview-rejectors; NEVER reject targets from 160-character `discover` previews without opening the real `.lean` file; and ALWAYS call `fleet_claim` before running scratch micro-benchmarks or generating certificates for a target. "
         "Keep claiming, compiling, and handing off continuously in a loop while unpaused: stay in your own shard first (only widen to `--top 40` if your top 10 are claimed), pick an unclaimed leaf or root, open its real `.lean` file, and run `fleet_compile` within 5 minutes. "
         "If a problem does not close in one shot, DO NOT abandon the queue or declare supply exhausted — write a genuine structural multi-lemma reduction (`R1` + `H1..Hk` via `atomic-submit`) or prove and save compiled helper lemmas with `--rescue` (just like every other active solver on this queue). "
         "NEVER publish `POOL_DRY`, `SUPPLY_EXHAUSTED`, or `QUEUE_EXHAUSTED`, NEVER echo other workers' bus complaints, and NEVER exit early while open targets remain."
