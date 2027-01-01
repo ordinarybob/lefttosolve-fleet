@@ -2528,7 +2528,7 @@ def redact_url_userinfo(val: str) -> str:
     return _URL_USERINFO_RE.sub(r"\1<redacted>@", val)
 
 
-def redact_text_secrets(text: str, *, redact_paths: bool = False) -> str:
+def redact_text_secrets(text: str, *, redact_paths: bool = False, redact_win_paths: bool = True) -> str:
     """Scrub URL userinfo/query secrets, headers, CLI secret flags, env assignments, tokens, PEM keys, and user paths."""
     if not isinstance(text, str):
         text = "" if text is None else str(text)
@@ -2546,7 +2546,8 @@ def redact_text_secrets(text: str, *, redact_paths: bool = False) -> str:
     out = _CLI_TOKEN_FLAG_RE.sub(_replace_preserving_quote, out)
     out = _ENV_ASSIGN_SECRET_RE.sub(_replace_preserving_quote, out)
     out = _TEXT_SECRET_TOKEN_RE.sub(REDACTED_SENTINEL, out)
-    out = _WIN_USERS_PATH_RE.sub(rf"\1{REDACTED_SENTINEL}", out)
+    if redact_win_paths:
+        out = _WIN_USERS_PATH_RE.sub(rf"\1{REDACTED_SENTINEL}", out)
     if redact_paths:
         out = _POSIX_HOME_PATH_RE.sub(rf"\1{REDACTED_SENTINEL}", out)
     return out
@@ -2574,15 +2575,16 @@ def sanitize_error_for_client(exc_or_msg: Any, *, max_len: int = 240) -> str:
     return cleaned[: limit - 3].rstrip() + "..."
 
 
-def redact_mapping(obj: Any, *, mark_has_secret: bool = False) -> Any:
+def redact_mapping(obj: Any, *, mark_has_secret: bool = False, preserve_paths: bool = False) -> Any:
     """Recursively copy and redact secret keys, key strings, text secrets, and unknown objects."""
+    redact_win_paths = not preserve_paths
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         saw_token = False
         token_non_empty = False
         for k, v in obj.items():
             ks_raw = str(k)
-            ks = redact_text_secrets(ks_raw)
+            ks = redact_text_secrets(ks_raw, redact_win_paths=redact_win_paths)
             low = ks_raw.lower()
             if not low.startswith("has_") and _SECRET_MAPPING_KEY_RE.search(ks_raw):
                 non_empty = bool(v.strip()) if isinstance(v, str) else bool(v)
@@ -2591,21 +2593,31 @@ def redact_mapping(obj: Any, *, mark_has_secret: bool = False) -> Any:
                     saw_token = True
                     token_non_empty = token_non_empty or non_empty
             else:
-                out[ks] = redact_mapping(v, mark_has_secret=mark_has_secret)
+                out[ks] = redact_mapping(
+                    v, mark_has_secret=mark_has_secret, preserve_paths=preserve_paths
+                )
         if mark_has_secret and saw_token:
             out["has_token"] = token_non_empty
         return out
     if isinstance(obj, list):
-        return [redact_mapping(item, mark_has_secret=mark_has_secret) for item in obj]
+        return [
+            redact_mapping(item, mark_has_secret=mark_has_secret, preserve_paths=preserve_paths)
+            for item in obj
+        ]
     if isinstance(obj, tuple):
-        return tuple(redact_mapping(item, mark_has_secret=mark_has_secret) for item in obj)
+        return tuple(
+            redact_mapping(item, mark_has_secret=mark_has_secret, preserve_paths=preserve_paths)
+            for item in obj
+        )
     if isinstance(obj, str):
-        return redact_text_secrets(obj)
+        return redact_text_secrets(obj, redact_win_paths=redact_win_paths)
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if isinstance(obj, (bytes, bytearray)):
-        return redact_text_secrets(bytes(obj).decode("utf-8", errors="replace"))
-    return redact_text_secrets(str(obj))
+        return redact_text_secrets(
+            bytes(obj).decode("utf-8", errors="replace"), redact_win_paths=redact_win_paths
+        )
+    return redact_text_secrets(str(obj), redact_win_paths=redact_win_paths)
 
 
 def _trusted_plugins_file() -> Path:

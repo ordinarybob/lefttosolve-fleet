@@ -1091,6 +1091,78 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                 self.assertEqual(reset_res["ui_prefs"]["overview_layout"], {})
                 self.assertEqual(reset_res["ui_prefs"]["saved_overview_layout"], sl)
 
+    def test_settings_roundtrip_preserves_windows_ssh_key_path_and_blocks_redacted_placeholder(self) -> None:
+        from unittest import mock
+        from lts_fleet.config import REDACTED_SENTINEL, redact_text_secrets
+        from lts_fleet.service import FleetService
+
+        real_key = r"C:\Users\alice\.ssh\oma_lefttosolve_ed25519"
+        redacted_key = r"C:\Users\[REDACTED]\.ssh\oma_lefttosolve_ed25519"
+        self.assertEqual(redact_text_secrets(r"C:\Users\alice\secret"), r"C:\Users\[REDACTED]\secret")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.data["submission"] = {
+                **(cfg.data.get("submission") or {}),
+                "mode": "site",
+                "ssh_key_path": real_key,
+            }
+            cfg.data["backend"] = {
+                "provider": "http",
+                "fallback_local": False,
+                "nodes": [
+                    {
+                        "id": "n1",
+                        "transport": "http",
+                        "url": "https://checker.example.com:8790",
+                        "token": "super-secret-token-value",
+                    }
+                ],
+                "options": {},
+            }
+            cfg.config_path.write_text(json.dumps(cfg.data, indent=2), encoding="utf-8")
+
+            svc = FleetService(config_path=cfg.config_path, run_recovery=False)
+            with mock.patch("lts_fleet.service.daemon_status", return_value={"running_total": 0, "daemons": []}), \
+                 mock.patch("lts_fleet.service.discover_harness_models", return_value={}):
+                got = svc.get_settings()
+                self.assertEqual(got["config"]["submission"]["ssh_key_path"], real_key)
+                self.assertEqual(got["config"]["backend"]["nodes"][0]["token"], REDACTED_SENTINEL)
+                self.assertTrue(got["config"]["backend"]["nodes"][0]["has_token"])
+
+                # Legacy stale tab saving matching [REDACTED] path must restore real path on disk
+                res_restore = svc.save_settings(
+                    {"schema_version": 2, "submission": {"ssh_key_path": redacted_key}},
+                    auto_regen_prompts=False,
+                )
+                self.assertTrue(res_restore["ok"], res_restore)
+                self.assertEqual(res_restore["config"]["submission"]["ssh_key_path"], real_key)
+                on_disk = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+                self.assertEqual(on_disk["submission"]["ssh_key_path"], real_key)
+
+                # Unmatched [REDACTED] path must be rejected
+                res_bad = svc.save_settings(
+                    {
+                        "schema_version": 2,
+                        "submission": {"ssh_key_path": r"C:\Users\[REDACTED]\.ssh\other_key"},
+                    },
+                    auto_regen_prompts=False,
+                )
+                self.assertFalse(res_bad["ok"])
+                self.assertIn("submission.ssh_key_path", res_bad["errors"])
+
+                # Corrupted on-disk [REDACTED] path must NOT silently restore itself
+                corrupted = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+                corrupted["submission"]["ssh_key_path"] = redacted_key
+                cfg.config_path.write_text(json.dumps(corrupted, indent=2), encoding="utf-8")
+                res_corrupt = svc.save_settings(
+                    {"schema_version": 2, "submission": {"ssh_key_path": redacted_key}},
+                    auto_regen_prompts=False,
+                )
+                self.assertFalse(res_corrupt["ok"])
+                self.assertIn("submission.ssh_key_path", res_corrupt["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()

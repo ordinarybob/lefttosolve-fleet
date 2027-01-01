@@ -692,6 +692,19 @@ def _restore_secret_fields(new_dict: dict[str, Any], old_dict: dict[str, Any] | 
     return out
 
 
+def _restore_or_reject_redacted_path(val: str, prev_val: Any, fkey: str) -> str:
+    """Restore a legacy `[REDACTED]` Windows user path if it matches the stored path, else reject it."""
+    if not isinstance(val, str) or REDACTED_SENTINEL not in val:
+        return val
+    prev_s = prev_val.strip() if isinstance(prev_val, str) else ""
+    if prev_s and REDACTED_SENTINEL not in prev_s and redact_text_secrets(prev_s) == val.strip():
+        return prev_s
+    raise ValueError(
+        f"{fkey} contains redacted placeholder '{REDACTED_SENTINEL}'; "
+        "enter the real filesystem path."
+    )
+
+
 def _validate_ssh_host_val(raw_host: Any, field: str) -> str:
     if not isinstance(raw_host, str) or not raw_host.strip():
         raise ValueError(f"{field} must be a non-empty string.")
@@ -992,6 +1005,7 @@ def _validate_bounded_section(
                 cleaned = _clean_path_str(val, fkey, errors)
                 if fkey not in errors and cleaned:
                     try:
+                        cleaned = _restore_or_reject_redacted_path(cleaned, sec_out.get(field), fkey)
                         cleaned = _validate_ssh_identity_file_val(cleaned, fkey, workspace_root=workspace_root)
                     except ValueError as exc:
                         errors[fkey] = str(exc)
@@ -1782,15 +1796,24 @@ def validate_settings_payload(
                                     norm_node["port"] = _validate_ssh_port_val(
                                         norm_node["port"], f"backend.nodes[{idx}].port"
                                     )
+                                prev_node = cur_nodes_by_id.get(nid) if isinstance(cur_nodes_by_id.get(nid), dict) else {}
                                 if "identity_file" in norm_node and norm_node["identity_file"] is not None:
                                     norm_node["identity_file"] = _validate_ssh_identity_file_val(
-                                        norm_node["identity_file"],
+                                        _restore_or_reject_redacted_path(
+                                            norm_node["identity_file"],
+                                            prev_node.get("identity_file"),
+                                            f"backend.nodes[{idx}].identity_file",
+                                        ),
                                         f"backend.nodes[{idx}].identity_file",
                                         workspace_root=workspace_root,
                                     )
                                 if "ssh_key_path" in norm_node and norm_node["ssh_key_path"] is not None:
                                     norm_node["ssh_key_path"] = _validate_ssh_identity_file_val(
-                                        norm_node["ssh_key_path"],
+                                        _restore_or_reject_redacted_path(
+                                            norm_node["ssh_key_path"],
+                                            prev_node.get("ssh_key_path"),
+                                            f"backend.nodes[{idx}].ssh_key_path",
+                                        ),
                                         f"backend.nodes[{idx}].ssh_key_path",
                                         workspace_root=workspace_root,
                                     )
@@ -1853,13 +1876,21 @@ def validate_settings_payload(
                             norm_opts["port"] = _validate_ssh_port_val(norm_opts["port"], "backend.options.port")
                         if "identity_file" in norm_opts and norm_opts["identity_file"] is not None:
                             norm_opts["identity_file"] = _validate_ssh_identity_file_val(
-                                norm_opts["identity_file"],
+                                _restore_or_reject_redacted_path(
+                                    norm_opts["identity_file"],
+                                    cur_opts.get("identity_file"),
+                                    "backend.options.identity_file",
+                                ),
                                 "backend.options.identity_file",
                                 workspace_root=workspace_root,
                             )
                         if "ssh_key_path" in norm_opts and norm_opts["ssh_key_path"] is not None:
                             norm_opts["ssh_key_path"] = _validate_ssh_identity_file_val(
-                                norm_opts["ssh_key_path"],
+                                _restore_or_reject_redacted_path(
+                                    norm_opts["ssh_key_path"],
+                                    cur_opts.get("ssh_key_path"),
+                                    "backend.options.ssh_key_path",
+                                ),
                                 "backend.options.ssh_key_path",
                                 workspace_root=workspace_root,
                             )
@@ -1887,6 +1918,12 @@ def validate_settings_payload(
                     fkey = f"tools.{key}"
                     val = _clean_path_str(tools_in[key], fkey, errors)
                     if fkey not in errors:
+                        if val:
+                            try:
+                                val = _restore_or_reject_redacted_path(val, cur_tools.get(key), fkey)
+                            except ValueError as exc:
+                                errors[fkey] = str(exc)
+                                continue
                         if not val and key in ("git_bin", "gh_bin", "curl_bin"):
                             val = str(DEFAULT_CONFIG["tools"][key])
                         if val:
@@ -5012,7 +5049,7 @@ class FleetService:
             "elan_home": effective_elan_home,
             "lake_path": lake_path,
             "elan_override_error": elan_override_error,
-            "backend": redact_mapping(be_cfg, mark_has_secret=True),
+            "backend": redact_mapping(be_cfg, mark_has_secret=True, preserve_paths=True),
             "backend_health": cached_be_health,
             "github_handle": cfg.github_handle,
             "aggressiveness": cfg.aggressiveness,
@@ -6617,7 +6654,7 @@ class FleetService:
             "env_overrides": _active_env_overrides(),
             "has_config": has_config,
             "initialized": _workspace_is_initialized(cfg),
-            "config": redact_mapping(cfg.data, mark_has_secret=True),
+            "config": redact_mapping(cfg.data, mark_has_secret=True, preserve_paths=True),
             "defaults": copy.deepcopy(DEFAULT_CONFIG),
             "valid_harnesses": list(VALID_HARNESSES),
             "valid_pool_efforts": list(VALID_POOL_EFFORTS),
@@ -6748,7 +6785,7 @@ class FleetService:
                         "project_paused": bool(disk_halt.get("project_paused", False)),
                         "blocked_external": bool(disk_halt.get("blocked_external", False)),
                         "removed_running_overseers": [],
-                        "config": redact_mapping(validated, mark_has_secret=True),
+                        "config": redact_mapping(validated, mark_has_secret=True, preserve_paths=True),
                         "config_version": noop_cfg_ver,
                         "env_overrides": _active_env_overrides(),
                         "budget": budget.to_dict(),
@@ -7079,7 +7116,7 @@ class FleetService:
             "project_paused": disk_project_paused,
             "blocked_external": disk_blocked_external,
             "removed_running_overseers": removed_running_overseers,
-            "config": redact_mapping(cfg.data, mark_has_secret=True),
+            "config": redact_mapping(cfg.data, mark_has_secret=True, preserve_paths=True),
             "config_version": new_cfg_ver,
             "env_overrides": _active_env_overrides(),
             "budget": budget.to_dict(),
