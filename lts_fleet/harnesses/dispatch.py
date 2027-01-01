@@ -140,10 +140,10 @@ _DISPATCH_LOCK_TIMEOUT_SEC = 15.0
 _STARTUP_STABILITY_SEC = 0.35
 _MAX_BACKOFF_SEC = 3600
 _LIVE_LOG_KEEP_TAIL_BYTES = 16384
-_SESSION_HEADER_MAX_SCAN_BYTES = 1024 * 1024  # 1 MiB cap on backward banner scan
+_SESSION_HEADER_MAX_SCAN_BYTES = 16 * 1024 * 1024  # 16 MiB cap on backward banner scan
 _SESSION_HEADER_CACHE_MAX = 64
 _SESSION_HEADER_CACHE_LOCK = threading.Lock()
-_SESSION_HEADER_CACHE: dict[str, tuple[int, int, tuple[str, ...]]] = {}
+_SESSION_HEADER_CACHE: dict[tuple[str, int | None], tuple[int, int, int, tuple[str, ...]]] = {}
 _LAST_SPAWN_OFFSET = threading.local()
 _CODEX_NEGATIVE_FLAG_TTL_SEC = 60.0
 _UNSET: Any = object()
@@ -1495,7 +1495,13 @@ def _find_latest_banner_offset(buf: bytes) -> int:
     return best
 
 
-def _read_latest_session_header(log_path: Path, *, max_scan_bytes: int = 512 * 1024, header_bytes: int = 65536) -> list[str]:
+def _read_latest_session_header(
+    log_path: Path,
+    *,
+    max_scan_bytes: int = 512 * 1024,
+    header_bytes: int = 65536,
+    min_offset: int | None = None,
+) -> list[str]:
     """Read up to 60 lines from the start of the most recent pool or overseer session block in `log_path`."""
     if not log_path.is_file() or is_link_or_junction(log_path):
         return []
@@ -1504,48 +1510,81 @@ def _read_latest_session_header(log_path: Path, *, max_scan_bytes: int = 512 * 1
         size = int(st.st_size)
         if size <= 0:
             return []
-        cache_key = os.path.normcase(os.path.normpath(str(log_path)))
+        valid_min_offset = (
+            min_offset
+            if (isinstance(min_offset, int) and not isinstance(min_offset, bool) and 0 <= min_offset < size)
+            else None
+        )
+        norm_path = os.path.normcase(os.path.normpath(str(log_path)))
+        cache_key = (norm_path, valid_min_offset)
         mtime_ns = int(st.st_mtime_ns)
         with _SESSION_HEADER_CACHE_LOCK:
             cached = _SESSION_HEADER_CACHE.get(cache_key)
             if cached is not None and cached[0] == size and cached[1] == mtime_ns:
-                return list(cached[2])
+                return list(cached[3])
+        step = 131072
+        overlap = max(len(m) for m in _SESSION_BANNERS) + 64
         scan_cap = min(_SESSION_HEADER_MAX_SCAN_BYTES, size)
+
+        def _scan_backward(fh: Any, floor_pos: int, end_pos: int) -> int:
+            pos = end_pos
+            while pos > floor_pos:
+                start = max(floor_pos, pos - step)
+                read_len = min(end_pos - start, step + overlap)
+                fh.seek(start)
+                blk = fh.read(read_len)
+                found = _find_latest_banner_offset(blk)
+                if found >= 0:
+                    return start + found
+                if start == floor_pos:
+                    break
+                pos = start
+            return -1
+
+        def _store_cache(banner_pos_val: int, lines_val: tuple[str, ...]) -> None:
+            with _SESSION_HEADER_CACHE_LOCK:
+                if len(_SESSION_HEADER_CACHE) >= _SESSION_HEADER_CACHE_MAX:
+                    _SESSION_HEADER_CACHE.clear()
+                _SESSION_HEADER_CACHE[cache_key] = (size, mtime_ns, banner_pos_val, lines_val)
+
         with log_path.open("rb") as fh:
             banner_pos = -1
-            if size <= max_scan_bytes:
+            if cached is not None and size > cached[0] and cached[2] >= 0:
+                cached_size, _, cached_banner_pos, cached_lines = cached
+                inc_floor = max(valid_min_offset or 0, cached_size - overlap)
+                newer_pos = _scan_backward(fh, inc_floor, size)
+                if newer_pos >= 0:
+                    banner_pos = newer_pos
+                elif cached_size - cached_banner_pos >= header_bytes:
+                    _store_cache(cached_banner_pos, cached_lines)
+                    return list(cached_lines)
+                else:
+                    banner_pos = cached_banner_pos
+                fh.seek(banner_pos)
+                chunk = fh.read(header_bytes)
+            elif size <= max_scan_bytes and valid_min_offset is None:
                 buf = fh.read()
                 banner_pos = _find_latest_banner_offset(buf)
                 chunk = buf[banner_pos : banner_pos + header_bytes] if banner_pos >= 0 else buf[:header_bytes]
             else:
-                # Scan backward in overlapping 128 KiB chunks capped at 1 MiB total.
-                step = 131072
-                overlap = max(len(m) for m in _SESSION_BANNERS) + 64
-                pos = size
-                floor = max(0, size - scan_cap)
-                while pos > floor:
-                    start = max(floor, pos - step)
-                    read_len = min(size - start, step + overlap)
-                    fh.seek(start)
-                    blk = fh.read(read_len)
-                    found = _find_latest_banner_offset(blk)
-                    if found >= 0:
-                        banner_pos = start + found
-                        break
-                    if start == floor:
-                        break
-                    pos = start
+                floor = max(valid_min_offset, size - scan_cap) if valid_min_offset is not None else max(0, size - scan_cap)
+                banner_pos = _scan_backward(fh, floor, size)
                 if banner_pos >= 0:
                     fh.seek(banner_pos)
                     chunk = fh.read(header_bytes)
-                else:
+                elif valid_min_offset is not None:
+                    banner_pos = valid_min_offset
+                    fh.seek(valid_min_offset)
+                    chunk = fh.read(header_bytes)
+                elif floor == 0:
                     fh.seek(0)
                     chunk = fh.read(header_bytes)
+                else:
+                    # Log exceeded scan_cap with no banner in tail; never fall back to byte 0's stale session.
+                    _store_cache(-1, ())
+                    return []
         lines = tuple(chunk.decode("utf-8", errors="replace").splitlines()[:60])
-        with _SESSION_HEADER_CACHE_LOCK:
-            if len(_SESSION_HEADER_CACHE) >= _SESSION_HEADER_CACHE_MAX:
-                _SESSION_HEADER_CACHE.clear()
-            _SESSION_HEADER_CACHE[cache_key] = (size, mtime_ns, lines)
+        _store_cache(banner_pos, lines)
         return list(lines)
     except OSError:
         return []
@@ -1656,6 +1695,7 @@ def _detect_runtime_model_effort(
     harness: str,
     configured_model: str,
     configured_effort: str,
+    log_start_offset: int | None = None,
 ) -> dict[str, Any]:
     """Detect live model and reasoning effort from worker CLI log startup header with safe fallback."""
     cfg_m = (configured_model or "default").strip() or "default"
@@ -1666,7 +1706,7 @@ def _detect_runtime_model_effort(
 
     # Only parse CLI session startup headers (e.g., Codex prints `model:` & `reasoning effort:`).
     if harness in CLI_DISPATCH_HARNESSES:
-        lines = _read_latest_session_header(log_path)
+        lines = _read_latest_session_header(log_path, min_offset=log_start_offset)
         for ln in lines:
             s = ln.strip()
             if not s:
@@ -2396,6 +2436,7 @@ def pool_runtime_status(cfg: FleetConfig, *, pool_name: str = "") -> dict[str, A
                 harness=harness,
                 configured_model=str((meta or {}).get("model") or model),
                 configured_effort=str((meta or {}).get("effort") or effort),
+                log_start_offset=(meta or {}).get("log_start_offset"),
             )
             if harness == "claude-code" and not me["detected_model"]:
                 cm, ce = _detect_claude_session_model_effort(cfg, role="solver", worker=w)
@@ -3100,6 +3141,7 @@ def start_pool_workers(
                 "started_ns": spawned_ns,
                 "workdir": str(workdir),
                 "log_path": str(log_path),
+                "log_start_offset": pre_log_offset,
                 "log_append_safe": True,
                 "cmd": cmd,
             }

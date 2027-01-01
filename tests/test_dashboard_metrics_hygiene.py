@@ -304,6 +304,68 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
         self.assertIn(".hero-kv-cell.hero-err", css)
         self.assertIn(".critic-strip.is-red", css)
 
+    def test_session_header_detection_large_logs_no_stale_fallback(self) -> None:
+        from unittest import mock
+        from lts_fleet.harnesses import dispatch
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "pool_default_a.log"
+            s1 = (
+                "=== lts-fleet pool start @ 2027-01-01T10:00:00Z ===\n"
+                "model: gpt-6.3-astra\nreasoning effort: xhigh\n"
+                + ("x" * 20000)
+                + "\n"
+            )
+            s2_offset = len(s1.encode("utf-8"))
+            s2 = (
+                "=== lts-fleet pool start @ 2027-01-01T17:40:29Z ===\n"
+                "model: gpt-6.3-astra\nreasoning effort: high\n"
+                + ("y" * (1600 * 1024))
+                + "\n"
+            )
+            lp.write_bytes((s1 + s2).encode("utf-8"))
+
+            # 1) Log > 1.5 MiB finds session 2 (high), not stale session 1 (xhigh)
+            det = dispatch._detect_runtime_model_effort(
+                lp, harness="codex", configured_model="default", configured_effort="high"
+            )
+            self.assertEqual(det["effective_effort"], "high")
+            self.assertEqual(det["effort_source"], "live")
+
+            # 2) Cold scan exceeding scan_cap without log_start_offset must NOT fall back to byte 0's stale xhigh
+            dispatch._SESSION_HEADER_CACHE.clear()
+            with mock.patch.object(dispatch, "_SESSION_HEADER_MAX_SCAN_BYTES", 256 * 1024):
+                det_cap = dispatch._detect_runtime_model_effort(
+                    lp, harness="codex", configured_model="default", configured_effort="high"
+                )
+                self.assertEqual(det_cap["detected_effort"], "")
+                self.assertEqual(det_cap["effective_effort"], "high")
+                self.assertEqual(det_cap["effort_source"], "config")
+
+                # 3) Passing log_start_offset recovers live 'high' even past scan_cap
+                det_off = dispatch._detect_runtime_model_effort(
+                    lp,
+                    harness="codex",
+                    configured_model="default",
+                    configured_effort="default",
+                    log_start_offset=s2_offset,
+                )
+                self.assertEqual(det_off["effective_effort"], "high")
+                self.assertEqual(det_off["effort_source"], "live")
+
+            # 4) Incremental cache picks up a newly appended session banner immediately
+            s3 = (
+                "=== lts-fleet pool start @ 2027-01-01T19:40:00Z ===\n"
+                "model: gpt-6.3-astra\nreasoning effort: medium\n"
+            )
+            with lp.open("ab") as fh:
+                fh.write(s3.encode("utf-8"))
+            det_inc = dispatch._detect_runtime_model_effort(
+                lp, harness="codex", configured_model="default", configured_effort="high"
+            )
+            self.assertEqual(det_inc["effective_effort"], "medium")
+            self.assertEqual(det_inc["effort_source"], "live")
+
 
 if __name__ == "__main__":
     unittest.main()
