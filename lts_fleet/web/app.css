@@ -1635,10 +1635,21 @@ body::before {
 
 .pool-card-controls {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
   margin-bottom: 6px;
+  min-width: 0;
+}
+.pool-card-controls .js-pool-quick-model {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pool-card-controls .js-pool-quick-effort {
+  flex: 0 0 auto;
 }
 
 .mt-4 {

@@ -2722,8 +2722,9 @@
     if (singlePool) {
       const harness = String(singlePool.harness || "generic-mcp").trim().toLowerCase();
       const hLabel = harnessLabel(harness);
-      const model = String(singlePool.detected_model || singlePool.model || "default");
-      const effort = String(singlePool.detected_effort || singlePool.effort || "default");
+      const isSingleRunning = Number(singlePool.running_count || 0) > 0;
+      const model = String((isSingleRunning && singlePool.detected_model) || singlePool.model || "default");
+      const effort = String((isSingleRunning && singlePool.detected_effort) || singlePool.effort || "default");
       const tier = String(singlePool.tier || "any");
       const workerCount = countPoolWorkers(singlePool);
       const cdObj = singlePool.cooldown && typeof singlePool.cooldown === "object" ? singlePool.cooldown : null;
@@ -2814,24 +2815,34 @@
             ? `<span class="badge badge-muted">CLI not installed</span>`
             : `<span class="badge badge-muted">Start in AI app</span>`;
 
-        const showModel = formatModelEffortSummary(
-          String(p.detected_model || model || "default"),
-          String(p.detected_effort || p.effort || "default")
-        );
+        const showModel = runningCount > 0
+          ? formatModelEffortSummary(
+              String(p.detected_model || model || "default"),
+              String(p.detected_effort || p.effort || "default")
+            )
+          : "";
         const ovMatch =
           ovRuntimeList.find((o) => o && String(o.harness || "").toLowerCase() === harness) ||
           ovRuntimeList.find((o) => o && String(o.harness || "").toLowerCase() === "all") ||
           null;
         const ovModelStr = ovMatch
-          ? String(ovMatch.effective_model || ovMatch.detected_model || ovMatch.model || "default")
+          ? String(
+              ovMatch.running
+                ? (ovMatch.effective_model || ovMatch.detected_model || ovMatch.model || "default")
+                : (ovMatch.model || "default")
+            )
           : "";
         const ovEffortStr = ovMatch
-          ? String(ovMatch.effective_effort || ovMatch.detected_effort || ovMatch.effort || "default")
+          ? String(
+              ovMatch.running
+                ? (ovMatch.effective_effort || ovMatch.detected_effort || ovMatch.effort || "default")
+                : (ovMatch.effort || "default")
+            )
           : "";
         const ovMeSummary = ovMatch ? formatModelEffortSummary(ovModelStr, ovEffortStr) : "";
         const ovStateTxt = ovMatch ? (ovMatch.running ? "" : " · stopped") : "";
         const ovLineHtml = ovMatch && ovMeSummary
-          ? `<div class="pool-overseer-line small muted">Overseer: <span class="mono">${esc(ovMeSummary)}</span>${esc(ovStateTxt)} <span class="badge badge-muted">independent</span></div>`
+          ? `<div class="pool-overseer-line small muted" title="Overseer model and effort are configured independently in Settings → Overseer Rules">Overseer: <span class="mono">${esc(ovMeSummary)}</span>${esc(ovStateTxt)}</div>`
           : "";
         const quickControlsHtml = renderPoolQuickControlsHtml(p, { busy });
         return `<div class="pool-card">
@@ -2845,7 +2856,7 @@
           <div class="pool-card-meta">
             <span>${esc(workerCount)} solver slot${workerCount === 1 ? "" : "s"}</span>
             <span class="badge badge-muted">Overseer-managed</span>
-            ${showModel ? `<span class="mono small muted">${esc(showModel)}</span>` : ""}
+            ${showModel ? `<span class="mono small muted">Live: ${esc(showModel)}</span>` : ""}
           </div>
           ${ovLineHtml}
           ${quickControlsHtml ? `<div class="pool-card-controls">${quickControlsHtml}</div>` : ""}
@@ -4034,17 +4045,26 @@
               );
             }
 
-            const effModel = rt && rt.effective_model ? rt.effective_model : "";
+            let effModel = rt && rt.effective_model ? rt.effective_model : "";
             const effEffort = rt && rt.effective_effort ? rt.effective_effort : "";
             const hostBadgeHtml = renderHostBadgeHtml(w, armInfo.multiNode);
-            const mSrc = (rt && rt.model_source) || "app_default";
+            let mSrc = (rt && rt.model_source) || "app_default";
+            if (!effModel) {
+              const catDef = String((getHarnessModelCatalog(w.harness) || {}).default_model || "").trim();
+              if (catDef) {
+                effModel = catDef;
+                mSrc = "catalog_default";
+              }
+            }
             const eSrc = (rt && rt.effort_source) || "app_default";
             const mTip =
               mSrc === "live"
                 ? `Live from ${hLabelRow} session`
                 : mSrc === "config"
                   ? "Configured in pool settings"
-                  : `Using ${hLabelRow} default model`;
+                  : mSrc === "catalog_default"
+                    ? "App default (configured in pool settings)"
+                    : `Using ${hLabelRow} default model`;
             const eTip =
               eSrc === "live"
                 ? `Live from ${hLabelRow} session`

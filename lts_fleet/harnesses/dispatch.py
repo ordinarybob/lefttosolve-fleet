@@ -1510,6 +1510,8 @@ def _read_latest_session_header(
         size = int(st.st_size)
         if size <= 0:
             return []
+        if isinstance(min_offset, int) and not isinstance(min_offset, bool) and min_offset >= size:
+            return []
         valid_min_offset = (
             min_offset
             if (isinstance(min_offset, int) and not isinstance(min_offset, bool) and 0 <= min_offset < size)
@@ -1631,16 +1633,73 @@ def _extract_claude_model_effort_from_chunk(raw_bytes: bytes) -> tuple[str, str]
     return det_m, det_e
 
 
+def _record_started_epoch(meta: dict[str, Any] | None) -> float:
+    if not isinstance(meta, dict):
+        return 0.0
+    raw_ns = meta.get("started_ns")
+    if isinstance(raw_ns, (int, float)) and not isinstance(raw_ns, bool) and raw_ns > 0:
+        return float(raw_ns) / 1e9
+    raw_iso = str(meta.get("started_at") or "").strip()
+    if raw_iso:
+        try:
+            dt = datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return float(dt.timestamp())
+        except ValueError:
+            pass
+    return 0.0
+
+
+def _configured_model_effort_dict(
+    *,
+    harness: str,
+    configured_model: str,
+    configured_effort: str,
+) -> dict[str, Any]:
+    cfg_m = (configured_model or "default").strip() or "default"
+    cfg_e = (configured_effort or "default").strip().lower() or "default"
+    effort_supported = _harness_supports_effort(harness)
+    if cfg_m.lower() != "default":
+        eff_m = cfg_m
+        m_src = "config"
+    else:
+        eff_m = ""
+        m_src = "app_default"
+    if not effort_supported:
+        eff_e = ""
+        e_src = "unsupported" if cfg_e != "default" else "app_default"
+    elif cfg_e != "default":
+        eff_e = cfg_e
+        e_src = "config"
+    else:
+        eff_e = ""
+        e_src = "app_default"
+    return {
+        "configured_model": cfg_m,
+        "configured_effort": cfg_e,
+        "detected_model": "",
+        "detected_effort": "",
+        "effective_model": eff_m,
+        "effective_effort": eff_e,
+        "model_source": m_src,
+        "effort_source": e_src,
+        "effort_supported": effort_supported,
+    }
+
+
 def _detect_claude_session_model_effort(
     cfg: FleetConfig,
     *,
     role: str,
     worker: str,
+    min_mtime: float = 0.0,
+    session_tag: str = "",
 ) -> tuple[str, str]:
     """Read live Claude model/effort from the matched local session JSONL (15s TTL cached)."""
     if os.environ.get("LTS_FLEET_NO_EXTERNAL_SESSION_PROBE") == "1":
         return "", ""
-    key = (os.path.normcase(str(cfg.paths.root)), str(role or ""), str(worker or ""))
+    key = (os.path.normcase(str(cfg.paths.root)), str(role or ""), str(worker or ""), str(session_tag or ""))
     now = time.monotonic()
     with _CLAUDE_SESSION_META_CACHE_LOCK:
         cached = _CLAUDE_SESSION_META_CACHE.get(key)
@@ -1661,17 +1720,20 @@ def _detect_claude_session_model_effort(
             fp = Path(matched[1])
             st = fp.stat()
             size = int(st.st_size)
-            with fp.open("rb") as fh:
-                if size > 65536:
-                    fh.seek(size - 65536)
-                tail_bytes = fh.read(65536)
-            det_m, det_e = _extract_claude_model_effort_from_chunk(tail_bytes)
-            if not det_m and size > 65536:
+            if min_mtime > 0.0 and float(st.st_mtime) < (min_mtime - 5.0):
+                det_m, det_e = "", ""
+            else:
                 with fp.open("rb") as fh:
-                    head_bytes = fh.read(32768)
-                hm, he = _extract_claude_model_effort_from_chunk(head_bytes)
-                det_m = det_m or hm
-                det_e = det_e or he
+                    if size > 65536:
+                        fh.seek(size - 65536)
+                    tail_bytes = fh.read(65536)
+                det_m, det_e = _extract_claude_model_effort_from_chunk(tail_bytes)
+                if not det_m and size > 65536:
+                    with fp.open("rb") as fh:
+                        head_bytes = fh.read(32768)
+                    hm, he = _extract_claude_model_effort_from_chunk(head_bytes)
+                    det_m = det_m or hm
+                    det_e = det_e or he
     except Exception:
         det_m, det_e = "", ""
 
@@ -2440,28 +2502,40 @@ def pool_runtime_status(cfg: FleetConfig, *, pool_name: str = "") -> dict[str, A
                 eff_cd = pool_cd
 
             eff_log = Path(str(meta.get("log_path") or log_path)) if meta else log_path
-            me = _detect_runtime_model_effort(
-                eff_log,
-                harness=harness,
-                configured_model=str((meta or {}).get("model") or model),
-                configured_effort=str((meta or {}).get("effort") or effort),
-                log_start_offset=(meta or {}).get("log_start_offset"),
-            )
-            if harness == "claude-code" and not me["detected_model"]:
-                cm, ce = _detect_claude_session_model_effort(cfg, role="solver", worker=w)
-                if cm:
-                    me["detected_model"] = cm
-                    me["effective_model"] = cm
-                    me["model_source"] = "live"
-                if ce and not me["detected_effort"]:
-                    me["detected_effort"] = ce
-                    me["effective_effort"] = ce
-                    me["effort_source"] = "live"
-            if is_alive or (not pool_det_model and me["detected_model"]):
+            if is_alive:
+                me = _detect_runtime_model_effort(
+                    eff_log,
+                    harness=harness,
+                    configured_model=str((meta or {}).get("model") or model),
+                    configured_effort=str((meta or {}).get("effort") or effort),
+                    log_start_offset=(meta or {}).get("log_start_offset"),
+                )
+                if harness == "claude-code" and not me["detected_model"]:
+                    cm, ce = _detect_claude_session_model_effort(
+                        cfg,
+                        role="solver",
+                        worker=w,
+                        min_mtime=_record_started_epoch(meta),
+                        session_tag=started_at or str(pid_val or ""),
+                    )
+                    if cm:
+                        me["detected_model"] = cm
+                        me["effective_model"] = cm
+                        me["model_source"] = "live"
+                    if ce and not me["detected_effort"]:
+                        me["detected_effort"] = ce
+                        me["effective_effort"] = ce
+                        me["effort_source"] = "live"
                 if not pool_det_model and me["detected_model"]:
                     pool_det_model = me["detected_model"]
                 if not pool_det_effort and me["detected_effort"]:
                     pool_det_effort = me["detected_effort"]
+            else:
+                me = _configured_model_effort_dict(
+                    harness=harness,
+                    configured_model=model,
+                    configured_effort=effort,
+                )
 
             worker_entries.append(
                 {
@@ -4277,22 +4351,36 @@ def overseer_runtime_status(cfg: FleetConfig, *, harness: str = "") -> dict[str,
             health_status = "live"
 
         eff_log = Path(str((meta or {}).get("log_path") or log_path))
-        me = _detect_runtime_model_effort(
-            eff_log,
-            harness=runner_h,
-            configured_model=cfg_model,
-            configured_effort=cfg_effort,
-        )
-        if runner_h == "claude-code" and not me["detected_model"]:
-            cm, ce = _detect_claude_session_model_effort(cfg, role="overseer", worker="")
-            if cm:
-                me["detected_model"] = cm
-                me["effective_model"] = cm
-                me["model_source"] = "live"
-            if ce and not me["detected_effort"]:
-                me["detected_effort"] = ce
-                me["effective_effort"] = ce
-                me["effort_source"] = "live"
+        if is_alive:
+            me = _detect_runtime_model_effort(
+                eff_log,
+                harness=runner_h,
+                configured_model=cfg_model,
+                configured_effort=cfg_effort,
+                log_start_offset=(meta or {}).get("log_start_offset"),
+            )
+            if runner_h == "claude-code" and not me["detected_model"]:
+                cm, ce = _detect_claude_session_model_effort(
+                    cfg,
+                    role="overseer",
+                    worker="",
+                    min_mtime=_record_started_epoch(meta),
+                    session_tag=started_at or str(pid_val or ""),
+                )
+                if cm:
+                    me["detected_model"] = cm
+                    me["effective_model"] = cm
+                    me["model_source"] = "live"
+                if ce and not me["detected_effort"]:
+                    me["detected_effort"] = ce
+                    me["effective_effort"] = ce
+                    me["effort_source"] = "live"
+        else:
+            me = _configured_model_effort_dict(
+                harness=runner_h,
+                configured_model=cfg_model,
+                configured_effort=cfg_effort,
+            )
         entry: dict[str, Any] = {
             "harness": h,
             "runner_harness": runner_h,
@@ -5279,6 +5367,7 @@ def start_harness_overseer(
             try:
                 _rotate_log_if_needed(log_path)
                 log_path.parent.mkdir(parents=True, exist_ok=True)
+                pre_log_offset = int(log_path.stat().st_size) if log_path.is_file() else 0
                 with open_atomic_append_log(log_path) as log_fh:
                     log_fh.write(
                         f"\n=== lts-fleet overseer start @ {utc_now_iso()} | slot={slot} runner={bundle['runner_harness']} interval={clamped_interval}s ===\n".encode("utf-8")
@@ -5323,6 +5412,7 @@ def start_harness_overseer(
                 "started_at": utc_now_iso(),
                 "interval_sec": clamped_interval,
                 "log_path": str(log_path),
+                "log_start_offset": pre_log_offset,
                 "log_append_safe": True,
                 "cmd": sup_cmd,
             }

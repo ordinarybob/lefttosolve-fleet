@@ -817,6 +817,108 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
             with mock.patch.object(svc, "_scan_package_code_mtime", return_value=svc._boot_code_mtime + 5.0):
                 self.assertTrue(svc._is_server_code_stale())
 
+    def test_stopped_pool_and_overseer_ignore_stale_logs_and_jsonl_and_offset_guard(self) -> None:
+        from unittest import mock
+        from lts_fleet.harnesses import dispatch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.data["pools"] = [
+                {
+                    "name": "default",
+                    "harness": "codex",
+                    "model": "default",
+                    "effort": "xhigh",
+                    "workers": 1,
+                    "worker_names": ["a"],
+                    "tier": "any",
+                },
+                {
+                    "name": "claude-code",
+                    "harness": "claude-code",
+                    "model": "claude-opus-5-6",
+                    "effort": "high",
+                    "workers": 1,
+                    "worker_names": ["m"],
+                    "tier": "any",
+                },
+            ]
+            cfg.data["overseer"] = {
+                **(cfg.data.get("overseer") or {}),
+                "per_harness": True,
+                "models": {"codex": "default", "claude-code": "claude-opus-5-6"},
+                "efforts": {"codex": "xhigh", "claude-code": "xhigh"},
+            }
+            cfg.config_path.write_text(json.dumps(cfg.data, indent=2), encoding="utf-8")
+            cfg.paths.daemon_logs_dir.mkdir(parents=True, exist_ok=True)
+            cfg.paths.daemons_dir.mkdir(parents=True, exist_ok=True)
+
+            # Write dead logs from a previous run with conflicting effort="high"
+            dead_codex_log = cfg.paths.daemon_logs_dir / "pool_default_a.log"
+            dead_codex_log.write_text(
+                "=== lts-fleet pool start @ 2027-01-01T10:00:00Z ===\n"
+                "model: gpt-6.3-astra\nreasoning effort: high\n",
+                encoding="utf-8",
+            )
+            dead_ov_log = cfg.paths.daemon_logs_dir / "overseer_codex.log"
+            dead_ov_log.write_text(
+                "=== lts-fleet overseer check-in @ 2027-01-01T10:00:00Z ===\n"
+                "model: gpt-6.3-astra\nreasoning effort: high\n",
+                encoding="utf-8",
+            )
+
+            # 1) Stopped pools ignore dead logs & dead Claude JSONLs and return fleet.config.json values
+            with mock.patch.object(dispatch, "_detect_claude_session_model_effort") as m_cl_det:
+                prt = dispatch.pool_runtime_status(cfg)
+                m_cl_det.assert_not_called()
+            by_pool = {p["name"]: p for p in prt["pools"]}
+            self.assertEqual(by_pool["default"]["running_count"], 0)
+            self.assertEqual(by_pool["default"]["detected_model"], "")
+            self.assertEqual(by_pool["default"]["detected_effort"], "")
+            w_a = by_pool["default"]["workers"][0]
+            self.assertEqual(w_a["effective_effort"], "xhigh")
+            self.assertEqual(w_a["effort_source"], "config")
+            self.assertEqual(by_pool["claude-code"]["running_count"], 0)
+            self.assertEqual(by_pool["claude-code"]["detected_model"], "")
+            self.assertEqual(by_pool["claude-code"]["detected_effort"], "")
+            w_m = by_pool["claude-code"]["workers"][0]
+            self.assertEqual(w_m["effective_model"], "claude-opus-5-6")
+            self.assertEqual(w_m["effective_effort"], "high")
+            self.assertEqual(w_m["effort_source"], "config")
+
+            # 2) Stopped overseers ignore dead logs & dead Claude JSONLs
+            with mock.patch.object(dispatch, "_detect_claude_session_model_effort") as m_cl_ov:
+                ort = dispatch.overseer_runtime_status(cfg)
+                m_cl_ov.assert_not_called()
+            by_ov = {o["harness"]: o for o in ort["overseers"]}
+            self.assertEqual(by_ov["codex"]["detected_model"], "")
+            self.assertEqual(by_ov["codex"]["detected_effort"], "")
+            self.assertEqual(by_ov["codex"]["effective_effort"], "xhigh")
+            self.assertEqual(by_ov["codex"]["effort_source"], "config")
+
+            # 3) Freshly restarted worker with min_offset >= log size never reads previous run's banner
+            dispatch._SESSION_HEADER_CACHE.clear()
+            log_size = dead_codex_log.stat().st_size
+            self.assertEqual(dispatch._read_latest_session_header(dead_codex_log, min_offset=log_size), [])
+
+            # 4) _detect_claude_session_model_effort rejects a JSONL older than min_mtime
+            fake_jsonl = root / "old_session.jsonl"
+            fake_jsonl.write_text(
+                json.dumps({"type": "assistant", "effort": "xhigh", "message": {"model": "claude-opus-5-5"}}) + "\n",
+                encoding="utf-8",
+            )
+            now_ep = time.time()
+            with mock.patch("lts_fleet.transcript_feed._match_claude_session", return_value=(("claude_jsonl", fake_jsonl), {})), \
+                 mock.patch.dict("os.environ", {"LTS_FLEET_NO_EXTERNAL_SESSION_PROBE": "0"}):
+                dispatch._CLAUDE_SESSION_META_CACHE.clear()
+                self.assertEqual(
+                    dispatch._detect_claude_session_model_effort(
+                        cfg, role="solver", worker="m", min_mtime=now_ep + 60.0, session_tag="fresh-run"
+                    ),
+                    ("", ""),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
