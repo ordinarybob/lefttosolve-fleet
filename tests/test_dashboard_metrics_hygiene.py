@@ -1030,6 +1030,21 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
             m_ov_stop_p.assert_not_called()
             m_ov_start_p.assert_not_called()
 
+            # Verify independent overseer model update leaves solver pools untouched
+            with mock.patch("lts_fleet.service.daemon_status", return_value=fake_daemons), \
+                 mock.patch("lts_fleet.service.pool_runtime_status", return_value=fake_pool_rt), \
+                 mock.patch("lts_fleet.service.overseer_runtime_status", return_value=fake_ov_rt), \
+                 mock.patch("lts_fleet.service.discover_harness_models", return_value=fake_cat):
+                res_m = svc.configure_overseer("claude-code", model="claude-fable-5-2", apply=False)
+            self.assertTrue(res_m["ok"], res_m)
+            self.assertEqual(res_m["model"], "claude-fable-5-2")
+            on_disk_m = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk_m["overseer"]["models"]["claude-code"], "claude-fable-5-2")
+            self.assertEqual(on_disk_m["pools"][0]["model"], "default")
+            self.assertEqual(on_disk_m["pools"][0]["effort"], "high")
+            self.assertEqual(on_disk_m["pools"][1]["model"], "claude-opus-5-6")
+            self.assertEqual(on_disk_m["pools"][1]["effort"], "high")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1369,7 +1369,13 @@
                   <summary>Overseer Rules &amp; Alerts</summary>
                   <div class="mt-12">
                     <div class="small muted mb-6"><strong>Overseer &amp; Blind Critic Effort / Models (Independent of Solvers)</strong> — changing solver effort never changes Overseers or Blind Critics.</div>
-                    <div class="form-grid-3">
+                    <div class="form-grid-2">
+                      <div class="field">
+                        <span class="field-label-row"><label for="set-ov-model-codex">Codex Overseer Model</label></span>
+                        <select id="set-ov-model-codex" data-field="overseer.models.codex">
+                          <option value="default">App default</option>
+                        </select>
+                      </div>
                       <div class="field">
                         <span class="field-label-row"><label for="set-ov-effort-codex">Codex Overseer Effort</label></span>
                         <select id="set-ov-effort-codex" data-field="overseer.efforts.codex">
@@ -1377,6 +1383,12 @@
                           <option value="high">High (high)</option>
                           <option value="medium">Medium (medium)</option>
                           <option value="low">Low (low)</option>
+                          <option value="default">App default</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <span class="field-label-row"><label for="set-ov-model-claude">Claude Overseer Model</label></span>
+                        <select id="set-ov-model-claude" data-field="overseer.models.claude-code">
                           <option value="default">App default</option>
                         </select>
                       </div>
@@ -1391,6 +1403,10 @@
                         </select>
                       </div>
                       <div class="field">
+                        <span class="field-label-row"><label for="set-critic-model-claude">Claude Blind Critic Model</label></span>
+                        <input type="text" id="set-critic-model-claude" data-field="overseer.critic_models.claude-code" class="mono" placeholder="claude-fable-5-2">
+                      </div>
+                      <div class="field">
                         <span class="field-label-row"><label for="set-critic-effort-claude">Claude Critic Effort</label></span>
                         <select id="set-critic-effort-claude" data-field="overseer.critic_efforts.claude-code">
                           <option value="high">High (high)</option>
@@ -1400,8 +1416,8 @@
                         </select>
                       </div>
                       <div class="field">
-                        <span class="field-label-row"><label for="set-critic-model-claude">Claude Blind Critic Model</label></span>
-                        <input type="text" id="set-critic-model-claude" data-field="overseer.critic_models.claude-code" class="mono" placeholder="claude-fable-5-2">
+                        <span class="field-label-row"><label for="set-critic-model-codex">Codex Blind Critic Model</label></span>
+                        <input type="text" id="set-critic-model-codex" data-field="overseer.critic_models.codex" class="mono" placeholder="default">
                       </div>
                       <div class="field">
                         <span class="field-label-row"><label for="set-critic-effort-codex">Codex Critic Effort</label></span>
@@ -1411,10 +1427,6 @@
                           <option value="medium">Medium (medium)</option>
                           <option value="low">Low (low)</option>
                         </select>
-                      </div>
-                      <div class="field">
-                        <span class="field-label-row"><label for="set-critic-model-codex">Codex Blind Critic Model</label></span>
-                        <input type="text" id="set-critic-model-codex" data-field="overseer.critic_models.codex" class="mono" placeholder="default">
                       </div>
                     </div>
                   </div>

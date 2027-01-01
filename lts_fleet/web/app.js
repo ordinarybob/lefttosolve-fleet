@@ -2834,6 +2834,8 @@
           ovRuntimeList.find((o) => o && String(o.harness || "").toLowerCase() === "all") ||
           null;
         const ovHarnessKey = ovMatch ? String(ovMatch.harness || harness).trim().toLowerCase() : "";
+        const ovCfgModel = ovMatch ? String(ovMatch.model || "default").trim() || "default" : "default";
+        const ovDetModel = ovMatch && ovMatch.running ? String(ovMatch.detected_model || "").trim() : "";
         const ovRawModel = ovMatch
           ? String(
               ovMatch.running
@@ -2851,23 +2853,33 @@
         const ovStateTxt = ovMatch
           ? (ovMatch.running ? (ovLiveEffort !== ovCfgEffort ? ` · live: ${ovLiveEffort}` : "") : " · stopped")
           : "";
+        const ovStatusWord = ovMatch
+          ? (ovMatch.running ? (ovLiveEffort !== ovCfgEffort ? `running · live: ${ovLiveEffort}` : "running") : "stopped")
+          : "";
         const ovBusy = Boolean(
           ovMatch && (state.overseerActionInFlight.has(ovHarnessKey) || state.overseerActionInFlight.has("all"))
         );
+        const canOvModel = Boolean(ovMatch && CLI_DISPATCH_HARNESSES.has(harness));
+        const ovModelOpts = canOvModel
+          ? buildModelOptionsHtml(harness, ovCfgModel, { includeCustom: false, detectedModel: ovDetModel })
+          : "";
+        const ovModelHtml = canOvModel
+          ? `<select class="solver-group-select js-overseer-quick-model" data-overseer-harness="${esc(ovHarnessKey)}" data-harness="${esc(harness)}" data-prev="${esc(ovCfgModel)}" aria-label="${esc(hLabel)} overseer model" title="Model for ${esc(hLabel)} overseer (independent of solver pools)"${!hasConfig || ovBusy ? " disabled" : ""}>${ovModelOpts}</select>`
+          : `<span class="mono small muted pool-overseer-meta">${esc(ovModelShown)}${esc(ovStateTxt)}</span>`;
         const canOvEffort = Boolean(
           ovMatch && CLI_DISPATCH_HARNESSES.has(harness) && !EFFORT_UNSUPPORTED_HARNESSES.has(harness)
         );
-        const ovEffInfo = canOvEffort ? buildEffortOptionsHtml(harness, ovRawModel || "default", ovCfgEffort) : null;
+        const ovEffInfo = canOvEffort ? buildEffortOptionsHtml(harness, ovCfgModel, ovCfgEffort) : null;
         const ovEffortHtml = canOvEffort
           ? `<select class="solver-group-select js-overseer-quick-effort" data-overseer-harness="${esc(ovHarnessKey)}" data-harness="${esc(harness)}" data-prev="${esc(ovCfgEffort)}" aria-label="${esc(hLabel)} overseer effort" title="Reasoning effort for ${esc(hLabel)} overseer (independent of solver pools)"${!hasConfig || ovBusy || ovEffInfo.disabled ? " disabled" : ""}>${ovEffInfo.html}</select>`
           : ovMatch
             ? `<span class="mono small muted">${esc(effortLabel(ovCfgEffort))}</span>`
             : "";
         const ovRowHtml = ovMatch
-          ? `<div class="pool-control-row pool-overseer-row pool-overseer-line" title="Overseer model and effort are configured independently of solver pools">
+          ? `<div class="pool-control-row pool-overseer-row pool-overseer-line" title="Overseer (${esc(ovStatusWord)}) — model and effort are configured independently of solver pools">
               <span class="pool-control-lbl">Overseer</span>
               <div class="pool-overseer-controls">
-                <span class="mono small muted pool-overseer-meta">${esc(ovModelShown)}${esc(ovStateTxt)}</span>
+                ${ovModelHtml}
                 ${ovEffortHtml}
               </div>
             </div>`
@@ -13581,7 +13593,7 @@
     const active = document.activeElement;
     if (!active || !containerEl.contains(active)) return false;
     return Boolean(
-      active.matches && active.matches(".js-pool-quick-model, .js-pool-quick-effort, .js-overseer-quick-effort")
+      active.matches && active.matches(".js-pool-quick-model, .js-pool-quick-effort, .js-overseer-quick-model, .js-overseer-quick-effort")
     );
   }
 
@@ -13683,7 +13695,7 @@
     const hKey = String(harness || "").trim().toLowerCase();
     if (!hKey || state.overseerActionInFlight.has(hKey)) return;
     state.overseerActionInFlight.add(hKey);
-    document.querySelectorAll(".js-overseer-quick-effort").forEach((el) => {
+    document.querySelectorAll(".js-overseer-quick-model, .js-overseer-quick-effort").forEach((el) => {
       if (String(el.getAttribute("data-overseer-harness") || "").trim().toLowerCase() === hKey) {
         el.disabled = true;
       }
@@ -14739,9 +14751,20 @@
     setVal("set-hyg-spot-int", hyg.spot_check_interval_sec ?? 120);
     setChecked("set-hyg-orphan-enabled", hyg.orphan_guard_enabled !== false);
 
+    const ovModels = ov.models && typeof ov.models === "object" ? ov.models : {};
     const ovEff = ov.efforts && typeof ov.efforts === "object" ? ov.efforts : {};
     const ovCritM = ov.critic_models && typeof ov.critic_models === "object" ? ov.critic_models : {};
     const ovCritE = ov.critic_efforts && typeof ov.critic_efforts === "object" ? ov.critic_efforts : {};
+    const ovModelCodexEl = $("set-ov-model-codex");
+    if (ovModelCodexEl) {
+      ovModelCodexEl.innerHTML = buildModelOptionsHtml("codex", ovModels.codex || "default", { includeCustom: false });
+      setVal("set-ov-model-codex", ovModels.codex || "default");
+    }
+    const ovModelClaudeEl = $("set-ov-model-claude");
+    if (ovModelClaudeEl) {
+      ovModelClaudeEl.innerHTML = buildModelOptionsHtml("claude-code", ovModels["claude-code"] || "default", { includeCustom: false });
+      setVal("set-ov-model-claude", ovModels["claude-code"] || "default");
+    }
     setVal("set-ov-effort-codex", ovEff.codex || "xhigh");
     setVal("set-ov-effort-claude", ovEff["claude-code"] || "xhigh");
     setVal("set-critic-model-claude", ovCritM["claude-code"] || "claude-fable-5-2");
@@ -14985,7 +15008,18 @@
         idle_warn_minutes: curOv.idle_warn_minutes ?? 10,
         max_proof_bytes: numOrRaw("set-ov-bytes", curOv.max_proof_bytes ?? 1894400),
         per_harness: getChecked("set-ov-per-harness", curOv.per_harness !== false),
-        models: curOv.models && typeof curOv.models === "object" ? cloneJson(curOv.models) : {},
+        models: (() => {
+          const base = curOv.models && typeof curOv.models === "object" ? cloneJson(curOv.models) : {};
+          if (hasEl("set-ov-model-codex")) {
+            const v = getVal("set-ov-model-codex", base.codex || "default").trim() || "default";
+            if ("codex" in base || v !== "default") base.codex = v;
+          }
+          if (hasEl("set-ov-model-claude")) {
+            const v = getVal("set-ov-model-claude", base["claude-code"] || "default").trim() || "default";
+            if ("claude-code" in base || v !== "default") base["claude-code"] = v;
+          }
+          return base;
+        })(),
         efforts: (() => {
           const base = curOv.efforts && typeof curOv.efforts === "object" ? cloneJson(curOv.efforts) : {};
           if (hasEl("set-ov-effort-codex")) {
@@ -17358,6 +17392,12 @@
         const pName = String(el.getAttribute("data-pool") || "").trim().toLowerCase();
         const val = String(el.value || "default").trim().toLowerCase() || "default";
         quickConfigurePool(pName, { effort: val });
+        return;
+      }
+      if (el.matches(".js-overseer-quick-model")) {
+        const hKey = String(el.getAttribute("data-overseer-harness") || "").trim().toLowerCase();
+        const val = String(el.value || "default").trim() || "default";
+        quickConfigureOverseer(hKey, { model: val });
         return;
       }
       if (el.matches(".js-overseer-quick-effort")) {

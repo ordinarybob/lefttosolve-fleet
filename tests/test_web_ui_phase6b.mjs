@@ -3588,6 +3588,8 @@ test("serviceDisplayMeta and renderDaemonList label shared MCP server without Un
 test("readSettingsFormPayload preserves independent overseer and blind critic model/effort settings", () => {
   const sb = makeSandbox({
     prefillElements: [
+      ["set-ov-model-codex", "select"],
+      ["set-ov-model-claude", "select"],
       ["set-ov-effort-codex", "select"],
       ["set-ov-effort-claude", "select"],
       ["set-critic-model-claude", "input"],
@@ -3616,6 +3618,8 @@ test("readSettingsFormPayload preserves independent overseer and blind critic mo
     validation_bounds: { pools: { workers: { min: 1, max: 64 } } },
   };
   sb.exports.state.settingsPools = [{ name: "default", harness: "codex", model: "default", effort: "high", workers: 1, tier: "any" }];
+  sb.document.getElementById("set-ov-model-codex").value = "gpt-6.3-astra";
+  sb.document.getElementById("set-ov-model-claude").value = "claude-fable-5-2";
   sb.document.getElementById("set-ov-effort-codex").value = "xhigh";
   sb.document.getElementById("set-ov-effort-claude").value = "medium";
   sb.document.getElementById("set-critic-model-claude").value = "claude-fable-5-2";
@@ -3624,7 +3628,7 @@ test("readSettingsFormPayload preserves independent overseer and blind critic mo
   sb.document.getElementById("set-critic-effort-codex").value = "high";
   const payload = sb.exports.readSettingsFormPayload();
   assert.ok(payload);
-  assert.deepEqual(payload.overseer.models, { codex: "default" });
+  assert.deepEqual(payload.overseer.models, { codex: "gpt-6.3-astra", "claude-code": "claude-fable-5-2" });
   assert.deepEqual(payload.overseer.efforts, { codex: "xhigh", "claude-code": "medium" });
   assert.deepEqual(payload.overseer.critic_models, { "claude-code": "claude-fable-5-2", codex: "gpt-6.3-astra" });
   assert.deepEqual(payload.overseer.critic_efforts, { "claude-code": "xhigh", codex: "high" });
@@ -3769,9 +3773,11 @@ test("Overview free canvas auto-reflows collisions on open/resize and magnetical
   const poolsHtml = sb.document.getElementById("ov-pools-list").innerHTML;
   assert.match(poolsHtml, /<span class="pool-control-lbl">Solvers<\/span>/);
   assert.match(poolsHtml, /<span class="pool-control-lbl">Overseer<\/span>/);
-  assert.match(poolsHtml, /gpt-6\.3-astra · stopped/);
+  assert.match(poolsHtml, /js-overseer-quick-model"[^>]*data-overseer-harness="codex"[^>]*>[\s\S]*?<option value="default" selected>App default \(GPT-6\.3-Astra\)<\/option>/);
+  assert.match(poolsHtml, /js-overseer-quick-model"[^>]*data-overseer-harness="claude-code"[^>]*>[\s\S]*?<option value="claude-opus-5-6" selected>/);
+  assert.match(poolsHtml, /title="Overseer \(stopped\) — model and effort are configured independently of solver pools"/);
   assert.match(poolsHtml, /js-pool-quick-effort"[^>]*data-pool="default"/);
   assert.match(poolsHtml, /js-overseer-quick-effort"[^>]*data-overseer-harness="codex"/);
   assert.match(poolsHtml, /js-overseer-quick-effort"[^>]*data-overseer-harness="claude-code"/);
-  assert.match(poolsHtml, /data-overseer-harness="codex"[^>]*>[\s\S]*?<option value="xhigh" selected>/);
+  assert.match(poolsHtml, /data-overseer-harness="codex"[^>]*data-prev="xhigh"[^>]*>[\s\S]*?<option value="xhigh" selected>/);
 });

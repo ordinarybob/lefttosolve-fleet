@@ -1681,6 +1681,13 @@ body::before {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.pool-overseer-controls .js-overseer-quick-model {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .pool-overseer-controls .js-overseer-quick-effort {
   flex: 0 0 auto;
 }
