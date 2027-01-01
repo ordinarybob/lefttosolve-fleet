@@ -5678,7 +5678,7 @@ class FleetOrchestrationTests(unittest.TestCase):
             self.ws / "rem24" / "fleet.config.json",
         )
         rem_24.paths.ensure_runtime_dirs()
-        self.assertEqual(rem_24.submitter_auto_bounds, (8, 12))
+        self.assertEqual(rem_24.submitter_auto_bounds, (8, 16))
         self.assertEqual(rem_24.submitter_count, 8)
 
         loc_24 = FleetConfig(

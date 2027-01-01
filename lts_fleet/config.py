@@ -4340,7 +4340,10 @@ class FleetConfig:
                 base = 1
             else:
                 base = max(2, min(12, int((workers + 1) // 3)))
-            ceiling = min(MAX_SUBMITTERS, max(base, (workers + 1) // 2))
+            ceiling = min(
+                MAX_SUBMITTERS,
+                max(base, (workers * 2) // 3 if workers >= 16 else (workers + 1) // 2),
+            )
             remote_slots = self._known_remote_slot_count()
             if remote_slots is not None:
                 cap = max(1, min(MAX_SUBMITTERS, remote_slots))

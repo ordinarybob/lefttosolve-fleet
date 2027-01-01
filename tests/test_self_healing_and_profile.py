@@ -530,6 +530,141 @@ class SelfHealingAndProfileTests(unittest.TestCase):
         cooldowns = [int(m.group(1)) for m in re.finditer(r"next_cooldown=(\d+)s", buf.getvalue())]
         self.assertEqual(cooldowns[:5], [60, 120, 240, 240, 240], buf.getvalue())
 
+    def test_worker_hung_respects_claude_threshold_lean_writes_and_session_jsonl(self) -> None:
+        now = time.time()
+        old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 2000.0))
+        log_old = self.root / "old.log"
+        log_old.write_text("old\n", encoding="utf-8")
+        os.utime(log_old, (now - 2000.0, now - 2000.0))
+
+        # 1) Claude worker silent 12m (< 25m Claude threshold) -> NOT hung
+        iso_12m = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 720.0))
+        log_12m = self.root / "claude12.log"
+        log_12m.write_text("old\n", encoding="utf-8")
+        os.utime(log_12m, (now - 720.0, now - 720.0))
+        self.assertIsNone(
+            hygiene._worker_hung_silent_sec(
+                self.cfg,
+                {"worker": "m", "harness": "claude-code", "running": True, "started_at": iso_12m, "log_path": str(log_12m)},
+                now=now,
+                active_slot_workers=set(),
+                locks_by_worker={},
+            )
+        )
+
+        # 2) Claude worker silent 30m with fresh mocked session JSONL -> NOT hung
+        fresh_jsonl = self.root / "sess.jsonl"
+        fresh_jsonl.write_text("{}\n", encoding="utf-8")
+        os.utime(fresh_jsonl, (now - 30.0, now - 30.0))
+        from lts_fleet import transcript_feed
+
+        with (
+            mock.patch.dict(os.environ, {"LTS_FLEET_NO_EXTERNAL_SESSION_PROBE": "0"}),
+            mock.patch.object(transcript_feed, "_match_claude_session", return_value=(("claude_jsonl", str(fresh_jsonl)), {})),
+        ):
+            self.assertIsNone(
+                hygiene._worker_hung_silent_sec(
+                    self.cfg,
+                    {"worker": "m", "harness": "claude-code", "running": True, "started_at": old_iso, "log_path": str(log_old)},
+                    now=now,
+                    active_slot_workers=set(),
+                    locks_by_worker={},
+                )
+            )
+
+        # 3) Claude worker silent 30m with NO fresh session/files -> IS hung
+        with mock.patch.dict(os.environ, {"LTS_FLEET_NO_EXTERNAL_SESSION_PROBE": "1"}):
+            self.assertIsNotNone(
+                hygiene._worker_hung_silent_sec(
+                    self.cfg,
+                    {"worker": "m", "harness": "claude-code", "running": True, "started_at": old_iso, "log_path": str(log_old)},
+                    now=now,
+                    active_slot_workers=set(),
+                    locks_by_worker={},
+                )
+            )
+
+        # 4) Codex worker silent 11m with fresh scratch .lean write -> NOT hung; without write -> IS hung
+        iso_11m = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 660.0))
+        log_11m = self.root / "codex11.log"
+        log_11m.write_text("old\n", encoding="utf-8")
+        os.utime(log_11m, (now - 660.0, now - 660.0))
+        we_codex = {"worker": "a", "harness": "codex", "running": True, "started_at": iso_11m, "log_path": str(log_11m)}
+        self.assertIsNotNone(
+            hygiene._worker_hung_silent_sec(self.cfg, we_codex, now=now, active_slot_workers=set(), locks_by_worker={})
+        )
+        scr_dir = self.cfg.paths.worker_oma("a") / "scratch"
+        scr_dir.mkdir(parents=True, exist_ok=True)
+        (scr_dir / "work.lean").write_text("theorem x : True := trivial\n", encoding="utf-8")
+        self.assertIsNone(
+            hygiene._worker_hung_silent_sec(self.cfg, we_codex, now=now, active_slot_workers=set(), locks_by_worker={})
+        )
+
+    def test_prune_old_failed_handoffs_and_audit_flag_scoping(self) -> None:
+        from lts_fleet import overseer
+
+        now = time.time()
+        fdir = self.cfg.paths.handoff_failed
+        fdir.mkdir(parents=True, exist_ok=True)
+        old_j = fdir / "old_fail.json"
+        old_l = fdir / "old_fail.log"
+        new_j = fdir / "new_fail.json"
+        new_l = fdir / "new_fail.log"
+        for p in (old_j, old_l):
+            p.write_text("old", encoding="utf-8")
+            os.utime(p, (now - 8 * 3600.0, now - 8 * 3600.0))
+        for p in (new_j, new_l):
+            p.write_text("new", encoding="utf-8")
+            os.utime(p, (now - 120.0, now - 120.0))
+
+        # Prune deletes >6h failed json + log while keeping fresh failures
+        pruned = hygiene._prune_old_failed_handoffs(self.cfg, max_age_hours=6.0)
+        self.assertEqual(pruned, 1)
+        self.assertFalse(old_j.exists())
+        self.assertFalse(old_l.exists())
+        self.assertTrue(new_j.exists())
+        self.assertTrue(new_l.exists())
+
+        # Audit: >1h failed handoff does NOT trigger HANDOFF_FAILURES; fresh <1h DOES
+        os.utime(new_j, (now - 7200.0, now - 7200.0))
+        rep_stale = overseer.run_audit(self.cfg, read_only=True)
+        self.assertFalse(any(f.startswith("HANDOFF_FAILURES") for f in rep_stale["fleet_flags"]), rep_stale["fleet_flags"])
+        os.utime(new_j, (now - 60.0, now - 60.0))
+        rep_fresh = overseer.run_audit(self.cfg, read_only=True)
+        self.assertTrue(any(f.startswith("HANDOFF_FAILURES (1)") for f in rep_fresh["fleet_flags"]), rep_fresh["fleet_flags"])
+
+        # Chained same-root atomic pending item behind processing item does NOT trigger BACKLOG_PRESSURE age
+        pdir = self.cfg.paths.handoff_pending
+        prdir = self.cfg.paths.handoff_processing
+        pdir.mkdir(parents=True, exist_ok=True)
+        prdir.mkdir(parents=True, exist_ok=True)
+        proc_f = prdir / "submitter__1_solver-c_oeis-a123__atomic.json"
+        proc_f.write_text(json.dumps({"bundle_type": "atomic_multi", "problem_id": "oeis-a123"}), encoding="utf-8")
+        pend_f = pdir / "2_solver-c_oeis-a123__atomic.json"
+        pend_f.write_text(json.dumps({"bundle_type": "atomic_multi", "problem_id": "oeis-a123"}), encoding="utf-8")
+        os.utime(pend_f, (now - 3600.0, now - 3600.0))
+        sub_s = overseer._submitter_summary(self.cfg)
+        self.assertGreater(sub_s["oldest_pending_min"], 50.0)
+        self.assertEqual(sub_s["oldest_actionable_pending_min"], 0.0)
+        rep_chain = overseer.run_audit(self.cfg, read_only=True)
+        self.assertFalse(any(f.startswith("BACKLOG_PRESSURE") for f in rep_chain["fleet_flags"]), rep_chain["fleet_flags"])
+
+        # 24-worker remote config allows auto submitter ceiling up to 16
+        big_cfg = FleetConfig(
+            {
+                "schema_version": 2,
+                "github_handle": "demo-user",
+                "backend": {"provider": "ssh"},
+                "submission": {"submitters": "auto"},
+                "pools": [
+                    {"name": "p1", "harness": "codex", "workers": 12},
+                    {"name": "p2", "harness": "claude-code", "workers": 12},
+                ],
+            },
+            self.root / "big.json",
+        )
+        self.assertEqual(big_cfg.submitter_auto_bounds[1], 16)
+
 
 if __name__ == "__main__":
     unittest.main()

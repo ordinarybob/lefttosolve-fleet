@@ -2203,11 +2203,18 @@ def _worker_hung_silent_sec(
         return None
     if wid in active_slot_workers:
         return None
+    harness = str(worker_entry.get("harness") or cfg.worker_harness(wid) or "").strip().lower()
+    # Claude Code streams turns to its session JSONL (stdout log stays quiet during xhigh thinking).
+    eff_threshold = (
+        max(threshold_sec, 1500.0)
+        if (harness == "claude-code" and threshold_sec == _HUNG_WORKER_RECYCLE_SEC)
+        else threshold_sec
+    )
     started_ep = _parse_iso_epoch(worker_entry.get("started_at"))
     if started_ep <= 0.0:
         return None
     up_age = now - started_ep
-    if not math.isfinite(up_age) or up_age < threshold_sec:
+    if not math.isfinite(up_age) or up_age < eff_threshold:
         return None
     ages: list[float] = [up_age]
 
@@ -2217,7 +2224,7 @@ def _worker_hung_silent_sec(
         if not is_link_or_junction(lp) and lp.is_file():
             try:
                 log_age = max(0.0, now - lp.stat().st_mtime)
-                if log_age < threshold_sec:
+                if log_age < eff_threshold:
                     return None
                 ages.append(log_age)
             except OSError:
@@ -2227,13 +2234,57 @@ def _worker_hung_silent_sec(
     if not is_link_or_junction(hb_path) and hb_path.is_file():
         try:
             hb_age = max(0.0, now - hb_path.stat().st_mtime)
-            if hb_age < threshold_sec:
+            if hb_age < eff_threshold:
                 return None
             ages.append(hb_age)
         except OSError:
             return None
 
-    thresh_min = threshold_sec / 60.0
+    # Check recent worker .lean file writes across scratch/proofs/reductions/statements.
+    w_oma = cfg.paths.worker_oma(wid)
+    if not is_link_or_junction(w_oma) and w_oma.is_dir():
+        for sub in ("scratch", "proofs", "reductions", "statements"):
+            sd = w_oma / sub
+            if is_link_or_junction(sd) or not sd.is_dir():
+                continue
+            try:
+                with os.scandir(sd) as it:
+                    for entry in it:
+                        if not entry.name.endswith(".lean"):
+                            continue
+                        try:
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            f_age = max(0.0, now - entry.stat(follow_symlinks=False).st_mtime)
+                        except OSError:
+                            continue
+                        if f_age < eff_threshold:
+                            return None
+                        ages.append(f_age)
+            except OSError:
+                continue
+
+    # Check live Claude Code session JSONL transcript mtime (silent stdout during active turns).
+    if harness == "claude-code" and os.environ.get("LTS_FLEET_NO_EXTERNAL_SESSION_PROBE") != "1":
+        try:
+            from . import transcript_feed
+
+            matched, _stats = transcript_feed._match_claude_session(
+                str(cfg.paths.root),
+                role="solver",
+                worker=wid,
+            )
+            if matched is not None and matched[0] == "claude_jsonl":
+                tp = Path(matched[1])
+                if not is_link_or_junction(tp) and tp.is_file():
+                    t_age = max(0.0, now - tp.stat().st_mtime)
+                    if t_age < eff_threshold:
+                        return None
+                    ages.append(t_age)
+        except Exception:
+            pass
+
+    thresh_min = eff_threshold / 60.0
     for lk in locks_by_worker.get(wid, []):
         lk_hb = _finite_float(lk.get("heartbeat_age_min"), float("nan"))
         lk_age = _finite_float(lk.get("age_min"), float("nan"))
@@ -2247,6 +2298,44 @@ def _worker_hung_silent_sec(
             ages.append(max(0.0, lk_age * 60.0))
 
     return min(ages) if ages else None
+
+
+def _prune_old_failed_handoffs(cfg: FleetConfig, *, max_age_hours: float = 6.0) -> int:
+    """Prune expired `handoff/failed/*.json` records and matching logs/staged files safely."""
+    hdir = cfg.paths.handoff_dir
+    fdir = cfg.paths.handoff_failed
+    if is_link_or_junction(hdir) or is_link_or_junction(fdir) or not fdir.is_dir():
+        return 0
+    cutoff = time.time() - max(0.1, float(max_age_hours)) * 3600.0
+    pruned = 0
+    try:
+        entries = list(fdir.glob("*.json"))
+    except OSError:
+        return 0
+    for jf in entries:
+        if is_link_or_junction(jf):
+            continue
+        try:
+            if jf.stat().st_mtime >= cutoff:
+                continue
+        except OSError:
+            continue
+        stem = jf.stem
+        try:
+            jf.unlink(missing_ok=True)
+            pruned += 1
+        except OSError:
+            continue
+        for aux in fdir.glob(f"{stem}*"):
+            if is_link_or_junction(aux) or aux == jf:
+                continue
+            if aux.name == f"{stem}.log" or aux.name.startswith(f"{stem}_") or aux.name.startswith(f"{stem}."):
+                try:
+                    if aux.is_file():
+                        aux.unlink(missing_ok=True)
+                except OSError:
+                    continue
+    return pruned
 
 
 def _has_live_compile_slots(cfg: FleetConfig) -> bool:
@@ -5520,6 +5609,12 @@ def run_hygiene_tick(
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "elastic_submitters", exc)
 
+        failed_handoffs_pruned = 0
+        try:
+            failed_handoffs_pruned = _prune_old_failed_handoffs(cfg, max_age_hours=6.0)
+        except Exception as exc:
+            _record_tick_error(tick_errors, warnings, "prune_failed_handoffs", exc)
+
         auto_bounced_submitters: list[dict[str, Any]] = []
         try:
             auto_bounced_submitters = _recover_wedged_submitters(
@@ -5587,6 +5682,7 @@ def run_hygiene_tick(
             **({"interrupted_recovery": interrupted_recovery} if interrupted_recovery else {}),
             **({"elastic_submitters": elastic_submitters} if elastic_submitters else {}),
             **({"auto_bounced_submitters": auto_bounced_submitters} if auto_bounced_submitters else {}),
+            **({"failed_handoffs_pruned": failed_handoffs_pruned} if failed_handoffs_pruned else {}),
             **({"auto_tier_routing": auto_tier_routing} if auto_tier_routing else {}),
             "race_check": race_summary,
             "soundness_checked": soundness_checked,

@@ -1795,7 +1795,8 @@ def ack_step_back(cfg: FleetConfig) -> dict[str, Any]:
     velocity = compute_verified_solves_per_hour(cfg, state=init_state)
     total_verified = int(velocity["fleet"]["total_verified"])
     ov = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
-    every_n = max(1, _safe_int(ov.get("step_back_every_n_solves", 20), 20))
+    default_step_back = max(20, len(cfg.worker_names) * 5)
+    every_n = max(1, _safe_int(ov.get("step_back_every_n_solves", default_step_back), default_step_back))
     acked_utc = utc_now_iso()
 
     if cfg.paths.claims_dir.exists() and _is_link_or_junction(cfg.paths.claims_dir):
@@ -2216,11 +2217,41 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
     done_proofs = 0
     now = time.time()
     oldest_pending_sec = 0.0
+    oldest_actionable_pending_sec = 0.0
     oldest_processing_sec = 0.0
+    failed_recent_1h = 0
+    active_proc_roots: set[str] = set()
     seen_done_keys: set[str] = set()
+
+    def _handoff_roots(path: Path, meta_obj: dict[str, Any] | None) -> set[str]:
+        roots: set[str] = set()
+        raw_ids: list[str] = []
+        if isinstance(meta_obj, dict):
+            for k in ("problem_id", "problem"):
+                if meta_obj.get(k):
+                    raw_ids.append(str(meta_obj[k]))
+            if isinstance(meta_obj.get("items"), list):
+                for it in meta_obj["items"]:
+                    if isinstance(it, dict):
+                        for k in ("problem_id", "id", "problem"):
+                            if it.get(k):
+                                raw_ids.append(str(it[k]))
+        if not raw_ids:
+            m_fn = re.search(r"_solver-[A-Za-z0-9-]+_(.+?)(?:__atomic)?\.json$", path.name)
+            if m_fn:
+                raw_ids.append(m_fn.group(1))
+        for rid in raw_ids:
+            cid = clean_problem_id(rid)
+            if not cid:
+                continue
+            ancs = ancestor_ids(cid)
+            roots.add(ancs[-1] if ancs else cid)
+        return roots
+
+    # Scan processing before pending so chained same-root atomic bundles are excluded from actionable age.
     for name, d in (
-        ("pending", cfg.paths.handoff_pending),
         ("processing", cfg.paths.handoff_processing),
+        ("pending", cfg.paths.handoff_pending),
         ("done", cfg.paths.handoff_done),
         ("raced", cfg.paths.handoff_raced),
         ("failed", cfg.paths.handoff_failed),
@@ -2252,13 +2283,6 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
                                 with _CACHE_LOCK:
                                     _cache_put(_DONE_PROOF_COUNT_CACHE, ckey, (sig[0], sig[1], cached_cnt), 8192)
                         done_proofs += cached_cnt
-                    if name == "pending":
-                        try:
-                            age = max(0.0, now - p.stat().st_mtime)
-                            if age > oldest_pending_sec:
-                                oldest_pending_sec = age
-                        except OSError:
-                            pass
                     elif name == "processing":
                         try:
                             age = max(0.0, now - p.stat().st_mtime)
@@ -2266,9 +2290,42 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
                                 oldest_processing_sec = age
                         except OSError:
                             pass
+                        try:
+                            pm = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                        except (OSError, ValueError, TypeError):
+                            pm = None
+                        active_proc_roots.update(_handoff_roots(p, pm if isinstance(pm, dict) else None))
+                    elif name == "pending":
+                        try:
+                            age = max(0.0, now - p.stat().st_mtime)
+                            if age > oldest_pending_sec:
+                                oldest_pending_sec = age
+                        except OSError:
+                            age = 0.0
+                        is_deferred_or_chained = False
+                        try:
+                            pm = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(pm, dict):
+                                nr = _safe_float(pm.get("_next_retry_epoch"), 0.0)
+                                if nr > now:
+                                    is_deferred_or_chained = True
+                                elif pm.get("bundle_type") == "atomic_multi" and active_proc_roots:
+                                    if _handoff_roots(p, pm) & active_proc_roots:
+                                        is_deferred_or_chained = True
+                        except (OSError, ValueError, TypeError):
+                            pass
+                        if not is_deferred_or_chained and age > oldest_actionable_pending_sec:
+                            oldest_actionable_pending_sec = age
+                    elif name == "failed":
+                        try:
+                            if (now - p.stat().st_mtime) <= 3600.0:
+                                failed_recent_1h += 1
+                        except OSError:
+                            pass
             except OSError:
                 pass
         counts[name] = n
+    counts["failed_recent_1h"] = failed_recent_1h
     done_prefix = os.path.normcase(str(cfg.paths.handoff_done)) + os.sep
     with _CACHE_LOCK:
         for stale_k in [k for k in _DONE_PROOF_COUNT_CACHE if k.startswith(done_prefix) and k not in seen_done_keys]:
@@ -2330,6 +2387,7 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
         "handoff": counts,
         "oldest_pending_sec": round(oldest_pending_sec, 1),
         "oldest_pending_min": round(oldest_pending_sec / 60.0, 1),
+        "oldest_actionable_pending_min": round(oldest_actionable_pending_sec / 60.0, 1),
         "oldest_processing_sec": round(oldest_processing_sec, 1),
         "batch": {
             "queue": queue_total,
@@ -2807,10 +2865,12 @@ def run_audit(
         ov_cfg.get("max_proof_bytes", DEFAULT_MAX_PROOF_BYTES),
         DEFAULT_MAX_PROOF_BYTES,
     )
-    backlog_warn_count = _safe_int(ov_cfg.get("backlog_warn_count", 15), 15)
+    default_backlog_cnt = max(15, len(cfg.worker_names))
+    backlog_warn_count = _safe_int(ov_cfg.get("backlog_warn_count", default_backlog_cnt), default_backlog_cnt)
     backlog_warn_oldest_min = _safe_float(ov_cfg.get("backlog_warn_oldest_min", 20), 20.0)
     asym_ratio = _safe_float(ov_cfg.get("asymmetry_harvest_ratio", 2.0), 2.0)
-    step_back_every = _safe_int(ov_cfg.get("step_back_every_n_solves", 20), 20)
+    default_step_back = max(20, len(cfg.worker_names) * 5)
+    step_back_every = _safe_int(ov_cfg.get("step_back_every_n_solves", default_step_back), default_step_back)
     max_meta_ratio = _safe_float(ov_cfg.get("max_meta_write_ratio", 0.70), 0.70)
     max_rerun_series = max(2, _safe_int(ov_cfg.get("max_rerun_series", 4), 4))
     cross_retry_thresh = max(
@@ -3462,19 +3522,27 @@ def run_audit(
         fleet_flags.append(f"BACKEND_PLUGIN_UNTRUSTED ({backend_untrusted_msg[:80]})")
     elif backend_err:
         fleet_flags.append(f"BACKEND_LOAD_ERROR ({backend_err[:80]})")
-    if sub["handoff"]["failed"] > 0:
-        fleet_flags.append(f"HANDOFF_FAILURES ({sub['handoff']['failed']})")
+    failed_recent_n = int(sub["handoff"].get("failed_recent_1h", sub["handoff"]["failed"]))
+    if failed_recent_n > 0:
+        fleet_flags.append(f"HANDOFF_FAILURES ({failed_recent_n})")
 
-    # BACKLOG_PRESSURE: pending count >= backlog_warn_count OR oldest pending age >= backlog_warn_oldest_min
+    # BACKLOG_PRESSURE: pending count >= backlog_warn_count OR oldest actionable pending age >= backlog_warn_oldest_min
     pending_n = int(sub["handoff"]["pending"])
     oldest_pend_min = float(sub["oldest_pending_min"])
-    if pending_n >= backlog_warn_count or (pending_n > 0 and oldest_pend_min >= backlog_warn_oldest_min):
-        fleet_flags.append(f"BACKLOG_PRESSURE (pending={pending_n}, oldest={oldest_pend_min:.1f}m)")
+    actionable_oldest_min = float(sub.get("oldest_actionable_pending_min", oldest_pend_min))
+    if pending_n >= backlog_warn_count or (pending_n > 0 and actionable_oldest_min >= backlog_warn_oldest_min):
+        fleet_flags.append(f"BACKLOG_PRESSURE (pending={pending_n}, oldest={actionable_oldest_min:.1f}m)")
 
     alive_submitters = {k for k, v in sub["heartbeats"].items() if v.get("alive")}
     if pending_n > 0 and not alive_submitters:
         fleet_flags.append("SUBMITTER_OFFLINE_WITH_PENDING")
-    if sub["handoff"]["processing"] > 0 and (not alive_submitters or sub["oldest_processing_sec"] > 2400.0):
+    submitter_slot_live = (
+        any(str(s.get("worker") or "").startswith("submitter") for s in remote_slots)
+        if backend_name != "local"
+        else (slots_active > 0)
+    )
+    stale_proc_thresh = 3600.0 if (alive_submitters and submitter_slot_live) else 2400.0
+    if sub["handoff"]["processing"] > 0 and (not alive_submitters or sub["oldest_processing_sec"] > stale_proc_thresh):
         fleet_flags.append(f"STALE_PROCESSING ({sub['handoff']['processing']})")
     for sname in cfg.submitter_names:
         unsent_n = sub["batch"]["per_repo_unsent"].get(sname, 0)
