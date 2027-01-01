@@ -79,6 +79,7 @@ from .http_util import (
     fetch_problem_meta,
     query_desk_taken,
     query_pending_earliest_status,
+    record_reported_root_state,
 )
 from .lean_ops import (
     _load_large_proof_allowlist,
@@ -1001,7 +1002,7 @@ def run_race_check(
             meta_ids = list(
                 dict.fromkeys([pid, *expand_with_twins([root_id], cfg.paths.oma_root, twins_map=twins)])
             )
-            for mid in meta_ids[:4]:
+            for mid in meta_ids[:2]:
                 if mid not in meta_cache:
                     meta_cache[mid] = fetch_problem_meta(mid, timeout=5, cfg=cfg, use_cache=use_cache)
                 meta = meta_cache[mid]
@@ -1029,7 +1030,7 @@ def run_race_check(
                         add_raced_cache(cfg, mid, meta_reason, permanent=True)
                         break
             if not meta_reason and not allow_rse and root_id:
-                rse_ids = expand_with_twins([root_id], cfg.paths.oma_root, twins_map=twins)[:4]
+                rse_ids = expand_with_twins([root_id], cfg.paths.oma_root, twins_map=twins)[:2]
                 for rid in rse_ids:
                     if rid not in rse_cache:
                         rse_cache[rid] = check_reported_solved_elsewhere(
@@ -1038,6 +1039,7 @@ def run_race_check(
                     if rse_cache[rid]:
                         rse_reason = rse_cache[rid]
                         add_raced_cache(cfg, rid, rse_reason, permanent=False)
+                        record_reported_root_state(cfg, rid, "reported")
                         break
 
         reason = local_reason or live_reason or meta_reason or rse_reason

@@ -26,6 +26,7 @@ from .claims import (
     RC_SKIP_LISTED,
     RC_TIER3_BLOCKED,
     add_raced_cache,
+    ancestor_ids,
     check_live_race_status,
     clean_problem_id,
     find_fleet_skip,
@@ -63,10 +64,12 @@ from .http_util import (
     RAW_BASE,
     SITE_BASE,
     acquire_desk_lease,
+    check_cached_reported_root,
     check_reported_solved_elsewhere,
     download_file,
     http_get_text,
     record_desk_steps_paused,
+    record_reported_root_state,
 )
 from .lean_syntax import (
     extract_lean_imports,
@@ -1297,6 +1300,8 @@ def _acquire_target_lease(cfg: FleetConfig, oma_dir: Path, fc_dir: Path, target_
         except Exception:
             rse_banner = None
         if rse_banner and not allow_rse:
+            record_reported_root_state(cfg, root_id, "reported")
+            add_raced_cache(cfg, root_id, rse_banner, permanent=False)
             print(
                 f"[lease][warn] Active REPORTED SOLVED ELSEWHERE banner for {root_id}: {rse_banner}. "
                 "Release this claim and pivot to another target instead of continuing.",
@@ -2124,8 +2129,14 @@ def compile_lean_file(
             race_targets = [pid for pid in race_targets if pid]
 
         if race_targets:
+            disc_cfg = cfg.data.get("discovery") if isinstance(getattr(cfg, "data", None), dict) else {}
+            allow_rse = bool(disc_cfg.get("allow_reported_solved_elsewhere", False)) if isinstance(disc_cfg, dict) else False
             for prob_id in race_targets:
                 cached = find_raced_cache(cfg, prob_id)
+                if not cached:
+                    ancs = ancestor_ids(prob_id)
+                    root_id = ancs[-1] if ancs else prob_id
+                    cached = check_cached_reported_root(cfg, root_id, allow_reported_solved_elsewhere=allow_rse)
                 if cached:
                     log_event(cfg, w, "raced_mid_flight", problem=prob_id, reason=cached)
                     print("=" * 72)
@@ -2133,59 +2144,39 @@ def compile_lean_file(
                     print("STOP & PIVOT NOW (release claim & pick next target).")
                     print("=" * 72)
                     return 4
-            use_desk_taken = True
-            if not prod_area:
-                root_key = os.path.normcase(os.path.abspath(str(cfg.paths.root)))
-                now_mono = time.monotonic()
-                with _SCRATCH_DESK_CHECK_LOCK:
-                    if all(
-                        (now_mono - _SCRATCH_DESK_CHECK_AT.get((root_key, pid), -_SCRATCH_DESK_CHECK_TTL_SEC))
-                        < _SCRATCH_DESK_CHECK_TTL_SEC
-                        for pid in race_targets
-                    ):
-                        use_desk_taken = False
-            raced, api_ok, api_err = check_live_race_status(
-                cfg,
-                race_targets,
-                timeout=4,
-                include_desk_taken=use_desk_taken,
-                update_cache=True,
-                use_cache=True,
-            )
-            if not api_ok:
-                err_detail = str(api_err or "unknown error").strip()
-                print(
-                    f"[warn] live race check unavailable for {', '.join(race_targets)} "
-                    f"({err_detail}); proceeding unverified.",
-                    file=sys.stderr,
-                )
-                log_event(
+            # Non-production scratch compiles rely on local caches + hygiene's batched 90s race check (0 HTTP).
+            if prod_area in ("proofs", "reductions"):
+                raced, api_ok, api_err = check_live_race_status(
                     cfg,
-                    w,
-                    "race_check_unverified",
-                    targets=race_targets,
-                    error=err_detail[:200],
+                    race_targets,
+                    timeout=8,
+                    include_desk_taken=True,
+                    update_cache=True,
+                    use_cache=True,
                 )
-            elif use_desk_taken and not prod_area:
-                root_key = os.path.normcase(os.path.abspath(str(cfg.paths.root)))
-                now_mono = time.monotonic()
-                with _SCRATCH_DESK_CHECK_LOCK:
-                    if len(_SCRATCH_DESK_CHECK_AT) > 2048:
-                        for k, ts_val in list(_SCRATCH_DESK_CHECK_AT.items()):
-                            if (now_mono - ts_val) >= _SCRATCH_DESK_CHECK_TTL_SEC:
-                                _SCRATCH_DESK_CHECK_AT.pop(k, None)
-                    for pid in race_targets:
-                        _SCRATCH_DESK_CHECK_AT[(root_key, pid)] = now_mono
-            for prob_id in race_targets:
-                if prob_id in raced:
-                    reason = raced[prob_id]
-                    log_event(cfg, w, "raced_mid_flight", problem=prob_id, reason=reason)
-                    src_note = f" (active claim {prob_id} while compiling {abs_file.name})" if not prod_area else ""
-                    print("=" * 72)
-                    print(f"RACED_MID_FLIGHT: {reason}!{src_note}")
-                    print("STOP & PIVOT NOW (release claim & pick next target).")
-                    print("=" * 72)
-                    return 4
+                if not api_ok:
+                    err_detail = str(api_err or "unknown error").strip()
+                    print(
+                        f"[warn] live race check unavailable for {', '.join(race_targets)} "
+                        f"({err_detail}); proceeding unverified.",
+                        file=sys.stderr,
+                    )
+                    log_event(
+                        cfg,
+                        w,
+                        "race_check_unverified",
+                        targets=race_targets,
+                        error=err_detail[:200],
+                    )
+                for prob_id in race_targets:
+                    if prob_id in raced:
+                        reason = raced[prob_id]
+                        log_event(cfg, w, "raced_mid_flight", problem=prob_id, reason=reason)
+                        print("=" * 72)
+                        print(f"RACED_MID_FLIGHT: {reason}!")
+                        print("STOP & PIVOT NOW (release claim & pick next target).")
+                        print("=" * 72)
+                        return 4
 
     # Auto-build missing FormalConjectures.* imports only when the selected backend is local.
     is_local_backend = backend.name == "local"

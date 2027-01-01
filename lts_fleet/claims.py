@@ -43,6 +43,7 @@ from .events import log_event, surface_unread_notices, utc_now_iso
 from .http_util import (
     RAW_BASE,
     SITE_BASE,
+    check_cached_reported_root,
     check_reported_solved_elsewhere,
     classify_problem_meta_block,
     download_file,
@@ -52,6 +53,7 @@ from .http_util import (
     query_desk_taken,
     query_pending_earliest_status,
     read_api_backoff_until,
+    record_reported_root_state,
     release_desk_lease,
 )
 from .lean_syntax import mask_lean_string_literals, strip_lean_comments
@@ -3749,6 +3751,64 @@ def _check_transitive_parallel_closure(
     return None
 
 
+def check_cached_live_race(
+    cfg: FleetConfig,
+    problem_id: str,
+    *,
+    twins_map: dict[str, set[str]] | None = None,
+) -> str | None:
+    """Read-only lookup across local `pending_cache.json` and `desk_taken_cache.json` (0 HTTP calls)."""
+    pid = clean_problem_id(problem_id)
+    if not pid:
+        return None
+    twins = twins_map if twins_map is not None else load_twins_map(cfg.paths.oma_root)
+    handle = cfg.github_handle
+    cids = lineage_ids(cfg, pid, twins_map=twins)
+    all_rel_paths: list[str] = []
+    for c in cids:
+        all_rel_paths.append(f"proofs/{c}.lean")
+        if is_reduction_id(c):
+            all_rel_paths.append(f"reductions/{c}.lean")
+    earliest, _, _ = query_pending_earliest_status(
+        all_rel_paths,
+        github_handle=handle,
+        cfg=cfg,
+        use_cache=True,
+        cache_only=True,
+    )
+    taken_map, _, _ = query_desk_taken(
+        cids,
+        github_handle=handle,
+        cfg=cfg,
+        use_cache=True,
+        cache_only=True,
+    )
+    for cid in cids:
+        for rp in (f"proofs/{cid}.lean", f"reductions/{cid}.lean"):
+            hit = earliest.get(rp)
+            if isinstance(hit, dict):
+                who_raw = str(hit.get("by") or "")
+                if not _is_external_author(who_raw, handle):
+                    continue
+                who = who_raw or "another agent"
+                pr = f"PR #{hit['pr']}" if hit.get("pr") else "pending site/batch queue"
+                return f"@{who} already has {rp} pending ({pr})"
+        thit = taken_map.get(cid)
+        if isinstance(thit, dict):
+            who_raw = str(thit.get("by") or thit.get("handle") or "")
+            kind = str(thit.get("kind") or thit.get("status") or thit.get("state") or "taken")
+            is_on_main = any(
+                str(thit.get(k) or "").strip().lower() == "on_main"
+                for k in ("kind", "status", "state")
+            )
+            if is_on_main:
+                return f"{cid} already on main (desk/taken)"
+            if _is_external_author(who_raw, handle):
+                who = who_raw or "another agent"
+                return f"@{who} holds {cid} ({kind} via /api/desk/taken)"
+    return None
+
+
 def check_remote_taken(
     cfg: FleetConfig,
     problem_id: str,
@@ -3778,6 +3838,13 @@ def check_remote_taken(
     pid_twins = expand_with_twins([pid], cfg.paths.oma_root, twins_map=twins)
     red_prefixes = [rp for aid in anc_ids if (rp := reduction_prefix_of(aid))]
 
+    disc_cfg = cfg.data.get("discovery") if isinstance(cfg.data, dict) else {}
+    allow_rse = bool(disc_cfg.get("allow_reported_solved_elsewhere", False)) if isinstance(disc_cfg, dict) else False
+    for rid in list(dict.fromkeys([root_id, *root_twins])):
+        rr_hit = check_cached_reported_root(cfg, rid, allow_reported_solved_elsewhere=allow_rse)
+        if rr_hit:
+            return rr_hit
+
     def _raw_fallback_hit() -> str | None:
         if time.time() < read_api_backoff_until(cfg, url=RAW_BASE):
             return None
@@ -3794,6 +3861,9 @@ def check_remote_taken(
         return None
 
     if time.time() < read_api_backoff_until(cfg, url=SITE_BASE):
+        cached_live = check_cached_live_race(cfg, pid, twins_map=twins)
+        if cached_live:
+            return cached_live
         raw_hit = _raw_fallback_hit()
         if raw_hit:
             return raw_hit
@@ -3823,11 +3893,9 @@ def check_remote_taken(
         )
         return None
 
-    # Check /api/problems prioritizing target, root, and twins ahead of intermediate reduction prefixes.
-    disc_cfg = cfg.data.get("discovery") if isinstance(cfg.data, dict) else {}
-    allow_rse = bool(disc_cfg.get("allow_reported_solved_elsewhere", False)) if isinstance(disc_cfg, dict) else False
-    meta_ids = list(dict.fromkeys([pid, root_id, *root_twins, *pid_twins, *anc_ids, *red_prefixes]))
-    for mid in meta_ids[:12]:
+    # Check /api/problems only for target and root (live race check already covers ancestors & twins).
+    meta_ids = [pid] if pid == root_id else [pid, root_id]
+    for mid in meta_ids:
         meta = fetch_problem_meta(mid, timeout=6, cfg=cfg, use_cache=True)
         if not meta:
             continue
@@ -3866,11 +3934,12 @@ def check_remote_taken(
             return reason
 
     if not allow_rse:
-        rse_ids = list(dict.fromkeys([root_id, *root_twins, *pid_twins]))[:8]
+        rse_ids = list(dict.fromkeys([root_id, *root_twins]))[:2]
         for rid in rse_ids:
             rse_reason = check_reported_solved_elsewhere(rid, timeout=4, cfg=cfg, use_cache=True)
             if rse_reason:
                 add_raced_cache(cfg, rid, rse_reason, permanent=False)
+                record_reported_root_state(cfg, rid, "reported")
                 return rse_reason
     return None
 

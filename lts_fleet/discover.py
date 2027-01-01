@@ -5259,9 +5259,9 @@ def next_targets(
         meta_checked_roots: dict[str, bool] = {}
         rse_checked_roots: dict[str, bool] = {}
         meta_probe_count = 0
-        meta_max_probe = min(4, max(1, top))
+        meta_max_probe = min(2, max(1, top))
         rse_probe_count = 0
-        rse_max_probe = min(4, max(1, top))
+        rse_max_probe = min(2, max(1, top))
         filtered: list[dict[str, Any]] = []
         for offset in range(0, len(candidates), chunk_sz):
             chunk = candidates[offset : offset + chunk_sz]
@@ -5292,9 +5292,11 @@ def next_targets(
             for c in chunk:
                 if c["target"] in raced_map:
                     continue
+                cand_tid = clean_problem_id(str(c["target"]))
+                cand_root = ancestor_ids(cand_tid)[-1] if ancestor_ids(cand_tid) else cand_tid
+                if http_util.check_cached_reported_root(cfg, cand_root, allow_reported_solved_elsewhere=allow_rse):
+                    continue
                 if api_ok and time.time() >= http_util.read_api_backoff_until(cfg, url=http_util.SITE_BASE):
-                    cand_tid = clean_problem_id(str(c["target"]))
-                    cand_root = ancestor_ids(cand_tid)[-1] if ancestor_ids(cand_tid) else cand_tid
                     root_twins = expand_with_twins([cand_root], oma_root, twins_map=twins_map)
                     blocked_by_meta = False
                     probe_meta_ids = [cand_root] if cand_tid == cand_root else [cand_tid, cand_root]
@@ -5354,6 +5356,7 @@ def next_targets(
                             rse_checked_roots[r_id] = bool(rse_reason)
                             if rse_reason:
                                 claims.add_raced_cache(cfg, r_id, rse_reason, permanent=False)
+                                http_util.record_reported_root_state(cfg, r_id, "reported")
                                 blocked_by_rse = True
                                 break
                         if blocked_by_rse:

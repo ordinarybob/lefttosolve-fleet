@@ -62,11 +62,12 @@ _FAILED_CHECK_CONCLUSIONS = frozenset(
 _IGNORED_CHECK_CONCLUSIONS = frozenset({"SKIPPED", "NEUTRAL"})
 _PENDING_URL_MAX_LEN = 5800
 _DESK_TAKEN_URL_MAX_LEN = 1800
-_PENDING_CACHE_TTL_SEC = 75.0
-_DESK_TAKEN_CACHE_TTL_SEC = 30.0
-_PROBLEM_META_CACHE_TTL_SEC = 300.0
+_PENDING_CACHE_TTL_SEC = 90.0
+_DESK_TAKEN_CACHE_TTL_SEC = 90.0
+_PROBLEM_META_CACHE_TTL_SEC = 1800.0
 _NEGATIVE_404_CACHE_TTL_SEC = 180.0
-_RSE_CACHE_TTL_SEC = 300.0
+_RSE_CACHE_TTL_SEC = 1800.0
+_RSE_HIT_CACHE_TTL_SEC = 86400.0
 _DISK_CACHE_MAX_ENTRIES = 2000
 _MEM_CACHE_MAX_ENTRIES = 2048
 _DESK_NEXT_BACKOFF_FILE = ".desk_next_backoff.json"
@@ -1242,6 +1243,7 @@ def query_pending_earliest_status(
     *,
     use_cache: bool = True,
     ignore_dead_ci: bool = True,
+    cache_only: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], bool, str]:
     """Query lefttosolve.com/api/pending?view=earliest returning `(earliest, ok, error)`.
 
@@ -1287,7 +1289,7 @@ def query_pending_earliest_status(
         else:
             to_fetch.append(rp)
 
-    if not to_fetch:
+    if not to_fetch or cache_only:
         return out, True, ""
 
     if is_api_backoff_active(cfg, url=SITE_BASE):
@@ -1447,6 +1449,7 @@ def query_desk_taken(
     *,
     ignore_dead_ci: bool = True,
     use_cache: bool = True,
+    cache_only: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], bool, str]:
     """Query `/api/desk/taken?ids=...&by=...` (covers on_main, pr, batch, live site receipts, submitted leases)."""
     clean_ids = list(dict.fromkeys(p.strip() for p in problem_ids if p and p.strip()))
@@ -1484,7 +1487,7 @@ def query_desk_taken(
     else:
         to_fetch = clean_ids
 
-    if not to_fetch:
+    if not to_fetch or cache_only:
         return out, True, ""
     if time.time() < _read_api_backoff_until(cfg, url=SITE_BASE):
         return out, False, "shared API rate-limit backoff active"
@@ -1656,6 +1659,9 @@ def fetch_problem_meta(
 
 
 def _rse_entry_ttl(ent: dict[str, Any]) -> float:
+    val = ent.get("val")
+    if isinstance(val, str) and val.strip():
+        return _RSE_HIT_CACHE_TTL_SEC
     return _NEGATIVE_404_CACHE_TTL_SEC if ent.get("neg") is True else _RSE_CACHE_TTL_SEC
 
 
@@ -1714,6 +1720,8 @@ def check_reported_solved_elsewhere(
             _RSE_CACHE_TTL_SEC,
             ttl_fn=_rse_entry_ttl,
         )
+    if result and use_cache and cfg is not None:
+        record_reported_root_state(cfg, rid, "reported")
     return result
 
 
@@ -2394,6 +2402,61 @@ def classify_problem_meta_block(
 def _reported_root_entry_ttl(ent: dict[str, Any]) -> float:
     st = str(ent.get("state") or "").strip().lower()
     return _REPORTED_BAD_TTL_SEC if st in _REPORTED_BAD_STATES else _REPORTED_CLEAN_TTL_SEC
+
+
+def check_cached_reported_root(
+    cfg: FleetConfig | None,
+    root_id: str,
+    *,
+    allow_reported_solved_elsewhere: bool = False,
+) -> str | None:
+    """Strictly read-only lookup in `.reported_roots_cache.json` (0 HTTP calls)."""
+    if cfg is None:
+        return None
+    rid = (root_id or "").strip()
+    if not rid:
+        return None
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return None
+    cache_path = claims_dir / _REPORTED_ROOTS_CACHE_NAME
+    if is_link_or_junction(cache_path) or not cache_path.is_file():
+        return None
+    cache = _load_ttl_disk_cache(cache_path, _REPORTED_CLEAN_TTL_SEC, ttl_fn=_reported_root_entry_ttl)
+    ent = cache.get(rid)
+    if not isinstance(ent, dict):
+        return None
+    st = str(ent.get("state") or "").strip().lower()
+    bad_states = _REPORTED_ALWAYS_BAD_STATES if allow_reported_solved_elsewhere else _REPORTED_BAD_STATES
+    if st in bad_states:
+        return f"root {rid} is {st} on lefttosolve.com (cached)"
+    return None
+
+
+def record_reported_root_state(
+    cfg: FleetConfig | None,
+    root_id: str,
+    state: str = "reported",
+) -> None:
+    """Persist a root state (e.g. `reported`) into `.reported_roots_cache.json` with 24h TTL for bad states."""
+    if cfg is None:
+        return
+    rid = (root_id or "").strip()
+    st_norm = (state or "reported").strip().lower()
+    if not rid or not st_norm:
+        return
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return
+    cache_path = claims_dir / _REPORTED_ROOTS_CACHE_NAME
+    if is_link_or_junction(cache_path):
+        return
+    _merge_save_ttl_disk_cache(
+        cache_path,
+        {rid: {"state": st_norm, "ts": time.time()}},
+        _REPORTED_CLEAN_TTL_SEC,
+        ttl_fn=_reported_root_entry_ttl,
+    )
 
 
 def fetch_reported_roots_batch(
