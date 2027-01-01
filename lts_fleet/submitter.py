@@ -4150,6 +4150,42 @@ def _parent_reductions_accepted_locally(cfg: FleetConfig, parent_ids: list[str])
     return all(f"reductions/{pid}.lean" in accepted_rels for pid in parent_ids)
 
 
+def _repo_upstream_is_blobless(repo_dir: Path, *, git_bin: str = "git") -> bool:
+    """Return True if `repo_dir` configures `remote.upstream` as a blobless promisor remote."""
+    del git_bin  # Pure-Python config read avoids extra git subprocesses.
+    common_dir = _resolve_git_common_dir(repo_dir)
+    if common_dir is None:
+        return False
+    cfg_path = common_dir / "config"
+    if is_link_or_junction(cfg_path) or not cfg_path.is_file():
+        return False
+    try:
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    in_upstream = False
+    has_blob_none = False
+    has_promisor = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            hdr = line[1:-1].strip()
+            in_upstream = bool(re.fullmatch(r'remote\s+"upstream"', hdr, re.I))
+            continue
+        if not in_upstream or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        k_norm = key.strip().lower()
+        v_norm = val.strip().lower()
+        if k_norm == "partialclonefilter":
+            has_blob_none = v_norm == "blob:none"
+        elif k_norm == "promisor":
+            has_promisor = v_norm == "true"
+    return has_blob_none and has_promisor
+
+
 def _run_oma_send(
     cfg: FleetConfig,
     sub_oma: Path,
@@ -4184,10 +4220,13 @@ def _run_oma_send(
         _try_sync_fork_upstream(cfg, reason=("pr_mode" if submit_mode == "pr" else "pre_send_fallback"))
         fork_synced = True
 
+    pre_target_ref = _DEFAULT_UPSTREAM_TARGET_REF
+    pre_rem_url = _resolve_git_remote_url(sub_oma, "upstream", git_bin=git_bin)
+    sub_is_shallow = _repo_is_shallow(sub_oma)
+    sub_is_blobless = _repo_upstream_is_blobless(sub_oma, git_bin=git_bin)
+
     # Shallow-aware blobless pre-sync of upstream/main (coalesced + 429-gated across processes)
     if not skip_pre_fetch:
-        pre_target_ref = _DEFAULT_UPSTREAM_TARGET_REF
-        pre_rem_url = _resolve_git_remote_url(sub_oma, "upstream", git_bin=git_bin)
         if pre_rem_url and not _upstream_fetch_in_429_backoff(
             sub_oma,
             remote_url=pre_rem_url,
@@ -4200,7 +4239,6 @@ def _run_oma_send(
             git_bin=git_bin,
             cfg=cfg,
         ):
-            sub_is_shallow = _repo_is_shallow(sub_oma)
             git_env = _github_git_env(cfg)
             pre_fetch_flags = (
                 ["--depth=1", "--filter=blob:none", "--no-tags"]
@@ -4278,6 +4316,15 @@ def _run_oma_send(
         agent=send_agent,
         model=send_model,
     )
+    if "OMA_GIT_TIMEOUT" not in os.environ:
+        env["OMA_GIT_TIMEOUT"] = str(max(180, min(240, int(watchdog_sec) - 30)))
+    env.setdefault("OMA_HINT_SECONDS", "15")
+    if pre_rem_url and pre_rem_url.startswith("https://") and (sub_is_shallow or sub_is_blobless):
+        norm_url = pre_rem_url if pre_rem_url.endswith(".git") else f"{pre_rem_url}.git"
+        env["LTS_OMA_FAST_UPSTREAM_URL"] = norm_url
+        env["LTS_OMA_FAST_UPSTREAM_REMOTE"] = "upstream"
+        env["LTS_OMA_FAST_UPSTREAM_SHALLOW"] = "1" if sub_is_shallow else "0"
+        env["LTS_OMA_FAST_UPSTREAM_BLOBLESS"] = "1" if sub_is_blobless else "0"
     oma_sh = sub_oma / "tools" / "oma.sh"
     if not oma_sh.is_file():
         return 2, f"ERROR: tools/oma.sh not found at {oma_sh}"
@@ -4311,6 +4358,34 @@ def _run_oma_send(
                 fork_synced = True
 
             if proc.returncode == 0:
+                try:
+                    oma_rev = run_managed_subprocess(
+                        [
+                            git_bin,
+                            "-C",
+                            str(sub_oma),
+                            "rev-parse",
+                            "--verify",
+                            "refs/oma/upstream/lefttosolve2/open-math-agents^{commit}",
+                        ],
+                        timeout=10,
+                    )
+                    oma_sha = (oma_rev.stdout or "").strip() if oma_rev.returncode == 0 else ""
+                    if re.fullmatch(r"[0-9a-f]{40}", oma_sha):
+                        run_managed_subprocess(
+                            [git_bin, "-C", str(sub_oma), "update-ref", _DEFAULT_UPSTREAM_TARGET_REF, oma_sha],
+                            timeout=10,
+                        )
+                        if pre_rem_url:
+                            _record_upstream_fetch_ok(
+                                sub_oma,
+                                remote_url=pre_rem_url,
+                                target_ref=_DEFAULT_UPSTREAM_TARGET_REF,
+                                git_bin=git_bin,
+                                cfg=cfg,
+                            )
+                except (OSError, subprocess.SubprocessError):
+                    pass
                 return 0, out
             # Retry AT MOST ONCE for local ref/index lock contention
             if attempt == 0 and re.search(r"cannot lock ref|index\.lock|Another git process", out, re.I):
@@ -7121,6 +7196,156 @@ def run_submitter_daemon(
                     return False
                 time.sleep(min(0.2, remaining))
 
+        def _sync_flush_state(unsent: int, cur_digest: str) -> None:
+            nonlocal site_hold_active, last_unsent_digest, send_cooldown, send_consec_fails
+            nonlocal force_flush_next, need_atomic_flush
+            if unsent == 0:
+                site_hold_active = False
+                last_unsent_digest = ""
+                send_cooldown = 30.0
+                send_consec_fails = 0
+                force_flush_next = False
+                need_atomic_flush = False
+            elif cur_digest and cur_digest != last_unsent_digest:
+                site_hold_active = False
+                if send_cooldown > 30.0:
+                    send_cooldown = 30.0
+                if need_atomic_flush:
+                    force_flush_next = True
+                    need_atomic_flush = False
+                    send_cooldown = 0.0
+
+        def _try_flush_batch(
+            q_cnt: int,
+            s_cnt: int,
+            unsent: int,
+            *,
+            wait_lock_sec: float = 0.0,
+        ) -> tuple[bool, bool, bool]:
+            """Acquire `claims/send.lock` and flush queued rows; returns `(did_flush, lock_busy, send_failed)`."""
+            nonlocal f_min, f_idle, watchdog_sec, force_flush_next, need_atomic_flush
+            nonlocal last_unsent_digest, site_hold_active, send_cooldown, send_consec_fails
+            nonlocal need_fork_sync, last_queue_activity, last_send_attempt
+            deadline = time.monotonic() + max(0.0, float(wait_lock_sec))
+            lock_tok: str | None = None
+            while True:
+                lock_tok = _acquire_send_lock(cfg, safe_sub, stale_sec=max(600, watchdog_sec * 2 + 120))
+                if lock_tok:
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False, True, False
+                if _sleep_interruptible(min(1.0, rem)):
+                    raise _ShutdownSignal("Stop sentinel requested shutdown")
+            send_failed = False
+            try:
+                with file_lock(checkout_sync_lock_path(cfg, sub_oma), timeout_sec=30.0) as have_send_sync_lock:
+                    if not have_send_sync_lock:
+                        print(
+                            f"[{utc_now_iso()}] [{safe_sub}] Checkout sync lock busy; deferring batch flush",
+                            flush=True,
+                        )
+                        last_send_attempt = time.monotonic()
+                        return False, True, False
+                    f_min, f_idle, watchdog_sec = _reload_submit_cfg()
+                    # Pre-send upstream-conflict guard for any queued atomic reduction trees
+                    pre_send_dropped: list[str] = []
+                    pre_send_fetch_status: dict[str, Any] = {}
+                    pre_send_conflicts = _prune_conflicted_atomic_rows_before_send(
+                        cfg,
+                        sub_oma,
+                        sub_name=safe_sub,
+                        dropped_out=pre_send_dropped,
+                        fetch_status_out=pre_send_fetch_status,
+                    )
+                    if pre_send_conflicts:
+                        child_dropped = [
+                            r for r in pre_send_dropped if r not in set(pre_send_conflicts)
+                        ]
+                        print(
+                            f"[{utc_now_iso()}] [{safe_sub}] PRE_SEND_UPSTREAM_CONFLICT dropped conflicted rows: "
+                            f"{', '.join(pre_send_conflicts)}"
+                            + (
+                                f" (dependent children dropped: {', '.join(child_dropped)})"
+                                if child_dropped
+                                else ""
+                            ),
+                            flush=True,
+                        )
+                        q_cnt = _count_tsv_rows(batch_dir / "queue.tsv")
+                        s_cnt = _count_tsv_rows(batch_dir / "sending.tsv")
+                        unsent = q_cnt + s_cnt
+                        if unsent == 0:
+                            force_flush_next = False
+                            need_atomic_flush = False
+                            last_unsent_digest = ""
+                            site_hold_active = False
+                            send_cooldown = 30.0
+                            send_consec_fails = 0
+                            return False, False, False
+
+                    if unsent < 1:
+                        return False, False, False
+
+                    hb_state["state"] = "sending"
+                    _write_hb()
+                    force_flush_next = False
+                    pre_digest = _batch_state_digest(batch_dir)
+                    skip_pf = bool(
+                        pre_send_fetch_status.get("attempted")
+                        or pre_send_fetch_status.get("reason") in ("coalesced", "rate_limit_backoff")
+                    )
+                    print(f"[{utc_now_iso()}] [{safe_sub}] FLUSHING {unsent} file(s) (queue={q_cnt}, sending={s_cnt})...", flush=True)
+                    t0 = time.monotonic()
+                    if need_fork_sync:
+                        src_rc, send_out = _run_oma_send(
+                            cfg, sub_oma, sub_fc, watchdog_sec, sync_fork=True, skip_pre_fetch=skip_pf
+                        )
+                    else:
+                        src_rc, send_out = _run_oma_send(
+                            cfg, sub_oma, sub_fc, watchdog_sec, skip_pre_fetch=skip_pf
+                        )
+                    el = round(time.monotonic() - t0, 1)
+                    post_digest = _batch_state_digest(batch_dir)
+                    post_unsent = _count_tsv_rows(batch_dir / "queue.tsv") + _count_tsv_rows(batch_dir / "sending.tsv")
+                    last_unsent_digest = post_digest if post_unsent > 0 else ""
+
+                    send_out_safe = redact_text_secrets(send_out)
+                    need_fork_sync = bool(_SITE_CAP_OR_PR_FALLBACK_RE.search(send_out))
+                    if src_rc == 0:
+                        send_consec_fails = 0
+                        if post_unsent == 0:
+                            site_hold_active = False
+                            send_cooldown = 30.0
+                            last_unsent_digest = ""
+                        # Detect site.later / held rows with zero forward progress -> avoid 14-day 30-90s busy loop!
+                        elif post_digest == pre_digest or re.search(
+                            r"waits until|wait for another author|identical_to_a_queued_receipt",
+                            send_out,
+                            re.I,
+                        ):
+                            site_hold_active = True
+                            send_cooldown = min(3600.0, max(900.0, send_cooldown * 2.0))
+                        else:
+                            site_hold_active = False
+                            send_cooldown = 30.0
+                    else:
+                        send_failed = True
+                        send_consec_fails += 1
+                        base_cd = min(240.0, 30.0 * (2 ** min(3, send_consec_fails)))
+                        send_cooldown = round(base_cd * random.uniform(0.85, 1.15), 1)
+                    summary = re.sub(r"\r?\n", " | ", send_out_safe)[:240]
+                    print(f"[{utc_now_iso()}] [{safe_sub}] SEND rc={src_rc} ({el}s, next_cooldown={int(send_cooldown)}s): {summary}", flush=True)
+                    _append_result(
+                        cfg,
+                        {"ts": utc_now_iso(), "event": "send", "submitter": safe_sub, "files": unsent, "rc": src_rc, "elapsed_s": el, "output": send_out_safe[:500]},
+                    )
+                    last_queue_activity = time.monotonic()
+                    last_send_attempt = time.monotonic()
+                    return True, False, send_failed
+            finally:
+                _release_send_lock(cfg, lock_tok)
+
         while True:
             if _stop_requested():
                 raise _ShutdownSignal("Stop sentinel requested shutdown")
@@ -7145,6 +7370,32 @@ def run_submitter_daemon(
                     last_periodic_maint = now_maint
                 hb_state["state"] = "idle"
                 _write_hb()
+
+                # Drain ready sending/queued backlogs BEFORE claiming more handoffs so busy submitters
+                # do not pile new verifications on top of stranded batches.
+                if not once:
+                    q_top = _count_tsv_rows(batch_dir / "queue.tsv")
+                    s_top = _count_tsv_rows(batch_dir / "sending.tsv")
+                    unsent_top = q_top + s_top
+                    now_top = time.monotonic()
+                    _sync_flush_state(unsent_top, _batch_state_digest(batch_dir) if unsent_top > 0 else "")
+                    if (
+                        unsent_top >= 1
+                        and not site_hold_active
+                        and (now_top - last_send_attempt) >= send_cooldown
+                        and (s_top >= 1 or unsent_top >= f_min or force_flush_next)
+                    ):
+                        wait_s = 15.0 if (s_top >= 1 or unsent_top >= max(f_min * 2, 10)) else 0.0
+                        did_flush_top, lock_busy_top, send_failed_top = _try_flush_batch(
+                            q_top, s_top, unsent_top, wait_lock_sec=wait_s
+                        )
+                        had_send_failure = had_send_failure or send_failed_top
+                        if did_flush_top:
+                            continue
+                        if lock_busy_top and unsent_top >= max(f_min * 4, 20):
+                            if _sleep_interruptible(2.0):
+                                raise _ShutdownSignal("Stop sentinel requested shutdown")
+                            continue
 
                 # Atomically claim shallowest pending proof first (prioritize tree closures!),
                 # skipping new claims while per-daemon REMOTE_UNAVAILABLE backoff is active.
@@ -8304,21 +8555,7 @@ def run_submitter_daemon(
                     pending_cnt += 1
                 now_m = time.monotonic()
                 cur_digest = _batch_state_digest(batch_dir) if unsent > 0 else ""
-                if unsent == 0:
-                    site_hold_active = False
-                    last_unsent_digest = ""
-                    send_cooldown = 30.0
-                    send_consec_fails = 0
-                    force_flush_next = False
-                    need_atomic_flush = False
-                elif cur_digest and cur_digest != last_unsent_digest:
-                    site_hold_active = False
-                    if send_cooldown > 30.0:
-                        send_cooldown = 30.0
-                    if need_atomic_flush:
-                        force_flush_next = True
-                        need_atomic_flush = False
-                        send_cooldown = 0.0
+                _sync_flush_state(unsent, cur_digest)
 
                 should_flush = unsent >= 1 and (
                     once
@@ -8336,114 +8573,10 @@ def run_submitter_daemon(
                 )
                 flush_blocked_by_lock = False
                 if should_flush:
-                    lock_tok = _acquire_send_lock(cfg, safe_sub, stale_sec=max(600, watchdog_sec * 2 + 120))
-                    if not lock_tok:
-                        flush_blocked_by_lock = True
-                    else:
-                        try:
-                            with file_lock(checkout_sync_lock_path(cfg, sub_oma), timeout_sec=30.0) as have_send_sync_lock:
-                                if not have_send_sync_lock:
-                                    print(
-                                        f"[{utc_now_iso()}] [{safe_sub}] Checkout sync lock busy; deferring batch flush",
-                                        flush=True,
-                                    )
-                                    last_send_attempt = time.monotonic()
-                                    flush_blocked_by_lock = True
-                                else:
-                                    f_min, f_idle, watchdog_sec = _reload_submit_cfg()
-                                    # Pre-send upstream-conflict guard for any queued atomic reduction trees
-                                    pre_send_dropped: list[str] = []
-                                    pre_send_fetch_status: dict[str, Any] = {}
-                                    pre_send_conflicts = _prune_conflicted_atomic_rows_before_send(
-                                        cfg,
-                                        sub_oma,
-                                        sub_name=safe_sub,
-                                        dropped_out=pre_send_dropped,
-                                        fetch_status_out=pre_send_fetch_status,
-                                    )
-                                    if pre_send_conflicts:
-                                        child_dropped = [
-                                            r for r in pre_send_dropped if r not in set(pre_send_conflicts)
-                                        ]
-                                        print(
-                                            f"[{utc_now_iso()}] [{safe_sub}] PRE_SEND_UPSTREAM_CONFLICT dropped conflicted rows: "
-                                            f"{', '.join(pre_send_conflicts)}"
-                                            + (
-                                                f" (dependent children dropped: {', '.join(child_dropped)})"
-                                                if child_dropped
-                                                else ""
-                                            ),
-                                            flush=True,
-                                        )
-                                        q_cnt = _count_tsv_rows(batch_dir / "queue.tsv")
-                                        s_cnt = _count_tsv_rows(batch_dir / "sending.tsv")
-                                        unsent = q_cnt + s_cnt
-                                        if unsent == 0:
-                                            force_flush_next = False
-                                            need_atomic_flush = False
-                                            last_unsent_digest = ""
-                                            site_hold_active = False
-                                            send_cooldown = 30.0
-                                            send_consec_fails = 0
-
-                                    if unsent >= 1:
-                                        hb_state["state"] = "sending"
-                                        _write_hb()
-                                        force_flush_next = False
-                                        pre_digest = _batch_state_digest(batch_dir)
-                                        skip_pf = bool(
-                                            pre_send_fetch_status.get("attempted")
-                                            or pre_send_fetch_status.get("reason") in ("coalesced", "rate_limit_backoff")
-                                        )
-                                        print(f"[{utc_now_iso()}] [{safe_sub}] FLUSHING {unsent} file(s) (queue={q_cnt}, sending={s_cnt})...", flush=True)
-                                        t0 = time.monotonic()
-                                        if need_fork_sync:
-                                            src_rc, send_out = _run_oma_send(
-                                                cfg, sub_oma, sub_fc, watchdog_sec, sync_fork=True, skip_pre_fetch=skip_pf
-                                            )
-                                        else:
-                                            src_rc, send_out = _run_oma_send(
-                                                cfg, sub_oma, sub_fc, watchdog_sec, skip_pre_fetch=skip_pf
-                                            )
-                                        el = round(time.monotonic() - t0, 1)
-                                        post_digest = _batch_state_digest(batch_dir)
-                                        post_unsent = _count_tsv_rows(batch_dir / "queue.tsv") + _count_tsv_rows(batch_dir / "sending.tsv")
-                                        last_unsent_digest = post_digest if post_unsent > 0 else ""
-
-                                        send_out_safe = redact_text_secrets(send_out)
-                                        need_fork_sync = bool(_SITE_CAP_OR_PR_FALLBACK_RE.search(send_out))
-                                        if src_rc == 0:
-                                            send_consec_fails = 0
-                                            if post_unsent == 0:
-                                                site_hold_active = False
-                                                send_cooldown = 30.0
-                                                last_unsent_digest = ""
-                                            # Detect site.later / held rows with zero forward progress -> avoid 14-day 30-90s busy loop!
-                                            elif post_digest == pre_digest or re.search(
-                                                r"waits until|wait for another author|identical_to_a_queued_receipt",
-                                                send_out,
-                                                re.I,
-                                            ):
-                                                site_hold_active = True
-                                                send_cooldown = min(3600.0, max(900.0, send_cooldown * 2.0))
-                                            else:
-                                                site_hold_active = False
-                                                send_cooldown = 30.0
-                                        else:
-                                            had_send_failure = True
-                                            send_consec_fails += 1
-                                            base_cd = min(1800.0, 30.0 * (2 ** min(6, send_consec_fails)))
-                                            send_cooldown = round(base_cd * random.uniform(0.85, 1.15), 1)
-                                        summary = re.sub(r"\r?\n", " | ", send_out_safe)[:240]
-                                        print(f"[{utc_now_iso()}] [{safe_sub}] SEND rc={src_rc} ({el}s, next_cooldown={int(send_cooldown)}s): {summary}", flush=True)
-                                        _append_result(
-                                            cfg,
-                                            {"ts": utc_now_iso(), "event": "send", "submitter": safe_sub, "files": unsent, "rc": src_rc, "elapsed_s": el, "output": send_out_safe[:500]},
-                                        )
-                                        last_queue_activity = time.monotonic()
-                                        last_send_attempt = time.monotonic()
-                        finally:
-                            _release_send_lock(cfg, lock_tok)
+                    _did_flush, flush_blocked_by_lock, send_failed = _try_flush_batch(
+                        q_cnt, s_cnt, unsent, wait_lock_sec=0.0
+                    )
+                    had_send_failure = had_send_failure or send_failed
 
                 if once:
                     return 1 if had_send_failure else 0

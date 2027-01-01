@@ -1,8 +1,12 @@
 """Tests for Layer-2 Hygiene/Overseer self-healing and profile/rejection-leak fixes."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import re
+import subprocess
 import tempfile
 import time
 import unittest
@@ -12,6 +16,7 @@ from unittest import mock
 from lts_fleet import discover, hygiene, mcp_server, profile_sync, submitter
 from lts_fleet.config import FleetConfig
 from lts_fleet.harnesses import dispatch as dispatch_mod
+from lts_fleet.resources import host_boot_id, process_start_id
 
 
 class SelfHealingAndProfileTests(unittest.TestCase):
@@ -312,6 +317,218 @@ class SelfHealingAndProfileTests(unittest.TestCase):
             )
         self.assertTrue(has_ref)
         self.assertEqual(missing, ["oeis-a123.R1"])
+
+    def test_python3_shim_fast_upstream_rewrite_and_passthrough(self) -> None:
+        bash = self.cfg.resolve_bash()
+        if not bash:
+            self.skipTest("bash not available")
+        shim_dir = self.root / "shims_fu"
+        self.cfg.ensure_tool_shims(shim_dir=shim_dir, create=True)
+        py_shim = shim_dir / "python3"
+        self.assertTrue(py_shim.is_file())
+        url = "https://github.com/lefttosolve2/open-math-agents.git"
+        ref = "+refs/heads/main:refs/oma/upstream/lefttosolve2/open-math-agents"
+        env = os.environ.copy()
+        env.update(
+            {
+                "LTS_OMA_FAST_UPSTREAM_URL": url,
+                "LTS_OMA_FAST_UPSTREAM_REMOTE": "upstream",
+                "LTS_OMA_FAST_UPSTREAM_SHALLOW": "1",
+                "LTS_OMA_FAST_UPSTREAM_BLOBLESS": "1",
+            }
+        )
+        # 1) Exact oma.sh git_net fetch call is rewritten to remote + --depth=1 --filter=blob:none
+        res = subprocess.run(
+            [
+                bash,
+                str(py_shim),
+                "-I",
+                "-c",
+                "import json, sys; print(json.dumps(sys.argv[1:]))",
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                url,
+                ref,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=True,
+        )
+        got = json.loads(res.stdout.strip())
+        self.assertEqual(
+            got,
+            ["fetch", "--depth=1", "--filter=blob:none", "-q", "--no-tags", "--no-write-fetch-head", "upstream", ref],
+        )
+
+        # 2) Non-matching python3 -I -c calls pass through completely untouched
+        res_pass = subprocess.run(
+            [
+                bash,
+                str(py_shim),
+                "-I",
+                "-c",
+                "import json, sys; print(json.dumps(sys.argv[1:]))",
+                "fetch",
+                "-q",
+                "https://github.com/other/repo.git",
+                ref,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=True,
+        )
+        self.assertEqual(
+            json.loads(res_pass.stdout.strip()),
+            ["fetch", "-q", "https://github.com/other/repo.git", ref],
+        )
+
+        # 3) POSIX sh shim uses pure POSIX syntax (no bash arrays or [[)
+        posix_dir = self.root / "shims_posix"
+        with mock.patch("lts_fleet.config.sys.platform", "linux"):
+            self.cfg.ensure_tool_shims(shim_dir=posix_dir, create=True)
+        posix_txt = (posix_dir / "python3").read_text(encoding="utf-8")
+        self.assertTrue(posix_txt.startswith("#!/bin/sh\n"))
+        self.assertNotIn("[[", posix_txt)
+        self.assertNotIn("_lts_fu_out=(", posix_txt)
+        chk = subprocess.run([bash, "-n", str(posix_dir / "python3")], capture_output=True, text=True, timeout=10)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def test_resolve_oma_env_send_vs_check_timeouts(self) -> None:
+        fc = self.root / "fc"
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OMA_GIT_TIMEOUT", None)
+            os.environ.pop("OMA_HINT_SECONDS", None)
+            env_chk = self.cfg.resolve_oma_env(fc, disable_auto_send=True, create_shims=False)
+            self.assertEqual(env_chk["OMA_GIT_TIMEOUT"], "90")
+            self.assertNotIn("OMA_HINT_SECONDS", env_chk)
+            env_snd = self.cfg.resolve_oma_env(fc, disable_auto_send=False, create_shims=False)
+            self.assertEqual(env_snd["OMA_GIT_TIMEOUT"], "240")
+            self.assertEqual(env_snd["OMA_HINT_SECONDS"], "15")
+
+    def test_run_oma_send_sets_fast_upstream_env_and_updates_ref(self) -> None:
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        sub_fc = self.cfg.paths.submitter_fc("submitter")
+        (sub_oma / "tools").mkdir(parents=True, exist_ok=True)
+        (sub_oma / "tools" / "oma.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (sub_oma / ".oma" / "batch").mkdir(parents=True, exist_ok=True)
+        sub_fc.mkdir(parents=True, exist_ok=True)
+        sha = "b" * 40
+        seen_env: dict[str, str] = {}
+        cmds: list[list[str]] = []
+
+        def _fake_run(cmd, env=None, timeout=None, **_kw):
+            cmds.append(list(cmd))
+            if str(cmd[-1]) == "send":
+                seen_env.update(env or {})
+                return mock.Mock(returncode=0, stdout="ok", stderr="", timed_out=False)
+            if "rev-parse" in cmd:
+                return mock.Mock(returncode=0, stdout=sha + "\n", stderr="", timed_out=False)
+            return mock.Mock(returncode=0, stdout="", stderr="", timed_out=False)
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(self.cfg, "resolve_bash", return_value="bash"),
+            mock.patch.object(self.cfg, "tool_bin", return_value="git"),
+            mock.patch.object(submitter, "_resolve_git_remote_url", return_value="https://github.com/lefttosolve2/open-math-agents"),
+            mock.patch.object(submitter, "_repo_is_shallow", return_value=True),
+            mock.patch.object(submitter, "_repo_upstream_is_blobless", return_value=True),
+            mock.patch.object(submitter, "_cleanup_dead_batch_locks", return_value=[]),
+            mock.patch.object(submitter, "_record_upstream_fetch_ok") as m_ok,
+            mock.patch.object(submitter, "run_managed_subprocess", side_effect=_fake_run),
+        ):
+            os.environ.pop("OMA_GIT_TIMEOUT", None)
+            rc, _ = submitter._run_oma_send(self.cfg, sub_oma, sub_fc, 240, skip_pre_fetch=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_env["OMA_GIT_TIMEOUT"], "210")
+        self.assertEqual(seen_env["OMA_HINT_SECONDS"], "15")
+        self.assertEqual(seen_env["LTS_OMA_FAST_UPSTREAM_URL"], "https://github.com/lefttosolve2/open-math-agents.git")
+        self.assertEqual(seen_env["LTS_OMA_FAST_UPSTREAM_REMOTE"], "upstream")
+        self.assertEqual(seen_env["LTS_OMA_FAST_UPSTREAM_SHALLOW"], "1")
+        self.assertEqual(seen_env["LTS_OMA_FAST_UPSTREAM_BLOBLESS"], "1")
+        self.assertTrue(
+            any("update-ref" in c and "refs/remotes/upstream/main" in c and sha in c for c in cmds),
+            cmds,
+        )
+        m_ok.assert_called_once()
+
+        # Non-shallow, non-blobless repo does NOT set LTS_OMA_FAST_UPSTREAM_URL
+        seen_env.clear()
+        with (
+            mock.patch.object(self.cfg, "resolve_bash", return_value="bash"),
+            mock.patch.object(self.cfg, "tool_bin", return_value="git"),
+            mock.patch.object(submitter, "_resolve_git_remote_url", return_value="https://github.com/lefttosolve2/open-math-agents.git"),
+            mock.patch.object(submitter, "_repo_is_shallow", return_value=False),
+            mock.patch.object(submitter, "_repo_upstream_is_blobless", return_value=False),
+            mock.patch.object(submitter, "_cleanup_dead_batch_locks", return_value=[]),
+            mock.patch.object(submitter, "run_managed_subprocess", side_effect=_fake_run),
+        ):
+            submitter._run_oma_send(self.cfg, sub_oma, sub_fc, 240, skip_pre_fetch=True)
+        self.assertNotIn("LTS_OMA_FAST_UPSTREAM_URL", seen_env)
+
+        # Direct pure-Python check of _repo_upstream_is_blobless against .git/config
+        cfg_repo = self.root / "blobless_repo"
+        (cfg_repo / ".git").mkdir(parents=True, exist_ok=True)
+        (cfg_repo / ".git" / "config").write_text(
+            '[core]\n\trepositoryformatversion = 1\n[remote "upstream"]\n\tpromisor = true\n\tpartialclonefilter = blob:none\n',
+            encoding="utf-8",
+        )
+        self.assertTrue(submitter._repo_upstream_is_blobless(cfg_repo))
+        (cfg_repo / ".git" / "config").write_text(
+            '[remote "upstream"]\n\tpromisor = false\n\tpartialclonefilter = blob:none\n',
+            encoding="utf-8",
+        )
+        self.assertFalse(submitter._repo_upstream_is_blobless(cfg_repo))
+
+    def test_submitter_drains_backlog_before_claiming_and_caps_failure_cooldown(self) -> None:
+        sub_oma = self.cfg.paths.submitter_oma("submitter")
+        batch_dir = sub_oma / ".oma" / "batch"
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        (batch_dir / "sending.tsv").write_text(
+            "1000\tproofs/stuck.lean\t" + ("a" * 40) + "\tstuck\tnone\n", encoding="utf-8"
+        )
+        pending_file = self.cfg.paths.handoff_pending / "999_new_item.json"
+        pending_file.parent.mkdir(parents=True, exist_ok=True)
+        pending_file.write_text(json.dumps({"worker": "a", "problem_id": "new_item"}), encoding="utf-8")
+        stop_file = self.cfg.paths.daemons_dir / "submitter.stop"
+        stop_file.parent.mkdir(parents=True, exist_ok=True)
+        my_stop = json.dumps({"pid": os.getpid(), "boot_id": host_boot_id(), "proc_start": process_start_id(os.getpid())})
+        clock = [1000.0]
+        calls = {"n": 0}
+        pending_existed_during_send: list[bool] = []
+
+        def _fake_sleep(sec: float) -> None:
+            clock[0] += max(0.01, float(sec))
+
+        def _fake_send(*_a, **_kw) -> tuple[int, str]:
+            calls["n"] += 1
+            pending_existed_during_send.append(pending_file.is_file())
+            if calls["n"] >= 5:
+                stop_file.write_text(my_stop, encoding="utf-8")
+            return 1, "transient network error"
+
+        buf = io.StringIO()
+        stub = mock.Mock(name="stub")
+        stub.name = "stub"
+        with (
+            mock.patch.object(submitter, "load_backend", return_value=stub),
+            mock.patch.object(submitter, "_run_oma_send", side_effect=_fake_send),
+            mock.patch.object(submitter, "_prune_conflicted_atomic_rows_before_send", return_value=[]),
+            mock.patch.object(submitter.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(submitter.time, "sleep", side_effect=_fake_sleep),
+            mock.patch.object(submitter.random, "uniform", return_value=1.0),
+            contextlib.redirect_stdout(buf),
+        ):
+            self.assertEqual(submitter.run_submitter_daemon(self.cfg, sub_name="submitter", once=False), 0)
+        stop_file.unlink(missing_ok=True)
+        self.assertTrue(pending_existed_during_send[0], "backlog send must run before claiming pending handoff")
+        cooldowns = [int(m.group(1)) for m in re.finditer(r"next_cooldown=(\d+)s", buf.getvalue())]
+        self.assertEqual(cooldowns[:5], [60, 120, 240, 240, 240], buf.getvalue())
 
 
 if __name__ == "__main__":

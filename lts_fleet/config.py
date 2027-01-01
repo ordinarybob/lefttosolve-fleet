@@ -4778,19 +4778,125 @@ class FleetConfig:
                     "done\n"
                     'if (( _lts_changed )); then set -- "${_lts_args[@]}"; fi\n'
                 )
+                fast_upstream_win = (
+                    'if [[ -n ${LTS_OMA_FAST_UPSTREAM_URL:-} ]]; then\n'
+                    '  _lts_fu_url="$LTS_OMA_FAST_UPSTREAM_URL"\n'
+                    '  _lts_fu_rem="${LTS_OMA_FAST_UPSTREAM_REMOTE:-upstream}"\n'
+                    '  _lts_fu_in_opts=1 _lts_fu_skip=0 _lts_fu_expect_c=0 _lts_fu_after_c=0 _lts_fu_fetch_idx=-1\n'
+                    '  _lts_fu_has_url=0 _lts_fu_has_oma_ref=0 _lts_fu_has_depth=0 _lts_fu_has_filter=0\n'
+                    '  _lts_fu_in=("$@")\n'
+                    '  for _lts_fu_i in "${!_lts_fu_in[@]}"; do\n'
+                    '    _lts_fu_a="${_lts_fu_in[$_lts_fu_i]}"\n'
+                    '    if (( _lts_fu_skip )); then _lts_fu_skip=0; continue; fi\n'
+                    '    if (( _lts_fu_expect_c )); then _lts_fu_expect_c=0; _lts_fu_after_c=1; continue; fi\n'
+                    '    if (( _lts_fu_after_c )); then\n'
+                    '      _lts_fu_after_c=0\n'
+                    '      if [[ $_lts_fu_a == "fetch" ]]; then _lts_fu_fetch_idx=$_lts_fu_i; else break; fi\n'
+                    '      continue\n'
+                    '    fi\n'
+                    '    if (( _lts_fu_in_opts )); then\n'
+                    '      case "$_lts_fu_a" in\n'
+                    '        --) break ;;\n'
+                    '        -X|-W|--check-hash-based-pycs) _lts_fu_skip=1 ;;\n'
+                    '        -c) _lts_fu_expect_c=1; _lts_fu_in_opts=0 ;;\n'
+                    '        -[a-zA-Z]*c) _lts_fu_expect_c=1; _lts_fu_in_opts=0 ;;\n'
+                    '        -*) ;;\n'
+                    '        *) break ;;\n'
+                    '      esac\n'
+                    '      continue\n'
+                    '    fi\n'
+                    '    if (( _lts_fu_fetch_idx >= 0 )); then\n'
+                    '      [[ $_lts_fu_a == "$_lts_fu_url" ]] && _lts_fu_has_url=1\n'
+                    '      [[ $_lts_fu_a == +refs/heads/main:refs/oma/* ]] && _lts_fu_has_oma_ref=1\n'
+                    '      [[ $_lts_fu_a == "--depth" || $_lts_fu_a == --depth=* ]] && _lts_fu_has_depth=1\n'
+                    '      [[ $_lts_fu_a == "--filter" || $_lts_fu_a == --filter=* ]] && _lts_fu_has_filter=1\n'
+                    '    fi\n'
+                    '  done\n'
+                    '  if (( _lts_fu_fetch_idx >= 0 && _lts_fu_has_url && _lts_fu_has_oma_ref )); then\n'
+                    '    _lts_fu_out=()\n'
+                    '    for _lts_fu_i in "${!_lts_fu_in[@]}"; do\n'
+                    '      _lts_fu_a="${_lts_fu_in[$_lts_fu_i]}"\n'
+                    '      if (( _lts_fu_i == _lts_fu_fetch_idx )); then\n'
+                    '        _lts_fu_out+=("$_lts_fu_a")\n'
+                    '        if [[ ${LTS_OMA_FAST_UPSTREAM_SHALLOW:-0} == 1 && $_lts_fu_has_depth == 0 ]]; then _lts_fu_out+=("--depth=1"); fi\n'
+                    '        if [[ ${LTS_OMA_FAST_UPSTREAM_BLOBLESS:-0} == 1 && $_lts_fu_has_filter == 0 ]]; then _lts_fu_out+=("--filter=blob:none"); fi\n'
+                    '      elif (( _lts_fu_i > _lts_fu_fetch_idx )) && [[ $_lts_fu_a == "$_lts_fu_url" ]]; then\n'
+                    '        _lts_fu_out+=("$_lts_fu_rem")\n'
+                    '      else\n'
+                    '        _lts_fu_out+=("$_lts_fu_a")\n'
+                    '      fi\n'
+                    '    done\n'
+                    '    set -- "${_lts_fu_out[@]}"\n'
+                    '  fi\n'
+                    'fi\n'
+                )
                 desired["python3"] = (
                     "#!/usr/bin/env bash\n"
                     "unset PYTHONHOME PYTHONPATH\n"
                     + msys_norm
+                    + fast_upstream_win
                     + f'exec {shlex.quote(py_posix)} -s -X utf8 "$@"\n'
                 )
         else:
             if sys.version_info >= (3, 10) and sys.executable:
                 py_exec = str(Path(sys.executable).resolve())
+                fast_upstream_posix = (
+                    'if [ -n "${LTS_OMA_FAST_UPSTREAM_URL:-}" ]; then\n'
+                    '  _lts_fu_url="$LTS_OMA_FAST_UPSTREAM_URL"\n'
+                    '  _lts_fu_rem="${LTS_OMA_FAST_UPSTREAM_REMOTE:-upstream}"\n'
+                    '  _lts_fu_in_opts=1; _lts_fu_skip=0; _lts_fu_expect_c=0; _lts_fu_after_c=0; _lts_fu_fetch_idx=-1\n'
+                    '  _lts_fu_has_url=0; _lts_fu_has_oma_ref=0; _lts_fu_has_depth=0; _lts_fu_has_filter=0; _lts_fu_i=0\n'
+                    '  for _lts_fu_a in "$@"; do\n'
+                    '    if [ "$_lts_fu_skip" -eq 1 ]; then _lts_fu_skip=0; _lts_fu_i=$((_lts_fu_i + 1)); continue; fi\n'
+                    '    if [ "$_lts_fu_expect_c" -eq 1 ]; then _lts_fu_expect_c=0; _lts_fu_after_c=1; _lts_fu_i=$((_lts_fu_i + 1)); continue; fi\n'
+                    '    if [ "$_lts_fu_after_c" -eq 1 ]; then\n'
+                    '      _lts_fu_after_c=0\n'
+                    '      if [ "$_lts_fu_a" = "fetch" ]; then _lts_fu_fetch_idx=$_lts_fu_i; else break; fi\n'
+                    '      _lts_fu_i=$((_lts_fu_i + 1)); continue\n'
+                    '    fi\n'
+                    '    if [ "$_lts_fu_in_opts" -eq 1 ]; then\n'
+                    '      case "$_lts_fu_a" in\n'
+                    '        --) break ;;\n'
+                    '        -X|-W|--check-hash-based-pycs) _lts_fu_skip=1 ;;\n'
+                    '        -c|-[a-zA-Z]*c) _lts_fu_expect_c=1; _lts_fu_in_opts=0 ;;\n'
+                    '        -*) ;;\n'
+                    '        *) break ;;\n'
+                    '      esac\n'
+                    '      _lts_fu_i=$((_lts_fu_i + 1)); continue\n'
+                    '    fi\n'
+                    '    if [ "$_lts_fu_fetch_idx" -ge 0 ]; then\n'
+                    '      [ "$_lts_fu_a" = "$_lts_fu_url" ] && _lts_fu_has_url=1\n'
+                    '      case "$_lts_fu_a" in\n'
+                    '        +refs/heads/main:refs/oma/*) _lts_fu_has_oma_ref=1 ;;\n'
+                    '        --depth|--depth=*) _lts_fu_has_depth=1 ;;\n'
+                    '        --filter|--filter=*) _lts_fu_has_filter=1 ;;\n'
+                    '      esac\n'
+                    '    fi\n'
+                    '    _lts_fu_i=$((_lts_fu_i + 1))\n'
+                    '  done\n'
+                    '  if [ "$_lts_fu_fetch_idx" -ge 0 ] && [ "$_lts_fu_has_url" -eq 1 ] && [ "$_lts_fu_has_oma_ref" -eq 1 ]; then\n'
+                    '    _lts_fu_n=$#; _lts_fu_i=0\n'
+                    '    while [ "$_lts_fu_i" -lt "$_lts_fu_n" ]; do\n'
+                    '      _lts_fu_a=$1; shift\n'
+                    '      if [ "$_lts_fu_i" -eq "$_lts_fu_fetch_idx" ]; then\n'
+                    '        set -- "$@" "$_lts_fu_a"\n'
+                    '        [ "${LTS_OMA_FAST_UPSTREAM_SHALLOW:-0}" = "1" ] && [ "$_lts_fu_has_depth" -eq 0 ] && set -- "$@" "--depth=1"\n'
+                    '        [ "${LTS_OMA_FAST_UPSTREAM_BLOBLESS:-0}" = "1" ] && [ "$_lts_fu_has_filter" -eq 0 ] && set -- "$@" "--filter=blob:none"\n'
+                    '      elif [ "$_lts_fu_i" -gt "$_lts_fu_fetch_idx" ] && [ "$_lts_fu_a" = "$_lts_fu_url" ]; then\n'
+                    '        set -- "$@" "$_lts_fu_rem"\n'
+                    '      else\n'
+                    '        set -- "$@" "$_lts_fu_a"\n'
+                    '      fi\n'
+                    '      _lts_fu_i=$((_lts_fu_i + 1))\n'
+                    '    done\n'
+                    '  fi\n'
+                    'fi\n'
+                )
                 desired["python3"] = (
                     "#!/bin/sh\n"
                     "unset PYTHONHOME PYTHONPATH\n"
-                    f'exec {shlex.quote(py_exec)} -s -X utf8 "$@"\n'
+                    + fast_upstream_posix
+                    + f'exec {shlex.quote(py_exec)} -s -X utf8 "$@"\n'
                 )
             if sys.platform == "darwin" and not (
                 which_no_cwd("timeout", path=path_env) if path_env is not None else which_no_cwd("timeout")
@@ -5029,7 +5135,11 @@ class FleetConfig:
             env["PATH"] = os.pathsep.join(merged)
 
         env["OMA_FC"] = fc_dir.resolve().as_posix() if sys.platform == "win32" else str(fc_dir.resolve())
-        env.setdefault("OMA_GIT_TIMEOUT", "90")
+        if disable_auto_send:
+            env.setdefault("OMA_GIT_TIMEOUT", "90")
+        else:
+            env.setdefault("OMA_GIT_TIMEOUT", "240")
+            env.setdefault("OMA_HINT_SECONDS", "15")
         with self._lock:
             sub_raw = self.data.get("submission")
             sub = copy.deepcopy(sub_raw) if isinstance(sub_raw, dict) else {}
