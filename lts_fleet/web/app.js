@@ -13768,6 +13768,27 @@
     };
   }
 
+  function syncHarnessModelEffortPair(modelEl, effortEl, harness, curModel, curEffort, opts = {}) {
+    const h = String(harness || "").trim().toLowerCase();
+    const mVal = String(curModel || "default").trim() || "default";
+    const eVal = String(curEffort || "default").trim().toLowerCase() || "default";
+    if (modelEl && !opts.effortOnly) {
+      modelEl.innerHTML = buildModelOptionsHtml(h, mVal, { includeCustom: false });
+      modelEl.value = mVal;
+    }
+    if (effortEl) {
+      const effInfo = buildEffortOptionsHtml(h, mVal, eVal);
+      let nextEff = effInfo.disabled ? "default" : eVal;
+      if (opts.clampUnsupported && !effInfo.disabled && nextEff !== "default" && !effInfo.efforts.includes(nextEff)) {
+        nextEff = "default";
+      }
+      const finalInfo = nextEff === eVal ? effInfo : buildEffortOptionsHtml(h, mVal, nextEff);
+      effortEl.innerHTML = finalInfo.html;
+      effortEl.disabled = finalInfo.disabled;
+      effortEl.value = nextEff;
+    }
+  }
+
   function isQuickSelectFocusedIn(containerEl, opts = {}) {
     if (opts && opts.force) return false;
     if (!containerEl || typeof document === "undefined") return false;
@@ -14936,22 +14957,10 @@
     const ovEff = ov.efforts && typeof ov.efforts === "object" ? ov.efforts : {};
     const ovCritM = ov.critic_models && typeof ov.critic_models === "object" ? ov.critic_models : {};
     const ovCritE = ov.critic_efforts && typeof ov.critic_efforts === "object" ? ov.critic_efforts : {};
-    const ovModelCodexEl = $("set-ov-model-codex");
-    if (ovModelCodexEl) {
-      ovModelCodexEl.innerHTML = buildModelOptionsHtml("codex", ovModels.codex || "default", { includeCustom: false });
-      setVal("set-ov-model-codex", ovModels.codex || "default");
-    }
-    const ovModelClaudeEl = $("set-ov-model-claude");
-    if (ovModelClaudeEl) {
-      ovModelClaudeEl.innerHTML = buildModelOptionsHtml("claude-code", ovModels["claude-code"] || "default", { includeCustom: false });
-      setVal("set-ov-model-claude", ovModels["claude-code"] || "default");
-    }
-    setVal("set-ov-effort-codex", ovEff.codex || "xhigh");
-    setVal("set-ov-effort-claude", ovEff["claude-code"] || "xhigh");
-    setVal("set-critic-model-claude", ovCritM["claude-code"] || "claude-fable-5-2");
-    setVal("set-critic-effort-claude", ovCritE["claude-code"] || "high");
-    setVal("set-critic-model-codex", ovCritM.codex || "default");
-    setVal("set-critic-effort-codex", ovCritE.codex || "high");
+    syncHarnessModelEffortPair($("set-ov-model-codex"), $("set-ov-effort-codex"), "codex", ovModels.codex || "default", ovEff.codex || "xhigh");
+    syncHarnessModelEffortPair($("set-ov-model-claude"), $("set-ov-effort-claude"), "claude-code", ovModels["claude-code"] || "default", ovEff["claude-code"] || "xhigh");
+    syncHarnessModelEffortPair($("set-critic-model-claude"), $("set-critic-effort-claude"), "claude-code", ovCritM["claude-code"] || "claude-fable-5-2", ovCritE["claude-code"] || "high");
+    syncHarnessModelEffortPair($("set-critic-model-codex"), $("set-critic-effort-codex"), "codex", ovCritM.codex || "default", ovCritE.codex || "high");
     setVal("set-ov-warn", ov.claim_warn_minutes ?? 20);
     setVal("set-ov-stale", ov.claim_stale_minutes ?? 60);
     setVal("set-ov-bytes", ov.max_proof_bytes ?? 1894400);
@@ -17585,6 +17594,19 @@
         const hKey = String(el.getAttribute("data-overseer-harness") || "").trim().toLowerCase();
         const val = String(el.value || "default").trim().toLowerCase() || "default";
         quickConfigureOverseer(hKey, { effort: val });
+        return;
+      }
+      if (el.matches("[data-model-effort-harness][data-effort-target]")) {
+        const hKey = String(el.getAttribute("data-model-effort-harness") || "").trim().toLowerCase();
+        const effId = String(el.getAttribute("data-effort-target") || "").trim();
+        const effEl = effId ? $(effId) : null;
+        if (hKey && effEl) {
+          syncHarnessModelEffortPair(el, effEl, hKey, el.value || "default", effEl.value || "default", {
+            effortOnly: true,
+            clampUnsupported: true,
+          });
+        }
+        return;
       }
     });
 

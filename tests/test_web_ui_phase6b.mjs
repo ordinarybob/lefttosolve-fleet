@@ -3586,20 +3586,53 @@ test("serviceDisplayMeta and renderDaemonList label shared MCP server without Un
 });
 
 test("readSettingsFormPayload preserves independent overseer and blind critic model/effort settings", () => {
+  const indexHtml = fs.readFileSync(path.join(path.dirname(APP_JS_PATH), "index.html"), "utf8");
+  const ovDetailsMatch = indexHtml.match(/<details[^>]*id="set-details-overseer"[\s\S]*?<\/details>/);
+  assert.ok(ovDetailsMatch, "index.html must contain #set-details-overseer");
+  const ovHtml = ovDetailsMatch[0];
+  for (const val of ["xhigh", "high", "medium", "low", "max", "ultra", "persistent"]) {
+    assert.ok(
+      !new RegExp(`<option[^>]+value="${val}"`, "i").test(ovHtml),
+      `#set-details-overseer must not hardcode effort option value="${val}"`
+    );
+  }
+  assert.match(ovHtml, /<select[^>]+id="set-critic-model-claude"[^>]+data-model-effort-harness="claude-code"[^>]+data-effort-target="set-critic-effort-claude"/);
+  assert.match(ovHtml, /<select[^>]+id="set-critic-model-codex"[^>]+data-model-effort-harness="codex"[^>]+data-effort-target="set-critic-effort-codex"/);
+
   const sb = makeSandbox({
     prefillElements: [
       ["set-ov-model-codex", "select"],
       ["set-ov-model-claude", "select"],
       ["set-ov-effort-codex", "select"],
       ["set-ov-effort-claude", "select"],
-      ["set-critic-model-claude", "input"],
+      ["set-critic-model-claude", "select"],
       ["set-critic-effort-claude", "select"],
-      ["set-critic-model-codex", "input"],
+      ["set-critic-model-codex", "select"],
       ["set-critic-effort-codex", "select"],
       ["set-pools-list", "div"],
       ["settings-reload-banner", "div"],
     ],
+    extraTestExports: ["populateSettingsForm", "buildEffortOptionsHtml", "bindEvents"],
   });
+  sb.exports.state.harnessModels = {
+    codex: {
+      harness: "codex",
+      effort_supported: true,
+      supported_efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+      models: [
+        { id: "gpt-6.3-astra", label: "GPT-6.3-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
+        { id: "gpt-lite", label: "GPT Lite", efforts: ["low", "medium"] },
+      ],
+    },
+    "claude-code": {
+      harness: "claude-code",
+      effort_supported: true,
+      supported_efforts: ["low", "medium", "high", "xhigh", "max"],
+      models: [
+        { id: "claude-fable-5-2", label: "Fable 5.2", efforts: ["low", "medium", "high", "xhigh", "max"] },
+      ],
+    },
+  };
   sb.exports.state.settings = {
     has_config: true,
     config_version: "v-test",
@@ -3609,15 +3642,53 @@ test("readSettingsFormPayload preserves independent overseer and blind critic mo
       pools: [{ name: "default", harness: "codex", model: "default", effort: "high", workers: 1, tier: "any" }],
       overseer: {
         per_harness: true,
-        models: { codex: "default" },
-        efforts: { codex: "xhigh", "claude-code": "xhigh" },
-        critic_models: { "claude-code": "claude-fable-5-2", codex: "default" },
-        critic_efforts: { "claude-code": "high", codex: "high" },
+        models: { codex: "gpt-6.3-astra", "claude-code": "claude-fable-5-2" },
+        efforts: { codex: "max", "claude-code": "xhigh" },
+        critic_models: { "claude-code": "claude-fable-5-2", codex: "gpt-6.3-astra" },
+        critic_efforts: { "claude-code": "max", codex: "persistent" },
       },
     },
     validation_bounds: { pools: { workers: { min: 1, max: 64 } } },
   };
   sb.exports.state.settingsPools = [{ name: "default", harness: "codex", model: "default", effort: "high", workers: 1, tier: "any" }];
+  sb.exports.populateSettingsForm(sb.exports.state.settings);
+
+  // All 4 Settings effort dropdowns match single-source buildEffortOptionsHtml (no blank max/persistent)
+  assert.equal(
+    sb.document.getElementById("set-ov-effort-codex").innerHTML,
+    sb.exports.buildEffortOptionsHtml("codex", "gpt-6.3-astra", "max").html
+  );
+  assert.equal(
+    sb.document.getElementById("set-ov-effort-claude").innerHTML,
+    sb.exports.buildEffortOptionsHtml("claude-code", "claude-fable-5-2", "xhigh").html
+  );
+  assert.equal(
+    sb.document.getElementById("set-critic-effort-claude").innerHTML,
+    sb.exports.buildEffortOptionsHtml("claude-code", "claude-fable-5-2", "max").html
+  );
+  assert.equal(
+    sb.document.getElementById("set-critic-effort-codex").innerHTML,
+    sb.exports.buildEffortOptionsHtml("codex", "gpt-6.3-astra", "persistent").html
+  );
+  assert.equal(sb.document.getElementById("set-ov-effort-codex").value, "max");
+  assert.equal(sb.document.getElementById("set-critic-effort-claude").value, "max");
+  assert.equal(sb.document.getElementById("set-critic-effort-codex").value, "persistent");
+
+  const payloadMax = sb.exports.readSettingsFormPayload();
+  assert.equal(payloadMax.overseer.efforts.codex, "max");
+  assert.equal(payloadMax.overseer.critic_efforts["claude-code"], "max");
+  assert.equal(payloadMax.overseer.critic_efforts.codex, "persistent");
+
+  // Switching model to one with fewer supported efforts clamps effort via syncHarnessModelEffortPair
+  sb.exports.bindEvents();
+  const ovCodexModel = sb.document.getElementById("set-ov-model-codex");
+  ovCodexModel.setAttribute("data-model-effort-harness", "codex");
+  ovCodexModel.setAttribute("data-effort-target", "set-ov-effort-codex");
+  ovCodexModel.matches = (sel) => sel === "[data-model-effort-harness][data-effort-target]";
+  ovCodexModel.value = "gpt-lite";
+  sb.document.dispatchEvent({ type: "change", target: ovCodexModel });
+  assert.equal(sb.document.getElementById("set-ov-effort-codex").value, "default");
+
   sb.document.getElementById("set-ov-model-codex").value = "gpt-6.3-astra";
   sb.document.getElementById("set-ov-model-claude").value = "claude-fable-5-2";
   sb.document.getElementById("set-ov-effort-codex").value = "xhigh";

@@ -1381,60 +1381,50 @@
                     <div class="form-grid-2">
                       <div class="field">
                         <span class="field-label-row"><label for="set-ov-model-codex">Codex Overseer Model</label></span>
-                        <select id="set-ov-model-codex" data-field="overseer.models.codex">
+                        <select id="set-ov-model-codex" data-field="overseer.models.codex" data-model-effort-harness="codex" data-effort-target="set-ov-effort-codex">
                           <option value="default">App default</option>
                         </select>
                       </div>
                       <div class="field">
                         <span class="field-label-row"><label for="set-ov-effort-codex">Codex Overseer Effort</label></span>
                         <select id="set-ov-effort-codex" data-field="overseer.efforts.codex">
-                          <option value="xhigh">Extra High (xhigh)</option>
-                          <option value="high">High (high)</option>
-                          <option value="medium">Medium (medium)</option>
-                          <option value="low">Low (low)</option>
                           <option value="default">App default</option>
                         </select>
                       </div>
                       <div class="field">
                         <span class="field-label-row"><label for="set-ov-model-claude">Claude Overseer Model</label></span>
-                        <select id="set-ov-model-claude" data-field="overseer.models.claude-code">
+                        <select id="set-ov-model-claude" data-field="overseer.models.claude-code" data-model-effort-harness="claude-code" data-effort-target="set-ov-effort-claude">
                           <option value="default">App default</option>
                         </select>
                       </div>
                       <div class="field">
                         <span class="field-label-row"><label for="set-ov-effort-claude">Claude Overseer Effort</label></span>
                         <select id="set-ov-effort-claude" data-field="overseer.efforts.claude-code">
-                          <option value="xhigh">Extra High (xhigh)</option>
-                          <option value="high">High (high)</option>
-                          <option value="medium">Medium (medium)</option>
-                          <option value="low">Low (low)</option>
                           <option value="default">App default</option>
                         </select>
                       </div>
                       <div class="field">
                         <span class="field-label-row"><label for="set-critic-model-claude">Claude Blind Critic Model</label></span>
-                        <input type="text" id="set-critic-model-claude" data-field="overseer.critic_models.claude-code" class="mono" placeholder="claude-fable-5-2">
+                        <select id="set-critic-model-claude" data-field="overseer.critic_models.claude-code" data-model-effort-harness="claude-code" data-effort-target="set-critic-effort-claude">
+                          <option value="default">App default</option>
+                        </select>
                       </div>
                       <div class="field">
                         <span class="field-label-row"><label for="set-critic-effort-claude">Claude Critic Effort</label></span>
                         <select id="set-critic-effort-claude" data-field="overseer.critic_efforts.claude-code">
-                          <option value="high">High (high)</option>
-                          <option value="xhigh">Extra High (xhigh)</option>
-                          <option value="medium">Medium (medium)</option>
-                          <option value="low">Low (low)</option>
+                          <option value="default">App default</option>
                         </select>
                       </div>
                       <div class="field">
                         <span class="field-label-row"><label for="set-critic-model-codex">Codex Blind Critic Model</label></span>
-                        <input type="text" id="set-critic-model-codex" data-field="overseer.critic_models.codex" class="mono" placeholder="default">
+                        <select id="set-critic-model-codex" data-field="overseer.critic_models.codex" data-model-effort-harness="codex" data-effort-target="set-critic-effort-codex">
+                          <option value="default">App default</option>
+                        </select>
                       </div>
                       <div class="field">
                         <span class="field-label-row"><label for="set-critic-effort-codex">Codex Critic Effort</label></span>
                         <select id="set-critic-effort-codex" data-field="overseer.critic_efforts.codex">
-                          <option value="high">High (high)</option>
-                          <option value="xhigh">Extra High (xhigh)</option>
-                          <option value="medium">Medium (medium)</option>
-                          <option value="low">Low (low)</option>
+                          <option value="default">App default</option>
                         </select>
                       </div>
                     </div>
