@@ -244,34 +244,34 @@ class TestAppCloseAndQuit(unittest.TestCase):
             t.join(timeout=3.0)
             stack.__exit__(None, None, None)
 
-    def test_tray_menu_has_only_stop_fleet_and_quit_when_running(self) -> None:
+    def test_tray_menu_has_only_open_and_quit(self) -> None:
+        snap_stopped = tray.TraySnapshot(
+            True, "ws", str(self.ws), 0, 11, False, False, False, False, "stopped",
+        )
         snap_cli_only = tray.TraySnapshot(
             True, "ws", str(self.ws), 0, 11, False, False, False, False, "running",
             pool_running_count=3, overseer_running_count=1,
         )
-        spec = tray.build_tray_menu_spec(snap_cli_only)
-        ids = [i.get("id") for i in spec if "id" in i]
-        self.assertIn(tray.IDM_STOP_SERVICES, ids)
-        self.assertIn(tray.IDM_QUIT_STOP, ids)
-        self.assertNotIn(tray.IDM_QUIT_KEEP, ids)
-        stop_item = next(i for i in spec if i.get("id") == tray.IDM_STOP_SERVICES)
-        quit_item = next(i for i in spec if i.get("id") == tray.IDM_QUIT_STOP)
-        self.assertEqual(stop_item["label"], "Stop Fleet")
-        self.assertEqual(quit_item["label"], "Stop Fleet && Quit")
+        for snap in (snap_stopped, snap_cli_only):
+            spec = tray.build_tray_menu_spec(snap)
+            actionable = [i for i in spec if i.get("enabled")]
+            self.assertEqual(
+                [(i["id"], i["label"]) for i in actionable],
+                [(tray.IDM_OPEN, "Open LeftToSolve Fleet"), (tray.IDM_QUIT_STOP, "Quit")],
+            )
 
         if sys.platform == "win32":
             svc = mock.Mock()
             svc.stop_daemons.return_value = {"ok": True}
             svc.stop_pool.return_value = {"ok": True}
             svc.stop_overseers.return_value = {"ok": True}
-            ctrl = tray.Win32TrayController(svc, on_open_ui=lambda: None, on_quit_gui=lambda: None)
+            quit_called = threading.Event()
+            ctrl = tray.Win32TrayController(svc, on_open_ui=lambda: None, on_quit_gui=quit_called.set)
             ctrl._hwnd = 0
             ctrl._safe_snapshot = lambda: snap_cli_only  # type: ignore[method-assign]
             ctrl.refresh_now = lambda: None  # type: ignore[method-assign]
-            ctrl._dispatch_command(tray.IDM_STOP_SERVICES, snap_cli_only)
-            dl = time.monotonic() + 2.0
-            while not svc.stop_daemons.called and time.monotonic() < dl:
-                time.sleep(0.02)
+            ctrl._dispatch_command(tray.IDM_QUIT_STOP, snap_cli_only)
+            self.assertTrue(quit_called.wait(timeout=2.0), "Tray Quit must call on_quit_gui after stopping fleet")
             self.assertTrue(ctrl._action_lock.acquire(timeout=2.0))
             ctrl._action_lock.release()
             svc.stop_daemons.assert_called_once()

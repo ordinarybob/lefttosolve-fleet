@@ -521,21 +521,20 @@ class TestBackendContractsPhase6B(unittest.TestCase):
             state="paused",
         )
         snap_normal = tray.TraySnapshot(project_paused=False, **base_kwargs)
-        ids_normal = {item.get("id") for item in tray.build_tray_menu_spec(snap_normal)}
-        self.assertIn(tray.IDM_RESUME, ids_normal)
-        self.assertNotIn(tray.IDM_RESUME_PROJECT, ids_normal)
+        menu_normal = tray.build_tray_menu_spec(snap_normal)
+        self.assertIn("Paused", menu_normal[0]["label"])
+        self.assertEqual(
+            [(i["id"], i["label"]) for i in menu_normal if i.get("enabled")],
+            [(tray.IDM_OPEN, "Open LeftToSolve Fleet"), (tray.IDM_QUIT_STOP, "Quit")],
+        )
 
         snap_proj = tray.TraySnapshot(project_paused=True, **base_kwargs)
-        ids_proj = {item.get("id") for item in tray.build_tray_menu_spec(snap_proj)}
-        self.assertIn(tray.IDM_RESUME, ids_proj)
-        self.assertIn(tray.IDM_RESUME_PROJECT, ids_proj)
-
-        # Confirm command dispatch source passes exact project_wide booleans
-        tray_src = Path(tray.__file__).read_text(encoding="utf-8")
-        resume_block = tray_src.split("elif cmd == IDM_RESUME:", 1)[1].split("elif cmd == IDM_RESUME_PROJECT:", 1)[0]
-        proj_block = tray_src.split("elif cmd == IDM_RESUME_PROJECT:", 1)[1].split("elif cmd == IDM_UNBLOCK_EXTERNAL:", 1)[0]
-        self.assertIn("project_wide=False", resume_block)
-        self.assertIn("project_wide=True", proj_block)
+        menu_proj = tray.build_tray_menu_spec(snap_proj)
+        self.assertIn("Paused", menu_proj[0]["label"])
+        self.assertEqual(
+            [(i["id"], i["label"]) for i in menu_proj if i.get("enabled")],
+            [(tray.IDM_OPEN, "Open LeftToSolve Fleet"), (tray.IDM_QUIT_STOP, "Quit")],
+        )
 
     def test_profile_sync_estimates_mcp_count_feed_priority_and_errors(self) -> None:
         def _fake_pts(_cfg, ids, allow_network=False, step_flags=None):

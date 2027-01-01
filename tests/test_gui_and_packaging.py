@@ -3541,27 +3541,33 @@ class GuiAndPackagingTests(unittest.TestCase):
         m_uninit = tray.build_tray_menu_spec(uninit_snap)
         self.assertIn("R&&D Fleet", m_uninit[0]["label"])
         self.assertFalse(m_uninit[0]["enabled"])
-        self.assertTrue(any(i.get("id") == tray.IDM_START_SERVICES and not i["enabled"] for i in m_uninit))
-        self.assertFalse(any(i.get("id") == tray.IDM_QUIT_STOP for i in m_uninit))
-        self.assertFalse(any(i.get("id") in (tray.IDM_PAUSE, tray.IDM_RESUME) for i in m_uninit))
+        self.assertEqual(
+            [(i["id"], i["label"]) for i in m_uninit if i.get("enabled")],
+            [(tray.IDM_OPEN, "Open LeftToSolve Fleet"), (tray.IDM_QUIT_STOP, "Quit")],
+        )
 
         stopped_snap = tray.TraySnapshot(True, "ws", "G:/ws", 0, 3, False, False, False, False, "stopped")
         m_stopped = tray.build_tray_menu_spec(stopped_snap)
-        self.assertTrue(any(i.get("id") == tray.IDM_START_SERVICES and i["enabled"] for i in m_stopped))
-        self.assertTrue(any(i.get("id") == tray.IDM_PAUSE and i["enabled"] for i in m_stopped))
-        self.assertFalse(any(i.get("id") == tray.IDM_QUIT_STOP for i in m_stopped))
+        self.assertEqual(
+            [(i["id"], i["label"]) for i in m_stopped if i.get("enabled")],
+            [(tray.IDM_OPEN, "Open LeftToSolve Fleet"), (tray.IDM_QUIT_STOP, "Quit")],
+        )
 
         partial_snap = tray.TraySnapshot(True, "ws", "G:/ws", 1, 3, False, False, False, False, "paused")
         m_partial = tray.build_tray_menu_spec(partial_snap)
-        self.assertTrue(any(i.get("id") == tray.IDM_START_SERVICES and "Missing" in i["label"] for i in m_partial))
-        self.assertTrue(any(i.get("id") == tray.IDM_STOP_SERVICES and i["enabled"] for i in m_partial))
-        self.assertTrue(any(i.get("id") == tray.IDM_QUIT_STOP and "&&" in i["label"] for i in m_partial))
+        self.assertIn("Partial", m_partial[0]["label"])
+        self.assertEqual(
+            [(i["id"], i["label"]) for i in m_partial if i.get("enabled")],
+            [(tray.IDM_OPEN, "Open LeftToSolve Fleet"), (tray.IDM_QUIT_STOP, "Quit")],
+        )
 
         running_paused = tray.TraySnapshot(True, "ws", "G:/ws", 3, 3, True, False, False, False, "paused")
         m_paused = tray.build_tray_menu_spec(running_paused)
-        self.assertTrue(any(i.get("id") == tray.IDM_STOP_SERVICES and i["enabled"] for i in m_paused))
-        self.assertTrue(any(i.get("id") == tray.IDM_RESUME and i["enabled"] for i in m_paused))
-        self.assertTrue(any(i.get("id") == tray.IDM_QUIT_STOP for i in m_paused))
+        self.assertIn("Paused", m_paused[0]["label"])
+        self.assertEqual(
+            [(i["id"], i["label"]) for i in m_paused if i.get("enabled")],
+            [(tray.IDM_OPEN, "Open LeftToSolve Fleet"), (tray.IDM_QUIT_STOP, "Quit")],
+        )
 
         # 4) Snapshot collection on uninitialized, stopped, paused, and halted (external blocker) workspaces
         uninit_dir = Path(self._tmp.name) / "uninit_tray_ws"

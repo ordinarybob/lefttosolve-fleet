@@ -319,105 +319,9 @@ def build_tray_menu_spec(snap: TraySnapshot) -> list[dict[str, Any]]:
             {"separator": True},
             {"id": IDM_OPEN, "label": "Open LeftToSolve Fleet", "enabled": True, "default": True},
             {"separator": True},
+            {"id": IDM_QUIT_STOP, "label": "Quit", "enabled": True, "default": False},
         ]
     )
-
-    any_running = _has_running_processes(snap)
-    if not snap.initialized:
-        items.append(
-            {
-                "id": IDM_START_SERVICES,
-                "label": "Start Background Services (finish setup first)",
-                "enabled": False,
-                "default": False,
-            }
-        )
-    else:
-        if snap.running_count == 0:
-            items.append(
-                {
-                    "id": IDM_START_SERVICES,
-                    "label": "Start Background Services",
-                    "enabled": True,
-                    "default": False,
-                }
-            )
-        elif snap.running_count < snap.total_count:
-            items.append(
-                {
-                    "id": IDM_START_SERVICES,
-                    "label": "Start Missing Services",
-                    "enabled": True,
-                    "default": False,
-                }
-            )
-        if any_running:
-            items.append(
-                {
-                    "id": IDM_STOP_SERVICES,
-                    "label": "Stop Fleet",
-                    "enabled": True,
-                    "default": False,
-                }
-            )
-
-    if snap.initialized:
-        if snap.paused:
-            items.append(
-                {
-                    "id": IDM_RESUME,
-                    "label": "Resume Fleet",
-                    "enabled": True,
-                    "default": False,
-                }
-            )
-        else:
-            items.append(
-                {
-                    "id": IDM_PAUSE,
-                    "label": "Pause Fleet",
-                    "enabled": True,
-                    "default": False,
-                }
-            )
-        if snap.project_paused:
-            items.append(
-                {
-                    "id": IDM_RESUME_PROJECT,
-                    "label": "Clear Project-Wide Pause",
-                    "enabled": True,
-                    "default": False,
-                }
-            )
-        if snap.blocked_external:
-            items.append(
-                {
-                    "id": IDM_UNBLOCK_EXTERNAL,
-                    "label": "Clear External Blocker",
-                    "enabled": True,
-                    "default": False,
-                }
-            )
-
-    items.append({"separator": True})
-    if any_running:
-        items.append(
-            {
-                "id": IDM_QUIT_STOP,
-                "label": "Stop Fleet && Quit",
-                "enabled": True,
-                "default": False,
-            }
-        )
-    else:
-        items.append(
-            {
-                "id": IDM_QUIT_KEEP,
-                "label": "Quit LeftToSolve Fleet",
-                "enabled": True,
-                "default": False,
-            }
-        )
 
     return items
 
@@ -923,13 +827,7 @@ if sys.platform == "win32":
             if cmd == IDM_OPEN:
                 self._dispatch_open_ui()
                 return
-            if cmd == IDM_QUIT_KEEP:
-                try:
-                    self._on_quit_gui()
-                except Exception as exc:
-                    msg = self._set_last_error(str(exc) or "Could not quit GUI.")
-                    _logger.warning("Tray quit-keep callback failed: %s", msg)
-                    self._queue_balloon("Could not quit window", msg, error=True)
+            if cmd != IDM_QUIT_STOP:
                 return
 
             def _canon_ws(raw_ws: str) -> str:
@@ -1043,164 +941,41 @@ if sys.platform == "win32":
                 return errors
 
             def _run_action() -> None:
-                if cmd == IDM_QUIT_STOP:
-                    acquired = self._action_lock.acquire(timeout=2.0)
-                    if not acquired:
-                        msg = self._set_last_error(
-                            "Another tray action is still running; retry Stop Fleet & Quit."
-                        )
-                        _logger.warning("Tray quit-stop blocked by busy action lock: %s", msg)
-                        self._queue_balloon("Action in progress", msg, error=True)
-                        return
-                elif not self._action_lock.acquire(blocking=False):
-                    msg = "Please wait for the current tray action to finish."
-                    _logger.info("Tray command %s deferred because an action is already running.", cmd)
-                    self._queue_balloon("Action in progress", msg, error=False)
+                acquired = self._action_lock.acquire(timeout=2.0)
+                if not acquired:
+                    msg = self._set_last_error(
+                        "Another tray action is still running; retry Quit."
+                    )
+                    _logger.warning("Tray quit-stop blocked by busy action lock: %s", msg)
+                    self._queue_balloon("Action in progress", msg, error=True)
                     return
 
                 try:
-                    if cmd == IDM_START_SERVICES:
-                        live_snap = self._safe_snapshot()
-                        if not _check_ws_match(live_snap, "start services"):
-                            return
-                        kwargs: dict[str, Any] = {"only": "all"}
-                        if (
-                            snap.workspace_root
-                            and self._is_real_service_method(self._service.start_daemons)
-                            and self._supports_kwarg(self._service.start_daemons, "expected_workspace")
-                        ):
-                            kwargs["expected_workspace"] = snap.workspace_root
-                        res = self._service.start_daemons(**kwargs)
-                        if isinstance(res, dict) and res.get("ok") is False:
-                            msg = _extract_daemon_error(res, "Check service logs in the GUI.")
-                            self._set_last_error(msg)
-                            _logger.warning("Tray start_daemons failed: %s", msg)
-                            self._queue_balloon("Could not start services", msg, error=True)
-                        self.refresh_now()
-                    elif cmd == IDM_STOP_SERVICES:
-                        live_snap = self._safe_snapshot()
-                        if not _check_ws_match(live_snap, "stop fleet"):
-                            return
-                        errors = _stop_all_for_tray(live_snap)
-                        if errors:
-                            msg = self._set_last_error("; ".join(errors))
-                            _logger.warning("Tray stop fleet failed: %s", msg)
-                            self._queue_balloon("Could not stop fleet", msg, error=True)
-                        self.refresh_now()
-                    elif cmd == IDM_PAUSE:
-                        live_snap = self._safe_snapshot()
-                        if not _check_ws_match(live_snap, "pause"):
-                            return
-                        kwargs = {"reason": "tray_owner_pause"}
-                        if (
-                            snap.workspace_root
-                            and self._is_real_service_method(self._service.pause)
-                            and self._supports_kwarg(self._service.pause, "expected_workspace")
-                        ):
-                            kwargs["expected_workspace"] = snap.workspace_root
-                        self._service.pause(**kwargs)
-                        self.refresh_now()
-                    elif cmd == IDM_RESUME:
-                        live_snap = self._safe_snapshot()
-                        if not _check_ws_match(live_snap, "resume"):
-                            return
-                        if not live_snap.paused:
-                            if live_snap.blocked_external:
-                                msg = "External blocker is active; use Clear External Blocker."
-                            else:
-                                msg = "Fleet is not currently paused."
-                            self._queue_balloon("Nothing to resume", msg, error=False)
-                            self.refresh_now()
-                            return
-                        if (
-                            snap.workspace_root
-                            and self._is_real_service_method(self._service.resume)
-                            and self._supports_kwarg(self._service.resume, "expected_workspace")
-                        ):
-                            res = self._service.resume(project_wide=False, expected_workspace=snap.workspace_root)
-                        else:
-                            res = self._service.resume(project_wide=False)
-                        if isinstance(res, dict) and res.get("project_paused_remaining"):
-                            msg = "PROJECT_PAUSED.flag is still active; use Clear Project-Wide Pause."
-                            self._set_last_error(msg)
-                            _logger.warning("Tray resume left project pause active: %s", msg)
-                            self._queue_balloon("Project pause still active", msg, error=True)
-                        self.refresh_now()
-                    elif cmd == IDM_RESUME_PROJECT:
-                        live_snap = self._safe_snapshot()
-                        if not _check_ws_match(live_snap, "clear project-wide pause"):
-                            return
-                        if not live_snap.project_paused:
-                            self._queue_balloon(
-                                "Nothing to clear",
-                                "Project-wide pause is not currently active.",
-                                error=False,
-                            )
-                            self.refresh_now()
-                            return
-                        if (
-                            snap.workspace_root
-                            and self._is_real_service_method(self._service.resume)
-                            and self._supports_kwarg(self._service.resume, "expected_workspace")
-                        ):
-                            res = self._service.resume(project_wide=True, expected_workspace=snap.workspace_root)
-                        else:
-                            res = self._service.resume(project_wide=True)
-                        if isinstance(res, dict) and res.get("ok") is False:
-                            msg = _extract_daemon_error(res, "Could not clear project-wide pause.")
-                            self._set_last_error(msg)
-                            _logger.warning("Tray project resume failed: %s", msg)
-                            self._queue_balloon("Could not clear project pause", msg, error=True)
-                        elif isinstance(res, dict) and res.get("project_paused_remaining"):
-                            msg = "PROJECT_PAUSED.flag is still active; fleet remains paused."
-                            self._set_last_error(msg)
-                            _logger.warning("Tray project resume left project pause active: %s", msg)
-                            self._queue_balloon("Project pause still active", msg, error=True)
-                        self.refresh_now()
-                    elif cmd == IDM_UNBLOCK_EXTERNAL:
-                        live_snap = self._safe_snapshot()
-                        if not _check_ws_match(live_snap, "clear the blocker"):
-                            return
-                        kwargs = {}
-                        if (
-                            snap.workspace_root
-                            and self._is_real_service_method(self._service.unblock_external_state)
-                            and self._supports_kwarg(self._service.unblock_external_state, "expected_workspace")
-                        ):
-                            kwargs["expected_workspace"] = snap.workspace_root
-                        res = self._service.unblock_external_state(**kwargs)
-                        if isinstance(res, dict) and res.get("ok") is False:
-                            msg = _extract_daemon_error(res, "Could not clear external blocker.")
-                            self._set_last_error(msg)
-                            _logger.warning("Tray unblock_external_state failed: %s", msg)
-                            self._queue_balloon("Could not clear blocker", msg, error=True)
-                        self.refresh_now()
-                    elif cmd == IDM_QUIT_STOP:
-                        live_snap = self._safe_snapshot()
-                        if not _check_ws_match(live_snap, "stop everything and quit"):
-                            return
-                        errors = _stop_all_for_tray(live_snap)
+                    live_snap = self._safe_snapshot()
+                    if not _check_ws_match(live_snap, "stop everything and quit"):
+                        return
+                    errors = _stop_all_for_tray(live_snap)
 
-                        if errors:
-                            msg = self._set_last_error("; ".join(errors))
-                            _logger.warning("Tray quit-stop failed: %s", msg)
-                            self._queue_balloon("Could not stop fleet", msg, error=True)
-                            self.refresh_now()
-                            return
+                    if errors:
+                        msg = self._set_last_error("; ".join(errors))
+                        _logger.warning("Tray quit-stop failed: %s", msg)
+                        self._queue_balloon("Could not stop fleet", msg, error=True)
+                        self.refresh_now()
+                        return
 
-                        try:
-                            self._on_quit_gui()
-                        except Exception as exc:
-                            msg = self._set_last_error(str(exc) or "Could not quit GUI.")
-                            _logger.warning("Tray quit-stop exit callback failed: %s", msg)
-                            self._queue_balloon("Could not quit window", msg, error=True)
-                            self.refresh_now()
-                            return
-                        self._stop_poll_thread(timeout_sec=2.0)
-                        ut = self._ui_thread
-                        if ut is None or not ut.is_alive():
-                            self._active = False
-                            self._notify_tray_closed()
+                    try:
+                        self._on_quit_gui()
+                    except Exception as exc:
+                        msg = self._set_last_error(str(exc) or "Could not quit GUI.")
+                        _logger.warning("Tray quit-stop exit callback failed: %s", msg)
+                        self._queue_balloon("Could not quit window", msg, error=True)
+                        self.refresh_now()
+                        return
+                    self._stop_poll_thread(timeout_sec=2.0)
+                    ut = self._ui_thread
+                    if ut is None or not ut.is_alive():
+                        self._active = False
+                        self._notify_tray_closed()
                 except Exception as exc:
                     if getattr(exc, "code", "") == "workspace_mismatch":
                         _handle_conflict(exc)
