@@ -322,6 +322,7 @@ def build_tray_menu_spec(snap: TraySnapshot) -> list[dict[str, Any]]:
         ]
     )
 
+    any_running = _has_running_processes(snap)
     if not snap.initialized:
         items.append(
             {
@@ -331,41 +332,34 @@ def build_tray_menu_spec(snap: TraySnapshot) -> list[dict[str, Any]]:
                 "default": False,
             }
         )
-    elif snap.running_count == 0:
-        items.append(
-            {
-                "id": IDM_START_SERVICES,
-                "label": "Start Background Services",
-                "enabled": True,
-                "default": False,
-            }
-        )
-    elif snap.running_count < snap.total_count:
-        items.append(
-            {
-                "id": IDM_START_SERVICES,
-                "label": "Start Missing Services",
-                "enabled": True,
-                "default": False,
-            }
-        )
-        items.append(
-            {
-                "id": IDM_STOP_SERVICES,
-                "label": "Stop Background Services",
-                "enabled": True,
-                "default": False,
-            }
-        )
     else:
-        items.append(
-            {
-                "id": IDM_STOP_SERVICES,
-                "label": "Stop Background Services",
-                "enabled": True,
-                "default": False,
-            }
-        )
+        if snap.running_count == 0:
+            items.append(
+                {
+                    "id": IDM_START_SERVICES,
+                    "label": "Start Background Services",
+                    "enabled": True,
+                    "default": False,
+                }
+            )
+        elif snap.running_count < snap.total_count:
+            items.append(
+                {
+                    "id": IDM_START_SERVICES,
+                    "label": "Start Missing Services",
+                    "enabled": True,
+                    "default": False,
+                }
+            )
+        if any_running:
+            items.append(
+                {
+                    "id": IDM_STOP_SERVICES,
+                    "label": "Stop Fleet",
+                    "enabled": True,
+                    "default": False,
+                }
+            )
 
     if snap.initialized:
         if snap.paused:
@@ -406,19 +400,19 @@ def build_tray_menu_spec(snap: TraySnapshot) -> list[dict[str, Any]]:
             )
 
     items.append({"separator": True})
-    if _has_running_processes(snap):
+    if any_running:
         items.append(
             {
-                "id": IDM_QUIT_KEEP,
-                "label": "Quit GUI (Keep Services Running)",
+                "id": IDM_QUIT_STOP,
+                "label": "Stop Fleet && Quit",
                 "enabled": True,
                 "default": False,
             }
         )
         items.append(
             {
-                "id": IDM_QUIT_STOP,
-                "label": "Stop All Services, Workers && Quit",
+                "id": IDM_QUIT_KEEP,
+                "label": "Close UI Only (Keep Fleet Running)",
                 "enabled": True,
                 "default": False,
             }
@@ -982,12 +976,86 @@ if sys.platform == "win32":
                 self._queue_balloon("Workspace changed", msg, error=True)
                 self.refresh_now()
 
+            def _stop_all_for_tray(live_snap: TraySnapshot) -> list[str]:
+                errors: list[str] = []
+                handled_overseers = False
+                handled_pools = False
+                try:
+                    stop_fn = self._service.stop_daemons
+                    stop_kwargs: dict[str, Any] = {"only": "all", "timeout_sec": 10.0}
+                    if self._is_real_service_method(stop_fn):
+                        if self._supports_kwarg(stop_fn, "include_overseers"):
+                            stop_kwargs["include_overseers"] = True
+                        if self._supports_kwarg(stop_fn, "include_pools"):
+                            stop_kwargs["include_pools"] = True
+                        if snap.workspace_root and self._supports_kwarg(stop_fn, "expected_workspace"):
+                            stop_kwargs["expected_workspace"] = snap.workspace_root
+                    res = stop_fn(**stop_kwargs)
+                    if isinstance(res, dict):
+                        if "overseers" in res:
+                            handled_overseers = True
+                        if "pools" in res:
+                            handled_pools = True
+                        if res.get("ok") is False:
+                            errors.append(_extract_daemon_error(res, "One or more services failed to stop."))
+                except Exception as exc:
+                    errors.append(sanitize_error_for_client(exc, max_len=240) or "Failed to stop services.")
+
+                need_pool_stop = (not handled_pools) and (
+                    live_snap.pool_running_count > 0 or bool(live_snap.snapshot_error)
+                )
+                if need_pool_stop and hasattr(self._service, "stop_pool"):
+                    try:
+                        p_fn = self._service.stop_pool
+                        p_kwargs: dict[str, Any] = {"pool_name": "", "timeout_sec": 10.0}
+                        if (
+                            snap.workspace_root
+                            and self._is_real_service_method(p_fn)
+                            and self._supports_kwarg(p_fn, "expected_workspace")
+                        ):
+                            p_kwargs["expected_workspace"] = snap.workspace_root
+                        p_res = p_fn(**p_kwargs)
+                        if isinstance(p_res, dict) and p_res.get("ok") is False:
+                            errors.append(
+                                _extract_daemon_error(p_res, "One or more CLI pool workers failed to stop.")
+                            )
+                    except Exception as exc:
+                        errors.append(
+                            sanitize_error_for_client(exc, max_len=240)
+                            or "Failed to stop CLI pool workers."
+                        )
+
+                need_overseer_stop = (not handled_overseers) and (
+                    live_snap.overseer_running_count > 0 or bool(live_snap.snapshot_error)
+                )
+                if need_overseer_stop and hasattr(self._service, "stop_overseers"):
+                    try:
+                        o_fn = self._service.stop_overseers
+                        o_kwargs: dict[str, Any] = {"harness": "", "timeout_sec": 10.0}
+                        if (
+                            snap.workspace_root
+                            and self._is_real_service_method(o_fn)
+                            and self._supports_kwarg(o_fn, "expected_workspace")
+                        ):
+                            o_kwargs["expected_workspace"] = snap.workspace_root
+                        o_res = o_fn(**o_kwargs)
+                        if isinstance(o_res, dict) and o_res.get("ok") is False:
+                            errors.append(
+                                _extract_daemon_error(o_res, "One or more CLI overseers failed to stop.")
+                            )
+                    except Exception as exc:
+                        errors.append(
+                            sanitize_error_for_client(exc, max_len=240)
+                            or "Failed to stop CLI overseers."
+                        )
+                return errors
+
             def _run_action() -> None:
                 if cmd == IDM_QUIT_STOP:
                     acquired = self._action_lock.acquire(timeout=2.0)
                     if not acquired:
                         msg = self._set_last_error(
-                            "Another tray action is still running; retry Stop All Services, Workers & Quit."
+                            "Another tray action is still running; retry Stop Fleet & Quit."
                         )
                         _logger.warning("Tray quit-stop blocked by busy action lock: %s", msg)
                         self._queue_balloon("Action in progress", msg, error=True)
@@ -1019,21 +1087,13 @@ if sys.platform == "win32":
                         self.refresh_now()
                     elif cmd == IDM_STOP_SERVICES:
                         live_snap = self._safe_snapshot()
-                        if not _check_ws_match(live_snap, "stop services"):
+                        if not _check_ws_match(live_snap, "stop fleet"):
                             return
-                        kwargs = {"only": "all", "timeout_sec": 5.0}
-                        if (
-                            snap.workspace_root
-                            and self._is_real_service_method(self._service.stop_daemons)
-                            and self._supports_kwarg(self._service.stop_daemons, "expected_workspace")
-                        ):
-                            kwargs["expected_workspace"] = snap.workspace_root
-                        res = self._service.stop_daemons(**kwargs)
-                        if isinstance(res, dict) and res.get("ok") is False:
-                            msg = _extract_daemon_error(res, "Check service logs in the GUI.")
-                            self._set_last_error(msg)
-                            _logger.warning("Tray stop_daemons failed: %s", msg)
-                            self._queue_balloon("Could not stop services", msg, error=True)
+                        errors = _stop_all_for_tray(live_snap)
+                        if errors:
+                            msg = self._set_last_error("; ".join(errors))
+                            _logger.warning("Tray stop fleet failed: %s", msg)
+                            self._queue_balloon("Could not stop fleet", msg, error=True)
                         self.refresh_now()
                     elif cmd == IDM_PAUSE:
                         live_snap = self._safe_snapshot()
@@ -1124,85 +1184,15 @@ if sys.platform == "win32":
                             self._queue_balloon("Could not clear blocker", msg, error=True)
                         self.refresh_now()
                     elif cmd == IDM_QUIT_STOP:
-                        errors: list[str] = []
                         live_snap = self._safe_snapshot()
                         if not _check_ws_match(live_snap, "stop everything and quit"):
                             return
-                        handled_overseers = False
-                        handled_pools = False
-                        try:
-                            stop_fn = self._service.stop_daemons
-                            stop_kwargs: dict[str, Any] = {"only": "all", "timeout_sec": 5.0}
-                            if self._is_real_service_method(stop_fn):
-                                if self._supports_kwarg(stop_fn, "include_overseers"):
-                                    stop_kwargs["include_overseers"] = True
-                                if self._supports_kwarg(stop_fn, "include_pools"):
-                                    stop_kwargs["include_pools"] = True
-                                if snap.workspace_root and self._supports_kwarg(stop_fn, "expected_workspace"):
-                                    stop_kwargs["expected_workspace"] = snap.workspace_root
-                            res = stop_fn(**stop_kwargs)
-                            if isinstance(res, dict):
-                                if "overseers" in res:
-                                    handled_overseers = True
-                                if "pools" in res:
-                                    handled_pools = True
-                                if res.get("ok") is False:
-                                    errors.append(_extract_daemon_error(res, "One or more services failed to stop."))
-                        except Exception as exc:
-                            errors.append(sanitize_error_for_client(exc, max_len=240) or "Failed to stop services.")
-
-                        need_pool_stop = (not handled_pools) and (
-                            live_snap.pool_running_count > 0 or bool(live_snap.snapshot_error)
-                        )
-                        if need_pool_stop and hasattr(self._service, "stop_pool"):
-                            try:
-                                p_fn = self._service.stop_pool
-                                p_kwargs: dict[str, Any] = {"pool_name": "", "timeout_sec": 5.0}
-                                if (
-                                    snap.workspace_root
-                                    and self._is_real_service_method(p_fn)
-                                    and self._supports_kwarg(p_fn, "expected_workspace")
-                                ):
-                                    p_kwargs["expected_workspace"] = snap.workspace_root
-                                p_res = p_fn(**p_kwargs)
-                                if isinstance(p_res, dict) and p_res.get("ok") is False:
-                                    errors.append(
-                                        _extract_daemon_error(p_res, "One or more CLI pool workers failed to stop.")
-                                    )
-                            except Exception as exc:
-                                errors.append(
-                                    sanitize_error_for_client(exc, max_len=240)
-                                    or "Failed to stop CLI pool workers."
-                                )
-
-                        need_overseer_stop = (not handled_overseers) and (
-                            live_snap.overseer_running_count > 0 or bool(live_snap.snapshot_error)
-                        )
-                        if need_overseer_stop and hasattr(self._service, "stop_overseers"):
-                            try:
-                                o_fn = self._service.stop_overseers
-                                o_kwargs: dict[str, Any] = {"harness": "", "timeout_sec": 5.0}
-                                if (
-                                    snap.workspace_root
-                                    and self._is_real_service_method(o_fn)
-                                    and self._supports_kwarg(o_fn, "expected_workspace")
-                                ):
-                                    o_kwargs["expected_workspace"] = snap.workspace_root
-                                o_res = o_fn(**o_kwargs)
-                                if isinstance(o_res, dict) and o_res.get("ok") is False:
-                                    errors.append(
-                                        _extract_daemon_error(o_res, "One or more CLI overseers failed to stop.")
-                                    )
-                            except Exception as exc:
-                                errors.append(
-                                    sanitize_error_for_client(exc, max_len=240)
-                                    or "Failed to stop CLI overseers."
-                                )
+                        errors = _stop_all_for_tray(live_snap)
 
                         if errors:
                             msg = self._set_last_error("; ".join(errors))
                             _logger.warning("Tray quit-stop failed: %s", msg)
-                            self._queue_balloon("Could not stop services", msg, error=True)
+                            self._queue_balloon("Could not stop fleet", msg, error=True)
                             self.refresh_now()
                             return
 

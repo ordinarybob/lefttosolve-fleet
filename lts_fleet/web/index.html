@@ -58,7 +58,7 @@
         <button type="button" class="btn btn-secondary btn-sm" id="btn-pause-toggle" title="Pause fleet — finish current proofs and stop starting new ones">Pause</button>
         <span class="toolbar-sep toolbar-sep-rt" aria-hidden="true"></span>
         <button type="button" class="btn btn-ghost btn-sm" id="btn-theme-toggle" title="Toggle light/dark theme">Theme</button>
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-quit-gui" title="Stop local GUI server (keeps background services running)">Quit</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-quit-gui" title="Stop fleet and quit LeftToSolve Fleet">Quit</button>
       </div>
     </header>
 
@@ -1437,6 +1437,22 @@
           </article>
         </form>
 
+        <article class="card mt-12" id="settings-app-behavior-card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">App Window &amp; Shutdown</h3>
+              <p class="card-subtitle">Choose what happens when you close the LeftToSolve Fleet window.</p>
+            </div>
+          </div>
+          <div class="checkbox-with-help">
+            <label class="checkbox-row">
+              <input type="checkbox" id="set-close-keep-running">
+              <span>Keep fleet running in the background when closing this window</span>
+            </label>
+          </div>
+          <p class="small muted mt-8" id="set-close-behavior-hint">Off (default): Closing this window stops all solvers, overseers, and background services and exits the app.</p>
+        </article>
+
         <article class="card mt-12" id="settings-cargo-pack-card">
           <div class="card-head">
             <div>
@@ -1602,7 +1618,7 @@
     </main>
 
     <footer class="app-footer">
-      <span id="footer-bg-note">Closing this window keeps background services running.</span>
+      <span id="footer-bg-note">Closing this window stops the fleet and quits.</span>
       <span class="mono" id="footer-config-path">fleet.config.json</span>
     </footer>
   </div>
@@ -1879,6 +1895,31 @@
           <button type="button" class="btn btn-secondary btn-sm modal-close" data-close="modal-cargo">Done</button>
         </div>
       </section>
+    </div>
+  </div>
+
+  <!-- Modal: Quit LeftToSolve Fleet -->
+  <div class="modal-backdrop hidden" id="modal-quit" role="dialog" aria-modal="true" aria-labelledby="modal-quit-title">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="modal-quit-title">Quit LeftToSolve Fleet</h3>
+        <button type="button" class="btn btn-ghost btn-xs modal-close" data-close="modal-quit">Close</button>
+      </div>
+      <p class="small mb-8" id="quit-modal-summary"></p>
+      <p class="small muted mb-8">Stopping the fleet shuts down all running solvers, overseers, and background services so nothing keeps using AI quota in the background.</p>
+      <div class="banner banner-err hidden mb-8" id="quit-modal-error">
+        <div>
+          <strong>Could not stop fleet</strong>
+          <span id="quit-modal-error-text"></span>
+        </div>
+      </div>
+      <div class="modal-foot modal-foot-split">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-quit-keep-bg">Keep Running in Background</button>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary btn-sm modal-close" data-close="modal-quit">Cancel</button>
+          <button type="button" class="btn btn-danger btn-sm" id="btn-quit-stop-all">Stop Fleet &amp; Quit</button>
+        </div>
+      </div>
     </div>
   </div>
 

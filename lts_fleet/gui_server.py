@@ -85,6 +85,10 @@ _REUSE_REDIRECT_CLEANUP_SEC = 2.0
 _REDIRECT_GRACE_SEC = 5.0
 _REOPEN_LAUNCH_GRACE_SEC = 4.5
 _UI_CLIENT_ACTIVE_TTL_SEC = 30.0
+_WINDOW_CLOSE_RELOAD_GRACE_SEC = 2.5
+_WINDOW_ABSENT_CHECK_INTERVAL_SEC = 2.0
+_WINDOW_ABSENT_CONFIRM_SEC = 3.0
+_LIVE_TAB_TTL_SEC = 60.0
 _GUI_ERROR_LOG_MAX_BYTES = 262144
 _MAX_HEADER_COUNT = 64
 _MAX_HEADER_BYTES = 32768
@@ -199,6 +203,7 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/armada/nodes/drain": ("POST",),
     "/api/armada/findings": ("GET",),
     "/api/armada/waves": ("GET",),
+    "/api/ui/client-closing": ("POST",),
     "/api/shutdown": ("POST",),
 }
 _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
@@ -206,6 +211,7 @@ _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
         "/api/auth/exchange",
         "/api/auth/relaunch",
         "/api/ui-prefs",
+        "/api/ui/client-closing",
         "/api/workspace/switch",
         "/api/workspace/browse",
         "/api/wizard/provision",
@@ -1630,12 +1636,56 @@ class FleetGuiServer(ThreadingHTTPServer):
         self._last_ui_activity_ts: float = 0.0
         self._ui_window_managed: bool = False
         self._last_ui_launch_ts: float = 0.0
+        self._ui_state_lock = threading.Lock()
+        self._ui_client_ever_connected: bool = False
+        self._launched_app_window: bool = False
+        self._live_ui_tabs: dict[str, float] = {}
+        self._window_close_deadline: float = 0.0
+        self._window_absent_since: float = 0.0
+        self._bg_notice_shown_for_close: bool = False
         self.on_workspace_changed: Callable[[Path], None] | None = None
         self.web_dir = _WEB_DIR
         super().__init__((clean_host, port_int), _FleetGuiHandler)
 
-    def mark_ui_activity(self) -> None:
-        self._last_ui_activity_ts = time.monotonic()
+    def mark_ui_activity(self, *, tab_id: str = "", connected: bool = False) -> None:
+        now = time.monotonic()
+        self._last_ui_activity_ts = now
+        with self._ui_state_lock:
+            if connected:
+                self._ui_client_ever_connected = True
+            self._window_close_deadline = 0.0
+            self._window_absent_since = 0.0
+            self._bg_notice_shown_for_close = False
+            stale = [tid for tid, ts in self._live_ui_tabs.items() if (now - ts) > _LIVE_TAB_TTL_SEC]
+            for tid in stale:
+                self._live_ui_tabs.pop(tid, None)
+            if tab_id:
+                self._live_ui_tabs[tab_id] = now
+
+    def note_ui_client_closing(
+        self,
+        *,
+        tab_id: str = "",
+        grace_sec: float = _WINDOW_CLOSE_RELOAD_GRACE_SEC,
+    ) -> None:
+        with self._ui_state_lock:
+            now = time.monotonic()
+            stale = [tid for tid, ts in self._live_ui_tabs.items() if (now - ts) > _LIVE_TAB_TTL_SEC]
+            for tid in stale:
+                self._live_ui_tabs.pop(tid, None)
+            if tab_id:
+                self._live_ui_tabs.pop(tab_id, None)
+            if not self._live_ui_tabs:
+                self._window_close_deadline = now + max(0.25, float(grace_sec))
+
+    def clear_window_close_pending(self) -> None:
+        with self._ui_state_lock:
+            self._window_close_deadline = 0.0
+            self._window_absent_since = 0.0
+
+    def get_window_close_deadline(self) -> float:
+        with self._ui_state_lock:
+            return self._window_close_deadline
 
     def mark_ui_launch(self, active: bool = True) -> None:
         self._last_ui_launch_ts = time.monotonic() if active else 0.0
@@ -1823,7 +1873,7 @@ class FleetGuiServer(ThreadingHTTPServer):
             return 0
 
     def request_shutdown(self) -> None:
-        """Signal the GUI server to stop cleanly without affecting detached fleet daemons."""
+        """Signal the GUI server to stop cleanly."""
         self.stop_event.set()
         if not self._managed_by_run_loop and self._serving:
             with self._cleanup_lock:
@@ -1897,10 +1947,96 @@ def _sanitize_error_fields(res: dict[str, Any]) -> dict[str, Any]:
 
 def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     try:
-        params = inspect.signature(fn).parameters.values()
+        sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return False
-    return any(p.name == kwarg for p in params)
+    return any(
+        p.name == kwarg or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in sig.parameters.values()
+    )
+
+
+def _stop_all_fleet_processes(service: Any, *, timeout_sec: float = 10.0) -> dict[str, Any]:
+    """Stop all managed daemons, CLI overseers, and CLI pool workers cleanly."""
+    errors: list[str] = []
+    handled_overseers = False
+    handled_pools = False
+    res_out: dict[str, Any] = {"ok": True}
+    stop_fn = getattr(service, "stop_daemons", None)
+    if callable(stop_fn):
+        kwargs: dict[str, Any] = {"only": "all", "timeout_sec": timeout_sec}
+        if _fn_accepts_kwarg(stop_fn, "include_overseers"):
+            kwargs["include_overseers"] = True
+        if _fn_accepts_kwarg(stop_fn, "include_pools"):
+            kwargs["include_pools"] = True
+        try:
+            res = stop_fn(**kwargs)
+            if isinstance(res, dict):
+                res_out = dict(res)
+                if "overseers" in res:
+                    handled_overseers = True
+                if "pools" in res:
+                    handled_pools = True
+                if res.get("ok") is False:
+                    err = str(
+                        res.get("error")
+                        or res.get("error_summary")
+                        or "One or more services failed to stop."
+                    ).strip()
+                    if err:
+                        errors.append(sanitize_error_for_client(err, max_len=240))
+        except Exception as exc:
+            errors.append(
+                sanitize_error_for_client(exc, max_len=240)
+                or "Failed to stop fleet processes."
+            )
+
+    if not handled_pools and not _fn_accepts_kwarg(stop_fn, "include_pools"):
+        p_fn = getattr(service, "stop_pool", None)
+        if callable(p_fn):
+            try:
+                p_res = p_fn(pool_name="", timeout_sec=timeout_sec)
+                if isinstance(p_res, dict):
+                    res_out["pools"] = p_res
+                    if p_res.get("ok") is False:
+                        p_err = str(
+                            p_res.get("error")
+                            or p_res.get("error_summary")
+                            or "One or more CLI pool workers failed to stop."
+                        ).strip()
+                        errors.append(sanitize_error_for_client(p_err, max_len=240))
+            except Exception as exc:
+                errors.append(
+                    sanitize_error_for_client(exc, max_len=240)
+                    or "Failed to stop CLI pool workers."
+                )
+
+    if not handled_overseers and not _fn_accepts_kwarg(stop_fn, "include_overseers"):
+        o_fn = getattr(service, "stop_overseers", None)
+        if callable(o_fn):
+            try:
+                o_res = o_fn(harness="", timeout_sec=timeout_sec)
+                if isinstance(o_res, dict):
+                    res_out["overseers"] = o_res
+                    if o_res.get("ok") is False:
+                        o_err = str(
+                            o_res.get("error")
+                            or o_res.get("error_summary")
+                            or "One or more CLI overseers failed to stop."
+                        ).strip()
+                        errors.append(sanitize_error_for_client(o_err, max_len=240))
+            except Exception as exc:
+                errors.append(
+                    sanitize_error_for_client(exc, max_len=240)
+                    or "Failed to stop CLI overseers."
+                )
+
+    if errors:
+        combined = sanitize_error_for_client("; ".join(errors), max_len=240)
+        res_out["ok"] = False
+        res_out["error"] = combined
+        res_out["error_summary"] = combined
+    return res_out
 
 
 def _ws_call(
@@ -2419,6 +2555,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
 
         # Workspace-free static HTML shell (auth happens in JS via POST /api/auth/exchange)
         if path in ("/", "/index.html"):
+            self.server.mark_ui_activity()
             idx_path = self.server.web_dir / "index.html"
             if not idx_path.is_file():
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "UI index.html missing."})
@@ -2452,7 +2589,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         svc = self.server.service
         try:
             if path == "/api/bootstrap":
-                self.server.mark_ui_activity()
+                self.server.mark_ui_activity(tab_id=self._read_tab_id_header(), connected=True)
                 boot = dict(svc.get_bootstrap())
                 boot["tray_active"] = bool(getattr(self.server, "tray_active", False))
                 self._send_json(HTTPStatus.OK, boot)
@@ -2461,7 +2598,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "ui_prefs": svc.get_ui_prefs()})
                 return
             if path == "/api/overview":
-                self.server.mark_ui_activity()
+                self.server.mark_ui_activity(tab_id=self._read_tab_id_header(), connected=True)
                 win = _qs_int(qs, "window_minutes", default=20)
                 refresh_prof = _qs_bool(qs, "refresh_profile", default=False)
                 ov = svc.get_overview(window_minutes=win, refresh_profile=refresh_prof)
@@ -2616,6 +2753,10 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 msg = "Internal server error."
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": msg})
 
+    def _read_tab_id_header(self) -> str:
+        raw = self.headers.get("X-LTS-Tab-Id") or ""
+        return str(raw).strip()[:64]
+
     def do_POST(self) -> None:
         if not self._check_host():
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid Host header."}, close_connection=True)
@@ -2711,9 +2852,50 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "bootstrap_token": self.server.mint_bootstrap_token()})
             return
 
+        if path == "/api/ui/client-closing":
+            raw_tid = body.get("tab_id")
+            tid = (str(raw_tid).strip()[:64] if isinstance(raw_tid, str) else "") or self._read_tab_id_header()
+            self.server.note_ui_client_closing(tab_id=tid)
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+
         if path == "/api/shutdown":
+            if "stop_fleet" in body and not isinstance(body["stop_fleet"], bool):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "Field 'stop_fleet' must be a boolean."},
+                )
+                return
+            stop_fleet = bool(body.get("stop_fleet", True))
+            fleet_stop: dict[str, Any] | None = None
+            if stop_fleet:
+                fleet_stop = _stop_all_fleet_processes(self.server.service, timeout_sec=10.0)
+                if not fleet_stop.get("ok", True):
+                    err_msg = str(
+                        fleet_stop.get("error")
+                        or fleet_stop.get("error_summary")
+                        or "Failed to stop one or more fleet processes."
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": False,
+                            "stopping": False,
+                            "stop_fleet": True,
+                            "error": sanitize_error_for_client(err_msg, max_len=240),
+                            "fleet_stop": _sanitize_error_fields(fleet_stop),
+                        },
+                    )
+                    return
             self.server.stop_event.set()
-            self._send_json(HTTPStatus.OK, {"ok": True, "stopping": True}, close_connection=True)
+            resp_payload: dict[str, Any] = {
+                "ok": True,
+                "stopping": True,
+                "stop_fleet": stop_fleet,
+            }
+            if fleet_stop is not None:
+                resp_payload["fleet_stop"] = _sanitize_error_fields(fleet_stop)
+            self._send_json(HTTPStatus.OK, resp_payload, close_connection=True)
             if (
                 not getattr(self.server, "_allow_multiple", False)
                 and (getattr(self.server, "_close_ui_on_shutdown", False) or getattr(self.server, "tray_active", False))
@@ -3546,6 +3728,8 @@ def run_gui_server(
                     on_temp_dir=server.register_redirect_dir,
                 )
                 if launched and method != "manual-url":
+                    if method.startswith(("app-window", "wsl-app-window")):
+                        server._launched_app_window = True
                     last_ui_launch_ts_ref[0] = time.monotonic()
                     server.mark_ui_launch(True)
                 else:
@@ -3584,7 +3768,10 @@ def run_gui_server(
                 elif tray.start():
                     server.tray_active = True
                     server.tray_error = ""
-                    _safe_print("System tray: active (close window to keep running in tray)", flush=True)
+                    _safe_print(
+                        "System tray: active (closing the window stops the fleet and quits by default; change in Settings to keep running in tray)",
+                        flush=True,
+                    )
                 else:
                     server.tray_active = False
                     detail = str(getattr(tray, "last_error", "") or "").strip()
@@ -3616,7 +3803,7 @@ def run_gui_server(
         _safe_print(f"Local URL: {server.base_url}", flush=True)
         if not open_browser:
             _print_bootstrap_url_safe(url)
-        _safe_print("Press Ctrl+C to stop the GUI server (running background daemons stay alive).", flush=True)
+        _safe_print("Press Ctrl+C to stop the GUI server.", flush=True)
 
         if open_browser:
             def _open_browser_bg() -> None:
@@ -3638,6 +3825,8 @@ def run_gui_server(
                         on_temp_dir=server.register_redirect_dir,
                     )
                     if launched and method != "manual-url":
+                        if method.startswith(("app-window", "wsl-app-window")):
+                            server._launched_app_window = True
                         last_ui_launch_ts_ref[0] = time.monotonic()
                         server.mark_ui_launch(True)
                         _safe_print(f"Opened UI via: {method}", flush=True)
@@ -3654,12 +3843,106 @@ def run_gui_server(
 
             threading.Thread(target=_open_browser_bg, name="lts-gui-browser", daemon=True).start()
 
+        def _handle_all_ui_windows_closed() -> bool:
+            try:
+                prefs = server.service.get_ui_prefs()
+                if not isinstance(prefs, dict):
+                    prefs = {}
+            except Exception:
+                prefs = {}
+            close_behavior = str(prefs.get("close_behavior") or "stop_and_quit").strip().lower()
+            if close_behavior == "keep_running":
+                server.clear_window_close_pending()
+                if tray is not None and not server._bg_notice_shown_for_close:
+                    try:
+                        from .tray import _has_running_processes, collect_tray_snapshot
+
+                        snap = collect_tray_snapshot(server.service)
+                        if _has_running_processes(snap):
+                            server._bg_notice_shown_for_close = True
+                            parts: list[str] = []
+                            if snap.pool_running_count > 0:
+                                parts.append(
+                                    f"{snap.pool_running_count} solver{'s' if snap.pool_running_count != 1 else ''}"
+                                )
+                            if snap.overseer_running_count > 0:
+                                parts.append(
+                                    f"{snap.overseer_running_count} overseer{'s' if snap.overseer_running_count != 1 else ''}"
+                                )
+                            if snap.running_count > 0:
+                                parts.append(
+                                    f"{snap.running_count} service{'s' if snap.running_count != 1 else ''}"
+                                )
+                            summary = ", ".join(parts) if parts else "Fleet processes"
+                            if hasattr(tray, "_queue_balloon"):
+                                tray._queue_balloon(
+                                    "LeftToSolve Fleet running in background",
+                                    f"{summary} still running. Right-click the tray icon -> Stop Fleet & Quit to stop.",
+                                    error=False,
+                                )
+                    except Exception:
+                        pass
+                return False
+
+            stop_res = _stop_all_fleet_processes(server.service, timeout_sec=10.0)
+            if not stop_res.get("ok", True):
+                err_msg = str(
+                    stop_res.get("error")
+                    or stop_res.get("error_summary")
+                    or "Failed to stop fleet processes."
+                )
+                _report_gui_message(
+                    f"App window closed, but failed to stop fleet: {err_msg}",
+                    server=server,
+                    tray=tray,
+                )
+                if tray is not None:
+                    server.clear_window_close_pending()
+                    return False
+                return True
+            server.stop_event.set()
+            return True
+
         exit_code = 0
+        last_absent_check = 0.0
         while not server.stop_event.wait(timeout=0.25):
             if not serve_thread.is_alive():
                 _report_gui_message("GUI HTTP server thread exited unexpectedly.", server=server, tray=tray)
                 exit_code = 1
                 break
+            if (
+                open_browser
+                and server._ui_client_ever_connected
+                and server.ui_launch_grace_remaining() <= 0.0
+            ):
+                now = time.monotonic()
+                close_dl = server.get_window_close_deadline()
+                if close_dl > 0.0 and now >= close_dl:
+                    if (
+                        sys.platform == "win32"
+                        and server._launched_app_window
+                        and _enum_ui_windows(include_tabs=True)
+                    ):
+                        server.clear_window_close_pending()
+                    elif _handle_all_ui_windows_closed():
+                        break
+                elif (
+                    sys.platform == "win32"
+                    and server._launched_app_window
+                    and (now - last_absent_check) >= _WINDOW_ABSENT_CHECK_INTERVAL_SEC
+                ):
+                    last_absent_check = now
+                    if (
+                        (now - server._last_ui_activity_ts) >= 8.0
+                        and not _enum_ui_windows(include_tabs=True)
+                    ):
+                        if server._window_absent_since <= 0.0:
+                            server._window_absent_since = now
+                        elif (now - server._window_absent_since) >= _WINDOW_ABSENT_CONFIRM_SEC:
+                            if _handle_all_ui_windows_closed():
+                                break
+                    else:
+                        server._window_absent_since = 0.0
     except KeyboardInterrupt:
         exit_code = 0
         if server is not None:
