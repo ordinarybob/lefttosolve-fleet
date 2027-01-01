@@ -1454,7 +1454,7 @@ body::before {
 .solvers-table {
   table-layout: fixed;
   width: 100%;
-  min-width: 1060px;
+  min-width: 960px;
 }
 .solvers-table th {
   white-space: nowrap;
@@ -1465,14 +1465,14 @@ body::before {
   overflow-wrap: normal;
   word-break: normal;
 }
-.solvers-table col.col-solver { width: 96px; }
-.solvers-table col.col-app { width: 136px; }
-.solvers-table col.col-model { width: 168px; }
+.solvers-table col.col-solver { width: 82px; }
+.solvers-table col.col-app { width: 108px; }
+.solvers-table col.col-model { width: 128px; }
 .solvers-table col.col-problem { width: auto; }
-.solvers-table col.col-activity { width: 112px; }
-.solvers-table col.col-solved { width: 184px; }
-.solvers-table col.col-status { width: 134px; }
-.solvers-table col.col-action { width: 120px; }
+.solvers-table col.col-activity { width: 108px; }
+.solvers-table col.col-solved { width: 192px; }
+.solvers-table col.col-status { width: 96px; }
+.solvers-table col.col-action { width: 78px; }
 
 .solvers-table .solver-id-cell,
 .solvers-table .solver-app-cell,
