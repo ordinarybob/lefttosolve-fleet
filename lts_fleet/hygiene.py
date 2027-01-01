@@ -4344,12 +4344,23 @@ def _recover_wedged_submitters(
                 log_silent_sec = max(0.0, now - log_path.stat().st_mtime)
             except OSError:
                 log_silent_sec = float("inf")
+        if is_running:
+            rec_meta = _read_json_dict(cfg.paths.daemons_dir / f"{sname}.json")
+            started_ep = 0.0
+            if isinstance(rec_meta, dict):
+                raw_st = rec_meta.get("started_epoch")
+                if isinstance(raw_st, (int, float)) and not isinstance(raw_st, bool):
+                    started_ep = float(raw_st)
+                elif rec_meta.get("started_at"):
+                    started_ep = _parse_iso_epoch(str(rec_meta.get("started_at") or "")) or 0.0
+            if started_ep > 0.0 and (now - started_ep) < 300.0:
+                continue
         wedged_reason = ""
         if not is_running:
             wedged_reason = "submitter_stopped"
         elif log_silent_sec >= _WEDGED_SUBMITTER_SILENT_LOG_SEC:
             wedged_reason = f"log_silent_{int(log_silent_sec)}s"
-        elif max_age >= _WEDGED_SUBMITTER_HARD_AGE_SEC:
+        elif max_age >= _WEDGED_SUBMITTER_HARD_AGE_SEC and log_silent_sec >= 120.0:
             wedged_reason = f"processing_age_{int(max_age)}s_no_compile_slot"
         if not wedged_reason:
             continue
@@ -5114,6 +5125,9 @@ def run_hygiene_tick(
                                         if isinstance(rv, int) and not isinstance(rv, bool):
                                             recorded_rc = rv
                                             break
+                                if not bool(we.get("stale")) and rec_obj is None and recorded_rc is None:
+                                    # Cleanly stopped / never launched in this run; do not re-scan stale pre-stop logs.
+                                    continue
                                 if recorded_rc == 0:
                                     lp_rc0_raw = str(we.get("log_path") or "").strip()
                                     if lp_rc0_raw:
@@ -5474,6 +5488,38 @@ def run_hygiene_tick(
                             )
                 except Exception as exc:
                     _record_tick_error(tick_errors, warnings, "overseer_auto_restart", exc)
+
+                try:
+                    from .daemon_ctl import (
+                        daemon_status as _ref_daemon_status,
+                        up_fleet as _ref_up_fleet,
+                    )
+
+                    ref_dstat = _ref_daemon_status(cfg)
+                    ref_daemons = [d for d in (ref_dstat.get("daemons") or []) if isinstance(d, dict)]
+                    ref_entry = next((d for d in ref_daemons if str(d.get("name") or "").strip().lower() == "refresher"), None)
+                    other_running = any(
+                        bool(d.get("running"))
+                        for d in ref_daemons
+                        if str(d.get("name") or "").strip().lower() not in ("refresher", "hygiene")
+                    )
+                    last_ref_restart = _finite_float(st.get("last_refresher_restart_epoch"), 0.0, min_value=0.0)
+                    if (
+                        ref_entry is not None
+                        and not ref_entry.get("running")
+                        and other_running
+                        and (last_ref_restart <= 0.0 or (now - last_ref_restart) >= 60.0)
+                    ):
+                        st["last_refresher_restart_epoch"] = round(now, 2)
+                        _ref_up_fleet(cfg, only="refresher", startup_wait_sec=0.5)
+                        log_event(
+                            cfg,
+                            "hygiene",
+                            "refresher_auto_restarted",
+                            touch_hb=False,
+                        )
+                except Exception as exc:
+                    _record_tick_error(tick_errors, warnings, "refresher_auto_restart", exc)
 
                 try:
                     if any(h in CLI_DISPATCH_HARNESSES for h in cfg.active_harnesses()):

@@ -204,8 +204,10 @@ _PROMPT_PROSE_LINE_RE = re.compile(
 )
 _UPSTREAM_NON_LLM_LINE_RE = re.compile(
     r"(?i)(?:"
-    r"github\.com|api\.github\.com|codex_apps/github|github\.(?:fetch_file|search_prs|list_pr)|"
+    r"github\.com|api\.github\.com|raw\.githubusercontent\.com|codex_apps/github|github\.(?:fetch_file|search_prs|list_pr)|"
     r"\braw\s+file\s+server\b|lefttosolve\.com|\bapi_429_backoff\b|"
+    r"\[lease\]|desk\s+lease\s+unavailable|/api/desk/|/api/problems/|"
+    r"\[warn\]\s+live\s+race\s+check|\[fetch\]|\[submit\]|not\s+the\s+rate[- ]limited\s+api|"
     r"rpc\s+failed|curl\s+22|git\s+fetch|ls-remote|"
     r"upstream\s+conflict|pre-send\s+git\s+fetch|\boma\.sh\b"
     r")"

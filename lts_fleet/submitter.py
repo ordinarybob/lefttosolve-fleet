@@ -1335,7 +1335,7 @@ def _acquire_send_lock(cfg: FleetConfig, sub_name: str, stale_sec: int = 720) ->
         if not isinstance(meta, dict):
             return age > _LOCK_WRITE_GRACE_SEC
         if meta.get("pid"):
-            return not lock_owner_is_alive(meta)
+            return not lock_owner_is_alive(meta, require_verified_identity=True)
         return age > _LOCK_WRITE_GRACE_SEC
 
     token = uuid.uuid4().hex
@@ -4446,8 +4446,10 @@ def _acquire_daemon_singleton_lock(cfg: FleetConfig, sub_name: str) -> tuple[Pat
             return age > _LOCK_WRITE_GRACE_SEC
         if not isinstance(meta, dict):
             return age > _LOCK_WRITE_GRACE_SEC
+        if meta.get("sub") and str(meta.get("sub")).strip().lower() != sub_name.strip().lower():
+            return True
         if meta.get("pid"):
-            return not lock_owner_is_alive(meta)
+            return not lock_owner_is_alive(meta, require_verified_identity=True)
         return age > _LOCK_WRITE_GRACE_SEC
 
     token = uuid.uuid4().hex

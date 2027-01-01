@@ -1558,8 +1558,19 @@ def _win_job_pids(job_handle: Any) -> list[int] | None:
         return None
 
 
+def _win_creation_time_100ns(pid: int) -> int:
+    """Return Windows process creation FILETIME ticks (100ns), or 0 if unavailable."""
+    raw = process_start_id(pid)
+    return int(raw) if raw and raw.isascii() and raw.isdigit() else 0
+
+
 def _win_descendant_pids(root_pid: int) -> list[int]:
-    """Snapshot `root_pid` and its live descendants via `CreateToolhelp32Snapshot`."""
+    """Snapshot `root_pid` and creation-time-verified descendants via `CreateToolhelp32Snapshot`.
+
+    On Windows, dead parent PIDs are aggressively reused. Checking `child_ctime >= parent_ctime`
+    prevents walking into an older unrelated process (such as the GUI server) whose dead parent
+    PID happened to be reused by `root_pid`.
+    """
     if sys.platform != "win32" or root_pid <= 0:
         return []
     try:
@@ -1595,17 +1606,38 @@ def _win_descendant_pids(root_pid: int) -> list[int]:
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         if not snap or snap == INVALID_HANDLE_VALUE:
             return [root_pid]
-        table: dict[int, tuple[int, int, int]] = {}
+        children_by_ppid: dict[int, list[int]] = {}
         try:
             pe = PROCESSENTRY32W()
             pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
             ok = k32.Process32FirstW(snap, ctypes.byref(pe))
             while ok:
-                table[int(pe.th32ProcessID)] = (int(pe.th32ParentProcessID), 0, 0)
+                pid_i = int(pe.th32ProcessID)
+                ppid_i = int(pe.th32ParentProcessID)
+                if pid_i > 0 and ppid_i > 0 and pid_i != ppid_i:
+                    children_by_ppid.setdefault(ppid_i, []).append(pid_i)
                 ok = k32.Process32NextW(snap, ctypes.byref(pe))
         finally:
             k32.CloseHandle(snap)
-        return _collect_descendants_from_table(root_pid, table)
+
+        out: list[int] = [root_pid]
+        visited: set[int] = {root_pid}
+        ctimes: dict[int, int] = {root_pid: _win_creation_time_100ns(root_pid)}
+        queue: list[int] = [root_pid]
+        while queue:
+            parent = queue.pop(0)
+            p_ctime = ctimes.get(parent, 0)
+            for child in children_by_ppid.get(parent, ()):
+                if child in visited or is_protected_pid(child):
+                    continue
+                c_ctime = _win_creation_time_100ns(child)
+                if p_ctime > 0 and c_ctime > 0 and c_ctime < p_ctime:
+                    continue
+                visited.add(child)
+                ctimes[child] = c_ctime
+                out.append(child)
+                queue.append(child)
+        return out
     except Exception:
         return [root_pid]
 
@@ -1710,6 +1742,8 @@ def terminate_process_tree(
         grace = 2.0
 
     if sys.platform == "win32":
+        # Never call `taskkill /F /T /PID`: Windows taskkill ignores creation times and walks
+        # PID-reuse parent pointers into older unrelated processes (e.g. the GUI server).
         if exp_start:
             cur_now = process_start_id(pid)
             if not cur_now or cur_now != exp_start:
@@ -1721,43 +1755,16 @@ def terminate_process_tree(
                     ds = process_start_id(dpid)
                     if ds:
                         live_descendants.append((dpid, ds))
-        taskkill_ok = False
-        tk_bin = _resolve_win_taskkill()
-        tk_timeout = max(1.0, min(10.0, grace if grace > 0.0 else 5.0))
-        if tk_bin:
-            try:
-                if exp_start:
-                    cur_now = process_start_id(pid)
-                    if not cur_now or cur_now != exp_start:
-                        return False
-                res = subprocess.run(
-                    [tk_bin, "/F", "/T", "/PID", str(pid)],
-                    capture_output=True,
-                    timeout=tk_timeout,
-                    check=False,
-                    **hidden_subprocess_kwargs(),
-                )
-                taskkill_ok = res.returncode == 0
-                if not taskkill_ok and pid_is_alive(pid):
-                    detail = _decode_stream(res.stderr).strip() or _decode_stream(res.stdout).strip()
-                    print(
-                        f"[resources] Warning: taskkill failed for pid={pid} (rc={res.returncode})"
-                        + (f": {detail[:200]}" if detail else ""),
-                        file=sys.stderr,
-                        flush=True,
-                    )
-            except Exception as exc:
-                print(
-                    f"[resources] Warning: taskkill error for pid={pid}: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-        killed_any = taskkill_ok
-        if not taskkill_ok and pid_is_alive(pid):
-            killed_any = _win_terminate_process(pid, expected_start_id=exp_start) or killed_any
+        killed_any = False
         for dpid, dstart in reversed(live_descendants):
             if dstart and not is_protected_pid(dpid):
                 killed_any = _win_terminate_process(dpid, expected_start_id=dstart) or killed_any
+        if exp_start:
+            cur_now = process_start_id(pid)
+            if cur_now and cur_now == exp_start:
+                killed_any = _win_terminate_process(pid, expected_start_id=exp_start) or killed_any
+        elif pid_is_alive(pid):
+            killed_any = _win_terminate_process(pid, expected_start_id="") or killed_any
         return bool(killed_any)
 
     # POSIX: capture start IDs and verify immediately before every SIGTERM, killpg, and SIGKILL.

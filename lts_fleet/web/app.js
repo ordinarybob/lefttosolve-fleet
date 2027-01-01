@@ -16614,8 +16614,12 @@
               }
             }
             const { ok, data } = await api("POST", "/api/daemons/up", { only: "all" });
-            if (!ok || !data || !data.ok) {
-              toast(formatDaemonFailure("One or more services failed to start", data), "err");
+            const daemonWarn =
+              !ok || !data || !data.ok
+                ? formatDaemonFailure("One or more services failed to start", data)
+                : "";
+            if (!ok && !data) {
+              toast(daemonWarn || "One or more services failed to start.", "err");
             } else if (hasAutoPools) {
               const pRes = await startAllAutoLaunchPools();
                 let startedOverseers = 0;
@@ -16636,11 +16640,12 @@
                       formatOverseerFailures(ovStartErr.data, "CLI overseer launch failed")) ||
                     `CLI overseer launch failed: ${ovStartErr.message}`;
                 }
-                if (pRes.failedErrors.length || ovErrMsg) {
+                if (daemonWarn || pRes.failedErrors.length || ovErrMsg) {
                   const warnParts = [];
+                  if (daemonWarn) warnParts.push(daemonWarn);
                   if (pRes.failedErrors.length) warnParts.push(`solver launch failed: ${pRes.failedErrors.join("; ")}`);
                   if (ovErrMsg) warnParts.push(ovErrMsg);
-                  toast(`Started background services, but ${warnParts.join("; ")}`, "err");
+                  toast(`Started fleet with warnings: ${warnParts.join("; ")}`, "err");
                 } else {
                   const parts = ["background services"];
                   if (pRes.started > 0) parts.push(`${pRes.started} solver${pRes.started === 1 ? "" : "s"}`);
@@ -16651,6 +16656,8 @@
                     toast(`Started fleet: ${parts.join(" + ")}.`, "ok");
                   }
                 }
+            } else if (daemonWarn) {
+              toast(daemonWarn, "err");
             } else {
               toast("Started background services.", "ok");
             }
