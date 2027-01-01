@@ -18,8 +18,6 @@
     "Session expired — reopen the Local URL printed by lts-fleet ui (or relaunch the app).";
   const SERVER_STOPPED_MSG =
     "LeftToSolve Fleet stopped — all solvers and background services have exited.";
-  const SERVER_DETACHED_MSG =
-    "GUI closed — fleet is still running in the background.";
 
   const VALID_HARNESSES = [
     "antigravity",
@@ -221,7 +219,6 @@
     bootstrapped: false,
     bootInitialized: null,
     trayActive: false,
-    closeBehavior: "stop_and_quit",
     wizardStep: 1,
     workspaceRoot: "",
     platform: "",
@@ -752,7 +749,6 @@
     const headers = {};
     if (needsAuth) {
       headers["X-LTS-Token"] = authToken;
-      headers["X-LTS-Tab-Id"] = TAB_ID;
     }
     const sendWorkspaceHeader =
       state.workspaceRoot &&
@@ -1315,24 +1311,13 @@
     }
   }
 
-  function applyServerStoppedState({
-    broadcast = false,
-    showToast = false,
-    message = SERVER_STOPPED_MSG,
-    title = "",
-  } = {}) {
-    const cleanMsg = String(message || SERVER_STOPPED_MSG);
-    const cleanTitle =
-      title ||
-      (cleanMsg === SERVER_DETACHED_MSG
-        ? "GUI Closed (Fleet Still Running)"
-        : "LeftToSolve Fleet Stopped");
+  function applyServerStoppedState({ broadcast = false, showToast = false } = {}) {
     state.serverStopped = true;
     clearBootPending();
     clearPendingTimers();
     hideHelpPopover();
     if (broadcast) {
-      broadcastSync("server_shutdown", { message: cleanMsg, title: cleanTitle });
+      broadcastSync("server_shutdown");
     }
     authToken = "";
     safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
@@ -1343,12 +1328,12 @@
     const rBtn = $("btn-refresh-now");
     if (rBtn) rBtn.disabled = true;
     setText("sync-indicator", "Server stopped");
-    showDisconnectBanner(cleanMsg, {
-      title: cleanTitle,
+    showDisconnectBanner(SERVER_STOPPED_MSG, {
+      title: "LeftToSolve Fleet Stopped",
       showRetry: false,
     });
     if (showToast) {
-      toast(cleanMsg, "info");
+      toast(SERVER_STOPPED_MSG, "info");
     }
     attemptCloseUiWindow();
   }
@@ -1365,12 +1350,7 @@
     }
 
     if (msg.kind === "server_shutdown") {
-      applyServerStoppedState({
-        broadcast: false,
-        showToast: false,
-        message: typeof msg.message === "string" && msg.message ? msg.message : SERVER_STOPPED_MSG,
-        title: typeof msg.title === "string" ? msg.title : "",
-      });
+      applyServerStoppedState({ broadcast: false, showToast: false });
       return;
     }
 
@@ -1652,11 +1632,6 @@
     if (canApply("high_contrast") && typeof prefs.high_contrast === "boolean") {
       applyHighContrast(prefs.high_contrast, { persist: true, skipServer: true });
     }
-    if (canApply("close_behavior") && typeof prefs.close_behavior === "string") {
-      state.closeBehavior = normalizeCloseBehavior(prefs.close_behavior);
-      safeStorageSet(window.localStorage, "lts_close_behavior", state.closeBehavior);
-      syncCloseBehaviorUi();
-    }
     if (canApply("solvers_auto_collapse_cooldown") && typeof prefs.solvers_auto_collapse_cooldown === "boolean") {
       applySolversAutoCollapse(prefs.solvers_auto_collapse_cooldown, {
         persist: true,
@@ -1835,74 +1810,6 @@
         saveUiPrefsToServer({ bg_animations: on }, { immediate: true });
       }
     }
-  }
-
-  function normalizeCloseBehavior(val) {
-    return String(val || "").trim().toLowerCase() === "keep_running"
-      ? "keep_running"
-      : "stop_and_quit";
-  }
-
-  function syncCloseBehaviorUi() {
-    const keepRunning = normalizeCloseBehavior(state.closeBehavior) === "keep_running";
-    state.closeBehavior = keepRunning ? "keep_running" : "stop_and_quit";
-    const cb = $("set-close-keep-running");
-    if (cb) cb.checked = keepRunning;
-    setText(
-      "set-close-behavior-hint",
-      keepRunning
-        ? (state.trayActive
-            ? "On: Closing this window keeps solvers, overseers, and background services running in the system tray."
-            : "On: Closing this window keeps solvers, overseers, and background services running in the background.")
-        : "Off (default): Closing this window stops all solvers, overseers, and background services and exits the app."
-    );
-    setText(
-      "footer-bg-note",
-      keepRunning
-        ? (state.trayActive
-            ? "Closing this window keeps the fleet running in the system tray."
-            : "Closing this window keeps the fleet running in the background.")
-        : "Closing this window stops the fleet and quits."
-    );
-    const quitBtnEl = $("btn-quit-gui");
-    if (quitBtnEl) {
-      quitBtnEl.title = "Stop fleet and quit LeftToSolve Fleet";
-    }
-  }
-
-  function initCloseBehavior() {
-    const saved = safeStorageGet(window.localStorage, "lts_close_behavior");
-    state.closeBehavior = normalizeCloseBehavior(saved);
-    syncCloseBehaviorUi();
-  }
-
-  function getRunningDaemonCount(ov) {
-    const d = ov && ov.audit && ov.audit.daemons;
-    if (!d || typeof d !== "object") return 0;
-    const rc = Number(d.running_count);
-    if (Number.isFinite(rc) && rc > 0) return Math.round(rc);
-    const arr = Array.isArray(d.daemons) ? d.daemons : [];
-    return arr.filter((x) => Boolean(x && x.running)).length;
-  }
-
-  function isAnyFleetRunningNow() {
-    return (
-      getAnyDaemonRunning(state.overview) ||
-      getRunningCliWorkerCount(state.overview) > 0 ||
-      getCliOverseerCounts(state.overview).running > 0
-    );
-  }
-
-  function formatRunningFleetSummary() {
-    const parts = [];
-    const solvers = getRunningCliWorkerCount(state.overview);
-    const overseers = getCliOverseerCounts(state.overview).running;
-    const services = getRunningDaemonCount(state.overview);
-    if (solvers > 0) parts.push(`${solvers} solver${solvers === 1 ? "" : "s"}`);
-    if (overseers > 0) parts.push(`${overseers} overseer${overseers === 1 ? "" : "s"}`);
-    if (services > 0) parts.push(`${services} service${services === 1 ? "" : "s"}`);
-    if (!parts.length) return "Active fleet processes are currently running.";
-    return `Currently running: ${parts.join(", ")}.`;
   }
 
   function initBgAnimations() {
@@ -16160,108 +16067,35 @@
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
-    // Quit LeftToSolve Fleet (stops all solvers, overseers, and services by default)
+    // Quit always stops the entire fleet and exits.
     const quitBtn = $("btn-quit-gui");
-    const quitStopAllBtn = $("btn-quit-stop-all");
-    const quitKeepBgBtn = $("btn-quit-keep-bg");
-    const quitErrBanner = $("quit-modal-error");
-    const quitErrText = $("quit-modal-error-text");
-
-    const setQuitControlsBusy = (busy, stoppingFleet = true) => {
-      if (quitBtn) quitBtn.disabled = Boolean(busy);
-      if (quitStopAllBtn) {
-        quitStopAllBtn.disabled = Boolean(busy);
-        quitStopAllBtn.textContent =
-          busy && stoppingFleet ? "Stopping fleet..." : "Stop Fleet & Quit";
-      }
-      if (quitKeepBgBtn) quitKeepBgBtn.disabled = Boolean(busy);
-    };
-
-    const performAppQuit = async ({ stopFleet = true } = {}) => {
-      const shouldStop = Boolean(stopFleet);
-      if (quitErrBanner) quitErrBanner.classList.add("hidden");
-      if (quitErrText) quitErrText.textContent = "";
-      setQuitControlsBusy(true, shouldStop);
-      const prevStopped = state.serverStopped;
-      try {
-        await flushPendingUiPrefs({ keepalive: true });
-        if (state.sessionExpired) return false;
-        const { ok, data } = await api("POST", "/api/shutdown", { stop_fleet: shouldStop });
-        if (!ok || !data || data.ok === false || !data.stopping) {
-          const errMsg =
-            (data && data.error) ||
-            (shouldStop
-              ? "One or more fleet processes failed to stop."
-              : "Could not close the GUI server.");
-          setQuitControlsBusy(false);
-          if (state.activeModalId === "modal-quit" && quitErrBanner && quitErrText) {
-            quitErrText.textContent = String(errMsg);
-            quitErrBanner.classList.remove("hidden");
-          } else {
-            toast(String(errMsg), "err");
-          }
-          await refreshOverview({ silent: true, force: true });
-          return false;
-        }
-        state.serverStopped = true;
-        if (state.activeModalId === "modal-quit") {
-          closeModal("modal-quit");
-        }
-        applyServerStoppedState({
-          broadcast: true,
-          showToast: true,
-          message: shouldStop ? SERVER_STOPPED_MSG : SERVER_DETACHED_MSG,
-          title: shouldStop
-            ? "LeftToSolve Fleet Stopped"
-            : "GUI Closed (Fleet Still Running)",
-        });
-        return true;
-      } catch (err) {
-        if (state.sessionExpired) return false;
-        state.serverStopped = prevStopped;
-        setQuitControlsBusy(false);
-        const errMsg = (err && err.message) || "Could not stop LeftToSolve Fleet.";
-        if (state.activeModalId === "modal-quit" && quitErrBanner && quitErrText) {
-          quitErrText.textContent = String(errMsg);
-          quitErrBanner.classList.remove("hidden");
-        } else if (!err || !err.handled) {
-          toast(`Could not stop LeftToSolve Fleet: ${errMsg}`, "err");
-        }
-        return false;
-      }
-    };
-
     if (quitBtn) {
       quitBtn.addEventListener("click", async () => {
-        if (isAnyFleetRunningNow() && $("modal-quit")) {
-          setText("quit-modal-summary", formatRunningFleetSummary());
-          if (quitErrBanner) quitErrBanner.classList.add("hidden");
-          if (quitErrText) quitErrText.textContent = "";
-          setQuitControlsBusy(false);
-          openModal("modal-quit", quitStopAllBtn || quitBtn);
-          return;
+        quitBtn.disabled = true;
+        quitBtn.textContent = "Stopping...";
+        const prevStopped = state.serverStopped;
+        try {
+          await flushPendingUiPrefs({ keepalive: true });
+          if (state.sessionExpired) return;
+          const { ok, data } = await api("POST", "/api/shutdown", {});
+          if (!ok || !data || data.ok === false || !data.stopping) {
+            quitBtn.disabled = false;
+            quitBtn.textContent = "Quit";
+            toast((data && data.error) || "One or more fleet processes failed to stop.", "err");
+            await refreshOverview({ silent: true, force: true });
+            return;
+          }
+          state.serverStopped = true;
+          applyServerStoppedState({ broadcast: true, showToast: true });
+        } catch (err) {
+          if (state.sessionExpired) return;
+          state.serverStopped = prevStopped;
+          quitBtn.disabled = false;
+          quitBtn.textContent = "Quit";
+          if (!err || !err.handled) {
+            toast(`Could not stop LeftToSolve Fleet: ${(err && err.message) || "Request failed."}`, "err");
+          }
         }
-        await performAppQuit({ stopFleet: true });
-      });
-    }
-    if (quitStopAllBtn) {
-      quitStopAllBtn.addEventListener("click", async () => {
-        await performAppQuit({ stopFleet: true });
-      });
-    }
-    if (quitKeepBgBtn) {
-      quitKeepBgBtn.addEventListener("click", async () => {
-        await performAppQuit({ stopFleet: false });
-      });
-    }
-
-    const closeKeepRunningEl = $("set-close-keep-running");
-    if (closeKeepRunningEl) {
-      closeKeepRunningEl.addEventListener("change", () => {
-        state.closeBehavior = closeKeepRunningEl.checked ? "keep_running" : "stop_and_quit";
-        safeStorageSet(window.localStorage, "lts_close_behavior", state.closeBehavior);
-        syncCloseBehaviorUi();
-        saveUiPrefsToServer({ close_behavior: state.closeBehavior }, { immediate: true });
       });
     }
 
@@ -18816,7 +18650,11 @@
       state.bootInitialized = Boolean(boot && boot.initialized);
       syncOverviewWideLayout();
       state.trayActive = Boolean(boot && boot.tray_active);
-      syncCloseBehaviorUi();
+      setText("footer-bg-note", "Closing this window stops the fleet and quits.");
+      const quitBtnInit = $("btn-quit-gui");
+      if (quitBtnInit) {
+        quitBtnInit.title = "Stop fleet and quit LeftToSolve Fleet";
+      }
       if (boot && boot.ui_prefs) {
         applyServerUiPrefs(boot.ui_prefs, { respectLocalDirty: true });
       }
@@ -18869,7 +18707,6 @@
     initPalette();
     initHighContrast();
     initSolversAutoCollapse();
-    initCloseBehavior();
     initUiOpacity();
     initBgAnimations();
     initRailResizers();
@@ -18894,9 +18731,8 @@
             headers: {
               "Content-Type": "application/json",
               "X-LTS-Token": authToken,
-              "X-LTS-Tab-Id": TAB_ID,
             },
-            body: JSON.stringify({ tab_id: TAB_ID }),
+            body: "{}",
           }).catch(() => {});
         } catch (_e) {
           // Ignore closing notification failures.
@@ -19023,14 +18859,7 @@
       applySolversAutoCollapse,
       initSolversAutoCollapse,
       toggleSolversAutoCollapse,
-      normalizeCloseBehavior,
-      syncCloseBehaviorUi,
-      initCloseBehavior,
-      isAnyFleetRunningNow,
-      formatRunningFleetSummary,
       bindEvents,
-      openModal,
-      closeModal,
       toggleSolverHarnessGroup,
       openCargoModal,
       setCargoStep,

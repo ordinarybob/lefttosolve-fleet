@@ -3461,7 +3461,7 @@ test("topbar does not show Partial or Start Missing for auto-restarting or cooli
   assert.ok(btn.title.includes("1 solver"), btn.title);
 });
 
-test("quit flow stops fleet by default, prompts only when running, and syncs close_behavior", async () => {
+test("Quit button directly calls POST /api/shutdown and handles failure cleanly", async () => {
   const mkResp = (status, body) => ({
     ok: status >= 200 && status < 300,
     status,
@@ -3475,15 +3475,6 @@ test("quit flow stops fleet by default, prompts only when running, and syncs clo
 
   const baseEls = [
     ["btn-quit-gui", "button"],
-    ["btn-quit-stop-all", "button"],
-    ["btn-quit-keep-bg", "button"],
-    ["modal-quit", "div"],
-    ["quit-modal-summary", "p"],
-    ["quit-modal-error", "div"],
-    ["quit-modal-error-text", "span"],
-    ["set-close-keep-running", "input"],
-    ["set-close-behavior-hint", "p"],
-    ["footer-bg-note", "span"],
     ["sync-indicator", "span"],
     ["disconnect-banner", "div"],
     ["disconnect-banner-title", "strong"],
@@ -3491,90 +3482,46 @@ test("quit flow stops fleet by default, prompts only when running, and syncs clo
     ["btn-reconnect-retry", "button"],
   ];
 
-  // 1) Idle -> clicking Quit immediately calls POST /api/shutdown { stop_fleet: true } without opening modal
-  const idleCalls = [];
-  const sbIdle = makeSandbox({
-    authToken: "tok-idle",
+  // 1) First click fails -> button re-enables with label "Quit", app stays open
+  // 2) Second click succeeds -> stops and closes window with no modal or confirm prompt
+  const calls = [];
+  let failFirst = true;
+  const sb = makeSandbox({
+    authToken: "tok-quit",
     prefillElements: baseEls,
     fetchImpl: async (url, opts = {}) => {
       if (url.includes("/api/shutdown")) {
-        idleCalls.push(JSON.parse(opts.body || "{}"));
-        return mkResp(200, { ok: true, stopping: true, stop_fleet: true });
-      }
-      return mkResp(200, { ok: true });
-    },
-    extraTestExports: ["bindEvents", "state", "applyServerUiPrefs", "syncCloseBehaviorUi"],
-  });
-  sbIdle.document.getElementById("modal-quit").classList.add("hidden");
-  sbIdle.exports.bindEvents();
-  sbIdle.exports.state.overview = { audit: { daemons: { running_count: 0, daemons: [] } }, pools: [] };
-  await sbIdle.document.getElementById("btn-quit-gui").dispatchEvent({ type: "click" });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(idleCalls, [{ stop_fleet: true }]);
-  assert.equal(sbIdle.document.getElementById("modal-quit").classList.contains("hidden"), true);
-
-  // 2) Running -> clicking Quit opens #modal-quit; Stop failure keeps modal open with error; Keep Running sends stop_fleet: false
-  const runCalls = [];
-  let failFirstStop = true;
-  const sbRun = makeSandbox({
-    authToken: "tok-run",
-    prefillElements: baseEls,
-    fetchImpl: async (url, opts = {}) => {
-      if (url.includes("/api/shutdown")) {
-        const body = JSON.parse(opts.body || "{}");
-        runCalls.push(body);
-        if (body.stop_fleet && failFirstStop) {
-          failFirstStop = false;
-          return mkResp(200, { ok: false, stopping: false, stop_fleet: true, error: "worker-x busy" });
+        calls.push(JSON.parse(opts.body || "{}"));
+        if (failFirst) {
+          failFirst = false;
+          return mkResp(200, { ok: false, stopping: false, error: "worker-x busy" });
         }
-        return mkResp(200, { ok: true, stopping: true, stop_fleet: body.stop_fleet });
+        return mkResp(200, { ok: true, stopping: true });
       }
       return mkResp(200, { ok: true });
     },
-    extraTestExports: ["bindEvents", "state", "applyServerUiPrefs", "syncCloseBehaviorUi"],
+    extraTestExports: ["bindEvents"],
   });
-  const modalEl = sbRun.document.getElementById("modal-quit");
-  modalEl.classList.add("hidden");
-  modalEl.querySelector = () => null;
-  sbRun.exports.bindEvents();
-  sbRun.exports.state.overview = {
-    audit: { daemons: { running_count: 3, daemons: [{ name: "hygiene", running: true }] } },
-    pools: [
-      {
-        name: "default",
-        harness: "codex",
-        mode: "cli_dispatch",
-        running_count: 2,
-        workers: [
-          { worker: "a", mode: "cli_dispatch", running: true },
-          { worker: "b", mode: "cli_dispatch", running: true },
-        ],
-      },
-    ],
+  let closeCalls = 0;
+  sb.window.close = () => {
+    closeCalls += 1;
   };
-  await sbRun.document.getElementById("btn-quit-gui").dispatchEvent({ type: "click" });
-  assert.equal(modalEl.classList.contains("hidden"), false);
-  assert.ok(sbRun.document.getElementById("quit-modal-summary").textContent.includes("2 solvers"));
-  assert.ok(sbRun.document.getElementById("quit-modal-summary").textContent.includes("3 services"));
+  sb.exports.bindEvents();
+  const quitBtn = sb.document.getElementById("btn-quit-gui");
 
-  await sbRun.document.getElementById("btn-quit-stop-all").dispatchEvent({ type: "click" });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(modalEl.classList.contains("hidden"), false);
-  assert.equal(sbRun.document.getElementById("quit-modal-error").classList.contains("hidden"), false);
-  assert.ok(sbRun.document.getElementById("quit-modal-error-text").textContent.includes("worker-x busy"));
+  await quitBtn.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {});
+  assert.equal(quitBtn.disabled, false);
+  assert.equal(quitBtn.textContent, "Quit");
+  assert.equal(closeCalls, 0);
 
-  await sbRun.document.getElementById("btn-quit-keep-bg").dispatchEvent({ type: "click" });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(runCalls, [{ stop_fleet: true }, { stop_fleet: false }]);
-  assert.equal(modalEl.classList.contains("hidden"), true);
-  assert.ok(sbRun.document.getElementById("disconnect-banner-title").textContent.includes("Fleet Still Running"));
-
-  // 3) close_behavior pref updates honest footer note & checkbox
-  sbIdle.exports.state.trayActive = true;
-  sbIdle.exports.applyServerUiPrefs({ close_behavior: "stop_and_quit" });
-  assert.equal(sbIdle.document.getElementById("set-close-keep-running").checked, false);
-  assert.ok(sbIdle.document.getElementById("footer-bg-note").textContent.includes("stops the fleet and quits"));
-  sbIdle.exports.applyServerUiPrefs({ close_behavior: "keep_running" });
-  assert.equal(sbIdle.document.getElementById("set-close-keep-running").checked, true);
-  assert.ok(sbIdle.document.getElementById("footer-bg-note").textContent.includes("system tray"));
+  await quitBtn.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], {});
+  assert.equal(quitBtn.disabled, true);
+  assert.equal(closeCalls, 1);
+  assert.equal(sb.document.getElementById("disconnect-banner-title").textContent, "LeftToSolve Fleet Stopped");
 });

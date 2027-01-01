@@ -2274,7 +2274,6 @@ def _probe_backend_health_bounded(
 
 _VALID_FEED_SORTS = frozenset({"harness", "recent", "earners", "productive", "active", "alerts"})
 _VALID_PALETTES = frozenset({"purple", "red", "green", "orange", "blue", "black"})
-_VALID_CLOSE_BEHAVIORS = frozenset({"stop_and_quit", "keep_running"})
 
 
 def user_ui_prefs_path() -> Path:
@@ -2402,10 +2401,6 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
             out["palette"] = pal
     if "high_contrast" in raw and isinstance(raw["high_contrast"], bool):
         out["high_contrast"] = raw["high_contrast"]
-    if "close_behavior" in raw and isinstance(raw["close_behavior"], str):
-        cb = raw["close_behavior"].strip().lower()
-        if cb in _VALID_CLOSE_BEHAVIORS:
-            out["close_behavior"] = cb
     if "solvers_auto_collapse_cooldown" in raw and isinstance(raw["solvers_auto_collapse_cooldown"], bool):
         out["solvers_auto_collapse_cooldown"] = raw["solvers_auto_collapse_cooldown"]
     for k in ("overseer_feed_sort", "solver_feed_sort"):

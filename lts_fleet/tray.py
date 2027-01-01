@@ -409,14 +409,6 @@ def build_tray_menu_spec(snap: TraySnapshot) -> list[dict[str, Any]]:
                 "default": False,
             }
         )
-        items.append(
-            {
-                "id": IDM_QUIT_KEEP,
-                "label": "Close UI Only (Keep Fleet Running)",
-                "enabled": True,
-                "default": False,
-            }
-        )
     else:
         items.append(
             {
