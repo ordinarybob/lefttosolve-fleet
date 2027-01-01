@@ -86,7 +86,7 @@ In the Setup Wizard, **Armada** configures **`hybrid`** multi-node compile offlo
 
 - **Hybrid compile offload (`backend.provider = "hybrid"`):** Routes Lean 4 compiles and offline checks across local and remote nodes with automatic fallback while keeping claim locks, rescues, handoffs, and uploads local.
 - **Standalone remote node agent (`lts-fleet node`):** Extends `compile-worker` for fast proof checking with optional Linux `/dev/shm` tmpfs scratch slots, double-opt-in `bwrap`-sandboxed search helpers, and warm Lean LSP queries.
-- **Multi-host coordinator (`lts-fleet armada`):** Coordinator APIs for node management, claim leases, findings, and waves; full `lts-fleet node` enrollment and coordinator-backed remote execution are planned for `v0.5.4` (see [`docs/specs/v054_roadmap.md`](docs/specs/v054_roadmap.md)).
+- **Multi-host coordinator (`lts-fleet armada`):** Coordinator APIs for node management, claim leases, findings, and waves; full `lts-fleet node` enrollment and coordinator-backed remote execution are planned for `v0.5.5` (see [`docs/specs/v055_roadmap.md`](docs/specs/v055_roadmap.md)).
 
 Your GitHub credentials and proof uploads stay strictly on your main computer — remote machines only check Lean 4 proofs. See [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) for multi-machine setup, node options, and custom backends.
 
@@ -138,10 +138,10 @@ Grab the portable bundle for your OS from [**GitHub Releases**](https://github.c
 
 | Platform | Download | How to Open |
 | :--- | :--- | :--- |
-| **Windows (x64)** | `lefttosolve-fleet-v0.5.3-windows-x64.zip` | Extract and double-click `LeftToSolve Fleet.cmd` |
-| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.5.3-macos-arm64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
-| **macOS (Intel)** | `lefttosolve-fleet-v0.5.3-macos-x64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
-| **Linux (x64)** | `lefttosolve-fleet-v0.5.3-linux-x64.tar.gz` | Extract and run `./lefttosolve-fleet-gui` |
+| **Windows (x64)** | `lefttosolve-fleet-v0.5.4-windows-x64.zip` | Extract and double-click `LeftToSolve Fleet.cmd` |
+| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.5.4-macos-arm64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
+| **macOS (Intel)** | `lefttosolve-fleet-v0.5.4-macos-x64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
+| **Linux (x64)** | `lefttosolve-fleet-v0.5.4-linux-x64.tar.gz` | Extract and run `./lefttosolve-fleet-gui` |
 
 - **Windows SmartScreen:** Click **More info → Run anyway** on first launch if prompted.
 - **macOS Gatekeeper:** Run `xattr -dr com.apple.quarantine .` inside the extracted folder before first launch.
@@ -151,23 +151,23 @@ Grab the portable bundle for your OS from [**GitHub Releases**](https://github.c
 
 Requires **Python 3.10+** (no third-party dependencies).
 
-**From the release wheel** (`lefttosolve_fleet-0.5.3-py3-none-any.whl` from [GitHub Releases](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest)):
+**From the release wheel** (`lefttosolve_fleet-0.5.4-py3-none-any.whl` from [GitHub Releases](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest)):
 
 ```bash
 # uv (recommended)
-uv tool install lefttosolve_fleet-0.5.3-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.5.4-py3-none-any.whl
 
 # pipx
-pipx install lefttosolve_fleet-0.5.3-py3-none-any.whl
+pipx install lefttosolve_fleet-0.5.4-py3-none-any.whl
 
 # Standard venv (macOS / Linux)
 python3 -m venv .venv && source .venv/bin/activate
-pip install lefttosolve_fleet-0.5.3-py3-none-any.whl
+pip install lefttosolve_fleet-0.5.4-py3-none-any.whl
 
 # Standard venv (Windows PowerShell — use python or py -3)
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.5.3-py3-none-any.whl
+pip install lefttosolve_fleet-0.5.4-py3-none-any.whl
 ```
 
 **From source (developers):**
@@ -210,7 +210,7 @@ lts-fleet doctor
 - [`docs/ANTI_PATTERNS.md`](docs/ANTI_PATTERNS.md) — Managed Lean 4 kernel, verification, and fleet-ops failure traps (`lts://docs/anti-patterns`).
 - [`docs/RESOURCE_TUNING.md`](docs/RESOURCE_TUNING.md) — How RAM and CPU pacing is calibrated from real Mathlib proof runs.
 - [`docs/BACKEND_PLUGINS.md`](docs/BACKEND_PLUGINS.md) — Offloading proof compiles to remote SSH/HTTP servers or writing custom backend plugins.
-- [`docs/specs/v054_roadmap.md`](docs/specs/v054_roadmap.md) — Planned `v0.5.4` multi-host Armada wiring and OS-level headless solver sandboxing.
+- [`docs/specs/v055_roadmap.md`](docs/specs/v055_roadmap.md) — Planned `v0.5.5` multi-host Armada wiring and OS-level headless solver sandboxing.
 
 ---
 
@@ -241,7 +241,7 @@ lts-fleet doctor
 | `lts-fleet mcp` | Run the shared `lefttosolve-fleet` MCP server (`stdio` or loopback `http`; supports `--role all\|solver\|overseer`) |
 | `lts-fleet compile-worker` | Run a remote HTTP compile worker on Windows, macOS, or Linux (`LTS_WORKER_TOKEN`, `--token-file`, or `--token-stdin`) |
 | `lts-fleet node` | Run a persistent compute node agent (`compile-worker` + `/dev/shm` tmpfs + opt-in `bwrap` `exec-search` / `lsp-query`) |
-| `lts-fleet armada up\|down\|status\|add-node\|revoke-node\|drain-node\|nodes\|findings\|waves` | Multi-host Armada coordinator and node management (full remote execution wiring planned for `v0.5.4`) |
+| `lts-fleet armada up\|down\|status\|add-node\|revoke-node\|drain-node\|nodes\|findings\|waves` | Multi-host Armada coordinator and node management (full remote execution wiring planned for `v0.5.5`) |
 | `lts-fleet discover` / `claim` / `stage` / `compile` / `handoff` | Core solver pipeline commands |
 | `lts-fleet release --rescue` / `rescue` / `inline` | Save partial work, manage rescue bundles, or inline helper lemmas |
 | `lts-fleet atomic-submit` / `audit-statement` | Bundle reduction + leaves uploads or pre-check Lean statements |

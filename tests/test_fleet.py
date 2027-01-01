@@ -2579,7 +2579,7 @@ class FleetCoreTests(unittest.TestCase):
             derive_rss_cap_mb,
         )
 
-        self.assertEqual(lts_fleet.__version__, "0.5.3")
+        self.assertEqual(lts_fleet.__version__, "0.5.4")
         self.assertEqual(CI_MEMORY_CEILING_MB, 16384)
         self.assertEqual(DEFAULT_MAX_PROOF_BYTES, 1894400)
         self.assertEqual(DEFAULT_MAX_NON_PROOF_BYTES, 524288)

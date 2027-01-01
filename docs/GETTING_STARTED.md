@@ -84,7 +84,7 @@ Choose either the **Portable Desktop Bundle** (includes a bundled non-MSIX Pytho
 
 **Option A — Portable Desktop Bundle (Recommended):**
 
-1. Download the archive for your OS from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (`lefttosolve-fleet-v0.5.3-windows-x64.zip`, `lefttosolve-fleet-v0.5.3-macos-arm64.tar.gz`, `lefttosolve-fleet-v0.5.3-macos-x64.tar.gz`, or `lefttosolve-fleet-v0.5.3-linux-x64.tar.gz`) and extract it.
+1. Download the archive for your OS from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest) (`lefttosolve-fleet-v0.5.4-windows-x64.zip`, `lefttosolve-fleet-v0.5.4-macos-arm64.tar.gz`, `lefttosolve-fleet-v0.5.4-macos-x64.tar.gz`, or `lefttosolve-fleet-v0.5.4-linux-x64.tar.gz`) and extract it.
 2. Launch the graphical **Setup Wizard & Fleet Monitor**:
    - **Windows:** Double-click `LeftToSolve Fleet.cmd` *(if Windows SmartScreen prompts once for an unsigned open-source download, click **More info -> Run anyway**)*. Add the bundle's `bin\` folder to your User `PATH` so AI agents can call `lts-fleet`. *(Programmatic tools calling via Win32 `CreateProcess` with spaced final arguments can invoke `runtime\python.exe -I -X utf8 -m lts_fleet ...` directly.)*
    - **macOS:** Inside the extracted folder, run `xattr -dr com.apple.quarantine .` once to clear Gatekeeper quarantine on the unsigned download, then open `LeftToSolve Fleet.app` *(or `LeftToSolve Fleet.command`)*. `LeftToSolve Fleet.app` is self-contained and can be dragged to `/Applications` after clearing quarantine. Add the bundle's `bin/` folder to your `PATH` (or `/Applications/LeftToSolve Fleet.app/Contents/Resources/bin` if relocated to `/Applications`).
@@ -92,14 +92,14 @@ Choose either the **Portable Desktop Bundle** (includes a bundled non-MSIX Pytho
 
 **Option B — Release Wheel (`uv`, `pipx`, or `venv`):**
 
-Download `lefttosolve_fleet-0.5.3-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
+Download `lefttosolve_fleet-0.5.4-py3-none-any.whl` from [**GitHub Releases**](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest), then run one of:
 
 ```bash
 # Globally with uv (recommended):
-uv tool install lefttosolve_fleet-0.5.3-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.5.4-py3-none-any.whl
 
 # Or globally with pipx:
-pipx install lefttosolve_fleet-0.5.3-py3-none-any.whl
+pipx install lefttosolve_fleet-0.5.4-py3-none-any.whl
 
 # Or inside a workspace virtual environment:
 # Linux / macOS / WSL2:
@@ -110,7 +110,7 @@ source .venv/bin/activate
 # mkdir lefttosolve-fleet; cd lefttosolve-fleet
 # python -m venv .venv   # (or: py -3 -m venv .venv)
 # .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.5.3-py3-none-any.whl
+pip install lefttosolve_fleet-0.5.4-py3-none-any.whl
 ```
 
 **Option C — Editable Install from Git Clone:**

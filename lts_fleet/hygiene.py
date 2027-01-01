@@ -5087,6 +5087,15 @@ def run_hygiene_tick(
         tick_ts = utc_now_iso()
         cfg_version = _config_version_hash(cfg)
         cfg_mtime_ns = _config_mtime_ns(cfg)
+        be_provider = (
+            str(
+                (cfg.data.get("backend") if isinstance(cfg.data.get("backend"), dict) else {}).get("provider")
+                or "local"
+            )
+            .strip()
+            .lower()
+            or "local"
+        )
         halt_dig = _halt_digest(audit_halt)
         cd_dig = _cooldowns_digest(cfg)
 
@@ -5095,6 +5104,7 @@ def run_hygiene_tick(
         snapshot["window_minutes"] = int(audit_report.get("window_minutes", 20))
         snapshot["config_version"] = cfg_version
         snapshot["config_mtime_ns"] = cfg_mtime_ns
+        snapshot["backend_provider"] = be_provider
         snapshot["halt_digest"] = halt_dig
         snapshot["cooldowns_digest"] = cd_dig
         snapshot["hygiene"] = {
@@ -5102,6 +5112,7 @@ def run_hygiene_tick(
             "ts_epoch": tick_epoch,
             "config_version": cfg_version,
             "config_mtime_ns": cfg_mtime_ns,
+            "backend_provider": be_provider,
             "halt_digest": halt_dig,
             "cooldowns_digest": cd_dig,
             "pid": os.getpid(),

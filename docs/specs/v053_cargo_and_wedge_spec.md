@@ -176,7 +176,7 @@ All coordination happens through durable files (`claims/wedges/<problem_id>.json
    - `pack/rules/safety_triggers.json` + `claims/safety_triggers.jsonl`, structured API-level refusal detection in `lts_fleet/safety_triggers.py` (called from `dispatch.py` and `hygiene.py`), `1..30`-day `"default"` TTL (checking both `updated_utc` and individual incident timestamps), `--allow-tier3` override, and retirement of `NON_MATH_KEYWORDS`.
    - `deliver_cargo.py` and `lts-fleet safety-triggers export-metadata` export strictly the 8 safe metadata keys (`incident_count >= 2`).
    - `claims/wedges/<problem_id>.jsonl` helpers, `AND` auto-wake / independent manual Overseer nomination, scoped `900s` stale-cycle expiry, `Step A/B/C` workflow (`wedge.py` + `cli.py` + `fleet_wedge_action`), and `attempt_notes.jsonl` outcome writeback.
-   - Deferred `v0.5.4` items (full multi-host Armada wiring and OS-level headless solver sandboxing) are tracked in [`docs/specs/v054_roadmap.md`](v054_roadmap.md).
+   - Deferred `v0.5.5` items (full multi-host Armada wiring and OS-level headless solver sandboxing) are tracked in [`docs/specs/v055_roadmap.md`](v055_roadmap.md).
 
 ## 5. Non-Goals
 - No synchronous cross-worker negotiation or open-ended multi-round brainstorming loops.

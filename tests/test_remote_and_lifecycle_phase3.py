@@ -1519,6 +1519,8 @@ class ServiceDraftBackendPhase3Tests(_TempWorkspaceTestCase):
 
         remote_svc = service.FleetService(remote_quiet.config_path)
         local_svc = service.FleetService(self.cfg.config_path)
+        self.addCleanup(remote_svc.shutdown)
+        self.addCleanup(local_svc.shutdown)
         self.assertIs(remote_svc.get_settings()["uses_local_compute"], False)
         self.assertIs(local_svc.get_settings()["uses_local_compute"], True)
 

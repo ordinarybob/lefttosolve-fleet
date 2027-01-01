@@ -1,17 +1,17 @@
-# v0.5.4 Roadmap
+# v0.5.5 Roadmap
 
 **Status:** Planned  
-**Scope:** Two runtime and isolation tracks scheduled for `v0.5.4`. Core `v0.5.3` features (Cargo Pack `v1.3.0`, exact-scoped `safety_triggers`, bounded Wedge Mode, and path/tool-scoped solver restrictions) ship independently of this roadmap.
+**Scope:** Two runtime and isolation tracks scheduled for `v0.5.5`. Core `v0.5.4` features (Cargo Pack `v1.3.1`, exact-scoped `safety_triggers`, bounded Wedge Mode, and path/tool-scoped solver restrictions) ship independently of this roadmap.
 
 ---
 
 ## 1. Full Multi-Host Armada Wiring (`lts-fleet node` <-> `ArmadaClient` & Remote Verification Waves)
 
-### Current `v0.5.3` Boundary
+### Current `v0.5.4` Boundary
 - Setup Wizard **Armada** mode configures `backend.provider = "hybrid"` (`HybridBackend`), which offloads Lean 4 compilation and offline checks across local, SSH, and HTTP workers while keeping claim locks, rescues, handoffs, and uploads local.
 - The SQLite-backed `lts-fleet armada` coordinator, `lts-fleet armada add-node` enrollment flow, and `VirtualPluginNodeAdapter` are not yet wired to `HybridBackend`, `ArmadaClient`, or the local submitter pipeline.
 
-### Planned `v0.5.4` Deliverables
+### Planned `v0.5.5` Deliverables
 1. **Secret-Safe Node Enrollment & Client Loop:**
    - Add `--coordinator` and secret-safe join-code input (`--join-code-file`, environment variable, or `--join-code-stdin` — never argv secrets) to `lts-fleet node`.
    - Wire `ArmadaClient.enroll()`, persistent node bearer token storage (`X-LTS-Node-Token`), heartbeat loop, and spool flushing using `armada.token_env`, `armada.token_file`, `armada.grace_disconnect_sec`, `armada.heartbeat_interval_sec`, `armada.claim_lease_sec`, and `armada.shared_prefix_packets`.
@@ -27,14 +27,14 @@
 
 ---
 
-## 2. Headless Solver Isolation (`v0.5.3` Baseline -> `v0.5.4` OS Sandboxing)
+## 2. Headless Solver Isolation (`v0.5.4` Baseline -> `v0.5.5` OS Sandboxing)
 
-### Current `v0.5.3` Baseline (Path & Tool Restrictions)
+### Current `v0.5.4` Baseline (Path & Tool Restrictions)
 - **Codex:** `sandbox_workspace_write.network_access = false` by default in `lts_fleet/harnesses/codex_home.py` (explicit boolean opt-in required via `sandbox_network_access`).
 - **Claude Code:** Balanced path deny rules (`CLAUDE_WORKSPACE_DENY_RULES` in `lts_fleet/harnesses/registry.py`) denying read/edit/write on `~/.ssh/**`, `~/.codex/**`, `**/.codex_fleet/**`, `**/.env*`, `**/submit.env`, `**/fleet.config*.json`, private key patterns (`*.pem`, `*.key`, `*.ppk`, `*_ed25519`, `*_rsa`, `*_ecdsa`), and edit/write on `PAUSED.flag`, `PROJECT_PAUSED.flag`, and `BLOCKED_EXTERNAL.flag`.
 - **MCP Role Scope:** `--role solver` enforces a 23-tool positive allowlist (`_SOLVER_ALLOWED_TOOLS` in `lts_fleet/mcp_server.py`) plus sub-action guards restricting `fleet_wedge_action` to `{"status", "detect", "recon"}` (`_SOLVER_WEDGE_ALLOWED_ACTIONS`), `fleet_safety_triggers` to `{"list"}` (`_SOLVER_SAFETY_TRIGGERS_ALLOWED_ACTIONS`), and `fleet_worker_cooldown` against pool-scoped `set`/`clear` and `clear_all=true`.
 
-### Planned `v0.5.4` Deliverables (OS-Level Sandboxing)
+### Planned `v0.5.5` Deliverables (OS-Level Sandboxing)
 1. **Claude Code OS-Level Sandboxing:**
    - Enable OS-native sandboxing (`bubblewrap` on Linux, Seatbelt on macOS, or equivalent host isolation where supported) to constrain filesystem writes and network egress at the process boundary rather than relying solely on tool-level path rules.
 2. **Narrower Solver Command Allowlists:**

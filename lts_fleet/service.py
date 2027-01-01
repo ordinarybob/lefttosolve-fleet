@@ -3506,14 +3506,28 @@ class FleetService:
             if not (isinstance(snap_cfg_ver, str) and snap_cfg_ver) and isinstance(snap_any.get("hygiene"), dict):
                 snap_cfg_ver = snap_any["hygiene"].get("config_version")
             cur_hyg_cfg_ver = _config_version_hash(cfg)
+            snap_be_provider = snap_any.get("backend_provider")
+            if not (isinstance(snap_be_provider, str) and snap_be_provider.strip()) and isinstance(
+                snap_any.get("hygiene"), dict
+            ):
+                snap_be_provider = snap_any["hygiene"].get("backend_provider")
+            if isinstance(snap_be_provider, str) and snap_be_provider.strip():
+                backend_changed = snap_be_provider.strip().lower() != cfg_be_provider
+            elif ":" in cfg_be_provider:
+                # Plugin specs (`module:Class`) emit a short runtime `backend.name` (e.g. `boxqueue`);
+                # config_version/config_mtime_ns already detect config switches, while a built-in name flags mismatch.
+                snap_be_name = str(snap_any.get("backend") or "").strip().lower()
+                backend_changed = snap_be_name in ("local", "ssh", "http", "hybrid")
+            else:
+                backend_changed = (
+                    isinstance(snap_any.get("backend"), str)
+                    and snap_any["backend"].strip().lower() != cfg_be_provider
+                )
             cfg_changed = bool(
                 (isinstance(snap_cfg_ver, str) and snap_cfg_ver and snap_cfg_ver not in (cfg_ver, cur_hyg_cfg_ver))
                 or (cfg_mtime is not None and cfg_mtime > snap_ts_epoch + 0.01)
                 or (cfg_mtime is not None and snap_file_mtime is not None and cfg_mtime > snap_file_mtime + 0.01)
-                or (
-                    isinstance(snap_any.get("backend"), str)
-                    and snap_any["backend"].strip().lower() != cfg_be_provider
-                )
+                or backend_changed
                 or (
                     isinstance(snap_any.get("host"), dict)
                     and str(snap_any["host"].get("aggressiveness") or "").strip().lower()

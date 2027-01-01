@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "version": "0.5.4",
+  "since_tag": "v0.5.3",
+  "harvested_utc": "2027-01-01T06:12:43Z",
+  "sources_checked": {
+    "docs_diff": {
+      "AGENTS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 1793,
+        "workspace_only_headings": []
+      },
+      "docs/LEAN4_PATTERNS.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "docs/FLEET_SOP.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "docs/ANTI_PATTERNS.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "prompts/SOLVER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 14,
+        "workspace_only_headings": []
+      },
+      "prompts/OVERSEER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 23,
+        "workspace_only_headings": []
+      },
+      "prompts/AGENT_INSTRUCTIONS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 157,
+        "workspace_only_headings": []
+      }
+    },
+    "systematization_ledger": {
+      "present": true,
+      "fixes": 47,
+      "harvests": 56,
+      "categories": [
+        "released_draft",
+        "milestone_stall",
+        "downstream_limit_parity",
+        "prerequisite_build",
+        "remote_backend_toolchain",
+        "first_send_checkout_lock",
+        "sparse_statement_index",
+        "active_send_lock_reap",
+        "Prime-rich intervals via residue-class L-series comparison (Pattern 27)",
+        "mcp_transport_timeout",
+        "sparse_index_lookup_timeout",
+        "remote_backend_lease_race",
+        "staging",
+        "remote_backend_compile_timeout",
+        "open_pr_overlap",
+        "Construct an accumulation point from frequent blocks of carries (Pattern 28)",
+        "Prove sibling goals with one induction and check the interfaces first (Pattern…",
+        "split_root_discovery",
+        "Encode real addition tables by rational row spans (Pattern 30)",
+        "unsplit_shortlist_truncation",
+        "closing_targets_windows_unicode",
+        "duplicate_unsplit_previews",
+        "remote_backend_setup_refusal",
+        "pending_statement_pr_mismatch",
+        "repeated_unsplit_restart_scans",
+        "codex_windows_sandbox_startup",
+        "retained_claim_after_release",
+        "remote_backend_secondary_catalogs",
+        "Reuse one polynomial evaluation across many blocks (Pattern 31)",
+        "Cancel cross terms by translating within a hyperplane (Pattern 32)",
+        "codex_submitter_prerequisite_sync",
+        "Certify an interval of cycles with one insertion tree (Pattern 33)",
+        "Fix the LCM with two divisors and fill the remaining sum (Pattern 34)",
+        "Pin down an integer quotient before checking parity (Pattern 35)",
+        "Check many exponents with one packed row (Pattern 36)",
+        "Force a token boundary with a long run of zeros (Pattern 37)",
+        "Force agreement along an infinite orbit (Pattern 38)",
+        "Check a residue restriction against coprimality (Pattern 39)",
+        "Check a case split against inherited hypotheses (Pattern 40)",
+        "Check whether the split leaves any integer in range (Pattern 41)"
+      ]
+    },
+    "reap": {
+      "present": true,
+      "totals": {
+        "events_scanned": 20000,
+        "skips_scanned": 120,
+        "raced_scanned": 277,
+        "results_scanned": 1287,
+        "submit_ok": 245,
+        "skips": 120,
+        "raced": 322,
+        "submit_fail": 87
+      },
+      "failure_categories": [
+        {
+          "category": "compile_fail",
+          "count": 839
+        },
+        {
+          "category": "submit_fail",
+          "count": 168
+        },
+        {
+          "category": "false_or_misstated",
+          "count": 26
+        },
+        {
+          "category": "reported_elsewhere",
+          "count": 26
+        },
+        {
+          "category": "unregistered_4th",
+          "count": 16
+        },
+        {
+          "category": "approach_barrier",
+          "count": 4
+        },
+        {
+          "category": "oom_or_memory",
+          "count": 3
+        },
+        {
+          "category": "rate_limit_429",
+          "count": 1
+        },
+        {
+          "category": "size_or_cert_budget",
+          "count": 1
+        },
+        {
+          "category": "open_pr_duplicate",
+          "count": 1
+        }
+      ],
+      "scratch_patterns": [
+        {
+          "pattern": "decide_kernel_cert",
+          "files": 57
+        },
+        {
+          "pattern": "lean_code_generator",
+          "files": 5
+        },
+        {
+          "pattern": "plift_decide_chunking",
+          "files": 8
+        }
+      ]
+    },
+    "dev_health": {
+      "present": true,
+      "status": "warn",
+      "finding_count": 7,
+      "finding_kinds": [
+        "REFRESHER_SLOW",
+        "API_RATE_LIMIT_BURST",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "DAEMON_RESTART_LOOP",
+        "SUBMITTER_FAIL_SPIKE"
+      ]
+    },
+    "workspace_extras": {
+      "present": true,
+      "files": [
+        "windows/closing_targets.py",
+        "windows/local_orphan_guard.ps1",
+        "windows/restore_prerequisite.py",
+        "windows/save_released_draft.py"
+      ]
+    },
+    "privacy_scan": {
+      "files_scanned": 132,
+      "passed": true,
+      "host_env_checked": true
+    },
+    "agents_md_audit": {
+      "passed": true,
+      "issues": [],
+      "files_checked": [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "prompts/AGENT_INSTRUCTIONS.md"
+      ]
+    }
+  },
+  "absorbed": [
+    "Disabled dry-pool idle-sleep backoff and blocked/filtered POOL_DRY/SUPPLY_EXHAUSTED bus posts while open queue targets remain",
+    "Fixed Anthropic multi-line and JSON safeguard refusal detection and pinned Cargo Pack v1.3.1 (mo-104444 scoped strictly to claude-code)",
+    "Removed invalid Write(...) Claude Code deny rules, protected shared bus/strategy files, added Windows sibling-workspace launcher fallback, and fixed Windows profile_snapshot test teardown flake",
+    "Recorded backend_provider in hygiene snapshots and matched plugin backend specs during overview validation to fix perpetual Health Monitor: Stale"
+  ],
+  "deferred": [
+    "Full multi-host Armada remote execution wiring & HTTP verification waves (tracked in docs/specs/v055_roadmap.md)",
+    "OS-level Claude Code sandboxing & narrower shell command allowlists (tracked in docs/specs/v055_roadmap.md)"
+  ]
+}

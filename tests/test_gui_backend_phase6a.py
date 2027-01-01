@@ -1053,6 +1053,83 @@ class TestServicePhase6A(_Phase6ABase):
         if isinstance(be_info, dict) and be_info.get("provider"):
             self.assertEqual(be_info["provider"], "ssh")
 
+    def test_hygiene_snapshot_valid_for_plugin_backend_provider(self) -> None:
+        from lts_fleet.config import FleetConfig
+        from lts_fleet.hygiene import _config_mtime_ns, _config_version_hash
+
+        data = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        data["backend"] = {
+            "provider": "lts_boxqueue:BoxQueueBackend",
+            "fallback_local": False,
+            "nodes": [],
+            "options": {},
+        }
+        self.cfg_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        now = time.time()
+        old_ts = now - 10.0
+        os.utime(self.cfg_path, (old_ts, old_ts))
+        cfg_reloaded = FleetConfig.load(self.cfg_path)
+        cfg_ver = _config_version_hash(cfg_reloaded)
+        cfg_mtime_ns = _config_mtime_ns(cfg_reloaded)
+
+        snap_path = cfg_reloaded.paths.claims_dir / "hygiene_snapshot.json"
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        fake_daemons = {
+            "ts": "2027-01-01T00:00:00Z",
+            "expected_count": 1,
+            "running_count": 1,
+            "running_total": 1,
+            "all_running": True,
+            "daemons": [{"name": "hygiene", "running": True, "external": False}],
+        }
+
+        svc = FleetService(self.cfg_path)
+        self.addCleanup(svc.shutdown)
+
+        def _base_snap() -> dict[str, object]:
+            return {
+                "ts_epoch": now,
+                "window_minutes": 20,
+                "backend": "boxqueue",
+                "config_version": cfg_ver,
+                "config_mtime_ns": cfg_mtime_ns,
+                "fleet_flags": [],
+                "cooldowns": {"workers": {}, "pools": {}, "cooling_worker_ids": []},
+                "workers": [],
+                "submitter": {"heartbeats": {}},
+                "hygiene": {
+                    "tick_ts": "2027-01-01T00:00:00Z",
+                    "ts_epoch": now,
+                    "config_version": cfg_ver,
+                    "config_mtime_ns": cfg_mtime_ns,
+                },
+            }
+
+        with mock.patch.object(service_mod, "extended_daemon_status", return_value=fake_daemons):
+            # Case 1: Legacy snapshot without backend_provider, runtime backend name "boxqueue"
+            snap_path.write_text(json.dumps(_base_snap()), encoding="utf-8")
+            ov1 = svc.get_overview(window_minutes=20)
+            self.assertTrue(ov1["hygiene"]["used_snapshot"])
+            self.assertFalse(ov1["hygiene"]["stale"])
+            self.assertEqual(ov1["hygiene"]["status"], "healthy")
+
+            # Case 2: Snapshot with matching backend_provider
+            s2 = _base_snap()
+            s2["backend_provider"] = "lts_boxqueue:boxqueuebackend"
+            s2["hygiene"]["backend_provider"] = "lts_boxqueue:boxqueuebackend"  # type: ignore[index]
+            snap_path.write_text(json.dumps(s2), encoding="utf-8")
+            ov2 = svc.get_overview(window_minutes=20)
+            self.assertTrue(ov2["hygiene"]["used_snapshot"])
+            self.assertFalse(ov2["hygiene"]["stale"])
+
+            # Case 3: Snapshot with mismatched backend_provider must be rejected
+            s3 = _base_snap()
+            s3["backend_provider"] = "other_pkg:OtherBackend"
+            s3["hygiene"]["backend_provider"] = "other_pkg:OtherBackend"  # type: ignore[index]
+            snap_path.write_text(json.dumps(s3), encoding="utf-8")
+            ov3 = svc.get_overview(window_minutes=20)
+            self.assertFalse(ov3["hygiene"]["used_snapshot"])
+
     def test_validate_settings_rejects_ssh_and_http_nodes_missing_host_or_url(self) -> None:
         base = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         for bad_nodes in (
