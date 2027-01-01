@@ -991,7 +991,7 @@ def _run_bundle_launcher_checks(
         )
         if mac_err.returncode == 0:
             raise AssertionError("LeftToSolve Fleet.command unexpectedly succeeded with --bogus-smoke-flag")
-        mac_log = mac_home / "Library" / "Logs" / "LeftToSolve Fleet" / "gui.log"
+        mac_log = mac_home / "Library" / "Logs" / "LeftToSolveFleet" / "gui.log"
         if not mac_log.is_file() or mac_log.stat().st_size == 0:
             raise AssertionError(f"LeftToSolve Fleet.command did not write startup log to {mac_log}")
 
@@ -1506,7 +1506,7 @@ def _run_smoke_core(
                     "/api/armada/topology",
                     "/api/armada/findings",
                     "/api/armada/waves",
-                    "/api/feeds/transcript",
+                    "/api/feeds/transcript?id=overseer:all",
                 ):
                     ro_data = _get_json(ro_route, auth_token=token)
                     if not isinstance(ro_data, dict):
