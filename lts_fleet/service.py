@@ -2670,6 +2670,8 @@ class FleetService:
         self._audit_swr_lock = threading.Lock()
         self._audit_swr_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
         self._audit_swr_inflight: set[tuple[str, int]] = set()
+        self._swr_lock = threading.Lock()
+        self._swr_threads: list[threading.Thread] = []
         self._profile_lock = threading.Lock()
         self._profile_threads: dict[tuple[str, str], threading.Thread] = {}
         self._profile_flights: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2683,6 +2685,25 @@ class FleetService:
         self._stale_code_cache: tuple[float, bool] = (time.monotonic(), False)
         if run_recovery and self.config_path.parent.is_dir():
             self._run_passive_recovery()
+
+    def _spawn_swr_thread(self, target: Callable[[], Any], *, name: str) -> bool:
+        """Spawn a daemon SWR refresh thread tracked for bounded join in shutdown()."""
+        with self._swr_lock:
+            self._swr_threads = [t for t in self._swr_threads if t.is_alive()]
+            if self._shutdown_event.is_set():
+                return False
+            t = threading.Thread(target=target, name=name, daemon=True)
+            self._swr_threads.append(t)
+        try:
+            t.start()
+        except Exception:
+            with self._swr_lock:
+                try:
+                    self._swr_threads.remove(t)
+                except ValueError:
+                    pass
+            return False
+        return True
 
     def _scan_package_code_mtime(self) -> float:
         latest = 0.0
@@ -2965,6 +2986,36 @@ class FleetService:
                 pass
 
         if not is_fresh and not self._shutdown_event.is_set():
+            from .harnesses import models as _hm
+
+            home_dir = Path.home()
+            cfg_codex = getattr(getattr(cfg, "paths", None), "codex_home", None)
+            proc_cache_key = (str(home_dir), str(cfg_codex or ""))
+            proc_cached: dict[str, Any] | None = None
+            with _hm._CATALOG_CACHE_LOCK:
+                entry = _hm._MODEL_CATALOG_CACHE.get(proc_cache_key)
+                if entry is not None and (time.monotonic() - entry[0]) < _hm._MODEL_CATALOG_TTL_SEC:
+                    proc_cached = copy.deepcopy(entry[1])
+            if proc_cached is not None:
+                with self._harness_models_lock:
+                    self._harness_models_cache[ws_key] = (time.monotonic(), copy.deepcopy(proc_cached))
+                if (
+                    not self._shutdown_event.is_set()
+                    and cfg.paths.handoff_done.is_dir()
+                    and cfg.paths.claims_dir.is_dir()
+                    and not is_link_or_junction(cfg.paths.claims_dir)
+                    and not is_link_or_junction(disk_path)
+                ):
+                    try:
+                        atomic_write_text(
+                            disk_path,
+                            json.dumps({"ts": time.time(), "catalog": proc_cached}, separators=(",", ":")),
+                            mode=0o600,
+                        )
+                    except OSError:
+                        pass
+                return proc_cached
+
             should_spawn = False
             with self._harness_models_lock:
                 if ws_key not in self._harness_models_inflight:
@@ -2973,31 +3024,38 @@ class FleetService:
             if should_spawn:
                 def _refresh_models() -> None:
                     try:
+                        if self._shutdown_event.is_set() or not cfg.paths.claims_dir.is_dir():
+                            return
                         fresh = discover_harness_models(cfg)
+                        if self._shutdown_event.is_set():
+                            return
                         with self._harness_models_lock:
                             self._harness_models_cache[ws_key] = (time.monotonic(), copy.deepcopy(fresh))
                         if (
-                            not self._shutdown_event.is_set()
-                            and cfg.paths.handoff_done.is_dir()
-                            and cfg.paths.claims_dir.is_dir()
-                            and not is_link_or_junction(cfg.paths.claims_dir)
-                            and not is_link_or_junction(disk_path)
+                            self._shutdown_event.is_set()
+                            or not cfg.paths.handoff_done.is_dir()
+                            or not cfg.paths.claims_dir.is_dir()
+                            or is_link_or_junction(cfg.paths.claims_dir)
+                            or is_link_or_junction(disk_path)
                         ):
-                            try:
-                                atomic_write_text(
-                                    disk_path,
-                                    json.dumps({"ts": time.time(), "catalog": fresh}, separators=(",", ":")),
-                                    mode=0o600,
-                                )
-                            except OSError:
-                                pass
+                            return
+                        try:
+                            atomic_write_text(
+                                disk_path,
+                                json.dumps({"ts": time.time(), "catalog": fresh}, separators=(",", ":")),
+                                mode=0o600,
+                            )
+                        except OSError:
+                            pass
                     except Exception:
                         pass
                     finally:
                         with self._harness_models_lock:
                             self._harness_models_inflight.discard(ws_key)
 
-                threading.Thread(target=_refresh_models, name="lts-models-swr", daemon=True).start()
+                if not self._spawn_swr_thread(_refresh_models, name="lts-models-swr"):
+                    with self._harness_models_lock:
+                        self._harness_models_inflight.discard(ws_key)
 
         if cached_val is not None:
             return cached_val
@@ -3047,26 +3105,39 @@ class FleetService:
             if should_spawn:
                 def _refresh_cargo() -> None:
                     try:
-                        from .cargo_pack import compute_cargo_ready_summary
+                        if self._shutdown_event.is_set() or not cfg.paths.root.is_dir():
+                            return
+                        try:
+                            from .cargo_pack import compute_cargo_ready_summary
 
-                        summary = compute_cargo_ready_summary(
-                            cfg.paths.root,
-                            min_items=min_items,
-                            enabled=enabled,
-                            cfg=cfg,
-                        )
-                    except Exception:
-                        summary = {
-                            "enabled": enabled,
-                            "ready": False,
-                            "candidate_count": 0,
-                            "min_items": min_items,
-                        }
+                            summary = compute_cargo_ready_summary(
+                                cfg.paths.root,
+                                min_items=min_items,
+                                enabled=enabled,
+                                cfg=cfg,
+                            )
+                        except Exception:
+                            summary = {
+                                "enabled": enabled,
+                                "ready": False,
+                                "candidate_count": 0,
+                                "min_items": min_items,
+                            }
+                        if not self._shutdown_event.is_set():
+                            with self._cargo_ready_lock:
+                                self._cargo_ready_cache[ws_key] = (
+                                    time.monotonic(),
+                                    min_items,
+                                    enabled,
+                                    copy.deepcopy(summary),
+                                )
+                    finally:
+                        with self._cargo_ready_lock:
+                            self._cargo_ready_inflight.discard(flight_key)
+
+                if not self._spawn_swr_thread(_refresh_cargo, name="lts-cargo-swr"):
                     with self._cargo_ready_lock:
-                        self._cargo_ready_cache[ws_key] = (time.monotonic(), min_items, enabled, copy.deepcopy(summary))
                         self._cargo_ready_inflight.discard(flight_key)
-
-                threading.Thread(target=_refresh_cargo, name="lts-cargo-swr", daemon=True).start()
             if cached_summary is not None:
                 return cached_summary
             return {
@@ -3590,14 +3661,17 @@ class FleetService:
                     if c_key == cache_key:
                         if (time.monotonic() - c_ts) < ttl_sec:
                             return copy.deepcopy(c_val)
-                        if allow_stale and not is_local:
+                        if allow_stale and not is_local and not self._shutdown_event.is_set():
                             stale_copy = copy.deepcopy(c_val)
                             stale_copy["stale"] = True
                             def _swr_refresh() -> None:
+                                if self._shutdown_event.is_set() or not cfg.paths.root.is_dir():
+                                    return
                                 res = _probe_backend_health_bounded(cfg, timeout_sec=timeout_sec, flight_key=cache_key)
-                                with self._backend_health_lock:
-                                    self._backend_health_cache = (cache_key, time.monotonic(), copy.deepcopy(res))
-                            threading.Thread(target=_swr_refresh, name="lts-bh-swr", daemon=True).start()
+                                if not self._shutdown_event.is_set():
+                                    with self._backend_health_lock:
+                                        self._backend_health_cache = (cache_key, time.monotonic(), copy.deepcopy(res))
+                            self._spawn_swr_thread(_swr_refresh, name="lts-bh-swr")
                             return stale_copy
 
         result = _probe_backend_health_bounded(cfg, timeout_sec=timeout_sec, flight_key=cache_key)
@@ -4207,7 +4281,7 @@ class FleetService:
             if isinstance(snap_be_provider, str) and snap_be_provider.strip():
                 backend_changed = snap_be_provider.strip().lower() != cfg_be_provider
             elif ":" in cfg_be_provider:
-                # Plugin specs (`module:Class`) emit a short runtime `backend.name` (e.g. `boxqueue`);
+                # Plugin specs (`module:Class`) emit a short runtime `backend.name` (e.g. `custom_plugin`);
                 # config_version/config_mtime_ns already detect config switches, while a built-in name flags mismatch.
                 snap_be_name = str(snap_any.get("backend") or "").strip().lower()
                 backend_changed = snap_be_name in ("local", "ssh", "http", "hybrid")
@@ -4354,7 +4428,11 @@ class FleetService:
                 snap_swr = snap
                 def _refresh_audit_swr() -> None:
                     try:
+                        if self._shutdown_event.is_set() or not cfg_swr.paths.claims_dir.is_dir():
+                            return
                         fresh_audit = run_audit(cfg_swr, window_minutes=win, host=snap_swr, read_only=True)
+                        if self._shutdown_event.is_set() or not cfg_swr.paths.claims_dir.is_dir():
+                            return
                         if isinstance(fresh_audit, dict):
                             fresh_ts = time.time()
                             fresh_audit["ts_epoch"] = fresh_ts
@@ -4367,7 +4445,9 @@ class FleetService:
                         with self._audit_swr_lock:
                             self._audit_swr_inflight.discard(swr_key)
 
-                threading.Thread(target=_refresh_audit_swr, name="lts-audit-swr", daemon=True).start()
+                if not self._spawn_swr_thread(_refresh_audit_swr, name="lts-audit-swr"):
+                    with self._audit_swr_lock:
+                        self._audit_swr_inflight.discard(swr_key)
 
         gate_snap = audit.pop("compile_gate_snapshot", None)
         if used_snapshot or not isinstance(gate_snap, dict):
@@ -6827,19 +6907,29 @@ class FleetService:
             thread = self._prov_thread
         with self._profile_lock:
             prof_threads = list(self._profile_threads.values())
+        with self._swr_lock:
+            swr_threads = [t for t in self._swr_threads if t.is_alive()]
         cancel_ev.set()
         self._kill_active_prov_procs()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=max(0.1, float(timeout_sec)))
             self._kill_active_prov_procs()
-        prof_deadline = time.monotonic() + min(2.0, max(0.1, float(timeout_sec)))
+        bg_deadline = time.monotonic() + min(2.0, max(0.1, float(timeout_sec)))
         cur_t = threading.current_thread()
         for pt in prof_threads:
-            rem = prof_deadline - time.monotonic()
+            rem = bg_deadline - time.monotonic()
             if rem <= 0.0:
                 break
             if pt.is_alive() and pt is not cur_t:
                 pt.join(timeout=rem)
+        for st in swr_threads:
+            rem = bg_deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            if st.is_alive() and st is not cur_t:
+                st.join(timeout=rem)
+        with self._swr_lock:
+            self._swr_threads = [t for t in self._swr_threads if t.is_alive()]
 
     def get_prompts(self, *, regenerate: bool = False, expected_workspace: str | None = None) -> dict[str, Any]:
         if regenerate:

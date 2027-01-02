@@ -206,7 +206,17 @@ def _extract_js_function(source: str, func_name: str) -> str:
     start = source.find(needle)
     if start < 0:
         raise AssertionError(f"Could not locate JS function {func_name!r} in app.js")
-    brace_open = source.find("{", start)
+    paren_open = source.find("(", start)
+    paren_depth = 0
+    brace_open = -1
+    for k in range(paren_open, len(source)):
+        if source[k] == "(":
+            paren_depth += 1
+        elif source[k] == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                brace_open = source.find("{", k + 1)
+                break
     if brace_open < 0:
         raise AssertionError(f"Could not locate opening brace for JS function {func_name!r}")
 
@@ -1101,11 +1111,19 @@ class TestPhase2JsSerializerRoundTrip(unittest.TestCase):
             _extract_js_function(app_js, name)
             for name in (
                 "cloneJson",
+                "esc",
+                "getValidPoolEfforts",
+                "effortLabel",
                 "countPoolWorkers",
                 "makeDefaultPool",
                 "validateAndCollectPools",
                 "normalizePoolForEditor",
                 "toEditablePoolWithBaseline",
+                "getHarnessModelCatalog",
+                "getEffortsForHarnessModel",
+                "buildModelOptionsHtml",
+                "buildEffortOptionsHtml",
+                "syncHarnessModelEffortPair",
                 "populateSettingsForm",
                 "readSettingsFormPayload",
                 "shellQuotePosix",
@@ -1128,6 +1146,7 @@ const state = {
   settingsTouchedBackendNodes: false,
 };
 const hasEl = (id) => Object.prototype.hasOwnProperty.call(domValues, id) || Object.prototype.hasOwnProperty.call(domChecked, id);
+const $ = () => null;
 const getVal = (id, fallback = "") => Object.prototype.hasOwnProperty.call(domValues, id) ? String(domValues[id]) : String(fallback);
 const setVal = (id, val) => { domValues[id] = String(val ?? ""); };
 const getChecked = (id, fallback = false) => Object.prototype.hasOwnProperty.call(domChecked, id) ? Boolean(domChecked[id]) : Boolean(fallback);
@@ -1139,6 +1158,8 @@ const numOrRaw = (id, fallback) => {
 };
 const setBackendProviderValue = (v) => setVal("set-backend-provider", v);
 const POOL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const VALID_POOL_EFFORTS = ["default", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+const EFFORT_LABELS = { default: "App default", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High (xhigh)", max: "Max", ultra: "Ultra", persistent: "Persistent" };
 const EFFORT_UNSUPPORTED_HARNESSES = new Set(["gemini-cli", "grok-build"]);
 const getPoolBounds = (field, fallbackMin, fallbackMax) => {
   const b = state.settings && state.settings.validation_bounds && state.settings.validation_bounds.pools && state.settings.validation_bounds.pools[field];
@@ -1200,7 +1221,8 @@ console.log("JS_SERIALIZER_OK");
         )
 
         proc = subprocess.run(
-            [node_bin, "-e", harness],
+            [node_bin, "-"],
+            input=harness,
             capture_output=True,
             text=True,
             encoding="utf-8",

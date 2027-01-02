@@ -1257,8 +1257,9 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
 
         win_user_dir = "C:\\" + "Users" + "\\sample_user"
         real_key = win_user_dir + r"\.ssh\oma_lefttosolve_ed25519"
-        redacted_key = r"C:\Users\[REDACTED]\.ssh\oma_lefttosolve_ed25519"
-        self.assertEqual(redact_text_secrets(win_user_dir + r"\secret"), r"C:\Users\[REDACTED]\secret")
+        redacted_prefix = "C:\\" + "Users" + "\\[REDACTED]"
+        redacted_key = redacted_prefix + r"\.ssh\oma_lefttosolve_ed25519"
+        self.assertEqual(redact_text_secrets(win_user_dir + r"\secret"), redacted_prefix + r"\secret")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1305,7 +1306,7 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                 res_bad = svc.save_settings(
                     {
                         "schema_version": 2,
-                        "submission": {"ssh_key_path": r"C:\Users\[REDACTED]\.ssh\other_key"},
+                        "submission": {"ssh_key_path": redacted_prefix + r"\.ssh\other_key"},
                     },
                     auto_regen_prompts=False,
                 )

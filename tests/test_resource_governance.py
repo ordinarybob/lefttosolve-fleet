@@ -26,7 +26,7 @@ def _make_cfg(root: Path, *, workers: int = 24, aggressiveness: str = "balanced"
             "github_handle": "tester",
             "aggressiveness": aggressiveness,
             "submission": {"mode": "site", "submitters": "auto"},
-            "backend": {"provider": "lts_boxqueue:BoxQueueBackend", "fallback_local": False},
+            "backend": {"provider": "example_plugin:ExampleBackend", "fallback_local": False},
             "pools": [
                 {
                     "name": "default",

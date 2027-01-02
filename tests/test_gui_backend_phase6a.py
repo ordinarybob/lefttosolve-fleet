@@ -1059,7 +1059,7 @@ class TestServicePhase6A(_Phase6ABase):
 
         data = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         data["backend"] = {
-            "provider": "lts_boxqueue:BoxQueueBackend",
+            "provider": "example_plugin:ExampleBackend",
             "fallback_local": False,
             "nodes": [],
             "options": {},
@@ -1090,7 +1090,7 @@ class TestServicePhase6A(_Phase6ABase):
             return {
                 "ts_epoch": now,
                 "window_minutes": 20,
-                "backend": "boxqueue",
+                "backend": "example_backend",
                 "config_version": cfg_ver,
                 "config_mtime_ns": cfg_mtime_ns,
                 "fleet_flags": [],
@@ -1106,7 +1106,7 @@ class TestServicePhase6A(_Phase6ABase):
             }
 
         with mock.patch.object(service_mod, "extended_daemon_status", return_value=fake_daemons):
-            # Case 1: Legacy snapshot without backend_provider, runtime backend name "boxqueue"
+            # Case 1: Legacy snapshot without backend_provider, runtime backend name "example_backend"
             snap_path.write_text(json.dumps(_base_snap()), encoding="utf-8")
             ov1 = svc.get_overview(window_minutes=20)
             self.assertTrue(ov1["hygiene"]["used_snapshot"])
@@ -1115,8 +1115,8 @@ class TestServicePhase6A(_Phase6ABase):
 
             # Case 2: Snapshot with matching backend_provider
             s2 = _base_snap()
-            s2["backend_provider"] = "lts_boxqueue:boxqueuebackend"
-            s2["hygiene"]["backend_provider"] = "lts_boxqueue:boxqueuebackend"  # type: ignore[index]
+            s2["backend_provider"] = "example_plugin:examplebackend"
+            s2["hygiene"]["backend_provider"] = "example_plugin:examplebackend"  # type: ignore[index]
             snap_path.write_text(json.dumps(s2), encoding="utf-8")
             ov2 = svc.get_overview(window_minutes=20)
             self.assertTrue(ov2["hygiene"]["used_snapshot"])

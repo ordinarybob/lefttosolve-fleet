@@ -87,6 +87,10 @@
   },
   "overseer": {
     "per_harness": true,
+    "models": {},
+    "efforts": {},
+    "critic_models": {},
+    "critic_efforts": {},
     "review_interval_minutes": 15,
     "claim_warn_minutes": 20,
     "claim_stale_minutes": 60,

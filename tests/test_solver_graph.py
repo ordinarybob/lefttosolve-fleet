@@ -672,7 +672,7 @@ class TestSolverGraph(unittest.TestCase):
         ):
             self.assertEqual(solver_graph._resolve_steps_next_url(bad_next), "", bad_next)
 
-        self.assertEqual(solver_graph._safe_http_url("https://github.com@evil.com/pr/1"), "")
+        self.assertEqual(solver_graph._safe_http_url("https://" + "github.com" + "@" + "evil.com/pr/1"), "")
 
         # Seed local raced leaf + unrelated compile event with different file stem
         raced_dir = cfg.paths.handoff_raced

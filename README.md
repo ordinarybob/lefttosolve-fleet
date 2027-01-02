@@ -138,10 +138,10 @@ Grab the portable bundle for your OS from [**GitHub Releases**](https://github.c
 
 | Platform | Download | How to Open |
 | :--- | :--- | :--- |
-| **Windows (x64)** | `lefttosolve-fleet-v0.5.4-windows-x64.zip` | Extract and double-click `LeftToSolve Fleet.cmd` |
-| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.5.4-macos-arm64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
-| **macOS (Intel)** | `lefttosolve-fleet-v0.5.4-macos-x64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
-| **Linux (x64)** | `lefttosolve-fleet-v0.5.4-linux-x64.tar.gz` | Extract and run `./lefttosolve-fleet-gui` |
+| **Windows (x64)** | `lefttosolve-fleet-v0.7.0-windows-x64.zip` | Extract and double-click `LeftToSolve Fleet.cmd` |
+| **macOS (Apple Silicon)** | `lefttosolve-fleet-v0.7.0-macos-arm64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
+| **macOS (Intel)** | `lefttosolve-fleet-v0.7.0-macos-x64.tar.gz` | Extract and open `LeftToSolve Fleet.app` |
+| **Linux (x64)** | `lefttosolve-fleet-v0.7.0-linux-x64.tar.gz` | Extract and run `./lefttosolve-fleet-gui` |
 
 - **Windows SmartScreen:** Click **More info → Run anyway** on first launch if prompted.
 - **macOS Gatekeeper:** Run `xattr -dr com.apple.quarantine .` inside the extracted folder before first launch.
@@ -151,23 +151,23 @@ Grab the portable bundle for your OS from [**GitHub Releases**](https://github.c
 
 Requires **Python 3.10+** (no third-party dependencies).
 
-**From the release wheel** (`lefttosolve_fleet-0.5.4-py3-none-any.whl` from [GitHub Releases](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest)):
+**From the release wheel** (`lefttosolve_fleet-0.7.0-py3-none-any.whl` from [GitHub Releases](https://github.com/ordinarybob/lefttosolve-fleet/releases/latest)):
 
 ```bash
 # uv (recommended)
-uv tool install lefttosolve_fleet-0.5.4-py3-none-any.whl
+uv tool install lefttosolve_fleet-0.7.0-py3-none-any.whl
 
 # pipx
-pipx install lefttosolve_fleet-0.5.4-py3-none-any.whl
+pipx install lefttosolve_fleet-0.7.0-py3-none-any.whl
 
 # Standard venv (macOS / Linux)
 python3 -m venv .venv && source .venv/bin/activate
-pip install lefttosolve_fleet-0.5.4-py3-none-any.whl
+pip install lefttosolve_fleet-0.7.0-py3-none-any.whl
 
 # Standard venv (Windows PowerShell — use python or py -3)
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install lefttosolve_fleet-0.5.4-py3-none-any.whl
+pip install lefttosolve_fleet-0.7.0-py3-none-any.whl
 ```
 
 **From source (developers):**

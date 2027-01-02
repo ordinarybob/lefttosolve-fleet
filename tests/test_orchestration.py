@@ -2369,14 +2369,23 @@ class FleetOrchestrationTests(unittest.TestCase):
         for w_rec in clean_rep["workers"]:
             self.assertEqual(w_rec["flags"], ["NO_AUTO_FLAGS"])
 
-        # 2. BLOCKED_EXTERNAL active-clock freeze (vs active clock advancing while unblocked)
-        run_audit(self.cfg, host=host, read_only=False)
+        # 2. BLOCKED_EXTERNAL active-clock freeze (vs active clock advancing while unblocked with live CLI workers)
+        active_pool_status = {
+            "pools": [
+                {
+                    "name": "default",
+                    "mode": "cli_dispatch",
+                    "workers": [{"worker": w, "running": True} for w in ("a", "b", "c")],
+                }
+            ]
+        }
+        run_audit(self.cfg, host=host, read_only=False, pool_status=active_pool_status)
         st_path = self.cfg.paths.overseer_state_file
         st_obj = json.loads(st_path.read_text(encoding="utf-8"))
         st_obj["last_tick_epoch"] = time.time() - 240.0
         st_obj["fleet_active_seconds_since_solve"] = 0.0
         st_path.write_text(json.dumps(st_obj), encoding="utf-8")
-        unblk_rep = run_audit(self.cfg, host=host, read_only=False)
+        unblk_rep = run_audit(self.cfg, host=host, read_only=False, pool_status=active_pool_status)
         active_before = float(unblk_rep["active_seconds_since_solve"])
         self.assertGreater(active_before, 200.0)
 
@@ -2384,7 +2393,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         st_obj = json.loads(st_path.read_text(encoding="utf-8"))
         st_obj["last_tick_epoch"] = time.time() - 1800.0
         st_path.write_text(json.dumps(st_obj), encoding="utf-8")
-        blk_rep = run_audit(self.cfg, host=host, read_only=False)
+        blk_rep = run_audit(self.cfg, host=host, read_only=False, pool_status=active_pool_status)
         self.assertAlmostEqual(float(blk_rep["active_seconds_since_solve"]), active_before, delta=1.0)
         self.assertTrue(all(w["state"] == "BLOCKED_EXTERNAL" for w in blk_rep["workers"]))
         self.assertFalse(any(f.startswith("IDLE_OR_STALLED") for w in blk_rep["workers"] for f in w["flags"]))

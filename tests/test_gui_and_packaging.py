@@ -383,9 +383,38 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertEqual(res_backend["config"]["backend"]["provider"], "hybrid")
         self.assertFalse(res_backend["config"]["backend"]["fallback_local"])
         self.assertEqual([n["id"] for n in res_backend["config"]["backend"]["nodes"]], ["local", "worker-1"])
-        self.assertTrue(res_backend["reload_impact"]["restart_required"])
+        self.assertFalse(res_backend["reload_impact"]["restart_required"])
+        self.assertFalse(res_backend["reload_impact"]["needs_daemon_restart"])
+        self.assertEqual(res_backend["reload_impact"]["daemons_to_restart"], [])
+        self.assertEqual(res_backend["reload_impact"]["hot_reloaded"], [])
 
-        # Non-local backend: aggressiveness & resources require restart (not hot_reloaded), overseer still hot-reloads
+        # With a running daemon, backend changes MUST require restarting all daemons
+        with mock.patch(
+            "lts_fleet.service.daemon_status",
+            return_value={
+                "running_total": 1,
+                "running_count": 1,
+                "daemons": [{"name": "refresher", "running": True}],
+            },
+        ):
+            res_backend_live = svc.save_settings(
+                {
+                    "backend": {
+                        "provider": "hybrid",
+                        "fallback_local": False,
+                        "nodes": [
+                            {"id": "local", "transport": "local", "tags": ["default"]},
+                            {"id": "worker-1", "transport": "http", "url": "http://127.0.0.1:8742", "tags": ["fast", "gpu"]},
+                        ],
+                    }
+                }
+            )
+        self.assertTrue(res_backend_live["ok"], res_backend_live)
+        self.assertTrue(res_backend_live["reload_impact"]["restart_required"])
+        self.assertTrue(res_backend_live["reload_impact"]["needs_daemon_restart"])
+        self.assertEqual(res_backend_live["reload_impact"]["daemons_to_restart"], ["all"])
+
+        # Non-local backend with no running daemons: nothing hot-reloaded; changes apply on start
         res_remote = svc.save_settings(
             {
                 "aggressiveness": "max",
@@ -399,7 +428,8 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertNotIn("resources", res_remote["reload_impact"]["hot_reloaded"])
         self.assertNotIn("overseer", res_remote["reload_impact"]["hot_reloaded"])
         self.assertIn("overseer", res_remote["reload_impact"]["will_apply_on_start"])
-        self.assertTrue(res_remote["reload_impact"]["restart_required"])
+        self.assertFalse(res_remote["reload_impact"]["restart_required"])
+        self.assertEqual(res_remote["reload_impact"]["daemons_to_restart"], [])
 
         # HTTP POST /api/settings rejects legacy v1 keys and invalid backend specs with 400
         srv, client, tok = self._start_server()
@@ -497,7 +527,10 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertNotIn("Cursor", html_txt)
         self.assertNotIn("Cursor", js_txt)
         self.assertNotIn("cursor", html_txt.lower())
-        self.assertNotIn("cursor", js_txt.lower())
+        self.assertIsNone(
+            re.search(r"(?<!\.style\.)cursor", js_txt, re.IGNORECASE),
+            "Stale Cursor harness reference found in app.js",
+        )
         # Verify generated README-PORTABLE.txt lists Grok Build (never Cursor) and Linux mentions zenity/kdialog
         readme_tmp = Path(self._tmp.name) / "readme_check"
         for tgt in ("windows-x64", "macos-arm64", "linux-x64"):
@@ -3952,12 +3985,24 @@ class GuiAndPackagingTests(unittest.TestCase):
         no_win = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
 
         # 1) Helper behavior on win32 vs linux
+        si_cls = getattr(subprocess, "STARTUPINFO", None)
+        startf = int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0) or 0)
+        sw_hide = int(getattr(subprocess, "SW_HIDE", 0) or 0)
         with mock.patch("lts_fleet.resources.sys.platform", "win32"):
-            self.assertEqual(resources.hidden_subprocess_kwargs(), {"creationflags": no_win})
-            self.assertEqual(
-                resources.hidden_subprocess_kwargs(extra_flags=0x4000),
-                {"creationflags": no_win | 0x4000},
-            )
+            kw_default = resources.hidden_subprocess_kwargs()
+            self.assertEqual(kw_default["creationflags"], no_win)
+            kw_extra = resources.hidden_subprocess_kwargs(extra_flags=0x4000)
+            self.assertEqual(kw_extra["creationflags"], no_win | 0x4000)
+            if si_cls is not None and startf:
+                self.assertEqual(set(kw_default.keys()), {"creationflags", "startupinfo"})
+                self.assertIsInstance(kw_default["startupinfo"], si_cls)
+                self.assertTrue(kw_default["startupinfo"].dwFlags & startf)
+                self.assertEqual(kw_default["startupinfo"].wShowWindow, sw_hide)
+                self.assertTrue(kw_extra["startupinfo"].dwFlags & startf)
+                self.assertEqual(kw_extra["startupinfo"].wShowWindow, sw_hide)
+            else:
+                self.assertEqual(kw_default, {"creationflags": no_win})
+                self.assertEqual(kw_extra, {"creationflags": no_win | 0x4000})
             self.assertEqual(
                 resources.subprocess_priority_kwargs(
                     resources.compute_budget("quiet", host=HostSnapshot("win32", 8, 32.0, 24.0, 8.0, 25.0))
@@ -5249,7 +5294,8 @@ class GuiAndPackagingTests(unittest.TestCase):
             self.assertEqual(bundle["mode"], "cli_dispatch")
             self.assertTrue(bundle["binary_available"])
             self.assertIn("overseer-codex.md", " ".join(bundle["command"]))
-            self.assertIn("model_reasoning_effort=high", " ".join(bundle["command"]))
+            self.assertIn("model_reasoning_effort=xhigh", " ".join(bundle["command"]))
+            self.assertNotIn("model_reasoning_effort=high", " ".join(bundle["command"]))
 
             dry = start_harness_overseer(cfg, "codex", dry_run=True)
             self.assertTrue(dry["ok"])
@@ -5740,7 +5786,11 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertIn(">Stop All</button>", html)
         self.assertIn(".tx-tool-status.is-warn", css)
         self.assertNotIn('"Start Fleet";\n          daemonsBtn.title = "Start missing', js)
-        self.assertNotIn("cursor", js.lower())
+        self.assertNotIn("Cursor", js)
+        self.assertIsNone(
+            re.search(r"(?<!\.style\.)cursor", js, re.IGNORECASE),
+            "Stale Cursor harness reference found in app.js",
+        )
 
     def test_config_schema_parity_and_new_bounds_validation(self) -> None:
         from lts_fleet.config import CONFIG_FIELD_BOUNDS, DEFAULT_COMPILE_WORKER_PORT, DEFAULT_CONFIG
@@ -5760,7 +5810,13 @@ class GuiAndPackagingTests(unittest.TestCase):
                 diffs.extend(_key_diffs(a[0], b[0], f"{pfx}[0]"))
             return diffs
 
-        self.assertEqual(_key_diffs(DEFAULT_CONFIG, ex), [])
+        ov_optional_v070 = ["critic_efforts", "critic_models", "efforts", "models"]
+        self.assertIn(
+            _key_diffs(DEFAULT_CONFIG, ex),
+            ([], [("overseer", ov_optional_v070, [])]),
+        )
+        for ov_key in ov_optional_v070:
+            self.assertIsInstance(DEFAULT_CONFIG["overseer"].get(ov_key), dict)
         for sect, key in (
             ("resources", "max_commit_pct"),
             ("discovery", "allow_reported_solved_elsewhere"),

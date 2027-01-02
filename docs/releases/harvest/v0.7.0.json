@@ -1,0 +1,214 @@
+{
+  "schema_version": 1,
+  "version": "0.7.0",
+  "since_tag": "v0.5.4",
+  "harvested_utc": "2027-01-02T05:18:09Z",
+  "sources_checked": {
+    "docs_diff": {
+      "AGENTS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 1827,
+        "workspace_only_headings": []
+      },
+      "docs/LEAN4_PATTERNS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -26,
+        "workspace_only_headings": []
+      },
+      "docs/FLEET_SOP.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -2180,
+        "workspace_only_headings": [
+          "### Internal Decomposition & Genuine Incremental Reductions"
+        ]
+      },
+      "docs/ANTI_PATTERNS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": -7289,
+        "workspace_only_headings": [
+          "### AP-004: Degenerate prefix peel-offs and trivial reductions"
+        ]
+      },
+      "prompts/SOLVER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "prompts/OVERSEER_PROMPT.md": {
+        "present_in_workspace": true,
+        "same": true,
+        "byte_delta": 0,
+        "workspace_only_headings": []
+      },
+      "prompts/AGENT_INSTRUCTIONS.md": {
+        "present_in_workspace": true,
+        "same": false,
+        "byte_delta": 185,
+        "workspace_only_headings": [
+          "## Headless Solver Restrictions (Option A Baseline)"
+        ]
+      }
+    },
+    "systematization_ledger": {
+      "present": true,
+      "fixes": 64,
+      "harvests": 179,
+      "categories": [
+        "released_draft",
+        "milestone_stall",
+        "downstream_limit_parity",
+        "prerequisite_build",
+        "remote_backend_toolchain",
+        "first_send_checkout_lock",
+        "sparse_statement_index",
+        "active_send_lock_reap",
+        "Prime-rich intervals via residue-class L-series comparison (Pattern 27)",
+        "mcp_transport_timeout",
+        "sparse_index_lookup_timeout",
+        "remote_backend_lease_race",
+        "staging",
+        "remote_backend_compile_timeout",
+        "open_pr_overlap",
+        "Construct an accumulation point from frequent blocks of carries (Pattern 28)",
+        "Prove sibling goals with one induction and check the interfaces first (Pattern…",
+        "split_root_discovery",
+        "Encode real addition tables by rational row spans (Pattern 30)",
+        "unsplit_shortlist_truncation",
+        "closing_targets_windows_unicode",
+        "duplicate_unsplit_previews",
+        "remote_backend_setup_refusal",
+        "pending_statement_pr_mismatch",
+        "repeated_unsplit_restart_scans",
+        "codex_windows_sandbox_startup",
+        "retained_claim_after_release",
+        "remote_backend_secondary_catalogs",
+        "Reuse one polynomial evaluation across many blocks (Pattern 31)",
+        "Cancel cross terms by translating within a hyperplane (Pattern 32)",
+        "codex_submitter_prerequisite_sync",
+        "Certify an interval of cycles with one insertion tree (Pattern 33)",
+        "Fix the LCM with two divisors and fill the remaining sum (Pattern 34)",
+        "Pin down an integer quotient before checking parity (Pattern 35)",
+        "Check many exponents with one packed row (Pattern 36)",
+        "Force a token boundary with a long run of zeros (Pattern 37)",
+        "Force agreement along an infinite orbit (Pattern 38)",
+        "Check a residue restriction against coprimality (Pattern 39)",
+        "Check a case split against inherited hypotheses (Pattern 40)",
+        "Check whether the split leaves any integer in range (Pattern 41)"
+      ]
+    },
+    "reap": {
+      "present": true,
+      "totals": {
+        "events_scanned": 20000,
+        "skips_scanned": 249,
+        "raced_scanned": 504,
+        "results_scanned": 3798,
+        "submit_ok": 660,
+        "skips": 249,
+        "raced": 564,
+        "submit_fail": 136
+      },
+      "failure_categories": [
+        {
+          "category": "compile_fail",
+          "count": 2498
+        },
+        {
+          "category": "submit_fail",
+          "count": 260
+        },
+        {
+          "category": "false_or_misstated",
+          "count": 80
+        },
+        {
+          "category": "rate_limit_429",
+          "count": 74
+        },
+        {
+          "category": "unregistered_4th",
+          "count": 42
+        },
+        {
+          "category": "sorryAx_or_tainted",
+          "count": 15
+        },
+        {
+          "category": "approach_barrier",
+          "count": 13
+        },
+        {
+          "category": "reported_elsewhere",
+          "count": 8
+        },
+        {
+          "category": "oom_or_memory",
+          "count": 6
+        },
+        {
+          "category": "size_or_cert_budget",
+          "count": 1
+        }
+      ],
+      "scratch_patterns": [
+        {
+          "pattern": "decide_kernel_cert",
+          "files": 43
+        },
+        {
+          "pattern": "grind_tactic",
+          "files": 10
+        },
+        {
+          "pattern": "opaque_classical_choose",
+          "files": 4
+        }
+      ]
+    },
+    "dev_health": {
+      "present": true,
+      "status": "warn",
+      "finding_count": 2,
+      "finding_kinds": [
+        "API_RATE_LIMIT_BURST",
+        "SUBMITTER_FAIL_SPIKE"
+      ]
+    },
+    "workspace_extras": {
+      "present": true,
+      "files": [
+        "windows/closing_targets.py",
+        "windows/local_orphan_guard.ps1",
+        "windows/restore_prerequisite.py",
+        "windows/save_released_draft.py"
+      ]
+    },
+    "privacy_scan": {
+      "files_scanned": 157,
+      "passed": true,
+      "host_env_checked": true
+    },
+    "agents_md_audit": {
+      "passed": true,
+      "issues": [],
+      "files_checked": [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "prompts/AGENT_INSTRUCTIONS.md"
+      ]
+    }
+  },
+  "absorbed": [
+    "Cargo Pack v1.4.0: scrubbed closed-only FLEET_SOP and AP-004, added AP-011..AP-018, Blind Critic and upload-cap SOP",
+    "Closed-only submit gate, Blind Step-Back Critic, 43s->3.8s launch optimization, Solver Graph & beta 3D Web View, Antigravity (agy) harness"
+  ],
+  "deferred": [
+    "Raw docs/LOCAL_PATTERNS.md L1..L117 (313 KB problem-specific addenda containing pre-gate partial splits) kept local pending targeted extraction",
+    "Web View 3D cluster UI polish items deferred post-v0.7.0 beta"
+  ]
+}

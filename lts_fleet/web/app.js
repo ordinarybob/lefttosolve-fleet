@@ -5630,7 +5630,7 @@
             const tip = `${harnessLabel(hk)}: ${hp}/${htot} pass (${hpct}%) · ${hcl} closed · ${hres} rescues · ${hclm} claims (4h)`;
             return `<div class="pulse-cmp-row" title="${esc(tip)}">
               <span class="pulse-cmp-lbl">${esc(_pulseShortHarness(hk))}</span>
-              <div class="pulse-bar-track"><div class="pulse-bar-fill ${fCls}" style="width:${htot > 0 ? hpct : 0}%"></div></div>
+              <div class="pulse-bar-track"><div class="pulse-bar-fill ${fCls}" data-pulse-w="${htot > 0 ? hpct : 0}%"></div></div>
               <span class="pulse-cmp-val mono">${htot > 0 ? `${esc(hpct)}%` : "--"} &middot; ${esc(hcl)}&#10003;</span>
             </div>`;
           })
@@ -5648,7 +5648,7 @@
             const wPct = s.val > 0 ? Math.max(6, Math.round((Math.sqrt(s.val) / maxSq) * 100)) : 0;
             return `<div class="pulse-cmp-row" title="${esc(`${s.lbl}: ${s.val} in last 4h`)}">
               <span class="pulse-cmp-lbl">${esc(s.lbl)}</span>
-              <div class="pulse-bar-track"><div class="pulse-bar-fill ${s.cls}" style="width:${wPct}%"></div></div>
+              <div class="pulse-bar-track"><div class="pulse-bar-fill ${s.cls}" data-pulse-w="${wPct}%"></div></div>
               <span class="pulse-cmp-val mono">${esc(fmtNumber(s.val))}</span>
             </div>`;
           })
@@ -5668,6 +5668,11 @@
           </div>
           ${rightHtml}
         </div>`;
+      if (typeof effEl.querySelectorAll === "function") {
+        effEl.querySelectorAll("[data-pulse-w]").forEach((el) => {
+          el.style.width = el.getAttribute("data-pulse-w") || "0%";
+        });
+      }
     }
 
     // Panel 3: Incremental Momentum (Rescue Maturity + Verified Pipeline segmented bars)
@@ -5697,9 +5702,9 @@
               <span class="mono small muted">${esc(fmtNumber(rOpen))}/${esc(fmtNumber(rCap))}</span>
             </div>
             <div class="pulse-seg-track" data-pulse-bar="rescue-maturity">
-              <div class="pulse-seg-ok" style="width:${wMulti.toFixed(1)}%"></div>
-              <div class="pulse-seg-accent" style="width:${wSingle.toFixed(1)}%"></div>
-              <div class="pulse-seg-muted" style="width:${wRaw.toFixed(1)}%"></div>
+              <div class="pulse-seg-ok" data-pulse-w="${wMulti.toFixed(1)}%"></div>
+              <div class="pulse-seg-accent" data-pulse-w="${wSingle.toFixed(1)}%"></div>
+              <div class="pulse-seg-muted" data-pulse-w="${wRaw.toFixed(1)}%"></div>
             </div>
             <div class="pulse-seg-meta mono">${esc(fmtNumber(rMultiLem))} resumed &middot; ${esc(fmtNumber(rLemmas))} lemmas &middot; ${esc(fmtNumber(rClosed6))}/${esc(fmtNumber(rHydr6))} closed 6h</div>
           </div>
@@ -5709,12 +5714,17 @@
               <span class="pulse-seg-head-right">${capChip}<span class="mono small muted">${esc(fmtNumber(pipeTot))}</span></span>
             </div>
             <div class="pulse-seg-track" data-pulse-bar="verified-pipeline">
-              <div class="pulse-seg-ok" style="width:${wUp.toFixed(1)}%"></div>
-              <div class="pulse-seg-accent" style="width:${wWait.toFixed(1)}%"></div>
+              <div class="pulse-seg-ok" data-pulse-w="${wUp.toFixed(1)}%"></div>
+              <div class="pulse-seg-accent" data-pulse-w="${wWait.toFixed(1)}%"></div>
             </div>
             <div class="pulse-seg-meta mono">${esc(waitMeta)}</div>
           </div>
         </div>`;
+      if (typeof momEl.querySelectorAll === "function") {
+        momEl.querySelectorAll("[data-pulse-w]").forEach((el) => {
+          el.style.width = el.getAttribute("data-pulse-w") || "0%";
+        });
+      }
     }
   }
 
