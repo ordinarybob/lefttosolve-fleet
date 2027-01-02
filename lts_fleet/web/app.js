@@ -315,6 +315,7 @@
     solverManualOverrides: new Set(),
     criticDetailsOpen: false,
     criticStripSig: "",
+    incStripSig: "",
     feedViewMode: new Map(),
     feedTranscripts: new Map(),
     feedPinnedBottom: new Map(),
@@ -3059,6 +3060,7 @@
       BACKLOG_PRESSURE: ["Upload queue backing up", "badge-warn"],
       STALE_PROCESSING: ["Proof check stuck in queue", "badge-warn"],
       REPEATED_SEND_FAILURES: ["Repeated upload failures", "badge-err"],
+      SITE_UPLOAD_CAP_BACKOFF: ["Site upload cap (100 MB)", "badge-warn"],
       LOCK_COLLISION: ["Duplicate solver claim", "badge-err"],
       BACKEND_LOAD_ERROR: ["Compute backend error", "badge-err"],
       CRITIC_VERDICT_RED: ["Blind critic flagged quality issue", "badge-err"],
@@ -3279,6 +3281,30 @@
       rt.unclosed_partial_total !== undefined && rt.unclosed_partial_total !== null
         ? Number(rt.unclosed_partial_total)
         : Number(fleetVel.unclosed_partial_total ?? 0);
+    const queuedVerifiedTotal = Number(
+      rt.queued_verified_total !== undefined && rt.queued_verified_total !== null
+        ? rt.queued_verified_total
+        : (fleetVel.queued_verified_total ?? 0)
+    );
+    const effRate1h = Number(
+      rt.effective_closing_1h !== undefined && rt.effective_closing_1h !== null
+        ? rt.effective_closing_1h
+        : (fleetVel.effective_closing_1h ?? rate1h)
+    );
+    const effRate4h = Number(
+      rt.effective_closing_4h !== undefined && rt.effective_closing_4h !== null
+        ? rt.effective_closing_4h
+        : (fleetVel.effective_closing_4h ?? rate4h)
+    );
+    const effRate24h = Number(
+      rt.effective_closing_24h !== undefined && rt.effective_closing_24h !== null
+        ? rt.effective_closing_24h
+        : (fleetVel.effective_closing_24h ?? rate24h)
+    );
+    const siteBackoff =
+      (rt.site_upload_backoff && typeof rt.site_upload_backoff === "object" ? rt.site_upload_backoff : null) ||
+      (audit.site_upload_backoff && typeof audit.site_upload_backoff === "object" ? audit.site_upload_backoff : null) ||
+      null;
     const activeSolvers = Number(rt.active_solvers_count ?? 0);
     const activeCliSolvers = Number(rt.active_cli_solvers_count ?? 0);
     const activeMcpSolvers = Number(rt.active_mcp_solvers_count ?? 0);
@@ -3297,16 +3323,23 @@
     setText("ov-solves-total", fmtNumber(closingTotal));
     bumpOnIncrease("ov-solves-total", "solves_total", closingTotal);
     const closedTile = $("ov-tile-closed-proofs");
-    if (closedTile) closedTile.classList.toggle("hero-ok", closingTotal > 0);
+    if (closedTile) closedTile.classList.toggle("hero-ok", closingTotal > 0 || queuedVerifiedTotal > 0);
     const closedSubParts = [
       `${fmtNumber(directRoots)} direct root${directRoots === 1 ? "" : "s"}`,
       `${fmtNumber(closedSteps)} closed step${closedSteps === 1 ? "" : "s"}`,
     ];
+    if (queuedVerifiedTotal > 0) {
+      closedSubParts.push(`${fmtNumber(queuedVerifiedTotal)} verified locally (waiting to upload)`);
+    }
     if (unclosedLegacy > 0) closedSubParts.push(`${fmtNumber(unclosedLegacy)} legacy unclosed`);
     setText("ov-local-proofs-sub", closedSubParts.join(" · "));
 
     // Tile 2: Closing Rate (1h)
-    setText("ov-solves-1h", fmtRate(rate1h));
+    const showEffRate = queuedVerifiedTotal > 0 && (effRate1h > rate1h || effRate4h > rate4h);
+    const dispRate1h = showEffRate ? effRate1h : rate1h;
+    const dispRate4h = showEffRate ? effRate4h : rate4h;
+    const dispRate24h = showEffRate ? effRate24h : rate24h;
+    setText("ov-solves-1h", fmtRate(dispRate1h));
     const checks1hEl = $("ov-checks-1h");
     if (checks1hEl) {
       checks1hEl.textContent = `${fmtNumber(checks1hFleet)} checks/hr`;
@@ -3315,14 +3348,17 @@
         : "No Lean proof checks in the last hour";
     }
     const closingRateTile = $("ov-tile-closing-rate");
-    if (closingRateTile) closingRateTile.classList.toggle("hero-ok", Number.isFinite(rate1h) && rate1h > 0);
+    if (closingRateTile) closingRateTile.classList.toggle("hero-ok", Number.isFinite(dispRate1h) && dispRate1h > 0);
     const rateSubEl = $("ov-closing-rate-sub");
     if (rateSubEl) {
       const passBit = checks1hFleet > 0 ? ` &middot; <span class="mono">${esc(checksPassPct)}% pass</span>` : "";
-      rateSubEl.innerHTML = `4h: <span class="mono" id="ov-solves-4h">${esc(fmtRate(rate4h))}</span> &middot; 24h: <span class="mono" id="ov-solves-24h">${esc(fmtRate(rate24h))}</span>${passBit}`;
+      const capBit = showEffRate
+        ? ` &middot; incl. ${esc(fmtNumber(queuedVerifiedTotal))} ${siteBackoff && siteBackoff.active && siteBackoff.reason === "site_pending_cap" ? "waiting on site cap" : "waiting to upload"}`
+        : "";
+      rateSubEl.innerHTML = `4h: <span class="mono" id="ov-solves-4h">${esc(fmtRate(dispRate4h))}</span> &middot; 24h: <span class="mono" id="ov-solves-24h">${esc(fmtRate(dispRate24h))}</span>${passBit}${capBit}`;
     } else {
-      setText("ov-solves-4h", fmtRate(rate4h));
-      setText("ov-solves-24h", fmtRate(rate24h));
+      setText("ov-solves-4h", fmtRate(dispRate4h));
+      setText("ov-solves-24h", fmtRate(dispRate24h));
     }
 
     // Tile 3: Active & Rescues
@@ -4462,6 +4498,80 @@
         } else if (ageTxt) {
           const ageEl = criticStripEl.querySelector(".js-critic-age");
           if (ageEl) ageEl.textContent = ageTxt;
+        }
+      }
+    }
+
+    const incStripEl = $("ov-incremental-strip");
+    if (incStripEl) {
+      const inc = audit && audit.incremental_progress && typeof audit.incremental_progress === "object"
+        ? audit.incremental_progress
+        : null;
+      if (!inc) {
+        incStripEl.classList.add("hidden");
+        incStripEl.innerHTML = "";
+        state.incStripSig = "";
+      } else {
+        const incChecks = Number(inc.checks_1h || 0);
+        const incPass = Number(inc.checks_pass_1h || 0);
+        const incPct = Number(inc.checks_pass_pct || 0);
+        const waiting = inc.verified_waiting_upload && typeof inc.verified_waiting_upload === "object"
+          ? inc.verified_waiting_upload
+          : {};
+        const bo = inc.site_upload_backoff && typeof inc.site_upload_backoff === "object"
+          ? inc.site_upload_backoff
+          : {};
+        const rtot = inc.rescue_totals && typeof inc.rescue_totals === "object"
+          ? inc.rescue_totals
+          : {};
+        const wstreams = Array.isArray(inc.workstreams) ? inc.workstreams : [];
+        const recentQ = Array.isArray(waiting.recent) ? waiting.recent : [];
+        const incSig = JSON.stringify([
+          incChecks, incPass, incPct,
+          waiting.total || 0, waiting.count_1h || 0, waiting.count_4h || 0,
+          Boolean(bo.active), bo.reason || "", Math.floor(Number(bo.remaining_sec || 0) / 60),
+          rtot.open || 0, rtot.multi_attempt || 0, rtot.total_proven_lemmas || 0,
+          rtot.closed_6h || 0, rtot.hydrated_6h || 0,
+          recentQ.slice(0, 4).map((x) => `${x.problem}:${Math.round(Number(x.age_min || 0))}`),
+          wstreams.slice(0, 6).map((x) => `${x.problem_id}:${x.attempts}:${x.proven_lemmas}:${x.status}:${x.worker}`),
+        ]);
+        incStripEl.classList.remove("hidden");
+        if (incSig !== state.incStripSig) {
+          const pills = [];
+          pills.push(
+            `<span class="badge ${incPass > 0 ? "badge-ok" : "badge-muted"}">${esc(fmtNumber(incPass))}/${esc(fmtNumber(incChecks))} Lean checks passed (${esc(incPct)}%, 1h)</span>`
+          );
+          if (Number(waiting.total || 0) > 0 || bo.active) {
+            const wCls = bo.active ? "badge-warn" : "badge-accent";
+            const capLbl = bo.active && bo.reason === "site_pending_cap"
+              ? "waiting on LeftToSolve 100 MB cap"
+              : "waiting to upload";
+            const w1 = Number(waiting.count_1h || 0);
+            const w4 = Number(waiting.count_4h || 0);
+            pills.push(
+              `<span class="badge ${wCls}">${esc(fmtNumber(waiting.total || 0))} locally verified ${capLbl} (${esc(w1)} in 1h · ${esc(w4)} in 4h)</span>`
+            );
+          }
+          pills.push(
+            `<span class="badge badge-muted">${esc(fmtNumber(rtot.multi_attempt || 0))} multi-attempt · ${esc(fmtNumber(rtot.total_proven_lemmas || 0))} proven lemmas across ${esc(fmtNumber(rtot.open || 0))}/${esc(fmtNumber(rtot.cap || 150))} rescues (${esc(rtot.closed_6h || 0)}/${esc(rtot.hydrated_6h || 0)} closed in 6h)</span>`
+          );
+          const recentHtml = recentQ.length
+            ? `<div class="inc-recent"><span class="muted">Newest locally verified:</span> ${recentQ.slice(0, 4).map((x) => `<span class="mono">${esc(x.problem)}</span> <span class="muted">(${esc(x.age_min)}m${x.worker ? ` · solver-${esc(x.worker)}` : ""})</span>`).join(", ")}</div>`
+            : "";
+          const wsHtml = wstreams.length
+            ? `<div class="inc-workstreams">${wstreams.slice(0, 6).map((w) => {
+                const ageTxt = w.age_min !== null && w.age_min !== undefined ? `${esc(w.age_min)}m ago` : "";
+                const meta = [
+                  `Attempt #${esc(w.attempts || 1)}`,
+                  `${esc(w.proven_lemmas || 0)} lemma${Number(w.proven_lemmas || 0) === 1 ? "" : "s"} (${esc(w.size_kb || 0)} KB)`,
+                  w.worker ? `solver-${esc(w.worker)}` : "",
+                  ageTxt,
+                ].filter(Boolean).join(" · ");
+                return `<div class="inc-row"><div class="inc-row-top"><span class="mono inc-prob">${esc(w.problem_id)}</span><span class="inc-meta">${meta}</span></div>${w.note ? `<div class="inc-note">${esc(w.note)}</div>` : ""}</div>`;
+              }).join("")}</div>`
+            : `<div class="inc-recent muted">No active multi-attempt rescue workstreams yet.</div>`;
+          incStripEl.innerHTML = `<div class="inc-head"><strong>Incremental Progress</strong><div class="inc-pills">${pills.join("")}</div></div>${recentHtml}${wsHtml}`;
+          state.incStripSig = incSig;
         }
       }
     }

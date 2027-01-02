@@ -2933,6 +2933,26 @@ def _run_main(t0, orig_ppid):
                             write_if_changed(dst, raw)
                     else:
                         write_if_changed(dst, raw)
+                        if rel.startswith("oma:statements/") and (oma_dir / ".git").exists():
+                            rel_oma = rel[len("oma:"):]
+                            try:
+                                g_env = {**env, "GIT_NO_LAZY_FETCH": "1"}
+                                ls_r = subprocess.run(
+                                    [git_bin, "-C", str(oma_dir), "-c", "core.sparseCheckout=false", "ls-files", "--error-unmatch", "--", rel_oma],
+                                    capture_output=True, text=True, env=g_env, timeout=10,
+                                )
+                                if ls_r.returncode != 0:
+                                    add_r = subprocess.run(
+                                        [git_bin, "-C", str(oma_dir), "add", "--sparse", "--", rel_oma],
+                                        capture_output=True, text=True, env=g_env, timeout=10,
+                                    )
+                                    if add_r.returncode != 0:
+                                        subprocess.run(
+                                            [git_bin, "-C", str(oma_dir), "add", "--", rel_oma],
+                                            capture_output=True, text=True, env=g_env, timeout=10,
+                                        )
+                            except Exception:
+                                pass
                 write_if_changed(target_dst, target_raw)
                 cat_gz_b64 = bundle.get("catalog_gz_b64")
                 if isinstance(cat_gz_b64, str) and cat_gz_b64:

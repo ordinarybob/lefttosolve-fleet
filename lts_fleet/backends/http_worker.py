@@ -2629,6 +2629,30 @@ class CompileWorkerServer(ThreadingHTTPServer):
                         root_lk.release()
                 else:
                     write_if_changed(dst, raw)
+                    if rel.startswith("oma:statements/") and (self.oma_dir / ".git").exists():
+                        rel_oma = rel[len("oma:"):]
+                        try:
+                            git_bin = self.cfg.tool_bin("git_bin", ("git",)) or "git"
+                            g_env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+                            sp_kw: dict[str, Any] = {"capture_output": True, "text": True, "env": g_env, "timeout": 10}
+                            if sys.platform == "win32":
+                                sp_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                            ls_r = subprocess.run(
+                                [git_bin, "-C", str(self.oma_dir), "-c", "core.sparseCheckout=false", "ls-files", "--error-unmatch", "--", rel_oma],
+                                **sp_kw,
+                            )
+                            if ls_r.returncode != 0:
+                                add_r = subprocess.run(
+                                    [git_bin, "-C", str(self.oma_dir), "add", "--sparse", "--", rel_oma],
+                                    **sp_kw,
+                                )
+                                if add_r.returncode != 0:
+                                    subprocess.run(
+                                        [git_bin, "-C", str(self.oma_dir), "add", "--", rel_oma],
+                                        **sp_kw,
+                                    )
+                        except Exception:
+                            pass
             write_if_changed(target_dst, target_raw)
             cat_gz_b64 = body.get("catalog_gz_b64")
             if isinstance(cat_gz_b64, str) and cat_gz_b64:

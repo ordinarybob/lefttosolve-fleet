@@ -1920,6 +1920,39 @@ class Step4bSolverPipelineRegressions(_FleetTestBase):
         self.assertIn("ok", out)
         self.assertFalse(parent_p.exists(), "temporary ancestor statement should be cleaned up after lint")
 
+    def test_remote_verify_tracks_oma_statement_and_agy_prompt_discipline(self) -> None:
+        from lts_fleet.backends import http_worker, ssh_offload
+        from lts_fleet.config import FleetConfig
+        from lts_fleet.setup_init import _render_solver_prompt
+        import inspect
+
+        # Both remote verify paths git-index-track materialized oma:statements/*.lean
+        ssh_src = inspect.getsource(ssh_offload)
+        http_src = inspect.getsource(http_worker)
+        for label, src in (("ssh_offload", ssh_src), ("http_worker", http_src)):
+            self.assertIn('rel.startswith("oma:statements/")', src, label)
+            self.assertIn('"--error-unmatch"', src, label)
+            self.assertIn('"--sparse"', src, label)
+
+        # Prompt discipline added for antigravity and omitted for codex
+        agy_cfg = FleetConfig(
+            {
+                "schema_version": 2,
+                "github_handle": "testuser",
+                "pools": [
+                    {"name": "agy", "harness": "antigravity", "workers": 1, "worker_names": ["y"]},
+                    {"name": "cdx", "harness": "codex", "workers": 1, "worker_names": ["a"]},
+                ],
+                "submission": {"mode": "site", "submitters": 1},
+            },
+            self.cfg.config_path,
+        )
+        agy_p = _render_solver_prompt(agy_cfg, "# Solver <WORKER_ID>\nbody\n", "y", workers=["y", "a"], lease_note="")
+        cdx_p = _render_solver_prompt(agy_cfg, "# Solver <WORKER_ID>\nbody\n", "a", workers=["y", "a"], lease_note="")
+        self.assertIn("Antigravity Execution Discipline", agy_p)
+        self.assertIn("Do NOT call `search_web` during routine screening", agy_p)
+        self.assertNotIn("Antigravity Execution Discipline", cdx_p)
+
 
 if __name__ == "__main__":
     unittest.main()

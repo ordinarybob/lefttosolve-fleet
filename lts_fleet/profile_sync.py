@@ -2528,6 +2528,32 @@ def compute_realtime_metrics(
         "solves_per_hour": solves_per_hour,
         "closing_solves_per_hour": closing_solves_per_hour,
         "raw_solves_per_hour": raw_solves_per_hour,
+        "queued_verified_total": int(comp_fleet.get("queued_verified_total") or 0),
+        "queued_verified_counts": dict(comp_fleet.get("queued_verified_counts") or {}) if isinstance(comp_fleet.get("queued_verified_counts"), dict) else {},
+        "queued_verified_1h": float(comp_fleet.get("queued_verified_1h") or 0.0),
+        "queued_verified_4h": float(comp_fleet.get("queued_verified_4h") or 0.0),
+        "queued_verified_24h": float(comp_fleet.get("queued_verified_24h") or 0.0),
+        "effective_closing_total": int(
+            comp_fleet.get("effective_closing_total")
+            if comp_fleet.get("effective_closing_total") is not None
+            else (closing_total + int(comp_fleet.get("queued_verified_total") or 0))
+        ),
+        "effective_closing_1h": float(
+            comp_fleet.get("effective_closing_1h")
+            if comp_fleet.get("effective_closing_1h") is not None
+            else closing_solves_per_hour["1h"]
+        ),
+        "effective_closing_4h": float(
+            comp_fleet.get("effective_closing_4h")
+            if comp_fleet.get("effective_closing_4h") is not None
+            else closing_solves_per_hour["4h"]
+        ),
+        "effective_closing_24h": float(
+            comp_fleet.get("effective_closing_24h")
+            if comp_fleet.get("effective_closing_24h") is not None
+            else closing_solves_per_hour["24h"]
+        ),
+        "site_upload_backoff": dict(audit.get("site_upload_backoff") or {}) if isinstance(audit.get("site_upload_backoff"), dict) else {},
         "rescue_summary": rescue_summary,
         "conversion_6h": conversion_6h,
         "local_queue_count": local_queue_count,

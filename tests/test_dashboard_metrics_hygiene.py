@@ -1522,6 +1522,82 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                 self.assertEqual(m_send_ok.call_count, 1)
                 self.assertIsNone(submitter._read_site_upload_backoff(cfg))
 
+    def test_queued_verified_incremental_progress_and_site_cap_flag(self) -> None:
+        from unittest import mock
+        from lts_fleet import overseer, profile_sync, rescue, submitter
+        from lts_fleet.events import append_jsonl
+        from lts_fleet.resources import HostSnapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            cfg = _make_cfg(ws)
+            now = time.time()
+            # Plant 1 locally verified proof in queue.tsv (not in sent.tsv/site.tsv)
+            bdir = cfg.paths.submitter_oma("submitter") / ".oma" / "batch"
+            bdir.mkdir(parents=True, exist_ok=True)
+            (bdir / "queue.tsv").write_text(
+                f"{int(now - 300)}\tproofs/mo-47942.lean\t{'a' * 40}\tmo-47942\tnone\n",
+                encoding="utf-8",
+            )
+            # Record submit_ok attribution + 3 send failures + active site_pending_cap backoff
+            cfg.paths.handoff_results.parent.mkdir(parents=True, exist_ok=True)
+            for _ in range(3):
+                append_jsonl(cfg.paths.handoff_results, {"event": "send", "submitter": "submitter", "rc": 1})
+            submitter._record_site_upload_backoff(
+                cfg, backoff_sec=600.0, reason="site_pending_cap", submitter_name="submitter", now=now
+            )
+            # Plant a rescue with 4 proven helper lemmas and attempts=2
+            lean_src = ws / "draft.lean"
+            lean_src.write_text(
+                "import Mathlib\n"
+                "lemma h1 : True := trivial\nlemma h2 : True := trivial\n"
+                "lemma h3 : True := trivial\nlemma h4 : True := trivial\n"
+                "theorem main : True := by sorry\n",
+                encoding="utf-8",
+            )
+            rescue.create_rescue_bundle(cfg, "a", "mse-100.R1.H1", lean_src, reason="Extended RatioGrid")
+            r_json = cfg.paths.rescue_dir / "mse-100.R1.H1.json"
+            rd = json.loads(r_json.read_text(encoding="utf-8"))
+            rd["attempts"] = 2
+            r_json.write_text(json.dumps(rd), encoding="utf-8")
+
+            with mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5, 1.0)):
+                audit = overseer.run_audit(cfg, window_minutes=20)
+            vel = audit["verified_solves_per_hour"]["fleet"]
+            # Uploaded-only invariants stay 0 while queued_verified and effective_closing reflect the real proof
+            self.assertEqual(vel["closing_total"], 0)
+            self.assertEqual(vel["closing_1h"], 0.0)
+            self.assertEqual(vel["queued_verified_total"], 1)
+            self.assertGreater(vel["effective_closing_1h"], 0.0)
+            self.assertTrue(audit["site_upload_backoff"]["active"])
+            self.assertTrue(any(f.startswith("SITE_UPLOAD_CAP_BACKOFF") for f in audit["fleet_flags"]), audit["fleet_flags"])
+            self.assertFalse(any(f.startswith("REPEATED_SEND_FAILURES") for f in audit["fleet_flags"]), audit["fleet_flags"])
+
+            inc = audit["incremental_progress"]
+            self.assertEqual(inc["verified_waiting_upload"]["total"], 1)
+            self.assertEqual(inc["verified_waiting_upload"]["recent"][0]["problem"], "mo-47942")
+            self.assertEqual(inc["rescue_totals"]["multi_attempt"], 1)
+            self.assertEqual(inc["rescue_totals"]["total_proven_lemmas"], 4)
+            self.assertEqual(inc["workstreams"][0]["problem_id"], "mse-100.R1.H1")
+            self.assertEqual(inc["workstreams"][0]["proven_lemmas"], 4)
+            self.assertEqual(inc["workstreams"][0]["attempts"], 2)
+            self.assertIn("RatioGrid", inc["workstreams"][0]["note"])
+
+            rt = profile_sync.compute_realtime_metrics(
+                cfg, audit=audit, pools=[{"configured_workers": 2, "running_count": 2}], external_profile={}, events=[], now_epoch=now
+            )
+            self.assertEqual(rt["local_verified_total"], 0)
+            self.assertEqual(rt["solves_per_hour"]["1h"], 0.0)
+            self.assertEqual(rt["queued_verified_total"], 1)
+            self.assertGreater(rt["effective_closing_1h"], 0.0)
+            self.assertTrue(rt["site_upload_backoff"]["active"])
+
+            # Without site_pending_cap backoff, REPEATED_SEND_FAILURES still fires
+            submitter._clear_site_upload_backoff(cfg)
+            with mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5, 1.0)):
+                audit2 = overseer.run_audit(cfg, window_minutes=20)
+            self.assertTrue(any(f.startswith("REPEATED_SEND_FAILURES") for f in audit2["fleet_flags"]), audit2["fleet_flags"])
+
 
 if __name__ == "__main__":
     unittest.main()

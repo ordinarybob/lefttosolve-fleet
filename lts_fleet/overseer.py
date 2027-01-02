@@ -1398,6 +1398,73 @@ def _collect_verified_solves(
     return list(verified_by_key.values())
 
 
+def _collect_local_verified_queued(
+    cfg: FleetConfig,
+    events: list[dict[str, Any]],
+    *,
+    uploaded_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Collect deduplicated locally verified `proofs/*.lean` sitting in `queue.tsv`/`sending.tsv` (not yet uploaded)."""
+    problem_to_worker = _load_handoff_worker_attribution(cfg)
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "")
+        if kind not in ("submit_ok", "atomic_submit_ok"):
+            continue
+        w = _normalize_attribution_worker(ev.get("worker"))
+        if not w:
+            continue
+        if kind == "submit_ok":
+            pid = clean_problem_id(str(ev.get("problem") or ev.get("problem_id") or ""))
+            if pid:
+                problem_to_worker[pid] = w
+        else:
+            raw_items = ev.get("items")
+            if isinstance(raw_items, list):
+                for it in raw_items:
+                    pid = clean_problem_id(str(it or ""))
+                    if pid:
+                        problem_to_worker[pid] = w
+
+    queued_by_id: dict[str, dict[str, Any]] = {}
+    for oma_repo in cfg.paths.all_oma_repos():
+        if _is_link_or_junction(oma_repo):
+            continue
+        bdir = oma_repo / ".oma" / "batch"
+        if not bdir.is_dir() or _is_link_or_junction(bdir):
+            continue
+        sub_name = oma_repo.parent.name
+        for fn in ("sending.tsv", "queue.tsv"):
+            fp = bdir / fn
+            if not fp.is_file() or _is_link_or_junction(fp):
+                continue
+            _, _, detail_rows, _, file_mtime = _load_cached_batch_tsv(fp, is_site_tsv=False)
+            for rel_path, pid, parsed_ts, _ in detail_rows:
+                if not (rel_path.startswith("proofs/") and rel_path.endswith(".lean")) or not pid:
+                    continue
+                if pid in uploaded_ids:
+                    continue
+                ts_ep = parsed_ts if parsed_ts is not None else file_mtime
+                worker_attr = problem_to_worker.get(pid, "")
+                prev = queued_by_id.get(pid)
+                if prev is not None:
+                    if not prev["worker"] and worker_attr:
+                        prev["worker"] = worker_attr
+                    if ts_ep < float(prev["ts_epoch"]):
+                        prev["ts_epoch"] = ts_ep
+                else:
+                    queued_by_id[pid] = {
+                        "id": pid,
+                        "ts_epoch": ts_ep,
+                        "worker": worker_attr,
+                        "source": "local_queued",
+                        "submitter": sub_name,
+                        "rel_path": rel_path,
+                    }
+    return list(queued_by_id.values())
+
+
 def _collect_verified_reductions(
     cfg: FleetConfig,
     events: list[dict[str, Any]],
@@ -1736,9 +1803,12 @@ def compute_verified_solves_per_hour(
         else _read_events_cached(cfg, since_epoch=now - _AUDIT_EVENTS_LOOKBACK_SEC, max_lines=_AUDIT_EVENTS_MAX_LINES)
     )
     solves = _solves if _solves is not None else _collect_verified_solves(cfg, events)
-    unclosed_step_ids = _find_unclosed_own_step_ids(cfg, solves)
+    uploaded_ids = {clean_problem_id(str(s.get("id") or "")) for s in solves if str(s.get("id") or "")}
+    queued_all = _collect_local_verified_queued(cfg, events, uploaded_ids=uploaded_ids)
+    unclosed_step_ids = _find_unclosed_own_step_ids(cfg, [*solves, *queued_all])
     closing_solves = [s for s in solves if clean_problem_id(str(s.get("id") or "")) not in unclosed_step_ids]
     unclosed_solves = [s for s in solves if clean_problem_id(str(s.get("id") or "")) in unclosed_step_ids]
+    queued_closing = [s for s in queued_all if clean_problem_id(str(s.get("id") or "")) not in unclosed_step_ids]
     from .profile_sync import is_reduction_step_id
 
     def _is_direct_root_solve(s: dict[str, Any]) -> bool:
@@ -1758,30 +1828,40 @@ def compute_verified_solves_per_hour(
     fleet_counts: dict[str, int] = {}
     fleet_closing_counts: dict[str, int] = {}
     fleet_unclosed_counts: dict[str, int] = {}
+    fleet_queued_counts: dict[str, int] = {}
+    fleet_eff_counts: dict[str, int] = {}
     fleet_red_counts: dict[str, int] = {}
     fleet_active_hrs: dict[str, float] = {}
     fleet_rates: dict[str, float] = {}
     fleet_closing_rates: dict[str, float] = {}
+    fleet_queued_rates: dict[str, float] = {}
+    fleet_eff_rates: dict[str, float] = {}
     for label, w_sec in windows:
         win_start = now - w_sec
         cnt = sum(1 for s in solves if float(s["ts_epoch"]) >= win_start)
         cl_cnt = sum(1 for s in closing_solves if float(s["ts_epoch"]) >= win_start)
         un_cnt = sum(1 for s in unclosed_solves if float(s["ts_epoch"]) >= win_start)
+        q_cnt = sum(1 for s in queued_closing if float(s["ts_epoch"]) >= win_start)
+        eff_cnt = cl_cnt + q_cnt
         red_cnt = sum(1 for r in reductions if float(r["ts_epoch"]) >= win_start)
         halted_sec = _overlap_seconds(fleet_halts, win_start, now)
         act_sec = max(0.0, w_sec - halted_sec)
         fleet_counts[label] = cnt
         fleet_closing_counts[label] = cl_cnt
         fleet_unclosed_counts[label] = un_cnt
+        fleet_queued_counts[label] = q_cnt
+        fleet_eff_counts[label] = eff_cnt
         fleet_red_counts[label] = red_cnt
         fleet_active_hrs[label] = round(act_sec / 3600.0, 3)
         fleet_rates[label] = _rate_for_window(cnt, act_sec, w_sec)
         fleet_closing_rates[label] = _rate_for_window(cl_cnt, act_sec, w_sec)
+        fleet_queued_rates[label] = _rate_for_window(q_cnt, act_sec, w_sec)
+        fleet_eff_rates[label] = _rate_for_window(eff_cnt, act_sec, w_sec)
 
     # Per-worker counts & active hours
     worker_ids: list[str] = list(cfg.worker_names)
     known_w = set(worker_ids)
-    for s in (*solves, *reductions):
+    for s in (*solves, *queued_closing, *reductions):
         sw = str(s.get("worker") or "")
         if sw and sw not in known_w:
             worker_ids.append(sw)
@@ -1793,11 +1873,13 @@ def compute_verified_solves_per_hour(
         w_solves = [s for s in solves if s.get("worker") == w]
         w_closing = [s for s in closing_solves if s.get("worker") == w]
         w_unclosed = [s for s in unclosed_solves if s.get("worker") == w]
+        w_queued = [s for s in queued_closing if s.get("worker") == w]
         w_reds = [r for r in reductions if r.get("worker") == w]
         w_ivs = worker_halts.get(w, fleet_halts)
         w_counts: dict[str, int] = {}
         w_closing_counts: dict[str, int] = {}
         w_unclosed_counts: dict[str, int] = {}
+        w_queued_counts: dict[str, int] = {}
         w_red_counts: dict[str, int] = {}
         w_rates: dict[str, float] = {}
         w_closing_rates: dict[str, float] = {}
@@ -1807,12 +1889,14 @@ def compute_verified_solves_per_hour(
             cnt = sum(1 for s in w_solves if float(s["ts_epoch"]) >= win_start)
             cl_cnt = sum(1 for s in w_closing if float(s["ts_epoch"]) >= win_start)
             un_cnt = sum(1 for s in w_unclosed if float(s["ts_epoch"]) >= win_start)
+            q_cnt = sum(1 for s in w_queued if float(s["ts_epoch"]) >= win_start)
             rcnt = sum(1 for r in w_reds if float(r["ts_epoch"]) >= win_start)
             halted_sec = _overlap_seconds(w_ivs, win_start, now)
             act_sec = max(0.0, w_sec - halted_sec)
             w_counts[label] = cnt
             w_closing_counts[label] = cl_cnt
             w_unclosed_counts[label] = un_cnt
+            w_queued_counts[label] = q_cnt
             w_red_counts[label] = rcnt
             w_act_map[label] = act_sec
             w_rates[label] = _rate_for_window(cnt, act_sec, w_sec)
@@ -1830,6 +1914,8 @@ def compute_verified_solves_per_hour(
             "closing_total": len(w_closing),
             "direct_roots_total": sum(1 for s in w_closing if _is_direct_root_solve(s)),
             "closing_counts": w_closing_counts,
+            "queued_verified_total": len(w_queued),
+            "queued_verified_counts": w_queued_counts,
             "unclosed_partial_total": len(w_unclosed),
             "unclosed_partial_counts": w_unclosed_counts,
             "reductions_total": len(w_reds),
@@ -1896,6 +1982,16 @@ def compute_verified_solves_per_hour(
             "direct_roots_total": fleet_direct_roots,
             "closed_steps_total": len(closing_solves) - fleet_direct_roots,
             "closing_counts": fleet_closing_counts,
+            "queued_verified_total": len(queued_closing),
+            "queued_verified_counts": fleet_queued_counts,
+            "queued_verified_1h": fleet_queued_rates["1h"],
+            "queued_verified_4h": fleet_queued_rates["4h"],
+            "queued_verified_24h": fleet_queued_rates["24h"],
+            "effective_closing_total": len(closing_solves) + len(queued_closing),
+            "effective_closing_counts": fleet_eff_counts,
+            "effective_closing_1h": fleet_eff_rates["1h"],
+            "effective_closing_4h": fleet_eff_rates["4h"],
+            "effective_closing_24h": fleet_eff_rates["24h"],
             "unclosed_partial_total": len(unclosed_solves),
             "unclosed_partial_counts": fleet_unclosed_counts,
             "total_reductions": len(reductions),
@@ -2859,6 +2955,7 @@ def _compute_conversion_telemetry(
     now: float,
     *,
     verified_solves: list[dict[str, Any]] | None = None,
+    queued_solves: list[dict[str, Any]] | None = None,
     cfg: FleetConfig | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute empirical claims-to-solves conversion telemetry by depth, leaf slot, family, and rescue."""
@@ -3084,6 +3181,8 @@ def _compute_conversion_telemetry(
                                 if cp not in dropped_ts or ts_ep > dropped_ts[cp]:
                                     _record_solve(cp)
 
+        uploaded_solves_n = 0
+        queued_solves_n = 0
         if verified_solves is not None:
             for s in verified_solves:
                 if not isinstance(s, dict):
@@ -3094,7 +3193,24 @@ def _compute_conversion_telemetry(
                 sid = str(s.get("id") or "")
                 if not sid or sid.startswith(("receipt:", "event:", "atomic:")):
                     continue
+                before_n = solves_n
                 _record_solve(clean_problem_id(sid))
+                if solves_n > before_n:
+                    uploaded_solves_n += 1
+            if queued_solves:
+                for qs in queued_solves:
+                    if not isinstance(qs, dict):
+                        continue
+                    q_ts = _parse_iso_epoch(qs.get("ts_epoch"))
+                    if q_ts is None or q_ts < cutoff:
+                        continue
+                    qid = str(qs.get("id") or "")
+                    if not qid:
+                        continue
+                    before_n = solves_n
+                    _record_solve(clean_problem_id(qid))
+                    if solves_n > before_n:
+                        queued_solves_n += 1
 
         top_fams = dict(
             sorted(
@@ -3105,6 +3221,8 @@ def _compute_conversion_telemetry(
         out[label] = {
             "claims": claims_n,
             "solves": solves_n,
+            "uploaded_solves": uploaded_solves_n if verified_solves is not None else solves_n,
+            "queued_solves": queued_solves_n if verified_solves is not None else 0,
             "unclosed_partial_proofs": unclosed_partial_proofs,
             "conversion_rate": round(solves_n / claims_n, 3) if claims_n > 0 else None,
             "events_coverage_hours": round(events_coverage_hours, 2),
@@ -3919,7 +4037,17 @@ def run_audit(
         elif len(cfg.submitter_names) > 1 and sname in sub["heartbeats"] and sname not in alive_submitters:
             fleet_flags.append(f"SUBMITTER_OFFLINE ({sname})")
     if sub["consecutive_send_failures"] >= 3:
-        fleet_flags.append(f"REPEATED_SEND_FAILURES ({sub['consecutive_send_failures']})")
+        from .submitter import _read_site_upload_backoff
+
+        _rb = _read_site_upload_backoff(cfg, now=now)
+        if isinstance(_rb, dict) and str(_rb.get("reason") or "") == "site_pending_cap":
+            _rem_min = max(1, int(round(max(0.0, float(_rb.get("until_epoch") or 0.0) - now) / 60.0)))
+            _q_n = int((velocity.get("fleet") or {}).get("queued_verified_total") or 0)
+            fleet_flags.append(
+                f"SITE_UPLOAD_CAP_BACKOFF ({_q_n} locally verified waiting on LeftToSolve 100 MB cap; retry in {_rem_min}m)"
+            )
+        else:
+            fleet_flags.append(f"REPEATED_SEND_FAILURES ({sub['consecutive_send_failures']})")
     if sub["stale_locks"]:
         fleet_flags.append(f"STALE_GIT_OR_BATCH_LOCKS ({len(sub['stale_locks'])})")
 
@@ -4159,7 +4287,15 @@ def run_audit(
 
     from .discover import load_fleet_strategy
 
-    conversion = _compute_conversion_telemetry(all_events, now, verified_solves=solves, cfg=cfg)
+    _uploaded_id_set = {clean_problem_id(str(s.get("id") or "")) for s in solves if str(s.get("id") or "")}
+    _queued_all_audit = _collect_local_verified_queued(cfg, all_events, uploaded_ids=_uploaded_id_set)
+    _unclosed_audit_ids = _find_unclosed_own_step_ids(cfg, [*solves, *_queued_all_audit])
+    queued_closing = [
+        s for s in _queued_all_audit if clean_problem_id(str(s.get("id") or "")) not in _unclosed_audit_ids
+    ]
+    conversion = _compute_conversion_telemetry(
+        all_events, now, verified_solves=solves, queued_solves=queued_closing, cfg=cfg
+    )
     strategy = load_fleet_strategy(cfg)
     c6 = conversion.get("6h", {})
     c6_claims = int(c6.get("claims") or 0)
@@ -4270,6 +4406,104 @@ def run_audit(
         "closed_6h": int(c6_resc.get("solves") or 0),
     }
 
+    from .submitter import _read_site_upload_backoff
+
+    raw_backoff = _read_site_upload_backoff(cfg, now=now)
+    site_upload_backoff: dict[str, Any] = {
+        "active": bool(raw_backoff),
+        "reason": str((raw_backoff or {}).get("reason") or ""),
+        "remaining_sec": (
+            int(max(0, round(float((raw_backoff or {}).get("until_epoch") or 0.0) - now)))
+            if raw_backoff
+            else 0
+        ),
+        "backoff_sec": int(round(float((raw_backoff or {}).get("backoff_sec") or 0.0))) if raw_backoff else 0,
+        "recorded_utc": str((raw_backoff or {}).get("recorded_utc") or ""),
+        "submitter": str((raw_backoff or {}).get("submitter") or ""),
+    }
+
+    fleet_vel_d = velocity.get("fleet") if isinstance(velocity.get("fleet"), dict) else {}
+    q_counts = fleet_vel_d.get("queued_verified_counts") if isinstance(fleet_vel_d.get("queued_verified_counts"), dict) else {}
+    queued_recent = [
+        {
+            "problem": str(s.get("id") or ""),
+            "age_min": round(max(0.0, (now - float(s.get("ts_epoch") or now)) / 60.0), 1),
+            "worker": str(s.get("worker") or ""),
+            "submitter": str(s.get("submitter") or ""),
+        }
+        for s in sorted(queued_closing, key=lambda x: float(x.get("ts_epoch") or 0.0), reverse=True)[:6]
+    ]
+
+    all_active_rescues = list_rescue_bundles(cfg, include_claimed=True, include_closed=False)
+    multi_attempt_rescues = 0
+    with_lemmas_rescues = 0
+    total_proven_lemmas = 0
+    workstream_rows: list[dict[str, Any]] = []
+    for rb in all_active_rescues:
+        if not isinstance(rb, dict):
+            continue
+        ana = rb.get("analysis") if isinstance(rb.get("analysis"), dict) else {}
+        proven_n = max(0, _safe_int(ana.get("proven_helper_count"), 0))
+        sorry_n = max(0, _safe_int(ana.get("sorry_count"), 0))
+        attempts_n = max(1, _safe_int(rb.get("attempts"), 1))
+        if attempts_n >= 2:
+            multi_attempt_rescues += 1
+        if proven_n > 0:
+            with_lemmas_rescues += 1
+        total_proven_lemmas += proven_n
+        raw_note = str(rb.get("attempted_notes") or "").strip()
+        if not raw_note:
+            raw_rsn = str(rb.get("reason") or "").strip()
+            if raw_rsn.lower() != "timeout":
+                raw_note = raw_rsn
+        note_clean = " ".join(raw_note.split())[:140]
+        upd_ep = _safe_float(rb.get("updated_epoch"), 0.0) or _safe_float(rb.get("created_epoch"), 0.0)
+        lean_sz = max(0, _safe_int(rb.get("lean_size"), 0))
+        workstream_rows.append(
+            {
+                "problem_id": str(rb.get("problem_id") or ""),
+                "status": str(rb.get("status") or "open"),
+                "worker": str(rb.get("claimed_by") or rb.get("source_worker") or ""),
+                "attempts": attempts_n,
+                "proven_lemmas": proven_n,
+                "sorry_count": sorry_n,
+                "size_kb": round(lean_sz / 1024.0, 1),
+                "age_min": round(max(0.0, (now - upd_ep) / 60.0), 1) if upd_ep > 0.0 else None,
+                "note": note_clean,
+                "_sort_key": (1 if proven_n > 0 else 0, 1 if attempts_n >= 2 else 0, upd_ep),
+            }
+        )
+    workstream_rows.sort(key=lambda r: r["_sort_key"], reverse=True)
+    for wr in workstream_rows:
+        wr.pop("_sort_key", None)
+
+    incremental_progress: dict[str, Any] = {
+        "checks_1h": int(total_checks_1h),
+        "checks_pass_1h": int(pass_checks_1h),
+        "checks_pass_pct": int(round(100.0 * pass_checks_1h / total_checks_1h)) if total_checks_1h > 0 else 0,
+        "site_upload_backoff": site_upload_backoff,
+        "verified_waiting_upload": {
+            "total": len(queued_closing),
+            "count_1h": int(q_counts.get("1h") or 0),
+            "count_4h": int(q_counts.get("4h") or 0),
+            "count_24h": int(q_counts.get("24h") or 0),
+            "rate_1h": float(fleet_vel_d.get("queued_verified_1h") or 0.0),
+            "rate_4h": float(fleet_vel_d.get("queued_verified_4h") or 0.0),
+            "recent": queued_recent,
+        },
+        "rescue_totals": {
+            "open": len(open_rescues),
+            "cap": int(getattr(_rescue_mod, "_MAX_OPEN_RESCUES", 150)),
+            "created_6h": int(c6_resc.get("created") or 0),
+            "hydrated_6h": int(c6_resc.get("hydrated") or 0),
+            "closed_6h": int(c6_resc.get("solves") or 0),
+            "multi_attempt": multi_attempt_rescues,
+            "with_lemmas": with_lemmas_rescues,
+            "total_proven_lemmas": total_proven_lemmas,
+        },
+        "workstreams": workstream_rows[:8],
+    }
+
     return {
         "ts": utc_now_iso(),
         "ts_epoch": round(now, 2),
@@ -4281,6 +4515,8 @@ def run_audit(
         "cooldowns": cooldowns,
         "rescue_count": len(open_rescues),
         "rescue_summary": rescue_summary,
+        "site_upload_backoff": site_upload_backoff,
+        "incremental_progress": incremental_progress,
         "window_minutes": window_minutes,
         "backend": backend_name,
         "verified_solves_per_hour": velocity,
