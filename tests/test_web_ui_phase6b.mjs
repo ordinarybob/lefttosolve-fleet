@@ -5262,5 +5262,5 @@ test("Layout save/reload lifecycle commits reflowed y, isolates hidden harness w
   await new Promise((r) => setImmediate(r));
   assert.equal(sb2.document.getElementById("btn-save-layout").textContent, "Save Failed");
   assert.equal(sb2.document.getElementById("btn-save-layout").classList.contains("is-saved"), false);
-  assert.match(sb2.toastTexts().join(" "), /close and reopen LeftToSolve Fleet/i);
+  assert.match(sb2.toastTexts().join(" "), /quit.*relaunch LeftToSolve Fleet/i);
 });

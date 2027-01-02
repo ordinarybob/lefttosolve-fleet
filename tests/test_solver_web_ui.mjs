@@ -1261,3 +1261,26 @@ test("tooltip HTML and breadcrumbs strictly escape XSS payloads", async () => {
   assert.ok(html.includes("&lt;svg onload=alert(3)&gt;"));
   assert.ok(html.includes("&lt;script&gt;w()&lt;/script&gt;"));
 });
+
+test("solver_graph shows restart-required banner when solver_web.js failed to load from a stale backend", () => {
+  const sb = makeSandbox({ loadSolverGraph: true });
+  // Simulate old backend returning 404 for /static/solver_web.js
+  delete sb.window.LtsSolverWeb;
+  sb.sg.init({
+    api: () => Promise.resolve({ ok: true, status: 200, data: { ok: true, categories: [], problems: [] } }),
+    esc: sb.esc,
+    fmtNumber: sb.fmtNumber,
+    harnessLabel: sb.harnessLabel,
+    getActiveTab: () => "solver-graph",
+    switchTab: () => {},
+  });
+  const statusEl = sb.document.getElementById("sg-web-status");
+  assert.equal(statusEl.classList.contains("hidden"), false);
+  assert.equal(statusEl.classList.contains("is-error"), true);
+  assert.match(statusEl.textContent, /Restart required to load Web View/i);
+  assert.match(statusEl.textContent, /Quit/i);
+
+  sb.sg.setViewMode("simple", { skipAutoLoad: true });
+  assert.equal(statusEl.classList.contains("hidden"), true);
+  assert.equal(statusEl.classList.contains("is-error"), false);
+});

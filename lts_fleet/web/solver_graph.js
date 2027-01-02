@@ -163,6 +163,21 @@
       var wel = getEl(webIds[i]);
       if (wel) wel.classList.toggle("hidden", !isWeb);
     }
+
+    var webStatus = getEl("sg-web-status");
+    if (webStatus && !getSolverWeb()) {
+      if (isWeb) {
+        webStatus.textContent =
+          "Restart required to load Web View — click Quit (closing the window only hides to the system tray) and relaunch LeftToSolve Fleet. You can use Simple View in the meantime.";
+        webStatus.classList.add("is-error");
+        webStatus.classList.remove("hidden");
+        webStatus.hidden = false;
+      } else {
+        webStatus.classList.remove("is-error");
+        webStatus.classList.add("hidden");
+        webStatus.hidden = true;
+      }
+    }
   }
 
   function setViewMode(mode, opts) {

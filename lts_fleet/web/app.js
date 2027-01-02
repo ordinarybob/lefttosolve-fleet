@@ -7583,7 +7583,7 @@
           if (typeof toast === "function") {
             const msg = (res && !res.ok && res.error)
               ? `Could not save layout to disk: ${res.error}`
-              : "Could not save layout to disk — close and reopen LeftToSolve Fleet to reload the updated backend, then save again.";
+              : "Could not save layout to disk — click Quit (closing only hides to the system tray) and relaunch LeftToSolve Fleet to reload the updated backend, then save again.";
             toast(msg, "err");
           }
         }
