@@ -229,7 +229,7 @@ def _read_json_checked(path: Path) -> tuple[str, dict[str, Any] | None]:
     if not isinstance(obj, dict):
         return "error", None
     with _FILE_JSON_CACHE_LOCK:
-        if len(_FILE_JSON_CACHE) > 64:
+        if len(_FILE_JSON_CACHE) > 4096:
             _FILE_JSON_CACHE.clear()
         _FILE_JSON_CACHE[key] = (sig, obj)
     return "ok", obj
@@ -1510,49 +1510,124 @@ def _parse_handoff_ts(obj: dict[str, Any], fp: Path) -> float:
     return time.time()
 
 
-def _scan_handoff_dir(directory: Path, stage: str) -> list[dict[str, Any]]:
+_HANDOFF_SCAN_CACHE_LOCK = threading.Lock()
+_HANDOFF_SCAN_CACHE: dict[tuple[str, str], tuple[tuple[int, int], list[dict[str, Any]]]] = {}
+_HANDOFF_SCAN_FILE_CACHE: dict[tuple[str, str, int, int], list[dict[str, Any]]] = {}
+
+
+def _scan_handoff_dir(directory: Path, stage: str, *, claims_dir: Path | None = None) -> list[dict[str, Any]]:
     """Read-only scan of handoff metadata JSON files (`pending`, `processing`, `done`, `raced`, `failed`)."""
     out: list[dict[str, Any]] = []
     if not directory.is_dir() or is_link_or_junction(directory):
         return out
     try:
-        entries = sorted(directory.glob("*.json"))
+        dir_mt = int(directory.stat().st_mtime_ns)
+        entries: list[tuple[str, Path, int, int]] = []
+        with os.scandir(directory) as it:
+            for ent in it:
+                if not ent.name.endswith(".json"):
+                    continue
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                entries.append((ent.name, Path(ent.path), int(st.st_mtime_ns), int(st.st_size)))
+        entries.sort(key=lambda t: t[0])
     except OSError:
         return out
-    for fp in entries:
-        obj = _safe_read_json(fp)
-        if not obj:
-            continue
-        rel_path = str(obj.get("rel_path") or obj.get("proof_stage") or obj.get("path") or "")
-        top_kind = str(obj.get("kind") or "").strip().lower()
-        worker = _norm_worker_safe(obj.get("worker") or obj.get("solver"))
-        ts_ep = _parse_handoff_ts(obj, fp)
-        items = obj.get("items")
-        if isinstance(items, list) and items:
-            for raw_it in items:
-                if isinstance(raw_it, dict):
-                    it_kind = str(raw_it.get("kind") or "proof").strip().lower()
-                    it_rel = str(raw_it.get("rel_path") or raw_it.get("path") or rel_path)
-                    if it_kind == "reduction" or _is_reduction_rel_path(it_rel):
+
+    dir_key = os.path.normcase(str(directory))
+    sig = (dir_mt, len(entries))
+    with _HANDOFF_SCAN_CACHE_LOCK:
+        cached = _HANDOFF_SCAN_CACHE.get((dir_key, stage))
+        if cached is not None and cached[0] == sig:
+            return [dict(r) for r in cached[1]]
+
+    # Optional cold-start persistent cache for large handoff dirs (`done`, `raced`, `failed`).
+    disk_path: Path | None = None
+    disk_loaded = False
+    cache_dirty = False
+    eff_claims = claims_dir
+    if len(entries) >= 25 and eff_claims is not None and eff_claims.is_dir() and not is_link_or_junction(eff_claims):
+        disk_path = eff_claims / f".handoff_scan_{stage}_{directory.name}.json"
+        with _HANDOFF_SCAN_CACHE_LOCK:
+            need_disk = not any(k[0] == dir_key for k in _HANDOFF_SCAN_FILE_CACHE)
+        if need_disk and disk_path.is_file() and not is_link_or_junction(disk_path):
+            raw_disk = _safe_read_json(disk_path)
+            if isinstance(raw_disk, dict) and raw_disk.get("v") == 1 and isinstance(raw_disk.get("entries"), dict):
+                disk_loaded = True
+                loaded_entries: dict[tuple[str, str, int, int], list[dict[str, Any]]] = {}
+                for dk, dv in raw_disk["entries"].items():
+                    if not isinstance(dk, str) or not isinstance(dv, list):
                         continue
-                    pid = clean_problem_id(str(raw_it.get("problem") or raw_it.get("problem_id") or ""))
-                    it_w = _norm_worker_safe(raw_it.get("worker") or worker)
+                    parts = dk.split("|")
+                    if len(parts) != 3:
+                        continue
+                    try:
+                        loaded_entries[(dir_key, parts[0], int(parts[1]), int(parts[2]))] = dv
+                    except ValueError:
+                        continue
+                with _HANDOFF_SCAN_CACHE_LOCK:
+                    for lk, lv in loaded_entries.items():
+                        _HANDOFF_SCAN_FILE_CACHE.setdefault(lk, lv)
+
+    disk_out: dict[str, list[dict[str, Any]]] = {}
+    for fname, fp, mt_ns, fsize in entries:
+        fkey = (dir_key, fname, mt_ns, fsize)
+        with _HANDOFF_SCAN_CACHE_LOCK:
+            frows = _HANDOFF_SCAN_FILE_CACHE.get(fkey)
+        if frows is None:
+            cache_dirty = True
+            frows = []
+            obj = _safe_read_json(fp)
+            if obj:
+                rel_path = str(obj.get("rel_path") or obj.get("proof_stage") or obj.get("path") or "")
+                top_kind = str(obj.get("kind") or "").strip().lower()
+                worker = _norm_worker_safe(obj.get("worker") or obj.get("solver"))
+                ts_ep = _parse_handoff_ts(obj, fp)
+                items = obj.get("items")
+                if isinstance(items, list) and items:
+                    for raw_it in items:
+                        if isinstance(raw_it, dict):
+                            it_kind = str(raw_it.get("kind") or "proof").strip().lower()
+                            it_rel = str(raw_it.get("rel_path") or raw_it.get("path") or rel_path)
+                            if it_kind == "reduction" or _is_reduction_rel_path(it_rel):
+                                continue
+                            pid = clean_problem_id(str(raw_it.get("problem") or raw_it.get("problem_id") or ""))
+                            it_w = _norm_worker_safe(raw_it.get("worker") or worker)
+                        else:
+                            raw_s = str(raw_it or "")
+                            if _is_reduction_rel_path(raw_s):
+                                continue
+                            pid = clean_problem_id(raw_s)
+                            it_rel = rel_path
+                            it_w = worker
+                        if pid:
+                            frows.append({"problem_id": pid, "stage": stage, "ts_epoch": float(ts_ep), "rel_path": it_rel, "worker": it_w})
                 else:
-                    raw_s = str(raw_it or "")
-                    if _is_reduction_rel_path(raw_s):
-                        continue
-                    pid = clean_problem_id(raw_s)
-                    it_rel = rel_path
-                    it_w = worker
-                if pid:
-                    out.append({"problem_id": pid, "stage": stage, "ts_epoch": float(ts_ep), "rel_path": it_rel, "worker": it_w})
-        else:
-            if top_kind == "reduction" or _is_reduction_rel_path(rel_path):
-                continue
-            pid = clean_problem_id(str(obj.get("problem") or obj.get("problem_id") or obj.get("id") or ""))
-            if pid:
-                out.append({"problem_id": pid, "stage": stage, "ts_epoch": float(ts_ep), "rel_path": rel_path, "worker": worker})
-    return out
+                    if not (top_kind == "reduction" or _is_reduction_rel_path(rel_path)):
+                        pid = clean_problem_id(str(obj.get("problem") or obj.get("problem_id") or obj.get("id") or ""))
+                        if pid:
+                            frows.append({"problem_id": pid, "stage": stage, "ts_epoch": float(ts_ep), "rel_path": rel_path, "worker": worker})
+            with _HANDOFF_SCAN_CACHE_LOCK:
+                _HANDOFF_SCAN_FILE_CACHE[fkey] = frows
+        if disk_path is not None:
+            disk_out[f"{fname}|{mt_ns}|{fsize}"] = frows
+        if frows:
+            out.extend(frows)
+
+    with _HANDOFF_SCAN_CACHE_LOCK:
+        _HANDOFF_SCAN_CACHE[(dir_key, stage)] = (sig, list(out))
+    if disk_path is not None and (cache_dirty or not disk_loaded) and not is_link_or_junction(disk_path):
+        try:
+            atomic_write_text(
+                disk_path,
+                json.dumps({"v": 1, "entries": disk_out}, separators=(",", ":")),
+                mode=0o600,
+            )
+        except OSError:
+            pass
+    return [dict(r) for r in out]
 
 
 _OWN_REDS_CACHE_LOCK = threading.Lock()
@@ -1640,12 +1715,50 @@ def _collect_own_reduction_declared_hs(cfg: FleetConfig) -> dict[str, frozenset[
             return dict(cached[1])
 
     own_declared: dict[str, frozenset[str] | None] = {}
+    disk_cache_path = cfg.paths.claims_dir / ".own_reductions_cache.json"
+    disk_loaded = False
+    cache_dirty = False
     if done_mt and done_entries:
+        # Hydrate in-memory stat-keyed cache from disk once on cold process start.
+        with _OWN_REDS_CACHE_LOCK:
+            need_disk = not any(k[0] == done_dir_key for k in _OWN_REDS_FILE_CACHE)
+        if need_disk and len(done_entries) >= 25 and disk_cache_path.is_file() and not is_link_or_junction(disk_cache_path):
+            raw_disk = _safe_read_json(disk_cache_path)
+            if isinstance(raw_disk, dict) and raw_disk.get("v") == 1 and isinstance(raw_disk.get("entries"), dict):
+                disk_loaded = True
+                loaded_map: dict[tuple[str, str, int, int], dict[str, frozenset[str] | None]] = {}
+                for dk, dv in raw_disk["entries"].items():
+                    if not isinstance(dk, str) or not isinstance(dv, dict):
+                        continue
+                    parts = dk.split("|")
+                    if len(parts) != 3:
+                        continue
+                    try:
+                        d_fn = parts[0]
+                        d_mt = int(parts[1])
+                        d_sz = int(parts[2])
+                    except ValueError:
+                        continue
+                    parsed_d: dict[str, frozenset[str] | None] = {}
+                    for rid_k, hyps_v in dv.items():
+                        if not isinstance(rid_k, str):
+                            continue
+                        if isinstance(hyps_v, list):
+                            parsed_d[rid_k] = frozenset(str(h) for h in hyps_v if isinstance(h, str))
+                        elif hyps_v is None:
+                            parsed_d[rid_k] = None
+                    loaded_map[(done_dir_key, d_fn, d_mt, d_sz)] = parsed_d
+                with _OWN_REDS_CACHE_LOCK:
+                    for lk, lv in loaded_map.items():
+                        _OWN_REDS_FILE_CACHE.setdefault(lk, lv)
+
+        disk_entries_out: dict[str, dict[str, list[str] | None]] = {}
         for fname, fp, mt_ns, fsize in done_entries:
             fkey = (done_dir_key, fname, mt_ns, fsize)
             with _OWN_REDS_CACHE_LOCK:
                 fcached = _OWN_REDS_FILE_CACHE.get(fkey)
             if fcached is None:
+                cache_dirty = True
                 parsed: dict[str, frozenset[str] | None] = {}
                 obj = _safe_read_json(fp)
                 if obj:
@@ -1678,10 +1791,30 @@ def _collect_own_reduction_declared_hs(cfg: FleetConfig) -> dict[str, frozenset[
                 with _OWN_REDS_CACHE_LOCK:
                     _OWN_REDS_FILE_CACHE[fkey] = parsed
                 fcached = parsed
+            disk_entries_out[f"{fname}|{mt_ns}|{fsize}"] = {
+                rid_k: (sorted(hs_v, key=lambda h: int(h[1:])) if hs_v is not None else None)
+                for rid_k, hs_v in fcached.items()
+            }
             for rid, hyps_set in fcached.items():
                 prev = own_declared.get(rid)
                 if rid not in own_declared or (prev is None and hyps_set is not None):
                     own_declared[rid] = hyps_set
+
+        if (
+            (cache_dirty or not disk_loaded)
+            and len(done_entries) >= 25
+            and cfg.paths.claims_dir.is_dir()
+            and not is_link_or_junction(cfg.paths.claims_dir)
+            and not is_link_or_junction(disk_cache_path)
+        ):
+            try:
+                atomic_write_text(
+                    disk_cache_path,
+                    json.dumps({"v": 1, "entries": disk_entries_out}, separators=(",", ":")),
+                    mode=0o600,
+                )
+            except OSError:
+                pass
 
     with _OWN_REDS_CACHE_LOCK:
         _OWN_REDS_CACHE[cache_key] = (sig, dict(own_declared))
@@ -1925,7 +2058,7 @@ def collect_local_verified_proofs(
 
     rejected_ts: dict[str, float] = {}
     for rej_dir in (cfg.paths.handoff_raced, cfg.paths.handoff_failed):
-        for row in _scan_handoff_dir(rej_dir, "rejected"):
+        for row in _scan_handoff_dir(rej_dir, "rejected", claims_dir=cfg.paths.claims_dir):
             pid = row["problem_id"]
             rts = float(row["ts_epoch"])
             if pid not in rejected_ts or rts > rejected_ts[pid]:
@@ -1982,7 +2115,7 @@ def collect_local_verified_proofs(
         ("uploading", cfg.paths.handoff_processing),
         ("sent", cfg.paths.handoff_done),
     ):
-        for row in _scan_handoff_dir(d, stage):
+        for row in _scan_handoff_dir(d, stage, claims_dir=cfg.paths.claims_dir):
             pid = row["problem_id"]
             rts = float(row["ts_epoch"])
             if stage != "sent" and pid in rejected_ts and rts <= rejected_ts[pid]:

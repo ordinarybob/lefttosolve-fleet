@@ -449,6 +449,9 @@ def match_lean_interpolated_string(text: str, pos: int) -> int:
     return end_idx
 
 
+_SPECIAL_SCAN_RE = re.compile(r'r#|!"|--|/-|["\'«]')
+
+
 def _scan_lean_text_ex(
     text: str,
     *,
@@ -464,8 +467,17 @@ def _scan_lean_text_ex(
     unclosed_comment_line: int | None = None
     unclosed_string_line: int | None = None
     i = 0
+    find_special = _SPECIAL_SCAN_RE.search
 
     while i < n:
+        m = find_special(text, i)
+        if m is None:
+            _emit_both(stripped_out, masked_out, text[i:])
+            break
+        ms = m.start()
+        if ms > i:
+            _emit_both(stripped_out, masked_out, text[i:ms])
+            i = ms
         ch = text[i]
         if ch == "r":
             bounds = _raw_string_bounds(text, i)

@@ -3036,19 +3036,23 @@ def _latest_resume_epoch(
     for ev in events:
         if not isinstance(ev, dict):
             continue
+        kind = str(ev.get("kind") or "")
+        if kind not in ("resume", "unblock_external", "pool_cooldown_expired"):
+            continue
+        if kind == "pool_cooldown_expired":
+            if not worker:
+                continue
+            scope = str(ev.get("scope") or "").strip().lower()
+            target = str(ev.get("target") or "").strip().lower()
+            if scope == "pool":
+                if not pool_name or target != pool_name:
+                    continue
+            elif _normalize_attribution_worker(target or ev.get("worker")) != worker:
+                continue
         ts_ep = _parse_iso_epoch(ev.get("ts_epoch")) or _parse_iso_epoch(ev.get("ts"))
         if ts_ep is None or ts_ep <= after_epoch or ts_ep > up_to_epoch:
             continue
-        kind = str(ev.get("kind") or "")
-        matched = kind in ("resume", "unblock_external")
-        if not matched and worker and kind == "pool_cooldown_expired":
-            scope = str(ev.get("scope") or "").strip().lower()
-            target = str(ev.get("target") or "").strip().lower()
-            if scope == "pool" and pool_name and target == pool_name:
-                matched = True
-            elif scope != "pool" and _normalize_attribution_worker(target or ev.get("worker")) == worker:
-                matched = True
-        if matched and (latest is None or ts_ep > latest):
+        if latest is None or ts_ep > latest:
             latest = ts_ep
     return latest
 

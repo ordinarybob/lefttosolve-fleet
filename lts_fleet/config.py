@@ -591,7 +591,23 @@ def _handle_link_stat_error(path: Path, exc: OSError) -> bool:
 
 def is_link_or_junction(path: Path) -> bool:
     """Return True if `path` is a symlink or Windows NTFS junction (ignoring cloud/AppExec tags)."""
-    p = Path(path)
+    p = path if isinstance(path, Path) else Path(path)
+    if sys.platform == "win32":
+        try:
+            st = os.lstat(p)
+        except OSError as exc:
+            return _handle_link_stat_error(p, exc)
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        attrs = getattr(st, "st_file_attributes", 0)
+        if not (attrs & reparse_flag):
+            return False
+        tag = getattr(st, "st_reparse_tag", None)
+        if tag is not None:
+            return int(tag) in (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
+        win_res = _win32_get_file_attributes_reparse(p)
+        return True if win_res is None else win_res
     try:
         if p.is_symlink():
             return True
@@ -602,19 +618,6 @@ def is_link_or_junction(path: Path) -> bool:
         try:
             if isj(p):
                 return True
-        except OSError as exc:
-            return _handle_link_stat_error(p, exc)
-    elif sys.platform == "win32":
-        try:
-            st = os.lstat(p)
-            tag = getattr(st, "st_reparse_tag", None)
-            if tag is not None:
-                return int(tag) in (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
-            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-            attrs = getattr(st, "st_file_attributes", 0)
-            if bool(attrs & reparse_flag):
-                win_res = _win32_get_file_attributes_reparse(p)
-                return True if win_res is None else win_res
         except OSError as exc:
             return _handle_link_stat_error(p, exc)
     return False

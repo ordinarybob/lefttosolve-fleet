@@ -628,10 +628,38 @@
     toggleHidden("ov-boot-loader", true);
   }
 
+  let _lastOverviewCacheWriteTs = 0;
+  let _lastOverviewCacheWs = "";
+
+  function _clearOverviewCache(includeLocal = true) {
+    safeStorageRemove(window.sessionStorage, OVERVIEW_CACHE_KEY);
+    if (includeLocal) {
+      safeStorageRemove(window.localStorage, OVERVIEW_CACHE_KEY);
+    }
+    _lastOverviewCacheWriteTs = 0;
+    _lastOverviewCacheWs = "";
+  }
+
   function saveOverviewCache(data) {
     if (!data || typeof data !== "object") return;
+    const now = Date.now();
+    const ws = String(data.workspace_root || "").trim();
+    if (ws && ws === _lastOverviewCacheWs && (now - _lastOverviewCacheWriteTs) < 10000) {
+      return;
+    }
     try {
-      const raw = JSON.stringify({ ts: Date.now(), data });
+      const compact = Object.assign({}, data);
+      if (compact.audit && typeof compact.audit === "object" && compact.audit.hygiene) {
+        const auditCopy = Object.assign({}, compact.audit);
+        delete auditCopy.hygiene;
+        compact.audit = auditCopy;
+      }
+      const raw = JSON.stringify({ ts: now, data: compact });
+      if (raw.length <= 1500000) {
+        safeStorageSet(window.localStorage, OVERVIEW_CACHE_KEY, raw);
+        _lastOverviewCacheWriteTs = now;
+        _lastOverviewCacheWs = ws;
+      }
       if (raw.length <= 300000) {
         safeStorageSet(window.sessionStorage, OVERVIEW_CACHE_KEY, raw);
       }
@@ -642,11 +670,13 @@
 
   function tryHydrateCachedOverview(expectedWorkspace = "") {
     try {
-      const raw = safeStorageGet(window.sessionStorage, OVERVIEW_CACHE_KEY);
+      const raw =
+        safeStorageGet(window.localStorage, OVERVIEW_CACHE_KEY) ||
+        safeStorageGet(window.sessionStorage, OVERVIEW_CACHE_KEY);
       if (!raw) return false;
       const parsed = JSON.parse(raw);
       if (!parsed || !parsed.data || typeof parsed.data !== "object") return false;
-      if (Date.now() - Number(parsed.ts || 0) > 10 * 60 * 1000) return false;
+      if (Date.now() - Number(parsed.ts || 0) > 24 * 60 * 60 * 1000) return false;
       const cachedWs = String(parsed.data.workspace_root || "").trim();
       const wantWs = String(expectedWorkspace || "").trim();
       if (wantWs && (!cachedWs || cachedWs.toLowerCase() !== wantWs.toLowerCase())) {
@@ -2344,7 +2374,7 @@
     state.allOverviewLayoutPref = null;
     safeStorageRemove(window.localStorage, "lts_overview_harness_view");
     state.bootInitialized = null;
-    safeStorageRemove(window.sessionStorage, OVERVIEW_CACHE_KEY);
+    _clearOverviewCache(true);
     state.prompts = null;
     state.settings = null;
     state.settingsPools = [];
@@ -3570,18 +3600,20 @@
     toggleHidden("topbar-solver-graph-wrap", !isInit);
     if (isInit && !_sgPreloaded) {
       _sgPreloaded = true;
-      if (
-        window.LtsSolverGraph &&
-        typeof window.LtsSolverGraph.loadIndex === "function"
-      ) {
-        try {
-          Promise.resolve(
-            window.LtsSolverGraph.loadIndex({ silent: true, autoSelect: false })
-          ).catch(() => {});
-        } catch (_e) {
-          // Ignore lazy preload errors
+      setTimeout(() => {
+        if (
+          window.LtsSolverGraph &&
+          typeof window.LtsSolverGraph.loadIndex === "function"
+        ) {
+          try {
+            Promise.resolve(
+              window.LtsSolverGraph.loadIndex({ silent: true, autoSelect: false })
+            ).catch(() => {});
+          } catch (_e) {
+            // Ignore lazy preload errors
+          }
         }
-      }
+      }, 800);
     }
     toggleHidden("settings-uninit-banner", Boolean(data.has_config));
     toggleHidden("overview-paused-banner", !isPaused);
@@ -21738,6 +21770,7 @@
     bindEvents();
     initHelpPopovers();
     initCrossTabSync();
+    tryHydrateCachedOverview();
 
     window.addEventListener("pagehide", () => {
       flushPendingUiPrefs({ keepalive: true });

@@ -170,6 +170,7 @@ probe_host = _orig_probe_host
 _ORIG_UP_FLEET = up_fleet
 _ORIG_START_POOL_WORKERS = start_pool_workers
 _ORIG_START_HARNESS_OVERSEER = start_harness_overseer
+_ORIG_DISCOVER_HARNESS_MODELS = discover_harness_models
 
 
 def _maybe_ensure_shared_mcp(cfg: FleetConfig) -> None:
@@ -2662,6 +2663,13 @@ class FleetService:
         self._backend_health_cache: tuple[str, float, dict[str, Any]] | None = None
         self._cargo_ready_lock = threading.Lock()
         self._cargo_ready_cache: dict[str, tuple[float, int, bool, dict[str, Any]]] = {}
+        self._cargo_ready_inflight: set[tuple[str, int, bool]] = set()
+        self._harness_models_lock = threading.Lock()
+        self._harness_models_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._harness_models_inflight: set[str] = set()
+        self._audit_swr_lock = threading.Lock()
+        self._audit_swr_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+        self._audit_swr_inflight: set[tuple[str, int]] = set()
         self._profile_lock = threading.Lock()
         self._profile_threads: dict[tuple[str, str], threading.Thread] = {}
         self._profile_flights: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2924,7 +2932,84 @@ class FleetService:
             "share_prompt_min_items": int(cp.get("share_prompt_min_items", 3) or 3),
         }
 
-    def _get_cargo_ready_cached(self, cfg: FleetConfig, settings: dict[str, Any]) -> dict[str, Any]:
+    def _get_harness_models_fast(
+        self,
+        cfg: FleetConfig,
+        *,
+        non_blocking: bool = False,
+    ) -> dict[str, Any]:
+        """Return cached/disk-cached harness model catalogs without blocking launch on `agy models`."""
+        if not non_blocking or discover_harness_models is not _ORIG_DISCOVER_HARNESS_MODELS:
+            return discover_harness_models(cfg)
+
+        ws_key = _norm_ws_key(cfg.paths.root)
+        now_m = time.monotonic()
+        disk_path = cfg.paths.claims_dir / ".harness_models_cache.json"
+        cached_val: dict[str, Any] | None = None
+        is_fresh = False
+
+        with self._harness_models_lock:
+            mem = self._harness_models_cache.get(ws_key)
+            if mem is not None:
+                cached_val = copy.deepcopy(mem[1])
+                is_fresh = (now_m - mem[0]) < 120.0
+
+        if cached_val is None and disk_path.is_file() and not is_link_or_junction(disk_path):
+            try:
+                raw_disk = json.loads(disk_path.read_text(encoding="utf-8-sig"), parse_constant=_reject_json_constant)
+                if isinstance(raw_disk, dict) and isinstance(raw_disk.get("catalog"), dict):
+                    cached_val = raw_disk["catalog"]
+                    with self._harness_models_lock:
+                        self._harness_models_cache.setdefault(ws_key, (0.0, copy.deepcopy(cached_val)))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+                pass
+
+        if not is_fresh and not self._shutdown_event.is_set():
+            should_spawn = False
+            with self._harness_models_lock:
+                if ws_key not in self._harness_models_inflight:
+                    self._harness_models_inflight.add(ws_key)
+                    should_spawn = True
+            if should_spawn:
+                def _refresh_models() -> None:
+                    try:
+                        fresh = discover_harness_models(cfg)
+                        with self._harness_models_lock:
+                            self._harness_models_cache[ws_key] = (time.monotonic(), copy.deepcopy(fresh))
+                        if (
+                            not self._shutdown_event.is_set()
+                            and cfg.paths.handoff_done.is_dir()
+                            and cfg.paths.claims_dir.is_dir()
+                            and not is_link_or_junction(cfg.paths.claims_dir)
+                            and not is_link_or_junction(disk_path)
+                        ):
+                            try:
+                                atomic_write_text(
+                                    disk_path,
+                                    json.dumps({"ts": time.time(), "catalog": fresh}, separators=(",", ":")),
+                                    mode=0o600,
+                                )
+                            except OSError:
+                                pass
+                    except Exception:
+                        pass
+                    finally:
+                        with self._harness_models_lock:
+                            self._harness_models_inflight.discard(ws_key)
+
+                threading.Thread(target=_refresh_models, name="lts-models-swr", daemon=True).start()
+
+        if cached_val is not None:
+            return cached_val
+        return {}
+
+    def _get_cargo_ready_cached(
+        self,
+        cfg: FleetConfig,
+        settings: dict[str, Any],
+        *,
+        non_blocking: bool = False,
+    ) -> dict[str, Any]:
         enabled = bool(settings.get("share_prompt_enabled", True))
         try:
             min_items = max(1, int(settings.get("share_prompt_min_items", 3) or 3))
@@ -2939,15 +3024,59 @@ class FleetService:
             }
         ws_key = _norm_ws_key(cfg.paths.root)
         now_m = time.monotonic()
+        cached_summary: dict[str, Any] | None = None
         with self._cargo_ready_lock:
             cached = self._cargo_ready_cache.get(ws_key)
             if (
                 cached is not None
-                and (now_m - cached[0]) < 60.0
                 and cached[1] == min_items
                 and cached[2] == enabled
             ):
-                return copy.deepcopy(cached[3])
+                if (now_m - cached[0]) < 60.0:
+                    return copy.deepcopy(cached[3])
+                cached_summary = copy.deepcopy(cached[3])
+
+        if non_blocking:
+            flight_key = (ws_key, min_items, enabled)
+            should_spawn = False
+            if not self._shutdown_event.is_set():
+                with self._cargo_ready_lock:
+                    if flight_key not in self._cargo_ready_inflight:
+                        self._cargo_ready_inflight.add(flight_key)
+                        should_spawn = True
+            if should_spawn:
+                def _refresh_cargo() -> None:
+                    try:
+                        from .cargo_pack import compute_cargo_ready_summary
+
+                        summary = compute_cargo_ready_summary(
+                            cfg.paths.root,
+                            min_items=min_items,
+                            enabled=enabled,
+                            cfg=cfg,
+                        )
+                    except Exception:
+                        summary = {
+                            "enabled": enabled,
+                            "ready": False,
+                            "candidate_count": 0,
+                            "min_items": min_items,
+                        }
+                    with self._cargo_ready_lock:
+                        self._cargo_ready_cache[ws_key] = (time.monotonic(), min_items, enabled, copy.deepcopy(summary))
+                        self._cargo_ready_inflight.discard(flight_key)
+
+                threading.Thread(target=_refresh_cargo, name="lts-cargo-swr", daemon=True).start()
+            if cached_summary is not None:
+                return cached_summary
+            return {
+                "enabled": enabled,
+                "ready": False,
+                "candidate_count": 0,
+                "min_items": min_items,
+                "pending": True,
+            }
+
         try:
             from .cargo_pack import compute_cargo_ready_summary
 
@@ -3099,8 +3228,8 @@ class FleetService:
             "last_auto_recovery_error": self._last_auto_recovery_error,
             "armada": self._safe_armada_summary(cfg),
             "cargo_pack_settings": cargo_pack_settings,
-            "harness_models": discover_harness_models(cfg),
-            "cargo_ready": self._get_cargo_ready_cached(cfg, cargo_pack_settings),
+            "harness_models": self._get_harness_models_fast(cfg, non_blocking=True),
+            "cargo_ready": self._get_cargo_ready_cached(cfg, cargo_pack_settings, non_blocking=True),
         }
 
     def browse_workspace_directory(self, initial_dir: str = "", *, title: str = "") -> dict[str, Any]:
@@ -4001,13 +4130,26 @@ class FleetService:
         snap = _probe_host_snapshot(max_age_sec=2.0)
         budget = compute_budget(cfg.aggressiveness, host=snap, overrides=cfg.data.get("resources"))
 
-        # Inspect hygiene snapshot strictly read-only; reuse only if fresh and config/halt/cooldowns match
+        # Inspect hygiene snapshot + in-memory SWR audit cache strictly read-only.
         now_ep = time.time()
+        ws_key_ov = _norm_ws_key(cfg.paths.root)
+        swr_key = (ws_key_ov, win)
         snap_any = read_hygiene_snapshot(
             cfg,
             max_age_sec=86400.0 * 365.0,
             expected_window_minutes=win,
         )
+        with self._audit_swr_lock:
+            swr_entry = self._audit_swr_cache.get(swr_key)
+        if swr_entry is not None:
+            swr_ts, swr_audit = swr_entry
+            disk_ts_probe = 0.0
+            if isinstance(snap_any, dict):
+                rts = snap_any.get("ts_epoch")
+                if _is_real_num(rts) and math.isfinite(float(rts)):
+                    disk_ts_probe = float(rts)
+            if swr_ts >= disk_ts_probe:
+                snap_any = swr_audit
         snap_ts_epoch: float | None = None
         snapshot_age_sec: float | None = None
         snap_file_mtime: float | None = None
@@ -4017,6 +4159,8 @@ class FleetService:
                 snap_file_mtime = sp.stat().st_mtime
         except OSError:
             snap_file_mtime = None
+        if swr_entry is not None and snap_any is swr_entry[1]:
+            snap_file_mtime = float(swr_entry[0])
         if isinstance(snap_any, dict):
             raw_ts = snap_any.get("ts_epoch")
             if raw_ts is None and isinstance(snap_any.get("hygiene"), dict):
@@ -4042,11 +4186,11 @@ class FleetService:
         ).strip().lower() or "local"
 
         snap_valid = False
+        snap_age_stale = False
         if (
             isinstance(snap_any, dict)
             and snapshot_age_sec is not None
             and snap_ts_epoch is not None
-            and snapshot_age_sec < _HYGIENE_SNAPSHOT_FRESH_SEC
             and "workers" in snap_any
             and "fleet_flags" in snap_any
             and int(snap_any.get("window_minutes", 20) or 20) == win
@@ -4097,7 +4241,9 @@ class FleetService:
             snap_pool_cds = sorted(str(k) for k in (snap_cds.get("pools") or {}).keys()) if isinstance(snap_cds.get("pools"), dict) else []
             live_pool_cds = sorted(str(k) for k in (cooldowns.get("pools") or {}).keys()) if isinstance(cooldowns.get("pools"), dict) else []
             cooldowns_changed = (snap_cooling_ids != live_cooling_ids) or (snap_pool_cds != live_pool_cds)
-            snap_valid = not (cfg_changed or halt_changed or cooldowns_changed)
+            if not (cfg_changed or halt_changed or cooldowns_changed):
+                snap_valid = True
+                snap_age_stale = snapshot_age_sec >= _HYGIENE_SNAPSHOT_FRESH_SEC
 
         snap_hyg = (
             snap_any.get("hygiene")
@@ -4196,6 +4342,32 @@ class FleetService:
 
         if audit is None:
             audit = run_audit(cfg, window_minutes=win, host=snap, read_only=True)
+        elif snap_age_stale and not self._shutdown_event.is_set():
+            audit["audit_stale"] = True
+            should_swr = False
+            with self._audit_swr_lock:
+                if swr_key not in self._audit_swr_inflight:
+                    self._audit_swr_inflight.add(swr_key)
+                    should_swr = True
+            if should_swr:
+                cfg_swr = cfg
+                snap_swr = snap
+                def _refresh_audit_swr() -> None:
+                    try:
+                        fresh_audit = run_audit(cfg_swr, window_minutes=win, host=snap_swr, read_only=True)
+                        if isinstance(fresh_audit, dict):
+                            fresh_ts = time.time()
+                            fresh_audit["ts_epoch"] = fresh_ts
+                            fresh_audit["window_minutes"] = win
+                            with self._audit_swr_lock:
+                                self._audit_swr_cache[swr_key] = (fresh_ts, fresh_audit)
+                    except Exception:
+                        pass
+                    finally:
+                        with self._audit_swr_lock:
+                            self._audit_swr_inflight.discard(swr_key)
+
+                threading.Thread(target=_refresh_audit_swr, name="lts-audit-swr", daemon=True).start()
 
         gate_snap = audit.pop("compile_gate_snapshot", None)
         if used_snapshot or not isinstance(gate_snap, dict):
@@ -4541,8 +4713,12 @@ class FleetService:
             "enabled": hyg_enabled,
             "running": hyg_running,
             "snapshot_age_sec": snapshot_age_sec if snap_valid else None,
-            "status": hyg_status,
-            "stale": (hyg_status == "stale") or (hyg_running and not snap_valid and snapshot_age_sec is not None),
+            "status": (
+                "disabled"
+                if (not hyg_enabled and not hyg_running)
+                else ("stale" if (hyg_running and snap_age_stale) else hyg_status)
+            ),
+            "stale": (hyg_status == "stale") or (hyg_running and (snap_age_stale or (not snap_valid and snapshot_age_sec is not None))),
             "used_snapshot": used_snapshot,
             "last_tick_ts": hyg_last_ts,
             "last_tick_errors": last_tick_errors,
@@ -4655,8 +4831,8 @@ class FleetService:
             },
             "armada": self._safe_armada_summary(cfg),
             "cargo_pack_settings": cargo_pack_settings,
-            "harness_models": discover_harness_models(cfg),
-            "cargo_ready": self._get_cargo_ready_cached(cfg, cargo_pack_settings),
+            "harness_models": self._get_harness_models_fast(cfg, non_blocking=True),
+            "cargo_ready": self._get_cargo_ready_cached(cfg, cargo_pack_settings, non_blocking=True),
         }
 
     def get_tray_snapshot(self) -> dict[str, Any]:
