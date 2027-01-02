@@ -1730,6 +1730,7 @@ body::before {
 .critic-strip.is-yellow { border-left-color: var(--warn); }
 .critic-strip.is-green { border-left-color: var(--ok); }
 .critic-strip.is-pending { border-left-color: var(--border-strong, var(--text-muted)); }
+#ov-card-health .critic-strip { margin-bottom: 0; }
 .critic-strip-head {
   display: flex;
   align-items: center;
@@ -3521,7 +3522,12 @@ code {
   margin-top: 7px;
 }
 .ov-center-col .feed-list {
-  max-height: 142px;
+  max-height: 180px;
+}
+.ov-win.has-custom-height .feed-list {
+  max-height: none;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 .ov-center-col .feed-item {
   padding: 5px 2px;
@@ -3856,7 +3862,8 @@ body:not(.ov-boot-pending) #ov-boot-loader {
   width: 100%;
 }
 
-.ov-deck-hero-row {
+.ov-deck-hero-row,
+.ov-deck-activity-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
@@ -3946,6 +3953,7 @@ body:not(.ov-boot-pending) #ov-boot-loader {
   overflow: visible;
 }
 #ov-live-content.is-free-canvas .ov-deck-hero-row,
+#ov-live-content.is-free-canvas .ov-deck-activity-row,
 #ov-live-content.is-free-canvas .ov-deck-mid-grid,
 #ov-live-content.is-free-canvas .ov-deck-col {
   display: contents;
@@ -4329,6 +4337,7 @@ body.is-resizing-win * {
 
 @media (max-width: 960px) {
   .ov-deck-hero-row,
+  .ov-deck-activity-row,
   .ov-deck-mid-grid {
     grid-template-columns: 1fr;
   }

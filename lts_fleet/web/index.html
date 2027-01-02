@@ -375,16 +375,16 @@
             </div>
 
             <div class="ov-deck-col">
-          <!-- Window 4: Proofs & Background Services -->
+          <!-- Window 4a: Proofs -->
           <article class="card ov-win" id="ov-card-pipeline" data-win-id="pipeline" data-default-span="6">
             <div class="card-head" data-win-drag-handle="pipeline">
               <div>
                 <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
-                <h2 class="card-title label-with-help">Proofs &amp; Background Services<button type="button" class="help-tip" data-help-title="Proofs &amp; Background Services" data-help="Top row tracks local handoff bundles (Completed Bundles, To Verify, Checking, Solved Elsewhere, Failed). Bottom strip tracks Site Receipts — individual proof files accepted or rejected on lefttosolve.com." aria-label="Explain Proofs & Background Services">?</button></h2>
+                <h2 class="card-title label-with-help">Proofs<button type="button" class="help-tip" data-help-title="Proofs" data-help="Top row tracks local handoff bundles (Completed Bundles, To Verify, Checking, Solved Elsewhere, Failed). Bottom strip tracks Site Receipts — individual proof files accepted or rejected on lefttosolve.com." aria-label="Explain Proofs">?</button></h2>
                 <p class="card-subtitle"><span id="ov-sub-mode">Fast signed upload</span></p>
               </div>
               <div class="win-head-actions">
-                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="pipeline" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Proofs &amp; Background Services">&#9662;</button>
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="pipeline" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Proofs">&#9662;</button>
               </div>
             </div>
             <div class="ov-win-body">
@@ -402,23 +402,40 @@
               <div><span class="kv-k">Rejected</span><span class="kv-v mono" id="ov-site-rejected">0</span></div>
               <div><span class="kv-k">Ready to Send</span><span class="kv-v mono" id="ov-batch-queue">0 queued</span></div>
             </div>
+            </div>
+            <div class="win-resize-handle win-resize-n" data-win-resize="pipeline" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Proofs top edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-nw" data-win-resize="pipeline" data-resize-dir="nw" role="separator" aria-label="Resize Proofs top-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-ne" data-win-resize="pipeline" data-resize-dir="ne" role="separator" aria-label="Resize Proofs top-right corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="pipeline" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Proofs left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="pipeline" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Proofs right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="pipeline" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Proofs height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="pipeline" data-resize-dir="sw" role="separator" aria-label="Resize Proofs bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="pipeline" data-resize-dir="se" role="separator" aria-label="Resize Proofs bottom-right corner" tabindex="0"></div>
+          </article>
 
-            <div class="daemon-section">
-              <div class="subhead-row">
-                <span class="metric-label">Background Services</span>
-                <span class="muted small" id="ov-refresher-age">Problem list not fetched yet</span>
+          <!-- Window 4b: Background Services -->
+          <article class="card ov-win" id="ov-card-services" data-win-id="services" data-default-span="6">
+            <div class="card-head" data-win-drag-handle="services">
+              <div>
+                <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
+                <h2 class="card-title label-with-help">Background Services<button type="button" class="help-tip" data-help-title="Background Services" data-help="Live status and logs for the fleet's background daemons: Problem Refresher, Proof Submitters, Health Monitor, and Shared MCP Server." aria-label="Explain Background Services">?</button></h2>
+                <p class="card-subtitle"><span id="ov-refresher-age">Problem list not fetched yet</span></p>
               </div>
+              <div class="win-head-actions">
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="services" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Background Services">&#9662;</button>
+              </div>
+            </div>
+            <div class="ov-win-body">
               <div class="daemon-list" id="ov-daemon-list"></div>
             </div>
-            </div>
-            <div class="win-resize-handle win-resize-n" data-win-resize="pipeline" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Proofs &amp; Background Services top edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-nw" data-win-resize="pipeline" data-resize-dir="nw" role="separator" aria-label="Resize Proofs &amp; Background Services top-left corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-ne" data-win-resize="pipeline" data-resize-dir="ne" role="separator" aria-label="Resize Proofs &amp; Background Services top-right corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-w" data-win-resize="pipeline" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Proofs &amp; Background Services left edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-e" data-win-resize="pipeline" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Proofs &amp; Background Services right edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-s" data-win-resize="pipeline" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Proofs &amp; Background Services height" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-sw" data-win-resize="pipeline" data-resize-dir="sw" role="separator" aria-label="Resize Proofs &amp; Background Services bottom-left corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-se" data-win-resize="pipeline" data-resize-dir="se" role="separator" aria-label="Resize Proofs &amp; Background Services bottom-right corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-n" data-win-resize="services" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Background Services top edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-nw" data-win-resize="services" data-resize-dir="nw" role="separator" aria-label="Resize Background Services top-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-ne" data-win-resize="services" data-resize-dir="ne" role="separator" aria-label="Resize Background Services top-right corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="services" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Background Services left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="services" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Background Services right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="services" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Background Services height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="services" data-resize-dir="sw" role="separator" aria-label="Resize Background Services bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="services" data-resize-dir="se" role="separator" aria-label="Resize Background Services bottom-right corner" tabindex="0"></div>
           </article>
             </div>
           </div>
@@ -448,46 +465,82 @@
             <div class="win-resize-handle win-resize-se" data-win-resize="armada" data-resize-dir="se" role="separator" aria-label="Resize Armada Nodes bottom-right corner" tabindex="0"></div>
           </article>
 
-          <!-- Window 7: Health & Recent Activity -->
+          <!-- Window 7a: Health & Blind Critic -->
           <article class="card ov-win" id="ov-card-health" data-win-id="health" data-default-span="12">
             <div class="card-head card-head-inline" data-win-drag-handle="health">
               <div class="card-head-main">
                 <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
-                <h2 class="card-title label-with-help">Health &amp; Recent Activity<button type="button" class="help-tip" data-help-title="Health & Recent Activity" data-help="Shows fleet alerts, automated background events, and recent proof uploads. Copy the Overseer prompt when you want an AI supervisor checking proofs and stuck loops." aria-label="Explain Health & Recent Activity">?</button></h2>
+                <h2 class="card-title label-with-help">Health &amp; Blind Critic<button type="button" class="help-tip" data-help-title="Health & Blind Critic" data-help="Shows live Health Monitor status, fleet alerts, and independent Blind Critic quality audits." aria-label="Explain Health & Blind Critic">?</button></h2>
                 <span class="badge badge-muted" id="ov-hygiene-status">Health Monitor: --</span>
                 <div class="flags-row flags-row-inline" id="ov-fleet-flags"></div>
               </div>
               <div class="btn-row win-head-actions">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-overseer-quick">Copy Overseer Prompt</button>
-                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="health" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Health &amp; Recent Activity">&#9662;</button>
+                <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="health" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Health &amp; Blind Critic">&#9662;</button>
               </div>
             </div>
             <div class="ov-win-body">
-            <div class="critic-strip hidden" id="ov-critic-strip"></div>
-            <div class="grid-2 compact-gap">
-              <div>
-                <div class="subhead-row">
-                  <span class="metric-label">Recent Activity</span>
+              <div class="critic-strip hidden" id="ov-critic-strip"></div>
+            </div>
+            <div class="win-resize-handle win-resize-n" data-win-resize="health" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Health &amp; Blind Critic top edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-nw" data-win-resize="health" data-resize-dir="nw" role="separator" aria-label="Resize Health &amp; Blind Critic top-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-ne" data-win-resize="health" data-resize-dir="ne" role="separator" aria-label="Resize Health &amp; Blind Critic top-right corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-w" data-win-resize="health" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Health &amp; Blind Critic left edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-e" data-win-resize="health" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Health &amp; Blind Critic right edge" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-s" data-win-resize="health" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Health &amp; Blind Critic height" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-sw" data-win-resize="health" data-resize-dir="sw" role="separator" aria-label="Resize Health &amp; Blind Critic bottom-left corner" tabindex="0"></div>
+            <div class="win-resize-handle win-resize-se" data-win-resize="health" data-resize-dir="se" role="separator" aria-label="Resize Health &amp; Blind Critic bottom-right corner" tabindex="0"></div>
+          </article>
+
+          <div class="ov-deck-activity-row">
+            <!-- Window 7b: Recent Activity -->
+            <article class="card ov-win" id="ov-card-activity" data-win-id="activity" data-default-span="6">
+              <div class="card-head card-head-inline" data-win-drag-handle="activity">
+                <div class="card-head-main">
+                  <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
+                  <h2 class="card-title label-with-help">Recent Activity<button type="button" class="help-tip" data-help-title="Recent Activity" data-help="Live stream of health monitor checks, partial proof saves, advisories, and fleet events." aria-label="Explain Recent Activity">?</button></h2>
                 </div>
+                <div class="btn-row win-head-actions">
+                  <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="activity" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Recent Activity">&#9662;</button>
+                </div>
+              </div>
+              <div class="ov-win-body">
                 <div class="feed-list" id="ov-feed-list"></div>
               </div>
-              <div>
-                <div class="subhead-row">
-                  <span class="metric-label">Recent Uploads</span>
+              <div class="win-resize-handle win-resize-n" data-win-resize="activity" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Recent Activity top edge" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-nw" data-win-resize="activity" data-resize-dir="nw" role="separator" aria-label="Resize Recent Activity top-left corner" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-ne" data-win-resize="activity" data-resize-dir="ne" role="separator" aria-label="Resize Recent Activity top-right corner" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-w" data-win-resize="activity" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Recent Activity left edge" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-e" data-win-resize="activity" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Recent Activity right edge" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-s" data-win-resize="activity" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Recent Activity height" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-sw" data-win-resize="activity" data-resize-dir="sw" role="separator" aria-label="Resize Recent Activity bottom-left corner" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-se" data-win-resize="activity" data-resize-dir="se" role="separator" aria-label="Resize Recent Activity bottom-right corner" tabindex="0"></div>
+            </article>
+
+            <!-- Window 7c: Recent Uploads -->
+            <article class="card ov-win" id="ov-card-uploads" data-win-id="uploads" data-default-span="6">
+              <div class="card-head card-head-inline" data-win-drag-handle="uploads">
+                <div class="card-head-main">
+                  <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
+                  <h2 class="card-title label-with-help">Recent Uploads<button type="button" class="help-tip" data-help-title="Recent Uploads" data-help="Recent proof submission outcomes, batch upload status, raced checks, and site upload cap notices." aria-label="Explain Recent Uploads">?</button></h2>
                 </div>
+                <div class="btn-row win-head-actions">
+                  <button type="button" class="win-collapse-btn js-win-collapse" data-collapse-win="uploads" aria-expanded="true" title="Collapse or expand window" aria-label="Collapse Recent Uploads">&#9662;</button>
+                </div>
+              </div>
+              <div class="ov-win-body">
                 <div class="feed-list" id="ov-results-list"></div>
               </div>
-            </div>
-            </div>
-            <div class="win-resize-handle win-resize-n" data-win-resize="health" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Health &amp; Recent Activity top edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-nw" data-win-resize="health" data-resize-dir="nw" role="separator" aria-label="Resize Health &amp; Recent Activity top-left corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-ne" data-win-resize="health" data-resize-dir="ne" role="separator" aria-label="Resize Health &amp; Recent Activity top-right corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-w" data-win-resize="health" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Health &amp; Recent Activity left edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-e" data-win-resize="health" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Health &amp; Recent Activity right edge" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-s" data-win-resize="health" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Health &amp; Recent Activity height" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-sw" data-win-resize="health" data-resize-dir="sw" role="separator" aria-label="Resize Health &amp; Recent Activity bottom-left corner" tabindex="0"></div>
-            <div class="win-resize-handle win-resize-se" data-win-resize="health" data-resize-dir="se" role="separator" aria-label="Resize Health &amp; Recent Activity bottom-right corner" tabindex="0"></div>
-          </article>
+              <div class="win-resize-handle win-resize-n" data-win-resize="uploads" data-resize-dir="n" role="separator" aria-orientation="horizontal" aria-label="Resize Recent Uploads top edge" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-nw" data-win-resize="uploads" data-resize-dir="nw" role="separator" aria-label="Resize Recent Uploads top-left corner" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-ne" data-win-resize="uploads" data-resize-dir="ne" role="separator" aria-label="Resize Recent Uploads top-right corner" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-w" data-win-resize="uploads" data-resize-dir="w" role="separator" aria-orientation="vertical" aria-label="Resize Recent Uploads left edge" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-e" data-win-resize="uploads" data-resize-dir="e" role="separator" aria-orientation="vertical" aria-label="Resize Recent Uploads right edge" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-s" data-win-resize="uploads" data-resize-dir="s" role="separator" aria-orientation="horizontal" aria-label="Resize Recent Uploads height" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-sw" data-win-resize="uploads" data-resize-dir="sw" role="separator" aria-label="Resize Recent Uploads bottom-left corner" tabindex="0"></div>
+              <div class="win-resize-handle win-resize-se" data-win-resize="uploads" data-resize-dir="se" role="separator" aria-label="Resize Recent Uploads bottom-right corner" tabindex="0"></div>
+            </article>
+          </div>
 
           <!-- Window 6: Problem Solvers -->
           <article class="card ov-win" id="ov-card-solvers" data-win-id="solvers" data-default-span="12">

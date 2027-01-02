@@ -1091,6 +1091,27 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                 self.assertEqual(reset_res["ui_prefs"]["overview_layout"], {})
                 self.assertEqual(reset_res["ui_prefs"]["saved_overview_layout"], sl)
 
+                split_res = svc.save_ui_prefs(
+                    {
+                        "overview_layout": {
+                            "mode": "free",
+                            "windows": {
+                                "services": {"x": 1259, "y": 384, "w": 735, "h": 330, "z": 60},
+                                "activity": {"x": 516, "y": 1004, "w": 734, "h": 200, "z": 75},
+                                "uploads": {"x": 1262, "y": 1004, "w": 734, "h": 200, "z": 76},
+                            },
+                            "collapsed": {"services": True, "activity": False, "uploads": True},
+                        }
+                    }
+                )
+                self.assertTrue(split_res["ok"])
+                ov_split = split_res["ui_prefs"]["overview_layout"]
+                self.assertEqual(set(ov_split["windows"].keys()), {"services", "activity", "uploads"})
+                self.assertEqual(
+                    ov_split["collapsed"],
+                    {"services": True, "activity": False, "uploads": True},
+                )
+
     def test_settings_roundtrip_preserves_windows_ssh_key_path_and_blocks_redacted_placeholder(self) -> None:
         from unittest import mock
         from lts_fleet.config import REDACTED_SENTINEL, redact_text_secrets

@@ -2405,9 +2405,12 @@ _VALID_OVERVIEW_WIN_IDS: tuple[str, ...] = (
     "hero-external",
     "resources",
     "pipeline",
+    "services",
     "pools",
     "solvers",
     "health",
+    "activity",
+    "uploads",
     "armada",
 )
 _VALID_ALL_OVERVIEW_WINS: tuple[str, ...] = (

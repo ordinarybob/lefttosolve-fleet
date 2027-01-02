@@ -5220,8 +5220,11 @@
     "resources",
     "pools",
     "pipeline",
+    "services",
     "armada",
     "health",
+    "activity",
+    "uploads",
     "solvers",
   ];
   const ALL_OVERVIEW_WINS = [...DEFAULT_OVERVIEW_ORDER, "rail-overseers", "rail-solvers"];
@@ -5769,6 +5772,127 @@
     let maxBottom = 0;
     if (isFree) {
       const wins = Object.assign({}, layout.windows || {});
+      // Split-window inheritance: seamlessly split legacy bundled cards inside their exact footprint
+      if (wins.pipeline && !wins.services && isOverviewWindowVisible(getOverviewWindowEl("services"))) {
+        const p = wins.pipeline;
+        const pz = Number(p.z) || 2;
+        if (p.h !== null && p.h !== undefined && Number.isFinite(Number(p.h)) && Number(p.h) >= 300) {
+          const proofH = Math.min(200, Math.max(168, Math.round(Number(p.h) * 0.37)));
+          const servicesH = Math.max(CANVAS_MIN_H, Number(p.h) - proofH - CANVAS_SNAP_GAP);
+          wins.pipeline = clampWinGeom("pipeline", { x: p.x, y: p.y, w: p.w, h: proofH, z: pz });
+          wins.services = clampWinGeom("services", {
+            x: p.x,
+            y: p.y + proofH + CANVAS_SNAP_GAP,
+            w: p.w,
+            h: servicesH,
+            z: Math.min(1000, pz + 1),
+          });
+        } else {
+          wins.services = clampWinGeom("services", {
+            x: p.x,
+            y: p.y + (Number(p.h) || 190) + CANVAS_SNAP_GAP,
+            w: p.w,
+            h: null,
+            z: Math.min(1000, pz + 1),
+          });
+        }
+      }
+      const needAct = !wins.activity && isOverviewWindowVisible(getOverviewWindowEl("activity"));
+      const needUpl = !wins.uploads && isOverviewWindowVisible(getOverviewWindowEl("uploads"));
+      if (wins.health && (needAct || needUpl) && !wins.activity && !wins.uploads) {
+        const h = wins.health;
+        const hz = Number(h.z) || 2;
+        const canSide = Number(h.w) >= CANVAS_CENTER_MIN_W * 2 + CANVAS_SNAP_GAP;
+        const halfW = Math.floor((Number(h.w) - CANVAS_SNAP_GAP) / 2);
+        const rightW = Number(h.w) - halfW - CANVAS_SNAP_GAP;
+        if (h.h !== null && h.h !== undefined && Number.isFinite(Number(h.h)) && Number(h.h) >= 340) {
+          const topH = Math.max(210, Math.round((Number(h.h) - CANVAS_SNAP_GAP) * 0.57));
+          const botH = Math.max(CANVAS_MIN_H, Number(h.h) - topH - CANVAS_SNAP_GAP);
+          const botY = h.y + topH + CANVAS_SNAP_GAP;
+          wins.health = clampWinGeom("health", { x: h.x, y: h.y, w: h.w, h: topH, z: hz });
+          if (canSide) {
+            if (needAct) {
+              wins.activity = clampWinGeom("activity", {
+                x: h.x,
+                y: botY,
+                w: halfW,
+                h: botH,
+                z: Math.min(1000, hz + 1),
+              });
+            }
+            if (needUpl) {
+              wins.uploads = clampWinGeom("uploads", {
+                x: h.x + halfW + CANVAS_SNAP_GAP,
+                y: botY,
+                w: rightW,
+                h: botH,
+                z: Math.min(1000, hz + 2),
+              });
+            }
+          } else {
+            const stackH = Math.max(CANVAS_MIN_H, Math.round((botH - CANVAS_SNAP_GAP) / 2));
+            if (needAct) {
+              wins.activity = clampWinGeom("activity", {
+                x: h.x,
+                y: botY,
+                w: h.w,
+                h: stackH,
+                z: Math.min(1000, hz + 1),
+              });
+            }
+            if (needUpl) {
+              wins.uploads = clampWinGeom("uploads", {
+                x: h.x,
+                y: botY + (needAct ? stackH + CANVAS_SNAP_GAP : 0),
+                w: h.w,
+                h: stackH,
+                z: Math.min(1000, hz + 2),
+              });
+            }
+          }
+        } else {
+          const botY = h.y + (Number(h.h) || 260) + CANVAS_SNAP_GAP;
+          if (canSide) {
+            if (needAct) {
+              wins.activity = clampWinGeom("activity", {
+                x: h.x,
+                y: botY,
+                w: halfW,
+                h: null,
+                z: Math.min(1000, hz + 1),
+              });
+            }
+            if (needUpl) {
+              wins.uploads = clampWinGeom("uploads", {
+                x: h.x + halfW + CANVAS_SNAP_GAP,
+                y: botY,
+                w: rightW,
+                h: null,
+                z: Math.min(1000, hz + 2),
+              });
+            }
+          } else {
+            if (needAct) {
+              wins.activity = clampWinGeom("activity", {
+                x: h.x,
+                y: botY,
+                w: h.w,
+                h: null,
+                z: Math.min(1000, hz + 1),
+              });
+            }
+            if (needUpl) {
+              wins.uploads = clampWinGeom("uploads", {
+                x: h.x,
+                y: botY + (needAct ? 180 + CANVAS_SNAP_GAP : 0),
+                w: h.w,
+                h: null,
+                z: Math.min(1000, hz + 2),
+              });
+            }
+          }
+        }
+      }
       Object.keys(wins).forEach((k) => {
         const bottom = (Number(wins[k].y) || 0) + (Number(wins[k].h) || 260);
         if (bottom > maxBottom) maxBottom = bottom;

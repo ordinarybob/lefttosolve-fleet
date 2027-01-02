@@ -2893,7 +2893,7 @@ test("Overview windows are composable on a 2D free canvas (collapsible, movable,
   assert.match(indexHtml, /id="btn-reset-layout"/);
   assert.match(indexHtml, /id="ov-center-deck"/);
   assert.match(indexHtml, /id="ov-banners-bar"/);
-  for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "pools", "solvers", "health"]) {
+  for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "services", "pools", "solvers", "health", "activity", "uploads"]) {
     assert.match(indexHtml, new RegExp(`data-win-id="${wid}"`));
     assert.match(indexHtml, new RegExp(`data-collapse-win="${wid}"`));
     assert.match(indexHtml, new RegExp(`data-win-drag-handle="${wid}"`));
@@ -2932,7 +2932,7 @@ test("Overview windows are composable on a 2D free canvas (collapsible, movable,
   const liveContent = sb.document.getElementById("ov-live-content");
   const deck = sb.document.getElementById("ov-center-deck");
   const winEls = new Map();
-  for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "pools", "solvers", "health"]) {
+  for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "services", "pools", "solvers", "health", "activity", "uploads"]) {
     const el = sb.document.createElement("article");
     el.className = "card ov-win";
     el.setAttribute("data-win-id", wid);
@@ -3766,7 +3766,7 @@ test("Overview free canvas auto-reflows collisions on open/resize and magnetical
     ["rail-solvers", 942],
   ]);
   const winEls = new Map();
-  for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "pools", "solvers", "health"]) {
+  for (const wid of ["hero-internal", "hero-external", "resources", "pipeline", "services", "pools", "solvers", "health", "activity", "uploads"]) {
     const el = sb.document.createElement("article");
     el.className = "card ov-win";
     el.setAttribute("data-win-id", wid);
@@ -4303,4 +4303,85 @@ test("renderOverview renders waiting-on-cap hero tiles and SITE_UPLOAD_CAP_BACKO
   assert.match(sb.document.getElementById("ov-solves-1h").textContent, /2\.0\/hr/);
   assert.match(sb.document.getElementById("ov-closing-rate-sub").innerHTML, /waiting on site cap/);
   assert.match(sb.document.getElementById("ov-fleet-flags").innerHTML, /Site upload cap \(100 MB\)/);
+});
+
+test("Proofs, Background Services, Health & Blind Critic, Recent Activity, and Recent Uploads are separate windows with legacy free-canvas split migration", () => {
+  const indexHtml = fs.readFileSync(path.join(path.dirname(APP_JS_PATH), "index.html"), "utf8");
+  const extractCard = (id) => {
+    const start = indexHtml.indexOf(`id="${id}"`);
+    assert.ok(start > 0, `Missing #${id}`);
+    const end = indexHtml.indexOf("</article>", start);
+    assert.ok(end > start, `Missing closing </article> for #${id}`);
+    return indexHtml.slice(start, end);
+  };
+  const pipelineCard = extractCard("ov-card-pipeline");
+  const servicesCard = extractCard("ov-card-services");
+  const healthCard = extractCard("ov-card-health");
+  const activityCard = extractCard("ov-card-activity");
+  const uploadsCard = extractCard("ov-card-uploads");
+
+  assert.match(pipelineCard, />Proofs</);
+  assert.match(pipelineCard, /id="ov-ho-done"/);
+  assert.match(pipelineCard, /id="ov-site-receipts"/);
+  assert.doesNotMatch(pipelineCard, /id="ov-daemon-list"/);
+
+  assert.match(servicesCard, />Background Services</);
+  assert.match(servicesCard, /id="ov-daemon-list"/);
+  assert.match(servicesCard, /id="ov-refresher-age"/);
+
+  assert.match(healthCard, />Health &amp; Blind Critic</);
+  assert.match(healthCard, /id="ov-critic-strip"/);
+  assert.match(healthCard, /id="ov-hygiene-status"/);
+  assert.match(healthCard, /id="ov-fleet-flags"/);
+  assert.doesNotMatch(healthCard, /id="ov-feed-list"/);
+  assert.doesNotMatch(healthCard, /id="ov-results-list"/);
+
+  assert.match(activityCard, />Recent Activity</);
+  assert.match(activityCard, /id="ov-feed-list"/);
+
+  assert.match(uploadsCard, />Recent Uploads</);
+  assert.match(uploadsCard, /id="ov-results-list"/);
+
+  const sb = makeSandbox({
+    prefillElements: [
+      ["ov-live-content", "div"],
+      ["ov-center-deck", "div"],
+      ["btn-reset-layout", "button"],
+    ],
+  });
+  const deck = sb.document.getElementById("ov-center-deck");
+  for (const wid of ["pipeline", "services", "health", "activity", "uploads"]) {
+    const el = sb.document.createElement("article");
+    el.className = "card ov-win";
+    el.setAttribute("data-win-id", wid);
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, width: 600, height: 200 });
+    deck.appendChild(el);
+  }
+  sb.exports.state.overviewLayout = {
+    mode: "free",
+    windows: {
+      pipeline: { x: 1259, y: 172, w: 735, h: 542, z: 59 },
+      health: { x: 516, y: 726, w: 1480, h: 478, z: 74 },
+    },
+  };
+  sb.exports.applyOverviewLayout({ persist: false });
+  const w = sb.exports.state.overviewLayout.windows;
+  assert.equal(w.pipeline.x, 1259);
+  assert.equal(w.pipeline.y, 172);
+  assert.equal(w.pipeline.w, 735);
+  assert.equal(w.services.x, 1259);
+  assert.equal(w.services.w, 735);
+  assert.equal(w.services.y, w.pipeline.y + w.pipeline.h + 12);
+  assert.equal(w.services.y + w.services.h, 714);
+
+  assert.equal(w.health.x, 516);
+  assert.equal(w.health.y, 726);
+  assert.equal(w.health.w, 1480);
+  assert.equal(w.activity.x, 516);
+  assert.equal(w.activity.y, w.health.y + w.health.h + 12);
+  assert.equal(w.activity.y + w.activity.h, 1204);
+  assert.equal(w.uploads.y, w.activity.y);
+  assert.equal(w.uploads.h, w.activity.h);
+  assert.equal(w.uploads.x, w.activity.x + w.activity.w + 12);
+  assert.equal(w.uploads.x + w.uploads.w, 1996);
 });
