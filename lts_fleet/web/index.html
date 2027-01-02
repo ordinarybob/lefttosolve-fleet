@@ -1821,7 +1821,7 @@
 
       <!-- ==================== SOLVER GRAPH ==================== -->
       <section class="tab-panel" id="panel-solver-graph" aria-label="Solver Graph">
-        <div class="sg-shell">
+        <div class="sg-shell is-web-mode" id="sg-shell">
           <div class="sg-toolbar card">
             <div class="sg-toolbar-group sg-toolbar-selectors">
               <label class="sg-field" for="sg-category-select">
@@ -1848,7 +1848,7 @@
 
           <div class="sg-problem-ribbon card" id="sg-problem-ribbon"></div>
 
-          <div class="sg-stage card" id="sg-stage">
+          <div class="sg-stage card is-web-mode" id="sg-stage">
             <svg class="sg-svg" id="sg-svg" role="img" aria-label="Solver problem proof and reduction graph">
               <defs id="sg-defs"></defs>
               <g id="sg-viewport">
@@ -1861,6 +1861,43 @@
               <p class="small muted">Choose a category and problem above to see every proved, reduced, rescued, and open branch across all LeftToSolve contributors.</p>
             </div>
             <div class="sg-tooltip hidden" id="sg-tooltip" role="tooltip"></div>
+            <div class="sg-web-layer" id="sg-web-layer">
+              <canvas class="sg-web-canvas" id="sg-web-canvas" aria-label="Interactive 3D problem cluster web"></canvas>
+              <div class="sg-web-status hidden" id="sg-web-status" role="status" aria-live="polite"></div>
+              <div class="sg-web-tooltip hidden" id="sg-web-tooltip" role="tooltip"></div>
+              <div class="sg-web-filter hidden" id="sg-web-filter">
+                <input type="search" id="sg-web-search" class="sg-web-search mono" placeholder="Filter cluster..." autocomplete="off" aria-label="Filter problems in cluster">
+                <div class="sg-web-chips" id="sg-web-chips" role="group" aria-label="Filter node type">
+                  <button type="button" class="sg-web-chip active" data-web-filter="all" aria-pressed="true">All</button>
+                  <button type="button" class="sg-web-chip" data-web-filter="worked" aria-pressed="false">Mine</button>
+                  <button type="button" class="sg-web-chip" data-web-filter="upstream" aria-pressed="false">Upstream</button>
+                  <button type="button" class="sg-web-chip" data-web-filter="catalog" aria-pressed="false">Catalog</button>
+                </div>
+              </div>
+            </div>
+            <div class="sg-view-hud" id="sg-view-hud">
+              <div class="sg-view-hud-top">
+                <div class="sg-view-toggle" id="sg-view-toggle" role="group" aria-label="Solver graph view mode">
+                  <button type="button" class="sg-view-btn active" id="sg-btn-mode-web" data-sg-mode="web" aria-pressed="true">Web View</button>
+                  <span class="sg-view-sep" aria-hidden="true">/</span>
+                  <button type="button" class="sg-view-btn" id="sg-btn-mode-simple" data-sg-mode="simple" aria-pressed="false">Simple View</button>
+                </div>
+                <nav class="sg-web-crumbs" id="sg-web-crumbs" aria-label="Web View path"></nav>
+              </div>
+              <div class="sg-web-hud-card" id="sg-web-hud-card">
+                <div class="sg-web-legend" id="sg-web-legend" aria-label="Node legend">
+                  <span class="sg-leg-item"><span class="sg-leg-dot is-proved" aria-hidden="true"></span>Proved</span>
+                  <span class="sg-leg-item"><span class="sg-leg-dot is-reduced" aria-hidden="true"></span>Reduced</span>
+                  <span class="sg-leg-item"><span class="sg-leg-dot is-queued" aria-hidden="true"></span>Queued / Rescue</span>
+                  <span class="sg-leg-item"><span class="sg-leg-dot is-codex" aria-hidden="true"></span>Codex</span>
+                  <span class="sg-leg-item"><span class="sg-leg-dot is-claude" aria-hidden="true"></span>Claude</span>
+                  <span class="sg-leg-item"><span class="sg-leg-dot is-agy" aria-hidden="true"></span>Antigravity</span>
+                  <span class="sg-leg-item"><span class="sg-leg-dot is-upstream" aria-hidden="true"></span>Upstream</span>
+                  <span class="sg-leg-item"><span class="sg-leg-dot is-catalog" aria-hidden="true"></span>Catalog</span>
+                </div>
+                <div class="sg-web-hints">Drag: orbit &middot; Scroll: zoom &middot; Dbl-click: dive &middot; Right-click / Esc: back</div>
+              </div>
+            </div>
           </div>
 
           <div class="sg-contrib-bar card" id="sg-contrib-bar" aria-label="Contributors"></div>
@@ -2158,6 +2195,7 @@
     <div class="help-popover-body" id="lts-help-body"></div>
   </div>
 
+  <script src="/static/solver_web.js"></script>
   <script src="/static/solver_graph.js"></script>
   <script src="/static/app.js"></script>
 </body>

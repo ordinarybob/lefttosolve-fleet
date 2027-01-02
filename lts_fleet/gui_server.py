@@ -126,6 +126,7 @@ _STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "app.css": ("app.css", "text/css; charset=utf-8"),
     "app.js": ("app.js", "application/javascript; charset=utf-8"),
     "solver_graph.js": ("solver_graph.js", "application/javascript; charset=utf-8"),
+    "solver_web.js": ("solver_web.js", "application/javascript; charset=utf-8"),
     "favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 _CSP_HEADER = (
@@ -204,6 +205,7 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/armada/waves": ("GET",),
     "/api/solver-graph/index": ("GET",),
     "/api/solver-graph/problem": ("GET",),
+    "/api/solver-graph/web": ("GET",),
     "/api/shutdown": ("POST",),
 }
 _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
@@ -2701,6 +2703,38 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                     return
                 try:
                     res = _ws_call(svc, "get_solver_graph_problem", ws_hdr, root_id=root, refresh=refresh)
+                except ValueError as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": sanitize_error_for_client(exc)},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
+                return
+            if path == "/api/solver-graph/web":
+                ws_hdr = self._decode_workspace_header()
+                category = (qs.get("category") or [""])[0].strip()
+                field = (qs.get("field") or [""])[0].strip()
+                q = (qs.get("q") or [""])[0].strip()
+                cap_raw = (qs.get("cap") or ["500"])[0].strip()
+                try:
+                    cap = int(cap_raw)
+                except ValueError:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "Invalid cap query parameter."},
+                    )
+                    return
+                try:
+                    res = _ws_call(
+                        svc,
+                        "get_solver_graph_web",
+                        ws_hdr,
+                        category=category,
+                        field=field,
+                        q=q,
+                        cap=cap,
+                    )
                 except ValueError as exc:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,

@@ -94,6 +94,7 @@
     category: "all",
     search: "",
     activeContributor: null,
+    viewMode: "web",
     zoom: 1,
     panX: 0,
     panY: 0,
@@ -123,6 +124,81 @@
 
   function hasWin() {
     return typeof window !== "undefined" && window;
+  }
+
+  function getSolverWeb() {
+    return hasWin() && window.LtsSolverWeb && typeof window.LtsSolverWeb === "object"
+      ? window.LtsSolverWeb
+      : null;
+  }
+
+  function deactivate() {
+    var web = getSolverWeb();
+    if (web && typeof web.deactivate === "function") {
+      web.deactivate();
+    }
+  }
+
+  function applyViewModeDom() {
+    if (!hasDoc()) return;
+    var isWeb = state.viewMode === "web";
+    var shell = getEl("sg-shell");
+    if (shell) shell.classList.toggle("is-web-mode", isWeb);
+    var stage = getEl("sg-stage");
+    if (stage) stage.classList.toggle("is-web-mode", isWeb);
+
+    var btnWeb = getEl("sg-btn-mode-web");
+    if (btnWeb) {
+      btnWeb.classList.toggle("active", isWeb);
+      btnWeb.setAttribute("aria-pressed", isWeb ? "true" : "false");
+    }
+    var btnSimple = getEl("sg-btn-mode-simple");
+    if (btnSimple) {
+      btnSimple.classList.toggle("active", !isWeb);
+      btnSimple.setAttribute("aria-pressed", !isWeb ? "true" : "false");
+    }
+
+    var webIds = ["sg-web-layer", "sg-web-hud-card", "sg-web-crumbs"];
+    for (var i = 0; i < webIds.length; i++) {
+      var wel = getEl(webIds[i]);
+      if (wel) wel.classList.toggle("hidden", !isWeb);
+    }
+  }
+
+  function setViewMode(mode, opts) {
+    var options = opts && typeof opts === "object" ? opts : {};
+    var nextMode = String(mode || "").trim().toLowerCase() === "simple" ? "simple" : "web";
+    state.viewMode = nextMode;
+    applyViewModeDom();
+
+    var web = getSolverWeb();
+    if (nextMode === "web") {
+      unpinTooltip();
+      hideTooltip(true);
+      if (web && typeof web.activate === "function") {
+        web.activate();
+      }
+      return;
+    }
+
+    if (web && typeof web.deactivate === "function") {
+      web.deactivate();
+    }
+    if (!state.currentRootId && !options.skipAutoLoad) {
+      var filtered = getFilteredProblems();
+      var firstId = filtered.length > 0 && filtered[0].root_id
+        ? String(filtered[0].root_id).trim()
+        : "";
+      if (!firstId && !state.index) {
+        var probSel = getEl("sg-problem-select");
+        if (probSel && probSel.value) firstId = String(probSel.value).trim();
+      }
+      if (firstId) {
+        loadProblem(firstId);
+      }
+    } else if (state.layout && state.needsFit) {
+      fitGraphToStage();
+    }
   }
 
   function getEl(id) {
@@ -1821,11 +1897,26 @@
         updateTopbarCount(total);
 
         populateCategorySelect();
-        var filtered = populateProblemSelect({ selectFirst: autoSelect && !state.currentRootId });
+        var web = getSolverWeb();
+        var stayInWeb = Boolean(web && state.viewMode === "web");
+        var tabActive = typeof deps.getActiveTab === "function" && deps.getActiveTab() === "solver-graph";
+        var shouldAutoLoadSimple = Boolean(autoSelect || (state.viewMode === "simple" && tabActive));
+        var filtered = populateProblemSelect({ selectFirst: shouldAutoLoadSimple && !stayInWeb && !state.currentRootId });
+
+        if (stayInWeb) {
+          applyViewModeDom();
+          if ((autoSelect || tabActive) && typeof web.activate === "function") {
+            web.activate();
+          }
+          if (!filtered.length && !state.currentRootId) {
+            showEmptyState("No solver graph problems found yet.", false);
+          }
+          return data;
+        }
 
         if (!filtered.length && !state.currentRootId) {
           showEmptyState("No solver graph problems found yet.", false);
-        } else if (autoSelect && !state.currentRootId && filtered.length > 0 && filtered[0].root_id) {
+        } else if (shouldAutoLoadSimple && !state.currentRootId && filtered.length > 0 && filtered[0].root_id) {
           return loadProblem(filtered[0].root_id, { refresh: false, silent: silent }).then(function () {
             return data;
           });
@@ -2057,10 +2148,44 @@
 
     if (!hasDoc()) return;
 
+    var modeWebBtn = getEl("sg-btn-mode-web");
+    if (modeWebBtn && markBound(modeWebBtn)) {
+      modeWebBtn.addEventListener("click", function () {
+        setViewMode("web");
+      });
+    }
+
+    var modeSimpleBtn = getEl("sg-btn-mode-simple");
+    if (modeSimpleBtn && markBound(modeSimpleBtn)) {
+      modeSimpleBtn.addEventListener("click", function () {
+        setViewMode("simple");
+      });
+    }
+
+    applyViewModeDom();
+
+    var web = getSolverWeb();
+    if (web && typeof web.init === "function") {
+      web.init({
+        api: deps.api,
+        esc: deps.esc,
+        fmtNumber: deps.fmtNumber,
+        harnessLabel: deps.harnessLabel,
+        onOpenProblem: function (rootId) {
+          setViewMode("simple", { skipAutoLoad: true });
+          loadProblem(rootId);
+        },
+      });
+    }
+
     var catSel = getEl("sg-category-select");
     if (catSel && markBound(catSel)) {
       catSel.addEventListener("change", function () {
         state.category = catSel.value ? String(catSel.value) : "all";
+        if (state.viewMode === "web") {
+          populateProblemSelect({ selectFirst: false });
+          return;
+        }
         var filtered = populateProblemSelect({ selectFirst: true });
         if (!filtered.length) {
           state.reqSeq++;
@@ -2098,7 +2223,11 @@
     if (probSel && markBound(probSel)) {
       probSel.addEventListener("change", function () {
         var val = String(probSel.value || "").trim();
-        if (val) loadProblem(val);
+        if (!val) return;
+        if (state.viewMode === "web") {
+          setViewMode("simple", { skipAutoLoad: true });
+        }
+        loadProblem(val);
       });
     }
 
@@ -2126,6 +2255,11 @@
     var refreshBtn = getEl("sg-btn-refresh");
     if (refreshBtn && markBound(refreshBtn)) {
       refreshBtn.addEventListener("click", function () {
+        var activeWeb = getSolverWeb();
+        if (state.viewMode === "web" && activeWeb && typeof activeWeb.refresh === "function") {
+          activeWeb.refresh();
+          return;
+        }
         if (state.currentRootId) {
           loadProblem(state.currentRootId, { refresh: true });
         } else {
@@ -2263,9 +2397,10 @@
     if (!windowKeyBound && hasDoc() && typeof document.addEventListener === "function") {
       windowKeyBound = true;
       document.addEventListener("keydown", function (ev) {
-        if (ev.key === "Escape" && state.pinnedNodeId) {
-          unpinTooltip();
-        }
+        if (ev.key !== "Escape" || state.viewMode !== "simple" || !state.pinnedNodeId) return;
+        if (typeof deps.getActiveTab === "function" && deps.getActiveTab() !== "solver-graph") return;
+        if (hasDoc() && typeof document.querySelector === "function" && document.querySelector(".modal-backdrop:not(.hidden)")) return;
+        unpinTooltip();
       });
     }
 
@@ -2296,8 +2431,16 @@
     activeHoverNodeId = null;
     panDrag = null;
     suppressNextNodeClick = false;
+    state.viewMode = "web";
+
+    var web = getSolverWeb();
+    if (web && typeof web.resetWorkspaceState === "function") {
+      web.resetWorkspaceState();
+    }
 
     if (!hasDoc()) return;
+
+    applyViewModeDom();
 
     var countEl = getEl("sg-topbar-count");
     if (countEl) countEl.textContent = "\u2014";
@@ -2343,6 +2486,7 @@
       category: state.category,
       search: state.search,
       activeContributor: state.activeContributor,
+      viewMode: state.viewMode,
       zoom: state.zoom,
       panX: state.panX,
       panY: state.panY,
@@ -2352,6 +2496,8 @@
 
   var apiExport = {
     init: init,
+    setViewMode: setViewMode,
+    deactivate: deactivate,
     loadIndex: loadIndex,
     loadProblem: loadProblem,
     computeTreeLayout: computeTreeLayout,

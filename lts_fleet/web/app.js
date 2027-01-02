@@ -808,6 +808,9 @@
     "/api/armada/topology",
     "/api/armada/findings",
     "/api/armada/waves",
+    "/api/solver-graph/index",
+    "/api/solver-graph/problem",
+    "/api/solver-graph/web",
   ]);
 
   const AUTH_EXEMPT_ROUTES = new Set([
@@ -2623,6 +2626,19 @@
     }
     if (tab === "settings") loadSettings(false);
     if (tab === "armada") refreshArmadaTab();
+    if (
+      tab !== "solver-graph" &&
+      window.LtsSolverGraph &&
+      typeof window.LtsSolverGraph.deactivate === "function"
+    ) {
+      window.LtsSolverGraph.deactivate();
+    } else if (
+      tab !== "solver-graph" &&
+      window.LtsSolverWeb &&
+      typeof window.LtsSolverWeb.deactivate === "function"
+    ) {
+      window.LtsSolverWeb.deactivate();
+    }
     if (
       tab === "solver-graph" &&
       window.LtsSolverGraph &&
@@ -19221,20 +19237,25 @@
             const sg = window.LtsSolverGraph;
             const prevState =
               typeof sg.getState === "function" ? sg.getState() : null;
+            const inWebMode = Boolean(prevState && prevState.viewMode === "web");
             const prevRootId =
               prevState && prevState.currentRootId ? prevState.currentRootId : "";
             if (typeof sg.loadIndex === "function") {
               await sg.loadIndex({ silent: false, autoSelect: !prevRootId });
             }
-            const curState =
-              typeof sg.getState === "function" ? sg.getState() : null;
-            const rootId =
-              curState && curState.currentRootId ? curState.currentRootId : prevRootId;
-            if (prevRootId && rootId) {
-              if (typeof sg.loadProblem === "function") {
-                await sg.loadProblem(rootId, { refresh: true });
-              } else if (typeof sg.selectProblem === "function") {
-                await sg.selectProblem(rootId, { refresh: true });
+            if (inWebMode && window.LtsSolverWeb && typeof window.LtsSolverWeb.refresh === "function") {
+              await window.LtsSolverWeb.refresh();
+            } else {
+              const curState =
+                typeof sg.getState === "function" ? sg.getState() : null;
+              const rootId =
+                curState && curState.currentRootId ? curState.currentRootId : prevRootId;
+              if (prevRootId && rootId) {
+                if (typeof sg.loadProblem === "function") {
+                  await sg.loadProblem(rootId, { refresh: true });
+                } else if (typeof sg.selectProblem === "function") {
+                  await sg.selectProblem(rootId, { refresh: true });
+                }
               }
             }
           }

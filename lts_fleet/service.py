@@ -7866,6 +7866,34 @@ class FleetService:
 
         return solver_graph.build_problem_graph(cfg, root_id, refresh=refresh)
 
+    def get_solver_graph_web(
+        self,
+        *,
+        category: str = "",
+        field: str = "",
+        q: str = "",
+        cap: int = 500,
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """Return aggregated or sliced 3D star-cluster Web View data for Solver Graph."""
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = self.load_config(allow_corrupt=True)
+            if not cfg.config_path.is_file():
+                return {
+                    "ok": True,
+                    "level": "categories",
+                    "generated_epoch": time.time(),
+                    "catalog_loaded": False,
+                    "catalog_total": 0,
+                    "upstream_roots_count": 0,
+                    "total_worked": 0,
+                    "nodes": [],
+                }
+        from . import solver_web
+
+        return solver_web.build_web_view(cfg, category=category, field=field, q=q, cap=cap)
+
     def cargo_pack_settings_update(
         self,
         patch: dict[str, Any],
