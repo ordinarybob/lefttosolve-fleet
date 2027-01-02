@@ -2664,8 +2664,30 @@
     pollActiveCount += 1;
     state.pollInFlight = true;
     try {
-      const qs = opts.refreshProfile ? "window_minutes=20&refresh_profile=1" : "window_minutes=20";
-      const { data } = await api("GET", `/api/overview?${qs}`);
+      let data;
+      try {
+        const qs = opts.refreshProfile ? "window_minutes=20&refresh_profile=1" : "window_minutes=20";
+        const resp = await api("GET", `/api/overview?${qs}`);
+        data = resp.data;
+      } catch (fetchErr) {
+        if (reqSeq !== state.overviewReqSeq || wsEpoch !== state.workspaceEpoch) {
+          return false;
+        }
+        if (state.sessionExpired || state.serverStopped) {
+          return false;
+        }
+        if (!opts.manual && !opts._isRetry && !state.disconnected && state.pollFailureCount === 0) {
+          await new Promise((r) => setTimeout(r, 500));
+          if (reqSeq !== state.overviewReqSeq || wsEpoch !== state.workspaceEpoch) {
+            return false;
+          }
+          if (state.sessionExpired || state.serverStopped) {
+            return false;
+          }
+          return refreshOverview(Object.assign({}, opts, { _isRetry: true, force: true }));
+        }
+        throw fetchErr;
+      }
       if (reqSeq !== state.overviewReqSeq || wsEpoch !== state.workspaceEpoch) {
         return false;
       }
@@ -2708,16 +2730,23 @@
       if (data && data.harness_models && typeof data.harness_models === "object") {
         state.harnessModels = data.harness_models;
       }
-      renderGlobalBanners(data);
-      renderTopbar(data);
-      renderOverview(data);
-      if (state.activeTab === "overview" && state.openFeedItems.size > 0) {
-        refreshOpenFeedTranscripts();
+      try {
+        renderGlobalBanners(data);
+        renderTopbar(data);
+        renderOverview(data);
+        if (state.activeTab === "overview" && state.openFeedItems.size > 0) {
+          refreshOpenFeedTranscripts();
+        }
+        if (state.activeTab === "prompts" && state.prompts) {
+          renderPromptsRuntimeState();
+        }
+        setText("sync-indicator", `Updated ${fmtTimeShort(data.ts)}`);
+      } catch (renderErr) {
+        try {
+          console.error("renderOverview failed:", renderErr);
+        } catch (_e) {}
+        return true;
       }
-      if (state.activeTab === "prompts" && state.prompts) {
-        renderPromptsRuntimeState();
-      }
-      setText("sync-indicator", `Updated ${fmtTimeShort(data.ts)}`);
       if (!state.bootstrapped && !bootstrapInFlight) {
         completeBootstrap({ skipInitialOverview: true });
       }

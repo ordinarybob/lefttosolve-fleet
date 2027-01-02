@@ -2534,6 +2534,31 @@ class TestStep4bPhase6ARegressions(_Phase6ABase):
                 picked = reg_mod._resolve_claude_desktop_binary(refresh=True)
         self.assertEqual(picked, str(bins[2]))
 
+    def test_gui_server_keep_alive_outlasts_poll_interval(self) -> None:
+        from lts_fleet.gui_server import create_gui_server
+
+        srv = create_gui_server(config_path=self.cfg_path, port=0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("GET", "/api/health")
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(r1.getheader("Keep-Alive"), "timeout=25, max=100")
+            # Exceed old 5.0s cliff matching POLL_BACKOFF_MS[0]
+            time.sleep(5.15)
+            conn.request("GET", "/api/health")
+            r2 = conn.getresponse()
+            r2.read()
+            self.assertEqual(r2.status, 200)
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

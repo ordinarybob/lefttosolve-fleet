@@ -76,6 +76,7 @@ _AUTH_MAX_BODY_BYTES = 4096
 _MAX_REUSE_RESPONSE_BYTES = 65536
 _MAX_CONCURRENT_CONNECTIONS = 32
 _HEADER_READ_TIMEOUT_SEC = 5.0
+_IDLE_KEEP_ALIVE_TIMEOUT_SEC = 30.0
 _BODY_READ_DEADLINE_SEC = 10.0
 _BODY_READ_CHUNK_BYTES = 8192
 _MAX_KEEP_ALIVE_REQUESTS = 100
@@ -2028,9 +2029,9 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         self._requests_served = 0
 
     def handle_one_request(self) -> None:
-        self._header_deadline = time.monotonic() + _HEADER_READ_TIMEOUT_SEC
+        self._header_deadline = time.monotonic() + _IDLE_KEEP_ALIVE_TIMEOUT_SEC
         try:
-            self.connection.settimeout(_HEADER_READ_TIMEOUT_SEC)
+            self.connection.settimeout(_IDLE_KEEP_ALIVE_TIMEOUT_SEC)
         except OSError:
             self.close_connection = True
             return
@@ -2084,6 +2085,11 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
         if close_connection or self.close_connection or limit_reached:
             self.close_connection = True
             hdrs.setdefault("Connection", "close")
+        else:
+            hdrs.setdefault(
+                "Keep-Alive",
+                f"timeout={int(_IDLE_KEEP_ALIVE_TIMEOUT_SEC - 5)}, max={_MAX_KEEP_ALIVE_REQUESTS}",
+            )
         eff_len = len(body) if content_length_override is None else int(content_length_override)
         try:
             self.send_response(status)
