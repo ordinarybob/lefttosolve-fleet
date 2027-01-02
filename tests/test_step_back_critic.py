@@ -488,6 +488,84 @@ class StepBackCriticAndGuardsTests(unittest.TestCase):
         self.assertNotIn("--output-schema", cmd2)
         self.assertIn("-m", cmd2)
 
+    def test_antigravity_critic_runner_selection_and_stream_json_invocation(self) -> None:
+        from lts_fleet.harnesses import dispatch
+
+        # Opposite-harness prefers antigravity when codex is majority and claude-code is cooling down
+        self.cfg.data["pools"] = [
+            {"name": "cx", "harness": "codex", "model": "gpt-6.3-astra", "effort": "high", "workers": 1, "worker_names": ["a"], "tier": "any"},
+            {"name": "ag", "harness": "antigravity", "model": "gemini-4-neon", "effort": "xhigh", "workers": 1, "worker_names": ["y"], "tier": "any"},
+        ]
+        self.cfg.data["overseer"]["critic_models"] = {"antigravity": "gemini-4-neon"}
+        self.cfg.data["overseer"]["critic_efforts"] = {"antigravity": "xhigh"}
+        self.cfg.save()
+
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="fake-agy.exe"):
+            r_ag = step_back_critic.choose_critic_runner(self.cfg, "codex")
+        self.assertEqual((r_ag["harness"], r_ag["model"], r_ag["effort"]), ("antigravity", "gemini-4-neon", "xhigh"))
+
+        # Defaults cleanly to "default" model when unset (never copies claude-* critic_model)
+        self.cfg.data["overseer"]["critic_models"] = {}
+        self.cfg.data["overseer"]["critic_efforts"] = {}
+        self.cfg.data["overseer"]["critic_model"] = "claude-fable-5-2"
+        self.cfg.save()
+        with mock.patch("lts_fleet.harnesses.dispatch._resolve_cli_binary", return_value="fake-agy.exe"):
+            r_ag_def = step_back_critic.choose_critic_runner(self.cfg, "codex")
+        self.assertEqual((r_ag_def["harness"], r_ag_def["model"], r_ag_def["effort"]), ("antigravity", "default", "high"))
+
+        # invoke_blind_critic_cli uses zero-tool strict settings + stream-json stdin/stdout
+        seen: dict[str, object] = {}
+        stream_out = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "c1", "init": {"model": "gemini-4-neon-xhigh"}}),
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": "c1",
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "bundles": [],
+                        "rescues": [],
+                        "pathology": "none",
+                        "summary": "All clean.",
+                        "recommended_adjustments": [],
+                    },
+                },
+            }),
+        ]) + "\n"
+
+        def _fake_agy_run(cmd, **kw):
+            seen["cmd"] = list(cmd)
+            seen["input"] = kw.get("input", "")
+            sp = Path(cmd[cmd.index("--settings") + 1])
+            seen["settings"] = json.loads(sp.read_text(encoding="utf-8"))
+            sch = Path(cmd[cmd.index("--json-schema") + 1])
+            seen["schema_exists"] = sch.is_file()
+            return mock.Mock(returncode=0, stdout=stream_out, stderr="")
+
+        with mock.patch.object(dispatch, "_resolve_win_cmd_wrapper", return_value=["agy.exe"]), \
+             mock.patch.object(dispatch, "_resolve_antigravity_model_effort", return_value=("gemini-4-neon-xhigh", "")), \
+             mock.patch("lts_fleet.step_back_critic.subprocess.run", side_effect=_fake_agy_run):
+            out = step_back_critic.invoke_blind_critic_cli(
+                self.cfg,
+                "audit packet",
+                harness="antigravity",
+                binary="agy.exe",
+                model="gemini-4-neon",
+                effort="xhigh",
+            )
+        self.assertEqual(out["pathology"], "none")
+        cmd = seen["cmd"]
+        for tok in ("--input-format", "stream-json", "--output-format", "--no-server", "--disable-slash-commands", "--json-schema", "--settings", "--model", "gemini-4-neon-xhigh"):
+            self.assertIn(tok, cmd)
+        self.assertNotIn("--effort", cmd)
+        self.assertTrue(seen["schema_exists"])
+        self.assertEqual(seen["settings"]["toolPermission"], "strict")
+        self.assertIn("command(*)", seen["settings"]["permissions"]["deny"])
+        self.assertIn("mcp(*)", seen["settings"]["permissions"]["deny"])
+        stdin_obj = json.loads(str(seen["input"]).strip())
+        self.assertEqual(stdin_obj["event"], "user")
+        self.assertIn("audit packet", stdin_obj["message"]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

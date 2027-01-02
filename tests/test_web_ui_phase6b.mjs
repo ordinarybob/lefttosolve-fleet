@@ -4116,6 +4116,8 @@ test("Settings Antigravity Overseer model and effort pair populates and serializ
     ["set-critic-effort-claude", "select"],
     ["set-critic-model-codex", "select"],
     ["set-critic-effort-codex", "select"],
+    ["set-critic-model-antigravity", "select"],
+    ["set-critic-effort-antigravity", "select"],
     ["set-pools-list", "div"],
   ];
   const sb = makeSandbox({ prefillElements: prefill });
@@ -4138,6 +4140,8 @@ test("Settings Antigravity Overseer model and effort pair populates and serializ
       overseer: {
         models: { antigravity: "gemini-4-neon" },
         efforts: { antigravity: "xhigh" },
+        critic_models: { antigravity: "gemini-4-neon" },
+        critic_efforts: { antigravity: "high" },
       },
       backend: { provider: "local", fallback_local: true, nodes: [] },
       tools: {},
@@ -4151,7 +4155,11 @@ test("Settings Antigravity Overseer model and effort pair populates and serializ
   sb.exports.populateSettingsForm(cfgData);
   assert.equal(sb.document.getElementById("set-ov-model-antigravity").value, "gemini-4-neon");
   assert.equal(sb.document.getElementById("set-ov-effort-antigravity").value, "xhigh");
+  assert.equal(sb.document.getElementById("set-critic-model-antigravity").value, "gemini-4-neon");
+  assert.equal(sb.document.getElementById("set-critic-effort-antigravity").value, "high");
   const payload = sb.exports.readSettingsFormPayload();
   assert.equal(payload.overseer.models.antigravity, "gemini-4-neon");
   assert.equal(payload.overseer.efforts.antigravity, "xhigh");
+  assert.equal(payload.overseer.critic_models.antigravity, "gemini-4-neon");
+  assert.equal(payload.overseer.critic_efforts.antigravity, "high");
 });

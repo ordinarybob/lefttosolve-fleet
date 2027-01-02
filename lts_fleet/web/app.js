@@ -4284,11 +4284,11 @@
       const cfgModels =
         criticCfg && criticCfg.models && typeof criticCfg.models === "object"
           ? criticCfg.models
-          : { "claude-code": "claude-fable-5-2", codex: "default" };
+          : { "claude-code": "claude-fable-5-2", codex: "default", antigravity: "default" };
       const cfgEfforts =
         criticCfg && criticCfg.efforts && typeof criticCfg.efforts === "object"
           ? criticCfg.efforts
-          : { "claude-code": "high", codex: "high" };
+          : { "claude-code": "high", codex: "high", antigravity: "high" };
       const hasVerdict = Boolean(critic && critic.health);
       if (!isInit && !hasVerdict && !criticCfg) {
         criticStripEl.classList.add("hidden");
@@ -4310,7 +4310,7 @@
         const deltaRescues = Number(trig.delta_rescues ?? 0);
         const activeHr = Number(trig.active_since_last_sec || 0) / 3600;
         const trigDue = Boolean(trig.due);
-        const cfgStr = `${cfgModels["claude-code"] || "claude-fable-5-2"}:${cfgEfforts["claude-code"] || "high"}|${cfgModels.codex || "default"}:${cfgEfforts.codex || "high"}`;
+        const cfgStr = `${cfgModels["claude-code"] || "claude-fable-5-2"}:${cfgEfforts["claude-code"] || "high"}|${cfgModels.codex || "default"}:${cfgEfforts.codex || "high"}|${cfgModels.antigravity || "default"}:${cfgEfforts.antigravity || "high"}`;
         const trigSig = `${deltaBundles}/${th.bundles ?? 50}|${deltaRescues}/${th.rescues ?? 100}|${activeHr.toFixed(1)}/${th.active_hours ?? 2}|${trigDue ? 1 : 0}`;
         const cSig = `${(critic && critic.ts) || ""}|${ch}|${(critic && critic.pathology) || ""}|${(critic && critic.summary) || ""}|${critic && critic.rescue_bloat ? 1 : 0}|${recs.length}|${bundles.length}|${cRescues.length}|${runnerHarness}:${runnerModel}:${runnerEffort}|${majHarness}|${cfgStr}|${trigSig}`;
         const existingDetails = criticStripEl.querySelector("details.critic-details");
@@ -4348,7 +4348,7 @@
               runnerBits.push(`<span><strong>Last run:</strong> ${rParts.map((p) => (p.startsWith("<span") ? p : esc(p))).join(" · ")}${majTxt}</span>`);
             }
           }
-          const cfgTxt = `Claude → ${cfgModels["claude-code"] || "claude-fable-5-2"} (${cfgEfforts["claude-code"] || "high"}) · Codex → ${cfgModels.codex || "default"} (${cfgEfforts.codex || "high"})`;
+          const cfgTxt = `Claude → ${cfgModels["claude-code"] || "claude-fable-5-2"} (${cfgEfforts["claude-code"] || "high"}) · Codex → ${cfgModels.codex || "default"} (${cfgEfforts.codex || "high"}) · Antigravity → ${cfgModels.antigravity || "default"} (${cfgEfforts.antigravity || "high"})`;
           runnerBits.push(`<span><strong>Configured (opposite-harness):</strong> <span class="mono">${esc(cfgTxt)}</span></span>`);
           const windowSub = hasVerdict
             ? `${Number(mix.closed_roots || 0)} roots · ${Number(mix.closed_leaves_and_subtrees || 0)} closed · ${Number(mix.unclosed_reductions || 0)} unclosed`
@@ -15129,6 +15129,7 @@
     syncHarnessModelEffortPair($("set-ov-model-antigravity"), $("set-ov-effort-antigravity"), "antigravity", ovModels.antigravity || "default", ovEff.antigravity || "xhigh");
     syncHarnessModelEffortPair($("set-critic-model-claude"), $("set-critic-effort-claude"), "claude-code", ovCritM["claude-code"] || "claude-fable-5-2", ovCritE["claude-code"] || "high");
     syncHarnessModelEffortPair($("set-critic-model-codex"), $("set-critic-effort-codex"), "codex", ovCritM.codex || "default", ovCritE.codex || "high");
+    syncHarnessModelEffortPair($("set-critic-model-antigravity"), $("set-critic-effort-antigravity"), "antigravity", ovCritM.antigravity || "default", ovCritE.antigravity || "high");
     setVal("set-ov-warn", ov.claim_warn_minutes ?? 20);
     setVal("set-ov-stale", ov.claim_stale_minutes ?? 60);
     setVal("set-ov-bytes", ov.max_proof_bytes ?? 1894400);
@@ -15408,6 +15409,10 @@
             const v = getVal("set-critic-model-codex", base.codex || "default").trim() || "default";
             if ("codex" in base || v !== "default") base.codex = v;
           }
+          if (hasEl("set-critic-model-antigravity")) {
+            const v = getVal("set-critic-model-antigravity", base.antigravity || "default").trim() || "default";
+            if ("antigravity" in base || v !== "default") base.antigravity = v;
+          }
           return base;
         })(),
         critic_efforts: (() => {
@@ -15419,6 +15424,10 @@
           if (hasEl("set-critic-effort-codex")) {
             const v = getVal("set-critic-effort-codex", base.codex || "high").trim().toLowerCase() || "high";
             if ("codex" in base || v !== "high") base.codex = v;
+          }
+          if (hasEl("set-critic-effort-antigravity")) {
+            const v = getVal("set-critic-effort-antigravity", base.antigravity || "high").trim().toLowerCase() || "high";
+            if ("antigravity" in base || v !== "high") base.antigravity = v;
           }
           return base;
         })(),

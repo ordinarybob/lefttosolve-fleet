@@ -4444,11 +4444,14 @@ class FleetService:
                 "claude-code": str(cm_raw.get("claude-code") or DEFAULT_CLAUDE_CRITIC_MODEL).strip()
                 or DEFAULT_CLAUDE_CRITIC_MODEL,
                 "codex": str(cm_raw.get("codex") or "default").strip() or "default",
+                "antigravity": str(cm_raw.get("antigravity") or "default").strip() or "default",
             },
             "efforts": {
                 "claude-code": str(ce_raw.get("claude-code") or DEFAULT_CRITIC_EFFORT).strip().lower()
                 or DEFAULT_CRITIC_EFFORT,
                 "codex": str(ce_raw.get("codex") or DEFAULT_CRITIC_EFFORT).strip().lower()
+                or DEFAULT_CRITIC_EFFORT,
+                "antigravity": str(ce_raw.get("antigravity") or DEFAULT_CRITIC_EFFORT).strip().lower()
                 or DEFAULT_CRITIC_EFFORT,
             },
             "thresholds": {

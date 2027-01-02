@@ -764,7 +764,7 @@ def choose_critic_runner(cfg: FleetConfig, majority_harness: str) -> dict[str, s
         if majority_harness in active:
             order.append(majority_harness)
     else:
-        for pref in ("claude-code", "codex"):
+        for pref in ("claude-code", "codex", "antigravity"):
             if pref in active:
                 order.append(pref)
         for h in active:
@@ -772,7 +772,7 @@ def choose_critic_runner(cfg: FleetConfig, majority_harness: str) -> dict[str, s
                 order.append(h)
 
     for h in order:
-        if h not in ("claude-code", "codex"):
+        if h not in ("claude-code", "codex", "antigravity"):
             continue
         # Skip harness if every pool using it is currently in pool-level cooldown
         h_pools = [p for p in cfg.pools if str(p.get("harness") or "").strip().lower() == h]
@@ -853,16 +853,37 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     def _unwrap(obj: Any) -> dict[str, Any] | None:
         if not isinstance(obj, dict):
             return None
+        so = obj.get("structured_output")
+        if isinstance(so, dict):
+            return so
         if obj.get("type") == "result":
-            so = obj.get("structured_output")
-            if isinstance(so, dict):
-                return so
             res_field = obj.get("result")
             if isinstance(res_field, dict):
                 return res_field
             if isinstance(res_field, str) and res_field.strip():
                 return _extract_json_object(res_field)
+        if isinstance(obj.get("status"), str) and "bundles" not in obj:
+            if obj["status"].strip().upper() != "SUCCESS" and obj.get("error"):
+                raise RuntimeError(f"Critic error ({obj['status']}): {obj['error']}")
+            resp_field = obj.get("response")
+            if isinstance(resp_field, str) and resp_field.strip():
+                return _extract_json_object(resp_field)
         return obj
+
+    # Unwrap Antigravity `stream-json` NDJSON terminal `result` event when present
+    if "\n" in text or '"event"' in text:
+        for ln in reversed(text.splitlines()):
+            s = ln.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev, dict) and ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                unwrapped = _unwrap(ev["result"])
+                if unwrapped is not None:
+                    return unwrapped
 
     try:
         unwrapped = _unwrap(json.loads(text))
@@ -984,12 +1005,77 @@ def invoke_blind_critic_cli(
             if model and model.lower() != "default":
                 cmd.extend(["-m", model])
             cmd.extend(["-C", str(empty_dir), "-"])
+            stdin_input = prompt_text
+        elif harness == "antigravity":
+            wrapper = dispatch._resolve_win_cmd_wrapper(binary)
+            settings_path = empty_dir / "critic_settings.json"
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "disableSlashCommands": True,
+                        "notifications": False,
+                        "toolPermission": "strict",
+                        "permissions": {
+                            "deny": [
+                                "command(*)",
+                                "read_file(*)",
+                                "write_file(*)",
+                                "edit_file(*)",
+                                "mcp(*)",
+                            ]
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            schema_path = empty_dir / "critic_schema.json"
+            schema_path.write_text(_CRITIC_JSON_SCHEMA, encoding="utf-8")
+            cmd = [
+                *wrapper,
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--no-server",
+                "--disable-slash-commands",
+                "--print-timeout",
+                f"{max(30, int(round(timeout_sec)))}s",
+                "--json-schema",
+                str(schema_path),
+                "--settings",
+                str(settings_path),
+            ]
+            agy_model, agy_effort = dispatch._resolve_antigravity_model_effort(
+                model,
+                effort,
+                resolved_bin=binary,
+            )
+            if agy_model:
+                cmd.extend(["--model", agy_model])
+            if agy_effort:
+                cmd.extend(["--effort", agy_effort])
+            stdin_input = (
+                json.dumps(
+                    {
+                        "event": "user",
+                        "message": {
+                            "content": f"{_CRITIC_SYSTEM_PROMPT}\n\n{prompt_text}",
+                        },
+                    }
+                )
+                + "\n"
+            )
         else:
             raise ValueError(f"Unsupported blind critic harness: {harness!r}")
 
+        if harness != "antigravity":
+            stdin_input = prompt_text
+
         proc = subprocess.run(
             cmd,
-            input=prompt_text,
+            input=stdin_input,
             capture_output=True,
             text=True,
             encoding="utf-8",
