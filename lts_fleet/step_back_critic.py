@@ -923,8 +923,11 @@ def _codex_windows_sandbox_overrides() -> list[str]:
             txt = cfg_file.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if re.search(r'(?m)^\s*prefer_mxc\s*=\s*false\b', txt) and "prefer_mxc=false" not in overrides:
-            overrides.extend(["-c", "prefer_mxc=false"])
+        if re.search(
+            r'(?ms)^\[features\]\s*(?:[^[]*?)^\s*prefer_mxc\s*=\s*false\b',
+            txt,
+        ) and "features.prefer_mxc=false" not in overrides:
+            overrides.extend(["-c", "features.prefer_mxc=false"])
         if re.search(
             r'(?ms)^\[windows\]\s*(?:[^[]*?)^\s*sandbox\s*=\s*["\']elevated["\']',
             txt,

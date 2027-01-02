@@ -455,7 +455,7 @@ class StepBackCriticAndGuardsTests(unittest.TestCase):
              mock.patch.object(
                  step_back_critic,
                  "_codex_windows_sandbox_overrides",
-                 return_value=["-c", "prefer_mxc=false", "-c", "windows.sandbox=elevated"],
+                 return_value=["-c", "features.prefer_mxc=false", "-c", "windows.sandbox=elevated"],
              ), \
              mock.patch("lts_fleet.step_back_critic.subprocess.run", side_effect=_fake_run):
             out = step_back_critic.invoke_blind_critic_cli(
@@ -468,7 +468,7 @@ class StepBackCriticAndGuardsTests(unittest.TestCase):
         self.assertEqual(cmd1[cmd1.index("--effort") + 1], "xhigh")
         self.assertEqual(schema_exists_at_call, [True])
         joined1 = " ".join(cmd1)
-        self.assertIn("prefer_mxc=false", joined1)
+        self.assertIn("features.prefer_mxc=false", joined1)
         self.assertIn("windows.sandbox=elevated", joined1)
         self.assertNotIn("mcp_servers.lefttosolve-fleet", joined1)
         self.assertNotIn("model_reasoning_effort", joined1)
