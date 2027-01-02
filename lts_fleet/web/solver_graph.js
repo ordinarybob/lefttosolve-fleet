@@ -1783,6 +1783,20 @@
 
   // ---------- Async Loaders ----------
 
+  function unwrapApiResponse(res) {
+    if (
+      res &&
+      typeof res === "object" &&
+      !Array.isArray(res) &&
+      res.data &&
+      typeof res.data === "object" &&
+      ("ok" in res || "status" in res)
+    ) {
+      return res.data;
+    }
+    return res;
+  }
+
   function loadIndex(opts) {
     var options = opts && typeof opts === "object" ? opts : {};
     var silent = Boolean(options.silent);
@@ -1791,11 +1805,15 @@
 
     return Promise.resolve()
       .then(function () {
-        return deps.api("/api/solver-graph/index");
+        return deps.api("GET", "/api/solver-graph/index");
       })
       .then(function (res) {
         if (reqId !== state.indexReqSeq) return null;
-        var data = res && typeof res === "object" ? res : { total_problems: 0, categories: [], problems: [] };
+        var payload = unwrapApiResponse(res);
+        if (payload && typeof payload === "object" && payload.ok === false) {
+          throw new Error(payload.error || "Failed to load Solver Graph index");
+        }
+        var data = payload && typeof payload === "object" ? payload : { total_problems: 0, categories: [], problems: [] };
         state.index = data;
 
         var total = pickNumber(data.total_problems);
@@ -1854,14 +1872,18 @@
 
     return Promise.resolve()
       .then(function () {
-        return deps.api(url);
+        return deps.api("GET", url);
       })
       .then(function (res) {
         if (reqId !== state.reqSeq) return null;
         state.loading = false;
         if (stage) stage.classList.remove("is-loading");
 
-        var graph = (res && res.graph && Array.isArray(res.graph.nodes)) ? res.graph : (res || {});
+        var payload = unwrapApiResponse(res);
+        if (payload && typeof payload === "object" && payload.ok === false) {
+          throw new Error(payload.error || "Failed to load problem graph");
+        }
+        var graph = (payload && payload.graph && Array.isArray(payload.graph.nodes)) ? payload.graph : (payload || {});
         state.graph = graph;
 
         if (state.pinnedNodeId) {

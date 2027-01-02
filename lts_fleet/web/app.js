@@ -226,6 +226,7 @@
     activeTab: "overview",
     bootstrapped: false,
     bootInitialized: null,
+    dismissedStaleBanner: false,
     trayActive: false,
     wizardStep: 1,
     workspaceRoot: "",
@@ -1288,7 +1289,10 @@
     }
 
     if ("server_code_stale" in data) {
-      toggleHidden("server-stale-banner", !data.server_code_stale);
+      if (!data.server_code_stale) {
+        state.dismissedStaleBanner = false;
+      }
+      toggleHidden("server-stale-banner", !data.server_code_stale || state.dismissedStaleBanner);
     }
 
     if (
@@ -1515,10 +1519,15 @@
     });
   }
 
+  const HARNESS_LAYOUT_MAP_KEYS = new Set([
+    "overview_layouts_by_harness",
+    "saved_overview_layouts_by_harness",
+  ]);
   const UI_PREFS_RETRY_MS = 5000;
   const UI_PREFS_MAX_RETRIES = 3;
   let pendingUiPrefs = {};
   let pendingUiPrefsTs = {};
+  let pendingUiPrefsWaiters = [];
   let uiPrefsSaveTimer = null;
   let uiPrefsRetryTimer = null;
   let uiPrefsRetryCount = 0;
@@ -1533,8 +1542,36 @@
     return uiPrefsLastTs;
   }
 
+  function resolveUiPrefsWaiters(waiters, result) {
+    for (let i = 0; i < waiters.length; i++) {
+      try {
+        waiters[i](result);
+      } catch (_e) {
+        // Ignore waiter errors
+      }
+    }
+  }
+
   function mergeFailedUiPrefs(payload, payloadTs) {
     Object.keys(payload).forEach((k) => {
+      if (
+        HARNESS_LAYOUT_MAP_KEYS.has(k) &&
+        payload[k] &&
+        typeof payload[k] === "object" &&
+        !Array.isArray(payload[k])
+      ) {
+        const cur =
+          pendingUiPrefs[k] &&
+          typeof pendingUiPrefs[k] === "object" &&
+          !Array.isArray(pendingUiPrefs[k])
+            ? pendingUiPrefs[k]
+            : {};
+        pendingUiPrefs[k] = Object.assign({}, payload[k], cur);
+        if (!Object.prototype.hasOwnProperty.call(pendingUiPrefsTs, k)) {
+          pendingUiPrefsTs[k] = payloadTs[k] || nextUiPrefsTs();
+        }
+        return;
+      }
       if (!Object.prototype.hasOwnProperty.call(pendingUiPrefs, k)) {
         pendingUiPrefs[k] = payload[k];
         pendingUiPrefsTs[k] = payloadTs[k] || nextUiPrefsTs();
@@ -1552,17 +1589,31 @@
       uiPrefsRetryTimer = null;
     }
     const keys = Object.keys(pendingUiPrefs);
-    if (!keys.length || !authToken || state.sessionExpired || state.serverStopped) return;
+    if (!keys.length || !authToken || state.sessionExpired || state.serverStopped) {
+      if (!authToken || state.sessionExpired || state.serverStopped) {
+        const staleWaiters = pendingUiPrefsWaiters;
+        pendingUiPrefsWaiters = [];
+        resolveUiPrefsWaiters(staleWaiters, {
+          ok: false,
+          error: "Not connected to GUI server",
+        });
+      }
+      return;
+    }
     if (uiPrefsInFlight && !keepalive) return;
 
     const payload = { ...pendingUiPrefs };
     const payloadTs = { ...pendingUiPrefsTs };
+    const waiters = pendingUiPrefsWaiters;
     pendingUiPrefs = {};
     pendingUiPrefsTs = {};
+    pendingUiPrefsWaiters = [];
     const maxKeyTs = keys.reduce((m, k) => Math.max(m, Number(payloadTs[k] || 0)), 0) || nextUiPrefsTs();
     const trackInFlight = !uiPrefsInFlight;
     if (trackInFlight) uiPrefsInFlight = true;
     let succeeded = false;
+    let errMsg = "";
+    let serverPrefs = null;
     try {
       const { ok, data } = await api(
         "POST",
@@ -1571,12 +1622,14 @@
         keepalive ? { keepalive: true } : {}
       );
       if (!ok || !data || data.ok === false) {
+        errMsg = (data && data.error) ? String(data.error) : "Failed to save UI preferences";
         mergeFailedUiPrefs(payload, payloadTs);
       } else {
         succeeded = true;
         uiPrefsRetryCount = 0;
         const patch = {};
         const src = data.ui_prefs && typeof data.ui_prefs === "object" ? data.ui_prefs : payload;
+        serverPrefs = src;
         Object.keys(payload).forEach((k) => {
           if (Object.prototype.hasOwnProperty.call(src, k)) patch[k] = src[k];
           else patch[k] = payload[k];
@@ -1589,10 +1642,15 @@
           ui_prefs: data.ui_prefs,
         });
       }
-    } catch (_e) {
+    } catch (err) {
+      errMsg = (err && err.message) ? String(err.message) : "Failed to save UI preferences";
       mergeFailedUiPrefs(payload, payloadTs);
     } finally {
       if (trackInFlight) uiPrefsInFlight = false;
+      resolveUiPrefsWaiters(
+        waiters,
+        succeeded ? { ok: true, ui_prefs: serverPrefs } : { ok: false, error: errMsg || "Failed to save UI preferences" }
+      );
       if (
         !keepalive &&
         !uiPrefsInFlight &&
@@ -1615,29 +1673,58 @@
   }
 
   function saveUiPrefsToServer(patch, { immediate = false } = {}) {
-    if (!patch || typeof patch !== "object") return;
+    if (!patch || typeof patch !== "object") {
+      return Promise.resolve({ ok: false, error: "Invalid UI preferences patch" });
+    }
     const ts = nextUiPrefsTs();
+    const hasOverviewLayout = Object.prototype.hasOwnProperty.call(patch, "overview_layout");
+    const hasReplaceFlag = Object.prototype.hasOwnProperty.call(patch, "_replace_overview_layout");
+    if (hasOverviewLayout && !hasReplaceFlag) {
+      delete pendingUiPrefs._replace_overview_layout;
+      delete pendingUiPrefsTs._replace_overview_layout;
+    }
     Object.keys(patch).forEach((k) => {
       localUiPrefsDirty.add(k);
       uiPrefsKeyTs.set(k, ts);
       pendingUiPrefsTs[k] = ts;
+      if (
+        HARNESS_LAYOUT_MAP_KEYS.has(k) &&
+        patch[k] &&
+        typeof patch[k] === "object" &&
+        !Array.isArray(patch[k])
+      ) {
+        const cur =
+          pendingUiPrefs[k] &&
+          typeof pendingUiPrefs[k] === "object" &&
+          !Array.isArray(pendingUiPrefs[k])
+            ? pendingUiPrefs[k]
+            : {};
+        pendingUiPrefs[k] = Object.assign({}, cur, patch[k]);
+      } else {
+        pendingUiPrefs[k] = patch[k];
+      }
     });
-    Object.assign(pendingUiPrefs, patch);
     uiPrefsRetryCount = 0;
     if (uiPrefsRetryTimer) {
       clearTimeout(uiPrefsRetryTimer);
       uiPrefsRetryTimer = null;
     }
-    if (!authToken || state.sessionExpired || state.serverStopped) return;
+    if (!authToken || state.sessionExpired || state.serverStopped) {
+      return Promise.resolve({ ok: false, error: "Not connected to GUI server" });
+    }
+    const promise = new Promise((resolve) => {
+      pendingUiPrefsWaiters.push(resolve);
+    });
     if (immediate) {
       flushPendingUiPrefs();
-      return;
+      return promise;
     }
     if (uiPrefsSaveTimer) clearTimeout(uiPrefsSaveTimer);
     uiPrefsSaveTimer = setTimeout(() => {
       uiPrefsSaveTimer = null;
       flushPendingUiPrefs();
     }, 180);
+    return promise;
   }
 
   function applyServerUiPrefs(prefs, opts = {}) {
@@ -1836,6 +1923,8 @@
       }
     }
     if (canApply("overview_layouts_by_harness", false) && prefs.overview_layouts_by_harness && typeof prefs.overview_layouts_by_harness === "object") {
+      const kTs = tsForKey("overview_layouts_by_harness");
+      if (kTs > 0) uiPrefsKeyTs.set("overview_layouts_by_harness", kTs);
       const curMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
       Object.keys(prefs.overview_layouts_by_harness).forEach((rk) => {
         const hk = String(rk || "").trim().toLowerCase();
@@ -1871,6 +1960,8 @@
       }
     }
     if (canApply("saved_overview_layouts_by_harness", false) && prefs.saved_overview_layouts_by_harness && typeof prefs.saved_overview_layouts_by_harness === "object") {
+      const kTs = tsForKey("saved_overview_layouts_by_harness");
+      if (kTs > 0) uiPrefsKeyTs.set("saved_overview_layouts_by_harness", kTs);
       const curMap = normalizeHarnessLayoutMap(state.savedOverviewLayoutsByHarness);
       Object.keys(prefs.saved_overview_layouts_by_harness).forEach((rk) => {
         const hk = String(rk || "").trim().toLowerCase();
@@ -1911,6 +2002,9 @@
         railRenderSigs.solver = "";
         if (state.overview) {
           renderOverview(state.overview, { fromFilter: true });
+        } else if (hv !== state.activeLayoutViewKey) {
+          applyHarnessViewWindowVisibility(hv !== "all");
+          syncActiveLayoutViewSlot(hv);
         }
       }
     }
@@ -3401,6 +3495,15 @@
     }
   }
 
+  function applyHarnessViewWindowVisibility(isFiltered) {
+    const liveWrapEl = $("ov-live-content");
+    if (liveWrapEl && liveWrapEl.classList) {
+      liveWrapEl.classList.toggle("is-harness-filtered", Boolean(isFiltered));
+    }
+    toggleHidden("ov-hero-external", Boolean(isFiltered));
+    toggleHidden("ov-card-services", Boolean(isFiltered));
+  }
+
   function setOverviewHarnessView(harnessKey, { persist = true, switchToOverview = false } = {}) {
     const raw = String(harnessKey || "all").trim().toLowerCase();
     const next = /^(?:all|[a-z0-9][a-z0-9_-]{0,40})$/.test(raw) ? raw : "all";
@@ -3409,6 +3512,7 @@
     if (persist) {
       saveUiPrefsToServer({ overview_harness_view: next }, { immediate: true });
     }
+    applyHarnessViewWindowVisibility(next !== "all");
     syncActiveLayoutViewSlot(next);
     state.criticStripSig = "";
     railRenderSigs.overseer = "";
@@ -3456,6 +3560,10 @@
     } else if (overviewRemoteOnly) {
       toggleHidden("topbar-speed", true);
     }
+    const liveWrapElBefore = $("ov-live-content");
+    const wasLiveHidden = Boolean(
+      liveWrapElBefore && liveWrapElBefore.classList && liveWrapElBefore.classList.contains("hidden")
+    );
     toggleHidden("ov-uninit-hero", isInit);
     toggleHidden("ov-live-content", !isInit);
     syncOverviewWideLayout();
@@ -3489,10 +3597,13 @@
     }
 
     const activeHarness = resolveActiveHarnessView(data);
+    const isFiltered = activeHarness !== "all";
+    applyHarnessViewWindowVisibility(isFiltered);
     if (activeHarness !== state.activeLayoutViewKey) {
       syncActiveLayoutViewSlot(activeHarness);
+    } else if (wasLiveHidden && isInit && state.overviewLayout && state.overviewLayout.mode === "free") {
+      applyOverviewLayout({ persist: false, skipServer: true });
     }
-    const isFiltered = activeHarness !== "all";
     const hLabel = isFiltered ? harnessLabel(activeHarness) : "";
     const allPoolsForFilter = Array.isArray(data.pools)
       ? data.pools
@@ -3525,12 +3636,6 @@
       if (nk) harnessWorkerIds.add(nk);
     });
     renderHarnessViewDropdown(data);
-    const liveWrapEl = $("ov-live-content");
-    if (liveWrapEl && liveWrapEl.classList) {
-      liveWrapEl.classList.toggle("is-harness-filtered", isFiltered);
-    }
-    toggleHidden("ov-hero-external", isFiltered);
-    toggleHidden("ov-card-services", isFiltered);
 
     const workersForBanner = harnessWorkers;
     const coolingWorkers = workersForBanner.filter((w) => w && (w.state === "QUOTA_COOLDOWN" || w.cooldown));
@@ -3960,7 +4065,10 @@
       });
     }
     if ("server_code_stale" in data) {
-      toggleHidden("server-stale-banner", !data.server_code_stale);
+      if (!data.server_code_stale) {
+        state.dismissedStaleBanner = false;
+      }
+      toggleHidden("server-stale-banner", !data.server_code_stale || state.dismissedStaleBanner);
     }
 
     const rtSub = $("ov-rt-sub");
@@ -6363,6 +6471,25 @@
     return m && typeof m === "object" && m[vk] ? m[vk] : null;
   }
 
+  function hasSavedLayoutContent(pref) {
+    if (!pref || typeof pref !== "object") return false;
+    const ov = pref.overview_layout;
+    if (ov && typeof ov === "object") {
+      if (ov.mode === "free") return true;
+      if (ov.windows && Object.keys(ov.windows).length > 0) return true;
+      if (ov.collapsed && Object.keys(ov.collapsed).some((k) => Boolean(ov.collapsed[k]))) return true;
+      if (ov.gutter_groups && ((ov.gutter_groups.left && ov.gutter_groups.left.length) || (ov.gutter_groups.right && ov.gutter_groups.right.length))) return true;
+    }
+    return (
+      pref.rail_left_w !== null ||
+      pref.rail_right_w !== null ||
+      pref.rail_left_h !== null ||
+      pref.rail_right_h !== null ||
+      Number(pref.rail_left_gap || 0) > 0 ||
+      Number(pref.rail_right_gap || 0) > 0
+    );
+  }
+
   function syncActiveLayoutViewSlot(nextViewKey) {
     const raw = String(nextViewKey || "all").trim().toLowerCase();
     const targetKey = raw && raw !== "all" && /^[a-z0-9][a-z0-9_-]{0,40}$/.test(raw) ? raw : "all";
@@ -6374,9 +6501,11 @@
       state.allOverviewLayoutPref = outgoingSnap;
     } else {
       const outMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
-      outMap[curKey] = outgoingSnap;
-      state.overviewLayoutsByHarness = outMap;
-      safeStorageSet(window.localStorage, "lts_overview_layouts_by_harness", JSON.stringify(outMap));
+      if (isOverviewLayoutCustomized(outgoingSnap.overview_layout) || Object.prototype.hasOwnProperty.call(outMap, curKey)) {
+        outMap[curKey] = outgoingSnap;
+        state.overviewLayoutsByHarness = outMap;
+        safeStorageSet(window.localStorage, "lts_overview_layouts_by_harness", JSON.stringify(outMap));
+      }
     }
 
     state.activeLayoutViewKey = targetKey;
@@ -6403,15 +6532,23 @@
     } else {
       const liveMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
       const savedMap = normalizeHarnessLayoutMap(state.savedOverviewLayoutsByHarness);
-      incoming = liveMap[targetKey] || savedMap[targetKey] || normalizeSavedLayoutPref({
-        overview_layout: {},
-        rail_left_w: null,
-        rail_left_gap: 0,
-        rail_left_h: null,
-        rail_right_w: null,
-        rail_right_gap: 0,
-        rail_right_h: null,
-      });
+      const liveEntry = liveMap[targetKey];
+      const savedEntry = savedMap[targetKey];
+      if (hasSavedLayoutContent(liveEntry)) {
+        incoming = liveEntry;
+      } else if (hasSavedLayoutContent(savedEntry)) {
+        incoming = savedEntry;
+      } else {
+        incoming = liveEntry || normalizeSavedLayoutPref({
+          overview_layout: {},
+          rail_left_w: null,
+          rail_left_gap: 0,
+          rail_left_h: null,
+          rail_right_w: null,
+          rail_right_gap: 0,
+          rail_right_h: null,
+        });
+      }
     }
     state.overviewLayout = normalizeOverviewLayout(incoming.overview_layout);
     state.railLeftW = incoming.rail_left_w;
@@ -6442,7 +6579,10 @@
     safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
     state.allOverviewLayoutPref = captureCurrentLayoutPref();
     if (!skipServer) {
-      saveUiPrefsToServer({ overview_layout: serverPatch || state.overviewLayout }, { immediate: true });
+      const patch = serverPatch
+        ? { overview_layout: serverPatch }
+        : { overview_layout: state.overviewLayout, _replace_overview_layout: true };
+      saveUiPrefsToServer(patch, { immediate: true });
     }
   }
 
@@ -7228,6 +7368,21 @@
         : { left: 0, top: 0, width: 1400, height: 760 };
       const wins = Object.assign({}, state.overviewLayout.windows || {});
       ALL_OVERVIEW_WINS.forEach((id) => {
+        if (!wins[id]) return;
+        const el = getOverviewWindowEl(id);
+        if (!isOverviewWindowVisible(el)) return;
+        if (
+          state._freeCanvasYMap &&
+          Object.prototype.hasOwnProperty.call(state._freeCanvasYMap, id) &&
+          Number.isFinite(Number(state._freeCanvasYMap[id]))
+        ) {
+          wins[id] = clampWinGeom(
+            id,
+            Object.assign({}, wins[id], { y: Math.round(Number(state._freeCanvasYMap[id])) })
+          );
+        }
+      });
+      ALL_OVERVIEW_WINS.forEach((id) => {
         if (wins[id]) return;
         const el = getOverviewWindowEl(id);
         if (!isOverviewWindowVisible(el) || typeof el.getBoundingClientRect !== "function") return;
@@ -7247,6 +7402,44 @@
     const snap = captureCurrentLayoutPref();
     const vk = state.activeLayoutViewKey || "all";
     state.overviewLayout = normalizeOverviewLayout(snap.overview_layout);
+    const setSaveBtnState = (label, cls, resetMs = 0) => {
+      const saveBtn = $("btn-save-layout");
+      if (!saveBtn) return;
+      saveBtn.textContent = label;
+      saveBtn.classList.toggle("is-saved", cls === "saved");
+      if (_saveLayoutBadgeTimer) {
+        clearTimeout(_saveLayoutBadgeTimer);
+        _saveLayoutBadgeTimer = null;
+      }
+      if (resetMs > 0) {
+        _saveLayoutBadgeTimer = setTimeout(() => {
+          _saveLayoutBadgeTimer = null;
+          const b = $("btn-save-layout");
+          if (b) {
+            b.textContent = "Save Layout";
+            b.classList.remove("is-saved");
+          }
+        }, resetMs);
+      }
+    };
+    const isSavedVerified = (serverPrefs) => {
+      if (!serverPrefs || typeof serverPrefs !== "object") return false;
+      const expectedKeys = Object.keys((snap.overview_layout && snap.overview_layout.windows) || {});
+      const savedEntry = vk !== "all"
+        ? (serverPrefs.saved_overview_layouts_by_harness && serverPrefs.saved_overview_layouts_by_harness[vk])
+        : serverPrefs.saved_overview_layout;
+      if (!savedEntry || typeof savedEntry !== "object") return false;
+      const gotWins = (savedEntry.overview_layout && savedEntry.overview_layout.windows && typeof savedEntry.overview_layout.windows === "object")
+        ? savedEntry.overview_layout.windows
+        : {};
+      for (let i = 0; i < expectedKeys.length; i++) {
+        if (!Object.prototype.hasOwnProperty.call(gotWins, expectedKeys[i])) {
+          return false;
+        }
+      }
+      return true;
+    };
+    let savePromise = null;
     if (vk !== "all") {
       const savedMap = normalizeHarnessLayoutMap(state.savedOverviewLayoutsByHarness);
       const liveMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
@@ -7257,7 +7450,7 @@
       safeStorageSet(window.localStorage, "lts_saved_overview_layouts_by_harness", JSON.stringify(savedMap));
       safeStorageSet(window.localStorage, "lts_overview_layouts_by_harness", JSON.stringify(liveMap));
       if (persist) {
-        saveUiPrefsToServer(
+        savePromise = saveUiPrefsToServer(
           {
             overview_layouts_by_harness: { [vk]: snap },
             saved_overview_layouts_by_harness: { [vk]: snap },
@@ -7271,7 +7464,7 @@
       safeStorageSet(window.localStorage, "lts_saved_overview_layout", JSON.stringify(snap));
       safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
       if (persist) {
-        saveUiPrefsToServer(
+        savePromise = saveUiPrefsToServer(
           {
             overview_layout: snap.overview_layout,
             _replace_overview_layout: true,
@@ -7287,31 +7480,47 @@
         );
       }
     }
-    const saveBtn = $("btn-save-layout");
-    if (saveBtn) {
-      saveBtn.textContent = "Saved ✓";
-      saveBtn.classList.add("is-saved");
-      if (_saveLayoutBadgeTimer) clearTimeout(_saveLayoutBadgeTimer);
-      _saveLayoutBadgeTimer = setTimeout(() => {
-        _saveLayoutBadgeTimer = null;
-        const b = $("btn-save-layout");
-        if (b) {
-          b.textContent = "Save Layout";
-          b.classList.remove("is-saved");
-        }
-      }, 1600);
-    }
     const resetBtn = $("btn-reset-layout");
     if (resetBtn) {
       resetBtn.title = "Reset Overview window positions, sizes, collapse states, and gutter harness groups to default";
     }
-    if (persist && typeof toast === "function") {
-      toast(
-        vk !== "all"
-          ? `Saved ${harnessLabel(vk)} layout as your preference`
-          : "Saved current layout as your preference",
-        "ok"
-      );
+    if (!persist) {
+      setSaveBtnState("Saved ✓", "saved", 1600);
+      return snap;
+    }
+    if (authToken && !state.sessionExpired && !state.serverStopped && savePromise) {
+      setSaveBtnState("Saving…", "", 0);
+      savePromise.then((res) => {
+        if (res && res.ok && isSavedVerified(res.ui_prefs)) {
+          setSaveBtnState("Saved ✓", "saved", 1600);
+          if (typeof toast === "function") {
+            toast(
+              vk !== "all"
+                ? `Saved ${harnessLabel(vk)} layout as your preference`
+                : "Saved current layout as your preference",
+              "ok"
+            );
+          }
+        } else {
+          setSaveBtnState("Save Failed", "", 2400);
+          if (typeof toast === "function") {
+            const msg = (res && !res.ok && res.error)
+              ? `Could not save layout to disk: ${res.error}`
+              : "Could not save layout to disk — close and reopen LeftToSolve Fleet to reload the updated backend, then save again.";
+            toast(msg, "err");
+          }
+        }
+      });
+    } else if (state.disconnected || state.serverStopped || state.sessionExpired) {
+      setSaveBtnState("Save Failed", "", 2400);
+      if (typeof toast === "function") {
+        toast("Not connected to GUI server — layout could not be saved to disk", "err");
+      }
+    } else {
+      setSaveBtnState("Save Failed", "", 2400);
+      if (typeof toast === "function") {
+        toast("Not connected to GUI server — layout could not be saved to disk", "err");
+      }
     }
     return snap;
   }
@@ -7666,7 +7875,14 @@
           ? canvas.getBoundingClientRect()
           : { left: 0, top: 0 };
         origX = g.x;
-        origY = g.y;
+        origY = (
+          state._freeCanvasYMap &&
+          Object.prototype.hasOwnProperty.call(state._freeCanvasYMap, winId) &&
+          Number.isFinite(Number(state._freeCanvasYMap[winId]))
+        )
+          ? Math.round(Number(state._freeCanvasYMap[winId]))
+          : g.y;
+        g.y = origY;
         grabOffsetX = startX - canvasRect.left - origX;
         grabOffsetY = startY - canvasRect.top - origY;
         el.classList.add("is-win-dragging");
@@ -18529,6 +18745,14 @@
   }
 
   function bindEvents() {
+    const dismissStaleBtn = $("btn-dismiss-stale-banner");
+    if (dismissStaleBtn) {
+      dismissStaleBtn.addEventListener("click", () => {
+        state.dismissedStaleBanner = true;
+        toggleHidden("server-stale-banner", true);
+      });
+    }
+
     const themeBtn = $("btn-theme-toggle");
     if (themeBtn) themeBtn.addEventListener("click", toggleTheme);
 

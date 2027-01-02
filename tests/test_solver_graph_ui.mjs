@@ -839,9 +839,10 @@ test("loadIndex, filtering, loadProblem SVG/chips rendering, stale-response guar
   let holdA1 = false;
 
   const sb = makeSolverGraphSandbox({
-    apiImpl: async (reqPath) => {
+    apiImpl: async (method, reqPath) => {
+      assert.equal(method, "GET");
       if (reqPath.startsWith("/api/solver-graph/index")) {
-        return indexPayload;
+        return { status: 200, ok: true, data: indexPayload };
       }
       if (reqPath.startsWith("/api/solver-graph/problem")) {
         if (reqPath.includes("root=oeis-a1")) {
@@ -850,13 +851,13 @@ test("loadIndex, filtering, loadProblem SVG/chips rendering, stale-response guar
               deferredA1 = resolve;
             });
           }
-          return graphA1;
+          return { status: 200, ok: true, data: graphA1 };
         }
         if (reqPath.includes("root=oeis-a2")) {
-          return graphA2;
+          return { status: 200, ok: true, data: graphA2 };
         }
       }
-      return { ok: true };
+      return { status: 200, ok: true, data: { ok: true } };
     },
   });
 

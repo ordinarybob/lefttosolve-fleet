@@ -2616,6 +2616,19 @@ def _merge_overview_layout(base_layout: Any, patch_layout: dict[str, Any], *, re
     return merged
 
 
+_SUBPROCESS_ONLY_PY_FILES: frozenset[str] = frozenset({
+    "step_back_critic.py",
+    "submitter.py",
+    "hygiene.py",
+    "refresher.py",
+    "discover.py",
+    "claims.py",
+    "mcp_server.py",
+    "cli.py",
+    "prompts.py",
+})
+
+
 class FleetService:
     """Thread-safe service exposing audited `lts_fleet` engine operations for GUI & automation."""
 
@@ -2671,6 +2684,8 @@ class FleetService:
                     continue
                 for entry in os.scandir(scan_dir):
                     if not entry.name.endswith(".py"):
+                        continue
+                    if scan_dir == self._pkg_root and entry.name in _SUBPROCESS_ONLY_PY_FILES:
                         continue
                     try:
                         st = entry.stat(follow_symlinks=False)

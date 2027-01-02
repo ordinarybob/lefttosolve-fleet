@@ -817,6 +817,33 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
             with mock.patch.object(svc, "_scan_package_code_mtime", return_value=svc._boot_code_mtime + 5.0):
                 self.assertTrue(svc._is_server_code_stale())
 
+            # Subprocess-only modules must NOT trigger server_code_stale; GUI/service modules MUST
+            import os
+            fake_pkg = root / "fake_pkg"
+            fake_pkg.mkdir()
+            (fake_pkg / "service.py").write_text("# service\n", encoding="utf-8")
+            (fake_pkg / "gui_server.py").write_text("# gui\n", encoding="utf-8")
+            (fake_pkg / "step_back_critic.py").write_text("# critic\n", encoding="utf-8")
+            (fake_pkg / "submitter.py").write_text("# submitter\n", encoding="utf-8")
+            base_t = 1_700_000_000.0
+            for fn in ("service.py", "gui_server.py", "step_back_critic.py", "submitter.py"):
+                os.utime(fake_pkg / fn, (base_t, base_t))
+            svc._pkg_root = fake_pkg
+            svc._boot_code_mtime = svc._scan_package_code_mtime()
+            svc._stale_code_cache = (0.0, False)
+            self.assertFalse(svc._is_server_code_stale())
+            os.utime(fake_pkg / "step_back_critic.py", (base_t + 100.0, base_t + 100.0))
+            os.utime(fake_pkg / "submitter.py", (base_t + 100.0, base_t + 100.0))
+            svc._stale_code_cache = (0.0, False)
+            self.assertFalse(svc._is_server_code_stale())
+            os.utime(fake_pkg / "service.py", (base_t + 200.0, base_t + 200.0))
+            svc._stale_code_cache = (0.0, False)
+            self.assertTrue(svc._is_server_code_stale())
+            os.utime(fake_pkg / "service.py", (base_t, base_t))
+            os.utime(fake_pkg / "gui_server.py", (base_t + 300.0, base_t + 300.0))
+            svc._stale_code_cache = (0.0, False)
+            self.assertTrue(svc._is_server_code_stale())
+
     def test_stopped_pool_and_overseer_ignore_stale_logs_and_jsonl_and_offset_guard(self) -> None:
         from unittest import mock
         from lts_fleet.harnesses import dispatch

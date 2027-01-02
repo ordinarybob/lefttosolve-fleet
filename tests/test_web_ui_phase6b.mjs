@@ -3916,7 +3916,7 @@ test("Overview free canvas auto-reflows collisions on open/resize and magnetical
   assert.match(poolsHtml, /data-overseer-harness="codex"[^>]*data-prev="xhigh"[^>]*>[\s\S]*?<option value="xhigh" selected>/);
 });
 
-test("Save Layout button sits left of Reset Layout, saves preference, and Reset restores saved before app default", () => {
+test("Save Layout button sits left of Reset Layout, saves preference, and Reset restores saved before app default", async () => {
   const indexHtml = fs.readFileSync(path.join(path.dirname(APP_JS_PATH), "index.html"), "utf8");
   const saveIdx = indexHtml.indexOf('id="btn-save-layout"');
   const resetIdx = indexHtml.indexOf('id="btn-reset-layout"');
@@ -3956,6 +3956,8 @@ test("Save Layout button sits left of Reset Layout, saves preference, and Reset 
   assert.equal(snap.rail_left_w, 360);
   assert.equal(snap.rail_right_w, 420);
   assert.equal(snap.overview_layout.windows.health.y, 596);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
   assert.equal(sb.document.getElementById("btn-save-layout").classList.contains("is-saved"), true);
   assert.equal(sb.document.getElementById("btn-save-layout").textContent, "Saved ✓");
 
@@ -4982,4 +4984,283 @@ test("Solving Pulse visual window renders 4h SVG bars, radial gauge, harness com
   assert.match(effCodex, /58%/);
   assert.match(momCodex, /67\/150/);
   assert.match(momCodex, /900 lemmas/);
+});
+
+test("Solver Graph bridge calls app.js api('GET', ...) with real fetch method and renders problem graph", async () => {
+  const sgPath = path.resolve(__dirname, "..", "lts_fleet", "web", "solver_graph.js");
+  const sgSource = fs.readFileSync(sgPath, "utf8");
+  const fetched = [];
+  const sb = makeSandbox({
+    authToken: "tok-sg",
+    extraTestExports: ["initSolverGraphBridge"],
+    prefillElements: [
+      ["topbar-solver-graph-wrap", "div"],
+      ["btn-topbar-solver-graph", "button"],
+      ["sg-topbar-count", "span"],
+      ["panel-solver-graph", "section"],
+      ["sg-category-select", "select"],
+      ["sg-problem-search", "input"],
+      ["sg-problem-select", "select"],
+      ["sg-btn-zoom-out", "button"],
+      ["sg-btn-fit", "button"],
+      ["sg-btn-zoom-in", "button"],
+      ["sg-btn-refresh", "button"],
+      ["sg-btn-back-overview", "button"],
+      ["sg-problem-ribbon", "div"],
+      ["sg-stage", "div"],
+      ["sg-svg", "svg"],
+      ["sg-defs", "defs"],
+      ["sg-viewport", "g"],
+      ["sg-edges", "g"],
+      ["sg-nodes", "g"],
+      ["sg-empty", "div"],
+      ["sg-tooltip", "div"],
+      ["sg-contrib-bar", "div"],
+    ],
+    fetchImpl: async (url, opts = {}) => {
+      fetched.push({ url: String(url), method: String(opts.method || "") });
+      if (String(url) === "/api/solver-graph/index") {
+        return jsonResponse(200, {
+          ok: true,
+          total_problems: 1,
+          categories: [{ key: "oeis", label: "OEIS", count: 1 }],
+          problems: [
+            {
+              root_id: "oeis-a266214",
+              title: "OEIS A266214",
+              category: "oeis",
+              category_label: "OEIS",
+              local_total: 2,
+              local_proofs: 2,
+              local_rescues: 0,
+              local_queued: 0,
+            },
+          ],
+        });
+      }
+      if (String(url).startsWith("/api/solver-graph/problem?root=oeis-a266214")) {
+        return jsonResponse(200, {
+          ok: true,
+          root_id: "oeis-a266214",
+          problem: { id: "oeis-a266214", title: "OEIS A266214", category: "oeis", category_label: "OEIS", solved: false },
+          upstream_status: "live",
+          contributors: [{ key: "local:a", label: "solver-a", handle: "owner", is_local_fleet: true, is_own_account: true, harness: "codex", count: 1 }],
+          nodes: [{ id: "oeis-a266214", parent_id: null, short_label: "oeis-a266214", kind: "root", depth: 0, status: "proved_local", is_local_fleet: true, is_own_account: true, author: { handle: "owner" }, local: { worker: "a", worker_label: "solver-a", harness: "codex", local_status: "accepted" } }],
+          edges: [],
+        });
+      }
+      return jsonResponse(200, { ok: true });
+    },
+  });
+
+  const svg = sb.document.getElementById("sg-svg");
+  const defs = sb.document.getElementById("sg-defs");
+  const viewport = sb.document.getElementById("sg-viewport");
+  const edges = sb.document.getElementById("sg-edges");
+  const nodes = sb.document.getElementById("sg-nodes");
+  svg.appendChild(defs);
+  svg.appendChild(viewport);
+  viewport.appendChild(edges);
+  viewport.appendChild(nodes);
+
+  vm.runInContext(sgSource, sb.ctx, { filename: sgPath });
+  sb.exports.initSolverGraphBridge();
+
+  sb.document.getElementById("btn-topbar-solver-graph").dispatchEvent({ type: "click" });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(fetched[0].url, "/api/solver-graph/index");
+  assert.equal(fetched[0].method, "GET");
+  assert.equal(fetched[1].url, "/api/solver-graph/problem?root=oeis-a266214");
+  assert.equal(fetched[1].method, "GET");
+  assert.match(sb.document.getElementById("sg-topbar-count").textContent, /1/);
+  assert.match(sb.document.getElementById("sg-problem-select").innerHTML, /oeis-a266214/);
+  assert.doesNotMatch(sb.toastTexts().join(" "), /not a valid HTTP method/i);
+});
+
+test("Layout save/reload lifecycle commits reflowed y, isolates hidden harness windows, deep-merges pending maps, catches stale backend drops, and dismisses stale banner", async () => {
+  const all13Wins = [
+    "hero-internal",
+    "hero-external",
+    "progress",
+    "resources",
+    "pools",
+    "pipeline",
+    "services",
+    "health",
+    "activity",
+    "uploads",
+    "solvers",
+  ];
+  const makeDeck = (doc) => {
+    const deck = doc.getElementById("ov-center-deck");
+    all13Wins.forEach((wid, idx) => {
+      const idMap = {
+        "hero-internal": "ov-hero-internal",
+        "hero-external": "ov-hero-external",
+        progress: "ov-card-progress",
+        resources: "ov-card-resources",
+        pools: "ov-card-pools",
+        pipeline: "ov-card-pipeline",
+        services: "ov-card-services",
+        health: "ov-card-health",
+        activity: "ov-card-activity",
+        uploads: "ov-card-uploads",
+        solvers: "ov-card-solvers",
+      };
+      const el = doc.ensureElement(idMap[wid], "article");
+      el.className = "card ov-win";
+      el.setAttribute("data-win-id", wid);
+      el.getBoundingClientRect = () => ({ left: 100 + idx * 10, top: 20 + idx * 20, width: 420, height: 210 });
+      deck.appendChild(el);
+    });
+  };
+  const prefill = [
+    ["ov-live-content", "div"],
+    ["ov-center-deck", "div"],
+    ["ov-rail-overseers", "aside"],
+    ["ov-rail-solvers", "aside"],
+    ["btn-save-layout", "button"],
+    ["btn-reset-layout", "button"],
+    ["server-stale-banner", "div"],
+    ["btn-dismiss-stale-banner", "button"],
+    ["harness-view-wrap", "div"],
+    ["btn-harness-view", "button"],
+    ["harness-view-dot", "span"],
+    ["harness-view-label", "span"],
+    ["harness-view-menu", "div"],
+    ["ov-pools-list", "div"],
+  ];
+  const ovData = {
+    has_config: true,
+    initialized: true,
+    server_code_stale: true,
+    pools: [
+      { name: "default", harness: "codex", mode: "cli_dispatch", workers: 2, worker_names: ["a", "b"], running_count: 2 },
+      { name: "antigravity", harness: "antigravity", mode: "cli_dispatch", workers: 1, worker_names: ["y"], running_count: 1 },
+    ],
+    audit: { workers: [] },
+    feeds: { overseers: [], solvers: [] },
+  };
+  const serverPrefs = {};
+  let stripKeysMode = false;
+
+  const mkFetch = () => async (url, opts = {}) => {
+    if (String(url).includes("/api/ui-prefs") && opts.method === "POST") {
+      const body = JSON.parse(opts.body || "{}");
+      if (stripKeysMode && body.saved_overview_layout && body.saved_overview_layout.overview_layout) {
+        const stripped = JSON.parse(JSON.stringify(body));
+        delete stripped.saved_overview_layout.overview_layout.windows.services;
+        delete stripped.saved_overview_layout.overview_layout.windows.progress;
+        return jsonResponse(200, { ok: true, ui_prefs: stripped });
+      }
+      for (const [k, v] of Object.entries(body)) {
+        if (k === "_replace_overview_layout") continue;
+        if (k === "overview_layouts_by_harness" || k === "saved_overview_layouts_by_harness") {
+          serverPrefs[k] = Object.assign({}, serverPrefs[k] || {}, v);
+        } else {
+          serverPrefs[k] = v;
+        }
+      }
+      return jsonResponse(200, { ok: true, ui_prefs: JSON.parse(JSON.stringify(serverPrefs)) });
+    }
+    return jsonResponse(200, { ok: true });
+  };
+
+  // Session 1: arrange all 13 windows in "all" view with reflowed y offset, save, switch to codex, save codex
+  const sb1 = makeSandbox({
+    authToken: "tok-e2e",
+    prefillElements: prefill,
+    fetchImpl: mkFetch(),
+  });
+  makeDeck(sb1.document);
+  sb1.exports.bindEvents();
+  sb1.exports.state.overview = ovData;
+  sb1.exports.renderOverview(ovData);
+
+  // Stale banner shows then dismisses until server_code_stale clears
+  assert.equal(sb1.document.getElementById("server-stale-banner").classList.contains("hidden"), false);
+  sb1.document.getElementById("btn-dismiss-stale-banner").dispatchEvent({ type: "click" });
+  assert.equal(sb1.document.getElementById("server-stale-banner").classList.contains("hidden"), true);
+  sb1.exports.renderOverview(ovData);
+  assert.equal(sb1.document.getElementById("server-stale-banner").classList.contains("hidden"), true);
+  sb1.exports.renderOverview({ ...ovData, server_code_stale: false });
+  assert.equal(sb1.exports.state.dismissedStaleBanner, false);
+  sb1.exports.renderOverview({ ...ovData, server_code_stale: true });
+  assert.equal(sb1.document.getElementById("server-stale-banner").classList.contains("hidden"), false);
+
+  const winsAll = {};
+  all13Wins.forEach((wid, idx) => {
+    winsAll[wid] = { x: idx * 20, y: idx * 30, w: 420, h: 200, z: idx + 1 };
+  });
+  winsAll["rail-overseers"] = { x: 0, y: 0, w: 320, h: 600, z: 20 };
+  winsAll["rail-solvers"] = { x: 1100, y: 0, w: 340, h: 620, z: 21 };
+  sb1.exports.state.overviewLayout = { mode: "free", windows: winsAll };
+  sb1.exports.state._freeCanvasYMap = { pools: 555 }; // simulate reflowed on-screen position
+  sb1.exports.saveOverviewLayout({ persist: true });
+  assert.equal(sb1.document.getElementById("btn-save-layout").textContent, "Saving…");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sb1.document.getElementById("btn-save-layout").textContent, "Saved ✓");
+  assert.equal(serverPrefs.saved_overview_layout.overview_layout.windows.pools.y, 555);
+  assert.equal(Object.keys(serverPrefs.saved_overview_layout.overview_layout.windows).length, 13);
+
+  // Switch to codex: hero-external and services must be hidden BEFORE syncActiveLayoutViewSlot
+  sb1.exports.setOverviewHarnessView("codex", { persist: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sb1.document.getElementById("ov-hero-external").classList.contains("hidden"), true);
+  assert.equal(sb1.document.getElementById("ov-card-services").classList.contains("hidden"), true);
+  sb1.exports.state.overviewLayout = {
+    mode: "free",
+    windows: { pools: { x: 15, y: 25, w: 500, h: 260, z: 2 } },
+  };
+  sb1.exports.state._freeCanvasYMap = null;
+  sb1.exports.saveOverviewLayout({ persist: true });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const savedCodexWins = serverPrefs.saved_overview_layouts_by_harness.codex.overview_layout.windows;
+  assert.equal(savedCodexWins.pools.x, 15);
+  assert.equal(savedCodexWins["hero-external"], undefined);
+  assert.equal(savedCodexWins.services, undefined);
+
+  // Pending harness map updates deep-merge instead of clobbering sibling harnesses
+  const p1 = sb1.exports.saveUiPrefsToServer({ overview_layouts_by_harness: { codex: { overview_layout: { mode: "free", windows: { pools: { x: 15, y: 25, w: 500, h: 260, z: 2 } } }, rail_left_w: null, rail_left_gap: 0, rail_left_h: null, rail_right_w: null, rail_right_gap: 0, rail_right_h: null } } });
+  const p2 = sb1.exports.saveUiPrefsToServer({ overview_layouts_by_harness: { antigravity: { overview_layout: { mode: "free", windows: { solvers: { x: 80, y: 90, w: 600, h: 300, z: 3 } } }, rail_left_w: null, rail_left_gap: 0, rail_left_h: null, rail_right_w: null, rail_right_gap: 0, rail_right_h: null } } }, { immediate: true });
+  await Promise.all([p1, p2]);
+  assert.equal(Boolean(serverPrefs.overview_layouts_by_harness.codex), true);
+  assert.equal(Boolean(serverPrefs.overview_layouts_by_harness.antigravity), true);
+
+  // Session 2: fresh blank localStorage, bootstrap arrives BEFORE renderOverview with overview_harness_view="codex"
+  const sb2 = makeSandbox({
+    authToken: "tok-e2e-2",
+    prefillElements: prefill,
+    fetchImpl: mkFetch(),
+  });
+  makeDeck(sb2.document);
+  sb2.document.getElementById("ov-live-content").classList.add("hidden");
+  sb2.exports.applyServerUiPrefs(JSON.parse(JSON.stringify(serverPrefs)), { respectLocalDirty: true });
+  assert.equal(sb2.exports.state.activeLayoutViewKey, "codex");
+  assert.equal(sb2.exports.state.overviewLayout.windows.pools.x, 15);
+  sb2.exports.state.overview = ovData;
+  sb2.exports.renderOverview(ovData);
+  assert.equal(sb2.document.getElementById("ov-live-content").classList.contains("hidden"), false);
+  assert.equal(sb2.exports.state.overviewLayout.windows.pools.x, 15);
+
+  // Switching back to "all" restores all 13 windows with exact reflowed y=555
+  sb2.exports.setOverviewHarnessView("all", { persist: false });
+  assert.equal(sb2.exports.state.overviewLayout.windows.pools.y, 555);
+  for (const wid of [...all13Wins, "rail-overseers", "rail-solvers"]) {
+    assert.ok(sb2.exports.state.overviewLayout.windows[wid], `Missing restored window ${wid} in all view`);
+  }
+
+  // Stale backend dropping services/progress MUST show Save Failed + error toast instead of Saved ✓
+  stripKeysMode = true;
+  sb2.exports.saveOverviewLayout({ persist: true });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sb2.document.getElementById("btn-save-layout").textContent, "Save Failed");
+  assert.equal(sb2.document.getElementById("btn-save-layout").classList.contains("is-saved"), false);
+  assert.match(sb2.toastTexts().join(" "), /close and reopen LeftToSolve Fleet/i);
 });
