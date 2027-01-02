@@ -1120,6 +1120,55 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                 self.assertTrue(bad_hv_res["ok"])
                 self.assertEqual(bad_hv_res["ui_prefs"]["overview_harness_view"], "antigravity")
 
+                # Per-harness live & saved layouts merge per key, clamp, and reject invalid/"all" keys
+                codex_pref = {
+                    "overview_layout": {
+                        "mode": "free",
+                        "windows": {"pools": {"x": -10, "y": 20, "w": 600, "h": 240, "z": 2}},
+                    },
+                    "rail_left_w": 9999,
+                    "rail_left_gap": -3,
+                    "rail_left_h": 400,
+                    "rail_right_w": None,
+                    "rail_right_gap": 8,
+                    "rail_right_h": 50,
+                }
+                agy_pref = {
+                    "overview_layout": {
+                        "mode": "free",
+                        "windows": {"solvers": {"x": 44, "y": 88, "w": 920, "h": 500, "z": 3}},
+                    },
+                    "rail_left_w": 320,
+                    "rail_left_gap": 0,
+                    "rail_left_h": None,
+                    "rail_right_w": 380,
+                    "rail_right_gap": 0,
+                    "rail_right_h": None,
+                }
+                r1 = svc.save_ui_prefs(
+                    {
+                        "overview_layouts_by_harness": {"CODEX": codex_pref, "all": codex_pref, "../bad": codex_pref},
+                        "saved_overview_layouts_by_harness": {"CODEX": codex_pref, "all": codex_pref},
+                    }
+                )
+                self.assertTrue(r1["ok"])
+                self.assertEqual(set(r1["ui_prefs"]["saved_overview_layouts_by_harness"].keys()), {"codex"})
+                c_saved = r1["ui_prefs"]["saved_overview_layouts_by_harness"]["codex"]
+                self.assertEqual(c_saved["overview_layout"]["windows"]["pools"]["x"], 0)
+                self.assertEqual(c_saved["rail_left_w"], 1600)
+                self.assertEqual(c_saved["rail_left_gap"], 0)
+                self.assertEqual(c_saved["rail_right_h"], 220)
+
+                r2 = svc.save_ui_prefs(
+                    {
+                        "overview_layouts_by_harness": {"antigravity": agy_pref},
+                        "saved_overview_layouts_by_harness": {"antigravity": agy_pref},
+                    }
+                )
+                self.assertTrue(r2["ok"])
+                self.assertEqual(set(r2["ui_prefs"]["saved_overview_layouts_by_harness"].keys()), {"codex", "antigravity"})
+                self.assertEqual(r2["ui_prefs"]["saved_overview_layouts_by_harness"]["antigravity"]["overview_layout"]["windows"]["solvers"]["x"], 44)
+
     def test_per_harness_telemetry_slices(self) -> None:
         import time
         from lts_fleet.overseer import (

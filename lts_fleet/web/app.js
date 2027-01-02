@@ -404,6 +404,28 @@
         return null;
       }
     })(),
+    activeLayoutViewKey: "all",
+    allOverviewLayoutPref: null,
+    overviewLayoutsByHarness: (() => {
+      try {
+        const raw = window.localStorage.getItem("lts_overview_layouts_by_harness");
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      } catch (_e) {
+        return {};
+      }
+    })(),
+    savedOverviewLayoutsByHarness: (() => {
+      try {
+        const raw = window.localStorage.getItem("lts_saved_overview_layouts_by_harness");
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      } catch (_e) {
+        return {};
+      }
+    })(),
     _draggingHarnessGroup: null,
     _draggingOverviewWindow: null,
     _pendingFeedRenderAfterDrag: false,
@@ -1768,17 +1790,34 @@
     if (canApply("overview_layout", false) && !state._draggingOverviewWindow) {
       const kTs = tsForKey("overview_layout");
       if (kTs > 0) uiPrefsKeyTs.set("overview_layout", kTs);
-      state.overviewLayout = normalizeOverviewLayout(prefs.overview_layout);
-      safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
-      applyOverviewLayout({ persist: false, skipServer: true });
-      applyRailGeometry("left", { persist: false, skipServer: true });
-      applyRailGeometry("right", { persist: false, skipServer: true });
-      layoutChanged = true;
+      const prevAllOv = state.activeLayoutViewKey === "all"
+        ? state.overviewLayout
+        : ((state.allOverviewLayoutPref && state.allOverviewLayoutPref.overview_layout) || {});
+      const nextAllOv = _preserveLocalSplitWindows(prefs.overview_layout, prevAllOv);
+      safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(nextAllOv));
+      if (state.activeLayoutViewKey === "all") {
+        state.overviewLayout = nextAllOv;
+        applyOverviewLayout({ persist: false, skipServer: true });
+        applyRailGeometry("left", { persist: false, skipServer: true });
+        applyRailGeometry("right", { persist: false, skipServer: true });
+        state.allOverviewLayoutPref = captureCurrentLayoutPref();
+        layoutChanged = true;
+      } else {
+        const baseAll = state.allOverviewLayoutPref || normalizeSavedLayoutPref({ overview_layout: nextAllOv });
+        state.allOverviewLayoutPref = Object.assign({}, baseAll, { overview_layout: nextAllOv });
+      }
     }
     if (canApply("saved_overview_layout", false)) {
       const kTs = tsForKey("saved_overview_layout");
       if (kTs > 0) uiPrefsKeyTs.set("saved_overview_layout", kTs);
-      state.savedOverviewLayout = normalizeSavedLayoutPref(prefs.saved_overview_layout);
+      const nextSaved = normalizeSavedLayoutPref(prefs.saved_overview_layout);
+      if (nextSaved && state.savedOverviewLayout && state.savedOverviewLayout.overview_layout) {
+        nextSaved.overview_layout = _preserveLocalSplitWindows(
+          nextSaved.overview_layout,
+          state.savedOverviewLayout.overview_layout
+        );
+      }
+      state.savedOverviewLayout = nextSaved;
       safeStorageSet(
         window.localStorage,
         "lts_saved_overview_layout",
@@ -1786,8 +1825,75 @@
       );
       const resetBtn = $("btn-reset-layout");
       if (resetBtn) {
+        const activeSaved = getSavedLayoutForActiveView();
         const hasDiffSaved = Boolean(
-          state.savedOverviewLayout && !isSameLayoutPref(captureCurrentLayoutPref(), state.savedOverviewLayout)
+          activeSaved && !isSameLayoutPref(captureCurrentLayoutPref(), activeSaved)
+        );
+        resetBtn.title = hasDiffSaved
+          ? "Restore your saved preferred layout (click again for app default)"
+          : "Reset Overview window positions, sizes, collapse states, and gutter harness groups to default";
+      }
+    }
+    if (canApply("overview_layouts_by_harness", false) && prefs.overview_layouts_by_harness && typeof prefs.overview_layouts_by_harness === "object") {
+      const curMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
+      Object.keys(prefs.overview_layouts_by_harness).forEach((rk) => {
+        const hk = String(rk || "").trim().toLowerCase();
+        if (!hk || hk === "all" || !/^[a-z0-9][a-z0-9_-]{0,40}$/.test(hk)) return;
+        const rv = prefs.overview_layouts_by_harness[rk];
+        if (rv === null) {
+          delete curMap[hk];
+        } else {
+          const san = normalizeSavedLayoutPref(rv);
+          if (san) {
+            if (curMap[hk] && curMap[hk].overview_layout) {
+              san.overview_layout = _preserveLocalSplitWindows(san.overview_layout, curMap[hk].overview_layout);
+            }
+            curMap[hk] = san;
+          }
+        }
+      });
+      state.overviewLayoutsByHarness = curMap;
+      safeStorageSet(window.localStorage, "lts_overview_layouts_by_harness", JSON.stringify(curMap));
+      if (state.activeLayoutViewKey !== "all" && Object.prototype.hasOwnProperty.call(prefs.overview_layouts_by_harness, state.activeLayoutViewKey) && !state._draggingOverviewWindow) {
+        const entry = curMap[state.activeLayoutViewKey] || normalizeSavedLayoutPref({ overview_layout: {} });
+        state.overviewLayout = normalizeOverviewLayout(entry.overview_layout);
+        state.railLeftW = entry.rail_left_w;
+        state.railLeftGap = entry.rail_left_gap;
+        state.railLeftH = entry.rail_left_h;
+        state.railRightW = entry.rail_right_w;
+        state.railRightGap = entry.rail_right_gap;
+        state.railRightH = entry.rail_right_h;
+        applyOverviewLayout({ persist: false, skipServer: true });
+        applyRailGeometry("left", { persist: false, skipServer: true });
+        applyRailGeometry("right", { persist: false, skipServer: true });
+        layoutChanged = true;
+      }
+    }
+    if (canApply("saved_overview_layouts_by_harness", false) && prefs.saved_overview_layouts_by_harness && typeof prefs.saved_overview_layouts_by_harness === "object") {
+      const curMap = normalizeHarnessLayoutMap(state.savedOverviewLayoutsByHarness);
+      Object.keys(prefs.saved_overview_layouts_by_harness).forEach((rk) => {
+        const hk = String(rk || "").trim().toLowerCase();
+        if (!hk || hk === "all" || !/^[a-z0-9][a-z0-9_-]{0,40}$/.test(hk)) return;
+        const rv = prefs.saved_overview_layouts_by_harness[rk];
+        if (rv === null) {
+          delete curMap[hk];
+        } else {
+          const san = normalizeSavedLayoutPref(rv);
+          if (san) {
+            if (curMap[hk] && curMap[hk].overview_layout) {
+              san.overview_layout = _preserveLocalSplitWindows(san.overview_layout, curMap[hk].overview_layout);
+            }
+            curMap[hk] = san;
+          }
+        }
+      });
+      state.savedOverviewLayoutsByHarness = curMap;
+      safeStorageSet(window.localStorage, "lts_saved_overview_layouts_by_harness", JSON.stringify(curMap));
+      const resetBtn = $("btn-reset-layout");
+      if (resetBtn) {
+        const activeSaved = getSavedLayoutForActiveView();
+        const hasDiffSaved = Boolean(
+          activeSaved && !isSameLayoutPref(captureCurrentLayoutPref(), activeSaved)
         );
         resetBtn.title = hasDiffSaved
           ? "Restore your saved preferred layout (click again for app default)"
@@ -2139,6 +2245,8 @@
     state.provCancelPending = false;
     state.overview = null;
     state.overviewHarnessView = "all";
+    state.activeLayoutViewKey = "all";
+    state.allOverviewLayoutPref = null;
     safeStorageRemove(window.localStorage, "lts_overview_harness_view");
     state.bootInitialized = null;
     safeStorageRemove(window.sessionStorage, OVERVIEW_CACHE_KEY);
@@ -3276,6 +3384,7 @@
     if (persist) {
       saveUiPrefsToServer({ overview_harness_view: next }, { immediate: true });
     }
+    syncActiveLayoutViewSlot(next);
     state.criticStripSig = "";
     railRenderSigs.overseer = "";
     railRenderSigs.solver = "";
@@ -3284,9 +3393,7 @@
     }
     if (state.overview) {
       renderOverview(state.overview, { fromFilter: true });
-      if (state.overviewLayout && state.overviewLayout.mode === "free") {
-        applyOverviewLayout({ persist: false, skipServer: true });
-      }
+      applyOverviewLayout({ persist: false, skipServer: true });
     }
     return next;
   }
@@ -3341,6 +3448,9 @@
     }
 
     const activeHarness = resolveActiveHarnessView(data);
+    if (activeHarness !== state.activeLayoutViewKey) {
+      syncActiveLayoutViewSlot(activeHarness);
+    }
     const isFiltered = activeHarness !== "all";
     const hLabel = isFiltered ? harnessLabel(activeHarness) : "";
     const allPoolsForFilter = Array.isArray(data.pools)
@@ -5369,30 +5479,52 @@
 
     if (persist) {
       const prefsPatch = {};
+      const isHarnessView = state.activeLayoutViewKey && state.activeLayoutViewKey !== "all";
       if (width !== undefined) {
         const nextW = isAutoW ? null : w;
         state[wKey] = nextW;
-        safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_w" : "lts_rail_right_w", isAutoW ? "" : String(nextW));
-        prefsPatch[isLeft ? "rail_left_w" : "rail_right_w"] = nextW;
+        if (!isHarnessView) {
+          safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_w" : "lts_rail_right_w", isAutoW ? "" : String(nextW));
+          prefsPatch[isLeft ? "rail_left_w" : "rail_right_w"] = nextW;
+        }
         if (isAutoW && gap === undefined) {
           state[gKey] = 0;
-          safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_gap" : "lts_rail_right_gap", "0");
-          prefsPatch[isLeft ? "rail_left_gap" : "rail_right_gap"] = 0;
+          if (!isHarnessView) {
+            safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_gap" : "lts_rail_right_gap", "0");
+            prefsPatch[isLeft ? "rail_left_gap" : "rail_right_gap"] = 0;
+          }
         }
       }
       if (gap !== undefined) {
         const nextG = isAutoW ? 0 : g;
         state[gKey] = nextG;
-        safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_gap" : "lts_rail_right_gap", String(nextG));
-        prefsPatch[isLeft ? "rail_left_gap" : "rail_right_gap"] = nextG;
+        if (!isHarnessView) {
+          safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_gap" : "lts_rail_right_gap", String(nextG));
+          prefsPatch[isLeft ? "rail_left_gap" : "rail_right_gap"] = nextG;
+        }
       }
       if (height !== undefined) {
         state[hKey] = h;
-        safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_h" : "lts_rail_right_h", h === null ? "" : String(h));
-        prefsPatch[isLeft ? "rail_left_h" : "rail_right_h"] = h;
+        if (!isHarnessView) {
+          safeStorageSet(window.localStorage, isLeft ? "lts_rail_left_h" : "lts_rail_right_h", h === null ? "" : String(h));
+          prefsPatch[isLeft ? "rail_left_h" : "rail_right_h"] = h;
+        }
       }
-      if (!skipServer && Object.keys(prefsPatch).length > 0) {
-        saveUiPrefsToServer(prefsPatch, { immediate: true });
+      if (isHarnessView) {
+        const hk = state.activeLayoutViewKey;
+        const snap = captureCurrentLayoutPref();
+        const curMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
+        curMap[hk] = snap;
+        state.overviewLayoutsByHarness = curMap;
+        safeStorageSet(window.localStorage, "lts_overview_layouts_by_harness", JSON.stringify(curMap));
+        if (!skipServer) {
+          saveUiPrefsToServer({ overview_layouts_by_harness: { [hk]: snap } }, { immediate: true });
+        }
+      } else {
+        state.allOverviewLayoutPref = captureCurrentLayoutPref();
+        if (!skipServer && Object.keys(prefsPatch).length > 0) {
+          saveUiPrefsToServer(prefsPatch, { immediate: true });
+        }
       }
     }
     return { width: isAutoW ? null : w, gap: isAutoW ? 0 : g, height: h };
@@ -5816,9 +5948,130 @@
     return false;
   }
 
+  function _preserveLocalSplitWindows(incomingLayout, localLayout) {
+    const inc = normalizeOverviewLayout(incomingLayout);
+    const loc = normalizeOverviewLayout(localLayout);
+    if (
+      inc.mode === "free" &&
+      inc.windows &&
+      Object.keys(inc.windows).length > 0 &&
+      loc.mode === "free" &&
+      loc.windows &&
+      Object.keys(loc.windows).length > 0
+    ) {
+      const mergedWins = Object.assign({}, inc.windows);
+      let changed = false;
+      ["services", "activity", "uploads"].forEach((wk) => {
+        if (!mergedWins[wk] && loc.windows[wk]) {
+          mergedWins[wk] = loc.windows[wk];
+          changed = true;
+        }
+      });
+      if (changed) {
+        return Object.assign({}, inc, { windows: mergedWins });
+      }
+    }
+    return inc;
+  }
+
+  function normalizeHarnessLayoutMap(raw) {
+    const out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    Object.keys(raw).forEach((rk) => {
+      if (Object.keys(out).length >= 16) return;
+      const hk = String(rk || "").trim().toLowerCase();
+      if (!hk || hk === "all" || !/^[a-z0-9][a-z0-9_-]{0,40}$/.test(hk)) return;
+      const san = normalizeSavedLayoutPref(raw[rk]);
+      if (san) out[hk] = san;
+    });
+    return out;
+  }
+
+  function getSavedLayoutForActiveView() {
+    const vk = state.activeLayoutViewKey || "all";
+    if (vk === "all") return state.savedOverviewLayout;
+    const m = state.savedOverviewLayoutsByHarness;
+    return m && typeof m === "object" && m[vk] ? m[vk] : null;
+  }
+
+  function syncActiveLayoutViewSlot(nextViewKey) {
+    const raw = String(nextViewKey || "all").trim().toLowerCase();
+    const targetKey = raw && raw !== "all" && /^[a-z0-9][a-z0-9_-]{0,40}$/.test(raw) ? raw : "all";
+    const curKey = state.activeLayoutViewKey || "all";
+    if (targetKey === curKey) return;
+
+    const outgoingSnap = captureCurrentLayoutPref();
+    if (curKey === "all") {
+      state.allOverviewLayoutPref = outgoingSnap;
+    } else {
+      const outMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
+      outMap[curKey] = outgoingSnap;
+      state.overviewLayoutsByHarness = outMap;
+      safeStorageSet(window.localStorage, "lts_overview_layouts_by_harness", JSON.stringify(outMap));
+    }
+
+    state.activeLayoutViewKey = targetKey;
+    let incoming = null;
+    if (targetKey === "all") {
+      if (state.allOverviewLayoutPref) {
+        incoming = normalizeSavedLayoutPref(state.allOverviewLayoutPref);
+      } else {
+        let ovL = {};
+        try {
+          const rawOv = window.localStorage.getItem("lts_overview_layout");
+          if (rawOv) ovL = JSON.parse(rawOv) || {};
+        } catch (_e) {}
+        incoming = normalizeSavedLayoutPref({
+          overview_layout: ovL,
+          rail_left_w: window.localStorage.getItem("lts_rail_left_w"),
+          rail_left_gap: window.localStorage.getItem("lts_rail_left_gap"),
+          rail_left_h: window.localStorage.getItem("lts_rail_left_h"),
+          rail_right_w: window.localStorage.getItem("lts_rail_right_w"),
+          rail_right_gap: window.localStorage.getItem("lts_rail_right_gap"),
+          rail_right_h: window.localStorage.getItem("lts_rail_right_h"),
+        });
+      }
+    } else {
+      const liveMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
+      const savedMap = normalizeHarnessLayoutMap(state.savedOverviewLayoutsByHarness);
+      incoming = liveMap[targetKey] || savedMap[targetKey] || normalizeSavedLayoutPref({
+        overview_layout: {},
+        rail_left_w: null,
+        rail_left_gap: 0,
+        rail_left_h: null,
+        rail_right_w: null,
+        rail_right_gap: 0,
+        rail_right_h: null,
+      });
+    }
+    state.overviewLayout = normalizeOverviewLayout(incoming.overview_layout);
+    state.railLeftW = incoming.rail_left_w;
+    state.railLeftGap = incoming.rail_left_gap;
+    state.railLeftH = incoming.rail_left_h;
+    state.railRightW = incoming.rail_right_w;
+    state.railRightGap = incoming.rail_right_gap;
+    state.railRightH = incoming.rail_right_h;
+    applyOverviewLayout({ persist: false, skipServer: true });
+    applyRailGeometry("left", { persist: false, skipServer: true });
+    applyRailGeometry("right", { persist: false, skipServer: true });
+  }
+
   function persistOverviewLayout({ skipServer = false, serverPatch = null } = {}) {
     state.overviewLayout = normalizeOverviewLayout(state.overviewLayout);
+    const vk = state.activeLayoutViewKey || "all";
+    if (vk !== "all") {
+      const snap = captureCurrentLayoutPref();
+      const curMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
+      curMap[vk] = snap;
+      state.overviewLayoutsByHarness = curMap;
+      safeStorageSet(window.localStorage, "lts_overview_layouts_by_harness", JSON.stringify(curMap));
+      if (!skipServer) {
+        saveUiPrefsToServer({ overview_layouts_by_harness: { [vk]: snap } }, { immediate: true });
+      }
+      return;
+    }
     safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
+    state.allOverviewLayoutPref = captureCurrentLayoutPref();
     if (!skipServer) {
       saveUiPrefsToServer({ overview_layout: serverPatch || state.overviewLayout }, { immediate: true });
     }
@@ -6231,125 +6484,68 @@
     let maxBottom = 0;
     if (isFree) {
       const wins = Object.assign({}, layout.windows || {});
-      // Split-window inheritance: seamlessly split legacy bundled cards inside their exact footprint
-      if (wins.pipeline && !wins.services && isOverviewWindowVisible(getOverviewWindowEl("services"))) {
+      // Split-window inheritance: only split untouched legacy oversized bundled cards (never chop compact custom windows)
+      if (
+        wins.pipeline &&
+        !wins.services &&
+        isOverviewWindowVisible(getOverviewWindowEl("services")) &&
+        Number(wins.pipeline.w) >= 500 &&
+        wins.pipeline.h !== null &&
+        wins.pipeline.h !== undefined &&
+        Number.isFinite(Number(wins.pipeline.h)) &&
+        Number(wins.pipeline.h) >= 460
+      ) {
         const p = wins.pipeline;
         const pz = Number(p.z) || 2;
-        if (p.h !== null && p.h !== undefined && Number.isFinite(Number(p.h)) && Number(p.h) >= 300) {
-          const proofH = Math.min(200, Math.max(168, Math.round(Number(p.h) * 0.37)));
-          const servicesH = Math.max(CANVAS_MIN_H, Number(p.h) - proofH - CANVAS_SNAP_GAP);
-          wins.pipeline = clampWinGeom("pipeline", { x: p.x, y: p.y, w: p.w, h: proofH, z: pz });
-          wins.services = clampWinGeom("services", {
-            x: p.x,
-            y: p.y + proofH + CANVAS_SNAP_GAP,
-            w: p.w,
-            h: servicesH,
-            z: Math.min(1000, pz + 1),
-          });
-        } else {
-          wins.services = clampWinGeom("services", {
-            x: p.x,
-            y: p.y + (Number(p.h) || 190) + CANVAS_SNAP_GAP,
-            w: p.w,
-            h: null,
-            z: Math.min(1000, pz + 1),
-          });
-        }
+        const proofH = Math.min(200, Math.max(168, Math.round(Number(p.h) * 0.37)));
+        const servicesH = Math.max(CANVAS_MIN_H, Number(p.h) - proofH - CANVAS_SNAP_GAP);
+        wins.pipeline = clampWinGeom("pipeline", { x: p.x, y: p.y, w: p.w, h: proofH, z: pz });
+        wins.services = clampWinGeom("services", {
+          x: p.x,
+          y: p.y + proofH + CANVAS_SNAP_GAP,
+          w: p.w,
+          h: servicesH,
+          z: Math.min(1000, pz + 1),
+        });
       }
       const needAct = !wins.activity && isOverviewWindowVisible(getOverviewWindowEl("activity"));
       const needUpl = !wins.uploads && isOverviewWindowVisible(getOverviewWindowEl("uploads"));
-      if (wins.health && (needAct || needUpl) && !wins.activity && !wins.uploads) {
+      if (
+        wins.health &&
+        (needAct || needUpl) &&
+        !wins.activity &&
+        !wins.uploads &&
+        Number(wins.health.w) >= 800 &&
+        wins.health.h !== null &&
+        wins.health.h !== undefined &&
+        Number.isFinite(Number(wins.health.h)) &&
+        Number(wins.health.h) >= 420
+      ) {
         const h = wins.health;
         const hz = Number(h.z) || 2;
-        const canSide = Number(h.w) >= CANVAS_CENTER_MIN_W * 2 + CANVAS_SNAP_GAP;
         const halfW = Math.floor((Number(h.w) - CANVAS_SNAP_GAP) / 2);
         const rightW = Number(h.w) - halfW - CANVAS_SNAP_GAP;
-        if (h.h !== null && h.h !== undefined && Number.isFinite(Number(h.h)) && Number(h.h) >= 340) {
-          const topH = Math.max(210, Math.round((Number(h.h) - CANVAS_SNAP_GAP) * 0.57));
-          const botH = Math.max(CANVAS_MIN_H, Number(h.h) - topH - CANVAS_SNAP_GAP);
-          const botY = h.y + topH + CANVAS_SNAP_GAP;
-          wins.health = clampWinGeom("health", { x: h.x, y: h.y, w: h.w, h: topH, z: hz });
-          if (canSide) {
-            if (needAct) {
-              wins.activity = clampWinGeom("activity", {
-                x: h.x,
-                y: botY,
-                w: halfW,
-                h: botH,
-                z: Math.min(1000, hz + 1),
-              });
-            }
-            if (needUpl) {
-              wins.uploads = clampWinGeom("uploads", {
-                x: h.x + halfW + CANVAS_SNAP_GAP,
-                y: botY,
-                w: rightW,
-                h: botH,
-                z: Math.min(1000, hz + 2),
-              });
-            }
-          } else {
-            const stackH = Math.max(CANVAS_MIN_H, Math.round((botH - CANVAS_SNAP_GAP) / 2));
-            if (needAct) {
-              wins.activity = clampWinGeom("activity", {
-                x: h.x,
-                y: botY,
-                w: h.w,
-                h: stackH,
-                z: Math.min(1000, hz + 1),
-              });
-            }
-            if (needUpl) {
-              wins.uploads = clampWinGeom("uploads", {
-                x: h.x,
-                y: botY + (needAct ? stackH + CANVAS_SNAP_GAP : 0),
-                w: h.w,
-                h: stackH,
-                z: Math.min(1000, hz + 2),
-              });
-            }
-          }
-        } else {
-          const botY = h.y + (Number(h.h) || 260) + CANVAS_SNAP_GAP;
-          if (canSide) {
-            if (needAct) {
-              wins.activity = clampWinGeom("activity", {
-                x: h.x,
-                y: botY,
-                w: halfW,
-                h: null,
-                z: Math.min(1000, hz + 1),
-              });
-            }
-            if (needUpl) {
-              wins.uploads = clampWinGeom("uploads", {
-                x: h.x + halfW + CANVAS_SNAP_GAP,
-                y: botY,
-                w: rightW,
-                h: null,
-                z: Math.min(1000, hz + 2),
-              });
-            }
-          } else {
-            if (needAct) {
-              wins.activity = clampWinGeom("activity", {
-                x: h.x,
-                y: botY,
-                w: h.w,
-                h: null,
-                z: Math.min(1000, hz + 1),
-              });
-            }
-            if (needUpl) {
-              wins.uploads = clampWinGeom("uploads", {
-                x: h.x,
-                y: botY + (needAct ? 180 + CANVAS_SNAP_GAP : 0),
-                w: h.w,
-                h: null,
-                z: Math.min(1000, hz + 2),
-              });
-            }
-          }
+        const topH = Math.max(210, Math.round((Number(h.h) - CANVAS_SNAP_GAP) * 0.57));
+        const botH = Math.max(CANVAS_MIN_H, Number(h.h) - topH - CANVAS_SNAP_GAP);
+        const botY = h.y + topH + CANVAS_SNAP_GAP;
+        wins.health = clampWinGeom("health", { x: h.x, y: h.y, w: h.w, h: topH, z: hz });
+        if (needAct) {
+          wins.activity = clampWinGeom("activity", {
+            x: h.x,
+            y: botY,
+            w: halfW,
+            h: botH,
+            z: Math.min(1000, hz + 1),
+          });
+        }
+        if (needUpl) {
+          wins.uploads = clampWinGeom("uploads", {
+            x: h.x + halfW + CANVAS_SNAP_GAP,
+            y: botY,
+            w: rightW,
+            h: botH,
+            z: Math.min(1000, hz + 2),
+          });
         }
       }
       Object.keys(wins).forEach((k) => {
@@ -6438,8 +6634,9 @@
     const resetBtn = $("btn-reset-layout");
     if (resetBtn) {
       resetBtn.classList.toggle("has-custom-layout", isOverviewLayoutCustomized(layout));
+      const activeSaved = getSavedLayoutForActiveView();
       const hasDiffSaved = Boolean(
-        state.savedOverviewLayout && !isSameLayoutPref(captureCurrentLayoutPref(), state.savedOverviewLayout)
+        activeSaved && !isSameLayoutPref(captureCurrentLayoutPref(), activeSaved)
       );
       resetBtn.title = hasDiffSaved
         ? "Restore your saved preferred layout (click again for app default)"
@@ -6636,7 +6833,8 @@
     if (JSON.stringify(ao.gutter_groups || {}) !== JSON.stringify(bo.gutter_groups || {})) return false;
     const aW = ao.windows && typeof ao.windows === "object" ? ao.windows : {};
     const bW = bo.windows && typeof bo.windows === "object" ? bo.windows : {};
-    for (const wk of Object.keys(bW)) {
+    const allKeys = new Set([...Object.keys(aW), ...Object.keys(bW)]);
+    for (const wk of allKeys) {
       const bw = bW[wk];
       const aw = aW[wk];
       if (!aw || !bw) return false;
@@ -6649,28 +6847,70 @@
 
   function saveOverviewLayout({ persist = true } = {}) {
     if (state.overviewLayout && state.overviewLayout.mode === "free") {
-      applyOverviewLayout({ persist: false, skipServer: true });
+      const canvas = $("ov-live-content");
+      const canvasRect = canvas && typeof canvas.getBoundingClientRect === "function"
+        ? canvas.getBoundingClientRect()
+        : { left: 0, top: 0, width: 1400, height: 760 };
+      const wins = Object.assign({}, state.overviewLayout.windows || {});
+      ALL_OVERVIEW_WINS.forEach((id) => {
+        if (wins[id]) return;
+        const el = getOverviewWindowEl(id);
+        if (!isOverviewWindowVisible(el) || typeof el.getBoundingClientRect !== "function") return;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0) return;
+        const keepH = RAIL_WIN_SET.has(id) || (el.classList && el.classList.contains("has-custom-height"));
+        wins[id] = clampWinGeom(id, {
+          x: Math.round(r.left - canvasRect.left),
+          y: Math.round(r.top - canvasRect.top),
+          w: Math.round(r.width),
+          h: keepH ? Math.max(RAIL_WIN_SET.has(id) ? 220 : CANVAS_MIN_H, Math.round(r.height)) : null,
+          z: nextFreeCanvasZ({ windows: wins }),
+        });
+      });
+      state.overviewLayout = Object.assign({}, state.overviewLayout, { windows: wins });
     }
     const snap = captureCurrentLayoutPref();
-    state.savedOverviewLayout = snap;
+    const vk = state.activeLayoutViewKey || "all";
     state.overviewLayout = normalizeOverviewLayout(snap.overview_layout);
-    safeStorageSet(window.localStorage, "lts_saved_overview_layout", JSON.stringify(snap));
-    safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
-    if (persist) {
-      saveUiPrefsToServer(
-        {
-          overview_layout: snap.overview_layout,
-          _replace_overview_layout: true,
-          rail_left_w: snap.rail_left_w,
-          rail_left_gap: snap.rail_left_gap,
-          rail_left_h: snap.rail_left_h,
-          rail_right_w: snap.rail_right_w,
-          rail_right_gap: snap.rail_right_gap,
-          rail_right_h: snap.rail_right_h,
-          saved_overview_layout: snap,
-        },
-        { immediate: true }
-      );
+    if (vk !== "all") {
+      const savedMap = normalizeHarnessLayoutMap(state.savedOverviewLayoutsByHarness);
+      const liveMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
+      savedMap[vk] = snap;
+      liveMap[vk] = snap;
+      state.savedOverviewLayoutsByHarness = savedMap;
+      state.overviewLayoutsByHarness = liveMap;
+      safeStorageSet(window.localStorage, "lts_saved_overview_layouts_by_harness", JSON.stringify(savedMap));
+      safeStorageSet(window.localStorage, "lts_overview_layouts_by_harness", JSON.stringify(liveMap));
+      if (persist) {
+        saveUiPrefsToServer(
+          {
+            overview_layouts_by_harness: { [vk]: snap },
+            saved_overview_layouts_by_harness: { [vk]: snap },
+          },
+          { immediate: true }
+        );
+      }
+    } else {
+      state.savedOverviewLayout = snap;
+      state.allOverviewLayoutPref = snap;
+      safeStorageSet(window.localStorage, "lts_saved_overview_layout", JSON.stringify(snap));
+      safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
+      if (persist) {
+        saveUiPrefsToServer(
+          {
+            overview_layout: snap.overview_layout,
+            _replace_overview_layout: true,
+            rail_left_w: snap.rail_left_w,
+            rail_left_gap: snap.rail_left_gap,
+            rail_left_h: snap.rail_left_h,
+            rail_right_w: snap.rail_right_w,
+            rail_right_gap: snap.rail_right_gap,
+            rail_right_h: snap.rail_right_h,
+            saved_overview_layout: snap,
+          },
+          { immediate: true }
+        );
+      }
     }
     const saveBtn = $("btn-save-layout");
     if (saveBtn) {
@@ -6691,13 +6931,19 @@
       resetBtn.title = "Reset Overview window positions, sizes, collapse states, and gutter harness groups to default";
     }
     if (persist && typeof toast === "function") {
-      toast("Saved current layout as your preference", "ok");
+      toast(
+        vk !== "all"
+          ? `Saved ${harnessLabel(vk)} layout as your preference`
+          : "Saved current layout as your preference",
+        "ok"
+      );
     }
     return snap;
   }
 
   function resetOverviewLayout({ persist = true, forceDefault = false } = {}) {
-    const saved = normalizeSavedLayoutPref(state.savedOverviewLayout);
+    const vk = state.activeLayoutViewKey || "all";
+    const saved = normalizeSavedLayoutPref(getSavedLayoutForActiveView());
     if (!forceDefault && saved && !isSameLayoutPref(captureCurrentLayoutPref(), saved)) {
       state.overviewLayout = normalizeOverviewLayout(saved.overview_layout);
       state.railLeftW = saved.rail_left_w;
@@ -6706,59 +6952,109 @@
       state.railRightW = saved.rail_right_w;
       state.railRightGap = saved.rail_right_gap;
       state.railRightH = saved.rail_right_h;
-      safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
-      safeStorageSet(window.localStorage, "lts_rail_left_w", saved.rail_left_w === null ? "" : String(saved.rail_left_w));
-      safeStorageSet(window.localStorage, "lts_rail_left_gap", String(saved.rail_left_gap));
-      safeStorageSet(window.localStorage, "lts_rail_left_h", saved.rail_left_h === null ? "" : String(saved.rail_left_h));
-      safeStorageSet(window.localStorage, "lts_rail_right_w", saved.rail_right_w === null ? "" : String(saved.rail_right_w));
-      safeStorageSet(window.localStorage, "lts_rail_right_gap", String(saved.rail_right_gap));
-      safeStorageSet(window.localStorage, "lts_rail_right_h", saved.rail_right_h === null ? "" : String(saved.rail_right_h));
+      if (vk !== "all") {
+        const liveMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
+        liveMap[vk] = saved;
+        state.overviewLayoutsByHarness = liveMap;
+        safeStorageSet(window.localStorage, "lts_overview_layouts_by_harness", JSON.stringify(liveMap));
+      } else {
+        state.allOverviewLayoutPref = saved;
+        safeStorageSet(window.localStorage, "lts_overview_layout", JSON.stringify(state.overviewLayout));
+        safeStorageSet(window.localStorage, "lts_rail_left_w", saved.rail_left_w === null ? "" : String(saved.rail_left_w));
+        safeStorageSet(window.localStorage, "lts_rail_left_gap", String(saved.rail_left_gap));
+        safeStorageSet(window.localStorage, "lts_rail_left_h", saved.rail_left_h === null ? "" : String(saved.rail_left_h));
+        safeStorageSet(window.localStorage, "lts_rail_right_w", saved.rail_right_w === null ? "" : String(saved.rail_right_w));
+        safeStorageSet(window.localStorage, "lts_rail_right_gap", String(saved.rail_right_gap));
+        safeStorageSet(window.localStorage, "lts_rail_right_h", saved.rail_right_h === null ? "" : String(saved.rail_right_h));
+      }
       applyOverviewLayout({ persist: false, skipServer: true });
       applyRailGeometry("left", { persist: false, skipServer: true });
       applyRailGeometry("right", { persist: false, skipServer: true });
       if (persist) {
-        saveUiPrefsToServer(
-          {
-            overview_layout: state.overviewLayout,
-            _replace_overview_layout: true,
-            rail_left_w: saved.rail_left_w,
-            rail_left_gap: saved.rail_left_gap,
-            rail_left_h: saved.rail_left_h,
-            rail_right_w: saved.rail_right_w,
-            rail_right_gap: saved.rail_right_gap,
-            rail_right_h: saved.rail_right_h,
-          },
-          { immediate: true }
-        );
+        if (vk !== "all") {
+          saveUiPrefsToServer({ overview_layouts_by_harness: { [vk]: saved } }, { immediate: true });
+        } else {
+          saveUiPrefsToServer(
+            {
+              overview_layout: state.overviewLayout,
+              _replace_overview_layout: true,
+              rail_left_w: saved.rail_left_w,
+              rail_left_gap: saved.rail_left_gap,
+              rail_left_h: saved.rail_left_h,
+              rail_right_w: saved.rail_right_w,
+              rail_right_gap: saved.rail_right_gap,
+              rail_right_h: saved.rail_right_h,
+            },
+            { immediate: true }
+          );
+        }
       }
       if (state.overview) renderSideFeeds(state.overview);
       if (persist && typeof toast === "function") {
-        toast("Restored your saved layout (click Reset Layout again for app default)", "info");
+        toast(
+          vk !== "all"
+            ? `Restored your saved ${harnessLabel(vk)} layout (click Reset Layout again for app default)`
+            : "Restored your saved layout (click Reset Layout again for app default)",
+          "info"
+        );
       }
       return "saved";
     }
     state.overviewLayout = {};
     applyOverviewLayout({ persist: false, skipServer: true });
-    applyRailGeometry("left", { width: null, gap: 0, height: null, persist: true, skipServer: true });
-    applyRailGeometry("right", { width: null, gap: 0, height: null, persist: true, skipServer: true });
-    if (persist) {
-      saveUiPrefsToServer(
-        {
-          overview_layout: {},
-          _replace_overview_layout: true,
-          rail_left_w: null,
-          rail_left_gap: 0,
-          rail_left_h: null,
-          rail_right_w: null,
-          rail_right_gap: 0,
-          rail_right_h: null,
-        },
-        { immediate: true }
-      );
+    if (vk !== "all") {
+      state.railLeftW = null;
+      state.railLeftGap = 0;
+      state.railLeftH = null;
+      state.railRightW = null;
+      state.railRightGap = 0;
+      state.railRightH = null;
+      applyRailGeometry("left", { persist: false, skipServer: true });
+      applyRailGeometry("right", { persist: false, skipServer: true });
+      const emptyPref = normalizeSavedLayoutPref({
+        overview_layout: {},
+        rail_left_w: null,
+        rail_left_gap: 0,
+        rail_left_h: null,
+        rail_right_w: null,
+        rail_right_gap: 0,
+        rail_right_h: null,
+      });
+      const liveMap = normalizeHarnessLayoutMap(state.overviewLayoutsByHarness);
+      liveMap[vk] = emptyPref;
+      state.overviewLayoutsByHarness = liveMap;
+      safeStorageSet(window.localStorage, "lts_overview_layouts_by_harness", JSON.stringify(liveMap));
+      if (persist) {
+        saveUiPrefsToServer({ overview_layouts_by_harness: { [vk]: emptyPref } }, { immediate: true });
+      }
+    } else {
+      applyRailGeometry("left", { width: null, gap: 0, height: null, persist: true, skipServer: true });
+      applyRailGeometry("right", { width: null, gap: 0, height: null, persist: true, skipServer: true });
+      state.allOverviewLayoutPref = captureCurrentLayoutPref();
+      if (persist) {
+        saveUiPrefsToServer(
+          {
+            overview_layout: {},
+            _replace_overview_layout: true,
+            rail_left_w: null,
+            rail_left_gap: 0,
+            rail_left_h: null,
+            rail_right_w: null,
+            rail_right_gap: 0,
+            rail_right_h: null,
+          },
+          { immediate: true }
+        );
+      }
     }
     if (state.overview) renderSideFeeds(state.overview);
     if (persist && typeof toast === "function") {
-      toast("Overview layout reset to default", "info");
+      toast(
+        vk !== "all"
+          ? `${harnessLabel(vk)} layout reset to default`
+          : "Overview layout reset to default",
+        "info"
+      );
     }
     return "default";
   }

@@ -2420,6 +2420,25 @@ _VALID_ALL_OVERVIEW_WINS: tuple[str, ...] = (
 )
 _GUTTER_GROUP_KEY_RE = re.compile(r"^(?:solver|overseer):[a-z0-9][a-z0-9_-]{0,40}\Z")
 _HARNESS_VIEW_RE = re.compile(r"^(?:all|[a-z0-9][a-z0-9_-]{0,40})\Z")
+_HARNESS_LAYOUT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}\Z")
+
+
+def _sanitize_saved_layout_pref(raw_saved: Any) -> dict[str, Any] | None:
+    if raw_saved is None or not isinstance(raw_saved, dict):
+        return None
+    saved_out: dict[str, Any] = {
+        "overview_layout": _sanitize_overview_layout(raw_saved.get("overview_layout")) or {},
+    }
+    for k in ("rail_left_w", "rail_right_w"):
+        rv = raw_saved.get(k)
+        saved_out[k] = None if rv is None or rv == "" else _clamp_pref_int(rv, 240, 1600)
+    for k in ("rail_left_gap", "rail_right_gap"):
+        gv = _clamp_pref_int(raw_saved.get(k), 0, 1600)
+        saved_out[k] = gv if gv is not None else 0
+    for k in ("rail_left_h", "rail_right_h"):
+        hv = raw_saved.get(k)
+        saved_out[k] = None if hv is None or hv == "" else _clamp_pref_int(hv, 220, 3000)
+    return saved_out
 
 
 def _sanitize_overview_layout(raw: Any) -> dict[str, Any] | None:
@@ -2542,19 +2561,26 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
         if raw_saved is None:
             out["saved_overview_layout"] = None
         elif isinstance(raw_saved, dict):
-            saved_out: dict[str, Any] = {
-                "overview_layout": _sanitize_overview_layout(raw_saved.get("overview_layout")) or {},
-            }
-            for k in ("rail_left_w", "rail_right_w"):
-                rv = raw_saved.get(k)
-                saved_out[k] = None if rv is None or rv == "" else _clamp_pref_int(rv, 240, 1600)
-            for k in ("rail_left_gap", "rail_right_gap"):
-                gv = _clamp_pref_int(raw_saved.get(k), 0, 1600)
-                saved_out[k] = gv if gv is not None else 0
-            for k in ("rail_left_h", "rail_right_h"):
-                hv = raw_saved.get(k)
-                saved_out[k] = None if hv is None or hv == "" else _clamp_pref_int(hv, 220, 3000)
-            out["saved_overview_layout"] = saved_out
+            out["saved_overview_layout"] = _sanitize_saved_layout_pref(raw_saved)
+    for map_key in ("overview_layouts_by_harness", "saved_overview_layouts_by_harness"):
+        if map_key in raw and isinstance(raw[map_key], dict):
+            clean_map: dict[str, dict[str, Any] | None] = {}
+            for rk, rv in raw[map_key].items():
+                if len(clean_map) >= 16:
+                    break
+                if not isinstance(rk, str):
+                    continue
+                hk = rk.strip().lower()
+                if not hk or hk == "all" or not _HARNESS_LAYOUT_KEY_RE.fullmatch(hk):
+                    continue
+                if rv is None:
+                    clean_map[hk] = None
+                elif isinstance(rv, dict):
+                    san = _sanitize_saved_layout_pref(rv)
+                    if san is not None:
+                        clean_map[hk] = san
+            if clean_map:
+                out[map_key] = clean_map
     if "solver_collapsed_harnesses" in raw:
         raw_ch = raw["solver_collapsed_harnesses"]
         if isinstance(raw_ch, list):
@@ -2851,6 +2877,15 @@ class FleetService:
                             pv,
                             replace=replace_layout,
                         )
+                    elif pk in ("overview_layouts_by_harness", "saved_overview_layouts_by_harness") and isinstance(pv, dict):
+                        cur_map = merged.get(pk)
+                        next_map = dict(cur_map) if isinstance(cur_map, dict) else {}
+                        for hk, hv in pv.items():
+                            if hv is None:
+                                next_map.pop(hk, None)
+                            else:
+                                next_map[hk] = hv
+                        merged[pk] = next_map
                     else:
                         merged[pk] = pv
                 to_persist = dict(merged)

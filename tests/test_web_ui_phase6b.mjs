@@ -4644,3 +4644,167 @@ test("Harness View dropdown scopes Overview windows, metrics, feeds, and persist
   assert.equal(sb.document.getElementById("harness-view-label").textContent, "Harness View: All");
   assert.equal(sb.document.getElementById("ov-hero-external").classList.contains("hidden"), false);
 });
+
+test("Save Layout preserves exact compact window coords against stale server strips and saves per-harness layouts independently", async () => {
+  const posted = [];
+  const sb = makeSandbox({
+    authToken: "tok-layouts",
+    prefillElements: [
+      ["ov-live-content", "div"],
+      ["ov-center-deck", "div"],
+      ["ov-rail-overseers", "aside"],
+      ["ov-rail-solvers", "aside"],
+      ["btn-save-layout", "button"],
+      ["btn-reset-layout", "button"],
+      ["harness-view-wrap", "div"],
+      ["btn-harness-view", "button"],
+      ["harness-view-dot", "span"],
+      ["harness-view-label", "span"],
+      ["harness-view-menu", "div"],
+      ["ov-hero-internal", "article"],
+      ["ov-hero-external", "article"],
+      ["ov-card-services", "article"],
+      ["ov-card-pools", "article"],
+      ["ov-pools-list", "div"],
+    ],
+    fetchImpl: async (url, opts = {}) => {
+      if (String(url).includes("/api/ui-prefs") && opts.method === "POST") {
+        const body = JSON.parse(opts.body || "{}");
+        posted.push(body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, ui_prefs: body }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  });
+  const deck = sb.document.getElementById("ov-center-deck");
+  for (const wid of ["pipeline", "services", "health", "activity", "uploads", "pools", "solvers"]) {
+    const el = sb.document.createElement("article");
+    el.className = "card ov-win";
+    el.setAttribute("data-win-id", wid);
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 220 });
+    deck.appendChild(el);
+  }
+  const ovData = {
+    has_config: true,
+    initialized: true,
+    pools: [
+      { name: "default", harness: "codex", mode: "cli_dispatch", workers: 2, worker_names: ["a", "b"], running_count: 2 },
+      { name: "antigravity", harness: "antigravity", mode: "cli_dispatch", workers: 1, worker_names: ["y"], running_count: 1 },
+    ],
+    audit: { workers: [] },
+    feeds: { overseers: [], solvers: [] },
+  };
+  sb.exports.state.overview = ovData;
+
+  // 1. Compact custom layout with all 5 split windows saved cleanly without shrinking pipeline/health
+  const layoutAll = {
+    mode: "free",
+    windows: {
+      pipeline: { x: 1028, y: 0, w: 280, h: 353, z: 6 },
+      services: { x: 1028, y: 365, w: 280, h: 280, z: 7 },
+      health: { x: 1320, y: 0, w: 366, h: 353, z: 23 },
+      activity: { x: 1320, y: 365, w: 366, h: 210, z: 24 },
+      uploads: { x: 1320, y: 587, w: 366, h: 210, z: 25 },
+    },
+  };
+  sb.exports.state.overviewLayout = JSON.parse(JSON.stringify(layoutAll));
+  sb.exports.saveOverviewLayout({ persist: true });
+  assert.equal(sb.exports.state.overviewLayout.windows.pipeline.h, 353);
+  assert.equal(sb.exports.state.overviewLayout.windows.health.h, 353);
+  assert.equal(sb.exports.state.savedOverviewLayout.overview_layout.windows.services.y, 365);
+
+  // 2. Stale pre-restart server omitting services/activity/uploads preserves local split windows & never chops pipeline/health
+  sb.exports.applyServerUiPrefs({
+    overview_layout: {
+      mode: "free",
+      windows: {
+        pipeline: { x: 1028, y: 0, w: 280, h: 353, z: 6 },
+        health: { x: 1320, y: 0, w: 366, h: 353, z: 23 },
+      },
+    },
+    saved_overview_layout: {
+      overview_layout: {
+        mode: "free",
+        windows: {
+          pipeline: { x: 1028, y: 0, w: 280, h: 353, z: 6 },
+          health: { x: 1320, y: 0, w: 366, h: 353, z: 23 },
+        },
+      },
+      rail_left_w: null, rail_left_gap: 0, rail_left_h: null,
+      rail_right_w: null, rail_right_gap: 0, rail_right_h: null,
+    },
+  });
+  assert.equal(sb.exports.state.overviewLayout.windows.pipeline.h, 353);
+  assert.equal(sb.exports.state.overviewLayout.windows.health.h, 353);
+  assert.equal(sb.exports.state.overviewLayout.windows.services.y, 365);
+  assert.equal(sb.exports.state.overviewLayout.windows.activity.y, 365);
+  assert.equal(sb.exports.state.overviewLayout.windows.uploads.y, 587);
+
+  // Compact missing-split-window applyOverviewLayout must NEVER chop pipeline/health
+  sb.exports.state.overviewLayout = {
+    mode: "free",
+    windows: {
+      pipeline: { x: 1028, y: 0, w: 280, h: 353, z: 6 },
+      health: { x: 1320, y: 0, w: 366, h: 353, z: 23 },
+    },
+  };
+  sb.exports.applyOverviewLayout({ persist: false });
+  assert.equal(sb.exports.state.overviewLayout.windows.pipeline.h, 353);
+  assert.equal(sb.exports.state.overviewLayout.windows.health.h, 353);
+
+  // Reset to {} still clears cleanly; restore layoutAll for per-harness independence check
+  sb.exports.applyServerUiPrefs({ overview_layout: {} });
+  assert.deepEqual(JSON.parse(JSON.stringify(sb.exports.state.overviewLayout)), {});
+  sb.exports.state.overviewLayout = JSON.parse(JSON.stringify(layoutAll));
+  sb.exports.saveOverviewLayout({ persist: true });
+
+  // 3. Per-harness independent layout saves & resets
+  sb.exports.setOverviewHarnessView("codex", { persist: true });
+  sb.exports.state.overviewLayout = {
+    mode: "free",
+    windows: { pools: { x: 10, y: 20, w: 600, h: 240, z: 2 } },
+  };
+  sb.exports.saveOverviewLayout({ persist: true });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sb.exports.state.savedOverviewLayoutsByHarness.codex.overview_layout.windows.pools.x, 10);
+  assert.equal(posted.some((p) => p.saved_overview_layouts_by_harness && p.saved_overview_layouts_by_harness.codex), true);
+
+  sb.exports.setOverviewHarnessView("antigravity", { persist: true });
+  sb.exports.state.overviewLayout = {
+    mode: "free",
+    windows: { solvers: { x: 44, y: 88, w: 920, h: 500, z: 3 } },
+  };
+  sb.exports.saveOverviewLayout({ persist: true });
+
+  // Switching back restores each view's exact layout without cross-contamination
+  sb.exports.setOverviewHarnessView("codex", { persist: false });
+  assert.equal(sb.exports.state.overviewLayout.windows.pools.x, 10);
+  assert.equal(sb.exports.state.overviewLayout.windows.pools.y, 20);
+  assert.notEqual(sb.exports.state.overviewLayout.windows.solvers.x, 44);
+  assert.notEqual(sb.exports.state.overviewLayout.windows.solvers.w, 920);
+
+  sb.exports.setOverviewHarnessView("all", { persist: false });
+  assert.equal(sb.exports.state.overviewLayout.windows.pipeline.h, 353);
+  assert.equal(sb.exports.state.overviewLayout.windows.health.h, 353);
+
+  sb.exports.setOverviewHarnessView("antigravity", { persist: false });
+  assert.equal(sb.exports.state.overviewLayout.windows.solvers.x, 44);
+
+  // Resetting codex restores codex saved B on click 1, clears ONLY codex on click 2
+  sb.exports.setOverviewHarnessView("codex", { persist: false });
+  sb.exports.state.overviewLayout = {
+    mode: "free",
+    windows: { pools: { x: 300, y: 400, w: 600, h: 240, z: 2 } },
+  };
+  assert.equal(sb.exports.resetOverviewLayout({ persist: true }), "saved");
+  assert.equal(sb.exports.state.overviewLayout.windows.pools.x, 10);
+  assert.equal(sb.exports.resetOverviewLayout({ persist: true }), "default");
+  assert.deepEqual(JSON.parse(JSON.stringify(sb.exports.state.overviewLayout)), {});
+
+  // All & antigravity saved layouts remain completely intact
+  sb.exports.setOverviewHarnessView("all", { persist: false });
+  assert.equal(sb.exports.state.overviewLayout.windows.pipeline.h, 353);
+  sb.exports.setOverviewHarnessView("antigravity", { persist: false });
+  assert.equal(sb.exports.state.overviewLayout.windows.solvers.x, 44);
+});
