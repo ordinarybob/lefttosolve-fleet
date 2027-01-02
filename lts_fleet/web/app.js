@@ -315,7 +315,6 @@
     solverManualOverrides: new Set(),
     criticDetailsOpen: false,
     criticStripSig: "",
-    incStripSig: "",
     feedViewMode: new Map(),
     feedTranscripts: new Map(),
     feedPinnedBottom: new Map(),
@@ -4498,80 +4497,6 @@
         } else if (ageTxt) {
           const ageEl = criticStripEl.querySelector(".js-critic-age");
           if (ageEl) ageEl.textContent = ageTxt;
-        }
-      }
-    }
-
-    const incStripEl = $("ov-incremental-strip");
-    if (incStripEl) {
-      const inc = audit && audit.incremental_progress && typeof audit.incremental_progress === "object"
-        ? audit.incremental_progress
-        : null;
-      if (!inc) {
-        incStripEl.classList.add("hidden");
-        incStripEl.innerHTML = "";
-        state.incStripSig = "";
-      } else {
-        const incChecks = Number(inc.checks_1h || 0);
-        const incPass = Number(inc.checks_pass_1h || 0);
-        const incPct = Number(inc.checks_pass_pct || 0);
-        const waiting = inc.verified_waiting_upload && typeof inc.verified_waiting_upload === "object"
-          ? inc.verified_waiting_upload
-          : {};
-        const bo = inc.site_upload_backoff && typeof inc.site_upload_backoff === "object"
-          ? inc.site_upload_backoff
-          : {};
-        const rtot = inc.rescue_totals && typeof inc.rescue_totals === "object"
-          ? inc.rescue_totals
-          : {};
-        const wstreams = Array.isArray(inc.workstreams) ? inc.workstreams : [];
-        const recentQ = Array.isArray(waiting.recent) ? waiting.recent : [];
-        const incSig = JSON.stringify([
-          incChecks, incPass, incPct,
-          waiting.total || 0, waiting.count_1h || 0, waiting.count_4h || 0,
-          Boolean(bo.active), bo.reason || "", Math.floor(Number(bo.remaining_sec || 0) / 60),
-          rtot.open || 0, rtot.multi_attempt || 0, rtot.total_proven_lemmas || 0,
-          rtot.closed_6h || 0, rtot.hydrated_6h || 0,
-          recentQ.slice(0, 4).map((x) => `${x.problem}:${Math.round(Number(x.age_min || 0))}`),
-          wstreams.slice(0, 6).map((x) => `${x.problem_id}:${x.attempts}:${x.proven_lemmas}:${x.status}:${x.worker}`),
-        ]);
-        incStripEl.classList.remove("hidden");
-        if (incSig !== state.incStripSig) {
-          const pills = [];
-          pills.push(
-            `<span class="badge ${incPass > 0 ? "badge-ok" : "badge-muted"}">${esc(fmtNumber(incPass))}/${esc(fmtNumber(incChecks))} Lean checks passed (${esc(incPct)}%, 1h)</span>`
-          );
-          if (Number(waiting.total || 0) > 0 || bo.active) {
-            const wCls = bo.active ? "badge-warn" : "badge-accent";
-            const capLbl = bo.active && bo.reason === "site_pending_cap"
-              ? "waiting on LeftToSolve 100 MB cap"
-              : "waiting to upload";
-            const w1 = Number(waiting.count_1h || 0);
-            const w4 = Number(waiting.count_4h || 0);
-            pills.push(
-              `<span class="badge ${wCls}">${esc(fmtNumber(waiting.total || 0))} locally verified ${capLbl} (${esc(w1)} in 1h · ${esc(w4)} in 4h)</span>`
-            );
-          }
-          pills.push(
-            `<span class="badge badge-muted">${esc(fmtNumber(rtot.multi_attempt || 0))} multi-attempt · ${esc(fmtNumber(rtot.total_proven_lemmas || 0))} proven lemmas across ${esc(fmtNumber(rtot.open || 0))}/${esc(fmtNumber(rtot.cap || 150))} rescues (${esc(rtot.closed_6h || 0)}/${esc(rtot.hydrated_6h || 0)} closed in 6h)</span>`
-          );
-          const recentHtml = recentQ.length
-            ? `<div class="inc-recent"><span class="muted">Newest locally verified:</span> ${recentQ.slice(0, 4).map((x) => `<span class="mono">${esc(x.problem)}</span> <span class="muted">(${esc(x.age_min)}m${x.worker ? ` · solver-${esc(x.worker)}` : ""})</span>`).join(", ")}</div>`
-            : "";
-          const wsHtml = wstreams.length
-            ? `<div class="inc-workstreams">${wstreams.slice(0, 6).map((w) => {
-                const ageTxt = w.age_min !== null && w.age_min !== undefined ? `${esc(w.age_min)}m ago` : "";
-                const meta = [
-                  `Attempt #${esc(w.attempts || 1)}`,
-                  `${esc(w.proven_lemmas || 0)} lemma${Number(w.proven_lemmas || 0) === 1 ? "" : "s"} (${esc(w.size_kb || 0)} KB)`,
-                  w.worker ? `solver-${esc(w.worker)}` : "",
-                  ageTxt,
-                ].filter(Boolean).join(" · ");
-                return `<div class="inc-row"><div class="inc-row-top"><span class="mono inc-prob">${esc(w.problem_id)}</span><span class="inc-meta">${meta}</span></div>${w.note ? `<div class="inc-note">${esc(w.note)}</div>` : ""}</div>`;
-              }).join("")}</div>`
-            : `<div class="inc-recent muted">No active multi-attempt rescue workstreams yet.</div>`;
-          incStripEl.innerHTML = `<div class="inc-head"><strong>Incremental Progress</strong><div class="inc-pills">${pills.join("")}</div></div>${recentHtml}${wsHtml}`;
-          state.incStripSig = incSig;
         }
       }
     }

@@ -4260,7 +4260,7 @@ test("UNCONFIGURED_WORKER rows group under Unconfigured / Retired without defaul
   assert.doesNotMatch(mcpHeader, /active/);
 });
 
-test("renderOverview renders Incremental Progress strip, waiting-on-cap hero tiles, and SITE_UPLOAD_CAP_BACKOFF flag", () => {
+test("renderOverview renders waiting-on-cap hero tiles and SITE_UPLOAD_CAP_BACKOFF flag", () => {
   const sb = makeSandbox({
     prefillElements: [
       ["ov-solves-total", "span"],
@@ -4268,7 +4268,6 @@ test("renderOverview renders Incremental Progress strip, waiting-on-cap hero til
       ["ov-solves-1h", "span"],
       ["ov-checks-1h", "span"],
       ["ov-closing-rate-sub", "span"],
-      ["ov-incremental-strip", "div"],
       ["ov-fleet-flags", "div"],
     ],
     extraTestExports: ["humanizeFleetFlag", "renderOverview"],
@@ -4297,46 +4296,11 @@ test("renderOverview renders Incremental Progress strip, waiting-on-cap hero til
     audit: {
       fleet_flags: ["SITE_UPLOAD_CAP_BACKOFF (32 locally verified waiting on LeftToSolve 100 MB cap; retry in 10m)"],
       workers: [],
-      incremental_progress: {
-        checks_1h: 332,
-        checks_pass_1h: 156,
-        checks_pass_pct: 47,
-        site_upload_backoff: { active: true, reason: "site_pending_cap", remaining_sec: 600 },
-        verified_waiting_upload: {
-          total: 32,
-          count_1h: 2,
-          count_4h: 20,
-          recent: [{ problem: "mo-47942", age_min: 3.2, worker: "f" }],
-        },
-        rescue_totals: { open: 149, cap: 150, multi_attempt: 40, total_proven_lemmas: 512, closed_6h: 0, hydrated_6h: 66 },
-        workstreams: [
-          {
-            problem_id: "mse-3099983.R1.H1",
-            status: "open",
-            worker: "f",
-            attempts: 2,
-            proven_lemmas: 8,
-            size_kb: 7.1,
-            age_min: 12.4,
-            note: "Extended prior RatioGrid <script>bad</script>",
-          },
-        ],
-      },
     },
   });
 
   assert.match(sb.document.getElementById("ov-local-proofs-sub").textContent, /32 verified locally \(waiting to upload\)/);
   assert.match(sb.document.getElementById("ov-solves-1h").textContent, /2\.0\/hr/);
   assert.match(sb.document.getElementById("ov-closing-rate-sub").innerHTML, /waiting on site cap/);
-  const incHtml = sb.document.getElementById("ov-incremental-strip").innerHTML;
-  assert.equal(sb.document.getElementById("ov-incremental-strip").classList.contains("hidden"), false);
-  assert.match(incHtml, /156\/332 Lean checks passed \(47%, 1h\)/);
-  assert.match(incHtml, /32 locally verified waiting on LeftToSolve 100 MB cap/);
-  assert.match(incHtml, /40 multi-attempt · 512 proven lemmas/);
-  assert.match(incHtml, /mo-47942/);
-  assert.match(incHtml, /mse-3099983\.R1\.H1/);
-  assert.match(incHtml, /Attempt #2/);
-  assert.match(incHtml, /8 lemmas \(7\.1 KB\)/);
-  assert.doesNotMatch(incHtml, /<script>/);
   assert.match(sb.document.getElementById("ov-fleet-flags").innerHTML, /Site upload cap \(100 MB\)/);
 });
