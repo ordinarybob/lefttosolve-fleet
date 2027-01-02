@@ -2863,8 +2863,11 @@ def build_overview_feeds(
         _nw = _norm_worker_safe(_w_obj.get("worker"))
         if not _nw:
             continue
-        _pname = str(_w_obj.get("pool") or "default").strip().lower()
-        _p_rec = pool_meta_by_name.get(_pname) or {}
+        _raw_pname = str(_w_obj.get("pool") or "").strip().lower()
+        _is_uncfg = "UNCONFIGURED_WORKER" in (_w_obj.get("flags") or [])
+        _pname = "" if _is_uncfg else (_raw_pname or ("" if len(pool_meta_by_name) > 1 else "default"))
+        _p_rec = pool_meta_by_name.get(_pname) if _pname else {}
+        _p_rec = _p_rec or {}
         _rt_rec = rt_by_worker_meta.get(_nw) or {}
         _h = str(_rt_rec.get("harness") or _w_obj.get("harness") or _p_rec.get("harness") or "generic-mcp").strip().lower()
         worker_to_harness[_nw] = _h
@@ -2931,8 +2934,10 @@ def build_overview_feeds(
         w = _norm_worker_safe(w_obj.get("worker"))
         if not w:
             continue
-        pname = str(w_obj.get("pool") or "default").strip().lower()
-        p_rec = pool_meta_by_name.get(pname) or {}
+        raw_pname = str(w_obj.get("pool") or "").strip().lower()
+        is_uncfg = "UNCONFIGURED_WORKER" in (w_obj.get("flags") or [])
+        pname = "" if is_uncfg else (raw_pname or ("" if len(pool_meta_by_name) > 1 else "default"))
+        p_rec = (pool_meta_by_name.get(pname) or {}) if pname else {}
         rt_rec = rt_by_worker_meta.get(w) or {}
         harness = str(rt_rec.get("harness") or w_obj.get("harness") or p_rec.get("harness") or "generic-mcp").strip().lower()
         mode = str(rt_rec.get("mode") or p_rec.get("mode") or "mcp_attached")

@@ -1468,7 +1468,7 @@ body::before {
   word-break: normal;
 }
 .solvers-table col.col-solver { width: 74px; }
-.solvers-table col.col-app { width: 92px; }
+.solvers-table col.col-app { width: 120px; }
 .solvers-table col.col-model { width: 118px; }
 .solvers-table col.col-problem { width: auto; }
 .solvers-table col.col-activity { width: 108px; }
@@ -1477,10 +1477,14 @@ body::before {
 .solvers-table col.col-action { width: 68px; }
 
 .solvers-table .solver-id-cell,
-.solvers-table .solver-app-cell,
 .solvers-table .solver-model-cell {
   white-space: normal;
   overflow-wrap: anywhere;
+  word-break: normal;
+}
+.solvers-table .solver-app-cell {
+  white-space: normal;
+  overflow-wrap: break-word;
   word-break: normal;
 }
 .solvers-table .solver-model-name,

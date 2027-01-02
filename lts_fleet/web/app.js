@@ -3778,9 +3778,13 @@
         tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">No solvers set up yet.</td></tr>`;
       } else {
         const rtByWorker = (data.realtime_metrics && data.realtime_metrics.by_worker) || {};
+        const isUnconfiguredWorker = (w) =>
+          Array.isArray(w && w.flags) && w.flags.includes("UNCONFIGURED_WORKER");
         const groups = new Map();
         workers.forEach((w) => {
-          const hk = String((w && w.harness) || "generic-mcp").trim().toLowerCase() || "generic-mcp";
+          const hk = isUnconfiguredWorker(w)
+            ? "__unconfigured__"
+            : String((w && w.harness) || "generic-mcp").trim().toLowerCase() || "generic-mcp";
           if (!groups.has(hk)) groups.set(hk, []);
           groups.get(hk).push(w);
         });
@@ -3788,11 +3792,13 @@
         const rowsHtml = [];
 
         groups.forEach((groupWorkers, hk) => {
-          const hLabel = harnessLabel(hk);
+          const isUnconfiguredGroup = hk === "__unconfigured__";
+          const hLabel = isUnconfiguredGroup ? "Unconfigured / Retired" : harnessLabel(hk);
           const groupPoolNamesSet = new Set();
           const coolingPoolsSet = new Set();
           let coolingCount = 0;
           let activeCount = 0;
+          let idleCount = 0;
           let stoppedCount = 0;
           let totalClosing = 0;
           let totalUnclosed = 0;
@@ -3801,20 +3807,38 @@
           let repCooldown = null;
 
           groupWorkers.forEach((w) => {
-            const pName = String(w.pool || "default");
-            groupPoolNamesSet.add(pName.trim().toLowerCase());
+            const wUncfg = isUnconfiguredWorker(w);
+            const pName = wUncfg ? "" : String(w.pool || "default");
+            if (!wUncfg && pName) {
+              groupPoolNamesSet.add(pName.trim().toLowerCase());
+            }
             const rt = runtimeByWorker.get(String(w.worker || "")) || null;
             const cliRunning = Boolean(rt && rt.running);
             const isCliWorker = Boolean(rt && rt.mode === "cli_dispatch");
             const isCooling = w.state === "QUOTA_COOLDOWN" || Boolean(w.cooldown);
+            const wClaims = Array.isArray(w.active_claims) ? w.active_claims : [];
+            const isNonCliActive =
+              !isPaused &&
+              !fleetBlockedExt &&
+              w.state !== "PAUSED" &&
+              w.state !== "BLOCKED_EXTERNAL" &&
+              (
+                w.state === "ACTIVE" ||
+                w.state === "COMPILING" ||
+                wClaims.length > 0 ||
+                Boolean(w.active_compile_slot) ||
+                (w.idle_min !== null && w.idle_min !== undefined && Number(w.idle_min) < 15)
+              );
             if (isCooling) {
               coolingCount += 1;
-              coolingPoolsSet.add(pName);
+              if (pName) coolingPoolsSet.add(pName);
               if (!repCooldown && w.cooldown) repCooldown = w.cooldown;
             } else if (isCliWorker && !cliRunning) {
               stoppedCount += 1;
-            } else {
+            } else if (isCliWorker ? cliRunning : isNonCliActive) {
               activeCount += 1;
+            } else {
+              idleCount += 1;
             }
             const wVel = w.verified_solves_per_hour || {};
             totalClosing += wVel.closing_total !== undefined && wVel.closing_total !== null
@@ -3865,7 +3889,11 @@
 
           const isCollapsed = state.solverCollapsedHarnesses.has(hk);
           let groupBadgeHtml = "";
-          if (isGroupCooling) {
+          if (isUnconfiguredGroup) {
+            groupBadgeHtml = activeCount > 0
+              ? `<span class="badge badge-warn"><span class="badge-text">${esc(activeCount)} active</span></span>`
+              : `<span class="badge badge-warn"><span class="badge-text">Not configured</span></span>`;
+          } else if (isGroupCooling) {
             const cdInfo = formatCooldownSummary(repCooldown);
             const cdTip = cdInfo.reason ? `Reason: ${cdInfo.reason}` : "All solvers in this harness are on cooldown";
             groupBadgeHtml = `<span class="badge badge-warn" title="${esc(cdTip)}"><span class="badge-text">Cooldown &middot; ${esc(cdInfo.detail)}</span></span>`;
@@ -3873,6 +3901,8 @@
             groupBadgeHtml = `<span class="badge badge-warn"><span class="badge-text">${esc(coolingCount)} cooling</span></span>`;
           } else if (stoppedCount === groupWorkers.length) {
             groupBadgeHtml = `<span class="badge badge-muted"><span class="badge-text">Stopped</span></span>`;
+          } else if (activeCount === 0) {
+            groupBadgeHtml = `<span class="badge badge-muted"><span class="badge-text">Idle</span></span>`;
           } else {
             groupBadgeHtml = `<span class="badge badge-ok"><span class="badge-text">${esc(activeCount)} active</span></span>`;
           }
@@ -3887,12 +3917,15 @@
           const coolingPools = Array.from(coolingPoolsSet);
           const groupPoolNames = Array.from(groupPoolNamesSet);
           let groupQuickHtml = "";
-          if (groupPoolNames.length === 1) {
+          if (!isUnconfiguredGroup && groupPoolNames.length === 1) {
             const targetPoolName = groupPoolNames[0];
             const grpPoolObj = rawPools.find(
               (p) => p && String(p.name || "default").trim().toLowerCase() === targetPoolName
             );
-            if (grpPoolObj) {
+            if (
+              grpPoolObj &&
+              String(grpPoolObj.harness || "generic-mcp").trim().toLowerCase() === hk
+            ) {
               groupQuickHtml = renderPoolQuickControlsHtml(grpPoolObj, {
                 busy: state.poolActionInFlight.has(String(grpPoolObj.name || "default").trim().toLowerCase()),
               });
@@ -3923,13 +3956,16 @@
           );
 
           groupWorkers.forEach((w) => {
-            const poolName = w.pool || "default";
+            const wUncfg = isUnconfiguredWorker(w);
+            const poolName = wUncfg ? "" : (w.pool || "default");
             const rt = runtimeByWorker.get(String(w.worker || "")) || null;
             const cliRunning = Boolean(rt && rt.running);
             const hLabelRow = harnessLabel(w.harness);
-            const appCellHtml = multiPool
-              ? `<span class="mono">${esc(poolName)}</span> <span class="muted">&middot; ${esc(hLabelRow)}</span>`
-              : `<span>${esc(hLabelRow)}</span>`;
+            const appCellHtml = wUncfg
+              ? `<span class="muted">Unconfigured</span>`
+              : multiPool
+                ? `<span class="mono">${esc(poolName)}</span> <span class="muted">&middot; ${esc(hLabelRow)}</span>`
+                : `<span>${esc(hLabelRow)}</span>`;
             const isCliWorker = Boolean(rt && rt.mode === "cli_dispatch");
             const isStoppedCli = isCliWorker && !cliRunning;
             const isWorkerCooling = w.state === "QUOTA_COOLDOWN" || Boolean(w.cooldown);

@@ -152,6 +152,7 @@ _FORBIDDEN_CMD_RE = re.compile(r"^[ \t]*#(?:eval|check|print|reduce)\b", re.M)
 _NO_AUTO_FLAGS_LABEL = "NO_AUTO_FLAGS"
 _LARGE_PROOF_MAX_BYTES = 4 * 1024 * 1024
 _SNAPSHOT_MAX_AGE_SEC = 120.0
+_UNCONFIGURED_HB_FRESH_SEC = 15.0 * 60.0
 _STATE_SCHEMA_VERSION = 1
 _STATE_INTERVAL_RETENTION_SEC = 48.0 * 3600.0
 _DEFAULT_CROSS_WINDOW_RETRY_THRESHOLD = 6
@@ -3323,12 +3324,29 @@ def run_audit(
         if w_extra not in reserved_non_workers and not w_extra.startswith("submitter") and w_extra not in known_set:
             worker_list.append(w_extra)
             known_set.add(w_extra)
-    if cfg.paths.heartbeats_dir.is_dir():
+    if cfg.paths.heartbeats_dir.is_dir() and not _is_link_or_junction(cfg.paths.heartbeats_dir):
         for hbf in sorted(cfg.paths.heartbeats_dir.glob("*.json")):
+            if _is_link_or_junction(hbf) or not hbf.is_file():
+                continue
             wn = hbf.stem
             if wn not in reserved_non_workers and not wn.startswith("submitter") and wn not in known_set:
-                worker_list.append(wn)
-                known_set.add(wn)
+                hb_ep: float | None = None
+                try:
+                    hb_data = _loads_strict_json(hbf.read_text(encoding="utf-8"))
+                    if isinstance(hb_data, dict):
+                        raw_ep = hb_data.get("ts_epoch")
+                        if isinstance(raw_ep, (int, float)) and not isinstance(raw_ep, bool) and math.isfinite(float(raw_ep)):
+                            hb_ep = float(raw_ep)
+                except Exception:
+                    hb_ep = None
+                if hb_ep is None:
+                    try:
+                        hb_ep = hbf.stat().st_mtime
+                    except OSError:
+                        continue
+                if (now - hb_ep) <= _UNCONFIGURED_HB_FRESH_SEC:
+                    worker_list.append(wn)
+                    known_set.add(wn)
 
     # Map active CompileSlotGate slots & live remote compile slots -> worker -> list of slot ages (minutes)
     remote_slots = snapshot_remote_compile_slots(cfg, reap=False)
@@ -3341,11 +3359,17 @@ def run_audit(
             str(slot.get("label") or ""), known_set
         )
         if sw:
+            if sw not in reserved_non_workers and not sw.startswith("submitter") and sw not in known_set:
+                worker_list.append(sw)
+                known_set.add(sw)
             age_min = max(0.0, _safe_float(slot.get("age_sec"), 0.0) / 60.0)
             active_slots_by_worker.setdefault(sw, []).append(age_min)
     for rslot in remote_slots:
         rw = _normalize_attribution_worker(rslot.get("worker"))
         if rw:
+            if rw not in reserved_non_workers and not rw.startswith("submitter") and rw not in known_set:
+                worker_list.append(rw)
+                known_set.add(rw)
             age_min = max(0.0, _safe_float(rslot.get("age_sec"), 0.0) / 60.0)
             active_slots_by_worker.setdefault(rw, []).append(age_min)
             prev_r = remote_slot_by_worker.get(rw)

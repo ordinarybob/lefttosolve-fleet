@@ -56,6 +56,7 @@ from .config import (
     VALID_QUOTA_POLICIES,
     _CONTROL_CHAR_RE,
     FleetConfig,
+    _index_to_worker_label,
     atomic_write_bytes,
     atomic_write_text,
     backend_uses_local_compute,
@@ -907,7 +908,7 @@ def _merge_omitted_pool_fields(
     raw_pools: Any,
     baseline_pools: Any,
 ) -> Any:
-    """Preserve existing `effort` and matching `worker_names` when omitted on same-name pool updates."""
+    """Preserve existing `effort`, `account_group`, and `worker_names` across unchanged, shrink, and grow updates."""
     if not isinstance(raw_pools, list) or not isinstance(baseline_pools, list):
         return raw_pools
     by_name = {
@@ -915,16 +916,17 @@ def _merge_omitted_pool_fields(
         for bp in baseline_pools
         if isinstance(bp, dict) and str(bp.get("name") or "").strip()
     }
-    explicit_names: set[str] = set()
+    reserved_names: set[str] = set()
     for item in raw_pools:
         if isinstance(item, dict) and isinstance(item.get("worker_names"), list):
             for w in item["worker_names"]:
                 if isinstance(w, str):
                     try:
-                        explicit_names.add(normalize_worker_id(w, allow_empty=False))
+                        reserved_names.add(normalize_worker_id(w, allow_empty=False))
                     except ValueError:
                         pass
     merged_pools: list[Any] = []
+    pending_topup: list[tuple[dict[str, Any], list[str], int]] = []
     for item in raw_pools:
         if not isinstance(item, dict):
             merged_pools.append(item)
@@ -942,28 +944,43 @@ def _merge_omitted_pool_fields(
             merged_item["account_group"] = prev["account_group"]
         if "worker_names" not in merged_item:
             prev_names = prev.get("worker_names")
-            prev_w = prev.get("workers")
             req_w = merged_item.get("workers")
             if (
                 isinstance(prev_names, list)
                 and prev_names
-                and _is_real_int(prev_w)
                 and _is_real_int(req_w)
-                and req_w == prev_w
-                and len(prev_names) == prev_w
+                and 1 <= req_w <= MAX_WORKERS
             ):
                 try:
                     norm_prev = [normalize_worker_id(str(w), allow_empty=False) for w in prev_names]
                 except ValueError:
                     norm_prev = []
-                if (
-                    norm_prev
-                    and not any(is_reserved_worker_id(w) for w in norm_prev)
-                    and not any(w in explicit_names for w in norm_prev)
-                ):
-                    merged_item["worker_names"] = norm_prev
-                    explicit_names.update(norm_prev)
+                kept = [
+                    w for w in norm_prev
+                    if not is_reserved_worker_id(w) and w not in reserved_names
+                ]
+                if kept:
+                    if req_w <= len(kept):
+                        chosen = kept[:req_w]
+                        merged_item["worker_names"] = chosen
+                        reserved_names.update(chosen)
+                    else:
+                        reserved_names.update(kept)
+                        pending_topup.append((merged_item, kept, req_w))
         merged_pools.append(merged_item)
+
+    if pending_topup:
+        cursor = 0
+        for merged_item, kept, req_w in pending_topup:
+            extra: list[str] = []
+            need = req_w - len(kept)
+            while len(extra) < need:
+                lbl = _index_to_worker_label(cursor)
+                cursor += 1
+                if lbl not in reserved_names and not is_reserved_worker_id(lbl):
+                    reserved_names.add(lbl)
+                    extra.append(lbl)
+            merged_item["worker_names"] = kept + extra
     return merged_pools
 
 
@@ -6880,6 +6897,33 @@ class FleetService:
         ]
         new_workers = list(cfg.worker_names)
         added_workers = [w for w in new_workers if w not in old_workers]
+        removed_workers = [w for w in old_workers if w not in new_workers]
+        if removed_workers and cfg.paths.heartbeats_dir.is_dir() and not is_link_or_junction(cfg.paths.heartbeats_dir):
+            active_lock_owners: set[str] = set()
+            if cfg.paths.claims_dir.is_dir() and not is_link_or_junction(cfg.paths.claims_dir):
+                for lf in cfg.paths.claims_dir.glob("*.lock"):
+                    if lf.name.startswith(".") or is_link_or_junction(lf) or not lf.is_file():
+                        continue
+                    try:
+                        ldata = json.loads(lf.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if isinstance(ldata, dict):
+                        owner_raw = ldata.get("solver") or ldata.get("worker") or ""
+                        if isinstance(owner_raw, str) and owner_raw.strip():
+                            try:
+                                active_lock_owners.add(normalize_worker_id(owner_raw, allow_empty=False))
+                            except ValueError:
+                                pass
+            for rw in removed_workers:
+                if rw in active_lock_owners:
+                    continue
+                hb_p = cfg.paths.heartbeats_dir / f"{rw}.json"
+                if hb_p.is_file() and not is_link_or_junction(hb_p):
+                    try:
+                        hb_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
         agg_changed = old_data.get("aggressiveness") != validated.get("aggressiveness")
         res_changed = old_data.get("resources") != validated.get("resources")

@@ -812,7 +812,7 @@ class FleetCoreTests(unittest.TestCase):
             "proofs/q.lean\tabc\n", encoding="utf-8"
         )
         with mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)):
-            rep2 = run_audit(self.cfg, window_minutes=20)
+            rep2 = run_audit(self.cfg, window_minutes=20, pool_status={"pools": []})
         by_w2 = {w["worker"]: w for w in rep2["workers"]}
         self.assertTrue(any("IDLE_OR_STALLED" in f for f in by_w2["a"]["flags"]))
         ff2 = " ".join(rep2["fleet_flags"])
@@ -2889,6 +2889,110 @@ class FleetCoreTests(unittest.TestCase):
             rep = overseer.run_audit(self.cfg, window_minutes=20)
         by_w = {w["worker"]: w for w in rep["workers"]}
         self.assertFalse(any("IDLE_OR_STALLED" in f for f in by_w["a"]["flags"]), by_w["a"]["flags"])
+
+    def test_unconfigured_stale_heartbeats_ignored_and_pool_shrink_preserves_names(self) -> None:
+        from lts_fleet.service import FleetService, _merge_omitted_pool_fields
+        from lts_fleet.profile_sync import build_overview_feeds
+
+        # 1) run_audit ignores stale (>15m) unconfigured heartbeats, keeps fresh (<15m) and active compile slots
+        now = time.time()
+        hb_dir = self.cfg.paths.heartbeats_dir
+        hb_dir.mkdir(parents=True, exist_ok=True)
+        stale_hb = hb_dir / "q.json"
+        stale_hb.write_text(json.dumps({"worker": "q", "kind": "discover", "ts_epoch": now - 90 * 60}), encoding="utf-8")
+        fresh_hb = hb_dir / "r.json"
+        fresh_hb.write_text(json.dumps({"worker": "r", "kind": "discover", "ts_epoch": now - 2 * 60}), encoding="utf-8")
+        with mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5, 1.2)):
+            rep = run_audit(self.cfg, window_minutes=20)
+        by_w = {w["worker"]: w for w in rep["workers"]}
+        self.assertNotIn("q", by_w)
+        self.assertIn("r", by_w)
+        self.assertIn("UNCONFIGURED_WORKER", by_w["r"]["flags"])
+
+        # Active remote compile slot for an unconfigured worker is still surfaced
+        with (
+            mock.patch(
+                "lts_fleet.overseer.snapshot_remote_compile_slots",
+                return_value=[{"worker": "s", "target": "foo.lean", "age_sec": 12}],
+            ),
+            mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5, 1.2)),
+        ):
+            rep_slot = run_audit(self.cfg, window_minutes=20)
+        by_w_slot = {w["worker"]: w for w in rep_slot["workers"]}
+        self.assertIn("s", by_w_slot)
+        self.assertIn("UNCONFIGURED_WORKER", by_w_slot["s"]["flags"])
+
+        # build_overview_feeds does not fall back UNCONFIGURED_WORKER pool="" to "default"
+        feeds = build_overview_feeds(
+            self.cfg,
+            audit=rep,
+            pools=[
+                {"name": "default", "harness": "codex", "mode": "cli_dispatch", "runtime_workers": []},
+                {"name": "claude-code", "harness": "claude-code", "mode": "cli_dispatch", "runtime_workers": []},
+            ],
+            realtime_metrics={},
+            raw_events=[],
+        )
+        uncfg_feed = [x for x in feeds["solvers"] if x["worker"] == "r"]
+        self.assertEqual(len(uncfg_feed), 1)
+        self.assertEqual(uncfg_feed[0]["pool"], "")
+
+        # 2) _merge_omitted_pool_fields preserves worker_names on shrink AND grow without hijacking retired IDs
+        baseline = [
+            {"name": "default", "harness": "codex", "workers": 12, "worker_names": list("abcdefghijkl")},
+            {"name": "claude-code", "harness": "claude-code", "workers": 12, "worker_names": list("mnopqrstuvwx")},
+            {"name": "antigravity", "harness": "antigravity", "workers": 6, "worker_names": ["y", "z", "aa", "ab", "ac", "ad"]},
+        ]
+        shrunk = _merge_omitted_pool_fields(
+            [
+                {"name": "default", "harness": "codex", "workers": 6},
+                {"name": "claude-code", "harness": "claude-code", "workers": 6},
+                {"name": "antigravity", "harness": "antigravity", "workers": 6},
+            ],
+            baseline,
+        )
+        self.assertEqual(shrunk[0]["worker_names"], list("abcdef"))
+        self.assertEqual(shrunk[1]["worker_names"], list("mnopqr"))
+        self.assertEqual(shrunk[2]["worker_names"], ["y", "z", "aa", "ab", "ac", "ad"])
+
+        # Growing default from 6 -> 8 keeps a..f and allocates g, h without colliding with claude-code or antigravity
+        grown = _merge_omitted_pool_fields(
+            [
+                {"name": "default", "harness": "codex", "workers": 8},
+                {"name": "claude-code", "harness": "claude-code", "workers": 6},
+                {"name": "antigravity", "harness": "antigravity", "workers": 6},
+            ],
+            shrunk,
+        )
+        self.assertEqual(grown[0]["worker_names"], list("abcdefgh"))
+        self.assertEqual(grown[1]["worker_names"], list("mnopqr"))
+        self.assertEqual(grown[2]["worker_names"], ["y", "z", "aa", "ab", "ac", "ad"])
+
+        # 3) save_settings prunes retired worker heartbeats unless worker holds an active claim lock
+        cfg_data = {
+            "schema_version": 2,
+            "github_handle": "testuser",
+            "pools": [
+                {"name": "default", "harness": "codex", "model": "default", "workers": 4, "worker_names": ["a", "b", "c", "d"], "tier": "any"}
+            ],
+            "submission": {"mode": "site", "submitters": 1},
+        }
+        self.cfg.config_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+        (hb_dir / "c.json").write_text(json.dumps({"worker": "c", "kind": "discover", "ts_epoch": now - 120}), encoding="utf-8")
+        (hb_dir / "d.json").write_text(json.dumps({"worker": "d", "kind": "discover", "ts_epoch": now - 120}), encoding="utf-8")
+        (self.cfg.paths.claims_dir / "locked_d.lock").write_text(
+            json.dumps({"solver": "d", "problem": "locked_d"}), encoding="utf-8"
+        )
+        svc = FleetService(self.cfg.config_path)
+        with mock.patch("lts_fleet.service.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5, 1.2)):
+            res = svc.save_settings(
+                {"pools": [{"name": "default", "harness": "codex", "model": "default", "workers": 2, "tier": "any"}]},
+                auto_regen_prompts=False,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["config"]["pools"][0]["worker_names"], ["a", "b"])
+        self.assertFalse((hb_dir / "c.json").exists())
+        self.assertTrue((hb_dir / "d.json").exists())
 
 
 if __name__ == "__main__":

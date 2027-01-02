@@ -4163,3 +4163,95 @@ test("Settings Antigravity Overseer model and effort pair populates and serializ
   assert.equal(payload.overseer.critic_models.antigravity, "gemini-4-neon");
   assert.equal(payload.overseer.critic_efforts.antigravity, "high");
 });
+
+test("UNCONFIGURED_WORKER rows group under Unconfigured / Retired without default dropdowns and idle MCP shows Idle", () => {
+  const sb = makeSandbox({
+    prefillElements: [["ov-workers-tbody", "tbody"]],
+    extraTestExports: ["renderOverview"],
+  });
+  sb.exports.renderOverview({
+    has_config: true,
+    initialized: true,
+    pools: [
+      {
+        name: "default",
+        harness: "codex",
+        mode: "cli_dispatch",
+        model: "gpt-6.3-astra",
+        effort: "high",
+        configured_workers: 1,
+        running_count: 1,
+        runtime_workers: [
+          { worker: "a", pool: "default", harness: "codex", mode: "cli_dispatch", running: true },
+        ],
+      },
+      {
+        name: "mcp",
+        harness: "generic-mcp",
+        mode: "mcp_attached",
+        configured_workers: 1,
+        running_count: 0,
+        runtime_workers: [],
+      },
+    ],
+    audit: {
+      fleet_flags: [],
+      workers: [
+        {
+          worker: "a",
+          pool: "default",
+          harness: "codex",
+          state: "ACTIVE",
+          active_claims: [{ problem: "oeis-a000001", age_min: 2 }],
+          flags: [],
+          window_stats: {},
+          verified_solves_per_hour: { "1h": 0, total: 1 },
+        },
+        {
+          worker: "b",
+          pool: "mcp",
+          harness: "generic-mcp",
+          state: "IDLE",
+          idle_min: 45,
+          active_claims: [],
+          flags: [],
+          window_stats: {},
+          verified_solves_per_hour: { "1h": 0, total: 0 },
+        },
+        {
+          worker: "m",
+          pool: "",
+          harness: "generic-mcp",
+          state: "IDLE",
+          idle_min: 100,
+          active_claims: [],
+          flags: ["UNCONFIGURED_WORKER"],
+          window_stats: {},
+          verified_solves_per_hour: { "1h": 0, total: 26 },
+        },
+      ],
+    },
+  });
+
+  const html = sb.document.getElementById("ov-workers-tbody").innerHTML;
+  // Unconfigured row gets its own group, no pool dropdowns, and Unconfigured AI App cell
+  assert.match(html, /data-solver-group="__unconfigured__"/);
+  assert.match(html, /Unconfigured \/ Retired/);
+  const uncfgStart = html.indexOf('data-solver-group="__unconfigured__"');
+  assert.ok(uncfgStart >= 0);
+  const nextGroupAfterUncfg = html.indexOf("solver-group-row", uncfgStart + 1);
+  const uncfgSection = nextGroupAfterUncfg >= 0 ? html.slice(uncfgStart, nextGroupAfterUncfg) : html.slice(uncfgStart);
+  assert.doesNotMatch(uncfgSection, /solver-group-select/);
+  assert.doesNotMatch(uncfgSection, /gpt-6\.3-astra/i);
+  assert.doesNotMatch(uncfgSection, />\s*\d+\s+active\s*</);
+  assert.match(uncfgSection, /<td class="solver-app-cell"><span class="muted">Unconfigured<\/span><\/td>/);
+  assert.doesNotMatch(uncfgSection, /default\s*<\/span>\s*<span class="muted">&middot; Any AI App/i);
+
+  // Idle generic-mcp group shows Idle, not active
+  const mcpStart = html.indexOf('data-solver-group="generic-mcp"');
+  assert.ok(mcpStart >= 0);
+  const mcpEnd = html.indexOf("</tr>", mcpStart);
+  const mcpHeader = mcpEnd >= 0 ? html.slice(mcpStart, mcpEnd) : html.slice(mcpStart);
+  assert.match(mcpHeader, /<span class="badge-text">Idle<\/span>/);
+  assert.doesNotMatch(mcpHeader, /active/);
+});

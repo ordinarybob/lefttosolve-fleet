@@ -3835,6 +3835,18 @@ def _stop_pool_workers_unlocked(
 
         if state == "stale":
             rec_p.unlink(missing_ok=True)
+            if (
+                rec_worker
+                and rec_worker not in cfg.worker_names
+                and cfg.paths.heartbeats_dir.is_dir()
+                and not is_link_or_junction(cfg.paths.heartbeats_dir)
+            ):
+                hb_p = cfg.paths.heartbeats_dir / f"{rec_worker}.json"
+                if hb_p.is_file() and not is_link_or_junction(hb_p):
+                    try:
+                        hb_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             results[idx] = {
                 "pool": rec_pool,
                 "worker": rec_worker,
@@ -3885,6 +3897,18 @@ def _stop_pool_workers_unlocked(
         stopped_ok, outcome_reason = outcomes.get(idx, (False, "stop_timeout"))
         if stopped_ok:
             rec_p.unlink(missing_ok=True)
+            if (
+                rec_worker
+                and rec_worker not in cfg.worker_names
+                and cfg.paths.heartbeats_dir.is_dir()
+                and not is_link_or_junction(cfg.paths.heartbeats_dir)
+            ):
+                hb_p = cfg.paths.heartbeats_dir / f"{rec_worker}.json"
+                if hb_p.is_file() and not is_link_or_junction(hb_p):
+                    try:
+                        hb_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             log_event(
                 cfg,
                 "daemon_ctl",
