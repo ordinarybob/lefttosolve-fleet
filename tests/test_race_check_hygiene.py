@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from lts_fleet import claims, http_util, lean_ops
+from lts_fleet import claims, http_util, hygiene, lean_ops
 from lts_fleet.config import FleetConfig
 
 
@@ -157,6 +157,25 @@ class TestRaceCheckHygiene(unittest.TestCase):
             self.assertEqual(rc_prod, 0)
             m_live.assert_called_once()
             self.assertEqual(m_live.call_args.kwargs.get("timeout"), 8)
+
+    def test_drain_stranded_offline_submitters_defers_during_site_backoff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            now = time.time()
+            backoff_path = cfg.paths.claims_dir / "site_upload_backoff.json"
+            backoff_path.write_text(
+                json.dumps({"until_epoch": now + 300.0, "reason": "site_pending_cap"}),
+                encoding="utf-8",
+            )
+            with mock.patch("lts_fleet.daemon_ctl.list_managed_daemon_records", side_effect=AssertionError("should defer")):
+                res = hygiene._drain_stranded_offline_submitters(
+                    cfg,
+                    now=now,
+                    halt={},
+                    prov_live=False,
+                    state={},
+                )
+            self.assertEqual(res, [])
 
 
 if __name__ == "__main__":

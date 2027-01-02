@@ -3961,7 +3961,10 @@ def _drain_stranded_offline_submitters(
         return []
 
     from . import daemon_ctl
-    from .submitter import _oma_batch_lock_is_live
+    from .submitter import _oma_batch_lock_is_live, _read_site_upload_backoff
+
+    if _read_site_upload_backoff(cfg, now=now) is not None:
+        return []
 
     recs = daemon_ctl.list_managed_daemon_records(
         cfg,
