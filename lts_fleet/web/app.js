@@ -7742,6 +7742,7 @@
         const isExternal = Boolean(d.external);
         const isSharedMcp = String(d.kind || d.name || "").toLowerCase() === "mcp";
         const isUnconfigured = d.configured === false && !isSharedMcp;
+        const isDraining = Boolean(d.draining);
         const meta = serviceDisplayMeta(d.name, d.kind);
         let badge = "";
         if (isExternal) {
@@ -7756,9 +7757,11 @@
         }
 
         const uncfgBadge =
-          isUnconfigured && (d.running || isExternal || d.stale)
-            ? `<span class="badge badge-warn">Unconfigured</span>`
-            : "";
+          isDraining && (d.running || isExternal)
+            ? `<span class="badge badge-muted" title="Draining queued proofs before auto-scaling down">Draining</span>`
+            : isUnconfigured && (d.running || isExternal || d.stale)
+              ? `<span class="badge badge-warn">Unconfigured</span>`
+              : "";
 
         let metaHtml = "";
         const isLiveSvc = Boolean(d.running || isExternal);

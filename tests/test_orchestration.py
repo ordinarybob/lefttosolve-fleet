@@ -5826,6 +5826,62 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertEqual(r_reap["stopped"], ["submitter-12", "submitter-11"])
         self.assertEqual([c.args[1] for c in m_reap_ok.call_args_list], ["submitter-12", "submitter-11"])
 
+        # 7) daemon_status marks live excess submitter as draining under auto (NOT under fixed count)
+        from lts_fleet.resources import host_boot_id, process_start_id
+        my_pid = os.getpid()
+        meta_live = {
+            "name": "submitter-11",
+            "kind": "submitter",
+            "pid": my_pid,
+            "boot_id": host_boot_id(),
+            "proc_start": process_start_id(my_pid),
+        }
+        rem_24.paths.daemons_dir.mkdir(parents=True, exist_ok=True)
+        (rem_24.paths.daemons_dir / "submitter-11.json").write_text(json.dumps(meta_live), encoding="utf-8")
+        st_auto = daemon_ctl.daemon_status(rem_24, only="submitter")
+        by_auto = {d["name"]: d for d in st_auto["daemons"]}
+        self.assertFalse(by_auto["submitter-11"]["configured"])
+        self.assertTrue(by_auto["submitter-11"].get("draining"))
+
+        fixed_cfg = FleetConfig(
+            {
+                **rem_24.data,
+                "submission": {**(rem_24.data.get("submission") or {}), "submitters": 1},
+            },
+            rem_24.config_path,
+        )
+        st_fixed = daemon_ctl.daemon_status(fixed_cfg, only="submitter")
+        by_fixed = {d["name"]: d for d in st_fixed["daemons"]}
+        self.assertFalse(by_fixed["submitter-11"]["configured"])
+        self.assertFalse(by_fixed["submitter-11"].get("draining", False))
+
+        # 8) Excess run_submitter_daemon does NOT claim handoff/pending and exits 0 cleanly once drained
+        import types
+        from lts_fleet.submitter import run_submitter_daemon
+        es_path.write_text(json.dumps({"count": 6, "base": 6, "ceiling": 24}), encoding="utf-8")
+        ex_cfg = FleetConfig(
+            {
+                **rem_24.data,
+                "submission": {**(rem_24.data.get("submission") or {}), "submitters": "auto"},
+            },
+            rem_24.config_path,
+        )
+        self.assertNotIn("submitter-11", ex_cfg.submitter_names)
+        ex_oma = ex_cfg.paths.submitter_oma("submitter-11")
+        (ex_oma / ".oma" / "batch").mkdir(parents=True, exist_ok=True)
+        ex_cfg.paths.handoff_pending.mkdir(parents=True, exist_ok=True)
+        ex_cfg.paths.handoff_processing.mkdir(parents=True, exist_ok=True)
+        ex_cfg.paths.handoff_results.parent.mkdir(parents=True, exist_ok=True)
+        pend_f = ex_cfg.paths.handoff_pending / "999_solver-a_mo-keep.json"
+        pend_f.write_text(json.dumps({"problem": "mo-keep"}), encoding="utf-8")
+        rec_s11 = ex_cfg.paths.daemons_dir / "submitter-11.json"
+        rec_s11.write_text(json.dumps({"name": "submitter-11", "kind": "submitter", "pid": my_pid}), encoding="utf-8")
+        with mock.patch("lts_fleet.submitter.load_backend", return_value=types.SimpleNamespace(name="stub")):
+            rc_s11 = run_submitter_daemon(ex_cfg, sub_name="submitter-11", poll_sec=1)
+        self.assertEqual(rc_s11, 0)
+        self.assertTrue(pend_f.is_file(), "Excess draining submitter must not claim pending tickets")
+        self.assertFalse(rec_s11.exists(), "Drained excess submitter must remove its matching-PID daemon record")
+
     def test_hard_partial_reduction_gate_and_closure_telemetry(self) -> None:
         import hashlib
         from lts_fleet.discover import refresh_root_queue

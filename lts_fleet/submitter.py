@@ -7269,6 +7269,11 @@ def run_submitter_daemon(
             cur_watchdog = 300
         return cur_f_min, cur_f_idle, cur_watchdog
 
+    def _is_excess_submitter() -> bool:
+        if once or flush_only:
+            return False
+        return safe_sub not in set(cfg.submitter_names)
+
     f_min, f_idle, watchdog_sec = _reload_submit_cfg()
     sub_cfg = cfg.data.get("submission", {}) or {}
 
@@ -7594,6 +7599,7 @@ def run_submitter_daemon(
             had_send_failure = False
             try:
                 f_min, f_idle, watchdog_sec = _reload_submit_cfg()
+                draining_excess = _is_excess_submitter()
                 _drain_deferred_ticket_unlinks()
                 now_maint = time.monotonic()
                 if (now_maint - last_log_rotate) >= 60.0:
@@ -7606,7 +7612,7 @@ def run_submitter_daemon(
                     prune_verify_cache(cfg)
                     _sweep_pending_orphans(cfg)
                     last_periodic_maint = now_maint
-                hb_state["state"] = "idle"
+                hb_state["state"] = "draining" if draining_excess else "idle"
                 _write_hb()
 
                 if flush_only:
@@ -7632,7 +7638,7 @@ def run_submitter_daemon(
                         unsent_top >= 1
                         and not site_hold_active
                         and (now_top - last_send_attempt) >= send_cooldown
-                        and (s_top >= 1 or unsent_top >= f_min or force_flush_next)
+                        and (s_top >= 1 or unsent_top >= f_min or force_flush_next or draining_excess)
                     ):
                         wait_s = 15.0 if (s_top >= 1 or unsent_top >= max(f_min * 2, 10)) else 0.0
                         did_flush_top, lock_busy_top, send_failed_top = _try_flush_batch(
@@ -7647,9 +7653,10 @@ def run_submitter_daemon(
                             continue
 
                 # Atomically claim shallowest pending proof first (prioritize tree closures!),
-                # skipping new claims while per-daemon REMOTE_UNAVAILABLE backoff is active.
+                # skipping new claims while per-daemon REMOTE_UNAVAILABLE backoff is active
+                # or while this excess submitter is draining after scale-down.
                 now_mono_loop = time.monotonic()
-                if now_mono_loop >= remote_unavail_until_mono:
+                if not flush_only and not draining_excess and now_mono_loop >= remote_unavail_until_mono:
                     now_epoch = time.time()
                     candidates = sorted(
                         (
@@ -8814,6 +8821,7 @@ def run_submitter_daemon(
                         and (
                             s_cnt >= 1
                             or unsent >= f_min
+                            or draining_excess
                             or (saw_remote_unavailable and unsent >= 1)
                             or (pending_cnt == 0 and (now_m - last_queue_activity) >= f_idle)
                             or (pending_cnt > 0 and (now_m - last_queue_activity) >= max(f_idle * 2, 180))
@@ -8826,6 +8834,40 @@ def run_submitter_daemon(
                         q_cnt, s_cnt, unsent, wait_lock_sec=0.0
                     )
                     had_send_failure = had_send_failure or send_failed
+
+                if draining_excess:
+                    rem_unsent = _count_tsv_rows(batch_dir / "queue.tsv") + _count_tsv_rows(batch_dir / "sending.tsv")
+                    has_own_proc = False
+                    proc_d = cfg.paths.handoff_processing
+                    if proc_d.is_dir() and not is_link_or_junction(proc_d):
+                        try:
+                            has_own_proc = any(
+                                not is_link_or_junction(pf)
+                                for pf in proc_d.glob(f"{safe_sub}__*.json")
+                            )
+                        except OSError:
+                            has_own_proc = True
+                    if rem_unsent == 0 and not has_own_proc:
+                        print(
+                            f"[{utc_now_iso()}] Submitter '{safe_sub}' drained after scale-down; exiting cleanly.",
+                            flush=True,
+                        )
+                        rec_p = cfg.paths.daemons_dir / f"{safe_sub}.json"
+                        if (
+                            rec_p.is_file()
+                            and not is_link_or_junction(cfg.paths.daemons_dir)
+                            and not is_link_or_junction(rec_p)
+                        ):
+                            try:
+                                rmeta = json.loads(rec_p.read_text(encoding="utf-8", errors="replace"))
+                                if isinstance(rmeta, dict) and rmeta.get("pid") == my_pid:
+                                    rec_p.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                        return 0
+                    if rem_unsent > 0:
+                        hb_state["state"] = "draining"
+                        _write_hb()
 
                 if once:
                     return 1 if had_send_failure else 0

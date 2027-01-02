@@ -3591,18 +3591,22 @@ test("serviceDisplayMeta and renderDaemonList label shared MCP server without Un
       { name: "submitter", kind: "submitter", configured: true, running: true },
       { name: "mcp", kind: "mcp", configured: false, running: true },
       { name: "submitter-5", kind: "submitter", configured: false, running: true },
+      { name: "submitter-8", kind: "submitter", configured: false, running: true, draining: true },
     ],
     {},
     { initialized: true }
   );
   const rows = container.innerHTML.split('<div class="daemon-row"').slice(1);
-  assert.equal(rows.length, 3);
+  assert.equal(rows.length, 4);
   assert.match(rows[0], /Proof Submitter #1/);
   assert.match(rows[1], /Shared MCP Server/);
   assert.match(rows[1], /shared by AI solvers/);
   assert.doesNotMatch(rows[1], /Unconfigured/);
   assert.match(rows[2], /Proof Submitter #5/);
   assert.match(rows[2], /Unconfigured/);
+  assert.match(rows[3], /Proof Submitter #8/);
+  assert.match(rows[3], /badge badge-muted[^>]*>Draining<\/span>/);
+  assert.doesNotMatch(rows[3], /Unconfigured/);
 });
 
 test("readSettingsFormPayload preserves independent overseer and blind critic model/effort settings", () => {

@@ -1079,6 +1079,7 @@ def daemon_status(
         kind = spec.kind if spec else (kind_by_name.get(name) or _daemon_kind(name, meta) or "submitter")
         is_on_demand_mcp = spec is None and kind == "mcp"
         is_configured = (spec is not None) or is_on_demand_mcp
+        is_draining_auto_sub = bool(spec is None and kind == "submitter" and cfg.is_submitters_auto)
 
         owner_state = lock_owner_status(meta, _proc_cache=proc_cache) if meta is not None else "dead"
         if meta is not None and (
@@ -1100,6 +1101,8 @@ def daemon_status(
             }
             if is_on_demand_mcp:
                 row_entry["on_demand"] = True
+            if is_draining_auto_sub:
+                row_entry["draining"] = True
             if owner_state == "unverifiable":
                 row_entry["unverifiable"] = True
             entries.append(row_entry)
@@ -1123,6 +1126,8 @@ def daemon_status(
             }
             if is_on_demand_mcp:
                 ext_entry["on_demand"] = True
+            if is_draining_auto_sub:
+                ext_entry["draining"] = True
             entries.append(ext_entry)
             continue
 
